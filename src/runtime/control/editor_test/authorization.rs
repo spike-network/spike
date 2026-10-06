@@ -278,6 +278,50 @@ impl EditorTailscaleAuthorizationSession {
         Ok(receipt)
     }
 
+    pub(super) fn checkpoint_files(
+        &mut self,
+        preview_id: &str,
+        publication_id: &str,
+        candidate_id: &str,
+        restore_id: &str,
+    ) -> Result<String> {
+        ensure!(self.is_authorized(), "Draft identity is not authorized");
+        let preview = self
+            .save_preview
+            .as_ref()
+            .filter(|preview| preview.id == preview_id)
+            .ok_or_else(|| anyhow!("Identity save preview changed"))?;
+        let candidate = self
+            .file_receipt
+            .as_ref()
+            .filter(|receipt| {
+                receipt.id == candidate_id
+                    && receipt.publication_id == publication_id
+                    && receipt.preview.id == preview_id
+            })
+            .ok_or_else(|| anyhow!("Candidate receipt changed"))?;
+        let restore = self
+            .restore_receipt
+            .as_ref()
+            .filter(|receipt| {
+                receipt.id == restore_id
+                    && receipt.publication_id == publication_id
+                    && receipt.preview.id == preview_id
+            })
+            .ok_or_else(|| anyhow!("Restore receipt changed"))?;
+        let publication = self
+            .publication
+            .as_mut()
+            .ok_or_else(|| anyhow!("Identity publication is not prepared"))?;
+        ensure!(
+            publication.id()? == publication_id,
+            "File publication changed"
+        );
+        publication
+            .checkpoint_files(preview_id, preview.plan(), &candidate.files, &restore.files)
+            .map(str::to_owned)
+    }
+
     pub(super) fn seal_candidate_files(
         &mut self,
         preview_id: &str,

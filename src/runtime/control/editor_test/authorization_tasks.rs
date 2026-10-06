@@ -209,6 +209,50 @@ impl EditorTailscaleAuthorizationTasks {
                 && serde_json::to_vec(&files)?.len() <= 1024 * 1024,
             "File request exceeds the input limit"
         );
+        let preview = preview_id.to_owned();
+        let publication = publication_id.to_owned();
+        self.with_prepared_session(control, owner, id, preview_id, move |session| {
+            seal(session, &preview, &publication, &files)
+        })
+        .await
+    }
+
+    pub(super) async fn checkpoint_files(
+        &self,
+        control: Arc<ControlPlane>,
+        owner: &str,
+        id: &str,
+        ids: (&str, &str, &str, &str),
+    ) -> Result<EditorPreparedTailscalePublication> {
+        let (preview, publication, candidate, restore) = ids;
+        ensure!(
+            [preview, publication, candidate, restore]
+                .iter()
+                .all(|id| id.len() == 32),
+            "File checkpoint ID is invalid"
+        );
+        let owned = [
+            preview.to_owned(),
+            publication.to_owned(),
+            candidate.to_owned(),
+            restore.to_owned(),
+        ];
+        let id = self
+            .with_prepared_session(control, owner, id, preview, move |session| {
+                session.checkpoint_files(&owned[0], &owned[1], &owned[2], &owned[3])
+            })
+            .await?;
+        Ok(EditorPreparedTailscalePublication { id })
+    }
+
+    async fn with_prepared_session<T: Send + 'static>(
+        &self,
+        control: Arc<ControlPlane>,
+        owner: &str,
+        id: &str,
+        preview_id: &str,
+        operation: impl FnOnce(&mut EditorTailscaleAuthorizationSession) -> Result<T> + Send + 'static,
+    ) -> Result<T> {
         let (session, cancel, deadline) = {
             let state = self.state.lock().unwrap_or_else(|error| error.into_inner());
             ensure!(
@@ -248,8 +292,6 @@ impl EditorTailscaleAuthorizationTasks {
         let worker_session = Arc::clone(&session);
         let worker_control = Arc::clone(&control);
         let worker_cancel = cancel.clone();
-        let preview = preview_id.to_owned();
-        let publication = publication_id.to_owned();
         let worker = tokio::task::spawn_blocking(move || {
             let mut session = worker_session.blocking_lock();
             ensure!(
@@ -258,7 +300,7 @@ impl EditorTailscaleAuthorizationTasks {
                     && tokio::time::Instant::now() < deadline,
                 "File sealing expired or cancelled"
             );
-            seal(&mut session, &preview, &publication, &files)
+            operation(&mut session)
         });
         let receipt = tokio::select! {
             biased;
@@ -978,6 +1020,26 @@ impl Drop for EditorTailscaleAuthorizationTasks {
 }
 
 impl ControlPlane {
+    #[doc(hidden)]
+    pub async fn checkpoint_editor_tailscale_publication_files(
+        self: &Arc<Self>,
+        owner: &str,
+        id: &str,
+        preview_id: &str,
+        publication_id: &str,
+        candidate_id: &str,
+        restore_id: &str,
+    ) -> Result<EditorPreparedTailscalePublication> {
+        self.editor_authorizations
+            .checkpoint_files(
+                Arc::clone(self),
+                owner,
+                id,
+                (preview_id, publication_id, candidate_id, restore_id),
+            )
+            .await
+    }
+
     #[doc(hidden)]
     pub async fn seal_editor_tailscale_restore_files(
         self: &Arc<Self>,

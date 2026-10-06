@@ -1330,7 +1330,10 @@ mod tests {
             file_receipt.verify_staged().await.unwrap();
             assert!(file_receipt.verify_published(false).await.is_err());
             let mut restore_files = Vec::new();
-            let restore_receipt = if retirement == "restore" {
+            let restore_receipt = if matches!(
+                retirement,
+                "restore" | "cancel" | "expire" | "stop" | "candidate"
+            ) {
                 use std::io::Write;
                 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
                 for doc in preview
@@ -1410,6 +1413,74 @@ mod tests {
             } else {
                 None
             };
+            if let Some(restore) = &restore_receipt {
+                let ids = (
+                    preview.id.as_str(),
+                    journal.id.as_str(),
+                    file_receipt.id.as_str(),
+                    restore.id.as_str(),
+                );
+                assert!(
+                    tasks
+                        .checkpoint_files(Arc::clone(&plane), &other, &task.id, ids)
+                        .await
+                        .is_err()
+                );
+                for invalid in [
+                    (
+                        "2".repeat(32),
+                        journal.id.clone(),
+                        file_receipt.id.clone(),
+                        restore.id.clone(),
+                    ),
+                    (
+                        preview.id.clone(),
+                        "2".repeat(32),
+                        file_receipt.id.clone(),
+                        restore.id.clone(),
+                    ),
+                    (
+                        preview.id.clone(),
+                        journal.id.clone(),
+                        "2".repeat(32),
+                        restore.id.clone(),
+                    ),
+                    (
+                        preview.id.clone(),
+                        journal.id.clone(),
+                        file_receipt.id.clone(),
+                        "2".repeat(32),
+                    ),
+                ] {
+                    assert!(
+                        tasks
+                            .checkpoint_files(
+                                Arc::clone(&plane),
+                                &owner,
+                                &task.id,
+                                (&invalid.0, &invalid.1, &invalid.2, &invalid.3)
+                            )
+                            .await
+                            .is_err()
+                    );
+                }
+                assert_eq!(
+                    tasks
+                        .checkpoint_files(Arc::clone(&plane), &owner, &task.id, ids)
+                        .await
+                        .unwrap()
+                        .id,
+                    journal.id
+                );
+                assert_eq!(
+                    tasks
+                        .checkpoint_files(Arc::clone(&plane), &owner, &task.id, ids)
+                        .await
+                        .unwrap()
+                        .id,
+                    journal.id
+                );
+            }
             assert_eq!(
                 tasks
                     .seal_candidate_files(
@@ -1572,6 +1643,31 @@ mod tests {
                 assert!(file_receipt.verify_staged().await.is_err());
             } else {
                 file_receipt.verify_staged().await.unwrap();
+            }
+            if let Some(restore) = &restore_receipt {
+                assert!(
+                    tasks
+                        .checkpoint_files(
+                            Arc::clone(&plane),
+                            &owner,
+                            &task.id,
+                            (&preview.id, &journal.id, &file_receipt.id, &restore.id)
+                        )
+                        .await
+                        .is_err()
+                );
+            }
+            for file in &restore_files {
+                if file.path.exists() {
+                    let doc = preview
+                        .plan()
+                        .documents
+                        .iter()
+                        .find(|doc| doc.path == file.target)
+                        .unwrap();
+                    assert_eq!(std::fs::read_to_string(&file.path).unwrap(), doc.original);
+                    std::fs::remove_file(&file.path).unwrap();
+                }
             }
             assert!(
                 tasks

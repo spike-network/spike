@@ -164,6 +164,52 @@ pub(crate) struct SealedFiles {
 }
 
 impl SealedFiles {
+    pub(super) fn checkpoint_guards(
+        &self,
+        plan: &EditorProxyKeystoreEditPlan,
+        restore: bool,
+    ) -> Result<Vec<super::SealedFileGuard>> {
+        ensure!(
+            self.contents
+                == if restore {
+                    Contents::Original
+                } else {
+                    Contents::Candidate
+                },
+            "File checkpoint role changed"
+        );
+        self.verify_staged(plan)?;
+        for file in &self.files {
+            file.file
+                .sync_all()
+                .map_err(|_| anyhow!("Sync sealed file failed"))?;
+            file.directory.verify()?;
+            file.directory
+                .dir
+                .try_clone()?
+                .into_std_file()
+                .sync_all()
+                .map_err(|_| anyhow!("Sync sealed file directory failed"))?;
+        }
+        self.verify_staged(plan)?;
+        Ok(self
+            .files
+            .iter()
+            .map(|file| super::SealedFileGuard {
+                target: file.target.clone(),
+                path: file.directory.path.join(&file.name),
+                directory_inode: file.directory.inode,
+                directory_mode: file.directory.mode,
+                inode: file.inode,
+                length: file.length,
+                modified: file.modified.into_std(),
+                mode: file.mode,
+                original_mode: file.original_mode,
+                sha256: hex::encode(file.digest),
+            })
+            .collect())
+    }
+
     pub(crate) fn seal(
         plan: &EditorProxyKeystoreEditPlan,
         inputs: &[EditorTailscaleCandidateFile],
@@ -401,7 +447,7 @@ impl SealedFiles {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::super::tests::prepared_fixture;
     use super::*;
     use crate::runtime::editor_storage::tests::Fixture;
@@ -423,7 +469,7 @@ mod tests {
         stage_contents(plan, false)
     }
 
-    fn stage_contents(
+    pub(crate) fn stage_contents(
         plan: &EditorProxyKeystoreEditPlan,
         restore: bool,
     ) -> Vec<EditorTailscaleCandidateFile> {

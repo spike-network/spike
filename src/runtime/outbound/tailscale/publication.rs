@@ -47,6 +47,32 @@ struct PreparedRecord {
     sources: Vec<SourceGuard>,
 }
 
+#[derive(Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct SealedFileGuard {
+    target: PathBuf,
+    path: PathBuf,
+    directory_inode: [u64; 2],
+    directory_mode: u32,
+    inode: [u64; 2],
+    length: u64,
+    modified: std::time::SystemTime,
+    mode: u32,
+    original_mode: u32,
+    sha256: String,
+}
+
+#[derive(Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct FileCheckpoint {
+    phase: String,
+    id: String,
+    preview: String,
+    plan_sha256: String,
+    candidates: Vec<SealedFileGuard>,
+    restores: Vec<SealedFileGuard>,
+}
+
 /// No Debug, Serialize or exported paths: callers receive only an opaque ID.
 pub(crate) struct PreparedPublication {
     anchors: Vec<Anchor>,
@@ -59,6 +85,8 @@ pub(crate) struct PreparedPublication {
     ready: bool,
     removed: bool,
     cleaned: bool,
+    checkpoint: Option<Vec<u8>>,
+    checkpoint_ready: bool,
 }
 
 impl PreparedPublication {
@@ -219,6 +247,8 @@ impl PreparedPublication {
             ready: false,
             removed: false,
             cleaned: false,
+            checkpoint: None,
+            checkpoint_ready: false,
         })
     }
 
@@ -256,6 +286,71 @@ impl PreparedPublication {
         );
         self.verify()?;
         Ok(&self.id)
+    }
+
+    pub(crate) fn checkpoint_files(
+        &mut self,
+        preview: &str,
+        plan: &EditorProxyKeystoreEditPlan,
+        candidates: &files::SealedFiles,
+        restores: &files::SealedFiles,
+    ) -> Result<&str> {
+        self.id()?;
+        let record: PreparedRecord = serde_json::Deserializer::from_slice(&self.bytes)
+            .into_iter::<PreparedRecord>()
+            .next()
+            .ok_or_else(|| anyhow!("Prepared journal is unavailable"))??;
+        let plan_sha256 = hex::encode(Sha256::digest(serde_json::to_vec(plan)?));
+        ensure!(
+            record.preview == preview && record.plan_sha256 == plan_sha256,
+            "File checkpoint plan changed"
+        );
+        let checkpoint = FileCheckpoint {
+            phase: "files_sealed".into(),
+            id: self.id.clone(),
+            preview: preview.into(),
+            plan_sha256,
+            candidates: candidates.checkpoint_guards(plan, false)?,
+            restores: restores.checkpoint_guards(plan, true)?,
+        };
+        recovery::validate_checkpoint(&record, &checkpoint)?;
+        let mut bytes = vec![b'\n'];
+        bytes.extend(serde_json::to_vec(&checkpoint)?);
+        if let Some(expected) = &self.checkpoint {
+            ensure!(expected == &bytes, "File checkpoint is already bound");
+        } else {
+            ensure!(
+                self.bytes.len() + bytes.len() <= MAX_JOURNAL_BYTES,
+                "File checkpoint exceeds the journal limit"
+            );
+            // Retain exact expected bytes before writing so partial appends can
+            // be retried or guardedly retired by this same journal owner.
+            self.bytes.extend_from_slice(&bytes);
+            self.checkpoint = Some(bytes);
+        }
+        self.verify()?;
+        while self.written < self.bytes.len() {
+            let count = self
+                .file
+                .write(&self.bytes[self.written..])
+                .map_err(|_| anyhow!("Write file checkpoint failed"))?;
+            ensure!(count > 0, "File checkpoint made no progress");
+            self.written += count;
+        }
+        self.file
+            .sync_all()
+            .map_err(|_| anyhow!("Sync file checkpoint failed"))?;
+        self.sync_directories()?;
+        self.verify()?;
+        candidates.verify_staged(plan)?;
+        restores.verify_staged(plan)?;
+        self.checkpoint_ready = true;
+        self.checkpoint_id()
+    }
+
+    pub(crate) fn checkpoint_id(&self) -> Result<&str> {
+        ensure!(self.checkpoint_ready, "File checkpoint is not durable");
+        self.id()
     }
 
     pub(crate) fn verify(&self) -> Result<()> {
@@ -315,7 +410,7 @@ impl PreparedPublication {
         Ok(())
     }
 
-    /// Caller must confirm all configuration sources are still Original first.
+    /// Caller must confirm Original sources or its own complete restore first.
     /// A failed sync retains deletion ownership without deleting a replacement.
     pub(crate) fn discard(&mut self) -> Result<()> {
         if self.cleaned {
@@ -347,6 +442,100 @@ pub(crate) mod tests {
     };
     use crate::runtime::{ProxyEditorStorage, editor_storage::tests::Fixture};
     use std::os::unix::fs::{PermissionsExt, symlink};
+
+    #[tokio::test]
+    async fn file_checkpoint_is_metadata_only_idempotent_and_retains_partial_append_ownership() {
+        use std::io::{Seek, SeekFrom};
+        let fixture = Fixture::new();
+        let (mut storage, identity, mut staged, plan, _, _) = prepared_fixture(&fixture).await;
+        let candidates = files::tests::stage_contents(&plan, false);
+        let restores = files::tests::stage_contents(&plan, true);
+        let candidate = files::SealedFiles::seal(&plan, &candidates).unwrap();
+        let restore = files::SealedFiles::seal_restore(&plan, &restores).unwrap();
+        let preview = "1".repeat(32);
+        let mut journal = PreparedPublication::create(
+            &fixture.active.state_dir,
+            &staged,
+            identity.scope_digest(),
+            &preview,
+            &plan,
+        )
+        .unwrap();
+        journal.populate().unwrap();
+        let original_length = journal.bytes.len();
+        let id = journal.id().unwrap().to_owned();
+        assert!(journal.checkpoint_id().is_err());
+        assert!(
+            journal
+                .checkpoint_files(&"2".repeat(32), &plan, &candidate, &restore)
+                .is_err()
+        );
+        assert!(
+            journal
+                .checkpoint_files(&preview, &plan, &restore, &candidate)
+                .is_err()
+        );
+        assert_eq!(journal.bytes.len(), original_length);
+        assert_eq!(
+            journal
+                .checkpoint_files(&preview, &plan, &candidate, &restore)
+                .unwrap(),
+            id
+        );
+        assert_eq!(journal.checkpoint_id().unwrap(), id);
+        let full = journal.bytes.clone();
+        assert_eq!(
+            journal
+                .checkpoint_files(&preview, &plan, &candidate, &restore)
+                .unwrap(),
+            id
+        );
+        assert_eq!(journal.bytes, full);
+        let checkpoint: FileCheckpoint = serde_json::from_slice(&full[original_length..]).unwrap();
+        assert_eq!(checkpoint.candidates.len(), candidates.len());
+        assert_eq!(checkpoint.restores.len(), restores.len());
+        for marker in [
+            "mock-private-state",
+            "control.example.test",
+            "bW9jaw==",
+            "hostname=mock-before",
+        ] {
+            assert!(!String::from_utf8(full.clone()).unwrap().contains(marker));
+        }
+        // Model a short append before acknowledgement, retaining the exact
+        // prefix and writer cursor that a failed system write would leave.
+        journal.checkpoint_ready = false;
+        journal.written = original_length + 5;
+        journal.file.set_len(journal.written as u64).unwrap();
+        journal.file.seek(SeekFrom::End(0)).unwrap();
+        journal.verify().unwrap();
+        assert!(journal.checkpoint_id().is_err());
+        journal
+            .checkpoint_files(&preview, &plan, &candidate, &restore)
+            .unwrap();
+        assert_eq!(journal.bytes, full);
+        journal.verify().unwrap();
+        assert_eq!(
+            recovery::inspect_all(
+                &fixture.active.state_dir,
+                &tokio_util::sync::CancellationToken::new()
+            )
+            .unwrap()[0]
+                .state,
+            recovery::EditorTailscaleJournalState::InUse
+        );
+        // Caller-owned files survive guarded journal retirement.
+        journal.discard().unwrap();
+        assert!(
+            candidates
+                .iter()
+                .chain(&restores)
+                .all(|file| file.path.exists())
+        );
+        staged.discard().unwrap();
+        drop(identity);
+        storage.cleanup().unwrap();
+    }
 
     pub(crate) async fn prepared_fixture(
         fixture: &Fixture,

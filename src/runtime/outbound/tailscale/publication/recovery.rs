@@ -1,6 +1,6 @@
 //! Read-only restart inspection. Content matches never grant publication authority.
 
-use super::{MAX_JOURNAL_BYTES, PreparedRecord};
+use super::{FileCheckpoint, MAX_JOURNAL_BYTES, PreparedRecord};
 use crate::runtime::outbound::tailscale::registry::Anchor;
 use anyhow::{Result, anyhow, ensure};
 use cap_std::fs::{MetadataExt, OpenOptionsExt};
@@ -118,6 +118,111 @@ fn validate(record: &PreparedRecord, id: &str) -> Result<()> {
         ),
         "Publication root is missing"
     );
+    Ok(())
+}
+
+fn decode(bytes: &[u8], id: &str) -> Result<(PreparedRecord, Option<FileCheckpoint>)> {
+    let mut records = serde_json::Deserializer::from_slice(bytes).into_iter::<PreparedRecord>();
+    let record = records
+        .next()
+        .ok_or_else(|| anyhow!("Empty publication journal"))??;
+    validate(&record, id)?;
+    let remaining = &bytes[records.byte_offset()..];
+    let checkpoint = if remaining.iter().all(u8::is_ascii_whitespace) {
+        None
+    } else {
+        let checkpoint: FileCheckpoint = serde_json::from_slice(remaining)?;
+        validate_checkpoint(&record, &checkpoint)?;
+        Some(checkpoint)
+    };
+    Ok((record, checkpoint))
+}
+
+pub(super) fn validate_checkpoint(
+    record: &PreparedRecord,
+    checkpoint: &FileCheckpoint,
+) -> Result<()> {
+    ensure!(
+        checkpoint.phase == "files_sealed"
+            && checkpoint.id == record.id
+            && checkpoint.preview == record.preview
+            && checkpoint.plan_sha256 == record.plan_sha256,
+        "Invalid file checkpoint binding"
+    );
+    let changed: BTreeMap<_, _> = record
+        .sources
+        .iter()
+        .filter(|source| source.original_sha256 != source.candidate_sha256)
+        .map(|source| (&source.target, source))
+        .collect();
+    ensure!(
+        changed.len() <= 256,
+        "File checkpoint exceeds the target limit"
+    );
+    let original_paths: BTreeSet<_> = record
+        .sources
+        .iter()
+        .flat_map(|source| [&source.path, &source.target])
+        .collect();
+    let original_inodes: BTreeSet<_> = record
+        .sources
+        .iter()
+        .map(|source| source.original_identity)
+        .collect();
+    let mut paths = BTreeSet::new();
+    let mut inodes = BTreeSet::new();
+    for (files, restore) in [
+        (&checkpoint.candidates, false),
+        (&checkpoint.restores, true),
+    ] {
+        let mapping: BTreeMap<_, _> = files.iter().map(|file| (&file.target, file)).collect();
+        ensure!(
+            files.len() == changed.len()
+                && mapping.len() == files.len()
+                && mapping.keys().eq(changed.keys()),
+            "Invalid checkpoint target set"
+        );
+        for file in files {
+            let source = changed[&file.target];
+            ensure!(
+                file.path.is_absolute()
+                    && file.path.parent() == file.target.parent()
+                    && file.path.as_os_str().as_encoded_bytes().len() <= 4096
+                    && file.target.as_os_str().as_encoded_bytes().len() <= 4096
+                    && !original_paths.contains(&file.path)
+                    && paths.insert(&file.path)
+                    && !original_inodes.contains(&file.inode)
+                    && inodes.insert(file.inode)
+                    && file.length <= 64 * 1024 * 1024
+                    && file.mode & 0o170000 == 0o100000
+                    && file.mode & 0o077 == 0
+                    && file.original_mode & 0o170000 == 0o100000
+                    && file.directory_mode & 0o170000 == 0o040000
+                    && file.directory_mode & 0o022 == 0
+                    && file.sha256.as_str()
+                        == if restore {
+                            source.original_sha256.as_str()
+                        } else {
+                            source.candidate_sha256.as_str()
+                        },
+                "Invalid checkpoint file guard"
+            );
+        }
+    }
+    let candidates: BTreeMap<_, _> = checkpoint
+        .candidates
+        .iter()
+        .map(|file| (&file.target, file))
+        .collect();
+    for restore in &checkpoint.restores {
+        let candidate = candidates[&restore.target];
+        ensure!(
+            candidate.directory_inode == restore.directory_inode
+                && candidate.directory_mode == restore.directory_mode
+                && candidate.original_mode == restore.original_mode,
+            "Conflicting checkpoint directory or source guards"
+        );
+    }
     Ok(())
 }
 
@@ -253,13 +358,10 @@ fn inspect(
         Err(error) if budget.cancel.is_cancelled() || budget.remaining == 0 => return Err(error),
         Err(_) => return Ok(InvalidJournal),
     };
-    let record: PreparedRecord = match serde_json::from_slice(&bytes) {
+    let (record, _checkpoint) = match decode(&bytes, id) {
         Ok(record) => record,
         Err(_) => return Ok(InvalidJournal),
     };
-    if validate(&record, id).is_err() {
-        return Ok(InvalidJournal);
-    }
     let verify_identity = |budget: &mut Budget<'_>| -> Result<()> {
         let pending = anchors[1]
             .child("pending-v1")?
@@ -405,6 +507,110 @@ mod tests {
     use super::*;
     use crate::runtime::editor_storage::tests::Fixture;
     use std::os::unix::fs::{PermissionsExt, symlink};
+
+    #[tokio::test]
+    async fn restart_inspection_validates_file_checkpoint_schema_without_adopting_files() {
+        use EditorTailscaleJournalState::*;
+        let fixture = Fixture::new();
+        let (mut storage, identity, mut staged, plan, owner, _) = prepared_fixture(&fixture).await;
+        let candidates = super::super::files::tests::stage_contents(&plan, false);
+        let restores = super::super::files::tests::stage_contents(&plan, true);
+        let candidate = super::super::files::SealedFiles::seal(&plan, &candidates).unwrap();
+        let restore = super::super::files::SealedFiles::seal_restore(&plan, &restores).unwrap();
+        let preview = "1".repeat(32);
+        let mut journal = PreparedPublication::create(
+            &fixture.active.state_dir,
+            &staged,
+            identity.scope_digest(),
+            &preview,
+            &plan,
+        )
+        .unwrap();
+        journal.populate().unwrap();
+        let base_length = journal.bytes.len();
+        let id = journal.id().unwrap().to_owned();
+        journal
+            .checkpoint_files(&preview, &plan, &candidate, &restore)
+            .unwrap();
+        let path = fixture
+            .active
+            .state_dir
+            .join("tailscale/transactions-v1")
+            .join(format!("{id}.json"));
+        let full = std::fs::read(&path).unwrap();
+        drop(journal);
+        assert_eq!(state(&fixture), OriginalSources);
+        let checkpoint: serde_json::Value = serde_json::from_slice(&full[base_length..]).unwrap();
+        for mutation in [
+            "phase",
+            "id",
+            "preview",
+            "plan",
+            "extra",
+            "missing",
+            "duplicate",
+            "role",
+            "path",
+            "permissions",
+            "alias",
+            "original-inode",
+            "directory",
+            "truncated",
+            "trailing",
+        ] {
+            let mut value = checkpoint.clone();
+            match mutation {
+                "phase" => value["phase"] = "published".into(),
+                "id" => value["id"] = "2".repeat(32).into(),
+                "preview" => value["preview"] = "2".repeat(32).into(),
+                "plan" => value["plan_sha256"] = "2".repeat(64).into(),
+                "extra" => value["extra"] = true.into(),
+                "missing" => value["restores"] = serde_json::json!([]),
+                "duplicate" => {
+                    let item = value["candidates"][0].clone();
+                    value["candidates"].as_array_mut().unwrap().push(item);
+                }
+                "role" => value["restores"][0]["sha256"] = value["candidates"][0]["sha256"].clone(),
+                "path" => value["candidates"][0]["path"] = "relative.conf".into(),
+                "permissions" => value["restores"][0]["mode"] = (libc::S_IFREG | 0o644).into(),
+                "alias" => value["restores"][0]["path"] = value["candidates"][0]["path"].clone(),
+                "original-inode" => {
+                    let record: PreparedRecord =
+                        serde_json::from_slice(&full[..base_length]).unwrap();
+                    value["restores"][0]["inode"] =
+                        serde_json::to_value(record.sources[0].original_identity).unwrap();
+                }
+                "directory" => value["restores"][0]["directory_inode"] = serde_json::json!([0, 0]),
+                "truncated" | "trailing" => {}
+                _ => unreachable!(),
+            }
+            let mut bytes = full[..base_length].to_vec();
+            bytes.push(b'\n');
+            bytes.extend(serde_json::to_vec(&value).unwrap());
+            if mutation == "truncated" {
+                bytes.pop();
+            }
+            if mutation == "trailing" {
+                bytes.extend(b"\n{}");
+            }
+            std::fs::write(&path, &bytes).unwrap();
+            assert_eq!(state(&fixture), InvalidJournal, "accepted {mutation}");
+            assert_eq!(std::fs::read(&path).unwrap(), bytes);
+        }
+        std::fs::write(&path, &full).unwrap();
+        std::fs::write(&owner, &plan.documents[0].source).unwrap();
+        assert_eq!(state(&fixture), CandidateSourcesUnconfirmed);
+        // Persisted metadata is not a retained descriptor or publication permission.
+        assert!(
+            candidates
+                .iter()
+                .chain(&restores)
+                .all(|file| file.path.exists())
+        );
+        staged.discard().unwrap();
+        drop(identity);
+        storage.cleanup().unwrap();
+    }
 
     fn state(fixture: &Fixture) -> EditorTailscaleJournalState {
         let inspections =

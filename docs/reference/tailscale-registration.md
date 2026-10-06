@@ -415,7 +415,9 @@ complete mock task regression additionally verifies owner/preview/journal gates,
 idempotence, rejected resealing, cancellation, expiry, stop, candidate damage and
 native-file preservation. These are not real account or native GUI tests.
 
-The receipt is process-local and is not yet recorded in the durable journal.
+Retained descriptors and live receipts remain process-local. A separate guarded
+checkpoint can now record their metadata in the durable journal, as described
+below; persisted metadata does not carry those descriptors or live ownership.
 There is still no publication-phase handoff, registry/state
 writer, joint rollback, restart adoption or native publisher/FFI wiring. The
 original-source watchdog remains active: actual source writes before that
@@ -459,3 +461,42 @@ The eight file regressions, eight prepared-publication regressions and eight
 existing authorization-task regressions pass. Formatting, default-workspace
 all-target/all-feature check and zero-warning Clippy, and explicit FFI Clippy
 also pass. Debug test linking retains the existing compact-unwind size warning.
+
+## Persisting sealed file metadata
+
+Core-only `checkpoint_editor_tailscale_publication_files` requires a live
+authorized owner and the exact retained preview, prepared journal, candidate
+receipt and restore receipt IDs. Before any configuration writes, Core verifies
+the original namespace and both sealed batches, synchronizes their retained
+file descriptors and containing directories, then appends one `files_sealed`
+JSON record to the existing prepared journal. The complete journal remains
+limited to 1 MiB. The existing file lock and journal inode are retained.
+
+The checkpoint records target/staging paths, directory identities and modes,
+file identities, lengths, modification times, private/original modes and SHA-256
+digests. It contains no configuration body, official identity state, credentials
+or authorization URL. The record binds the original journal ID, preview and
+immutable plan digest. Repeating the identical request is idempotent; another
+file set or binding cannot replace it. A short append retains the exact expected
+prefix and writer ownership, permitting guarded retry or retirement. Only full
+write, file/directory sync and post-write physical verification acknowledge the
+checkpoint; this is not a publication-phase transition.
+
+Restart inspection accepts legacy prepared-only journals and the two-record
+stream. It rejects incomplete/trailing records, unknown fields, changed bindings,
+missing/duplicate targets, role/hash mismatches, reused original inodes, unsafe
+modes and conflicting file paths/directory guards. This validates recorded
+metadata only, not the current staged files, full current namespace, ownership
+adoption or activation. Candidate bytes still report
+`candidate_sources_unconfirmed`, including when a checkpoint exists. Native
+publication handoff, registry/state writes, recovery execution and FFI/UI
+integration remain incomplete.
+
+Two new regressions cover metadata-only/idempotent writes, retained partial
+append ownership, live journal locks and strict checkpoint schema rejection.
+The complete mock authorization task now checkpoints before cancellation,
+expiry, runtime stop, candidate damage and dual-file restoration, and rejects
+foreign owners or any changed receipt binding. All 39 publication-related and
+eight existing authorization-task regressions pass. These are filesystem/mock
+tests, not native publisher, real account, power-loss or recovery-execution
+acceptance.
