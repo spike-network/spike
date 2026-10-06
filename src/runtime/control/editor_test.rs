@@ -2183,6 +2183,16 @@ mod tests {
                                             "selection_exchange_prepared"
                                         );
                                         assert_eq!(records[5]["intent"], intent);
+                                        let selection_before = plane.active_profile_path();
+                                        let error =
+                                            plane.switch_named_profile("Edited").await.unwrap_err();
+                                        assert!(
+                                            format!("{error:#}").contains(
+                                                "Registered identity publication is not committed"
+                                            ),
+                                            "ordinary profile switching bypassed provisional identity admission"
+                                        );
+                                        assert_eq!(plane.active_profile_path(), selection_before);
                                         assert_eq!(plane.state.load().revision, original_revision);
                                         assert!(Arc::ptr_eq(
                                             &original_stores,

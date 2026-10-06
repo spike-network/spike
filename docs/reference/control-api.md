@@ -114,6 +114,10 @@ index before returning. An expected binding rejects changed inputs. This is a
 read-only projection of available resources, not proof that the profile is active,
 an atomic filesystem snapshot, or a writable remote document. Missing or invalid
 dependencies fail visibly without fetching them.
+Read-lease contention waits asynchronously for at most ten seconds, including
+the first migration from a legacy cache; a cancelled caller stops waiting.
+Contention alone is not an input change. After acquiring a lease, the same
+fingerprint and expected-binding checks still reject changed resources.
 The private runtime FFI counterpart `read_cached_profile_section_view` accepts
 `profile_path`, `section`, optional `arg`, and optional `expected_binding`, using
 the owning runtime's cache and installed-module directories. It can preview an

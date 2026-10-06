@@ -888,6 +888,13 @@ and strict restart inspection. Complete mock tasks cover preparation order,
 owner/intent rejection, idempotence and owner/network cancellation followed by
 joint restored-source cleanup.
 
+An ordinary profile switch that fails provisional identity admission must leave
+the original authorization alive. During a legacy cache's first migration,
+dependency read leases wait for the temporary writer rather than treating lock
+contention as invalidation. The authorization's original deadline, cancellation
+and source/network checks still govern that wait; changed dependencies remain
+invalid. This does not permit ordinary compilation of an uncommitted identity.
+
 Final identity admission, production snapshot swap, post-commit ownership,
 crash recovery/adoption and native save UI integration remain unfinished. These
 preparation and exchange stages are available through the private embedded

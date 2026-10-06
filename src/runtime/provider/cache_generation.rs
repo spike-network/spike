@@ -18,7 +18,8 @@ const LEASE: &str = "generation.lock";
 const PREPARED: &str = "prepared-current.json";
 const MAX_GENERATIONS: usize = 32;
 const WRITE_LOCK_TIMEOUT: Duration = Duration::from_secs(10);
-const WRITE_LOCK_RETRY: Duration = Duration::from_millis(25);
+const LOCK_RETRY: Duration = Duration::from_millis(25);
+const READ_LOCK_TIMEOUT: Duration = Duration::from_secs(10);
 const NAMESPACES: &[&str] = &["include", "policy-path", "ruleset", "map-local", "scripts"];
 
 #[derive(Serialize, Deserialize)]
@@ -93,47 +94,67 @@ pub(crate) struct CacheRead {
 
 impl CacheRead {
     pub(crate) async fn open(root: &Path) -> Result<Self> {
-        let root = root.to_path_buf();
-        tokio::task::spawn_blocking(move || {
-            // Retry a retired generation reclaimed between pointer read and
-            // lease acquisition. Writers do not lock the published generation.
-            for _ in 0..3 {
-                let active = active_root(&root)?;
-                let path = if active == root {
-                    root.join(LOCK)
-                } else {
-                    active.join(LEASE)
-                };
-                let mut options = OpenOptions::new();
-                options.read(true);
-                no_follow(&mut options);
-                let lock = match options.open(path) {
-                    Ok(file) => {
-                        if file.try_lock_shared().is_err() {
-                            continue;
+        Self::open_until(root, tokio::time::Instant::now() + READ_LOCK_TIMEOUT).await
+    }
+
+    async fn open_until(root: &Path, deadline: tokio::time::Instant) -> Result<Self> {
+        loop {
+            let root = root.to_path_buf();
+            let reader = tokio::task::spawn_blocking(move || {
+                // Retry a retired generation reclaimed between pointer read and
+                // lease acquisition. Writers do not lock the published generation.
+                for _ in 0..3 {
+                    let active = active_root(&root)?;
+                    let path = if active == root {
+                        root.join(LOCK)
+                    } else {
+                        active.join(LEASE)
+                    };
+                    let mut options = OpenOptions::new();
+                    options.read(true);
+                    no_follow(&mut options);
+                    let lock = match options.open(path) {
+                        Ok(file) => {
+                            match file.try_lock_shared() {
+                                Ok(()) => {}
+                                Err(std::fs::TryLockError::WouldBlock) => continue,
+                                Err(error) => {
+                                    return Err(error).context("acquire remote cache read lease");
+                                }
+                            }
+                            Some(FileLease::acquired(file))
                         }
-                        Some(FileLease::acquired(file))
+                        Err(error)
+                            if error.kind() == std::io::ErrorKind::NotFound && active == root =>
+                        {
+                            None
+                        }
+                        Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+                        Err(error) => return Err(error).context("open remote cache read lease"),
+                    };
+                    if active != root && !active.is_dir() {
+                        continue;
                     }
-                    Err(error)
-                        if error.kind() == std::io::ErrorKind::NotFound && active == root =>
-                    {
-                        None
-                    }
-                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
-                    Err(error) => return Err(error).context("open remote cache read lease"),
-                };
-                if active != root && !active.is_dir() {
-                    continue;
+                    return Ok(Some(Self {
+                        root: active,
+                        _lock: lock,
+                    }));
                 }
-                return Ok(Self {
-                    root: active,
-                    _lock: lock,
-                });
+                Ok(None)
+            })
+            .await
+            .context("read remote cache generation task")??;
+            if let Some(reader) = reader {
+                return Ok(reader);
             }
-            bail!("remote cache generation changed while acquiring a read lease")
-        })
-        .await
-        .context("read remote cache generation task")?
+            let now = tokio::time::Instant::now();
+            if now >= deadline {
+                bail!("timed out acquiring a remote cache read lease");
+            }
+            // A legacy view shares the writer lock until its first migration.
+            // Contention is not a source change; wait without occupying a worker.
+            tokio::time::sleep(LOCK_RETRY.min(deadline - now)).await;
+        }
     }
 }
 
@@ -187,7 +208,7 @@ impl CacheGeneration {
             }
             // Wait outside the blocking pool; cancellation drops the unopened
             // transaction without leaving a future writer queued behind the lock.
-            tokio::time::sleep(WRITE_LOCK_RETRY.min(deadline - now)).await;
+            tokio::time::sleep(LOCK_RETRY.min(deadline - now)).await;
         }
     }
 
@@ -482,6 +503,71 @@ mod tests {
         let reader = CacheRead::open(&missing).await.unwrap();
         assert_eq!(reader.root, missing);
         assert!(!missing.exists());
+    }
+
+    #[tokio::test]
+    async fn legacy_readers_wait_for_abandoned_or_published_migrations() {
+        for commit in [false, true] {
+            let fixture = Fixture::new();
+            write(&fixture.0, "ruleset", b"old rules");
+            let generation = CacheGeneration::begin(&fixture.0).await.unwrap();
+            write(generation.directory(), "ruleset", b"new rules");
+            let root = fixture.0.clone();
+            let mut reader = tokio::spawn(async move { CacheRead::open(&root).await });
+            assert!(
+                tokio::time::timeout(Duration::from_millis(75), &mut reader)
+                    .await
+                    .is_err(),
+                "a pending migration must not invalidate or admit a legacy reader"
+            );
+            let expected = if commit {
+                publish(&generation);
+                generation.directory().to_path_buf()
+            } else {
+                fixture.0.clone()
+            };
+            drop(generation);
+            let view = tokio::time::timeout(Duration::from_secs(1), reader)
+                .await
+                .unwrap()
+                .unwrap()
+                .unwrap();
+            assert_eq!(view.root, expected);
+            assert_eq!(
+                fs::read(resource(&view.root, "ruleset")).unwrap(),
+                if commit { b"new rules" } else { b"old rules" }
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn legacy_read_wait_is_bounded_and_cancellation_does_not_retain_a_lease() {
+        let fixture = Fixture::new();
+        let generation = CacheGeneration::begin(&fixture.0).await.unwrap();
+        let error = CacheRead::open_until(
+            &fixture.0,
+            tokio::time::Instant::now() + Duration::from_millis(75),
+        )
+        .await
+        .err()
+        .unwrap();
+        assert!(error.to_string().contains("timed out acquiring"));
+        let root = fixture.0.clone();
+        let mut reader = tokio::spawn(async move { CacheRead::open(&root).await });
+        assert!(
+            tokio::time::timeout(Duration::from_millis(75), &mut reader)
+                .await
+                .is_err()
+        );
+        reader.abort();
+        assert!(reader.await.err().unwrap().is_cancelled());
+        drop(generation);
+        let next = tokio::time::timeout(Duration::from_secs(1), CacheGeneration::begin(&fixture.0))
+            .await
+            .unwrap()
+            .unwrap();
+        drop(next);
+        assert_eq!(CacheRead::open(&fixture.0).await.unwrap().root, fixture.0);
     }
 
     #[tokio::test]
