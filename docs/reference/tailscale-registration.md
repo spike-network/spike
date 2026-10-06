@@ -533,7 +533,7 @@ are published retain journal/identity/admission until Original sources or the
 complete owned restore are verified. Changing previews, resealing files or
 checkpointing after handoff is rejected. Core still does not move native files,
 publish registered identity state or activate a runtime. Registry/state writes,
-joint rollback execution, reload handoff, crash adoption and native FFI/UI wiring
+joint rollback execution, reload handoff, crash adoption and native save/UI wiring
 remain required to complete save.
 
 Verification for this file-ownership handoff: 65 editor-task regressions and 20
@@ -545,3 +545,29 @@ the tests do not publish a registry record or activate the candidate runtime.
 Journal tests cover idempotent intent, partial-append retry and strict restart
 schema rejection. These temporary-file/mock-daemon results are not native Mac
 publication, power-loss recovery or real-account authorization evidence.
+
+## Preparing save through the private embedded channel
+
+The embedded `editor_tailscale_save` command transports seven strictly tagged
+operations: `stage_identity`, `prepare_preview`, `prepare_publication`,
+`seal_candidates`, `seal_restores`, `checkpoint` and `begin_files`. Each delegates
+to the same Core-owned task methods; the transport cannot supply a timeout,
+storage root, activation flag or replacement receipt authority. Owner/task and
+all applicable preview/journal/receipt IDs remain mandatory. This is not an HTTP
+Control API command or a registry publication endpoint.
+
+Responses expose only `id`, except the private preview document response
+(`id` plus the immutable Core-generated `plan`, limited to 60 MiB) and the
+file-handoff response (`token`). The plan can contain configuration/Keystore
+materials and must stay within the native editor's private document channel;
+it must never become a task summary, log or CLI status. Requests have opaque
+Debug formatting; nested decoding and execution errors use fixed messages,
+without paths, submitted IDs or parser materials.
+
+Two transport regressions cover all seven request shapes, missing/unknown
+fields, private Debug output, scrubbed nested decode errors, and rejection across
+the C ABI with unchanged profile/revision and no identity staging. The complete
+122-test FFI suite passed. Successful authorized preparation across the C ABI
+and native file sealing still require integration evidence; Core mock lifecycle
+tests alone do not prove that native handoff. There is still no production
+registry/state publication, joint rollback/reload transaction or login/save UI.

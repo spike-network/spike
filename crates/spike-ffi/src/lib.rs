@@ -1,5 +1,7 @@
 //! Stable C ABI for hosting the runtime in a native application process.
 
+#[cfg(unix)]
+mod editor_publication;
 mod profile_editor;
 
 use anyhow::{Context, Result, anyhow};
@@ -371,6 +373,10 @@ enum RuntimeRequest {
     RetryEditorAuthorizationCleanup {
         owner: String,
         id: String,
+    },
+    #[cfg(unix)]
+    EditorTailscaleSave {
+        request: Box<editor_publication::Request>,
     },
     StartProviderRefresh {
         id: Option<String>,
@@ -833,6 +839,8 @@ impl SpikeRuntime {
                     )
                     .context("serialize editor authorization cleanup")
                 }
+                #[cfg(unix)]
+                RuntimeRequest::EditorTailscaleSave { request } => request.execute(&plane).await,
                 RuntimeRequest::StartProviderRefresh { id } => {
                     serde_json::to_value(plane.start_embedded_provider_refresh_task(id)?)
                         .context("serialize external resource refresh task")
@@ -1502,6 +1510,114 @@ mod tests {
     use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
     static NEXT_TEST_ROOT_ID: AtomicU64 = AtomicU64::new(0);
+
+    #[cfg(unix)]
+    fn editor_save_requests(owner: &str) -> Vec<Value> {
+        let definition =
+            spike_core::profile::parse_proxy_definition("tailscale,section-name=mock-tunnel")
+                .unwrap();
+        let mut requests = Vec::new();
+        for operation in [
+            "stage_identity",
+            "prepare_preview",
+            "prepare_publication",
+            "seal_candidates",
+            "seal_restores",
+            "checkpoint",
+            "begin_files",
+        ] {
+            let mut request = json!({"operation":operation,"owner":owner,"id":"1".repeat(32)});
+            match operation {
+                "prepare_preview" => {
+                    request["node"] = json!({"kind":"proxy","proxy_path":"/mock-private/profile.conf",
+                        "mutation":{"kind":"add","name":"Mock","definition":definition}});
+                    request["keystore"] = json!({"expected_binding":"mock-private-binding","sources":[{
+                        "path":"/mock-private/keys.conf", "original":"# mock-secret",
+                        "mutations":[]
+                    }]});
+                    request["acknowledge_shared_references"] = json!(false);
+                }
+                "prepare_publication" => {
+                    request["preview_id"] = json!("2".repeat(32));
+                }
+                "seal_candidates" | "seal_restores" => {
+                    request["preview_id"] = json!("2".repeat(32));
+                    request["publication_id"] = json!("3".repeat(32));
+                    request["files"] = json!([{"target":"/mock-private/profile.conf","path":"/mock-private/staged.tmp"}]);
+                }
+                "checkpoint" | "begin_files" => {
+                    request["preview_id"] = json!("2".repeat(32));
+                    request["publication_id"] = json!("3".repeat(32));
+                    request["candidate_id"] = json!("4".repeat(32));
+                    request["restore_id"] = json!("5".repeat(32));
+                }
+                _ => {}
+            }
+            requests.push(json!({"command":"editor_tailscale_save","request":request}));
+        }
+        requests
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn editor_save_contract_keeps_requests_private_and_scrubs_decode_errors() {
+        for value in editor_save_requests("mock-private-owner") {
+            let parsed: RuntimeRequest = serde_json::from_value(value.clone()).unwrap();
+            let debug = format!("{parsed:?}");
+            assert!(!debug.contains("mock-private"));
+            assert!(!debug.contains("mock-secret"));
+            let mut unknown = value.clone();
+            unknown["request"]["mock-secret-field"] = json!("mock-secret");
+            let error = serde_json::from_value::<RuntimeRequest>(unknown).unwrap_err();
+            assert!(error.to_string().contains("Invalid editor save request"));
+            assert!(!error.to_string().contains("mock-secret"));
+            let mut invalid = value.clone();
+            invalid["request"]["operation"] = json!("mock-secret-operation");
+            let error = serde_json::from_value::<RuntimeRequest>(invalid).unwrap_err();
+            assert!(!error.to_string().contains("mock-secret"));
+            for required in ["owner", "id"] {
+                let mut missing = value.clone();
+                missing["request"].as_object_mut().unwrap().remove(required);
+                assert!(serde_json::from_value::<RuntimeRequest>(missing).is_err());
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn editor_save_rejections_cross_c_abi_without_writes_or_materials() {
+        let (mut runtime, root, _) = start_test_runtime();
+        let before = std::fs::read(root.join("profile.conf")).unwrap();
+        let status = abi_request(&mut runtime, json!({"command":"status"}));
+        let owner = abi_request(
+            &mut runtime,
+            json!({"command":"create_editor_authorization_owner"}),
+        );
+        let owner = owner["result"]["owner"].as_str().unwrap();
+        for request in editor_save_requests(owner) {
+            let denied = abi_request(&mut runtime, request.clone());
+            assert_eq!(denied["ok"], false);
+            assert!(
+                denied
+                    .to_string()
+                    .contains("Editor save preparation unavailable or changed")
+            );
+            assert!(!denied.to_string().contains("mock-private"));
+            assert!(!denied.to_string().contains("mock-secret"));
+            let mut malformed = request.clone();
+            malformed["request"]["operation"] = json!("mock-secret-operation");
+            let denied = abi_request(&mut runtime, malformed);
+            assert_eq!(denied["ok"], false);
+            assert!(!denied.to_string().contains("mock-secret"));
+        }
+        assert_eq!(std::fs::read(root.join("profile.conf")).unwrap(), before);
+        let after = abi_request(&mut runtime, json!({"command":"status"}));
+        assert_eq!(after["result"]["revision"], status["result"]["revision"]);
+        assert!(!root.join("state/tailscale").exists());
+        runtime.control.shutdown();
+        runtime.join();
+        std::fs::remove_dir_all(root).unwrap();
+    }
 
     #[cfg(unix)]
     #[test]

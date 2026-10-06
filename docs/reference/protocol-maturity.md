@@ -187,6 +187,8 @@ Core-only 文件检查点可将两组已封存文件的路径 / inode / 权限 /
 
 Core-only 文件所有权交接在完整检查点后同步 publishing 意图记录，再切换进程内守护：只接受原 inode / 正文或准确封存候选的前向替换，保留未写候选、原文备份、未改依赖、别名和目录 / 权限验证。中间引用缺口不允许激活；整批候选后必须通过完整字段 / 引用验证。原 runtime / 网络 epoch / 物理网络和资源绑定、身份、journal、取消与原时限继续有效；重载仍使旧绑定失效。发布中退役须完成已知原文恢复才清理身份 / admission。持久 token 只读验证不授予接管权；registry / state 发布、联合回滚执行、reload 交接、崩溃恢复及 FFI / 原生 UI 仍未完成，不提升成熟度。
 
+私有 embedded `editor_tailscale_save` 已桥接身份暂存、最终预览、journal 准备、候选 / 原文备份封存、检查点及文件交接七个操作，继续由 Core 校验 live owner 和各阶段准确绑定。只在私有文档响应返回不可变计划，其余响应只含不透明 ID / token；Debug、嵌套解析与执行错误不返回材料。两项新 transport 回归与完整 122 项 FFI 回归通过，覆盖请求合同和实际 C ABI 拒绝而不改文件 / revision；尚无已授权成功保存的 native / ABI 集成证据。身份正式发布、联合回滚 / reload、崩溃恢复及原生登录 / 保存 UI 仍待完成，不提升协议成熟度。
+
 ## 上线判断
 
 当前推荐的最小可靠组合是：Linux + 显式 HTTP/SOCKS5/mixed 入站 + `DIRECT`；需要代理时，选择上表标记为 Stable 且已针对目标服务端完成互操作验证的出站。Beta/Experimental 能力应先针对目标环境做真实互操作、断线重连、并发、长连接和适用的 UDP 压测，再进入无人值守服务器或网关。

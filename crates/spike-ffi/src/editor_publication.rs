@@ -1,0 +1,206 @@
+//! Private save preparation transport; Core retains all ownership and semantics.
+
+use anyhow::{Result, anyhow, ensure};
+use serde::Deserialize;
+use serde_json::{Value, json};
+use spike_core::runtime::profile_section_preview::{EditorKeystoreDraft, EditorProxySaveDraft};
+use spike_core::runtime::{ControlPlane, EditorTailscaleCandidateFile};
+use std::sync::Arc;
+
+#[derive(Deserialize)]
+#[serde(tag = "operation", rename_all = "snake_case", deny_unknown_fields)]
+enum Operation {
+    StageIdentity {
+        owner: String,
+        id: String,
+    },
+    PreparePreview {
+        owner: String,
+        id: String,
+        node: Box<EditorProxySaveDraft>,
+        keystore: Option<EditorKeystoreDraft>,
+        acknowledge_shared_references: bool,
+    },
+    PreparePublication {
+        owner: String,
+        id: String,
+        preview_id: String,
+    },
+    SealCandidates {
+        owner: String,
+        id: String,
+        preview_id: String,
+        publication_id: String,
+        files: Vec<EditorTailscaleCandidateFile>,
+    },
+    SealRestores {
+        owner: String,
+        id: String,
+        preview_id: String,
+        publication_id: String,
+        files: Vec<EditorTailscaleCandidateFile>,
+    },
+    Checkpoint {
+        owner: String,
+        id: String,
+        preview_id: String,
+        publication_id: String,
+        candidate_id: String,
+        restore_id: String,
+    },
+    BeginFiles {
+        owner: String,
+        id: String,
+        preview_id: String,
+        publication_id: String,
+        candidate_id: String,
+        restore_id: String,
+    },
+}
+
+pub(super) struct Request(Operation);
+
+impl<'de> Deserialize<'de> for Request {
+    fn deserialize<D: serde::Deserializer<'de>>(
+        deserializer: D,
+    ) -> std::result::Result<Self, D::Error> {
+        Operation::deserialize(deserializer)
+            .map(Self)
+            .map_err(|_| serde::de::Error::custom("Invalid editor save request"))
+    }
+}
+
+impl std::fmt::Debug for Request {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("EditorPublicationRequest { .. }")
+    }
+}
+
+impl Request {
+    pub(super) async fn execute(self, plane: &Arc<ControlPlane>) -> Result<Value> {
+        self.execute_inner(plane)
+            .await
+            .map_err(|_| anyhow!("Editor save preparation unavailable or changed"))
+    }
+
+    async fn execute_inner(self, plane: &Arc<ControlPlane>) -> Result<Value> {
+        match self.0 {
+            Operation::StageIdentity { owner, id } => {
+                let staged = plane.stage_editor_tailscale_identity(&owner, &id).await?;
+                Ok(json!({"id": staged.id}))
+            }
+            Operation::PreparePreview {
+                owner,
+                id,
+                node,
+                keystore,
+                acknowledge_shared_references,
+            } => {
+                let preview = plane
+                    .prepare_editor_tailscale_save_preview(
+                        &owner,
+                        &id,
+                        *node,
+                        keystore,
+                        acknowledge_shared_references,
+                    )
+                    .await?;
+                // This private document channel intentionally carries the plan;
+                // task summaries and receipt responses never carry its materials.
+                let bytes = serde_json::to_vec(preview.plan())?;
+                ensure!(
+                    bytes.len() <= 60 * 1024 * 1024,
+                    "Editor save preview exceeds its limit"
+                );
+                let plan: Value = serde_json::from_slice(&bytes)?;
+                Ok(json!({"id": preview.id, "plan": plan}))
+            }
+            Operation::PreparePublication {
+                owner,
+                id,
+                preview_id,
+            } => {
+                let journal = plane
+                    .prepare_editor_tailscale_publication(&owner, &id, &preview_id)
+                    .await?;
+                Ok(json!({"id": journal.id}))
+            }
+            Operation::SealCandidates {
+                owner,
+                id,
+                preview_id,
+                publication_id,
+                files,
+            } => {
+                let receipt = plane
+                    .seal_editor_tailscale_candidate_files(
+                        &owner,
+                        &id,
+                        &preview_id,
+                        &publication_id,
+                        files,
+                    )
+                    .await?;
+                Ok(json!({"id": receipt.id}))
+            }
+            Operation::SealRestores {
+                owner,
+                id,
+                preview_id,
+                publication_id,
+                files,
+            } => {
+                let receipt = plane
+                    .seal_editor_tailscale_restore_files(
+                        &owner,
+                        &id,
+                        &preview_id,
+                        &publication_id,
+                        files,
+                    )
+                    .await?;
+                Ok(json!({"id": receipt.id}))
+            }
+            Operation::Checkpoint {
+                owner,
+                id,
+                preview_id,
+                publication_id,
+                candidate_id,
+                restore_id,
+            } => {
+                let journal = plane
+                    .checkpoint_editor_tailscale_publication_files(
+                        &owner,
+                        &id,
+                        &preview_id,
+                        &publication_id,
+                        &candidate_id,
+                        &restore_id,
+                    )
+                    .await?;
+                Ok(json!({"id": journal.id}))
+            }
+            Operation::BeginFiles {
+                owner,
+                id,
+                preview_id,
+                publication_id,
+                candidate_id,
+                restore_id,
+            } => {
+                let token = plane
+                    .begin_editor_tailscale_file_publication(
+                        &owner,
+                        &id,
+                        &preview_id,
+                        &publication_id,
+                        &candidate_id,
+                        &restore_id,
+                    )
+                    .await?;
+                Ok(json!({"token": token}))
+            }
+        }
+    }
+}
