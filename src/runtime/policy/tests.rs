@@ -1094,7 +1094,44 @@ fn underlying_validation_preserves_pure_group_cycle_contract() {
         )
         .unwrap();
 
-    assert!(PolicyTable::from_profile(&profile).is_ok());
+    PolicyTable::from_profile(&profile)
+        .unwrap()
+        .validate_group_policy_references()
+        .unwrap();
+}
+
+#[test]
+fn expanded_group_member_validation_rejects_unknown_members() {
+    for kind in ["select", "url-test", "fallback", "load-balance"] {
+        let profile = parse_str(
+            &format!("[Proxy Group]\nChoice = {kind},DIRECT,Missing\n"),
+            &ParseOptions {
+                expand_includes: false,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let error = PolicyTable::from_profile(&profile)
+            .unwrap()
+            .validate_group_policy_references()
+            .unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            "proxy group references an unavailable policy"
+        );
+    }
+    let profile = parse_str(
+        "[Proxy]\nNode = direct\n[Proxy Group]\nChoice = select,node,direct,reject,Other\nOther = select,DIRECT\n",
+        &ParseOptions {
+            expand_includes: false,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    PolicyTable::from_profile(&profile)
+        .unwrap()
+        .validate_group_policy_references()
+        .unwrap();
 }
 
 #[test]

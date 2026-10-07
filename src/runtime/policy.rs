@@ -707,6 +707,17 @@ impl PolicyTable {
         self.find_leaf(name).is_some() || self.find_group(name).is_some()
     }
 
+    // Resource policies and include-other-group members must be expanded first.
+    pub(crate) fn validate_group_policy_references(&self) -> Result<()> {
+        for group in self.groups.values() {
+            anyhow::ensure!(
+                group.members.iter().all(|member| self.has_policy(member)),
+                "proxy group references an unavailable policy"
+            );
+        }
+        Ok(())
+    }
+
     #[cfg(unix)]
     pub(crate) fn bind_registered_tailscale_identities(
         &mut self,
