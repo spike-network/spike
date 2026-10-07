@@ -109,6 +109,8 @@ spike effective -f profile.conf --select PROXY=HK
 | rule `notification-text` / `notification-interval` | ❌ 不支持 | 产品形态不适用 | 不复制客户端通知；匹配结果通过日志、events 与 metrics 观察 |
 | rule `always-capture=<session-name>` | 🟢 生效 | 当前范围 | 命中规则的 HTTP 请求即使在全局捕获关闭时也会写入命名会话；会话名随记录通过 Control API 返回 |
 
+编辑器迁移接受可选宿主 `mixed_port_override`，复用运行时规划比较前后数据地址和显式控制地址；不能保持地址时返回原文。此上下文用于保留宿主额外开启的 mixed 监听，不修改启动覆盖或授权配置。等价的 loopback 配对仍可迁移；私有 API 不写文件或启动服务，Mac 保存调用方仍负责来源绑定与发布。
+
 除非表格明确写明，本文的“生效”承诺 Linux 上现有的显式 HTTP / SOCKS5 / mixed 入站；`run --tun` 与 `run --tproxy-port` 可把捕获的 IPv4/IPv6 TCP/UDP 接入相同规则与出站路径，并按 `hijack-dns` 截获匹配的 UDP/TCP 查询。`--tun-auto-route` 可托管分族 TUN policy route；TPROXY 支持外部 owner 的 manual 双栈模式和 Spike owner 的 managed 双栈 nft/rule/route。两种路径都用有效 UID 排除自身出站；`--gateway-interface` 与可选 `--gateway-client-cidr` 可显式开放 IPv4/IPv6 forwarded client，并在启动/reload 时按地址族检查内核 forwarding。
 
 CI 会逐项比较 schema、capability registry 与本文的 General key / group type / rule inventory，并同时核对 [协议成熟度](protocol-maturity.md)中的 proxy type inventory。新增、删除或调整状态时必须同步对应矩阵；校验只解析带边界标记的表格，不依赖整篇文档快照。

@@ -224,7 +224,7 @@ pub use general::{
 };
 pub use general_service_preview::{
     GeneralServiceNotice, GeneralServicePreview, GeneralServicePreviewState,
-    preview_general_services,
+    migrate_general_proxy_listeners_for_editor, preview_general_services,
 };
 pub use group::PolicyEngine;
 pub use http_inspect::editor::{

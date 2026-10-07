@@ -595,6 +595,36 @@ mod tests {
     }
 
     #[test]
+    fn editor_migration_preserves_startup_mixed_listener_address() {
+        for interface in ["127.0.0.2", "0.0.0.0", "::1", "::", "127.0.0.1"] {
+            let source = format!("[General]\ninterface={interface}\nport=18080\n");
+            let migrated =
+                crate::runtime::migrate_general_proxy_listeners_for_editor(&source, Some(18081))
+                    .unwrap();
+            assert_eq!(migrated == source, interface != "127.0.0.1");
+            let original = parse_str(&source, &ParseOptions::default()).unwrap();
+            let updated = parse_str(&migrated, &ParseOptions::default()).unwrap();
+            let before = ListenPlan::from_profile_and_overrides(
+                &original,
+                None,
+                Some(18081),
+                None,
+                None,
+                None,
+            );
+            let after = ListenPlan::from_profile_and_overrides(
+                &updated,
+                None,
+                Some(18081),
+                None,
+                None,
+                None,
+            );
+            assert_eq!(before.data_addrs(), after.data_addrs());
+        }
+    }
+
+    #[test]
     fn legacy_proxy_interfaces_bind_independent_protocol_addresses() {
         for general in [
             "interface=127.0.0.2\nport=18080\nsocks-interface=::1\nsocks-port=18081\nmixed-port=18082",

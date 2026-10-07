@@ -1,10 +1,41 @@
 //! Source-only service feedback for configuration editors; never starts a listener.
 
-use crate::profile::{Entry, Profile, check_general_value, lookup_general_key};
+use crate::profile::{
+    Entry, ParseOptions, Profile, check_general_value, lookup_general_key, parse_str,
+};
 use crate::runtime::general::{ControllerAccess, GeneralSettings, parse_bool};
 use crate::runtime::listen::{ListenPlan, ListenerOverrides};
 use serde::Serialize;
 use std::collections::BTreeSet;
+
+/// Keep editor normalization from moving listeners supplied by the host.
+pub fn migrate_general_proxy_listeners_for_editor(
+    source: &str,
+    mixed_port_override: Option<u16>,
+) -> Result<String, String> {
+    let candidate = crate::profile::migrate_general_proxy_listeners(source)?;
+    if candidate == source {
+        return Ok(candidate);
+    }
+    let options = ParseOptions {
+        expand_includes: false,
+        ..Default::default()
+    };
+    let original = parse_str(source, &options).map_err(|error| error.to_string())?;
+    let updated = parse_str(&candidate, &options).map_err(|error| error.to_string())?;
+    let overrides = ListenerOverrides {
+        mixed_port: mixed_port_override,
+        disable_default_mixed_listener: true,
+        ..Default::default()
+    };
+    let before = ListenPlan::from_profile_and_startup(&original, &overrides);
+    let after = ListenPlan::from_profile_and_startup(&updated, &overrides);
+    if before.data_addrs() != after.data_addrs() || before.api_addr() != after.api_addr() {
+        Ok(source.to_string())
+    } else {
+        Ok(candidate)
+    }
+}
 
 #[derive(Debug, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
