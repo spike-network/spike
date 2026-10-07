@@ -13,6 +13,19 @@ pub struct GeneralProxyRemoteAccess {
     pub state: Option<crate::profile::ProxyListenerRemoteAccess>,
     pub editable: bool,
     pub startup_needs_access_guard: bool,
+    pub unavailable_reason: Option<GeneralProxyRemoteAccessUnavailableReason>,
+}
+
+#[derive(Debug, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum GeneralProxyRemoteAccessUnavailableReason {
+    NeedsSources,
+    NeedsDeclarations,
+    InvalidValues,
+    NoListeners,
+    DerivedListener,
+    LegacyDeclarations,
+    LanSharing,
 }
 
 /// Scope feedback for a physical source; only canonical-only listener sets can
@@ -33,8 +46,16 @@ pub fn preview_general_proxy_remote_access_for_editor(
         state: None,
         editable: false,
         startup_needs_access_guard: false,
+        unavailable_reason: None,
     };
-    if preview_general_services(&profile).state != GeneralServicePreviewState::Ready {
+    use GeneralProxyRemoteAccessUnavailableReason as Reason;
+    preview.unavailable_reason = match preview_general_services(&profile).state {
+        GeneralServicePreviewState::Ready => None,
+        GeneralServicePreviewState::NeedsSources => Some(Reason::NeedsSources),
+        GeneralServicePreviewState::NeedsDeclarations => Some(Reason::NeedsDeclarations),
+        GeneralServicePreviewState::InvalidValues => Some(Reason::InvalidValues),
+    };
+    if preview.unavailable_reason.is_some() {
         return Ok(preview);
     }
     let plan = ListenPlan::from_profile_and_startup(
@@ -81,19 +102,28 @@ pub fn preview_general_proxy_remote_access_for_editor(
         "http-listen-port",
         "socks-listen-port",
     ];
-    preview.editable = !addresses.is_empty()
-        && entries.iter().any(|entry| {
-            ["http-listen", "socks5-listen"]
-                .iter()
-                .any(|key| entry.key.eq_ignore_ascii_case(key))
-        })
-        && !entries.iter().any(|entry| {
-            aliases
-                .iter()
-                .any(|key| entry.key.eq_ignore_ascii_case(key))
-        })
-        && plan.wifi_http_port.is_none()
-        && plan.wifi_socks_port.is_none();
+    let has_canonical = entries.iter().any(|entry| {
+        ["http-listen", "socks5-listen"]
+            .iter()
+            .any(|key| entry.key.eq_ignore_ascii_case(key))
+    });
+    let has_aliases = entries.iter().any(|entry| {
+        aliases
+            .iter()
+            .any(|key| entry.key.eq_ignore_ascii_case(key))
+    });
+    preview.unavailable_reason = if addresses.is_empty() {
+        Some(Reason::NoListeners)
+    } else if has_aliases {
+        Some(Reason::LegacyDeclarations)
+    } else if !has_canonical {
+        Some(Reason::DerivedListener)
+    } else if plan.wifi_http_port.is_some() || plan.wifi_socks_port.is_some() {
+        Some(Reason::LanSharing)
+    } else {
+        None
+    };
+    preview.editable = preview.unavailable_reason.is_none();
     Ok(preview)
 }
 
@@ -377,6 +407,35 @@ pub fn preview_general_services(profile: &Profile) -> GeneralServicePreview {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn unavailable_scope_reasons_follow_existing_editing_guards() {
+        use GeneralProxyRemoteAccessUnavailableReason as Reason;
+        for (source, reason) in [
+            ("[General]\n#!include Other.conf\n", Reason::NeedsSources),
+            (
+                "[General]\nhttp-listen=127.0.0.1:18080 #!MACOS-ONLY\n",
+                Reason::NeedsDeclarations,
+            ),
+            ("[General]\nhttp-listen=invalid\n", Reason::InvalidValues),
+            ("[General]\nloglevel=info\n", Reason::NoListeners),
+            ("[General]\nmixed-port=18080\n", Reason::DerivedListener),
+            ("[General]\nport=18080\n", Reason::LegacyDeclarations),
+            (
+                "[General]\nhttp-listen=127.0.0.1:18080\nallow-wifi-access=true\nwifi-access-http-port=18081\n",
+                Reason::LanSharing,
+            ),
+        ] {
+            let preview = preview_general_proxy_remote_access_for_editor(source, None).unwrap();
+            assert!(!preview.editable);
+            assert_eq!(preview.unavailable_reason, Some(reason));
+            assert!(set_general_proxy_remote_access_for_editor(source, None, true).is_err());
+        }
+        let source = "[General]\nhttp-listen=127.0.0.1:18080\n";
+        let preview = preview_general_proxy_remote_access_for_editor(source, None).unwrap();
+        assert!(preview.editable);
+        assert_eq!(preview.unavailable_reason, None);
+    }
 
     #[test]
     fn legacy_numeric_alias_migration_preserves_effective_listener_bindings() {

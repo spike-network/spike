@@ -5690,7 +5690,7 @@ mod tests {
         assert_eq!(
             request(&json!({"command":"general_proxy_remote_access", "source":source}).to_string())
                 .unwrap(),
-            json!({"state":"disabled", "editable":true, "startup_needs_access_guard":false})
+            json!({"state":"disabled", "editable":true, "startup_needs_access_guard":false, "unavailable_reason":null})
         );
         let updated = request(
             &json!({"command":"set_general_proxy_remote_access", "source":source, "enabled":true})
@@ -5705,7 +5705,7 @@ mod tests {
         );
         assert_eq!(request(&json!({"command":"general_proxy_remote_access", "source":source, "mixed_port_override":18081}).to_string()).unwrap()["editable"], true);
         assert_eq!(request(&json!({"command":"set_general_proxy_remote_access", "source":source, "mixed_port_override":18081, "enabled":true}).to_string()).unwrap(), updated);
-        assert_eq!(request(&json!({"command":"general_proxy_remote_access", "source":source.replace(" # keep", " #!MACOS-ONLY")}).to_string()).unwrap(), json!({"state":null,"editable":false,"startup_needs_access_guard":false}));
+        assert_eq!(request(&json!({"command":"general_proxy_remote_access", "source":source.replace(" # keep", " #!MACOS-ONLY")}).to_string()).unwrap(), json!({"state":null,"editable":false,"startup_needs_access_guard":false,"unavailable_reason":"needs_declarations"}));
     }
 
     #[test]

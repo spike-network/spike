@@ -358,6 +358,8 @@ MASQUE 节点编辑提供可选用户名 / 密码和 TLS 字段，端口跳跃�
 
 转换前后核对运行时去重后的端口 / 协议布局。若不同 IP 的同端口监听会合并为同一 socket，明确拒绝，要求单独编辑地址，不因总开关转换丢掉协议或认证绑定。
 
+范围预览的 `unavailable_reason` 在可编辑时为 null，否则按现有准入返回 needs_sources / needs_declarations / invalid_values / no_listeners / derived_listener / legacy_declarations / lan_sharing。派生监听包含没有 canonical 声明的配置 mixed 或启动监听；原因不包含地址、凭据或来源正文。此字段仅供客户端说明禁用状态，不改变监听、转换准入、只读所有权或保存校验。
+
 <!-- capability-inventory:general:start -->
 | 状态 | 键 | 当前行为与限制 |
 |------|----|----------------|

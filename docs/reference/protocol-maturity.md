@@ -43,6 +43,8 @@ WireGuard 编辑器成功 RTT 的补充证据（2026-10-07）：完整测速任�
 
 General 草稿范围预览复用 ListenPlan；只有来源明确且不存在旧别名或 Wi-Fi 分享的非空 canonical 集合可以一并转换。配置或宿主 mixed 端口可随 canonical 地址转换，但拒绝协议、端口、地址族或既有绑定被隐式改变；仅有启动监听而无 canonical 声明时不可编辑。预览单独提示启动 mixed 监听缺少访问保护。转换走既有物理来源修改器，保留认证和 LAN 保护，不监听网络，不评估 requirement。仅证明编辑器草稿行为；Mac 原生交互、真实保存及参考行为仍需验收，不提升协议成熟度。
 
+编辑器范围预览新增 unavailable_reason 描述现有准入限制，不返回来源值，不改变监听或入站协议成熟度。
+
 | 入站 | 成熟度 | 已实现 | 主要限制 |
 |------|--------|--------|----------|
 | HTTP proxy | **Stable** | absolute-form HTTP/`ws`、`CONNECT`、IPv4/IPv6 authority、请求/响应 body framing；同一客户端连接按 HTTP/1.0、HTTP/1.1 与 `Connection` 顺序处理多个请求，每个请求独立路由、记账，Content-Length/chunked 响应可继续复用，close-delimited 响应确定性关闭；HTTP/1.1 Upgrade 只在双方 control header 与所选协议匹配的有效 `101` 后切换为双向 raw relay；`--proxy-auth` 提供共享 Basic Auth；独立 release qualification 持续一小时重复认证 absolute-form/CONNECT、错误认证、并发 session churn 与 live tunnel，最终资源通过稳定性 gate | 不复用到 origin/upstream proxy 的连接；Upgrade 不执行 WebSocket frame inspection；CONNECT 后只做 TCP tunnel；非 loopback bind 必须有共享认证或 LAN restriction |
