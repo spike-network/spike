@@ -1,6 +1,28 @@
 use super::*;
 use crate::profile::{ParseOptions, parse_str};
 
+#[test]
+fn policy_path_interval_uses_shared_default_and_keeps_explicit_values() {
+    for (parameter, expected) in [
+        (
+            "",
+            crate::profile::DEFAULT_POLICY_PATH_UPDATE_INTERVAL_SECONDS,
+        ),
+        (",update-interval=60", 60),
+        (",update-interval=0", 0),
+    ] {
+        let source = format!(
+            "[Proxy Group]\nExample = select,DIRECT,policy-path=https://resources.example.test/policies{parameter}\n"
+        );
+        let profile = parse_str(&source, &ParseOptions::default()).unwrap();
+        let table = PolicyTable::from_profile(&profile).unwrap();
+        assert_eq!(
+            table.groups["Example"].policy_path_update_interval,
+            Duration::from_secs(expected)
+        );
+    }
+}
+
 #[tokio::test]
 async fn proxy_editor_draft_probe_uses_edited_endpoint_and_credentials() {
     use futures_util::FutureExt as _;

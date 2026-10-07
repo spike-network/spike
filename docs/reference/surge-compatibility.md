@@ -10,6 +10,8 @@ SSH 节点编辑元数据提示空闲超时默认 180 秒，与现有运行时�
 
 私有策略组编辑元数据 `group_schema.creation_types` 提供新建组的六种规范类型；`types` 仍包含 `ssid`、`url` 旧版别名，供现有声明编辑和保留。该元数据只区分新建表单候选，不改变 Profile 解析、校验、序列化或运行时对旧版类型的支持。
 
+`group_schema.parameter_defaults` 为外部策略的 `update-interval` 提供默认 86400 秒的显示提示，与 runtime 共享默认常量。提示不写入配置，也不覆盖显式值；省略该参数仍采用默认周期，不表示停止自动更新。
+
 Spike 接受 Surge 风格的 `.conf` / `.sgmodule` 语法，但“能解析”不等于“已实现”。部署前应先运行：
 
 ```bash

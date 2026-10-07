@@ -97,8 +97,8 @@ pub use group_editor::{
     serialize_group_definition, update_group_profile_entry,
 };
 pub use group_schema::{
-    COMMON_GROUP_PARAMS, GROUP_TYPES, GroupTypeSchema, ParsedGroup, lookup_group_type,
-    parse_group_body, validate_groups,
+    COMMON_GROUP_PARAMS, DEFAULT_POLICY_PATH_UPDATE_INTERVAL_SECONDS, GROUP_TYPES, GroupTypeSchema,
+    ParsedGroup, lookup_group_type, parse_group_body, validate_groups,
 };
 pub use host_editor::{
     HostDefinition, HostProfileEntry, add_host_profile_entry, delete_host_profile_entry,

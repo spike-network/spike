@@ -1553,7 +1553,9 @@ pub(super) fn group_def_from_parsed(
     let policy_path_update_interval = param(&g.params, "update-interval")
         .and_then(|s| s.parse::<u64>().ok())
         .map(Duration::from_secs)
-        .unwrap_or(Duration::from_secs(86400));
+        .unwrap_or(Duration::from_secs(
+            crate::profile::DEFAULT_POLICY_PATH_UPDATE_INTERVAL_SECONDS,
+        ));
     let policy_regex_filter = param(&g.params, "policy-regex-filter")
         .or_else(|| param(&g.params, "policy-path-regex-filter"))
         .map(|s| s.to_string());

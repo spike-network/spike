@@ -11,6 +11,9 @@ use crate::profile::diag::{Diagnostic, Severity};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
 
+/// Default refresh interval for remote policy-path resources, in seconds.
+pub const DEFAULT_POLICY_PATH_UPDATE_INTERVAL_SECONDS: u64 = 86400;
+
 /// Schema for one proxy-group type.
 #[derive(Debug, Clone, Copy)]
 pub struct GroupTypeSchema {

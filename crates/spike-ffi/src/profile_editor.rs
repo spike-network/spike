@@ -2,16 +2,17 @@ use anyhow::{Context, Result, anyhow, ensure};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use spike_core::profile::{
-    COMMON_GROUP_PARAMS, COMMON_PROXY_PARAMS, GENERAL_KEYS, GROUP_TYPES, GeneralEntryValueChange,
-    GeneralPlatform, GeneralValueChange, GeneralValueKind, GroupDefinition, PROXY_TYPES,
-    ParseOptions, ProxyDefinition, ProxyLayout, add_group_profile_entry, add_proxy_profile_entry,
-    check_general_value, delete_group_profile_entry, delete_proxy_profile_entry,
-    duplicate_group_profile_entry, duplicate_proxy_profile_entry, general_profile_entries,
-    group_profile_entries, local_profile_copy, lookup_general_key, new_profile_source,
-    parse_group_definition, parse_proxy_definition, parse_str, proxy_parameter_choices,
-    proxy_profile_entries, rename_policy_profile_entries, serialize_group_definition,
-    serialize_proxy_definition, update_general_profile_entry_values, update_general_profile_values,
-    update_group_profile_entry, update_proxy_profile_entry, validate_profile_source_edit,
+    COMMON_GROUP_PARAMS, COMMON_PROXY_PARAMS, DEFAULT_POLICY_PATH_UPDATE_INTERVAL_SECONDS,
+    GENERAL_KEYS, GROUP_TYPES, GeneralEntryValueChange, GeneralPlatform, GeneralValueChange,
+    GeneralValueKind, GroupDefinition, PROXY_TYPES, ParseOptions, ProxyDefinition, ProxyLayout,
+    add_group_profile_entry, add_proxy_profile_entry, check_general_value,
+    delete_group_profile_entry, delete_proxy_profile_entry, duplicate_group_profile_entry,
+    duplicate_proxy_profile_entry, general_profile_entries, group_profile_entries,
+    local_profile_copy, lookup_general_key, new_profile_source, parse_group_definition,
+    parse_proxy_definition, parse_str, proxy_parameter_choices, proxy_profile_entries,
+    rename_policy_profile_entries, serialize_group_definition, serialize_proxy_definition,
+    update_general_profile_entry_values, update_general_profile_values, update_group_profile_entry,
+    update_proxy_profile_entry, validate_profile_source_edit,
 };
 
 #[derive(Deserialize)]
@@ -2773,6 +2774,7 @@ pub(super) fn request(source: &str) -> Result<Value> {
                 "requires_member": schema.requires_member,
             })).collect::<Vec<_>>(),
             "common_parameters": COMMON_GROUP_PARAMS,
+            "parameter_defaults": {"update-interval": DEFAULT_POLICY_PATH_UPDATE_INTERVAL_SECONDS.to_string()},
             "parameter_choices": (["include-all-proxies", "hidden", "no-alert", "evaluate-before-use", "persistent"]
                 .into_iter().map(|key| (key, ["true", "false"]))
                 .collect::<std::collections::BTreeMap<_, _>>()),
@@ -6201,6 +6203,10 @@ mod tests {
     fn group_requests_expose_schema_and_preserve_source_annotations() {
         let schema = request(r#"{"command":"group_schema"}"#).unwrap();
         assert_eq!(schema["types"].as_array().unwrap().len(), GROUP_TYPES.len());
+        assert_eq!(
+            schema["parameter_defaults"]["update-interval"],
+            DEFAULT_POLICY_PATH_UPDATE_INTERVAL_SECONDS.to_string()
+        );
         assert_eq!(
             schema["creation_types"],
             json!([
