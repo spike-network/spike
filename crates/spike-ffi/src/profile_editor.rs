@@ -2765,6 +2765,8 @@ pub(super) fn request(source: &str) -> Result<Value> {
             "source": delete_group_profile_entry(&source, line, &expected_raw_line).map_err(|error| anyhow!(error))?,
         })),
         Request::GroupSchema {} => Ok(json!({
+            "creation_types": GROUP_TYPES.iter().filter(|schema| !matches!(schema.name, "ssid" | "url"))
+                .map(|schema| schema.name).collect::<Vec<_>>(),
             "types": GROUP_TYPES.iter().map(|schema| json!({
                 "name": schema.name,
                 "parameters": schema.params,
@@ -6199,6 +6201,35 @@ mod tests {
     fn group_requests_expose_schema_and_preserve_source_annotations() {
         let schema = request(r#"{"command":"group_schema"}"#).unwrap();
         assert_eq!(schema["types"].as_array().unwrap().len(), GROUP_TYPES.len());
+        assert_eq!(
+            schema["creation_types"],
+            json!([
+                "select",
+                "url-test",
+                "fallback",
+                "load-balance",
+                "subnet",
+                "smart"
+            ])
+        );
+        for alias in ["ssid", "url"] {
+            assert!(
+                schema["types"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|entry| entry["name"] == alias)
+            );
+            let parsed = request(
+                &json!({ "command": "parse_group", "body": format!("{alias},DIRECT") }).to_string(),
+            )
+            .unwrap();
+            assert_eq!(parsed["group_type"], alias);
+            let rendered =
+                request(&json!({ "command": "serialize_group", "definition": parsed }).to_string())
+                    .unwrap();
+            assert!(rendered["body"].as_str().unwrap().starts_with(alias));
+        }
         let source = "[Proxy Group]\nGroup = select, DIRECT # keep\n";
         let rows =
             request(&json!({ "command": "group_entries", "source": source }).to_string()).unwrap();

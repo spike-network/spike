@@ -302,7 +302,8 @@ char *spike_tun_prepare(const char *config_json);
  * add_proxy_entry {source,name,definition},
  * duplicate_proxy_entry {source,line,expected_raw_line,name,definition},
  * delete_proxy_entry {source,line,expected_raw_line}.
- * Group commands: group_schema, parse_group {body}, serialize_group {definition},
+ * Group commands: group_schema (types includes legacy aliases; creation_types
+ * contains canonical choices for new groups), parse_group {body}, serialize_group {definition},
  * group_entries {source}, update_group_entry {source,line,expected_raw_line,definition}.
  * add_group_entry {source,name,definition},
  * duplicate_group_entry {source,line,expected_raw_line,name,definition},
