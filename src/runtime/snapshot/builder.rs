@@ -1059,6 +1059,114 @@ mod tests {
 
     #[cfg(all(unix, feature = "scripting"))]
     #[tokio::test]
+    async fn editor_snapshot_executes_edited_host_scripts_without_changing_active_state() {
+        let fixture = EditorFixture::new();
+        let source = fixture.source();
+        let path = fixture.0.join("Owner.conf");
+        let script = fixture.0.join("dns.js");
+        let original = "[General]\nread-etc-hosts = false\n[Script]\nResolver = type=dns,script-path=dns.js\n[Host]\nstatic.example.test = 192.0.2.10\nalias.example.test = target.example.test\n*.example.test = script:resolver\n[Rule]\nFINAL,DIRECT\n";
+        std::fs::write(&path, original).unwrap();
+        std::fs::write(&script, "$done({address:'192.0.2.1',ttl:300});").unwrap();
+        let security = ListenerSecurityConfig::new(Default::default(), false);
+        let metrics = crate::runtime::stats::RuntimeMetrics::new();
+        let active_stores = RuntimeStores::open_for_editor(&path, &source.state_dir).await;
+        let mut active_options = editor_options(&source, &security, &metrics);
+        active_options.editor_source_directories = None;
+        let active = build_editor_fixture(&path, &active_stores, &source, active_options)
+            .await
+            .unwrap();
+        assert_eq!(
+            active.dns.resolve("active.example.test").await,
+            ["192.0.2.1".parse::<std::net::IpAddr>().unwrap()]
+        );
+        let physical = active
+            .dns
+            .capture_editor_physical_network(&active.engine)
+            .unwrap();
+        let active_before = tree_bytes(source.cache_dir.parent().unwrap());
+        let mut storage = fixture.storage(&source);
+        let lease = storage.lease().unwrap();
+        let stores = RuntimeStores::open_for_editor(&path, &lease.directories().state_dir).await;
+        std::fs::write(
+            &script,
+            "$persistentStore.write('draft-only','calls'); $done({address:'192.0.2.2',ttl:300});",
+        )
+        .unwrap();
+        let definition = crate::profile::parse_proxy_definition("direct").unwrap();
+        let namespace = crate::runtime::provider::remote_include::ProfileWithDocuments {
+            profile: crate::profile::parse_file(&path, &ParseOptions::default()).unwrap(),
+            remote_documents: Default::default(),
+            remote_resources: Vec::new(),
+        };
+        let (candidate, _) = load_editor_snapshot_with_draft(
+            &path,
+            2,
+            &stores,
+            lease.directories(),
+            editor_options(&source, &security, &metrics),
+            &definition,
+            &physical,
+            &namespace,
+        )
+        .await
+        .unwrap();
+        for (host, address) in [
+            ("draft.example.test", "192.0.2.2"),
+            ("alias.example.test", "192.0.2.2"),
+            ("static.example.test", "192.0.2.10"),
+        ] {
+            assert_eq!(
+                candidate.dns.resolve(host).await,
+                [address.parse::<std::net::IpAddr>().unwrap()]
+            );
+        }
+        assert_eq!(
+            tree_bytes(source.cache_dir.parent().unwrap()),
+            active_before
+        );
+        assert_eq!(
+            active.dns.resolve("uncached.example.test").await,
+            ["192.0.2.1".parse::<std::net::IpAddr>().unwrap()]
+        );
+        let invalid = original.replace("script:resolver", "script:Missing");
+        std::fs::write(&path, &invalid).unwrap();
+        let error = build_editor_fixture(
+            &path,
+            &stores,
+            lease.directories(),
+            editor_options(&source, &security, &metrics),
+        )
+        .await
+        .err()
+        .expect("invalid candidate must be rejected");
+        assert!(format!("{error:#}").contains("validate DNS script references"));
+        assert_eq!(
+            active.dns.resolve("after-failure.example.test").await,
+            ["192.0.2.1".parse::<std::net::IpAddr>().unwrap()]
+        );
+        assert_eq!(
+            candidate
+                .dns
+                .resolve("candidate-after-failure.example.test")
+                .await,
+            ["192.0.2.2".parse::<std::net::IpAddr>().unwrap()]
+        );
+        assert_eq!(
+            tree_bytes(source.cache_dir.parent().unwrap()),
+            active_before
+        );
+        let engine = Arc::downgrade(&candidate.engine);
+        let dns = Arc::downgrade(&candidate.dns);
+        drop(candidate);
+        assert!(engine.upgrade().is_none());
+        assert!(dns.upgrade().is_none());
+        drop(stores);
+        drop(lease);
+        storage.cleanup().unwrap();
+    }
+
+    #[cfg(all(unix, feature = "scripting"))]
+    #[tokio::test]
     async fn snapshot_validates_expanded_host_script_references() {
         let fixture = EditorFixture::new();
         let source = fixture.source();
