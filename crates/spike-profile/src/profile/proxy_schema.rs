@@ -247,7 +247,9 @@ pub fn proxy_editor_parameters(name: &str) -> Option<(Vec<&'static str>, Vec<&'s
         if fields.contains(&key) {
             continue;
         }
-        if schema.name == "http" && matches!(key, "test-timeout" | "test-udp" | "hybrid" | "ecn") {
+        if matches!(schema.name, "http" | "ssh")
+            && matches!(key, "test-timeout" | "test-udp" | "hybrid" | "ecn")
+        {
             advanced.push(key);
             continue;
         }
@@ -1865,7 +1867,10 @@ AnonymousH2 = h2-connect, 192.0.2.1, 443\n\
         ] {
             assert!(!fields.contains(&key));
         }
-        assert!(advanced.is_empty());
+        assert_eq!(advanced, ["hybrid", "ecn", "test-timeout", "test-udp"]);
+        for key in &advanced {
+            assert!(!fields.contains(key));
+        }
         assert_eq!(fields.iter().collect::<BTreeSet<_>>().len(), fields.len());
     }
 
