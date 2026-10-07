@@ -774,7 +774,7 @@ async fn load_snapshot_inner(
         )
         .await
     }
-    .context("load [Map Local]")?;
+    .context("load HTTP inspection")?;
     let script_store = crate::runtime::script::ScriptStore::open(&directories.state_dir)?;
     let scripts = if sealed_sources {
         crate::runtime::script::ScriptRuntime::load_for_editor(
@@ -1267,6 +1267,7 @@ mod tests {
         .await
         .err()
         .expect("incorrect CA passphrase must reject the candidate");
+        assert_eq!(error.to_string(), "load HTTP inspection");
         assert!(format!("{error:#}").contains("CA PKCS#12 data or passphrase is invalid"));
         exchange(&active, "old.example.test", &old_ca, b"old", true).await;
         exchange(&candidate, "draft.example.test", &draft_ca, b"draft", true).await;
@@ -1399,6 +1400,7 @@ mod tests {
         .await
         .err()
         .expect("invalid body rewrite must reject the candidate");
+        assert_eq!(error.to_string(), "load HTTP inspection");
         assert!(format!("{error:#}").contains("invalid body rewrite regular expression"));
         let disabled_source = draft.replace(
             "read-etc-hosts=false",
