@@ -6149,6 +6149,208 @@ mod tests {
         }
     }
 
+    #[cfg(all(unix, feature = "interop-ssh"))]
+    #[tokio::test]
+    #[ignore = "requires an explicitly configured local OpenSSH 10.3p1 server binary and account"]
+    async fn editor_ssh_encrypted_draft_interoperates_with_local_openssh() {
+        use base64::Engine;
+        use russh::keys::{PrivateKey, PublicKeyBase64};
+        use std::os::unix::fs::PermissionsExt;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let binary = std::env::var("SPIKE_EDITOR_SSHD").expect("set SPIKE_EDITOR_SSHD");
+        let user = std::env::var("SPIKE_EDITOR_SSH_USER").expect("set SPIKE_EDITOR_SSH_USER");
+        let version = std::process::Command::new(&binary)
+            .arg("-V")
+            .output()
+            .unwrap();
+        assert!(String::from_utf8_lossy(&version.stderr).contains("OpenSSH_10.3p1"));
+        let fixture = Fixture::new();
+        let host = PrivateKey::random(&mut rand::rng(), russh::keys::Algorithm::Ed25519).unwrap();
+        let client = PrivateKey::random(&mut rand::rng(), russh::keys::Algorithm::Ed25519).unwrap();
+        let host_path = fixture.root.join("host-key");
+        let authorized = fixture.root.join("authorized_keys");
+        std::fs::write(
+            &host_path,
+            host.to_openssh(russh::keys::ssh_key::LineEnding::LF)
+                .unwrap()
+                .as_bytes(),
+        )
+        .unwrap();
+        std::fs::set_permissions(&host_path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        std::fs::write(&authorized, client.public_key().to_openssh().unwrap()).unwrap();
+        let pin = format!(
+            "{} {}",
+            host.algorithm().as_str(),
+            host.public_key().public_key_base64()
+        );
+        let encrypted = client.encrypt(&mut rand::rng(), "mock-key-pass").unwrap();
+        let encoded = base64::engine::general_purpose::STANDARD.encode(
+            encrypted
+                .to_openssh(russh::keys::ssh_key::LineEnding::LF)
+                .unwrap()
+                .as_bytes(),
+        );
+        let reservation = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let ssh_port = reservation.local_addr().unwrap().port();
+        drop(reservation);
+        let origin = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let origin_address = origin.local_addr().unwrap();
+        let saved = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mut daemon = tokio::process::Command::new(binary)
+            .args(["-D", "-e", "-f", "/dev/null", "-h"])
+            .arg(&host_path)
+            .args([
+                "-p",
+                &ssh_port.to_string(),
+                "-o",
+                "ListenAddress=127.0.0.1",
+                "-o",
+                "UsePAM=no",
+                "-o",
+                "PasswordAuthentication=no",
+                "-o",
+                "KbdInteractiveAuthentication=no",
+                "-o",
+                "StrictModes=no",
+                "-o",
+                "AllowTcpForwarding=local",
+                "-o",
+                "PermitTTY=no",
+                "-o",
+                "MaxSessions=0",
+            ])
+            .arg("-o")
+            .arg(format!("AllowUsers={user}"))
+            .arg("-o")
+            .arg(format!("AuthorizedKeysFile={}", authorized.display()))
+            .arg("-o")
+            .arg(format!("PermitOpen={origin_address}"))
+            .arg("-o")
+            .arg(format!(
+                "PidFile={}",
+                fixture.root.join("sshd.pid").display()
+            ))
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .kill_on_drop(true)
+            .spawn()
+            .unwrap();
+        tokio::time::timeout(std::time::Duration::from_secs(3), async {
+            loop {
+                assert!(
+                    daemon.try_wait().unwrap().is_none(),
+                    "reference sshd exited before readiness"
+                );
+                if let Ok(mut stream) =
+                    tokio::net::TcpStream::connect(("127.0.0.1", ssh_port)).await
+                {
+                    let mut banner = [0; 128];
+                    let count = stream.read(&mut banner).await.unwrap();
+                    assert!(banner[..count].starts_with(b"SSH-2.0-OpenSSH_10.3"));
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
+        let key_path = fixture.root.join("Keys.conf");
+        let saved_key =
+            PrivateKey::random(&mut rand::rng(), russh::keys::Algorithm::Ed25519).unwrap();
+        let saved_encoded = base64::engine::general_purpose::STANDARD.encode(
+            saved_key
+                .to_openssh(russh::keys::ssh_key::LineEnding::LF)
+                .unwrap()
+                .as_bytes(),
+        );
+        let key_source =
+            format!("[Keystore]\nMockKey = type=openssh-private-key,base64={saved_encoded}\n");
+        std::fs::write(&key_path, &key_source).unwrap();
+        let source = format!(
+            "[Proxy]\nDraft = ssh,127.0.0.1,{},username={user},private-key=MockKey,server-fingerprint={pin}\n[Keystore]\n#!include Keys.conf\n[Rule]\nFINAL,DIRECT\n",
+            saved.local_addr().unwrap().port()
+        );
+        std::fs::write(&fixture.edited, &source).unwrap();
+        let plane = fixture.plane().await;
+        let active = plane.state.load_full();
+        let groups = active.engine.group_runtime_state().await;
+        let inputs = plane
+            .read_editor_test_inputs(&fixture.edited, None, 7)
+            .await
+            .unwrap();
+        let dependencies = EditorDraftDependencies {
+            named_tunnel: None,
+            keystore: Some(crate::runtime::profile_section_preview::EditorKeystoreDraft {
+                steps: Vec::new(), expected_binding: inputs.source_binding().into(),
+                sources: vec![crate::runtime::profile_section_preview::EditorKeystoreDraftSource {
+                    path: key_path.clone(), original: key_source.clone(),
+                    mutations: vec![crate::profile::KeystoreProfileMutation::Update {
+                        line: 2, expected_raw_line: key_source.split_inclusive('\n').nth(1).unwrap().into(),
+                        definition: crate::profile::parse_keystore_definition(&format!("type=openssh-private-key,base64={encoded},password=mock-key-pass")).unwrap(),
+                    }],
+                }],
+            }),
+        };
+        let storage = draft_storage(&fixture);
+        let root = storage
+            .lease()
+            .unwrap()
+            .directories()
+            .state_dir
+            .parent()
+            .unwrap()
+            .to_path_buf();
+        let mut session = EditorDraftTestSession::unprepared(storage);
+        let definition = crate::profile::parse_proxy_definition(&format!("ssh,127.0.0.1,{ssh_port},username={user},private-key=MockKey,server-fingerprint={pin},test-url=http://{origin_address}/check")).unwrap();
+        let mut origin_worker = tokio::task::JoinSet::new();
+        origin_worker.spawn(async move {
+            let (mut stream, _) = origin.accept().await.unwrap();
+            for _ in 0..2 {
+                assert!(
+                    session_request_text(&mut stream)
+                        .await
+                        .starts_with("HEAD /check ")
+                );
+                stream.write_all(b"HTTP/1.1 204 No Content\r\nContent-Length: 0\r\nConnection: keep-alive\r\n\r\n").await.unwrap();
+            }
+            assert_eq!(
+                stream.read(&mut [0]).await.unwrap(),
+                0,
+                "draft channel did not retire"
+            );
+        });
+        let cancellation = tokio_util::sync::CancellationToken::new();
+        let result = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            tokio::select! {
+                result = async {
+                    session.test_protocol_from_source_until(
+                        &plane, EditorDraftTestSource { path: &fixture.edited, expected_binding: Some(inputs.source_binding()), expected_revision: 7 },
+                        &definition, dependencies, tokio::time::Instant::now() + std::time::Duration::from_secs(5), &cancellation,
+                    ).await
+                } => result,
+                connection = saved.accept() => panic!("saved SSH endpoint was used: {connection:?}"),
+            }
+        }).await.unwrap();
+        let result = result.unwrap();
+        assert!(result.ok && result.latency_ms.is_some(), "{result:?}");
+        tokio::time::timeout(std::time::Duration::from_secs(3), origin_worker.join_next())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        let summary = serde_json::to_string(&result).unwrap();
+        assert!(!summary.contains(&encoded) && !summary.contains("mock-key-pass"));
+        assert!(!root.exists());
+        assert_eq!(std::fs::read_to_string(&fixture.edited).unwrap(), source);
+        assert_eq!(std::fs::read_to_string(&key_path).unwrap(), key_source);
+        assert!(Arc::ptr_eq(&plane.state.load_full(), &active));
+        assert_eq!(active.engine.group_runtime_state().await, groups);
+        daemon.kill().await.unwrap();
+        daemon.wait().await.unwrap();
+    }
+
     #[cfg(unix)]
     #[tokio::test]
     async fn editor_protocol_probe_uses_native_wireguard_without_an_http_fallback() {
