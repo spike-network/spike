@@ -16,6 +16,46 @@ use spike_core::profile::{
     validate_profile_source_edit,
 };
 
+// Editor emphasis only; all schema parameters remain available and round-trip unchanged.
+fn group_editor_primary_parameters(name: &str) -> &'static [&'static str] {
+    match name {
+        "select" => &["hidden", "underlying-proxy"],
+        "url-test" | "url" => &[
+            "hidden",
+            "underlying-proxy",
+            "interval",
+            "tolerance",
+            "timeout",
+            "evaluate-before-use",
+            "no-alert",
+        ],
+        "fallback" => &[
+            "hidden",
+            "underlying-proxy",
+            "interval",
+            "timeout",
+            "evaluate-before-use",
+            "no-alert",
+        ],
+        "load-balance" => &[
+            "hidden",
+            "underlying-proxy",
+            "persistent",
+            "interval",
+            "timeout",
+            "evaluate-before-use",
+        ],
+        "smart" => &[
+            "hidden",
+            "underlying-proxy",
+            "policy-priority",
+            "evaluate-before-use",
+        ],
+        "subnet" | "ssid" => &["hidden", "default"],
+        _ => &[],
+    }
+}
+
 #[derive(Deserialize)]
 #[serde(tag = "command", rename_all = "snake_case", deny_unknown_fields)]
 enum Request {
@@ -2775,6 +2815,7 @@ pub(super) fn request(source: &str) -> Result<Value> {
             "types": GROUP_TYPES.iter().map(|schema| json!({
                 "name": schema.name,
                 "parameters": schema.params,
+                "primary_parameters": group_editor_primary_parameters(schema.name),
                 "requires_member": schema.requires_member,
             })).collect::<Vec<_>>(),
             "common_parameters": COMMON_GROUP_PARAMS,
@@ -6254,6 +6295,73 @@ mod tests {
             );
         }
         assert!(request(r#"{"command":"group_member_selection","definition":{"group_type":"unknown","members":[],"parameters":[]}}"#).is_err());
+    }
+
+    #[test]
+    fn group_schema_primary_fields_do_not_restrict_parameter_round_trips() {
+        let schema = request(r#"{"command":"group_schema"}"#).unwrap();
+        for entry in schema["types"].as_array().unwrap() {
+            let name = entry["name"].as_str().unwrap();
+            let primary = entry["primary_parameters"].as_array().unwrap();
+            assert!(!primary.is_empty(), "{name}");
+            for key in primary {
+                assert!(
+                    schema["common_parameters"]
+                        .as_array()
+                        .unwrap()
+                        .contains(key)
+                        || entry["parameters"].as_array().unwrap().contains(key),
+                    "{name}: {key}"
+                );
+            }
+            assert_eq!(
+                primary.len(),
+                primary
+                    .iter()
+                    .map(|key| key.as_str().unwrap())
+                    .collect::<std::collections::BTreeSet<_>>()
+                    .len()
+            );
+            let body = format!(
+                "{name},DIRECT,url=https://probe.example.test/,interval=60,category=Example,extension=synthetic,interval=120"
+            );
+            let parsed =
+                request(&json!({"command":"parse_group","body":body}).to_string()).unwrap();
+            let serialized =
+                request(&json!({"command":"serialize_group","definition":parsed}).to_string())
+                    .unwrap();
+            let reparsed =
+                request(&json!({"command":"parse_group","body":serialized["body"]}).to_string())
+                    .unwrap();
+            assert_eq!(reparsed, parsed, "{name}");
+        }
+        let primary = |name: &str| {
+            schema["types"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|entry| entry["name"] == name)
+                .unwrap()["primary_parameters"]
+                .clone()
+        };
+        assert_eq!(primary("select"), json!(["hidden", "underlying-proxy"]));
+        assert_eq!(primary("subnet"), json!(["hidden", "default"]));
+        assert_eq!(primary("url"), primary("url-test"));
+        assert_eq!(primary("ssid"), primary("subnet"));
+        for name in ["select", "load-balance", "smart", "subnet"] {
+            assert!(
+                !primary(name)
+                    .as_array()
+                    .unwrap()
+                    .contains(&json!("no-alert"))
+            );
+        }
+        assert!(
+            !primary("smart")
+                .as_array()
+                .unwrap()
+                .contains(&json!("interval"))
+        );
     }
 
     #[test]

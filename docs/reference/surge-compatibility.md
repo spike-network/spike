@@ -10,6 +10,8 @@ SSH 节点编辑元数据提示空闲超时默认 180 秒，与现有运行时�
 
 私有策略组编辑元数据 `group_schema.creation_types` 提供新建组的六种规范类型；`types` 仍包含 `ssid`、`url` 旧版别名，供现有声明编辑和保留。该元数据只区分新建表单候选，不改变 Profile 解析、校验、序列化或运行时对旧版类型的支持。
 
+`group_schema.types[].primary_parameters` 标识各类型编辑器的常用字段，供薄客户端将其余字段放入高级区域。手动组为 hidden / underlying-proxy；自动测速、故障转移、负载均衡分别包含其测试控制，no-alert 只在前两者的常用区域；Smart 为 hidden / underlying-proxy / policy-priority / evaluate-before-use；Subnet 为 hidden / default，旧版别名复用对应分类。分类参考 [Surge 自动测速](https://manual.nssurge.com/policy-groups/url-test.html)、[负载均衡](https://manual.nssurge.com/policy-groups/load-balance.html)、[Smart](https://manual.nssurge.com/policy-groups/smart.html) 和 [Subnet](https://manual.nssurge.com/policy-groups/subnet.html) 文档，仅表达编辑强调程度，不是有效性或运行能力清单：全部原 schema、显式高级值、重复及未知参数仍由既有 codec 保留，不移除 Spike 自身支持的历史参数或扩展。
+
 `group_schema.parameter_defaults` 为外部策略的 `update-interval` 提供默认 86400 秒的显示提示，与 runtime 共享默认常量。提示不写入配置，也不覆盖显式值；省略该参数仍采用默认周期，不表示停止自动更新。
 
 私有 `group_member_selection {definition}` 为新建组的成员步骤返回 `can_continue`：要求成员的类型须至少声明一个成员，或启用 include-all-proxies、非空 include-other-group / policy-path 来源；Subnet 不要求成员。检查不加载来源、不保证筛选后的成员数量或引用有效性，也不发布配置。现有 Profile 空组警告及 runtime 回退行为不变，最终保存仍执行原校验。
