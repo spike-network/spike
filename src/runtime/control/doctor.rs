@@ -702,14 +702,7 @@ fn check_data_listener_security(
     proxy_restricted_to_lan: bool,
     checks: &mut Vec<DoctorCheck>,
 ) {
-    let explicit: Vec<_> = plan
-        .data_addrs()
-        .into_iter()
-        .filter(|(_, kind)| !kind.starts_with("wifi-"))
-        .collect();
-    if explicit.is_empty()
-        && (plan.mixed_port.is_some() || plan.http_port.is_some() || plan.socks_port.is_some())
-    {
+    if let Err(error) = plan.validate_data_addresses() {
         checks.push(
             DoctorCheck::new(
                 "data.security",
@@ -717,13 +710,18 @@ fn check_data_listener_security(
                 DoctorStatus::Fail,
                 "explicit proxy listener address cannot be evaluated",
             )
-            .details([format!("host={}", plan.host)])
+            .details([error.to_string()])
             .remediation([
                 "use an IPv4 or IPv6 literal with --listen or the Profile listener setting".into(),
             ]),
         );
         return;
     }
+    let explicit: Vec<_> = plan
+        .data_addrs()
+        .into_iter()
+        .filter(|(_, kind)| !kind.starts_with("wifi-"))
+        .collect();
     let public_explicit: Vec<_> = explicit
         .into_iter()
         .filter(|(address, _)| !address.ip().is_loopback())
@@ -1993,6 +1991,32 @@ fn join_ports(ports: &[u16]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn invalid_listener_lists_fail_security_diagnostics_without_echoing_input() {
+        for value in [
+            "127.0.0.1:18080,",
+            "127.0.0.1:18080,proxy.example.test:18081",
+            "mock-secret@127.0.0.1:18080",
+        ] {
+            let profile = crate::profile::parse_str(
+                &format!("[General]\nhttp-listen={value}\n"),
+                &ParseOptions::default(),
+            )
+            .unwrap();
+            let plan =
+                ListenPlan::from_profile_and_overrides(&profile, None, None, None, None, None);
+            let mut checks = Vec::new();
+            check_data_listener_security(&plan, false, false, &mut checks);
+            assert_eq!(checks.len(), 1);
+            assert_eq!(checks[0].status, DoctorStatus::Fail);
+            assert!(
+                !serde_json::to_string(&checks)
+                    .unwrap()
+                    .contains("mock-secret")
+            );
+        }
+    }
 
     #[test]
     fn report_summary_counts_every_status() {

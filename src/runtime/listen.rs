@@ -1,6 +1,6 @@
 //! Resolve listener addresses from Profile values and startup overrides.
 
-use crate::profile::{Entry, Profile};
+use crate::profile::{Entry, Profile, parse_proxy_listen_addresses};
 use crate::runtime::general::GeneralSettings;
 use anyhow::{Context, Result, bail};
 use std::net::SocketAddr;
@@ -11,6 +11,10 @@ pub struct ListenPlan {
     /// Protocol-specific addresses; the shared host remains the mixed fallback.
     pub http_host: String,
     pub socks_host: String,
+    http_extra_addrs: Vec<SocketAddr>,
+    socks_extra_addrs: Vec<SocketAddr>,
+    http_listen_error: Option<&'static str>,
+    socks_listen_error: Option<&'static str>,
     /// Mixed HTTP+SOCKS on one port (preferred when set).
     pub mixed_port: Option<u16>,
     pub http_port: Option<u16>,
@@ -181,6 +185,10 @@ impl ListenPlan {
         let mut host = "127.0.0.1".to_string();
         let mut http_host = host.clone();
         let mut socks_host = host.clone();
+        let mut http_extra_addrs = Vec::new();
+        let mut socks_extra_addrs = Vec::new();
+        let mut http_listen_error = None;
+        let mut socks_listen_error = None;
 
         if let Some(section) = profile.first_section("General") {
             for entry in &section.entries {
@@ -197,35 +205,60 @@ impl ListenPlan {
                     "port" | "http-port" => {
                         if let Ok(p) = v.parse() {
                             http = Some(p);
+                            http_extra_addrs.clear();
+                            http_listen_error = None;
                         } else if let Some((h, p)) = split_listen(v) {
                             http_host = h.clone();
                             host = h;
                             http = Some(p);
+                            http_extra_addrs.clear();
+                            http_listen_error = None;
                         }
                     }
-                    "http-listen" | "http-listen-port" => {
+                    "http-listen-port" => {
                         if let Some((h, p)) = split_listen(v) {
                             http_host = h.clone();
                             host = h;
                             http = Some(p);
+                            http_extra_addrs.clear();
+                            http_listen_error = None;
                         } else if let Ok(p) = v.parse() {
                             http = Some(p);
+                            http_extra_addrs.clear();
+                            http_listen_error = None;
                         }
                     }
+                    "http-listen" => match parse_proxy_listen_addresses(v, 6152) {
+                        Ok(addresses) => {
+                            if v.parse::<u16>().is_err() {
+                                http_host = socket_host(addresses[0]);
+                                host = http_host.clone();
+                            }
+                            http = Some(addresses[0].port());
+                            http_extra_addrs = addresses.into_iter().skip(1).collect();
+                            http_listen_error = None;
+                        }
+                        Err(error) => http_listen_error = Some(error),
+                    },
                     "socks-port" | "socks5-port" | "socks-listen-port" => {
                         if let Ok(p) = v.parse() {
                             socks = Some(p);
+                            socks_extra_addrs.clear();
+                            socks_listen_error = None;
                         }
                     }
-                    "socks5-listen" => {
-                        if let Some((h, p)) = split_listen(v) {
-                            socks_host = h.clone();
-                            host = h;
-                            socks = Some(p);
-                        } else if let Ok(p) = v.parse() {
-                            socks = Some(p);
+                    "socks5-listen" => match parse_proxy_listen_addresses(v, 6153) {
+                        Ok(addresses) => {
+                            if v.parse::<u16>().is_err() {
+                                socks_host = socket_host(addresses[0]);
+                                host = socks_host.clone();
+                            }
+                            socks = Some(addresses[0].port());
+                            socks_extra_addrs = addresses.into_iter().skip(1).collect();
+                            socks_listen_error = None;
                         }
-                    }
+                        Err(error) => socks_listen_error = Some(error),
+                    },
                     _ => {}
                 }
             }
@@ -238,15 +271,26 @@ impl ListenPlan {
             host = host_override.to_string();
             http_host = host.clone();
             socks_host = host.clone();
+            if let Ok(address) = format_host_port(host_override, 0).parse::<SocketAddr>() {
+                for extra in http_extra_addrs.iter_mut().chain(&mut socks_extra_addrs) {
+                    let mut mapped = address;
+                    mapped.set_port(extra.port());
+                    *extra = mapped;
+                }
+            }
         }
         if let Some(p) = overrides.mixed_port {
             mixed = Some(p);
         }
         if let Some(p) = overrides.http_port {
             http = Some(p);
+            http_extra_addrs.clear();
+            http_listen_error = None;
         }
         if let Some(p) = overrides.socks_port {
             socks = Some(p);
+            socks_extra_addrs.clear();
+            socks_listen_error = None;
         }
 
         // Startup port override wins; else use the configured controller.
@@ -305,6 +349,10 @@ impl ListenPlan {
             host,
             http_host,
             socks_host,
+            http_extra_addrs,
+            socks_extra_addrs,
+            http_listen_error,
+            socks_listen_error,
             mixed_port: mixed,
             http_port: http,
             socks_port: socks,
@@ -323,28 +371,34 @@ impl ListenPlan {
     pub fn data_addrs(&self) -> Vec<(SocketAddr, &'static str)> {
         let mut out = Vec::new();
         let mut seen = std::collections::HashSet::new();
-        let mut push = |host: &str, port: u16, kind: &'static str| {
-            if let Ok(a) = format_host_port(host, port).parse::<SocketAddr>()
+        let mut push = |address: Option<SocketAddr>, kind: &'static str| {
+            if let Some(a) = address
                 && seen.insert(a)
             {
                 out.push((a, kind));
             }
         };
         if let Some(p) = self.mixed_port {
-            push(&self.host, p, "mixed");
+            push(format_host_port(&self.host, p).parse().ok(), "mixed");
         }
         if let Some(p) = self.http_port {
-            push(&self.http_host, p, "http");
+            push(format_host_port(&self.http_host, p).parse().ok(), "http");
+        }
+        for address in &self.http_extra_addrs {
+            push(Some(*address), "http");
         }
         if let Some(p) = self.socks_port {
-            push(&self.socks_host, p, "socks");
+            push(format_host_port(&self.socks_host, p).parse().ok(), "socks");
+        }
+        for address in &self.socks_extra_addrs {
+            push(Some(*address), "socks");
         }
         // Wi‑Fi / LAN share always binds 0.0.0.0 so other devices can reach us.
         if let Some(p) = self.wifi_http_port {
-            push("0.0.0.0", p, "wifi-http");
+            push(Some(SocketAddr::from(([0, 0, 0, 0], p))), "wifi-http");
         }
         if let Some(p) = self.wifi_socks_port {
-            push("0.0.0.0", p, "wifi-socks");
+            push(Some(SocketAddr::from(([0, 0, 0, 0], p))), "wifi-socks");
         }
         out
     }
@@ -390,6 +444,28 @@ impl ListenPlan {
         shared_proxy_auth: bool,
         proxy_restricted_to_lan: bool,
     ) -> Result<()> {
+        self.validate_data_addresses()?;
+        if self.api_port.is_some() {
+            self.api_addr().with_context(|| {
+                format!(
+                    "invalid control API listen address; use an IPv4 or IPv6 literal instead of {:?}",
+                    self.api_host
+                )
+            })?;
+        }
+        self.security_report(shared_proxy_auth, proxy_restricted_to_lan)
+            .ensure_safe()
+    }
+
+    pub(crate) fn validate_data_addresses(&self) -> Result<()> {
+        for (kind, error) in [
+            ("http", self.http_listen_error),
+            ("socks", self.socks_listen_error),
+        ] {
+            if let Some(error) = error {
+                bail!("invalid {kind} proxy listen address: {error}");
+            }
+        }
         for (host, port, kind) in [
             (&self.host, self.mixed_port, "mixed"),
             (&self.http_host, self.http_port, "http"),
@@ -406,16 +482,7 @@ impl ListenPlan {
                     })?;
             }
         }
-        if self.api_port.is_some() {
-            self.api_addr().with_context(|| {
-                format!(
-                    "invalid control API listen address; use an IPv4 or IPv6 literal instead of {:?}",
-                    self.api_host
-                )
-            })?;
-        }
-        self.security_report(shared_proxy_auth, proxy_restricted_to_lan)
-            .ensure_safe()
+        Ok(())
     }
 }
 
@@ -424,6 +491,15 @@ fn format_host_port(host: &str, port: u16) -> String {
         format!("[{host}]:{port}")
     } else {
         format!("{host}:{port}")
+    }
+}
+
+fn socket_host(address: SocketAddr) -> String {
+    match address {
+        SocketAddr::V6(address) if address.scope_id() != 0 => {
+            format!("{}%{}", address.ip(), address.scope_id())
+        }
+        _ => address.ip().to_string(),
     }
 }
 
@@ -479,6 +555,150 @@ mod tests {
             );
             plan.validate_security(false, false).unwrap();
         }
+    }
+
+    #[test]
+    fn listen_lists_preserve_order_and_deduplicate_complete_addresses() {
+        let plan = profile_plan(
+            "http-listen=127.0.0.1:18080,[::1]:18081,127.0.0.1:18080\nsocks5-listen=[::1]:18080,127.0.0.1:18082",
+        );
+        assert_eq!(
+            plan.data_addrs(),
+            vec![
+                ("127.0.0.1:18080".parse().unwrap(), "http"),
+                ("[::1]:18081".parse().unwrap(), "http"),
+                ("[::1]:18080".parse().unwrap(), "socks"),
+                ("127.0.0.1:18082".parse().unwrap(), "socks"),
+            ]
+        );
+        plan.validate_security(false, false).unwrap();
+        assert_eq!(plan.http_port, Some(18080));
+        assert_eq!(plan.socks_port, Some(18080));
+    }
+
+    #[test]
+    fn ipv6_scope_ids_survive_first_member_and_host_override() {
+        let profile = parse_str(
+            "[General]\nhttp-listen=[fe80::1%2]:18080,[fe80::2%3]:18081\n",
+            &ParseOptions::default(),
+        )
+        .unwrap();
+        let configured =
+            ListenPlan::from_profile_and_overrides(&profile, None, None, None, None, None);
+        assert_eq!(
+            configured.data_addrs(),
+            vec![
+                ("[fe80::1%2]:18080".parse().unwrap(), "http"),
+                ("[fe80::2%3]:18081".parse().unwrap(), "http"),
+            ]
+        );
+        let overridden = ListenPlan::from_profile_and_overrides(
+            &profile,
+            Some("fe80::3%4"),
+            None,
+            None,
+            None,
+            None,
+        );
+        assert_eq!(
+            overridden.data_addrs(),
+            vec![
+                ("[fe80::3%4]:18080".parse().unwrap(), "http"),
+                ("[fe80::3%4]:18081".parse().unwrap(), "http"),
+            ]
+        );
+    }
+
+    #[test]
+    fn address_only_lists_use_protocol_defaults_and_first_port_for_lan() {
+        let plan = profile_plan(
+            "http-listen=127.0.0.1,[::1]:18080\nsocks5-listen=[::1],127.0.0.1:18081\nallow-wifi-access=true",
+        );
+        assert_eq!(plan.http_port, Some(6152));
+        assert_eq!(plan.socks_port, Some(6153));
+        assert_eq!(plan.wifi_http_port, Some(6152));
+        assert_eq!(plan.wifi_socks_port, Some(6153));
+        assert_eq!(plan.data_addrs().len(), 6);
+    }
+
+    #[test]
+    fn startup_host_maps_all_addresses_and_port_replaces_only_its_protocol_list() {
+        let profile = parse_str("[General]\nhttp-listen=127.0.0.1:18080,[::1]:18081\nsocks5-listen=[::1]:18082,127.0.0.1:18083\n", &ParseOptions::default()).unwrap();
+        let host_only =
+            ListenPlan::from_profile_and_overrides(&profile, Some("[::1]"), None, None, None, None);
+        assert_eq!(
+            host_only.data_addrs(),
+            vec![
+                ("[::1]:18080".parse().unwrap(), "http"),
+                ("[::1]:18081".parse().unwrap(), "http"),
+                ("[::1]:18082".parse().unwrap(), "socks"),
+                ("[::1]:18083".parse().unwrap(), "socks"),
+            ]
+        );
+        let port_only =
+            ListenPlan::from_profile_and_overrides(&profile, None, None, Some(18084), None, None);
+        assert_eq!(
+            port_only.data_addrs(),
+            vec![
+                ("127.0.0.1:18084".parse().unwrap(), "http"),
+                ("[::1]:18082".parse().unwrap(), "socks"),
+                ("127.0.0.1:18083".parse().unwrap(), "socks"),
+            ]
+        );
+    }
+
+    #[test]
+    fn legacy_aliases_replace_lists_in_declaration_order() {
+        let plan = profile_plan(
+            "http-listen=127.0.0.1:18080,[::1]:18081\nhttp-port=18082\nsocks5-listen=[::1]:18083,127.0.0.1:18084\nsocks-port=18085",
+        );
+        assert_eq!(
+            plan.data_addrs(),
+            vec![
+                ("127.0.0.1:18082".parse().unwrap(), "http"),
+                ("[::1]:18085".parse().unwrap(), "socks"),
+            ]
+        );
+        let plan = profile_plan("http-port=18082\nhttp-listen=127.0.0.1:18080,[::1]:18081");
+        assert_eq!(plan.data_addrs().len(), 2);
+        let plan = profile_plan(
+            "mixed-port=18079\nhttp-listen=127.0.0.2:18080,[::1]:18081\nsocks5-listen=[::1]:18082\nhttp-listen=18083",
+        );
+        assert_eq!(
+            plan.data_addrs(),
+            vec![
+                ("[::1]:18079".parse().unwrap(), "mixed"),
+                ("127.0.0.2:18083".parse().unwrap(), "http"),
+                ("[::1]:18082".parse().unwrap(), "socks"),
+            ]
+        );
+    }
+
+    #[test]
+    fn every_list_member_requires_valid_syntax_and_public_listener_guard() {
+        for value in [
+            "127.0.0.1:18080,",
+            "127.0.0.1:18080,proxy.example.test:18081",
+            "mock-secret@127.0.0.1:18080",
+        ] {
+            let plan = profile_plan(&format!("http-listen={value}"));
+            let error = plan.validate_security(true, true).unwrap_err().to_string();
+            assert!(error.contains("invalid http proxy listen address"));
+            assert!(!error.contains("mock-secret"));
+        }
+        let plan = profile_plan(
+            "http-listen=127.0.0.1:18080,0.0.0.0:18081\nsocks5-listen=[::1]:18082,[::]:18083",
+        );
+        assert_eq!(
+            plan.security_report(false, false).unrestricted_public_data,
+            vec![
+                ("0.0.0.0:18081".parse().unwrap(), "http"),
+                ("[::]:18083".parse().unwrap(), "socks"),
+            ]
+        );
+        assert!(plan.validate_security(false, false).is_err());
+        plan.validate_security(true, false).unwrap();
+        plan.validate_security(false, true).unwrap();
     }
 
     #[test]

@@ -1083,7 +1083,7 @@ fn general_key_classification(name: &str) -> Classification {
     match name.to_ascii_lowercase().as_str() {
         "http-listen" | "socks5-listen" => classified(
             CapabilityStatus::Active,
-            "configures a protocol-specific proxy listen address independently of the other protocol",
+            "configures a protocol-specific comma-separated IP listener list; per-listener credentials are unsupported, use shared proxy authentication",
         ),
         "mixed-port" | "port" | "http-port" | "http-listen-port" | "socks-port" | "socks5-port"
         | "socks-listen-port" => classified(

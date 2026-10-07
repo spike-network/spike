@@ -485,6 +485,16 @@ pub fn is_known_general_key(name: &str) -> bool {
 /// Returns `None` if OK, or an error message fragment.
 pub fn check_general_value(spec: &GeneralKeySpec, value: &str) -> Option<String> {
     let value = value.trim();
+    if matches!(spec.name, "http-listen" | "socks5-listen") {
+        let port = if spec.name == "http-listen" {
+            6152
+        } else {
+            6153
+        };
+        return super::proxy_listen::parse_proxy_listen_addresses(value, port)
+            .err()
+            .map(|error| format!("key `{}`: {error}", spec.name));
+    }
     match spec.kind {
         GeneralValueKind::Bool => {
             if is_bool(value) {
@@ -677,5 +687,28 @@ mod tests {
         let diags = validate_general_keys(&p, false, true);
         assert_eq!(diags.len(), 1);
         assert_eq!(diags[0].severity, Severity::Error);
+    }
+
+    #[test]
+    fn listen_lists_validate_all_members_without_echoing_credentials() {
+        for key in ["http-listen", "socks5-listen"] {
+            let spec = lookup_general_key(key).unwrap();
+            assert!(check_general_value(spec, "127.0.0.1:18080,[::1]:18081").is_none());
+            assert!(
+                check_general_value(spec, "127.0.0.1:18080,proxy.example.test:18081").is_some()
+            );
+            let error = check_general_value(spec, "mock-secret@127.0.0.1:18080").unwrap();
+            assert!(!error.contains("mock-secret"));
+            assert!(error.contains("credentials are not supported"));
+        }
+        let profile = parse_str(
+            "[General]\nHTTP-LISTEN=127.0.0.1:18080,\n",
+            &ParseOptions::default(),
+        )
+        .unwrap();
+        let diagnostics = validate_general_keys(&profile, false, true);
+        assert_eq!(diagnostics.len(), 1);
+        assert_eq!(diagnostics[0].severity, Severity::Error);
+        assert_eq!(diagnostics[0].line, Some(2));
     }
 }

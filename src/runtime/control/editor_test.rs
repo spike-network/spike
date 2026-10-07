@@ -1379,15 +1379,18 @@ mod tests {
         assert_eq!(plane.readiness.snapshot().listeners.active, 1);
         let reserved = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let candidate_port = reserved.local_addr().unwrap().port();
+        let reserved_http = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let candidate_http_port = reserved_http.local_addr().unwrap().port();
         drop(reserved);
+        drop(reserved_http);
         std::fs::write(&fixture.active, format!(
-            "[General]\nhttp-listen=127.0.0.1:0\nsocks5-listen=127.0.0.1:{candidate_port}\n[Rule]\nFINAL,DIRECT\n"
+            "[General]\nhttp-listen=127.0.0.1:0,127.0.0.1:{candidate_http_port}\nsocks5-listen=127.0.0.1:{candidate_port}\n[Rule]\nFINAL,DIRECT\n"
         )).unwrap();
         let selection = plane.selection_lock.lock().await;
         let worker = Arc::clone(&plane);
         let reload = tokio::spawn(async move { worker.reload().await });
         tokio::time::timeout(std::time::Duration::from_secs(2), async {
-            while plane.readiness.snapshot().listeners.active != 2 {
+            while plane.readiness.snapshot().listeners.active != 3 {
                 assert!(
                     !reload.is_finished(),
                     "candidate listener was never prepared"
@@ -1422,9 +1425,11 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(plane.readiness.snapshot().listeners.expected, 1);
+        drop(std::net::TcpListener::bind(("127.0.0.1", candidate_http_port)).unwrap());
+        drop(std::net::TcpListener::bind(("127.0.0.1", candidate_port)).unwrap());
         *plane.transparent.reload_config.startup.lock().unwrap() = startup;
         assert_eq!(plane.reload().await.unwrap().revision, 8);
-        assert_eq!(plane.readiness.snapshot().listeners.active, 2);
+        assert_eq!(plane.readiness.snapshot().listeners.active, 3);
         plane.listeners.lock().await.stop_accepting().await;
         tokio::time::timeout(std::time::Duration::from_secs(2), async {
             while plane.readiness.snapshot().listeners.active != 0 {

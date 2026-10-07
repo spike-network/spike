@@ -5408,6 +5408,42 @@ mod tests {
     }
 
     #[test]
+    fn general_listener_lists_validate_and_preserve_physical_source() {
+        let source = "[General]\r\nHTTP-Listen = 127.0.0.1:18080 # keep\r\nsocks5-listen = [::1]:18081 #!MACOS-ONLY\r\n[Rule]\r\nFINAL,DIRECT";
+        let value = "127.0.0.1:18080,[::1]:18082";
+        assert!(request(&json!({"command":"validate_general_values", "source":source, "values":{"http-listen":value}}).to_string()).is_ok());
+        let result = request(
+            &json!({"command":"update_general_values", "source":source,
+            "changes":[{"key":"http-listen", "expected_value":"127.0.0.1:18080", "value":value}]})
+            .to_string(),
+        )
+        .unwrap();
+        assert_eq!(result["source"], source.replace("127.0.0.1:18080", value));
+        for invalid in [
+            "127.0.0.1:18080,",
+            "127.0.0.1:18080,proxy.example.test:18081",
+            "mock-secret@127.0.0.1:18080",
+        ] {
+            let error = request(
+                &json!({"command":"validate_general_values", "source":source,
+                "values":{"http-listen":invalid}})
+                .to_string(),
+            )
+            .unwrap_err()
+            .to_string();
+            assert!(!error.contains("mock-secret"));
+        }
+        assert!(
+            request(
+                &json!({"command":"validate_general_values", "source":source,
+            "values":{"socks5-listen":"[::1]:18081,127.0.0.1:18083"}})
+                .to_string()
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
     fn general_entry_requests_update_one_conditional_declaration() {
         let source = "[General]\nipv6 = false #!MACOS-ONLY\nipv6 = false #!IOS-ONLY\n";
         let mut input = json!({"command": "update_general_entry_values", "source": source,

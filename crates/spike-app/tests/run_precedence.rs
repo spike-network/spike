@@ -208,6 +208,109 @@ fn protocol_specific_hosts_start_separate_listeners_on_the_same_port() {
 }
 
 #[test]
+fn profile_listener_lists_bind_every_address_and_match_effective_output() {
+    let root = TestRoot::new();
+    let ports = reserve_distinct_ports(4);
+    let profile = root.0.join("listener-lists.conf");
+    fs::write(&profile, format!(
+        "[General]\nloglevel=error\nhttp-listen=127.0.0.1:{},127.0.0.1:{}\nsocks5-listen=127.0.0.1:{},127.0.0.1:{}\n[Rule]\nFINAL,REJECT\n",
+        ports[0], ports[1], ports[2], ports[3],
+    )).unwrap();
+    let output = Command::new(env!("CARGO_BIN_EXE_spike"))
+        .args(["effective", "--file"])
+        .arg(&profile)
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let effective: Value = serde_json::from_slice(&output.stdout).unwrap();
+    let listeners = effective["listeners"].as_array().unwrap();
+    assert_eq!(listeners.len(), 4);
+    for (index, port) in ports.iter().enumerate() {
+        assert_eq!(listeners[index]["address"], format!("127.0.0.1:{port}"));
+        assert_eq!(
+            listeners[index]["kind"],
+            if index < 2 { "http" } else { "socks" }
+        );
+    }
+    let mut runtime = RunningSpike::spawn(&mut root.command(&profile));
+    for port in &ports {
+        runtime.wait_for_tcp((Ipv4Addr::LOCALHOST, *port));
+    }
+    for port in &ports[..2] {
+        assert!(connect_status(*port, *port).contains("403"));
+    }
+    for port in &ports[2..] {
+        let mut stream = TcpStream::connect((Ipv4Addr::LOCALHOST, *port)).unwrap();
+        stream
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .unwrap();
+        stream.write_all(&[5, 1, 0]).unwrap();
+        let mut greeting = [0; 2];
+        stream.read_exact(&mut greeting).unwrap();
+        assert_eq!(greeting, [5, 0]);
+    }
+}
+
+#[test]
+fn cli_protocol_port_override_removes_old_listeners_but_keeps_other_protocol_list() {
+    let root = TestRoot::new();
+    let ports = reserve_distinct_ports(5);
+    let profile = root.0.join("listener-list-override.conf");
+    fs::write(&profile, format!(
+        "[General]\nloglevel=error\nhttp-listen=127.0.0.1:{},127.0.0.1:{}\nsocks5-listen=127.0.0.1:{},127.0.0.1:{}\n[Rule]\nFINAL,REJECT\n",
+        ports[0], ports[1], ports[2], ports[3],
+    )).unwrap();
+    let mut command = root.command(&profile);
+    command.args(["--http-port", &ports[4].to_string()]);
+    let mut runtime = RunningSpike::spawn(&mut command);
+    for port in &ports[2..] {
+        runtime.wait_for_tcp((Ipv4Addr::LOCALHOST, *port));
+    }
+    for port in &ports[..2] {
+        assert!(!can_connect((Ipv4Addr::LOCALHOST, *port)));
+    }
+}
+
+#[test]
+fn invalid_list_members_and_credentials_fail_run_and_effective_without_echo() {
+    let root = TestRoot::new();
+    for value in [
+        "127.0.0.1:18080,",
+        "127.0.0.1:18080,proxy.example.test:18081",
+        "mock-secret@127.0.0.1:18080",
+    ] {
+        let profile = root.0.join("invalid-listener-list.conf");
+        fs::write(
+            &profile,
+            format!("[General]\nhttp-listen={value}\n[Rule]\nFINAL,REJECT\n"),
+        )
+        .unwrap();
+        for command in ["run", "effective"] {
+            let output = if command == "run" {
+                root.command(&profile).output().unwrap()
+            } else {
+                Command::new(env!("CARGO_BIN_EXE_spike"))
+                    .args([command, "--file"])
+                    .arg(&profile)
+                    .output()
+                    .unwrap()
+            };
+            assert!(!output.status.success(), "{command}");
+            let error = String::from_utf8_lossy(&output.stderr);
+            assert!(
+                error.contains("invalid http proxy listen address"),
+                "{error}"
+            );
+            assert!(!error.contains("mock-secret"), "{error}");
+        }
+    }
+}
+
+#[test]
 fn environment_overrides_profile_listener_values() {
     let root = TestRoot::new();
     let ports = reserve_distinct_ports(2);

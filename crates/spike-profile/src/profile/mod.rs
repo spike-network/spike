@@ -27,6 +27,7 @@ pub mod policy_priority;
 mod policy_rename;
 mod ponte_editor;
 mod port_forwarding;
+mod proxy_listen;
 mod proxy_schema;
 mod rewrite_editor;
 mod rule_editor;
@@ -151,6 +152,7 @@ pub use ponte_editor::{
 pub use port_forwarding::{
     PortForwardingConfig, parse_line as parse_port_forwarding_definition, parse_port_forwarding,
 };
+pub use proxy_listen::parse_proxy_listen_addresses;
 pub use proxy_schema::{
     COMMON_PROXY_PARAMS, PROXY_TYPES, ParsedProxy, ProxyLayout, ProxyTypeSchema, lookup_proxy_type,
     parse_proxy_body, proxy_parameter_choices, validate_proxies,
