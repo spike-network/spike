@@ -8,6 +8,8 @@
 
 ## 成熟度定义
 
+编辑器私钥算法补充（2026-10-07）：同一个显式 opt-in 本机 OpenSSH `10.3p1` 用例已逐一通过加密 Ed25519、ECDSA P-256 / P-384 / P-521、RSA 草稿私钥。每种算法均完整走草稿来源绑定、Keystore 替换、服务器 pin、认证和两轮 HEAD，并验证旧端口未使用、原文件和活动 snapshot / 组状态不变、目标连接及私有目录退役。服务端 host key 仍为 Ed25519，该矩阵只扩展客户端私钥成功链，不证明其他 host-key 算法、逐算法失败 / 恢复 / soak、digest-pinned Linux reference 或原生 GUI 已验收，不提升成熟度或放宽既有配置约束。
+
 编辑器本机 OpenSSH smoke 补充（2026-10-07）：显式 opt-in 的 `editor_ssh_encrypted_draft_interoperates_with_local_openssh` 已对本机 OpenSSH `10.3p1` 通过。完整编辑器会话将有效但未授权的旧 Keystore 私钥替换为加密 Ed25519 草稿，执行服务器 pin、认证和受限 `direct-tcpip` 的两轮 HEAD；旧端口不接收连接，原文件、活动 snapshot 和组状态不变，目标连接与私有目录退役。临时 daemon 只监听 loopback、禁止密码认证及 shell session，仅允许访问测试 origin，结束后退出并清理夹具。初始占位旧私钥被既有来源校验拒绝，改为有效生成密钥后通过，未放松产品约束。该证据不替代 digest-pinned Linux Docker reference、其他算法、失败路径、soak 或 Mac GUI 验收，不提升成熟度；运行方法见 [互操作测试](../guides/interop-testing.md)。
 
 编辑器隔离探测的补充证据（2026-10-07）：完整 `EditorDraftTestSession::test_protocol_from_source_until` 使用未保存 SSH 端口、密码或 Keystore 私钥，与本地 russh 服务执行真实公钥 pin、认证及 `direct-tcpip` 中的两轮 HEAD；错误密码和已保存旧私钥拒绝，Keystore 草稿替换为新私钥后成功，已保存端口不收到连接，结果不回显认证材料。加密 Ed25519 草稿另以 OpenSSH AES-256-CTR / bcrypt 私钥及 Keystore password 成功认证；导入回归覆盖显式 OpenSSH / 自动类型的正确密码成功、缺失和错误密码拒绝，错误不回显路径或私钥材料。探测退役后服务端连接退出，私有临时目录删除，原配置、独立 Keystore 来源、活动 snapshot 身份与组运行状态不变。这是合成服务的编辑器回归，不是新的 OpenSSH reference / soak，也不证明其他密钥算法、Mac GUI 或 WireGuard 成功 RTT；不调整下表成熟度。

@@ -69,7 +69,7 @@ The suite enables only OpenSSH `direct-tcpip` forwarding and keeps the HTTP orig
 
 The opt-in SSH endurance case runs concurrent direct and chained channels for the configured soak duration. Resource sampling starts after warmup and includes repeated reference-daemon recovery, a continuously active channel, and final idle-session replacement before the final marker.
 
-The editor's unsaved encrypted Ed25519-key path also has a separate local smoke
+The editor's unsaved encrypted private-key path also has a separate local smoke
 test. Explicitly supply an OpenSSH `10.3p1` `sshd` executable and a local account
 that the temporary daemon may authenticate:
 
@@ -79,7 +79,9 @@ SPIKE_EDITOR_SSHD=/usr/sbin/sshd SPIKE_EDITOR_SSH_USER="$(id -un)" \
   editor_ssh_encrypted_draft_interoperates_with_local_openssh -- --ignored
 ```
 
-This test creates a loopback-only daemon with temporary host/authorized keys,
+The matrix covers Ed25519, ECDSA P-256/P-384/P-521 and RSA client keys, each
+encrypted with the draft Keystore password. This test creates a loopback-only
+daemon with temporary host/authorized keys,
 disables password authentication and shell sessions, and restricts forwarding to
 its temporary HTTP origin. The editor must use the encrypted Keystore draft,
 complete two HEAD rounds, retire the target channel and private storage, and
