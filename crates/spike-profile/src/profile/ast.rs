@@ -234,22 +234,42 @@ impl Profile {
         out
     }
 
+    /// Editor candidates retain expanded declaration order; routing names remain a set.
     pub fn policy_editor_choices(&self) -> Vec<PolicyEditorChoice> {
         let proxies = self.proxy_names();
         let groups = self.group_names();
-        self.all_policy_names()
-            .into_iter()
+        let declarations = self
+            .sections
+            .iter()
+            .filter(|section| {
+                section.name.eq_ignore_ascii_case("Proxy")
+                    || section.name.eq_ignore_ascii_case("Proxy Group")
+            })
+            .flat_map(|section| &section.entries)
+            .filter_map(|entry| match entry {
+                Entry::Named { name, .. } => Some(name.as_str()),
+                _ => None,
+            });
+        let mut seen = BTreeSet::new();
+        BUILTIN_POLICIES
+            .iter()
+            .copied()
+            .chain(declarations)
+            .filter(|name| seen.insert(*name))
             .map(|name| {
-                let kind = if BUILTIN_POLICIES.contains(&name.as_str()) {
+                let kind = if BUILTIN_POLICIES.contains(&name) {
                     "builtin"
                 } else {
-                    match (proxies.contains_key(&name), groups.contains_key(&name)) {
+                    match (proxies.contains_key(name), groups.contains_key(name)) {
                         (true, false) => "proxy",
                         (false, true) => "group",
                         _ => "ambiguous",
                     }
                 };
-                PolicyEditorChoice { name, kind }
+                PolicyEditorChoice {
+                    name: name.to_string(),
+                    kind,
+                }
             })
             .collect()
     }
@@ -354,6 +374,34 @@ pub fn split_section_header(raw: &str) -> (String, Option<String>) {
 #[cfg(test)]
 mod split_section_header_tests {
     use super::split_section_header;
+
+    #[test]
+    fn policy_editor_choices_keep_declaration_order_and_deduplicate_names() {
+        let profile = crate::profile::parse_str(
+            "[Proxy Group]\nGroup Z = select,DIRECT\nGroup A = select,DIRECT\n[Proxy]\nLeaf Z = direct\nLeaf A = direct\nShared = direct\nDIRECT = direct\n[Proxy Group]\nShared = select,DIRECT\nGroup Z = select,REJECT\n[Proxy]\nLeaf Z = direct\nLeaf B = direct\n",
+            &crate::profile::ParseOptions::default(),
+        ).unwrap();
+        let choices = profile.policy_editor_choices();
+        let names = |kind| {
+            choices
+                .iter()
+                .filter(|choice| choice.kind == kind)
+                .map(|choice| choice.name.as_str())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(names("proxy"), ["Leaf Z", "Leaf A", "Leaf B"]);
+        assert_eq!(names("group"), ["Group Z", "Group A"]);
+        assert_eq!(names("ambiguous"), ["Shared"]);
+        assert_eq!(&names("builtin")[..2], ["DIRECT", "REJECT"]);
+        assert_eq!(
+            choices
+                .iter()
+                .map(|choice| choice.name.clone())
+                .collect::<std::collections::BTreeSet<_>>(),
+            profile.all_policy_names()
+        );
+        assert_eq!(choices.len(), profile.all_policy_names().len());
+    }
 
     #[test]
     fn policy_editor_choices_preserve_names_and_expose_ambiguous_declarations() {

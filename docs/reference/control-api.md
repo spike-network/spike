@@ -129,6 +129,11 @@ or `ambiguous` when a name occupies both declaration categories. The existing
 returns the same additional metadata for its local parsed namespace. Categories
 do not change name resolution, validation, or routing; clients must retain
 unknown kinds and existing references rather than guessing their type.
+Candidates place builtins first, followed by names in expanded section/entry
+declaration order. Duplicate names retain their first position; classification
+still considers the complete namespace, including ambiguous declarations.
+This presentation order does not alter the sorted `policies` name list or
+policy execution order.
 
 These projections are editor input, not writable source documents or a linked
 override layer. Comments discarded during runtime parsing, unused sections,

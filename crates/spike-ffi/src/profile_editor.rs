@@ -4757,6 +4757,14 @@ mod tests {
             assert!(policies.contains(&json!(name)));
         }
         let choices = catalog["policy_choices"].as_array().unwrap();
+        assert_eq!(
+            choices
+                .iter()
+                .filter(|choice| choice["kind"] == "proxy")
+                .map(|choice| choice["name"].as_str().unwrap())
+                .collect::<Vec<_>>(),
+            ["RootOnly", "Example"]
+        );
         for (name, kind) in [
             ("Example", "proxy"),
             ("Group", "group"),
