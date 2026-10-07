@@ -6340,6 +6340,10 @@ mod tests {
                 metadata["optional_credentials"],
                 presentation["optional_credentials"]
             );
+            if protocol == "ssh" {
+                assert_eq!(presentation["optional_credentials"], json!(["password"]));
+                assert_eq!(metadata["required_parameters"], json!(["username"]));
+            }
             assert!(!presentation.to_string().contains("mock-secret"));
             assert!(!presentation.to_string().contains("mock-pass"));
             assert!(!presentation.to_string().contains("mock-user"));

@@ -329,13 +329,12 @@ pub fn proxy_editor_presentation(definition: &ProxyDefinition) -> Option<ProxyEd
             })
             .collect(),
         default_values: BTreeMap::new(),
-        optional_credentials: if matches!(
-            schema.name,
-            "http" | "https" | "h2-connect" | "masque" | "socks5" | "socks5-tls"
-        ) {
-            vec!["username", "password"]
-        } else {
-            Vec::new()
+        optional_credentials: match schema.name {
+            "http" | "https" | "h2-connect" | "masque" | "socks5" | "socks5-tls" => {
+                vec!["username", "password"]
+            }
+            "ssh" => vec!["password"],
+            _ => Vec::new(),
         },
         refresh_parameters: Vec::new(),
         repeatable_parameters: if schema.name == "external" {
@@ -1679,13 +1678,12 @@ AnonymousH2 = h2-connect, 192.0.2.1, 443\n\
             };
             let original = definition.clone();
             let presentation = proxy_editor_presentation(&definition).unwrap();
-            let expected = if matches!(
-                schema.name,
-                "http" | "https" | "h2-connect" | "masque" | "socks5" | "socks5-tls"
-            ) {
-                vec!["username", "password"]
-            } else {
-                Vec::new()
+            let expected = match schema.name {
+                "http" | "https" | "h2-connect" | "masque" | "socks5" | "socks5-tls" => {
+                    vec!["username", "password"]
+                }
+                "ssh" => vec!["password"],
+                _ => Vec::new(),
             };
             assert_eq!(presentation.optional_credentials, expected);
             assert_eq!(definition, original);

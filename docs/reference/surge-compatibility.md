@@ -4,7 +4,7 @@
 >
 > 本文描述“配置写进去后是否会影响 Spike 运行时”，不是 Surge 官方能力清单。
 
-私有节点编辑元数据 `optional_credentials` 为 HTTP / HTTPS / HTTP/2 CONNECT / MASQUE / SOCKS5 / SOCKS5-TLS 标识可选的用户名和密码，仅供空白表单提示。它不填入凭证、不更改声明或认证校验；其他协议不从语法必填列表反向推断凭证可选性。
+私有节点编辑元数据 `optional_credentials` 为 HTTP / HTTPS / HTTP/2 CONNECT / MASQUE / SOCKS5 / SOCKS5-TLS 标识可选的用户名和密码，为 SSH 标识可选的密码，仅供空白表单提示。SSH 用户名仍必填，密码或私钥仍必须提供其一。元数据不填入凭证、不更改声明或认证校验；其他协议不从语法必填列表反向推断凭证可选性。
 
 SSH 节点编辑元数据提示空闲超时默认 180 秒，与现有运行时默认一致；仅用于未声明字段的提示，不写入配置或覆盖显式值。
 
