@@ -53,7 +53,7 @@ WireGuard 编辑器成功 RTT 的补充证据（2026-10-07）：完整测速任�
 
 MTProto 快照构建只读取持久缓存或内置 DC 表，不预先启动后台下载。初始运行时绑定或成功 reload 发布后才挂接正式 policy，并允许按配置规则刷新。动态 loopback HTTP 回归已复现旧代码在后续 Script 依赖失败时仍发起下载；修复后失败候选不请求 / 写缓存，成功激活仍能更新 DC 表。此为本地激活顺序证据，不是新的 reference 互操作或 soak 验收，不改变成熟度。
 
-固定 HTTP 和 SOCKS5 端口不会互相 sniff；只有 `mixed-port` 会做协议识别。监听计划只在进程启动时计算，Profile 热重载不会迁移端口。IPv4/IPv6 非 loopback 或 wildcard 显式 listener 必须配置 `--proxy-auth` 或 `proxy-restricted-to-lan=true`；否则 `run`、`effective` 与 `doctor` 都会拒绝该配置。Wi-Fi listener 仍由独立的 LAN-only 来源检查保护。
+固定 HTTP 和 SOCKS5 端口不会互相 sniff；只有 `mixed-port` 会做协议识别。`http-listen` 与 `socks5-listen` 的地址独立，允许不同地址使用同一端口；仅端口声明默认使用 loopback，显式启动 host 覆盖两个协议。相同 socket 地址仍按 mixed、HTTP、SOCKS5 顺序去重；mixed 的既有共享 host 规则不变。每个协议当前仍只解析一个地址，不支持多地址列表。显式代理监听地址在 Profile reload 时事务迁移，绑定失败保留旧 listener；控制 API 与认证等启动期设置仍需重启。IPv4/IPv6 非 loopback 或 wildcard 显式 listener 必须配置 `--proxy-auth` 或 `proxy-restricted-to-lan=true`；否则 `run`、`effective` 与 `doctor` 都会拒绝该配置。Wi-Fi listener 仍由独立的 LAN-only 来源检查保护。
 
 `--proxy-auth USERNAME:PASSWORD` 同时覆盖所有数据 listener（含 Wi-Fi/LAN），但认证本身不加密明文 HTTP/SOCKS5 链路，且 CLI 参数可能出现在 shell history / 进程参数中；应配合受控主机、可信网络或外层安全隧道使用。
 

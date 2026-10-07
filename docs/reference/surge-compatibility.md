@@ -343,8 +343,8 @@ MASQUE 节点编辑提供可选用户名 / 密码和 TLS 字段，端口跳跃�
 | 状态 | 键 | 当前行为与限制 |
 |------|----|----------------|
 | ✅ 生效 | `mixed-port` | mixed HTTP + SOCKS5 监听端口 |
-| ✅ 生效 | `port`, `http-port`, `http-listen`, `http-listen-port` | HTTP 监听；支持端口或已实现的 `host:port` 形式 |
-| ✅ 生效 | `socks-port`, `socks5-port`, `socks5-listen`, `socks-listen-port` | SOCKS5 监听；部分别名只接受端口 |
+| ✅ 生效 | `port`, `http-port`, `http-listen`, `http-listen-port` | HTTP 监听；支持端口或已实现的 `host:port` 形式，监听地址独立于 SOCKS5 |
+| ✅ 生效 | `socks-port`, `socks5-port`, `socks5-listen`, `socks-listen-port` | SOCKS5 监听；部分别名只接受端口，监听地址独立于 HTTP |
 | ✅ 生效 | `loglevel` | 进程启动时设置日志级别；热重载不重建日志 filter |
 | ✅ 生效 | `ipv6` | 控制 DNS/出站是否使用 IPv6；透明 capture 的 interface 模式由 `ipv6-vif` 单独控制 |
 | ✅ 生效 | `dns-server` | IP endpoint 使用 UDP，并在截断响应后向同一 endpoint 做 TCP retry；`tcp://`、DoH、DoH3、DoT 与 DoQ URL 按 legacy migration 进入 dedicated DNS 引擎。键缺失时使用 system resolver；键存在时只在列表显式含 `system` 才把系统 DNS 纳入，普通 upstream 失败不会隐式泄漏查询；单标签主机名和 `.local` 是系统解析例外，分别保留 search domain 与 NSS/mDNS，且不会泄漏到普通/dedicated upstream；单标签末尾 `.` 抑制 search-domain 语义。`ipv6=false` 丢弃 IPv6 server，重复 endpoint 去重；`ipv6=true` 时 A/AAAA 并发，一族成功后只额外等待 500 ms，另一族超时或失败不会丢弃已有答案。出现任一 dedicated URL 后，同列 UDP/system endpoint 只用于 hostname bootstrap；URL 无效时 fail closed。A/AAAA 正响应按 answer record set 的最小 TTL 进入 4096 项有界 LRU cache；过期值立即返回并后台 single-flight refresh，刷新失败继续保留旧值且通过 metrics 可观察 |

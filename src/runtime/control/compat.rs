@@ -1081,8 +1081,12 @@ fn section_classification(name: &str, kind: SectionKind) -> Classification {
 
 fn general_key_classification(name: &str) -> Classification {
     match name.to_ascii_lowercase().as_str() {
-        "mixed-port" | "port" | "http-port" | "http-listen" | "http-listen-port" | "socks-port"
-        | "socks5-port" | "socks5-listen" | "socks-listen-port" => classified(
+        "http-listen" | "socks5-listen" => classified(
+            CapabilityStatus::Active,
+            "configures a protocol-specific proxy listen address independently of the other protocol",
+        ),
+        "mixed-port" | "port" | "http-port" | "http-listen-port" | "socks-port" | "socks5-port"
+        | "socks-listen-port" => classified(
             CapabilityStatus::Active,
             "configures an explicit proxy listener at process start",
         ),

@@ -3,7 +3,7 @@
 use serde_json::Value;
 use std::fs;
 use std::io::{Read, Write};
-use std::net::{Ipv4Addr, TcpListener, TcpStream};
+use std::net::{Ipv4Addr, Ipv6Addr, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
@@ -158,6 +158,53 @@ fn connect_status(proxy_port: u16, target_port: u16) -> String {
         .next()
         .unwrap_or_default()
         .to_string()
+}
+
+#[test]
+fn protocol_specific_hosts_start_separate_listeners_on_the_same_port() {
+    for reverse in [false, true] {
+        let root = TestRoot::new();
+        let reservation = TcpListener::bind((Ipv6Addr::LOCALHOST, 0)).unwrap();
+        let port = reservation.local_addr().unwrap().port();
+        let ipv4_reservation = TcpListener::bind((Ipv4Addr::LOCALHOST, port)).unwrap();
+        let http = format!("http-listen=127.0.0.1:{port}");
+        let socks = format!("socks5-listen=[::1]:{port}");
+        let entries = if reverse {
+            format!("{socks}\n{http}")
+        } else {
+            format!("{http}\n{socks}")
+        };
+        let profile = root.0.join("protocol-hosts.conf");
+        fs::write(
+            &profile,
+            format!("[General]\nloglevel=error\n{entries}\n[Rule]\nFINAL,REJECT\n"),
+        )
+        .unwrap();
+        drop(reservation);
+        drop(ipv4_reservation);
+        let mut command = root.command(&profile);
+        let mut runtime = RunningSpike::spawn(&mut command);
+        runtime.wait_for_tcp((Ipv4Addr::LOCALHOST, port));
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let mut socks_stream = loop {
+            if let Ok(stream) = TcpStream::connect((Ipv6Addr::LOCALHOST, port)) {
+                break stream;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "SOCKS5 IPv6 listener did not start"
+            );
+            std::thread::sleep(Duration::from_millis(25));
+        };
+        socks_stream
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .unwrap();
+        socks_stream.write_all(&[5, 1, 0]).unwrap();
+        let mut greeting = [0; 2];
+        socks_stream.read_exact(&mut greeting).unwrap();
+        assert_eq!(greeting, [5, 0]);
+        assert!(connect_status(port, port).contains("403"));
+    }
 }
 
 #[test]
