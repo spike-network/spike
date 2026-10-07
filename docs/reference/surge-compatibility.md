@@ -360,6 +360,8 @@ MASQUE 节点编辑提供可选用户名 / 密码和 TLS 字段，端口跳跃�
 
 转换前后核对运行时去重后的端口 / 协议布局。若不同 IP 的同端口监听会合并为同一 socket，明确拒绝，要求单独编辑地址，不因总开关转换丢掉协议或认证绑定。
 
+HTTP 节点的编辑字段元数据将 `test-timeout`、`test-udp`、`hybrid`、`ecn` 列入高级设置，基础表单保留测试 URL、接口、IP 版本、TOS 及连接选项；这些字段仍可解析和编辑，参数支持状态、默认值及运行时行为不变。客户端须保留既有和未保存的高级值，不因收起表单删除参数；其他协议的字段分层不由此调整。
+
 范围预览的 `unavailable_reason` 在可编辑时为 null，否则按现有准入返回 needs_sources / needs_declarations / invalid_values / no_listeners / derived_listener / legacy_declarations / lan_sharing。派生监听包含没有 canonical 声明的配置 mixed 或启动监听；原因不包含地址、凭据或来源正文。此字段仅供客户端说明禁用状态，不改变监听、转换准入、只读所有权或保存校验。
 
 <!-- capability-inventory:general:start -->

@@ -247,6 +247,10 @@ pub fn proxy_editor_parameters(name: &str) -> Option<(Vec<&'static str>, Vec<&'s
         if fields.contains(&key) {
             continue;
         }
+        if schema.name == "http" && matches!(key, "test-timeout" | "test-udp" | "hybrid" | "ecn") {
+            advanced.push(key);
+            continue;
+        }
         if matches!(schema.name, "wireguard" | "tailscale")
             && matches!(
                 key,
@@ -1658,6 +1662,21 @@ AnonymousH2 = h2-connect, 192.0.2.1, 443\n\
         assert!(!http.contains(&"sni") && !http.contains(&"client-cert"));
         assert!(!http.contains(&"shadow-tls-password"));
         assert!(advanced.contains(&"shadow-tls-password"));
+        for key in ["test-timeout", "test-udp", "hybrid", "ecn"] {
+            assert!(!http.contains(&key));
+            assert!(advanced.contains(&key));
+        }
+        for key in [
+            "test-url",
+            "interface",
+            "ip-version",
+            "tos",
+            "tfo",
+            "no-error-alert",
+            "always-use-connect",
+        ] {
+            assert!(http.contains(&key));
+        }
         let (https, _) = proxy_editor_parameters("https").unwrap();
         assert!(https.contains(&"sni") && https.contains(&"client-cert"));
         let (vmess, _) = proxy_editor_parameters("vmess").unwrap();
