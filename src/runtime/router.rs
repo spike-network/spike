@@ -234,6 +234,24 @@ impl Router {
         Ok(())
     }
 
+    pub(crate) fn validate_script_references(
+        &self,
+        scripts: &crate::runtime::script::ScriptRuntime,
+    ) -> Result<()> {
+        for (index, rule) in self.compiled.rules.iter().enumerate() {
+            for name in compiled::rule_script_names(&rule.matcher) {
+                anyhow::ensure!(
+                    scripts.find(name).is_some_and(|script| {
+                        script.kind == crate::runtime::script::ScriptKind::Rule
+                    }),
+                    "routing rule {} references an unavailable rule script",
+                    index + 1
+                );
+            }
+        }
+        Ok(())
+    }
+
     #[allow(dead_code)] // used by unit tests
     pub fn from_profile(profile: &Profile, base_dir: PathBuf) -> Self {
         Self::from_expand_report(resources::expand_local(profile, base_dir), profile)

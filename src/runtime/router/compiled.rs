@@ -1086,6 +1086,28 @@ fn cond_observes_process(cond: &MatchCond) -> bool {
     }
 }
 
+pub(super) fn rule_script_names(rule: &MatchRule) -> Vec<&str> {
+    let mut names = Vec::new();
+    let mut pending = Vec::new();
+    match rule {
+        MatchRule::Script { name, .. } => names.push(name.as_str()),
+        MatchRule::And { children, .. } | MatchRule::Or { children, .. } => {
+            pending.extend(children)
+        }
+        MatchRule::Not { child, .. } => pending.push(child.as_ref()),
+        _ => {}
+    }
+    while let Some(condition) = pending.pop() {
+        match condition {
+            MatchCond::Script { name, .. } => names.push(name.as_str()),
+            MatchCond::And { children } | MatchCond::Or { children } => pending.extend(children),
+            MatchCond::Not { child } => pending.push(child.as_ref()),
+            _ => {}
+        }
+    }
+    names
+}
+
 pub(super) fn rule_policy(rule: &MatchRule) -> Option<&str> {
     match rule {
         MatchRule::Domain { policy, .. }
