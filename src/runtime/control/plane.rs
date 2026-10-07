@@ -2756,20 +2756,22 @@ impl ControlPlane {
         {
             let mut listeners = self.listeners.lock().await;
             let result = listeners
-                .reconcile(
+                .reconcile_with_http_auth(
                     candidate_plan.data_addrs(),
                     *candidate_mtproto_listen,
                     snap.port_forwarding.iter().cloned().collect(),
+                    candidate_plan.http_listener_authentication(),
                 )
                 .await
                 .context("migrate reusable listeners");
             if let Err(error) = result {
                 let mut rollback = Vec::new();
                 if let Err(rollback_error) = listeners
-                    .reconcile(
+                    .reconcile_with_http_auth(
                         current_plan.data_addrs(),
                         *current_mtproto_listen,
                         current.port_forwarding.iter().cloned().collect(),
+                        current_plan.http_listener_authentication(),
                     )
                     .await
                     .context("restore previous listeners")
@@ -2829,10 +2831,11 @@ impl ControlPlane {
                         .listeners
                         .lock()
                         .await
-                        .reconcile(
+                        .reconcile_with_http_auth(
                             current_plan.data_addrs(),
                             *current_mtproto_listen,
                             current.port_forwarding.iter().cloned().collect(),
+                            current_plan.http_listener_authentication(),
                         )
                         .await
                         .context("restore previous listeners")

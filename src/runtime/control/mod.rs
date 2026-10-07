@@ -151,6 +151,7 @@ struct StartupSettings {
     control_tls: Option<blake3::Hash>,
     control_dashboard: bool,
     wifi_http_auth: Option<blake3::Hash>,
+    http_listener_auth: Vec<(std::net::SocketAddr, blake3::Hash)>,
 }
 
 impl StartupSettings {
@@ -165,6 +166,12 @@ impl StartupSettings {
             .map(|(address, kind)| format!("{kind}://{address}"))
             .collect();
         data_listeners.sort();
+        let mut http_listener_auth: Vec<_> = plan
+            .http_credentials()
+            .into_iter()
+            .map(|(address, credential)| (address, blake3::hash(credential.as_bytes())))
+            .collect();
+        http_listener_auth.sort_by_key(|(address, _)| *address);
         let control_tcp = if plan.api_port.is_some() {
             Some(
                 plan.api_addr()
@@ -190,6 +197,7 @@ impl StartupSettings {
             .transpose()?;
         Ok(Self {
             data_listeners,
+            http_listener_auth,
             mtproto_listener,
             port_forwarding,
             control_tcp,
@@ -892,6 +900,25 @@ mod control_provider_source_tests {
 mod listener_default_tests {
     use super::*;
     use crate::profile::{ParseOptions, parse_str};
+
+    #[test]
+    fn startup_fingerprint_tracks_credentials_without_retaining_plaintext() {
+        let settings = |credential| {
+            let profile = parse_str(
+                &format!("[General]\nhttp-listen={credential}@127.0.0.1:18080\n"),
+                &ParseOptions::default(),
+            )
+            .unwrap();
+            let plan =
+                ListenPlan::from_profile_and_overrides(&profile, None, None, None, None, None);
+            StartupSettings::from_profile(&plan, &profile, None).unwrap()
+        };
+        let first = settings("mock-first");
+        let second = settings("mock-second");
+        assert_eq!(first.data_listeners, second.data_listeners);
+        assert_ne!(first.http_listener_auth, second.http_listener_auth);
+        assert!(!format!("{first:?}").contains("mock-first"));
+    }
 
     #[test]
     fn reload_keeps_default_mixed_suppression_after_last_listener_is_removed() {

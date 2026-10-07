@@ -1860,10 +1860,7 @@ fn proxy_basic_ok(headers: &[HeaderField], auth: &ProxyAuth) -> bool {
     let Ok(decoded) = b64_decode_std(token.trim()) else {
         return false;
     };
-    let Some((username, password)) = decoded.split_once(':') else {
-        return false;
-    };
-    auth.verify(username, password)
+    auth.verify_http(&decoded)
 }
 
 fn b64_decode_std(input: &str) -> Result<String, ()> {

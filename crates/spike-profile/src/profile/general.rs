@@ -506,14 +506,12 @@ pub fn check_general_value(spec: &GeneralKeySpec, value: &str) -> Option<String>
             .map(|_| format!("key `{}` expects an IP literal without a port", spec.name));
     }
     if matches!(spec.name, "http-listen" | "socks5-listen") {
-        let port = if spec.name == "http-listen" {
-            6152
+        let error = if spec.name == "http-listen" {
+            super::proxy_listen::parse_http_proxy_listeners(value).err()
         } else {
-            6153
+            super::proxy_listen::parse_proxy_listen_addresses(value, 6153).err()
         };
-        return super::proxy_listen::parse_proxy_listen_addresses(value, port)
-            .err()
-            .map(|error| format!("key `{}`: {error}", spec.name));
+        return error.map(|error| format!("key `{}`: {error}", spec.name));
     }
     match spec.kind {
         GeneralValueKind::Bool => {
@@ -737,10 +735,23 @@ mod tests {
             assert!(
                 check_general_value(spec, "127.0.0.1:18080,proxy.example.test:18081").is_some()
             );
-            let error = check_general_value(spec, "mock-secret@127.0.0.1:18080").unwrap();
+            let error = check_general_value(spec, "mock-secret@proxy.example.test:18080").unwrap();
             assert!(!error.contains("mock-secret"));
-            assert!(error.contains("credentials are not supported"));
         }
+        assert!(
+            check_general_value(
+                lookup_general_key("http-listen").unwrap(),
+                "mock-user:mock-pass@127.0.0.1:18080"
+            )
+            .is_none()
+        );
+        assert!(
+            check_general_value(
+                lookup_general_key("socks5-listen").unwrap(),
+                "mock-user:mock-pass@127.0.0.1:18080"
+            )
+            .is_some()
+        );
         let profile = parse_str(
             "[General]\nHTTP-LISTEN=127.0.0.1:18080,\n",
             &ParseOptions::default(),

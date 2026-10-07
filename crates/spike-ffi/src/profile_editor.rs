@@ -5445,7 +5445,7 @@ mod tests {
         for invalid in [
             "127.0.0.1:18080,",
             "127.0.0.1:18080,proxy.example.test:18081",
-            "mock-secret@127.0.0.1:18080",
+            "mock-secret@proxy.example.test:18080",
         ] {
             let error = request(
                 &json!({"command":"validate_general_values", "source":source,

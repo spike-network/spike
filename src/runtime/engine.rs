@@ -1213,10 +1213,11 @@ async fn run_with_shutdown_source(
     let udp_session_idle_timeout = opts.limits.udp_session_idle_timeout;
     {
         let mut live = plane.listeners.lock().await;
-        live.reconcile(
+        live.reconcile_with_http_auth(
             addrs,
             mtproto_listen,
             state.load().port_forwarding.iter().cloned().collect(),
+            plan.http_listener_authentication(),
         )
         .await?;
     }
@@ -1901,8 +1902,10 @@ fn track_connection(
                 socket,
                 peer,
                 kind,
+                http_auth,
                 permit,
             } = accepted;
+            let proxy_auth = proxy_auth.or(http_auth);
             let _permit = permit;
             let snap = state.load_full();
             let allowed = if kind.starts_with("wifi-") {

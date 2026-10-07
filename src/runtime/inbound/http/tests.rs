@@ -284,6 +284,32 @@ fn basic_proxy_auth_is_case_insensitive_and_rejects_duplicates() {
     assert!(!proxy_basic_ok(&[header.clone(), header], &auth));
 }
 
+#[test]
+fn listener_basic_auth_matches_complete_case_sensitive_material() {
+    use base64::Engine as _;
+    for credential in ["mock-secret", "mock-user:mock-pass:with-colon"] {
+        let auth = ProxyAuth::for_http_listener(credential.to_string());
+        let header = HeaderField {
+            name: "Proxy-Authorization".into(),
+            value: format!(
+                "Basic {}",
+                base64::engine::general_purpose::STANDARD.encode(credential)
+            ),
+        };
+        assert!(proxy_basic_ok(std::slice::from_ref(&header), &auth));
+        assert!(!proxy_basic_ok(&[header.clone(), header], &auth));
+        let wrong = HeaderField {
+            name: "Proxy-Authorization".into(),
+            value: format!(
+                "Basic {}",
+                base64::engine::general_purpose::STANDARD.encode(credential.to_uppercase())
+            ),
+        };
+        assert!(!proxy_basic_ok(&[wrong], &auth));
+        assert!(!proxy_basic_ok(&[], &auth));
+    }
+}
+
 impl AsyncRead for FailingStream {
     fn poll_read(
         self: std::pin::Pin<&mut Self>,

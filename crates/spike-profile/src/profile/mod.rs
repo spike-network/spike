@@ -154,8 +154,8 @@ pub use port_forwarding::{
     PortForwardingConfig, parse_line as parse_port_forwarding_definition, parse_port_forwarding,
 };
 pub use proxy_listen::{
-    ProxyListenProtocol, parse_proxy_listen_addresses, proxy_listen_entries,
-    serialize_proxy_listen_entries,
+    HttpProxyListenEntry, ProxyListenProtocol, parse_http_proxy_listeners,
+    parse_proxy_listen_addresses, proxy_listen_entries, serialize_proxy_listen_entries,
 };
 pub use proxy_schema::{
     COMMON_PROXY_PARAMS, PROXY_TYPES, ParsedProxy, ProxyLayout, ProxyTypeSchema, lookup_proxy_type,

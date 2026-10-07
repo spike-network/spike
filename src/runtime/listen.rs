@@ -1,6 +1,6 @@
 //! Resolve listener addresses from Profile values and startup overrides.
 
-use crate::profile::{Entry, Profile, parse_proxy_listen_addresses};
+use crate::profile::{Entry, Profile, parse_http_proxy_listeners, parse_proxy_listen_addresses};
 use crate::runtime::general::GeneralSettings;
 use anyhow::{Context, Result, bail};
 use std::net::SocketAddr;
@@ -12,6 +12,7 @@ pub struct ListenPlan {
     pub http_host: String,
     pub socks_host: String,
     http_extra_addrs: Vec<SocketAddr>,
+    http_credentials: Vec<Option<String>>,
     socks_extra_addrs: Vec<SocketAddr>,
     http_listen_error: Option<&'static str>,
     socks_listen_error: Option<&'static str>,
@@ -187,6 +188,7 @@ impl ListenPlan {
         let mut http_host = host.clone();
         let mut socks_host = host.clone();
         let mut http_extra_addrs = Vec::new();
+        let mut http_credentials = Vec::new();
         let mut socks_extra_addrs = Vec::new();
         let mut http_listen_error = None;
         let mut socks_listen_error = None;
@@ -230,12 +232,14 @@ impl ListenPlan {
                         if let Ok(p) = v.parse() {
                             http = Some(p);
                             http_extra_addrs.clear();
+                            http_credentials.clear();
                             http_listen_error = None;
                         } else if let Some((h, p)) = split_listen(v) {
                             http_host = h.clone();
                             host = h;
                             http = Some(p);
                             http_extra_addrs.clear();
+                            http_credentials.clear();
                             http_listen_error = None;
                         }
                     }
@@ -245,21 +249,29 @@ impl ListenPlan {
                             host = h;
                             http = Some(p);
                             http_extra_addrs.clear();
+                            http_credentials.clear();
                             http_listen_error = None;
                         } else if let Ok(p) = v.parse() {
                             http = Some(p);
                             http_extra_addrs.clear();
+                            http_credentials.clear();
                             http_listen_error = None;
                         }
                     }
-                    "http-listen" => match parse_proxy_listen_addresses(v, 6152) {
-                        Ok(addresses) => {
+                    "http-listen" => match parse_http_proxy_listeners(v) {
+                        Ok(listeners) => {
+                            let addresses: Vec<_> =
+                                listeners.iter().map(|listener| listener.address).collect();
                             if v.parse::<u16>().is_err() {
                                 http_host = socket_host(addresses[0]);
                                 host = http_host.clone();
                             }
                             http = Some(addresses[0].port());
                             http_extra_addrs = addresses.into_iter().skip(1).collect();
+                            http_credentials = listeners
+                                .into_iter()
+                                .map(|listener| listener.credential)
+                                .collect();
                             http_listen_error = None;
                         }
                         Err(error) => http_listen_error = Some(error),
@@ -309,6 +321,7 @@ impl ListenPlan {
         if let Some(p) = overrides.http_port {
             http = Some(p);
             http_extra_addrs.clear();
+            http_credentials.clear();
             http_listen_error = None;
         }
         if let Some(p) = overrides.socks_port {
@@ -380,6 +393,7 @@ impl ListenPlan {
             http_host,
             socks_host,
             http_extra_addrs,
+            http_credentials,
             socks_extra_addrs,
             http_listen_error: http_listen_error.or(http_interface_error),
             socks_listen_error: socks_listen_error.or(socks_interface_error),
@@ -441,6 +455,41 @@ impl ListenPlan {
         })
     }
 
+    pub(crate) fn http_credentials(&self) -> Vec<(SocketAddr, &str)> {
+        let addresses = self
+            .http_port
+            .and_then(|port| format_host_port(&self.http_host, port).parse().ok())
+            .into_iter()
+            .chain(self.http_extra_addrs.iter().copied());
+        let effective = self.data_addrs();
+        let mut seen = std::collections::HashSet::new();
+        addresses
+            .zip(&self.http_credentials)
+            .filter_map(|(address, credential)| {
+                if !seen.insert(address) || !effective.contains(&(address, "http")) {
+                    return None;
+                }
+                credential
+                    .as_deref()
+                    .map(|credential| (address, credential))
+            })
+            .collect()
+    }
+
+    pub(crate) fn http_listener_authentication(
+        &self,
+    ) -> Vec<(SocketAddr, crate::runtime::ProxyAuth)> {
+        self.http_credentials()
+            .into_iter()
+            .map(|(address, credential)| {
+                (
+                    address,
+                    crate::runtime::ProxyAuth::for_http_listener(credential.to_string()),
+                )
+            })
+            .collect()
+    }
+
     pub fn api_authenticated(&self) -> bool {
         self.api_password
             .as_deref()
@@ -458,9 +507,17 @@ impl ListenPlan {
         let unrestricted_public_data = if shared_proxy_auth || proxy_restricted_to_lan {
             Vec::new()
         } else {
+            let authenticated_http = self.http_credentials();
             self.data_addrs()
                 .into_iter()
-                .filter(|(address, kind)| !kind.starts_with("wifi-") && !address.ip().is_loopback())
+                .filter(|(address, kind)| {
+                    !kind.starts_with("wifi-")
+                        && !address.ip().is_loopback()
+                        && !(*kind == "http"
+                            && authenticated_http
+                                .iter()
+                                .any(|(authenticated, _)| authenticated == address))
+                })
                 .collect()
         };
         ListenerSecurityReport {
@@ -882,7 +939,7 @@ mod tests {
         for value in [
             "127.0.0.1:18080,",
             "127.0.0.1:18080,proxy.example.test:18081",
-            "mock-secret@127.0.0.1:18080",
+            "mock-secret@proxy.example.test:18080",
         ] {
             let plan = profile_plan(&format!("http-listen={value}"));
             let error = plan.validate_security(true, true).unwrap_err().to_string();
@@ -916,6 +973,56 @@ mod tests {
             plan.data_addrs()[0],
             ("127.0.0.1:18080".parse().unwrap(), "http")
         );
+    }
+
+    #[test]
+    fn http_credentials_follow_effective_listeners_and_overrides() {
+        let plan = profile_plan(
+            "http-listen=mock-user:mock-pass@0.0.0.0:18080,127.0.0.1:18081,mock-secret@[::]:18082",
+        );
+        assert_eq!(
+            plan.http_credentials(),
+            vec![
+                ("0.0.0.0:18080".parse().unwrap(), "mock-user:mock-pass"),
+                ("[::]:18082".parse().unwrap(), "mock-secret")
+            ]
+        );
+        plan.validate_security(false, false).unwrap();
+        let plan = profile_plan("http-listen=mock-secret@0.0.0.0:18080,0.0.0.0:18081");
+        assert_eq!(
+            plan.security_report(false, false).unrestricted_public_data,
+            vec![("0.0.0.0:18081".parse().unwrap(), "http")]
+        );
+        for general in [
+            "http-listen=0.0.0.0:18080,mock-secret@0.0.0.0:18080",
+            "mixed-port=18080\ninterface=0.0.0.0\nhttp-listen=mock-secret@0.0.0.0:18080",
+            "http-listen=mock-secret@0.0.0.0:18080\nhttp-port=18081",
+        ] {
+            assert!(profile_plan(general).http_credentials().is_empty());
+        }
+        let profile = parse_str(
+            "[General]\nhttp-listen=mock-secret@127.0.0.2:18080,mock-user:mock-pass@[::1]:18081\n",
+            &ParseOptions::default(),
+        )
+        .unwrap();
+        let host = ListenPlan::from_profile_and_overrides(
+            &profile,
+            Some("127.0.0.1"),
+            None,
+            None,
+            None,
+            None,
+        );
+        assert_eq!(
+            host.http_credentials(),
+            vec![
+                ("127.0.0.1:18080".parse().unwrap(), "mock-secret"),
+                ("127.0.0.1:18081".parse().unwrap(), "mock-user:mock-pass")
+            ]
+        );
+        let port =
+            ListenPlan::from_profile_and_overrides(&profile, None, None, Some(18082), None, None);
+        assert!(port.http_credentials().is_empty());
     }
 
     #[test]

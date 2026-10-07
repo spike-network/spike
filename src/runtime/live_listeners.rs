@@ -15,6 +15,7 @@ pub(crate) struct AcceptedConnection {
     pub socket: TcpStream,
     pub peer: SocketAddr,
     pub kind: String,
+    pub http_auth: Option<crate::runtime::ProxyAuth>,
     pub permit: OwnedSemaphorePermit,
 }
 
@@ -26,8 +27,14 @@ pub(crate) struct PortForwardAcceptedConnection {
 }
 
 struct LiveDataListener {
-    kind: Arc<Mutex<String>>,
+    config: Arc<Mutex<DataListenerConfig>>,
     task: JoinHandle<()>,
+}
+
+#[derive(Clone)]
+struct DataListenerConfig {
+    kind: String,
+    http_auth: Option<crate::runtime::ProxyAuth>,
 }
 
 struct LiveForward {
@@ -73,18 +80,43 @@ impl LiveListenerSet {
         )
     }
 
+    #[cfg(test)]
     pub(crate) async fn reconcile(
         &mut self,
         data: Vec<(SocketAddr, &str)>,
         mtproto: Option<SocketAddr>,
         forwards: Vec<PortForwardingConfig>,
     ) -> Result<()> {
+        self.reconcile_with_http_auth(data, mtproto, forwards, Vec::new())
+            .await
+    }
+
+    pub(crate) async fn reconcile_with_http_auth(
+        &mut self,
+        data: Vec<(SocketAddr, &str)>,
+        mtproto: Option<SocketAddr>,
+        forwards: Vec<PortForwardingConfig>,
+        http_auth: Vec<(SocketAddr, crate::runtime::ProxyAuth)>,
+    ) -> Result<()> {
         if self.stopped {
             return Ok(());
         }
-        let desired_data: BTreeMap<SocketAddr, String> = data
+        let http_auth: BTreeMap<_, _> = http_auth.into_iter().collect();
+        let desired_data: BTreeMap<SocketAddr, DataListenerConfig> = data
             .into_iter()
-            .map(|(address, kind)| (address, kind.to_string()))
+            .map(|(address, kind)| {
+                (
+                    address,
+                    DataListenerConfig {
+                        kind: kind.to_string(),
+                        http_auth: if kind == "http" {
+                            http_auth.get(&address).cloned()
+                        } else {
+                            None
+                        },
+                    },
+                )
+            })
             .collect();
         let desired_forwards: BTreeMap<SocketAddr, PortForwardingConfig> = forwards
             .into_iter()
@@ -92,14 +124,14 @@ impl LiveListenerSet {
             .collect();
 
         let mut new_data = Vec::new();
-        for (address, kind) in &desired_data {
+        for (address, config) in &desired_data {
             if self.data.contains_key(address) {
                 continue;
             }
             let listener = TcpListener::bind(*address)
                 .await
-                .with_context(|| format!("bind {address} ({kind})"))?;
-            new_data.push((*address, kind.clone(), listener));
+                .with_context(|| format!("bind {address} ({})", config.kind))?;
+            new_data.push((*address, config.clone(), listener));
         }
 
         let mut new_mtproto = None;
@@ -126,11 +158,11 @@ impl LiveListenerSet {
             new_forwards.push((*address, config.clone(), listener));
         }
 
-        for (address, kind, listener) in new_data {
-            info!(%address, kind = %kind, "spike proxy listening");
+        for (address, config, listener) in new_data {
+            info!(%address, kind = %config.kind, "spike proxy listening");
             let slot = spawn_data_listener(
                 listener,
-                kind,
+                config,
                 Arc::clone(&self.conn_sem),
                 self.accepted_tx.clone(),
                 self.readiness.listener_guard(),
@@ -138,11 +170,11 @@ impl LiveListenerSet {
             self.data.insert(address, slot);
         }
         for (address, listener) in self.data.iter() {
-            if let Some(kind) = desired_data.get(address) {
+            if let Some(config) = desired_data.get(address) {
                 *listener
-                    .kind
+                    .config
                     .lock()
-                    .unwrap_or_else(|poisoned| poisoned.into_inner()) = kind.clone();
+                    .unwrap_or_else(|poisoned| poisoned.into_inner()) = config.clone();
             }
         }
         self.data.retain(|address, slot| {
@@ -254,13 +286,13 @@ impl LiveListenerSet {
 
 fn spawn_data_listener(
     listener: TcpListener,
-    kind: String,
+    config: DataListenerConfig,
     sem: Arc<Semaphore>,
     accepted_tx: mpsc::UnboundedSender<AcceptedConnection>,
     readiness_guard: crate::runtime::control::readiness::RuntimeComponentGuard,
 ) -> LiveDataListener {
-    let kind = Arc::new(Mutex::new(kind));
-    let kind_for_task = Arc::clone(&kind);
+    let config = Arc::new(Mutex::new(config));
+    let config_for_task = Arc::clone(&config);
     let task = tokio::spawn(async move {
         let _readiness_guard = readiness_guard;
         let mut err_count = 0u32;
@@ -293,7 +325,7 @@ fn spawn_data_listener(
                 });
                 continue;
             };
-            let kind = kind_for_task
+            let config = config_for_task
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner())
                 .clone();
@@ -301,7 +333,8 @@ fn spawn_data_listener(
                 .send(AcceptedConnection {
                     socket,
                     peer,
-                    kind,
+                    kind: config.kind,
+                    http_auth: config.http_auth,
                     permit,
                 })
                 .is_err()
@@ -310,7 +343,7 @@ fn spawn_data_listener(
             }
         }
     });
-    LiveDataListener { kind, task }
+    LiveDataListener { config, task }
 }
 
 fn spawn_mtproto_listener(
@@ -347,6 +380,7 @@ fn spawn_mtproto_listener(
                     socket,
                     peer,
                     kind: "mtproto".into(),
+                    http_auth: None,
                     permit,
                 })
                 .is_err()
@@ -473,7 +507,7 @@ mod tests {
         set.reconcile(vec![(first_addr, "http")], None, Vec::new())
             .await
             .unwrap();
-        let first_kind = Arc::clone(&set.data.get(&first_addr).unwrap().kind);
+        let first_kind = Arc::clone(&set.data.get(&first_addr).unwrap().config);
         set.reconcile(
             vec![(first_addr, "mixed"), (second_addr, "socks")],
             None,
@@ -484,9 +518,68 @@ mod tests {
         assert_eq!(set.data.len(), 2);
         assert!(Arc::ptr_eq(
             &first_kind,
-            &set.data.get(&first_addr).unwrap().kind
+            &set.data.get(&first_addr).unwrap().config
         ));
-        assert_eq!(*first_kind.lock().unwrap(), "mixed");
+        assert_eq!(first_kind.lock().unwrap().kind, "mixed");
+    }
+
+    #[tokio::test]
+    async fn listener_auth_rotation_is_captured_at_accept_and_bind_failure_retains_it() {
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+        let address = listener.local_addr().unwrap();
+        drop(listener);
+        let held = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+        let occupied = held.local_addr().unwrap();
+        let (mut set, mut accepted, _) =
+            LiveListenerSet::new(Arc::new(Semaphore::new(8)), RuntimeReadiness::new(0, 0));
+        let first = crate::runtime::ProxyAuth::for_http_listener("mock-first".into());
+        let second = crate::runtime::ProxyAuth::for_http_listener("mock-second".into());
+        set.reconcile_with_http_auth(
+            vec![(address, "http")],
+            None,
+            vec![],
+            vec![(address, first.clone())],
+        )
+        .await
+        .unwrap();
+        let _client = TcpStream::connect(address).await.unwrap();
+        let original = tokio::time::timeout(std::time::Duration::from_secs(2), accepted.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        let slot = Arc::clone(&set.data[&address].config);
+        assert!(
+            set.reconcile_with_http_auth(
+                vec![(address, "http"), (occupied, "socks")],
+                None,
+                vec![],
+                vec![(address, second.clone())]
+            )
+            .await
+            .is_err()
+        );
+        assert_eq!(slot.lock().unwrap().http_auth, Some(first.clone()));
+        set.reconcile_with_http_auth(
+            vec![(address, "http")],
+            None,
+            vec![],
+            vec![(address, second.clone())],
+        )
+        .await
+        .unwrap();
+        assert!(Arc::ptr_eq(&slot, &set.data[&address].config));
+        let _next_client = TcpStream::connect(address).await.unwrap();
+        let next = tokio::time::timeout(std::time::Duration::from_secs(2), accepted.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(original.http_auth, Some(first));
+        assert_eq!(next.http_auth, Some(second));
+        set.reconcile(vec![(address, "mixed")], None, vec![])
+            .await
+            .unwrap();
+        assert!(slot.lock().unwrap().http_auth.is_none());
+        set.stop_accepting().await;
     }
 
     #[tokio::test]

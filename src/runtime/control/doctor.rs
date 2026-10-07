@@ -1997,7 +1997,7 @@ mod tests {
         for value in [
             "127.0.0.1:18080,",
             "127.0.0.1:18080,proxy.example.test:18081",
-            "mock-secret@127.0.0.1:18080",
+            "mock-secret@proxy.example.test:18080",
         ] {
             let profile = crate::profile::parse_str(
                 &format!("[General]\nhttp-listen={value}\n"),

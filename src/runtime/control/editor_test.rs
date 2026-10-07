@@ -1347,6 +1347,49 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn http_listener_credentials_are_hot_applied_and_guard_activation_plans() {
+        let fixture = Fixture::new();
+        std::fs::write(
+            &fixture.active,
+            "[General]\nhttp-listen=mock-original@127.0.0.1:0\n[Rule]\nFINAL,DIRECT\n",
+        )
+        .unwrap();
+        let plane = fixture.plane().await;
+        let current = plane.state.load_full();
+        std::fs::write(
+            &fixture.active,
+            "[General]\nhttp-listen=mock-candidate@127.0.0.1:0\n[Rule]\nFINAL,DIRECT\n",
+        )
+        .unwrap();
+        let candidate = fixture.snapshot(8).await;
+        let config = &plane.transparent.reload_config;
+        let plan = super::super::reload::SnapshotActivationPlan::new(&current, &candidate, config)
+            .unwrap();
+        assert!(
+            plan.reload
+                .hot_applied
+                .iter()
+                .any(|change| change.field == "listeners.http_authentication")
+        );
+        assert!(plan.reload.restart_required.is_empty());
+        let changes = serde_json::to_string(&plan.reload.hot_applied).unwrap();
+        assert!(!changes.contains("mock-original"));
+        assert!(!changes.contains("mock-candidate"));
+        let startup = config.startup.lock().unwrap().clone();
+        config.startup.lock().unwrap().http_listener_auth[0].1 = blake3::hash(b"mock-other");
+        let observed =
+            super::super::reload::SnapshotActivationPlan::new(&current, &candidate, config)
+                .unwrap();
+        assert_eq!(
+            changes,
+            serde_json::to_string(&observed.reload.hot_applied).unwrap()
+        );
+        assert!(plan.verify(&current, &candidate, config).is_err());
+        *config.startup.lock().unwrap() = startup;
+        plan.verify(&current, &candidate, config).unwrap();
+    }
+
+    #[tokio::test]
     async fn reload_rejects_changed_activation_plan_and_restores_candidate_listeners() {
         let fixture = Fixture::new();
         std::fs::write(

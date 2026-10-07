@@ -290,7 +290,7 @@ fn effective_listeners(
         .map(|(address, kind)| EffectiveListener {
             kind: kind.into(),
             address: address.to_string(),
-            authentication: listener_authentication(kind, plan, shared_auth).into(),
+            authentication: listener_authentication(kind, address, plan, shared_auth).into(),
         })
         .collect();
     if let Some(port) = plan.api_port {
@@ -332,7 +332,12 @@ fn effective_listeners(
     Ok(listeners)
 }
 
-fn listener_authentication(kind: &str, plan: &ListenPlan, shared_auth: bool) -> &'static str {
+fn listener_authentication(
+    kind: &str,
+    address: std::net::SocketAddr,
+    plan: &ListenPlan,
+    shared_auth: bool,
+) -> &'static str {
     if shared_auth {
         return match kind {
             "mixed" => "http-basic+socks5-username-password",
@@ -341,7 +346,13 @@ fn listener_authentication(kind: &str, plan: &ListenPlan, shared_auth: bool) -> 
             _ => "none",
         };
     }
-    if kind == "wifi-http" && plan.wifi_http_auth.is_some() {
+    if (kind == "wifi-http" && plan.wifi_http_auth.is_some())
+        || (kind == "http"
+            && plan
+                .http_credentials()
+                .iter()
+                .any(|(authenticated, _)| *authenticated == address))
+    {
         "basic"
     } else {
         "none"
@@ -1022,6 +1033,26 @@ mod tests {
     use super::*;
     use crate::profile::{ParseOptions, parse_file};
     use std::path::PathBuf;
+
+    #[test]
+    fn effective_http_listener_authentication_is_per_address_and_redacted() {
+        let profile = crate::profile::parse_str("[General]\nhttp-listen=mock-secret@127.0.0.1:18080,127.0.0.1:18081\n[Rule]\nFINAL,DIRECT\n", &ParseOptions::default()).unwrap();
+        let plan = ListenPlan::from_profile_and_overrides(&profile, None, None, None, None, None);
+        let listeners = effective_listeners(&plan, &profile, false, None).unwrap();
+        assert_eq!(listeners[0].authentication, "basic");
+        assert_eq!(listeners[1].authentication, "none");
+        assert!(
+            !serde_json::to_string(&listeners)
+                .unwrap()
+                .contains("mock-secret")
+        );
+        let shared = effective_listeners(&plan, &profile, true, None).unwrap();
+        assert!(
+            shared
+                .iter()
+                .all(|listener| listener.authentication == "basic")
+        );
+    }
 
     #[test]
     fn effective_config_respects_default_mixed_suppression() {

@@ -346,6 +346,8 @@ MASQUE 节点编辑提供可选用户名 / 密码和 TLS 字段，端口跳跃�
 
 私有 FFI 编辑接口 `proxy_listen_entries {protocol,value}` 和 `serialize_proxy_listen_entries {protocol,baseline,addresses}` 使用 `HTTP` / `SOCKS5` 协议名，复用监听地址校验。列表保留地址原文、顺序、重复项和省略端口的写法；列表未修改时返回完整 baseline 原文。每行只接受一个地址，错误不包含地址或凭据。空列表表示移除该声明，不表示禁用默认 mixed listener；接口不解析别名的有效覆盖关系、不发布配置或启动监听器，也不支持每监听器 HTTP 密码前缀。
 
+`general_service_preview` 现将 HTTP 每监听认证计入该地址的访问保护；不会因此保护同列表里的其他未认证地址，也不会保护同 socket 上优先生效的 mixed listener。其余公开监听仍按原有共享认证 / LAN 限制规则校验。预览仍无法得知进程启动时的共享认证。
+
 同一行中的键具有相同状态。未出现在下表、但被当前 schema 接受的键，不应被推断为已支持。
 
 <!-- capability-inventory:general:start -->
@@ -354,7 +356,7 @@ MASQUE 节点编辑提供可选用户名 / 密码和 TLS 字段，端口跳跃�
 | ✅ 生效 | `mixed-port` | mixed HTTP + SOCKS5 监听端口 |
 | ✅ 生效 | `port`, `http-port`, `http-listen-port` | HTTP 单端口别名；保留既有声明顺序优先级 |
 | ✅ 生效 | `interface`, `socks-interface` | 独立 HTTP / SOCKS 旧端口地址；IPv4 / IPv6 literal，启动 host 覆盖优先；编辑草稿支持独立无条件配对的迁移，复杂声明保持原文 |
-| ✅ 生效 | `http-listen` | 逗号分隔的独立 HTTP 地址列表；IPv4 / IPv6 literal，省略端口使用 6152，兼容裸端口；密码前缀明确拒绝，使用共享 proxy-auth |
+| ✅ 生效 | `http-listen` | 逗号分隔的独立 HTTP 地址列表；IPv4 / IPv6 literal，省略端口使用 6152，兼容裸端口；可用完整 `credential@` 前缀配置每监听 Basic 认证，显式共享 `--proxy-auth` 优先。凭据更新可热应用，诊断只展示认证状态；纯地址编辑接口仍不支持凭据 |
 | ✅ 生效 | `socks-port`, `socks5-port`, `socks-listen-port` | SOCKS5 单端口别名；保留既有声明顺序优先级 |
 | ✅ 生效 | `socks5-listen` | 逗号分隔的独立 SOCKS5 地址列表；IPv4 / IPv6 literal，省略端口使用 6153，兼容裸端口；认证仍走共享 proxy-auth，不接受密码前缀 |
 | ✅ 生效 | `loglevel` | 进程启动时设置日志级别；热重载不重建日志 filter |

@@ -7,6 +7,7 @@ use std::str::FromStr;
 pub struct ProxyAuth {
     username: String,
     password: String,
+    http_only: bool,
 }
 
 impl ProxyAuth {
@@ -14,6 +15,7 @@ impl ProxyAuth {
         Self {
             username: username.into(),
             password: password.into(),
+            http_only: false,
         }
     }
 
@@ -22,8 +24,27 @@ impl ProxyAuth {
     }
 
     pub(crate) fn verify_bytes(&self, username: &[u8], password: &[u8]) -> bool {
-        constant_time_eq(self.username.as_bytes(), username)
+        !self.http_only
+            & constant_time_eq(self.username.as_bytes(), username)
             & constant_time_eq(self.password.as_bytes(), password)
+    }
+
+    pub(crate) fn for_http_listener(credential: String) -> Self {
+        Self {
+            username: String::new(),
+            password: credential,
+            http_only: true,
+        }
+    }
+
+    pub(crate) fn verify_http(&self, credential: &str) -> bool {
+        if self.http_only {
+            constant_time_eq(self.password.as_bytes(), credential.as_bytes())
+        } else {
+            credential
+                .split_once(':')
+                .is_some_and(|(username, password)| self.verify(username, password))
+        }
     }
 }
 
@@ -101,5 +122,20 @@ mod tests {
             debug,
             "ProxyAuth { username: \"<redacted>\", password: \"<redacted>\" }"
         );
+    }
+
+    #[test]
+    fn http_listener_verifies_the_full_prefix_without_enabling_socks() {
+        for credential in ["mock-secret", "mock-user:mock-pass:with-colon"] {
+            let auth = ProxyAuth::for_http_listener(credential.to_string());
+            assert!(auth.verify_http(credential));
+            assert!(!auth.verify_http(&credential.to_uppercase()));
+            assert!(!auth.verify_http("mock-other"));
+            assert!(!auth.verify("", credential));
+            assert!(!format!("{auth:?}").contains(credential));
+        }
+        let shared = ProxyAuth::new("mock-user", "mock-pass");
+        assert!(shared.verify_http("mock-user:mock-pass"));
+        assert!(!shared.verify_http("mock-pass"));
     }
 }

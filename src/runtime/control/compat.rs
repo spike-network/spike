@@ -1087,7 +1087,11 @@ fn general_key_classification(name: &str) -> Classification {
             CapabilityStatus::Active,
             "sets the IP literal for the corresponding legacy HTTP or SOCKS proxy port; startup host overrides still apply",
         ),
-        "http-listen" | "socks5-listen" => classified(
+        "http-listen" => classified(
+            CapabilityStatus::Active,
+            "configures HTTP IP listeners with optional per-listener Basic credentials; explicit shared proxy authentication takes precedence",
+        ),
+        "socks5-listen" => classified(
             CapabilityStatus::Active,
             "configures a protocol-specific comma-separated IP listener list; per-listener credentials are unsupported, use shared proxy authentication",
         ),

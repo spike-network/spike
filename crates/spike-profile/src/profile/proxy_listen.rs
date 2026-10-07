@@ -17,6 +17,32 @@ impl ProxyListenProtocol {
     }
 }
 
+/// Runtime-only listener data; credentials must not enter diagnostic output.
+#[derive(Clone)]
+pub struct HttpProxyListenEntry {
+    pub address: SocketAddr,
+    pub credential: Option<String>,
+}
+
+pub fn parse_http_proxy_listeners(value: &str) -> Result<Vec<HttpProxyListenEntry>, &'static str> {
+    value
+        .split(',')
+        .map(|item| {
+            let item = item.trim();
+            let (credential, address) = match item.split_once('@') {
+                Some(("", _)) => return Err("HTTP listener credentials must be non-empty"),
+                Some((credential, address)) => (Some(credential.to_string()), address),
+                None => (None, item),
+            };
+            let address = parse_proxy_listen_addresses(address, 6152)?[0];
+            Ok(HttpProxyListenEntry {
+                address,
+                credential,
+            })
+        })
+        .collect()
+}
+
 /// Physical editor entries, not effective listeners or normalized addresses.
 pub fn proxy_listen_entries(
     protocol: ProxyListenProtocol,
@@ -89,6 +115,47 @@ pub fn parse_proxy_listen_addresses(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn http_listener_credentials_are_complete_and_address_editor_stays_address_only() {
+        let entries = parse_http_proxy_listeners(
+            " mock-user:mock-pass@127.0.0.1:18080, mock-secret@[::1], 18081 ",
+        )
+        .unwrap();
+        assert_eq!(
+            entries
+                .iter()
+                .map(|entry| entry.address)
+                .collect::<Vec<_>>(),
+            [
+                "127.0.0.1:18080".parse().unwrap(),
+                "[::1]:6152".parse().unwrap(),
+                "127.0.0.1:18081".parse().unwrap()
+            ]
+        );
+        assert_eq!(
+            entries
+                .iter()
+                .map(|entry| entry.credential.as_deref())
+                .collect::<Vec<_>>(),
+            [Some("mock-user:mock-pass"), Some("mock-secret"), None]
+        );
+        for value in [
+            "@127.0.0.1",
+            "mock-secret@proxy.example.test",
+            "mock-secret@127.0.0.1,",
+            "mock-secret@@127.0.0.1",
+            "mock-secret@",
+        ] {
+            assert!(
+                !parse_http_proxy_listeners(value)
+                    .err()
+                    .unwrap()
+                    .contains("mock-secret")
+            );
+        }
+        assert!(proxy_listen_entries(ProxyListenProtocol::Http, "mock-secret@127.0.0.1").is_err());
+    }
 
     #[test]
     fn editor_preserves_unchanged_spelling_spacing_order_and_duplicates() {

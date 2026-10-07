@@ -281,7 +281,7 @@ mod tests {
             assert!(result.notices.is_empty());
         }
         for declarations in [
-            "http-listen=mock-secret@127.0.0.1:18080",
+            "http-listen=mock-secret@proxy.example.test:18080",
             "socks5-listen=invalid",
             "proxy-restricted-to-lan=invalid",
             "http-port=invalid",

@@ -177,6 +177,13 @@ fn reload_changes_with_startup(
     let candidate_startup = config.candidate_startup(&candidate.profile)?;
     push_startup_change(
         &mut hot_applied,
+        "listeners.http_authentication",
+        &startup.http_listener_auth,
+        &candidate_startup.http_listener_auth,
+        |value| format!("{} configured", value.len()),
+    );
+    push_startup_change(
+        &mut hot_applied,
         "listeners.data",
         &startup.data_listeners,
         &candidate_startup.data_listeners,

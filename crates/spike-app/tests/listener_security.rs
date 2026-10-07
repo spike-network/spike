@@ -1,7 +1,7 @@
 //! Startup contract for fail-closed public listeners.
 
 use std::fs;
-use std::io::Read;
+use std::io::{Read, Write};
 use std::net::{Ipv4Addr, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
@@ -165,4 +165,83 @@ fn password_allows_public_tcp_control_api() {
     command.args(["--mixed-port", &data_port.to_string()]);
     let mut runtime = RunningSpike::spawn(&mut command);
     runtime.wait_for_tcp(api_port);
+}
+
+#[test]
+fn independent_http_credentials_guard_connect_and_shared_auth_takes_precedence() {
+    use base64::Engine as _;
+    let root = TempRoot::new("http-auth");
+    let first = reserve_port();
+    let second = reserve_port();
+    let target = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+    let target_address = target.local_addr().unwrap();
+    let profile = root.profile(&format!(
+        "http-listen=mock-user:mock-first@0.0.0.0:{first},mock-second@127.0.0.1:{second}\n"
+    ));
+    let connect = |port, credential: Option<&str>| {
+        let mut socket = TcpStream::connect((Ipv4Addr::LOCALHOST, port)).unwrap();
+        socket
+            .set_read_timeout(Some(Duration::from_secs(3)))
+            .unwrap();
+        let auth = credential
+            .map(|credential| {
+                format!(
+                    "Proxy-Authorization: Basic {}\r\n",
+                    base64::engine::general_purpose::STANDARD.encode(credential)
+                )
+            })
+            .unwrap_or_default();
+        write!(
+            socket,
+            "CONNECT {target_address} HTTP/1.1\r\nHost: {target_address}\r\n{auth}\r\n"
+        )
+        .unwrap();
+        let mut header = Vec::new();
+        while !header.ends_with(b"\r\n\r\n") {
+            let mut byte = [0];
+            socket.read_exact(&mut byte).unwrap();
+            header.push(byte[0]);
+            assert!(header.len() < 8192);
+        }
+        (String::from_utf8(header).unwrap(), socket)
+    };
+    let mut runtime = RunningSpike::spawn(&mut root.command(&profile));
+    runtime.wait_for_tcp(first);
+    runtime.wait_for_tcp(second);
+    for (port, credential) in [
+        (first, None),
+        (first, Some("mock-second")),
+        (second, Some("mock-user:mock-first")),
+    ] {
+        assert!(connect(port, credential).0.contains("407"));
+    }
+    for (port, credential) in [(first, "mock-user:mock-first"), (second, "mock-second")] {
+        let (response, mut client) = connect(port, Some(credential));
+        assert!(response.contains("200"), "{response}");
+        let (mut upstream, _) = target.accept().unwrap();
+        upstream
+            .set_read_timeout(Some(Duration::from_secs(3)))
+            .unwrap();
+        client.write_all(b"mock-payload").unwrap();
+        let mut payload = [0; 12];
+        upstream.read_exact(&mut payload).unwrap();
+        assert_eq!(&payload, b"mock-payload");
+    }
+    drop(runtime);
+    let mut command = root.command(&profile);
+    command.args(["--proxy-auth", "mock-shared:mock-pass"]);
+    let mut runtime = RunningSpike::spawn(&mut command);
+    runtime.wait_for_tcp(first);
+    for port in [first, second] {
+        assert!(
+            connect(port, Some("mock-user:mock-first"))
+                .0
+                .contains("407")
+        );
+        assert!(
+            connect(port, Some("mock-shared:mock-pass"))
+                .0
+                .contains("200")
+        );
+    }
 }
