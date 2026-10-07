@@ -801,6 +801,9 @@ async fn load_snapshot_inner(
     router
         .validate_script_references(&scripts)
         .context("validate routing script references")?;
+    dns.config()
+        .validate_script_references(&scripts)
+        .context("validate DNS script references")?;
     let scripts = if options.editor_source_directories.is_some() {
         scripts.fork_for_editor()
     } else {
@@ -1051,6 +1054,57 @@ mod tests {
     impl Drop for EditorFixture {
         fn drop(&mut self) {
             std::fs::remove_dir_all(&self.0).unwrap();
+        }
+    }
+
+    #[cfg(all(unix, feature = "scripting"))]
+    #[tokio::test]
+    async fn snapshot_validates_expanded_host_script_references() {
+        let fixture = EditorFixture::new();
+        let source = fixture.source();
+        let path = fixture.0.join("Owner.conf");
+        std::fs::write(
+            fixture.0.join("dns.js"),
+            "$done({addresses:['203.0.113.1']});\n",
+        )
+        .unwrap();
+        std::fs::write(fixture.0.join("domains.list"), "probe.example.test\n").unwrap();
+        std::fs::write(fixture.0.join("rules.list"), "DOMAIN,probe.example.test\n").unwrap();
+        let security = ListenerSecurityConfig::new(Default::default(), false);
+        let metrics = Arc::new(crate::runtime::stats::RuntimeMetrics::default());
+        let stores = RuntimeStores::open_for_editor(&path, &source.state_dir).await;
+        let mut options = editor_options(&source, &security, &metrics);
+        options.editor_source_directories = None;
+        for host in [
+            "*.example.test",
+            "DOMAIN-SET,domains.list",
+            "RULE-SET,rules.list",
+        ] {
+            let text = format!(
+                "[Script]\nResolver = type=dns,script-path=dns.js\n[Host]\n{host} = script:resolver\n[Rule]\nFINAL,DIRECT\n"
+            );
+            std::fs::write(&path, &text).unwrap();
+            let baseline = build_editor_fixture(&path, &stores, &source, options)
+                .await
+                .unwrap();
+            for invalid in [
+                text.replace("script:resolver", "script:Missing"),
+                text.replace("type=dns", "type=rule"),
+            ] {
+                std::fs::write(&path, invalid).unwrap();
+                let error = build_editor_fixture(&path, &stores, &source, options)
+                    .await
+                    .err()
+                    .expect("unknown or wrong-type host script must reject the candidate");
+                assert!(format!("{error:#}").contains("validate DNS script references"));
+                assert!(!format!("{error:#}").contains("Missing"));
+                assert!(!format!("{error:#}").contains("Resolver"));
+            }
+            assert_eq!(baseline.revision, 1);
+            assert_eq!(
+                baseline.scripts.find("Resolver").unwrap().kind,
+                crate::runtime::script::ScriptKind::Dns
+            );
         }
     }
 

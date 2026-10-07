@@ -189,6 +189,24 @@ impl DnsConfig {
         Ok(self)
     }
 
+    pub(crate) fn validate_script_references(
+        &self,
+        scripts: &crate::runtime::script::ScriptRuntime,
+    ) -> Result<()> {
+        for (index, mapping) in self.host_mappings.iter().enumerate() {
+            if let HostMappingAction::Script(name) = &mapping.action {
+                anyhow::ensure!(
+                    scripts.find(name).is_some_and(|script| {
+                        script.kind == crate::runtime::script::ScriptKind::Dns
+                    }),
+                    "host mapping {} references an unavailable DNS script",
+                    index + 1
+                );
+            }
+        }
+        Ok(())
+    }
+
     pub fn enhanced_mode(&self) -> &'static str {
         if self.hijack_rules.is_empty() {
             "disabled"
