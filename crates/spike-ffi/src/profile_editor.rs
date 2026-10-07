@@ -5580,6 +5580,8 @@ mod tests {
 
     #[test]
     fn general_listener_migration_is_a_source_only_roundtrip() {
+        let result = request(&json!({"command":"migrate_general_proxy_listeners", "source":"[General]\nhttp-port=18080 # keep\n", "mixed_port_override":18081}).to_string()).unwrap();
+        assert_eq!(result["source"], "[General]\n# keep\nhttp-listen = 18080\n");
         let source = "[General]\ninterface=127.0.0.1\nport=18080\n";
         let result = request(
             &json!({"command":"migrate_general_proxy_listeners", "source":source}).to_string(),

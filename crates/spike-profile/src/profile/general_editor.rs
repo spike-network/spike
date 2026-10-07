@@ -443,7 +443,7 @@ pub fn update_general_profile_values(
     update_values(source, changes, EditableSection::General)
 }
 
-/// Normalize independent, unconditional legacy listener pairs in an editor draft.
+/// Normalize independent, unconditional numeric legacy listeners in an editor draft.
 /// Complex declarations remain physical source edits, not inferred flat settings.
 pub fn migrate_general_proxy_listeners(source: &str) -> Result<String, String> {
     let profile = parse_str(
@@ -475,25 +475,22 @@ pub fn migrate_general_proxy_listeners(source: &str) -> Result<String, String> {
         return Ok(source.to_string());
     }
     let mut changes = Vec::new();
-    for (interface, port, canonical, conflicts) in [
+    for (interface, port_keys, canonical) in [
         (
             "interface",
-            "port",
+            &["port", "http-port", "http-listen-port"][..],
             "http-listen",
-            &["http-listen", "http-port", "http-listen-port"][..],
         ),
         (
             "socks-interface",
-            "socks-port",
+            &["socks-port", "socks5-port", "socks-listen-port"][..],
             "socks5-listen",
-            &["socks5-listen", "socks5-port", "socks-listen-port"][..],
         ),
     ] {
-        if entries.iter().any(|entry| {
-            conflicts
-                .iter()
-                .any(|key| entry.key.eq_ignore_ascii_case(key))
-        }) {
+        if entries
+            .iter()
+            .any(|entry| entry.key.eq_ignore_ascii_case(canonical))
+        {
             continue;
         }
         let addresses: Vec<_> = entries
@@ -502,39 +499,53 @@ pub fn migrate_general_proxy_listeners(source: &str) -> Result<String, String> {
             .collect();
         let ports: Vec<_> = entries
             .iter()
-            .filter(|entry| entry.key.eq_ignore_ascii_case(port))
+            .filter(|entry| {
+                port_keys
+                    .iter()
+                    .any(|key| entry.key.eq_ignore_ascii_case(key))
+            })
             .collect();
-        let ([address], [port_entry]) = (addresses.as_slice(), ports.as_slice()) else {
+        let [port_entry] = ports.as_slice() else {
             continue;
         };
-        if address.requirement.is_some() || port_entry.requirement.is_some() {
-            continue;
-        }
-        if check_general_value(
-            lookup_general_key(interface).expect("registered interface"),
-            &address.value,
-        )
-        .is_some()
-        {
+        if addresses.len() > 1 || port_entry.requirement.is_some() {
             continue;
         }
         let Ok(port_number) = port_entry.value.trim().parse::<u16>() else {
             continue;
         };
-        let value = address.value.trim();
-        let literal = value
-            .strip_prefix('[')
-            .and_then(|value| value.strip_suffix(']'))
-            .unwrap_or(value);
-        let ip = literal
-            .parse::<std::net::IpAddr>()
-            .map_err(|_| "invalid proxy interface")?;
+        let value = if let Some(address) = addresses.first() {
+            if address.requirement.is_some()
+                || check_general_value(
+                    lookup_general_key(interface).expect("registered interface"),
+                    &address.value,
+                )
+                .is_some()
+            {
+                continue;
+            }
+            let value = address.value.trim();
+            let literal = value
+                .strip_prefix('[')
+                .and_then(|value| value.strip_suffix(']'))
+                .unwrap_or(value);
+            let ip = literal
+                .parse::<std::net::IpAddr>()
+                .map_err(|_| "invalid proxy interface")?;
+            std::net::SocketAddr::new(ip, port_number).to_string()
+        } else {
+            port_number.to_string()
+        };
         changes.push(GeneralValueChange {
             key: canonical.to_string(),
             expected_value: String::new(),
-            value: Some(std::net::SocketAddr::new(ip, port_number).to_string()),
+            value: Some(value),
         });
-        for entry in [*address, *port_entry] {
+        for entry in addresses
+            .iter()
+            .copied()
+            .chain(std::iter::once(*port_entry))
+        {
             changes.push(GeneralValueChange {
                 key: entry.key.clone(),
                 expected_value: entry.value.clone(),
@@ -776,10 +787,53 @@ mod tests {
     }
 
     #[test]
+    fn legacy_numeric_aliases_migrate_with_or_without_an_interface() {
+        for (interface, canonical, aliases) in [
+            (
+                "interface",
+                "http-listen",
+                ["port", "http-port", "http-listen-port"],
+            ),
+            (
+                "socks-interface",
+                "socks5-listen",
+                ["socks-port", "socks5-port", "socks-listen-port"],
+            ),
+        ] {
+            for alias in aliases {
+                for address in [None, Some("127.0.0.2"), Some("[::1]")] {
+                    let binding = address
+                        .map(|ip| format!("{interface}={ip}\r\n"))
+                        .unwrap_or_default();
+                    let source = format!(
+                        "[General]\r\n{binding}{alias}=18080 # keep\r\n[Rule]\r\nFINAL,DIRECT"
+                    );
+                    let migrated = migrate_general_proxy_listeners(&source).unwrap();
+                    let entries = general_profile_entries(&migrated).unwrap();
+                    assert_eq!(entries.len(), 1);
+                    assert_eq!(entries[0].key, canonical);
+                    assert_eq!(
+                        entries[0].value,
+                        address
+                            .map(|ip| format!("{ip}:18080"))
+                            .unwrap_or("18080".into())
+                    );
+                    assert!(migrated.contains("# keep\r\n"));
+                    assert!(migrated.ends_with("[Rule]\r\nFINAL,DIRECT"));
+                    assert!(!migrated.replace("\r\n", "").contains('\n'));
+                    assert_eq!(
+                        migrate_general_proxy_listeners(&migrated).unwrap(),
+                        migrated
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
     fn legacy_listener_migration_leaves_ambiguous_and_incomplete_sources_unchanged() {
         for declarations in [
             "interface=127.0.0.1\n",
-            "port=18080\n",
             "interface=127.0.0.1\nport=18080\nmixed-port=18082\n",
             "interface=127.0.0.1\nport=18080\nhttp-port=18081\n",
             "interface=127.0.0.1\nport=18080\nhttp-listen=127.0.0.2:18081\n",
@@ -787,6 +841,10 @@ mod tests {
             "interface=127.0.0.1\nport=18080\nPORT=18081\n",
             "interface=invalid\nport=18080\n",
             "interface=127.0.0.1\nport=65536\n",
+            "http-port=127.0.0.1:18080\n",
+            "http-listen-port=18080 #!MACOS-ONLY\n",
+            "socks5-port=18080\nsocks-listen-port=18081\n",
+            "socks-interface=[::1]\nSOCKS-INTERFACE=[::]\nsocks5-port=18080\n",
             "interface=127.0.0.1\nport=18080\n#!include Other.conf\n",
             "interface=127.0.0.1\nport=18080\n[General]\ndns-server=system\n",
         ] {

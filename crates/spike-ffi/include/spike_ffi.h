@@ -197,6 +197,9 @@ char *spike_tun_prepare(const char *config_json);
  * update_general_values {source,changes:[{key,expected_value,value}]} updates physical
  * lines; null value removes a declaration while retaining its inline comment.
  * general_schema {} returns typed fields and declared capability status/reason.
+ * migrate_general_proxy_listeners {source,mixed_port_override?} returns {source};
+ * normalizes unambiguous numeric legacy ports with optional interfaces into
+ * canonical draft declarations only when effective data/control bindings are unchanged.
  * general_service_preview {source} returns {state,listener_source,notices} for
  * physical General declarations, without credentials, fetching or activation.
  * public_proxy_needs_access_guard warns about public proxy declarations without

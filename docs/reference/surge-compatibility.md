@@ -94,7 +94,7 @@ spike effective -f profile.conf --select PROXY=HK
 | General `exclude-simple-hostnames` | 🟠 仅解析 | 平台不适用 | 官方语义在系统代理与 VIF 间切换；Spike 不接管桌面系统代理 |
 | General 当前 iOS/Network Extension 键 | 🟠 仅解析 | 平台不适用 | 包括 `allow-hotspot-access`、`wifi-assist`、`all-hybrid`、`compatibility-mode`、`auto-suspend`、`include-all-networks`、`include-local-networks`、`include-apns`、`include-cellular-services`、`hide-vpn-icon` |
 | General 当前 macOS 系统集成键 | 🟠 仅解析 | 平台不适用 | 包括 `set-system-socks-proxy`、`subnet-exp-wifi-always-match`；Linux 使用显式 listener、route/netlink 与外部系统集成 |
-| General 旧代理监听地址 | 🟢 生效 | 当前范围 | `interface` 与 `socks-interface` 接受 IPv4 / IPv6 literal，分别设置已有 HTTP / SOCKS 端口的地址，不开启额外服务或改变 mixed 地址；与规范监听声明按原文顺序覆盖首个地址，启动 host / port 覆盖仍生效。公开监听仍要求认证或 LAN 限制。私有编辑器迁移独立、无条件的地址与端口配对为 `http-listen` / `socks5-listen`，保留注释和换行；含 mixed、同协议别名 / 规范声明、重复、条件、多 General 或 General include 时不自动迁移，完整命名空间迁移尚未实现 |
+| General 旧代理监听地址 | 🟢 生效 | 当前范围 | `interface` 与 `socks-interface` 接受 IPv4 / IPv6 literal，分别设置已有 HTTP / SOCKS 端口的地址，不开启额外服务或改变 mixed 地址；与规范监听声明按原文顺序覆盖首个地址，启动 host / port 覆盖仍生效。公开监听仍要求认证或 LAN 限制。私有编辑器迁移独立、无条件的数值端口（可选接口）为 `http-listen` / `socks5-listen`，保留注释和换行；含 mixed、同协议多个端口别名 / 规范声明、重复、条件、多 General 或 General include 时不自动迁移，完整命名空间迁移尚未实现 |
 | General 旧平台键 | 🟠 仅解析 | 历史兼容 | `bypass-system`、`all-networks`、`use-default-policy-if-wifi-not-primary`、`proxy-settings-interface`、`show-primary-interface-changed-notification`、`network-framework` 仅供旧 Profile 通过解析 |
 | General `debug-cpu-usage` / `debug-memory-usage` | 🟠 仅解析 | 产品形态不适用 | 使用 metrics、结构化日志和标准 Linux profiler，不复制客户端 support mode |
 | group `no-alert` / `icon-url` | 🟠 仅解析 | 产品形态不适用 | 不驱动通知或客户端图标；`hidden` 因影响 API/UI 可见性而完整生效 |
@@ -109,7 +109,7 @@ spike effective -f profile.conf --select PROXY=HK
 | rule `notification-text` / `notification-interval` | ❌ 不支持 | 产品形态不适用 | 不复制客户端通知；匹配结果通过日志、events 与 metrics 观察 |
 | rule `always-capture=<session-name>` | 🟢 生效 | 当前范围 | 命中规则的 HTTP 请求即使在全局捕获关闭时也会写入命名会话；会话名随记录通过 Control API 返回 |
 
-编辑器迁移接受可选宿主 `mixed_port_override`，复用运行时规划比较前后数据地址和显式控制地址；不能保持地址时返回原文。此上下文用于保留宿主额外开启的 mixed 监听，不修改启动覆盖或授权配置。等价的 loopback 配对仍可迁移；私有 API 不写文件或启动服务，Mac 保存调用方仍负责来源绑定与发布。
+编辑器迁移接受可选宿主 `mixed_port_override`，复用运行时规划比较前后数据地址和显式控制地址；不能保持地址时返回原文。此上下文用于保留宿主额外开启的 mixed 监听，不修改启动覆盖或授权配置。每协议独立数值端口支持 HTTP 的 `port` / `http-port` / `http-listen-port` 与 SOCKS5 的 `socks-port` / `socks5-port` / `socks-listen-port`：有接口时配成地址，无接口时保留裸端口，避免改动 mixed 地址推导。同协议多个端口别名、规范声明、条件 / 来源歧义及配置 mixed 声明不迁移。等价的 loopback 配对仍可迁移；私有 API 不写文件或启动服务，Mac 保存调用方仍负责来源绑定与发布。
 
 除非表格明确写明，本文的“生效”承诺 Linux 上现有的显式 HTTP / SOCKS5 / mixed 入站；`run --tun` 与 `run --tproxy-port` 可把捕获的 IPv4/IPv6 TCP/UDP 接入相同规则与出站路径，并按 `hijack-dns` 截获匹配的 UDP/TCP 查询。`--tun-auto-route` 可托管分族 TUN policy route；TPROXY 支持外部 owner 的 manual 双栈模式和 Spike owner 的 managed 双栈 nft/rule/route。两种路径都用有效 UID 排除自身出站；`--gateway-interface` 与可选 `--gateway-client-cidr` 可显式开放 IPv4/IPv6 forwarded client，并在启动/reload 时按地址族检查内核 forwarding。
 

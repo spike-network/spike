@@ -377,6 +377,58 @@ pub fn preview_general_services(profile: &Profile) -> GeneralServicePreview {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn legacy_numeric_alias_migration_preserves_effective_listener_bindings() {
+        for alias in [
+            "port",
+            "http-port",
+            "http-listen-port",
+            "socks-port",
+            "socks5-port",
+            "socks-listen-port",
+        ] {
+            let protocol = if alias.starts_with("socks") {
+                "socks5-listen"
+            } else {
+                "http-listen"
+            };
+            for mixed_override in [None, Some(18081)] {
+                let source = format!("[General]\n{alias}=18080 # keep\n");
+                let migrated =
+                    migrate_general_proxy_listeners_for_editor(&source, mixed_override).unwrap();
+                assert!(migrated.contains(&format!("{protocol} = 18080")));
+                assert!(
+                    preview_general_proxy_remote_access_for_editor(&migrated, mixed_override)
+                        .unwrap()
+                        .editable
+                );
+                let before = ListenPlan::from_profile_and_startup(
+                    &parse_str(&source, &ParseOptions::default()).unwrap(),
+                    &ListenerOverrides {
+                        mixed_port: mixed_override,
+                        disable_default_mixed_listener: true,
+                        ..Default::default()
+                    },
+                );
+                let after = ListenPlan::from_profile_and_startup(
+                    &parse_str(&migrated, &ParseOptions::default()).unwrap(),
+                    &ListenerOverrides {
+                        mixed_port: mixed_override,
+                        disable_default_mixed_listener: true,
+                        ..Default::default()
+                    },
+                );
+                assert_eq!(before.data_addrs(), after.data_addrs());
+                assert_eq!(before.api_addr(), after.api_addr());
+            }
+        }
+        let source = "[General]\ninterface=127.0.0.2\nhttp-port=18080\n";
+        assert_eq!(
+            migrate_general_proxy_listeners_for_editor(source, Some(18081)).unwrap(),
+            source
+        );
+    }
     use crate::profile::{ParseOptions, parse_str};
 
     #[test]
