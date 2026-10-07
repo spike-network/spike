@@ -335,6 +335,27 @@ fn keystore_import_validates_material_and_bounds_local_files() {
     );
     assert!(import_keystore_file(path.to_str().unwrap(), "auto", Some(String::new())).is_ok());
     assert!(import_keystore_file(path.to_str().unwrap(), "p12", None).is_err());
+    let encrypted = key.encrypt(&mut rand::rng(), "mock-key-pass").unwrap();
+    let encrypted_text = encrypted
+        .to_openssh(russh::keys::ssh_key::LineEnding::LF)
+        .unwrap();
+    std::fs::write(&path, encrypted_text.as_bytes()).unwrap();
+    for kind in ["auto", "openssh-private-key"] {
+        let imported =
+            import_keystore_file(path.to_str().unwrap(), kind, Some("mock-key-pass".into()))
+                .unwrap();
+        let values = crate::profile::keystore_form_values(&imported).unwrap();
+        assert_eq!(values["type"], "openssh-private-key");
+        assert_eq!(values["password"], "mock-key-pass");
+        for password in [None, Some("mock-wrong-pass".into())] {
+            let error = import_keystore_file(path.to_str().unwrap(), kind, password)
+                .err()
+                .unwrap()
+                .to_string();
+            assert!(!error.contains("mock-") && !error.contains(path.to_str().unwrap()));
+            assert!(!error.contains(encrypted_text.as_str()));
+        }
+    }
     std::fs::write(&path, "mock-private-invalid").unwrap();
     let error = import_keystore_file(path.to_str().unwrap(), "auto", None)
         .err()

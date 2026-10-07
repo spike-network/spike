@@ -5959,8 +5959,13 @@ mod tests {
             }
         }
 
-        for (private_key, accepted) in [(false, true), (false, false), (true, false), (true, true)]
-        {
+        for (private_key, accepted, encrypted) in [
+            (false, true, false),
+            (false, false, false),
+            (true, false, false),
+            (true, true, false),
+            (true, true, true),
+        ] {
             let fixture = Fixture::new();
             let endpoint = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
             let saved_endpoint = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -5981,6 +5986,15 @@ mod tests {
                         .unwrap()
                         .as_bytes(),
                 )
+            };
+            let draft_encoded = if encrypted {
+                encode_key(
+                    &draft_key
+                        .encrypt(&mut rand::rng(), "mock-key-pass")
+                        .unwrap(),
+                )
+            } else {
+                encode_key(&draft_key)
             };
             let key_path = fixture.root.join("Keys.conf");
             let key_source = format!(
@@ -6016,13 +6030,14 @@ mod tests {
                 .read_editor_test_inputs(&fixture.edited, None, 7)
                 .await
                 .unwrap();
-            let dependencies = EditorDraftDependencies {
-                named_tunnel: None,
-                keystore: (private_key && accepted).then(|| {
-                    crate::runtime::profile_section_preview::EditorKeystoreDraft {
-                        steps: Vec::new(),
-                        expected_binding: inputs.source_binding().into(),
-                        sources: vec![
+            let dependencies =
+                EditorDraftDependencies {
+                    named_tunnel: None,
+                    keystore: (private_key && accepted).then(|| {
+                        crate::runtime::profile_section_preview::EditorKeystoreDraft {
+                            steps: Vec::new(),
+                            expected_binding: inputs.source_binding().into(),
+                            sources: vec![
                             crate::runtime::profile_section_preview::EditorKeystoreDraftSource {
                                 path: key_path.clone(),
                                 original: key_source.clone(),
@@ -6035,17 +6050,17 @@ mod tests {
                                         .into(),
                                     definition: crate::profile::parse_keystore_definition(
                                         &format!(
-                                            "type=openssh-private-key,base64={}",
-                                            encode_key(&draft_key)
+                                            "type=openssh-private-key,base64={draft_encoded}{}",
+                                            if encrypted { ",password=mock-key-pass" } else { "" }
                                         ),
                                     )
                                     .unwrap(),
                                 }],
                             },
                         ],
-                    }
-                }),
-            };
+                        }
+                    }),
+                };
             let storage = draft_storage(&fixture);
             let root = storage
                 .lease()
@@ -6115,6 +6130,7 @@ mod tests {
             assert!(!summary.contains("mock-") && !summary.contains("probe.example.test"));
             assert!(!summary.contains(&encode_key(&saved_key)));
             assert!(!summary.contains(&encode_key(&draft_key)));
+            assert!(!summary.contains(&draft_encoded));
             assert!(!root.exists());
             assert_eq!(std::fs::read_to_string(&fixture.edited).unwrap(), source);
             assert_eq!(std::fs::read_to_string(&key_path).unwrap(), key_source);

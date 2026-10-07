@@ -8,7 +8,7 @@
 
 ## 成熟度定义
 
-编辑器隔离探测的补充证据（2026-10-07）：完整 `EditorDraftTestSession::test_protocol_from_source_until` 使用未保存 SSH 端口、密码或 Keystore 私钥，与本地 russh 服务执行真实公钥 pin、认证及 `direct-tcpip` 中的两轮 HEAD；错误密码和已保存旧私钥拒绝，Keystore 草稿替换为新私钥后成功，已保存端口不收到连接，结果不回显认证材料。探测退役后服务端连接退出，私有临时目录删除，原配置、独立 Keystore 来源、活动 snapshot 身份与组运行状态不变。这是合成服务的编辑器回归，不是新的 OpenSSH reference / soak，也不证明加密私钥、其他密钥算法、Mac GUI 或 WireGuard 成功 RTT；不调整下表成熟度。
+编辑器隔离探测的补充证据（2026-10-07）：完整 `EditorDraftTestSession::test_protocol_from_source_until` 使用未保存 SSH 端口、密码或 Keystore 私钥，与本地 russh 服务执行真实公钥 pin、认证及 `direct-tcpip` 中的两轮 HEAD；错误密码和已保存旧私钥拒绝，Keystore 草稿替换为新私钥后成功，已保存端口不收到连接，结果不回显认证材料。加密 Ed25519 草稿另以 OpenSSH AES-256-CTR / bcrypt 私钥及 Keystore password 成功认证；导入回归覆盖显式 OpenSSH / 自动类型的正确密码成功、缺失和错误密码拒绝，错误不回显路径或私钥材料。探测退役后服务端连接退出，私有临时目录删除，原配置、独立 Keystore 来源、活动 snapshot 身份与组运行状态不变。这是合成服务的编辑器回归，不是新的 OpenSSH reference / soak，也不证明其他密钥算法、Mac GUI 或 WireGuard 成功 RTT；不调整下表成熟度。
 
 WireGuard 编辑器成功 RTT 的补充证据（2026-10-07）：完整测速任务使用独立命名隧道来源的未保存私钥及 peer 修改，与本地 BoringTun 对端完成密码学握手，50 ms 延迟响应被计入返回 RTT。旧 peer / HTTP 测试端口不收到探测，结果不回显密钥，任务退役后私有 runtime 目录为空，关闭任务管理器删除临时根；原配置、隧道来源、活动 snapshot 与组状态不变。这是握手 RTT 和草稿隔离证据，不是内核 WireGuard reference 互操作、实际转发、吞吐或原生 GUI 验收；不调整下表成熟度。
 
