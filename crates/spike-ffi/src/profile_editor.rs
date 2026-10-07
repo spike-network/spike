@@ -56,6 +56,17 @@ fn group_editor_primary_parameters(name: &str) -> &'static [&'static str] {
     }
 }
 
+fn group_editor_parameters(name: &str, parameters: &[&'static str]) -> Vec<&'static str> {
+    if matches!(name, "subnet" | "ssid") {
+        return vec!["default", "cellular", "hidden", "icon-url"];
+    }
+    parameters
+        .iter()
+        .chain(COMMON_GROUP_PARAMS)
+        .copied()
+        .collect()
+}
+
 #[derive(Deserialize)]
 #[serde(tag = "command", rename_all = "snake_case", deny_unknown_fields)]
 enum Request {
@@ -2888,6 +2899,7 @@ pub(super) fn request(source: &str) -> Result<Value> {
             "types": GROUP_TYPES.iter().map(|schema| json!({
                 "name": schema.name,
                 "parameters": schema.params,
+                "editor_parameters": group_editor_parameters(schema.name, schema.params),
                 "primary_parameters": group_editor_primary_parameters(schema.name),
                 "requires_member": schema.requires_member,
             })).collect::<Vec<_>>(),
@@ -6677,6 +6689,45 @@ mod tests {
                 .unwrap()
                 .contains(&json!("interval"))
         );
+    }
+
+    #[test]
+    fn group_schema_editor_fields_follow_group_type_without_restricting_serialization() {
+        let schema = request(r#"{"command":"group_schema"}"#).unwrap();
+        for entry in schema["types"].as_array().unwrap() {
+            let name = entry["name"].as_str().unwrap();
+            let parameters = entry["editor_parameters"].as_array().unwrap();
+            if matches!(name, "subnet" | "ssid") {
+                assert_eq!(
+                    entry["editor_parameters"],
+                    json!(["default", "cellular", "hidden", "icon-url"])
+                );
+            } else {
+                let expected = entry["parameters"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .chain(schema["common_parameters"].as_array().unwrap())
+                    .cloned()
+                    .collect::<Vec<_>>();
+                assert_eq!(parameters, &expected, "{name}");
+            }
+            for key in entry["primary_parameters"].as_array().unwrap() {
+                assert!(parameters.contains(key), "{name}: {key}");
+            }
+        }
+        for name in ["subnet", "ssid"] {
+            let definition = parse_group_definition(&format!(
+                "{name},default=DIRECT,SSID:Office-*=REJECT,TYPE:WIRED=DIRECT,SSID:Office-*=DIRECT,policy-path=legacy.example.test"
+            )).unwrap();
+            let serialized =
+                request(&json!({"command":"serialize_group","definition":definition}).to_string())
+                    .unwrap();
+            let reparsed =
+                request(&json!({"command":"parse_group","body":serialized["body"]}).to_string())
+                    .unwrap();
+            assert_eq!(reparsed, serde_json::to_value(definition).unwrap());
+        }
     }
 
     #[test]

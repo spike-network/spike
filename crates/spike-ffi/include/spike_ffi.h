@@ -345,6 +345,8 @@ char *spike_tun_prepare(const char *config_json);
  * Group commands: group_schema (types includes legacy aliases; creation_types
  * contains canonical choices for new groups), parse_group {body}, serialize_group {definition},
  * group_schema.parameter_defaults supplies display hints, not serialized values.
+ * types[].editor_parameters lists fields offered for new declarations by type;
+ * it does not remove existing parameters or change serialization/validation.
  * group_member_selection {definition} returns can_continue for the new-group member step;
  * this offline presence check does not resolve sources or change runtime validation.
  * group_entries {source}, update_group_entry {source,line,expected_raw_line,definition}.
