@@ -4,6 +4,8 @@
 >
 > 本文描述“配置写进去后是否会影响 Spike 运行时”，不是 Surge 官方能力清单。
 
+私有节点编辑元数据 `optional_credentials` 为 HTTP / HTTPS / HTTP/2 CONNECT / MASQUE / SOCKS5 / SOCKS5-TLS 标识可选的用户名和密码，仅供空白表单提示。它不填入凭证、不更改声明或认证校验；其他协议不从语法必填列表反向推断凭证可选性。
+
 Spike 接受 Surge 风格的 `.conf` / `.sgmodule` 语法，但“能解析”不等于“已实现”。部署前应先运行：
 
 ```bash

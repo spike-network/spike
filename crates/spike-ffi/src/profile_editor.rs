@@ -2825,6 +2825,7 @@ pub(super) fn request(source: &str) -> Result<Value> {
                 "refresh_parameters": presentation.refresh_parameters,
                 "repeatable_parameters": presentation.repeatable_parameters,
                 "default_values": presentation.default_values,
+                "optional_credentials": presentation.optional_credentials,
             })}).collect::<Vec<_>>(),
             "common_parameters": COMMON_PROXY_PARAMS,
             "credential_parameters": ["username", "password"],
@@ -6309,6 +6310,40 @@ mod tests {
                 .contains(&json!("mode"))
         );
         assert_eq!(snell["refresh_parameters"], json!(["version"]));
+    }
+
+    #[test]
+    fn proxy_editor_optional_credentials_match_schema_and_presentation() {
+        let schema = request(r#"{"command":"proxy_schema"}"#).unwrap();
+        for protocol in [
+            "http",
+            "https",
+            "h2-connect",
+            "masque",
+            "socks5",
+            "socks5-tls",
+            "ss",
+            "ssh",
+            "trojan",
+        ] {
+            let metadata = schema["types"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|entry| entry["name"] == protocol)
+                .unwrap();
+            let presentation = request(&json!({"command":"proxy_editor_presentation", "definition":{
+                "protocol":protocol.to_ascii_uppercase(), "server":null, "port":null,
+                "positional":["mock-user", "mock-pass"], "parameters":[["password", "mock-secret"]],
+            }}).to_string()).unwrap();
+            assert_eq!(
+                metadata["optional_credentials"],
+                presentation["optional_credentials"]
+            );
+            assert!(!presentation.to_string().contains("mock-secret"));
+            assert!(!presentation.to_string().contains("mock-pass"));
+            assert!(!presentation.to_string().contains("mock-user"));
+        }
     }
 
     #[test]

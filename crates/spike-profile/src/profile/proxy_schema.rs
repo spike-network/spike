@@ -299,6 +299,7 @@ pub struct ProxyEditorPresentation {
     pub advanced_editor_parameters: Option<Vec<&'static str>>,
     pub parameter_choices: BTreeMap<&'static str, &'static [&'static str]>,
     pub default_values: BTreeMap<&'static str, &'static str>,
+    pub optional_credentials: Vec<&'static str>,
     pub refresh_parameters: Vec<&'static str>,
     pub repeatable_parameters: Vec<&'static str>,
     pub effective_section_name: Option<String>,
@@ -328,6 +329,14 @@ pub fn proxy_editor_presentation(definition: &ProxyDefinition) -> Option<ProxyEd
             })
             .collect(),
         default_values: BTreeMap::new(),
+        optional_credentials: if matches!(
+            schema.name,
+            "http" | "https" | "h2-connect" | "masque" | "socks5" | "socks5-tls"
+        ) {
+            vec!["username", "password"]
+        } else {
+            Vec::new()
+        },
         refresh_parameters: Vec::new(),
         repeatable_parameters: if schema.name == "external" {
             vec!["args", "addresses"]
@@ -1653,6 +1662,31 @@ AnonymousH2 = h2-connect, 192.0.2.1, 443\n\
         assert!(vmess.contains(&"username") && !vmess.contains(&"password"));
         assert!(vmess.contains(&"tls") && vmess.contains(&"ws-headers"));
         assert!(proxy_editor_parameters("unknown-protocol").is_none());
+    }
+
+    #[test]
+    fn editor_optional_credentials_are_protocol_scoped_and_do_not_change_drafts() {
+        for schema in PROXY_TYPES {
+            let definition = ProxyDefinition {
+                protocol: schema.name.to_ascii_uppercase(),
+                server: None,
+                port: None,
+                positional: vec!["mock-user".into(), "mock-pass".into()],
+                parameters: vec![("PASSWORD".into(), String::new())],
+            };
+            let original = definition.clone();
+            let presentation = proxy_editor_presentation(&definition).unwrap();
+            let expected = if matches!(
+                schema.name,
+                "http" | "https" | "h2-connect" | "masque" | "socks5" | "socks5-tls"
+            ) {
+                vec!["username", "password"]
+            } else {
+                Vec::new()
+            };
+            assert_eq!(presentation.optional_credentials, expected);
+            assert_eq!(definition, original);
+        }
     }
 
     #[test]
