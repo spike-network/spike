@@ -1068,25 +1068,48 @@ mod tests {
             "$done({addresses:['203.0.113.1']});\n",
         )
         .unwrap();
-        std::fs::write(fixture.0.join("domains.list"), "probe.example.test\n").unwrap();
-        std::fs::write(fixture.0.join("rules.list"), "DOMAIN,probe.example.test\n").unwrap();
+        std::fs::write(
+            fixture.0.join("domains.list"),
+            "probe.example.test\nother.example.test\n",
+        )
+        .unwrap();
+        std::fs::write(
+            fixture.0.join("rules.list"),
+            "DOMAIN,probe.example.test\nDOMAIN,other.example.test\n",
+        )
+        .unwrap();
         let security = ListenerSecurityConfig::new(Default::default(), false);
         let metrics = Arc::new(crate::runtime::stats::RuntimeMetrics::default());
         let stores = RuntimeStores::open_for_editor(&path, &source.state_dir).await;
         let mut options = editor_options(&source, &security, &metrics);
         options.editor_source_directories = None;
-        for host in [
-            "*.example.test",
-            "DOMAIN-SET,domains.list",
-            "RULE-SET,rules.list",
+        for (host, action, count) in [
+            ("probe.example.test", "script:resolver", 1),
+            ("*.example.test", "script:resolver", 1),
+            ("DOMAIN-SET:domains.list", "server:127.0.0.1", 2),
+            ("RULE-SET:rules.list", "203.0.113.1", 2),
         ] {
+            assert!(crate::runtime::dns::inspect_host_mapping(host, action).is_ok());
             let text = format!(
-                "[Script]\nResolver = type=dns,script-path=dns.js\n[Host]\n{host} = script:resolver\n[Rule]\nFINAL,DIRECT\n"
+                "[Script]\nResolver = type=dns,script-path=dns.js\n[Host]\n{host} = {action}\n[Rule]\nFINAL,DIRECT\n"
             );
             std::fs::write(&path, &text).unwrap();
             let baseline = build_editor_fixture(&path, &stores, &source, options)
                 .await
                 .unwrap();
+            assert_eq!(baseline.dns.config().host_mappings.len(), count);
+            if crate::profile::host_set_reference(host).is_some() {
+                for value in ["script:resolver", "alias.example.test"] {
+                    assert!(crate::runtime::dns::inspect_host_mapping(host, value).is_err());
+                    std::fs::write(&path, text.replace(action, value)).unwrap();
+                    let error = build_editor_fixture(&path, &stores, &source, options)
+                        .await
+                        .err()
+                        .expect("unsupported Host set action must reject the candidate");
+                    assert!(format!("{error:#}").contains("load [Host] rule-set bindings"));
+                }
+                continue;
+            }
             for invalid in [
                 text.replace("script:resolver", "script:Missing"),
                 text.replace("type=dns", "type=rule"),

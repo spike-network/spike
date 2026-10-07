@@ -651,6 +651,12 @@ pub(super) enum HostMappingAction {
     Invalid,
 }
 
+impl HostMappingAction {
+    fn supports_set_binding(&self) -> bool {
+        matches!(self, Self::Addresses(_) | Self::Resolvers(_))
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) enum HostResolverEndpoint {
     Plain(SocketAddr),
@@ -819,14 +825,19 @@ fn parse_host_action(body: &str) -> HostMappingAction {
 /// Inspect an editor-supplied mapping with the runtime grammar, without DNS I/O.
 pub fn inspect_host_mapping(name: &str, value: &str) -> Result<&'static str> {
     let name = name.trim();
-    if let Some((_, reference)) = host_set_reference(name) {
+    let set_reference = host_set_reference(name);
+    if let Some((_, reference)) = set_reference {
         if reference.is_empty() {
             bail!("Host set reference must not be empty");
         }
     } else if name.is_empty() || name.len() > 253 || name.chars().any(char::is_whitespace) {
         bail!("Host pattern must be a nonempty hostname or wildcard pattern");
     }
-    match parse_host_action(value) {
+    let action = parse_host_action(value);
+    if set_reference.is_some() && !action.supports_set_binding() {
+        bail!("Host set bindings support only addresses or resolvers");
+    }
+    match action {
         HostMappingAction::Addresses(_) => Ok("addresses"),
         HostMappingAction::Alias(_) => Ok("alias"),
         HostMappingAction::Resolvers(_) => Ok("resolvers"),
@@ -898,12 +909,7 @@ fn expand_host_set_mappings_inner(
 ) -> Result<Vec<HostMapping>> {
     let mut expanded_bindings = Vec::new();
     for binding in collect_host_set_bindings(profile) {
-        if binding.reference.is_empty()
-            || !matches!(
-                binding.action,
-                HostMappingAction::Addresses(_) | HostMappingAction::Resolvers(_)
-            )
-        {
+        if binding.reference.is_empty() || !binding.action.supports_set_binding() {
             bail!("invalid [Host] {} binding", binding.set_type);
         }
         let report = expand_set_reference(
