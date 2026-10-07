@@ -43,6 +43,88 @@ pub fn parse_http_proxy_listeners(value: &str) -> Result<Vec<HttpProxyListenEntr
         .collect()
 }
 
+/// Private editor fields; credential material must not enter diagnostics.
+#[derive(Clone, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct ProxyListenerFields {
+    pub address: String,
+    pub credential: String,
+}
+
+pub fn proxy_listener_fields(
+    protocol: ProxyListenProtocol,
+    value: &str,
+) -> Result<Vec<ProxyListenerFields>, &'static str> {
+    if value.is_empty() {
+        return Ok(Vec::new());
+    }
+    match protocol {
+        ProxyListenProtocol::Http => {
+            parse_http_proxy_listeners(value)?;
+        }
+        ProxyListenProtocol::Socks5 => {
+            parse_proxy_listen_addresses(value, protocol.default_port())?;
+        }
+    }
+    Ok(value
+        .split(',')
+        .map(|item| {
+            let item = item.trim();
+            let (credential, address) = item.split_once('@').unwrap_or(("", item));
+            ProxyListenerFields {
+                address: address.to_string(),
+                credential: credential.to_string(),
+            }
+        })
+        .collect())
+}
+
+pub fn serialize_proxy_listener_fields(
+    protocol: ProxyListenProtocol,
+    baseline: &str,
+    listeners: &[ProxyListenerFields],
+) -> Result<String, &'static str> {
+    let original = proxy_listener_fields(protocol, baseline)?;
+    if listeners == original {
+        return Ok(baseline.to_string());
+    }
+    let mut entries = Vec::with_capacity(listeners.len());
+    for listener in listeners {
+        if listener.address.contains([',', '\r', '\n']) {
+            return Err("each listener must contain one address on one line");
+        }
+        parse_proxy_listen_addresses(&listener.address, protocol.default_port())?;
+        if matches!(protocol, ProxyListenProtocol::Socks5) && !listener.credential.is_empty() {
+            return Err("SOCKS5 listener credentials are not supported");
+        }
+        if listener.credential != listener.credential.trim()
+            || listener.credential.contains([',', '@', '\r', '\n'])
+        {
+            return Err("HTTP listener credentials contain an unsupported separator");
+        }
+        let address = listener.address.trim();
+        entries.push(if listener.credential.is_empty() {
+            address.to_string()
+        } else {
+            format!("{}@{address}", listener.credential)
+        });
+    }
+    let value = entries.join(", ");
+    if value.is_empty() {
+        return Ok(value);
+    }
+    let key = match protocol {
+        ProxyListenProtocol::Http => "http-listen",
+        ProxyListenProtocol::Socks5 => "socks5-listen",
+    };
+    let parsed = super::general_profile_entries(&format!("[General]\n{key} = {value}\n"))
+        .map_err(|_| "listener configuration cannot be represented on one profile line")?;
+    if parsed.len() != 1 || parsed[0].value != value || parsed[0].requirement.is_some() {
+        return Err("listener configuration cannot be represented on one profile line");
+    }
+    Ok(value)
+}
+
 /// Physical editor entries, not effective listeners or normalized addresses.
 pub fn proxy_listen_entries(
     protocol: ProxyListenProtocol,
@@ -115,6 +197,71 @@ pub fn parse_proxy_listen_addresses(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn listener_field_edits_preserve_baselines_and_keep_credentials_out_of_addresses() {
+        let baseline = " mock-user:mock-pass@[::0001]:18080 ,127.0.0.1, mock-secret@18081 ";
+        let mut fields = proxy_listener_fields(ProxyListenProtocol::Http, baseline).unwrap();
+        assert_eq!(fields[0].address, "[::0001]:18080");
+        assert_eq!(fields[0].credential, "mock-user:mock-pass");
+        assert_eq!(
+            serialize_proxy_listener_fields(ProxyListenProtocol::Http, baseline, &fields).unwrap(),
+            baseline
+        );
+        fields[0].credential = "mock-updated".into();
+        fields[1].address = " [::1]:18082 ".into();
+        let value =
+            serialize_proxy_listener_fields(ProxyListenProtocol::Http, baseline, &fields).unwrap();
+        assert_eq!(
+            value,
+            "mock-updated@[::0001]:18080, [::1]:18082, mock-secret@18081"
+        );
+        assert_eq!(
+            parse_http_proxy_listeners(&value).unwrap()[0]
+                .credential
+                .as_deref(),
+            Some("mock-updated")
+        );
+        assert_eq!(
+            serialize_proxy_listener_fields(ProxyListenProtocol::Http, baseline, &[]).unwrap(),
+            ""
+        );
+        fields[0].credential.clear();
+        let fields = &fields[..1];
+        assert_eq!(
+            serialize_proxy_listener_fields(ProxyListenProtocol::Socks5, "", fields).unwrap(),
+            "[::0001]:18080"
+        );
+    }
+
+    #[test]
+    fn listener_field_serialization_checks_protocol_and_profile_roundtrip_without_echoing_secrets()
+    {
+        for credential in [
+            "mock-secret@other",
+            "mock-secret,other",
+            "mock-secret\n",
+            " mock-secret",
+            "mock-secret # comment",
+            "mock-secret #!MACOS-ONLY",
+        ] {
+            let fields = [ProxyListenerFields {
+                address: "127.0.0.1".into(),
+                credential: credential.into(),
+            }];
+            let error = serialize_proxy_listener_fields(ProxyListenProtocol::Http, "", &fields)
+                .unwrap_err();
+            assert!(!error.contains("mock-secret"));
+        }
+        let fields = [ProxyListenerFields {
+            address: "127.0.0.1".into(),
+            credential: "mock-secret".into(),
+        }];
+        assert!(serialize_proxy_listener_fields(ProxyListenProtocol::Socks5, "", &fields).is_err());
+        assert!(
+            proxy_listener_fields(ProxyListenProtocol::Socks5, "mock-secret@127.0.0.1").is_err()
+        );
+    }
 
     #[test]
     fn http_listener_credentials_are_complete_and_address_editor_stays_address_only() {

@@ -208,6 +208,13 @@ char *spike_tun_prepare(const char *config_json);
  * one address. Empty addresses removes the declaration, not the default mixed
  * listener. Per-listener credentials are unsupported. Neither command activates
  * listeners, resolves aliases or writes files; errors do not echo field values.
+ * proxy_listener_fields {protocol,value} returns {listeners:[{address,credential}]};
+ * serialize_proxy_listener_fields {protocol,baseline,listeners} returns {value}.
+ * These private editor commands keep full HTTP credentials separate from address
+ * fields, reject SOCKS5 credentials and check the Profile roundtrip. Unchanged
+ * fields retain the exact baseline. Credentials are local editing material only:
+ * never log or expose them through public diagnostics. Neither command activates
+ * listeners or writes files; errors do not echo field values.
  * Includes, conditions, duplicates and invalid values return incomplete states;
  * this is not an effective runtime preview or authorization to publish a draft.
  * plan_profile_trash {directory,path,protected_paths} returns a local reference

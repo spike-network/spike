@@ -348,6 +348,8 @@ MASQUE 节点编辑提供可选用户名 / 密码和 TLS 字段，端口跳跃�
 
 `general_service_preview` 现将 HTTP 每监听认证计入该地址的访问保护；不会因此保护同列表里的其他未认证地址，也不会保护同 socket 上优先生效的 mixed listener。其余公开监听仍按原有共享认证 / LAN 限制规则校验。预览仍无法得知进程启动时的共享认证。
 
+私有 FFI `proxy_listener_fields {protocol,value}` 返回物理行的 `{address,credential}`，完整 HTTP 认证前缀与地址分离，不规范化地址的原始写法。`serialize_proxy_listener_fields {protocol,baseline,listeners}` 保留未修改的完整 baseline；修改后按列表顺序序列化并复核 Profile 单行往返，拒绝字段分隔符或注释改变语义。空列表移除声明，不代表关闭默认 mixed；SOCKS5 拒绝非空 credential。认证字段仅用于本地安全编辑，不得日志记录或公开到诊断。两个命令均不写文件或激活监听，不改变旧的纯地址编辑接口限制；Mac 安全表单接线和原生验收仍待完成。
+
 同一行中的键具有相同状态。未出现在下表、但被当前 schema 接受的键，不应被推断为已支持。
 
 <!-- capability-inventory:general:start -->

@@ -652,6 +652,15 @@ enum Request {
         baseline: String,
         addresses: Vec<String>,
     },
+    ProxyListenerFields {
+        protocol: spike_core::profile::ProxyListenProtocol,
+        value: String,
+    },
+    SerializeProxyListenerFields {
+        protocol: spike_core::profile::ProxyListenProtocol,
+        baseline: String,
+        listeners: Vec<spike_core::profile::ProxyListenerFields>,
+    },
     SerializeControllerAccess {
         host: String,
         port: String,
@@ -1846,6 +1855,10 @@ pub(super) fn request(source: &str) -> Result<Value> {
             spike_core::profile::proxy_listen_entries(protocol, &value).map_err(|error| anyhow!(error))?})),
         Request::SerializeProxyListenEntries { protocol, baseline, addresses } => Ok(json!({"value":
             spike_core::profile::serialize_proxy_listen_entries(protocol, &baseline, &addresses).map_err(|error| anyhow!(error))?})),
+        Request::ProxyListenerFields { protocol, value } => Ok(json!({"listeners":
+            spike_core::profile::proxy_listener_fields(protocol, &value).map_err(|error| anyhow!(error))?})),
+        Request::SerializeProxyListenerFields { protocol, baseline, listeners } => Ok(json!({"value":
+            spike_core::profile::serialize_proxy_listener_fields(protocol, &baseline, &listeners).map_err(|error| anyhow!(error))?})),
         Request::SerializeControllerAccess { host, port, password } => {
             let port = port.parse::<u16>().map_err(|_| anyhow!("controller port must be between 1 and 65535"))?;
             ensure!(port != 0, "controller port must be between 1 and 65535");
@@ -5618,6 +5631,56 @@ mod tests {
             json!({"command":"proxy_listen_entries", "protocol":"http", "value":""}),
         ] {
             assert!(request(&input.to_string()).is_err());
+        }
+    }
+
+    #[test]
+    fn proxy_listener_fields_keep_credentials_separate_and_preserve_original_tokens() {
+        let baseline = " mock-user:mock-pass@[::0001]:18080, mock-secret@18081 ";
+        let mut parsed = request(
+            &json!({"command":"proxy_listener_fields", "protocol":"HTTP", "value":baseline})
+                .to_string(),
+        )
+        .unwrap();
+        assert_eq!(
+            parsed["listeners"][0],
+            json!({"address":"[::0001]:18080", "credential":"mock-user:mock-pass"})
+        );
+        let unchanged = request(&json!({"command":"serialize_proxy_listener_fields", "protocol":"HTTP", "baseline":baseline, "listeners":parsed["listeners"]}).to_string()).unwrap();
+        assert_eq!(unchanged["value"], baseline);
+        parsed["listeners"][0]["credential"] = json!("mock-updated");
+        let updated = request(&json!({"command":"serialize_proxy_listener_fields", "protocol":"HTTP", "baseline":baseline, "listeners":parsed["listeners"]}).to_string()).unwrap();
+        assert_eq!(
+            updated["value"],
+            "mock-updated@[::0001]:18080, mock-secret@18081"
+        );
+        for protocol in ["HTTP", "SOCKS5"] {
+            assert_eq!(
+                request(
+                    &json!({"command":"proxy_listener_fields", "protocol":protocol, "value":""})
+                        .to_string()
+                )
+                .unwrap()["listeners"],
+                json!([])
+            );
+            assert_eq!(request(&json!({"command":"serialize_proxy_listener_fields", "protocol":protocol, "baseline":"127.0.0.1", "listeners":[]}).to_string()).unwrap()["value"], "");
+        }
+    }
+
+    #[test]
+    fn proxy_listener_fields_reject_invalid_and_socks_credentials_without_echoing_values() {
+        for input in [
+            json!({"command":"proxy_listener_fields", "protocol":"SOCKS5", "value":"mock-secret@127.0.0.1"}),
+            json!({"command":"serialize_proxy_listener_fields", "protocol":"SOCKS5", "baseline":"", "listeners":[{"address":"127.0.0.1", "credential":"mock-secret"}]}),
+            json!({"command":"serialize_proxy_listener_fields", "protocol":"HTTP", "baseline":"", "listeners":[{"address":"127.0.0.1", "credential":"mock-secret # comment"}]}),
+            json!({"command":"serialize_proxy_listener_fields", "protocol":"HTTP", "baseline":"", "listeners":[{"address":"127.0.0.1", "credential":"mock-secret", "unexpected":true}]}),
+        ] {
+            assert!(
+                !request(&input.to_string())
+                    .unwrap_err()
+                    .to_string()
+                    .contains("mock-secret")
+            );
         }
     }
 
