@@ -12,6 +12,9 @@ typedef struct SpikeRuntime SpikeRuntime;
 /*
  * Creates a runtime from a UTF-8 JSON configuration object. On failure, the
  * returned pointer is NULL and error_out receives an owned UTF-8 string.
+ * Optional listen overrides every data listener host. If absent, Profile
+ * addresses are preserved; unspecified proxy addresses still use loopback.
+ * The host-owned dashboard control endpoint remains loopback-only.
  * Optional disable_default_mixed_listener (default false) suppresses only the
  * automatic mixed 6152 fallback when no proxy listener is declared. Explicit
  * profile/startup and LAN listeners remain enabled; this is not a proxy-service

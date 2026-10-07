@@ -57,6 +57,8 @@ MTProto 快照构建只读取持久缓存或内置 DC 表，不预先启动后�
 
 固定 HTTP 和 SOCKS5 端口不会互相 sniff；只有 `mixed-port` 会做协议识别。`http-listen` 与 `socks5-listen` 各自接受逗号分隔的 IPv4 / IPv6 地址列表；省略端口分别使用 6152 / 6153，兼容旧裸端口写法。两个协议的地址独立，允许不同地址使用同一端口。裸端口使用 loopback，显式启动 host 覆盖列表全部地址；协议端口启动覆盖替换该协议列表，另一协议不变。列表按顺序保留，完整 socket 地址仍按 mixed、HTTP、SOCKS5 优先级去重，mixed 的既有共享 host 规则不变；LAN 回退取首项端口，无显式端口仍保留默认 mixed 6152。列表中空项、非 IP literal 或非法端口明确失败，不部分启用，也不在错误里回显值。HTTP 每监听密码前缀尚未实现，HTTP / SOCKS5 均明确拒绝此前缀；现有共享 `--proxy-auth` 可覆盖全部数据 listener，不新增认证语义。
 
+内嵌启动 JSON 的 `listen` 是可选宿主覆盖；省略时沿用 Profile 的各协议地址，不再隐式覆盖为 `127.0.0.1`，没有配置地址的代理仍默认 loopback。显式 `listen` 保留全部数据地址覆盖行为，宿主 dashboard 控制端点独立固定为 loopback。已有公开监听访问保护仍适用；以前被隐式 loopback 覆盖掩盖的未保护公开配置现在会拒绝启动，而不是静默改写地址。
+
 显式代理监听地址在 Profile reload 时事务迁移，绑定失败保留旧 listener；控制 API 与认证等启动期设置仍需重启。IPv4/IPv6 非 loopback 或 wildcard 显式 listener 必须配置 `--proxy-auth` 或 `proxy-restricted-to-lan=true`；否则 `run`、`effective` 与 `doctor` 都会拒绝该配置。安全检查覆盖每个列表成员，Wi-Fi listener 仍由独立的 LAN-only 来源检查保护。本次地址列表不提高 HTTP / SOCKS5 协议成熟度，也不证明与参考应用的编辑器、每监听认证或转发行为已全部对齐。
 
 `--proxy-auth USERNAME:PASSWORD` 同时覆盖所有数据 listener（含 Wi-Fi/LAN），但认证本身不加密明文 HTTP/SOCKS5 链路，且 CLI 参数可能出现在 shell history / 进程参数中；应配合受控主机、可信网络或外层安全隧道使用。

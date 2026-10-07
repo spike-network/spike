@@ -99,8 +99,7 @@ fn editor_authorization_view(
 #[serde(deny_unknown_fields)]
 struct EmbeddedConfig {
     profile_path: PathBuf,
-    #[serde(default = "loopback")]
-    listen: String,
+    listen: Option<String>,
     mixed_port: Option<u16>,
     #[serde(default)]
     disable_default_mixed_listener: bool,
@@ -164,7 +163,7 @@ impl EmbeddedConfig {
         }
         Ok(RunOptions {
             profile: self.profile_path,
-            listen: Some(self.listen),
+            listen: self.listen,
             mixed_port: self.mixed_port,
             disable_default_mixed_listener: self.disable_default_mixed_listener,
             http_port: self.http_port,
@@ -3098,6 +3097,26 @@ mod tests {
             serde_json::from_value(status.unwrap()).unwrap();
         assert!(status.ok);
         assert!(status.listeners.is_empty());
+    }
+
+    #[test]
+    fn embedded_listen_override_is_explicit_and_does_not_change_control_host() {
+        for host in [None, Some("127.0.0.1"), Some("::1")] {
+            let mut value = json!({
+                "profile_path":"/tmp/profile.example.test.conf",
+                "dashboard_api_port":6177,
+                "dashboard_api_token":"mock-token",
+            });
+            if let Some(host) = host {
+                value["listen"] = json!(host);
+            }
+            let options = serde_json::from_value::<EmbeddedConfig>(value)
+                .unwrap()
+                .into_options()
+                .unwrap();
+            assert_eq!(options.listen.as_deref(), host);
+            assert_eq!(options.api_listen.as_deref(), Some("127.0.0.1"));
+        }
     }
 
     #[test]
