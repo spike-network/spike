@@ -213,10 +213,11 @@ char *spike_tun_prepare(const char *config_json);
  * proxy_listener_remote_access {protocol,value} returns {state} (absent/disabled/enabled/mixed).
  * set_proxy_listener_remote_access {protocol,baseline,enabled} returns {value};
  * only changes endpoint scope, retaining credentials, family and ports; creates no listeners.
- * general_proxy_remote_access {source,mixed_port_override?} returns {state,editable}.
+ * general_proxy_remote_access {source,mixed_port_override?} returns {state,editable,startup_needs_access_guard}.
  * set_general_proxy_remote_access {source,mixed_port_override?,enabled} returns {source};
- * canonical-only source drafts are edited together; ambiguous, legacy, LAN-share,
- * absent and host-overridden listener sets require complete configuration editing.
+ * canonical source drafts and their derived mixed listener are edited together,
+ * retaining ports and binding families. Ambiguous, legacy, LAN-share and absent
+ * declarations require complete configuration editing; startup-only sets are not editable.
  * These private editor commands keep full HTTP credentials separate from address
  * fields, reject SOCKS5 credentials and check the Profile roundtrip. Unchanged
  * fields retain the exact baseline. Credentials are local editing material only:
