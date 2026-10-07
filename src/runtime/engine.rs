@@ -1196,6 +1196,7 @@ async fn run_with_shutdown_source(
         .transpose()?;
 
     if addrs.is_empty()
+        && !opts.disable_default_mixed_listener
         && tun_runtime.is_none()
         && tproxy_tcp_listeners.is_empty()
         && mtproto_listen.is_none()

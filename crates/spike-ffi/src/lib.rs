@@ -3067,6 +3067,40 @@ mod tests {
     }
 
     #[test]
+    fn embedded_runtime_can_start_without_data_listeners() {
+        let root = std::env::temp_dir().join(format!(
+            "spike-ffi-no-listeners-{}-{}",
+            std::process::id(),
+            NEXT_TEST_ROOT_ID.fetch_add(1, Ordering::Relaxed)
+        ));
+        std::fs::create_dir(&root).unwrap();
+        let profile = root.join("profile.conf");
+        std::fs::write(
+            &profile,
+            "[General]\nloglevel=warning\n[Rule]\nFINAL,DIRECT\n",
+        )
+        .unwrap();
+        let config = serde_json::from_value(json!({
+            "profile_path": profile,
+            "disable_default_mixed_listener": true,
+            "cache_dir": root.join("cache"),
+            "state_dir": root.join("state"),
+            "runtime_dir": root.join("runtime"),
+        }))
+        .unwrap();
+        let runtime = SpikeRuntime::start(config).unwrap();
+        let ready = runtime.wait_ready(Some(Duration::from_secs(10)));
+        let status = ready.and_then(|_| runtime.request(RuntimeRequest::Status));
+        runtime.control.shutdown();
+        runtime.join();
+        std::fs::remove_dir_all(root).unwrap();
+        let status: spike_core::runtime::ControlStatus =
+            serde_json::from_value(status.unwrap()).unwrap();
+        assert!(status.ok);
+        assert!(status.listeners.is_empty());
+    }
+
+    #[test]
     fn embedded_default_mixed_suppression_is_opt_in() {
         for requested in [None, Some(false), Some(true)] {
             let mut value = json!({"profile_path":"/tmp/profile.example.test.conf"});
