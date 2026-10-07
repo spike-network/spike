@@ -197,7 +197,7 @@ char *spike_tun_prepare(const char *config_json);
  * update_general_values {source,changes:[{key,expected_value,value}]} updates physical
  * lines; null value removes a declaration while retaining its inline comment.
  * general_schema {} returns typed fields and declared capability status/reason.
- * migrate_general_proxy_listeners {source,mixed_port_override?} returns {source};
+ * migrate_general_proxy_listeners {source,mixed_port_override?,startup_overrides?} returns {source};
  * normalizes unambiguous numeric legacy ports with optional interfaces into
  * canonical draft declarations only when effective data/control bindings are unchanged.
  * general_service_preview {source} returns {state,listener_source,notices} for
@@ -216,11 +216,14 @@ char *spike_tun_prepare(const char *config_json);
  * proxy_listener_remote_access {protocol,value} returns {state} (absent/disabled/enabled/mixed).
  * set_proxy_listener_remote_access {protocol,baseline,enabled} returns {value};
  * only changes endpoint scope, retaining credentials, family and ports; creates no listeners.
- * general_proxy_remote_access {source,mixed_port_override?} returns
+ * general_proxy_remote_access {source,mixed_port_override?,startup_overrides?} returns
  * {state,editable,startup_needs_access_guard,unavailable_reason}; the reason is null
  * when editable, otherwise needs_sources/needs_declarations/invalid_values/
  * no_listeners/derived_listener/legacy_declarations/lan_sharing, without source values.
- * set_general_proxy_remote_access {source,mixed_port_override?,enabled} returns {source};
+ * set_general_proxy_remote_access {source,mixed_port_override?,startup_overrides?,enabled} returns {source};
+ * startup_overrides carries optional mixed_port/http_port/socks_port/wifi_http_port/
+ * wifi_socks_port, using runtime precedence. Its mixed_port wins over the legacy
+ * mixed_port_override; overrides are never written to the physical source.
  * canonical source drafts and their derived mixed listener are edited together,
  * retaining ports and binding families. Ambiguous, legacy, LAN-share and absent
  * declarations require complete configuration editing; startup-only sets are not editable.

@@ -354,7 +354,9 @@ MASQUE 节点编辑提供可选用户名 / 密码和 TLS 字段，端口跳跃�
 
 私有编辑命令 `proxy_listener_remote_access {protocol,value}` 只描述物理 HTTP / SOCKS5 列表：无声明为 absent，全部 loopback 为 disabled，全部非 loopback 为 enabled，两种并存为 mixed。它不代表完整配置或进程的有效远程访问状态。`set_proxy_listener_remote_access {protocol,baseline,enabled}` 开启时将 loopback 转换为同族 wildcard，保留已有非 loopback；关闭时将非 loopback 转换为同族 localhost，保留已有 loopback。端口及省略端口、认证、顺序和重复项保留，不创建监听或改动访问保护；无转换时返回 baseline 原文。关闭后重新开启不恢复先前的自定义绑定地址。完整来源、别名、启动覆盖及最终发布校验仍由上层负责；Mac 总开关接线与参考 GUI 行为尚未验收。
 
-`general_proxy_remote_access {source,mixed_port_override?}` 将范围预览提升到物理 General 草稿，由运行时 ListenPlan 描述所有数据监听的 loopback / 非 loopback 状态。仅无来源 / 条件 / 重复声明歧义、无旧监听别名、无 Wi-Fi 分享且非空的 canonical 集合可编辑；允许由 canonical 地址推导的配置 mixed 端口及宿主 mixed 端口覆盖，但仅有启动监听而无 canonical 声明时不可编辑。未知来源状态为 null，不声称有效监听范围；startup_needs_access_guard 提示宿主 mixed 监听缺少访问保护，HTTP 每监听密码不会保护独立 mixed 监听。`set_general_proxy_remote_access {source,mixed_port_override?,enabled}` 使用同一准入判断，一次性生成 HTTP / SOCKS5 两类物理修改，保留注释、CRLF、键拼写及保护配置；检查最终监听保持协议、端口、地址族及应有的范围转换，拒绝监听合并或隐式重绑定。不写文件或激活监听，没有声明时不凭空创建默认端口；最终保存仍需完整配置和运行时校验。上层只读状态另行限制，其他启动覆盖 / 模块和参考 GUI 验收不由此接口证明。
+`general_proxy_remote_access {source,mixed_port_override?,startup_overrides?}` 将范围预览提升到物理 General 草稿，由运行时 ListenPlan 描述所有数据监听的 loopback / 非 loopback 状态。仅无来源 / 条件 / 重复声明歧义、无旧监听别名、无 Wi-Fi 分享且非空的 canonical 集合可编辑；允许由 canonical 地址推导的配置 mixed 端口及宿主端口覆盖，但仅有启动监听而无 canonical 声明时不可编辑。未知来源状态为 null，不声称有效监听范围；startup_needs_access_guard 提示宿主 mixed / HTTP / SOCKS 监听缺少访问保护，端口覆盖会沿用运行时规则清除物理 HTTP 列表的认证。`set_general_proxy_remote_access {source,mixed_port_override?,startup_overrides?,enabled}` 使用同一准入判断，一次性生成 HTTP / SOCKS5 两类物理修改，保留注释、CRLF、键拼写及保护配置；检查最终监听保持协议、端口、地址族及应有的范围转换，拒绝监听合并或隐式重绑定。不写文件或激活监听，没有声明时不凭空创建默认端口；最终保存仍需完整配置和运行时校验。上层只读状态另行限制，宿主 host / 认证 / 模块和参考 GUI 验收不由此接口证明。
+
+三个草稿接口（迁移、范围预览、范围转换）均接受可选 `startup_overrides`，包含 `mixed_port`、`http_port`、`socks_port`、`wifi_http_port`、`wifi_socks_port`。嵌套 `mixed_port` 优先于兼容字段 `mixed_port_override`；其余按实际运行时端口优先级规划，Wi-Fi 端口覆盖不会单独开启分享。Wi-Fi 分享保留独立访问保护，不计入普通公开监听警告，并继续禁止总开关转换。迁移核对相同上下文下的数据 / 控制地址，不等价则返回原文。覆盖值不写入物理来源，不改变安全默认；Mac 传入完整上下文和真实运行验收仍需单独核对。
 
 转换前后核对运行时去重后的端口 / 协议布局。若不同 IP 的同端口监听会合并为同一 socket，明确拒绝，要求单独编辑地址，不因总开关转换丢掉协议或认证绑定。
 

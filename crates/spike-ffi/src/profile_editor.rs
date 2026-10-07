@@ -631,6 +631,7 @@ enum Request {
     MigrateGeneralProxyListeners {
         source: String,
         mixed_port_override: Option<u16>,
+        startup_overrides: Option<spike_core::runtime::GeneralProxyListenerOverrides>,
     },
     UpdateGeneralValues {
         source: String,
@@ -643,10 +644,12 @@ enum Request {
     GeneralProxyRemoteAccess {
         source: String,
         mixed_port_override: Option<u16>,
+        startup_overrides: Option<spike_core::runtime::GeneralProxyListenerOverrides>,
     },
     SetGeneralProxyRemoteAccess {
         source: String,
         mixed_port_override: Option<u16>,
+        startup_overrides: Option<spike_core::runtime::GeneralProxyListenerOverrides>,
         enabled: bool,
     },
     ParseControllerAccess {
@@ -1851,15 +1854,23 @@ pub(super) fn request(source: &str) -> Result<Value> {
             let entries = general_profile_entries(&source).map_err(|error| anyhow!(error))?;
             Ok(json!({ "entries": entries }))
         }
-        Request::MigrateGeneralProxyListeners { source, mixed_port_override } => {
-            let source = spike_core::runtime::migrate_general_proxy_listeners_for_editor(&source, mixed_port_override)
+        Request::MigrateGeneralProxyListeners { source, mixed_port_override, startup_overrides } => {
+            let mut overrides = startup_overrides.unwrap_or_default();
+            overrides.mixed_port = overrides.mixed_port.or(mixed_port_override);
+            let source = spike_core::runtime::migrate_general_proxy_listeners_with_overrides_for_editor(&source, &overrides)
                 .map_err(|error| anyhow!(error))?;
             Ok(json!({ "source": source }))
         }
-        Request::GeneralProxyRemoteAccess { source, mixed_port_override } => Ok(serde_json::to_value(
-            spike_core::runtime::preview_general_proxy_remote_access_for_editor(&source, mixed_port_override).map_err(|error| anyhow!(error))?)?),
-        Request::SetGeneralProxyRemoteAccess { source, mixed_port_override, enabled } => Ok(json!({"source":
-            spike_core::runtime::set_general_proxy_remote_access_for_editor(&source, mixed_port_override, enabled).map_err(|error| anyhow!(error))?})),
+        Request::GeneralProxyRemoteAccess { source, mixed_port_override, startup_overrides } => {
+            let mut overrides = startup_overrides.unwrap_or_default();
+            overrides.mixed_port = overrides.mixed_port.or(mixed_port_override);
+            Ok(serde_json::to_value(spike_core::runtime::preview_general_proxy_remote_access_with_overrides_for_editor(&source, &overrides).map_err(|error| anyhow!(error))?)?)
+        },
+        Request::SetGeneralProxyRemoteAccess { source, mixed_port_override, startup_overrides, enabled } => {
+            let mut overrides = startup_overrides.unwrap_or_default();
+            overrides.mixed_port = overrides.mixed_port.or(mixed_port_override);
+            Ok(json!({"source": spike_core::runtime::set_general_proxy_remote_access_with_overrides_for_editor(&source, &overrides, enabled).map_err(|error| anyhow!(error))?}))
+        },
         Request::UpdateGeneralValues { source, changes } => {
             let source =
                 update_general_profile_values(&source, &changes).map_err(|error| anyhow!(error))?;
@@ -5682,6 +5693,24 @@ mod tests {
             let error = request(&value.to_string()).unwrap_err().to_string();
             assert!(!error.contains("mock-secret"));
         }
+    }
+
+    #[test]
+    fn general_proxy_editor_accepts_complete_startup_port_context() {
+        let source = "[General]\nhttp-listen=mock-secret@0.0.0.0:18080\n";
+        assert_eq!(
+            request(&json!({"command":"general_proxy_remote_access", "source":source}).to_string())
+                .unwrap()["startup_needs_access_guard"],
+            false
+        );
+        let overrides = json!({"http_port":18083,"socks_port":18084});
+        assert_eq!(request(&json!({"command":"general_proxy_remote_access", "source":source,"startup_overrides":overrides}).to_string()).unwrap()["startup_needs_access_guard"], true);
+        let local = request(&json!({"command":"set_general_proxy_remote_access", "source":source,"startup_overrides":overrides,"enabled":false}).to_string()).unwrap();
+        assert_eq!(local["source"], source.replace("0.0.0.0", "127.0.0.1"));
+        assert_eq!(request(&json!({"command":"general_proxy_remote_access", "source":local["source"],"startup_overrides":overrides}).to_string()).unwrap()["startup_needs_access_guard"], false);
+        let legacy = "[General]\ninterface=127.0.0.2\nhttp-port=18080\n";
+        assert_eq!(request(&json!({"command":"migrate_general_proxy_listeners", "source":legacy,"mixed_port_override":18082,"startup_overrides":overrides}).to_string()).unwrap()["source"], legacy);
+        assert!(request(&json!({"command":"general_proxy_remote_access", "source":source,"startup_overrides":{"proxy_auth":"mock-secret"}}).to_string()).is_err());
     }
 
     #[test]

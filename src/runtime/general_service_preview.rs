@@ -5,8 +5,34 @@ use crate::profile::{
 };
 use crate::runtime::general::{ControllerAccess, GeneralSettings, parse_bool};
 use crate::runtime::listen::{ListenPlan, ListenerOverrides};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
+
+/// Host-owned proxy ports used by source-only editor planning, never modified
+/// by a physical profile edit. No credentials belong in this context.
+#[derive(Clone, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct GeneralProxyListenerOverrides {
+    pub mixed_port: Option<u16>,
+    pub http_port: Option<u16>,
+    pub socks_port: Option<u16>,
+    pub wifi_http_port: Option<u16>,
+    pub wifi_socks_port: Option<u16>,
+}
+
+impl GeneralProxyListenerOverrides {
+    fn listener_overrides(&self) -> ListenerOverrides {
+        ListenerOverrides {
+            mixed_port: self.mixed_port,
+            http_port: self.http_port,
+            socks_port: self.socks_port,
+            wifi_http_port: self.wifi_http_port,
+            wifi_socks_port: self.wifi_socks_port,
+            disable_default_mixed_listener: true,
+            ..Default::default()
+        }
+    }
+}
 
 #[derive(Debug, Serialize)]
 pub struct GeneralProxyRemoteAccess {
@@ -34,6 +60,19 @@ pub fn preview_general_proxy_remote_access_for_editor(
     source: &str,
     mixed_port_override: Option<u16>,
 ) -> Result<GeneralProxyRemoteAccess, String> {
+    preview_general_proxy_remote_access_with_overrides_for_editor(
+        source,
+        &GeneralProxyListenerOverrides {
+            mixed_port: mixed_port_override,
+            ..Default::default()
+        },
+    )
+}
+
+pub fn preview_general_proxy_remote_access_with_overrides_for_editor(
+    source: &str,
+    overrides: &GeneralProxyListenerOverrides,
+) -> Result<GeneralProxyRemoteAccess, String> {
     let profile = parse_str(
         source,
         &ParseOptions {
@@ -58,25 +97,22 @@ pub fn preview_general_proxy_remote_access_for_editor(
     if preview.unavailable_reason.is_some() {
         return Ok(preview);
     }
-    let plan = ListenPlan::from_profile_and_startup(
-        &profile,
-        &ListenerOverrides {
-            mixed_port: mixed_port_override,
-            disable_default_mixed_listener: true,
-            ..Default::default()
-        },
-    );
+    let plan = ListenPlan::from_profile_and_startup(&profile, &overrides.listener_overrides());
     plan.validate_data_addresses()
         .map_err(|_| "invalid proxy listener configuration")?;
-    preview.startup_needs_access_guard = mixed_port_override.is_some()
-        && plan
-            .security_report(
-                false,
-                GeneralSettings::from_profile(&profile).proxy_restricted_to_lan,
-            )
-            .unrestricted_public_data
-            .iter()
-            .any(|(_, kind)| *kind == "mixed");
+    preview.startup_needs_access_guard = plan
+        .security_report(
+            false,
+            GeneralSettings::from_profile(&profile).proxy_restricted_to_lan,
+        )
+        .unrestricted_public_data
+        .iter()
+        .any(|(_, kind)| match *kind {
+            "mixed" => overrides.mixed_port.is_some(),
+            "http" => overrides.http_port.is_some(),
+            "socks" => overrides.socks_port.is_some(),
+            _ => false,
+        });
     let addresses = plan.data_addrs();
     let local = addresses
         .iter()
@@ -132,7 +168,22 @@ pub fn set_general_proxy_remote_access_for_editor(
     mixed_port_override: Option<u16>,
     enabled: bool,
 ) -> Result<String, String> {
-    if !preview_general_proxy_remote_access_for_editor(source, mixed_port_override)?.editable {
+    set_general_proxy_remote_access_with_overrides_for_editor(
+        source,
+        &GeneralProxyListenerOverrides {
+            mixed_port: mixed_port_override,
+            ..Default::default()
+        },
+        enabled,
+    )
+}
+
+pub fn set_general_proxy_remote_access_with_overrides_for_editor(
+    source: &str,
+    overrides: &GeneralProxyListenerOverrides,
+    enabled: bool,
+) -> Result<String, String> {
+    if !preview_general_proxy_remote_access_with_overrides_for_editor(source, overrides)?.editable {
         return Err(
             "proxy listener scope requires complete source or startup configuration editing"
                 .to_string(),
@@ -170,14 +221,7 @@ pub fn set_general_proxy_remote_access_for_editor(
             },
         )
         .map_err(|error| error.to_string())?;
-        let plan = ListenPlan::from_profile_and_startup(
-            &profile,
-            &ListenerOverrides {
-                mixed_port: mixed_port_override,
-                disable_default_mixed_listener: true,
-                ..Default::default()
-            },
-        );
+        let plan = ListenPlan::from_profile_and_startup(&profile, &overrides.listener_overrides());
         Ok(plan.data_addrs())
     };
     let before = layout(source)?;
@@ -207,6 +251,19 @@ pub fn migrate_general_proxy_listeners_for_editor(
     source: &str,
     mixed_port_override: Option<u16>,
 ) -> Result<String, String> {
+    migrate_general_proxy_listeners_with_overrides_for_editor(
+        source,
+        &GeneralProxyListenerOverrides {
+            mixed_port: mixed_port_override,
+            ..Default::default()
+        },
+    )
+}
+
+pub fn migrate_general_proxy_listeners_with_overrides_for_editor(
+    source: &str,
+    overrides: &GeneralProxyListenerOverrides,
+) -> Result<String, String> {
     let candidate = crate::profile::migrate_general_proxy_listeners(source)?;
     if candidate == source {
         return Ok(candidate);
@@ -217,11 +274,7 @@ pub fn migrate_general_proxy_listeners_for_editor(
     };
     let original = parse_str(source, &options).map_err(|error| error.to_string())?;
     let updated = parse_str(&candidate, &options).map_err(|error| error.to_string())?;
-    let overrides = ListenerOverrides {
-        mixed_port: mixed_port_override,
-        disable_default_mixed_listener: true,
-        ..Default::default()
-    };
+    let overrides = overrides.listener_overrides();
     let before = ListenPlan::from_profile_and_startup(&original, &overrides);
     let after = ListenPlan::from_profile_and_startup(&updated, &overrides);
     if before.data_addrs() != after.data_addrs() || before.api_addr() != after.api_addr() {
@@ -407,6 +460,124 @@ pub fn preview_general_services(profile: &Profile) -> GeneralServicePreview {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn startup_port_context_matches_runtime_scope_and_security() {
+        let source =
+            "[General]\nhttp-listen=mock-secret@0.0.0.0:18080\nsocks5-listen=127.0.0.1:18081\n";
+        for overrides in [
+            GeneralProxyListenerOverrides {
+                mixed_port: Some(18082),
+                ..Default::default()
+            },
+            GeneralProxyListenerOverrides {
+                http_port: Some(18083),
+                ..Default::default()
+            },
+            GeneralProxyListenerOverrides {
+                socks_port: Some(18084),
+                ..Default::default()
+            },
+        ] {
+            let profile = parse_str(source, &ParseOptions::default()).unwrap();
+            let plan =
+                ListenPlan::from_profile_and_startup(&profile, &overrides.listener_overrides());
+            let preview =
+                preview_general_proxy_remote_access_with_overrides_for_editor(source, &overrides)
+                    .unwrap();
+            assert!(preview.editable);
+            let exposed = plan.security_report(false, false).unrestricted_public_data;
+            assert_eq!(preview.startup_needs_access_guard, !exposed.is_empty());
+            let guarded = source.to_string() + "proxy-restricted-to-lan=true\n";
+            assert!(
+                !preview_general_proxy_remote_access_with_overrides_for_editor(
+                    &guarded, &overrides
+                )
+                .unwrap()
+                .startup_needs_access_guard
+            );
+        }
+        for overrides in [
+            GeneralProxyListenerOverrides {
+                wifi_http_port: Some(18085),
+                ..Default::default()
+            },
+            GeneralProxyListenerOverrides {
+                wifi_socks_port: Some(18086),
+                ..Default::default()
+            },
+        ] {
+            // Wi-Fi port overrides alone do not enable sharing.
+            let preview =
+                preview_general_proxy_remote_access_with_overrides_for_editor(source, &overrides)
+                    .unwrap();
+            assert!(preview.editable);
+            assert!(!preview.startup_needs_access_guard);
+            let shared = source.to_string() + "allow-wifi-access=true\n";
+            let preview =
+                preview_general_proxy_remote_access_with_overrides_for_editor(&shared, &overrides)
+                    .unwrap();
+            assert_eq!(
+                preview.unavailable_reason,
+                Some(GeneralProxyRemoteAccessUnavailableReason::LanSharing)
+            );
+            assert!(!preview.startup_needs_access_guard);
+            assert!(
+                set_general_proxy_remote_access_with_overrides_for_editor(
+                    &shared, &overrides, false
+                )
+                .is_err()
+            );
+        }
+    }
+
+    #[test]
+    fn startup_port_context_retains_ports_and_binding_guards_during_source_edits() {
+        let overrides = GeneralProxyListenerOverrides {
+            mixed_port: Some(18082),
+            http_port: Some(18083),
+            socks_port: Some(18084),
+            ..Default::default()
+        };
+        let source = "[General]\r\nhttp-listen=127.0.0.1:18080 # keep\r\nsocks5-listen=127.0.0.1:18081\r\nproxy-restricted-to-lan=true\r\n";
+        let updated =
+            set_general_proxy_remote_access_with_overrides_for_editor(source, &overrides, true)
+                .unwrap();
+        assert_eq!(updated, source.replace("127.0.0.1", "0.0.0.0"));
+        let profile = parse_str(&updated, &ParseOptions::default()).unwrap();
+        let plan = ListenPlan::from_profile_and_startup(&profile, &overrides.listener_overrides());
+        assert_eq!(
+            plan.data_addrs()
+                .iter()
+                .map(|(address, _)| address.port())
+                .collect::<Vec<_>>(),
+            vec![18082, 18083, 18084]
+        );
+        assert_eq!(
+            set_general_proxy_remote_access_with_overrides_for_editor(&updated, &overrides, false)
+                .unwrap(),
+            source
+        );
+        let colliding = GeneralProxyListenerOverrides {
+            http_port: Some(18082),
+            ..overrides.clone()
+        };
+        let distinct = source.replace("http-listen=127.0.0.1", "http-listen=127.0.0.2");
+        assert!(
+            set_general_proxy_remote_access_with_overrides_for_editor(&distinct, &colliding, true)
+                .is_err()
+        );
+        let legacy = "[General]\ninterface=127.0.0.2\nhttp-port=18080\n";
+        assert_eq!(
+            migrate_general_proxy_listeners_with_overrides_for_editor(legacy, &overrides).unwrap(),
+            legacy
+        );
+        let legacy = "[General]\nhttp-port=18080 # keep\n";
+        assert_eq!(
+            migrate_general_proxy_listeners_with_overrides_for_editor(legacy, &overrides).unwrap(),
+            "[General]\n# keep\nhttp-listen = 18080\n"
+        );
+    }
 
     #[test]
     fn unavailable_scope_reasons_follow_existing_editing_guards() {
