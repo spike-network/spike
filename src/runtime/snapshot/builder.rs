@@ -1057,6 +1057,169 @@ mod tests {
         }
     }
 
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn editor_snapshot_applies_http_drafts_without_changing_active_state() {
+        use crate::runtime::http_inspect::{BodyDirection, UrlRewriteOutcome};
+
+        let fixture = EditorFixture::new();
+        let source = fixture.source();
+        let path = fixture.0.join("Owner.conf");
+        let original = "[General]\nread-etc-hosts=false\n[URL Rewrite]\n^http://app.example.test/ http://old.example.test/ 302\n[Header Rewrite]\nhttp-request ^http://app.example.test/ header-add X-Editor old\n[Body Rewrite]\nhttp-response ^http://app.example.test/ before old\n[Map Local]\n^http://app.example.test/ data=old.bin status-code=200\n[Rule]\nFINAL,DIRECT\n";
+        std::fs::write(&path, original).unwrap();
+        std::fs::write(fixture.0.join("old.bin"), b"old\0response").unwrap();
+        let mapping = fixture.0.join("draft.bin");
+        std::fs::write(&mapping, b"draft\0response").unwrap();
+        let security = ListenerSecurityConfig::new(Default::default(), false);
+        let metrics = crate::runtime::stats::RuntimeMetrics::new();
+        let active_stores = RuntimeStores::open_for_editor(&path, &source.state_dir).await;
+        let mut active_options = editor_options(&source, &security, &metrics);
+        active_options.editor_source_directories = None;
+        let active = build_editor_fixture(&path, &active_stores, &source, active_options)
+            .await
+            .unwrap();
+        let physical = active
+            .dns
+            .capture_editor_physical_network(&active.engine)
+            .unwrap();
+        let active_before = tree_bytes(source.cache_dir.parent().unwrap());
+        let mut storage = fixture.storage(&source);
+        let lease = storage.lease().unwrap();
+        let stores = RuntimeStores::open_for_editor(&path, &lease.directories().state_dir).await;
+        let draft = original
+            .replace("old", "draft")
+            .replace("status-code=200", "status-code=201");
+        let mut namespace = crate::runtime::provider::remote_include::ProfileWithDocuments {
+            profile: crate::profile::parse_file_with_local_sources(
+                &path,
+                &ParseOptions::default(),
+                std::collections::HashMap::from([(path.canonicalize().unwrap(), draft.clone())]),
+            )
+            .unwrap(),
+            remote_documents: Default::default(),
+            remote_resources: Vec::new(),
+        };
+        let definition = crate::profile::parse_proxy_definition("direct").unwrap();
+        let (candidate, _) = load_editor_snapshot_with_draft(
+            &path,
+            2,
+            &stores,
+            lease.directories(),
+            editor_options(&source, &security, &metrics),
+            &definition,
+            &physical,
+            &namespace,
+        )
+        .await
+        .unwrap();
+
+        async fn assert_http(snapshot: &RuntimeSnapshot, value: &str, status: u16, content: &[u8]) {
+            let url = "http://app.example.test/path";
+            assert_eq!(
+                snapshot
+                    .http_inspect
+                    .rewrite
+                    .apply_url_rewrite(url, None, None),
+                UrlRewriteOutcome::Redirect {
+                    status: 302,
+                    location: format!("http://{value}.example.test/path")
+                }
+            );
+            let mut headers = Vec::new();
+            snapshot
+                .http_inspect
+                .rewrite
+                .apply_request_headers(url, &mut headers)
+                .unwrap();
+            assert_eq!(headers, [("X-Editor".into(), value.into())]);
+            let mut body = b"before\n".to_vec();
+            assert!(
+                snapshot
+                    .http_inspect
+                    .body
+                    .apply(BodyDirection::Response, url, &mut body)
+            );
+            assert_eq!(body, format!("{value}\n").as_bytes());
+            let mapped = snapshot
+                .http_inspect
+                .map_local
+                .resolve(url)
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(mapped.status, status);
+            assert_eq!(mapped.body, content);
+        }
+        assert_http(&active, "old", 200, b"old\0response").await;
+        assert_http(&candidate, "draft", 201, b"draft\0response").await;
+        std::fs::write(&mapping, b"changed after preparation").unwrap();
+        // The private candidate freezes mapping bytes, not just its file path.
+        assert_http(&candidate, "draft", 201, b"draft\0response").await;
+        let invalid = draft.replace("before draft", "[ draft");
+        namespace.profile = crate::profile::parse_file_with_local_sources(
+            &path,
+            &ParseOptions::default(),
+            std::collections::HashMap::from([(path.canonicalize().unwrap(), invalid)]),
+        )
+        .unwrap();
+        let error = load_editor_snapshot_with_draft(
+            &path,
+            3,
+            &stores,
+            lease.directories(),
+            editor_options(&source, &security, &metrics),
+            &definition,
+            &physical,
+            &namespace,
+        )
+        .await
+        .err()
+        .expect("invalid body rewrite must reject the candidate");
+        assert!(format!("{error:#}").contains("invalid body rewrite regular expression"));
+        let disabled_source = draft.replace(
+            "read-etc-hosts=false",
+            "read-etc-hosts=false\nhttp-rewrite-enabled=false",
+        );
+        namespace.profile = crate::profile::parse_file_with_local_sources(
+            &path,
+            &ParseOptions::default(),
+            std::collections::HashMap::from([(path.canonicalize().unwrap(), disabled_source)]),
+        )
+        .unwrap();
+        std::fs::remove_file(&mapping).unwrap();
+        let (disabled, _) = load_editor_snapshot_with_draft(
+            &path,
+            4,
+            &stores,
+            lease.directories(),
+            editor_options(&source, &security, &metrics),
+            &definition,
+            &physical,
+            &namespace,
+        )
+        .await
+        .unwrap();
+        assert!(!disabled.general.http_rewrite_enabled);
+        assert!(disabled.http_inspect.rewrite.url.is_empty());
+        assert!(disabled.http_inspect.rewrite.headers.is_empty());
+        assert!(disabled.http_inspect.body.is_empty());
+        assert!(disabled.http_inspect.map_local.is_empty());
+        drop(disabled);
+        assert_http(&active, "old", 200, b"old\0response").await;
+        assert_http(&candidate, "draft", 201, b"draft\0response").await;
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), original);
+        assert_eq!(
+            tree_bytes(source.cache_dir.parent().unwrap()),
+            active_before
+        );
+        let engine = Arc::downgrade(&candidate.engine);
+        drop(candidate);
+        assert!(engine.upgrade().is_none());
+        drop(stores);
+        drop(lease);
+        storage.cleanup().unwrap();
+    }
+
     #[cfg(all(unix, feature = "scripting"))]
     #[tokio::test]
     async fn editor_snapshot_executes_edited_host_scripts_without_changing_active_state() {
