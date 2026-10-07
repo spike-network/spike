@@ -12,6 +12,8 @@ SSH 节点编辑元数据提示空闲超时默认 180 秒，与现有运行时�
 
 `group_schema.parameter_defaults` 为外部策略的 `update-interval` 提供默认 86400 秒的显示提示，与 runtime 共享默认常量。提示不写入配置，也不覆盖显式值；省略该参数仍采用默认周期，不表示停止自动更新。
 
+私有 `group_member_selection {definition}` 为新建组的成员步骤返回 `can_continue`：要求成员的类型须至少声明一个成员，或启用 include-all-proxies、非空 include-other-group / policy-path 来源；Subnet 不要求成员。检查不加载来源、不保证筛选后的成员数量或引用有效性，也不发布配置。现有 Profile 空组警告及 runtime 回退行为不变，最终保存仍执行原校验。
+
 Spike 接受 Surge 风格的 `.conf` / `.sgmodule` 语法，但“能解析”不等于“已实现”。部署前应先运行：
 
 ```bash

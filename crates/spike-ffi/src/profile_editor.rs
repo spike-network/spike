@@ -8,11 +8,12 @@ use spike_core::profile::{
     add_group_profile_entry, add_proxy_profile_entry, check_general_value,
     delete_group_profile_entry, delete_proxy_profile_entry, duplicate_group_profile_entry,
     duplicate_proxy_profile_entry, general_profile_entries, group_profile_entries,
-    local_profile_copy, lookup_general_key, new_profile_source, parse_group_definition,
-    parse_proxy_definition, parse_str, proxy_parameter_choices, proxy_profile_entries,
-    rename_policy_profile_entries, serialize_group_definition, serialize_proxy_definition,
-    update_general_profile_entry_values, update_general_profile_values, update_group_profile_entry,
-    update_proxy_profile_entry, validate_profile_source_edit,
+    local_profile_copy, lookup_general_key, lookup_group_type, new_profile_source,
+    parse_group_body, parse_group_definition, parse_proxy_definition, parse_str,
+    proxy_parameter_choices, proxy_profile_entries, rename_policy_profile_entries,
+    serialize_group_definition, serialize_proxy_definition, update_general_profile_entry_values,
+    update_general_profile_values, update_group_profile_entry, update_proxy_profile_entry,
+    validate_profile_source_edit,
 };
 
 #[derive(Deserialize)]
@@ -886,6 +887,9 @@ enum Request {
         body: String,
     },
     SerializeGroup {
+        definition: GroupDefinition,
+    },
+    GroupMemberSelection {
         definition: GroupDefinition,
     },
     GroupEntries {
@@ -2785,6 +2789,23 @@ pub(super) fn request(source: &str) -> Result<Value> {
         Request::SerializeGroup { definition } => Ok(json!({
             "body": serialize_group_definition(&definition).map_err(|error| anyhow!(error))?,
         })),
+        Request::GroupMemberSelection { definition } => {
+            let body = serialize_group_definition(&definition).map_err(|error| anyhow!(error))?;
+            let parsed = parse_group_body(&body).map_err(|error| anyhow!(error))?;
+            let schema = lookup_group_type(&parsed.type_name)
+                .ok_or_else(|| anyhow!("unknown group type"))?;
+            let parameter = |key: &str| {
+                parsed.params.iter().find(|(k, _)| k.eq_ignore_ascii_case(key))
+                    .map(|(_, value)| value.as_str())
+            };
+            let included = parameter("include-all-proxies").is_some_and(|value|
+                matches!(value.to_ascii_lowercase().as_str(), "true" | "yes" | "on" | "1"));
+            let external = parameter("policy-path").is_some_and(|value| !value.is_empty());
+            let groups = parameter("include-other-group").is_some_and(|value|
+                value.split(',').any(|name| !name.trim().is_empty()));
+            Ok(json!({"can_continue": !schema.requires_member || !parsed.members.is_empty()
+                || included || external || groups}))
+        }
         Request::GroupEntries { source } => {
             let profile = parse_str(
                 &source,
@@ -6197,6 +6218,42 @@ mod tests {
             copied["source"].as_str().unwrap()
         ));
         assert!(request(&referenced.to_string()).is_err());
+    }
+
+    #[test]
+    fn group_member_selection_checks_draft_sources_without_changing_runtime_validation() {
+        for (body, ready) in [
+            ("select", false),
+            ("url-test", false),
+            ("fallback", false),
+            ("load-balance", false),
+            ("smart", false),
+            ("subnet", true),
+            ("select,DIRECT", true),
+            ("select,include-all-proxies=false", false),
+            ("select,include-all-proxies=true", true),
+            ("select,INCLUDE-ALL-PROXIES=YES", true),
+            ("select,policy-path=", false),
+            ("select,policy-path=https://example.test/list", true),
+            ("select,include-other-group=", false),
+            ("select,include-other-group=Example", true),
+            (
+                "select,include-all-proxies=true,include-all-proxies=false",
+                false,
+            ),
+        ] {
+            let definition = parse_group_definition(body).unwrap();
+            let result = request(
+                &json!({"command": "group_member_selection", "definition": definition}).to_string(),
+            )
+            .unwrap();
+            assert_eq!(result["can_continue"], ready, "{body}");
+            assert_eq!(
+                parse_group_definition(&serialize_group_definition(&definition).unwrap()).unwrap(),
+                definition
+            );
+        }
+        assert!(request(r#"{"command":"group_member_selection","definition":{"group_type":"unknown","members":[],"parameters":[]}}"#).is_err());
     }
 
     #[test]
