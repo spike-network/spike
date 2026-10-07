@@ -337,6 +337,8 @@ MASQUE 节点编辑提供可选用户名 / 密码和 TLS 字段，端口跳跃�
 
 私有 FFI 编辑接口 `parse_controller_access` 复用运行时解析，将控制器配置拆为监听地址、端口与密码；空值返回未启用。`serialize_controller_access` 接受独立字段，要求端口为 1–65535，并检查解析往返与 Profile 单行表示，拒绝换行、分隔符或注释导致的语义变化。错误不包含字段值。返回密码仅用于本地编辑，不得记录日志或公开到控制 API；接口不监听端口，不改变认证、绑定安全限制、优先级或启动时生效规则。未修改配置仍由来源编辑层保留原文。
 
+私有 FFI 编辑接口 `proxy_listen_entries {protocol,value}` 和 `serialize_proxy_listen_entries {protocol,baseline,addresses}` 使用 `HTTP` / `SOCKS5` 协议名，复用监听地址校验。列表保留地址原文、顺序、重复项和省略端口的写法；列表未修改时返回完整 baseline 原文。每行只接受一个地址，错误不包含地址或凭据。空列表表示移除该声明，不表示禁用默认 mixed listener；接口不解析别名的有效覆盖关系、不发布配置或启动监听器，也不支持每监听器 HTTP 密码前缀。
+
 同一行中的键具有相同状态。未出现在下表、但被当前 schema 接受的键，不应被推断为已支持。
 
 <!-- capability-inventory:general:start -->

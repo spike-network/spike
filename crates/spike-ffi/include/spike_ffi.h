@@ -192,6 +192,13 @@ char *spike_tun_prepare(const char *config_json);
  * general_schema {} returns typed fields and declared capability status/reason.
  * general_service_preview {source} returns {state,listener_source,notices} for
  * physical General declarations, without credentials, fetching or activation.
+ * proxy_listen_entries {protocol,value} returns {addresses:[string]}; protocol is
+ * HTTP or SOCKS5. serialize_proxy_listen_entries {protocol,baseline,addresses}
+ * returns {value}, retaining the exact baseline when entries are unchanged.
+ * Entries are physical address tokens, not effective listeners; each row accepts
+ * one address. Empty addresses removes the declaration, not the default mixed
+ * listener. Per-listener credentials are unsupported. Neither command activates
+ * listeners, resolves aliases or writes files; errors do not echo field values.
  * Includes, conditions, duplicates and invalid values return incomplete states;
  * this is not an effective runtime preview or authorization to publish a draft.
  * plan_profile_trash {directory,path,protected_paths} returns a local reference

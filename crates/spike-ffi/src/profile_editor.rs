@@ -639,6 +639,15 @@ enum Request {
     ParseControllerAccess {
         value: String,
     },
+    ProxyListenEntries {
+        protocol: spike_core::profile::ProxyListenProtocol,
+        value: String,
+    },
+    SerializeProxyListenEntries {
+        protocol: spike_core::profile::ProxyListenProtocol,
+        baseline: String,
+        addresses: Vec<String>,
+    },
     SerializeControllerAccess {
         host: String,
         port: String,
@@ -1823,6 +1832,10 @@ pub(super) fn request(source: &str) -> Result<Value> {
                 "password": access.password.unwrap_or_default()
             })) }))
         }
+        Request::ProxyListenEntries { protocol, value } => Ok(json!({"addresses":
+            spike_core::profile::proxy_listen_entries(protocol, &value).map_err(|error| anyhow!(error))?})),
+        Request::SerializeProxyListenEntries { protocol, baseline, addresses } => Ok(json!({"value":
+            spike_core::profile::serialize_proxy_listen_entries(protocol, &baseline, &addresses).map_err(|error| anyhow!(error))?})),
         Request::SerializeControllerAccess { host, port, password } => {
             let port = port.parse::<u16>().map_err(|_| anyhow!("controller port must be between 1 and 65535"))?;
             ensure!(port != 0, "controller port must be between 1 and 65535");
@@ -5514,6 +5527,54 @@ mod tests {
             )
             .is_err()
         );
+    }
+
+    #[test]
+    fn proxy_listener_editor_roundtrips_physical_entries() {
+        for protocol in ["HTTP", "SOCKS5"] {
+            let baseline = " 127.0.0.1, [::0001]:18080 , 18081,127.0.0.1 ";
+            let parsed = request(
+                &json!({"command":"proxy_listen_entries", "protocol":protocol, "value":baseline})
+                    .to_string(),
+            )
+            .unwrap();
+            assert_eq!(
+                parsed["addresses"],
+                json!(["127.0.0.1", "[::0001]:18080", "18081", "127.0.0.1"])
+            );
+            let unchanged = request(&json!({"command":"serialize_proxy_listen_entries", "protocol":protocol, "baseline":baseline, "addresses":parsed["addresses"]}).to_string()).unwrap();
+            assert_eq!(unchanged["value"], baseline);
+            let empty = request(
+                &json!({"command":"proxy_listen_entries", "protocol":protocol, "value":""})
+                    .to_string(),
+            )
+            .unwrap();
+            assert_eq!(empty["addresses"], json!([]));
+            let removed = request(&json!({"command":"serialize_proxy_listen_entries", "protocol":protocol, "baseline":baseline, "addresses":[]}).to_string()).unwrap();
+            assert_eq!(removed["value"], "");
+        }
+    }
+
+    #[test]
+    fn proxy_listener_editor_rejects_invalid_rows_without_echoing_input() {
+        for address in [
+            "",
+            "127.0.0.1,127.0.0.2",
+            "127.0.0.1\n",
+            "proxy.example.test",
+            "mock-secret@127.0.0.1",
+        ] {
+            let error = request(&json!({"command":"serialize_proxy_listen_entries", "protocol":"HTTP", "baseline":"", "addresses":[address]}).to_string()).unwrap_err().to_string();
+            assert!(!error.contains("mock-secret"));
+            assert!(!error.contains("proxy.example.test"));
+        }
+        for input in [
+            json!({"command":"proxy_listen_entries", "protocol":"HTTP", "value":"127.0.0.1,"}),
+            json!({"command":"proxy_listen_entries", "protocol":"HTTP", "value":"", "unexpected":true}),
+            json!({"command":"proxy_listen_entries", "protocol":"http", "value":""}),
+        ] {
+            assert!(request(&input.to_string()).is_err());
+        }
     }
 
     #[test]

@@ -1,4 +1,56 @@
+use serde::{Deserialize, Serialize};
 use std::net::{IpAddr, Ipv6Addr, SocketAddr};
+
+#[derive(Clone, Copy, Deserialize, Serialize)]
+#[serde(rename_all = "UPPERCASE")]
+pub enum ProxyListenProtocol {
+    Http,
+    Socks5,
+}
+
+impl ProxyListenProtocol {
+    fn default_port(self) -> u16 {
+        match self {
+            Self::Http => 6152,
+            Self::Socks5 => 6153,
+        }
+    }
+}
+
+/// Physical editor entries, not effective listeners or normalized addresses.
+pub fn proxy_listen_entries(
+    protocol: ProxyListenProtocol,
+    value: &str,
+) -> Result<Vec<String>, &'static str> {
+    if value.is_empty() {
+        return Ok(Vec::new());
+    }
+    parse_proxy_listen_addresses(value, protocol.default_port())?;
+    Ok(value
+        .split(',')
+        .map(|item| item.trim().to_string())
+        .collect())
+}
+
+pub fn serialize_proxy_listen_entries(
+    protocol: ProxyListenProtocol,
+    baseline: &str,
+    addresses: &[String],
+) -> Result<String, &'static str> {
+    let original = proxy_listen_entries(protocol, baseline)?;
+    let mut entries = Vec::with_capacity(addresses.len());
+    for address in addresses {
+        if address.contains([',', '\r', '\n']) {
+            return Err("each listener must contain one address on one line");
+        }
+        parse_proxy_listen_addresses(address, protocol.default_port())?;
+        entries.push(address.trim().to_string());
+    }
+    if entries == original {
+        return Ok(baseline.to_string());
+    }
+    Ok(entries.join(", "))
+}
 
 /// Parse the address-only HTTP / SOCKS5 listener list without echoing input.
 pub fn parse_proxy_listen_addresses(
@@ -37,6 +89,61 @@ pub fn parse_proxy_listen_addresses(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn editor_preserves_unchanged_spelling_spacing_order_and_duplicates() {
+        let baseline = " 127.0.0.1, [::0001]:18080 , 18081,127.0.0.1 ";
+        let entries = proxy_listen_entries(ProxyListenProtocol::Http, baseline).unwrap();
+        assert_eq!(
+            entries,
+            ["127.0.0.1", "[::0001]:18080", "18081", "127.0.0.1"]
+        );
+        assert_eq!(
+            serialize_proxy_listen_entries(ProxyListenProtocol::Http, baseline, &entries).unwrap(),
+            baseline
+        );
+        let mut edited = entries;
+        edited[1] = " [::1]:18082 ".to_string();
+        assert_eq!(
+            serialize_proxy_listen_entries(ProxyListenProtocol::Http, baseline, &edited).unwrap(),
+            "127.0.0.1, [::1]:18082, 18081, 127.0.0.1"
+        );
+    }
+
+    #[test]
+    fn editor_empty_entries_remove_the_declaration_and_do_not_mean_runtime_disabled() {
+        assert!(
+            proxy_listen_entries(ProxyListenProtocol::Socks5, "")
+                .unwrap()
+                .is_empty()
+        );
+        assert_eq!(
+            serialize_proxy_listen_entries(ProxyListenProtocol::Socks5, "[::1]", &[]).unwrap(),
+            ""
+        );
+        assert_eq!(
+            serialize_proxy_listen_entries(ProxyListenProtocol::Http, "", &["127.0.0.1".into()])
+                .unwrap(),
+            "127.0.0.1"
+        );
+    }
+
+    #[test]
+    fn editor_rejects_multiple_addresses_in_one_row_and_private_invalid_input() {
+        for address in [
+            "",
+            "127.0.0.1,127.0.0.2",
+            "127.0.0.1\n",
+            "proxy.example.test",
+            "mock-secret@127.0.0.1",
+        ] {
+            let error =
+                serialize_proxy_listen_entries(ProxyListenProtocol::Http, "", &[address.into()])
+                    .unwrap_err();
+            assert!(!error.contains("mock-secret"));
+        }
+        assert!(proxy_listen_entries(ProxyListenProtocol::Http, "127.0.0.1,").is_err());
+    }
 
     #[test]
     fn parses_ordered_ipv4_ipv6_and_legacy_ports() {
