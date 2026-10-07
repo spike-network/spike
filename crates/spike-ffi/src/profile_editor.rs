@@ -8,9 +8,9 @@ use spike_core::profile::{
     add_group_profile_entry, add_proxy_profile_entry, check_general_value,
     delete_group_profile_entry, delete_proxy_profile_entry, duplicate_group_profile_entry,
     duplicate_proxy_profile_entry, general_profile_entries, group_profile_entries,
-    local_profile_copy, lookup_general_key, lookup_group_type, new_profile_source,
-    parse_group_body, parse_group_definition, parse_proxy_definition, parse_str,
-    proxy_parameter_choices, proxy_profile_entries, rename_policy_profile_entries,
+    local_profile_copy, lookup_general_key, lookup_group_type, migrate_general_proxy_listeners,
+    new_profile_source, parse_group_body, parse_group_definition, parse_proxy_definition,
+    parse_str, proxy_parameter_choices, proxy_profile_entries, rename_policy_profile_entries,
     serialize_group_definition, serialize_proxy_definition, update_general_profile_entry_values,
     update_general_profile_values, update_group_profile_entry, update_proxy_profile_entry,
     validate_profile_source_edit,
@@ -628,6 +628,9 @@ enum Request {
     GeneralEntries {
         source: String,
     },
+    MigrateGeneralProxyListeners {
+        source: String,
+    },
     UpdateGeneralValues {
         source: String,
         changes: Vec<GeneralValueChange>,
@@ -1092,6 +1095,7 @@ pub(super) fn request(source: &str) -> Result<Value> {
         | Request::DeleteRuleEntry { .. }
         | Request::MoveRuleEntry { .. }
         | Request::GeneralEntries { .. }
+        | Request::MigrateGeneralProxyListeners { .. }
         | Request::UpdateGeneralValues { .. }
         | Request::UpdateGeneralEntryValues { .. }
         | Request::ValidateGeneralValues { .. }
@@ -1818,6 +1822,10 @@ pub(super) fn request(source: &str) -> Result<Value> {
         Request::GeneralEntries { source } => {
             let entries = general_profile_entries(&source).map_err(|error| anyhow!(error))?;
             Ok(json!({ "entries": entries }))
+        }
+        Request::MigrateGeneralProxyListeners { source } => {
+            let source = migrate_general_proxy_listeners(&source).map_err(|error| anyhow!(error))?;
+            Ok(json!({ "source": source }))
         }
         Request::UpdateGeneralValues { source, changes } => {
             let source =
@@ -5527,6 +5535,20 @@ mod tests {
             )
             .is_err()
         );
+    }
+
+    #[test]
+    fn general_listener_migration_is_a_source_only_roundtrip() {
+        let source = "[General]\ninterface=127.0.0.1\nport=18080\n";
+        let result = request(
+            &json!({"command":"migrate_general_proxy_listeners", "source":source}).to_string(),
+        )
+        .unwrap();
+        assert_eq!(
+            result["source"],
+            "[General]\nhttp-listen = 127.0.0.1:18080\n"
+        );
+        assert!(request(&json!({"command":"migrate_general_proxy_listeners", "source":source, "unexpected":true}).to_string()).is_err());
     }
 
     #[test]

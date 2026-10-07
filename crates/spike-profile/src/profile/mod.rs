@@ -80,9 +80,10 @@ pub use general_editor::ponte_profile_entries;
 pub use general_editor::snell_server_profile_entries;
 pub use general_editor::{
     GeneralEntryValueChange, GeneralProfileEntry, GeneralValueChange, ProfileEntryValueChange,
-    ProfileKeyValueEntry, ProfileValueChange, general_profile_entries, mitm_profile_entries,
-    mtproto_profile_entries, tailscale_profile_entries, update_general_profile_entry_values,
-    update_general_profile_values, update_mitm_profile_entry_values, update_mitm_profile_values,
+    ProfileKeyValueEntry, ProfileValueChange, general_profile_entries,
+    migrate_general_proxy_listeners, mitm_profile_entries, mtproto_profile_entries,
+    tailscale_profile_entries, update_general_profile_entry_values, update_general_profile_values,
+    update_mitm_profile_entry_values, update_mitm_profile_values,
     update_mtproto_profile_entry_values, update_mtproto_profile_values,
     update_tailscale_profile_entry_values, update_tailscale_profile_values,
     update_wireguard_fragment_entry_values, update_wireguard_fragment_values,

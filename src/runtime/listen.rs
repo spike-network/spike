@@ -570,6 +570,31 @@ mod tests {
     }
 
     #[test]
+    fn migrated_legacy_pairs_keep_listener_plans_and_security() {
+        for interface in ["127.0.0.2", "0.0.0.0", "::1", "[::]"] {
+            let source = format!(
+                "[General]\ninterface={interface}\nport=18080\nsocks-interface=[::1]\nsocks-port=18081\nallow-wifi-access=true\nhttp-api=mock-secret@127.0.0.1:18082\n"
+            );
+            let migrated = crate::profile::migrate_general_proxy_listeners(&source).unwrap();
+            assert_ne!(source, migrated);
+            let original = parse_str(&source, &ParseOptions::default()).unwrap();
+            let updated = parse_str(&migrated, &ParseOptions::default()).unwrap();
+            for host in [None, Some("127.0.0.1"), Some("::1")] {
+                let before =
+                    ListenPlan::from_profile_and_overrides(&original, host, None, None, None, None);
+                let after =
+                    ListenPlan::from_profile_and_overrides(&updated, host, None, None, None, None);
+                assert_eq!(before.data_addrs(), after.data_addrs());
+                assert_eq!(before.api_addr(), after.api_addr());
+                assert_eq!(
+                    before.security_report(false, false),
+                    after.security_report(false, false)
+                );
+            }
+        }
+    }
+
+    #[test]
     fn legacy_proxy_interfaces_bind_independent_protocol_addresses() {
         for general in [
             "interface=127.0.0.2\nport=18080\nsocks-interface=::1\nsocks-port=18081\nmixed-port=18082",

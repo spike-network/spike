@@ -94,7 +94,7 @@ spike effective -f profile.conf --select PROXY=HK
 | General `exclude-simple-hostnames` | 🟠 仅解析 | 平台不适用 | 官方语义在系统代理与 VIF 间切换；Spike 不接管桌面系统代理 |
 | General 当前 iOS/Network Extension 键 | 🟠 仅解析 | 平台不适用 | 包括 `allow-hotspot-access`、`wifi-assist`、`all-hybrid`、`compatibility-mode`、`auto-suspend`、`include-all-networks`、`include-local-networks`、`include-apns`、`include-cellular-services`、`hide-vpn-icon` |
 | General 当前 macOS 系统集成键 | 🟠 仅解析 | 平台不适用 | 包括 `set-system-socks-proxy`、`subnet-exp-wifi-always-match`；Linux 使用显式 listener、route/netlink 与外部系统集成 |
-| General 旧代理监听地址 | 🟢 生效 | 当前范围 | `interface` 与 `socks-interface` 接受 IPv4 / IPv6 literal，分别设置已有 HTTP / SOCKS 端口的地址，不开启额外服务或改变 mixed 地址；与规范监听声明按原文顺序覆盖首个地址，启动 host / port 覆盖仍生效。公开监听仍要求认证或 LAN 限制。编辑器可校验及反馈这些值，但保存时自动迁移到 `http-listen` / `socks5-listen` 尚未实现 |
+| General 旧代理监听地址 | 🟢 生效 | 当前范围 | `interface` 与 `socks-interface` 接受 IPv4 / IPv6 literal，分别设置已有 HTTP / SOCKS 端口的地址，不开启额外服务或改变 mixed 地址；与规范监听声明按原文顺序覆盖首个地址，启动 host / port 覆盖仍生效。公开监听仍要求认证或 LAN 限制。私有编辑器迁移独立、无条件的地址与端口配对为 `http-listen` / `socks5-listen`，保留注释和换行；含 mixed、同协议别名 / 规范声明、重复、条件、多 General 或 General include 时不自动迁移，完整命名空间迁移尚未实现 |
 | General 旧平台键 | 🟠 仅解析 | 历史兼容 | `bypass-system`、`all-networks`、`use-default-policy-if-wifi-not-primary`、`proxy-settings-interface`、`show-primary-interface-changed-notification`、`network-framework` 仅供旧 Profile 通过解析 |
 | General `debug-cpu-usage` / `debug-memory-usage` | 🟠 仅解析 | 产品形态不适用 | 使用 metrics、结构化日志和标准 Linux profiler，不复制客户端 support mode |
 | group `no-alert` / `icon-url` | 🟠 仅解析 | 产品形态不适用 | 不驱动通知或客户端图标；`hidden` 因影响 API/UI 可见性而完整生效 |
@@ -351,7 +351,7 @@ MASQUE 节点编辑提供可选用户名 / 密码和 TLS 字段，端口跳跃�
 |------|----|----------------|
 | ✅ 生效 | `mixed-port` | mixed HTTP + SOCKS5 监听端口 |
 | ✅ 生效 | `port`, `http-port`, `http-listen-port` | HTTP 单端口别名；保留既有声明顺序优先级 |
-| ✅ 生效 | `interface`, `socks-interface` | 独立 HTTP / SOCKS 旧端口地址；IPv4 / IPv6 literal，启动 host 覆盖优先，不自动迁移原文 |
+| ✅ 生效 | `interface`, `socks-interface` | 独立 HTTP / SOCKS 旧端口地址；IPv4 / IPv6 literal，启动 host 覆盖优先；编辑草稿支持独立无条件配对的迁移，复杂声明保持原文 |
 | ✅ 生效 | `http-listen` | 逗号分隔的独立 HTTP 地址列表；IPv4 / IPv6 literal，省略端口使用 6152，兼容裸端口；密码前缀明确拒绝，使用共享 proxy-auth |
 | ✅ 生效 | `socks-port`, `socks5-port`, `socks-listen-port` | SOCKS5 单端口别名；保留既有声明顺序优先级 |
 | ✅ 生效 | `socks5-listen` | 逗号分隔的独立 SOCKS5 地址列表；IPv4 / IPv6 literal，省略端口使用 6153，兼容裸端口；认证仍走共享 proxy-auth，不接受密码前缀 |
