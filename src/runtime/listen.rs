@@ -190,6 +190,8 @@ impl ListenPlan {
         let mut socks_extra_addrs = Vec::new();
         let mut http_listen_error = None;
         let mut socks_listen_error = None;
+        let mut http_interface_error = None;
+        let mut socks_interface_error = None;
 
         if let Some(section) = profile.first_section("General") {
             for entry in &section.entries {
@@ -198,6 +200,27 @@ impl ListenPlan {
                 };
                 let v = value.trim();
                 match key.to_ascii_lowercase().as_str() {
+                    "interface" | "socks-interface" => {
+                        let address = v
+                            .strip_prefix('[')
+                            .and_then(|value| value.strip_suffix(']'))
+                            .unwrap_or(v);
+                        let (target_host, target_error) = if key.eq_ignore_ascii_case("interface") {
+                            (&mut http_host, &mut http_interface_error)
+                        } else {
+                            (&mut socks_host, &mut socks_interface_error)
+                        };
+                        match address.parse::<std::net::IpAddr>() {
+                            Ok(address) => {
+                                *target_host = socket_host(SocketAddr::new(address, 0));
+                                *target_error = None;
+                            }
+                            Err(_) => {
+                                *target_error =
+                                    Some("interface expects an IP literal without a port")
+                            }
+                        }
+                    }
                     "mixed-port" => {
                         if let Ok(p) = v.parse() {
                             mixed = Some(p);
@@ -358,8 +381,8 @@ impl ListenPlan {
             socks_host,
             http_extra_addrs,
             socks_extra_addrs,
-            http_listen_error,
-            socks_listen_error,
+            http_listen_error: http_listen_error.or(http_interface_error),
+            socks_listen_error: socks_listen_error.or(socks_interface_error),
             mixed_port: mixed,
             http_port: http,
             socks_port: socks,
@@ -544,6 +567,81 @@ mod tests {
         )
         .unwrap();
         ListenPlan::from_profile_and_overrides(&profile, None, None, None, None, None)
+    }
+
+    #[test]
+    fn legacy_proxy_interfaces_bind_independent_protocol_addresses() {
+        for general in [
+            "interface=127.0.0.2\nport=18080\nsocks-interface=::1\nsocks-port=18081\nmixed-port=18082",
+            "port=18080\ninterface=127.0.0.2\nsocks-port=18081\nsocks-interface=[::1]\nmixed-port=18082",
+        ] {
+            let plan = profile_plan(general);
+            assert_eq!(
+                plan.data_addrs(),
+                vec![
+                    ("127.0.0.1:18082".parse().unwrap(), "mixed"),
+                    ("127.0.0.2:18080".parse().unwrap(), "http"),
+                    ("[::1]:18081".parse().unwrap(), "socks"),
+                ]
+            );
+            assert!(plan.validate_data_addresses().is_ok());
+        }
+        let plan = profile_plan("interface=0.0.0.0\nsocks-interface=::");
+        assert_eq!(
+            plan.data_addrs(),
+            vec![("127.0.0.1:6152".parse().unwrap(), "mixed")]
+        );
+    }
+
+    #[test]
+    fn legacy_proxy_interfaces_keep_order_overrides_and_security_guards() {
+        let plan =
+            profile_plan("interface=0.0.0.0\nport=18080\nsocks-interface=::\nsocks-port=18081");
+        assert_eq!(
+            plan.security_report(false, false)
+                .unrestricted_public_data
+                .len(),
+            2
+        );
+        assert!(plan.validate_security(false, true).is_ok());
+        let plan = profile_plan("interface=0.0.0.0\nport=18080\nhttp-listen=127.0.0.1:18081");
+        assert_eq!(
+            plan.data_addrs(),
+            vec![("127.0.0.1:18081".parse().unwrap(), "http")]
+        );
+        let plan = profile_plan("http-listen=127.0.0.1:18081\ninterface=127.0.0.2\nport=18082");
+        assert_eq!(
+            plan.data_addrs(),
+            vec![("127.0.0.2:18082".parse().unwrap(), "http")]
+        );
+
+        let profile = parse_str(
+            "[General]\ninterface=0.0.0.0\nport=18080\nsocks-interface=::\nsocks-port=18081\n",
+            &ParseOptions::default(),
+        )
+        .unwrap();
+        let plan = ListenPlan::from_profile_and_overrides(
+            &profile,
+            Some("127.0.0.1"),
+            None,
+            Some(18082),
+            Some(18083),
+            None,
+        );
+        assert_eq!(
+            plan.data_addrs(),
+            vec![
+                ("127.0.0.1:18082".parse().unwrap(), "http"),
+                ("127.0.0.1:18083".parse().unwrap(), "socks"),
+            ]
+        );
+        assert!(plan.validate_security(false, false).is_ok());
+        for general in [
+            "interface=invalid\nport=18080",
+            "socks-interface=invalid\nsocks-port=18081",
+        ] {
+            assert!(profile_plan(general).validate_data_addresses().is_err());
+        }
     }
 
     #[test]

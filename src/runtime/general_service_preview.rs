@@ -42,7 +42,9 @@ pub fn preview_general_services(profile: &Profile) -> GeneralServicePreview {
         "http-api-tls",
         "http-api-web-dashboard",
     ];
-    const PROXY_KEYS: [&str; 14] = [
+    const PROXY_KEYS: [&str; 16] = [
+        "interface",
+        "socks-interface",
         "http-listen",
         "socks5-listen",
         "mixed-port",
@@ -200,6 +202,8 @@ mod tests {
         for declarations in [
             "http-listen=0.0.0.0:18080",
             "socks5-listen=[::]:18081",
+            "interface=0.0.0.0\nport=18080",
+            "socks-interface=::\nsocks-port=18081",
             "http-listen=127.0.0.1:18080,[::]:18081",
             "http-listen=0.0.0.0:18080\nhttp-port=18082",
             "http-listen=0.0.0.0:18080\nmixed-port=18082",
@@ -222,6 +226,7 @@ mod tests {
             "http-listen=127.0.0.1:18080",
             "socks5-listen=[::1]:18081",
             "port=18080\nsocks-port=18081",
+            "interface=127.0.0.2\nport=18080\nsocks-interface=[::1]\nsocks-port=18081",
             "allow-wifi-access=true\nwifi-access-http-port=18080",
         ] {
             let result = preview(&format!("[General]\n{declarations}\n"));
@@ -237,6 +242,8 @@ mod tests {
             "proxy-restricted-to-lan=true #!IOS-ONLY",
             "http-listen=127.0.0.1\nHTTP-LISTEN=0.0.0.0",
             "http-port=18080\nHTTP-PORT=18081",
+            "interface=0.0.0.0 #!MACOS-ONLY\nport=18080",
+            "socks-interface=::1\nSOCKS-INTERFACE=::\nsocks-port=18081",
         ] {
             let result = preview(&format!("[General]\n{declarations}\n"));
             assert_eq!(result.state, GeneralServicePreviewState::NeedsDeclarations);
@@ -247,6 +254,8 @@ mod tests {
             "socks5-listen=invalid",
             "proxy-restricted-to-lan=invalid",
             "http-port=invalid",
+            "interface=proxy.example.test\nport=18080",
+            "socks-interface=[::1]:18081\nsocks-port=18081",
         ] {
             let result = preview(&format!("[General]\n{declarations}\n"));
             assert_eq!(result.state, GeneralServicePreviewState::InvalidValues);

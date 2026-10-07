@@ -198,6 +198,8 @@ const GENERAL_CAPABILITIES: &[CapabilityRegistration] = &[
     registered("set-system-socks-proxy", CapabilityStatus::ParseOnly),
     registered("subnet-exp-wifi-always-match", CapabilityStatus::ParseOnly),
     registered("http-listen", CapabilityStatus::Active),
+    registered("interface", CapabilityStatus::Active),
+    registered("socks-interface", CapabilityStatus::Active),
     registered("socks5-listen", CapabilityStatus::Active),
     registered("port", CapabilityStatus::Active),
     registered("socks-port", CapabilityStatus::Active),
@@ -1081,6 +1083,10 @@ fn section_classification(name: &str, kind: SectionKind) -> Classification {
 
 fn general_key_classification(name: &str) -> Classification {
     match name.to_ascii_lowercase().as_str() {
+        "interface" | "socks-interface" => classified(
+            CapabilityStatus::Active,
+            "sets the IP literal for the corresponding legacy HTTP or SOCKS proxy port; startup host overrides still apply",
+        ),
         "http-listen" | "socks5-listen" => classified(
             CapabilityStatus::Active,
             "configures a protocol-specific comma-separated IP listener list; per-listener credentials are unsupported, use shared proxy authentication",

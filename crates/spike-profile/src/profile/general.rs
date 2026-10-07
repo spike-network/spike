@@ -361,6 +361,16 @@ pub static GENERAL_KEYS: &[GeneralKeySpec] = &[
     },
     // Common listen ports (widely used in real profiles / older docs)
     GeneralKeySpec {
+        name: "interface",
+        kind: GeneralValueKind::String,
+        platform: GeneralPlatform::Mac,
+    },
+    GeneralKeySpec {
+        name: "socks-interface",
+        kind: GeneralValueKind::String,
+        platform: GeneralPlatform::Mac,
+    },
+    GeneralKeySpec {
         name: "port",
         kind: GeneralValueKind::Integer,
         platform: GeneralPlatform::All,
@@ -485,6 +495,16 @@ pub fn is_known_general_key(name: &str) -> bool {
 /// Returns `None` if OK, or an error message fragment.
 pub fn check_general_value(spec: &GeneralKeySpec, value: &str) -> Option<String> {
     let value = value.trim();
+    if matches!(spec.name, "interface" | "socks-interface") {
+        let address = value
+            .strip_prefix('[')
+            .and_then(|value| value.strip_suffix(']'))
+            .unwrap_or(value);
+        return address
+            .parse::<std::net::IpAddr>()
+            .err()
+            .map(|_| format!("key `{}` expects an IP literal without a port", spec.name));
+    }
     if matches!(spec.name, "http-listen" | "socks5-listen") {
         let port = if spec.name == "http-listen" {
             6152
@@ -687,6 +707,26 @@ mod tests {
         let diags = validate_general_keys(&p, false, true);
         assert_eq!(diags.len(), 1);
         assert_eq!(diags[0].severity, Severity::Error);
+    }
+
+    #[test]
+    fn legacy_proxy_interfaces_require_ip_literals_without_ports() {
+        for key in ["interface", "socks-interface"] {
+            let spec = lookup_general_key(key).unwrap();
+            for value in ["127.0.0.1", "0.0.0.0", "::1", "[::1]", "[::]"] {
+                assert!(check_general_value(spec, value).is_none(), "{key}={value}");
+            }
+            for value in [
+                "",
+                "en0",
+                "proxy.example.test",
+                "127.0.0.1:18080",
+                "[::1]:18080",
+                "127.0.0.1,::1",
+            ] {
+                assert!(check_general_value(spec, value).is_some(), "{key}={value}");
+            }
+        }
     }
 
     #[test]
