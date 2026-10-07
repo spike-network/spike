@@ -41,6 +41,8 @@ WireGuard 编辑器成功 RTT 的补充证据（2026-10-07）：完整测速任�
 
 物理监听编辑新增远程访问范围查询与转换：私有命令只处理 HTTP / SOCKS5 草稿中的 loopback / 非 loopback 地址，保留认证、族和端口，不添加监听、不解除公开访问保护、不解析来源覆盖。关闭再开启不恢复原自定义地址；Mac 总开关与真实参考 GUI 验收未完成，不改变入站协议成熟度。
 
+General 草稿范围预览复用 ListenPlan；只有来源明确且不存在旧别名、Wi-Fi 分享或宿主 mixed 覆盖的非空 canonical 集合可以一并转换。转换走既有物理来源修改器，保留认证和 LAN 保护，不监听网络，不评估 requirement。仅证明编辑器草稿行为；Mac 原生交互、真实保存及参考行为仍需验收，不提升协议成熟度。
+
 | 入站 | 成熟度 | 已实现 | 主要限制 |
 |------|--------|--------|----------|
 | HTTP proxy | **Stable** | absolute-form HTTP/`ws`、`CONNECT`、IPv4/IPv6 authority、请求/响应 body framing；同一客户端连接按 HTTP/1.0、HTTP/1.1 与 `Connection` 顺序处理多个请求，每个请求独立路由、记账，Content-Length/chunked 响应可继续复用，close-delimited 响应确定性关闭；HTTP/1.1 Upgrade 只在双方 control header 与所选协议匹配的有效 `101` 后切换为双向 raw relay；`--proxy-auth` 提供共享 Basic Auth；独立 release qualification 持续一小时重复认证 absolute-form/CONNECT、错误认证、并发 session churn 与 live tunnel，最终资源通过稳定性 gate | 不复用到 origin/upstream proxy 的连接；Upgrade 不执行 WebSocket frame inspection；CONNECT 后只做 TCP tunnel；非 loopback bind 必须有共享认证或 LAN restriction |

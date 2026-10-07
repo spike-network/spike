@@ -223,8 +223,10 @@ pub use general::{
     ControllerAccess, GeneralSettings, LogLevel, SkipPattern, UdpPolicyNotSupportedBehaviour,
 };
 pub use general_service_preview::{
-    GeneralServiceNotice, GeneralServicePreview, GeneralServicePreviewState,
-    migrate_general_proxy_listeners_for_editor, preview_general_services,
+    GeneralProxyRemoteAccess, GeneralServiceNotice, GeneralServicePreview,
+    GeneralServicePreviewState, migrate_general_proxy_listeners_for_editor,
+    preview_general_proxy_remote_access_for_editor, preview_general_services,
+    set_general_proxy_remote_access_for_editor,
 };
 pub use group::PolicyEngine;
 pub use http_inspect::editor::{

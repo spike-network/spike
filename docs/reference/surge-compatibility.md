@@ -354,6 +354,10 @@ MASQUE 节点编辑提供可选用户名 / 密码和 TLS 字段，端口跳跃�
 
 私有编辑命令 `proxy_listener_remote_access {protocol,value}` 只描述物理 HTTP / SOCKS5 列表：无声明为 absent，全部 loopback 为 disabled，全部非 loopback 为 enabled，两种并存为 mixed。它不代表完整配置或进程的有效远程访问状态。`set_proxy_listener_remote_access {protocol,baseline,enabled}` 开启时将 loopback 转换为同族 wildcard，保留已有非 loopback；关闭时将非 loopback 转换为同族 localhost，保留已有 loopback。端口及省略端口、认证、顺序和重复项保留，不创建监听或改动访问保护；无转换时返回 baseline 原文。关闭后重新开启不恢复先前的自定义绑定地址。完整来源、别名、启动覆盖及最终发布校验仍由上层负责；Mac 总开关接线与参考 GUI 行为尚未验收。
 
+`general_proxy_remote_access {source,mixed_port_override?}` 将范围预览提升到物理 General 草稿，由运行时 ListenPlan 描述所有数据监听的 loopback / 非 loopback 状态。仅无来源 / 条件 / 重复声明歧义、无旧监听别名、无 Wi-Fi 分享、无宿主 mixed 覆盖且非空的 canonical 集合可编辑；未知来源状态为 null，不声称有效监听范围。`set_general_proxy_remote_access {source,mixed_port_override?,enabled}` 使用同一准入判断，一次性生成 HTTP / SOCKS5 两类物理修改，保留注释、CRLF、键拼写及保护配置，不写文件或激活监听。没有监听时不凭空创建默认端口；最终保存仍需完整配置和运行时校验。上层只读状态另行限制，其他启动覆盖 / 模块和参考 GUI 验收不由此接口证明。
+
+转换前后核对运行时去重后的端口 / 协议布局。若不同 IP 的同端口监听会合并为同一 socket，明确拒绝，要求单独编辑地址，不因总开关转换丢掉协议或认证绑定。
+
 <!-- capability-inventory:general:start -->
 | 状态 | 键 | 当前行为与限制 |
 |------|----|----------------|

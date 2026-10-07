@@ -640,6 +640,15 @@ enum Request {
     GeneralServicePreview {
         source: String,
     },
+    GeneralProxyRemoteAccess {
+        source: String,
+        mixed_port_override: Option<u16>,
+    },
+    SetGeneralProxyRemoteAccess {
+        source: String,
+        mixed_port_override: Option<u16>,
+        enabled: bool,
+    },
     ParseControllerAccess {
         value: String,
     },
@@ -1847,6 +1856,10 @@ pub(super) fn request(source: &str) -> Result<Value> {
                 .map_err(|error| anyhow!(error))?;
             Ok(json!({ "source": source }))
         }
+        Request::GeneralProxyRemoteAccess { source, mixed_port_override } => Ok(serde_json::to_value(
+            spike_core::runtime::preview_general_proxy_remote_access_for_editor(&source, mixed_port_override).map_err(|error| anyhow!(error))?)?),
+        Request::SetGeneralProxyRemoteAccess { source, mixed_port_override, enabled } => Ok(json!({"source":
+            spike_core::runtime::set_general_proxy_remote_access_for_editor(&source, mixed_port_override, enabled).map_err(|error| anyhow!(error))?})),
         Request::UpdateGeneralValues { source, changes } => {
             let source =
                 update_general_profile_values(&source, &changes).map_err(|error| anyhow!(error))?;
@@ -5667,6 +5680,30 @@ mod tests {
             let error = request(&value.to_string()).unwrap_err().to_string();
             assert!(!error.contains("mock-secret"));
         }
+    }
+
+    #[test]
+    fn general_proxy_remote_access_uses_source_and_startup_guards() {
+        let source = "[General]\nhttp-listen=mock-secret@127.0.0.1:18080 # keep\nsocks5-listen=[::1]\nproxy-restricted-to-lan=true\n";
+        assert_eq!(
+            request(&json!({"command":"general_proxy_remote_access", "source":source}).to_string())
+                .unwrap(),
+            json!({"state":"disabled", "editable":true})
+        );
+        let updated = request(
+            &json!({"command":"set_general_proxy_remote_access", "source":source, "enabled":true})
+                .to_string(),
+        )
+        .unwrap();
+        assert_eq!(
+            updated["source"],
+            source
+                .replace("127.0.0.1", "0.0.0.0")
+                .replace("[::1]", "[::]")
+        );
+        assert_eq!(request(&json!({"command":"general_proxy_remote_access", "source":source, "mixed_port_override":18081}).to_string()).unwrap()["editable"], false);
+        assert!(request(&json!({"command":"set_general_proxy_remote_access", "source":source, "mixed_port_override":18081, "enabled":true}).to_string()).is_err());
+        assert_eq!(request(&json!({"command":"general_proxy_remote_access", "source":source.replace(" # keep", " #!MACOS-ONLY")}).to_string()).unwrap(), json!({"state":null,"editable":false}));
     }
 
     #[test]

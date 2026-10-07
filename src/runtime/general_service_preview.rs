@@ -8,6 +8,143 @@ use crate::runtime::listen::{ListenPlan, ListenerOverrides};
 use serde::Serialize;
 use std::collections::BTreeSet;
 
+#[derive(Debug, Serialize)]
+pub struct GeneralProxyRemoteAccess {
+    pub state: Option<crate::profile::ProxyListenerRemoteAccess>,
+    pub editable: bool,
+}
+
+/// Scope feedback for a physical source; only canonical-only listener sets can
+/// be changed together without rewriting aliases or host-owned listeners.
+pub fn preview_general_proxy_remote_access_for_editor(
+    source: &str,
+    mixed_port_override: Option<u16>,
+) -> Result<GeneralProxyRemoteAccess, String> {
+    let profile = parse_str(
+        source,
+        &ParseOptions {
+            expand_includes: false,
+            ..Default::default()
+        },
+    )
+    .map_err(|error| error.to_string())?;
+    let mut preview = GeneralProxyRemoteAccess {
+        state: None,
+        editable: false,
+    };
+    if preview_general_services(&profile).state != GeneralServicePreviewState::Ready {
+        return Ok(preview);
+    }
+    let plan = ListenPlan::from_profile_and_startup(
+        &profile,
+        &ListenerOverrides {
+            mixed_port: mixed_port_override,
+            disable_default_mixed_listener: true,
+            ..Default::default()
+        },
+    );
+    plan.validate_data_addresses()
+        .map_err(|_| "invalid proxy listener configuration")?;
+    let addresses = plan.data_addrs();
+    let local = addresses
+        .iter()
+        .any(|(address, _)| address.ip().is_loopback());
+    let remote = addresses
+        .iter()
+        .any(|(address, _)| !address.ip().is_loopback());
+    use crate::profile::ProxyListenerRemoteAccess;
+    preview.state = Some(match (local, remote) {
+        (false, false) => ProxyListenerRemoteAccess::Absent,
+        (true, false) => ProxyListenerRemoteAccess::Disabled,
+        (false, true) => ProxyListenerRemoteAccess::Enabled,
+        (true, true) => ProxyListenerRemoteAccess::Mixed,
+    });
+    let entries = crate::profile::general_profile_entries(source)?;
+    let aliases = [
+        "interface",
+        "socks-interface",
+        "port",
+        "socks-port",
+        "http-port",
+        "socks5-port",
+        "mixed-port",
+        "http-listen-port",
+        "socks-listen-port",
+    ];
+    preview.editable = !addresses.is_empty()
+        && mixed_port_override.is_none()
+        && !entries.iter().any(|entry| {
+            aliases
+                .iter()
+                .any(|key| entry.key.eq_ignore_ascii_case(key))
+        })
+        && plan.wifi_http_port.is_none()
+        && plan.wifi_socks_port.is_none();
+    Ok(preview)
+}
+
+pub fn set_general_proxy_remote_access_for_editor(
+    source: &str,
+    mixed_port_override: Option<u16>,
+    enabled: bool,
+) -> Result<String, String> {
+    if !preview_general_proxy_remote_access_for_editor(source, mixed_port_override)?.editable {
+        return Err(
+            "proxy listener scope requires complete source or startup configuration editing"
+                .to_string(),
+        );
+    }
+    let entries = crate::profile::general_profile_entries(source)?;
+    let mut changes = Vec::new();
+    for (key, protocol) in [
+        ("http-listen", crate::profile::ProxyListenProtocol::Http),
+        ("socks5-listen", crate::profile::ProxyListenProtocol::Socks5),
+    ] {
+        if let Some(entry) = entries
+            .iter()
+            .find(|entry| entry.key.eq_ignore_ascii_case(key))
+        {
+            let value =
+                crate::profile::set_proxy_listener_remote_access(protocol, &entry.value, enabled)?;
+            if value != entry.value {
+                changes.push(crate::profile::GeneralValueChange {
+                    key: entry.key.clone(),
+                    expected_value: entry.value.clone(),
+                    value: Some(value),
+                });
+            }
+        }
+    }
+    let candidate = crate::profile::update_general_profile_values(source, &changes)?;
+    // Distinct endpoints must not collapse into one socket and lose a binding.
+    let layout = |source: &str| -> Result<Vec<(u16, &'static str)>, String> {
+        let profile = parse_str(
+            source,
+            &ParseOptions {
+                expand_includes: false,
+                ..Default::default()
+            },
+        )
+        .map_err(|error| error.to_string())?;
+        let plan = ListenPlan::from_profile_and_startup(
+            &profile,
+            &ListenerOverrides {
+                disable_default_mixed_listener: true,
+                ..Default::default()
+            },
+        );
+        Ok(plan
+            .data_addrs()
+            .into_iter()
+            .map(|(address, kind)| (address.port(), kind))
+            .collect())
+    };
+    if layout(source)? != layout(&candidate)? {
+        return Err("remote access conversion would merge proxy listeners; edit their addresses individually".to_string());
+    }
+    Ok(candidate)
+}
+
 /// Keep editor normalization from moving listeners supplied by the host.
 pub fn migrate_general_proxy_listeners_for_editor(
     source: &str,
@@ -214,6 +351,95 @@ pub fn preview_general_services(profile: &Profile) -> GeneralServicePreview {
 mod tests {
     use super::*;
     use crate::profile::{ParseOptions, parse_str};
+
+    #[test]
+    fn remote_access_scope_edits_canonical_sources_together_without_touching_protection() {
+        let source = "[General]\r\nHTTP-LISTEN = mock-secret@127.0.0.2:18080 # keep\r\nsocks5-listen = [::1]\r\nproxy-restricted-to-lan=true\r\n[Rule]\r\nFINAL,DIRECT";
+        let preview = preview_general_proxy_remote_access_for_editor(source, None).unwrap();
+        assert!(preview.editable);
+        assert_eq!(
+            preview.state,
+            Some(crate::profile::ProxyListenerRemoteAccess::Disabled)
+        );
+        let updated = set_general_proxy_remote_access_for_editor(source, None, true).unwrap();
+        assert_eq!(
+            updated,
+            source
+                .replace("127.0.0.2", "0.0.0.0")
+                .replace("[::1]", "[::]")
+        );
+        let preview = preview_general_proxy_remote_access_for_editor(&updated, None).unwrap();
+        assert!(preview.editable);
+        assert_eq!(
+            preview.state,
+            Some(crate::profile::ProxyListenerRemoteAccess::Enabled)
+        );
+        assert_eq!(
+            set_general_proxy_remote_access_for_editor(&updated, None, true).unwrap(),
+            updated
+        );
+        let mixed = source.replace("127.0.0.2", "0.0.0.0");
+        assert_eq!(
+            preview_general_proxy_remote_access_for_editor(&mixed, None)
+                .unwrap()
+                .state,
+            Some(crate::profile::ProxyListenerRemoteAccess::Mixed)
+        );
+    }
+
+    #[test]
+    fn remote_access_scope_keeps_aliases_sources_and_startup_ownership_visible() {
+        for source in [
+            "[General]\nhttp-listen=127.0.0.1:18080 #!MACOS-ONLY\n",
+            "[General]\nhttp-listen=127.0.0.1:18080\nHTTP-LISTEN=0.0.0.0:18081\n",
+            "[General]\nhttp-listen=127.0.0.1:18080\n#!include Other.conf\n",
+            "[General]\nhttp-listen=127.0.0.1:18080\n[General]\nsocks5-listen=[::1]\n",
+            "[General]\nhttp-listen=127.0.0.1:18080\nmixed-port=18081\n",
+            "[General]\nhttp-listen=127.0.0.1:18080\nallow-wifi-access=true\n",
+            "[General]\ninterface=0.0.0.0\nport=18080\n",
+            "[General]\nloglevel=info\n",
+        ] {
+            assert!(
+                !preview_general_proxy_remote_access_for_editor(source, None)
+                    .unwrap()
+                    .editable
+            );
+            for enabled in [false, true] {
+                assert!(set_general_proxy_remote_access_for_editor(source, None, enabled).is_err());
+            }
+        }
+        let source = "[General]\nhttp-listen=0.0.0.0:18080\n";
+        let preview = preview_general_proxy_remote_access_for_editor(source, Some(18081)).unwrap();
+        assert!(!preview.editable);
+        assert_eq!(
+            preview.state,
+            Some(crate::profile::ProxyListenerRemoteAccess::Enabled)
+        );
+        assert!(set_general_proxy_remote_access_for_editor(source, Some(18081), false).is_err());
+    }
+
+    #[test]
+    fn remote_access_scope_does_not_merge_distinct_protocol_or_authenticated_bindings() {
+        for (listeners, enabled) in [
+            (
+                "http-listen=mock-secret@203.0.113.1:18080\nsocks5-listen=203.0.113.2:18080",
+                false,
+            ),
+            (
+                "http-listen=mock-secret@203.0.113.1:18080, mock-other@203.0.113.2:18080",
+                false,
+            ),
+            ("socks5-listen=127.0.0.2:18080, 127.0.0.3:18080", true),
+        ] {
+            let source = format!("[General]\n{listeners}\n");
+            let error =
+                set_general_proxy_remote_access_for_editor(&source, None, enabled).unwrap_err();
+            assert_eq!(
+                error,
+                "remote access conversion would merge proxy listeners; edit their addresses individually"
+            );
+        }
+    }
 
     fn preview(source: &str) -> GeneralServicePreview {
         preview_general_services(
