@@ -6347,6 +6347,27 @@ mod tests {
     }
 
     #[test]
+    fn proxy_editor_ssh_schema_exposes_idle_timeout_default() {
+        let schema = request(r#"{"command":"proxy_schema"}"#).unwrap();
+        let ssh = schema["types"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|entry| entry["name"] == "ssh")
+            .unwrap();
+        assert_eq!(ssh["default_values"]["idle-timeout"], "180");
+        let presentation = request(
+            &json!({"command":"proxy_editor_presentation", "definition":{
+                "protocol":"SSH", "server":null, "port":null, "positional":[],
+                "parameters":[["idle-timeout", "30"], ["custom", "mock-value"]],
+            }})
+            .to_string(),
+        )
+        .unwrap();
+        assert_eq!(presentation["default_values"]["idle-timeout"], "180");
+    }
+
+    #[test]
     fn proxy_editor_tuic_schema_exposes_auth_fields_and_display_defaults() {
         let schema = request(r#"{"command":"proxy_schema"}"#).unwrap();
         for name in ["tuic", "tuic-v5"] {

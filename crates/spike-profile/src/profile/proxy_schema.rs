@@ -363,6 +363,9 @@ pub fn proxy_editor_presentation(definition: &ProxyDefinition) -> Option<ProxyEd
     if matches!(schema.name, "h2-connect" | "trust-tunnel") {
         presentation.default_values.insert("max-streams", "3");
     }
+    if schema.name == "ssh" {
+        presentation.default_values.insert("idle-timeout", "180");
+    }
     if schema.name == "masque" {
         presentation
             .default_values

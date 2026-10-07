@@ -582,6 +582,23 @@ mod tests {
         }
     }
 
+    #[test]
+    fn editor_idle_timeout_hint_matches_runtime_default() {
+        let definition = crate::profile::ProxyDefinition {
+            protocol: "SSH".into(),
+            server: None,
+            port: None,
+            positional: Vec::new(),
+            parameters: Vec::new(),
+        };
+        let presentation = crate::profile::proxy_editor_presentation(&definition).unwrap();
+        assert_eq!(
+            presentation.default_values["idle-timeout"],
+            SshConfig::idle_timeout(None).unwrap().as_secs().to_string()
+        );
+        assert!(definition.parameters.is_empty());
+    }
+
     #[derive(Default)]
     struct MockServer {
         channels: Vec<russh::Channel<russh::server::Msg>>,
