@@ -561,6 +561,50 @@ mod tests {
     }
 
     #[test]
+    fn expanded_conditional_includes_still_require_source_condition_preservation() {
+        let root = std::env::temp_dir().join(format!(
+            "spike-conditional-materialization-{:x}",
+            rand::random::<u64>()
+        ));
+        std::fs::create_dir(&root).unwrap();
+        let path = root.join("Root.conf");
+        let child = root.join("Child.conf");
+        let included = "[Proxy]\nOne = direct\n";
+        std::fs::write(&child, included).unwrap();
+        for directive in [
+            "#!include Child.conf #!MACOS-ONLY",
+            "#!include Child.conf //!REQUIREMENT CORE_VERSION<0",
+            "#!REQUIREMENT CORE_VERSION<0 #!include Child.conf",
+        ] {
+            let source = format!("[Proxy]\n{directive}\n");
+            std::fs::write(&path, &source).unwrap();
+            let profile = super::super::parse_file(
+                &path,
+                &ParseOptions {
+                    keep_comments: true,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+            assert!(matches!(
+                profile.sections[0].entries.as_slice(),
+                [Entry::Named { .. }]
+            ));
+            let documents =
+                [(&path, source.as_str()), (&child, included)].map(|(path, text)| PolicyFileEdit {
+                    path: path.clone(),
+                    original: text.into(),
+                    source: text.into(),
+                });
+            let error = materialize_linked_profile_section(&profile, &documents, &target("Proxy"))
+                .unwrap_err();
+            assert!(error.contains("conditional include"), "{error}");
+            assert_eq!(std::fs::read_to_string(&path).unwrap(), source);
+        }
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
     fn materialization_bounds_source_count_before_inspecting_declarations() {
         let profile = parse_str("[Rule]\nFINAL,DIRECT\n", &ParseOptions::default()).unwrap();
         let documents = (0..129)

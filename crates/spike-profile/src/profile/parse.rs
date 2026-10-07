@@ -295,53 +295,13 @@ impl Context {
                 continue;
             }
 
-            // #!include inside a section
-            if let Some(paths) = parse_include_directive(code_part) {
-                let sec = current.as_mut().ok_or_else(|| {
-                    ParseError::at(file, line_no, "#!include outside of any section")
-                })?;
-
-                if self.options.expand_includes
-                    && include_section.is_none_or(|target| target.matches(sec))
-                {
-                    if self.options.keep_comments
-                        && let Some(comment) = inline_comment
-                    {
-                        sec.entries.push(Entry::Comment {
-                            text: comment.to_string(),
-                            line: line_no,
-                            file: Some(file_owned.clone()),
-                        });
-                    }
-                    self.expand_include(
-                        sec,
-                        &paths,
-                        IncludeSite {
-                            file,
-                            line: line_no,
-                            depth,
-                            raw: code_part,
-                            remote_parent,
-                        },
-                    )?;
-                } else {
-                    sec.entries.push(Entry::Include {
-                        paths,
-                        line: line_no,
-                        file: Some(file_owned.clone()),
-                        raw: code_part.to_string(),
-                    });
-                }
-                continue;
-            }
-
             let (code, requirement) = split_requirement(code_part);
             let code = code.trim();
             if code.is_empty() {
                 continue;
             }
 
-            // After splitting requirement, the remainder might be #!include
+            // Preserve conditional include spelling without evaluating the condition.
             if let Some(paths) = parse_include_directive(code) {
                 let sec = current.as_mut().ok_or_else(|| {
                     ParseError::at(file, line_no, "#!include outside of any section")
@@ -855,6 +815,91 @@ mod tests {
         ));
         fs::write(&path, contents).unwrap();
         path
+    }
+
+    #[test]
+    fn conditional_includes_parse_paths_and_preserve_physical_annotations() {
+        let child = temp_profile("[Rule]\nDOMAIN,child.example.test,REJECT #!MACOS-ONLY\n");
+        let name = child.file_name().unwrap().to_str().unwrap();
+        for directive in [
+            format!("#!include {name} #!MACOS-ONLY"),
+            format!("#!include {name} #!IOS-ONLY"),
+            format!("#!include {name} #!TVOS-ONLY"),
+            format!("#!include {name} #!REQUIREMENT CORE_VERSION<0"),
+            format!("#!include {name} //!REQUIREMENT CORE_VERSION<0"),
+            format!("#!REQUIREMENT CORE_VERSION<0 #!include {name}"),
+            format!("#!REQUIREMENT \"CORE_VERSION<0 AND SYSTEM=='Other'\" #!include {name}"),
+        ] {
+            let text = format!("[Rule]\n{directive}\nFINAL,DIRECT\n");
+            let root = temp_profile(&text);
+            let physical = parse_file(
+                &root,
+                &ParseOptions {
+                    expand_includes: false,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+            assert!(matches!(
+                &physical.sections[0].entries[0],
+                Entry::Include { paths, raw, line: 2, .. }
+                    if paths == &[name.to_string()] && raw == &directive
+            ));
+            // Conditions remain unevaluated, including a deliberately false expression.
+            let expanded = parse_file(&root, &ParseOptions::default()).unwrap();
+            assert_eq!(expanded.expanded_includes, std::slice::from_ref(&child));
+            assert_eq!(expanded.sections[0].entries.len(), 2);
+            assert!(matches!(
+                &expanded.sections[0].entries[0],
+                Entry::List { value, requirement, file, .. }
+                    if value == "DOMAIN,child.example.test,REJECT"
+                        && requirement.as_deref() == Some("#!MACOS-ONLY")
+                        && file.as_ref() == Some(&child)
+            ));
+            assert_eq!(fs::read_to_string(&root).unwrap(), text);
+            fs::remove_file(root).unwrap();
+        }
+        fs::remove_file(child).unwrap();
+    }
+
+    #[test]
+    fn conditional_remote_includes_use_bound_urls_without_annotation_suffixes() {
+        let url = "https://config.example.test/base.conf";
+        let text = format!("[Rule]\n#!include {url} #!IOS-ONLY # source note\nFINAL,DIRECT\n");
+        let root = temp_profile(&text);
+        let options = ParseOptions {
+            keep_comments: true,
+            ..Default::default()
+        };
+        let unresolved = parse_file(&root, &options).unwrap();
+        assert!(matches!(
+            &unresolved.sections[0].entries[1],
+            Entry::Include { paths, raw, .. }
+                if paths == &[url.to_string()] && raw.ends_with("#!IOS-ONLY")
+        ));
+        let source = root.with_extension("cached");
+        let expanded = parse_file_with_bound_sources(
+            &root,
+            &options,
+            HashMap::new(),
+            HashMap::from([(
+                url.into(),
+                RemoteIncludeDocument {
+                    source: source.clone(),
+                    text: "[Rule]\nDOMAIN,remote.example.test,REJECT\n".into(),
+                },
+            )]),
+        )
+        .unwrap();
+        assert_eq!(expanded.expanded_includes, [source]);
+        assert_eq!(expanded.sections[0].entries.len(), 3);
+        assert!(
+            matches!(&expanded.sections[0].entries[0], Entry::Comment { text, .. } if text == "# source note")
+        );
+        assert!(
+            matches!(&expanded.sections[0].entries[1], Entry::List { value, .. } if value == "DOMAIN,remote.example.test,REJECT")
+        );
+        fs::remove_file(root).unwrap();
     }
 
     #[test]

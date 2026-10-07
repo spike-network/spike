@@ -172,6 +172,15 @@ fn split_leading_requirement(rest: &str) -> Option<(String, String)> {
 }
 
 fn index_config_start(s: &str) -> Option<usize> {
+    let lower = s.to_ascii_lowercase();
+    if let Some((index, _)) = lower.match_indices("#!include").find(|(index, marker)| {
+        (*index == 0 || is_ascii_space(s.as_bytes()[index - 1]))
+            && s.as_bytes()
+                .get(index + marker.len())
+                .is_none_or(|byte| is_ascii_space(*byte))
+    }) {
+        return Some(index);
+    }
     // Named entry: " = "
     if let Some(eq) = s.find(" = ") {
         // Walk back to the start of the key token
