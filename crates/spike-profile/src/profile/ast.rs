@@ -30,6 +30,18 @@ pub struct Profile {
     pub sections: Vec<Section>,
     /// Include paths that were expanded during parse.
     pub expanded_includes: Vec<PathBuf>,
+    /// Diagnostic provenance for include conditions, including expanded directives.
+    #[doc(hidden)]
+    #[serde(skip)]
+    pub include_requirements: Vec<IncludeRequirement>,
+}
+
+#[doc(hidden)]
+#[derive(Debug, Clone)]
+pub struct IncludeRequirement {
+    pub requirement: String,
+    pub line: usize,
+    pub file: PathBuf,
 }
 
 /// Editor-only policy categories; names and routing semantics remain unchanged.

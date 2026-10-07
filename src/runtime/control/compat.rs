@@ -489,6 +489,15 @@ fn inventory_entry(
 pub fn capability_registry(profile: &Profile) -> Vec<CapabilityFinding> {
     let mut findings = Vec::new();
 
+    for include in &profile.include_requirements {
+        push_requirement_finding(
+            &mut findings,
+            &include.requirement,
+            Some(display_path(&include.file)),
+            include.line,
+        );
+    }
+
     for meta in &profile.meta {
         let managed = meta.key.eq_ignore_ascii_case("MANAGED-CONFIG");
         findings.push(CapabilityFinding {
@@ -546,24 +555,12 @@ pub fn capability_registry(profile: &Profile) -> Vec<CapabilityFinding> {
 
         for entry in &section.entries {
             if let Some(requirement) = entry.requirement() {
-                let name = if requirement
-                    .to_ascii_lowercase()
-                    .starts_with("#!requirement")
-                {
-                    "#!REQUIREMENT".to_string()
-                } else {
-                    requirement.to_ascii_uppercase()
-                };
-                findings.push(CapabilityFinding {
-                    category: CapabilityCategory::Directive,
-                    name,
-                    status: CapabilityStatus::ParseOnly,
-                    reason: "condition is preserved but runtime evaluation is intentionally frozen"
-                        .into(),
-                    subject: None,
-                    source: entry.file().map(display_path),
-                    line: Some(entry.line()),
-                });
+                push_requirement_finding(
+                    &mut findings,
+                    requirement,
+                    entry.file().map(display_path),
+                    entry.line(),
+                );
             }
 
             if let Entry::Include { paths, .. } = entry {
@@ -618,6 +615,31 @@ pub fn capability_registry(profile: &Profile) -> Vec<CapabilityFinding> {
     }
 
     findings
+}
+
+fn push_requirement_finding(
+    findings: &mut Vec<CapabilityFinding>,
+    requirement: &str,
+    source: Option<String>,
+    line: usize,
+) {
+    let name = if requirement
+        .to_ascii_lowercase()
+        .starts_with("#!requirement")
+    {
+        "#!REQUIREMENT".to_string()
+    } else {
+        requirement.to_ascii_uppercase()
+    };
+    findings.push(CapabilityFinding {
+        category: CapabilityCategory::Directive,
+        name,
+        status: CapabilityStatus::ParseOnly,
+        reason: "condition is preserved but runtime evaluation is intentionally frozen".into(),
+        subject: None,
+        source,
+        line: Some(line),
+    });
 }
 
 /// Build the machine-readable report and legacy summary from one registry scan.
@@ -2415,6 +2437,62 @@ fn display_path(path: impl AsRef<Path>) -> String {
 mod tests {
     use super::*;
     use crate::profile::{ParseOptions, parse_str};
+
+    #[test]
+    fn include_conditions_are_reported_without_exposing_expressions() {
+        let directory = std::env::temp_dir().join(format!(
+            "spike-include-condition-report-{}",
+            std::process::id()
+        ));
+        std::fs::create_dir(&directory).unwrap();
+        let root = directory.join("root.conf");
+        let child = directory.join("child.conf");
+        let source = "[Rule]\n#!include child.conf #!REQUIREMENT mock-secret<0\nFINAL,DIRECT\n";
+        std::fs::write(&root, source).unwrap();
+        std::fs::write(&child, "[Rule]\nDOMAIN,child.example.test,REJECT\n").unwrap();
+        for expand_includes in [false, true] {
+            let profile = crate::profile::parse_file_with_local_sources(
+                &root,
+                &ParseOptions {
+                    expand_includes,
+                    ..Default::default()
+                },
+                std::collections::HashMap::from([
+                    (root.clone(), source.into()),
+                    (
+                        child.clone(),
+                        "[Rule]\nDOMAIN,child.example.test,REJECT\n".into(),
+                    ),
+                ]),
+            )
+            .unwrap();
+            let findings = capability_registry(&profile);
+            assert!(
+                serde_json::to_value(&profile)
+                    .unwrap()
+                    .get("include_requirements")
+                    .is_none()
+            );
+            let conditions: Vec<_> = findings
+                .iter()
+                .filter(|f| f.name == "#!REQUIREMENT")
+                .collect();
+            assert_eq!(conditions.len(), 1);
+            assert_eq!(conditions[0].status, CapabilityStatus::ParseOnly);
+            assert_eq!(conditions[0].source, Some(display_path(&root)));
+            assert_eq!(conditions[0].line, Some(2));
+            assert!(conditions[0].subject.is_none());
+            assert!(
+                !serde_json::to_string(&findings)
+                    .unwrap()
+                    .contains("mock-secret")
+            );
+            if expand_includes {
+                assert_eq!(profile.sections[0].entries.len(), 2);
+            }
+        }
+        std::fs::remove_dir_all(directory).unwrap();
+    }
 
     #[test]
     fn compatibility_report_matches_snapshot() {

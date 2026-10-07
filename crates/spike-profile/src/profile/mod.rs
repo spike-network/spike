@@ -47,8 +47,9 @@ mod websocket_headers;
 mod wireguard_editor;
 
 pub use ast::{
-    BUILTIN_POLICIES, BUILTIN_REJECT_POLICIES, Entry, Meta, Profile, Section, SectionKind,
-    classify_section, is_builtin_reject_policy, normalize_section_name, split_section_header,
+    BUILTIN_POLICIES, BUILTIN_REJECT_POLICIES, Entry, IncludeRequirement, Meta, Profile, Section,
+    SectionKind, classify_section, is_builtin_reject_policy, normalize_section_name,
+    split_section_header,
 };
 pub use comment::{is_full_line_comment, strip_inline_comment};
 pub use device::{

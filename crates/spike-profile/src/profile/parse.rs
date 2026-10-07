@@ -1,7 +1,8 @@
 //! Surge profile parser.
 
 use crate::profile::ast::{
-    Entry, Meta, Profile, Section, SectionKind, classify_section, split_section_header,
+    Entry, IncludeRequirement, Meta, Profile, Section, SectionKind, classify_section,
+    split_section_header,
 };
 use crate::profile::comment::{is_full_line_comment, split_requirement, strip_inline_comment};
 use std::collections::{HashMap, HashSet};
@@ -86,6 +87,7 @@ pub fn parse_str(input: &str, options: &ParseOptions) -> Result<Profile, ParseEr
         options: options.clone(),
         base_dir: base,
         expanded: Vec::new(),
+        include_requirements: Vec::new(),
         stack: HashSet::new(),
         remote_includes: HashMap::new(),
         local_sources: HashMap::new(),
@@ -140,6 +142,7 @@ fn parse_file_from_sources(
         options: opts,
         base_dir: base,
         expanded: Vec::new(),
+        include_requirements: Vec::new(),
         stack: HashSet::new(),
         remote_includes,
         local_sources,
@@ -167,6 +170,7 @@ struct Context {
     options: ParseOptions,
     base_dir: PathBuf,
     expanded: Vec<PathBuf>,
+    include_requirements: Vec<IncludeRequirement>,
     stack: HashSet<IncludeIdentity>,
     remote_includes: HashMap<String, RemoteIncludeDocument>,
     local_sources: HashMap<PathBuf, String>,
@@ -234,6 +238,7 @@ impl Context {
             meta: Vec::new(),
             sections: Vec::new(),
             expanded_includes: Vec::new(),
+            include_requirements: Vec::new(),
         };
 
         let mut current: Option<Section> = None;
@@ -306,6 +311,15 @@ impl Context {
                 let sec = current.as_mut().ok_or_else(|| {
                     ParseError::at(file, line_no, "#!include outside of any section")
                 })?;
+                if include_section.is_none_or(|target| target.matches(sec))
+                    && let Some(requirement) = requirement
+                {
+                    self.include_requirements.push(IncludeRequirement {
+                        requirement,
+                        line: line_no,
+                        file: file_owned.clone(),
+                    });
+                }
                 if self.options.expand_includes
                     && include_section.is_none_or(|target| target.matches(sec))
                 {
@@ -353,6 +367,7 @@ impl Context {
         }
 
         profile.expanded_includes = self.expanded.clone();
+        profile.include_requirements = self.include_requirements.clone();
         Ok(profile)
     }
 
@@ -848,6 +863,16 @@ mod tests {
             // Conditions remain unevaluated, including a deliberately false expression.
             let expanded = parse_file(&root, &ParseOptions::default()).unwrap();
             assert_eq!(expanded.expanded_includes, std::slice::from_ref(&child));
+            for profile in [&physical, &expanded] {
+                assert_eq!(profile.include_requirements.len(), 1);
+                let condition = &profile.include_requirements[0];
+                assert_eq!(condition.file, root);
+                assert_eq!(condition.line, 2);
+                assert_eq!(
+                    condition.requirement,
+                    split_requirement(&directive).1.unwrap()
+                );
+            }
             assert_eq!(expanded.sections[0].entries.len(), 2);
             assert!(matches!(
                 &expanded.sections[0].entries[0],
@@ -860,6 +885,38 @@ mod tests {
             fs::remove_file(root).unwrap();
         }
         fs::remove_file(child).unwrap();
+    }
+
+    #[test]
+    fn nested_include_conditions_follow_selected_sections_and_directive_occurrences() {
+        let leaf = temp_profile("[Rule]\nDOMAIN,leaf.example.test,REJECT\n");
+        let leaf_name = leaf.file_name().unwrap().to_str().unwrap();
+        let child = temp_profile(&format!(
+            "[General]\n#!include missing.conf #!IOS-ONLY\n[Rule]\n#!include {leaf_name},{leaf_name} #!TVOS-ONLY\n"
+        ));
+        let child_name = child.file_name().unwrap().to_str().unwrap();
+        let root = temp_profile(&format!(
+            "[Rule]\n#!include {child_name} #!MACOS-ONLY\n#!include {child_name} #!REQUIREMENT CORE_VERSION<0\n"
+        ));
+        let profile = parse_file(&root, &ParseOptions::default()).unwrap();
+        assert_eq!(profile.sections[0].entries.len(), 4);
+        assert_eq!(profile.include_requirements.len(), 4);
+        assert_eq!(
+            profile
+                .include_requirements
+                .iter()
+                .map(|r| (r.file.as_path(), r.line, r.requirement.as_str()))
+                .collect::<Vec<_>>(),
+            [
+                (root.as_path(), 2, "#!MACOS-ONLY"),
+                (child.as_path(), 4, "#!TVOS-ONLY"),
+                (root.as_path(), 3, "#!REQUIREMENT CORE_VERSION<0"),
+                (child.as_path(), 4, "#!TVOS-ONLY"),
+            ]
+        );
+        for path in [root, child, leaf] {
+            fs::remove_file(path).unwrap();
+        }
     }
 
     #[test]
@@ -892,6 +949,12 @@ mod tests {
         )
         .unwrap();
         assert_eq!(expanded.expanded_includes, [source]);
+        for profile in [&unresolved, &expanded] {
+            assert_eq!(profile.include_requirements.len(), 1);
+            assert_eq!(profile.include_requirements[0].requirement, "#!IOS-ONLY");
+            assert_eq!(profile.include_requirements[0].file, root);
+            assert_eq!(profile.include_requirements[0].line, 2);
+        }
         assert_eq!(expanded.sections[0].entries.len(), 3);
         assert!(
             matches!(&expanded.sections[0].entries[0], Entry::Comment { text, .. } if text == "# source note")

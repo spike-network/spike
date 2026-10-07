@@ -1082,6 +1082,9 @@ fn merge_module_with_offsets(
     module: Profile,
     prepend_offsets: &mut BTreeMap<(String, Option<String>), usize>,
 ) -> Result<(), ParseError> {
+    profile
+        .include_requirements
+        .extend(module.include_requirements);
     for section in module.sections {
         if is_key_value_merge_section(&section) {
             merge_key_value_section(profile, section)?;
@@ -1305,6 +1308,26 @@ fn display_resource_url(value: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn module_merge_retains_include_condition_diagnostics() {
+        let options = ParseOptions {
+            expand_includes: false,
+            ..Default::default()
+        };
+        let mut profile =
+            parse_str("[Rule]\n#!include root.conf #!MACOS-ONLY\n", &options).unwrap();
+        let module = parse_str("[Rule]\n#!include module.conf #!IOS-ONLY\n", &options).unwrap();
+        merge_module(&mut profile, module).unwrap();
+        assert_eq!(
+            profile
+                .include_requirements
+                .iter()
+                .map(|r| r.requirement.as_str())
+                .collect::<Vec<_>>(),
+            ["#!MACOS-ONLY", "#!IOS-ONLY"]
+        );
+    }
 
     #[test]
     fn source_info_preserves_conditions_and_decodes_parameter_defaults_without_expansion() {

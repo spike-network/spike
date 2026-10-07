@@ -1766,6 +1766,7 @@ fn empty_profile() -> Profile {
         meta: Vec::new(),
         sections: Vec::new(),
         expanded_includes: Vec::new(),
+        include_requirements: Vec::new(),
     }
 }
 
