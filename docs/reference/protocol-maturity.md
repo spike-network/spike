@@ -39,6 +39,8 @@ WireGuard 编辑器成功 RTT 的补充证据（2026-10-07）：完整测速任�
 
 内嵌启动选项 `disable_default_mixed_listener` 只抑制无声明时的 mixed 6152 回退，默认关闭；启用时允许零数据监听启动，供宿主后续热添加监听。显式代理、LAN 共享端口推导和控制监听保持。内嵌启停回归不替代协议互操作验收，也不改变下表成熟度。Mac 的完整代理服务开关仍需单独验证。
 
+物理监听编辑新增远程访问范围查询与转换：私有命令只处理 HTTP / SOCKS5 草稿中的 loopback / 非 loopback 地址，保留认证、族和端口，不添加监听、不解除公开访问保护、不解析来源覆盖。关闭再开启不恢复原自定义地址；Mac 总开关与真实参考 GUI 验收未完成，不改变入站协议成熟度。
+
 | 入站 | 成熟度 | 已实现 | 主要限制 |
 |------|--------|--------|----------|
 | HTTP proxy | **Stable** | absolute-form HTTP/`ws`、`CONNECT`、IPv4/IPv6 authority、请求/响应 body framing；同一客户端连接按 HTTP/1.0、HTTP/1.1 与 `Connection` 顺序处理多个请求，每个请求独立路由、记账，Content-Length/chunked 响应可继续复用，close-delimited 响应确定性关闭；HTTP/1.1 Upgrade 只在双方 control header 与所选协议匹配的有效 `101` 后切换为双向 raw relay；`--proxy-auth` 提供共享 Basic Auth；独立 release qualification 持续一小时重复认证 absolute-form/CONNECT、错误认证、并发 session churn 与 live tunnel，最终资源通过稳定性 gate | 不复用到 origin/upstream proxy 的连接；Upgrade 不执行 WebSocket frame inspection；CONNECT 后只做 TCP tunnel；非 loopback bind 必须有共享认证或 LAN restriction |

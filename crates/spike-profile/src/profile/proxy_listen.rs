@@ -1,5 +1,5 @@
 use serde::{Deserialize, Serialize};
-use std::net::{IpAddr, Ipv6Addr, SocketAddr};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 
 #[derive(Clone, Copy, Deserialize, Serialize)]
 #[serde(rename_all = "UPPERCASE")]
@@ -49,6 +49,71 @@ pub fn parse_http_proxy_listeners(value: &str) -> Result<Vec<HttpProxyListenEntr
 pub struct ProxyListenerFields {
     pub address: String,
     pub credential: String,
+}
+
+#[derive(Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ProxyListenerRemoteAccess {
+    Absent,
+    Disabled,
+    Enabled,
+    Mixed,
+}
+
+/// Describe physical endpoints only, without resolving sources or host overrides.
+pub fn proxy_listener_remote_access(
+    protocol: ProxyListenProtocol,
+    value: &str,
+) -> Result<ProxyListenerRemoteAccess, &'static str> {
+    let fields = proxy_listener_fields(protocol, value)?;
+    let mut local = false;
+    let mut remote = false;
+    for field in fields {
+        let address = parse_proxy_listen_addresses(&field.address, protocol.default_port())?[0];
+        if address.ip().is_loopback() {
+            local = true;
+        } else {
+            remote = true;
+        }
+    }
+    Ok(match (local, remote) {
+        (false, false) => ProxyListenerRemoteAccess::Absent,
+        (true, false) => ProxyListenerRemoteAccess::Disabled,
+        (false, true) => ProxyListenerRemoteAccess::Enabled,
+        (true, true) => ProxyListenerRemoteAccess::Mixed,
+    })
+}
+
+/// Convert only endpoints whose access scope changes. Preserve credentials,
+/// address family, port omission, order and duplicates; never add a listener.
+pub fn set_proxy_listener_remote_access(
+    protocol: ProxyListenProtocol,
+    baseline: &str,
+    enabled: bool,
+) -> Result<String, &'static str> {
+    let mut fields = proxy_listener_fields(protocol, baseline)?;
+    for field in &mut fields {
+        let address = parse_proxy_listen_addresses(&field.address, protocol.default_port())?[0];
+        if address.ip().is_loopback() != enabled {
+            continue;
+        }
+        let ip = match (address.is_ipv4(), enabled) {
+            (true, true) => IpAddr::V4(Ipv4Addr::UNSPECIFIED),
+            (true, false) => IpAddr::V4(Ipv4Addr::LOCALHOST),
+            (false, true) => IpAddr::V6(Ipv6Addr::UNSPECIFIED),
+            (false, false) => IpAddr::V6(Ipv6Addr::LOCALHOST),
+        };
+        field.address = if field.address.parse::<SocketAddr>().is_ok()
+            || field.address.parse::<u16>().is_ok()
+        {
+            SocketAddr::new(ip, address.port()).to_string()
+        } else if field.address.starts_with('[') {
+            format!("[{ip}]")
+        } else {
+            ip.to_string()
+        };
+    }
+    serialize_proxy_listener_fields(protocol, baseline, &fields)
 }
 
 pub fn proxy_listener_fields(
@@ -197,6 +262,94 @@ pub fn parse_proxy_listen_addresses(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn remote_access_classifies_physical_endpoints_without_returning_credentials() {
+        for (value, expected) in [
+            ("", ProxyListenerRemoteAccess::Absent),
+            (
+                "mock-secret@127.0.0.2, [::1]:18080,18081",
+                ProxyListenerRemoteAccess::Disabled,
+            ),
+            (
+                "mock-secret@0.0.0.0, [::],203.0.113.1:18080",
+                ProxyListenerRemoteAccess::Enabled,
+            ),
+            (
+                "127.0.0.1:18080,[::]:18081",
+                ProxyListenerRemoteAccess::Mixed,
+            ),
+        ] {
+            let result = proxy_listener_remote_access(ProxyListenProtocol::Http, value).unwrap();
+            assert_eq!(result, expected);
+        }
+    }
+
+    #[test]
+    fn remote_access_conversion_preserves_family_ports_credentials_and_duplicates() {
+        let baseline = "mock-secret@127.0.0.2:18080, [::0001], ::1, 18081, 127.0.0.1, 127.0.0.1";
+        let enabled =
+            set_proxy_listener_remote_access(ProxyListenProtocol::Http, baseline, true).unwrap();
+        assert_eq!(
+            enabled,
+            "mock-secret@0.0.0.0:18080, [::], ::, 0.0.0.0:18081, 0.0.0.0, 0.0.0.0"
+        );
+        let disabled =
+            set_proxy_listener_remote_access(ProxyListenProtocol::Http, &enabled, false).unwrap();
+        assert_eq!(
+            disabled,
+            "mock-secret@127.0.0.1:18080, [::1], ::1, 127.0.0.1:18081, 127.0.0.1, 127.0.0.1"
+        );
+        assert_eq!(
+            parse_http_proxy_listeners(&enabled).unwrap()[0]
+                .credential
+                .as_deref(),
+            Some("mock-secret")
+        );
+    }
+
+    #[test]
+    fn remote_access_conversion_keeps_existing_scope_and_absent_listeners_unchanged() {
+        for protocol in [ProxyListenProtocol::Http, ProxyListenProtocol::Socks5] {
+            for (value, enabled) in [
+                ("", true),
+                ("", false),
+                (" 127.0.0.2:18080 , [::0001] ", false),
+                (" 203.0.113.1:18080 , [::] ", true),
+            ] {
+                assert_eq!(
+                    set_proxy_listener_remote_access(protocol, value, enabled).unwrap(),
+                    value
+                );
+            }
+        }
+        assert_eq!(
+            set_proxy_listener_remote_access(
+                ProxyListenProtocol::Socks5,
+                "203.0.113.1:18080, [::1]:18081",
+                true
+            )
+            .unwrap(),
+            "203.0.113.1:18080, [::]:18081"
+        );
+    }
+
+    #[test]
+    fn remote_access_conversion_rejects_invalid_or_unsupported_credentials_without_echoing() {
+        for (protocol, value) in [
+            (
+                ProxyListenProtocol::Http,
+                "mock-secret@proxy.example.test:18080",
+            ),
+            (ProxyListenProtocol::Socks5, "mock-secret@127.0.0.1"),
+        ] {
+            for enabled in [false, true] {
+                let error = set_proxy_listener_remote_access(protocol, value, enabled).unwrap_err();
+                assert!(!error.contains("mock-secret"));
+            }
+            assert!(proxy_listener_remote_access(protocol, value).is_err());
+        }
+    }
 
     #[test]
     fn listener_field_edits_preserve_baselines_and_keep_credentials_out_of_addresses() {

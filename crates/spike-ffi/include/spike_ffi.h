@@ -210,6 +210,9 @@ char *spike_tun_prepare(const char *config_json);
  * listeners, resolves aliases or writes files; errors do not echo field values.
  * proxy_listener_fields {protocol,value} returns {listeners:[{address,credential}]};
  * serialize_proxy_listener_fields {protocol,baseline,listeners} returns {value}.
+ * proxy_listener_remote_access {protocol,value} returns {state} (absent/disabled/enabled/mixed).
+ * set_proxy_listener_remote_access {protocol,baseline,enabled} returns {value};
+ * only changes endpoint scope, retaining credentials, family and ports; creates no listeners.
  * These private editor commands keep full HTTP credentials separate from address
  * fields, reject SOCKS5 credentials and check the Profile roundtrip. Unchanged
  * fields retain the exact baseline. Credentials are local editing material only:

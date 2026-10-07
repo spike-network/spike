@@ -661,6 +661,15 @@ enum Request {
         baseline: String,
         listeners: Vec<spike_core::profile::ProxyListenerFields>,
     },
+    ProxyListenerRemoteAccess {
+        protocol: spike_core::profile::ProxyListenProtocol,
+        value: String,
+    },
+    SetProxyListenerRemoteAccess {
+        protocol: spike_core::profile::ProxyListenProtocol,
+        baseline: String,
+        enabled: bool,
+    },
     SerializeControllerAccess {
         host: String,
         port: String,
@@ -1859,6 +1868,10 @@ pub(super) fn request(source: &str) -> Result<Value> {
             spike_core::profile::proxy_listener_fields(protocol, &value).map_err(|error| anyhow!(error))?})),
         Request::SerializeProxyListenerFields { protocol, baseline, listeners } => Ok(json!({"value":
             spike_core::profile::serialize_proxy_listener_fields(protocol, &baseline, &listeners).map_err(|error| anyhow!(error))?})),
+        Request::ProxyListenerRemoteAccess { protocol, value } => Ok(json!({"state":
+            spike_core::profile::proxy_listener_remote_access(protocol, &value).map_err(|error| anyhow!(error))?})),
+        Request::SetProxyListenerRemoteAccess { protocol, baseline, enabled } => Ok(json!({"value":
+            spike_core::profile::set_proxy_listener_remote_access(protocol, &baseline, enabled).map_err(|error| anyhow!(error))?})),
         Request::SerializeControllerAccess { host, port, password } => {
             let port = port.parse::<u16>().map_err(|_| anyhow!("controller port must be between 1 and 65535"))?;
             ensure!(port != 0, "controller port must be between 1 and 65535");
@@ -5631,6 +5644,28 @@ mod tests {
             json!({"command":"proxy_listen_entries", "protocol":"http", "value":""}),
         ] {
             assert!(request(&input.to_string()).is_err());
+        }
+    }
+
+    #[test]
+    fn proxy_listener_remote_access_updates_only_physical_endpoints() {
+        let state = request(&json!({"command":"proxy_listener_remote_access", "protocol":"HTTP", "value":"mock-secret@127.0.0.1:18080"}).to_string()).unwrap();
+        assert_eq!(state, json!({"state":"disabled"}));
+        for protocol in ["HTTP", "SOCKS5"] {
+            let baseline = "127.0.0.2:18080, [::1]";
+            assert_eq!(request(&json!({"command":"proxy_listener_remote_access", "protocol":protocol, "value":baseline}).to_string()).unwrap()["state"], "disabled");
+            let updated = request(&json!({"command":"set_proxy_listener_remote_access", "protocol":protocol, "baseline":baseline, "enabled":true}).to_string()).unwrap();
+            assert_eq!(updated["value"], "0.0.0.0:18080, [::]");
+            assert_eq!(request(&json!({"command":"proxy_listener_remote_access", "protocol":protocol, "value":updated["value"]}).to_string()).unwrap()["state"], "enabled");
+            assert_eq!(request(&json!({"command":"set_proxy_listener_remote_access", "protocol":protocol, "baseline":"", "enabled":true}).to_string()).unwrap()["value"], "");
+        }
+        assert_eq!(request(&json!({"command":"set_proxy_listener_remote_access", "protocol":"HTTP", "baseline":"mock-secret@127.0.0.1:18080", "enabled":true}).to_string()).unwrap()["value"], "mock-secret@0.0.0.0:18080");
+        for value in [
+            json!({"command":"set_proxy_listener_remote_access", "protocol":"SOCKS5", "baseline":"mock-secret@127.0.0.1", "enabled":true}),
+            json!({"command":"set_proxy_listener_remote_access", "protocol":"HTTP", "baseline":"", "enabled":true, "unexpected":true}),
+        ] {
+            let error = request(&value.to_string()).unwrap_err().to_string();
+            assert!(!error.contains("mock-secret"));
         }
     }
 

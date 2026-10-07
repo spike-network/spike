@@ -352,6 +352,8 @@ MASQUE 节点编辑提供可选用户名 / 密码和 TLS 字段，端口跳跃�
 
 同一行中的键具有相同状态。未出现在下表、但被当前 schema 接受的键，不应被推断为已支持。
 
+私有编辑命令 `proxy_listener_remote_access {protocol,value}` 只描述物理 HTTP / SOCKS5 列表：无声明为 absent，全部 loopback 为 disabled，全部非 loopback 为 enabled，两种并存为 mixed。它不代表完整配置或进程的有效远程访问状态。`set_proxy_listener_remote_access {protocol,baseline,enabled}` 开启时将 loopback 转换为同族 wildcard，保留已有非 loopback；关闭时将非 loopback 转换为同族 localhost，保留已有 loopback。端口及省略端口、认证、顺序和重复项保留，不创建监听或改动访问保护；无转换时返回 baseline 原文。关闭后重新开启不恢复先前的自定义绑定地址。完整来源、别名、启动覆盖及最终发布校验仍由上层负责；Mac 总开关接线与参考 GUI 行为尚未验收。
+
 <!-- capability-inventory:general:start -->
 | 状态 | 键 | 当前行为与限制 |
 |------|----|----------------|
