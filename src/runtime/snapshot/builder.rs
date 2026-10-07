@@ -1059,6 +1059,230 @@ mod tests {
 
     #[cfg(unix)]
     #[tokio::test]
+    async fn editor_snapshot_serves_mitm_http_with_draft_ca_and_preserves_active_trust() {
+        use crate::runtime::http_inspect::InspectAction;
+        use crate::runtime::inbound::{ConnectionActivity, InboundCtx};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        async fn exchange(
+            snapshot: &RuntimeSnapshot,
+            host: &str,
+            ca: &[u8],
+            body: &[u8],
+            trusted: bool,
+        ) {
+            let peer = "127.0.0.1:18080".parse::<std::net::SocketAddr>().unwrap();
+            let ctx = InboundCtx {
+                router: Arc::clone(&snapshot.router),
+                general: Arc::clone(&snapshot.general),
+                dns: Arc::clone(&snapshot.dns),
+                geoip: Arc::clone(&snapshot.geoip),
+                proxy_auth: None,
+                in_port: 18080,
+                activity: ConnectionActivity::channel().0,
+                udp_session_idle_timeout: std::time::Duration::from_secs(60),
+                http_inspect: Arc::clone(&snapshot.http_inspect),
+                http_capture: Arc::new(crate::runtime::http_capture::HttpCaptureStore::new(
+                    snapshot.profile_path.parent().unwrap().join("test-capture"),
+                )),
+                process: Default::default(),
+            };
+            let action = ctx
+                .http_inspect
+                .named_action(&ctx.general, peer.ip(), host, 443);
+            assert_eq!(action, InspectAction::MitmTls { host: host.into() });
+            let mapped = ctx
+                .http_inspect
+                .map_local
+                .resolve(&format!("https://{host}/test"))
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(mapped.body, body);
+            let expected = mapped.bytes();
+            let mut roots = rustls::RootCertStore::empty();
+            roots
+                .add(rustls_pki_types::CertificateDer::from(ca.to_vec()))
+                .unwrap();
+            let mut config = rustls::ClientConfig::builder_with_provider(Arc::new(
+                rustls::crypto::ring::default_provider(),
+            ))
+            .with_protocol_versions(&[&rustls::version::TLS13, &rustls::version::TLS12])
+            .unwrap()
+            .with_root_certificates(roots)
+            .with_no_client_auth();
+            config.alpn_protocols = vec![b"http/1.1".to_vec()];
+            let connector = tokio_rustls::TlsConnector::from(Arc::new(config));
+            let (client, server) = tokio::io::duplex(16 * 1024);
+            let client_exchange = async {
+                let mut tls = connector
+                    .connect(
+                        rustls_pki_types::ServerName::try_from(host.to_string()).unwrap(),
+                        client,
+                    )
+                    .await?;
+                assert_eq!(
+                    tls.get_ref().1.alpn_protocol(),
+                    Some(b"http/1.1".as_slice())
+                );
+                tls.write_all(
+                    format!("GET /test HTTP/1.1\r\nHost: {host}\r\nConnection: close\r\n\r\n")
+                        .as_bytes(),
+                )
+                .await?;
+                let mut response = vec![0; expected.len()];
+                tls.read_exact(&mut response).await?;
+                Ok::<_, std::io::Error>(response)
+            };
+            let (server_result, client_result) =
+                tokio::time::timeout(std::time::Duration::from_secs(5), async {
+                    tokio::join!(
+                        crate::runtime::inbound::run_inspect_session(
+                            &ctx,
+                            &snapshot.engine,
+                            server,
+                            &[],
+                            peer,
+                            action,
+                            443,
+                        ),
+                        client_exchange,
+                    )
+                })
+                .await
+                .expect("MITM session exceeded the test deadline");
+            if trusted {
+                assert_eq!(client_result.unwrap(), expected);
+                server_result.unwrap();
+            } else {
+                let error = client_result.expect_err("a different CA must not be trusted");
+                assert!(
+                    error
+                        .get_ref()
+                        .and_then(|inner| inner.downcast_ref::<rustls::Error>())
+                        .is_some_and(|error| matches!(
+                            error,
+                            rustls::Error::InvalidCertificate(
+                                rustls::CertificateError::UnknownIssuer
+                                    | rustls::CertificateError::BadSignature
+                            )
+                        )),
+                    "different CA must fail certificate verification: {error:?}"
+                );
+                assert!(format!("{:#}", server_result.unwrap_err()).contains("MITM TLS handshake"));
+            }
+        }
+
+        let fixture = EditorFixture::new();
+        let source = fixture.source();
+        let path = fixture.0.join("Owner.conf");
+        let (old_p12, old_ca) = crate::runtime::policy::test_ca_pkcs12("mock-secret");
+        let (draft_p12, draft_ca) = crate::runtime::policy::test_ca_pkcs12("mock-secret");
+        let original = format!(
+            "[General]\nread-etc-hosts=false\n[MITM]\nenabled=true\nhostname=old.example.test\nh2=false\nca-p12={old_p12}\nca-passphrase=mock-secret\n[Map Local]\n^https://.*\\.example\\.test/ data-type=text data=old status-code=201\n[Rule]\nFINAL,DIRECT\n"
+        );
+        std::fs::write(&path, &original).unwrap();
+        let security = ListenerSecurityConfig::new(Default::default(), false);
+        let metrics = crate::runtime::stats::RuntimeMetrics::new();
+        let active_stores = RuntimeStores::open_for_editor(&path, &source.state_dir).await;
+        let mut active_options = editor_options(&source, &security, &metrics);
+        active_options.editor_source_directories = None;
+        let active = build_editor_fixture(&path, &active_stores, &source, active_options)
+            .await
+            .unwrap();
+        let physical = active
+            .dns
+            .capture_editor_physical_network(&active.engine)
+            .unwrap();
+        let active_before = tree_bytes(source.cache_dir.parent().unwrap());
+        let mut storage = fixture.storage(&source);
+        let lease = storage.lease().unwrap();
+        let stores = RuntimeStores::open_for_editor(&path, &lease.directories().state_dir).await;
+        let draft = original
+            .replace(&old_p12, &draft_p12)
+            .replace("old.example.test", "draft.example.test")
+            .replace("data=old", "data=draft");
+        let mut namespace = crate::runtime::provider::remote_include::ProfileWithDocuments {
+            profile: crate::profile::parse_file_with_local_sources(
+                &path,
+                &ParseOptions::default(),
+                std::collections::HashMap::from([(path.canonicalize().unwrap(), draft.clone())]),
+            )
+            .unwrap(),
+            remote_documents: Default::default(),
+            remote_resources: Vec::new(),
+        };
+        let definition = crate::profile::parse_proxy_definition("direct").unwrap();
+        let (candidate, _) = load_editor_snapshot_with_draft(
+            &path,
+            2,
+            &stores,
+            lease.directories(),
+            editor_options(&source, &security, &metrics),
+            &definition,
+            &physical,
+            &namespace,
+        )
+        .await
+        .unwrap();
+        let client = "127.0.0.1".parse().unwrap();
+        assert_eq!(
+            candidate.http_inspect.named_action(
+                &candidate.general,
+                client,
+                "old.example.test",
+                443
+            ),
+            InspectAction::None
+        );
+        assert_eq!(
+            active
+                .http_inspect
+                .named_action(&active.general, client, "draft.example.test", 443),
+            InspectAction::None
+        );
+        exchange(&active, "old.example.test", &old_ca, b"old", true).await;
+        exchange(&candidate, "draft.example.test", &draft_ca, b"draft", true).await;
+        exchange(&candidate, "draft.example.test", &old_ca, b"draft", false).await;
+        exchange(&active, "old.example.test", &draft_ca, b"old", false).await;
+        namespace.profile = crate::profile::parse_file_with_local_sources(
+            &path,
+            &ParseOptions::default(),
+            std::collections::HashMap::from([(
+                path.canonicalize().unwrap(),
+                draft.replace("ca-passphrase=mock-secret", "ca-passphrase=mock-wrong"),
+            )]),
+        )
+        .unwrap();
+        let error = load_editor_snapshot_with_draft(
+            &path,
+            3,
+            &stores,
+            lease.directories(),
+            editor_options(&source, &security, &metrics),
+            &definition,
+            &physical,
+            &namespace,
+        )
+        .await
+        .err()
+        .expect("incorrect CA passphrase must reject the candidate");
+        assert!(format!("{error:#}").contains("CA PKCS#12 data or passphrase is invalid"));
+        exchange(&active, "old.example.test", &old_ca, b"old", true).await;
+        exchange(&candidate, "draft.example.test", &draft_ca, b"draft", true).await;
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), original);
+        assert_eq!(
+            tree_bytes(source.cache_dir.parent().unwrap()),
+            active_before
+        );
+        drop(candidate);
+        drop(stores);
+        drop(lease);
+        storage.cleanup().unwrap();
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
     async fn editor_snapshot_applies_http_drafts_without_changing_active_state() {
         use crate::runtime::http_inspect::{BodyDirection, UrlRewriteOutcome};
 
