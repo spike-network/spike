@@ -53,6 +53,7 @@ pub struct ListenerSecurityConfig {
 pub(crate) struct ListenerOverrides {
     pub host: Option<String>,
     pub mixed_port: Option<u16>,
+    pub disable_default_mixed_listener: bool,
     pub http_port: Option<u16>,
     pub socks_port: Option<u16>,
     pub api_port: Option<u16>,
@@ -323,7 +324,8 @@ impl ListenPlan {
 
         // If conf has http+socks but no mixed, keep both.
         // If nothing set, default mixed 6152.
-        if mixed.is_none() && http.is_none() && socks.is_none() {
+        let uses_default_mixed = mixed.is_none() && http.is_none() && socks.is_none();
+        if uses_default_mixed {
             mixed = Some(6152);
         }
 
@@ -344,6 +346,11 @@ impl ListenPlan {
         } else {
             (None, None, None)
         };
+
+        // LAN port defaults are independent of suppressing the fallback socket.
+        if uses_default_mixed && overrides.disable_default_mixed_listener {
+            mixed = None;
+        }
 
         Self {
             host,
@@ -537,6 +544,49 @@ mod tests {
         )
         .unwrap();
         ListenPlan::from_profile_and_overrides(&profile, None, None, None, None, None)
+    }
+
+    #[test]
+    fn suppressing_default_mixed_keeps_explicit_and_lan_listeners() {
+        for general in [
+            "",
+            "mixed-port=18080",
+            "http-listen=127.0.0.1:18080,[::1]:18081",
+            "socks5-listen=[::1]:18082",
+            "allow-wifi-access=true",
+        ] {
+            let profile = parse_str(
+                &format!("[General]\n{general}\n[Rule]\nFINAL,DIRECT\n"),
+                &ParseOptions::default(),
+            )
+            .unwrap();
+            let defaults =
+                ListenPlan::from_profile_and_startup(&profile, &ListenerOverrides::default());
+            let suppressed = ListenPlan::from_profile_and_startup(
+                &profile,
+                &ListenerOverrides {
+                    disable_default_mixed_listener: true,
+                    ..Default::default()
+                },
+            );
+            let expected: Vec<_> = defaults
+                .data_addrs()
+                .into_iter()
+                .filter(|(_, kind)| *kind != "mixed" || general.contains("mixed-port"))
+                .collect();
+            assert_eq!(suppressed.data_addrs(), expected, "{general}");
+        }
+        let profile = parse_str("[Rule]\nFINAL,DIRECT\n", &ParseOptions::default()).unwrap();
+        let explicit = ListenPlan::from_profile_and_startup(
+            &profile,
+            &ListenerOverrides {
+                disable_default_mixed_listener: true,
+                mixed_port: Some(18080),
+                ..Default::default()
+            },
+        );
+        assert_eq!(explicit.mixed_port, Some(18080));
+        assert_eq!(profile_plan("").mixed_port, Some(6152));
     }
 
     #[test]

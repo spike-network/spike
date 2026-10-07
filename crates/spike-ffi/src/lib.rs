@@ -102,6 +102,8 @@ struct EmbeddedConfig {
     #[serde(default = "loopback")]
     listen: String,
     mixed_port: Option<u16>,
+    #[serde(default)]
+    disable_default_mixed_listener: bool,
     http_port: Option<u16>,
     socks_port: Option<u16>,
     wifi_http_port: Option<u16>,
@@ -164,6 +166,7 @@ impl EmbeddedConfig {
             profile: self.profile_path,
             listen: Some(self.listen),
             mixed_port: self.mixed_port,
+            disable_default_mixed_listener: self.disable_default_mixed_listener,
             http_port: self.http_port,
             socks_port: self.socks_port,
             api_port: dashboard_api.as_ref().map(|(port, _)| *port),
@@ -3061,6 +3064,24 @@ mod tests {
             r#"{"command":"encryption_benchmark","iterations":1000}"#,
         );
         assert!(old.unwrap_err().to_string().contains("unknown field"));
+    }
+
+    #[test]
+    fn embedded_default_mixed_suppression_is_opt_in() {
+        for requested in [None, Some(false), Some(true)] {
+            let mut value = json!({"profile_path":"/tmp/profile.example.test.conf"});
+            if let Some(disabled) = requested {
+                value["disable_default_mixed_listener"] = json!(disabled);
+            }
+            let options = serde_json::from_value::<EmbeddedConfig>(value)
+                .unwrap()
+                .into_options()
+                .unwrap();
+            assert_eq!(
+                options.disable_default_mixed_listener,
+                requested.unwrap_or(false)
+            );
+        }
     }
 
     #[test]

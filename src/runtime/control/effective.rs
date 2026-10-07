@@ -24,6 +24,7 @@ const REDACTED: &str = "<redacted>";
 pub struct EffectiveConfigOptions {
     pub listen: Option<String>,
     pub mixed_port: Option<u16>,
+    pub disable_default_mixed_listener: bool,
     pub http_port: Option<u16>,
     pub socks_port: Option<u16>,
     pub api_port: Option<u16>,
@@ -228,6 +229,7 @@ pub fn effective_config(
         &ListenerOverrides {
             host: options.listen.clone(),
             mixed_port: options.mixed_port,
+            disable_default_mixed_listener: options.disable_default_mixed_listener,
             http_port: options.http_port,
             socks_port: options.socks_port,
             api_port: options.api_port,
@@ -1020,6 +1022,34 @@ mod tests {
     use super::*;
     use crate::profile::{ParseOptions, parse_file};
     use std::path::PathBuf;
+
+    #[test]
+    fn effective_config_respects_default_mixed_suppression() {
+        let profile = crate::profile::parse_str(
+            "[General]\nhttp-api=mock-secret@127.0.0.1:18080\n[Rule]\nFINAL,DIRECT\n",
+            &ParseOptions::default(),
+        )
+        .unwrap();
+        let path = Path::new("profile.example.test.conf");
+        let default = effective_config(&profile, path, &EffectiveConfigOptions::default()).unwrap();
+        assert!(
+            default
+                .listeners
+                .iter()
+                .any(|listener| listener.kind == "mixed")
+        );
+        let suppressed = effective_config(
+            &profile,
+            path,
+            &EffectiveConfigOptions {
+                disable_default_mixed_listener: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(suppressed.listeners.len(), 1);
+        assert_eq!(suppressed.listeners[0].kind, "control-api");
+    }
 
     #[test]
     fn sensitive_keys_are_redacted() {

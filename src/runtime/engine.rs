@@ -53,6 +53,9 @@ pub struct RunOptions {
     /// Profile host and ultimately falls back to loopback.
     pub listen: Option<String>,
     pub mixed_port: Option<u16>,
+    /// Do not create mixed 6152 when no proxy listener is configured.
+    /// Explicit profile and startup listeners, including LAN listeners, remain enabled.
+    pub disable_default_mixed_listener: bool,
     pub http_port: Option<u16>,
     pub socks_port: Option<u16>,
     pub api_port: Option<u16>,
@@ -659,6 +662,7 @@ async fn run_with_shutdown_source(
         ListenerOverrides {
             host: opts.listen.clone(),
             mixed_port: opts.mixed_port,
+            disable_default_mixed_listener: opts.disable_default_mixed_listener,
             http_port: opts.http_port,
             socks_port: opts.socks_port,
             api_port: opts.api_port,
@@ -822,6 +826,7 @@ async fn run_with_shutdown_source(
         crate::runtime::EffectiveConfigOptions {
             listen: opts.listen.clone(),
             mixed_port: opts.mixed_port,
+            disable_default_mixed_listener: opts.disable_default_mixed_listener,
             http_port: opts.http_port,
             socks_port: opts.socks_port,
             api_port: opts.api_port,

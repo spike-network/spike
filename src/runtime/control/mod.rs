@@ -231,6 +231,7 @@ impl ReloadRuntimeConfig {
             ListenerOverrides {
                 host: effective.listen.clone(),
                 mixed_port: effective.mixed_port,
+                disable_default_mixed_listener: effective.disable_default_mixed_listener,
                 http_port: effective.http_port,
                 socks_port: effective.socks_port,
                 api_port: effective.api_port,
@@ -887,4 +888,45 @@ mod control_provider_source_tests {
         assert_eq!(provider.freshness, Some(ControlProviderFreshness::Stale));
     }
 }
+#[cfg(test)]
+mod listener_default_tests {
+    use super::*;
+    use crate::profile::{ParseOptions, parse_str};
+
+    #[test]
+    fn reload_keeps_default_mixed_suppression_after_last_listener_is_removed() {
+        let initial = parse_str(
+            "[General]\nhttp-listen=127.0.0.1:18080\n[Rule]\nFINAL,DIRECT\n",
+            &ParseOptions::default(),
+        )
+        .unwrap();
+        let empty = parse_str("[Rule]\nFINAL,DIRECT\n", &ParseOptions::default()).unwrap();
+        for disabled in [false, true] {
+            let plan = ListenPlan::from_profile_and_startup(
+                &initial,
+                &ListenerOverrides {
+                    disable_default_mixed_listener: disabled,
+                    ..Default::default()
+                },
+            );
+            let reload = ReloadRuntimeConfig::new(
+                &plan,
+                &initial,
+                crate::runtime::EffectiveConfigOptions {
+                    disable_default_mixed_listener: disabled,
+                    ..Default::default()
+                },
+                false,
+                None,
+            )
+            .unwrap();
+            let candidate = reload.candidate_startup(&empty).unwrap();
+            assert_eq!(candidate.data_listeners.is_empty(), disabled);
+            if !disabled {
+                assert_eq!(candidate.data_listeners, ["mixed://127.0.0.1:6152"]);
+            }
+        }
+    }
+}
+
 mod plane;

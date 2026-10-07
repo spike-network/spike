@@ -2053,6 +2053,7 @@ fn run_cli(cli: Cli, allow_interactive: bool) -> Result<ExitCode> {
                 &EffectiveConfigOptions {
                     listen,
                     mixed_port,
+                    disable_default_mixed_listener: false,
                     http_port,
                     socks_port,
                     api_port,
@@ -2182,6 +2183,7 @@ fn run_cli(cli: Cli, allow_interactive: bool) -> Result<ExitCode> {
                     profile: file,
                     listen,
                     mixed_port,
+                    disable_default_mixed_listener: false,
                     http_port,
                     socks_port,
                     api_port,

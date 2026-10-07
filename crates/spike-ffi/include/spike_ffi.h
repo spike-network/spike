@@ -12,6 +12,10 @@ typedef struct SpikeRuntime SpikeRuntime;
 /*
  * Creates a runtime from a UTF-8 JSON configuration object. On failure, the
  * returned pointer is NULL and error_out receives an owned UTF-8 string.
+ * Optional disable_default_mixed_listener (default false) suppresses only the
+ * automatic mixed 6152 fallback when no proxy listener is declared. Explicit
+ * profile/startup and LAN listeners remain enabled; this is not a proxy-service
+ * disable switch. Effective configuration and reload retain this startup policy.
  */
 SpikeRuntime *spike_runtime_create(const char *config_json, char **error_out);
 
