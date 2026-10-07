@@ -199,6 +199,8 @@ char *spike_tun_prepare(const char *config_json);
  * general_schema {} returns typed fields and declared capability status/reason.
  * general_service_preview {source} returns {state,listener_source,notices} for
  * physical General declarations, without credentials, fetching or activation.
+ * public_proxy_needs_access_guard warns about public proxy declarations without
+ * LAN restriction; startup authentication and complete sources are not assumed.
  * proxy_listen_entries {protocol,value} returns {addresses:[string]}; protocol is
  * HTTP or SOCKS5. serialize_proxy_listen_entries {protocol,baseline,addresses}
  * returns {value}, retaining the exact baseline when entries are unchanged.

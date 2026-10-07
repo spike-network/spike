@@ -5530,6 +5530,18 @@ mod tests {
     }
 
     #[test]
+    fn general_service_preview_reports_public_proxy_access_without_credentials() {
+        let result = request(&json!({"command":"general_service_preview", "source":
+            "[General]\nhttp-api=mock-secret@6159\nhttp-listen=0.0.0.0:18080\nwifi-access-http-auth=mock-user:mock-password\n"
+        }).to_string()).unwrap();
+        assert_eq!(
+            result,
+            json!({"state":"ready", "listener_source":"http-api", "notices":["public_proxy_needs_access_guard"]})
+        );
+        assert!(!result.to_string().contains("mock-"));
+    }
+
+    #[test]
     fn proxy_listener_editor_roundtrips_physical_entries() {
         for protocol in ["HTTP", "SOCKS5"] {
             let baseline = " 127.0.0.1, [::0001]:18080 , 18081,127.0.0.1 ";

@@ -337,7 +337,7 @@ MASQUE 节点编辑提供可选用户名 / 密码和 TLS 字段，端口跳跃�
 
 内嵌 JSON 省略 `listen` 时保留 Profile 监听地址，显式传入时才覆盖所有代理地址；未指定地址仍使用 loopback，宿主 dashboard 控制端点也保持 loopback。公开地址未配置认证或 LAN restriction 时拒绝启动，此调整不放宽访问保护，也不改变独立 CLI 的启动覆盖语义。
 
-私有编辑接口 `general_service_preview {source}` 为物理 General 草稿返回 `state`、`listener_source` 和 `notices`，不返回地址或密码，不下载、不写文件或启动监听器。复用运行时控制器解析与优先级：HTTP API 和远端控制器共用一个监听器，`http-api` 优先；HTTPS / Web Dashboard 在该来源没有控制监听器时返回依赖提示。未展开 include、重复 section / 服务键及条件声明不推断监听选择，非法旧值返回不完整状态。预览只针对当前来源，不包括父来源、已安装模块、启动覆盖、实际认证或 dashboard 资源可用性，不能替代完整保存校验。监听器设置仍在进程启动时应用，预览不改变此约束或条件求值冻结行为。
+私有编辑接口 `general_service_preview {source}` 为物理 General 草稿返回 `state`、`listener_source` 和 `notices`，不返回地址或密码，不下载、不写文件或启动监听器。复用运行时控制器解析与优先级：HTTP API 和远端控制器共用一个监听器，`http-api` 优先；HTTPS / Web Dashboard 在该来源没有控制监听器时返回依赖提示。代理声明复用监听规划和安全报告；公开 mixed / HTTP / SOCKS 缺少 `proxy-restricted-to-lan` 时返回 `public_proxy_needs_access_guard` 提示，不假定存在启动认证。覆盖 canonical 列表、旧端口及 LAN 声明；Wi-Fi 独立 LAN 保护不误报为未保护显式监听。未展开 include、重复 section / 服务键及条件声明不推断监听选择，非法旧值返回不完整状态。预览只针对当前来源，不包括父来源、已安装模块、启动覆盖、实际认证或 dashboard 资源可用性，不能替代完整保存校验。控制监听设置仍在进程启动时应用；代理监听沿用已有 reload 路径，预览不改变这些约束或条件求值冻结行为。
 
 私有 FFI 编辑接口 `parse_controller_access` 复用运行时解析，将控制器配置拆为监听地址、端口与密码；空值返回未启用。`serialize_controller_access` 接受独立字段，要求端口为 1–65535，并检查解析往返与 Profile 单行表示，拒绝换行、分隔符或注释导致的语义变化。错误不包含字段值。返回密码仅用于本地编辑，不得记录日志或公开到控制 API；接口不监听端口，不改变认证、绑定安全限制、优先级或启动时生效规则。未修改配置仍由来源编辑层保留原文。
 

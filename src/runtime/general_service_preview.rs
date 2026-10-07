@@ -1,7 +1,8 @@
 //! Source-only service feedback for configuration editors; never starts a listener.
 
-use crate::profile::{Entry, Profile};
+use crate::profile::{Entry, Profile, check_general_value, lookup_general_key};
 use crate::runtime::general::{ControllerAccess, GeneralSettings, parse_bool};
+use crate::runtime::listen::{ListenPlan, ListenerOverrides};
 use serde::Serialize;
 use std::collections::BTreeSet;
 
@@ -20,6 +21,7 @@ pub enum GeneralServiceNotice {
     HttpApiOverridesController,
     DashboardNeedsListener,
     TlsNeedsListener,
+    PublicProxyNeedsAccessGuard,
 }
 
 #[derive(Debug, Serialize)]
@@ -34,11 +36,27 @@ pub struct GeneralServicePreview {
 /// review. Runtime overrides, installed modules and application assets are not
 /// represented by this preview; publication still requires full validation.
 pub fn preview_general_services(profile: &Profile) -> GeneralServicePreview {
-    const KEYS: [&str; 4] = [
+    const CONTROL_KEYS: [&str; 4] = [
         "http-api",
         "external-controller-access",
         "http-api-tls",
         "http-api-web-dashboard",
+    ];
+    const PROXY_KEYS: [&str; 14] = [
+        "http-listen",
+        "socks5-listen",
+        "mixed-port",
+        "port",
+        "http-port",
+        "http-listen-port",
+        "socks-port",
+        "socks5-port",
+        "socks-listen-port",
+        "proxy-restricted-to-lan",
+        "allow-wifi-access",
+        "wifi-access-http-port",
+        "wifi-access-socks5-port",
+        "wifi-access-http-auth",
     ];
     let mut preview = GeneralServicePreview {
         state: GeneralServicePreviewState::Ready,
@@ -69,7 +87,7 @@ pub fn preview_general_services(profile: &Profile) -> GeneralServicePreview {
                 continue;
             };
             let key = key.to_ascii_lowercase();
-            if !KEYS.contains(&key.as_str()) {
+            if !CONTROL_KEYS.contains(&key.as_str()) && !PROXY_KEYS.contains(&key.as_str()) {
                 continue;
             }
             if requirement.is_some() || !seen.insert(key.clone()) {
@@ -77,6 +95,14 @@ pub fn preview_general_services(profile: &Profile) -> GeneralServicePreview {
                 return preview;
             }
             let value = value.trim();
+            if PROXY_KEYS.contains(&key.as_str()) {
+                let spec = lookup_general_key(&key).expect("proxy preview key is registered");
+                if check_general_value(spec, value).is_some() {
+                    preview.state = GeneralServicePreviewState::InvalidValues;
+                    return preview;
+                }
+                continue;
+            }
             match key.as_str() {
                 "http-api" | "external-controller-access" => {
                     let access = ControllerAccess::parse(value);
@@ -109,6 +135,17 @@ pub fn preview_general_services(profile: &Profile) -> GeneralServicePreview {
         preview.state = GeneralServicePreviewState::NeedsDeclarations;
         return preview;
     }
+    let plan = ListenPlan::from_profile_and_startup(
+        profile,
+        &ListenerOverrides {
+            disable_default_mixed_listener: true,
+            ..Default::default()
+        },
+    );
+    if plan.validate_data_addresses().is_err() {
+        preview.state = GeneralServicePreviewState::InvalidValues;
+        return preview;
+    }
     preview.listener_source = settings.controller_source();
     if settings.http_api.is_some() && settings.external_controller.is_some() {
         preview
@@ -124,6 +161,18 @@ pub fn preview_general_services(profile: &Profile) -> GeneralServicePreview {
         if settings.http_api_tls {
             preview.notices.push(GeneralServiceNotice::TlsNeedsListener);
         }
+    }
+    if !plan
+        .security_report(
+            false,
+            GeneralSettings::from_profile(profile).proxy_restricted_to_lan,
+        )
+        .unrestricted_public_data
+        .is_empty()
+    {
+        preview
+            .notices
+            .push(GeneralServiceNotice::PublicProxyNeedsAccessGuard);
     }
     preview
 }
@@ -144,6 +193,73 @@ mod tests {
             )
             .unwrap(),
         )
+    }
+
+    #[test]
+    fn public_proxy_feedback_uses_listener_security_without_startup_overrides() {
+        for declarations in [
+            "http-listen=0.0.0.0:18080",
+            "socks5-listen=[::]:18081",
+            "http-listen=127.0.0.1:18080,[::]:18081",
+            "http-listen=0.0.0.0:18080\nhttp-port=18082",
+            "http-listen=0.0.0.0:18080\nmixed-port=18082",
+        ] {
+            for restricted in [false, true] {
+                let result = preview(&format!(
+                    "[General]\n{declarations}\nproxy-restricted-to-lan={restricted}\n"
+                ));
+                assert_eq!(result.state, GeneralServicePreviewState::Ready);
+                assert_eq!(
+                    result
+                        .notices
+                        .contains(&GeneralServiceNotice::PublicProxyNeedsAccessGuard),
+                    !restricted
+                );
+            }
+        }
+        for declarations in [
+            "",
+            "http-listen=127.0.0.1:18080",
+            "socks5-listen=[::1]:18081",
+            "port=18080\nsocks-port=18081",
+            "allow-wifi-access=true\nwifi-access-http-port=18080",
+        ] {
+            let result = preview(&format!("[General]\n{declarations}\n"));
+            assert_eq!(result.state, GeneralServicePreviewState::Ready);
+            assert!(result.notices.is_empty());
+        }
+    }
+
+    #[test]
+    fn ambiguous_or_invalid_proxy_sources_do_not_claim_access_safety() {
+        for declarations in [
+            "http-listen=0.0.0.0:18080 #!MACOS-ONLY",
+            "proxy-restricted-to-lan=true #!IOS-ONLY",
+            "http-listen=127.0.0.1\nHTTP-LISTEN=0.0.0.0",
+            "http-port=18080\nHTTP-PORT=18081",
+        ] {
+            let result = preview(&format!("[General]\n{declarations}\n"));
+            assert_eq!(result.state, GeneralServicePreviewState::NeedsDeclarations);
+            assert!(result.notices.is_empty());
+        }
+        for declarations in [
+            "http-listen=mock-secret@127.0.0.1:18080",
+            "socks5-listen=invalid",
+            "proxy-restricted-to-lan=invalid",
+            "http-port=invalid",
+        ] {
+            let result = preview(&format!("[General]\n{declarations}\n"));
+            assert_eq!(result.state, GeneralServicePreviewState::InvalidValues);
+            assert!(result.notices.is_empty());
+            assert!(
+                !serde_json::to_string(&result)
+                    .unwrap()
+                    .contains("mock-secret")
+            );
+        }
+        let result = preview("[General]\nhttp-listen=0.0.0.0\n#!include Other.conf\n");
+        assert_eq!(result.state, GeneralServicePreviewState::NeedsSources);
+        assert!(result.notices.is_empty());
     }
 
     #[test]
