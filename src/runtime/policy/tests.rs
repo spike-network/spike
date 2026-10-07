@@ -1532,6 +1532,40 @@ FINAL,G
 }
 
 #[test]
+fn edited_subnet_conditions_compile_in_display_order() {
+    use crate::profile::{
+        group_network_conditions, parse_group_definition, replace_group_network_conditions,
+        serialize_group_definition,
+    };
+    let original = parse_group_definition(
+        "SsId,default=DIRECT,SSID:Example=DIRECT,hidden=true,SSID:Example=REJECT,cellular=REJECT,policy-path=DIRECT",
+    ).unwrap();
+    let mut conditions = group_network_conditions(&original).conditions;
+    conditions.reverse();
+    let edited = replace_group_network_conditions(&original, &conditions).unwrap();
+    let body = serialize_group_definition(&edited).unwrap();
+    let profile = parse_str(
+        &format!("[Proxy Group]\nNetwork = {body}\n[Rule]\nFINAL,Network\n"),
+        &ParseOptions {
+            expand_includes: false,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let table = PolicyTable::from_profile(&profile).unwrap();
+    let group = table.find_group("Network").unwrap();
+    assert_eq!(group.subnet_conditions.len(), 4);
+    assert_eq!(group.subnet_conditions[0].1, "REJECT");
+    for ((expression, policy), (compiled, member)) in
+        conditions.iter().zip(&group.subnet_conditions[1..])
+    {
+        assert_eq!(&NetworkExpression::parse(expression).unwrap(), compiled);
+        assert_eq!(policy, member);
+    }
+    assert_eq!(group.default_member.as_deref(), Some("DIRECT"));
+}
+
+#[test]
 fn compile_subnet_group_preserves_condition_order_and_members() {
     let profile = parse_str(
         r#"

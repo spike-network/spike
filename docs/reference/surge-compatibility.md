@@ -18,6 +18,8 @@ SSH 节点编辑元数据提示空闲超时默认 180 秒，与现有运行时�
 
 私有 `group_member_selection {definition}` 为新建组的成员步骤返回 `can_continue`：要求成员的类型须至少声明一个成员，或启用 include-all-proxies、非空 include-other-group / policy-path 来源；Subnet 不要求成员。检查不加载来源、不保证筛选后的成员数量或引用有效性，也不发布配置。现有 Profile 空组警告及 runtime 回退行为不变，最终保存仍执行原校验。
 
+私有 `group_network_conditions {definition}` 返回 Subnet / SSID 的有序条件、原参数索引和 `supported`，保留重复表达式；default / cellular / hidden / icon-url 是普通参数，其余键按现有运行时规则分类为网络条件。`replace_group_network_conditions {definition,conditions}` 接受完整的表达式 / 策略列表，用于新增、删除、编辑和排序：复用原条件位置，超出的条件追加在末尾，普通参数的值与相对顺序、组类型原文及成员保持。表达式复用现有校验，拒绝空策略和无法无损序列化的字段；策略存在性仍由最终来源保存校验。这些离线接口不求值网络条件、不写文件或重载，其他类型拒绝条件替换；不构成 Mac 原生列表或真实保存验收证据。
+
 Spike 接受 Surge 风格的 `.conf` / `.sgmodule` 语法，但“能解析”不等于“已实现”。部署前应先运行：
 
 ```bash

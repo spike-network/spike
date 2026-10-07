@@ -95,13 +95,15 @@ pub use general_editor::{
     testing_profile_entries, update_testing_profile_entry_values, update_testing_profile_values,
 };
 pub use group_editor::{
-    GroupDefinition, GroupProfileEntry, add_group_profile_entry, delete_group_profile_entry,
-    duplicate_group_profile_entry, group_profile_entries, parse_group_definition,
+    GroupDefinition, GroupNetworkConditions, GroupProfileEntry, add_group_profile_entry,
+    delete_group_profile_entry, duplicate_group_profile_entry, group_network_conditions,
+    group_profile_entries, parse_group_definition, replace_group_network_conditions,
     serialize_group_definition, update_group_profile_entry,
 };
 pub use group_schema::{
     COMMON_GROUP_PARAMS, DEFAULT_POLICY_PATH_UPDATE_INTERVAL_SECONDS, GROUP_TYPES, GroupTypeSchema,
-    ParsedGroup, lookup_group_type, parse_group_body, validate_groups,
+    ParsedGroup, is_subnet_condition_parameter, lookup_group_type, parse_group_body,
+    validate_groups,
 };
 pub use host_editor::{
     HostDefinition, HostProfileEntry, add_host_profile_entry, delete_host_profile_entry,

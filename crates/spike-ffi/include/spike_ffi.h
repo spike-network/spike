@@ -349,6 +349,11 @@ char *spike_tun_prepare(const char *config_json);
  * it does not remove existing parameters or change serialization/validation.
  * group_member_selection {definition} returns can_continue for the new-group member step;
  * this offline presence check does not resolve sources or change runtime validation.
+ * group_network_conditions {definition} returns supported, zero-based parameter_indices and
+ * ordered conditions (expression/policy pairs), retaining duplicates.
+ * replace_group_network_conditions {definition,conditions} returns a definition;
+ * it validates expression syntax and serialization, not policy existence.
+ * Only subnet/ssid support this edit; ordinary parameter order is retained.
  * group_entries {source}, update_group_entry {source,line,expected_raw_line,definition}.
  * add_group_entry {source,name,definition},
  * duplicate_group_entry {source,line,expected_raw_line,name,definition},

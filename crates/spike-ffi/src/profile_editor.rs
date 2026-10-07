@@ -7,13 +7,13 @@ use spike_core::profile::{
     GeneralValueKind, GroupDefinition, PROXY_TYPES, ParseOptions, ProxyDefinition, ProxyLayout,
     add_group_profile_entry, add_proxy_profile_entry, check_general_value,
     delete_group_profile_entry, delete_proxy_profile_entry, duplicate_group_profile_entry,
-    duplicate_proxy_profile_entry, general_profile_entries, group_profile_entries,
-    local_profile_copy, lookup_general_key, lookup_group_type, new_profile_source,
-    parse_group_body, parse_group_definition, parse_proxy_definition, parse_str,
-    proxy_parameter_choices, proxy_profile_entries, rename_policy_profile_entries,
-    serialize_group_definition, serialize_proxy_definition, update_general_profile_entry_values,
-    update_general_profile_values, update_group_profile_entry, update_proxy_profile_entry,
-    validate_profile_source_edit,
+    duplicate_proxy_profile_entry, general_profile_entries, group_network_conditions,
+    group_profile_entries, local_profile_copy, lookup_general_key, lookup_group_type,
+    new_profile_source, parse_group_body, parse_group_definition, parse_proxy_definition,
+    parse_str, proxy_parameter_choices, proxy_profile_entries, rename_policy_profile_entries,
+    replace_group_network_conditions, serialize_group_definition, serialize_proxy_definition,
+    update_general_profile_entry_values, update_general_profile_values, update_group_profile_entry,
+    update_proxy_profile_entry, validate_profile_source_edit,
 };
 
 // Editor emphasis only; all schema parameters remain available and round-trip unchanged.
@@ -985,6 +985,13 @@ enum Request {
     },
     GroupMemberSelection {
         definition: GroupDefinition,
+    },
+    GroupNetworkConditions {
+        definition: GroupDefinition,
+    },
+    ReplaceGroupNetworkConditions {
+        definition: GroupDefinition,
+        conditions: Vec<(String, String)>,
     },
     GroupEntries {
         source: String,
@@ -2915,6 +2922,13 @@ pub(super) fn request(source: &str) -> Result<Value> {
         Request::SerializeGroup { definition } => Ok(json!({
             "body": serialize_group_definition(&definition).map_err(|error| anyhow!(error))?,
         })),
+        Request::GroupNetworkConditions { definition } => {
+            Ok(serde_json::to_value(group_network_conditions(&definition))?)
+        }
+        Request::ReplaceGroupNetworkConditions { definition, conditions } => {
+            Ok(serde_json::to_value(replace_group_network_conditions(&definition, &conditions)
+                .map_err(|error| anyhow!(error))?)?)
+        }
         Request::GroupMemberSelection { definition } => {
             let body = serialize_group_definition(&definition).map_err(|error| anyhow!(error))?;
             let parsed = parse_group_body(&body).map_err(|error| anyhow!(error))?;
@@ -6586,6 +6600,38 @@ mod tests {
             copied["source"].as_str().unwrap()
         ));
         assert!(request(&referenced.to_string()).is_err());
+    }
+
+    #[test]
+    fn group_network_condition_requests_preserve_order_and_validate_edits() {
+        let definition = parse_group_definition(
+            "SsId,default=DIRECT,SSID:Example=DIRECT,hidden=true,SSID:Example=REJECT",
+        )
+        .unwrap();
+        let state = request(
+            &json!({"command":"group_network_conditions","definition":definition}).to_string(),
+        )
+        .unwrap();
+        assert_eq!(state["supported"], true);
+        assert_eq!(state["parameter_indices"], json!([1, 3]));
+        assert_eq!(
+            state["conditions"],
+            json!([["SSID:Example", "DIRECT"], ["SSID:Example", "REJECT"]])
+        );
+        let conditions = json!([
+            ["SSID:Example", "REJECT"],
+            ["SSID:Example", "DIRECT"],
+            ["TYPE:WIRED", "DIRECT"]
+        ]);
+        let updated = request(&json!({"command":"replace_group_network_conditions","definition":definition,"conditions":conditions}).to_string()).unwrap();
+        assert_eq!(updated["group_type"], "SsId");
+        let reread = request(
+            &json!({"command":"group_network_conditions","definition":updated}).to_string(),
+        )
+        .unwrap();
+        assert_eq!(reread["conditions"], conditions);
+        assert!(request(&json!({"command":"replace_group_network_conditions","definition":definition,"conditions":[["TYPE:invalid","DIRECT"]]}).to_string()).is_err());
+        assert_eq!(definition.parameters.len(), 4);
     }
 
     #[test]

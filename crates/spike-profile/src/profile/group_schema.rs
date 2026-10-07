@@ -318,12 +318,7 @@ fn validate_one_group(
     let allowed = allowed_params(schema);
     for (key, val) in &parsed.params {
         // subnet expressions are policy mappings rather than ordinary params.
-        if matches!(schema.name, "subnet" | "ssid")
-            && !matches!(
-                key.to_ascii_lowercase().as_str(),
-                "default" | "hidden" | "icon-url" | "cellular"
-            )
-        {
+        if matches!(schema.name, "subnet" | "ssid") && is_subnet_condition_parameter(key) {
             if !valid_subnet_expression(key) {
                 diags.push(Diagnostic {
                     severity: sev(schema_as_error),
@@ -585,6 +580,13 @@ fn validate_one_group(
             section: Some("Proxy Group".into()),
         });
     }
+}
+
+pub fn is_subnet_condition_parameter(key: &str) -> bool {
+    !matches!(
+        key.to_ascii_lowercase().as_str(),
+        "default" | "hidden" | "icon-url" | "cellular"
+    )
 }
 
 pub(super) fn valid_subnet_expression(value: &str) -> bool {

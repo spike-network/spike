@@ -12,6 +12,70 @@ pub struct GroupDefinition {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct GroupNetworkConditions {
+    pub supported: bool,
+    pub parameter_indices: Vec<usize>,
+    pub conditions: Vec<(String, String)>,
+}
+
+pub fn group_network_conditions(definition: &GroupDefinition) -> GroupNetworkConditions {
+    let supported = super::lookup_group_type(&definition.group_type)
+        .is_some_and(|schema| matches!(schema.name, "subnet" | "ssid"));
+    let parameter_indices: Vec<_> = definition
+        .parameters
+        .iter()
+        .enumerate()
+        .filter(|(_, (key, _))| supported && super::is_subnet_condition_parameter(key))
+        .map(|(index, _)| index)
+        .collect();
+    let conditions = parameter_indices
+        .iter()
+        .map(|&index| definition.parameters[index].clone())
+        .collect();
+    GroupNetworkConditions {
+        supported,
+        parameter_indices,
+        conditions,
+    }
+}
+
+pub fn replace_group_network_conditions(
+    definition: &GroupDefinition,
+    conditions: &[(String, String)],
+) -> Result<GroupDefinition, String> {
+    if !group_network_conditions(definition).supported {
+        return Err("group type does not support network conditions".into());
+    }
+    for (expression, policy) in conditions {
+        if !super::is_subnet_condition_parameter(expression)
+            || !super::group_schema::valid_subnet_expression(expression)
+        {
+            return Err("group network expression is invalid".into());
+        }
+        if policy.trim().is_empty() {
+            return Err("group network condition policy must not be empty".into());
+        }
+    }
+    let mut result = definition.clone();
+    let mut remaining = conditions.iter();
+    // Reuse condition slots; keep ordinary declarations in their original order.
+    result.parameters = definition
+        .parameters
+        .iter()
+        .filter_map(|parameter| {
+            if super::is_subnet_condition_parameter(&parameter.0) {
+                remaining.next().cloned()
+            } else {
+                Some(parameter.clone())
+            }
+        })
+        .collect();
+    result.parameters.extend(remaining.cloned());
+    serialize_group_definition(&result)?;
+    Ok(result)
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct GroupProfileEntry {
     pub line: usize,
     pub name: String,
@@ -336,6 +400,116 @@ pub fn delete_group_profile_entry(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn network_condition_edits_preserve_duplicates_and_ordinary_declarations() {
+        for kind in ["subnet", "ssid", "SUBNET", "SsId"] {
+            let original = parse_group_definition(&format!(
+                "{kind},DEFAULT=DIRECT,SSID:Example=DIRECT,hidden=true,SSID:Example=REJECT,cellular=REJECT,policy-path=DIRECT,icon-url="
+            )).unwrap();
+            let state = group_network_conditions(&original);
+            assert!(state.supported);
+            assert_eq!(state.parameter_indices, [1, 3, 5]);
+            assert_eq!(state.conditions[0].0, state.conditions[1].0);
+            assert_eq!(
+                replace_group_network_conditions(&original, &state.conditions).unwrap(),
+                original
+            );
+            let mut reordered = state.conditions.clone();
+            reordered.swap(0, 1);
+            reordered.push(("TYPE:WIRED".into(), "DIRECT".into()));
+            let updated = replace_group_network_conditions(&original, &reordered).unwrap();
+            assert_eq!(updated.group_type, kind);
+            assert_eq!(updated.members, original.members);
+            assert_eq!(group_network_conditions(&updated).conditions, reordered);
+            let ordinary = |definition: &GroupDefinition| {
+                definition
+                    .parameters
+                    .iter()
+                    .filter(|(key, _)| !super::super::is_subnet_condition_parameter(key))
+                    .cloned()
+                    .collect::<Vec<_>>()
+            };
+            assert_eq!(ordinary(&updated), ordinary(&original));
+            let removed = replace_group_network_conditions(&original, &[]).unwrap();
+            assert_eq!(removed.parameters, ordinary(&original));
+            let added = replace_group_network_conditions(&removed, &reordered).unwrap();
+            assert_eq!(group_network_conditions(&added).conditions, reordered);
+            assert_eq!(original.parameters.len(), 7);
+        }
+    }
+
+    #[test]
+    fn network_condition_edits_reuse_expression_and_codec_validation() {
+        let original = parse_group_definition("subnet,default=DIRECT").unwrap();
+        for expression in [
+            "SSID:Example*",
+            "BSSID:*",
+            "ROUTER:192.0.2.1",
+            "TYPE:wifi",
+            "TYPE:WIRED",
+            "TYPE:CELLULAR",
+            "MCCMNC:00101",
+            "Legacy",
+        ] {
+            assert!(
+                replace_group_network_conditions(
+                    &original,
+                    &[(expression.into(), "DIRECT".into())]
+                )
+                .is_ok(),
+                "{expression}"
+            );
+        }
+        for (expression, policy) in [
+            ("default", "DIRECT"),
+            ("HIDDEN", "DIRECT"),
+            ("cellular", "DIRECT"),
+            ("icon-url", "DIRECT"),
+            ("SSID:", "DIRECT"),
+            ("ROUTER:invalid", "DIRECT"),
+            ("TYPE:invalid", "DIRECT"),
+            ("MCCMNC:abc", "DIRECT"),
+            ("UNKNOWN:x", "DIRECT"),
+            ("Legacy,Other", "DIRECT"),
+            ("SSID:Example", ""),
+            ("SSID:Example", " \t"),
+            ("SSID:Example", "DIRECT\nREJECT"),
+        ] {
+            assert!(
+                replace_group_network_conditions(&original, &[(expression.into(), policy.into())])
+                    .is_err()
+            );
+        }
+        for kind in ["select", "smart", "unknown"] {
+            let definition = parse_group_definition(&format!("{kind},DIRECT,hidden=true")).unwrap();
+            let state = group_network_conditions(&definition);
+            assert!(!state.supported);
+            assert!(state.conditions.is_empty());
+            assert!(state.parameter_indices.is_empty());
+            assert!(replace_group_network_conditions(&definition, &[]).is_err());
+        }
+    }
+
+    #[test]
+    fn network_condition_source_save_preserves_annotations_and_validates_policies() {
+        let source = "[Proxy Group]\r\n#!REQUIREMENT CORE_VERSION>=22 Example = subnet,default=DIRECT,SSID:Example=DIRECT,hidden=true,TYPE:WIFI=REJECT # keep\r\n[Rule]\r\nFINAL,Example\r\n";
+        let row = group_profile_entries(source).unwrap().remove(0);
+        let original = row.definition.as_ref().unwrap();
+        let mut conditions = group_network_conditions(original).conditions;
+        conditions.reverse();
+        let updated = replace_group_network_conditions(original, &conditions).unwrap();
+        let saved = update_group_profile_entry(source, row.line, &row.raw_line, &updated).unwrap();
+        let new_row = group_profile_entries(&saved).unwrap().remove(0);
+        assert_eq!(new_row.requirement, row.requirement);
+        assert!(new_row.raw_line.ends_with(" # keep\r\n"));
+        assert_eq!(new_row.definition, Some(updated));
+        let missing =
+            replace_group_network_conditions(original, &[("TYPE:WIFI".into(), "Missing".into())])
+                .unwrap();
+        assert!(update_group_profile_entry(source, row.line, &row.raw_line, &missing).is_err());
+        assert!(update_group_profile_entry(source, row.line, "changed", original).is_err());
+    }
 
     #[test]
     fn group_mutations_preserve_lines_annotations_and_name_namespace() {

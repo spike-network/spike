@@ -1456,13 +1456,7 @@ pub(super) fn group_def_from_parsed(
     let mut subnet_conditions = if kind == GroupKind::Subnet {
         g.ordered_params
             .iter()
-            .filter(|(key, _)| {
-                key.contains(':')
-                    || !matches!(
-                        key.to_ascii_lowercase().as_str(),
-                        "default" | "hidden" | "icon-url" | "cellular"
-                    )
-            })
+            .filter(|(key, _)| crate::profile::is_subnet_condition_parameter(key))
             .map(|(expression, member)| {
                 NetworkExpression::parse(expression)
                     .map(|expression| (expression, member.clone()))
