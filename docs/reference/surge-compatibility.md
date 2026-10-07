@@ -88,7 +88,7 @@ spike effective -f profile.conf --select PROXY=HK
 | legacy group `url` 参数 | 🟠 仅解析 | 历史兼容 | 使用 policy `test-url`，再回退 General `proxy-test-url` / `internet-test-url` |
 | smart `interval` 及不具备 probe 语义的 group interval | 🟠 仅解析 | 条件性无效 | smart 固定 5 分钟；select/subnet 等类型不调度自动 probe |
 | provider/filter 参数缺少 `policy-path` / include source，或被更高优先级 filter 覆盖 | 🟠 仅解析 | 条件性无效 | 补齐依赖参数或移除被覆盖的参数 |
-| proxy `no-error-alert` | 🟠 仅解析 | 产品形态不适用 | CLI/API 通过日志与事件报告错误，不产生客户端弹窗 |
+| proxy `no-error-alert` | 🟠 仅解析 | 产品形态不适用 | CLI/API 通过日志与事件报告错误，不产生客户端弹窗；编辑器提供 `true` / `false` 选项，未编辑的旧拼写保持原文，不改变运行能力 |
 | proxy `hybrid` | 🟠 仅解析 | 平台不适用 | iOS 同时使用 Wi-Fi/蜂窝的连接模式在 Linux 没有等价合同 |
 | TLS/credential/obfs/WebSocket/UDP/port-hopping 参数用于不匹配的 proxy 组合 | 🟠 仅解析 | 条件性无效 | `check --compat` 按每个实际 proxy definition 给出原因；应修正协议或配套开关 |
 | rule `force-remote-dns` | 🟠 仅解析 | 历史兼容 | 旧 fake-IP 路由 modifier 不属于当前官方行为 |

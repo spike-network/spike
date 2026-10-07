@@ -106,6 +106,7 @@ fn param_enum_values(key: &str) -> Option<&'static [&'static str]> {
 }
 
 const BOOLEAN_PROXY_PARAMS: &[&str] = &[
+    "no-error-alert",
     "udp-relay",
     "reuse",
     "ws",
@@ -1389,8 +1390,9 @@ mod tests {
     }
 
     #[test]
-    fn tls_and_tcp_editor_choices_do_not_normalize_existing_declarations() {
+    fn boolean_editor_choices_do_not_normalize_existing_declarations() {
         for key in [
+            "no-error-alert",
             "tfo",
             "tls",
             "skip-cert-verify",
@@ -1410,7 +1412,6 @@ mod tests {
             }
         }
         assert_eq!(proxy_parameter_choices("hybrid"), None);
-        assert_eq!(proxy_parameter_choices("no-error-alert"), None);
     }
 
     #[test]
