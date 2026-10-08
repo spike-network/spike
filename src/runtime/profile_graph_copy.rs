@@ -178,6 +178,21 @@ fn verify_files(
                 .map(|document| (document.path.as_path(), document.source.as_str())),
         )
         .collect();
+    let folder = prepared
+        .origin
+        .graph
+        .root
+        .path
+        .parent()
+        .ok_or_else(|| anyhow!("Configuration folder is unavailable"))?;
+    verify_created_files(folder, &files, phase)
+}
+
+pub(super) fn verify_created_files(
+    folder: &Path,
+    files: &[(&Path, &str)],
+    phase: &ProfileSourceEditPhase<'_>,
+) -> Result<()> {
     let receipts = match phase {
         ProfileSourceEditPhase::Original => None,
         ProfileSourceEditPhase::Published(receipts) => Some(*receipts),
@@ -203,18 +218,11 @@ fn verify_files(
             "Graph copy publication identities do not match its files"
         );
     }
-    let folder = prepared
-        .origin
-        .graph
-        .root
-        .path
-        .parent()
-        .ok_or_else(|| anyhow!("Configuration folder is unavailable"))?;
     ensure!(
         folder.canonicalize()?.as_path() == folder,
         "Graph copy folder changed"
     );
-    for (path, source) in files {
+    for &(path, source) in files {
         ensure!(path.parent() == Some(folder), "Graph copy folder changed");
         if receipts.is_some() {
             ensure!(

@@ -4,6 +4,7 @@ use super::*;
 
 /// Bound text preparation only. This does not authorize file/cache publication.
 pub struct CachedManagedProfileGraphPreparation {
+    target: PathBuf,
     seed: CachedProfileSectionGraphPreparation,
     independent: Option<CachedProfileSectionGraphPreparation>,
     source: String,
@@ -14,6 +15,10 @@ pub struct CachedManagedProfileGraphPreparation {
 }
 
 impl CachedManagedProfileGraphPreparation {
+    pub fn target(&self) -> &Path {
+        &self.target
+    }
+
     pub fn source(&self) -> &str {
         &self.source
     }
@@ -38,6 +43,7 @@ impl CachedManagedProfileGraphPreparation {
 /// The existing managed save/cache APIs do not publish this preparation yet.
 pub async fn prepare_cached_managed_profile_graph(
     request: &CachedManagedLinkedCopyRequest,
+    target: &Path,
 ) -> Result<CachedManagedProfileGraphPreparation> {
     ensure!(
         request.path.is_absolute()
@@ -63,6 +69,31 @@ pub async fn prepare_cached_managed_profile_graph(
         Some(&request.expected_binding),
     )
     .await?;
+    let folder = cached
+        .root
+        .parent()
+        .ok_or_else(|| anyhow!("Configuration folder is unavailable"))?;
+    ensure!(
+        target.is_absolute()
+            && target
+                .parent()
+                .and_then(|parent| parent.canonicalize().ok())
+                .as_deref()
+                == Some(folder)
+            && target
+                .extension()
+                .is_some_and(|extension| extension.eq_ignore_ascii_case("conf")),
+        "Managed graph requires a new configuration in the original folder"
+    );
+    let target = folder.join(
+        target
+            .file_name()
+            .ok_or_else(|| anyhow!("Managed graph name is unavailable"))?,
+    );
+    ensure!(
+        target != cached.root,
+        "Managed graph cannot replace the original"
+    );
     let (_, sources) = include_source_documents(&cached)?;
     let original = &sources
         .iter()
@@ -184,6 +215,7 @@ pub async fn prepare_cached_managed_profile_graph(
         "Managed graph exceeds the aggregate size limit"
     );
     let mut prepared = CachedManagedProfileGraphPreparation {
+        target,
         seed,
         independent,
         source,
@@ -218,7 +250,12 @@ async fn check_candidate(
             local.insert(document.path.canonicalize()?, document.original.clone());
         }
     }
-    local.insert(cached.root.clone(), plan.source.clone());
+    ensure!(
+        local
+            .insert(plan.target.clone(), plan.source.clone())
+            .is_none(),
+        "Managed graph target conflicts with an original source"
+    );
     for document in plan.creations() {
         ensure!(
             local
@@ -263,7 +300,7 @@ async fn check_candidate(
         );
     }
     let parsed =
-        profile::parse_planned_profile(&cached.root, &ParseOptions::default(), local, remote)
+        profile::parse_planned_profile(&plan.target, &ParseOptions::default(), local, remote)
             .map_err(|_| anyhow!("Managed graph candidate is invalid"))?;
     ensure!(
         include_conditions_digest(&parsed)? == plan.seed.preview.original_conditions,
@@ -271,7 +308,7 @@ async fn check_candidate(
     );
     let candidate = remote_include::apply_loaded_modules(
         parsed,
-        &cached.root,
+        &plan.target,
         &ParseOptions::default(),
         plan.seed.installed_dir.as_deref(),
         None,
@@ -283,7 +320,7 @@ async fn check_candidate(
     options.local_texts_only = true;
     let mut resources = BTreeSet::new();
     ensure!(
-        rule_digest(&candidate, &cached.root, &mut options, &mut resources)?
+        rule_digest(&candidate, &plan.target, &mut options, &mut resources)?
             == plan.seed.preview.expanded_rule_digest,
         "Managed graph would change expanded rule resources"
     );
@@ -294,9 +331,48 @@ async fn check_candidate(
 pub async fn verify_cached_managed_profile_graph(
     plan: &CachedManagedProfileGraphPreparation,
 ) -> Result<()> {
+    verify_cached_managed_profile_graph_phase(
+        plan,
+        super::super::profile_source_edit::ProfileSourceEditPhase::Original,
+    )
+    .await
+}
+
+/// Verify native files and the private seeded candidate. This does not publish
+/// cache state or certify the candidate's actual cache/runtime binding.
+pub async fn verify_cached_managed_profile_graph_phase(
+    plan: &CachedManagedProfileGraphPreparation,
+    phase: super::super::profile_source_edit::ProfileSourceEditPhase<'_>,
+) -> Result<()> {
+    let folder = plan
+        .seed
+        .graph
+        .root
+        .path
+        .parent()
+        .ok_or_else(|| anyhow!("Configuration folder is unavailable"))?;
+    let files: Vec<_> = std::iter::once((plan.target.as_path(), plan.source.as_str()))
+        .chain(
+            plan.creations()
+                .iter()
+                .map(|document| (document.path.as_path(), document.source.as_str())),
+        )
+        .collect();
+    super::graph_copy::verify_created_files(folder, &files, &phase)?;
     verify_cached_profile_section_graph(&plan.seed).await?;
     if let Some(independent) = &plan.independent {
-        verify_cached_profile_section_graph(independent).await?;
+        let cached = load_section_graph_sources(independent).await?;
+        ensure!(
+            check_section_graph_candidate(
+                &cached,
+                &independent.sources,
+                &independent.graph,
+                independent.installed_dir.as_deref()
+            )
+            .await?
+                == independent.preview,
+            "Managed independent graph changed"
+        );
     }
     let cached = load_section_graph_sources(&plan.seed).await?;
     let candidate = check_candidate(&cached, plan).await?;
@@ -305,5 +381,7 @@ pub async fn verify_cached_managed_profile_graph(
             && include_conditions_digest(&candidate)? == plan.candidate_conditions,
         "Managed graph candidate changed"
     );
+    load_section_graph_sources(&plan.seed).await?;
+    super::graph_copy::verify_created_files(folder, &files, &phase)?;
     Ok(())
 }

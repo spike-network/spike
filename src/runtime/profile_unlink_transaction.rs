@@ -26,7 +26,7 @@ pub use graph_copy::{
 mod managed_graph_copy;
 pub use managed_graph_copy::{
     CachedManagedProfileGraphPreparation, prepare_cached_managed_profile_graph,
-    verify_cached_managed_profile_graph,
+    verify_cached_managed_profile_graph, verify_cached_managed_profile_graph_phase,
 };
 
 #[derive(Serialize, Deserialize)]
@@ -3485,9 +3485,10 @@ mod tests {
                 }],
                 expected_binding: checked["binding"].as_str().unwrap().into(),
             };
-            let plan = prepare_cached_managed_profile_graph(&request)
-                .await
-                .unwrap();
+            let plan =
+                prepare_cached_managed_profile_graph(&request, &fixture.root.join("Copy.conf"))
+                    .await
+                    .unwrap();
             assert!(plan.source().contains("#!IOS-ONLY\r\n"));
             assert!(!plan.source().contains("MANAGED-CONFIG"));
             assert!(plan.upstream_seed().contains("#!IOS-ONLY\r\n"));
@@ -3508,6 +3509,7 @@ mod tests {
                 );
             }
             verify_cached_managed_profile_graph(&plan).await.unwrap();
+            verify_managed_graph_publication(&plan).await;
             std::fs::write(&leaf, leaf_source.replace("info", "debug")).unwrap();
             assert!(verify_cached_managed_profile_graph(&plan).await.is_err());
             std::fs::write(&leaf, leaf_source).unwrap();
@@ -3565,7 +3567,7 @@ mod tests {
             }],
             expected_binding: checked["binding"].as_str().unwrap().into(),
         };
-        let plan = prepare_cached_managed_profile_graph(&request)
+        let plan = prepare_cached_managed_profile_graph(&request, &fixture.root.join("Copy.conf"))
             .await
             .unwrap();
         assert!(plan.creations().is_empty());
@@ -3585,6 +3587,7 @@ mod tests {
                 .any(|document| document.source.contains("#!TVOS-ONLY"))
         );
         verify_cached_managed_profile_graph(&plan).await.unwrap();
+        verify_managed_graph_publication(&plan).await;
         assert_eq!(std::fs::read_to_string(&child).unwrap(), child_source);
         assert_eq!(std::fs::read_to_string(&leaf).unwrap(), leaf_source);
         assert_eq!(std::fs::read_to_string(&fixture.path).unwrap(), source);
@@ -3600,6 +3603,77 @@ mod tests {
         }
         std::fs::write(&leaf, leaf_source.replace("direct", "reject")).unwrap();
         assert!(verify_cached_managed_profile_graph(&plan).await.is_err());
+    }
+
+    async fn verify_managed_graph_publication(plan: &CachedManagedProfileGraphPreparation) {
+        use super::super::profile_source_edit::{ProfileSourceEditPhase, PublishedProfileSource};
+        use std::io::Write;
+        let mut receipts = Vec::new();
+        for (path, source) in plan
+            .creations()
+            .iter()
+            .map(|document| (document.path.as_path(), document.source.as_str()))
+            .chain(std::iter::once((plan.target(), plan.source())))
+        {
+            let mut file = std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(path)
+                .unwrap();
+            file.write_all(source.as_bytes()).unwrap();
+            receipts.push(PublishedProfileSource {
+                path: path.into(),
+                identity: super::super::profile_file_management::file_identity(
+                    &file.metadata().unwrap(),
+                )
+                .unwrap(),
+            });
+        }
+        assert!(verify_cached_managed_profile_graph(plan).await.is_err());
+        assert!(
+            verify_cached_managed_profile_graph_phase(
+                plan,
+                ProfileSourceEditPhase::Published(&receipts[..receipts.len() - 1])
+            )
+            .await
+            .is_err()
+        );
+        verify_cached_managed_profile_graph_phase(
+            plan,
+            ProfileSourceEditPhase::Published(&receipts),
+        )
+        .await
+        .unwrap();
+        let path = &receipts[0].path;
+        let source = std::fs::read(path).unwrap();
+        let replacement = plan
+            .target()
+            .parent()
+            .unwrap()
+            .join("ExternalReplacement.tmp");
+        std::fs::write(&replacement, &source).unwrap();
+        std::fs::rename(&replacement, path).unwrap();
+        assert!(
+            verify_cached_managed_profile_graph_phase(
+                plan,
+                ProfileSourceEditPhase::Published(&receipts)
+            )
+            .await
+            .is_err()
+        );
+        assert_eq!(std::fs::read(path).unwrap(), source);
+        for receipt in receipts.iter().skip(1) {
+            std::fs::remove_file(&receipt.path).unwrap();
+        }
+        assert!(
+            verify_cached_managed_profile_graph_phase(plan, ProfileSourceEditPhase::Restored(&[]))
+                .await
+                .is_err()
+        );
+        std::fs::remove_file(path).unwrap();
+        verify_cached_managed_profile_graph_phase(plan, ProfileSourceEditPhase::Restored(&[]))
+            .await
+            .unwrap();
     }
 
     #[tokio::test]
