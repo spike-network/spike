@@ -15,9 +15,11 @@ mod managed_graph_checkpoint;
 #[cfg(unix)]
 pub use managed_graph_checkpoint::{
     ManagedGraphCacheCommitCheckpoint, ManagedGraphCacheCommitOutcome,
-    PublishedManagedGraphCheckpoint, load_managed_graph_cache_commit_checkpoint,
+    ManagedGraphCreationCheckpoint, PublishedManagedGraphCheckpoint,
+    load_managed_graph_cache_commit_checkpoint, load_managed_graph_creation_checkpoint,
     load_prepared_managed_graph_checkpoint, load_published_managed_graph_checkpoint,
-    save_prepared_managed_graph_checkpoint, save_published_managed_graph_checkpoint,
+    save_managed_graph_creation_checkpoint, save_prepared_managed_graph_checkpoint,
+    save_published_managed_graph_checkpoint,
 };
 
 #[cfg(unix)]
@@ -43,6 +45,7 @@ pub use managed_graph_copy::{
     commit_cached_managed_profile_graph, prepare_cached_managed_profile_graph,
     prepare_cached_managed_profile_graph_seed, verify_cached_managed_profile_graph,
     verify_cached_managed_profile_graph_cache_handoff,
+    verify_cached_managed_profile_graph_creation,
     verify_cached_managed_profile_graph_existing_cache, verify_cached_managed_profile_graph_phase,
 };
 

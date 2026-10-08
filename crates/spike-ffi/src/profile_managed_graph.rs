@@ -57,6 +57,7 @@ fn retain_preparation(preparation: Preparation) -> Result<Value> {
 #[serde(rename_all = "snake_case")]
 pub(super) enum CheckpointKind {
     Prepared,
+    Creating,
     Published,
     CacheCommit,
 }
@@ -64,6 +65,12 @@ pub(super) enum CheckpointKind {
 #[cfg(unix)]
 pub(super) async fn restore(path: &Path, kind: CheckpointKind) -> Result<Value> {
     let (plan, files, receipt, outcome, checkpoint) = match kind {
+        CheckpointKind::Creating => {
+            let (plan, files) = Box::pin(graph::load_managed_graph_creation_checkpoint(path))
+                .await?
+                .into_parts();
+            (plan, files, None, "creating", None)
+        }
         CheckpointKind::Prepared => (
             Box::pin(graph::load_prepared_managed_graph_checkpoint(path)).await?,
             Vec::new(),
@@ -181,8 +188,20 @@ impl Preparation {
         &self,
         path: &Path,
         published: Option<&[spike_core::runtime::profile_source_edit::PublishedProfileSource]>,
+        creating: bool,
     ) -> Result<Value> {
-        if let Some(files) = published {
+        if creating {
+            ensure!(
+                self.receipt.is_none(),
+                "Committed graph cannot enter creation phase"
+            );
+            let files = published
+                .ok_or_else(|| anyhow!("Creation checkpoint requires recorded identities"))?;
+            Box::pin(graph::save_managed_graph_creation_checkpoint(
+                path, &self.plan, files,
+            ))
+            .await?;
+        } else if let Some(files) = published {
             Box::pin(graph::save_published_managed_graph_checkpoint(
                 path,
                 &self.plan,
@@ -349,6 +368,17 @@ mod tests {
                 let metadata = file.metadata().unwrap();
                 published
                     .push(json!({"path":destination,"identity":[metadata.dev(),metadata.ino()]}));
+                if checkpointed {
+                    let step = recovery.join(format!("creating-{round}-{}.json", published.len()));
+                    request(json!({"command":"save_cached_managed_profile_graph_checkpoint", "id":id, "path":step, "published":published, "creating":true})).unwrap();
+                    request(json!({"command":"release_cached_managed_profile_graph", "id":id}))
+                        .unwrap();
+                    let restored = request(json!({"command":"restore_cached_managed_profile_graph_checkpoint", "path":step, "kind":"creating"})).unwrap();
+                    assert_eq!(restored["checkpoint_phase"], "creating");
+                    assert_eq!(restored["published"], json!(published));
+                    id = restored["id"].as_u64().unwrap();
+                    fixture.1 = Some(id);
+                }
             }
             request(json!({"command":"verify_cached_managed_profile_graph","id":id,"published":published})).unwrap();
             if checkpointed {

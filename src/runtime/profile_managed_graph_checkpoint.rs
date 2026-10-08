@@ -4,7 +4,7 @@ use super::super::profile_source_edit::{ProfileSourceEditPhase, PublishedProfile
 use super::{
     CachedManagedProfileGraphPreparation, ManagedLinkedCacheReceipt,
     verify_cached_managed_profile_graph, verify_cached_managed_profile_graph_cache_handoff,
-    verify_cached_managed_profile_graph_phase,
+    verify_cached_managed_profile_graph_creation, verify_cached_managed_profile_graph_phase,
 };
 use anyhow::{Result, anyhow, ensure};
 use cap_std::fs::{Dir, OpenOptionsExt as _};
@@ -32,6 +32,65 @@ struct PreparedRecordRef<'a> {
 struct PreparedRecord {
     version: u32,
     plan: CachedManagedProfileGraphPreparation,
+}
+
+#[derive(Serialize)]
+struct CreationRecordRef<'a> {
+    version: u32,
+    plan: &'a CachedManagedProfileGraphPreparation,
+    created: &'a [PublishedProfileSource],
+}
+
+#[doc(hidden)]
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ManagedGraphCreationCheckpoint {
+    version: u32,
+    plan: CachedManagedProfileGraphPreparation,
+    created: Vec<PublishedProfileSource>,
+}
+
+impl ManagedGraphCreationCheckpoint {
+    pub fn into_parts(
+        self,
+    ) -> (
+        CachedManagedProfileGraphPreparation,
+        Vec<PublishedProfileSource>,
+    ) {
+        (self.plan, self.created)
+    }
+}
+
+/// Persist a verified creation subset without publishing cache state or
+/// overwriting the previous step. The caller supplies a new record path.
+#[doc(hidden)]
+pub async fn save_managed_graph_creation_checkpoint(
+    path: &Path,
+    plan: &CachedManagedProfileGraphPreparation,
+    created: &[PublishedProfileSource],
+) -> Result<()> {
+    verify_cached_managed_profile_graph_creation(plan, created).await?;
+    write_record(
+        path,
+        &CreationRecordRef {
+            version: VERSION,
+            plan,
+            created,
+        },
+    )
+}
+
+#[doc(hidden)]
+pub async fn load_managed_graph_creation_checkpoint(
+    path: &Path,
+) -> Result<ManagedGraphCreationCheckpoint> {
+    let record: ManagedGraphCreationCheckpoint = read_record(path)?;
+    ensure!(
+        record.version == VERSION,
+        "Checkpoint version is unsupported"
+    );
+    verify_cached_managed_profile_graph_creation(&record.plan, &record.created).await?;
+    Ok(record)
 }
 
 #[derive(Serialize)]

@@ -189,6 +189,8 @@ enum Request {
         id: u64,
         path: std::path::PathBuf,
         published: Option<Vec<spike_core::runtime::profile_source_edit::PublishedProfileSource>>,
+        #[serde(default)]
+        creating: bool,
     },
     #[cfg(unix)]
     RestoreCachedManagedProfileGraphCheckpoint {
@@ -2546,9 +2548,9 @@ pub(super) fn request(source: &str) -> Result<Value> {
             cached_editor_request(move || async move { prepared.lock().await.commit(&published, checkpoint.as_deref()).await })
         },
         #[cfg(unix)]
-        Request::SaveCachedManagedProfileGraphCheckpoint {id, path, published} => {
+        Request::SaveCachedManagedProfileGraphCheckpoint {id, path, published, creating} => {
             let prepared = managed_graph::get(id)?;
-            cached_editor_request(move || async move { prepared.lock().await.save_checkpoint(&path, published.as_deref()).await })
+            cached_editor_request(move || async move { prepared.lock().await.save_checkpoint(&path, published.as_deref(), creating).await })
         },
         #[cfg(unix)]
         Request::RestoreCachedManagedProfileGraphCheckpoint {path, kind} =>

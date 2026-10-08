@@ -847,6 +847,25 @@ pub async fn verify_cached_managed_profile_graph_phase(
     phase: super::super::profile_source_edit::ProfileSourceEditPhase<'_>,
 ) -> Result<()> {
     verify_created(plan, &phase)?;
+    verify_bound_graph_candidate(plan).await?;
+    verify_created(plan, &phase)?;
+    Ok(())
+}
+
+/// Check the exact recorded subset during creation. Unrecorded destinations
+/// must still be absent; this is not cache handoff or deletion authority.
+#[doc(hidden)]
+pub async fn verify_cached_managed_profile_graph_creation(
+    plan: &CachedManagedProfileGraphPreparation,
+    created: &[super::super::profile_source_edit::PublishedProfileSource],
+) -> Result<()> {
+    verify_creation_subset(plan, created)?;
+    verify_bound_graph_candidate(plan).await?;
+    verify_creation_subset(plan, created)?;
+    Ok(())
+}
+
+async fn verify_bound_graph_candidate(plan: &CachedManagedProfileGraphPreparation) -> Result<()> {
     verify_cached_profile_section_graph(&plan.seed).await?;
     if let Some(independent) = &plan.independent {
         let cached = load_section_graph_sources(independent).await?;
@@ -870,8 +889,42 @@ pub async fn verify_cached_managed_profile_graph_phase(
         "Managed graph candidate changed"
     );
     load_section_graph_sources(&plan.seed).await?;
-    verify_created(plan, &phase)?;
     Ok(())
+}
+
+fn verify_creation_subset(
+    plan: &CachedManagedProfileGraphPreparation,
+    created: &[super::super::profile_source_edit::PublishedProfileSource],
+) -> Result<()> {
+    use super::super::profile_source_edit::ProfileSourceEditPhase;
+    let paths: BTreeSet<_> = created.iter().map(|file| file.path.as_path()).collect();
+    ensure!(
+        paths.len() == created.len(),
+        "Created graph identities are duplicated"
+    );
+    let files = std::iter::once((plan.target.as_path(), plan.source.as_str())).chain(
+        plan.creations()
+            .iter()
+            .map(|document| (document.path.as_path(), document.source.as_str())),
+    );
+    let (present, absent): (Vec<_>, Vec<_>) = files.partition(|(path, _)| paths.contains(path));
+    ensure!(
+        present.len() == created.len(),
+        "Created graph identities contain an unknown destination"
+    );
+    let folder = plan
+        .seed
+        .graph
+        .root
+        .path
+        .parent()
+        .ok_or_else(|| anyhow!("Configuration folder is unavailable"))?;
+    super::graph_copy::verify_created_files(
+        folder,
+        &present,
+        &ProfileSourceEditPhase::Published(created),
+    )?;
+    super::graph_copy::verify_created_files(folder, &absent, &ProfileSourceEditPhase::Original)
 }
 
 fn verify_created(
@@ -898,6 +951,97 @@ fn verify_created(
 #[cfg(test)]
 mod seed_tests {
     use super::*;
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn creation_checkpoint_revalidates_every_subset_without_accepting_unrecorded_files() {
+        use super::super::{
+            load_managed_graph_creation_checkpoint, save_managed_graph_creation_checkpoint,
+        };
+        for synchronized in [false, true] {
+            let fixture = Fixture::new();
+            fixture.add_independent_general();
+            let directory = checkpoint_directory(&fixture);
+            let plan = fixture.plan(synchronized).await;
+            let documents: Vec<_> = plan
+                .creations()
+                .iter()
+                .map(|document| (document.path.as_path(), document.source.as_str()))
+                .chain(std::iter::once((plan.target(), plan.source())))
+                .collect();
+            for count in 0..=documents.len() {
+                let created = fixture.create_count(&plan, count);
+                let path = directory.join(format!("creating-{count}.json"));
+                save_managed_graph_creation_checkpoint(&path, &plan, &created)
+                    .await
+                    .unwrap();
+                let (restored, recorded) = load_managed_graph_creation_checkpoint(&path)
+                    .await
+                    .unwrap()
+                    .into_parts();
+                assert_eq!(recorded.len(), count);
+                verify_cached_managed_profile_graph_creation(&restored, &recorded)
+                    .await
+                    .unwrap();
+                if count < documents.len() {
+                    assert!(
+                        commit_cached_managed_profile_graph(&restored, &recorded)
+                            .await
+                            .is_err()
+                    );
+                    let (unrecorded, source) = documents[count];
+                    std::fs::write(unrecorded, source).unwrap();
+                    assert!(load_managed_graph_creation_checkpoint(&path).await.is_err());
+                    std::fs::remove_file(unrecorded).unwrap();
+                }
+                if let Some(first) = created.first() {
+                    let bytes = std::fs::read(&first.path).unwrap();
+                    std::fs::write(&first.path, "# changed mock creation\n").unwrap();
+                    assert!(load_managed_graph_creation_checkpoint(&path).await.is_err());
+                    std::fs::write(&first.path, &bytes).unwrap();
+                    let retained = first.path.with_extension("retained");
+                    std::fs::rename(&first.path, &retained).unwrap();
+                    std::fs::write(&first.path, &bytes).unwrap();
+                    assert!(load_managed_graph_creation_checkpoint(&path).await.is_err());
+                    std::fs::remove_file(&first.path).unwrap();
+                    std::fs::rename(&retained, &first.path).unwrap();
+                    let duplicated = [
+                        super::super::super::profile_source_edit::PublishedProfileSource {
+                            path: first.path.clone(),
+                            identity: first.identity,
+                        },
+                        super::super::super::profile_source_edit::PublishedProfileSource {
+                            path: first.path.clone(),
+                            identity: first.identity,
+                        },
+                    ];
+                    assert!(
+                        verify_cached_managed_profile_graph_creation(&restored, &duplicated)
+                            .await
+                            .is_err()
+                    );
+                }
+                let unknown = [
+                    super::super::super::profile_source_edit::PublishedProfileSource {
+                        path: fixture.root.join("Unknown.conf"),
+                        identity: [0, 0],
+                    },
+                ];
+                assert!(
+                    verify_cached_managed_profile_graph_creation(&restored, &unknown)
+                        .await
+                        .is_err()
+                );
+                verify_cached_managed_profile_graph_creation(&restored, &recorded)
+                    .await
+                    .unwrap();
+                for file in created {
+                    std::fs::remove_file(file.path).unwrap();
+                }
+            }
+            assert!(!fixture.cache.join("remote-cache.json").exists());
+        }
+    }
 
     #[cfg(unix)]
     fn checkpoint_directory(fixture: &Fixture) -> PathBuf {
@@ -1463,11 +1607,20 @@ mod seed_tests {
             &self,
             plan: &CachedManagedProfileGraphPreparation,
         ) -> Vec<super::super::super::profile_source_edit::PublishedProfileSource> {
+            self.create_count(plan, usize::MAX)
+        }
+
+        fn create_count(
+            &self,
+            plan: &CachedManagedProfileGraphPreparation,
+            count: usize,
+        ) -> Vec<super::super::super::profile_source_edit::PublishedProfileSource> {
             use std::io::Write;
             plan.creations()
                 .iter()
                 .map(|document| (document.path.as_path(), document.source.as_str()))
                 .chain(std::iter::once((plan.target(), plan.source())))
+                .take(count)
                 .map(|(path, source)| {
                     let mut file = std::fs::OpenOptions::new()
                         .write(true)
