@@ -1,7 +1,7 @@
 //! Source-bound materialization before publishing a section unlink transaction.
 
 use super::{Entry, LinkedProfileSection, ParseOptions, PolicyFileEdit, Profile, parse_str};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 /// Materialize a fully expanded section from bound original document texts.
 /// The profile must be parsed with comments retained, before module overlays.
@@ -38,9 +38,39 @@ pub fn materialize_linked_profile_section(
         keep_comments: true,
         ..Default::default()
     };
+    let blocks: Vec<_> = profile
+        .sections
+        .iter()
+        .filter(|block| block.name == target.name && block.arg == target.arg)
+        .collect();
+    if blocks.is_empty() || blocks.len() > 128 {
+        return Err("Section materialization requires an existing bounded section".into());
+    }
+    if profile
+        .include_requirements
+        .iter()
+        .any(|scope| scope.section == target.name && scope.section_arg == target.arg)
+    {
+        return Err(
+            "Unlinking conditional include directives requires preserving their source conditions"
+                .into(),
+        );
+    }
+    let selected_sources: BTreeSet<_> = blocks
+        .iter()
+        .flat_map(|block| {
+            block
+                .file
+                .iter()
+                .chain(block.entries.iter().filter_map(Entry::file))
+        })
+        .collect();
     // Expansion removes include-site annotations from the AST. Do not discard
     // their meaning when converting the expanded declarations to local rows.
-    for document in documents {
+    for document in documents
+        .iter()
+        .filter(|document| selected_sources.contains(&document.path))
+    {
         let physical = parse_str(&document.original, &options)
             .map_err(|_| "Section materialization source is invalid")?;
         for block in physical
@@ -60,14 +90,6 @@ pub fn materialize_linked_profile_section(
                 }
             }
         }
-    }
-    let blocks: Vec<_> = profile
-        .sections
-        .iter()
-        .filter(|block| block.name == target.name && block.arg == target.arg)
-        .collect();
-    if blocks.is_empty() || blocks.len() > 128 {
-        return Err("Section materialization requires an existing bounded section".into());
     }
     let mut output = String::new();
     let mut append = |raw: &str| -> Result<(), String> {
@@ -602,6 +624,83 @@ mod tests {
             assert_eq!(std::fs::read_to_string(&path).unwrap(), source);
         }
         std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn unrelated_section_sources_do_not_block_materialization() {
+        let directory = std::env::temp_dir().join(format!(
+            "spike-selected-materialization-{:x}",
+            rand::random::<u64>()
+        ));
+        std::fs::create_dir(&directory).unwrap();
+        let root = directory.join("Root.conf");
+        let child = directory.join("Child.conf");
+        let root_source = "[General]\n#!include Child.conf\n[Proxy]\nOne = direct\n";
+        let child_source =
+            "[General]\nloglevel=warning\n[Proxy]\n#!include missing.conf #!MACOS-ONLY\n";
+        std::fs::write(&root, root_source).unwrap();
+        std::fs::write(&child, child_source).unwrap();
+        let profile = super::super::parse_file(
+            &root,
+            &ParseOptions {
+                keep_comments: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert!(profile.include_requirements.is_empty());
+        let documents =
+            [(&root, root_source), (&child, child_source)].map(|(path, text)| PolicyFileEdit {
+                path: path.clone(),
+                original: text.into(),
+                source: text.into(),
+            });
+        assert_eq!(
+            materialize_linked_profile_section(&profile, &documents, &target("Proxy")).unwrap(),
+            "[Proxy]\nOne = direct\n"
+        );
+        std::fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
+    fn empty_conditional_ancestor_remains_a_materialization_constraint() {
+        let directory = std::env::temp_dir().join(format!(
+            "spike-empty-condition-materialization-{:x}",
+            rand::random::<u64>()
+        ));
+        std::fs::create_dir(&directory).unwrap();
+        let root = directory.join("Root.conf");
+        let child = directory.join("Child.conf");
+        let leaf = directory.join("Leaf.conf");
+        let root_source = "[Proxy]\n#!include Child.conf\nOne = direct\n";
+        let child_source = "[Proxy]\n#!include Leaf.conf #!MACOS-ONLY\n";
+        std::fs::write(&root, root_source).unwrap();
+        std::fs::write(&child, child_source).unwrap();
+        std::fs::write(&leaf, "[Proxy]\n").unwrap();
+        let profile = super::super::parse_file(
+            &root,
+            &ParseOptions {
+                keep_comments: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(profile.include_requirements.len(), 1);
+        assert!(profile.include_requirements[0].entries.is_empty());
+        let documents = [
+            (&root, root_source),
+            (&child, child_source),
+            (&leaf, "[Proxy]\n"),
+        ]
+        .map(|(path, text)| PolicyFileEdit {
+            path: path.clone(),
+            original: text.into(),
+            source: text.into(),
+        });
+        let error =
+            materialize_linked_profile_section(&profile, &documents, &target("Proxy")).unwrap_err();
+        assert!(error.contains("conditional include"), "{error}");
+        std::fs::remove_dir_all(directory).unwrap();
     }
 
     #[test]

@@ -1187,6 +1187,27 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn unlink_ignores_conditions_in_sources_loaded_for_other_sections() {
+        let fixture = Fixture::new();
+        let other = fixture.root.join("Other.conf");
+        let source = "[General]\n#!include Other.conf\n[Proxy]\n#!include Original.conf\n[Rule]\nFINAL,One\n";
+        let other_source =
+            "[General]\nloglevel=warning\n[Proxy]\n#!include missing.conf #!MACOS-ONLY\n";
+        std::fs::write(&fixture.path, source).unwrap();
+        std::fs::write(&other, other_source).unwrap();
+        let plan = fixture.plan("Proxy").await;
+        assert!(plan.document.source.contains("#!include Other.conf"));
+        assert!(!plan.document.source.contains("#!include Original.conf"));
+        assert!(plan.document.source.contains("One = direct #!MACOS-ONLY"));
+        verify_cached_profile_unlink(&plan, None).await.unwrap();
+        let identity = fixture.publish(&plan);
+        verify_cached_profile_unlink(&plan, Some(identity))
+            .await
+            .unwrap();
+        assert_eq!(std::fs::read_to_string(&other).unwrap(), other_source);
+    }
+
+    #[tokio::test]
     async fn managed_copy_materializes_bound_layers_and_seed_without_publishing() {
         let fixture = Fixture::new();
         let sub = fixture.root.join("sub");
