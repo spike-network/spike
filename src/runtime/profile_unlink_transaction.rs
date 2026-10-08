@@ -102,6 +102,155 @@ pub enum CachedProfileSectionUnlinkPreparation {
     Graph(Box<CachedProfileSectionGraphPreparation>),
 }
 
+/// Immutable original-source binding for a named tunnel copy graph. This is
+/// not a candidate validation result or permission to publish files.
+#[doc(hidden)]
+pub struct CachedNamedTunnelCopyGraphSources {
+    requested_path: PathBuf,
+    cache_dir: PathBuf,
+    installed_dir: Option<PathBuf>,
+    binding: String,
+    cache_generation: PathBuf,
+    sources: Vec<PolicyFileEdit>,
+    graph: profile::LinkedSectionGraphPlan,
+}
+
+impl CachedNamedTunnelCopyGraphSources {
+    pub fn graph(&self) -> &profile::LinkedSectionGraphPlan {
+        &self.graph
+    }
+
+    pub fn source_documents(&self) -> &[PolicyFileEdit] {
+        &self.sources
+    }
+
+    pub fn namespace_binding(&self) -> &str {
+        &self.binding
+    }
+
+    /// Original inputs and generated destination absence only; not save approval.
+    pub async fn verify_sources(&self) -> Result<()> {
+        let cached = preview::load_cached_sources(
+            &self.requested_path,
+            &self.cache_dir,
+            self.installed_dir.as_deref(),
+            Some(&self.binding),
+        )
+        .await?;
+        ensure!(
+            cached.root == self.graph.root.path && cached.lease.root == self.cache_generation,
+            "Copied tunnel source location or cache generation changed"
+        );
+        for source in &self.sources {
+            let current = if remote_cache::looks_like_url(&source.path.to_string_lossy()) {
+                cached
+                    .loaded
+                    .remote_documents
+                    .get(&source.path.to_string_lossy().into_owned())
+                    .map(|document| document.text.as_bytes().to_vec())
+                    .ok_or_else(|| anyhow!("Copied tunnel remote source is unavailable"))?
+            } else {
+                super::profile_import::read_file(&source.path)?
+            };
+            ensure!(
+                current == source.original.as_bytes(),
+                "Copied tunnel original source changed"
+            );
+        }
+        for document in &self.graph.new_documents {
+            ensure!(
+                std::fs::symlink_metadata(&document.path)
+                    .is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound),
+                "Copied tunnel destination already exists or is unavailable"
+            );
+        }
+        preview::load_cached_sources(
+            &self.requested_path,
+            &self.cache_dir,
+            self.installed_dir.as_deref(),
+            Some(&self.binding),
+        )
+        .await?;
+        Ok(())
+    }
+}
+
+/// Bind local and cached remote originals without fetching or writing. Native
+/// node drafts and expanded candidate validation are separate subsequent steps.
+#[doc(hidden)]
+pub async fn prepare_cached_named_tunnel_copy_graph_sources(
+    path: &Path,
+    cache_dir: &Path,
+    installed_dir: Option<&Path>,
+    section: &LinkedProfileSection,
+    new_name: &str,
+    expected_binding: Option<&str>,
+) -> Result<CachedNamedTunnelCopyGraphSources> {
+    preview::validate_editor_section(&section.name, section.arg.as_deref())?;
+    ensure!(
+        path.is_absolute(),
+        "Copied tunnel requires an absolute configuration path"
+    );
+    let cached =
+        preview::load_cached_sources(path, cache_dir, installed_dir, expected_binding).await?;
+    validate_unlink_root(&cached.root, cache_dir, &cached.lease.root, installed_dir)?;
+    let (_, sources) = include_source_documents(&cached)?;
+    let root_source = &sources
+        .iter()
+        .find(|source| source.path == cached.root)
+        .ok_or_else(|| anyhow!("Copied tunnel root source is unavailable"))?
+        .original;
+    let physical = profile::parse_str(
+        root_source,
+        &ParseOptions {
+            expand_includes: false,
+            ..Default::default()
+        },
+    )
+    .map_err(|_| anyhow!("Copied tunnel root source is invalid"))?;
+    ensure!(
+        !physical
+            .meta
+            .iter()
+            .any(|meta| meta.key == "MANAGED-CONFIG"),
+        "Convert the managed configuration before copying a tunnel in place"
+    );
+    let folder = cached
+        .root
+        .parent()
+        .ok_or_else(|| anyhow!("Configuration folder is unavailable"))?;
+    let id = format!("{:032x}", rand::random::<u128>());
+    let destinations = sources
+        .iter()
+        .filter(|source| source.path != cached.root)
+        .enumerate()
+        .map(|(index, source)| {
+            (
+                source.path.clone(),
+                folder.join(format!("spike-tunnel-{id}-{index}.dconf")),
+            )
+        })
+        .collect();
+    let graph = super::profile_unlink::plan_copied_named_tunnel_graph(
+        &cached.root,
+        &sources,
+        section,
+        new_name,
+        &destinations,
+    )?;
+    let prepared = CachedNamedTunnelCopyGraphSources {
+        requested_path: path.into(),
+        cache_dir: cache_dir.into(),
+        installed_dir: installed_dir.map(Path::to_path_buf),
+        binding: cached.binding.clone(),
+        cache_generation: cached.lease.root.clone(),
+        sources,
+        graph,
+    };
+    prepared.verify_sources().await?;
+    Ok(prepared)
+}
+
 /// Keep ordinary unlinking inline; conditional includes need their source graph.
 pub async fn prepare_cached_profile_section_unlink(
     path: &Path,
@@ -3091,6 +3240,156 @@ mod tests {
         }
         assert_eq!(std::fs::read_to_string(&fixture.path).unwrap(), source);
         assert_eq!(std::fs::read_to_string(&child).unwrap(), child_source);
+    }
+
+    #[tokio::test]
+    async fn named_tunnel_copy_graph_sources_bind_unselected_inputs_and_new_destinations() {
+        for changed in ["tunnel", "unselected", "destination", "managed"] {
+            let fixture = Fixture::new();
+            let extra = fixture.root.join("Extra.conf");
+            let source = "[Tailscale Original]\n#!include Original.conf #!MACOS-ONLY\n[Host]\n#!include Extra.conf\n[Rule]\nFINAL,DIRECT\n";
+            let upstream = "[Tailscale Original]\nmtu = 1280 #!IOS-ONLY\n";
+            std::fs::write(&fixture.path, source).unwrap();
+            std::fs::write(&fixture.upstream, upstream).unwrap();
+            std::fs::write(&extra, "[Host]\nmock.example.test = 192.0.2.1\n").unwrap();
+            let section = LinkedProfileSection {
+                name: "Tailscale".into(),
+                arg: Some("Original".into()),
+            };
+            let prepared = prepare_cached_named_tunnel_copy_graph_sources(
+                &fixture.path,
+                &fixture.cache,
+                None,
+                &section,
+                "Independent",
+                None,
+            )
+            .await
+            .unwrap();
+            prepared.verify_sources().await.unwrap();
+            assert_eq!(prepared.graph().new_documents.len(), 1);
+            assert_eq!(prepared.source_documents().len(), 3);
+            assert_eq!(prepared.graph().root.original, source);
+            assert!(prepared.graph().root.source.starts_with(source));
+            assert!(
+                prepared
+                    .graph()
+                    .root
+                    .source
+                    .contains("[Tailscale Independent]")
+            );
+            let destination = &prepared.graph().new_documents[0].path;
+            assert_eq!(destination.parent(), fixture.path.parent());
+            assert_eq!(destination.extension().unwrap(), "dconf");
+            assert!(!destination.exists());
+            assert!(
+                prepare_cached_named_tunnel_copy_graph_sources(
+                    &fixture.path,
+                    &fixture.cache,
+                    None,
+                    &section,
+                    "Independent",
+                    Some("stale"),
+                )
+                .await
+                .is_err()
+            );
+            match changed {
+                "tunnel" => {
+                    std::fs::write(&fixture.upstream, upstream.replace("1280", "1300")).unwrap()
+                }
+                "unselected" => {
+                    std::fs::write(&extra, "[Host]\nmock.example.test = 192.0.2.2\n").unwrap()
+                }
+                "destination" => std::fs::write(destination, "# foreign contents\n").unwrap(),
+                "managed" => std::fs::write(
+                    &fixture.path,
+                    format!("#!MANAGED-CONFIG https://config.example.test/profile\n{source}"),
+                )
+                .unwrap(),
+                _ => unreachable!(),
+            }
+            assert!(prepared.verify_sources().await.is_err());
+            if changed == "managed" {
+                assert!(
+                    prepare_cached_named_tunnel_copy_graph_sources(
+                        &fixture.path,
+                        &fixture.cache,
+                        None,
+                        &section,
+                        "Independent",
+                        None,
+                    )
+                    .await
+                    .is_err()
+                );
+            } else {
+                assert_eq!(std::fs::read_to_string(&fixture.path).unwrap(), source);
+            }
+            if changed == "destination" {
+                assert_eq!(
+                    std::fs::read_to_string(destination).unwrap(),
+                    "# foreign contents\n"
+                );
+            } else {
+                assert!(!destination.exists());
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn named_tunnel_copy_graph_sources_bind_offline_remote_cache_generation() {
+        let fixture = Fixture::new();
+        let child_url = "https://sources.example.test/tunnels/child";
+        let leaf_url = "https://sources.example.test/tunnels/leaf";
+        let source = format!(
+            "[Tailscale Original]\n#!include {child_url} #!MACOS-ONLY\n[Rule]\nFINAL,DIRECT\n"
+        );
+        std::fs::write(&fixture.path, &source).unwrap();
+        let child = remote_cache::cache_file(&fixture.cache, "include", child_url);
+        let leaf = remote_cache::cache_file(&fixture.cache, "include", leaf_url);
+        std::fs::create_dir_all(child.parent().unwrap()).unwrap();
+        std::fs::write(
+            &child,
+            "[Tailscale Original]\n#!REQUIREMENT CORE_VERSION<0 #!include leaf\n",
+        )
+        .unwrap();
+        let leaf_source = "[Tailscale Original]\nmtu = 1280\n";
+        std::fs::write(&leaf, leaf_source).unwrap();
+        let section = LinkedProfileSection {
+            name: "Tailscale".into(),
+            arg: Some("Original".into()),
+        };
+        let prepared = prepare_cached_named_tunnel_copy_graph_sources(
+            &fixture.path,
+            &fixture.cache,
+            None,
+            &section,
+            "Independent",
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(prepared.graph().new_documents.len(), 2);
+        prepared.verify_sources().await.unwrap();
+        std::fs::write(&leaf, leaf_source.replace("1280", "1300")).unwrap();
+        assert!(prepared.verify_sources().await.is_err());
+        std::fs::write(&leaf, leaf_source).unwrap();
+        prepared.verify_sources().await.unwrap();
+        let next = super::super::provider::cache_generation::CacheGeneration::begin(&fixture.cache)
+            .await
+            .unwrap();
+        next.prepare_commit().unwrap();
+        next.commit().unwrap();
+        assert!(prepared.verify_sources().await.is_err());
+        assert_eq!(std::fs::read_to_string(&fixture.path).unwrap(), source);
+        assert!(
+            prepared
+                .graph()
+                .new_documents
+                .iter()
+                .all(|document| !document.path.exists())
+        );
     }
 
     #[tokio::test]

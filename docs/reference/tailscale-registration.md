@@ -1135,3 +1135,14 @@ conditional declaration editing and node relocation across an unterminated final
 line. A node reference that still selects the original section is rejected.
 This composition does not bind file creation, publish identities or expose
 a native/FFI save operation.
+
+`prepare_cached_named_tunnel_copy_graph_sources` binds an immutable graph to the
+complete cache-only namespace and its cache generation. It preserves all original
+include documents, not only the tunnel's selected files, and allocates absent
+`.dconf` destinations beside the editable root. Source verification rejects
+changed local/remote originals, unrelated included sections, stale bindings,
+managed in-place roots, occupied destinations and cache-generation replacement.
+Filesystem and offline-cache regressions exercise these checks without network
+listeners, writes by the planner or identity copying. This is an original-source
+binding only; module-overlay/candidate validation, node-source composition,
+creation/publication receipts and native save integration remain separate work.
