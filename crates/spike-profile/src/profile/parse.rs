@@ -91,6 +91,7 @@ pub fn parse_str(input: &str, options: &ParseOptions) -> Result<Profile, ParseEr
         stack: HashSet::new(),
         remote_includes: HashMap::new(),
         local_sources: HashMap::new(),
+        allow_planned_sources: false,
         resolve_remote_includes: false,
         expanded_bytes: 0,
     };
@@ -109,7 +110,7 @@ pub fn parse_file_with_local_sources(
     options: &ParseOptions,
     local_sources: HashMap<PathBuf, String>,
 ) -> Result<Profile, ParseError> {
-    parse_file_from_sources(path, options, local_sources, HashMap::new(), false)
+    parse_file_from_sources(path, options, local_sources, HashMap::new(), false, false)
 }
 
 /// Expand a local candidate against already bound remote documents, without
@@ -120,7 +121,28 @@ pub fn parse_file_with_bound_sources(
     local_sources: HashMap<PathBuf, String>,
     remote_includes: HashMap<String, RemoteIncludeDocument>,
 ) -> Result<Profile, ParseError> {
-    parse_file_from_sources(path, options, local_sources, remote_includes, true)
+    parse_file_from_sources(path, options, local_sources, remote_includes, true, false)
+}
+
+/// Preview a graph containing planned, not-yet-created local files without writes.
+/// The root is absolute; local source keys use canonical paths, or a canonical
+/// existing parent plus the new filename. Unlisted missing files still fail.
+/// This does not verify publication ownership or any source file identity.
+#[doc(hidden)]
+pub fn parse_planned_profile(
+    path: &Path,
+    options: &ParseOptions,
+    local_sources: HashMap<PathBuf, String>,
+    remote_includes: HashMap<String, RemoteIncludeDocument>,
+) -> Result<Profile, ParseError> {
+    if !path.is_absolute() {
+        return Err(ParseError::at(
+            path,
+            1,
+            "Planned profile root must be absolute",
+        ));
+    }
+    parse_file_from_sources(path, options, local_sources, remote_includes, true, true)
 }
 
 fn parse_file_from_sources(
@@ -129,8 +151,9 @@ fn parse_file_from_sources(
     local_sources: HashMap<PathBuf, String>,
     remote_includes: HashMap<String, RemoteIncludeDocument>,
     resolve_remote_includes: bool,
+    allow_planned_sources: bool,
 ) -> Result<Profile, ParseError> {
-    let text = read_local_source(path, &local_sources)?;
+    let text = read_local_source(path, &local_sources, allow_planned_sources)?;
     let base = options
         .base_dir
         .clone()
@@ -146,11 +169,12 @@ fn parse_file_from_sources(
         stack: HashSet::new(),
         remote_includes,
         local_sources,
+        allow_planned_sources,
         resolve_remote_includes,
         expanded_bytes: 0,
     };
     // Seed the cycle-detection stack with the entry file
-    if let Ok(canon) = path.canonicalize() {
+    if let Ok(canon) = local_source_identity(path, allow_planned_sources) {
         ctx.stack.insert(IncludeIdentity::Local(canon));
     }
     let mut profile = ctx.parse_document(&text, path, 0, None, None, None)?;
@@ -174,6 +198,7 @@ struct Context {
     stack: HashSet<IncludeIdentity>,
     remote_includes: HashMap<String, RemoteIncludeDocument>,
     local_sources: HashMap<PathBuf, String>,
+    allow_planned_sources: bool,
     resolve_remote_includes: bool,
     expanded_bytes: usize,
 }
@@ -458,7 +483,8 @@ impl Context {
             }
 
             let resolved = resolve_include_path(&self.base_dir, site.file, path_str);
-            let canonical = resolved.canonicalize().unwrap_or_else(|_| resolved.clone());
+            let canonical = local_source_identity(&resolved, self.allow_planned_sources)
+                .unwrap_or_else(|_| resolved.clone());
 
             // Confine includes to the base directory tree
             let base_canonical = self
@@ -482,7 +508,9 @@ impl Context {
                 ));
             }
 
-            if !resolved.exists() {
+            if !resolved.exists()
+                && !(self.allow_planned_sources && self.local_sources.contains_key(&canonical))
+            {
                 return Err(ParseError::at(
                     site.file,
                     site.line,
@@ -494,7 +522,8 @@ impl Context {
                 ));
             }
 
-            let text = read_local_source(&resolved, &self.local_sources)?;
+            let text =
+                read_local_source(&resolved, &self.local_sources, self.allow_planned_sources)?;
             self.stack.insert(identity.clone());
             self.expanded.push(resolved.clone());
 
@@ -522,9 +551,34 @@ impl Context {
     }
 }
 
-fn read_local_source(path: &Path, sources: &HashMap<PathBuf, String>) -> std::io::Result<String> {
+fn local_source_identity(path: &Path, allow_planned: bool) -> std::io::Result<PathBuf> {
+    match path.canonicalize() {
+        Err(error)
+            if allow_planned
+                && error.kind() == std::io::ErrorKind::NotFound
+                && fs::symlink_metadata(path)
+                    .is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound) =>
+        {
+            let parent = path.parent().ok_or(error)?;
+            let filename = path.file_name().ok_or_else(|| {
+                std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    "Planned source filename is missing",
+                )
+            })?;
+            Ok(parent.canonicalize()?.join(filename))
+        }
+        result => result,
+    }
+}
+
+fn read_local_source(
+    path: &Path,
+    sources: &HashMap<PathBuf, String>,
+    allow_planned: bool,
+) -> std::io::Result<String> {
     if !sources.is_empty()
-        && let Some(source) = sources.get(&path.canonicalize()?)
+        && let Some(source) = sources.get(&local_source_identity(path, allow_planned)?)
     {
         if source.len() > MAX_PROFILE_DOCUMENT_BYTES {
             return Err(std::io::Error::new(
@@ -1216,6 +1270,210 @@ self-ip = 10.20.0.2
         assert_eq!(fs::read_to_string(&child).unwrap(), child_original);
         fs::remove_file(root).unwrap();
         fs::remove_file(child).unwrap();
+    }
+
+    #[test]
+    fn planned_graph_expands_new_files_and_preserves_conditions_without_writes() {
+        let directory =
+            std::env::temp_dir().join(format!("spike-planned-profile-{:x}", rand::random::<u64>()));
+        fs::create_dir(&directory).unwrap();
+        let directory = directory.canonicalize().unwrap();
+        let root = directory.join("Root.conf");
+        let child = directory.join("Child.conf");
+        let leaf = directory.join("Leaf.conf");
+        let sources = HashMap::from([
+            (
+                root.clone(),
+                "[Rule]\n#!include Child.conf,Child.conf #!MACOS-ONLY\nFINAL,DIRECT\n".into(),
+            ),
+            (
+                child.clone(),
+                "[Rule]\n#!include Leaf.conf #!REQUIREMENT CORE_VERSION<0\n".into(),
+            ),
+            (
+                leaf.clone(),
+                "[Rule]\r\nDOMAIN,planned.example.test,REJECT #!IOS-ONLY\r\n".into(),
+            ),
+        ]);
+        let profile = parse_planned_profile(
+            &root,
+            &ParseOptions::default(),
+            sources.clone(),
+            HashMap::new(),
+        )
+        .unwrap();
+        assert_eq!(profile.sections[0].entries.len(), 3);
+        assert_eq!(
+            profile.expanded_includes,
+            [child.clone(), leaf.clone(), child, leaf.clone()]
+        );
+        assert_eq!(
+            profile
+                .include_requirements
+                .iter()
+                .map(|scope| scope.parent)
+                .collect::<Vec<_>>(),
+            [None, Some(0), Some(0)]
+        );
+        assert_eq!(
+            profile.include_requirements[0].entries,
+            [(leaf.clone(), 2), (leaf, 2)]
+        );
+        assert_eq!(
+            profile.sections[0].entries[0].requirement(),
+            Some("#!IOS-ONLY")
+        );
+        assert_eq!(fs::read_dir(&directory).unwrap().count(), 0);
+        assert!(
+            parse_file_with_bound_sources(
+                &root,
+                &ParseOptions::default(),
+                sources.clone(),
+                HashMap::new()
+            )
+            .is_err()
+        );
+        assert!(
+            parse_file_with_local_sources(&root, &ParseOptions::default(), sources.clone())
+                .is_err()
+        );
+        assert!(parse_file(&root, &ParseOptions::default()).is_err());
+        fs::write(&root, &sources[&root]).unwrap();
+        assert!(
+            parse_file_with_bound_sources(
+                &root,
+                &ParseOptions::default(),
+                sources.clone(),
+                HashMap::new()
+            )
+            .is_err()
+        );
+        assert!(
+            parse_file_with_local_sources(&root, &ParseOptions::default(), sources.clone())
+                .is_err()
+        );
+        let existing_root = parse_planned_profile(
+            &root,
+            &ParseOptions::default(),
+            sources.clone(),
+            HashMap::new(),
+        )
+        .unwrap();
+        assert_eq!(existing_root.sections[0].entries.len(), 3);
+        assert_eq!(fs::read_to_string(&root).unwrap(), sources[&root]);
+        assert_eq!(fs::read_dir(&directory).unwrap().count(), 1);
+        fs::remove_file(root).unwrap();
+        fs::remove_dir(directory).unwrap();
+    }
+
+    #[test]
+    fn planned_graph_retains_missing_source_cycle_and_confinement_checks() {
+        let directory = std::env::temp_dir().join(format!(
+            "spike-planned-boundaries-{:x}",
+            rand::random::<u64>()
+        ));
+        fs::create_dir(&directory).unwrap();
+        let directory = directory.canonicalize().unwrap();
+        let root = directory.join("Root.conf");
+        let child = directory.join("Child.conf");
+        for (root_text, child_text, message) in [
+            (
+                "[Rule]\n#!include Missing.conf\n",
+                "[Rule]\nFINAL,DIRECT\n",
+                "include not found",
+            ),
+            (
+                "[Rule]\n#!include Child.conf\n",
+                "[Rule]\n#!include Root.conf\n",
+                "cyclic include",
+            ),
+            (
+                "[Rule]\n#!include ../Outside.conf\n",
+                "[Rule]\nFINAL,DIRECT\n",
+                "escapes base directory",
+            ),
+        ] {
+            let sources = HashMap::from([
+                (root.clone(), root_text.into()),
+                (child.clone(), child_text.into()),
+                (
+                    directory.parent().unwrap().join("Outside.conf"),
+                    "[Rule]\nFINAL,DIRECT\n".into(),
+                ),
+            ]);
+            let error =
+                parse_planned_profile(&root, &ParseOptions::default(), sources, HashMap::new())
+                    .unwrap_err()
+                    .to_string();
+            assert!(error.contains(message), "{error}");
+        }
+        assert_eq!(fs::read_dir(&directory).unwrap().count(), 0);
+        fs::remove_dir(directory).unwrap();
+    }
+
+    #[test]
+    fn planned_graph_requires_existing_parents_and_bound_remote_documents() {
+        let directory =
+            std::env::temp_dir().join(format!("spike-planned-inputs-{:x}", rand::random::<u64>()));
+        fs::create_dir(&directory).unwrap();
+        let directory = directory.canonicalize().unwrap();
+        let root = directory.join("Root.conf");
+        let remote = "https://config.example.test/remote.conf";
+        let sources = HashMap::from([(root.clone(), format!("[Rule]\n#!include {remote}\n"))]);
+        let document = RemoteIncludeDocument {
+            source: directory.join("Remote.cached"),
+            text: "[Rule]\nFINAL,DIRECT\n".into(),
+        };
+        let profile = parse_planned_profile(
+            &root,
+            &ParseOptions::default(),
+            sources.clone(),
+            HashMap::from([(remote.into(), document)]),
+        )
+        .unwrap();
+        assert_eq!(profile.sections[0].entries.len(), 1);
+        assert!(
+            parse_planned_profile(&root, &ParseOptions::default(), sources, HashMap::new())
+                .is_err()
+        );
+        let sources = HashMap::from([
+            (
+                root.clone(),
+                "[Rule]\n#!include MissingDirectory/Child.conf\n".into(),
+            ),
+            (
+                directory.join("MissingDirectory/Child.conf"),
+                "[Rule]\nFINAL,DIRECT\n".into(),
+            ),
+        ]);
+        assert!(
+            parse_planned_profile(&root, &ParseOptions::default(), sources, HashMap::new())
+                .is_err()
+        );
+        assert_eq!(fs::read_dir(&directory).unwrap().count(), 0);
+        fs::remove_dir(directory).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn planned_graph_detects_cycles_through_existing_directory_aliases() {
+        let directory =
+            std::env::temp_dir().join(format!("spike-planned-alias-{:x}", rand::random::<u64>()));
+        fs::create_dir(&directory).unwrap();
+        let directory = directory.canonicalize().unwrap();
+        std::os::unix::fs::symlink(".", directory.join("Alias")).unwrap();
+        let root = directory.join("Root.conf");
+        let error = parse_planned_profile(
+            &root,
+            &ParseOptions::default(),
+            HashMap::from([(root.clone(), "[Rule]\n#!include Alias/Root.conf\n".into())]),
+            HashMap::new(),
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(error.contains("cyclic include"), "{error}");
+        assert!(!root.exists());
+        fs::remove_dir_all(directory).unwrap();
     }
 
     #[test]
