@@ -120,8 +120,9 @@ pub use keystore_editor::{
 };
 pub use linked_editor::{
     LinkedProfileEditPlan, LinkedProfileSection, linked_managed_profile_edit_copy,
-    linked_profile_copy, linked_profile_edit_copy, linked_profile_edit_plan,
-    linked_profile_graph_copy, linked_profile_sections, unlink_materialized_profile_section,
+    linked_managed_profile_graph_copy, linked_profile_copy, linked_profile_edit_copy,
+    linked_profile_edit_plan, linked_profile_graph_copy, linked_profile_sections,
+    unlink_materialized_profile_section,
 };
 #[doc(hidden)]
 pub use linked_graph::{

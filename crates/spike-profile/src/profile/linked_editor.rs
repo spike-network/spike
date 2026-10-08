@@ -90,6 +90,26 @@ pub fn linked_managed_profile_edit_copy(
     selected: &[LinkedProfileSection],
     editable: &[LinkedProfileSection],
 ) -> Result<String, String> {
+    linked_managed_profile_edit_copy_kind(source, selected, editable, false)
+}
+
+/// Generate a managed editing layer from an already prepared independent graph.
+/// The caller must bind the graph and upstream cache seed before publication.
+#[doc(hidden)]
+pub fn linked_managed_profile_graph_copy(
+    source: &str,
+    selected: &[LinkedProfileSection],
+    editable: &[LinkedProfileSection],
+) -> Result<String, String> {
+    linked_managed_profile_edit_copy_kind(source, selected, editable, true)
+}
+
+fn linked_managed_profile_edit_copy_kind(
+    source: &str,
+    selected: &[LinkedProfileSection],
+    editable: &[LinkedProfileSection],
+    allow_detached: bool,
+) -> Result<String, String> {
     let plan = linked_profile_edit_plan(source, editable)?;
     if selected
         .iter()
@@ -105,7 +125,7 @@ pub fn linked_managed_profile_edit_copy(
         .ok_or("Linked editing requires a valid managed original configuration")?;
     super::resolve_remote_include_url(None, &managed.url)
         .map_err(|_| "Managed upstream cannot be represented as a section reference")?;
-    linked_profile_copy_source(source, &managed.url, selected)
+    linked_profile_copy_source_with_detached(source, &managed.url, selected, allow_detached)
 }
 
 fn options() -> ParseOptions {
@@ -253,14 +273,6 @@ fn linked_profile_copy_kind(
         return Err("Linked configuration requires an original file in the same folder".into());
     }
     linked_profile_copy_source_with_detached(source, reference, selected, allow_detached)
-}
-
-fn linked_profile_copy_source(
-    source: &str,
-    reference: &str,
-    selected: &[LinkedProfileSection],
-) -> Result<String, String> {
-    linked_profile_copy_source_with_detached(source, reference, selected, false)
 }
 
 fn linked_profile_copy_source_with_detached(
@@ -439,6 +451,64 @@ mod tests {
                 .is_err()
             );
         }
+    }
+
+    #[test]
+    fn managed_graph_layer_preserves_independent_conditions_and_upstream_selection() {
+        let url = "https://profiles.example.test/managed";
+        let source = format!(
+            "#!MANAGED-CONFIG {url}\r\n#!REQUIREMENT mock-condition\r\n[General]\r\n#!include General.dconf #!IOS-ONLY\r\n[Proxy]\r\nOne = direct\r\n[Rule]\r\nFINAL,One\r\n"
+        );
+        let selected = [section("Proxy", None)];
+        let editable = [section("General", None)];
+        assert!(linked_managed_profile_edit_copy(&source, &selected, &editable).is_err());
+        let copy = linked_managed_profile_graph_copy(&source, &selected, &editable).unwrap();
+        assert!(copy.contains("#!REQUIREMENT mock-condition\r\n"));
+        assert!(copy.contains("#!include General.dconf #!IOS-ONLY\r\n"));
+        assert!(copy.contains(&format!("[Proxy]\r\n#!include {url}\r\n")));
+        assert!(!copy.contains("MANAGED-CONFIG"));
+        let root =
+            std::env::temp_dir().join(format!("spike-managed-graph-{:x}", rand::random::<u64>()));
+        std::fs::create_dir(&root).unwrap();
+        let path = root.join("Linked.conf");
+        std::fs::write(&path, &copy).unwrap();
+        let child = "[General]\r\nloglevel = info #!TVOS-ONLY\r\n";
+        std::fs::write(root.join("General.dconf"), child).unwrap();
+        for kind in ["direct", "reject"] {
+            let profile = super::super::parse_file_with_remote_includes(
+                &path,
+                &ParseOptions::default(),
+                std::collections::HashMap::from([(
+                    url.into(),
+                    super::super::RemoteIncludeDocument {
+                        source: "upstream.conf".into(),
+                        text: format!("[General]\nloglevel = error\n[Proxy]\nOne = {kind}\n"),
+                    },
+                )]),
+            )
+            .unwrap();
+            assert!(matches!(
+                &profile.sections_named("General").next().unwrap().entries[0],
+                Entry::KeyValue { value, .. } if value == "info"
+            ));
+            assert!(matches!(
+                &profile.sections_named("Proxy").next().unwrap().entries[0],
+                Entry::Named { name, body, .. } if name == "One" && body == kind
+            ));
+            assert_eq!(profile.include_requirements.len(), 1);
+            assert_eq!(std::fs::read_to_string(&path).unwrap(), copy);
+            assert_eq!(
+                std::fs::read_to_string(root.join("General.dconf")).unwrap(),
+                child
+            );
+        }
+        assert!(linked_managed_profile_graph_copy(&source, &editable, &editable).is_err());
+        assert!(
+            linked_managed_profile_graph_copy(&source, &[section("Missing", None)], &editable)
+                .is_err()
+        );
+        assert!(linked_managed_profile_graph_copy(&source, &selected, &[]).is_err());
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
