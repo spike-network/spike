@@ -22,6 +22,7 @@ pub struct PreparedNamedTunnelCopySave {
     candidate_digest: String,
     candidate_conditions: String,
     expanded_rule_digest: String,
+    shared_references: Vec<profile::KeystoreReferenceChange>,
 }
 
 impl CachedNamedTunnelCopyGraphSources {
@@ -32,6 +33,38 @@ impl CachedNamedTunnelCopyGraphSources {
     ) -> Result<PreparedNamedTunnelCopySave> {
         let proxy_path = draft.proxy_path.canonicalize()?;
         let (plan, candidate) = self.validate_node_draft_candidate(draft).await?;
+        self.prepare_save_plan(proxy_path, plan, candidate, Vec::new())
+            .await
+    }
+
+    pub async fn prepare_node_keystore_save(
+        self: Arc<Self>,
+        draft: crate::runtime::named_tunnel_proxy_sources::BoundNamedTunnelProxyDraft,
+        keystore: &preview::EditorKeystoreDraft,
+        acknowledge_shared_references: bool,
+    ) -> Result<PreparedNamedTunnelCopySave> {
+        let proxy_path = draft.proxy_path.canonicalize()?;
+        let joint = self.plan_node_keystore_draft(draft, keystore).await?;
+        ensure!(
+            joint.shared_references.is_empty() || acknowledge_shared_references,
+            "Keystore material is shared; confirm the affected references"
+        );
+        self.prepare_save_plan(
+            proxy_path,
+            joint.plan,
+            joint.candidate,
+            joint.shared_references,
+        )
+        .await
+    }
+
+    async fn prepare_save_plan(
+        self: Arc<Self>,
+        proxy_path: PathBuf,
+        plan: crate::runtime::named_tunnel_proxy_editor::NamedTunnelProxyGraphEditPlan,
+        candidate: Profile,
+        shared_references: Vec<profile::KeystoreReferenceChange>,
+    ) -> Result<PreparedNamedTunnelCopySave> {
         let cached = preview::load_cached_sources(
             &self.requested_path,
             &self.cache_dir,
@@ -110,6 +143,7 @@ impl CachedNamedTunnelCopyGraphSources {
             fingerprints,
             targets,
             dependencies,
+            shared_references,
         };
         prepared.verify(ProfileSourceEditPhase::Original).await?;
         Ok(prepared)
@@ -117,6 +151,10 @@ impl CachedNamedTunnelCopyGraphSources {
 }
 
 impl PreparedNamedTunnelCopySave {
+    pub fn shared_references(&self) -> &[profile::KeystoreReferenceChange] {
+        &self.shared_references
+    }
+
     /// Restore draft admission only after the owned batch has been fully undone.
     /// Virtual paths and original field preconditions stay unchanged.
     pub async fn rebind_after_rollback(

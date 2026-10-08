@@ -176,6 +176,14 @@ enum Request {
     PrepareCachedNamedTunnelCopySave {
         id: u64,
         draft: Box<spike_core::runtime::named_tunnel_proxy_sources::BoundNamedTunnelProxyDraft>,
+        keystore: Option<Box<spike_core::runtime::profile_section_preview::EditorKeystoreDraft>>,
+        #[serde(default)]
+        acknowledge_shared_keystore: bool,
+    },
+    PreviewCachedNamedTunnelCopyKeystore {
+        id: u64,
+        draft: Box<spike_core::runtime::named_tunnel_proxy_sources::BoundNamedTunnelProxyDraft>,
+        keystore: Box<spike_core::runtime::profile_section_preview::EditorKeystoreDraft>,
     },
     VerifyCachedNamedTunnelCopySave {
         id: u64,
@@ -2584,10 +2592,21 @@ pub(super) fn request(source: &str) -> Result<Value> {
                     &path, &cache_dir, installed_dir.as_deref(), &section, &new_name, expected_binding.as_deref(),
                 ).await?)
             }),
-        Request::PrepareCachedNamedTunnelCopySave { id, draft } => {
+        Request::PreviewCachedNamedTunnelCopyKeystore { id, draft, keystore } => {
             let sources = named_tunnel_copy::sources(id)?;
             cached_editor_request(move || async move {
-                let prepared = sources.clone().prepare_node_save(*draft).await?;
+                let preview = sources.plan_node_keystore_draft(*draft, &keystore).await?;
+                Ok(json!({"shared_references":preview.shared_references}))
+            })
+        },
+        Request::PrepareCachedNamedTunnelCopySave { id, draft, keystore, acknowledge_shared_keystore } => {
+            let sources = named_tunnel_copy::sources(id)?;
+            cached_editor_request(move || async move {
+                let prepared = if let Some(keystore) = keystore {
+                    sources.clone().prepare_node_keystore_save(*draft, &keystore, acknowledge_shared_keystore).await?
+                } else {
+                    sources.clone().prepare_node_save(*draft).await?
+                };
                 named_tunnel_copy::freeze(id, &sources, prepared)
             })
         },

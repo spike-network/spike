@@ -68,6 +68,7 @@ pub enum NamedTunnelProxyCopyDraft {
 pub struct NamedTunnelCopyKeystoreDraftPlan {
     pub plan: super::named_tunnel_proxy_editor::NamedTunnelProxyGraphEditPlan,
     pub shared_references: Vec<profile::KeystoreReferenceChange>,
+    candidate: Profile,
 }
 
 /// Keep materializable copies inline; preserve conditional and module include
@@ -581,6 +582,7 @@ impl CachedNamedTunnelCopyGraphSources {
         Ok(NamedTunnelCopyKeystoreDraftPlan {
             plan,
             shared_references,
+            candidate: candidate.namespace.profile,
         })
     }
 
@@ -4078,8 +4080,8 @@ mod tests {
                 )
                 .await
                 .unwrap();
-                let leaf = prepared
-                    .graph
+                let graph = std::sync::Arc::new(prepared.graph);
+                let leaf = graph
                     .graph
                     .new_documents
                     .iter()
@@ -4142,8 +4144,7 @@ mod tests {
                     }],
                     acknowledge_shared_references: false,
                 };
-                let combined = prepared
-                    .graph
+                let combined = graph
                     .plan_node_keystore_draft(draft(), &keystore)
                     .await
                     .unwrap();
@@ -4244,8 +4245,7 @@ mod tests {
                 );
                 keystore.expected_binding = "stale".into();
                 assert!(
-                    prepared
-                        .graph
+                    graph
                         .plan_node_keystore_draft(draft(), &keystore)
                         .await
                         .is_err()
@@ -4254,13 +4254,127 @@ mod tests {
                 let occupied = &combined.plan.new_documents[0].path;
                 std::fs::write(occupied, "# foreign\n").unwrap();
                 assert!(
-                    prepared
-                        .graph
+                    graph
                         .plan_node_keystore_draft(draft(), &keystore)
                         .await
                         .is_err()
                 );
                 assert_eq!(std::fs::read_to_string(occupied).unwrap(), "# foreign\n");
+                std::fs::remove_file(occupied).unwrap();
+                assert!(
+                    graph
+                        .clone()
+                        .prepare_node_keystore_save(draft(), &keystore, false)
+                        .await
+                        .is_err()
+                );
+                let frozen = graph
+                    .clone()
+                    .prepare_node_keystore_save(draft(), &keystore, true)
+                    .await
+                    .unwrap();
+                assert_eq!(frozen.shared_references().len(), 1);
+                #[cfg(unix)]
+                {
+                    use super::super::profile_source_edit::{
+                        ProfileSourceEditPhase, PublishedProfileSource,
+                    };
+                    let _root_handle = std::fs::File::open(&fixture.path).unwrap();
+                    let _key_handle = std::fs::File::open(&key_file).unwrap();
+                    let receipt = |path: &Path| PublishedProfileSource {
+                        path: path.into(),
+                        identity: super::super::profile_file_management::fingerprint(path, None)
+                            .unwrap()
+                            .identity
+                            .unwrap(),
+                    };
+                    let mut published = Vec::new();
+                    for document in &frozen.plan().new_documents {
+                        std::fs::write(&document.path, &document.source).unwrap();
+                        published.push(receipt(&document.path));
+                    }
+                    for document in &frozen.plan().edit.documents {
+                        if document.original != document.source {
+                            std::fs::write(&document.path, &document.source).unwrap();
+                            published.push(receipt(&document.path));
+                        }
+                    }
+                    let incomplete: Vec<_> = published
+                        .iter()
+                        .filter(|item| item.path != key_file)
+                        .map(|item| PublishedProfileSource {
+                            path: item.path.clone(),
+                            identity: item.identity,
+                        })
+                        .collect();
+                    assert!(
+                        frozen
+                            .verify_loaded(ProfileSourceEditPhase::Published(&incomplete), false)
+                            .await
+                            .is_err()
+                    );
+                    frozen
+                        .verify_loaded(ProfileSourceEditPhase::Published(&published), false)
+                        .await
+                        .unwrap();
+                    let mut restored = Vec::new();
+                    for document in &frozen.plan().edit.documents {
+                        if document.original != document.source {
+                            let replacement = document.path.with_extension("restored");
+                            std::fs::write(&replacement, &document.original).unwrap();
+                            std::fs::rename(replacement, &document.path).unwrap();
+                            restored.push(receipt(&document.path));
+                        }
+                    }
+                    assert!(
+                        frozen
+                            .verify_loaded(ProfileSourceEditPhase::Restored(&restored), false)
+                            .await
+                            .is_err()
+                    );
+                    for document in &frozen.plan().new_documents {
+                        std::fs::remove_file(&document.path).unwrap();
+                    }
+                    frozen
+                        .verify_loaded(ProfileSourceEditPhase::Restored(&restored), false)
+                        .await
+                        .unwrap();
+                    let (snapshot, fresh) = frozen
+                        .rebind_after_rollback(
+                            &restored,
+                            &fixture.path,
+                            &prepared.definition,
+                            false,
+                        )
+                        .await
+                        .unwrap();
+                    let mut retry = draft();
+                    retry.expected_binding = snapshot.sources.binding;
+                    keystore.expected_binding = snapshot.namespace_binding;
+                    let retried = std::sync::Arc::new(fresh)
+                        .prepare_node_keystore_save(retry, &keystore, true)
+                        .await
+                        .unwrap();
+                    assert_eq!(
+                        retried
+                            .plan()
+                            .new_documents
+                            .iter()
+                            .map(|document| &document.path)
+                            .collect::<Vec<_>>(),
+                        frozen
+                            .plan()
+                            .new_documents
+                            .iter()
+                            .map(|document| &document.path)
+                            .collect::<Vec<_>>()
+                    );
+                    assert_eq!(std::fs::read_to_string(&fixture.path).unwrap(), source);
+                    assert_eq!(
+                        std::fs::read_to_string(&key_file).unwrap(),
+                        original_key_source
+                    );
+                }
             }
         }
     }

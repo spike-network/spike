@@ -79,6 +79,7 @@ pub(super) fn freeze(
             json!({"path":document.path,"source":document.source})).collect::<Vec<_>>(),
         "fingerprints":prepared.fingerprints(),
         "section":plan.edit.section, "name":plan.edit.name,
+        "shared_references":prepared.shared_references(),
     });
     store
         .entries
@@ -142,6 +143,110 @@ mod tests {
     fn identity(path: &Path) -> Value {
         let metadata = std::fs::metadata(path).unwrap();
         json!({"path":path,"identity":[metadata.dev(),metadata.ino()]})
+    }
+
+    #[test]
+    fn named_tunnel_copy_keystore_requests_confirm_publish_restore_and_retry() {
+        let directory = std::env::temp_dir().join(format!(
+            "spike-copy-keys-ffi-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir(&directory).unwrap();
+        let mut fixture = Fixture(directory.canonicalize().unwrap(), None);
+        let root = fixture.0.join("Example.conf");
+        let child = fixture.0.join("Original.conf");
+        let keys = fixture.0.join("Keys.conf");
+        let cache = fixture.0.join("cache");
+        let original = "[Proxy]\nOriginal = tailscale,section-name=Original\nShared = https,tls.example.test,443,client-cert=CA\n[Tailscale Original]\n#!include Original.conf #!IOS-ONLY\n[Keystore]\n#!include Keys.conf\n[Rule]\nFINAL,DIRECT\n";
+        let key_source = "[Keystore]\nCA = type=p12,base64=bW9jaw==,password=mock-pass\n";
+        std::fs::write(&root, original).unwrap();
+        std::fs::write(&child, "[Tailscale Original]\nmtu = 1280\n").unwrap();
+        std::fs::write(&keys, key_source).unwrap();
+        let request = |value: Value| super::super::request(&value.to_string());
+        let entry = spike_core::profile::proxy_profile_entries(original)
+            .unwrap()
+            .remove(0);
+        let key = spike_core::profile::keystore_profile_entries(key_source)
+            .unwrap()
+            .remove(0);
+        let allocated = request(json!({"command":"prepare_named_tunnel_proxy_copy", "path":root,"proxy_path":root,"cache_dir":cache,"definition":entry.definition})).unwrap();
+        assert_eq!(allocated["kind"], "graph");
+        let id = allocated["graph"]["id"].as_u64().unwrap();
+        fixture.1 = Some(id);
+        let mut draft = json!({"profile_path":root,"proxy_path":root,"expected_binding":allocated["sources"]["sources"]["binding"],
+            "mutation":{"kind":"duplicate","line":entry.line,"expected_raw_line":entry.raw_line,"name":"Copy","definition":allocated["definition"]},"tunnel_sources":[]});
+        let mut keystore = json!({"expected_binding":allocated["sources"]["namespace_binding"],"sources":[{"path":keys,"original":key_source,
+            "mutations":[{"operation":"update","line":key.line,"expected_raw_line":key.raw_line,
+                "definition":{"parameters":[["type","p12"],["base64","bW9jaw=="],["password","mock-next"]]}}]}],"steps":[]});
+        let preview_input = json!({"command":"preview_cached_named_tunnel_copy_keystore","id":id,"draft":draft,"keystore":keystore});
+        let preview = request(preview_input.clone()).unwrap();
+        assert_eq!(preview["shared_references"].as_array().unwrap().len(), 1);
+        assert_eq!(preview["shared_references"][0]["owner_name"], "Shared");
+        assert!(!preview.to_string().contains("mock-next"));
+        let freeze = json!({"command":"prepare_cached_named_tunnel_copy_save","id":id,"draft":draft,"keystore":keystore});
+        assert!(request(freeze.clone()).is_err());
+        assert_eq!(request(preview_input.clone()).unwrap(), preview);
+        let mut confirmed = freeze;
+        confirmed["acknowledge_shared_keystore"] = json!(true);
+        let plan = request(confirmed.clone()).unwrap();
+        assert_eq!(plan["shared_references"], preview["shared_references"]);
+        assert!(request(confirmed).is_err());
+        assert!(request(preview_input).is_err());
+        request(json!({"command":"verify_cached_named_tunnel_copy_save","id":id})).unwrap();
+        let documents = plan["documents"].as_array().unwrap();
+        let creations = plan["creations"].as_array().unwrap();
+        let _root_handle = std::fs::File::open(&root).unwrap();
+        let _keys_handle = std::fs::File::open(&keys).unwrap();
+        let mut published = Vec::new();
+        for document in creations.iter().chain(documents) {
+            if document.get("original") == document.get("source") {
+                continue;
+            }
+            let path = Path::new(document["path"].as_str().unwrap());
+            std::fs::write(path, document["source"].as_str().unwrap()).unwrap();
+            published.push(identity(path));
+        }
+        let incomplete: Vec<_> = published
+            .iter()
+            .filter(|receipt| receipt["path"] != json!(keys))
+            .cloned()
+            .collect();
+        assert!(request(json!({"command":"verify_cached_named_tunnel_copy_save","id":id,"published":incomplete})).is_err());
+        request(
+            json!({"command":"verify_cached_named_tunnel_copy_save","id":id,"published":published}),
+        )
+        .unwrap();
+        let mut restored = Vec::new();
+        for document in documents {
+            if document["original"] == document["source"] {
+                continue;
+            }
+            let path = Path::new(document["path"].as_str().unwrap());
+            let replacement = path.with_extension("restored");
+            std::fs::write(&replacement, document["original"].as_str().unwrap()).unwrap();
+            std::fs::rename(replacement, path).unwrap();
+            restored.push(identity(path));
+        }
+        assert!(request(json!({"command":"verify_cached_named_tunnel_copy_save","id":id,"restored":restored})).is_err());
+        for document in creations {
+            std::fs::remove_file(document["path"].as_str().unwrap()).unwrap();
+        }
+        request(
+            json!({"command":"verify_cached_named_tunnel_copy_save","id":id,"restored":restored}),
+        )
+        .unwrap();
+        let rebound = request(json!({"command":"rebind_named_tunnel_copy_after_rollback","id":id,"proxy_path":root,"definition":allocated["definition"],"restored":restored})).unwrap();
+        draft["expected_binding"] = rebound["sources"]["binding"].clone();
+        keystore["expected_binding"] = rebound["namespace_binding"].clone();
+        let retried = request(json!({"command":"prepare_cached_named_tunnel_copy_save","id":id,"draft":draft,"keystore":keystore,"acknowledge_shared_keystore":true})).unwrap();
+        assert_eq!(retried["id"], id);
+        assert_eq!(retried["creations"], plan["creations"]);
+        assert_eq!(std::fs::read_to_string(&root).unwrap(), original);
+        assert_eq!(std::fs::read_to_string(&keys).unwrap(), key_source);
     }
 
     #[test]

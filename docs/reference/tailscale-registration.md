@@ -1288,6 +1288,17 @@ documents separately from existing-file edits. The combined namespace checks
 declarations and references, validates edited module fields, and reports shared
 Keystore consumers except the exact selected node row. Conditions are preserved,
 not evaluated. Planning rechecks complete original-source binding and destination
-absence and performs no writes. It is not an immutable save preparation or
-permission to publish; acknowledgement, joint phase guards, FFI and native save
-integration remain pending.
+absence and performs no writes. Planning itself is not permission to publish.
+
+`prepare_node_keystore_save` freezes that combined candidate using the existing
+`PreparedNamedTunnelCopySave` guards. Shared consumers require explicit
+acknowledgement before freezing. Original, published and restored checks cover
+the complete batch, including Keystore replacements and generated tunnel/module
+files. After complete restoration, rebinding refreshes both source bindings and
+retains the same virtual paths for retry. The private FFI exposes a shared-consumer
+preview without material; its existing save request accepts an optional Keystore
+draft and acknowledgement, while old node-only requests remain valid. A rejected
+confirmation retains editable sources; successful freezing retains the same ID
+as an immutable save owner. These operations do not write files or grant identity
+publication, runtime adoption or cache-generation handoff. Native joint save,
+fresh authorization integration and real TLS/traffic acceptance remain pending.
