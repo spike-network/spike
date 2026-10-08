@@ -39,8 +39,8 @@ pub struct CachedProfileMaterializationPlan {
     source: String,
 }
 
-/// Cache-bound source graph preparation, not a file publication plan. Complete
-/// candidate semantics and joint publication verification are not implied.
+/// Cache-bound source graph preparation with namespace/resource preview, not a
+/// file publication plan or proof of runtime/network behavior.
 pub struct CachedProfileSectionGraphPreparation {
     requested_path: PathBuf,
     cache_dir: PathBuf,
@@ -49,6 +49,14 @@ pub struct CachedProfileSectionGraphPreparation {
     cache_generation: PathBuf,
     sources: Vec<PolicyFileEdit>,
     graph: profile::LinkedSectionGraphPlan,
+    preview: SectionGraphPreview,
+}
+
+#[derive(PartialEq, Eq)]
+struct SectionGraphPreview {
+    candidate_digest: String,
+    expanded_rule_digest: String,
+    dependencies: BTreeMap<PathBuf, Option<String>>,
 }
 
 impl CachedProfileSectionGraphPreparation {
@@ -127,6 +135,7 @@ pub async fn prepare_cached_profile_section_graph(
             <= 32 * 1024 * 1024,
         "Relocated section graph exceeds the aggregate size limit"
     );
+    let preview = check_section_graph_candidate(&cached, &sources, &graph, installed_dir).await?;
     let prepared = CachedProfileSectionGraphPreparation {
         requested_path: path.into(),
         cache_dir: cache_dir.into(),
@@ -135,8 +144,9 @@ pub async fn prepare_cached_profile_section_graph(
         cache_generation: cached.lease.root.clone(),
         sources,
         graph,
+        preview,
     };
-    verify_cached_profile_section_graph_sources(&prepared).await?;
+    verify_cached_profile_section_graph(&prepared).await?;
     Ok(prepared)
 }
 
@@ -145,6 +155,33 @@ pub async fn prepare_cached_profile_section_graph(
 pub async fn verify_cached_profile_section_graph_sources(
     prepared: &CachedProfileSectionGraphPreparation,
 ) -> Result<()> {
+    load_section_graph_sources(prepared).await?;
+    Ok(())
+}
+
+/// Recheck the original inputs and in-memory candidate. This does not authorize
+/// publication or verify a published file identity or runtime reload.
+pub async fn verify_cached_profile_section_graph(
+    prepared: &CachedProfileSectionGraphPreparation,
+) -> Result<()> {
+    let cached = load_section_graph_sources(prepared).await?;
+    let preview = check_section_graph_candidate(
+        &cached,
+        &prepared.sources,
+        &prepared.graph,
+        prepared.installed_dir.as_deref(),
+    )
+    .await?;
+    ensure!(
+        preview == prepared.preview,
+        "Section graph candidate or dependencies changed"
+    );
+    Ok(())
+}
+
+async fn load_section_graph_sources(
+    prepared: &CachedProfileSectionGraphPreparation,
+) -> Result<preview::CachedSources> {
     let cached = preview::load_cached_sources(
         &prepared.requested_path,
         &prepared.cache_dir,
@@ -166,7 +203,187 @@ pub async fn verify_cached_profile_section_graph_sources(
                     && current.original == original.original),
         "Section graph source documents changed"
     );
+    Ok(cached)
+}
+
+async fn check_section_graph_candidate(
+    cached: &preview::CachedSources,
+    sources: &[PolicyFileEdit],
+    graph: &profile::LinkedSectionGraphPlan,
+    installed_dir: Option<&Path>,
+) -> Result<SectionGraphPreview> {
+    let root = &graph.root.path;
+    let mut local = HashMap::new();
+    let mut remote = HashMap::new();
+    for document in sources {
+        if remote_cache::looks_like_url(&document.path.to_string_lossy()) {
+            remote.insert(
+                document.path.to_string_lossy().into_owned(),
+                profile::RemoteIncludeDocument {
+                    source: document.path.clone(),
+                    text: document.original.clone(),
+                },
+            );
+        } else {
+            let source = if document.path == *root {
+                &graph.root.source
+            } else {
+                &document.original
+            };
+            let previous = local.insert(document.path.canonicalize()?, source.clone());
+            ensure!(
+                previous.is_none_or(|previous| previous == *source),
+                "Section graph source aliases changed"
+            );
+        }
+    }
+    for document in &graph.new_documents {
+        ensure!(
+            local
+                .insert(document.path.clone(), document.source.clone())
+                .is_none(),
+            "Section graph candidate paths conflict"
+        );
+    }
+    let parsed = profile::parse_planned_profile(root, &ParseOptions::default(), local, remote)
+        .map_err(|_| anyhow!("Section graph candidate is invalid"))?;
+    let original = parse_snapshot(root, sources, &graph.root.original, false)?;
+    let conditions = |profile: &Profile| {
+        profile
+            .include_requirements
+            .iter()
+            .map(|scope| {
+                (
+                    scope.requirement.clone(),
+                    scope.section.clone(),
+                    scope.section_arg.clone(),
+                    scope.parent,
+                    scope.entries.len(),
+                )
+            })
+            .collect::<Vec<_>>()
+    };
+    ensure!(
+        conditions(&parsed) == conditions(&original),
+        "Section graph include conditions changed"
+    );
+    let candidate = remote_include::apply_loaded_modules(
+        parsed,
+        root,
+        &ParseOptions::default(),
+        installed_dir,
+        None,
+    )
+    .map_err(|_| anyhow!("Section graph module namespace is unavailable"))?;
+    let mut diagnostic_candidate = candidate.clone();
+    restore_section_graph_diagnostic_origins(&mut diagnostic_candidate, sources, graph)?;
+    check_document_errors(&cached.loaded.profile, &diagnostic_candidate)?;
+    let mut options = preview::resource_expand_options(cached, installed_dir, &[]).await?;
+    options.retain_local_texts = true;
+    let mut resources = BTreeSet::new();
+    let rules = rule_digest(&cached.loaded.profile, root, &mut options, &mut resources)?;
+    options.local_texts_only = true;
+    ensure!(
+        rules == rule_digest(&candidate, root, &mut options, &mut resources)?,
+        "Section graph would change expanded rule resources"
+    );
+    let mut paths: BTreeSet<_> = preview::input_fingerprints(
+        &cached.loaded.profile,
+        root,
+        &cached.lease.root,
+        installed_dir,
+    )?
+    .into_keys()
+    .map(|path| dependency_path(&path, &cached.lease.root))
+    .collect();
+    paths.extend(resources);
+    if let Some(directory) = installed_dir {
+        paths.insert(directory.join("index.json"));
+    }
+    paths.remove(root);
+    Ok(SectionGraphPreview {
+        candidate_digest: profile_digest(&candidate)?,
+        expanded_rule_digest: rules,
+        dependencies: dependency_fingerprints(&paths)?,
+    })
+}
+
+fn restore_section_graph_diagnostic_origins(
+    candidate: &mut Profile,
+    sources: &[PolicyFileEdit],
+    graph: &profile::LinkedSectionGraphPlan,
+) -> Result<()> {
+    let options = ParseOptions {
+        expand_includes: false,
+        keep_comments: true,
+        ..Default::default()
+    };
+    let mut origins = BTreeMap::new();
+    for document in &graph.new_documents {
+        let before = sources
+            .iter()
+            .find(|source| source.path == document.origin)
+            .ok_or_else(|| anyhow!("Section graph diagnostic origin is unavailable"))?;
+        let original = profile::parse_str(&before.original, &options)?;
+        let copied = profile::parse_str(&document.source, &options)?;
+        let blocks: Vec<_> = original
+            .sections
+            .iter()
+            .filter(|block| {
+                copied
+                    .sections
+                    .iter()
+                    .any(|copy| copy.name == block.name && copy.arg == block.arg)
+            })
+            .collect();
+        ensure!(
+            blocks.len() == copied.sections.len(),
+            "Section graph diagnostic blocks changed"
+        );
+        for (before, after) in blocks.iter().zip(&copied.sections) {
+            ensure!(
+                before.entries.len() == after.entries.len(),
+                "Section graph diagnostic rows changed"
+            );
+            origins.insert(
+                (document.path.clone(), after.line),
+                (document.origin.clone(), before.line),
+            );
+            for (before, after) in before.entries.iter().zip(&after.entries) {
+                origins.insert(
+                    (document.path.clone(), after.line()),
+                    (document.origin.clone(), before.line()),
+                );
+            }
+        }
+    }
+    for block in &mut candidate.sections {
+        remap_graph_location(&mut block.file, &mut block.line, &origins);
+        for entry in &mut block.entries {
+            let (file, line) = match entry {
+                profile::Entry::Named { file, line, .. }
+                | profile::Entry::List { file, line, .. }
+                | profile::Entry::KeyValue { file, line, .. }
+                | profile::Entry::Include { file, line, .. }
+                | profile::Entry::Comment { file, line, .. } => (file, line),
+            };
+            remap_graph_location(file, line, &origins);
+        }
+    }
     Ok(())
+}
+
+fn remap_graph_location(
+    file: &mut Option<PathBuf>,
+    line: &mut usize,
+    origins: &BTreeMap<(PathBuf, usize), (PathBuf, usize)>,
+) {
+    if let Some(path) = file.as_ref()
+        && let Some((original, original_line)) = origins.get(&(path.clone(), *line))
+    {
+        *file = Some(original.clone());
+        *line = *original_line;
+    }
 }
 
 impl CachedProfileMaterializationPlan {
@@ -1317,6 +1534,145 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn section_graph_preparation_applies_modules_without_copying_overlays() {
+        let fixture = Fixture::new();
+        let modules = fixture.root.join("modules");
+        let catalog = super::super::modules::ModuleCatalog::at(&modules);
+        catalog
+            .install(
+                "Mock",
+                "https://modules.example.test/mock",
+                b"#!name=Mock\n[General]\nloglevel = debug\n",
+            )
+            .unwrap();
+        let section = LinkedProfileSection {
+            name: "Proxy".into(),
+            arg: None,
+        };
+        let prepared = prepare_cached_profile_section_graph(
+            &fixture.path,
+            &fixture.cache,
+            Some(&modules),
+            &section,
+            None,
+        )
+        .await
+        .unwrap();
+        let graph = prepared.graph();
+        assert!(!graph.root.source.contains("loglevel"));
+        assert!(
+            graph
+                .new_documents
+                .iter()
+                .all(|document| !document.source.contains("loglevel"))
+        );
+        let mut sources = HashMap::from([(graph.root.path.clone(), graph.root.source.clone())]);
+        sources.extend(
+            graph
+                .new_documents
+                .iter()
+                .map(|document| (document.path.clone(), document.source.clone())),
+        );
+        let parsed = profile::parse_planned_profile(
+            &fixture.path,
+            &ParseOptions::default(),
+            sources,
+            HashMap::new(),
+        )
+        .unwrap();
+        let candidate = remote_include::apply_loaded_modules(
+            parsed,
+            &fixture.path,
+            &ParseOptions::default(),
+            Some(&modules),
+            None,
+        )
+        .unwrap();
+        assert!(
+            profile::profile_section_view_source(&candidate, "General", None, None)
+                .unwrap()
+                .contains("debug")
+        );
+        assert_eq!(
+            prepared.preview.candidate_digest,
+            profile_digest(&candidate).unwrap()
+        );
+        verify_cached_profile_section_graph(&prepared)
+            .await
+            .unwrap();
+        catalog
+            .install(
+                "Mock",
+                "https://modules.example.test/mock",
+                b"#!name=Mock\n[General]\nloglevel = warning\n",
+            )
+            .unwrap();
+        assert!(
+            verify_cached_profile_section_graph(&prepared)
+                .await
+                .is_err()
+        );
+        assert!(
+            prepared
+                .graph()
+                .new_documents
+                .iter()
+                .all(|document| !document.path.exists())
+        );
+    }
+
+    #[tokio::test]
+    async fn section_graph_preparation_rejects_resource_relocation_shadowed_by_a_module() {
+        let fixture = Fixture::new();
+        let nested = fixture.root.join("Nested");
+        std::fs::create_dir(&nested).unwrap();
+        let source =
+            "[Proxy]\nOne = direct\n[Rule]\n#!include Nested/Child.conf #!MACOS-ONLY\nFINAL,One\n";
+        std::fs::write(&fixture.path, source).unwrap();
+        std::fs::write(
+            nested.join("Child.conf"),
+            "[Rule]\nRULE-SET,rules.list,One\n",
+        )
+        .unwrap();
+        std::fs::write(nested.join("rules.list"), "DOMAIN,original.example.test\n").unwrap();
+        let modules = fixture.root.join("modules");
+        let catalog = super::super::modules::ModuleCatalog::at(&modules);
+        catalog
+            .install(
+                "Mock",
+                "https://modules.example.test/mock",
+                b"#!name=Mock\n[Ruleset Nested/rules.list]\nDOMAIN,other.example.test\n",
+            )
+            .unwrap();
+        let section = LinkedProfileSection {
+            name: "Rule".into(),
+            arg: None,
+        };
+        let error = prepare_cached_profile_section_graph(
+            &fixture.path,
+            &fixture.cache,
+            Some(&modules),
+            &section,
+            None,
+        )
+        .await
+        .err()
+        .unwrap();
+        assert!(
+            error.to_string().contains("expanded rule resources"),
+            "{error}"
+        );
+        assert_eq!(std::fs::read_to_string(&fixture.path).unwrap(), source);
+        assert!(!std::fs::read_dir(&fixture.root).unwrap().any(|entry| {
+            entry
+                .unwrap()
+                .path()
+                .extension()
+                .is_some_and(|extension| extension == "dconf")
+        }));
+    }
+
+    #[tokio::test]
     async fn section_graph_preparation_relocates_rule_host_and_named_resources() {
         let fixture = Fixture::new();
         let nested = fixture.root.join("Nested Folder");
@@ -1438,6 +1794,21 @@ mod tests {
                     .iter()
                     .all(|document| !document.path.exists())
             );
+            verify_cached_profile_section_graph(&prepared)
+                .await
+                .unwrap();
+            if name == "Ruleset" {
+                std::fs::write(
+                    nested.join("rules.list"),
+                    "DOMAIN,nested.example.test\n# changed resource\n",
+                )
+                .unwrap();
+                assert!(
+                    verify_cached_profile_section_graph(&prepared)
+                        .await
+                        .is_err()
+                );
+            }
         }
         assert_eq!(std::fs::read_to_string(&fixture.path).unwrap(), source);
         assert_eq!(std::fs::read_to_string(&child).unwrap(), child_source);
