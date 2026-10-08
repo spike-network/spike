@@ -162,6 +162,8 @@ enum Request {
         cache_dir: std::path::PathBuf,
         installed_dir: Option<std::path::PathBuf>,
         expected_binding: Option<String>,
+        #[serde(default)]
+        sections: Vec<spike_core::profile::LinkedProfileSection>,
     },
     VerifyCachedProfileGraphCopy {
         id: u64,
@@ -2483,10 +2485,10 @@ pub(super) fn request(source: &str) -> Result<Value> {
             })
         },
         Request::ReleaseCachedProfileSectionGraph { id } => section_graph::release(id),
-        Request::PrepareCachedProfileGraphCopy { path, target, cache_dir, installed_dir, expected_binding } =>
+        Request::PrepareCachedProfileGraphCopy { path, target, cache_dir, installed_dir, expected_binding, sections } =>
             cached_editor_request(move || async move {
-                graph_copy::retain(spike_core::runtime::profile_unlink_transaction::prepare_cached_profile_graph_copy(
-                    &path, &target, &cache_dir, installed_dir.as_deref(), expected_binding.as_deref(),
+                graph_copy::retain(spike_core::runtime::profile_unlink_transaction::prepare_cached_linked_graph_copy(
+                    &path, &target, &cache_dir, installed_dir.as_deref(), &sections, expected_binding.as_deref(),
                 ).await?)
             }),
         Request::VerifyCachedProfileGraphCopy { id, published, restored } => {

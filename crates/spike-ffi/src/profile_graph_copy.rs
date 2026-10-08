@@ -60,6 +60,15 @@ mod tests {
 
     #[test]
     fn graph_copy_requests_verify_created_root_restore_and_release() {
+        verify_graph_copy_requests(false);
+    }
+
+    #[test]
+    fn graph_copy_requests_keep_selected_sections_synchronized() {
+        verify_graph_copy_requests(true);
+    }
+
+    fn verify_graph_copy_requests(synchronized_proxy: bool) {
         struct Cleanup(std::path::PathBuf, Option<u64>);
         impl Drop for Cleanup {
             fn drop(&mut self) {
@@ -84,12 +93,15 @@ mod tests {
         let target = directory.join("Independent.conf");
         let cache = fixture.0.join("cache");
         std::fs::create_dir(&cache).unwrap();
-        let source = "[Proxy]\n#!include Nodes.dconf #!MACOS-ONLY\n[Rule]\nFINAL,One\n";
-        let nodes = "[Proxy]\nOne = direct\n";
+        let source = "[General]\n#!include Nodes.dconf #!IOS-ONLY\n[Proxy]\n#!include Nodes.dconf #!MACOS-ONLY\n[Rule]\nFINAL,One\n";
+        let nodes = "[General]\nloglevel = info\n[Proxy]\nOne = direct\n";
         std::fs::write(&path, source).unwrap();
         std::fs::write(&upstream, nodes).unwrap();
         let request = |input: Value| super::super::request(&input.to_string());
-        let input = json!({"command":"prepare_cached_profile_graph_copy","path":path,"target":target,"cache_dir":cache});
+        let mut input = json!({"command":"prepare_cached_profile_graph_copy","path":path,"target":target,"cache_dir":cache});
+        if synchronized_proxy {
+            input["sections"] = json!([{"name":"Proxy"}]);
+        }
         assert!(request(json!({"command":"prepare_cached_profile_graph_copy","path":path,"target":target,"cache_dir":cache,"expected_binding":"stale"})).is_err());
         let plan = request(input.clone()).unwrap();
         let id = plan["id"].as_u64().unwrap();
@@ -98,7 +110,10 @@ mod tests {
             plan["document"]["path"],
             fixture.0.join("Independent.conf").to_str().unwrap()
         );
-        assert_eq!(plan["creations"].as_array().unwrap().len(), 1);
+        assert_eq!(
+            plan["creations"].as_array().unwrap().len(),
+            if synchronized_proxy { 1 } else { 2 }
+        );
         assert!(!target.exists());
         let original_binding = request(
             json!({"command":"verify_cached_profile_graph_copy","id":id}),
@@ -129,6 +144,46 @@ mod tests {
         .unwrap();
         assert_eq!(published["valid"], true);
         assert_ne!(published["binding"], original_binding);
+        std::fs::write(
+            &upstream,
+            nodes
+                .replace("One = direct", "One = reject")
+                .replace("loglevel = info", "loglevel = warning"),
+        )
+        .unwrap();
+        let loaded =
+            spike_core::profile::parse_file(&target, &spike_core::profile::ParseOptions::default())
+                .unwrap();
+        let proxy = loaded
+            .sections
+            .iter()
+            .find(|section| section.name == "Proxy")
+            .unwrap();
+        let expected = if synchronized_proxy {
+            "reject"
+        } else {
+            "direct"
+        };
+        assert!(
+            matches!(&proxy.entries[0], spike_core::profile::Entry::Named { body, .. } if body == expected)
+        );
+        let general = loaded
+            .sections
+            .iter()
+            .find(|section| section.name == "General")
+            .unwrap();
+        assert!(
+            matches!(&general.entries[0], spike_core::profile::Entry::KeyValue { value, .. } if value == "info")
+        );
+        assert!(
+            request(
+                json!({"command":"verify_cached_profile_graph_copy","id":id,"published":receipts})
+            )
+            .is_err()
+        );
+        std::fs::write(&upstream, nodes).unwrap();
+        request(json!({"command":"verify_cached_profile_graph_copy","id":id,"published":receipts}))
+            .unwrap();
         assert!(
             request(json!({"command":"verify_cached_profile_graph_copy","id":id,"published":[]}))
                 .is_err()
