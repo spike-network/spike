@@ -183,6 +183,46 @@ mod tests {
             "mutations":[{"operation":"update","line":key.line,"expected_raw_line":key.raw_line,
                 "definition":{"parameters":[["type","p12"],["base64","bW9jaw=="],["password","mock-next"]]}}]}],"steps":[]});
         let preview_input = json!({"command":"preview_cached_named_tunnel_copy_keystore","id":id,"draft":draft,"keystore":keystore});
+        let probe = json!({"path":root,"expected_binding":allocated["sources"]["namespace_binding"],"expected_revision":7,
+            "definition":allocated["definition"],"timeout_ms":1000,"named_tunnel_draft":draft,"named_tunnel_copy_graph":id,"keystore_draft":keystore});
+        for with_keys in [false, true] {
+            let mut input = probe.clone();
+            if !with_keys {
+                input.as_object_mut().unwrap().remove("keystore_draft");
+            }
+            let parsed: crate::EditorDraftProbeRequest = serde_json::from_value(input).unwrap();
+            assert!(!format!("{parsed:?}").contains("mock-next"));
+            let converted = parsed.into_core().unwrap();
+            let dependency = converted.named_tunnel_draft.unwrap();
+            assert!(Arc::ptr_eq(
+                dependency.copy_graph.as_ref().unwrap(),
+                &sources(id).unwrap()
+            ));
+            assert!(dependency.original_name.is_none());
+            assert_eq!(converted.keystore_draft.is_some(), with_keys);
+            assert!(
+                serde_json::to_value(dependency)
+                    .unwrap()
+                    .get("copy_graph")
+                    .is_none()
+            );
+        }
+        for variant in ["origin", "missing_draft", "unknown_graph"] {
+            let mut input = probe.clone();
+            match variant {
+                "origin" => input["named_tunnel_copy_origin"] = json!("mock-original"),
+                "missing_draft" => {
+                    input.as_object_mut().unwrap().remove("named_tunnel_draft");
+                }
+                _ => input["named_tunnel_copy_graph"] = json!(u64::MAX),
+            }
+            assert!(
+                serde_json::from_value::<crate::EditorDraftProbeRequest>(input)
+                    .unwrap()
+                    .into_core()
+                    .is_err()
+            );
+        }
         let preview = request(preview_input.clone()).unwrap();
         assert_eq!(preview["shared_references"].as_array().unwrap().len(), 1);
         assert_eq!(preview["shared_references"][0]["owner_name"], "Shared");
@@ -193,6 +233,12 @@ mod tests {
         let mut confirmed = freeze;
         confirmed["acknowledge_shared_keystore"] = json!(true);
         let plan = request(confirmed.clone()).unwrap();
+        assert!(
+            serde_json::from_value::<crate::EditorDraftProbeRequest>(probe)
+                .unwrap()
+                .into_core()
+                .is_err()
+        );
         assert_eq!(plan["shared_references"], preview["shared_references"]);
         assert!(request(confirmed).is_err());
         assert!(request(preview_input).is_err());

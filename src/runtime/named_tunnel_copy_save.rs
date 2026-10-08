@@ -33,7 +33,7 @@ impl CachedNamedTunnelCopyGraphSources {
     ) -> Result<PreparedNamedTunnelCopySave> {
         let proxy_path = draft.proxy_path.canonicalize()?;
         let (plan, candidate) = self.validate_node_draft_candidate(draft).await?;
-        self.prepare_save_plan(proxy_path, plan, candidate, Vec::new())
+        self.prepare_save_plan(proxy_path, plan, candidate.profile, Vec::new())
             .await
     }
 
@@ -52,7 +52,7 @@ impl CachedNamedTunnelCopyGraphSources {
         self.prepare_save_plan(
             proxy_path,
             joint.plan,
-            joint.candidate,
+            joint.candidate.profile,
             joint.shared_references,
         )
         .await

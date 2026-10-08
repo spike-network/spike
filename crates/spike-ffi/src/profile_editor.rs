@@ -24,6 +24,17 @@ use spike_core::profile::{
     update_proxy_profile_entry, validate_profile_source_edit,
 };
 
+#[cfg(unix)]
+pub(super) fn named_tunnel_copy_sources(
+    id: u64,
+) -> Result<
+    std::sync::Arc<
+        spike_core::runtime::profile_unlink_transaction::CachedNamedTunnelCopyGraphSources,
+    >,
+> {
+    named_tunnel_copy::sources(id)
+}
+
 // Editor emphasis only; all schema parameters remain available and round-trip unchanged.
 fn group_editor_primary_parameters(name: &str) -> &'static [&'static str] {
     match name {

@@ -78,6 +78,8 @@ pub struct EditorTestInputs {
 #[doc(hidden)]
 pub struct EditorDraftConfiguration {
     inputs: EditorTestInputs,
+    copy_graph:
+        Option<Arc<crate::runtime::profile_unlink_transaction::CachedNamedTunnelCopyGraphSources>>,
     snapshot: Arc<RuntimeSnapshot>,
     target: String,
     storage: crate::runtime::ProxyEditorStorageLease,
@@ -277,6 +279,10 @@ impl ControlPlane {
             RuntimeStores, SnapshotLoadOptions, load_editor_snapshot_with_draft,
         };
         self.verify_editor_test_inputs(&inputs).await?;
+        let copy_graph = dependencies
+            .named_tunnel
+            .as_ref()
+            .and_then(|draft| draft.copy_graph.clone());
         let dependency_namespace = if let Some(draft) = dependencies.named_tunnel {
             Some(
                 inputs
@@ -455,11 +461,15 @@ impl ControlPlane {
             "Editor mapping sources changed; reload the sources"
         );
         self.verify_editor_test_inputs(&inputs).await?;
+        if let Some(graph) = &copy_graph {
+            graph.verify_sources().await?;
+        }
         storage.verify()?;
         let runtime = self.read_editor_test_runtime_snapshot(&inputs)?;
         physical.verify_source(&runtime.dns, &runtime.engine)?;
         Ok(EditorDraftConfiguration {
             inputs,
+            copy_graph,
             snapshot: snapshot.0.take().expect("verified editor graph"),
             target,
             storage,
@@ -521,7 +531,11 @@ impl ControlPlane {
         draft: &EditorDraftConfiguration,
     ) -> Result<()> {
         self.verify_editor_draft_configuration_with_source_guard(draft, || async {
-            self.verify_editor_test_inputs(&draft.inputs).await
+            self.verify_editor_test_inputs(&draft.inputs).await?;
+            if let Some(graph) = &draft.copy_graph {
+                graph.verify_sources().await?;
+            }
+            Ok(())
         })
         .await
     }
@@ -4863,6 +4877,7 @@ mod tests {
         request.named_tunnel_draft = Some(
             crate::runtime::named_tunnel_proxy_sources::EditorNamedTunnelDraft {
                 original_name: None,
+                copy_graph: None,
                 draft: BoundNamedTunnelProxyDraft {
                     profile_path: sources.sources.profile_path,
                     proxy_path: sources.sources.proxy_path,
@@ -7502,6 +7517,274 @@ mod tests {
         assert!(root.is_dir());
         drop(dns);
         assert!(root.is_dir());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn editor_copy_graph_configuration_keeps_virtual_modules_and_keystore_bound() {
+        use crate::runtime::named_tunnel_proxy_editor::{
+            NamedTunnelSourceDraft, ProxyDraftMutation,
+        };
+        use crate::runtime::named_tunnel_proxy_sources::{
+            BoundNamedTunnelProxyDraft, EditorNamedTunnelDraft,
+        };
+        use crate::runtime::profile_section_preview::{
+            EditorKeystoreDraft, EditorKeystoreDraftSource,
+        };
+        for with_keys in [false, true] {
+            let fixture = Fixture::new();
+            let plane = fixture.plane().await;
+            let key = "01".repeat(32);
+            let original = "[Proxy]\nOriginal = wireguard,section-name=Original\n[WireGuard Original]\n#!include Tunnel.conf #!MACOS-ONLY\n[Module]\nOverrides = Overrides.sgmodule\n[Keystore]\n#!include Keys.conf\n[Rule]\nFINAL,DIRECT\n";
+            let tunnel = fixture.root.join("Tunnel.conf");
+            let module = fixture.root.join("Overrides.sgmodule");
+            let module_leaf = fixture.root.join("ModuleLeaf.conf");
+            let keys = fixture.root.join("Keys.conf");
+            let tunnel_source = format!(
+                "[WireGuard Original]\nprivate-key = {key}\nself-ip = 192.0.2.2\nmtu = 1280\npeer = (public-key={key},endpoint=wg.example.test:51820,allowed-ips=192.0.2.0/24)\n"
+            );
+            let module_source = "[WireGuard Original]\n#!include ModuleLeaf.conf #!IOS-ONLY\n";
+            let module_leaf_source = "[WireGuard Original]\nmtu = 1340\n";
+            let key_source = "[Keystore]\nCA = type=p12,base64=bW9jaw==,password=mock-pass\n";
+            for (path, text) in [
+                (&fixture.edited, original),
+                (&tunnel, &tunnel_source),
+                (&module, module_source),
+                (&module_leaf, module_leaf_source),
+                (&keys, key_source),
+            ] {
+                std::fs::write(path, text).unwrap();
+            }
+            let entry = crate::profile::proxy_profile_entries(original)
+                .unwrap()
+                .remove(0);
+            let installed = fixture.directories.state_dir.join("modules");
+            let prepared = crate::runtime::profile_unlink_transaction::prepare_copied_named_tunnel_proxy_graph(
+                &fixture.edited, &fixture.edited, &fixture.directories.cache_dir, Some(&installed), entry.definition.clone().unwrap(),
+            ).await.unwrap();
+            let graph = Arc::new(prepared.graph);
+            let copied_leaf = graph
+                .graph()
+                .new_documents
+                .iter()
+                .find(|document| document.origin == tunnel.canonicalize().unwrap())
+                .unwrap()
+                .path
+                .clone();
+            let copied_module = graph
+                .graph()
+                .new_documents
+                .iter()
+                .find(|document| document.origin == module_leaf.canonicalize().unwrap())
+                .unwrap()
+                .path
+                .clone();
+            let draft = BoundNamedTunnelProxyDraft {
+                profile_path: fixture.edited.clone(),
+                proxy_path: fixture.edited.clone(),
+                installed_dir: Some(installed),
+                expected_binding: prepared.sources.sources.binding.clone(),
+                mutation: ProxyDraftMutation::Duplicate {
+                    line: entry.line,
+                    expected_raw_line: entry.raw_line,
+                    name: "Copy".into(),
+                    definition: prepared.definition.clone(),
+                },
+                tunnel_sources: vec![
+                    NamedTunnelSourceDraft {
+                        path: copied_leaf.clone(),
+                        section: "WireGuard".into(),
+                        name: prepared.sources.sources.name.clone(),
+                        changes: vec![crate::profile::ProfileValueChange {
+                            key: "self-ip".into(),
+                            expected_value: "192.0.2.2".into(),
+                            value: Some("192.0.2.3".into()),
+                        }],
+                        declarations: Vec::new(),
+                        blocks: Vec::new(),
+                    },
+                    NamedTunnelSourceDraft {
+                        path: copied_module,
+                        section: "WireGuard".into(),
+                        name: prepared.sources.sources.name.clone(),
+                        changes: vec![crate::profile::ProfileValueChange {
+                            key: "mtu".into(),
+                            expected_value: "1340".into(),
+                            value: Some("1360".into()),
+                        }],
+                        declarations: Vec::new(),
+                        blocks: Vec::new(),
+                    },
+                ],
+                acknowledge_shared_references: false,
+            };
+            let key_entry = crate::profile::keystore_profile_entries(key_source)
+                .unwrap()
+                .remove(0);
+            let keystore = with_keys.then(|| EditorKeystoreDraft {
+                expected_binding: prepared.sources.namespace_binding.clone(),
+                sources: vec![EditorKeystoreDraftSource {
+                    path: keys.clone(),
+                    original: key_source.into(),
+                    mutations: vec![crate::profile::KeystoreProfileMutation::Update {
+                        line: key_entry.line,
+                        expected_raw_line: key_entry.raw_line,
+                        definition: crate::profile::KeystoreDefinition {
+                            parameters: vec![
+                                ("type".into(), "p12".into()),
+                                ("base64".into(), "bW9jaw==".into()),
+                                ("password".into(), "mock-next".into()),
+                            ],
+                        },
+                    }],
+                }],
+                steps: Vec::new(),
+            });
+            let inputs = plane
+                .read_editor_test_inputs(
+                    &fixture.edited,
+                    Some(&prepared.sources.namespace_binding),
+                    7,
+                )
+                .await
+                .unwrap();
+            let storage = draft_storage(&fixture);
+            inputs
+                .sources
+                .named_tunnel_draft_namespace(
+                    &prepared.definition,
+                    EditorNamedTunnelDraft {
+                        draft: serde_json::from_slice(&serde_json::to_vec(&draft).unwrap())
+                            .unwrap(),
+                        original_name: None,
+                        copy_graph: Some(graph.clone()),
+                    },
+                    keystore.as_ref(),
+                )
+                .await
+                .unwrap();
+            let configuration = plane
+                .build_editor_draft_configuration_with_dependency_drafts(
+                    inputs,
+                    &prepared.definition,
+                    storage.lease().unwrap(),
+                    EditorDraftDependencies {
+                        named_tunnel: Some(EditorNamedTunnelDraft {
+                            draft,
+                            original_name: None,
+                            copy_graph: Some(graph.clone()),
+                        }),
+                        keystore,
+                    },
+                )
+                .await
+                .unwrap();
+            plane
+                .verify_editor_draft_configuration(&configuration)
+                .await
+                .unwrap();
+            let value = |name: &str, key: &str| {
+                configuration
+                    .profile()
+                    .sections_named("WireGuard")
+                    .find(|section| section.arg.as_deref() == Some(name))
+                    .unwrap()
+                    .entries
+                    .iter()
+                    .find_map(|entry| match entry {
+                        crate::profile::Entry::KeyValue {
+                            key: item, value, ..
+                        } if item == key => Some(value.as_str()),
+                        _ => None,
+                    })
+                    .unwrap()
+            };
+            assert_eq!(value("Original", "self-ip"), "192.0.2.2");
+            assert_eq!(value("Original", "mtu"), "1340");
+            assert_eq!(
+                value(&prepared.sources.sources.name, "self-ip"),
+                "192.0.2.3"
+            );
+            assert_eq!(value(&prepared.sources.sources.name, "mtu"), "1360");
+            let material = configuration
+                .profile()
+                .sections_named("Keystore")
+                .flat_map(|section| &section.entries)
+                .find_map(|entry| match entry {
+                    crate::profile::Entry::Named { name, body, .. } if name == "CA" => {
+                        Some(crate::profile::resolve_keystore_definition(body).unwrap())
+                    }
+                    _ => None,
+                })
+                .unwrap();
+            assert_eq!(
+                material.password.as_deref(),
+                Some(if with_keys { "mock-next" } else { "mock-pass" })
+            );
+            assert!(matches!(
+                &configuration
+                    .snapshot
+                    .engine
+                    .table()
+                    .find_leaf(configuration.target_policy())
+                    .unwrap()
+                    .outbound,
+                crate::runtime::outbound::Outbound::WireGuard(_)
+            ));
+            assert_eq!(plane.state.load().revision, 7);
+            assert!(
+                graph
+                    .graph()
+                    .new_documents
+                    .iter()
+                    .all(|document| !document.path.exists())
+            );
+            std::fs::write(&copied_leaf, "# foreign\n").unwrap();
+            assert!(
+                plane
+                    .verify_editor_draft_configuration(&configuration)
+                    .await
+                    .is_err()
+            );
+            std::fs::remove_file(&copied_leaf).unwrap();
+            plane
+                .verify_editor_draft_configuration(&configuration)
+                .await
+                .unwrap();
+            std::fs::write(&keys, format!("{key_source}# foreign\n")).unwrap();
+            assert!(
+                plane
+                    .verify_editor_draft_configuration(&configuration)
+                    .await
+                    .is_err()
+            );
+            std::fs::write(&keys, key_source).unwrap();
+            plane
+                .verify_editor_draft_configuration(&configuration)
+                .await
+                .unwrap();
+            let mut session = configuration.into_test_session(storage).unwrap();
+            session
+                .retire(std::time::Duration::from_secs(2))
+                .await
+                .unwrap();
+            for (path, text) in [
+                (&fixture.edited, original),
+                (&tunnel, &tunnel_source),
+                (&module, module_source),
+                (&module_leaf, module_leaf_source),
+                (&keys, key_source),
+            ] {
+                assert_eq!(std::fs::read_to_string(path).unwrap(), text);
+            }
+            assert!(
+                graph
+                    .graph()
+                    .new_documents
+                    .iter()
+                    .all(|document| !document.path.exists())
+            );
+        }
     }
 
     #[cfg(unix)]

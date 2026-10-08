@@ -371,6 +371,10 @@ pub fn plan_bound_named_tunnel_proxy_edit(
 pub struct EditorNamedTunnelDraft {
     pub draft: BoundNamedTunnelProxyDraft,
     pub original_name: Option<String>,
+    #[serde(skip)]
+    pub copy_graph: Option<
+        std::sync::Arc<super::profile_unlink_transaction::CachedNamedTunnelCopyGraphSources>,
+    >,
 }
 
 pub(super) fn plan_named_tunnel_proxy_edit_from_sources(

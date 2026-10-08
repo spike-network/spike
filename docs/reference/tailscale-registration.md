@@ -1300,5 +1300,28 @@ preview without material; its existing save request accepts an optional Keystore
 draft and acknowledgement, while old node-only requests remain valid. A rejected
 confirmation retains editable sources; successful freezing retains the same ID
 as an immutable save owner. These operations do not write files or grant identity
-publication, runtime adoption or cache-generation handoff. Native joint save,
-fresh authorization integration and real TLS/traffic acceptance remain pending.
+publication, runtime adoption or cache-generation handoff. Native end-to-end
+acceptance, fresh authorization integration and real TLS/traffic acceptance
+remain pending.
+
+Private protocol-test requests can retain an existing editable copy graph using
+`named_tunnel_copy_graph`, together with the bound node/tunnel draft and optional
+Keystore edits. The handle cannot be combined with an inline copy origin or
+borrowed for a new test after freezing/release. Core reconstructs the complete virtual namespace,
+including copied modules and cached remote document metadata, without creating
+copy destinations. The isolated draft configuration retains the graph and checks
+original sources, cache generation and destination absence throughout normal
+test verification. These checks complement the existing runtime, physical
+network and resource guards; they do not authorize configuration/identity
+publication, evaluate conditions or switch the active runtime. The authorization
+transport does not accept the graph handle yet. Real tunnel probes and native
+copy-menu/authorization acceptance remain separate work.
+
+An isolated WireGuard configuration regression covers copied conditional sources
+and nested module fields, with and without a Keystore draft. It compiles a private
+target, preserves original fields and active revision, rejects occupied virtual
+destinations and changed key sources, and retires the session without creating
+copy files. This does not prove tunnel RTT or valid PKCS#12 material. Of four
+existing draft-configuration regressions, two pass; script and policy-list cases
+cannot enter their resource checks because loopback listener creation returns
+`EPERM` in the current environment. Their assertions remain unchanged.

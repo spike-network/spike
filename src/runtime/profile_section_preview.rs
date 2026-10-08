@@ -3080,6 +3080,17 @@ impl EditorTestSources {
         // candidate cannot modify any of those sources or active decisions.
         draft.acknowledge_shared_references = true;
         self.verify().await?;
+        if let Some(graph) = dependency.copy_graph {
+            ensure!(
+                dependency.original_name.is_none(),
+                "Editor copy draft has ambiguous origins"
+            );
+            let namespace = graph
+                .editor_draft_namespace(&self.path, &self.binding, draft, keystore)
+                .await?;
+            self.verify().await?;
+            return Ok(namespace);
+        }
         let plan = match dependency.original_name {
             Some(original_name) => {
                 plan_cached_copied_named_tunnel_proxy_edit(

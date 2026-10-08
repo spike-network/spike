@@ -68,7 +68,7 @@ pub enum NamedTunnelProxyCopyDraft {
 pub struct NamedTunnelCopyKeystoreDraftPlan {
     pub plan: super::named_tunnel_proxy_editor::NamedTunnelProxyGraphEditPlan,
     pub shared_references: Vec<profile::KeystoreReferenceChange>,
-    candidate: Profile,
+    candidate: remote_include::ProfileWithDocuments,
 }
 
 /// Keep materializable copies inline; preserve conditional and module include
@@ -582,7 +582,7 @@ impl CachedNamedTunnelCopyGraphSources {
         Ok(NamedTunnelCopyKeystoreDraftPlan {
             plan,
             shared_references,
-            candidate: candidate.namespace.profile,
+            candidate: candidate.namespace,
         })
     }
 
@@ -591,7 +591,7 @@ impl CachedNamedTunnelCopyGraphSources {
         draft: super::named_tunnel_proxy_sources::BoundNamedTunnelProxyDraft,
     ) -> Result<(
         super::named_tunnel_proxy_editor::NamedTunnelProxyGraphEditPlan,
-        Profile,
+        remote_include::ProfileWithDocuments,
     )> {
         let edits_module_context =
             !self.module_documents.is_empty() && !draft.tunnel_sources.is_empty();
@@ -667,7 +667,36 @@ impl CachedNamedTunnelCopyGraphSources {
             )?;
         }
         self.verify_sources().await?;
-        Ok((plan, candidate))
+        Ok((
+            plan,
+            remote_include::ProfileWithDocuments {
+                profile: candidate,
+                remote_documents: cached.loaded.remote_documents,
+                remote_resources: cached.loaded.remote_resources,
+            },
+        ))
+    }
+
+    pub(crate) async fn editor_draft_namespace(
+        &self,
+        path: &Path,
+        binding: &str,
+        draft: super::named_tunnel_proxy_sources::BoundNamedTunnelProxyDraft,
+        keystore: Option<&preview::EditorKeystoreDraft>,
+    ) -> Result<remote_include::ProfileWithDocuments> {
+        ensure!(
+            self.binding == binding
+                && self.requested_path.canonicalize()? == path.canonicalize()?,
+            "Editor copy graph does not match the test source"
+        );
+        if let Some(keystore) = keystore {
+            Ok(self
+                .plan_node_keystore_draft(draft, keystore)
+                .await?
+                .candidate)
+        } else {
+            Ok(self.validate_node_draft_candidate(draft).await?.1)
+        }
     }
 
     /// Original inputs and generated destination absence only; not save approval.

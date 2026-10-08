@@ -73,6 +73,7 @@ impl EditorAuthorizationRequest {
                 spike_core::runtime::named_tunnel_proxy_sources::EditorNamedTunnelDraft {
                     draft,
                     original_name: self.named_tunnel_copy_origin,
+                    copy_graph: None,
                 }
             }),
             keystore_draft: self.keystore_draft,
@@ -211,6 +212,8 @@ struct EditorDraftProbeRequest {
     #[serde(default)]
     named_tunnel_copy_origin: Option<String>,
     #[serde(default)]
+    named_tunnel_copy_graph: Option<u64>,
+    #[serde(default)]
     keystore_draft: Option<spike_core::runtime::profile_section_preview::EditorKeystoreDraft>,
     timeout_ms: u64,
 }
@@ -233,6 +236,15 @@ impl EditorDraftProbeRequest {
             self.named_tunnel_copy_origin.is_none() || self.named_tunnel_draft.is_some(),
             "Copied tunnel test requires a dependency draft"
         );
+        anyhow::ensure!(
+            self.named_tunnel_copy_graph.is_none()
+                || (self.named_tunnel_draft.is_some() && self.named_tunnel_copy_origin.is_none()),
+            "Copied graph test requires an unambiguous dependency draft"
+        );
+        let copy_graph = self
+            .named_tunnel_copy_graph
+            .map(profile_editor::named_tunnel_copy_sources)
+            .transpose()?;
         Ok(spike_core::runtime::EditorDraftTestRequest {
             path: self.path,
             expected_binding: self.expected_binding,
@@ -242,6 +254,7 @@ impl EditorDraftProbeRequest {
                 spike_core::runtime::named_tunnel_proxy_sources::EditorNamedTunnelDraft {
                     draft,
                     original_name: self.named_tunnel_copy_origin,
+                    copy_graph,
                 }
             }),
             keystore_draft: self.keystore_draft,
