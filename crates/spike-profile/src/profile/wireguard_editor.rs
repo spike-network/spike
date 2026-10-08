@@ -1,5 +1,5 @@
-//! Source-only editing of one named WireGuard section. Runtime validation is
-//! performed by the runtime editor before publishing a complete configuration.
+//! Source-only WireGuard editing and shared named-tunnel declaration copying.
+//! Runtime validation precedes publishing a complete configuration.
 
 use super::{Entry, ParseOptions, parse_str};
 use serde::Serialize;
@@ -343,33 +343,46 @@ pub fn copy_wireguard_profile_fragment(
     original_name: &str,
     new_name: &str,
 ) -> Result<String, String> {
+    copy_named_profile_fragment(source, "WireGuard", original_name, new_name)
+}
+
+pub(super) fn copy_named_profile_fragment(
+    source: &str,
+    section_name: &str,
+    original_name: &str,
+    new_name: &str,
+) -> Result<String, String> {
     const LIMIT: usize = 8 * 1024 * 1024;
     if source.len() > LIMIT || original_name.len() > LIMIT || new_name.len() > LIMIT {
-        return Err("WireGuard copy source exceeds the size limit".into());
+        return Err(format!("{section_name} copy source exceeds the size limit"));
     }
-    check_named_editor_target("", "WireGuard", original_name, true)?;
-    check_named_editor_target("", "WireGuard", new_name, true)?;
+    check_named_editor_target("", section_name, original_name, true)?;
+    check_named_editor_target("", section_name, new_name, true)?;
     if original_name.eq_ignore_ascii_case(new_name) {
-        return Err("WireGuard copy requires an independent section name".into());
+        return Err(format!(
+            "{section_name} copy requires an independent section name"
+        ));
     }
     let options = ParseOptions {
         expand_includes: false,
         ..Default::default()
     };
-    let parsed =
-        parse_str(source, &options).map_err(|_| "Cannot inspect the WireGuard copy source")?;
-    if parsed.sections_named("WireGuard").any(|section| {
+    let parsed = parse_str(source, &options)
+        .map_err(|_| format!("Cannot inspect the {section_name} copy source"))?;
+    if parsed.sections_named(section_name).any(|section| {
         section
             .arg
             .as_ref()
             .is_some_and(|name| name.eq_ignore_ascii_case(new_name))
     }) {
-        return Err("WireGuard copy section name is already in use".into());
+        return Err(format!(
+            "{section_name} copy section name is already in use"
+        ));
     }
     let lines: Vec<_> = source.split_inclusive('\n').collect();
     let mut result = String::new();
     for (index, section) in parsed.sections.iter().enumerate() {
-        if section.name != "WireGuard" || section.arg.as_deref() != Some(original_name) {
+        if section.name != section_name || section.arg.as_deref() != Some(original_name) {
             continue;
         }
         if section
@@ -377,32 +390,35 @@ pub fn copy_wireguard_profile_fragment(
             .iter()
             .any(|entry| matches!(entry, Entry::Include { .. }))
         {
-            return Err("WireGuard copy requires materialized detached content".into());
+            return Err(format!(
+                "{section_name} copy requires materialized detached content"
+            ));
         }
         let start = section.line - 1;
         let end = parsed
             .sections
             .get(index + 1)
             .map_or(lines.len(), |next| next.line - 1);
-        let header = lines.get(start).ok_or("WireGuard copy header is missing")?;
-        let header_start = header.find('[').ok_or("WireGuard copy header is missing")?;
+        let missing_header = || format!("{section_name} copy header is missing");
+        let header = lines.get(start).ok_or_else(missing_header)?;
+        let header_start = header.find('[').ok_or_else(missing_header)?;
         let header_end = header[header_start..]
             .find(']')
-            .ok_or("WireGuard copy header is missing")?
+            .ok_or_else(missing_header)?
             + header_start;
         let mut copied_header = header.to_string();
         copied_header.replace_range(
             header_start + 1..header_end,
-            &format!("WireGuard {new_name}"),
+            &format!("{section_name} {new_name}"),
         );
         let probe = parse_str(&copied_header, &options)
-            .map_err(|_| "Cannot preserve the WireGuard copy header")?;
+            .map_err(|_| format!("Cannot preserve the {section_name} copy header"))?;
         if probe.sections.len() != 1
-            || probe.sections[0].name != "WireGuard"
+            || probe.sections[0].name != section_name
             || probe.sections[0].arg.as_deref() != Some(new_name)
             || !probe.sections[0].entries.is_empty()
         {
-            return Err("Cannot preserve the WireGuard copy header".into());
+            return Err(format!("Cannot preserve the {section_name} copy header"));
         }
         if !result.is_empty() && !result.ends_with('\n') {
             result.push('\n');
@@ -414,13 +430,13 @@ pub fn copy_wireguard_profile_fragment(
             .saturating_add(body_bytes)
             > LIMIT
         {
-            return Err("WireGuard copy draft exceeds the size limit".into());
+            return Err(format!("{section_name} copy draft exceeds the size limit"));
         }
         result.push_str(&copied_header);
         result.extend(lines[start + 1..end].iter().copied());
     }
     if result.is_empty() {
-        return Err("WireGuard copy section is missing".into());
+        return Err(format!("{section_name} copy section is missing"));
     }
     Ok(result)
 }

@@ -225,7 +225,9 @@ pub use ssid_setting_editor::{
     ssid_setting_form_values, ssid_setting_profile_entries, update_ssid_setting_form_values,
     validate_ssid_setting_source_edit,
 };
-pub use tailscale_editor::{TAILSCALE_EDITOR_KEYS, TailscaleEditorKeySpec};
+pub use tailscale_editor::{
+    TAILSCALE_EDITOR_KEYS, TailscaleEditorKeySpec, copy_tailscale_profile_fragment,
+};
 pub use testing::{
     DEFAULT_THROUGHPUT_CONCURRENCY, DEFAULT_THROUGHPUT_DURATION, DEFAULT_THROUGHPUT_UPLOAD_BYTES,
     MAX_THROUGHPUT_CONCURRENCY, MAX_THROUGHPUT_DURATION, MAX_THROUGHPUT_TRANSFER_BYTES,
