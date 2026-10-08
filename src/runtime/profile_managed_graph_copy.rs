@@ -247,7 +247,36 @@ pub struct PreparedManagedProfileGraphSeed<'a> {
 pub async fn prepare_cached_managed_profile_graph_seed(
     plan: &CachedManagedProfileGraphPreparation,
 ) -> Result<Option<PreparedManagedProfileGraphSeed<'_>>> {
-    verify_cached_managed_profile_graph(plan).await?;
+    prepare_graph_seed_for_phase(
+        plan,
+        super::super::profile_source_edit::ProfileSourceEditPhase::Original,
+    )
+    .await
+}
+
+/// Finalize cache state after the native transaction has created every file.
+/// The writer lease stays inside this call; the caller retains file ownership
+/// and must use the returned receipt for handoff or cleanup verification.
+pub async fn commit_cached_managed_profile_graph(
+    plan: &CachedManagedProfileGraphPreparation,
+    receipts: &[super::super::profile_source_edit::PublishedProfileSource],
+) -> Result<ManagedLinkedCacheReceipt> {
+    let stage = prepare_graph_seed_for_phase(
+        plan,
+        super::super::profile_source_edit::ProfileSourceEditPhase::Published(receipts),
+    )
+    .await?;
+    match stage {
+        Some(stage) => stage.commit(receipts).await,
+        None => verify_cached_managed_profile_graph_existing_cache(plan, receipts).await,
+    }
+}
+
+async fn prepare_graph_seed_for_phase<'a>(
+    plan: &'a CachedManagedProfileGraphPreparation,
+    phase: super::super::profile_source_edit::ProfileSourceEditPhase<'_>,
+) -> Result<Option<PreparedManagedProfileGraphSeed<'a>>> {
+    verify_cached_managed_profile_graph_phase(plan, phase).await?;
     if !plan.has_synchronized_sections {
         return Ok(None);
     }
@@ -893,6 +922,94 @@ mod seed_tests {
     impl Drop for Fixture {
         fn drop(&mut self) {
             std::fs::remove_dir_all(&self.root).unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn graph_finalization_after_file_creation_handles_all_cache_branches() {
+        use super::super::super::profile_source_edit::ProfileSourceEditPhase;
+        for branch in ["missing", "existing", "independent"] {
+            let fixture = Fixture::new();
+            fixture.add_independent_general();
+            let original = std::fs::read(&fixture.original).unwrap();
+            let upstream = remote_cache::cache_file(
+                &fixture.cache,
+                "include",
+                "https://profiles.example.test/managed",
+            );
+            if branch == "existing" {
+                std::fs::create_dir_all(upstream.parent().unwrap()).unwrap();
+                std::fs::write(&upstream, "[Proxy]\nOne = reject\n").unwrap();
+            }
+            let plan = fixture.plan(branch != "independent").await;
+            let receipts = fixture.create(&plan);
+            let receipt = tokio::time::timeout(
+                std::time::Duration::from_secs(3),
+                commit_cached_managed_profile_graph(&plan, &receipts),
+            )
+            .await
+            .unwrap()
+            .unwrap();
+            assert_eq!(receipt.cache_changed(), branch == "missing");
+            verify_cached_managed_profile_graph_cache_handoff(
+                &plan,
+                &receipt,
+                ProfileSourceEditPhase::Published(&receipts),
+            )
+            .await
+            .unwrap();
+            assert_eq!(std::fs::read(&fixture.original).unwrap(), original);
+            if branch == "existing" {
+                assert_eq!(
+                    std::fs::read_to_string(&upstream).unwrap(),
+                    "[Proxy]\nOne = reject\n"
+                );
+            }
+            for file in receipts {
+                std::fs::remove_file(file.path).unwrap();
+            }
+            verify_cached_managed_profile_graph_cache_handoff(
+                &plan,
+                &receipt,
+                ProfileSourceEditPhase::Restored(&[]),
+            )
+            .await
+            .unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn graph_finalization_rejects_incomplete_or_changed_files_without_publishing_cache() {
+        for change in ["receipts", "candidate", "original"] {
+            let fixture = Fixture::new();
+            fixture.add_independent_general();
+            let plan = fixture.plan(true).await;
+            let mut receipts = fixture.create(&plan);
+            match change {
+                "receipts" => {
+                    receipts.pop();
+                }
+                "candidate" => {
+                    std::fs::write(plan.target(), "# changed candidate\n").unwrap();
+                }
+                "original" => {
+                    std::fs::write(&fixture.original, "# changed original\n").unwrap();
+                }
+                _ => unreachable!(),
+            }
+            assert!(
+                commit_cached_managed_profile_graph(&plan, &receipts)
+                    .await
+                    .is_err(),
+                "{change}"
+            );
+            assert!(!fixture.cache.join("remote-cache.json").exists());
+            assert!(plan.target().exists());
+            assert!(
+                plan.creations()
+                    .iter()
+                    .all(|document| document.path.exists())
+            );
         }
     }
 
