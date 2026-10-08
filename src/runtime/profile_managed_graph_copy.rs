@@ -1,6 +1,7 @@
 //! Separate local editing and remote seed graphs for managed conversion.
 
 use super::*;
+use crate::runtime::provider::cache_generation::CacheGeneration;
 
 /// Bound text preparation only. This does not authorize file/cache publication.
 pub struct CachedManagedProfileGraphPreparation {
@@ -12,6 +13,7 @@ pub struct CachedManagedProfileGraphPreparation {
     seed_documents: Vec<profile::PlannedLinkedSectionDocument>,
     candidate_digest: String,
     candidate_conditions: String,
+    has_synchronized_sections: bool,
 }
 
 impl CachedManagedProfileGraphPreparation {
@@ -223,12 +225,148 @@ pub async fn prepare_cached_managed_profile_graph(
         seed_documents,
         candidate_digest: String::new(),
         candidate_conditions: String::new(),
+        has_synchronized_sections: !request.sections.is_empty(),
     };
     let candidate = check_candidate(&cached, &prepared).await?;
     prepared.candidate_digest = profile_digest(&candidate)?;
     prepared.candidate_conditions = include_conditions_digest(&candidate)?;
     verify_cached_managed_profile_graph(&prepared).await?;
     Ok(prepared)
+}
+
+/// Private seed stage only. Drop discards it; it cannot publish cache state.
+pub struct PreparedManagedProfileGraphSeed<'a> {
+    plan: &'a CachedManagedProfileGraphPreparation,
+    generation: CacheGeneration,
+    upstream: String,
+}
+
+/// Seed a missing managed upstream and its conditional include documents in
+/// one private generation. Existing upstream cache and independent copies
+/// need no seed and return None. This is not a cache or runtime handoff.
+pub async fn prepare_cached_managed_profile_graph_seed(
+    plan: &CachedManagedProfileGraphPreparation,
+) -> Result<Option<PreparedManagedProfileGraphSeed<'_>>> {
+    verify_cached_managed_profile_graph(plan).await?;
+    if !plan.has_synchronized_sections {
+        return Ok(None);
+    }
+    let physical = profile::parse_str(
+        &plan.seed.graph.root.original,
+        &ParseOptions {
+            expand_includes: false,
+            ..Default::default()
+        },
+    )
+    .map_err(|_| anyhow!("Original configuration is invalid"))?;
+    let managed = profile::ManagedConfig::from_profile(&physical)
+        .map_err(|_| anyhow!("Original managed configuration is invalid"))?
+        .ok_or_else(|| anyhow!("Original configuration is not managed"))?;
+    let upstream = profile::resolve_remote_include_url(None, &managed.url)
+        .map_err(|_| anyhow!("Managed upstream cannot be represented"))?;
+    let target = remote_cache::cache_file(&plan.seed.cache_generation, "include", &upstream);
+    match std::fs::symlink_metadata(&target) {
+        Ok(metadata) => {
+            ensure!(
+                metadata.is_file(),
+                "Managed upstream cache is not a regular file"
+            );
+            return Ok(None);
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => return Err(error.into()),
+    }
+    let generation = CacheGeneration::begin(&plan.seed.cache_dir).await?;
+    ensure!(
+        generation.source_directory() == plan.seed.cache_generation,
+        "Managed cache generation changed"
+    );
+    let modified = std::fs::metadata(&plan.seed.root_fingerprint.path)?.modified()?;
+    for document in &plan.seed_documents {
+        super::managed_cache::write_include_seed(
+            generation.directory(),
+            &document.path.to_string_lossy(),
+            &document.source,
+            modified,
+        )?;
+    }
+    super::managed_cache::write_include_seed(
+        generation.directory(),
+        &upstream,
+        &plan.upstream_seed,
+        modified,
+    )?;
+    let prepared = PreparedManagedProfileGraphSeed {
+        plan,
+        generation,
+        upstream,
+    };
+    prepared.verify()?;
+    Ok(Some(prepared))
+}
+
+impl PreparedManagedProfileGraphSeed<'_> {
+    /// Recheck source ownership and the complete private seed, without loading
+    /// the old cache through its reader lock while holding the writer lock.
+    pub fn verify(&self) -> Result<()> {
+        self.generation.verify_source()?;
+        let origin = &self.plan.seed;
+        ensure!(
+            origin.requested_path.canonicalize()? == origin.root_fingerprint.path
+                && super::super::profile_file_management::fingerprint(
+                    &origin.root_fingerprint.path,
+                    None
+                )? == origin.root_fingerprint,
+            "Managed graph original changed"
+        );
+        let dependencies = &origin.preview.dependencies;
+        ensure!(
+            dependency_fingerprints(&dependencies.keys().cloned().collect())? == *dependencies,
+            "Managed graph dependencies changed"
+        );
+        for (path, expected) in dependencies {
+            if let Ok(relative) = path.strip_prefix(&origin.cache_generation) {
+                let copied = self.generation.directory().join(relative);
+                if expected.is_some() {
+                    ensure!(
+                        super::super::profile_import::read_file(path)?
+                            == super::super::profile_import::read_file(&copied)?,
+                        "Copied managed graph cache changed"
+                    );
+                } else {
+                    ensure!(
+                        !copied.try_exists()?,
+                        "Missing managed graph cache input appeared"
+                    );
+                }
+            }
+        }
+        let old_target =
+            remote_cache::cache_file(&origin.cache_generation, "include", &self.upstream);
+        ensure!(
+            std::fs::symlink_metadata(old_target)
+                .is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound),
+            "Managed upstream cache appeared during preparation"
+        );
+        for (url, source) in
+            std::iter::once((self.upstream.as_str(), self.plan.upstream_seed.as_str())).chain(
+                self.plan.seed_documents.iter().map(|document| {
+                    (
+                        document.path.to_str().unwrap_or_default(),
+                        document.source.as_str(),
+                    )
+                }),
+            )
+        {
+            let target = remote_cache::cache_file(self.generation.directory(), "include", url);
+            ensure!(
+                std::fs::symlink_metadata(&target)?.is_file()
+                    && super::super::profile_import::read_file(&target)? == source.as_bytes(),
+                "Managed graph seed changed"
+            );
+        }
+        Ok(())
+    }
 }
 
 async fn check_candidate(
@@ -384,4 +522,167 @@ pub async fn verify_cached_managed_profile_graph_phase(
     load_section_graph_sources(&plan.seed).await?;
     super::graph_copy::verify_created_files(folder, &files, &phase)?;
     Ok(())
+}
+
+#[cfg(test)]
+mod seed_tests {
+    use super::*;
+
+    struct Fixture {
+        root: PathBuf,
+        original: PathBuf,
+        cache: PathBuf,
+    }
+
+    impl Fixture {
+        fn new() -> Self {
+            let root =
+                std::env::temp_dir().join(format!("spike-graph-seed-{:x}", rand::random::<u64>()));
+            std::fs::create_dir(&root).unwrap();
+            let root = root.canonicalize().unwrap();
+            let original = root.join("Original.conf");
+            let cache = root.join("cache");
+            std::fs::create_dir(&cache).unwrap();
+            std::fs::write(&original, "#!MANAGED-CONFIG https://profiles.example.test/managed\n[General]\nloglevel = info\n[Proxy]\n#!include Child.conf #!IOS-ONLY\n[Rule]\nFINAL,One\n").unwrap();
+            std::fs::write(root.join("Child.conf"), "[Proxy]\nOne = direct\n").unwrap();
+            Self {
+                root,
+                original,
+                cache,
+            }
+        }
+
+        async fn plan(&self, synchronized: bool) -> CachedManagedProfileGraphPreparation {
+            let checked =
+                preview::validate_cached_document(&self.original, &self.cache, None, None)
+                    .await
+                    .unwrap();
+            prepare_cached_managed_profile_graph(
+                &CachedManagedLinkedCopyRequest {
+                    path: self.original.clone(),
+                    cache_dir: self.cache.clone(),
+                    installed_dir: None,
+                    sections: if synchronized {
+                        vec![LinkedProfileSection {
+                            name: "Proxy".into(),
+                            arg: None,
+                        }]
+                    } else {
+                        vec![]
+                    },
+                    editable_sections: vec![LinkedProfileSection {
+                        name: "General".into(),
+                        arg: None,
+                    }],
+                    expected_binding: checked["binding"].as_str().unwrap().into(),
+                },
+                &self.root.join("Copy.conf"),
+            )
+            .await
+            .unwrap()
+        }
+    }
+
+    impl Drop for Fixture {
+        fn drop(&mut self) {
+            std::fs::remove_dir_all(&self.root).unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn seed_stage_contains_conditional_graph_and_drop_does_not_publish() {
+        let fixture = Fixture::new();
+        let plan = fixture.plan(true).await;
+        let prepared = tokio::time::timeout(
+            std::time::Duration::from_secs(3),
+            prepare_cached_managed_profile_graph_seed(&plan),
+        )
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+        prepared.verify().unwrap();
+        let directory = prepared.generation.directory().to_path_buf();
+        let root_cache = remote_cache::cache_file(&directory, "include", &prepared.upstream);
+        assert_eq!(
+            std::fs::read_to_string(&root_cache).unwrap(),
+            plan.upstream_seed()
+        );
+        for document in plan.seed_documents() {
+            let target =
+                remote_cache::cache_file(&directory, "include", document.path.to_str().unwrap());
+            assert_eq!(std::fs::read_to_string(&target).unwrap(), document.source);
+        }
+        assert!(!plan.target().exists());
+        for document in plan.creations() {
+            std::fs::write(&document.path, &document.source).unwrap();
+        }
+        std::fs::write(plan.target(), plan.source()).unwrap();
+        let checked = preview::validate_cached_document(plan.target(), &directory, None, None)
+            .await
+            .unwrap();
+        assert_eq!(checked["valid"], true);
+        std::fs::remove_file(plan.target()).unwrap();
+        for document in plan.creations() {
+            std::fs::remove_file(&document.path).unwrap();
+        }
+        std::fs::write(&root_cache, "# changed private seed\n").unwrap();
+        assert!(prepared.verify().is_err());
+        drop(prepared);
+        assert!(!directory.exists());
+        assert!(!fixture.cache.join("remote-cache.json").exists());
+        assert!(!plan.target().exists());
+        assert!(
+            plan.creations()
+                .iter()
+                .all(|document| !document.path.exists())
+        );
+    }
+
+    #[tokio::test]
+    async fn independent_graph_and_existing_upstream_do_not_stage_seeds() {
+        let fixture = Fixture::new();
+        let plan = fixture.plan(false).await;
+        assert!(
+            prepare_cached_managed_profile_graph_seed(&plan)
+                .await
+                .unwrap()
+                .is_none()
+        );
+        let target = remote_cache::cache_file(
+            &fixture.cache,
+            "include",
+            "https://profiles.example.test/managed",
+        );
+        std::fs::create_dir_all(target.parent().unwrap()).unwrap();
+        let existing = "[Proxy]\nOne = reject\n";
+        std::fs::write(&target, existing).unwrap();
+        let plan = fixture.plan(true).await;
+        assert!(
+            prepare_cached_managed_profile_graph_seed(&plan)
+                .await
+                .unwrap()
+                .is_none()
+        );
+        assert_eq!(std::fs::read_to_string(&target).unwrap(), existing);
+        assert!(!fixture.cache.join("remote-cache.json").exists());
+    }
+
+    #[tokio::test]
+    async fn changed_source_invalidates_private_seed_without_removing_source() {
+        let fixture = Fixture::new();
+        let plan = fixture.plan(true).await;
+        let prepared = prepare_cached_managed_profile_graph_seed(&plan)
+            .await
+            .unwrap()
+            .unwrap();
+        let directory = prepared.generation.directory().to_path_buf();
+        let child = fixture.root.join("Child.conf");
+        let changed = "[Proxy]\nOne = reject\n";
+        std::fs::write(&child, changed).unwrap();
+        assert!(prepared.verify().is_err());
+        drop(prepared);
+        assert!(!directory.exists());
+        assert_eq!(std::fs::read_to_string(child).unwrap(), changed);
+    }
 }

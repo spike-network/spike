@@ -3,6 +3,32 @@
 use super::*;
 use crate::runtime::provider::cache_generation::CacheGeneration;
 
+pub(super) fn write_include_seed(
+    directory: &Path,
+    url: &str,
+    source: &str,
+    modified: std::time::SystemTime,
+) -> Result<()> {
+    let target = remote_cache::cache_file(directory, "include", url);
+    std::fs::create_dir_all(
+        target
+            .parent()
+            .ok_or_else(|| anyhow!("Managed cache has no parent"))?,
+    )?;
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let mut file = options.open(&target)?;
+    std::io::Write::write_all(&mut file, source.as_bytes())?;
+    file.set_modified(modified)?;
+    file.sync_all()?;
+    Ok(())
+}
+
 enum Stage {
     Existing(CacheRead),
     Successor(CacheGeneration),
@@ -144,23 +170,12 @@ pub async fn prepare_cached_managed_linked_cache<'a>(
             dependency_fingerprints(&old_upstream.keys().cloned().collect())? == old_upstream,
             "Managed upstream cache changed during preparation"
         );
-        let target = remote_cache::cache_file(generation.directory(), "include", &upstream);
-        std::fs::create_dir_all(
-            target
-                .parent()
-                .ok_or_else(|| anyhow!("Managed cache has no parent"))?,
+        write_include_seed(
+            generation.directory(),
+            &upstream,
+            &plan.upstream_seed,
+            std::fs::metadata(&plan.root_fingerprint.path)?.modified()?,
         )?;
-        let mut options = std::fs::OpenOptions::new();
-        options.write(true).create_new(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            options.mode(0o600);
-        }
-        let mut file = options.open(&target)?;
-        std::io::Write::write_all(&mut file, plan.upstream_seed.as_bytes())?;
-        file.set_modified(std::fs::metadata(&plan.root_fingerprint.path)?.modified()?)?;
-        file.sync_all()?;
         Stage::Successor(generation)
     };
     // Validation uses the private stage directly, never the legacy root while

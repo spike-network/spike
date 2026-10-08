@@ -25,7 +25,8 @@ pub use graph_copy::{
 #[path = "profile_managed_graph_copy.rs"]
 mod managed_graph_copy;
 pub use managed_graph_copy::{
-    CachedManagedProfileGraphPreparation, prepare_cached_managed_profile_graph,
+    CachedManagedProfileGraphPreparation, PreparedManagedProfileGraphSeed,
+    prepare_cached_managed_profile_graph, prepare_cached_managed_profile_graph_seed,
     verify_cached_managed_profile_graph, verify_cached_managed_profile_graph_phase,
 };
 
