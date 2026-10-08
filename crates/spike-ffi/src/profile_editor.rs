@@ -192,6 +192,8 @@ enum Request {
         #[serde(default)]
         creating: bool,
         #[serde(default)]
+        publishing: bool,
+        #[serde(default)]
         restoring: bool,
     },
     #[cfg(unix)]
@@ -2554,9 +2556,9 @@ pub(super) fn request(source: &str) -> Result<Value> {
             cached_editor_request(move || async move { prepared.lock().await.commit(&published, checkpoint.as_deref()).await })
         },
         #[cfg(unix)]
-        Request::SaveCachedManagedProfileGraphCheckpoint {id, path, published, creating, restoring} => {
+        Request::SaveCachedManagedProfileGraphCheckpoint {id, path, published, creating, publishing, restoring} => {
             let prepared = managed_graph::get(id)?;
-            cached_editor_request(move || async move { prepared.lock().await.save_checkpoint(&path, published.as_deref(), creating, restoring).await })
+            cached_editor_request(move || async move { prepared.lock().await.save_checkpoint(&path, published.as_deref(), creating, publishing, restoring).await })
         },
         #[cfg(unix)]
         Request::RestoreCachedManagedProfileGraphCheckpoint {path, kind} =>

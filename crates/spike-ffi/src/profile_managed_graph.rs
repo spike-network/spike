@@ -60,6 +60,7 @@ fn retain_preparation(preparation: Preparation) -> Result<Value> {
 pub(super) enum CheckpointKind {
     Prepared,
     Creating,
+    Publishing,
     Published,
     CacheCommit,
     Restoring,
@@ -68,6 +69,12 @@ pub(super) enum CheckpointKind {
 #[cfg(unix)]
 pub(super) async fn restore(path: &Path, kind: CheckpointKind) -> Result<Value> {
     let (plan, files, receipt, outcome, checkpoint) = match kind {
+        CheckpointKind::Publishing => {
+            let (plan, files) = Box::pin(graph::load_managed_graph_publication_checkpoint(path))
+                .await?
+                .into_parts();
+            (plan, files, None, "publishing", None)
+        }
         CheckpointKind::Restoring => {
             let (plan, files, receipt) =
                 graph::load_managed_graph_rollback_cleanup_checkpoint(path)?.into_parts();
@@ -202,9 +209,13 @@ impl Preparation {
         path: &Path,
         published: Option<&[spike_core::runtime::profile_source_edit::PublishedProfileSource]>,
         creating: bool,
+        publishing: bool,
         restoring: bool,
     ) -> Result<Value> {
-        ensure!(!(creating && restoring), "Checkpoint phase is ambiguous");
+        ensure!(
+            usize::from(creating) + usize::from(publishing) + usize::from(restoring) <= 1,
+            "Checkpoint phase is ambiguous"
+        );
         ensure!(
             restoring || self.rollback_checkpoint.is_none(),
             "Restoring graph cannot change phase"
@@ -225,6 +236,17 @@ impl Preparation {
                 .await?;
                 self.rollback_checkpoint = Some(path.to_path_buf());
             }
+        } else if publishing {
+            ensure!(
+                self.receipt.is_none(),
+                "Committed graph cannot enter publication phase"
+            );
+            let files = published
+                .ok_or_else(|| anyhow!("Publication checkpoint requires staged identities"))?;
+            Box::pin(graph::save_managed_graph_publication_checkpoint(
+                path, &self.plan, files,
+            ))
+            .await?;
         } else if creating {
             ensure!(
                 self.receipt.is_none(),
@@ -317,20 +339,30 @@ mod tests {
     }
 
     fn verify_requests(synchronized: bool) {
-        verify_checkpoint_requests(synchronized, false);
+        verify_checkpoint_requests(synchronized, false, false);
     }
 
     #[test]
     fn managed_graph_checkpoint_requests_restore_synchronized_cache_handoff() {
-        verify_checkpoint_requests(true, true);
+        verify_checkpoint_requests(true, true, false);
     }
 
     #[test]
     fn managed_graph_checkpoint_requests_restore_independent_cache_handoff() {
-        verify_checkpoint_requests(false, true);
+        verify_checkpoint_requests(false, true, false);
     }
 
-    fn verify_checkpoint_requests(synchronized: bool, checkpointed: bool) {
+    #[test]
+    fn managed_graph_publication_requests_restore_synchronized_staged_identities() {
+        verify_checkpoint_requests(true, true, true);
+    }
+
+    #[test]
+    fn managed_graph_publication_requests_restore_independent_staged_identities() {
+        verify_checkpoint_requests(false, true, true);
+    }
+
+    fn verify_checkpoint_requests(synchronized: bool, checkpointed: bool, publishing: bool) {
         let directory = std::env::temp_dir().join(format!(
             "spike-managed-graph-ffi-{}-{}-{synchronized}-{checkpointed}",
             std::process::id(),
@@ -402,10 +434,15 @@ mod tests {
             let mut published = Vec::new();
             for document in files {
                 let destination = std::path::PathBuf::from(document["path"].as_str().unwrap());
+                let output = if publishing {
+                    recovery.join(format!("staged-{round}-{}", published.len()))
+                } else {
+                    destination.clone()
+                };
                 let mut file = std::fs::OpenOptions::new()
                     .write(true)
                     .create_new(true)
-                    .open(&destination)
+                    .open(&output)
                     .unwrap();
                 file.write_all(document["source"].as_str().unwrap().as_bytes())
                     .unwrap();
@@ -413,6 +450,41 @@ mod tests {
                 let metadata = file.metadata().unwrap();
                 published
                     .push(json!({"path":destination,"identity":[metadata.dev(),metadata.ino()]}));
+                if publishing {
+                    let step =
+                        recovery.join(format!("publishing-{round}-{}.json", published.len()));
+                    let save = json!({"command":"save_cached_managed_profile_graph_checkpoint", "id":id, "path":step, "published":published, "publishing":true});
+                    for phase in ["creating", "restoring"] {
+                        let mut ambiguous = save.clone();
+                        ambiguous[phase] = json!(true);
+                        assert!(request(ambiguous).is_err());
+                        assert!(!step.exists());
+                    }
+                    request(save).unwrap();
+                    let restore = json!({"command":"restore_cached_managed_profile_graph_checkpoint", "path":step, "kind":"publishing"});
+                    assert!(request(json!({"command":"restore_cached_managed_profile_graph_checkpoint", "path":step, "kind":"creating"})).is_err());
+                    request(json!({"command":"release_cached_managed_profile_graph", "id":id}))
+                        .unwrap();
+                    let restored = request(restore.clone()).unwrap();
+                    assert_ne!(restored["id"], id);
+                    assert_eq!(restored["checkpoint_phase"], "publishing");
+                    assert_eq!(restored["published"], json!(published));
+                    id = restored["id"].as_u64().unwrap();
+                    fixture.1 = Some(id);
+                    assert!(!destination.exists());
+                    assert!(request(json!({"command":"commit_cached_managed_profile_graph", "id":id,"published":published})).is_err());
+                    std::fs::write(&destination, document["source"].as_str().unwrap()).unwrap();
+                    assert!(request(restore.clone()).is_err());
+                    std::fs::remove_file(&destination).unwrap();
+                    std::fs::hard_link(&output, &destination).unwrap();
+                    std::fs::remove_file(&output).unwrap();
+                    request(json!({"command":"release_cached_managed_profile_graph", "id":id}))
+                        .unwrap();
+                    let restored = request(restore).unwrap();
+                    assert_eq!(restored["published"], json!(published));
+                    id = restored["id"].as_u64().unwrap();
+                    fixture.1 = Some(id);
+                }
                 if checkpointed {
                     let step = recovery.join(format!("creating-{round}-{}.json", published.len()));
                     request(json!({"command":"save_cached_managed_profile_graph_checkpoint", "id":id, "path":step, "published":published, "creating":true})).unwrap();
@@ -442,6 +514,7 @@ mod tests {
             assert_eq!(request(commit_input(id)).unwrap(), committed);
             if checkpointed {
                 assert!(request(json!({"command":"save_cached_managed_profile_graph_checkpoint","id":id,"path":recovery.join("invalid-prepared.json")})).is_err());
+                assert!(request(json!({"command":"save_cached_managed_profile_graph_checkpoint","id":id,"path":recovery.join("invalid-publishing.json"),"published":published,"publishing":true})).is_err());
                 if synchronized && round == 0 {
                     // Restore the fixture's original pointer state to exercise Pending import.
                     let current = cache.join("remote-cache.json");
