@@ -527,6 +527,51 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn forced_background_geodata_refresh_respects_disabled_automatic_updates() {
+        struct Fixture(PathBuf);
+        impl Drop for Fixture {
+            fn drop(&mut self) {
+                std::fs::remove_dir_all(&self.0).unwrap();
+            }
+        }
+        let fixture = Fixture(std::env::temp_dir().join(format!(
+            "spike-geodata-manual-{:032x}",
+            rand::random::<u128>()
+        )));
+        std::fs::create_dir_all(&fixture.0).unwrap();
+        let fixtures = Path::new(env!("CARGO_MANIFEST_DIR")).join("testdata/fixtures");
+        let country = std::fs::read(fixtures.join("GeoLite2-Country-Test.mmdb")).unwrap();
+        let asn = std::fs::read(fixtures.join("GeoLite2-ASN-Test.mmdb")).unwrap();
+        std::fs::write(db_path(&fixture.0), &country).unwrap();
+        std::fs::write(asn_db_path(&fixture.0), &asn).unwrap();
+        let policy = crate::runtime::provider::remote_cache::RemoteFetchPolicy::default();
+        // A guard regression would fail on this unsupported scheme without making a network request.
+        for (country_url, asn_url) in [
+            (Some("file:///mock-country.mmdb"), None),
+            (None, Some("file:///mock-asn.mmdb")),
+        ] {
+            let cached = load_geoip(country_url, asn_url, true, &fixture.0, true, false, &policy)
+                .await
+                .unwrap();
+            assert!(cached.loaded());
+            assert!(cached.asn_database_info().is_some());
+            assert!(
+                load_geoip(country_url, asn_url, true, &fixture.0, false, true, &policy)
+                    .await
+                    .unwrap()
+                    .loaded()
+            );
+            let forced = load_geoip(country_url, asn_url, true, &fixture.0, true, true, &policy)
+                .await
+                .unwrap();
+            assert!(forced.loaded());
+            assert!(forced.asn_database_info().is_some());
+            assert_eq!(std::fs::read(db_path(&fixture.0)).unwrap(), country);
+            assert_eq!(std::fs::read(asn_db_path(&fixture.0)).unwrap(), asn);
+        }
+    }
+
+    #[tokio::test]
     async fn asn_database_download_is_used_for_lookups() {
         let fixtures = Path::new(env!("CARGO_MANIFEST_DIR")).join("testdata/fixtures");
         let root = std::env::temp_dir().join(format!(

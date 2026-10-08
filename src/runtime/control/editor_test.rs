@@ -823,6 +823,54 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn geodata_only_manual_task_reaches_refresh_and_preserves_runtime_on_failure() {
+        for (key, expected) in [
+            ("geoip-maxmind-url", "refresh geoip database"),
+            ("asn-maxmind-url", "refresh ASN database"),
+        ] {
+            for disabled in [false, true] {
+                let fixture = Fixture::new();
+                let source = format!(
+                    "[General]\nmixed-port=0\n{key}=file:///mock.mmdb\ndisable-geoip-db-auto-update={disabled}\n[Rule]\nFINAL,DIRECT\n"
+                );
+                std::fs::write(&fixture.active, &source).unwrap();
+                let plane = Arc::new(fixture.plane().await);
+                let baseline = plane.current();
+                let stores = plane.current_stores();
+                assert!(plane.list_providers().providers.is_empty());
+                if disabled {
+                    assert!(plane.start_embedded_provider_refresh_task(None).is_err());
+                    assert!(Arc::ptr_eq(&plane.current(), &baseline));
+                    assert!(Arc::ptr_eq(&plane.current_stores(), &stores));
+                    assert_eq!(std::fs::read_to_string(&fixture.active).unwrap(), source);
+                    continue;
+                }
+                let started = plane.start_embedded_provider_refresh_task(None).unwrap();
+                let task = tokio::time::timeout(std::time::Duration::from_secs(2), async {
+                    loop {
+                        let task = plane.provider_refresh_task(started.id).unwrap();
+                        if task.status != crate::runtime::ControlProviderRefreshTaskStatus::Running
+                        {
+                            break task;
+                        }
+                        tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+                    }
+                })
+                .await
+                .unwrap();
+                assert_eq!(
+                    task.status,
+                    crate::runtime::ControlProviderRefreshTaskStatus::Failed
+                );
+                assert!(task.error.unwrap().contains(expected));
+                assert!(Arc::ptr_eq(&plane.current(), &baseline));
+                assert!(Arc::ptr_eq(&plane.current_stores(), &stores));
+                assert_eq!(std::fs::read_to_string(&fixture.active).unwrap(), source);
+            }
+        }
+    }
+
+    #[tokio::test]
     async fn refresh_rejects_unknown_rule_target_without_replacing_runtime() {
         let fixture = Fixture::new();
         let text = "[General]\nmixed-port=0\n[Rule]\n#!include Rules.conf\n";

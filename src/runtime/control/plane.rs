@@ -2215,7 +2215,7 @@ impl ControlPlane {
                     });
                 }
                 result.map_err(ProviderRefreshRequestError::Failed)
-            } else if commit_partial_batch {
+            } else if commit_partial_batch && !inventory.is_empty() {
                 self.refresh_external_providers_concurrently(&inventory, progress)
                     .await
                     .map_err(ProviderRefreshRequestError::Failed)
