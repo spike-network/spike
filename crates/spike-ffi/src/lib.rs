@@ -395,6 +395,10 @@ enum RuntimeRequest {
     Reload {
         expected_profile: Option<PathBuf>,
     },
+    UpdateGeodata {
+        database: spike_core::runtime::ControlGeodataDatabase,
+        expected_profile: Option<PathBuf>,
+    },
     SwitchProfile {
         name: String,
         expected_profile: Option<PathBuf>,
@@ -881,6 +885,15 @@ impl SpikeRuntime {
                         .await?,
                 )
                 .context("serialize reload result"),
+                RuntimeRequest::UpdateGeodata {
+                    database,
+                    expected_profile,
+                } => serde_json::to_value(
+                    plane
+                        .update_geodata_if_profile_matches(database, expected_profile.as_deref())
+                        .await?,
+                )
+                .context("serialize geodata update result"),
                 RuntimeRequest::SwitchProfile {
                     name,
                     expected_profile,
@@ -1531,6 +1544,36 @@ mod tests {
     use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
     static NEXT_TEST_ROOT_ID: AtomicU64 = AtomicU64::new(0);
+
+    #[test]
+    fn geodata_update_command_decodes_database_and_profile_binding() {
+        for (name, target) in [
+            (
+                "country",
+                spike_core::runtime::ControlGeodataDatabase::Country,
+            ),
+            ("asn", spike_core::runtime::ControlGeodataDatabase::Asn),
+        ] {
+            let request: RuntimeRequest = serde_json::from_value(json!({
+                "command": "update_geodata", "database": name, "expected_profile": "/mock/Active.conf"
+            })).unwrap();
+            let RuntimeRequest::UpdateGeodata {
+                database,
+                expected_profile,
+            } = request
+            else {
+                panic!("wrong geodata command");
+            };
+            assert_eq!(database, target);
+            assert_eq!(expected_profile, Some(PathBuf::from("/mock/Active.conf")));
+        }
+        for value in [
+            json!({ "command": "update_geodata" }),
+            json!({ "command": "update_geodata", "database": "all" }),
+        ] {
+            assert!(serde_json::from_value::<RuntimeRequest>(value).is_err());
+        }
+    }
 
     #[cfg(unix)]
     fn editor_save_requests(owner: &str) -> Vec<Value> {

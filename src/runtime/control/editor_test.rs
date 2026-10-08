@@ -902,6 +902,40 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn geodata_manual_update_rejects_a_stale_profile_before_download() {
+        let fixture = Fixture::new();
+        std::fs::write(
+            &fixture.active,
+            "[General]\nmixed-port=0\ngeoip-maxmind-url=file:///mock.mmdb\n[Rule]\nFINAL,DIRECT\n",
+        )
+        .unwrap();
+        let plane = fixture.plane().await;
+        let baseline = plane.current();
+        let stale = fixture.root.join("Other.conf");
+        for database in [
+            crate::runtime::ControlGeodataDatabase::Country,
+            crate::runtime::ControlGeodataDatabase::Asn,
+        ] {
+            let error = plane
+                .update_geodata_if_profile_matches(database, Some(&stale))
+                .await
+                .unwrap_err();
+            assert!(error.to_string().contains("Active configuration changed"));
+            assert!(!format!("{error:#}").contains("update selected geodata database"));
+            assert!(Arc::ptr_eq(&plane.current(), &baseline));
+        }
+        let error = plane
+            .update_geodata_if_profile_matches(
+                crate::runtime::ControlGeodataDatabase::Country,
+                Some(&fixture.active),
+            )
+            .await
+            .unwrap_err();
+        assert!(format!("{error:#}").contains("update selected geodata database"));
+        assert!(Arc::ptr_eq(&plane.current(), &baseline));
+    }
+
+    #[tokio::test]
     async fn geodata_manual_update_rejects_missing_source_and_busy_refresh() {
         let fixture = Fixture::new();
         let plane = fixture.plane().await;

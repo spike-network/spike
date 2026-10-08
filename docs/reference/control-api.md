@@ -67,6 +67,12 @@ does not replace the old cache; a later reload failure leaves the old runtime
 active but may leave the newly downloaded cache on disk. This is not a joint
 cache/runtime rollback transaction. Inspect `/status` after success for metadata.
 
+The embedded FFI `update_geodata` command uses the same Core operation and
+accepts `database` plus `expected_profile`. As with guarded reload, Core checks
+the expected active path while holding the reload lock, before selecting a
+source or downloading. A stale binding fails instead of updating the newly
+selected configuration. The Mac request model requires this path field.
+
 ## Runtime profile switching
 
 Named profile switching builds against an explicit candidate path. The selected

@@ -2500,11 +2500,23 @@ impl ControlPlane {
         &self,
         database: crate::runtime::ControlGeodataDatabase,
     ) -> Result<crate::runtime::ControlReload> {
+        self.update_geodata_if_profile_matches(database, None).await
+    }
+
+    pub async fn update_geodata_if_profile_matches(
+        &self,
+        database: crate::runtime::ControlGeodataDatabase,
+        expected: Option<&Path>,
+    ) -> Result<crate::runtime::ControlReload> {
         let _refresh_guard = self
             .provider_refresh_lock
             .try_lock()
             .context("resource refresh is already running")?;
         let _reload_guard = self.reload_lock.lock().await;
+        ensure!(
+            expected.is_none_or(|path| self.active_profile_path() == path),
+            "Active configuration changed; retry the operation"
+        );
         let current = self.current();
         let source = match database {
             crate::runtime::ControlGeodataDatabase::Country => {
