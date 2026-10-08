@@ -1033,6 +1033,59 @@ mod seed_tests {
 
     #[cfg(unix)]
     #[tokio::test]
+    async fn single_file_managed_graph_preserves_root_and_roundtrips_checkpoint() {
+        for synchronized in [false, true] {
+            let fixture = Fixture::new();
+            let original = "#!MANAGED-CONFIG https://profiles.example.test/managed\r\n[General]\r\nloglevel = info\r\n[Proxy]\r\nOne = direct\r\n[Rule]\r\nFINAL,One\r\n";
+            std::fs::write(&fixture.original, original).unwrap();
+            let plan = fixture.plan(synchronized).await;
+            assert!(plan.creations().is_empty());
+            assert!(plan.seed_documents().is_empty());
+            assert_eq!(plan.seed.graph.root.original, original);
+            assert_eq!(plan.seed.graph.root.source, original);
+            let checkpoint = checkpoint_directory(&fixture).join("prepared.json");
+            super::super::save_prepared_managed_graph_checkpoint(&checkpoint, &plan)
+                .await
+                .unwrap();
+            let restored = super::super::load_prepared_managed_graph_checkpoint(&checkpoint)
+                .await
+                .unwrap();
+            let files = fixture.create(&restored);
+            let receipt = commit_cached_managed_profile_graph(&restored, &files)
+                .await
+                .unwrap();
+            assert_eq!(files.len(), 1);
+            assert_eq!(
+                std::fs::read_to_string(&fixture.original).unwrap(),
+                original
+            );
+            for file in files {
+                std::fs::remove_file(file.path).unwrap();
+            }
+            verify_cached_managed_profile_graph_cache_handoff(
+                &restored,
+                &receipt,
+                super::super::super::profile_source_edit::ProfileSourceEditPhase::Restored(&[]),
+            )
+            .await
+            .unwrap();
+            assert!(
+                prepare_cached_profile_sections_graph_kind(
+                    &fixture.original,
+                    &fixture.cache,
+                    None,
+                    &[],
+                    None,
+                    false
+                )
+                .await
+                .is_err()
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
     async fn rollback_checkpoint_reloads_after_each_removal_before_and_after_cache_commit() {
         use super::super::super::profile_source_edit::ProfileSourceEditPhase;
         use super::super::{

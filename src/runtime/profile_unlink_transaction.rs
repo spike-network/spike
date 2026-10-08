@@ -216,7 +216,7 @@ async fn prepare_cached_profile_sections_graph_kind(
     managed_conversion: bool,
 ) -> Result<CachedProfileSectionGraphPreparation> {
     ensure!(
-        !sections.is_empty()
+        (managed_conversion || !sections.is_empty())
             && sections.len() <= 128
             && sections.iter().collect::<BTreeSet<_>>().len() == sections.len(),
         "Section graph requires unique bounded sections"
@@ -317,7 +317,27 @@ async fn prepare_cached_profile_sections_graph_kind(
             None => graph,
         });
     }
-    let graph = composed.ok_or_else(|| anyhow!("Section graph selection is empty"))?;
+    let graph = if let Some(graph) = composed {
+        graph
+    } else {
+        ensure!(
+            managed_conversion
+                && !physical
+                    .sections
+                    .iter()
+                    .flat_map(|section| &section.entries)
+                    .any(|entry| matches!(entry, profile::Entry::Include { .. })),
+            "Section graph selection is empty"
+        );
+        profile::LinkedSectionGraphPlan {
+            root: profile::PolicyFileEdit {
+                path: cached.root.clone(),
+                original: root_source.clone(),
+                source: root_source.clone(),
+            },
+            new_documents: Vec::new(),
+        }
+    };
     ensure!(
         graph
             .new_documents
