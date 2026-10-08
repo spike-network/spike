@@ -1144,8 +1144,8 @@ changed local/remote originals, unrelated included sections, stale bindings,
 managed in-place roots, occupied destinations and cache-generation replacement.
 Filesystem and offline-cache regressions exercise these checks without network
 listeners, writes by the planner or identity copying. This is an original-source
-binding only; module-overlay/candidate validation,
-creation/publication receipts and native save integration remain separate work.
+binding only; candidate validation is a separate operation described below.
+Creation/publication receipts and native save integration remain separate work.
 
 The bound graph's `plan_node_draft` joins an authoritative cached node source view
 to the prepared original section and new section name. It checks the node/source
@@ -1156,4 +1156,15 @@ tunnel files are not field-edit targets. Source guards are rechecked afterward.
 A separate-node-file regression expands the joint in-memory result and verifies
 old/new MTU values and node references, stale binding/reference/source rejection,
 and rejection of field edits directed at the original tunnel file. This remains
-planning, not module-overlay validation, file creation or authorized save.
+planning, not file creation or authorized save.
+
+The bound graph's `validate_node_draft` expands existing and generated documents
+in memory, applies the original module layers and copied WireGuard module layers,
+and rejects new declaration errors before rechecking the source binding. Copied
+modules are independent `.sgmodule` sources: resolved arguments are expanded,
+while conditions and APPEND/INSERT operations remain declarations interpreted by
+the existing module merger. The generated enable list is part of the root draft;
+no files are created. Modules whose selected tunnel requires an include graph
+still fail explicitly rather than losing those declarations. Tailscale module
+sections remain unsupported. Candidate validation is not a publication receipt,
+identity authorization, runtime activation or native save integration.

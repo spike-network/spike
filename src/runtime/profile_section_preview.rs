@@ -1110,11 +1110,11 @@ fn read_only_named_tunnel_projections(
     Ok(projections)
 }
 
-struct CachedEditorModules {
+pub(super) struct CachedEditorModules {
     parsed: Profile,
     instance_arguments: crate::profile::ModuleInstanceArguments,
     source_arguments: crate::profile::ModuleSourceArguments,
-    sources: Vec<crate::profile::ModuleResolvedDeclaration>,
+    pub(super) sources: Vec<crate::profile::ModuleResolvedDeclaration>,
 }
 
 fn prepare_cached_editor_modules(
@@ -1122,7 +1122,16 @@ fn prepare_cached_editor_modules(
     installed_dir: Option<&Path>,
 ) -> Result<CachedEditorModules> {
     let options = ParseOptions::default();
-    let mut parsed = crate::profile::parse_file(root, &options)?;
+    let parsed = crate::profile::parse_file(root, &options)?;
+    prepare_bound_editor_modules(parsed, root, installed_dir)
+}
+
+pub(super) fn prepare_bound_editor_modules(
+    mut parsed: Profile,
+    root: &Path,
+    installed_dir: Option<&Path>,
+) -> Result<CachedEditorModules> {
+    let options = ParseOptions::default();
     let mut instance_arguments = Default::default();
     let mut source_arguments = Default::default();
     if let Some(dir) = installed_dir {
