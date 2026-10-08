@@ -826,10 +826,7 @@ mod tests {
         assert!(plan.enabled());
         assert!(plan.geoip_provider);
         assert_eq!(plan.next_refresh_after, Some(Duration::ZERO));
-        assert_eq!(
-            plan.interval,
-            Some(crate::runtime::geoip::GEOIP_REFRESH_INTERVAL)
-        );
+        assert_eq!(plan.interval, Some(Duration::from_secs(7 * 24 * 60 * 60)));
     }
 
     #[test]
@@ -860,5 +857,6 @@ mod tests {
         assert!(plan.enabled());
         assert!(plan.geoip_provider);
         assert_eq!(plan.next_refresh_after, Some(Duration::ZERO));
+        assert_eq!(plan.interval, Some(Duration::from_secs(7 * 24 * 60 * 60)));
     }
 }

@@ -13,7 +13,7 @@ use std::sync::Arc;
 use tracing::{info, warn};
 
 pub(crate) const GEOIP_REFRESH_INTERVAL: std::time::Duration =
-    std::time::Duration::from_secs(24 * 60 * 60);
+    std::time::Duration::from_secs(7 * 24 * 60 * 60);
 const MAX_GEOIP_SIZE: usize = 100 * 1024 * 1024;
 
 pub(crate) fn database_status(
@@ -462,6 +462,32 @@ pub(crate) fn cache_refresh_after(
 mod tests {
     use super::*;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    #[test]
+    fn automatic_database_refresh_uses_weekly_cache_age() {
+        let day = std::time::Duration::from_secs(24 * 60 * 60);
+        let path = std::env::temp_dir().join(format!(
+            "spike-geodata-weekly-{:032x}.mmdb",
+            rand::random::<u128>()
+        ));
+        let file = std::fs::File::create(&path).unwrap();
+        let now = std::time::SystemTime::now();
+        let remaining: Vec<_> = [2, 7, 8]
+            .into_iter()
+            .map(|days| {
+                file.set_modified(now - day * days).unwrap();
+                cache_refresh_after(&path, GEOIP_REFRESH_INTERVAL)
+            })
+            .collect();
+        drop(file);
+        std::fs::remove_file(path).unwrap();
+
+        assert_eq!(GEOIP_REFRESH_INTERVAL, day * 7);
+        assert!(remaining[0] > day * 4);
+        assert!(remaining[0] <= day * 5);
+        assert_eq!(remaining[1], std::time::Duration::ZERO);
+        assert_eq!(remaining[2], std::time::Duration::ZERO);
+    }
 
     #[test]
     fn database_status_keeps_build_and_cache_times_distinct_without_writes() {

@@ -44,6 +44,10 @@ without the versioned store do not create lock files or opt into reclamation.
 `update_source_configured`, `database_type`, `database_build_unix`, and
 `cache_modified_unix`. Older responses omit `geodata`; clients must allow this.
 
+Country and ASN automatic refresh use a seven-day cache-age interval. A missing
+cache or unloaded reader is scheduled immediately; disabling automatic updates
+still prevents background attempts. Manual updates do not wait for this interval.
+
 Database type and build time come from the loaded reader. Cache modification
 time comes from the current configured cache file (including environment path
 overrides), not necessarily the bytes retained by that reader. Missing files,
