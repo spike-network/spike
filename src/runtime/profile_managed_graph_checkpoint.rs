@@ -68,7 +68,7 @@ pub async fn save_managed_graph_rollback_checkpoint(
     files: &[PublishedProfileSource],
     cache_receipt: Option<&ManagedLinkedCacheReceipt>,
 ) -> Result<()> {
-    verify_cached_managed_profile_graph_rollback(plan, files, cache_receipt).await?;
+    super::managed_graph_copy::verify_rollback_files(plan, files)?;
     write_record(
         path,
         &RollbackRecordRef {
@@ -98,6 +98,21 @@ pub async fn load_managed_graph_rollback_checkpoint(
         record.cache_receipt.as_ref(),
     )
     .await?;
+    Ok(record)
+}
+
+/// Import a recorded cleanup intent without asserting that its old inputs are still current.
+#[doc(hidden)]
+pub fn load_managed_graph_rollback_cleanup_checkpoint(
+    path: &Path,
+) -> Result<ManagedGraphRollbackCheckpoint> {
+    let record: ManagedGraphRollbackCheckpoint = read_record(path)?;
+    ensure!(
+        record.version == VERSION,
+        "Checkpoint version is unsupported"
+    );
+    let RollbackPhase::Restoring = record.phase;
+    super::managed_graph_copy::verify_rollback_files(&record.plan, &record.files)?;
     Ok(record)
 }
 

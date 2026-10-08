@@ -204,6 +204,10 @@ enum Request {
         published: Option<Vec<spike_core::runtime::profile_source_edit::PublishedProfileSource>>,
         restored: Option<Vec<spike_core::runtime::profile_source_edit::PublishedProfileSource>>,
     },
+    #[cfg(unix)]
+    VerifyCachedManagedProfileGraphRollback {
+        id: u64,
+    },
     ReleaseCachedManagedProfileGraph {
         id: u64,
     },
@@ -2557,6 +2561,11 @@ pub(super) fn request(source: &str) -> Result<Value> {
         #[cfg(unix)]
         Request::RestoreCachedManagedProfileGraphCheckpoint {path, kind} =>
             cached_editor_request(move || async move { managed_graph::restore(&path, kind).await }),
+        #[cfg(unix)]
+        Request::VerifyCachedManagedProfileGraphRollback { id } => {
+            let prepared = managed_graph::get(id)?;
+            cached_editor_request(move || async move { prepared.lock().await.verify_rollback_complete() })
+        }
         Request::VerifyCachedManagedProfileGraph { id, published, restored } => {
             ensure!(published.is_none() || restored.is_none(), "Managed graph phase is ambiguous");
             let prepared = managed_graph::get(id)?;

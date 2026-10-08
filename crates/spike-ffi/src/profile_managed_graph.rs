@@ -70,9 +70,7 @@ pub(super) async fn restore(path: &Path, kind: CheckpointKind) -> Result<Value> 
     let (plan, files, receipt, outcome, checkpoint) = match kind {
         CheckpointKind::Restoring => {
             let (plan, files, receipt) =
-                Box::pin(graph::load_managed_graph_rollback_checkpoint(path))
-                    .await?
-                    .into_parts();
+                graph::load_managed_graph_rollback_cleanup_checkpoint(path)?.into_parts();
             (plan, files, receipt, "restoring", None)
         }
         CheckpointKind::Creating => {
@@ -214,7 +212,7 @@ impl Preparation {
         if restoring {
             if let Some(existing) = &self.rollback_checkpoint {
                 ensure!(existing == path, "Rollback checkpoint path changed");
-                Box::pin(graph::load_managed_graph_rollback_checkpoint(path)).await?;
+                graph::load_managed_graph_rollback_cleanup_checkpoint(path)?;
             } else {
                 let files =
                     published.ok_or_else(|| anyhow!("Rollback requires recorded identities"))?;
@@ -274,6 +272,16 @@ impl Preparation {
             graph::verify_cached_managed_profile_graph_phase(&self.plan, phase).await?;
             Ok(json!({"valid": true}))
         }
+    }
+
+    #[cfg(unix)]
+    pub(super) fn verify_rollback_complete(&self) -> Result<Value> {
+        ensure!(
+            self.rollback_checkpoint.is_some(),
+            "Graph has no recorded rollback intent"
+        );
+        graph::verify_cached_managed_profile_graph_rollback_complete(&self.plan)?;
+        Ok(json!({"valid": true}))
     }
 }
 
@@ -479,6 +487,12 @@ mod tests {
                 assert!(!rollback_path.exists());
                 request(save.clone()).unwrap();
                 request(save).unwrap();
+                assert!(
+                    request(
+                        json!({"command":"verify_cached_managed_profile_graph_rollback","id":id})
+                    )
+                    .is_err()
+                );
                 assert!(request(commit_input(id)).is_err());
                 assert!(request(json!({"command":"save_cached_managed_profile_graph_checkpoint","id":id,"path":recovery.join("other-restoring.json"),"published":published,"restoring":true})).is_err());
             }
@@ -495,6 +509,15 @@ mod tests {
                     assert!(request(commit_input(id)).is_err());
                     request(json!({"command":"save_cached_managed_profile_graph_checkpoint","id":id,"path":rollback_path,"published":[],"restoring":true})).unwrap();
                 }
+            }
+            if checkpointed {
+                assert_eq!(
+                    request(
+                        json!({"command":"verify_cached_managed_profile_graph_rollback","id":id})
+                    )
+                    .unwrap(),
+                    json!({"valid":true})
+                );
             }
             assert_eq!(
                 request(

@@ -748,7 +748,7 @@ pub async fn verify_cached_managed_profile_graph_rollback(
 }
 
 #[cfg(unix)]
-fn verify_rollback_files(
+pub(super) fn verify_rollback_files(
     plan: &CachedManagedProfileGraphPreparation,
     recorded: &[super::super::profile_source_edit::PublishedProfileSource],
 ) -> Result<()> {
@@ -780,6 +780,18 @@ fn verify_rollback_files(
         }
     }
     verify_creation_subset(plan, &remaining)
+}
+
+/// Physical cleanup only: absence does not certify the original namespace or cache binding.
+#[cfg(unix)]
+#[doc(hidden)]
+pub fn verify_cached_managed_profile_graph_rollback_complete(
+    plan: &CachedManagedProfileGraphPreparation,
+) -> Result<()> {
+    verify_created(
+        plan,
+        &super::super::profile_source_edit::ProfileSourceEditPhase::Restored(&[]),
+    )
 }
 
 fn verify_original_sources(plan: &CachedManagedProfileGraphPreparation) -> Result<()> {
@@ -1159,6 +1171,53 @@ mod seed_tests {
             plan.source()
         );
         assert!(files[0].path.exists());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn recorded_cleanup_does_not_certify_changed_original_bindings() {
+        use super::super::{
+            load_managed_graph_rollback_checkpoint, load_managed_graph_rollback_cleanup_checkpoint,
+            save_managed_graph_rollback_checkpoint,
+        };
+        for committed in [false, true] {
+            let fixture = Fixture::new();
+            fixture.add_independent_general();
+            let plan = fixture.plan(true).await;
+            let files = fixture.create(&plan);
+            let receipt = if committed {
+                Some(
+                    commit_cached_managed_profile_graph(&plan, &files)
+                        .await
+                        .unwrap(),
+                )
+            } else {
+                None
+            };
+            let changed = "[Rule]\nFINAL,REJECT\n";
+            std::fs::write(&fixture.original, changed).unwrap();
+            let path = checkpoint_directory(&fixture).join("restoring.json");
+            save_managed_graph_rollback_checkpoint(&path, &plan, &files, receipt.as_ref())
+                .await
+                .unwrap();
+            assert!(load_managed_graph_rollback_checkpoint(&path).await.is_err());
+            let (restored, _, _) = load_managed_graph_rollback_cleanup_checkpoint(&path)
+                .unwrap()
+                .into_parts();
+            assert!(verify_cached_managed_profile_graph_rollback_complete(&restored).is_err());
+            for file in files {
+                std::fs::remove_file(file.path).unwrap();
+            }
+            verify_cached_managed_profile_graph_rollback_complete(&restored).unwrap();
+            assert_eq!(std::fs::read_to_string(&fixture.original).unwrap(), changed);
+            assert!(
+                verify_cached_managed_profile_graph(&restored)
+                    .await
+                    .is_err()
+            );
+            std::fs::write(restored.target(), restored.source()).unwrap();
+            assert!(load_managed_graph_rollback_cleanup_checkpoint(&path).is_err());
+        }
     }
 
     #[cfg(unix)]
