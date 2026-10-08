@@ -15,6 +15,13 @@ pub use managed_cache::{
     ManagedLinkedCacheReceipt, PreparedManagedLinkedCache, prepare_cached_managed_linked_cache,
 };
 
+#[path = "profile_graph_copy.rs"]
+mod graph_copy;
+pub use graph_copy::{
+    CachedProfileGraphCopyPreparation, prepare_cached_profile_graph_copy,
+    verify_cached_profile_graph_copy,
+};
+
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct CachedProfileUnlinkPlan {
@@ -581,7 +588,17 @@ async fn check_section_graph_candidate(
     graph: &profile::LinkedSectionGraphPlan,
     installed_dir: Option<&Path>,
 ) -> Result<SectionGraphPreview> {
-    let root = &graph.root.path;
+    check_section_graph_candidate_at(cached, sources, graph, installed_dir, &graph.root.path).await
+}
+
+async fn check_section_graph_candidate_at(
+    cached: &preview::CachedSources,
+    sources: &[PolicyFileEdit],
+    graph: &profile::LinkedSectionGraphPlan,
+    installed_dir: Option<&Path>,
+    root: &Path,
+) -> Result<SectionGraphPreview> {
+    let origin_root = &graph.root.path;
     let mut local = HashMap::new();
     let mut remote = HashMap::new();
     for document in sources {
@@ -595,7 +612,7 @@ async fn check_section_graph_candidate(
                 },
             );
         } else {
-            let source = if document.path == *root {
+            let source = if document.path == root && root == origin_root {
                 &graph.root.source
             } else {
                 &document.original
@@ -607,6 +624,14 @@ async fn check_section_graph_candidate(
             );
         }
     }
+    if root != origin_root {
+        ensure!(
+            local
+                .insert(root.into(), graph.root.source.clone())
+                .is_none(),
+            "Section graph copy root conflicts with an original source"
+        );
+    }
     for document in &graph.new_documents {
         ensure!(
             local
@@ -617,7 +642,7 @@ async fn check_section_graph_candidate(
     }
     let parsed = profile::parse_planned_profile(root, &ParseOptions::default(), local, remote)
         .map_err(|_| anyhow!("Section graph candidate is invalid"))?;
-    let original = parse_snapshot(root, sources, &graph.root.original, false)?;
+    let original = parse_snapshot(origin_root, sources, &graph.root.original, false)?;
     ensure!(
         include_conditions_digest(&parsed)? == include_conditions_digest(&original)?,
         "Section graph include conditions changed"
@@ -632,11 +657,35 @@ async fn check_section_graph_candidate(
     .map_err(|_| anyhow!("Section graph module namespace is unavailable"))?;
     let mut diagnostic_candidate = candidate.clone();
     restore_section_graph_diagnostic_origins(&mut diagnostic_candidate, sources, graph)?;
+    if root != origin_root {
+        for block in &mut diagnostic_candidate.sections {
+            if block.file.as_deref() == Some(root) {
+                block.file = Some(origin_root.clone());
+            }
+            for entry in &mut block.entries {
+                let file = match entry {
+                    profile::Entry::Named { file, .. }
+                    | profile::Entry::List { file, .. }
+                    | profile::Entry::KeyValue { file, .. }
+                    | profile::Entry::Include { file, .. }
+                    | profile::Entry::Comment { file, .. } => file,
+                };
+                if file.as_deref() == Some(root) {
+                    *file = Some(origin_root.clone());
+                }
+            }
+        }
+    }
     check_document_errors(&cached.loaded.profile, &diagnostic_candidate)?;
     let mut options = preview::resource_expand_options(cached, installed_dir, &[]).await?;
     options.retain_local_texts = true;
     let mut resources = BTreeSet::new();
-    let rules = rule_digest(&cached.loaded.profile, root, &mut options, &mut resources)?;
+    let rules = rule_digest(
+        &cached.loaded.profile,
+        origin_root,
+        &mut options,
+        &mut resources,
+    )?;
     options.local_texts_only = true;
     ensure!(
         rules == rule_digest(&candidate, root, &mut options, &mut resources)?,
@@ -644,7 +693,7 @@ async fn check_section_graph_candidate(
     );
     let mut paths: BTreeSet<_> = preview::input_fingerprints(
         &cached.loaded.profile,
-        root,
+        origin_root,
         &cached.lease.root,
         installed_dir,
     )?
@@ -655,7 +704,7 @@ async fn check_section_graph_candidate(
     if let Some(directory) = installed_dir {
         paths.insert(directory.join("index.json"));
     }
-    paths.remove(root);
+    paths.remove(origin_root);
     Ok(SectionGraphPreview {
         original_digest: profile_digest(&cached.loaded.profile)?,
         original_conditions: include_conditions_digest(&cached.loaded.profile)?,
@@ -1950,6 +1999,151 @@ mod tests {
         fn drop(&mut self) {
             let _ = std::fs::remove_dir_all(&self.root);
         }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn independent_graph_copy_binds_new_root_without_replacing_original() {
+        use super::super::profile_source_edit::{ProfileSourceEditPhase, PublishedProfileSource};
+        use std::io::Write;
+        let fixture = Fixture::new();
+        let original = "[General]\r\n#!include Original.conf #!MACOS-ONLY\r\n[Proxy]\r\n#!include Original.conf\r\n[Rule]\r\n#!include Original.conf //!REQUIREMENT CORE_VERSION<0\r\n";
+        let upstream = "[General]\r\nloglevel = info\r\n[Proxy]\r\nOne = direct\r\n[Rule]\r\nRULE-SET,sub/routes.rules,One\r\nFINAL,One\r\n";
+        std::fs::create_dir(fixture.root.join("sub")).unwrap();
+        let resource = fixture.root.join("sub/routes.rules");
+        let resource_source = "DOMAIN,route.example.test\n";
+        std::fs::write(&resource, resource_source).unwrap();
+        std::fs::write(&fixture.path, original).unwrap();
+        std::fs::write(&fixture.upstream, upstream).unwrap();
+        let target = fixture.root.join("Independent.conf");
+        let prepared =
+            prepare_cached_profile_graph_copy(&fixture.path, &target, &fixture.cache, None, None)
+                .await
+                .unwrap();
+        assert_eq!(prepared.target(), target);
+        assert!(!target.exists());
+        assert!(
+            prepared
+                .creations()
+                .iter()
+                .all(|document| !document.path.exists())
+        );
+        let mut receipts = Vec::new();
+        for (path, source) in prepared
+            .creations()
+            .iter()
+            .map(|document| (document.path.as_path(), document.source.as_str()))
+            .chain(std::iter::once((prepared.target(), prepared.source())))
+        {
+            let mut file = std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(path)
+                .unwrap();
+            file.write_all(source.as_bytes()).unwrap();
+            receipts.push(PublishedProfileSource {
+                path: path.into(),
+                identity: super::super::profile_file_management::file_identity(
+                    &file.metadata().unwrap(),
+                )
+                .unwrap(),
+            });
+        }
+        assert!(
+            verify_cached_profile_graph_copy(
+                &prepared,
+                ProfileSourceEditPhase::Published(&receipts[..receipts.len() - 1])
+            )
+            .await
+            .is_err()
+        );
+        let binding = verify_cached_profile_graph_copy(
+            &prepared,
+            ProfileSourceEditPhase::Published(&receipts),
+        )
+        .await
+        .unwrap();
+        assert!(!binding.is_empty());
+        std::fs::write(&resource, "DOMAIN,changed.example.test\n").unwrap();
+        assert!(
+            verify_cached_profile_graph_copy(
+                &prepared,
+                ProfileSourceEditPhase::Published(&receipts)
+            )
+            .await
+            .is_err()
+        );
+        std::fs::write(&resource, resource_source).unwrap();
+        verify_cached_profile_graph_copy(&prepared, ProfileSourceEditPhase::Published(&receipts))
+            .await
+            .unwrap();
+        assert_eq!(std::fs::read_to_string(&fixture.path).unwrap(), original);
+        assert_eq!(
+            std::fs::read_to_string(&fixture.upstream).unwrap(),
+            upstream
+        );
+        std::fs::write(
+            &fixture.upstream,
+            upstream.replace("One = direct", "One = reject"),
+        )
+        .unwrap();
+        let parsed = profile::parse_file(&target, &ParseOptions::default()).unwrap();
+        let proxy = parsed
+            .sections
+            .iter()
+            .find(|section| section.name == "Proxy")
+            .unwrap();
+        assert!(
+            matches!(&proxy.entries[0], profile::Entry::Named { body, .. } if body == "direct")
+        );
+        assert!(
+            verify_cached_profile_graph_copy(
+                &prepared,
+                ProfileSourceEditPhase::Published(&receipts)
+            )
+            .await
+            .is_err()
+        );
+        std::fs::write(&fixture.upstream, upstream).unwrap();
+        verify_cached_profile_graph_copy(&prepared, ProfileSourceEditPhase::Published(&receipts))
+            .await
+            .unwrap();
+        let owned = fixture.root.join("OwnedCopy.conf");
+        std::fs::rename(&target, &owned).unwrap();
+        std::fs::write(&target, prepared.source()).unwrap();
+        assert!(
+            verify_cached_profile_graph_copy(
+                &prepared,
+                ProfileSourceEditPhase::Published(&receipts)
+            )
+            .await
+            .is_err()
+        );
+        std::fs::remove_file(&target).unwrap();
+        std::fs::rename(owned, &target).unwrap();
+        assert!(
+            verify_cached_profile_graph_copy(&prepared, ProfileSourceEditPhase::Restored(&[]))
+                .await
+                .is_err()
+        );
+        for receipt in &receipts {
+            std::fs::remove_file(&receipt.path).unwrap();
+        }
+        verify_cached_profile_graph_copy(&prepared, ProfileSourceEditPhase::Restored(&[]))
+            .await
+            .unwrap();
+        assert_eq!(std::fs::read_to_string(&fixture.path).unwrap(), original);
+        assert_eq!(
+            std::fs::read_to_string(&fixture.upstream).unwrap(),
+            upstream
+        );
+        std::fs::write(&target, "keep").unwrap();
+        assert!(
+            prepare_cached_profile_graph_copy(&fixture.path, &target, &fixture.cache, None, None)
+                .await
+                .is_err()
+        );
+        assert_eq!(std::fs::read_to_string(&target).unwrap(), "keep");
     }
 
     #[cfg(unix)]
