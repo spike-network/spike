@@ -437,6 +437,16 @@ char *spike_tun_prepare(const char *config_json);
  * It preserves conditional include graphs without evaluating conditions.
  * Core retains the private preparation (at most 8); the host must call
  * release_cached_profile_section_graph {id} after success, failure or cancellation.
+ * Independent copies use prepare_cached_profile_graph_copy
+ * {path,target,cache_dir,installed_dir?,expected_binding?}, returning
+ * {id,document:{path,source},creations:[{path,source}]} without writing files.
+ * Core retains at most 8 private copy preparations. The host creates children
+ * before the new root, then verifies every creation identity with
+ * verify_cached_profile_graph_copy {id,published?,restored?}.
+ * Omit both for original verification; restored=[] requires all creations absent.
+ * Results are {valid,binding}; published uses the new root binding.
+ * release_cached_profile_graph_copy {id} releases without deleting files.
+ * Copies do not replace the original or support runtime/cache handoff.
  * verify_cached_profile_section_graph {id,published?,restored?,cache_handoff?}
  * checks original sources when no identities are supplied; otherwise supply
  * [{path,identity:[dev,ino]}] for all changed files (published) or the restored

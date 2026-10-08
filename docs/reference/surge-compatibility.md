@@ -556,9 +556,9 @@ Core 的 `prepare_cached_profile_section_graph` 从现有缓存绑定取得原�
 
 隐藏 Rust 接口 `prepare_cached_profile_sections_graph` 联合准备多个不同 section 的来源图，单段入口复用它。各段使用同一完整原命名空间，副本路径按 section 分开，即使共享上游也不混入其他段；复用单段条件保留和 Rule / Host / Ruleset 资源迁移，再校验整个候选的声明、条件和规则资源。来源文本层 `merge_linked_section_graphs` 只合并同一原根的物理行改动，冲突行、重复副本路径及总大小超限拒绝；运行准备逐段合成，不累积所有根正文副本。现有发布、缓存交接和恢复校验可复用联合准备对象，仍要求全部新副本的完整身份与恢复时全部副本不存在。该流程不写文件、不求值条件，不改变托管及受保护根目录边界；目前仍是原根文件的候选替换，不是创建新配置文件的独立副本事务，多段 FFI / Mac 入口及新根来源绑定尚未接线。
 
-隐藏 Rust 接口 `prepare_cached_profile_graph_copy` 为同目录的新 `.conf` 准备完全独立的 include 来源图：联合复制原根全部含 include 的 section，在新根路径重新展开候选，保留条件、物理行和资源路径语义。`verify_cached_profile_graph_copy` 要求原根及依赖不变；Original / Restored 阶段要求新根与全部 `.dconf` 不存在，Published 阶段要求这些独占创建文件的完整身份集合、预期正文和实际加载命名空间一致，并返回新根 binding。同内容的外部 inode 替换、依赖正文变化、已有目标或不完整身份集合均拒绝。恢复不替换原根，不接受原根恢复身份；接口不写入、删除或激活文件。此入口仅支持全部独立的非托管来源图，不提供部分同步复制、缓存 generation 交接、崩溃恢复或清理授权，也尚未接入 Mac 保存；无 include 的普通复制仍走已有路径。
+隐藏 Rust 接口 `prepare_cached_profile_graph_copy` 为同目录的新 `.conf` 准备完全独立的 include 来源图：联合复制原根全部含 include 的 section，在新根路径重新展开候选，保留条件、物理行和资源路径语义。`verify_cached_profile_graph_copy` 要求原根及依赖不变；Original / Restored 阶段要求新根与全部 `.dconf` 不存在，Published 阶段要求这些独占创建文件的完整身份集合、预期正文和实际加载命名空间一致，并返回新根 binding。同内容的外部 inode 替换、依赖正文变化、已有目标或不完整身份集合均拒绝。恢复不替换原根，不接受原根恢复身份；接口不写入、删除或激活文件。此入口仅支持全部独立的非托管来源图，不提供部分同步复制、缓存 generation 交接、崩溃恢复或清理授权；无 include 的普通复制仍走已有路径。
 
-静态编辑器 FFI 另提供 `prepare_cached_profile_graph_copy` / `verify_cached_profile_graph_copy` / `release_cached_profile_graph_copy`。Core 在进程内保留最多八个私有独立副本准备对象，返回句柄、新根路径与正文以及 `.dconf` 创建列表；原来源和依赖不由客户端重建。阶段校验复用 Rust 入口，原始 / 恢复返回原 binding，发布返回新 binding；同时传发布和恢复身份明确拒绝，释放幂等且不写文件。此接口与原根替换的单段解除关联句柄分开，宿主须在成功、失败或取消后释放，不得记录私有正文。实际多文件创建、按身份清理和 Mac 保存接线仍待完成，不支持缓存交接或崩溃恢复。
+静态编辑器 FFI 另提供 `prepare_cached_profile_graph_copy` / `verify_cached_profile_graph_copy` / `release_cached_profile_graph_copy`。Core 在进程内保留最多八个私有独立副本准备对象，返回句柄、新根路径与正文以及 `.dconf` 创建列表；原来源和依赖不由客户端重建。阶段校验复用 Rust 入口，原始 / 恢复返回原 binding，发布返回新 binding；同时传发布和恢复身份明确拒绝，释放幂等且不写文件。此接口与原根替换的单段解除关联句柄分开，宿主须在成功、失败或取消后释放，不得记录私有正文。Mac 的关联副本入口在全部取消同步且原件为非托管 include 图时已接入：复用独占创建事务，子文件先于新根发布，身份来自创建事务，取消时按身份和正文清理全部创建文件。用户界面返回所选配置目录下的路径，Core 校验继续使用规范路径；不改变原件、启动配置或激活 runtime。实际保存、独立子文件编辑、上游变化不跟随和取消清理已有回归，完整 GUI、部分同步条件复制、托管转换、缓存交接及崩溃恢复仍待完成。
 
 独立副本的目标父目录先规范化再与原目录比较，接受指向同一目录的本地路径别名；准备返回规范目录下的新根路径。跨目录、相对目标和已有目标仍拒绝，不通过路径别名放宽创建边界。
 
