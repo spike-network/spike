@@ -16,6 +16,11 @@ pub struct PreparedNamedTunnelCopySave {
     fingerprints: Vec<ProfileFileFingerprint>,
     targets: Vec<ProfileSourceTarget>,
     dependencies: BTreeMap<PathBuf, Option<String>>,
+    original_digest: String,
+    original_conditions: String,
+    candidate_digest: String,
+    candidate_conditions: String,
+    expanded_rule_digest: String,
 }
 
 impl CachedNamedTunnelCopyGraphSources {
@@ -24,7 +29,7 @@ impl CachedNamedTunnelCopyGraphSources {
         self: Arc<Self>,
         draft: crate::runtime::named_tunnel_proxy_sources::BoundNamedTunnelProxyDraft,
     ) -> Result<PreparedNamedTunnelCopySave> {
-        let plan = self.validate_node_draft(draft).await?;
+        let (plan, candidate) = self.validate_node_draft_candidate(draft).await?;
         let cached = preview::load_cached_sources(
             &self.requested_path,
             &self.cache_dir,
@@ -51,6 +56,28 @@ impl CachedNamedTunnelCopyGraphSources {
         if let Some(directory) = &self.installed_dir {
             paths.insert(directory.join("index.json"));
         }
+        let mut options =
+            preview::resource_expand_options(&cached, self.installed_dir.as_deref(), &[]).await?;
+        options.retain_local_texts = true;
+        let mut resources = BTreeSet::new();
+        let expanded_rule_digest = rule_digest(
+            &cached.loaded.profile,
+            &cached.root,
+            &mut options,
+            &mut resources,
+        )?;
+        options.local_texts_only = true;
+        ensure!(
+            rule_digest(&candidate, &cached.root, &mut options, &mut resources)?
+                == expanded_rule_digest,
+            "Copied node changed expanded rule resources"
+        );
+        paths.extend(
+            resources
+                .into_iter()
+                .map(|path| dependency_path(&path, &cached.lease.root))
+                .filter(|path| !edited.contains(path)),
+        );
         let dependencies = dependency_fingerprints(&paths)?;
         let fingerprints = plan
             .edit
@@ -70,6 +97,11 @@ impl CachedNamedTunnelCopyGraphSources {
             })
             .collect::<Result<Vec<_>>>()?;
         let prepared = PreparedNamedTunnelCopySave {
+            original_digest: profile_digest(&cached.loaded.profile)?,
+            original_conditions: include_conditions_digest(&cached.loaded.profile)?,
+            candidate_digest: profile_digest(&candidate)?,
+            candidate_conditions: include_conditions_digest(&candidate)?,
+            expanded_rule_digest,
             origin: self,
             plan,
             fingerprints,
@@ -104,6 +136,84 @@ impl PreparedNamedTunnelCopySave {
             lease.root == self.origin.cache_generation,
             "Copied node cache generation changed"
         );
+        self.verify_files(&phase)
+    }
+
+    /// Compare the actual loaded namespace with the frozen candidate or original.
+    /// A cache handoff permits only byte-equivalent bound resource successors;
+    /// it does not prove that an active runtime has adopted this configuration.
+    pub async fn verify_loaded(
+        &self,
+        phase: ProfileSourceEditPhase<'_>,
+        cache_handoff: bool,
+    ) -> Result<serde_json::Value> {
+        ensure!(
+            !cache_handoff || !matches!(phase, ProfileSourceEditPhase::Original),
+            "Copied node cache handoff requires published or restored files"
+        );
+        self.verify_files(&phase)?;
+        let current = preview::load_cached_sources(
+            &self.origin.requested_path,
+            &self.origin.cache_dir,
+            self.origin.installed_dir.as_deref(),
+            None,
+        )
+        .await?;
+        ensure!(
+            cache_handoff || current.lease.root == self.origin.cache_generation,
+            "Copied node cache generation changed before handoff"
+        );
+        verify_cache_dependency_successor(
+            &self.dependencies,
+            &self.origin.cache_generation,
+            &current.lease.root,
+        )?;
+        let (digest, conditions) = if matches!(phase, ProfileSourceEditPhase::Published(_)) {
+            (&self.candidate_digest, &self.candidate_conditions)
+        } else {
+            (&self.original_digest, &self.original_conditions)
+        };
+        ensure!(
+            profile_digest(&current.loaded.profile)? == *digest
+                && include_conditions_digest(&current.loaded.profile)? == *conditions,
+            "Copied node loaded configuration does not match its phase"
+        );
+        let mut options =
+            preview::resource_expand_options(&current, self.origin.installed_dir.as_deref(), &[])
+                .await?;
+        options.retain_local_texts = true;
+        let mut resources = BTreeSet::new();
+        ensure!(
+            rule_digest(
+                &current.loaded.profile,
+                &current.root,
+                &mut options,
+                &mut resources
+            )? == self.expanded_rule_digest,
+            "Copied node loaded rule resources changed"
+        );
+        for path in resources {
+            let path = dependency_path(&path, &current.lease.root);
+            let original = path.strip_prefix(&current.lease.root).map_or_else(
+                |_| path.clone(),
+                |relative| self.origin.cache_generation.join(relative),
+            );
+            ensure!(
+                self.dependencies.contains_key(&original)
+                    || self
+                        .plan
+                        .edit
+                        .documents
+                        .iter()
+                        .any(|document| document.path == original),
+                "Copied node acquired an unbound rule resource"
+            );
+        }
+        self.verify_files(&phase)?;
+        Ok(serde_json::json!({"valid":true,"binding":current.binding}))
+    }
+
+    fn verify_files(&self, phase: &ProfileSourceEditPhase<'_>) -> Result<()> {
         let (receipts, restored) = match &phase {
             ProfileSourceEditPhase::Original => (None, false),
             ProfileSourceEditPhase::Published(receipts) => (Some(*receipts), false),

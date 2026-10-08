@@ -298,6 +298,16 @@ impl CachedNamedTunnelCopyGraphSources {
         &self,
         draft: super::named_tunnel_proxy_sources::BoundNamedTunnelProxyDraft,
     ) -> Result<super::named_tunnel_proxy_editor::NamedTunnelProxyGraphEditPlan> {
+        Ok(self.validate_node_draft_candidate(draft).await?.0)
+    }
+
+    async fn validate_node_draft_candidate(
+        &self,
+        draft: super::named_tunnel_proxy_sources::BoundNamedTunnelProxyDraft,
+    ) -> Result<(
+        super::named_tunnel_proxy_editor::NamedTunnelProxyGraphEditPlan,
+        Profile,
+    )> {
         let edits_module_context =
             !self.module_documents.is_empty() && !draft.tunnel_sources.is_empty();
         let plan = self.plan_node_draft(draft).await?;
@@ -372,7 +382,7 @@ impl CachedNamedTunnelCopyGraphSources {
             )?;
         }
         self.verify_sources().await?;
-        Ok(plan)
+        Ok((plan, candidate))
     }
 
     /// Original inputs and generated destination absence only; not save approval.
@@ -3780,6 +3790,7 @@ mod tests {
             )
             .await
             .unwrap();
+            let prepared = std::sync::Arc::new(prepared);
             assert_eq!(
                 prepared.graph.new_documents.len(),
                 if nested { 4 } else { 2 }
@@ -4031,6 +4042,47 @@ mod tests {
             assert!(!copied_module.path.exists());
             assert_eq!(std::fs::read_to_string(&fixture.path).unwrap(), source);
             assert_eq!(std::fs::read_to_string(&module).unwrap(), module_source);
+            #[cfg(unix)]
+            {
+                use super::super::profile_source_edit::{
+                    ProfileSourceEditPhase, PublishedProfileSource,
+                };
+                let save = prepared.clone().prepare_node_save(draft()).await.unwrap();
+                let receipt = |path: &Path| PublishedProfileSource {
+                    path: path.into(),
+                    identity: super::super::profile_file_management::fingerprint(path, None)
+                        .unwrap()
+                        .identity
+                        .unwrap(),
+                };
+                let mut published = Vec::new();
+                for document in &save.plan().new_documents {
+                    std::fs::write(&document.path, &document.source).unwrap();
+                    published.push(receipt(&document.path));
+                }
+                for document in &save.plan().edit.documents {
+                    if document.original != document.source {
+                        std::fs::write(&document.path, &document.source).unwrap();
+                        published.push(receipt(&document.path));
+                    }
+                }
+                save.verify_loaded(ProfileSourceEditPhase::Published(&published), false)
+                    .await
+                    .unwrap();
+                let mut restored = Vec::new();
+                for document in &save.plan().edit.documents {
+                    if document.original != document.source {
+                        std::fs::write(&document.path, &document.original).unwrap();
+                        restored.push(receipt(&document.path));
+                    }
+                }
+                for document in &save.plan().new_documents {
+                    std::fs::remove_file(&document.path).unwrap();
+                }
+                save.verify_loaded(ProfileSourceEditPhase::Restored(&restored), false)
+                    .await
+                    .unwrap();
+            }
             std::fs::write(&module, module_source.replace("1290", "1400")).unwrap();
             assert!(prepared.verify_sources().await.is_err());
         }
@@ -4203,7 +4255,7 @@ mod tests {
         let fixture = Fixture::new();
         let extra = fixture.root.join("Rules.conf");
         let leaf = fixture.root.join("Leaf.conf");
-        let source = "[Proxy]\nExample = tailscale,section-name=Original\n[Tailscale Original]\n#!include Original.conf\n[Rule]\n#!include Rules.conf\n";
+        let source = "[Proxy]\nExample = tailscale,section-name=Original\n[Tailscale Original]\n#!include Original.conf\n[Host]\n#!include https://sources.example.test/hosts\n[Rule]\n#!include Rules.conf\n";
         let upstream = "[Tailscale Original]\n#!include Leaf.conf\n";
         let leaf_source = "[Tailscale Original]\nmtu = 1280\n";
         let rules = "[Rule]\nFINAL,DIRECT\n";
@@ -4211,6 +4263,14 @@ mod tests {
         std::fs::write(&fixture.upstream, upstream).unwrap();
         std::fs::write(&leaf, leaf_source).unwrap();
         std::fs::write(&extra, rules).unwrap();
+        let cached_host = remote_cache::cache_file(
+            &fixture.cache,
+            "include",
+            "https://sources.example.test/hosts",
+        );
+        std::fs::create_dir_all(cached_host.parent().unwrap()).unwrap();
+        let host_source = "[Host]\napi.example.test = 192.0.2.10\n";
+        std::fs::write(&cached_host, host_source).unwrap();
         let definition =
             profile::parse_proxy_definition("tailscale,section-name=Independent").unwrap();
         let snapshot = preview::read_cached_named_tunnel_proxy_sources(
@@ -4259,6 +4319,16 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(prepared.plan().new_documents.len(), 2);
+        prepared
+            .verify_loaded(ProfileSourceEditPhase::Original, false)
+            .await
+            .unwrap();
+        assert!(
+            prepared
+                .verify_loaded(ProfileSourceEditPhase::Original, true)
+                .await
+                .is_err()
+        );
         let receipt = |path: &Path| PublishedProfileSource {
             path: path.into(),
             identity: fingerprint(path, None).unwrap().identity.unwrap(),
@@ -4350,6 +4420,46 @@ mod tests {
             .await
             .unwrap();
         let mut restored = Vec::new();
+        prepared
+            .verify_loaded(ProfileSourceEditPhase::Published(&published), false)
+            .await
+            .unwrap();
+        let next = super::super::provider::cache_generation::CacheGeneration::begin(&fixture.cache)
+            .await
+            .unwrap();
+        next.prepare_commit().unwrap();
+        next.commit().unwrap();
+        assert!(
+            prepared
+                .verify_loaded(ProfileSourceEditPhase::Published(&published), false)
+                .await
+                .is_err()
+        );
+        prepared
+            .verify_loaded(ProfileSourceEditPhase::Published(&published), true)
+            .await
+            .unwrap();
+        let successor_host = remote_cache::cache_file(
+            next.directory(),
+            "include",
+            "https://sources.example.test/hosts",
+        );
+        std::fs::write(
+            &successor_host,
+            host_source.replace("192.0.2.10", "192.0.2.11"),
+        )
+        .unwrap();
+        assert!(
+            prepared
+                .verify_loaded(ProfileSourceEditPhase::Published(&published), true)
+                .await
+                .is_err()
+        );
+        std::fs::write(&successor_host, host_source).unwrap();
+        prepared
+            .verify_loaded(ProfileSourceEditPhase::Published(&published), true)
+            .await
+            .unwrap();
         for document in &prepared.plan().edit.documents {
             if document.original != document.source {
                 let temporary = document.path.with_extension("restore");
@@ -4360,7 +4470,7 @@ mod tests {
         }
         assert!(
             prepared
-                .verify(ProfileSourceEditPhase::Restored(&restored))
+                .verify_loaded(ProfileSourceEditPhase::Restored(&restored), true)
                 .await
                 .is_err()
         );
@@ -4368,7 +4478,7 @@ mod tests {
             std::fs::remove_file(&document.path).unwrap();
         }
         prepared
-            .verify(ProfileSourceEditPhase::Restored(&restored))
+            .verify_loaded(ProfileSourceEditPhase::Restored(&restored), true)
             .await
             .unwrap();
         assert_eq!(std::fs::read_to_string(&fixture.path).unwrap(), source);

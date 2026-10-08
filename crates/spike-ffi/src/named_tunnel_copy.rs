@@ -196,6 +196,7 @@ mod tests {
             .is_err()
         );
         request(json!({"command":"verify_cached_named_tunnel_copy_save","id":id})).unwrap();
+        assert!(request(json!({"command":"verify_cached_named_tunnel_copy_save","id":id,"cache_handoff":true})).is_err());
         let documents = plan["documents"].as_array().unwrap();
         let creations = plan["creations"].as_array().unwrap();
         let mut published = Vec::new();
@@ -238,6 +239,12 @@ mod tests {
             json!({"command":"verify_cached_named_tunnel_copy_save","id":id,"restored":restored}),
         )
         .unwrap();
+        let result = request(json!({"command":"verify_cached_named_tunnel_copy_save","id":id,"restored":restored,"cache_handoff":true})).unwrap();
+        assert!(
+            result["binding"]
+                .as_str()
+                .is_some_and(|binding| !binding.is_empty())
+        );
         assert_eq!(std::fs::read_to_string(&root).unwrap(), original);
         assert_eq!(std::fs::read_to_string(&child).unwrap(), child_source);
         request(json!({"command":"release_cached_named_tunnel_copy","id":id})).unwrap();

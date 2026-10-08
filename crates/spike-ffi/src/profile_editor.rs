@@ -159,6 +159,8 @@ enum Request {
         id: u64,
         published: Option<Vec<spike_core::runtime::profile_source_edit::PublishedProfileSource>>,
         restored: Option<Vec<spike_core::runtime::profile_source_edit::PublishedProfileSource>>,
+        #[serde(default)]
+        cache_handoff: bool,
     },
     ReleaseCachedNamedTunnelCopy {
         id: u64,
@@ -2567,7 +2569,7 @@ pub(super) fn request(source: &str) -> Result<Value> {
                 named_tunnel_copy::freeze(id, &sources, prepared)
             })
         },
-        Request::VerifyCachedNamedTunnelCopySave { id, published, restored } => {
+        Request::VerifyCachedNamedTunnelCopySave { id, published, restored, cache_handoff } => {
             ensure!(published.is_none() || restored.is_none(), "Copied tunnel save phase is ambiguous");
             let prepared = named_tunnel_copy::save(id)?;
             cached_editor_request(move || async move {
@@ -2579,8 +2581,7 @@ pub(super) fn request(source: &str) -> Result<Value> {
                 } else {
                     ProfileSourceEditPhase::Original
                 };
-                prepared.verify(phase).await?;
-                Ok(json!({"valid":true}))
+                prepared.verify_loaded(phase, cache_handoff).await
             })
         },
         Request::ReleaseCachedNamedTunnelCopy { id } => named_tunnel_copy::release(id),

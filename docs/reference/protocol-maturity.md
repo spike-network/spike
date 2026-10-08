@@ -228,6 +228,8 @@ Core 草稿组合可把副本节点及逐声明字段改动应用到生成的多
 
 命名隧道图的最终候选可冻结为不可变保存准备，复用已有物理文件身份校验，区分原始、全部发布及全部恢复三个阶段；发布回执必须准确覆盖修改与创建文件，恢复后生成文件必须不存在。未编辑来源及缓存代继续保持绑定。私有 FFI 沿用已有图句柄模式，保留来源与最终计划；无效草稿可重试，成功后同一 ID 固定为保存计划，阶段检查不接受客户端替换计划。两层文件创建、恢复及释放的 FFI 回归通过。该接口不写文件、不授权身份发布、不接受缓存代交接，Mac 保存及运行时接入仍待完成，不提升成熟度。
 
+副本保存的加载结果检查另核对实际展开配置、条件作用域及规则资源与冻结的候选 / 原配置一致。私有 FFI 的显式缓存交接仅接受已发布 / 已恢复文件和正文等价的绑定资源后继，返回当前命名空间 binding；默认物理检查仍固定原缓存代。回归验证远程资源原样换代通过、后继正文变化拒绝，以及直接 / 嵌套 WireGuard 模块落盘与恢复后的实际加载一致性。不代表活动 runtime 已采用配置或原生保存接入完成，不提升成熟度。
+
 Core 授权任务可将已退役身份暂存到私有 `pending-v1` 文件，只返回窗口 / 任务绑定的不透明 ID，不写 registry、不激活节点，也不延长授权时限。暂存文件保留内容和 inode 守护，取消 / 失效后的清理继续持有 admission；请求中断的 blocking worker 仍归原 session 所有。五项文件 / owner 准入回归通过；后续环境变更后，完整 mock 授权任务暂存及最终保存准备 / 退役联动通过。该暂存不是 durable publication 或恢复 journal，未接入私有 FFI / 原生 UI，不增加真实授权、崩溃恢复或协议成熟度声明。
 | External `exec`, `args`, `local-port`, `addresses`, `udp-relay` | 🟡 External 生效 | `exec` 与 `local-port` 必填；`args`/`addresses` 可重复且保持声明顺序。进程仅在首次使用时启动，退出后按需重建；`addresses` 在 Linux capture plan 中成为精确 `/32` 或 `/128` bypass route；`udp-relay=true` 启用本地 SOCKS5 UDP。参数不会经 shell 展开，stdout/stderr 写入 `${runtime-dir}/external/` 的私有 log；`underlying-proxy` 与 ShadowTLS 明确拒绝 |
 | `shadow-tls-password`, `shadow-tls-sni`, `shadow-tls-version` | 🟢 TCP 生效 | 支持 v2（默认）与 v3 strict；在 direct 或 stream `underlying-proxy` 建立的 TCP transport 上完成 camouflage TLS，再承载内层 HTTP(S)、SOCKS5(-TLS)、Shadowsocks、Trojan、Snell、AnyTLS、VMess、SSH 或 h2 系协议；v2 首帧 challenge response、v3 ClientHello/session-id 与逐帧 HMAC 均对官方 `shadow-tls v0.2.25` 做 reference CI。v3 必须配置 `shadow-tls-sni`；QUIC/L3 policy、Shadowsocks SIP003 plugin 与 ShadowTLS 组合会 fail closed。Shadowsocks 原生 UDP 不经过这个 TCP wrapper；使用独立 `udp-port` |

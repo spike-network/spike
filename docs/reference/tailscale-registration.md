@@ -1210,8 +1210,9 @@ cover changed originals only and require all generated files to be absent.
 Unedited local/module/cached inputs, the root location and cache generation
 remain bound. This permits verification after owned file replacements instead
 of incorrectly applying an original-only binding to published files. It does
-not write or restore files, permit a cache successor, validate an active runtime,
-publish an identity, or provide a durable transaction journal. Native save
+not write or restore files, validate an active runtime, publish an identity, or
+provide a durable transaction journal. The physical-only `verify` retains its
+strict original cache-generation check. Native save
 integration is still pending.
 
 The private editor FFI now retains copy sources and the final save preparation
@@ -1223,6 +1224,17 @@ A rejected draft leaves sources available for retry. Successful freezing does
 not accept a second draft or resurrect a released ID. Phase verification uses
 the retained Core object, not a caller-supplied plan, and release is idempotent.
 The FFI regression performs two-file creation, replacement, restoration and
-release without starting listeners or authorization. This is still a physical
-file bridge: native editor integration, cache/runtime handoff and fresh identity
-publication are pending.
+release without starting listeners or authorization.
+
+`verify_loaded` also compares the actual expanded profile and include conditions
+against the frozen candidate (published) or original (restored), and checks the
+expanded rule resources. Preparation records the same digests and binds the
+loaded rule files using the existing graph-copy helpers. An explicit
+`cache_handoff` in the private FFI permits published/restored verification against
+a successor only when bound cached contents remain byte-equivalent; it cannot
+approve an original-phase handoff. Verification returns the current namespace
+binding, checks the physical batch before and after parsing, and does not prove
+that the active runtime adopted the candidate. Regressions cover remote cache
+generation changes, changed successor content rejection, and actual direct and
+nested WireGuard module publication/restoration. Native editor integration,
+active-runtime acceptance and fresh identity publication are pending.
