@@ -6543,6 +6543,8 @@ mod tests {
             json!({"command":"validate_cached_document", "path":path, "cache_dir":cache});
         let checked = request(&input.to_string()).unwrap();
         assert_eq!(checked["valid"], true);
+        assert_eq!(checked["summary"]["rule_declarations"], 1);
+        assert_eq!(checked["summary"]["proxies"], 0);
         input["expected_binding"] = checked["binding"].clone();
         request(&input.to_string()).unwrap();
         std::fs::write(&path, "[Rule]\nFINAL,REJECT\n").unwrap();

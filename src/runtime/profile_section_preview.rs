@@ -321,6 +321,8 @@ pub fn document_errors(profile: &Profile) -> Vec<String> {
 
 /// Verify all locally available sources and return a reusable namespace binding.
 /// This does not fetch, write cache entries, or activate a runtime.
+/// Summary counts include expanded sources and modules, not rule-set contents
+/// or evaluated platform conditions.
 pub async fn validate_cached_document(
     path: &Path,
     cache_root: &Path,
@@ -333,8 +335,17 @@ pub async fn validate_cached_document(
         "Cached configuration contains invalid declarations or references"
     );
     load_cached_sources(path, cache_root, installed_dir, Some(&cached.binding)).await?;
+    let rule_count = cached
+        .loaded
+        .profile
+        .sections_named("Rule")
+        .flat_map(|section| &section.entries)
+        .filter(|entry| matches!(entry, crate::profile::Entry::List { .. }))
+        .count();
+    let proxy_count = cached.loaded.profile.proxy_names().len();
     Ok(serde_json::json!({"valid": true, "binding": cached.binding,
-        "environment_binding": cached.environment_binding}))
+        "environment_binding": cached.environment_binding,
+        "summary": {"rule_declarations": rule_count, "proxies": proxy_count}}))
 }
 
 /// Guard a native source transaction while allowing only its declared local writes.
@@ -9433,6 +9444,40 @@ mod tests {
         );
         assert_eq!(fs::read_to_string(candidate).unwrap(), linked);
         assert_eq!(fs::read_to_string(original).unwrap(), source);
+    }
+
+    #[tokio::test]
+    async fn cached_document_summary_counts_complete_local_and_remote_declarations() {
+        let fixture = Fixture::new();
+        let path = fixture.0.join("Profile.conf");
+        let cache = fixture.0.join("cache");
+        let child = fixture.0.join("Child.conf");
+        let remote = "https://config.example.test/summary";
+        fs::write(
+            &child,
+            "[Proxy]\nOne = direct\n[Rule]\nDOMAIN,local.example.test,One #!MACOS-ONLY\n",
+        )
+        .unwrap();
+        fs::write(&path, format!("[Proxy]\n#!include Child.conf, {remote}\n[Rule]\n#!include Child.conf, {remote}\nFINAL,DIRECT\n")).unwrap();
+        fixture.cache(
+            &cache,
+            remote,
+            "[Proxy]\nTwo = reject\n[Rule]\nDOMAIN,remote.example.test,Two #!IOS-ONLY\n",
+        );
+        let original = fs::read(&path).unwrap();
+        let checked = validate_cached_document(&path, &cache, None, None)
+            .await
+            .unwrap();
+        assert_eq!(checked["summary"]["rule_declarations"], 3);
+        assert_eq!(checked["summary"]["proxies"], 2);
+        assert_eq!(fs::read(&path).unwrap(), original);
+        let empty = fixture.0.join("Empty.conf");
+        fs::write(&empty, "[General]\nloglevel = warning\n").unwrap();
+        let empty = validate_cached_document(&empty, &cache, None, None)
+            .await
+            .unwrap();
+        assert_eq!(empty["summary"]["rule_declarations"], 0);
+        assert_eq!(empty["summary"]["proxies"], 0);
     }
 
     #[tokio::test]
