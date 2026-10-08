@@ -14,6 +14,7 @@ use tracing::{info, warn};
 
 pub(crate) const GEOIP_REFRESH_INTERVAL: std::time::Duration =
     std::time::Duration::from_secs(24 * 60 * 60);
+const MAX_GEOIP_SIZE: usize = 100 * 1024 * 1024;
 
 /// GeoIP database handle.
 pub struct GeoDb {
@@ -280,7 +281,7 @@ pub async fn load_geoip(
         && let Some(url) = maxmind_url.filter(|url| !url.is_empty())
         && (force_refresh || refresh_due)
     {
-        match download_db(url, &path, fetch_policy).await {
+        match download_db(url, &path, "GeoLite2-Country.mmdb", fetch_policy).await {
             Ok(db) => cached = Some(db),
             Err(error) => {
                 warn!(%error, url = %crate::runtime::provider::remote_cache::display_remote_resource(url), "geoip download failed");
@@ -293,7 +294,7 @@ pub async fn load_geoip(
         && !disable_auto_update
         && let Some(url) = asn_url.filter(|url| !url.is_empty())
         && (force_refresh || cache_refresh_after(&asn_path, GEOIP_REFRESH_INTERVAL).is_zero())
-        && let Err(error) = download_db(url, &asn_path, fetch_policy).await
+        && let Err(error) = download_db(url, &asn_path, "GeoLite2-ASN.mmdb", fetch_policy).await
     {
         warn!(%error, url = %crate::runtime::provider::remote_cache::display_remote_resource(url), "ASN database download failed");
         return Err(error).context("refresh ASN database");
@@ -312,6 +313,7 @@ pub async fn load_geoip(
 async fn download_db(
     url: &str,
     dest: &Path,
+    database_name: &'static str,
     fetch_policy: &crate::runtime::provider::remote_cache::RemoteFetchPolicy,
 ) -> Result<Arc<GeoDb>> {
     if let Some(parent) = dest.parent() {
@@ -319,44 +321,88 @@ async fn download_db(
     }
     let safe_url = crate::runtime::provider::remote_cache::display_remote_resource(url);
     info!(url = %safe_url, path = %dest.display(), "downloading geoip database");
-    const MAX_GEOIP_SIZE: usize = 100 * 1024 * 1024; // 100 MiB
     let fetch_options = crate::runtime::provider::remote_cache::RemoteCacheOptions {
         timeout: std::time::Duration::from_secs(120),
         max_bytes: MAX_GEOIP_SIZE,
         ..Default::default()
     };
-    let mut bytes = crate::runtime::provider::remote_cache::fetch_bytes_with_policy(
+    let bytes = crate::runtime::provider::remote_cache::fetch_bytes_with_policy(
         url,
         "geoip",
         &fetch_options,
         fetch_policy,
     )
     .await?;
-    // Accept raw mmdb or gzip — MaxMind often serves .mmdb or .tar.gz
-    if url.ends_with(".gz") || bytes.starts_with(&[0x1f, 0x8b]) {
-        bytes = reject_compressed_download(dest, bytes)?;
-    }
-    let database = GeoDb::from_bytes(bytes.clone(), &safe_url)?;
     let dest = dest.to_path_buf();
-    tokio::task::spawn_blocking(move || {
-        crate::runtime::provider::remote_cache::write_cache_atomic(&dest, &bytes)
+    let database = tokio::task::spawn_blocking(move || {
+        cache_database_download(bytes, database_name, &dest, &safe_url)
     })
     .await
     .context("geoip cache writer task failed")??;
     Ok(database)
 }
 
-fn reject_compressed_download(dest: &Path, bytes: Vec<u8>) -> Result<Vec<u8>> {
-    // Only raw MMDB payloads are accepted here; an HTTP Content-Encoding gzip
-    // layer has already been decoded by the shared fetcher.
-    if bytes.len() > 16 && !bytes.starts_with(&[0x1f, 0x8b]) {
-        return Ok(bytes);
+fn cache_database_download(
+    bytes: Vec<u8>,
+    database_name: &str,
+    dest: &Path,
+    source: &str,
+) -> Result<Arc<GeoDb>> {
+    let bytes = decode_database_download(bytes, database_name, MAX_GEOIP_SIZE)?;
+    let database = GeoDb::from_bytes(bytes.clone(), source)?;
+    crate::runtime::provider::remote_cache::write_cache_atomic(dest, &bytes)?;
+    Ok(database)
+}
+
+fn decode_database_download(
+    bytes: Vec<u8>,
+    database_name: &str,
+    max_bytes: usize,
+) -> Result<Vec<u8>> {
+    let bytes = if bytes.starts_with(&[0x1f, 0x8b]) {
+        let mut decoded = Vec::new();
+        flate2::read::GzDecoder::new(bytes.as_slice())
+            .take(max_bytes.saturating_add(1) as u64)
+            .read_to_end(&mut decoded)
+            .context("decode compressed geodata")?;
+        decoded
+    } else {
+        bytes
+    };
+    anyhow::ensure!(bytes.len() <= max_bytes, "geodata exceeds the size limit");
+    // HTTP Content-Encoding may already have removed gzip; inspect the payload rather than the URL.
+    let mut archive = tar::Archive::new(bytes.as_slice());
+    let mut entries = archive.entries().context("read geodata archive")?;
+    let first = match entries.next() {
+        Some(Ok(entry)) => entry,
+        Some(Err(_)) | None => return Ok(bytes),
+    };
+    let mut database = None;
+    for entry in std::iter::once(Ok(first)).chain(entries) {
+        let mut entry = entry.context("read geodata archive entry")?;
+        if entry.path()?.file_name() != Some(std::ffi::OsStr::new(database_name)) {
+            continue;
+        }
+        anyhow::ensure!(
+            entry.header().entry_type().is_file(),
+            "geodata archive database is not a regular file"
+        );
+        anyhow::ensure!(
+            database.is_none(),
+            "geodata archive contains multiple databases of the requested type"
+        );
+        anyhow::ensure!(
+            entry.size() <= max_bytes as u64,
+            "geodata exceeds the size limit"
+        );
+        let mut contents = Vec::new();
+        entry
+            .read_to_end(&mut contents)
+            .context("read archived geodata database")?;
+        database = Some(contents);
     }
-    anyhow::bail!(
-        "geoip URL returned compressed data; point geoip-maxmind-url at a raw .mmdb file \
-         or place GeoLite2-Country.mmdb at {}",
-        dest.display()
-    )
+    database
+        .ok_or_else(|| anyhow::anyhow!("geodata archive does not contain the requested database"))
 }
 
 pub(crate) fn cache_refresh_after(
@@ -376,6 +422,176 @@ pub(crate) fn cache_refresh_after(
 mod tests {
     use super::*;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    #[test]
+    fn archived_database_is_validated_before_replacing_the_cache() {
+        struct Fixture(PathBuf);
+        impl Drop for Fixture {
+            fn drop(&mut self) {
+                std::fs::remove_dir_all(&self.0).unwrap();
+            }
+        }
+        let fixture = Fixture(std::env::temp_dir().join(format!(
+            "spike-geodata-archive-{:032x}",
+            rand::random::<u128>()
+        )));
+        crate::runtime::directories::ensure_private_directory(&fixture.0).unwrap();
+        let dest = fixture.0.join("Custom.mmdb");
+        let bytes = std::fs::read(
+            Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("testdata/fixtures/GeoLite2-Country-Test.mmdb"),
+        )
+        .unwrap();
+        std::fs::write(&dest, &bytes).unwrap();
+        let modified = std::fs::metadata(&dest).unwrap().modified().unwrap();
+        for payload in [
+            b"invalid database".to_vec(),
+            gzip(b"invalid database"),
+            database_archive(&[(
+                "GeoLite2-Country.mmdb",
+                b"invalid database",
+                tar::EntryType::Regular,
+            )]),
+        ] {
+            assert!(
+                cache_database_download(
+                    payload,
+                    "GeoLite2-Country.mmdb",
+                    &dest,
+                    "synthetic fixture"
+                )
+                .is_err()
+            );
+            assert_eq!(std::fs::read(&dest).unwrap(), bytes);
+            assert_eq!(
+                std::fs::metadata(&dest).unwrap().modified().unwrap(),
+                modified
+            );
+        }
+        let archive = database_archive(&[(
+            "release/GeoLite2-Country.mmdb",
+            &bytes,
+            tar::EntryType::Regular,
+        )]);
+        let database = cache_database_download(
+            gzip(&archive),
+            "GeoLite2-Country.mmdb",
+            &dest,
+            "synthetic fixture",
+        )
+        .unwrap();
+        assert_eq!(std::fs::read(&dest).unwrap(), bytes);
+        assert_eq!(database.database_info().unwrap().0, "GeoLite2-Country");
+        assert_eq!(
+            database
+                .country_code("2.125.160.216".parse().unwrap())
+                .as_deref(),
+            Some("GB")
+        );
+    }
+
+    #[test]
+    fn database_download_accepts_raw_gzip_and_archived_mmdb() {
+        let fixtures = Path::new(env!("CARGO_MANIFEST_DIR")).join("testdata/fixtures");
+        let country = std::fs::read(fixtures.join("GeoLite2-Country-Test.mmdb")).unwrap();
+        let asn = std::fs::read(fixtures.join("GeoLite2-ASN-Test.mmdb")).unwrap();
+        let archive = database_archive(&[
+            (
+                "release/GeoLite2-Country.mmdb",
+                &country,
+                tar::EntryType::Regular,
+            ),
+            ("release/GeoLite2-ASN.mmdb", &asn, tar::EntryType::Regular),
+            (
+                "release/README.txt",
+                b"Synthetic database fixture",
+                tar::EntryType::Regular,
+            ),
+        ]);
+        for (name, expected) in [
+            ("GeoLite2-Country.mmdb", country),
+            ("GeoLite2-ASN.mmdb", asn),
+        ] {
+            for payload in [
+                expected.clone(),
+                gzip(&expected),
+                archive.clone(),
+                gzip(&archive),
+            ] {
+                let decoded = decode_database_download(payload, name, 1024 * 1024).unwrap();
+                assert_eq!(decoded, expected);
+                assert!(GeoDb::from_bytes(decoded, "synthetic fixture").is_ok());
+            }
+        }
+    }
+
+    #[test]
+    fn database_archive_requires_one_regular_file_of_the_requested_type() {
+        for entries in [
+            vec![(
+                "release/Other.mmdb",
+                b"fixture".as_slice(),
+                tar::EntryType::Regular,
+            )],
+            vec![
+                (
+                    "one/GeoLite2-Country.mmdb",
+                    b"fixture".as_slice(),
+                    tar::EntryType::Regular,
+                ),
+                (
+                    "two/GeoLite2-Country.mmdb",
+                    b"fixture".as_slice(),
+                    tar::EntryType::Regular,
+                ),
+            ],
+            vec![(
+                "GeoLite2-Country.mmdb",
+                b"".as_slice(),
+                tar::EntryType::Symlink,
+            )],
+        ] {
+            let archive = database_archive(&entries);
+            assert!(decode_database_download(archive, "GeoLite2-Country.mmdb", 4096).is_err());
+        }
+    }
+
+    #[test]
+    fn database_download_rejects_truncation_and_expanded_size_overflow() {
+        let archive =
+            database_archive(&[("GeoLite2-Country.mmdb", b"fixture", tar::EntryType::Regular)]);
+        assert!(
+            decode_database_download(archive[..515].to_vec(), "GeoLite2-Country.mmdb", 4096)
+                .is_err()
+        );
+        let mut compressed = gzip(&archive);
+        compressed.truncate(compressed.len() - 4);
+        assert!(decode_database_download(compressed, "GeoLite2-Country.mmdb", 4096).is_err());
+        assert!(decode_database_download(gzip(&[0; 64]), "GeoLite2-Country.mmdb", 32).is_err());
+        assert!(decode_database_download(vec![0; 64], "GeoLite2-Country.mmdb", 32).is_err());
+    }
+
+    fn database_archive(entries: &[(&str, &[u8], tar::EntryType)]) -> Vec<u8> {
+        let mut archive = tar::Builder::new(Vec::new());
+        for (path, bytes, kind) in entries {
+            let mut header = tar::Header::new_gnu();
+            header.set_size(bytes.len() as u64);
+            header.set_mode(0o600);
+            header.set_entry_type(*kind);
+            if kind.is_symlink() {
+                header.set_link_name("Other.mmdb").unwrap();
+            }
+            header.set_cksum();
+            archive.append_data(&mut header, path, *bytes).unwrap();
+        }
+        archive.into_inner().unwrap()
+    }
+
+    fn gzip(bytes: &[u8]) -> Vec<u8> {
+        let mut encoder = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+        std::io::Write::write_all(&mut encoder, bytes).unwrap();
+        encoder.finish().unwrap()
+    }
 
     #[test]
     fn empty_db_no_country() {
