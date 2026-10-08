@@ -3,6 +3,8 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 #[path = "profile_graph_copy.rs"]
 mod graph_copy;
+#[path = "profile_managed_graph.rs"]
+mod managed_graph;
 #[path = "profile_section_graph.rs"]
 mod section_graph;
 use spike_core::profile::{
@@ -171,6 +173,22 @@ enum Request {
         restored: Option<Vec<spike_core::runtime::profile_source_edit::PublishedProfileSource>>,
     },
     ReleaseCachedProfileGraphCopy {
+        id: u64,
+    },
+    PrepareCachedManagedProfileGraph {
+        request: spike_core::runtime::profile_unlink_transaction::CachedManagedLinkedCopyRequest,
+        target: std::path::PathBuf,
+    },
+    CommitCachedManagedProfileGraph {
+        id: u64,
+        published: Vec<spike_core::runtime::profile_source_edit::PublishedProfileSource>,
+    },
+    VerifyCachedManagedProfileGraph {
+        id: u64,
+        published: Option<Vec<spike_core::runtime::profile_source_edit::PublishedProfileSource>>,
+        restored: Option<Vec<spike_core::runtime::profile_source_edit::PublishedProfileSource>>,
+    },
+    ReleaseCachedManagedProfileGraph {
         id: u64,
     },
     VerifyCachedProfileUnlink {
@@ -2508,6 +2526,25 @@ pub(super) fn request(source: &str) -> Result<Value> {
             })
         },
         Request::ReleaseCachedProfileGraphCopy { id } => graph_copy::release(id),
+        Request::PrepareCachedManagedProfileGraph { request, target } => cached_editor_request(move || async move {
+            managed_graph::retain(spike_core::runtime::profile_unlink_transaction::prepare_cached_managed_profile_graph(&request, &target).await?)
+        }),
+        Request::CommitCachedManagedProfileGraph { id, published } => {
+            let prepared = managed_graph::get(id)?;
+            cached_editor_request(move || async move { prepared.lock().await.commit(&published).await })
+        },
+        Request::VerifyCachedManagedProfileGraph { id, published, restored } => {
+            ensure!(published.is_none() || restored.is_none(), "Managed graph phase is ambiguous");
+            let prepared = managed_graph::get(id)?;
+            cached_editor_request(move || async move {
+                use spike_core::runtime::profile_source_edit::ProfileSourceEditPhase;
+                let phase = if let Some(ref restored) = restored { ProfileSourceEditPhase::Restored(restored) }
+                    else if let Some(ref published) = published { ProfileSourceEditPhase::Published(published) }
+                    else { ProfileSourceEditPhase::Original };
+                prepared.lock().await.verify(phase).await
+            })
+        },
+        Request::ReleaseCachedManagedProfileGraph { id } => managed_graph::release(id),
         Request::VerifyCachedProfileUnlink { plan, published_identity } =>
             cached_editor_request(move || async move {
                 spike_core::runtime::profile_unlink_transaction::verify_cached_profile_unlink(
