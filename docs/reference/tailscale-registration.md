@@ -1125,3 +1125,13 @@ mixed local/remote nesting, without downloading or publishing. Missing targets
 and cycles fail planning. This is not a bound save receipt: the node editor's
 single-document copy seed still needs a multi-file preparation and publication
 path before conditional graph copies can be saved from the native app.
+
+`plan_copied_named_tunnel_graph_edit` composes a generated graph with duplicated
+node and physical tunnel declaration edits. Its result separates existing-file
+edits from new documents, retaining each new document's origin for later source
+guards. WireGuard/Tailscale regressions expand the resulting in-memory graph,
+verify that only the independent tunnel receives the changed value, and preserve
+conditional declaration editing and node relocation across an unterminated final
+line. A node reference that still selects the original section is rejected.
+This composition does not bind file creation, publish identities or expose
+a native/FFI save operation.

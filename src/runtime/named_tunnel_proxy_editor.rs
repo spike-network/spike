@@ -68,6 +68,74 @@ pub struct NamedTunnelProxyEditPlan {
     pub name: String,
 }
 
+/// New files are kept separate from replacements; empty original text is not
+/// an existing-file publication receipt.
+#[doc(hidden)]
+pub struct NamedTunnelProxyGraphEditPlan {
+    pub edit: NamedTunnelProxyEditPlan,
+    pub new_documents: Vec<profile::PlannedLinkedSectionDocument>,
+}
+
+/// Compose a Core-generated copy graph with node and tunnel field edits.
+/// Source binding, expanded validation and publication remain caller-owned.
+#[doc(hidden)]
+pub fn plan_copied_named_tunnel_graph_edit(
+    draft: NamedTunnelProxyDraft,
+    graph: profile::LinkedSectionGraphPlan,
+) -> Result<NamedTunnelProxyGraphEditPlan> {
+    let profile::LinkedSectionGraphPlan {
+        root,
+        mut new_documents,
+    } = graph;
+    let copied = root
+        .source
+        .strip_prefix(&root.original)
+        .ok_or_else(|| anyhow!("Copy destination precondition does not match its source"))?;
+    let copied = profile::parse_str(
+        copied,
+        &profile::ParseOptions {
+            expand_includes: false,
+            ..Default::default()
+        },
+    )
+    .map_err(|_| anyhow!("Copied tunnel section is invalid"))?;
+    let mut edit = plan_named_tunnel_proxy_edit_with_creation(draft, Some(root), &new_documents)?;
+    ensure!(
+        !copied.sections.is_empty()
+            && copied
+                .sections
+                .iter()
+                .all(|section| section.name == edit.section
+                    && section.arg.as_deref() == Some(&edit.name)),
+        "Copied tunnel section does not match the node reference"
+    );
+    for document in &mut new_documents {
+        let index = edit
+            .documents
+            .iter()
+            .position(|edited| edited.path == document.path)
+            .ok_or_else(|| anyhow!("Copied tunnel document is missing from the plan"))?;
+        document.source = edit.documents.remove(index).source;
+    }
+    let mut bytes = 0usize;
+    for source in edit
+        .documents
+        .iter()
+        .map(|document| &document.source)
+        .chain(new_documents.iter().map(|document| &document.source))
+    {
+        bytes = bytes.saturating_add(source.len());
+        ensure!(
+            source.len() <= 8 * 1024 * 1024 && bytes <= 32 * 1024 * 1024,
+            "Copied tunnel plan exceeds the size limit"
+        );
+    }
+    Ok(NamedTunnelProxyGraphEditPlan {
+        edit,
+        new_documents,
+    })
+}
+
 /// All declaration preconditions refer to the original snapshots. Apply tunnel
 /// edits first, then relocate the proxy by its structural ordinal and raw line;
 /// tunnel insertions must not invalidate the user's original proxy line number.
@@ -78,11 +146,19 @@ pub fn plan_named_tunnel_proxy_edit(
 }
 
 pub(super) fn plan_named_tunnel_proxy_edit_with_seed(
-    mut draft: NamedTunnelProxyDraft,
+    draft: NamedTunnelProxyDraft,
     seed: Option<PolicyFileEdit>,
 ) -> Result<NamedTunnelProxyEditPlan> {
+    plan_named_tunnel_proxy_edit_with_creation(draft, seed, &[])
+}
+
+fn plan_named_tunnel_proxy_edit_with_creation(
+    mut draft: NamedTunnelProxyDraft,
+    seed: Option<PolicyFileEdit>,
+    new_documents: &[profile::PlannedLinkedSectionDocument],
+) -> Result<NamedTunnelProxyEditPlan> {
     ensure!(
-        draft.documents.len() <= 128,
+        draft.documents.len().saturating_add(new_documents.len()) <= 128,
         "Too many configuration sources"
     );
     let mut paths = BTreeSet::new();
@@ -165,6 +241,22 @@ pub(super) fn plan_named_tunnel_proxy_edit_with_seed(
             "Copy destination exceeds the size limit"
         );
         target.source = seed.source;
+    }
+    for document in new_documents {
+        bytes = bytes.saturating_add(document.source.len());
+        ensure!(
+            document.path.is_absolute() && paths.insert(document.path.clone()),
+            "Copied tunnel destinations must be new and unique"
+        );
+        ensure!(
+            document.source.len() <= 8 * 1024 * 1024 && bytes <= 32 * 1024 * 1024,
+            "Copied tunnel draft exceeds the size limit"
+        );
+        draft.documents.push(PolicyFileEdit {
+            path: document.path.clone(),
+            original: String::new(),
+            source: document.source.clone(),
+        });
     }
     let mut edited_paths = BTreeSet::new();
     for tunnel in draft.tunnel_sources {
@@ -277,6 +369,149 @@ mod tests {
             expected_value: expected.into(),
             value: Some(value.into()),
         }
+    }
+
+    #[test]
+    fn graph_copy_combines_node_and_new_file_edits_without_changing_original_tunnel() {
+        let folder = std::env::temp_dir().join(format!(
+            "spike-named-graph-edit-{:x}",
+            rand::random::<u64>()
+        ));
+        std::fs::create_dir(&folder).unwrap();
+        let folder = folder.canonicalize().unwrap();
+        let root = folder.join("Root.conf");
+        let child = folder.join("Child.conf");
+        let copy = folder.join("Child-copy.conf");
+        for protocol in ["WireGuard", "Tailscale"] {
+            let original = format!(
+                "[{protocol} Original]\n#!include Child.conf #!MACOS-ONLY\n[Proxy]\nExample = {protocol}, section-name=Original"
+            );
+            let child_source = format!("[{protocol} Original]\nmtu = 1280 #!IOS-ONLY\n");
+            let documents = vec![
+                document(root.to_str().unwrap(), &original),
+                document(child.to_str().unwrap(), &child_source),
+            ];
+            let graph = || {
+                super::super::profile_unlink::plan_copied_named_tunnel_graph(
+                    &root,
+                    &documents,
+                    &profile::LinkedProfileSection {
+                        name: protocol.into(),
+                        arg: Some("Original".into()),
+                    },
+                    "Independent",
+                    &std::collections::BTreeMap::from([(child.clone(), copy.clone())]),
+                )
+                .unwrap()
+            };
+            let draft = || {
+                let entry = profile::proxy_profile_entries(&original).unwrap().remove(0);
+                let mut definition = entry.definition.unwrap();
+                definition
+                    .parameters
+                    .retain(|(key, _)| !key.eq_ignore_ascii_case("section-name"));
+                definition
+                    .parameters
+                    .push(("section-name".into(), "Independent".into()));
+                NamedTunnelProxyDraft {
+                    documents: documents.clone(),
+                    proxy_path: root.clone(),
+                    mutation: ProxyDraftMutation::Duplicate {
+                        line: entry.line,
+                        expected_raw_line: entry.raw_line,
+                        name: "Copy".into(),
+                        definition,
+                    },
+                    tunnel_sources: vec![NamedTunnelSourceDraft {
+                        path: copy.clone(),
+                        section: protocol.into(),
+                        name: "Independent".into(),
+                        changes: vec![],
+                        declarations: vec![ProfileEntryValueChange {
+                            line: 2,
+                            expected_raw_line: "mtu = 1280 #!IOS-ONLY\n".into(),
+                            value: "1300".into(),
+                        }],
+                        blocks: vec![],
+                    }],
+                }
+            };
+            let plan = plan_copied_named_tunnel_graph_edit(draft(), graph()).unwrap();
+            assert_eq!(plan.edit.section, protocol);
+            assert_eq!(plan.edit.name, "Independent");
+            assert_eq!(plan.edit.documents.len(), 2);
+            assert_eq!(plan.edit.documents[0].original, original);
+            assert_eq!(plan.edit.documents[1].original, child_source);
+            assert_eq!(plan.edit.documents[1].source, child_source);
+            assert_eq!(plan.new_documents.len(), 1);
+            assert_eq!(plan.new_documents[0].origin, child);
+            assert_eq!(plan.new_documents[0].path, copy);
+            assert_eq!(
+                plan.new_documents[0].source,
+                format!("[{protocol} Independent]\nmtu = 1300 #!IOS-ONLY\n")
+            );
+            let root_source = &plan.edit.documents[0].source;
+            assert!(
+                root_source.contains(&format!("Example = {protocol}, section-name=Original\n"))
+            );
+            assert!(root_source.contains(&format!("Copy = {protocol}, section-name=Independent")));
+            assert!(root_source.contains("#!include Child-copy.conf #!MACOS-ONLY"));
+            let sources = plan
+                .edit
+                .documents
+                .iter()
+                .map(|doc| (doc.path.clone(), doc.source.clone()))
+                .chain(
+                    plan.new_documents
+                        .iter()
+                        .map(|doc| (doc.path.clone(), doc.source.clone())),
+                )
+                .collect();
+            let expanded = profile::parse_planned_profile(
+                &root,
+                &profile::ParseOptions::default(),
+                sources,
+                std::collections::HashMap::new(),
+            )
+            .unwrap();
+            let mtu = |name| {
+                expanded
+                    .sections_named(protocol)
+                    .find(|section| section.arg.as_deref() == Some(name))
+                    .unwrap()
+                    .entries
+                    .iter()
+                    .find_map(|entry| match entry {
+                        profile::Entry::KeyValue { key, value, .. } if key == "mtu" => {
+                            Some(value.as_str())
+                        }
+                        _ => None,
+                    })
+                    .unwrap()
+            };
+            assert_eq!(mtu("Original"), "1280");
+            assert_eq!(mtu("Independent"), "1300");
+            let mut stale = draft();
+            stale.tunnel_sources[0].declarations[0].expected_raw_line = "mtu = 1200\n".into();
+            assert!(plan_copied_named_tunnel_graph_edit(stale, graph()).is_err());
+            let mut scalar = draft();
+            scalar.tunnel_sources[0].declarations.clear();
+            scalar.tunnel_sources[0].changes = vec![change("mtu", "1280", "1300")];
+            assert!(plan_copied_named_tunnel_graph_edit(scalar, graph()).is_err());
+            let mut conflicting = graph();
+            conflicting.new_documents[0].path = child.clone();
+            assert!(plan_copied_named_tunnel_graph_edit(draft(), conflicting).is_err());
+            let mut wrong_reference = draft();
+            let ProxyDraftMutation::Duplicate { definition, .. } = &mut wrong_reference.mutation
+            else {
+                unreachable!()
+            };
+            definition.parameters = vec![("section-name".into(), "Original".into())];
+            wrong_reference.tunnel_sources.clear();
+            assert!(plan_copied_named_tunnel_graph_edit(wrong_reference, graph()).is_err());
+        }
+        assert_eq!(std::fs::read_dir(&folder).unwrap().count(), 0);
+        std::fs::remove_dir(folder).unwrap();
     }
 
     #[test]
