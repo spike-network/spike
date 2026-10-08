@@ -1,6 +1,8 @@
 use anyhow::{Context, Result, anyhow, ensure};
 use serde::Deserialize;
 use serde_json::{Value, json};
+#[path = "profile_section_graph.rs"]
+mod section_graph;
 use spike_core::profile::{
     COMMON_GROUP_PARAMS, COMMON_PROXY_PARAMS, DEFAULT_POLICY_PATH_UPDATE_INTERVAL_SECONDS,
     GENERAL_KEYS, GROUP_TYPES, GeneralEntryValueChange, GeneralPlatform, GeneralValueChange,
@@ -127,6 +129,23 @@ enum Request {
         installed_dir: Option<std::path::PathBuf>,
         section: spike_core::profile::LinkedProfileSection,
         expected_binding: Option<String>,
+    },
+    PrepareCachedProfileSectionGraph {
+        path: std::path::PathBuf,
+        cache_dir: std::path::PathBuf,
+        installed_dir: Option<std::path::PathBuf>,
+        section: spike_core::profile::LinkedProfileSection,
+        expected_binding: Option<String>,
+    },
+    VerifyCachedProfileSectionGraph {
+        id: u64,
+        published: Option<Vec<spike_core::runtime::profile_source_edit::PublishedProfileSource>>,
+        restored: Option<Vec<spike_core::runtime::profile_source_edit::PublishedProfileSource>>,
+        #[serde(default)]
+        cache_handoff: bool,
+    },
+    ReleaseCachedProfileSectionGraph {
+        id: u64,
     },
     VerifyCachedProfileUnlink {
         plan: spike_core::runtime::profile_unlink_transaction::CachedProfileUnlinkPlan,
@@ -2408,6 +2427,30 @@ pub(super) fn request(source: &str) -> Result<Value> {
                     &path, &cache_dir, installed_dir.as_deref(), &section, expected_binding.as_deref(),
                 ).await?)?)
             }),
+        Request::PrepareCachedProfileSectionGraph { path, cache_dir, installed_dir, section, expected_binding } =>
+            cached_editor_request(move || async move {
+                section_graph::retain(spike_core::runtime::profile_unlink_transaction::prepare_cached_profile_section_graph(
+                    &path, &cache_dir, installed_dir.as_deref(), &section, expected_binding.as_deref(),
+                ).await?)
+            }),
+        Request::VerifyCachedProfileSectionGraph { id, published, restored, cache_handoff } => {
+            ensure!(published.is_none() || restored.is_none(), "Section graph phase is ambiguous");
+            ensure!(!cache_handoff || published.is_some(), "Cache handoff requires published identities");
+            let prepared = section_graph::get(id)?;
+            cached_editor_request(move || async move {
+                use spike_core::runtime::profile_unlink_transaction as graph;
+                if let Some(restored) = restored {
+                    graph::verify_section_graph_restoration(&prepared, &restored).await
+                } else if let Some(published) = published {
+                    if cache_handoff { graph::verify_section_graph_cache_handoff(&prepared, &published).await }
+                    else { graph::verify_section_graph_publication(&prepared, &published).await }
+                } else {
+                    graph::verify_cached_profile_section_graph(&prepared).await?;
+                    Ok(json!({"valid":true}))
+                }
+            })
+        },
+        Request::ReleaseCachedProfileSectionGraph { id } => section_graph::release(id),
         Request::VerifyCachedProfileUnlink { plan, published_identity } =>
             cached_editor_request(move || async move {
                 spike_core::runtime::profile_unlink_transaction::verify_cached_profile_unlink(

@@ -67,6 +67,14 @@ impl CachedProfileSectionGraphPreparation {
     pub fn graph(&self) -> &profile::LinkedSectionGraphPlan {
         &self.graph
     }
+
+    pub fn source_documents(&self) -> &[PolicyFileEdit] {
+        &self.sources
+    }
+
+    pub fn root_fingerprint(&self) -> &super::profile_file_management::ProfileFileFingerprint {
+        &self.root_fingerprint
+    }
 }
 
 /// Bind a selected section's local/remote graph without fetching or creating

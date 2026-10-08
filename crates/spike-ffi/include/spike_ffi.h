@@ -427,6 +427,19 @@ char *spike_tun_prepare(const char *config_json);
  * Missing/reclaimed old dependencies reject verification. Hosts own atomic file
  * replacement, guarded rollback and runtime restoration. Plans contain private
  * configuration text and must not be logged or persisted as UI preferences.
+ * prepare_cached_profile_section_graph uses the same path/cache/section input
+ * and returns {id,document,creations:[{path,source}],source_documents,root_fingerprint}.
+ * It preserves conditional include graphs without evaluating conditions.
+ * Core retains the private preparation (at most 8); the host must call
+ * release_cached_profile_section_graph {id} after success, failure or cancellation.
+ * verify_cached_profile_section_graph {id,published?,restored?,cache_handoff?}
+ * checks original sources when no identities are supplied; otherwise supply
+ * [{path,identity:[dev,ino]}] for all changed files (published) or the restored
+ * root (restored). Published/restored phases return {valid,binding}.
+ * cache_handoff=true requires published identities and allows only equivalent
+ * relevant cache bytes. These checks do not prove the active runtime revision.
+ * No graph command writes, removes, reloads or rolls back files. Host-owned
+ * guarded batch publication and runtime restoration remain required.
  * Other source commands do not access files; file commands and import planning read
  * local paths. No runtime is started and no network requests are made.
  * Returns {ok,result,error}.
