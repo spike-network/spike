@@ -148,10 +148,6 @@ pub(super) fn plan_named_tunnel_proxy_edit_with_seed(
         .is_some_and(|seed| seed.path == draft.proxy_path && !seed.original.ends_with('\n'));
     if let Some(seed) = seed {
         ensure!(
-            section == "WireGuard",
-            "Only WireGuard copy seeds are supported"
-        );
-        ensure!(
             matches!(draft.mutation, ProxyDraftMutation::Duplicate { .. }),
             "A copy seed requires a duplicated node"
         );

@@ -208,9 +208,11 @@ Tailscale 注册身份的增量实现：runtime snapshot 可按规范配置根�
 
 编辑器重启只读检查在持久保存或激活决定之后，将全部变更来源恢复到原内容及 inode 的情况报告为 `source_changed`，不再当作待确认提交；混合原文与候选仍报告 `mixed_sources`。此状态分类不执行恢复或身份清理，不增加真实崩溃互操作证据或提升成熟度。
 
-Profile 库提供 Tailscale 物理声明片段的独立节名复制，复用 WireGuard 的保真正文逻辑，不执行 I/O、不复制 daemon state 或注册身份。三项源码回归覆盖字段 / 条件 / CRLF、重复块 / 无尾换行及来源完整性限制；尚未接入运行时复制计划、原生独立复制、登录或身份迁移，不增加协议互操作或成熟度证据。
+Profile 库提供 Tailscale 物理声明片段的独立节名复制，复用 WireGuard 的保真正文逻辑，不执行 I/O、不复制 daemon state 或注册身份。三项源码回归覆盖字段 / 条件 / CRLF、重复块 / 无尾换行及来源完整性限制；尚未接入原生独立复制、登录或身份迁移，不增加协议互操作或成熟度证据。
 
-展开声明物化接口复用 WireGuard 算法，两项新增 Profile 回归覆盖内存绑定 include 的展开、字段条件、模块最终值与重复块；条件 include 作用域暂明确拒绝。接口未接入 runtime 复制计划或原生入口，不代表独立复制、身份迁移或真实登录验收完成，成熟度不变。
+展开声明物化接口复用 WireGuard 算法，两项新增 Profile 回归覆盖内存绑定 include 的展开、字段条件、模块最终值与重复块；条件 include 作用域暂明确拒绝。接口未接入原生入口，不代表独立复制、身份迁移或真实登录验收完成，成熟度不变。
+
+Tailscale 声明复制已接入 Core 本地与缓存来源计划，沿用完整来源绑定、守护验证及字段增量。复制仅产生新节名与节点声明，不迁移登录身份或启动 daemon；原生复制、完整授权保存、真实账号及数据面验收仍未完成，不提升成熟度。模块里的 Tailscale 段仍不支持，条件 include 作用域仍明确拒绝。
 
 Core 授权任务可将已退役身份暂存到私有 `pending-v1` 文件，只返回窗口 / 任务绑定的不透明 ID，不写 registry、不激活节点，也不延长授权时限。暂存文件保留内容和 inode 守护，取消 / 失效后的清理继续持有 admission；请求中断的 blocking worker 仍归原 session 所有。五项文件 / owner 准入回归通过；后续环境变更后，完整 mock 授权任务暂存及最终保存准备 / 退役联动通过。该暂存不是 durable publication 或恢复 journal，未接入私有 FFI / 原生 UI，不增加真实授权、崩溃恢复或协议成熟度声明。
 | External `exec`, `args`, `local-port`, `addresses`, `udp-relay` | 🟡 External 生效 | `exec` 与 `local-port` 必填；`args`/`addresses` 可重复且保持声明顺序。进程仅在首次使用时启动，退出后按需重建；`addresses` 在 Linux capture plan 中成为精确 `/32` 或 `/128` bypass route；`udp-relay=true` 启用本地 SOCKS5 UDP。参数不会经 shell 展开，stdout/stderr 写入 `${runtime-dir}/external/` 的私有 log；`underlying-proxy` 与 ShadowTLS 明确拒绝 |

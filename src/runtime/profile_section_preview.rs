@@ -1258,7 +1258,7 @@ async fn plan_cached_named_tunnel_proxy_edit_inner(
             original_name,
         )?;
         Some(
-            cached_wireguard_copy_seed(
+            cached_named_tunnel_copy_seed(
                 &snapshot.sources,
                 cache_root,
                 installed_dir.as_deref(),
@@ -1310,7 +1310,7 @@ async fn plan_cached_named_tunnel_proxy_edit_inner(
     })
 }
 
-pub(super) async fn cached_wireguard_copy_seed(
+pub(super) async fn cached_named_tunnel_copy_seed(
     sources: &super::named_tunnel_proxy_sources::NamedTunnelProxySources,
     cache_root: &Path,
     installed_dir: Option<&Path>,
@@ -1378,7 +1378,7 @@ pub(super) async fn cached_wireguard_copy_seed(
     let mut origins = BTreeSet::new();
     for block in annotated
         .profile
-        .sections_named("WireGuard")
+        .sections_named(&sources.section)
         .filter(|block| block.arg.as_deref() == Some(original_name))
     {
         origins.extend(block.file.iter().cloned());
@@ -1460,9 +1460,10 @@ pub(super) async fn cached_wireguard_copy_seed(
             source: text,
         });
     }
-    let fragment = crate::profile::materialize_wireguard_profile_fragment(
+    let fragment = super::named_tunnel_proxy_sources::materialize_copy_fragment(
         &annotated.profile,
         &documents,
+        &sources.section,
         original_name,
         &sources.name,
     )
@@ -7732,6 +7733,88 @@ mod tests {
             tokio::time::timeout(std::time::Duration::from_millis(30), listener.accept())
                 .await
                 .is_err()
+        );
+    }
+
+    #[tokio::test]
+    async fn cached_tailscale_copy_materializes_remote_declarations_and_guards_module_sources() {
+        use super::super::named_tunnel_proxy_editor::ProxyDraftMutation;
+        use super::super::named_tunnel_proxy_sources::{
+            BoundNamedTunnelProxyDraft, prepare_copied_named_tunnel_proxy,
+        };
+        let fixture = Fixture::new();
+        let root = fixture.0.join("Example.conf");
+        let cache = fixture.0.join("cache");
+        let modules = fixture.0.join("modules");
+        fs::create_dir(&modules).unwrap();
+        let module = modules.join("Feature.sgmodule");
+        let module_source = "[General]\r\nloglevel = notify # module\r\n";
+        fs::write(&module, module_source).unwrap();
+        let url = "https://config.example.test/tunnel";
+        let original = format!(
+            "[Proxy]\r\nOriginal = tailscale,section-name=shared\r\n[Tailscale shared]\r\ninteractive-login = true\r\n#!include {url}\r\n[Module]\r\nFeature = modules/Feature.sgmodule\r\n[Rule]\r\nFINAL,DIRECT\r\n"
+        );
+        fs::write(&root, &original).unwrap();
+        let root = root.canonicalize().unwrap();
+        let remote_source = "[Tailscale shared]\r\ncontrol-url = https://control.example.test/ # remote\r\nmtu = 1280 #!MACOS-ONLY\r\n";
+        let remote = fixture.cache(&cache, url, remote_source);
+        let prepared = prepare_copied_named_tunnel_proxy(
+            &root,
+            &root,
+            &cache,
+            Some(&modules),
+            crate::profile::parse_proxy_definition("tailscale,section-name=shared").unwrap(),
+        )
+        .await
+        .unwrap();
+        let snapshot = prepared.draft.cached_sources.as_ref().unwrap();
+        assert!(prepared.draft.sources.is_none());
+        let fragment = &prepared.source[original.len()..];
+        assert!(!fragment.contains("#!include"));
+        assert!(fragment.contains("https://control.example.test/ # remote"));
+        assert!(fragment.contains("mtu = 1280 #!MACOS-ONLY"));
+        assert!(!fragment.contains("loglevel"));
+        let entry = crate::profile::proxy_profile_entries(&original)
+            .unwrap()
+            .remove(0);
+        let request = || BoundNamedTunnelProxyDraft {
+            profile_path: root.clone(),
+            proxy_path: root.clone(),
+            installed_dir: Some(modules.clone()),
+            expected_binding: snapshot.sources.binding.clone(),
+            mutation: ProxyDraftMutation::Duplicate {
+                line: entry.line,
+                expected_raw_line: entry.raw_line.clone(),
+                name: "Independent".into(),
+                definition: prepared.draft.definition.clone(),
+            },
+            tunnel_sources: vec![],
+            acknowledge_shared_references: false,
+        };
+        let plan = plan_cached_copied_named_tunnel_proxy_edit(
+            &cache,
+            &snapshot.namespace_binding,
+            request(),
+            "shared",
+        )
+        .await
+        .unwrap();
+        verify_cached_named_tunnel_proxy_edit(&plan, None)
+            .await
+            .unwrap();
+        assert_eq!(fs::read_to_string(&root).unwrap(), original);
+        assert_eq!(fs::read_to_string(&remote).unwrap(), remote_source);
+        assert_eq!(fs::read_to_string(&module).unwrap(), module_source);
+        fs::write(&module, module_source.replace("notify", "debug")).unwrap();
+        assert!(
+            plan_cached_copied_named_tunnel_proxy_edit(
+                &cache,
+                &snapshot.namespace_binding,
+                request(),
+                "shared"
+            )
+            .await
+            .is_err()
         );
     }
 

@@ -463,8 +463,9 @@ pub async fn prepare_copied_named_tunnel_proxy(
     mut definition: ProxyDefinition,
 ) -> Result<CopiedNamedTunnelProxyDraft> {
     ensure!(
-        definition.protocol.eq_ignore_ascii_case("wireguard"),
-        "Independent copy is only available for WireGuard"
+        definition.protocol.eq_ignore_ascii_case("wireguard")
+            || definition.protocol.eq_ignore_ascii_case("tailscale"),
+        "Independent copy requires a named tunnel node"
     );
     let original_name = profile::proxy_editor_presentation(&definition)
         .and_then(|presentation| presentation.effective_section_name)
@@ -481,9 +482,9 @@ pub async fn prepare_copied_named_tunnel_proxy(
     )
     .await?;
     let seed = if let Some(snapshot) = draft.sources.as_ref() {
-        local_wireguard_copy_seed(snapshot, &original_name)?
+        local_named_tunnel_copy_seed(snapshot, &original_name)?
     } else if let Some(cached) = draft.cached_sources.as_ref() {
-        super::profile_section_preview::cached_wireguard_copy_seed(
+        super::profile_section_preview::cached_named_tunnel_copy_seed(
             &cached.sources,
             cache_root,
             installed_dir,
@@ -529,7 +530,7 @@ pub fn plan_bound_copied_named_tunnel_proxy_edit(
         "Configuration sources changed; reopen the editor"
     );
     validate_copy_origin(&draft, &snapshot, original_name)?;
-    let seed = local_wireguard_copy_seed(&snapshot, original_name)?;
+    let seed = local_named_tunnel_copy_seed(&snapshot, original_name)?;
     plan_named_tunnel_proxy_edit_from_sources_with_seed(draft, snapshot, Some(seed))
 }
 
@@ -560,7 +561,7 @@ pub(super) fn validate_copy_origin(
         .definition
         .ok_or_else(|| anyhow!("Original node is invalid"))?;
     ensure!(
-        original.protocol.eq_ignore_ascii_case("wireguard")
+        original.protocol.eq_ignore_ascii_case(&snapshot.section)
             && profile::proxy_editor_presentation(&original)
                 .and_then(|presentation| presentation.effective_section_name)
                 .as_deref()
@@ -570,12 +571,12 @@ pub(super) fn validate_copy_origin(
     Ok(())
 }
 
-fn local_wireguard_copy_seed(
+fn local_named_tunnel_copy_seed(
     snapshot: &NamedTunnelProxySources,
     original_name: &str,
 ) -> Result<PolicyFileEdit> {
     ensure!(
-        snapshot.section == "WireGuard"
+        matches!(snapshot.section.as_str(), "WireGuard" | "Tailscale")
             && snapshot.references_complete
             && !snapshot.proxy_read_only,
         "Independent copy requires complete editable local sources"
@@ -591,7 +592,7 @@ fn local_wireguard_copy_seed(
     validate_copy_namespace(snapshot, &profile, original_name)?;
     let catalog = profile::profile_section_source_catalog(
         &snapshot.profile_path,
-        "WireGuard",
+        &snapshot.section,
         Some(original_name),
     )
     .map_err(|_| anyhow!("Copy origin sources are unavailable"))?;
@@ -608,14 +609,39 @@ fn local_wireguard_copy_seed(
             "Copy origin changed; reopen the editor"
         );
     }
-    let fragment = profile::materialize_wireguard_profile_fragment(
+    let fragment = materialize_copy_fragment(
         &profile,
         &local_copy_documents(snapshot, &profile, original_name)?,
+        &snapshot.section,
         original_name,
         &snapshot.name,
     )
     .map_err(|_| anyhow!("Copy origin requires fully materialized tunnel declarations"))?;
     append_copy_fragment(snapshot, &fragment)
+}
+
+pub(super) fn materialize_copy_fragment(
+    profile: &profile::Profile,
+    documents: &[PolicyFileEdit],
+    section: &str,
+    original_name: &str,
+    new_name: &str,
+) -> Result<String, String> {
+    match section {
+        "WireGuard" => profile::materialize_wireguard_profile_fragment(
+            profile,
+            documents,
+            original_name,
+            new_name,
+        ),
+        "Tailscale" => profile::materialize_tailscale_profile_fragment(
+            profile,
+            documents,
+            original_name,
+            new_name,
+        ),
+        _ => Err("Independent copy requires a named tunnel section".into()),
+    }
 }
 
 fn local_copy_documents(
@@ -625,7 +651,7 @@ fn local_copy_documents(
 ) -> Result<Vec<PolicyFileEdit>> {
     let mut origins = BTreeSet::new();
     for block in profile
-        .sections_named("WireGuard")
+        .sections_named(&snapshot.section)
         .filter(|block| block.arg.as_deref() == Some(original_name))
     {
         origins.extend(block.file.iter().cloned());
@@ -667,17 +693,19 @@ pub(super) fn validate_copy_namespace(
     original_name: &str,
 ) -> Result<()> {
     ensure!(
-        snapshot.section == "WireGuard"
+        matches!(snapshot.section.as_str(), "WireGuard" | "Tailscale")
             && snapshot.references_complete
             && !snapshot.proxy_read_only
             && !snapshot.name.eq_ignore_ascii_case(original_name),
         "Independent copy requires complete editable sources and a new section name"
     );
     ensure!(
-        !profile.sections_named("WireGuard").any(|section| section
-            .arg
-            .as_ref()
-            .is_some_and(|name| name.eq_ignore_ascii_case(&snapshot.name))),
+        !profile
+            .sections_named(&snapshot.section)
+            .any(|section| section
+                .arg
+                .as_ref()
+                .is_some_and(|name| name.eq_ignore_ascii_case(&snapshot.name))),
         "Copy section name is already in use"
     );
     for section in profile.sections_named("Proxy") {
@@ -688,7 +716,7 @@ pub(super) fn validate_copy_namespace(
             let node = profile::parse_proxy_definition(body)
                 .map_err(|_| anyhow!("Node reference inventory is incomplete"))?;
             ensure!(
-                !node.protocol.eq_ignore_ascii_case("wireguard")
+                !node.protocol.eq_ignore_ascii_case(&snapshot.section)
                     || !profile::proxy_editor_presentation(&node)
                         .and_then(|presentation| presentation.effective_section_name)
                         .is_some_and(|name| name.eq_ignore_ascii_case(&snapshot.name)),
@@ -750,6 +778,106 @@ pub(super) fn append_copy_fragment(
 mod tests {
     use super::*;
     use crate::profile::ProfileValueChange;
+
+    #[tokio::test]
+    async fn tailscale_copy_binds_local_sources_and_keeps_login_state_out_of_the_plan() {
+        let fixture = Fixture::new();
+        let source = "[Proxy]\r\nOriginal = tailscale,section-name=shared\r\n[Tailscale shared]\r\ninteractive-login = true\r\n#!include Tunnel.dconf\r\n";
+        let root = fixture.write("Example.conf", source);
+        let detached = "[Tailscale shared]\r\ncontrol-url = https://control.example.test/ # keep\r\nmtu = 1280 #!MACOS-ONLY\r\n";
+        let child = fixture.write("Tunnel.dconf", detached);
+        let state = fixture.write("identity.state", "mock-secret");
+        let definition = profile::parse_proxy_definition("tailscale,section-name=shared").unwrap();
+        let prepared = prepare_copied_named_tunnel_proxy(
+            &root,
+            &root,
+            &fixture.0.join("cache"),
+            None,
+            definition,
+        )
+        .await
+        .unwrap();
+        let snapshot = prepared.draft.sources.as_ref().unwrap();
+        assert_eq!(snapshot.section, "Tailscale");
+        assert_ne!(snapshot.name, "shared");
+        assert!(!prepared.source[source.len()..].contains("#!include"));
+        assert!(prepared.source[source.len()..].contains("#!MACOS-ONLY"));
+        let plan = plan_bound_copied_named_tunnel_proxy_edit(
+            independent_copy_request(snapshot, &prepared.draft.definition, vec![]),
+            "shared",
+        )
+        .unwrap();
+        let candidate = &plan
+            .documents
+            .iter()
+            .find(|doc| doc.path == root)
+            .unwrap()
+            .source;
+        assert!(candidate.contains("Independent = tailscale"));
+        assert_eq!(
+            profile::tailscale_profile_entries(candidate, &snapshot.name)
+                .unwrap()
+                .len(),
+            3
+        );
+        assert!(plan.documents.iter().all(|doc| doc.path != state));
+        assert!(
+            plan.documents
+                .iter()
+                .filter(|doc| doc.path != root)
+                .all(|doc| doc.source == doc.original)
+        );
+        assert_eq!(std::fs::read_to_string(&root).unwrap(), source);
+        assert_eq!(std::fs::read_to_string(&child).unwrap(), detached);
+        assert_eq!(std::fs::read_to_string(&state).unwrap(), "mock-secret");
+        verify_named_tunnel_proxy_edit_sources(&plan, None).unwrap();
+        let fields = profile::tailscale_profile_entries(&prepared.source, &snapshot.name).unwrap();
+        let mtu = fields.iter().find(|field| field.key == "mtu").unwrap();
+        let edited = plan_bound_copied_named_tunnel_proxy_edit(
+            independent_copy_request(
+                snapshot,
+                &prepared.draft.definition,
+                vec![NamedTunnelSourceDraft {
+                    path: root.clone(),
+                    section: "Tailscale".into(),
+                    name: snapshot.name.clone(),
+                    changes: vec![],
+                    declarations: vec![profile::ProfileEntryValueChange {
+                        line: mtu.line,
+                        expected_raw_line: mtu.raw_line.clone(),
+                        value: "1300".into(),
+                    }],
+                    blocks: vec![],
+                }],
+            ),
+            "shared",
+        )
+        .unwrap();
+        assert!(
+            edited
+                .documents
+                .iter()
+                .find(|doc| doc.path == root)
+                .unwrap()
+                .source
+                .contains("mtu = 1300 #!MACOS-ONLY")
+        );
+        assert!(
+            plan_bound_copied_named_tunnel_proxy_edit(
+                independent_copy_request(snapshot, &prepared.draft.definition, vec![]),
+                "other",
+            )
+            .is_err()
+        );
+        std::fs::write(&child, detached.replace("1280", "1300")).unwrap();
+        assert!(
+            plan_bound_copied_named_tunnel_proxy_edit(
+                independent_copy_request(snapshot, &prepared.draft.definition, vec![]),
+                "shared",
+            )
+            .is_err()
+        );
+    }
 
     fn independent_copy_request(
         snapshot: &NamedTunnelProxySources,
