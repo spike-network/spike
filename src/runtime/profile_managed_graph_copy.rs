@@ -476,6 +476,100 @@ impl PreparedManagedProfileGraphSeed<'_> {
     }
 }
 
+/// Bind already-created files when no cache seed is needed. Synchronized
+/// sections use the actual existing upstream, not the preparation's seed.
+/// This neither publishes cache state nor activates a runtime.
+pub async fn verify_cached_managed_profile_graph_existing_cache(
+    plan: &CachedManagedProfileGraphPreparation,
+    receipts: &[super::super::profile_source_edit::PublishedProfileSource],
+) -> Result<ManagedLinkedCacheReceipt> {
+    use super::super::profile_source_edit::ProfileSourceEditPhase;
+    verify_cached_managed_profile_graph_phase(plan, ProfileSourceEditPhase::Published(receipts))
+        .await?;
+    let origin = &plan.seed;
+    let reader = CacheRead::open(&origin.cache_dir).await?;
+    ensure!(
+        reader.root == origin.cache_generation,
+        "Managed cache generation changed"
+    );
+    if plan.has_synchronized_sections {
+        let physical = profile::parse_str(
+            &origin.graph.root.original,
+            &ParseOptions {
+                expand_includes: false,
+                ..Default::default()
+            },
+        )
+        .map_err(|_| anyhow!("Original configuration is invalid"))?;
+        let managed = profile::ManagedConfig::from_profile(&physical)
+            .map_err(|_| anyhow!("Original managed configuration is invalid"))?
+            .ok_or_else(|| anyhow!("Original configuration is not managed"))?;
+        let upstream = profile::resolve_remote_include_url(None, &managed.url)
+            .map_err(|_| anyhow!("Managed upstream cannot be represented"))?;
+        ensure!(
+            std::fs::symlink_metadata(remote_cache::cache_file(
+                &reader.root,
+                "include",
+                &upstream
+            ))?
+            .is_file(),
+            "Managed upstream cache is not a regular file"
+        );
+    }
+    let original = preview::validate_cached_document(
+        &origin.requested_path,
+        &origin.cache_dir,
+        origin.installed_dir.as_deref(),
+        Some(&origin.binding),
+    )
+    .await?;
+    ensure!(original["valid"] == true, "Managed original is invalid");
+    let candidate = preview::validate_cached_document(
+        plan.target(),
+        &origin.cache_dir,
+        origin.installed_dir.as_deref(),
+        None,
+    )
+    .await?;
+    ensure!(candidate["valid"] == true, "Managed candidate is invalid");
+    let candidate_binding = candidate["binding"]
+        .as_str()
+        .ok_or_else(|| anyhow!("Candidate binding is missing"))?
+        .to_owned();
+    if !plan.has_synchronized_sections {
+        let loaded = preview::load_cached_sources(
+            plan.target(),
+            &origin.cache_dir,
+            origin.installed_dir.as_deref(),
+            Some(&candidate_binding),
+        )
+        .await?;
+        ensure!(
+            profile_digest(&loaded.loaded.profile)? == plan.candidate_digest
+                && include_conditions_digest(&loaded.loaded.profile)? == plan.candidate_conditions,
+            "Managed independent candidate namespace changed"
+        );
+    }
+    verify_cached_managed_profile_graph_phase(plan, ProfileSourceEditPhase::Published(receipts))
+        .await?;
+    preview::validate_cached_document(
+        plan.target(),
+        &origin.cache_dir,
+        origin.installed_dir.as_deref(),
+        Some(&candidate_binding),
+    )
+    .await?;
+    ensure!(
+        CacheRead::open(&origin.cache_dir).await?.root == reader.root,
+        "Managed cache generation changed"
+    );
+    Ok(ManagedLinkedCacheReceipt::new(
+        origin.binding.clone(),
+        candidate_binding,
+        false,
+    ))
+}
+
 async fn check_candidate(
     cached: &preview::CachedSources,
     plan: &CachedManagedProfileGraphPreparation,
@@ -736,6 +830,97 @@ mod seed_tests {
     impl Drop for Fixture {
         fn drop(&mut self) {
             std::fs::remove_dir_all(&self.root).unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn existing_cache_binding_uses_latest_upstream_without_overwriting_it() {
+        let fixture = Fixture::new();
+        fixture.add_independent_general();
+        let upstream = remote_cache::cache_file(
+            &fixture.cache,
+            "include",
+            "https://profiles.example.test/managed",
+        );
+        std::fs::create_dir_all(upstream.parent().unwrap()).unwrap();
+        let latest = "[Proxy]\nOne = reject\n";
+        std::fs::write(&upstream, latest).unwrap();
+        let plan = fixture.plan(true).await;
+        let receipts = fixture.create(&plan);
+        let receipt = verify_cached_managed_profile_graph_existing_cache(&plan, &receipts)
+            .await
+            .unwrap();
+        assert!(!receipt.cache_changed());
+        let loaded = preview::load_cached_sources(
+            plan.target(),
+            &fixture.cache,
+            None,
+            Some(receipt.candidate_binding()),
+        )
+        .await
+        .unwrap();
+        assert_ne!(
+            profile_digest(&loaded.loaded.profile).unwrap(),
+            plan.candidate_digest
+        );
+        assert_eq!(std::fs::read_to_string(&upstream).unwrap(), latest);
+        assert!(!fixture.cache.join("remote-cache.json").exists());
+    }
+
+    #[tokio::test]
+    async fn independent_cache_binding_requires_all_exact_created_files() {
+        let fixture = Fixture::new();
+        fixture.add_independent_general();
+        let plan = fixture.plan(false).await;
+        let receipts = fixture.create(&plan);
+        let receipt = verify_cached_managed_profile_graph_existing_cache(&plan, &receipts)
+            .await
+            .unwrap();
+        assert!(!receipt.cache_changed());
+        assert_eq!(receipt.original_binding(), plan.seed.binding);
+        assert!(
+            verify_cached_managed_profile_graph_existing_cache(
+                &plan,
+                &receipts[..receipts.len() - 1]
+            )
+            .await
+            .is_err()
+        );
+        std::fs::write(
+            &plan.creations()[0].path,
+            "# changed independent document\n",
+        )
+        .unwrap();
+        assert!(
+            verify_cached_managed_profile_graph_existing_cache(&plan, &receipts)
+                .await
+                .is_err()
+        );
+        assert!(plan.target().exists());
+    }
+
+    #[tokio::test]
+    async fn existing_cache_binding_rejects_missing_and_invalid_upstream() {
+        for invalid in [false, true] {
+            let fixture = Fixture::new();
+            let plan = fixture.plan(true).await;
+            let receipts = fixture.create(&plan);
+            if invalid {
+                let upstream = remote_cache::cache_file(
+                    &fixture.cache,
+                    "include",
+                    "https://profiles.example.test/managed",
+                );
+                std::fs::create_dir_all(upstream.parent().unwrap()).unwrap();
+                std::fs::write(upstream, "[Proxy]\nOther = direct\n").unwrap();
+            }
+            assert!(
+                verify_cached_managed_profile_graph_existing_cache(&plan, &receipts)
+                    .await
+                    .is_err()
+            );
+            assert!(plan.target().exists());
+            assert!(!fixture.cache.join("remote-cache.json").exists());
         }
     }
 

@@ -27,7 +27,8 @@ mod managed_graph_copy;
 pub use managed_graph_copy::{
     CachedManagedProfileGraphPreparation, PreparedManagedProfileGraphSeed,
     prepare_cached_managed_profile_graph, prepare_cached_managed_profile_graph_seed,
-    verify_cached_managed_profile_graph, verify_cached_managed_profile_graph_phase,
+    verify_cached_managed_profile_graph, verify_cached_managed_profile_graph_existing_cache,
+    verify_cached_managed_profile_graph_phase,
 };
 
 #[derive(Serialize, Deserialize)]
