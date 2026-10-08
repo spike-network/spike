@@ -1117,3 +1117,11 @@ or writing files. Callers still must bind the complete namespace, relocate
 resources, validate candidates and publish through the existing transaction.
 Runtime/native copying does not yet use this helper; inline copying continues to
 reject conditional includes. No identity state is copied by this operation.
+
+Runtime graph planning now shares the same source-reference resolver with
+section unlinking. `plan_copied_named_tunnel_graph` resolves local parent-relative
+paths and remote parent-relative URLs from supplied source snapshots, including
+mixed local/remote nesting, without downloading or publishing. Missing targets
+and cycles fail planning. This is not a bound save receipt: the node editor's
+single-document copy seed still needs a multi-file preparation and publication
+path before conditional graph copies can be saved from the native app.

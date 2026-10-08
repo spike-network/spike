@@ -15,6 +15,39 @@ pub fn plan_unlinked_section_graph(
     target: &LinkedProfileSection,
     destinations: &BTreeMap<PathBuf, PathBuf>,
 ) -> Result<profile::LinkedSectionGraphPlan> {
+    let references = resolve_section_graph_references(root, documents, target)?;
+    profile::plan_linked_section_graph(root, target, documents, &references, destinations)
+        .map_err(anyhow::Error::msg)
+}
+
+/// Plan an independent named tunnel using the parser's local/remote resolution.
+/// Documents must belong to a complete bound source snapshot; this operation
+/// neither downloads sources nor grants permission to publish new files.
+#[doc(hidden)]
+pub fn plan_copied_named_tunnel_graph(
+    root: &Path,
+    documents: &[PolicyFileEdit],
+    target: &LinkedProfileSection,
+    new_name: &str,
+    destinations: &BTreeMap<PathBuf, PathBuf>,
+) -> Result<profile::LinkedSectionGraphPlan> {
+    let references = resolve_section_graph_references(root, documents, target)?;
+    profile::plan_named_tunnel_copy_graph(
+        root,
+        target,
+        new_name,
+        documents,
+        &references,
+        destinations,
+    )
+    .map_err(anyhow::Error::msg)
+}
+
+fn resolve_section_graph_references(
+    root: &Path,
+    documents: &[PolicyFileEdit],
+    target: &LinkedProfileSection,
+) -> Result<Vec<profile::LinkedSectionGraphReference>> {
     let base = root
         .parent()
         .ok_or_else(|| anyhow!("Configuration folder is unavailable"))?;
@@ -85,8 +118,7 @@ pub fn plan_unlinked_section_graph(
             }
         }
     }
-    profile::plan_linked_section_graph(root, target, documents, &references, destinations)
-        .map_err(anyhow::Error::msg)
+    Ok(references)
 }
 
 /// Materialize include content while retaining the current local rule resources.
@@ -353,6 +385,114 @@ mod tests {
             name: name.into(),
             arg: arg.map(str::to_string),
         }
+    }
+
+    #[test]
+    fn named_tunnel_graph_resolves_nested_local_and_remote_sources_without_io() {
+        let fixture = Fixture::new();
+        let root = fixture.0.join("Root.conf");
+        let nested = fixture.0.join("nested");
+        std::fs::create_dir(&nested).unwrap();
+        let child = nested.join("Child.conf");
+        let remote = PathBuf::from("https://config.example.test/tunnels/Parent.conf");
+        let leaf = PathBuf::from("https://config.example.test/tunnels/Leaf.conf");
+        let target = target("Tailscale", Some("Original"));
+        let texts = [
+            (
+                &root,
+                "[Tailscale Original]\n#!include nested/Child.conf #!MACOS-ONLY\n",
+            ),
+            (
+                &child,
+                "[Tailscale Original]\n#!include https://config.example.test/tunnels/Parent.conf\n",
+            ),
+            (
+                &remote,
+                "[Tailscale Original]\n#!REQUIREMENT CORE_VERSION<0 #!include Leaf.conf,Leaf.conf\n",
+            ),
+            (
+                &leaf,
+                "[Tailscale Original]\nhostname = mock-host #!IOS-ONLY\n",
+            ),
+        ];
+        let documents: Vec<_> = texts
+            .iter()
+            .map(|(path, text)| PolicyFileEdit {
+                path: (*path).clone(),
+                original: (*text).into(),
+                source: (*text).into(),
+            })
+            .collect();
+        let destinations = BTreeMap::from([
+            (child.clone(), fixture.0.join("Child-copy.conf")),
+            (remote.clone(), fixture.0.join("Parent-copy.conf")),
+            (leaf.clone(), fixture.0.join("Leaf-copy.conf")),
+        ]);
+        let graph = plan_copied_named_tunnel_graph(
+            &root,
+            &documents,
+            &target,
+            "Independent",
+            &destinations,
+        )
+        .unwrap();
+        assert_eq!(graph.root.original, texts[0].1);
+        assert_eq!(
+            graph.root.source,
+            format!(
+                "{}[Tailscale Independent]\n#!include Child-copy.conf #!MACOS-ONLY\n",
+                texts[0].1,
+            )
+        );
+        let source = |origin: &Path| {
+            graph
+                .new_documents
+                .iter()
+                .find(|document| document.origin == origin)
+                .unwrap()
+                .source
+                .as_str()
+        };
+        assert_eq!(
+            source(&child),
+            "[Tailscale Independent]\n#!include Parent-copy.conf\n"
+        );
+        assert_eq!(
+            source(&remote),
+            "[Tailscale Independent]\n#!REQUIREMENT CORE_VERSION<0 #!include Leaf-copy.conf,Leaf-copy.conf\n"
+        );
+        assert_eq!(
+            source(&leaf),
+            "[Tailscale Independent]\nhostname = mock-host #!IOS-ONLY\n"
+        );
+        let original_graph =
+            plan_unlinked_section_graph(&root, &documents, &target, &destinations).unwrap();
+        assert_eq!(
+            original_graph.root.source,
+            "[Tailscale Original]\n#!include Child-copy.conf #!MACOS-ONLY\n"
+        );
+        assert_eq!(
+            original_graph.new_documents.len(),
+            graph.new_documents.len()
+        );
+        assert!(
+            plan_copied_named_tunnel_graph(
+                &root,
+                &documents[..3],
+                &target,
+                "Independent",
+                &destinations,
+            )
+            .is_err()
+        );
+        let mut cycling = documents.clone();
+        cycling[3].original = "[Tailscale Original]\n#!include Parent.conf\n".into();
+        assert!(
+            plan_copied_named_tunnel_graph(&root, &cycling, &target, "Independent", &destinations,)
+                .is_err()
+        );
+        assert_eq!(std::fs::read_dir(&fixture.0).unwrap().count(), 1);
+        assert_eq!(std::fs::read_dir(&nested).unwrap().count(), 0);
     }
     fn documents(profile: &Profile) -> Vec<PolicyFileEdit> {
         let mut documents = BTreeMap::new();
