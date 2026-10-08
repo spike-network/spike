@@ -1267,3 +1267,13 @@ previous save is still retained; it does not resurrect a released ID. Old
 bindings and the retired save state cannot be reused. This supports correcting
 an editor draft after a validation failure, not restoring identities or proving
 active-runtime recovery.
+
+The private `prepare_named_tunnel_proxy_copy` request selects a typed `inline`
+or `graph` draft from Core source structure, without interpreting error text.
+Ordinary materializable declarations retain the inline path. Conditional tunnel
+include scopes and WireGuard module includes use the retained graph path; the
+namespace binding is checked again after preparation. Selection performs no
+writes, activation or identity copying. A module include over an inline base
+currently fails visibly because the graph planner requires a detached base;
+it is not flattened as a fallback. Native menu selection, joint graph Keystore
+and fresh authorization integration remain pending.

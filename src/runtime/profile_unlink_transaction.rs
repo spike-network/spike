@@ -57,6 +57,85 @@ pub struct CopiedNamedTunnelProxyGraphDraft {
     pub graph: CachedNamedTunnelCopyGraphSources,
 }
 
+#[doc(hidden)]
+pub enum NamedTunnelProxyCopyDraft {
+    Inline(Box<super::named_tunnel_proxy_sources::CopiedNamedTunnelProxyDraft>),
+    Graph(Box<CopiedNamedTunnelProxyGraphDraft>),
+}
+
+/// Keep materializable copies inline; preserve conditional and module include
+/// structure in the graph path. Selection never relies on error messages.
+pub async fn prepare_named_tunnel_proxy_copy(
+    path: &Path,
+    proxy_path: &Path,
+    cache_dir: &Path,
+    installed_dir: Option<&Path>,
+    definition: profile::ProxyDefinition,
+) -> Result<NamedTunnelProxyCopyDraft> {
+    let section = if definition.protocol.eq_ignore_ascii_case("wireguard") {
+        "WireGuard"
+    } else if definition.protocol.eq_ignore_ascii_case("tailscale") {
+        "Tailscale"
+    } else {
+        return Err(anyhow!("Independent copy requires a named tunnel node"));
+    };
+    let name = profile::proxy_editor_presentation(&definition)
+        .and_then(|presentation| presentation.effective_section_name)
+        .ok_or_else(|| anyhow!("Node has no effective named tunnel reference"))?;
+    let cached = preview::load_cached_sources(path, cache_dir, installed_dir, None).await?;
+    let (original, _) = include_source_documents(&cached)?;
+    let mut requires_graph = original.include_requirements.iter().any(|scope| {
+        scope.section == section && scope.section_arg.as_deref() == Some(name.as_str())
+    });
+    if section == "WireGuard" && !requires_graph {
+        let modules = preview::prepare_bound_editor_modules(original, &cached.root, installed_dir)?;
+        for declaration in modules.sources {
+            let text =
+                String::from_utf8(super::profile_import::read_file(&declaration.source.path)?)?;
+            let loaded = profile::parse_module_source_with_arguments(
+                &text,
+                &declaration.source.path,
+                &ParseOptions::default(),
+                &declaration.arguments,
+            )
+            .map_err(|_| anyhow!("Copy module source is invalid"))?;
+            if !loaded.expanded_includes.is_empty()
+                && loaded
+                    .sections_named(section)
+                    .any(|block| block.arg.as_deref() == Some(name.as_str()))
+            {
+                requires_graph = true;
+                break;
+            }
+        }
+    }
+    let draft = if requires_graph {
+        NamedTunnelProxyCopyDraft::Graph(Box::new(
+            prepare_copied_named_tunnel_proxy_graph(
+                path,
+                proxy_path,
+                cache_dir,
+                installed_dir,
+                definition,
+            )
+            .await?,
+        ))
+    } else {
+        NamedTunnelProxyCopyDraft::Inline(Box::new(
+            super::named_tunnel_proxy_sources::prepare_copied_named_tunnel_proxy(
+                path,
+                proxy_path,
+                cache_dir,
+                installed_dir,
+                definition,
+            )
+            .await?,
+        ))
+    };
+    preview::load_cached_sources(path, cache_dir, installed_dir, Some(&cached.binding)).await?;
+    Ok(draft)
+}
+
 /// Allocate a copy reference using the existing node namespace rules, then
 /// bind its complete original graph. Nothing is written or activated.
 pub async fn prepare_copied_named_tunnel_proxy_graph(

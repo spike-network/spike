@@ -158,6 +158,13 @@ enum Request {
         installed_dir: Option<std::path::PathBuf>,
         definition: spike_core::profile::ProxyDefinition,
     },
+    PrepareNamedTunnelProxyCopy {
+        path: std::path::PathBuf,
+        proxy_path: std::path::PathBuf,
+        cache_dir: std::path::PathBuf,
+        installed_dir: Option<std::path::PathBuf>,
+        definition: spike_core::profile::ProxyDefinition,
+    },
     RebindNamedTunnelCopyAfterRollback {
         id: u64,
         proxy_path: std::path::PathBuf,
@@ -2584,6 +2591,18 @@ pub(super) fn request(source: &str) -> Result<Value> {
                 named_tunnel_copy::freeze(id, &sources, prepared)
             })
         },
+        Request::PrepareNamedTunnelProxyCopy { path, proxy_path, cache_dir, installed_dir, definition } =>
+            cached_editor_request(move || async move {
+                use spike_core::runtime::profile_unlink_transaction::{NamedTunnelProxyCopyDraft, prepare_named_tunnel_proxy_copy};
+                match prepare_named_tunnel_proxy_copy(&path, &proxy_path, &cache_dir, installed_dir.as_deref(), definition).await? {
+                    NamedTunnelProxyCopyDraft::Inline(draft) => Ok(json!({"kind":"inline","draft":draft})),
+                    NamedTunnelProxyCopyDraft::Graph(draft) => {
+                        let mut result = json!({"kind":"graph","definition":draft.definition,"sources":draft.sources});
+                        result["graph"] = named_tunnel_copy::retain(draft.graph)?;
+                        Ok(result)
+                    },
+                }
+            }),
         Request::PrepareCopiedNamedTunnelProxyGraph { path, proxy_path, cache_dir, installed_dir, definition } =>
             cached_editor_request(move || async move {
                 let draft = spike_core::runtime::profile_unlink_transaction::prepare_copied_named_tunnel_proxy_graph(
@@ -3674,6 +3693,104 @@ mod tests {
         std::fs::write(&upstream, "[Proxy]\nOne = reject\n").unwrap();
         assert!(super::request(&published.to_string()).is_err());
         assert!(super::request(&publication.to_string()).is_err());
+    }
+
+    #[test]
+    fn copy_preparation_selects_inline_or_graph_from_source_structure() {
+        struct Cleanup(std::path::PathBuf);
+        impl Drop for Cleanup {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+        let directory = std::env::temp_dir().join(format!(
+            "spike-copy-selection-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir(&directory).unwrap();
+        let fixture = Cleanup(directory.canonicalize().unwrap());
+        let path = fixture.0.join("Example.conf");
+        let child = fixture.0.join("Child.dconf");
+        let cache = fixture.0.join("cache");
+        for (section, protocol) in [("Tailscale", "tailscale"), ("WireGuard", "wireguard")] {
+            for conditional in [false, true] {
+                let directive = if conditional {
+                    " //!REQUIREMENT CORE_VERSION<0"
+                } else {
+                    ""
+                };
+                let source = format!(
+                    "[{section} shared]\n#!include Child.dconf{directive}\n[Proxy]\nOriginal = {protocol}, section-name=shared\n"
+                );
+                std::fs::write(&path, &source).unwrap();
+                std::fs::write(&child, format!("[{section} shared]\nmtu = 1280\n")).unwrap();
+                let definition = spike_core::profile::proxy_profile_entries(&source)
+                    .unwrap()
+                    .remove(0)
+                    .definition
+                    .unwrap();
+                let prepared = super::request(
+                    &json!({"command":"prepare_named_tunnel_proxy_copy",
+                    "path":path,"proxy_path":path,"cache_dir":cache,"definition":definition})
+                    .to_string(),
+                )
+                .unwrap();
+                assert_eq!(
+                    prepared["kind"],
+                    if conditional { "graph" } else { "inline" }
+                );
+                if conditional {
+                    assert!(
+                        prepared["graph"]["document"]["source"]
+                            .as_str()
+                            .unwrap()
+                            .contains("//!REQUIREMENT CORE_VERSION<0")
+                    );
+                    super::request(&json!({"command":"release_cached_named_tunnel_copy","id":prepared["graph"]["id"]}).to_string()).unwrap();
+                } else {
+                    assert_eq!(prepared["draft"]["original_name"], "shared");
+                }
+                assert_eq!(std::fs::read_to_string(&path).unwrap(), source);
+                assert!(!cache.exists());
+            }
+        }
+        let module = fixture.0.join("Example.sgmodule");
+        std::fs::write(&module, "[WireGuard shared]\n#!include Child.dconf\n").unwrap();
+        std::fs::write(&child, "[WireGuard shared]\nmtu = %APPEND% 1400\n").unwrap();
+        let source = "[WireGuard shared]\nmtu = 1280\n[Module]\nOverlay = Example.sgmodule\n[Proxy]\nOriginal = wireguard, section-name=shared\n";
+        std::fs::write(&path, source).unwrap();
+        let definition = spike_core::profile::proxy_profile_entries(source)
+            .unwrap()
+            .remove(0)
+            .definition
+            .unwrap();
+        let input = json!({"command":"prepare_named_tunnel_proxy_copy",
+            "path":path,"proxy_path":path,"cache_dir":cache,"definition":definition});
+        // The graph planner currently requires a detached base declaration.
+        assert!(super::request(&input.to_string()).is_err());
+        let base = fixture.0.join("Base.dconf");
+        std::fs::write(&base, "[WireGuard shared]\nmtu = 1280\n").unwrap();
+        let source = "[WireGuard shared]\n#!include Base.dconf\n[Module]\nOverlay = Example.sgmodule\n[Proxy]\nOriginal = wireguard, section-name=shared\n";
+        std::fs::write(&path, source).unwrap();
+        let prepared = super::request(&input.to_string()).unwrap();
+        assert_eq!(prepared["kind"], "graph");
+        assert!(
+            prepared["graph"]["creations"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|document| document["path"].as_str().unwrap().ends_with(".sgmodule"))
+        );
+        super::request(
+            &json!({"command":"release_cached_named_tunnel_copy","id":prepared["graph"]["id"]})
+                .to_string(),
+        )
+        .unwrap();
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), source);
     }
 
     #[test]
