@@ -831,6 +831,98 @@ fn verify_created(
 mod seed_tests {
     use super::*;
 
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn prepared_checkpoint_is_private_durable_and_rechecks_original_sources() {
+        use super::super::{
+            load_prepared_managed_graph_checkpoint, save_prepared_managed_graph_checkpoint,
+        };
+        use std::os::unix::fs::PermissionsExt;
+        let fixture = Fixture::new();
+        fixture.add_independent_general();
+        let directory = fixture.root.join("recovery");
+        std::fs::create_dir(&directory).unwrap();
+        std::fs::set_permissions(&directory, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let path = directory.join("prepared.json");
+        let plan = fixture.plan(true).await;
+        save_prepared_managed_graph_checkpoint(&path, &plan)
+            .await
+            .unwrap();
+        assert_eq!(
+            std::fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+        assert!(!plan.target().exists());
+        assert!(!fixture.cache.join("remote-cache.json").exists());
+        let original_record = std::fs::read(&path).unwrap();
+        assert!(
+            save_prepared_managed_graph_checkpoint(&path, &plan)
+                .await
+                .is_err()
+        );
+        assert_eq!(std::fs::read(&path).unwrap(), original_record);
+        drop(plan);
+        let restored = load_prepared_managed_graph_checkpoint(&path).await.unwrap();
+        assert_eq!(restored.target(), fixture.root.join("Copy.conf"));
+        std::fs::write(fixture.root.join("Child.conf"), "[Proxy]\nOne = reject\n").unwrap();
+        assert!(load_prepared_managed_graph_checkpoint(&path).await.is_err());
+        assert_eq!(std::fs::read(&path).unwrap(), original_record);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn prepared_checkpoint_rejects_nonprivate_storage_and_invalid_records() {
+        use super::super::{
+            load_prepared_managed_graph_checkpoint, save_prepared_managed_graph_checkpoint,
+        };
+        use std::os::unix::fs::PermissionsExt;
+        let fixture = Fixture::new();
+        let directory = fixture.root.join("recovery");
+        std::fs::create_dir(&directory).unwrap();
+        std::fs::set_permissions(&directory, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let path = directory.join("prepared.json");
+        let plan = fixture.plan(true).await;
+        assert!(
+            save_prepared_managed_graph_checkpoint(&path, &plan)
+                .await
+                .is_err()
+        );
+        assert!(!path.exists());
+        std::fs::set_permissions(&directory, std::fs::Permissions::from_mode(0o700)).unwrap();
+        save_prepared_managed_graph_checkpoint(&path, &plan)
+            .await
+            .unwrap();
+        let original_record = std::fs::read(&path).unwrap();
+        let alias = directory.join("alias.json");
+        std::os::unix::fs::symlink("prepared.json", &alias).unwrap();
+        assert!(
+            load_prepared_managed_graph_checkpoint(&alias)
+                .await
+                .is_err()
+        );
+        let mut record: serde_json::Value = serde_json::from_slice(&original_record).unwrap();
+        record["version"] = serde_json::json!(2);
+        std::fs::write(&path, serde_json::to_vec(&record).unwrap()).unwrap();
+        let error = load_prepared_managed_graph_checkpoint(&path)
+            .await
+            .err()
+            .unwrap();
+        assert_eq!(error.to_string(), "Checkpoint version is unsupported");
+        std::fs::write(&path, "{\"mock-secret\":").unwrap();
+        let error = load_prepared_managed_graph_checkpoint(&path)
+            .await
+            .err()
+            .unwrap();
+        assert!(!error.to_string().contains("mock-secret"));
+        std::fs::write(&path, original_record).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
+        let error = load_prepared_managed_graph_checkpoint(&path)
+            .await
+            .err()
+            .unwrap();
+        assert_eq!(error.to_string(), "Checkpoint file must be private");
+    }
+
     #[tokio::test]
     async fn serialized_graph_and_receipt_preserve_publication_and_restore_checks() {
         use super::super::super::profile_source_edit::ProfileSourceEditPhase;

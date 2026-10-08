@@ -9,6 +9,14 @@ use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
 
+#[cfg(unix)]
+#[path = "profile_managed_graph_checkpoint.rs"]
+mod managed_graph_checkpoint;
+#[cfg(unix)]
+pub use managed_graph_checkpoint::{
+    load_prepared_managed_graph_checkpoint, save_prepared_managed_graph_checkpoint,
+};
+
 #[path = "profile_managed_copy_cache.rs"]
 mod managed_cache;
 pub use managed_cache::{
