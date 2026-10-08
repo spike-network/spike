@@ -328,6 +328,7 @@ pub struct ControlPlane {
     started_at_unix: u64,
     provider_refresh_state: ProviderRefreshState,
     provider_refresh_notify: tokio::sync::Notify,
+    resource_resume_notify: tokio::sync::Notify,
     provider_refresh_lock: tokio::sync::Mutex<()>,
     provider_refresh_tasks: StdMutex<BTreeMap<u64, crate::runtime::ControlProviderRefreshTask>>,
     provider_refresh_task_ids: AtomicU64,

@@ -3,8 +3,33 @@ use crate::runtime::provider::refresh::{
     RULESET_REFRESH_INTERVAL, retry_backoff, scheduled_delay, scheduled_delay_after_success,
 };
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
+use tokio::sync::Notify;
 use tracing::{error, info, warn};
+
+impl ControlPlane {
+    /// Host wake hint, not a forced refresh or a reset of retry state.
+    #[doc(hidden)]
+    pub fn resume_resource_schedulers(&self) {
+        self.resource_resume_notify.notify_waiters();
+    }
+}
+
+// A host may suspend its monotonic clock during sleep. Recheck the original
+// wall-time deadline on wake without restarting an interval or backoff.
+async fn wait_resource_refresh(delay: Duration, resume: &Notify, now: impl Fn() -> SystemTime) {
+    let started = now();
+    let mut remaining = delay;
+    loop {
+        tokio::select! {
+            _ = tokio::time::sleep(remaining) => return,
+            _ = resume.notified() => {
+                remaining = delay.saturating_sub(now().duration_since(started).unwrap_or_default());
+                if remaining.is_zero() { return; }
+            }
+        }
+    }
+}
 
 pub(crate) async fn run_managed_profile_scheduler(plane: Arc<ControlPlane>) {
     loop {
@@ -15,7 +40,7 @@ pub(crate) async fn run_managed_profile_scheduler(plane: Arc<ControlPlane>) {
         };
         let jitter = Duration::from_millis(rand::random::<u64>() % 5_000);
         tokio::select! {
-            _ = tokio::time::sleep(managed.interval.saturating_add(jitter)) => {}
+            _ = wait_resource_refresh(managed.interval.saturating_add(jitter), &plane.resource_resume_notify, SystemTime::now) => {}
             _ = plane.managed_notify.notified() => continue,
         }
         if let Err(error) = plane.refresh_managed_profile(false).await {
@@ -61,7 +86,7 @@ pub(crate) async fn run_provider_refresh_scheduler(plane: Arc<ControlPlane>) {
         };
         plane.provider_refresh_state.schedule(plan, delay, backoff);
         tokio::select! {
-            _ = tokio::time::sleep(delay) => {}
+            _ = wait_resource_refresh(delay, &plane.resource_resume_notify, SystemTime::now) => {}
             _ = plane.provider_refresh_notify.notified() => {
                 retry_delay = None;
                 refresh_succeeded = false;
@@ -156,5 +181,85 @@ pub(crate) async fn run_group_runtime_scheduler(plane: Arc<ControlPlane>) {
                 warn!(%error, "persist group runtime state failed; keeping in-memory history")
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    fn clock(suspended: Arc<AtomicU64>) -> impl Fn() -> SystemTime {
+        let started = tokio::time::Instant::now();
+        move || {
+            SystemTime::UNIX_EPOCH
+                + started.elapsed()
+                + Duration::from_secs(suspended.load(Ordering::Relaxed))
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn wake_releases_all_due_resource_waiters() {
+        let resume = Arc::new(Notify::new());
+        let suspended = Arc::new(AtomicU64::new(0));
+        let tasks = [60, 90].map(|seconds| {
+            let resume = resume.clone();
+            let now = clock(suspended.clone());
+            tokio::spawn(async move {
+                wait_resource_refresh(Duration::from_secs(seconds), &resume, now).await;
+            })
+        });
+        tokio::task::yield_now().await;
+        assert!(tasks.iter().all(|task| !task.is_finished()));
+        suspended.store(120, Ordering::Relaxed);
+        resume.notify_waiters();
+        tokio::task::yield_now().await;
+        assert!(tasks.iter().all(tokio::task::JoinHandle::is_finished));
+        for task in tasks {
+            task.await.unwrap();
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn early_wakes_preserve_the_original_interval_or_backoff_deadline() {
+        let resume = Arc::new(Notify::new());
+        let suspended = Arc::new(AtomicU64::new(0));
+        let now = clock(suspended.clone());
+        let task = {
+            let resume = resume.clone();
+            tokio::spawn(async move {
+                wait_resource_refresh(Duration::from_secs(100), &resume, now).await;
+            })
+        };
+        tokio::task::yield_now().await;
+        suspended.store(60, Ordering::Relaxed);
+        resume.notify_waiters();
+        tokio::task::yield_now().await;
+        assert!(!task.is_finished());
+        tokio::time::advance(Duration::from_secs(10)).await;
+        resume.notify_waiters();
+        tokio::task::yield_now().await;
+        tokio::time::advance(Duration::from_secs(29)).await;
+        tokio::task::yield_now().await;
+        assert!(!task.is_finished());
+        tokio::time::advance(Duration::from_secs(1)).await;
+        task.await.unwrap();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn resource_wait_without_wake_keeps_its_normal_timer() {
+        let resume = Arc::new(Notify::new());
+        let task = {
+            let resume = resume.clone();
+            tokio::spawn(async move {
+                wait_resource_refresh(Duration::from_secs(60), &resume, SystemTime::now).await;
+            })
+        };
+        tokio::task::yield_now().await;
+        tokio::time::advance(Duration::from_secs(59)).await;
+        tokio::task::yield_now().await;
+        assert!(!task.is_finished());
+        tokio::time::advance(Duration::from_secs(1)).await;
+        task.await.unwrap();
     }
 }

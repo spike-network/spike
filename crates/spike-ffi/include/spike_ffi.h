@@ -530,6 +530,9 @@ char *spike_runtime_wait_ready_timeout(SpikeRuntime *runtime, uint64_t timeout_m
  * crash recovery and native login UI remain unfinished; opening an editor must
  * not start login. These commands have no public Control API/CLI counterpart.
  */
+/* Private host wake command: resume_resource_schedulers returns {} and wakes
+ * resource schedule waiters to recheck elapsed wall time. It does not force a
+ * download, reset a retry backoff, reload the profile, or alter resource settings. */
 char *spike_runtime_request(SpikeRuntime *runtime, const char *request_json);
 /* Module runtime commands: modules, module_source {file,profile_path},
  * installed_module_source {name,profile_path}, module_update_tasks,

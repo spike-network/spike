@@ -59,6 +59,7 @@ impl ControlPlane {
             started_at_unix,
             provider_refresh_state: ProviderRefreshState::new(provider_refresh),
             provider_refresh_notify: tokio::sync::Notify::new(),
+            resource_resume_notify: tokio::sync::Notify::new(),
             provider_refresh_lock: tokio::sync::Mutex::new(()),
             provider_refresh_tasks: StdMutex::new(BTreeMap::new()),
             provider_refresh_task_ids: AtomicU64::new(0),

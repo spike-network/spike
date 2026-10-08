@@ -386,6 +386,7 @@ enum RuntimeRequest {
     ProviderRefresh {
         id: u64,
     },
+    ResumeResourceSchedulers,
     CancelGroupTest {
         id: u64,
     },
@@ -853,6 +854,10 @@ impl SpikeRuntime {
                         .with_context(|| format!("unknown external resource refresh task {id}"))?,
                 )
                 .context("serialize external resource refresh task"),
+                RuntimeRequest::ResumeResourceSchedulers => {
+                    plane.resume_resource_schedulers();
+                    Ok(serde_json::json!({}))
+                }
                 RuntimeRequest::CancelGroupTest { id } => serde_json::to_value(
                     plane
                         .cancel_group_test(id)
@@ -3282,6 +3287,10 @@ mod tests {
             serde_json::from_str(r#"{"command":"provider_refresh","id":7}"#)
                 .expect("refresh status parses");
         assert!(matches!(status, RuntimeRequest::ProviderRefresh { id: 7 }));
+        let resume: RuntimeRequest =
+            serde_json::from_str(r#"{"command":"resume_resource_schedulers"}"#)
+                .expect("host wake parses");
+        assert!(matches!(resume, RuntimeRequest::ResumeResourceSchedulers));
     }
 
     #[test]
