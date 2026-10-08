@@ -1,5 +1,20 @@
 # Tailscale registration output
 
+## Private publication inspection transport
+
+The embedded-only `inspect_editor_tailscale_publications` command delegates to
+the existing read-only restart inspector and returns an array of opaque journal
+IDs and typed states. It accepts no state root, owner, file path or activation
+parameters. Inspection errors return a fixed message rather than filesystem
+details. It is not exposed through the public Control API.
+
+The response does not contain source text, official identity state, authorization
+URLs, publication receipts or permission to adopt a transaction. In particular,
+`runtime_activated_unconfirmed` remains unconfirmed after a host restart; it is
+not a `saved` result. Inspection does not restore, delete, publish or activate
+anything. The native client can decode these observations, but startup handling
+and uncertain-decision adoption remain separate unfinished work.
+
 Runtime registration uses the official userspace daemon and `tailscale up
 --reset --json`. The progress reader follows the
 [v1.102.2 output contract](https://github.com/tailscale/tailscale/blob/v1.102.2/cmd/tailscale/cli/up.go):

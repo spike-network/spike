@@ -380,6 +380,8 @@ enum RuntimeRequest {
     EditorTailscaleSave {
         request: Box<editor_publication::Request>,
     },
+    #[cfg(unix)]
+    InspectEditorTailscalePublications,
     StartProviderRefresh {
         id: Option<String>,
     },
@@ -844,6 +846,15 @@ impl SpikeRuntime {
                 }
                 #[cfg(unix)]
                 RuntimeRequest::EditorTailscaleSave { request } => request.execute(&plane).await,
+                #[cfg(unix)]
+                RuntimeRequest::InspectEditorTailscalePublications => {
+                    let inspections = plane
+                        .inspect_editor_tailscale_publications()
+                        .await
+                        .map_err(|_| anyhow!("Editor publication inspection failed"))?;
+                    serde_json::to_value(inspections)
+                        .context("serialize editor publication inspections")
+                }
                 RuntimeRequest::StartProviderRefresh { id } => {
                     serde_json::to_value(plane.start_embedded_provider_refresh_task(id)?)
                         .context("serialize external resource refresh task")
@@ -1593,6 +1604,62 @@ mod tests {
             requests.push(json!({"command":"editor_tailscale_save","request":request}));
         }
         requests
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn editor_publication_inspection_contract_returns_only_id_and_state() {
+        use spike_core::runtime::{
+            EditorTailscaleJournalInspection, EditorTailscaleJournalState as State,
+        };
+
+        let request: RuntimeRequest = serde_json::from_value(json!({
+            "command": "inspect_editor_tailscale_publications"
+        }))
+        .unwrap();
+        assert!(matches!(
+            request,
+            RuntimeRequest::InspectEditorTailscalePublications
+        ));
+        for (state, expected) in [
+            (State::InUse, "in_use"),
+            (State::InvalidJournal, "invalid_journal"),
+            (State::IdentityChanged, "identity_changed"),
+            (State::OriginalSources, "original_sources"),
+            (
+                State::CandidateSourcesUnconfirmed,
+                "candidate_sources_unconfirmed",
+            ),
+            (State::MixedSources, "mixed_sources"),
+            (State::SourceChanged, "source_changed"),
+            (State::RegistrationChanged, "registration_changed"),
+            (State::RegistrationUnconfirmed, "registration_unconfirmed"),
+            (
+                State::RuntimeCommitUnconfirmed,
+                "runtime_commit_unconfirmed",
+            ),
+            (
+                State::SelectionExchangeUnconfirmed,
+                "selection_exchange_unconfirmed",
+            ),
+            (State::SaveCommitUnconfirmed, "save_commit_unconfirmed"),
+            (
+                State::RuntimeActivationUnconfirmed,
+                "runtime_activation_unconfirmed",
+            ),
+            (
+                State::RuntimeActivatedUnconfirmed,
+                "runtime_activated_unconfirmed",
+            ),
+        ] {
+            let id = "1".repeat(32);
+            let value = serde_json::to_value(vec![EditorTailscaleJournalInspection {
+                id: id.clone(),
+                state,
+            }])
+            .unwrap();
+            assert_eq!(value, json!([{"id": id, "state": expected}]));
+        }
     }
 
     #[cfg(unix)]
