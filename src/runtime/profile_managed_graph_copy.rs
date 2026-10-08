@@ -833,6 +833,126 @@ mod seed_tests {
 
     #[cfg(unix)]
     #[tokio::test]
+    async fn published_checkpoints_revalidate_file_and_cache_handoff_in_both_branches() {
+        use super::super::{
+            load_prepared_managed_graph_checkpoint, load_published_managed_graph_checkpoint,
+            save_prepared_managed_graph_checkpoint, save_published_managed_graph_checkpoint,
+        };
+        use std::os::unix::fs::PermissionsExt;
+        for synchronized in [false, true] {
+            let fixture = Fixture::new();
+            fixture.add_independent_general();
+            let directory = fixture.root.join("recovery");
+            std::fs::create_dir(&directory).unwrap();
+            std::fs::set_permissions(&directory, std::fs::Permissions::from_mode(0o700)).unwrap();
+            let prepared_path = directory.join("prepared.json");
+            let published_path = directory.join("published.json");
+            let committed_path = directory.join("committed.json");
+            let plan = fixture.plan(synchronized).await;
+            save_prepared_managed_graph_checkpoint(&prepared_path, &plan)
+                .await
+                .unwrap();
+            let files = fixture.create(&plan);
+            assert!(
+                load_prepared_managed_graph_checkpoint(&prepared_path)
+                    .await
+                    .is_err()
+            );
+            assert!(
+                save_published_managed_graph_checkpoint(&published_path, &plan, &[], None)
+                    .await
+                    .is_err()
+            );
+            assert!(!published_path.exists());
+            save_published_managed_graph_checkpoint(&published_path, &plan, &files, None)
+                .await
+                .unwrap();
+            assert_eq!(
+                std::fs::metadata(&published_path)
+                    .unwrap()
+                    .permissions()
+                    .mode()
+                    & 0o777,
+                0o600
+            );
+            drop(plan);
+            drop(files);
+            let checkpoint = load_published_managed_graph_checkpoint(&published_path)
+                .await
+                .unwrap();
+            assert!(checkpoint.cache_receipt().is_none());
+            let receipt =
+                commit_cached_managed_profile_graph(checkpoint.plan(), checkpoint.files())
+                    .await
+                    .unwrap();
+            save_published_managed_graph_checkpoint(
+                &committed_path,
+                checkpoint.plan(),
+                checkpoint.files(),
+                Some(&receipt),
+            )
+            .await
+            .unwrap();
+            if receipt.cache_changed() {
+                // A stale pre-commit record cannot guess the cache commit from current files.
+                assert!(
+                    load_published_managed_graph_checkpoint(&published_path)
+                        .await
+                        .is_err()
+                );
+            }
+            drop(receipt);
+            drop(checkpoint);
+            let checkpoint = load_published_managed_graph_checkpoint(&committed_path)
+                .await
+                .unwrap();
+            assert!(checkpoint.cache_receipt().is_some());
+            assert_eq!(checkpoint.plan().target(), fixture.root.join("Copy.conf"));
+            assert_eq!(
+                checkpoint.files().len(),
+                checkpoint.plan().creations().len() + 1
+            );
+            assert!(
+                load_prepared_managed_graph_checkpoint(&committed_path)
+                    .await
+                    .is_err()
+            );
+            assert!(
+                load_published_managed_graph_checkpoint(&prepared_path)
+                    .await
+                    .is_err()
+            );
+            let original_record = std::fs::read(&committed_path).unwrap();
+            assert!(
+                save_published_managed_graph_checkpoint(
+                    &committed_path,
+                    checkpoint.plan(),
+                    checkpoint.files(),
+                    checkpoint.cache_receipt()
+                )
+                .await
+                .is_err()
+            );
+            assert_eq!(std::fs::read(&committed_path).unwrap(), original_record);
+            let file = &checkpoint.files()[0].path;
+            let original = std::fs::read(file).unwrap();
+            let retained = file.with_extension("retained");
+            std::fs::rename(file, &retained).unwrap();
+            std::fs::write(file, &original).unwrap();
+            // Identical bytes in a different inode do not inherit this transaction's identity.
+            assert!(
+                load_published_managed_graph_checkpoint(&committed_path)
+                    .await
+                    .is_err()
+            );
+            assert_eq!(std::fs::read(file).unwrap(), original);
+            assert!(retained.exists());
+            assert_eq!(std::fs::read(&committed_path).unwrap(), original_record);
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
     async fn prepared_checkpoint_is_private_durable_and_rechecks_original_sources() {
         use super::super::{
             load_prepared_managed_graph_checkpoint, save_prepared_managed_graph_checkpoint,

@@ -14,7 +14,9 @@ use std::path::{Path, PathBuf};
 mod managed_graph_checkpoint;
 #[cfg(unix)]
 pub use managed_graph_checkpoint::{
-    load_prepared_managed_graph_checkpoint, save_prepared_managed_graph_checkpoint,
+    PublishedManagedGraphCheckpoint, load_prepared_managed_graph_checkpoint,
+    load_published_managed_graph_checkpoint, save_prepared_managed_graph_checkpoint,
+    save_published_managed_graph_checkpoint,
 };
 
 #[path = "profile_managed_copy_cache.rs"]

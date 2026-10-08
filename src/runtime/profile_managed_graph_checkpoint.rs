@@ -1,9 +1,14 @@
-//! Private prepared-plan storage. No file publication, cache commit or recovery authority.
+//! Private graph checkpoints. Storage never publishes, commits or removes files.
 
-use super::{CachedManagedProfileGraphPreparation, verify_cached_managed_profile_graph};
+use super::super::profile_source_edit::{ProfileSourceEditPhase, PublishedProfileSource};
+use super::{
+    CachedManagedProfileGraphPreparation, ManagedLinkedCacheReceipt,
+    verify_cached_managed_profile_graph, verify_cached_managed_profile_graph_cache_handoff,
+    verify_cached_managed_profile_graph_phase,
+};
 use anyhow::{Result, anyhow, ensure};
 use cap_std::fs::{Dir, OpenOptionsExt as _};
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use std::ffi::CString;
 use std::fs::OpenOptions;
 use std::io::{Read, Write};
@@ -26,6 +31,90 @@ struct PreparedRecordRef<'a> {
 struct PreparedRecord {
     version: u32,
     plan: CachedManagedProfileGraphPreparation,
+}
+
+#[derive(Serialize)]
+struct PublishedRecordRef<'a> {
+    version: u32,
+    plan: &'a CachedManagedProfileGraphPreparation,
+    files: &'a [PublishedProfileSource],
+    cache_receipt: Option<&'a ManagedLinkedCacheReceipt>,
+}
+
+/// A revalidated publication record, not a runtime activation or cleanup decision.
+#[doc(hidden)]
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PublishedManagedGraphCheckpoint {
+    version: u32,
+    plan: CachedManagedProfileGraphPreparation,
+    files: Vec<PublishedProfileSource>,
+    cache_receipt: Option<ManagedLinkedCacheReceipt>,
+}
+
+impl PublishedManagedGraphCheckpoint {
+    pub fn plan(&self) -> &CachedManagedProfileGraphPreparation {
+        &self.plan
+    }
+
+    pub fn files(&self) -> &[PublishedProfileSource] {
+        &self.files
+    }
+
+    pub fn cache_receipt(&self) -> Option<&ManagedLinkedCacheReceipt> {
+        self.cache_receipt.as_ref()
+    }
+}
+
+async fn verify_publication(
+    plan: &CachedManagedProfileGraphPreparation,
+    files: &[PublishedProfileSource],
+    cache_receipt: Option<&ManagedLinkedCacheReceipt>,
+) -> Result<()> {
+    let phase = ProfileSourceEditPhase::Published(files);
+    match cache_receipt {
+        Some(receipt) => {
+            verify_cached_managed_profile_graph_cache_handoff(plan, receipt, phase).await
+        }
+        None => verify_cached_managed_profile_graph_phase(plan, phase).await,
+    }
+}
+
+/// Write a new publication checkpoint after verifying exact file identities and
+/// either pre-commit cache state or the supplied successful cache handoff.
+/// Use a separate path from the Prepared record; neither record is overwritten.
+#[doc(hidden)]
+pub async fn save_published_managed_graph_checkpoint(
+    path: &Path,
+    plan: &CachedManagedProfileGraphPreparation,
+    files: &[PublishedProfileSource],
+    cache_receipt: Option<&ManagedLinkedCacheReceipt>,
+) -> Result<()> {
+    verify_publication(plan, files, cache_receipt).await?;
+    write_record(
+        path,
+        &PublishedRecordRef {
+            version: VERSION,
+            plan,
+            files,
+            cache_receipt,
+        },
+    )
+}
+
+/// Read and revalidate a publication record without inferring an unrecorded
+/// cache commit, importing FFI handles, adopting files or running rollback.
+#[doc(hidden)]
+pub async fn load_published_managed_graph_checkpoint(
+    path: &Path,
+) -> Result<PublishedManagedGraphCheckpoint> {
+    let record: PublishedManagedGraphCheckpoint = read_record(path)?;
+    ensure!(
+        record.version == VERSION,
+        "Checkpoint version is unsupported"
+    );
+    verify_publication(&record.plan, &record.files, record.cache_receipt.as_ref()).await?;
+    Ok(record)
 }
 
 fn private_directory(path: &Path) -> Result<Dir> {
@@ -55,11 +144,18 @@ pub async fn save_prepared_managed_graph_checkpoint(
     plan: &CachedManagedProfileGraphPreparation,
 ) -> Result<()> {
     verify_cached_managed_profile_graph(plan).await?;
+    write_record(
+        path,
+        &PreparedRecordRef {
+            version: VERSION,
+            plan,
+        },
+    )
+}
+
+fn write_record(path: &Path, record: &impl Serialize) -> Result<()> {
     let directory = private_directory(path)?;
-    let bytes = serde_json::to_vec(&PreparedRecordRef {
-        version: VERSION,
-        plan,
-    })?;
+    let bytes = serde_json::to_vec(record)?;
     ensure!(
         bytes.len() as u64 <= MAX_BYTES,
         "Checkpoint exceeds the size limit"
@@ -95,6 +191,16 @@ pub async fn save_prepared_managed_graph_checkpoint(
 pub async fn load_prepared_managed_graph_checkpoint(
     path: &Path,
 ) -> Result<CachedManagedProfileGraphPreparation> {
+    let record: PreparedRecord = read_record(path)?;
+    ensure!(
+        record.version == VERSION,
+        "Checkpoint version is unsupported"
+    );
+    verify_cached_managed_profile_graph(&record.plan).await?;
+    Ok(record.plan)
+}
+
+fn read_record<T: DeserializeOwned>(path: &Path) -> Result<T> {
     let directory = private_directory(path)?;
     let name = path
         .file_name()
@@ -125,12 +231,5 @@ pub async fn load_prepared_managed_graph_checkpoint(
         bytes.len() as u64 <= MAX_BYTES,
         "Checkpoint exceeds the size limit"
     );
-    let record: PreparedRecord =
-        serde_json::from_slice(&bytes).map_err(|_| anyhow!("Checkpoint format is invalid"))?;
-    ensure!(
-        record.version == VERSION,
-        "Checkpoint version is unsupported"
-    );
-    verify_cached_managed_profile_graph(&record.plan).await?;
-    Ok(record.plan)
+    serde_json::from_slice(&bytes).map_err(|_| anyhow!("Checkpoint format is invalid"))
 }

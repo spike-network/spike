@@ -16,7 +16,7 @@ pub struct ProfileSourceTarget {
     pub target: PathBuf,
 }
 
-#[derive(Deserialize)]
+#[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct PublishedProfileSource {
     pub path: PathBuf,
