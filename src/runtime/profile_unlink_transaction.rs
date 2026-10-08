@@ -63,6 +63,13 @@ pub enum NamedTunnelProxyCopyDraft {
     Graph(Box<CopiedNamedTunnelProxyGraphDraft>),
 }
 
+/// A joint candidate, not publication approval or an immutable save receipt.
+#[doc(hidden)]
+pub struct NamedTunnelCopyKeystoreDraftPlan {
+    pub plan: super::named_tunnel_proxy_editor::NamedTunnelProxyGraphEditPlan,
+    pub shared_references: Vec<profile::KeystoreReferenceChange>,
+}
+
 /// Keep materializable copies inline; preserve conditional and module include
 /// structure in the graph path. Selection never relies on error messages.
 pub async fn prepare_named_tunnel_proxy_copy(
@@ -486,6 +493,95 @@ impl CachedNamedTunnelCopyGraphSources {
         draft: super::named_tunnel_proxy_sources::BoundNamedTunnelProxyDraft,
     ) -> Result<super::named_tunnel_proxy_editor::NamedTunnelProxyGraphEditPlan> {
         Ok(self.validate_node_draft_candidate(draft).await?.0)
+    }
+
+    /// Compose the retained copy graph and bound Keystore edits before any writes.
+    pub async fn plan_node_keystore_draft(
+        &self,
+        draft: super::named_tunnel_proxy_sources::BoundNamedTunnelProxyDraft,
+        keystore: &preview::EditorKeystoreDraft,
+    ) -> Result<NamedTunnelCopyKeystoreDraftPlan> {
+        ensure!(
+            serde_json::to_vec(&draft)?
+                .len()
+                .saturating_add(serde_json::to_vec(keystore)?.len())
+                <= 4 * 1024 * 1024,
+            "Editor save draft exceeds the input limit"
+        );
+        let proxy_path = draft.proxy_path.canonicalize()?;
+        let node_name = match &draft.mutation {
+            super::named_tunnel_proxy_editor::ProxyDraftMutation::Duplicate { name, .. } => {
+                name.clone()
+            }
+            _ => return Err(anyhow!("Independent copy requires a duplicated node")),
+        };
+        let check_fields = !self.module_documents.is_empty() && !draft.tunnel_sources.is_empty();
+        let mut plan = self.plan_node_draft(draft).await?;
+        let sources = preview::EditorTestSources::load(
+            &self.requested_path,
+            &self.cache_dir,
+            self.installed_dir.as_deref(),
+            Some(&self.binding),
+        )
+        .await?;
+        let candidate = sources
+            .keystore_graph_draft_candidate(
+                Some(keystore),
+                &plan.edit.documents,
+                &plan.new_documents,
+            )
+            .await?;
+        let cached = preview::load_cached_sources(
+            &self.requested_path,
+            &self.cache_dir,
+            self.installed_dir.as_deref(),
+            Some(&self.binding),
+        )
+        .await?;
+        check_document_errors(&cached.loaded.profile, &candidate.namespace.profile)?;
+        if check_fields {
+            super::outbound::wireguard::editor::validate_wireguard_editor_fields(
+                &candidate.namespace.profile,
+                &self.new_name,
+                false,
+            )?;
+        }
+        let node_document = candidate
+            .documents
+            .iter()
+            .find(|document| document.path == proxy_path)
+            .ok_or_else(|| anyhow!("Copied node candidate is missing"))?;
+        let node_line = profile::proxy_profile_entries(&node_document.source)
+            .map_err(|_| anyhow!("Copied node candidate is invalid"))?
+            .into_iter()
+            .find(|entry| entry.name == node_name)
+            .ok_or_else(|| anyhow!("Copied node candidate row is missing"))?
+            .line;
+        let shared_references = profile::keystore_reference_changes(
+            &cached.loaded.profile,
+            &candidate.namespace.profile,
+        )
+        .map_err(|_| anyhow!("Keystore references cannot be completely inspected"))?
+        .into_iter()
+        .filter(|reference| {
+            !(reference.section == "Proxy"
+                && reference.owner_name == node_name
+                && reference.line == node_line
+                && reference
+                    .file
+                    .as_ref()
+                    .and_then(|path| path.canonicalize().ok())
+                    .as_ref()
+                    == Some(&proxy_path))
+        })
+        .collect();
+        plan.edit.documents = candidate.documents;
+        plan.new_documents = candidate.new_documents;
+        self.verify_sources().await?;
+        Ok(NamedTunnelCopyKeystoreDraftPlan {
+            plan,
+            shared_references,
+        })
     }
 
     async fn validate_node_draft_candidate(
@@ -3918,6 +4014,323 @@ mod tests {
         assert_eq!(std::fs::read_to_string(&module).unwrap(), module_source);
         assert!(
             prepared
+                .graph
+                .new_documents
+                .iter()
+                .all(|document| !document.path.exists())
+        );
+    }
+
+    #[tokio::test]
+    async fn named_tunnel_copy_keystore_composes_virtual_sources_and_rebased_renames() {
+        use super::super::named_tunnel_proxy_editor::{NamedTunnelSourceDraft, ProxyDraftMutation};
+        use super::super::named_tunnel_proxy_sources::BoundNamedTunnelProxyDraft;
+        use preview::{EditorKeystoreDraft, EditorKeystoreDraftSource, EditorKeystoreDraftStep};
+        for (section, protocol, module) in [
+            ("Tailscale", "tailscale", false),
+            ("WireGuard", "wireguard", false),
+            ("WireGuard", "wireguard", true),
+        ] {
+            for separate_keys in [false, true] {
+                let fixture = Fixture::new();
+                let key_file = if separate_keys {
+                    fixture.root.join("Keys.conf")
+                } else {
+                    fixture.path.clone()
+                };
+                let key_text = "[Keystore]\nCA = type=p12,base64=bW9jaw==,password=mock-pass\n";
+                let keys = if separate_keys {
+                    "[Keystore]\n#!include Keys.conf\n"
+                } else {
+                    key_text
+                };
+                let tunnel = if module {
+                    "mtu = 1280\n[Module]\nOverlay = Overlay.sgmodule\n"
+                } else {
+                    "#!include Original.conf //!REQUIREMENT CORE_VERSION<0\n"
+                };
+                let source = format!(
+                    "[Proxy]\nOriginal = {protocol},section-name=Original\nShared = https,tls.example.test,443,client-cert=CA\n[{section} Original]\n{tunnel}{keys}[Rule]\nFINAL,DIRECT\n"
+                );
+                std::fs::write(&fixture.path, &source).unwrap();
+                if separate_keys {
+                    std::fs::write(&key_file, key_text).unwrap();
+                }
+                let upstream = format!(
+                    "[{section} Original]\nmtu = {}\n",
+                    if module { 1300 } else { 1280 }
+                );
+                std::fs::write(&fixture.upstream, &upstream).unwrap();
+                if module {
+                    std::fs::write(
+                        fixture.root.join("Overlay.sgmodule"),
+                        "[WireGuard Original]\n#!include Original.conf #!IOS-ONLY\n",
+                    )
+                    .unwrap();
+                }
+                let entry = profile::proxy_profile_entries(&source).unwrap().remove(0);
+                let prepared = prepare_copied_named_tunnel_proxy_graph(
+                    &fixture.path,
+                    &fixture.path,
+                    &fixture.cache,
+                    None,
+                    entry.definition.clone().unwrap(),
+                )
+                .await
+                .unwrap();
+                let leaf = prepared
+                    .graph
+                    .graph
+                    .new_documents
+                    .iter()
+                    .find(|document| document.origin == fixture.upstream)
+                    .unwrap();
+                let original_key_source = std::fs::read_to_string(&key_file).unwrap();
+                let key = profile::keystore_profile_entries(&original_key_source)
+                    .unwrap()
+                    .remove(0);
+                let update = profile::KeystoreProfileMutation::Update {
+                    line: key.line,
+                    expected_raw_line: key.raw_line,
+                    definition: profile::parse_keystore_definition(
+                        "type=p12,base64=bW9jaw==,password=mock-next",
+                    )
+                    .unwrap(),
+                };
+                let staged =
+                    profile::edit_keystore_profile_entry(&original_key_source, &update).unwrap();
+                let renamed = profile::keystore_profile_entries(&staged)
+                    .unwrap()
+                    .remove(0);
+                let mut keystore = EditorKeystoreDraft {
+                    expected_binding: prepared.sources.namespace_binding.clone(),
+                    sources: vec![EditorKeystoreDraftSource {
+                        path: key_file.clone(),
+                        original: original_key_source.clone(),
+                        mutations: vec![update],
+                    }],
+                    steps: vec![EditorKeystoreDraftStep::Rename {
+                        path: key_file.clone(),
+                        line: renamed.line,
+                        expected_raw_line: renamed.raw_line,
+                        name: "NewCA".into(),
+                    }],
+                };
+                let copied_name = prepared.sources.sources.name.clone();
+                let draft = || BoundNamedTunnelProxyDraft {
+                    profile_path: fixture.path.clone(),
+                    proxy_path: fixture.path.clone(),
+                    installed_dir: None,
+                    expected_binding: prepared.sources.sources.binding.clone(),
+                    mutation: ProxyDraftMutation::Duplicate {
+                        line: entry.line,
+                        expected_raw_line: entry.raw_line.clone(),
+                        name: "Copy".into(),
+                        definition: prepared.definition.clone(),
+                    },
+                    tunnel_sources: vec![NamedTunnelSourceDraft {
+                        path: leaf.path.clone(),
+                        section: section.into(),
+                        name: copied_name.clone(),
+                        changes: vec![profile::ProfileValueChange {
+                            key: "mtu".into(),
+                            expected_value: if module { "1300" } else { "1280" }.into(),
+                            value: Some("1400".into()),
+                        }],
+                        declarations: vec![],
+                        blocks: vec![],
+                    }],
+                    acknowledge_shared_references: false,
+                };
+                let combined = prepared
+                    .graph
+                    .plan_node_keystore_draft(draft(), &keystore)
+                    .await
+                    .unwrap();
+                assert_eq!(combined.shared_references.len(), 1);
+                assert_eq!(combined.shared_references[0].owner_name, "Shared");
+                assert_eq!(combined.shared_references[0].item_name, "NewCA");
+                let root = combined
+                    .plan
+                    .edit
+                    .documents
+                    .iter()
+                    .find(|document| document.path == fixture.path)
+                    .unwrap();
+                assert!(root.source.contains("client-cert=NewCA"));
+                let keys = combined
+                    .plan
+                    .edit
+                    .documents
+                    .iter()
+                    .find(|document| document.path == key_file)
+                    .unwrap();
+                let key = profile::keystore_profile_entries(&keys.source)
+                    .unwrap()
+                    .remove(0);
+                assert_eq!(key.name, "NewCA");
+                assert!(key.body.contains("password=mock-next"));
+                let texts: BTreeMap<_, _> = combined
+                    .plan
+                    .edit
+                    .documents
+                    .iter()
+                    .map(|document| (document.path.clone(), document.source.clone()))
+                    .chain(
+                        combined
+                            .plan
+                            .new_documents
+                            .iter()
+                            .map(|document| (document.path.clone(), document.source.clone())),
+                    )
+                    .collect();
+                let parsed = profile::parse_planned_profile(
+                    &fixture.path,
+                    &ParseOptions::default(),
+                    texts.clone().into_iter().collect(),
+                    HashMap::new(),
+                )
+                .unwrap();
+                let candidate = remote_include::apply_planned_modules(
+                    parsed,
+                    &fixture.path,
+                    &ParseOptions::default(),
+                    None,
+                    &texts,
+                )
+                .unwrap();
+                let mtu = |name: &str| {
+                    candidate
+                        .sections_named(section)
+                        .filter(|block| block.arg.as_deref() == Some(name))
+                        .flat_map(|block| &block.entries)
+                        .filter_map(|entry| match entry {
+                            profile::Entry::KeyValue { key, value, .. } if key == "mtu" => {
+                                Some(value.as_str())
+                            }
+                            _ => None,
+                        })
+                        .collect::<Vec<_>>()
+                };
+                assert_eq!(mtu("Original"), [if module { "1300" } else { "1280" }]);
+                assert_eq!(mtu(&copied_name), ["1400"]);
+                let scopes = |name: &str| {
+                    candidate
+                        .include_requirements
+                        .iter()
+                        .filter(|scope| {
+                            scope.section == section && scope.section_arg.as_deref() == Some(name)
+                        })
+                        .map(|scope| scope.requirement.clone())
+                        .collect::<Vec<_>>()
+                };
+                assert_eq!(scopes("Original"), scopes(&copied_name));
+                assert_eq!(scopes(&copied_name).len(), 1);
+                assert_eq!(std::fs::read_to_string(&fixture.path).unwrap(), source);
+                assert_eq!(
+                    std::fs::read_to_string(&key_file).unwrap(),
+                    original_key_source
+                );
+                assert_eq!(
+                    std::fs::read_to_string(&fixture.upstream).unwrap(),
+                    upstream
+                );
+                assert!(
+                    combined
+                        .plan
+                        .new_documents
+                        .iter()
+                        .all(|document| !document.path.exists())
+                );
+                keystore.expected_binding = "stale".into();
+                assert!(
+                    prepared
+                        .graph
+                        .plan_node_keystore_draft(draft(), &keystore)
+                        .await
+                        .is_err()
+                );
+                keystore.expected_binding = prepared.sources.namespace_binding.clone();
+                let occupied = &combined.plan.new_documents[0].path;
+                std::fs::write(occupied, "# foreign\n").unwrap();
+                assert!(
+                    prepared
+                        .graph
+                        .plan_node_keystore_draft(draft(), &keystore)
+                        .await
+                        .is_err()
+                );
+                assert_eq!(std::fs::read_to_string(occupied).unwrap(), "# foreign\n");
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn named_tunnel_copy_keystore_rejects_managed_key_sources() {
+        use super::super::named_tunnel_proxy_editor::ProxyDraftMutation;
+        use super::super::named_tunnel_proxy_sources::BoundNamedTunnelProxyDraft;
+        let fixture = Fixture::new();
+        let key_file = fixture.root.join("Keys.conf");
+        let source = "[Proxy]\nOriginal = tailscale,section-name=Original\n[Tailscale Original]\n#!include Original.conf #!IOS-ONLY\n[Keystore]\n#!include Keys.conf\n";
+        let key_text = "#!MANAGED-CONFIG https://profiles.example.test/keys\n[Keystore]\nCA = type=p12,base64=bW9jaw==,password=mock-pass\n";
+        std::fs::write(&fixture.path, source).unwrap();
+        std::fs::write(&fixture.upstream, "[Tailscale Original]\nmtu = 1280\n").unwrap();
+        std::fs::write(&key_file, key_text).unwrap();
+        let entry = profile::proxy_profile_entries(source).unwrap().remove(0);
+        let prepared = prepare_copied_named_tunnel_proxy_graph(
+            &fixture.path,
+            &fixture.path,
+            &fixture.cache,
+            None,
+            entry.definition.unwrap(),
+        )
+        .await
+        .unwrap();
+        let key = profile::keystore_profile_entries(key_text)
+            .unwrap()
+            .remove(0);
+        let keystore = preview::EditorKeystoreDraft {
+            expected_binding: prepared.sources.namespace_binding,
+            sources: vec![preview::EditorKeystoreDraftSource {
+                path: key_file.clone(),
+                original: key_text.into(),
+                mutations: vec![profile::KeystoreProfileMutation::Update {
+                    line: key.line,
+                    expected_raw_line: key.raw_line,
+                    definition: profile::parse_keystore_definition(
+                        "type=p12,base64=bW9jaw==,password=mock-next",
+                    )
+                    .unwrap(),
+                }],
+            }],
+            steps: vec![],
+        };
+        let draft = BoundNamedTunnelProxyDraft {
+            profile_path: fixture.path.clone(),
+            proxy_path: fixture.path.clone(),
+            installed_dir: None,
+            expected_binding: prepared.sources.sources.binding,
+            mutation: ProxyDraftMutation::Duplicate {
+                line: entry.line,
+                expected_raw_line: entry.raw_line,
+                name: "Copy".into(),
+                definition: prepared.definition,
+            },
+            tunnel_sources: vec![],
+            acknowledge_shared_references: false,
+        };
+        let error = prepared
+            .graph
+            .plan_node_keystore_draft(draft, &keystore)
+            .await
+            .err()
+            .unwrap();
+        assert!(!error.to_string().contains("mock-next"));
+        assert_eq!(std::fs::read_to_string(&key_file).unwrap(), key_text);
+        assert_eq!(std::fs::read_to_string(&fixture.path).unwrap(), source);
+        assert!(
+            prepared
+                .graph
                 .graph
                 .new_documents
                 .iter()

@@ -1280,3 +1280,14 @@ the copy path does not relax that admission. Inline/detached bases with
 direct/nested modules have candidate, isolated field edit, physical publication,
 restoration and draft-rebind regressions. Native menu selection, joint graph Keystore
 and fresh authorization integration remain pending.
+
+`plan_node_keystore_draft` composes a retained copy graph and bound Keystore
+mutations in one in-memory candidate. It reuses the existing ordered mutation,
+row-rebasing, rename and read-only rules, while retaining planned tunnel/module
+documents separately from existing-file edits. The combined namespace checks
+declarations and references, validates edited module fields, and reports shared
+Keystore consumers except the exact selected node row. Conditions are preserved,
+not evaluated. Planning rechecks complete original-source binding and destination
+absence and performs no writes. It is not an immutable save preparation or
+permission to publish; acknowledgement, joint phase guards, FFI and native save
+integration remain pending.

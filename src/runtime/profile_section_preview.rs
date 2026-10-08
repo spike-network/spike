@@ -1959,9 +1959,10 @@ fn apply_keystore_draft_mutation(
     Ok(())
 }
 
-struct EditorKeystoreCandidate {
-    namespace: remote_include::ProfileWithDocuments,
-    documents: Vec<crate::profile::PolicyFileEdit>,
+pub(crate) struct EditorKeystoreCandidate {
+    pub(crate) namespace: remote_include::ProfileWithDocuments,
+    pub(crate) documents: Vec<crate::profile::PolicyFileEdit>,
+    pub(crate) new_documents: Vec<crate::profile::PlannedLinkedSectionDocument>,
 }
 
 #[derive(serde::Serialize, serde::Deserialize)]
@@ -2717,6 +2718,16 @@ impl EditorTestSources {
         draft: Option<&EditorKeystoreDraft>,
         dependencies: &[crate::profile::PolicyFileEdit],
     ) -> Result<EditorKeystoreCandidate> {
+        self.keystore_graph_draft_candidate(draft, dependencies, &[])
+            .await
+    }
+
+    pub(crate) async fn keystore_graph_draft_candidate(
+        &self,
+        draft: Option<&EditorKeystoreDraft>,
+        dependencies: &[crate::profile::PolicyFileEdit],
+        creations: &[crate::profile::PlannedLinkedSectionDocument],
+    ) -> Result<EditorKeystoreCandidate> {
         let empty = EditorKeystoreDraft {
             expected_binding: self.binding.clone(),
             sources: Vec::new(),
@@ -2815,6 +2826,27 @@ impl EditorTestSources {
                 })
                 .collect();
             let expand = |sources: &BTreeMap<PathBuf, String>| -> Result<Profile> {
+                if creations
+                    .iter()
+                    .any(|document| sources.contains_key(&document.path))
+                {
+                    let parsed = crate::profile::parse_planned_profile(
+                        &cached.root,
+                        &ParseOptions::default(),
+                        sources
+                            .iter()
+                            .map(|(path, text)| (path.clone(), text.clone()))
+                            .collect(),
+                        remote.clone(),
+                    )?;
+                    return remote_include::apply_planned_modules(
+                        parsed,
+                        &cached.root,
+                        &ParseOptions::default(),
+                        self.installed_dir.as_deref(),
+                        sources,
+                    );
+                }
                 let parsed = crate::profile::parse_file_with_bound_sources(
                     &cached.root,
                     &ParseOptions::default(),
@@ -2848,6 +2880,24 @@ impl EditorTestSources {
                     "Dependency source is not bound or is repeated"
                 );
                 edited.insert(path, document.source.clone());
+            }
+            let mut creation_paths = BTreeSet::new();
+            let mut creation_bytes = 0usize;
+            for document in creations {
+                creation_bytes = creation_bytes.saturating_add(document.source.len());
+                ensure!(
+                    document.path.is_absolute()
+                        && document.source.len() <= 8 * 1024 * 1024
+                        && creation_bytes <= 32 * 1024 * 1024
+                        && creation_paths.len() < 128
+                        && creation_paths.insert(document.path.clone())
+                        && std::fs::symlink_metadata(&document.path)
+                            .is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound)
+                        && edited
+                            .insert(document.path.clone(), document.source.clone())
+                            .is_none(),
+                    "Keystore graph creation is unavailable or conflicts with bound sources"
+                );
             }
             let mut selected = BTreeSet::new();
             for source in &draft.sources {
@@ -2983,9 +3033,20 @@ impl EditorTestSources {
                     original,
                 })
                 .collect();
+            let new_documents = creations
+                .iter()
+                .map(|document| crate::profile::PlannedLinkedSectionDocument {
+                    origin: document.origin.clone(),
+                    path: document.path.clone(),
+                    source: edited
+                        .remove(&document.path)
+                        .expect("All graph creations are retained"),
+                })
+                .collect();
             Ok(EditorKeystoreCandidate {
                 namespace,
                 documents,
+                new_documents,
             })
         };
         // Do not expose declaration names, key material, source paths or URLs.
