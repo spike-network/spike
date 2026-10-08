@@ -9,6 +9,7 @@
     "runtime_precondition": 1,
     "connection_decision_trace": 1,
     "group_test_tasks": 1,
+    "geodata_update": 1,
     "http_capture": 1,
     "module_update_tasks": 1,
     "installed_module_source_edit": 1,

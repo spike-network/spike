@@ -51,6 +51,22 @@ directories, or unavailable timestamps omit the cache time. It is not proof of
 a successful download or activation. Status reads neither refresh nor reload
 databases; the new metadata does not expose source URLs or cache paths.
 
+`features.geodata_update = 1` advertises `POST /spike/geoip/update` with
+`{"database":"country"}` or `{"database":"asn"}`. It downloads only the
+selected database using its active configured URL and the existing outbound
+policy, even when automatic geodata updates are disabled. No configured source
+is an error; it does not invent a default URL. Resource-refresh and reload locks
+serialize the operation with existing refresh and activation work.
+
+After the validated cache write, Core rebuilds from cached resources and returns
+the normal `ControlReload` response. It neither force-fetches other databases or
+subscriptions nor changes the automatic-update switch or background retry state.
+Downloads use the existing 120-second timeout; synchronous clients should allow
+additional time for activation. Errors are returned visibly. A failed download
+does not replace the old cache; a later reload failure leaves the old runtime
+active but may leave the newly downloaded cache on disk. This is not a joint
+cache/runtime rollback transaction. Inspect `/status` after success for metadata.
+
 ## Runtime profile switching
 
 Named profile switching builds against an explicit candidate path. The selected

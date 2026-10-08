@@ -866,6 +866,63 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn geodata_manual_update_does_not_require_automatic_updates() {
+        for (database, key) in [
+            (
+                crate::runtime::ControlGeodataDatabase::Country,
+                "geoip-maxmind-url",
+            ),
+            (
+                crate::runtime::ControlGeodataDatabase::Asn,
+                "asn-maxmind-url",
+            ),
+        ] {
+            for disabled in [false, true] {
+                let fixture = Fixture::new();
+                let source = format!(
+                    "[General]\nmixed-port=0\n{key}=file:///mock.mmdb\ndisable-geoip-db-auto-update={disabled}\n[Rule]\nFINAL,DIRECT\n"
+                );
+                std::fs::write(&fixture.active, &source).unwrap();
+                let plane = fixture.plane().await;
+                let baseline = plane.current();
+                let stores = plane.current_stores();
+                let refresh = plane.provider_refresh_status();
+                let error = plane.update_geodata(database).await.unwrap_err();
+                assert!(format!("{error:#}").contains("update selected geodata database"));
+                assert!(Arc::ptr_eq(&plane.current(), &baseline));
+                assert!(Arc::ptr_eq(&plane.current_stores(), &stores));
+                assert_eq!(plane.provider_refresh_status(), refresh);
+                assert_eq!(std::fs::read_to_string(&fixture.active).unwrap(), source);
+                assert!(!crate::runtime::geoip::db_path(&fixture.directories.cache_dir).exists());
+                assert!(
+                    !crate::runtime::geoip::asn_db_path(&fixture.directories.cache_dir).exists()
+                );
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn geodata_manual_update_rejects_missing_source_and_busy_refresh() {
+        let fixture = Fixture::new();
+        let plane = fixture.plane().await;
+        let baseline = plane.current();
+        for database in [
+            crate::runtime::ControlGeodataDatabase::Country,
+            crate::runtime::ControlGeodataDatabase::Asn,
+        ] {
+            let error = plane.update_geodata(database).await.unwrap_err();
+            assert!(error.to_string().contains("source is not configured"));
+        }
+        let _guard = plane.provider_refresh_lock.lock().await;
+        let error = plane
+            .update_geodata(crate::runtime::ControlGeodataDatabase::Country)
+            .await
+            .unwrap_err();
+        assert!(error.to_string().contains("refresh is already running"));
+        assert!(Arc::ptr_eq(&plane.current(), &baseline));
+    }
+
+    #[tokio::test]
     async fn geodata_only_manual_task_reaches_refresh_and_preserves_runtime_on_failure() {
         for (key, expected) in [
             ("geoip-maxmind-url", "refresh geoip database"),

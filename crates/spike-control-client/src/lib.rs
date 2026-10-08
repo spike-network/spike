@@ -493,25 +493,17 @@ impl<G> ControlApiClientImpl<G> {
 
     pub fn reload(&self) -> Result<ControlReload, ControlClientError> {
         let reload: ControlReload = self.post_json("reload")?;
-        if reload.schema_version != CONTROL_RELOAD_SCHEMA_VERSION {
-            return Err(ControlClientError::InvalidReload(format!(
-                "reload schema version {} is not supported (expected {CONTROL_RELOAD_SCHEMA_VERSION})",
-                reload.schema_version
-            )));
-        }
-        if !reload.ok {
-            return Err(ControlClientError::InvalidReload(
-                "server reported reload ok=false".into(),
-            ));
-        }
-        if reload.classification
-            != classification_for_changes(&reload.hot_applied, &reload.restart_required)
-            || reload.classification == ControlReloadClassification::Invalid
-        {
-            return Err(ControlClientError::InvalidReload(
-                "reload change classification is invalid".into(),
-            ));
-        }
+        validate_reload(&reload)?;
+        Ok(reload)
+    }
+
+    pub fn update_geodata(
+        &self,
+        database: ControlGeodataDatabase,
+    ) -> Result<ControlReload, ControlClientError> {
+        let reload =
+            self.post_json_body("geoip/update", &ControlGeodataUpdateRequest { database })?;
+        validate_reload(&reload)?;
         Ok(reload)
     }
 
@@ -1232,6 +1224,29 @@ fn validate_provider_refresh_task(
     {
         return Err(ControlClientError::InvalidReload(
             "provider refresh task response invariants are invalid".into(),
+        ));
+    }
+    Ok(())
+}
+
+fn validate_reload(reload: &ControlReload) -> Result<(), ControlClientError> {
+    if reload.schema_version != CONTROL_RELOAD_SCHEMA_VERSION {
+        return Err(ControlClientError::InvalidReload(format!(
+            "reload schema version {} is not supported (expected {CONTROL_RELOAD_SCHEMA_VERSION})",
+            reload.schema_version
+        )));
+    }
+    if !reload.ok {
+        return Err(ControlClientError::InvalidReload(
+            "server reported reload ok=false".into(),
+        ));
+    }
+    if reload.classification
+        != classification_for_changes(&reload.hot_applied, &reload.restart_required)
+        || reload.classification == ControlReloadClassification::Invalid
+    {
+        return Err(ControlClientError::InvalidReload(
+            "reload change classification is invalid".into(),
         ));
     }
     Ok(())
@@ -2161,6 +2176,29 @@ mod tests {
         let error = client.status().unwrap_err();
         assert_eq!(error.kind(), ControlFailureKind::Unavailable);
         handle.join().unwrap();
+    }
+
+    #[test]
+    fn geodata_updates_share_reload_response_validation() {
+        let value = serde_json::json!({
+            "schema_version": CONTROL_RELOAD_SCHEMA_VERSION,
+            "ok": true, "message": "reloaded", "revision": 8,
+            "profile": "Active.conf", "loaded_at_unix": 123,
+            "groups": 0, "leaves": 0, "rules": 1, "classification": "no_change"
+        });
+        let valid: ControlReload = serde_json::from_value(value).unwrap();
+        assert!(validate_reload(&valid).is_ok());
+        let mut invalid = valid.clone();
+        invalid.ok = false;
+        assert!(validate_reload(&invalid).is_err());
+        invalid = valid.clone();
+        invalid.schema_version += 1;
+        assert!(validate_reload(&invalid).is_err());
+        invalid = valid;
+        invalid.classification = ControlReloadClassification::HotApply;
+        assert!(validate_reload(&invalid).is_err());
+        invalid.classification = ControlReloadClassification::Invalid;
+        assert!(validate_reload(&invalid).is_err());
     }
 
     #[test]

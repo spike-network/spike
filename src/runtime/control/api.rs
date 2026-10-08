@@ -268,6 +268,7 @@ fn native_control_routes() -> AxumRouter<ControlApiState> {
         .route("/dns/cache", get(control_dns_cache))
         .route("/dns/delay", post(control_dns_delay))
         .route("/geoip/lookup", post(control_geoip_lookup))
+        .route("/geoip/update", post(control_geodata_update))
         .route("/http/probe", post(control_http_probe))
         .route("/reload", post(control_reload).put(control_reload))
         .route("/stop", post(control_stop))
@@ -2066,6 +2067,18 @@ async fn control_geoip_lookup(State(state): State<ControlApiState>, body: Bytes)
         Err(_) => return control_error(StatusCode::BAD_REQUEST, "invalid GeoIP lookup JSON"),
     };
     control_json(StatusCode::OK, state.plane.geoip_lookup(request.ip))
+}
+
+async fn control_geodata_update(State(state): State<ControlApiState>, body: Bytes) -> Response {
+    let request = match serde_json::from_slice::<crate::runtime::ControlGeodataUpdateRequest>(&body)
+    {
+        Ok(request) => request,
+        Err(_) => return control_error(StatusCode::BAD_REQUEST, "invalid geodata update JSON"),
+    };
+    match state.plane.update_geodata(request.database).await {
+        Ok(reload) => control_json(StatusCode::OK, reload),
+        Err(error) => control_error(StatusCode::INTERNAL_SERVER_ERROR, format!("{error:#}")),
+    }
 }
 
 async fn control_virtual_ip_lookup(State(state): State<ControlApiState>, body: Bytes) -> Response {

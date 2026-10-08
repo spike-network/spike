@@ -140,6 +140,7 @@ impl ControlApiInfo {
                 ("http_capture".into(), 1),
                 ("group_test_tasks".into(), 1),
                 ("provider_refresh_tasks".into(), 3),
+                ("geodata_update".into(), 1),
                 ("module_update_tasks".into(), 1),
                 ("installed_module_source_edit".into(), 1),
                 ("mitm_state".into(), 1),
@@ -263,6 +264,18 @@ pub struct ControlGeodataDatabaseStatus {
     /// Local cache-file modification time, not the database build or download time.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cache_modified_unix: Option<u64>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ControlGeodataDatabase {
+    Country,
+    Asn,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ControlGeodataUpdateRequest {
+    pub database: ControlGeodataDatabase,
 }
 
 fn connection_schema_version() -> u32 {
@@ -2007,6 +2020,30 @@ mod tests {
 
         let explicit: ControlStatusPayload<ControlGatewayPlan> = status;
         assert_eq!(explicit.profile, "profile.conf");
+    }
+
+    #[test]
+    fn geodata_update_request_has_an_explicit_database_target() {
+        for (name, database) in [
+            ("country", ControlGeodataDatabase::Country),
+            ("asn", ControlGeodataDatabase::Asn),
+        ] {
+            let value = serde_json::json!({ "database": name });
+            let request: ControlGeodataUpdateRequest =
+                serde_json::from_value(value.clone()).unwrap();
+            assert_eq!(request.database, database);
+            assert_eq!(serde_json::to_value(request).unwrap(), value);
+        }
+        for value in [
+            serde_json::json!({}),
+            serde_json::json!({ "database": "all" }),
+        ] {
+            assert!(serde_json::from_value::<ControlGeodataUpdateRequest>(value).is_err());
+        }
+        assert_eq!(
+            ControlApiInfo::current().features.get("geodata_update"),
+            Some(&1)
+        );
     }
 
     #[test]

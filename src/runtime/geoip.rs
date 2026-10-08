@@ -330,6 +330,26 @@ pub async fn load_geoip(
     Ok(GeoDb::with_asn_path(GeoDb::empty(), &asn_path))
 }
 
+pub(crate) async fn update_database(
+    database: crate::runtime::ControlGeodataDatabase,
+    source: &str,
+    cache_root: &Path,
+    fetch_policy: &crate::runtime::provider::remote_cache::RemoteFetchPolicy,
+) -> Result<()> {
+    let (path, name) = match database {
+        crate::runtime::ControlGeodataDatabase::Country => {
+            (db_path(cache_root), "GeoLite2-Country.mmdb")
+        }
+        crate::runtime::ControlGeodataDatabase::Asn => {
+            (asn_db_path(cache_root), "GeoLite2-ASN.mmdb")
+        }
+    };
+    download_db(source, &path, name, fetch_policy)
+        .await
+        .context("update selected geodata database")?;
+    Ok(())
+}
+
 async fn download_db(
     url: &str,
     dest: &Path,
@@ -815,6 +835,88 @@ mod tests {
             Some("Google Inc.")
         );
         assert_eq!(db.database_info().unwrap().0, "GeoLite2-Country");
+        assert_eq!(db.asn_database_info().unwrap().0, "GeoLite2-ASN");
+    }
+
+    #[tokio::test]
+    async fn manual_database_update_downloads_only_the_selected_cache() {
+        // Bind before creating files so an unavailable loopback leaves no intermediate files.
+        let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+            .await
+            .unwrap();
+        struct Fixture(PathBuf);
+        impl Drop for Fixture {
+            fn drop(&mut self) {
+                std::fs::remove_dir_all(&self.0).unwrap();
+            }
+        }
+        let root = Fixture(std::env::temp_dir().join(format!(
+            "spike-geodata-selected-{:032x}",
+            rand::random::<u128>()
+        )));
+        std::fs::create_dir_all(&root.0).unwrap();
+        let fixtures = Path::new(env!("CARGO_MANIFEST_DIR")).join("testdata/fixtures");
+        let country = std::fs::read(fixtures.join("GeoLite2-Country-Test.mmdb")).unwrap();
+        let asn = std::fs::read(fixtures.join("GeoLite2-ASN-Test.mmdb")).unwrap();
+        let country_path = db_path(&root.0);
+        let asn_path = asn_db_path(&root.0);
+        std::fs::write(&country_path, &country).unwrap();
+        std::fs::write(&asn_path, &asn).unwrap();
+        let url = format!("http://{}/database.mmdb", listener.local_addr().unwrap());
+        let responses = [country.clone(), asn.clone()];
+        let server = tokio::spawn(async move {
+            for bytes in responses {
+                let (mut socket, _) = listener.accept().await.unwrap();
+                let mut request = [0_u8; 1024];
+                let _ = socket.read(&mut request).await.unwrap();
+                let header = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    bytes.len()
+                );
+                socket.write_all(header.as_bytes()).await.unwrap();
+                socket.write_all(&bytes).await.unwrap();
+            }
+        });
+        for (database, untouched, bytes) in [
+            (
+                crate::runtime::ControlGeodataDatabase::Country,
+                &asn_path,
+                &asn,
+            ),
+            (
+                crate::runtime::ControlGeodataDatabase::Asn,
+                &country_path,
+                &country,
+            ),
+        ] {
+            let modified = std::fs::metadata(untouched).unwrap().modified().unwrap();
+            update_database(
+                database,
+                &url,
+                &root.0,
+                &crate::runtime::provider::remote_cache::RemoteFetchPolicy::default(),
+            )
+            .await
+            .unwrap();
+            assert_eq!(std::fs::read(untouched).unwrap(), *bytes);
+            assert_eq!(
+                std::fs::metadata(untouched).unwrap().modified().unwrap(),
+                modified
+            );
+        }
+        server.await.unwrap();
+        let db = load_geoip(
+            None,
+            None,
+            true,
+            &root.0,
+            false,
+            false,
+            &crate::runtime::provider::remote_cache::RemoteFetchPolicy::default(),
+        )
+        .await
+        .unwrap();
+        assert!(db.loaded());
         assert_eq!(db.asn_database_info().unwrap().0, "GeoLite2-ASN");
     }
 

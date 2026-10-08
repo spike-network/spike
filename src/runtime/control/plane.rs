@@ -2495,6 +2495,61 @@ impl ControlPlane {
         Ok(reload)
     }
 
+    /// Explicit database update, independent of automatic provider refresh/retry.
+    pub async fn update_geodata(
+        &self,
+        database: crate::runtime::ControlGeodataDatabase,
+    ) -> Result<crate::runtime::ControlReload> {
+        let _refresh_guard = self
+            .provider_refresh_lock
+            .try_lock()
+            .context("resource refresh is already running")?;
+        let _reload_guard = self.reload_lock.lock().await;
+        let current = self.current();
+        let source = match database {
+            crate::runtime::ControlGeodataDatabase::Country => {
+                current.general.geoip_maxmind_url.as_deref()
+            }
+            crate::runtime::ControlGeodataDatabase::Asn => {
+                current.general.asn_maxmind_url.as_deref()
+            }
+        }
+        .filter(|source| !source.is_empty())
+        .context("database update source is not configured")?;
+        let policy = crate::runtime::provider::remote_cache::RemoteFetchPolicy::active(
+            Arc::clone(&current.router),
+            Arc::clone(&current.engine),
+            Arc::clone(&current.geoip),
+        );
+        self.events.publish(
+            "geodata.update-requested",
+            serde_json::json!({ "database": database }),
+        );
+        let result = async {
+            super::super::geoip::update_database(
+                database,
+                source,
+                &self.directories.cache_dir,
+                &policy,
+            )
+            .await?;
+            // Rebuild from caches: do not force-fetch subscriptions or invoke background GeoIP retries.
+            self.reload_snapshot_locked(false, false, true).await
+        }
+        .await;
+        match &result {
+            Ok(reload) => self.events.publish(
+                "geodata.update-succeeded",
+                serde_json::json!({ "database": database, "revision": reload.revision }),
+            ),
+            Err(error) => self.events.publish(
+                "geodata.update-failed",
+                serde_json::json!({ "database": database, "error": format!("{error:#}") }),
+            ),
+        };
+        result
+    }
+
     pub(super) async fn refresh_providers(
         &self,
         force_refresh: bool,
