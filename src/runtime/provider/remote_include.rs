@@ -456,11 +456,39 @@ pub(crate) async fn load_profile_documents(
 }
 
 pub(crate) fn apply_loaded_modules(
+    profile: Profile,
+    path: &Path,
+    options: &ParseOptions,
+    installed_dir: Option<&Path>,
+    source_overrides: Option<&crate::profile::ModuleSourceOverrides>,
+) -> Result<Profile> {
+    apply_loaded_modules_kind(
+        profile,
+        path,
+        options,
+        installed_dir,
+        source_overrides,
+        false,
+    )
+}
+
+pub(crate) fn apply_planned_modules(
+    profile: Profile,
+    path: &Path,
+    options: &ParseOptions,
+    installed_dir: Option<&Path>,
+    sources: &crate::profile::ModuleSourceOverrides,
+) -> Result<Profile> {
+    apply_loaded_modules_kind(profile, path, options, installed_dir, Some(sources), true)
+}
+
+fn apply_loaded_modules_kind(
     mut profile: Profile,
     path: &Path,
     options: &ParseOptions,
     installed_dir: Option<&Path>,
     source_overrides: Option<&crate::profile::ModuleSourceOverrides>,
+    planned: bool,
 ) -> Result<Profile> {
     let mut instance_arguments = Default::default();
     let mut source_arguments = Default::default();
@@ -473,7 +501,12 @@ pub(crate) fn apply_loaded_modules(
             .with_context(|| format!("apply installed modules for {}", path.display()))?;
         catalog.merge_enabled_local_into_profile(&mut profile, path)?;
     }
-    apply_profile_modules_with_sources(
+    let apply = if planned {
+        crate::profile::apply_profile_modules_with_planned_sources
+    } else {
+        apply_profile_modules_with_sources
+    };
+    apply(
         profile,
         path,
         options,

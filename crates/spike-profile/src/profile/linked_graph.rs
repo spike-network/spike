@@ -42,6 +42,55 @@ pub fn plan_named_tunnel_copy_graph(
     references: &[LinkedSectionGraphReference],
     destinations: &BTreeMap<PathBuf, PathBuf>,
 ) -> Result<LinkedSectionGraphPlan, String> {
+    plan_named_tunnel_copy_graph_at(
+        root,
+        target,
+        new_name,
+        documents,
+        references,
+        destinations,
+        None,
+    )
+}
+
+/// Copy a module's selected named tunnel graph into independent documents.
+/// The root is created at `destination`, not appended to the original module.
+#[doc(hidden)]
+pub fn plan_named_tunnel_module_copy_graph(
+    root: &Path,
+    destination: &Path,
+    target: &LinkedProfileSection,
+    new_name: &str,
+    documents: &[PolicyFileEdit],
+    references: &[LinkedSectionGraphReference],
+    destinations: &BTreeMap<PathBuf, PathBuf>,
+) -> Result<Vec<PlannedLinkedSectionDocument>, String> {
+    let mut plan = plan_named_tunnel_copy_graph_at(
+        root,
+        target,
+        new_name,
+        documents,
+        references,
+        destinations,
+        Some(destination),
+    )?;
+    plan.new_documents.push(PlannedLinkedSectionDocument {
+        origin: root.into(),
+        path: destination.into(),
+        source: plan.root.source,
+    });
+    Ok(plan.new_documents)
+}
+
+fn plan_named_tunnel_copy_graph_at(
+    root: &Path,
+    target: &LinkedProfileSection,
+    new_name: &str,
+    documents: &[PolicyFileEdit],
+    references: &[LinkedSectionGraphReference],
+    destinations: &BTreeMap<PathBuf, PathBuf>,
+    detached_root: Option<&Path>,
+) -> Result<LinkedSectionGraphPlan, String> {
     use super::wireguard_editor::{check_named_editor_target, copy_named_profile_graph_fragment};
 
     if !matches!(target.name.as_str(), "WireGuard" | "Tailscale") {
@@ -56,7 +105,21 @@ pub fn plan_named_tunnel_copy_graph(
     if original_name.eq_ignore_ascii_case(new_name) {
         return Err("Named tunnel copy requires an independent section name".into());
     }
-    let mut plan = plan_linked_section_graph(root, target, documents, references, destinations)?;
+    let folder = detached_root
+        .unwrap_or(root)
+        .parent()
+        .ok_or("Section graph folder is unavailable")?;
+    if let Some(destination) = detached_root
+        && (!destination.is_absolute()
+            || documents
+                .iter()
+                .any(|document| document.path == destination)
+            || destinations.values().any(|path| path == destination))
+    {
+        return Err("Detached module destination conflicts with the graph".into());
+    }
+    let mut plan =
+        plan_linked_section_graph_at(root, target, documents, references, destinations, folder)?;
     let options = ParseOptions {
         expand_includes: false,
         ..Default::default()
@@ -79,11 +142,15 @@ pub fn plan_named_tunnel_copy_graph(
         original_name,
         new_name,
     )?;
-    plan.root.source = plan.root.original.clone();
-    if !plan.root.source.ends_with('\n') {
-        plan.root.source.push('\n');
+    if detached_root.is_some() {
+        plan.root.source = fragment;
+    } else {
+        plan.root.source = plan.root.original.clone();
+        if !plan.root.source.ends_with('\n') {
+            plan.root.source.push('\n');
+        }
+        plan.root.source.push_str(&fragment);
     }
-    plan.root.source.push_str(&fragment);
     for document in &mut plan.new_documents {
         document.source = copy_named_profile_graph_fragment(
             &document.source,
@@ -172,6 +239,18 @@ pub fn plan_linked_section_graph(
     references: &[LinkedSectionGraphReference],
     destinations: &BTreeMap<PathBuf, PathBuf>,
 ) -> Result<LinkedSectionGraphPlan, String> {
+    let folder = root.parent().ok_or("Section graph folder is unavailable")?;
+    plan_linked_section_graph_at(root, target, documents, references, destinations, folder)
+}
+
+fn plan_linked_section_graph_at(
+    root: &Path,
+    target: &LinkedProfileSection,
+    documents: &[PolicyFileEdit],
+    references: &[LinkedSectionGraphReference],
+    destinations: &BTreeMap<PathBuf, PathBuf>,
+    folder: &Path,
+) -> Result<LinkedSectionGraphPlan, String> {
     if !root.is_absolute() || documents.len() > 128 {
         return Err("Section graph requires an absolute root and bounded sources".into());
     }
@@ -199,6 +278,7 @@ pub fn plan_linked_section_graph(
     }
     let mut graph = Graph {
         root,
+        folder,
         target,
         sources,
         edges,
@@ -238,6 +318,7 @@ pub fn plan_linked_section_graph(
 
 struct Graph<'a> {
     root: &'a Path,
+    folder: &'a Path,
     target: &'a LinkedProfileSection,
     sources: BTreeMap<PathBuf, &'a String>,
     edges: BTreeMap<(PathBuf, usize), &'a LinkedSectionGraphReference>,
@@ -309,7 +390,7 @@ impl Graph<'_> {
                         .destinations
                         .get(child)
                         .ok_or("Section graph destination is missing")?;
-                    if destination.parent() != self.root.parent()
+                    if destination.parent() != Some(self.folder)
                         || !destination.is_absolute()
                         || self.sources.contains_key(destination)
                     {

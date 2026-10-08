@@ -337,13 +337,7 @@ impl CachedNamedTunnelCopyGraphSources {
                     .is_none(),
                 "Copied tunnel candidate paths conflict"
             );
-            if document
-                .path
-                .extension()
-                .is_some_and(|extension| extension == "sgmodule")
-            {
-                module_sources.insert(document.path.clone(), document.source.clone());
-            }
+            module_sources.insert(document.path.clone(), document.source.clone());
         }
         let parsed = profile::parse_planned_profile(
             &self.graph.root.path,
@@ -352,12 +346,12 @@ impl CachedNamedTunnelCopyGraphSources {
             remote,
         )
         .map_err(|_| anyhow!("Copied node candidate is invalid"))?;
-        let candidate = remote_include::apply_loaded_modules(
+        let candidate = remote_include::apply_planned_modules(
             parsed,
             &self.graph.root.path,
             &ParseOptions::default(),
             self.installed_dir.as_deref(),
-            Some(&module_sources),
+            &module_sources,
         )
         .map_err(|_| anyhow!("Copied node module candidate is invalid"))?;
         check_document_errors(&cached.loaded.profile, &candidate)?;
@@ -495,22 +489,78 @@ pub async fn prepare_cached_named_tunnel_copy_graph_sources(
                 },
             )
             .map_err(|_| anyhow!("Copy module source is invalid"))?;
+            let loaded = profile::parse_module_source_with_arguments(
+                &text,
+                &declaration.source.path,
+                &ParseOptions::default(),
+                &declaration.arguments,
+            )
+            .map_err(|_| anyhow!("Copy module source is invalid"))?;
             if !physical
                 .sections_named(&section.name)
                 .any(|block| block.arg == section.arg)
             {
-                let loaded = profile::parse_module_source_with_arguments(
-                    &text,
-                    &declaration.source.path,
-                    &ParseOptions::default(),
-                    &declaration.arguments,
-                )
-                .map_err(|_| anyhow!("Copy module source is invalid"))?;
                 ensure!(
                     !loaded
                         .sections_named(&section.name)
                         .any(|block| block.arg == section.arg),
                     "Copy module requires a detached named declaration graph"
+                );
+                continue;
+            }
+            let destination = folder.join(format!("spike-tunnel-{id}-module-{index}.sgmodule"));
+            if physical
+                .sections_named(&section.name)
+                .filter(|block| block.arg == section.arg)
+                .flat_map(|block| &block.entries)
+                .any(|entry| matches!(entry, profile::Entry::Include { .. }))
+            {
+                let mut documents = vec![PolicyFileEdit {
+                    path: declaration.source.path.clone(),
+                    original: expanded.clone(),
+                    source: expanded,
+                }];
+                for path in loaded
+                    .expanded_includes
+                    .into_iter()
+                    .collect::<BTreeSet<_>>()
+                {
+                    let original = String::from_utf8(super::profile_import::read_file(&path)?)?;
+                    documents.push(PolicyFileEdit {
+                        path,
+                        source: original.clone(),
+                        original,
+                    });
+                }
+                let references = super::profile_unlink::resolve_section_graph_references(
+                    &declaration.source.path,
+                    &documents,
+                    section,
+                )?;
+                let destinations = documents
+                    .iter()
+                    .filter(|document| document.path != declaration.source.path)
+                    .enumerate()
+                    .map(|(dependency, document)| {
+                        (
+                            document.path.clone(),
+                            folder.join(format!(
+                                "spike-tunnel-{id}-module-{index}-{dependency}.dconf"
+                            )),
+                        )
+                    })
+                    .collect();
+                graph.new_documents.extend(
+                    profile::plan_named_tunnel_module_copy_graph(
+                        &declaration.source.path,
+                        &destination,
+                        section,
+                        new_name,
+                        &documents,
+                        &references,
+                        &destinations,
+                    )
+                    .map_err(anyhow::Error::msg)?,
                 );
                 continue;
             }
@@ -527,7 +577,7 @@ pub async fn prepare_cached_named_tunnel_copy_graph_sources(
                 .new_documents
                 .push(profile::PlannedLinkedSectionDocument {
                     origin: declaration.source.path,
-                    path: folder.join(format!("spike-tunnel-{id}-module-{index}.sgmodule")),
+                    path: destination,
                     source,
                 });
         }
@@ -3554,143 +3604,251 @@ mod tests {
 
     #[tokio::test]
     async fn named_tunnel_copy_graph_preserves_module_layers() {
-        use super::super::named_tunnel_proxy_editor::ProxyDraftMutation;
+        use super::super::named_tunnel_proxy_editor::{NamedTunnelSourceDraft, ProxyDraftMutation};
         use super::super::named_tunnel_proxy_sources::BoundNamedTunnelProxyDraft;
-        let fixture = Fixture::new();
-        let module = fixture.root.join("Overrides.sgmodule");
-        let source = "[Proxy]\nExample = wireguard,section-name=Original\n[WireGuard Original]\n#!include Original.conf\n[Module]\nOverrides = Overrides.sgmodule,mtu=1300\n[Rule]\nFINAL,DIRECT\n";
-        let upstream = "[WireGuard Original]\nmtu = 1280\ndns-server = 192.0.2.1\n";
-        let module_source = "#!arguments=mtu=1290\n[WireGuard Original]\nmtu = %mtu% #!MACOS-ONLY\ndns-server = %APPEND% 192.0.2.2\ndns-server = %INSERT% 192.0.2.3\n";
-        std::fs::write(&fixture.path, source).unwrap();
-        std::fs::write(&fixture.upstream, upstream).unwrap();
-        std::fs::write(&module, module_source).unwrap();
-        let definition =
-            profile::parse_proxy_definition("wireguard,section-name=Independent").unwrap();
-        let snapshot = preview::read_cached_named_tunnel_proxy_sources(
-            &fixture.path,
-            &fixture.path,
-            &fixture.cache,
-            None,
-            &definition,
-            None,
-        )
-        .await
-        .unwrap();
-        let prepared = prepare_cached_named_tunnel_copy_graph_sources(
-            &fixture.path,
-            &fixture.cache,
-            None,
-            &LinkedProfileSection {
-                name: "WireGuard".into(),
-                arg: Some("Original".into()),
-            },
-            "Independent",
-            Some(&snapshot.namespace_binding),
-        )
-        .await
-        .unwrap();
-        assert_eq!(prepared.graph.new_documents.len(), 2);
-        let copied_module = prepared
-            .graph
-            .new_documents
-            .iter()
-            .find(|document| {
-                document
-                    .path
-                    .extension()
-                    .is_some_and(|extension| extension == "sgmodule")
-            })
+        for nested in [false, true] {
+            let fixture = Fixture::new();
+            let module_folder = fixture.root.join("Modules");
+            std::fs::create_dir(&module_folder).unwrap();
+            let module = module_folder.join("Overrides.sgmodule");
+            let child = module_folder.join("child.conf");
+            let leaf = module_folder.join("leaf.conf");
+            let source = "[Proxy]\nExample = wireguard,section-name=Original\n[WireGuard Original]\n#!include Original.conf\n[Module]\nOverrides = Modules/Overrides.sgmodule,mtu=1300\n[Rule]\nFINAL,DIRECT\n";
+            let upstream = "[WireGuard Original]\nmtu = 1280\ndns-server = 192.0.2.1\n";
+            let module_source = if nested {
+                "#!arguments=mtu=1290\n[WireGuard Original]\nmtu = %mtu% #!MACOS-ONLY\n#!include child.conf #!IOS-ONLY\n"
+            } else {
+                "#!arguments=mtu=1290\n[WireGuard Original]\nmtu = %mtu% #!MACOS-ONLY\ndns-server = %APPEND% 192.0.2.2\ndns-server = %INSERT% 192.0.2.3\n"
+            };
+            let child_source = "[WireGuard Original]\ndns-server = %APPEND% 192.0.2.2\n#!include leaf.conf #!TVOS-ONLY\n";
+            let leaf_source = "[WireGuard Original]\ndns-server = %INSERT% 192.0.2.3\n";
+            std::fs::write(&fixture.path, source).unwrap();
+            std::fs::write(&fixture.upstream, upstream).unwrap();
+            std::fs::write(&module, module_source).unwrap();
+            if nested {
+                std::fs::write(&child, child_source).unwrap();
+                std::fs::write(&leaf, leaf_source).unwrap();
+            }
+            let definition =
+                profile::parse_proxy_definition("wireguard,section-name=Independent").unwrap();
+            let snapshot = preview::read_cached_named_tunnel_proxy_sources(
+                &fixture.path,
+                &fixture.path,
+                &fixture.cache,
+                None,
+                &definition,
+                None,
+            )
+            .await
             .unwrap();
-        assert_eq!(copied_module.path.extension().unwrap(), "sgmodule");
-        assert!(copied_module.source.contains("%APPEND%"));
-        assert!(copied_module.source.contains("%INSERT%"));
-        assert!(copied_module.source.contains("mtu = 1300"));
-        assert!(copied_module.source.contains("#!MACOS-ONLY"));
-        let entry = profile::proxy_profile_entries(source).unwrap().remove(0);
-        let plan = prepared
-            .validate_node_draft(BoundNamedTunnelProxyDraft {
+            let prepared = prepare_cached_named_tunnel_copy_graph_sources(
+                &fixture.path,
+                &fixture.cache,
+                None,
+                &LinkedProfileSection {
+                    name: "WireGuard".into(),
+                    arg: Some("Original".into()),
+                },
+                "Independent",
+                Some(&snapshot.namespace_binding),
+            )
+            .await
+            .unwrap();
+            assert_eq!(
+                prepared.graph.new_documents.len(),
+                if nested { 4 } else { 2 }
+            );
+            let copied_module = prepared
+                .graph
+                .new_documents
+                .iter()
+                .find(|document| {
+                    document
+                        .path
+                        .extension()
+                        .is_some_and(|extension| extension == "sgmodule")
+                })
+                .unwrap();
+            assert_eq!(copied_module.path.extension().unwrap(), "sgmodule");
+            let combined = prepared
+                .graph
+                .new_documents
+                .iter()
+                .map(|document| document.source.as_str())
+                .collect::<Vec<_>>()
+                .join("\n");
+            assert!(combined.contains("%APPEND%"));
+            assert!(combined.contains("%INSERT%"));
+            assert!(copied_module.source.contains("mtu = 1300"));
+            assert!(copied_module.source.contains("#!MACOS-ONLY"));
+            let entry = profile::proxy_profile_entries(source).unwrap().remove(0);
+            let draft = || BoundNamedTunnelProxyDraft {
                 profile_path: fixture.path.clone(),
                 proxy_path: fixture.path.clone(),
                 installed_dir: None,
                 expected_binding: snapshot.sources.binding.clone(),
                 mutation: ProxyDraftMutation::Duplicate {
                     line: entry.line,
-                    expected_raw_line: entry.raw_line,
+                    expected_raw_line: entry.raw_line.clone(),
                     name: "Copy".into(),
-                    definition,
+                    definition: definition.clone(),
                 },
                 tunnel_sources: vec![],
                 acknowledge_shared_references: false,
-            })
-            .await
-            .unwrap();
-        let local = plan
-            .edit
-            .documents
-            .iter()
-            .map(|document| (document.path.clone(), document.source.clone()))
-            .chain(
-                plan.new_documents
+            };
+            let plan = prepared.validate_node_draft(draft()).await.unwrap();
+            let expand =
+                |plan: &super::super::named_tunnel_proxy_editor::NamedTunnelProxyGraphEditPlan| {
+                    let local = plan
+                        .edit
+                        .documents
+                        .iter()
+                        .map(|document| (document.path.clone(), document.source.clone()))
+                        .chain(
+                            plan.new_documents
+                                .iter()
+                                .map(|document| (document.path.clone(), document.source.clone())),
+                        )
+                        .collect();
+                    let overrides = plan
+                        .new_documents
+                        .iter()
+                        .map(|document| (document.path.clone(), document.source.clone()))
+                        .collect();
+                    let parsed = profile::parse_planned_profile(
+                        &fixture.path,
+                        &ParseOptions::default(),
+                        local,
+                        HashMap::new(),
+                    )
+                    .unwrap();
+                    remote_include::apply_planned_modules(
+                        parsed,
+                        &fixture.path,
+                        &ParseOptions::default(),
+                        None,
+                        &overrides,
+                    )
+                    .unwrap()
+                };
+            let candidate = expand(&plan);
+            let values = |candidate: &Profile, name| {
+                candidate
+                    .sections_named("WireGuard")
+                    .find(|section| section.arg.as_deref() == Some(name))
+                    .unwrap()
+                    .entries
                     .iter()
-                    .map(|document| (document.path.clone(), document.source.clone())),
+                    .filter_map(|entry| match entry {
+                        profile::Entry::KeyValue {
+                            key,
+                            value,
+                            requirement,
+                            ..
+                        } => Some((key.clone(), value.clone(), requirement.clone())),
+                        _ => None,
+                    })
+                    .collect::<Vec<_>>()
+            };
+            assert_eq!(
+                values(&candidate, "Original"),
+                values(&candidate, "Independent")
+            );
+            let physical = profile::parse_str(
+                &copied_module.source,
+                &ParseOptions {
+                    expand_includes: false,
+                    ..Default::default()
+                },
             )
-            .collect();
-        let overrides = plan
-            .new_documents
-            .iter()
-            .map(|document| (document.path.clone(), document.source.clone()))
-            .collect();
-        let parsed = profile::parse_planned_profile(
-            &fixture.path,
-            &ParseOptions::default(),
-            local,
-            HashMap::new(),
-        )
-        .unwrap();
-        let candidate = remote_include::apply_loaded_modules(
-            parsed,
-            &fixture.path,
-            &ParseOptions::default(),
-            None,
-            Some(&overrides),
-        )
-        .unwrap();
-        let values = |name| {
-            candidate
-                .sections_named("WireGuard")
-                .find(|section| section.arg.as_deref() == Some(name))
-                .unwrap()
-                .entries
+            .unwrap();
+            let line = physical
+                .sections
                 .iter()
-                .filter_map(|entry| match entry {
-                    profile::Entry::KeyValue {
-                        key,
-                        value,
-                        requirement,
-                        ..
-                    } => Some((key.clone(), value.clone(), requirement.clone())),
+                .flat_map(|section| &section.entries)
+                .find_map(|entry| match entry {
+                    profile::Entry::KeyValue { key, line, .. } if key == "mtu" => Some(*line),
                     _ => None,
                 })
-                .collect::<Vec<_>>()
-        };
-        assert_eq!(values("Original"), values("Independent"));
-        assert!(
-            values("Independent")
-                .iter()
-                .any(|(key, value, _)| key == "mtu" && value == "1300")
-        );
-        assert!(
-            values("Independent")
-                .iter()
-                .any(|(key, value, _)| key == "dns-server"
-                    && value.contains("192.0.2.1")
-                    && value.contains("192.0.2.2"))
-        );
-        assert!(!copied_module.path.exists());
-        assert_eq!(std::fs::read_to_string(&fixture.path).unwrap(), source);
-        assert_eq!(std::fs::read_to_string(&module).unwrap(), module_source);
-        std::fs::write(&module, module_source.replace("1290", "1400")).unwrap();
-        assert!(prepared.verify_sources().await.is_err());
+                .unwrap();
+            let mut edited_draft = draft();
+            edited_draft.tunnel_sources.push(NamedTunnelSourceDraft {
+                path: copied_module.path.clone(),
+                section: "WireGuard".into(),
+                name: "Independent".into(),
+                changes: vec![],
+                blocks: vec![],
+                declarations: vec![profile::ProfileEntryValueChange {
+                    line,
+                    expected_raw_line: copied_module
+                        .source
+                        .split_inclusive('\n')
+                        .nth(line - 1)
+                        .unwrap()
+                        .into(),
+                    value: "1400".into(),
+                }],
+            });
+            let edited_plan = prepared.validate_node_draft(edited_draft).await;
+            if nested {
+                let edited = expand(&edited_plan.unwrap());
+                assert_eq!(values(&candidate, "Original"), values(&edited, "Original"));
+                assert!(
+                    values(&edited, "Independent")
+                        .iter()
+                        .any(|(key, value, _)| key == "mtu" && value == "1400")
+                );
+            } else {
+                // Ordinary fragment validation is not yet module-aware.
+                assert!(
+                    edited_plan.is_err_and(
+                        |error| error.to_string() == "Invalid WireGuard dns-server field"
+                    )
+                );
+            }
+            if nested {
+                let scopes = |name| {
+                    candidate
+                        .include_requirements
+                        .iter()
+                        .filter(|scope| scope.section_arg.as_deref() == Some(name))
+                        .map(|scope| {
+                            (
+                                scope.requirement.clone(),
+                                scope.parent.map(|parent| {
+                                    candidate.include_requirements[parent].requirement.clone()
+                                }),
+                            )
+                        })
+                        .collect::<Vec<_>>()
+                };
+                assert_eq!(scopes("Original"), scopes("Independent"));
+                assert_eq!(scopes("Independent").len(), 2);
+                assert_eq!(std::fs::read_to_string(&child).unwrap(), child_source);
+                assert_eq!(std::fs::read_to_string(&leaf).unwrap(), leaf_source);
+                std::fs::write(&leaf, leaf_source.replace("192.0.2.3", "192.0.2.4")).unwrap();
+                assert!(prepared.verify_sources().await.is_err());
+                std::fs::write(&leaf, leaf_source).unwrap();
+                prepared.verify_sources().await.unwrap();
+            }
+            assert!(
+                values(&candidate, "Independent")
+                    .iter()
+                    .any(|(key, value, _)| key == "mtu" && value == "1300")
+            );
+            assert!(
+                values(&candidate, "Independent")
+                    .iter()
+                    .any(|(key, value, _)| key == "dns-server"
+                        && value.contains("192.0.2.1")
+                        && value.contains("192.0.2.2"))
+            );
+            assert!(!copied_module.path.exists());
+            assert_eq!(std::fs::read_to_string(&fixture.path).unwrap(), source);
+            assert_eq!(std::fs::read_to_string(&module).unwrap(), module_source);
+            std::fs::write(&module, module_source.replace("1290", "1400")).unwrap();
+            assert!(prepared.verify_sources().await.is_err());
+        }
     }
 
     #[tokio::test]

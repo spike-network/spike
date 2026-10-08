@@ -43,7 +43,7 @@ pub fn plan_copied_named_tunnel_graph(
     .map_err(anyhow::Error::msg)
 }
 
-fn resolve_section_graph_references(
+pub(super) fn resolve_section_graph_references(
     root: &Path,
     documents: &[PolicyFileEdit],
     target: &LinkedProfileSection,

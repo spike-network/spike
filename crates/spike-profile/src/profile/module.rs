@@ -179,6 +179,33 @@ pub fn apply_profile_modules_with_sources(
         instance_arguments,
         source_arguments,
         source_overrides,
+        false,
+    )?
+    .0)
+}
+
+/// Apply candidate modules with not-yet-created local include sources.
+/// Runtime loading continues to use `apply_profile_modules_with_sources`.
+#[doc(hidden)]
+pub fn apply_profile_modules_with_planned_sources(
+    profile: Profile,
+    profile_path: &Path,
+    options: &ParseOptions,
+    installed_dir: Option<&Path>,
+    instance_arguments: &ModuleInstanceArguments,
+    source_arguments: &ModuleSourceArguments,
+    sources: &ModuleSourceOverrides,
+) -> Result<Profile, ParseError> {
+    Ok(load_profile_modules(
+        profile,
+        profile_path,
+        options,
+        installed_dir,
+        false,
+        instance_arguments,
+        source_arguments,
+        sources,
+        true,
     )?
     .0)
 }
@@ -199,6 +226,7 @@ pub fn profile_local_module_import(
         &BTreeMap::new(),
         &BTreeMap::new(),
         &BTreeMap::new(),
+        false,
     )
 }
 
@@ -219,6 +247,7 @@ fn load_profile_modules(
     instance_arguments: &ModuleInstanceArguments,
     source_arguments: &ModuleSourceArguments,
     source_overrides: &ModuleSourceOverrides,
+    planned_sources: bool,
 ) -> Result<(Profile, Vec<PathBuf>), ParseError> {
     let mut sources = Vec::new();
     let references = module_references(&profile)?;
@@ -296,7 +325,20 @@ fn load_profile_modules(
             arguments.extend(overrides.clone());
         }
         arguments.extend(reference.arguments.clone());
-        let module = parse_module_source_with_arguments(&text, &module_path, options, &arguments)?;
+        let module = if planned_sources {
+            parse_planned_module_source_with_arguments(
+                &text,
+                &module_path,
+                options,
+                &arguments,
+                source_overrides
+                    .iter()
+                    .map(|(path, text)| (path.clone(), text.clone()))
+                    .collect(),
+            )?
+        } else {
+            parse_module_source_with_arguments(&text, &module_path, options, &arguments)?
+        };
         if local_only {
             sources.push(module_path);
             sources.extend(module.expanded_includes.iter().cloned());
@@ -360,23 +402,42 @@ fn finish_module_source(
 ) -> Result<Profile, ParseError> {
     // Editor loads distinguish expansions of the same physical module. Default
     // runtime loads keep their existing AST and binding representation unchanged.
-    if options.keep_comments {
-        let origin = module_editor_source_origin(path, expanded);
-        for section in &mut module.sections {
-            if section.file.as_deref() == Some(root_origin) {
-                section.file = Some(origin.clone());
+    module.path = None;
+    let physical_origin = PathBuf::from("<string>");
+    for meta in &mut module.meta {
+        if meta.file.as_deref() == Some(root_origin) {
+            meta.file = Some(physical_origin.clone());
+        }
+    }
+    for scope in &mut module.include_requirements {
+        if scope.file == root_origin {
+            scope.file = physical_origin.clone();
+        }
+        for (file, _) in &mut scope.entries {
+            if file == root_origin {
+                *file = physical_origin.clone();
             }
-            for entry in &mut section.entries {
-                let file = match entry {
-                    Entry::KeyValue { file, .. }
-                    | Entry::Named { file, .. }
-                    | Entry::List { file, .. }
-                    | Entry::Include { file, .. }
-                    | Entry::Comment { file, .. } => file,
-                };
-                if file.as_deref() == Some(root_origin) {
-                    *file = Some(origin.clone());
-                }
+        }
+    }
+    let origin = if options.keep_comments {
+        module_editor_source_origin(path, expanded)
+    } else {
+        physical_origin
+    };
+    for section in &mut module.sections {
+        if section.file.as_deref() == Some(root_origin) {
+            section.file = Some(origin.clone());
+        }
+        for entry in &mut section.entries {
+            let file = match entry {
+                Entry::KeyValue { file, .. }
+                | Entry::Named { file, .. }
+                | Entry::List { file, .. }
+                | Entry::Include { file, .. }
+                | Entry::Comment { file, .. } => file,
+            };
+            if file.as_deref() == Some(root_origin) {
+                *file = Some(origin.clone());
             }
         }
     }
@@ -1451,6 +1512,7 @@ mod tests {
         fs::write(&leaf, leaf_text).unwrap();
         let ordinary =
             parse_module_source_with_arguments(text, &module, &options, &arguments).unwrap();
+        assert_eq!(format!("{planned:?}"), format!("{ordinary:?}"));
         assert_eq!(values(&planned), values(&ordinary));
         assert_eq!(
             planned
@@ -1464,6 +1526,21 @@ mod tests {
                 .map(|scope| (&scope.requirement, scope.parent))
                 .collect::<Vec<_>>()
         );
+        let options = ParseOptions::default();
+        let planned = parse_planned_module_source_with_arguments(
+            text,
+            &module,
+            &options,
+            &arguments,
+            std::collections::HashMap::from([
+                (child, child_text.to_string()),
+                (leaf, leaf_text.to_string()),
+            ]),
+        )
+        .unwrap();
+        let ordinary =
+            parse_module_source_with_arguments(text, &module, &options, &arguments).unwrap();
+        assert_eq!(format!("{planned:?}"), format!("{ordinary:?}"));
     }
 
     #[test]

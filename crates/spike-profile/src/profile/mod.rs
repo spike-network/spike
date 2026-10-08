@@ -128,6 +128,7 @@ pub use linked_editor::{
 pub use linked_graph::{
     LinkedSectionGraphPlan, LinkedSectionGraphReference, PlannedLinkedSectionDocument,
     merge_linked_section_graphs, plan_linked_section_graph, plan_named_tunnel_copy_graph,
+    plan_named_tunnel_module_copy_graph,
 };
 pub use linked_materialization::materialize_linked_profile_section;
 pub use managed::ManagedConfig;
@@ -138,13 +139,14 @@ pub use module::{
     ModuleInstanceArguments, ModuleResolvedDeclaration, ModuleResolvedSource,
     ModuleSourceArguments, ModuleSourceInfo, ModuleSourceOverrides,
     apply_profile_modules_with_arguments, apply_profile_modules_with_installs,
-    apply_profile_modules_with_source_arguments, apply_profile_modules_with_sources,
-    expand_module_source_arguments, inspect_module_source, module_editor_source_origin,
-    parse_module_source_with_arguments, parse_planned_module_source_with_arguments,
-    profile_has_remote_modules, profile_local_module_import, profile_module_names,
-    read_module_declaration_arguments, resolve_profile_module_sources,
-    resolve_profile_module_sources_with_arguments, update_module_declaration_argument,
-    update_module_default_argument, validate_module_argument_overrides,
+    apply_profile_modules_with_planned_sources, apply_profile_modules_with_source_arguments,
+    apply_profile_modules_with_sources, expand_module_source_arguments, inspect_module_source,
+    module_editor_source_origin, parse_module_source_with_arguments,
+    parse_planned_module_source_with_arguments, profile_has_remote_modules,
+    profile_local_module_import, profile_module_names, read_module_declaration_arguments,
+    resolve_profile_module_sources, resolve_profile_module_sources_with_arguments,
+    update_module_declaration_argument, update_module_default_argument,
+    validate_module_argument_overrides,
 };
 pub use parse::{ParseError, ParseOptions, parse_file, parse_str, profile_source_metadata};
 #[doc(hidden)]

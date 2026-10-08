@@ -1164,8 +1164,9 @@ and rejects new declaration errors before rechecking the source binding. Copied
 modules are independent `.sgmodule` sources: resolved arguments are expanded,
 while conditions and APPEND/INSERT operations remain declarations interpreted by
 the existing module merger. The generated enable list is part of the root draft;
-no files are created. Modules whose selected tunnel requires an include graph
-still fail explicitly rather than losing those declarations. Tailscale module
+no files are created. Selected module include graphs are copied into independent
+`.dconf` dependencies beside the new module, even when the original module is in
+a different folder. Tailscale module
 sections remain unsupported. Candidate validation is not a publication receipt,
 identity authorization, runtime activation or native save integration.
 
@@ -1175,5 +1176,20 @@ loads supplied local include text through the existing planned-profile parser,
 preserves nested condition scopes, and uses the ordinary module section whitelist
 and editor provenance. Missing files and cycles still fail. A filesystem fixture
 compares a two-level in-memory module with the ordinary on-disk parse. This API
-does not copy a graph, bind sources, publish files or change the runtime loader;
-the bound copy planner still rejects selected module include graphs.
+does not itself copy a graph, bind sources, publish files or change the runtime
+loader. The bound copy planner uses `plan_named_tunnel_module_copy_graph` with
+resolved original references and generated destinations; candidate-only
+`apply_planned_modules` expands the new includes through this parser before using
+the existing merge operations. Runtime loading remains on its ordinary path.
+Planned module parsing retains ordinary root provenance and path representation;
+the nested fixture compares the entire AST in both default and editor modes so
+unchanged errors are not reclassified solely due to the new parser context.
+
+The module regression covers direct and nested declarations in a separate source
+folder, root argument expansion, APPEND/INSERT, matching condition scopes and
+effective values, untouched originals, and original nested dependency changes.
+Editing a generated root containing ordinary fields and includes changes only
+the copy. Editing a fragment that itself contains APPEND/INSERT still fails the
+ordinary WireGuard field validator; module-aware field editing remains work,
+and that explicit limitation is tested. Copy/validation does not grant file
+creation, identity publication or native save permission.
