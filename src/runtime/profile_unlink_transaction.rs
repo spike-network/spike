@@ -14,15 +14,16 @@ use std::path::{Path, PathBuf};
 mod managed_graph_checkpoint;
 #[cfg(unix)]
 pub use managed_graph_checkpoint::{
-    ManagedGraphCacheCommitCheckpoint, ManagedGraphCacheCommitOutcome,
+    ManagedGraphCacheCommitCheckpoint, ManagedGraphCacheCommitOutcome, ManagedGraphCheckpointKind,
     ManagedGraphCreationCheckpoint, ManagedGraphPublicationCheckpoint,
     ManagedGraphRollbackCheckpoint, PublishedManagedGraphCheckpoint,
-    load_managed_graph_cache_commit_checkpoint, load_managed_graph_creation_checkpoint,
-    load_managed_graph_publication_checkpoint, load_managed_graph_rollback_checkpoint,
-    load_managed_graph_rollback_cleanup_checkpoint, load_prepared_managed_graph_checkpoint,
-    load_published_managed_graph_checkpoint, save_managed_graph_creation_checkpoint,
-    save_managed_graph_publication_checkpoint, save_managed_graph_rollback_checkpoint,
-    save_prepared_managed_graph_checkpoint, save_published_managed_graph_checkpoint,
+    begin_managed_graph_checkpoint_rollback, load_managed_graph_cache_commit_checkpoint,
+    load_managed_graph_creation_checkpoint, load_managed_graph_publication_checkpoint,
+    load_managed_graph_rollback_checkpoint, load_managed_graph_rollback_cleanup_checkpoint,
+    load_prepared_managed_graph_checkpoint, load_published_managed_graph_checkpoint,
+    save_managed_graph_creation_checkpoint, save_managed_graph_publication_checkpoint,
+    save_managed_graph_rollback_checkpoint, save_prepared_managed_graph_checkpoint,
+    save_published_managed_graph_checkpoint,
 };
 
 #[cfg(unix)]

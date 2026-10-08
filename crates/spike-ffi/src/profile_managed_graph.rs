@@ -55,16 +55,7 @@ fn retain_preparation(preparation: Preparation) -> Result<Value> {
 }
 
 #[cfg(unix)]
-#[derive(serde::Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub(super) enum CheckpointKind {
-    Prepared,
-    Creating,
-    Publishing,
-    Published,
-    CacheCommit,
-    Restoring,
-}
+pub(super) use graph::ManagedGraphCheckpointKind as CheckpointKind;
 
 #[cfg(unix)]
 pub(super) async fn restore(path: &Path, kind: CheckpointKind) -> Result<Value> {
@@ -326,6 +317,64 @@ mod tests {
 
     fn request(input: Value) -> Result<Value> {
         super::super::request(&input.to_string())
+    }
+
+    #[test]
+    fn managed_graph_cleanup_import_is_rollback_only_after_source_changes() {
+        use std::os::unix::fs::PermissionsExt;
+        let directory = std::env::temp_dir().join(format!(
+            "spike-cleanup-ffi-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir(&directory).unwrap();
+        let mut fixture = Fixture(directory.canonicalize().unwrap(), None);
+        let path = fixture.0.join("Original.conf");
+        let cache = fixture.0.join("cache");
+        std::fs::create_dir(&cache).unwrap();
+        let recovery = fixture.0.join("recovery");
+        std::fs::create_dir(&recovery).unwrap();
+        std::fs::set_permissions(&recovery, std::fs::Permissions::from_mode(0o700)).unwrap();
+        std::fs::write(&path, "#!MANAGED-CONFIG https://profiles.example.test/managed\n[General]\n#!include Child.conf #!MACOS-ONLY\n[Proxy]\n#!include Child.conf #!IOS-ONLY\n[Rule]\nFINAL,One\n").unwrap();
+        std::fs::write(
+            fixture.0.join("Child.conf"),
+            "[General]\nloglevel = info\n[Proxy]\nOne = direct\n",
+        )
+        .unwrap();
+        let checked =
+            request(json!({"command":"validate_cached_document","path":path,"cache_dir":cache}))
+                .unwrap();
+        let plan = request(json!({"command":"prepare_cached_managed_profile_graph","target":fixture.0.join("Copy.conf"),"request":{"path":path,"cache_dir":cache,"sections":[],"editable_sections":[{"name":"General"}],"expected_binding":checked["binding"]}})).unwrap();
+        let id = plan["id"].as_u64().unwrap();
+        fixture.1 = Some(id);
+        let snapshot = recovery.join("creating.json");
+        request(json!({"command":"save_cached_managed_profile_graph_checkpoint","id":id,"path":snapshot,"published":[],"creating":true})).unwrap();
+        std::fs::write(&path, "# changed original\n").unwrap();
+        assert!(request(json!({"command":"restore_cached_managed_profile_graph_checkpoint","path":snapshot,"kind":"creating"})).is_err());
+        request(json!({"command":"release_cached_managed_profile_graph","id":id})).unwrap();
+        fixture.1 = None;
+        let restoring = recovery.join("restoring.json");
+        let restored = request(json!({"command":"begin_cached_managed_profile_graph_checkpoint_rollback","path":snapshot,"kind":"creating","restoring":restoring})).unwrap();
+        let id = restored["id"].as_u64().unwrap();
+        fixture.1 = Some(id);
+        assert_eq!(restored["checkpoint_phase"], "restoring");
+        assert!(
+            request(
+                json!({"command":"commit_cached_managed_profile_graph","id":id,"published":[]})
+            )
+            .is_err()
+        );
+        assert!(request(json!({"command":"save_cached_managed_profile_graph_checkpoint","id":id,"path":recovery.join("prepared.json")})).is_err());
+        assert!(request(json!({"command":"verify_cached_managed_profile_graph","id":id})).is_err());
+        request(json!({"command":"verify_cached_managed_profile_graph_rollback","id":id})).unwrap();
+        request(json!({"command":"save_cached_managed_profile_graph_checkpoint","id":id,"path":restoring,"restoring":true,"published":[]})).unwrap();
+        assert_eq!(
+            std::fs::read_to_string(&path).unwrap(),
+            "# changed original\n"
+        );
     }
 
     #[test]

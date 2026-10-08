@@ -1175,6 +1175,97 @@ mod seed_tests {
 
     #[cfg(unix)]
     #[tokio::test]
+    async fn checkpoint_cleanup_preserves_changed_inputs_without_granting_cache_receipts() {
+        use super::super::*;
+        for kind in [
+            "prepared",
+            "creating",
+            "publishing",
+            "published",
+            "cache_commit",
+        ] {
+            let fixture = Fixture::new();
+            fixture.add_independent_general();
+            let plan = fixture.plan(true).await;
+            let directory = checkpoint_directory(&fixture);
+            let checkpoint = directory.join("snapshot.json");
+            let restoring = directory.join("restoring.json");
+            let files = if kind == "prepared" {
+                Vec::new()
+            } else {
+                fixture.create(&plan)
+            };
+            match kind {
+                "prepared" => save_prepared_managed_graph_checkpoint(&checkpoint, &plan)
+                    .await
+                    .unwrap(),
+                "creating" => save_managed_graph_creation_checkpoint(&checkpoint, &plan, &files)
+                    .await
+                    .unwrap(),
+                "publishing" => {
+                    save_managed_graph_publication_checkpoint(&checkpoint, &plan, &files)
+                        .await
+                        .unwrap()
+                }
+                "published" => {
+                    save_published_managed_graph_checkpoint(&checkpoint, &plan, &files, None)
+                        .await
+                        .unwrap()
+                }
+                "cache_commit" => {
+                    commit_cached_managed_profile_graph_with_checkpoint(&plan, &files, &checkpoint)
+                        .await
+                        .unwrap();
+                }
+                _ => unreachable!(),
+            }
+            let cache_pointer = fixture.cache.join("remote-cache.json");
+            if cache_pointer.exists() {
+                std::fs::write(&cache_pointer, b"mock-changed-cache").unwrap();
+            }
+            let cache_before = std::fs::read(&cache_pointer).ok();
+            std::fs::write(&fixture.original, "# changed original\n").unwrap();
+            let original_before = std::fs::read(&fixture.original).unwrap();
+            let begin = || {
+                begin_managed_graph_checkpoint_rollback(
+                    &checkpoint,
+                    serde_json::from_value(serde_json::json!(kind)).unwrap(),
+                    &restoring,
+                )
+            };
+            if let Some(file) = files.first() {
+                let parked = directory.join("parked");
+                std::fs::rename(&file.path, &parked).unwrap();
+                std::fs::write(&file.path, b"# foreign\n").unwrap();
+                assert!(begin().is_err());
+                assert!(!restoring.exists());
+                std::fs::remove_file(&file.path).unwrap();
+                std::fs::rename(&parked, &file.path).unwrap();
+            }
+            begin().unwrap();
+            assert!(begin().is_err());
+            let (restored, recorded, receipt) =
+                load_managed_graph_rollback_cleanup_checkpoint(&restoring)
+                    .unwrap()
+                    .into_parts();
+            assert!(receipt.is_none());
+            assert_eq!(recorded.len(), files.len());
+            assert!(
+                verify_cached_managed_profile_graph(&restored)
+                    .await
+                    .is_err()
+            );
+            for file in files {
+                std::fs::remove_file(file.path).unwrap();
+            }
+            verify_cached_managed_profile_graph_rollback_complete(&restored).unwrap();
+            assert_eq!(std::fs::read(&fixture.original).unwrap(), original_before);
+            assert_eq!(std::fs::read(&cache_pointer).ok(), cache_before);
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
     async fn recorded_cleanup_does_not_certify_changed_original_bindings() {
         use super::super::{
             load_managed_graph_rollback_checkpoint, load_managed_graph_rollback_cleanup_checkpoint,

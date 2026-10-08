@@ -22,6 +22,65 @@ use std::path::PathBuf;
 const VERSION: u32 = 1;
 const MAX_BYTES: u64 = 128 * 1024 * 1024;
 
+#[doc(hidden)]
+#[derive(Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ManagedGraphCheckpointKind {
+    Prepared,
+    Creating,
+    Publishing,
+    Published,
+    CacheCommit,
+    Restoring,
+}
+
+/// Record a cleanup-only decision from the selected snapshot. Old input bindings
+/// are not certified, and no cache receipt is granted by this operation.
+#[doc(hidden)]
+pub fn begin_managed_graph_checkpoint_rollback(
+    path: &Path,
+    kind: ManagedGraphCheckpointKind,
+    restoring: &Path,
+) -> Result<()> {
+    let (version, plan, files) = match kind {
+        ManagedGraphCheckpointKind::Prepared => {
+            let record: PreparedRecord = read_record(path)?;
+            (record.version, record.plan, Vec::new())
+        }
+        ManagedGraphCheckpointKind::Creating => {
+            let record: ManagedGraphCreationCheckpoint = read_record(path)?;
+            (record.version, record.plan, record.created)
+        }
+        ManagedGraphCheckpointKind::Publishing => {
+            let record: ManagedGraphPublicationCheckpoint = read_record(path)?;
+            (record.version, record.plan, record.files)
+        }
+        ManagedGraphCheckpointKind::Published => {
+            let record: PublishedManagedGraphCheckpoint = read_record(path)?;
+            (record.version, record.plan, record.files)
+        }
+        ManagedGraphCheckpointKind::CacheCommit => {
+            let record: CacheCommitRecord = read_record(path)?;
+            (record.version, record.plan, record.files)
+        }
+        ManagedGraphCheckpointKind::Restoring => {
+            return Err(anyhow!("Rollback intent is already recorded"));
+        }
+    };
+    ensure!(version == VERSION, "Checkpoint version is unsupported");
+    super::managed_graph_copy::verify_rollback_files(&plan, &files)?;
+    write_record(
+        restoring,
+        &RollbackRecordRef {
+            version: VERSION,
+            phase: RollbackPhase::Restoring,
+            plan: &plan,
+            files: &files,
+            cache_receipt: None,
+        },
+    )
+}
+
 #[derive(Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 enum RollbackPhase {
