@@ -46,6 +46,10 @@ pub use graph_copy::{
     prepare_cached_profile_graph_copy, verify_cached_profile_graph_copy,
 };
 
+#[path = "named_tunnel_copy_save.rs"]
+mod named_tunnel_copy_save;
+pub use named_tunnel_copy_save::PreparedNamedTunnelCopySave;
+
 #[path = "profile_managed_graph_copy.rs"]
 mod managed_graph_copy;
 pub use managed_graph_copy::{
@@ -4186,6 +4190,193 @@ mod tests {
         assert!(prepared.plan_node_draft(draft()).await.is_err());
         assert_eq!(std::fs::read_to_string(&fixture.path).unwrap(), source);
         assert!(!destination.exists());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn named_tunnel_copy_save_checks_publication_and_restoration() {
+        use super::super::named_tunnel_proxy_editor::ProxyDraftMutation;
+        use super::super::named_tunnel_proxy_sources::BoundNamedTunnelProxyDraft;
+        use super::super::profile_file_management::fingerprint;
+        use super::super::profile_source_edit::{ProfileSourceEditPhase, PublishedProfileSource};
+
+        let fixture = Fixture::new();
+        let extra = fixture.root.join("Rules.conf");
+        let leaf = fixture.root.join("Leaf.conf");
+        let source = "[Proxy]\nExample = tailscale,section-name=Original\n[Tailscale Original]\n#!include Original.conf\n[Rule]\n#!include Rules.conf\n";
+        let upstream = "[Tailscale Original]\n#!include Leaf.conf\n";
+        let leaf_source = "[Tailscale Original]\nmtu = 1280\n";
+        let rules = "[Rule]\nFINAL,DIRECT\n";
+        std::fs::write(&fixture.path, source).unwrap();
+        std::fs::write(&fixture.upstream, upstream).unwrap();
+        std::fs::write(&leaf, leaf_source).unwrap();
+        std::fs::write(&extra, rules).unwrap();
+        let definition =
+            profile::parse_proxy_definition("tailscale,section-name=Independent").unwrap();
+        let snapshot = preview::read_cached_named_tunnel_proxy_sources(
+            &fixture.path,
+            &fixture.path,
+            &fixture.cache,
+            None,
+            &definition,
+            None,
+        )
+        .await
+        .unwrap();
+        let sources = prepare_cached_named_tunnel_copy_graph_sources(
+            &fixture.path,
+            &fixture.cache,
+            None,
+            &LinkedProfileSection {
+                name: "Tailscale".into(),
+                arg: Some("Original".into()),
+            },
+            "Independent",
+            Some(&snapshot.namespace_binding),
+        )
+        .await
+        .unwrap();
+        let entry = profile::proxy_profile_entries(source).unwrap().remove(0);
+        let prepared = sources
+            .prepare_node_save(BoundNamedTunnelProxyDraft {
+                profile_path: fixture.path.clone(),
+                proxy_path: fixture.path.clone(),
+                installed_dir: None,
+                expected_binding: snapshot.sources.binding,
+                mutation: ProxyDraftMutation::Duplicate {
+                    line: entry.line,
+                    expected_raw_line: entry.raw_line,
+                    name: "Copy".into(),
+                    definition,
+                },
+                tunnel_sources: vec![],
+                acknowledge_shared_references: false,
+            })
+            .await
+            .unwrap();
+        prepared
+            .verify(ProfileSourceEditPhase::Original)
+            .await
+            .unwrap();
+        assert_eq!(prepared.plan().new_documents.len(), 2);
+        let receipt = |path: &Path| PublishedProfileSource {
+            path: path.into(),
+            identity: fingerprint(path, None).unwrap().identity.unwrap(),
+        };
+        let mut published = Vec::new();
+        for document in &prepared.plan().edit.documents {
+            if document.original != document.source {
+                let temporary = document.path.with_extension("replacement");
+                std::fs::write(&temporary, &document.source).unwrap();
+                std::fs::rename(&temporary, &document.path).unwrap();
+                published.push(receipt(&document.path));
+            }
+        }
+        assert!(
+            prepared
+                .verify(ProfileSourceEditPhase::Published(&published))
+                .await
+                .is_err()
+        );
+        for document in &prepared.plan().new_documents {
+            std::fs::write(&document.path, &document.source).unwrap();
+            published.push(receipt(&document.path));
+        }
+        prepared
+            .verify(ProfileSourceEditPhase::Published(&published))
+            .await
+            .unwrap();
+        assert!(
+            prepared
+                .verify(ProfileSourceEditPhase::Original)
+                .await
+                .is_err()
+        );
+        let mut duplicate = published
+            .iter()
+            .map(|file| PublishedProfileSource {
+                path: file.path.clone(),
+                identity: file.identity,
+            })
+            .collect::<Vec<_>>();
+        duplicate.push(receipt(&published[0].path));
+        assert!(
+            prepared
+                .verify(ProfileSourceEditPhase::Published(&duplicate))
+                .await
+                .is_err()
+        );
+        std::fs::write(&extra, "[Rule]\nFINAL,REJECT\n").unwrap();
+        assert!(
+            prepared
+                .verify(ProfileSourceEditPhase::Published(&published))
+                .await
+                .is_err()
+        );
+        std::fs::write(&extra, rules).unwrap();
+        // Restoring bytes on a foreign inode does not restore the bound dependency.
+        let expected_dependency = std::fs::read_to_string(&extra).unwrap();
+        let foreign = fixture.root.join("Foreign.conf");
+        std::fs::write(&foreign, &expected_dependency).unwrap();
+        std::fs::rename(&extra, fixture.root.join("SavedRules.conf")).unwrap();
+        std::fs::rename(&foreign, &extra).unwrap();
+        assert!(
+            prepared
+                .verify(ProfileSourceEditPhase::Published(&published))
+                .await
+                .is_err()
+        );
+        std::fs::remove_file(&extra).unwrap();
+        std::fs::rename(fixture.root.join("SavedRules.conf"), &extra).unwrap();
+        prepared
+            .verify(ProfileSourceEditPhase::Published(&published))
+            .await
+            .unwrap();
+        let created = &prepared.plan().new_documents[0];
+        let foreign = fixture.root.join("Foreign.dconf");
+        std::fs::write(&foreign, &created.source).unwrap();
+        std::fs::rename(&created.path, fixture.root.join("Saved.dconf")).unwrap();
+        std::fs::rename(&foreign, &created.path).unwrap();
+        assert!(
+            prepared
+                .verify(ProfileSourceEditPhase::Published(&published))
+                .await
+                .is_err()
+        );
+        std::fs::remove_file(&created.path).unwrap();
+        std::fs::rename(fixture.root.join("Saved.dconf"), &created.path).unwrap();
+        prepared
+            .verify(ProfileSourceEditPhase::Published(&published))
+            .await
+            .unwrap();
+        let mut restored = Vec::new();
+        for document in &prepared.plan().edit.documents {
+            if document.original != document.source {
+                let temporary = document.path.with_extension("restore");
+                std::fs::write(&temporary, &document.original).unwrap();
+                std::fs::rename(&temporary, &document.path).unwrap();
+                restored.push(receipt(&document.path));
+            }
+        }
+        assert!(
+            prepared
+                .verify(ProfileSourceEditPhase::Restored(&restored))
+                .await
+                .is_err()
+        );
+        for document in &prepared.plan().new_documents {
+            std::fs::remove_file(&document.path).unwrap();
+        }
+        prepared
+            .verify(ProfileSourceEditPhase::Restored(&restored))
+            .await
+            .unwrap();
+        assert_eq!(std::fs::read_to_string(&fixture.path).unwrap(), source);
+        assert_eq!(
+            std::fs::read_to_string(&fixture.upstream).unwrap(),
+            upstream
+        );
+        assert_eq!(std::fs::read_to_string(&leaf).unwrap(), leaf_source);
     }
 
     #[tokio::test]

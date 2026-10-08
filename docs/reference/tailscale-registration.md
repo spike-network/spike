@@ -1201,3 +1201,15 @@ regressions verify MTU and operation-valued DNS edits affect only the copy,
 invalid merged scalar rejection, ordinary-source rejection, stale block guards
 and value-redacted errors. Copy/validation does not grant file creation, identity
 publication or native save permission.
+
+`prepare_node_save` freezes the validated graph and final node edits in an
+immutable `PreparedNamedTunnelCopySave`. Its physical phase check reuses the
+existing source-edit and created-file guards. Published receipts must cover
+every changed original and every generated file exactly once; restored receipts
+cover changed originals only and require all generated files to be absent.
+Unedited local/module/cached inputs, the root location and cache generation
+remain bound. This permits verification after owned file replacements instead
+of incorrectly applying an original-only binding to published files. It does
+not write or restore files, permit a cache successor, validate an active runtime,
+publish an identity, or provide a durable transaction journal. FFI/native save
+integration is still pending.
