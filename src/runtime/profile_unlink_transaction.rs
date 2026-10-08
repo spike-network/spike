@@ -86,13 +86,44 @@ pub async fn prepare_cached_profile_section_graph(
     section: &LinkedProfileSection,
     expected_binding: Option<&str>,
 ) -> Result<CachedProfileSectionGraphPreparation> {
+    preview::validate_editor_section(&section.name, section.arg.as_deref())?;
     ensure!(
         path.is_absolute(),
         "Section graph requires an absolute configuration path"
     );
     let cached =
         preview::load_cached_sources(path, cache_dir, installed_dir, expected_binding).await?;
+    validate_unlink_root(&cached.root, cache_dir, &cached.lease.root, installed_dir)?;
     let (original, sources) = include_source_documents(&cached)?;
+    let root_source = &sources
+        .iter()
+        .find(|source| source.path == cached.root)
+        .ok_or_else(|| anyhow!("Original configuration source is missing"))?
+        .original;
+    let physical = profile::parse_str(
+        root_source,
+        &ParseOptions {
+            expand_includes: false,
+            ..Default::default()
+        },
+    )
+    .map_err(|_| anyhow!("Cannot inspect the linked configuration"))?;
+    ensure!(
+        !physical
+            .meta
+            .iter()
+            .any(|meta| meta.key == "MANAGED-CONFIG"),
+        "Convert the managed configuration before unlinking a section"
+    );
+    ensure!(
+        physical
+            .sections
+            .iter()
+            .filter(|block| block.name == section.name && block.arg == section.arg)
+            .flat_map(|block| &block.entries)
+            .any(|entry| matches!(entry, profile::Entry::Include { .. })),
+        "The selected section is no longer synchronized"
+    );
     let folder = cached
         .root
         .parent()
@@ -1179,25 +1210,7 @@ pub async fn plan_cached_profile_unlink(
     let cached =
         preview::load_cached_sources(path, cache_dir, installed_dir, expected_binding).await?;
     let root = &cached.root;
-    ensure!(
-        std::fs::symlink_metadata(root)?.is_file(),
-        "Unlinking requires a regular local configuration"
-    );
-    for protected in [
-        Some(cache_dir),
-        Some(cached.lease.root.as_path()),
-        installed_dir,
-    ]
-    .into_iter()
-    .flatten()
-    {
-        if let Ok(protected) = protected.canonicalize() {
-            ensure!(
-                !root.starts_with(protected),
-                "Cached and installed source documents cannot be unlinked in place"
-            );
-        }
-    }
+    validate_unlink_root(root, cache_dir, &cached.lease.root, installed_dir)?;
     let (original, source_documents) = include_source_documents(&cached)?;
     let original_source = &source_documents
         .iter()
@@ -1636,6 +1649,30 @@ fn candidate_profile(
         .map_err(|_| anyhow!("Unlink module namespace is unavailable"))
 }
 
+fn validate_unlink_root(
+    root: &Path,
+    cache_dir: &Path,
+    generation: &Path,
+    installed_dir: Option<&Path>,
+) -> Result<()> {
+    ensure!(
+        std::fs::symlink_metadata(root)?.is_file(),
+        "Unlinking requires a regular local configuration"
+    );
+    for protected in [Some(cache_dir), Some(generation), installed_dir]
+        .into_iter()
+        .flatten()
+    {
+        if let Ok(protected) = protected.canonicalize() {
+            ensure!(
+                !root.starts_with(protected),
+                "Cached and installed source documents cannot be unlinked in place"
+            );
+        }
+    }
+    Ok(())
+}
+
 fn build_source(
     original: &Profile,
     documents: &[PolicyFileEdit],
@@ -1993,6 +2030,94 @@ mod tests {
             std::fs::read_to_string(&copy.path).unwrap(),
             "mock replacement"
         );
+    }
+
+    #[tokio::test]
+    async fn section_graph_preparation_preserves_unlink_editing_boundaries() {
+        let fixture = Fixture::new();
+        let section = LinkedProfileSection {
+            name: "Proxy".into(),
+            arg: None,
+        };
+        let before = std::fs::read(&fixture.path).unwrap();
+        for (cache, installed) in [
+            (&fixture.root, None),
+            (&fixture.cache, Some(fixture.root.as_path())),
+        ] {
+            let error = prepare_cached_profile_section_graph(
+                &fixture.path,
+                cache,
+                installed,
+                &section,
+                None,
+            )
+            .await
+            .err()
+            .expect("protected root accepted");
+            assert!(
+                error.to_string().contains("cannot be unlinked in place"),
+                "{error}"
+            );
+        }
+        let invalid = LinkedProfileSection {
+            name: "InvalidSection".into(),
+            arg: None,
+        };
+        assert!(
+            prepare_cached_profile_section_graph(
+                &fixture.path,
+                &fixture.cache,
+                None,
+                &invalid,
+                None
+            )
+            .await
+            .is_err()
+        );
+        let managed = format!(
+            "#!MANAGED-CONFIG https://profiles.example.test/managed\n{}",
+            String::from_utf8(before.clone()).unwrap()
+        );
+        std::fs::write(&fixture.path, &managed).unwrap();
+        let error = prepare_cached_profile_section_graph(
+            &fixture.path,
+            &fixture.cache,
+            None,
+            &section,
+            None,
+        )
+        .await
+        .err()
+        .expect("managed root accepted");
+        assert!(
+            error
+                .to_string()
+                .contains("Convert the managed configuration"),
+            "{error}"
+        );
+        assert_eq!(std::fs::read_to_string(&fixture.path).unwrap(), managed);
+        std::fs::write(&fixture.path, "[Proxy]\nOne = direct\n[Rule]\nFINAL,One\n").unwrap();
+        let error = prepare_cached_profile_section_graph(
+            &fixture.path,
+            &fixture.cache,
+            None,
+            &section,
+            None,
+        )
+        .await
+        .err()
+        .expect("already local section accepted");
+        assert!(
+            error.to_string().contains("no longer synchronized"),
+            "{error}"
+        );
+        assert!(!std::fs::read_dir(&fixture.root).unwrap().any(|entry| {
+            entry
+                .unwrap()
+                .path()
+                .extension()
+                .is_some_and(|extension| extension == "dconf")
+        }));
     }
 
     #[cfg(unix)]
