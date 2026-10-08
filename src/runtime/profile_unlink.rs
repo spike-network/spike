@@ -2,7 +2,92 @@
 
 use crate::profile::{self, Entry, LinkedProfileSection, ParseOptions, PolicyFileEdit, Profile};
 use anyhow::{Result, anyhow, ensure};
-use std::path::Path;
+use std::collections::{BTreeMap, BTreeSet};
+use std::path::{Path, PathBuf};
+
+/// Resolve references using the same local and remote rules as the profile
+/// parser. Sources must come from a previously bound, expanded include graph.
+/// This prepares texts only; resource relocation and publication are separate.
+#[doc(hidden)]
+pub fn plan_unlinked_section_graph(
+    root: &Path,
+    documents: &[PolicyFileEdit],
+    target: &LinkedProfileSection,
+    destinations: &BTreeMap<PathBuf, PathBuf>,
+) -> Result<profile::LinkedSectionGraphPlan> {
+    let base = root
+        .parent()
+        .ok_or_else(|| anyhow!("Configuration folder is unavailable"))?;
+    let sources: BTreeMap<_, _> = documents
+        .iter()
+        .map(|document| (&document.path, &document.original))
+        .collect();
+    ensure!(
+        sources.len() == documents.len() && sources.len() <= 128,
+        "Section graph sources must be unique and bounded"
+    );
+    let mut pending = vec![root.to_path_buf()];
+    let mut visited = BTreeSet::new();
+    let mut references = Vec::new();
+    while let Some(path) = pending.pop() {
+        if !visited.insert(path.clone()) {
+            continue;
+        }
+        let source = sources
+            .get(&path)
+            .ok_or_else(|| anyhow!("Section graph source is unavailable"))?;
+        let physical = profile::parse_str(
+            source,
+            &ParseOptions {
+                expand_includes: false,
+                ..Default::default()
+            },
+        )
+        .map_err(|_| anyhow!("Section graph source is invalid"))?;
+        let parent = path.to_string_lossy();
+        let remote_parent =
+            super::provider::remote_cache::looks_like_url(&parent).then_some(parent.as_ref());
+        for block in physical
+            .sections
+            .iter()
+            .filter(|block| block.name == target.name && block.arg == target.arg)
+        {
+            for entry in &block.entries {
+                let Entry::Include { paths, line, .. } = entry else {
+                    continue;
+                };
+                let mut targets = Vec::new();
+                for reference in paths {
+                    let target = if remote_parent.is_some()
+                        || super::provider::remote_cache::looks_like_url(reference)
+                    {
+                        PathBuf::from(
+                            profile::resolve_remote_include_url(remote_parent, reference).map_err(
+                                |_| anyhow!("Section graph remote reference is invalid"),
+                            )?,
+                        )
+                    } else {
+                        profile::resolve_include_path(base, &path, reference)
+                    };
+                    ensure!(
+                        sources.contains_key(&target),
+                        "Section graph include target is unavailable"
+                    );
+                    pending.push(target.clone());
+                    targets.push(target);
+                }
+                references.push(profile::LinkedSectionGraphReference {
+                    source: path.clone(),
+                    line: *line,
+                    expected_paths: paths.clone(),
+                    targets,
+                });
+            }
+        }
+    }
+    profile::plan_linked_section_graph(root, target, documents, &references, destinations)
+        .map_err(anyhow::Error::msg)
+}
 
 /// Materialize include content while retaining the current local rule resources.
 /// The caller supplies the original include graph, before module overlays, with

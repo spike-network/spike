@@ -39,6 +39,104 @@ pub struct CachedProfileMaterializationPlan {
     source: String,
 }
 
+/// Cache-bound source graph preparation, not a file publication plan. Resource
+/// relocation and joint publication verification are deliberately not implied.
+pub struct CachedProfileSectionGraphPreparation {
+    requested_path: PathBuf,
+    cache_dir: PathBuf,
+    installed_dir: Option<PathBuf>,
+    binding: String,
+    cache_generation: PathBuf,
+    sources: Vec<PolicyFileEdit>,
+    graph: profile::LinkedSectionGraphPlan,
+}
+
+impl CachedProfileSectionGraphPreparation {
+    pub fn graph(&self) -> &profile::LinkedSectionGraphPlan {
+        &self.graph
+    }
+}
+
+/// Bind a selected section's local/remote graph without fetching or creating
+/// files. Generated dependency copies use .dconf, not profile-list entries.
+pub async fn prepare_cached_profile_section_graph(
+    path: &Path,
+    cache_dir: &Path,
+    installed_dir: Option<&Path>,
+    section: &LinkedProfileSection,
+    expected_binding: Option<&str>,
+) -> Result<CachedProfileSectionGraphPreparation> {
+    ensure!(
+        path.is_absolute(),
+        "Section graph requires an absolute configuration path"
+    );
+    let cached =
+        preview::load_cached_sources(path, cache_dir, installed_dir, expected_binding).await?;
+    let (_, sources) = include_source_documents(&cached)?;
+    let folder = cached
+        .root
+        .parent()
+        .ok_or_else(|| anyhow!("Configuration folder is unavailable"))?;
+    let id = format!("{:032x}", rand::random::<u128>());
+    let destinations = sources
+        .iter()
+        .filter(|document| document.path != cached.root)
+        .enumerate()
+        .map(|(index, document)| {
+            (
+                document.path.clone(),
+                folder.join(format!("spike-section-{id}-{index}.dconf")),
+            )
+        })
+        .collect();
+    let graph = super::profile_unlink::plan_unlinked_section_graph(
+        &cached.root,
+        &sources,
+        section,
+        &destinations,
+    )?;
+    let prepared = CachedProfileSectionGraphPreparation {
+        requested_path: path.into(),
+        cache_dir: cache_dir.into(),
+        installed_dir: installed_dir.map(Path::to_path_buf),
+        binding: cached.binding.clone(),
+        cache_generation: cached.lease.root.clone(),
+        sources,
+        graph,
+    };
+    verify_cached_profile_section_graph_sources(&prepared).await?;
+    Ok(prepared)
+}
+
+/// Recheck the original inputs only. Success does not authorize publishing the
+/// generated texts or mean their resource references have been relocated.
+pub async fn verify_cached_profile_section_graph_sources(
+    prepared: &CachedProfileSectionGraphPreparation,
+) -> Result<()> {
+    let cached = preview::load_cached_sources(
+        &prepared.requested_path,
+        &prepared.cache_dir,
+        prepared.installed_dir.as_deref(),
+        Some(&prepared.binding),
+    )
+    .await?;
+    ensure!(
+        cached.lease.root == prepared.cache_generation,
+        "Section graph cache generation changed"
+    );
+    let (_, current) = include_source_documents(&cached)?;
+    ensure!(
+        current.len() == prepared.sources.len()
+            && current
+                .iter()
+                .zip(&prepared.sources)
+                .all(|(current, original)| current.path == original.path
+                    && current.original == original.original),
+        "Section graph source documents changed"
+    );
+    Ok(())
+}
+
 impl CachedProfileMaterializationPlan {
     pub fn source(&self) -> &str {
         &self.source
@@ -1184,6 +1282,142 @@ mod tests {
         fn drop(&mut self) {
             let _ = std::fs::remove_dir_all(&self.root);
         }
+    }
+
+    #[tokio::test]
+    async fn section_graph_preparation_binds_conditional_local_sources_without_publication() {
+        let fixture = Fixture::new();
+        let nested = fixture.root.join("Nested");
+        std::fs::create_dir(&nested).unwrap();
+        let leaf = nested.join("Leaf.conf");
+        let source =
+            "[Proxy]\n#!include Original.conf,Original.conf #!MACOS-ONLY\n[Rule]\nFINAL,One\n";
+        let upstream = "[Proxy]\n#!include Nested/Leaf.conf //!REQUIREMENT CORE_VERSION<0\n[Host]\n#!include Missing.conf\n";
+        std::fs::write(&fixture.path, source).unwrap();
+        std::fs::write(&fixture.upstream, upstream).unwrap();
+        std::fs::write(&leaf, "[Proxy]\nOne = direct\n").unwrap();
+        let section = LinkedProfileSection {
+            name: "Proxy".into(),
+            arg: None,
+        };
+        let prepared = prepare_cached_profile_section_graph(
+            &fixture.path,
+            &fixture.cache,
+            None,
+            &section,
+            None,
+        )
+        .await
+        .unwrap();
+        let graph = prepared.graph();
+        assert_eq!(graph.new_documents.len(), 2);
+        let mut sources = HashMap::from([(graph.root.path.clone(), graph.root.source.clone())]);
+        for document in &graph.new_documents {
+            assert_eq!(document.path.extension().unwrap(), "dconf");
+            assert!(!document.path.exists());
+            assert_eq!(document.path.parent(), fixture.path.parent());
+            sources.insert(document.path.clone(), document.source.clone());
+        }
+        let candidate = profile::parse_planned_profile(
+            &fixture.path,
+            &ParseOptions::default(),
+            sources,
+            HashMap::new(),
+        )
+        .unwrap();
+        assert_eq!(candidate.sections[0].entries.len(), 2);
+        assert_eq!(candidate.include_requirements.len(), 3);
+        assert!(
+            graph
+                .root
+                .source
+                .contains("#!MACOS-ONLY\n[Rule]\nFINAL,One\n")
+        );
+        assert_eq!(std::fs::read_to_string(&fixture.path).unwrap(), source);
+        assert_eq!(
+            std::fs::read_to_string(&fixture.upstream).unwrap(),
+            upstream
+        );
+        verify_cached_profile_section_graph_sources(&prepared)
+            .await
+            .unwrap();
+        std::fs::write(&leaf, "[Proxy]\nOne = reject\n").unwrap();
+        assert!(
+            verify_cached_profile_section_graph_sources(&prepared)
+                .await
+                .is_err()
+        );
+    }
+
+    #[tokio::test]
+    async fn section_graph_preparation_resolves_offline_remote_children_and_rejects_changes() {
+        let fixture = Fixture::new();
+        let child_url = "https://sources.example.test/folder/child";
+        let leaf_url = "https://sources.example.test/folder/leaf";
+        let source = format!("[Proxy]\n#!include {child_url} #!MACOS-ONLY\n[Rule]\nFINAL,One\n");
+        std::fs::write(&fixture.path, &source).unwrap();
+        let child = remote_cache::cache_file(&fixture.cache, "include", child_url);
+        let leaf = remote_cache::cache_file(&fixture.cache, "include", leaf_url);
+        std::fs::create_dir_all(child.parent().unwrap()).unwrap();
+        std::fs::write(
+            &child,
+            "[Proxy]\n#!include leaf //!REQUIREMENT CORE_VERSION<0\n",
+        )
+        .unwrap();
+        std::fs::write(&leaf, "[Proxy]\nOne = direct\n").unwrap();
+        let section = LinkedProfileSection {
+            name: "Proxy".into(),
+            arg: None,
+        };
+        let prepared = prepare_cached_profile_section_graph(
+            &fixture.path,
+            &fixture.cache,
+            None,
+            &section,
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(prepared.graph().new_documents.len(), 2);
+        assert!(
+            prepared
+                .graph()
+                .new_documents
+                .iter()
+                .any(|document| document.origin == Path::new(leaf_url))
+        );
+        assert!(!prepared.graph().root.source.contains(child_url));
+        verify_cached_profile_section_graph_sources(&prepared)
+            .await
+            .unwrap();
+        std::fs::write(&leaf, "[Proxy]\nOne = direct\n# changed remote source\n").unwrap();
+        assert!(
+            verify_cached_profile_section_graph_sources(&prepared)
+                .await
+                .is_err()
+        );
+        assert_eq!(std::fs::read_to_string(&fixture.path).unwrap(), source);
+        assert!(
+            prepared
+                .graph()
+                .new_documents
+                .iter()
+                .all(|document| !document.path.exists())
+        );
+        std::fs::write(&leaf, "[Proxy]\nOne = direct\n").unwrap();
+        verify_cached_profile_section_graph_sources(&prepared)
+            .await
+            .unwrap();
+        let next = super::super::provider::cache_generation::CacheGeneration::begin(&fixture.cache)
+            .await
+            .unwrap();
+        next.prepare_commit().unwrap();
+        next.commit().unwrap();
+        assert!(
+            verify_cached_profile_section_graph_sources(&prepared)
+                .await
+                .is_err()
+        );
     }
 
     #[tokio::test]
