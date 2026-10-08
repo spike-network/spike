@@ -76,6 +76,26 @@ pub fn materialize_wireguard_profile_fragment(
     original_name: &str,
     new_name: &str,
 ) -> Result<String, String> {
+    materialize_named_profile_fragment(profile, documents, "WireGuard", original_name, new_name)
+}
+
+pub(super) fn materialize_named_profile_fragment(
+    profile: &super::Profile,
+    documents: &[super::PolicyFileEdit],
+    section_name: &str,
+    original_name: &str,
+    new_name: &str,
+) -> Result<String, String> {
+    let entries = match section_name {
+        "WireGuard" => super::wireguard_profile_entries,
+        "Tailscale" => super::tailscale_profile_entries,
+        _ => unreachable!("named tunnel materialization"),
+    };
+    let update = match section_name {
+        "WireGuard" => super::update_wireguard_profile_entry_values,
+        "Tailscale" => super::update_tailscale_profile_entry_values,
+        _ => unreachable!("named tunnel materialization"),
+    };
     const LIMIT: usize = 8 * 1024 * 1024;
     if original_name.len() > LIMIT
         || new_name.len() > LIMIT
@@ -86,7 +106,7 @@ pub fn materialize_wireguard_profile_fragment(
             .sum::<usize>()
             > 32 * 1024 * 1024
     {
-        return Err("WireGuard copy sources exceed the size limit".into());
+        return Err(format!("{section_name} copy sources exceed the size limit"));
     }
     let source_lines: std::collections::BTreeMap<_, Vec<_>> = documents
         .iter()
@@ -97,22 +117,24 @@ pub fn materialize_wireguard_profile_fragment(
             )
         })
         .collect();
-    check_named_editor_target("", "WireGuard", original_name, true)?;
-    check_named_editor_target("", "WireGuard", new_name, true)?;
+    check_named_editor_target("", section_name, original_name, true)?;
+    check_named_editor_target("", section_name, new_name, true)?;
     if original_name.eq_ignore_ascii_case(new_name)
-        || profile.sections_named("WireGuard").any(|block| {
+        || profile.sections_named(section_name).any(|block| {
             block
                 .arg
                 .as_deref()
                 .is_some_and(|name| name.eq_ignore_ascii_case(new_name))
         })
     {
-        return Err("WireGuard copy requires an unused independent name".into());
+        return Err(format!(
+            "{section_name} copy requires an unused independent name"
+        ));
     }
     let mut output = String::new();
     let mut expected = Vec::new();
     for block in profile
-        .sections_named("WireGuard")
+        .sections_named(section_name)
         .filter(|block| block.arg.as_deref() == Some(original_name))
     {
         let physical_line = |file: Option<&std::path::PathBuf>, line: usize| {
@@ -129,19 +151,20 @@ pub fn materialize_wireguard_profile_fragment(
                 )
                 .ok()?;
                 let section = parsed.sections.first()?;
-                (section.name == "WireGuard" && section.arg.as_deref() == Some(original_name))
+                (section.name == section_name && section.arg.as_deref() == Some(original_name))
                     .then_some(line)
             })
             .map(str::to_string)
-            .unwrap_or_else(|| format!("[WireGuard {original_name}]\n"));
-        let copied_header = copy_wireguard_profile_fragment(&header, original_name, new_name)?;
+            .unwrap_or_else(|| format!("[{section_name} {original_name}]\n"));
+        let copied_header =
+            copy_named_profile_fragment(&header, section_name, original_name, new_name)?;
         if output
             .len()
             .saturating_add(copied_header.len())
             .saturating_add(1)
             > LIMIT
         {
-            return Err("WireGuard copy draft exceeds the size limit".into());
+            return Err(format!("{section_name} copy draft exceeds the size limit"));
         }
         if !output.is_empty() && !output.ends_with('\n') {
             output.push('\n');
@@ -161,7 +184,7 @@ pub fn materialize_wireguard_profile_fragment(
                     .map_or(0, |index| index + 1);
                 for blank in &lines[start..end] {
                     if output.len().saturating_add(blank.len()) > LIMIT {
-                        return Err("WireGuard copy draft exceeds the size limit".into());
+                        return Err(format!("{section_name} copy draft exceeds the size limit"));
                     }
                     output.push_str(blank);
                 }
@@ -185,22 +208,26 @@ pub fn materialize_wireguard_profile_fragment(
                         .saturating_add(value.len())
                         > LIMIT
                     {
-                        return Err("WireGuard copy declaration exceeds the size limit".into());
+                        return Err(format!(
+                            "{section_name} copy declaration exceeds the size limit"
+                        ));
                     }
-                    let row_source = format!("[WireGuard {new_name}]\n{row}");
-                    let parsed = super::wireguard_profile_entries(&row_source, new_name)?;
+                    let row_source = format!("[{section_name} {new_name}]\n{row}");
+                    let parsed = entries(&row_source, new_name)?;
                     let field = parsed
                         .first()
                         .filter(|_| parsed.len() == 1)
-                        .ok_or("WireGuard copy declaration is invalid")?;
+                        .ok_or_else(|| format!("{section_name} copy declaration is invalid"))?;
                     if field.key != *key || field.requirement != *requirement {
-                        return Err("WireGuard copy declaration annotations changed".into());
+                        return Err(format!(
+                            "{section_name} copy declaration annotations changed"
+                        ));
                     }
                     values.push((key.clone(), value.clone(), requirement.clone()));
                     if field.value == *value {
                         row.to_string()
                     } else {
-                        let updated = super::update_wireguard_profile_entry_values(
+                        let updated = update(
                             &row_source,
                             new_name,
                             &[super::ProfileEntryValueChange {
@@ -211,7 +238,7 @@ pub fn materialize_wireguard_profile_fragment(
                         )?;
                         updated
                             .split_once('\n')
-                            .ok_or("WireGuard copy declaration is missing")?
+                            .ok_or_else(|| format!("{section_name} copy declaration is missing"))?
                             .1
                             .to_string()
                     }
@@ -220,10 +247,14 @@ pub fn materialize_wireguard_profile_fragment(
                     .filter(|line| line.trim() == text.trim())
                     .unwrap_or(text)
                     .to_string(),
-                _ => return Err("WireGuard copy requires fully expanded declarations".into()),
+                _ => {
+                    return Err(format!(
+                        "{section_name} copy requires fully expanded declarations"
+                    ));
+                }
             };
             if output.len().saturating_add(raw.len()).saturating_add(1) > LIMIT {
-                return Err("WireGuard copy draft exceeds the size limit".into());
+                return Err(format!("{section_name} copy draft exceeds the size limit"));
             }
             if !output.ends_with('\n') {
                 output.push('\n');
@@ -239,7 +270,7 @@ pub fn materialize_wireguard_profile_fragment(
                 .take_while(|line| line.trim().is_empty())
             {
                 if output.len().saturating_add(blank.len()) > LIMIT {
-                    return Err("WireGuard copy draft exceeds the size limit".into());
+                    return Err(format!("{section_name} copy draft exceeds the size limit"));
                 }
                 output.push_str(blank);
             }
@@ -247,7 +278,9 @@ pub fn materialize_wireguard_profile_fragment(
         expected.push(values);
     }
     if expected.is_empty() || output.len() > LIMIT {
-        return Err("WireGuard copy section is missing or exceeds the size limit".into());
+        return Err(format!(
+            "{section_name} copy section is missing or exceeds the size limit"
+        ));
     }
     let parsed = parse_str(
         &output,
@@ -256,9 +289,9 @@ pub fn materialize_wireguard_profile_fragment(
             ..Default::default()
         },
     )
-    .map_err(|_| "WireGuard copy cannot be reparsed")?;
+    .map_err(|_| format!("{section_name} copy cannot be reparsed"))?;
     let actual: Vec<_> = parsed
-        .sections_named("WireGuard")
+        .sections_named(section_name)
         .filter(|block| block.arg.as_deref() == Some(new_name))
         .map(|block| {
             block
@@ -277,7 +310,9 @@ pub fn materialize_wireguard_profile_fragment(
         })
         .collect();
     if actual != expected || parsed.sections.len() != expected.len() || !parsed.meta.is_empty() {
-        return Err("WireGuard copy changes expanded declaration semantics".into());
+        return Err(format!(
+            "{section_name} copy changes expanded declaration semantics"
+        ));
     }
     Ok(output)
 }

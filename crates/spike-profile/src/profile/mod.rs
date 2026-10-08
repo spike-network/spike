@@ -227,6 +227,7 @@ pub use ssid_setting_editor::{
 };
 pub use tailscale_editor::{
     TAILSCALE_EDITOR_KEYS, TailscaleEditorKeySpec, copy_tailscale_profile_fragment,
+    materialize_tailscale_profile_fragment,
 };
 pub use testing::{
     DEFAULT_THROUGHPUT_CONCURRENCY, DEFAULT_THROUGHPUT_DURATION, DEFAULT_THROUGHPUT_UPLOAD_BYTES,
