@@ -4237,7 +4237,7 @@ mod tests {
         .await
         .unwrap();
         let entry = profile::proxy_profile_entries(source).unwrap().remove(0);
-        let prepared = sources
+        let prepared = std::sync::Arc::new(sources)
             .prepare_node_save(BoundNamedTunnelProxyDraft {
                 profile_path: fixture.path.clone(),
                 proxy_path: fixture.path.clone(),

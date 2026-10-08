@@ -1211,5 +1211,18 @@ Unedited local/module/cached inputs, the root location and cache generation
 remain bound. This permits verification after owned file replacements instead
 of incorrectly applying an original-only binding to published files. It does
 not write or restore files, permit a cache successor, validate an active runtime,
-publish an identity, or provide a durable transaction journal. FFI/native save
+publish an identity, or provide a durable transaction journal. Native save
 integration is still pending.
+
+The private editor FFI now retains copy sources and the final save preparation
+under one host-released ID, using the existing bounded graph-handle pattern.
+`prepare_cached_named_tunnel_copy_graph` returns virtual documents;
+`prepare_cached_named_tunnel_copy_save` validates a bound draft and freezes that
+ID into a save plan with replacement fingerprints and new-file contents.
+A rejected draft leaves sources available for retry. Successful freezing does
+not accept a second draft or resurrect a released ID. Phase verification uses
+the retained Core object, not a caller-supplied plan, and release is idempotent.
+The FFI regression performs two-file creation, replacement, restoration and
+release without starting listeners or authorization. This is still a physical
+file bridge: native editor integration, cache/runtime handoff and fresh identity
+publication are pending.

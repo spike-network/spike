@@ -1,0 +1,247 @@
+//! Retain Core copy preparations across native draft and file-transaction calls.
+
+use anyhow::{Result, anyhow, ensure};
+use serde_json::{Value, json};
+use spike_core::runtime::profile_unlink_transaction::{
+    CachedNamedTunnelCopyGraphSources, PreparedNamedTunnelCopySave,
+};
+use std::collections::BTreeMap;
+use std::sync::{Arc, LazyLock, Mutex};
+
+static PREPARATIONS: LazyLock<Mutex<Preparations>> = LazyLock::new(Mutex::default);
+
+#[derive(Default)]
+struct Preparations {
+    next: u64,
+    entries: BTreeMap<u64, Preparation>,
+}
+
+enum Preparation {
+    Sources(Arc<CachedNamedTunnelCopyGraphSources>),
+    Save(Arc<PreparedNamedTunnelCopySave>),
+}
+
+pub(super) fn retain(prepared: CachedNamedTunnelCopyGraphSources) -> Result<Value> {
+    let mut store = PREPARATIONS
+        .lock()
+        .map_err(|_| anyhow!("Copy store unavailable"))?;
+    ensure!(
+        store.entries.len() < 8,
+        "Too many retained tunnel copy preparations"
+    );
+    let id = store
+        .next
+        .checked_add(1)
+        .ok_or_else(|| anyhow!("Copy ID exhausted"))?;
+    let result = json!({
+        "id":id,
+        "document":prepared.graph().root,
+        "creations":prepared.graph().new_documents.iter().map(|document|
+            json!({"path":document.path,"source":document.source})).collect::<Vec<_>>(),
+        "source_documents":prepared.source_documents(),
+        "namespace_binding":prepared.namespace_binding(),
+    });
+    store.next = id;
+    store
+        .entries
+        .insert(id, Preparation::Sources(Arc::new(prepared)));
+    Ok(result)
+}
+
+pub(super) fn sources(id: u64) -> Result<Arc<CachedNamedTunnelCopyGraphSources>> {
+    let store = PREPARATIONS
+        .lock()
+        .map_err(|_| anyhow!("Copy store unavailable"))?;
+    match store.entries.get(&id) {
+        Some(Preparation::Sources(sources)) => Ok(sources.clone()),
+        _ => Err(anyhow!("Tunnel copy sources are no longer available")),
+    }
+}
+
+pub(super) fn freeze(
+    id: u64,
+    sources: &Arc<CachedNamedTunnelCopyGraphSources>,
+    prepared: PreparedNamedTunnelCopySave,
+) -> Result<Value> {
+    let mut store = PREPARATIONS
+        .lock()
+        .map_err(|_| anyhow!("Copy store unavailable"))?;
+    ensure!(
+        matches!(store.entries.get(&id), Some(Preparation::Sources(current)) if Arc::ptr_eq(current, sources)),
+        "Tunnel copy sources were released or already frozen"
+    );
+    let plan = prepared.plan();
+    let result = json!({
+        "id":id, "documents":plan.edit.documents,
+        "creations":plan.new_documents.iter().map(|document|
+            json!({"path":document.path,"source":document.source})).collect::<Vec<_>>(),
+        "fingerprints":prepared.fingerprints(),
+        "section":plan.edit.section, "name":plan.edit.name,
+    });
+    store
+        .entries
+        .insert(id, Preparation::Save(Arc::new(prepared)));
+    Ok(result)
+}
+
+pub(super) fn save(id: u64) -> Result<Arc<PreparedNamedTunnelCopySave>> {
+    let store = PREPARATIONS
+        .lock()
+        .map_err(|_| anyhow!("Copy store unavailable"))?;
+    match store.entries.get(&id) {
+        Some(Preparation::Save(prepared)) => Ok(prepared.clone()),
+        _ => Err(anyhow!("Tunnel copy save preparation is unavailable")),
+    }
+}
+
+pub(super) fn release(id: u64) -> Result<Value> {
+    PREPARATIONS
+        .lock()
+        .map_err(|_| anyhow!("Copy store unavailable"))?
+        .entries
+        .remove(&id);
+    Ok(json!({"released":true}))
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+    use std::os::unix::fs::MetadataExt;
+    use std::path::{Path, PathBuf};
+
+    struct Fixture(PathBuf, Option<u64>);
+    impl Drop for Fixture {
+        fn drop(&mut self) {
+            if let Some(id) = self.1 {
+                let _ = release(id);
+            }
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn identity(path: &Path) -> Value {
+        let metadata = std::fs::metadata(path).unwrap();
+        json!({"path":path,"identity":[metadata.dev(),metadata.ino()]})
+    }
+
+    #[test]
+    fn named_tunnel_copy_requests_freeze_verify_restore_and_release() {
+        let directory = std::env::temp_dir().join(format!(
+            "spike-tunnel-copy-ffi-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir(&directory).unwrap();
+        let mut fixture = Fixture(directory.canonicalize().unwrap(), None);
+        let root = fixture.0.join("Example.conf");
+        let child = fixture.0.join("Original.conf");
+        let leaf = fixture.0.join("Leaf.conf");
+        let cache = fixture.0.join("cache");
+        let original = "[Proxy]\nExample = tailscale,section-name=Original\n[Tailscale Original]\n#!include Original.conf #!MACOS-ONLY\n[Rule]\nFINAL,DIRECT\n";
+        let child_source = "[Tailscale Original]\n#!include Leaf.conf\n";
+        std::fs::write(&root, original).unwrap();
+        std::fs::write(&child, child_source).unwrap();
+        std::fs::write(&leaf, "[Tailscale Original]\nmtu = 1280\n").unwrap();
+        let request = |value: Value| super::super::request(&value.to_string());
+        let definition = json!({"protocol":"tailscale","positional":[],"parameters":[["section-name","Independent"]]});
+        let snapshot = request(json!({"command":"cached_named_tunnel_proxy_sources",
+            "path":root,"proxy_path":root,"cache_dir":cache,"definition":definition}))
+        .unwrap();
+        let graph = request(json!({"command":"prepare_cached_named_tunnel_copy_graph",
+            "path":root,"cache_dir":cache,"section":{"name":"Tailscale","arg":"Original"},
+            "new_name":"Independent","expected_binding":snapshot["namespace_binding"]}))
+        .unwrap();
+        let id = graph["id"].as_u64().unwrap();
+        fixture.1 = Some(id);
+        assert_eq!(graph["creations"].as_array().unwrap().len(), 2);
+        assert!(
+            request(json!({"command":"verify_cached_named_tunnel_copy_save","id":id})).is_err()
+        );
+        let entry = spike_core::profile::proxy_profile_entries(original)
+            .unwrap()
+            .remove(0);
+        let mut draft = json!({"profile_path":root,"proxy_path":root,
+            "expected_binding":"stale", "mutation":{"kind":"duplicate",
+                "line":entry.line,"expected_raw_line":entry.raw_line,"name":"Copy","definition":definition},
+            "tunnel_sources":[]});
+        assert!(
+            request(
+                json!({"command":"prepare_cached_named_tunnel_copy_save","id":id,"draft":draft})
+            )
+            .is_err()
+        );
+        draft["expected_binding"] = snapshot["sources"]["binding"].clone();
+        let plan = request(
+            json!({"command":"prepare_cached_named_tunnel_copy_save","id":id,"draft":draft}),
+        )
+        .unwrap();
+        assert_eq!(plan["id"], id);
+        assert_eq!(plan["section"], "Tailscale");
+        assert_eq!(plan["name"], "Independent");
+        assert_eq!(plan["creations"], graph["creations"]);
+        assert!(
+            plan["fingerprints"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .all(|file| file["identity"].as_array().unwrap().len() == 2)
+        );
+        assert!(
+            request(
+                json!({"command":"prepare_cached_named_tunnel_copy_save","id":id,"draft":draft})
+            )
+            .is_err()
+        );
+        request(json!({"command":"verify_cached_named_tunnel_copy_save","id":id})).unwrap();
+        let documents = plan["documents"].as_array().unwrap();
+        let creations = plan["creations"].as_array().unwrap();
+        let mut published = Vec::new();
+        for document in creations.iter().chain(documents) {
+            if document.get("original") == document.get("source") {
+                continue;
+            }
+            let path = Path::new(document["path"].as_str().unwrap());
+            std::fs::write(path, document["source"].as_str().unwrap()).unwrap();
+            published.push(identity(path));
+        }
+        request(
+            json!({"command":"verify_cached_named_tunnel_copy_save","id":id,"published":published}),
+        )
+        .unwrap();
+        assert!(
+            request(
+                json!({"command":"verify_cached_named_tunnel_copy_save","id":id,
+            "published":published,"restored":[]})
+            )
+            .is_err()
+        );
+        assert!(
+            request(json!({"command":"verify_cached_named_tunnel_copy_save","id":id})).is_err()
+        );
+        let mut restored = Vec::new();
+        for document in documents {
+            if document["original"] == document["source"] {
+                continue;
+            }
+            let path = Path::new(document["path"].as_str().unwrap());
+            std::fs::write(path, document["original"].as_str().unwrap()).unwrap();
+            restored.push(identity(path));
+        }
+        assert!(request(json!({"command":"verify_cached_named_tunnel_copy_save","id":id,"restored":restored})).is_err());
+        for document in creations {
+            std::fs::remove_file(document["path"].as_str().unwrap()).unwrap();
+        }
+        request(
+            json!({"command":"verify_cached_named_tunnel_copy_save","id":id,"restored":restored}),
+        )
+        .unwrap();
+        assert_eq!(std::fs::read_to_string(&root).unwrap(), original);
+        assert_eq!(std::fs::read_to_string(&child).unwrap(), child_source);
+        request(json!({"command":"release_cached_named_tunnel_copy","id":id})).unwrap();
+        assert!(request(json!({"command":"verify_cached_named_tunnel_copy_save","id":id,"restored":restored})).is_err());
+        request(json!({"command":"release_cached_named_tunnel_copy","id":id})).unwrap();
+    }
+}

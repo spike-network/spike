@@ -5,6 +5,8 @@ use serde_json::{Value, json};
 mod graph_copy;
 #[path = "profile_managed_graph.rs"]
 mod managed_graph;
+#[path = "named_tunnel_copy.rs"]
+mod named_tunnel_copy;
 #[path = "profile_section_graph.rs"]
 mod section_graph;
 use spike_core::profile::{
@@ -140,6 +142,26 @@ enum Request {
         installed_dir: Option<std::path::PathBuf>,
         section: spike_core::profile::LinkedProfileSection,
         expected_binding: Option<String>,
+    },
+    PrepareCachedNamedTunnelCopyGraph {
+        path: std::path::PathBuf,
+        cache_dir: std::path::PathBuf,
+        installed_dir: Option<std::path::PathBuf>,
+        section: spike_core::profile::LinkedProfileSection,
+        new_name: String,
+        expected_binding: Option<String>,
+    },
+    PrepareCachedNamedTunnelCopySave {
+        id: u64,
+        draft: Box<spike_core::runtime::named_tunnel_proxy_sources::BoundNamedTunnelProxyDraft>,
+    },
+    VerifyCachedNamedTunnelCopySave {
+        id: u64,
+        published: Option<Vec<spike_core::runtime::profile_source_edit::PublishedProfileSource>>,
+        restored: Option<Vec<spike_core::runtime::profile_source_edit::PublishedProfileSource>>,
+    },
+    ReleaseCachedNamedTunnelCopy {
+        id: u64,
     },
     PrepareCachedProfileSectionUnlink {
         path: std::path::PathBuf,
@@ -1176,7 +1198,8 @@ pub(super) fn request(source: &str) -> Result<Value> {
         | Request::PreviewEditorKeystoreDraft { .. }
         | Request::PlanEditorProxyKeystoreEdit { .. } => 4 * 1024 * 1024,
         Request::PlanBoundNamedTunnelProxyEdit { .. }
-        | Request::PlanBoundCopiedNamedTunnelProxyEdit { .. } => 64 * 1024 * 1024,
+        | Request::PlanBoundCopiedNamedTunnelProxyEdit { .. }
+        | Request::PrepareCachedNamedTunnelCopySave { .. } => 64 * 1024 * 1024,
         Request::VerifyEditorProxyKeystoreEdit { .. }
         | Request::PlanCachedNamedTunnelProxyEdit { .. }
         | Request::PlanCachedCopiedNamedTunnelProxyEdit { .. }
@@ -2531,6 +2554,36 @@ pub(super) fn request(source: &str) -> Result<Value> {
             })
         },
         Request::ReleaseCachedProfileSectionGraph { id } => section_graph::release(id),
+        Request::PrepareCachedNamedTunnelCopyGraph { path, cache_dir, installed_dir, section, new_name, expected_binding } =>
+            cached_editor_request(move || async move {
+                named_tunnel_copy::retain(spike_core::runtime::profile_unlink_transaction::prepare_cached_named_tunnel_copy_graph_sources(
+                    &path, &cache_dir, installed_dir.as_deref(), &section, &new_name, expected_binding.as_deref(),
+                ).await?)
+            }),
+        Request::PrepareCachedNamedTunnelCopySave { id, draft } => {
+            let sources = named_tunnel_copy::sources(id)?;
+            cached_editor_request(move || async move {
+                let prepared = sources.clone().prepare_node_save(*draft).await?;
+                named_tunnel_copy::freeze(id, &sources, prepared)
+            })
+        },
+        Request::VerifyCachedNamedTunnelCopySave { id, published, restored } => {
+            ensure!(published.is_none() || restored.is_none(), "Copied tunnel save phase is ambiguous");
+            let prepared = named_tunnel_copy::save(id)?;
+            cached_editor_request(move || async move {
+                use spike_core::runtime::profile_source_edit::ProfileSourceEditPhase;
+                let phase = if let Some(restored) = &restored {
+                    ProfileSourceEditPhase::Restored(restored)
+                } else if let Some(published) = &published {
+                    ProfileSourceEditPhase::Published(published)
+                } else {
+                    ProfileSourceEditPhase::Original
+                };
+                prepared.verify(phase).await?;
+                Ok(json!({"valid":true}))
+            })
+        },
+        Request::ReleaseCachedNamedTunnelCopy { id } => named_tunnel_copy::release(id),
         Request::PrepareCachedProfileGraphCopy { path, target, cache_dir, installed_dir, expected_binding, sections } =>
             cached_editor_request(move || async move {
                 graph_copy::retain(spike_core::runtime::profile_unlink_transaction::prepare_cached_linked_graph_copy(

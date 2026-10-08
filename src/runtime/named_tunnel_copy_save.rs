@@ -5,12 +5,13 @@ use crate::runtime::profile_file_management::{ProfileFileFingerprint, fingerprin
 use crate::runtime::profile_source_edit::{
     ProfileSourceEditPhase, ProfileSourceTarget, PublishedProfileSource, verify_profile_source_edit,
 };
+use std::sync::Arc;
 
 /// A validated copy draft retained with its original inputs. This does not
 /// publish files, authorize identity publication, or approve runtime activation.
 #[doc(hidden)]
 pub struct PreparedNamedTunnelCopySave {
-    origin: CachedNamedTunnelCopyGraphSources,
+    origin: Arc<CachedNamedTunnelCopyGraphSources>,
     plan: crate::runtime::named_tunnel_proxy_editor::NamedTunnelProxyGraphEditPlan,
     fingerprints: Vec<ProfileFileFingerprint>,
     targets: Vec<ProfileSourceTarget>,
@@ -20,7 +21,7 @@ pub struct PreparedNamedTunnelCopySave {
 impl CachedNamedTunnelCopyGraphSources {
     /// Freeze the final candidate before entering a multi-file transaction.
     pub async fn prepare_node_save(
-        self,
+        self: Arc<Self>,
         draft: crate::runtime::named_tunnel_proxy_sources::BoundNamedTunnelProxyDraft,
     ) -> Result<PreparedNamedTunnelCopySave> {
         let plan = self.validate_node_draft(draft).await?;
@@ -81,6 +82,10 @@ impl CachedNamedTunnelCopyGraphSources {
 }
 
 impl PreparedNamedTunnelCopySave {
+    pub fn fingerprints(&self) -> &[ProfileFileFingerprint] {
+        &self.fingerprints
+    }
+
     pub fn plan(
         &self,
     ) -> &crate::runtime::named_tunnel_proxy_editor::NamedTunnelProxyGraphEditPlan {
