@@ -94,7 +94,7 @@ pub fn parse_str(input: &str, options: &ParseOptions) -> Result<Profile, ParseEr
         resolve_remote_includes: false,
         expanded_bytes: 0,
     };
-    ctx.parse_document(input, &fake, 0, None, None)
+    ctx.parse_document(input, &fake, 0, None, None, None)
 }
 
 /// Parse a profile file from disk.
@@ -153,7 +153,7 @@ fn parse_file_from_sources(
     if let Ok(canon) = path.canonicalize() {
         ctx.stack.insert(IncludeIdentity::Local(canon));
     }
-    let mut profile = ctx.parse_document(&text, path, 0, None, None)?;
+    let mut profile = ctx.parse_document(&text, path, 0, None, None, None)?;
     profile.path = Some(path.to_path_buf());
     Ok(profile)
 }
@@ -185,6 +185,8 @@ struct IncludeSite<'a> {
     depth: usize,
     raw: &'a str,
     remote_parent: Option<&'a str>,
+    requirement_index: Option<usize>,
+    conditional_scope: Option<usize>,
 }
 
 #[derive(Clone)]
@@ -214,6 +216,7 @@ impl Context {
         depth: usize,
         remote_parent: Option<&str>,
         include_section: Option<&IncludeSection>,
+        conditional_scope: Option<usize>,
     ) -> Result<Profile, ParseError> {
         if input.len() > MAX_PROFILE_DOCUMENT_BYTES {
             return Err(ParseError::at(
@@ -311,15 +314,23 @@ impl Context {
                 let sec = current.as_mut().ok_or_else(|| {
                     ParseError::at(file, line_no, "#!include outside of any section")
                 })?;
-                if include_section.is_none_or(|target| target.matches(sec))
+                let requirement_index = if include_section.is_none_or(|target| target.matches(sec))
                     && let Some(requirement) = requirement
                 {
+                    let index = self.include_requirements.len();
                     self.include_requirements.push(IncludeRequirement {
                         requirement,
                         line: line_no,
                         file: file_owned.clone(),
+                        section: sec.name.clone(),
+                        section_arg: sec.arg.clone(),
+                        parent: conditional_scope,
+                        entries: Vec::new(),
                     });
-                }
+                    Some(index)
+                } else {
+                    None
+                };
                 if self.options.expand_includes
                     && include_section.is_none_or(|target| target.matches(sec))
                 {
@@ -341,6 +352,8 @@ impl Context {
                             depth,
                             raw: code_part,
                             remote_parent,
+                            requirement_index,
+                            conditional_scope: requirement_index.or(conditional_scope),
                         },
                     )?;
                 } else {
@@ -429,9 +442,18 @@ impl Context {
                     site.depth + 1,
                     Some(&url),
                     Some(&include_section),
+                    site.conditional_scope,
                 )?;
                 self.stack.remove(&identity);
-                merge_matching_section(section, included, path_str, site, Some(&document.source));
+                merge_matching_section(
+                    section,
+                    included,
+                    path_str,
+                    site,
+                    Some(&document.source),
+                    site.requirement_index
+                        .map(|index| &mut self.include_requirements[index]),
+                );
                 continue;
             }
 
@@ -483,9 +505,18 @@ impl Context {
                 site.depth + 1,
                 None,
                 Some(&include_section),
+                site.conditional_scope,
             )?;
             self.stack.remove(&identity);
-            merge_matching_section(section, included, path_str, site, None);
+            merge_matching_section(
+                section,
+                included,
+                path_str,
+                site,
+                None,
+                site.requirement_index
+                    .map(|index| &mut self.include_requirements[index]),
+            );
         }
         Ok(())
     }
@@ -535,12 +566,21 @@ fn merge_matching_section(
     path: &str,
     site: IncludeSite<'_>,
     remote_source: Option<&Path>,
+    mut requirement: Option<&mut IncludeRequirement>,
 ) {
     let mut matched = false;
     for included_section in included.sections {
         if included_section.name.eq_ignore_ascii_case(&section.name)
             && included_section.arg == section.arg
         {
+            if let Some(requirement) = requirement.as_mut() {
+                requirement.entries.extend(
+                    included_section
+                        .entries
+                        .iter()
+                        .filter_map(|entry| entry.file().map(|file| (file.clone(), entry.line()))),
+                );
+            }
             section.entries.extend(included_section.entries);
             matched = true;
         }
@@ -905,6 +945,19 @@ mod tests {
             profile
                 .include_requirements
                 .iter()
+                .map(|r| r.parent)
+                .collect::<Vec<_>>(),
+            [None, Some(0), None, Some(2)]
+        );
+        for scope in &profile.include_requirements {
+            assert_eq!(scope.section, "Rule");
+            assert_eq!(scope.section_arg, None);
+            assert_eq!(scope.entries, [(leaf.clone(), 2), (leaf.clone(), 2)]);
+        }
+        assert_eq!(
+            profile
+                .include_requirements
+                .iter()
                 .map(|r| (r.file.as_path(), r.line, r.requirement.as_str()))
                 .collect::<Vec<_>>(),
             [
@@ -948,7 +1001,9 @@ mod tests {
             )]),
         )
         .unwrap();
-        assert_eq!(expanded.expanded_includes, [source]);
+        assert_eq!(expanded.expanded_includes, std::slice::from_ref(&source));
+        assert!(unresolved.include_requirements[0].entries.is_empty());
+        assert_eq!(expanded.include_requirements[0].entries, [(source, 2)]);
         for profile in [&unresolved, &expanded] {
             assert_eq!(profile.include_requirements.len(), 1);
             assert_eq!(profile.include_requirements[0].requirement, "#!IOS-ONLY");
@@ -963,6 +1018,35 @@ mod tests {
             matches!(&expanded.sections[0].entries[1], Entry::List { value, .. } if value == "DOMAIN,remote.example.test,REJECT")
         );
         fs::remove_file(root).unwrap();
+    }
+
+    #[test]
+    fn conditional_scope_survives_unconditional_named_section_includes() {
+        let leaf = temp_profile("[WireGuard Selected]\nmtu=1280\n[WireGuard Other]\nmtu=1400\n");
+        let leaf_name = leaf.file_name().unwrap().to_str().unwrap();
+        let middle = temp_profile(&format!(
+            "[WireGuard Selected]\n#!include {leaf_name} #!IOS-ONLY\n"
+        ));
+        let middle_name = middle.file_name().unwrap().to_str().unwrap();
+        let child = temp_profile(&format!("[WireGuard Selected]\n#!include {middle_name}\n"));
+        let child_name = child.file_name().unwrap().to_str().unwrap();
+        let root = temp_profile(&format!(
+            "[WireGuard Selected]\n#!include {child_name} #!MACOS-ONLY\nmtu=1500\n"
+        ));
+        let profile = parse_file(&root, &ParseOptions::default()).unwrap();
+        let scopes = &profile.include_requirements;
+        assert_eq!(scopes.len(), 2);
+        assert_eq!(scopes[0].parent, None);
+        assert_eq!(scopes[1].parent, Some(0));
+        for scope in scopes {
+            assert_eq!(scope.section, "WireGuard");
+            assert_eq!(scope.section_arg.as_deref(), Some("Selected"));
+            assert_eq!(scope.entries, [(leaf.clone(), 2)]);
+        }
+        assert_eq!(profile.sections[0].entries.len(), 2);
+        for path in [root, child, middle, leaf] {
+            fs::remove_file(path).unwrap();
+        }
     }
 
     #[test]

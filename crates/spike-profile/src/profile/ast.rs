@@ -42,6 +42,13 @@ pub struct IncludeRequirement {
     pub requirement: String,
     pub line: usize,
     pub file: PathBuf,
+    pub section: String,
+    pub section_arg: Option<String>,
+    /// Index in the owning profile's include_requirements, not a physical line.
+    pub parent: Option<usize>,
+    /// Expanded physical rows in merge order; repeated includes retain duplicates.
+    /// Empty for unresolved or unexpanded directives.
+    pub entries: Vec<(PathBuf, usize)>,
 }
 
 /// Editor-only policy categories; names and routing semantics remain unchanged.

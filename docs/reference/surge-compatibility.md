@@ -138,7 +138,7 @@ CI 会逐项比较 schema、capability registry 与本文的 General key / group
 
 > 注意：含 requirement / platform-only 标记的条目目前仍可能进入运行时。设计确认前，不应依赖这些标记隔离 Linux 不适用的配置。
 
-include 路径解析先分离行条件：前置 `#!REQUIREMENT`、尾随 `#!REQUIREMENT` / `//!REQUIREMENT` 及平台标记不再成为文件名或 URL 的一部分。未展开的 include 原始行保留条件拼写；本地及绑定远程 include 仍按冻结行为展开，不求值条件。解析器为选中 section 的 include 条件保留物理文件与行号，模块合并也保留该诊断信息；兼容性报告在展开前后均返回仅解析提示，不输出条件表达式。该信息不增加公开 Profile JSON 字段，也不表示具备条目范围的完整继承关系，因此独立副本 / 解除关联的物化仍拒绝条件化 include，不能把路径解析和诊断修复当作无损物化已完成。
+include 路径解析先分离行条件：前置 `#!REQUIREMENT`、尾随 `#!REQUIREMENT` / `//!REQUIREMENT` 及平台标记不再成为文件名或 URL 的一部分。未展开的 include 原始行保留条件拼写；本地及绑定远程 include 仍按冻结行为展开，不求值条件。解析器为选中 section 的 include 条件保留物理文件与行号、section 名与参数、父条件索引及展开条目的有序物理位置；重复引用保留重复位置，无条件中间 include 不截断父条件，模块合并重定位父索引。未展开、未解析或无匹配 section 的 include 不产生展开条目位置。这是解析阶段来源记录，不表示模块覆盖后条目仍有效，也不是写回条件表达式的许可。兼容性报告在展开前后均返回仅解析提示，不输出条件表达式。该信息不增加公开 Profile JSON 字段；条件继承的无损序列化尚未实现，因此独立副本 / 解除关联的物化仍拒绝条件化 include，不能把来源记录当作无损物化已完成。
 
 ## Section 兼容性
 

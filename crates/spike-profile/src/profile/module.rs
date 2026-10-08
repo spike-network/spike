@@ -1082,9 +1082,18 @@ fn merge_module_with_offsets(
     module: Profile,
     prepend_offsets: &mut BTreeMap<(String, Option<String>), usize>,
 ) -> Result<(), ParseError> {
+    let requirement_offset = profile.include_requirements.len();
     profile
         .include_requirements
-        .extend(module.include_requirements);
+        .extend(
+            module
+                .include_requirements
+                .into_iter()
+                .map(|mut requirement| {
+                    requirement.parent = requirement.parent.map(|index| index + requirement_offset);
+                    requirement
+                }),
+        );
     for section in module.sections {
         if is_key_value_merge_section(&section) {
             merge_key_value_section(profile, section)?;
@@ -1327,6 +1336,36 @@ mod tests {
                 .collect::<Vec<_>>(),
             ["#!MACOS-ONLY", "#!IOS-ONLY"]
         );
+    }
+
+    #[test]
+    fn module_merge_rebases_nested_include_condition_parents() {
+        let dir = temp_dir("include-scope");
+        let root = dir.join("root.conf");
+        let module = dir.join("module.conf");
+        let child = dir.join("child.conf");
+        let leaf = dir.join("leaf.conf");
+        fs::write(&root, "[Rule]\n#!include leaf.conf #!MACOS-ONLY\n").unwrap();
+        fs::write(&module, "[Rule]\n#!include child.conf #!IOS-ONLY\n").unwrap();
+        fs::write(&child, "[Rule]\n#!include leaf.conf #!TVOS-ONLY\n").unwrap();
+        fs::write(&leaf, "[Rule]\nFINAL,DIRECT\n").unwrap();
+        let options = ParseOptions::default();
+        let mut profile = parse_file(&root, &options).unwrap();
+        let module = parse_file(&module, &options).unwrap();
+        assert_eq!(module.include_requirements[1].parent, Some(0));
+        merge_module(&mut profile, module).unwrap();
+        assert_eq!(
+            profile
+                .include_requirements
+                .iter()
+                .map(|r| r.parent)
+                .collect::<Vec<_>>(),
+            [None, None, Some(1)]
+        );
+        for scope in &profile.include_requirements {
+            assert_eq!(scope.entries, [(leaf.clone(), 2)]);
+        }
+        fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
