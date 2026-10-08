@@ -16,6 +16,7 @@ use std::os::fd::{AsRawFd, FromRawFd};
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::Path;
+use std::path::PathBuf;
 
 const VERSION: u32 = 1;
 const MAX_BYTES: u64 = 128 * 1024 * 1024;
@@ -64,6 +65,119 @@ impl PublishedManagedGraphCheckpoint {
     pub fn cache_receipt(&self) -> Option<&ManagedLinkedCacheReceipt> {
         self.cache_receipt.as_ref()
     }
+}
+
+#[derive(Serialize)]
+struct CacheCommitRecordRef<'a> {
+    version: u32,
+    plan: &'a CachedManagedProfileGraphPreparation,
+    files: &'a [PublishedProfileSource],
+    expected_cache_generation: &'a Path,
+    expected_receipt: &'a ManagedLinkedCacheReceipt,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct CacheCommitRecord {
+    version: u32,
+    plan: CachedManagedProfileGraphPreparation,
+    files: Vec<PublishedProfileSource>,
+    expected_cache_generation: PathBuf,
+    expected_receipt: ManagedLinkedCacheReceipt,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ManagedGraphCacheCommitOutcome {
+    Pending,
+    Committed,
+}
+
+/// The observed cache outcome, not a request to resume or undo the transaction.
+#[doc(hidden)]
+pub struct ManagedGraphCacheCommitCheckpoint {
+    record: CacheCommitRecord,
+    outcome: ManagedGraphCacheCommitOutcome,
+}
+
+impl ManagedGraphCacheCommitCheckpoint {
+    pub fn plan(&self) -> &CachedManagedProfileGraphPreparation {
+        &self.record.plan
+    }
+
+    pub fn files(&self) -> &[PublishedProfileSource] {
+        &self.record.files
+    }
+
+    pub fn outcome(&self) -> ManagedGraphCacheCommitOutcome {
+        self.outcome
+    }
+
+    pub fn committed_receipt(&self) -> Option<&ManagedLinkedCacheReceipt> {
+        (self.outcome == ManagedGraphCacheCommitOutcome::Committed)
+            .then_some(&self.record.expected_receipt)
+    }
+}
+
+// Called only after the cache writer has verified its private successor and
+// complete file publication, while it still holds the writer lease.
+pub(super) fn write_cache_commit_intent(
+    path: &Path,
+    plan: &CachedManagedProfileGraphPreparation,
+    files: &[PublishedProfileSource],
+    expected_cache_generation: &Path,
+    expected_receipt: &ManagedLinkedCacheReceipt,
+) -> Result<()> {
+    write_record(
+        path,
+        &CacheCommitRecordRef {
+            version: VERSION,
+            plan,
+            files,
+            expected_cache_generation,
+            expected_receipt,
+        },
+    )
+}
+
+/// Resolve only the two recorded generations, then revalidate files and cache
+/// bindings. An unrelated generation is an error, never an inferred outcome.
+#[doc(hidden)]
+pub async fn load_managed_graph_cache_commit_checkpoint(
+    path: &Path,
+) -> Result<ManagedGraphCacheCommitCheckpoint> {
+    use crate::runtime::provider::cache_generation::CacheRead;
+    let record: CacheCommitRecord = read_record(path)?;
+    ensure!(
+        record.version == VERSION,
+        "Checkpoint version is unsupported"
+    );
+    let reader = CacheRead::open(record.plan.cache_directory()).await?;
+    let outcome = if reader.root == record.expected_cache_generation {
+        verify_cached_managed_profile_graph_cache_handoff(
+            &record.plan,
+            &record.expected_receipt,
+            ProfileSourceEditPhase::Published(&record.files),
+        )
+        .await?;
+        ManagedGraphCacheCommitOutcome::Committed
+    } else {
+        ensure!(
+            record.expected_receipt.cache_changed()
+                && reader.root == record.plan.original_cache_generation(),
+            "Checkpoint cache generation does not match the commit intent"
+        );
+        verify_cached_managed_profile_graph_phase(
+            &record.plan,
+            ProfileSourceEditPhase::Published(&record.files),
+        )
+        .await?;
+        ManagedGraphCacheCommitOutcome::Pending
+    };
+    ensure!(
+        CacheRead::open(record.plan.cache_directory()).await?.root == reader.root,
+        "Cache generation changed during checkpoint verification"
+    );
+    Ok(ManagedGraphCacheCommitCheckpoint { record, outcome })
 }
 
 async fn verify_publication(

@@ -20,6 +20,16 @@ pub struct CachedManagedProfileGraphPreparation {
 }
 
 impl CachedManagedProfileGraphPreparation {
+    #[cfg(unix)]
+    pub(super) fn cache_directory(&self) -> &Path {
+        &self.seed.cache_dir
+    }
+
+    #[cfg(unix)]
+    pub(super) fn original_cache_generation(&self) -> &Path {
+        &self.seed.cache_generation
+    }
+
     pub fn target(&self) -> &Path {
         &self.target
     }
@@ -275,6 +285,37 @@ pub async fn commit_cached_managed_profile_graph(
     }
 }
 
+/// Persist the expected cache handoff before the commit point. The record must
+/// be resolved against the live generation, not treated as proof of success.
+#[cfg(unix)]
+#[doc(hidden)]
+pub async fn commit_cached_managed_profile_graph_with_checkpoint(
+    plan: &CachedManagedProfileGraphPreparation,
+    receipts: &[super::super::profile_source_edit::PublishedProfileSource],
+    checkpoint: &Path,
+) -> Result<ManagedLinkedCacheReceipt> {
+    let stage = prepare_graph_seed_for_phase(
+        plan,
+        super::super::profile_source_edit::ProfileSourceEditPhase::Published(receipts),
+    )
+    .await?;
+    match stage {
+        Some(stage) => stage.commit_with_checkpoint(receipts, checkpoint).await,
+        None => {
+            let receipt =
+                verify_cached_managed_profile_graph_existing_cache(plan, receipts).await?;
+            super::managed_graph_checkpoint::write_cache_commit_intent(
+                checkpoint,
+                plan,
+                receipts,
+                plan.original_cache_generation(),
+                &receipt,
+            )?;
+            Ok(receipt)
+        }
+    }
+}
+
 async fn prepare_graph_seed_for_phase<'a>(
     plan: &'a CachedManagedProfileGraphPreparation,
     phase: super::super::profile_source_edit::ProfileSourceEditPhase<'_>,
@@ -344,6 +385,29 @@ impl PreparedManagedProfileGraphSeed<'_> {
     pub async fn commit(
         self,
         receipts: &[super::super::profile_source_edit::PublishedProfileSource],
+    ) -> Result<ManagedLinkedCacheReceipt> {
+        self.commit_inner(receipts, |_, _| Ok(())).await
+    }
+
+    #[cfg(unix)]
+    async fn commit_with_checkpoint(
+        self,
+        receipts: &[super::super::profile_source_edit::PublishedProfileSource],
+        checkpoint: &Path,
+    ) -> Result<ManagedLinkedCacheReceipt> {
+        let plan = self.plan;
+        self.commit_inner(receipts, |receipt, generation| {
+            super::managed_graph_checkpoint::write_cache_commit_intent(
+                checkpoint, plan, receipts, generation, receipt,
+            )
+        })
+        .await
+    }
+
+    async fn commit_inner(
+        self,
+        receipts: &[super::super::profile_source_edit::PublishedProfileSource],
+        before_publish: impl FnOnce(&ManagedLinkedCacheReceipt, &Path) -> Result<()>,
     ) -> Result<ManagedLinkedCacheReceipt> {
         use super::super::profile_source_edit::ProfileSourceEditPhase;
         self.verify()?;
@@ -431,6 +495,14 @@ impl PreparedManagedProfileGraphSeed<'_> {
             .ok_or_else(|| anyhow!("Candidate binding is missing"))?
             .to_owned();
         self.generation.prepare_commit()?;
+        let receipt = ManagedLinkedCacheReceipt::new(original_binding, candidate_binding, true);
+        self.verify()?;
+        verify_created(self.plan, &ProfileSourceEditPhase::Published(receipts))?;
+        ensure!(
+            dependency_fingerprints(&paths)? == staged_inputs,
+            "Managed staged inputs changed"
+        );
+        before_publish(&receipt, directory)?;
         self.verify()?;
         verify_created(self.plan, &ProfileSourceEditPhase::Published(receipts))?;
         ensure!(
@@ -438,11 +510,7 @@ impl PreparedManagedProfileGraphSeed<'_> {
             "Managed staged inputs changed"
         );
         self.generation.commit()?;
-        Ok(ManagedLinkedCacheReceipt::new(
-            original_binding,
-            candidate_binding,
-            true,
-        ))
+        Ok(receipt)
     }
 
     /// Recheck source ownership and the complete private seed, without loading
@@ -830,6 +898,217 @@ fn verify_created(
 #[cfg(test)]
 mod seed_tests {
     use super::*;
+
+    #[cfg(unix)]
+    fn checkpoint_directory(fixture: &Fixture) -> PathBuf {
+        use std::os::unix::fs::PermissionsExt;
+        let directory = fixture.root.join("recovery");
+        std::fs::create_dir(&directory).unwrap();
+        std::fs::set_permissions(&directory, std::fs::Permissions::from_mode(0o700)).unwrap();
+        directory
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn cache_commit_checkpoint_survives_process_exit_at_commit_boundary() {
+        use super::super::{
+            ManagedGraphCacheCommitOutcome, load_managed_graph_cache_commit_checkpoint,
+        };
+        for (boundary, code, outcome) in [
+            ("before", 73, ManagedGraphCacheCommitOutcome::Pending),
+            ("after", 74, ManagedGraphCacheCommitOutcome::Committed),
+        ] {
+            let fixture = Fixture::new();
+            fixture.add_independent_general();
+            let path = checkpoint_directory(&fixture).join("cache-intent.json");
+            let child = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "runtime::profile_unlink_transaction::managed_graph_copy::seed_tests::cache_commit_checkpoint_process_fixture", "--ignored"])
+                .env("SPIKE_TEST_GRAPH_COMMIT_ROOT", &fixture.root)
+                .env("SPIKE_TEST_GRAPH_COMMIT_BOUNDARY", boundary)
+                .output().unwrap();
+            assert_eq!(
+                child.status.code(),
+                Some(code),
+                "child did not reach {boundary} commit boundary: {}",
+                String::from_utf8_lossy(&child.stderr)
+            );
+            let checkpoint = load_managed_graph_cache_commit_checkpoint(&path)
+                .await
+                .unwrap();
+            assert_eq!(checkpoint.outcome(), outcome);
+            assert_eq!(
+                checkpoint.committed_receipt().is_some(),
+                boundary == "after"
+            );
+            assert!(checkpoint.plan().target().exists());
+            assert!(checkpoint.files().iter().all(|file| file.path.exists()));
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    #[ignore = "subprocess fixture invoked by the commit-boundary test"]
+    async fn cache_commit_checkpoint_process_fixture() {
+        let root = PathBuf::from(std::env::var_os("SPIKE_TEST_GRAPH_COMMIT_ROOT").unwrap());
+        let fixture = Fixture {
+            original: root.join("Original.conf"),
+            cache: root.join("cache"),
+            root,
+        };
+        let path = fixture.root.join("recovery/cache-intent.json");
+        let plan = fixture.plan(true).await;
+        let files = fixture.create(&plan);
+        match std::env::var("SPIKE_TEST_GRAPH_COMMIT_BOUNDARY")
+            .unwrap()
+            .as_str()
+        {
+            "before" => {
+                let stage = prepare_graph_seed_for_phase(
+                    &plan,
+                    super::super::super::profile_source_edit::ProfileSourceEditPhase::Published(
+                        &files,
+                    ),
+                )
+                .await
+                .unwrap()
+                .unwrap();
+                stage
+                    .commit_inner(&files, |receipt, generation| {
+                        super::super::managed_graph_checkpoint::write_cache_commit_intent(
+                            &path, &plan, &files, generation, receipt,
+                        )?;
+                        // Exit skips destructors, leaving the durable intent and private generation.
+                        std::process::exit(73);
+                    })
+                    .await
+                    .unwrap();
+            }
+            "after" => {
+                commit_cached_managed_profile_graph_with_checkpoint(&plan, &files, &path)
+                    .await
+                    .unwrap();
+                std::process::exit(74);
+            }
+            _ => panic!("unknown mock commit boundary"),
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn recorded_cache_commit_resolves_live_outcome_in_both_branches() {
+        use super::super::{
+            ManagedGraphCacheCommitOutcome, load_managed_graph_cache_commit_checkpoint,
+        };
+        for synchronized in [false, true] {
+            let fixture = Fixture::new();
+            fixture.add_independent_general();
+            let path = checkpoint_directory(&fixture).join("cache-intent.json");
+            let plan = fixture.plan(synchronized).await;
+            let files = fixture.create(&plan);
+            let receipt = commit_cached_managed_profile_graph_with_checkpoint(&plan, &files, &path)
+                .await
+                .unwrap();
+            assert_eq!(receipt.cache_changed(), synchronized);
+            drop(receipt);
+            drop(files);
+            drop(plan);
+            let checkpoint = load_managed_graph_cache_commit_checkpoint(&path)
+                .await
+                .unwrap();
+            assert_eq!(
+                checkpoint.outcome(),
+                ManagedGraphCacheCommitOutcome::Committed
+            );
+            assert!(checkpoint.committed_receipt().is_some());
+            assert_eq!(
+                checkpoint.files().len(),
+                checkpoint.plan().creations().len() + 1
+            );
+            let other = CacheGeneration::begin(&fixture.cache).await.unwrap();
+            other.prepare_commit().unwrap();
+            other.commit().unwrap();
+            drop(other);
+            assert!(
+                load_managed_graph_cache_commit_checkpoint(&path)
+                    .await
+                    .is_err()
+            );
+            assert!(checkpoint.plan().target().exists());
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn recorded_cache_commit_interruption_before_pointer_switch_remains_pending() {
+        use super::super::{
+            ManagedGraphCacheCommitOutcome, load_managed_graph_cache_commit_checkpoint,
+        };
+        let fixture = Fixture::new();
+        fixture.add_independent_general();
+        let path = checkpoint_directory(&fixture).join("cache-intent.json");
+        let plan = fixture.plan(true).await;
+        let files = fixture.create(&plan);
+        let stage = prepare_graph_seed_for_phase(
+            &plan,
+            super::super::super::profile_source_edit::ProfileSourceEditPhase::Published(&files),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        let expected_generation = stage.generation.directory().to_path_buf();
+        let result = stage
+            .commit_inner(&files, |receipt, generation| {
+                super::super::managed_graph_checkpoint::write_cache_commit_intent(
+                    &path, &plan, &files, generation, receipt,
+                )?;
+                Err(anyhow!("mock interruption before cache publication"))
+            })
+            .await;
+        assert!(result.is_err());
+        assert!(!fixture.cache.join("remote-cache.json").exists());
+        assert!(!expected_generation.exists());
+        drop(files);
+        drop(plan);
+        let checkpoint = load_managed_graph_cache_commit_checkpoint(&path)
+            .await
+            .unwrap();
+        assert_eq!(
+            checkpoint.outcome(),
+            ManagedGraphCacheCommitOutcome::Pending
+        );
+        assert!(checkpoint.committed_receipt().is_none());
+        assert!(checkpoint.plan().target().exists());
+        std::fs::write(&fixture.original, "[Rule]\nFINAL,REJECT\n").unwrap();
+        assert!(
+            load_managed_graph_cache_commit_checkpoint(&path)
+                .await
+                .is_err()
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn cache_intent_write_failure_prevents_cache_publication() {
+        let fixture = Fixture::new();
+        let path = checkpoint_directory(&fixture).join("cache-intent.json");
+        let original = b"mock-existing-record";
+        std::fs::write(&path, original).unwrap();
+        let plan = fixture.plan(true).await;
+        let files = fixture.create(&plan);
+        assert!(
+            commit_cached_managed_profile_graph_with_checkpoint(&plan, &files, &path)
+                .await
+                .is_err()
+        );
+        assert!(!fixture.cache.join("remote-cache.json").exists());
+        assert_eq!(std::fs::read(&path).unwrap(), original);
+        assert!(plan.target().exists());
+        assert!(
+            plan.creations()
+                .iter()
+                .all(|document| document.path.exists())
+        );
+    }
 
     #[cfg(unix)]
     #[tokio::test]
