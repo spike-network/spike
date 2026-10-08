@@ -93,6 +93,11 @@ mod tests {
         std::fs::write(&path, source).unwrap();
         std::fs::write(&upstream, original).unwrap();
         let request = |input: Value| super::super::request(&input.to_string());
+        let routed = request(json!({"command":"prepare_cached_profile_section_unlink",
+            "path":path,"cache_dir":cache,"section":{"name":"Proxy"}}))
+        .unwrap();
+        assert_eq!(routed["kind"], "graph");
+        release(routed["graph"]["id"].as_u64().unwrap()).unwrap();
         let plan = request(json!({"command":"prepare_cached_profile_section_graph",
             "path":path,"cache_dir":cache,"section":{"name":"Proxy"}}))
         .unwrap();
@@ -142,6 +147,17 @@ mod tests {
         }
         request(json!({"command":"verify_cached_profile_section_graph","id":id,"restored":[receipt(&path)]})).unwrap();
         assert_eq!(std::fs::read_to_string(upstream).unwrap(), original);
+        std::fs::write(&path, source.replace(" #!MACOS-ONLY", "")).unwrap();
+        let routed = request(json!({"command":"prepare_cached_profile_section_unlink",
+            "path":path,"cache_dir":cache,"section":{"name":"Proxy"}}))
+        .unwrap();
+        assert_eq!(routed["kind"], "inline");
+        assert!(
+            !routed["inline"]["document"]["source"]
+                .as_str()
+                .unwrap()
+                .contains("#!include")
+        );
         request(json!({"command":"release_cached_profile_section_graph","id":id})).unwrap();
         assert!(request(json!({"command":"verify_cached_profile_section_graph","id":id})).is_err());
         request(json!({"command":"release_cached_profile_section_graph","id":id})).unwrap();

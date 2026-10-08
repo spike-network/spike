@@ -427,6 +427,11 @@ char *spike_tun_prepare(const char *config_json);
  * Missing/reclaimed old dependencies reject verification. Hosts own atomic file
  * replacement, guarded rollback and runtime restoration. Plans contain private
  * configuration text and must not be logged or persisted as UI preferences.
+ * prepare_cached_profile_section_unlink uses the same path/cache/section input
+ * and returns
+ * {kind:"inline",inline:plan} or {kind:"graph",graph:preparation}.
+ * Only conditional includes select the graph; ordinary includes retain inline
+ * materialization. Release graph preparations as described below.
  * prepare_cached_profile_section_graph uses the same path/cache/section input
  * and returns {id,document,creations:[{path,source}],source_documents,root_fingerprint}.
  * It preserves conditional include graphs without evaluating conditions.

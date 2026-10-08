@@ -53,6 +53,52 @@ pub struct CachedProfileSectionGraphPreparation {
     root_fingerprint: super::profile_file_management::ProfileFileFingerprint,
 }
 
+pub enum CachedProfileSectionUnlinkPreparation {
+    Inline(Box<CachedProfileUnlinkPlan>),
+    Graph(Box<CachedProfileSectionGraphPreparation>),
+}
+
+/// Keep ordinary unlinking inline; conditional includes need their source graph.
+pub async fn prepare_cached_profile_section_unlink(
+    path: &Path,
+    cache_dir: &Path,
+    installed_dir: Option<&Path>,
+    section: &LinkedProfileSection,
+    expected_binding: Option<&str>,
+) -> Result<CachedProfileSectionUnlinkPreparation> {
+    preview::validate_editor_section(&section.name, section.arg.as_deref())?;
+    let cached =
+        preview::load_cached_sources(path, cache_dir, installed_dir, expected_binding).await?;
+    let (original, _) = include_source_documents(&cached)?;
+    let conditional = original
+        .include_requirements
+        .iter()
+        .any(|scope| scope.section == section.name && scope.section_arg == section.arg);
+    if conditional {
+        Ok(CachedProfileSectionUnlinkPreparation::Graph(Box::new(
+            prepare_cached_profile_section_graph(
+                path,
+                cache_dir,
+                installed_dir,
+                section,
+                Some(&cached.binding),
+            )
+            .await?,
+        )))
+    } else {
+        Ok(CachedProfileSectionUnlinkPreparation::Inline(Box::new(
+            plan_cached_profile_unlink(
+                path,
+                cache_dir,
+                installed_dir,
+                section,
+                Some(&cached.binding),
+            )
+            .await?,
+        )))
+    }
+}
+
 #[derive(PartialEq, Eq)]
 struct SectionGraphPreview {
     original_digest: String,

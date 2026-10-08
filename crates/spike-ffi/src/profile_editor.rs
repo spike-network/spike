@@ -137,6 +137,13 @@ enum Request {
         section: spike_core::profile::LinkedProfileSection,
         expected_binding: Option<String>,
     },
+    PrepareCachedProfileSectionUnlink {
+        path: std::path::PathBuf,
+        cache_dir: std::path::PathBuf,
+        installed_dir: Option<std::path::PathBuf>,
+        section: spike_core::profile::LinkedProfileSection,
+        expected_binding: Option<String>,
+    },
     VerifyCachedProfileSectionGraph {
         id: u64,
         published: Option<Vec<spike_core::runtime::profile_source_edit::PublishedProfileSource>>,
@@ -2426,6 +2433,14 @@ pub(super) fn request(source: &str) -> Result<Value> {
                 Ok(serde_json::to_value(spike_core::runtime::profile_unlink_transaction::plan_cached_profile_unlink(
                     &path, &cache_dir, installed_dir.as_deref(), &section, expected_binding.as_deref(),
                 ).await?)?)
+            }),
+        Request::PrepareCachedProfileSectionUnlink { path, cache_dir, installed_dir, section, expected_binding } =>
+            cached_editor_request(move || async move {
+                use spike_core::runtime::profile_unlink_transaction as graph;
+                match graph::prepare_cached_profile_section_unlink(&path, &cache_dir, installed_dir.as_deref(), &section, expected_binding.as_deref()).await? {
+                    graph::CachedProfileSectionUnlinkPreparation::Inline(plan) => Ok(json!({"kind":"inline","inline":plan})),
+                    graph::CachedProfileSectionUnlinkPreparation::Graph(plan) => Ok(json!({"kind":"graph","graph":section_graph::retain(*plan)?})),
+                }
             }),
         Request::PrepareCachedProfileSectionGraph { path, cache_dir, installed_dir, section, expected_binding } =>
             cached_editor_request(move || async move {
