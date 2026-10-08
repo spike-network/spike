@@ -1256,3 +1256,14 @@ counts and Core-assigned module context. The projection parses only physical
 text without expanding includes or evaluating conditions. Native forms can
 edit virtual documents before they exist on disk; final preparation still uses
 the retained graph and its module set, not a caller-provided context flag.
+
+After a fully owned rollback, `rebind_after_rollback` verifies restored file
+receipts, removal of every creation and the complete loaded original before
+refreshing source admission. It preserves the virtual graph, selected name,
+module context and field preconditions, while binding the current file
+identities and permitted byte-equivalent cache generation. The private FFI
+atomically returns the same ID from a frozen save to draft sources only if the
+previous save is still retained; it does not resurrect a released ID. Old
+bindings and the retired save state cannot be reused. This supports correcting
+an editor draft after a validation failure, not restoring identities or proving
+active-runtime recovery.

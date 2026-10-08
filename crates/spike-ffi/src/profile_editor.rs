@@ -158,6 +158,14 @@ enum Request {
         installed_dir: Option<std::path::PathBuf>,
         definition: spike_core::profile::ProxyDefinition,
     },
+    RebindNamedTunnelCopyAfterRollback {
+        id: u64,
+        proxy_path: std::path::PathBuf,
+        definition: spike_core::profile::ProxyDefinition,
+        restored: Vec<spike_core::runtime::profile_source_edit::PublishedProfileSource>,
+        #[serde(default)]
+        cache_handoff: bool,
+    },
     PrepareCachedNamedTunnelCopySave {
         id: u64,
         draft: Box<spike_core::runtime::named_tunnel_proxy_sources::BoundNamedTunnelProxyDraft>,
@@ -2598,6 +2606,15 @@ pub(super) fn request(source: &str) -> Result<Value> {
                     ProfileSourceEditPhase::Original
                 };
                 prepared.verify_loaded(phase, cache_handoff).await
+            })
+        },
+        Request::RebindNamedTunnelCopyAfterRollback { id, proxy_path, definition, restored, cache_handoff } => {
+            let previous = named_tunnel_copy::save(id)?;
+            cached_editor_request(move || async move {
+                let (sources, fresh) = previous.rebind_after_rollback(&restored, &proxy_path, &definition, cache_handoff).await?;
+                let result = serde_json::to_value(sources)?;
+                named_tunnel_copy::rebind(id, &previous, fresh)?;
+                Ok(result)
             })
         },
         Request::ReleaseCachedNamedTunnelCopy { id } => named_tunnel_copy::release(id),

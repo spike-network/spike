@@ -4243,6 +4243,29 @@ mod tests {
                 save.verify_loaded(ProfileSourceEditPhase::Restored(&restored), false)
                     .await
                     .unwrap();
+                let (snapshot, fresh) = save
+                    .rebind_after_rollback(&restored, &fixture.path, &definition, false)
+                    .await
+                    .unwrap();
+                let mut retry = draft();
+                retry.expected_binding = snapshot.sources.binding;
+                let retried = std::sync::Arc::new(fresh)
+                    .prepare_node_save(retry)
+                    .await
+                    .unwrap();
+                assert_eq!(
+                    retried
+                        .plan()
+                        .new_documents
+                        .iter()
+                        .map(|document| &document.path)
+                        .collect::<Vec<_>>(),
+                    save.plan()
+                        .new_documents
+                        .iter()
+                        .map(|document| &document.path)
+                        .collect::<Vec<_>>()
+                );
             }
             std::fs::write(&module, module_source.replace("1290", "1400")).unwrap();
             assert!(prepared.verify_sources().await.is_err());
@@ -4648,6 +4671,50 @@ mod tests {
             upstream
         );
         assert_eq!(std::fs::read_to_string(&leaf).unwrap(), leaf_source);
+        let definition =
+            profile::parse_proxy_definition("tailscale,section-name=Independent").unwrap();
+        assert!(
+            prepared
+                .rebind_after_rollback(&restored, &fixture.path, &definition, false)
+                .await
+                .is_err()
+        );
+        let (snapshot, fresh) = prepared
+            .rebind_after_rollback(&restored, &fixture.path, &definition, true)
+            .await
+            .unwrap();
+        let entry = profile::proxy_profile_entries(source).unwrap().remove(0);
+        let retried = std::sync::Arc::new(fresh)
+            .prepare_node_save(BoundNamedTunnelProxyDraft {
+                profile_path: fixture.path.clone(),
+                proxy_path: fixture.path.clone(),
+                installed_dir: None,
+                expected_binding: snapshot.sources.binding,
+                mutation: ProxyDraftMutation::Duplicate {
+                    line: entry.line,
+                    expected_raw_line: entry.raw_line,
+                    name: "Copy".into(),
+                    definition,
+                },
+                tunnel_sources: vec![],
+                acknowledge_shared_references: false,
+            })
+            .await
+            .unwrap();
+        assert_eq!(
+            retried
+                .plan()
+                .new_documents
+                .iter()
+                .map(|document| &document.path)
+                .collect::<Vec<_>>(),
+            prepared
+                .plan()
+                .new_documents
+                .iter()
+                .map(|document| &document.path)
+                .collect::<Vec<_>>()
+        );
     }
 
     #[tokio::test]

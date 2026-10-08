@@ -12,6 +12,7 @@ use std::sync::Arc;
 #[doc(hidden)]
 pub struct PreparedNamedTunnelCopySave {
     origin: Arc<CachedNamedTunnelCopyGraphSources>,
+    proxy_path: PathBuf,
     plan: crate::runtime::named_tunnel_proxy_editor::NamedTunnelProxyGraphEditPlan,
     fingerprints: Vec<ProfileFileFingerprint>,
     targets: Vec<ProfileSourceTarget>,
@@ -29,6 +30,7 @@ impl CachedNamedTunnelCopyGraphSources {
         self: Arc<Self>,
         draft: crate::runtime::named_tunnel_proxy_sources::BoundNamedTunnelProxyDraft,
     ) -> Result<PreparedNamedTunnelCopySave> {
+        let proxy_path = draft.proxy_path.canonicalize()?;
         let (plan, candidate) = self.validate_node_draft_candidate(draft).await?;
         let cached = preview::load_cached_sources(
             &self.requested_path,
@@ -103,6 +105,7 @@ impl CachedNamedTunnelCopyGraphSources {
             candidate_conditions: include_conditions_digest(&candidate)?,
             expanded_rule_digest,
             origin: self,
+            proxy_path,
             plan,
             fingerprints,
             targets,
@@ -114,6 +117,81 @@ impl CachedNamedTunnelCopyGraphSources {
 }
 
 impl PreparedNamedTunnelCopySave {
+    /// Restore draft admission only after the owned batch has been fully undone.
+    /// Virtual paths and original field preconditions stay unchanged.
+    pub async fn rebind_after_rollback(
+        &self,
+        restored: &[PublishedProfileSource],
+        proxy_path: &Path,
+        definition: &profile::ProxyDefinition,
+        cache_handoff: bool,
+    ) -> Result<(
+        preview::CachedNamedTunnelProxySources,
+        CachedNamedTunnelCopyGraphSources,
+    )> {
+        ensure!(
+            proxy_path.canonicalize()? == self.proxy_path,
+            "Copied node source changed"
+        );
+        let verified = self
+            .verify_loaded(ProfileSourceEditPhase::Restored(restored), cache_handoff)
+            .await?;
+        let binding = verified["binding"]
+            .as_str()
+            .ok_or_else(|| anyhow!("Copy binding is unavailable"))?;
+        let cached = preview::load_cached_sources(
+            &self.origin.requested_path,
+            &self.origin.cache_dir,
+            self.origin.installed_dir.as_deref(),
+            Some(binding),
+        )
+        .await?;
+        let (_, sources) = include_source_documents(&cached)?;
+        let fresh = CachedNamedTunnelCopyGraphSources {
+            requested_path: self.origin.requested_path.clone(),
+            cache_dir: self.origin.cache_dir.clone(),
+            installed_dir: self.origin.installed_dir.clone(),
+            binding: cached.binding.clone(),
+            cache_generation: cached.lease.root.clone(),
+            section: self.origin.section.clone(),
+            new_name: self.origin.new_name.clone(),
+            sources,
+            module_documents: self.origin.module_documents.clone(),
+            graph: profile::LinkedSectionGraphPlan {
+                root: self.origin.graph.root.clone(),
+                new_documents: self
+                    .origin
+                    .graph
+                    .new_documents
+                    .iter()
+                    .map(|document| profile::PlannedLinkedSectionDocument {
+                        origin: document.origin.clone(),
+                        path: document.path.clone(),
+                        source: document.source.clone(),
+                    })
+                    .collect(),
+            },
+        };
+        let snapshot = preview::read_cached_named_tunnel_proxy_sources(
+            &fresh.requested_path,
+            proxy_path,
+            &fresh.cache_dir,
+            fresh.installed_dir.as_deref(),
+            definition,
+            Some(&fresh.binding),
+        )
+        .await?;
+        ensure!(
+            snapshot.sources.section == fresh.section.name
+                && snapshot.sources.name == fresh.new_name,
+            "Copied node retry does not reference the prepared tunnel"
+        );
+        fresh.verify_sources().await?;
+        self.verify_loaded(ProfileSourceEditPhase::Restored(restored), cache_handoff)
+            .await?;
+        Ok((snapshot, fresh))
+    }
+
     pub fn fingerprints(&self) -> &[ProfileFileFingerprint] {
         &self.fingerprints
     }

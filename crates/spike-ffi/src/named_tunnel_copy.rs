@@ -96,6 +96,24 @@ pub(super) fn save(id: u64) -> Result<Arc<PreparedNamedTunnelCopySave>> {
     }
 }
 
+pub(super) fn rebind(
+    id: u64,
+    previous: &Arc<PreparedNamedTunnelCopySave>,
+    fresh: CachedNamedTunnelCopyGraphSources,
+) -> Result<()> {
+    let mut store = PREPARATIONS
+        .lock()
+        .map_err(|_| anyhow!("Copy store unavailable"))?;
+    ensure!(
+        matches!(store.entries.get(&id), Some(Preparation::Save(current)) if Arc::ptr_eq(current, previous)),
+        "Tunnel copy save was released or already rebound"
+    );
+    store
+        .entries
+        .insert(id, Preparation::Sources(Arc::new(fresh)));
+    Ok(())
+}
+
 pub(super) fn release(id: u64) -> Result<Value> {
     PREPARATIONS
         .lock()
@@ -245,6 +263,7 @@ mod tests {
         assert!(request(json!({"command":"verify_cached_named_tunnel_copy_save","id":id,"cache_handoff":true})).is_err());
         let documents = plan["documents"].as_array().unwrap();
         let creations = plan["creations"].as_array().unwrap();
+        let _original_handle = std::fs::File::open(&root).unwrap();
         let mut published = Vec::new();
         for document in creations.iter().chain(documents) {
             if document.get("original") == document.get("source") {
@@ -274,10 +293,15 @@ mod tests {
                 continue;
             }
             let path = Path::new(document["path"].as_str().unwrap());
-            std::fs::write(path, document["original"].as_str().unwrap()).unwrap();
+            let replacement = path.with_extension("restored");
+            std::fs::write(&replacement, document["original"].as_str().unwrap()).unwrap();
+            std::fs::rename(replacement, path).unwrap();
             restored.push(identity(path));
         }
         assert!(request(json!({"command":"verify_cached_named_tunnel_copy_save","id":id,"restored":restored})).is_err());
+        let rebind = json!({"command":"rebind_named_tunnel_copy_after_rollback","id":id,
+            "proxy_path":root,"definition":definition,"restored":restored});
+        assert!(request(rebind.clone()).is_err());
         for document in creations {
             std::fs::remove_file(document["path"].as_str().unwrap()).unwrap();
         }
@@ -293,6 +317,54 @@ mod tests {
         );
         assert_eq!(std::fs::read_to_string(&root).unwrap(), original);
         assert_eq!(std::fs::read_to_string(&child).unwrap(), child_source);
+        let mut wrong_reference = rebind.clone();
+        wrong_reference["definition"]["parameters"] = json!([["section-name", "Other"]]);
+        assert!(request(wrong_reference).is_err());
+        let fresh = request(rebind.clone()).unwrap();
+        assert_ne!(fresh["sources"]["binding"], snapshot["sources"]["binding"]);
+        assert!(request(rebind).is_err());
+        assert!(
+            request(json!({"command":"verify_cached_named_tunnel_copy_save","id":id})).is_err()
+        );
+        assert!(
+            request(
+                json!({"command":"prepare_cached_named_tunnel_copy_save","id":id,"draft":draft})
+            )
+            .is_err()
+        );
+        draft["expected_binding"] = fresh["sources"]["binding"].clone();
+        let copied_leaf = creations
+            .iter()
+            .find(|document| document["source"].as_str().unwrap().contains("mtu = 1280"))
+            .unwrap();
+        draft["tunnel_sources"] = json!([{"path":copied_leaf["path"],"section":"Tailscale","name":"Independent",
+            "changes":[{"key":"mtu","expected_value":"1280","value":"1300"}],"declarations":[]}]);
+        let retried = request(
+            json!({"command":"prepare_cached_named_tunnel_copy_save","id":id,"draft":draft}),
+        )
+        .unwrap();
+        assert_eq!(retried["id"], id);
+        assert_eq!(
+            retried["creations"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|document| &document["path"])
+                .collect::<Vec<_>>(),
+            creations
+                .iter()
+                .map(|document| &document["path"])
+                .collect::<Vec<_>>()
+        );
+        assert!(
+            retried["creations"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|document| document["path"] == copied_leaf["path"]
+                    && document["source"].as_str().unwrap().contains("mtu = 1300"))
+        );
+        request(json!({"command":"verify_cached_named_tunnel_copy_save","id":id})).unwrap();
         request(json!({"command":"release_cached_named_tunnel_copy","id":id})).unwrap();
         assert!(request(json!({"command":"verify_cached_named_tunnel_copy_save","id":id,"restored":restored})).is_err());
         request(json!({"command":"release_cached_named_tunnel_copy","id":id})).unwrap();
