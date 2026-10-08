@@ -4,6 +4,9 @@ use super::*;
 use crate::runtime::provider::cache_generation::CacheGeneration;
 
 /// Bound text preparation only. This does not authorize file/cache publication.
+/// Serialized preparations contain private source text and still require phase verification.
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct CachedManagedProfileGraphPreparation {
     target: PathBuf,
     seed: CachedProfileSectionGraphPreparation,
@@ -827,6 +830,80 @@ fn verify_created(
 #[cfg(test)]
 mod seed_tests {
     use super::*;
+
+    #[tokio::test]
+    async fn serialized_graph_and_receipt_preserve_publication_and_restore_checks() {
+        use super::super::super::profile_source_edit::ProfileSourceEditPhase;
+        for synchronized in [false, true] {
+            let fixture = Fixture::new();
+            fixture.add_independent_general();
+            let plan = fixture.plan(synchronized).await;
+            let encoded = serde_json::to_vec(&plan).unwrap();
+            drop(plan);
+            let plan: CachedManagedProfileGraphPreparation =
+                serde_json::from_slice(&encoded).unwrap();
+            verify_cached_managed_profile_graph(&plan).await.unwrap();
+            let files = fixture.create(&plan);
+            let receipt = commit_cached_managed_profile_graph(&plan, &files)
+                .await
+                .unwrap();
+            let encoded_receipt = serde_json::to_vec(&receipt).unwrap();
+            drop(receipt);
+            drop(plan);
+            let plan: CachedManagedProfileGraphPreparation =
+                serde_json::from_slice(&encoded).unwrap();
+            let receipt: ManagedLinkedCacheReceipt =
+                serde_json::from_slice(&encoded_receipt).unwrap();
+            verify_cached_managed_profile_graph_cache_handoff(
+                &plan,
+                &receipt,
+                ProfileSourceEditPhase::Published(&files),
+            )
+            .await
+            .unwrap();
+            assert!(
+                verify_cached_managed_profile_graph_cache_handoff(
+                    &plan,
+                    &receipt,
+                    ProfileSourceEditPhase::Restored(&[]),
+                )
+                .await
+                .is_err()
+            );
+            let original = std::fs::read(&files[0].path).unwrap();
+            std::fs::write(&files[0].path, "[General]\nloglevel = debug\n").unwrap();
+            assert!(
+                verify_cached_managed_profile_graph_cache_handoff(
+                    &plan,
+                    &receipt,
+                    ProfileSourceEditPhase::Published(&files),
+                )
+                .await
+                .is_err()
+            );
+            std::fs::write(&files[0].path, original).unwrap();
+            for file in &files {
+                std::fs::remove_file(&file.path).unwrap();
+            }
+            verify_cached_managed_profile_graph_cache_handoff(
+                &plan,
+                &receipt,
+                ProfileSourceEditPhase::Restored(&[]),
+            )
+            .await
+            .unwrap();
+            std::fs::write(&fixture.original, "[Rule]\nFINAL,REJECT\n").unwrap();
+            assert!(
+                verify_cached_managed_profile_graph_cache_handoff(
+                    &plan,
+                    &receipt,
+                    ProfileSourceEditPhase::Restored(&[]),
+                )
+                .await
+                .is_err()
+            );
+        }
+    }
 
     struct Fixture {
         root: PathBuf,

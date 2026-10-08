@@ -57,6 +57,8 @@ pub struct PreparedManagedLinkedCache<'a> {
 }
 
 /// A successful cache handoff, not a file-publication or runtime receipt.
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ManagedLinkedCacheReceipt {
     original_binding: String,
     candidate_binding: String,

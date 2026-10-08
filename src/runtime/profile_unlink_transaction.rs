@@ -58,6 +58,8 @@ pub struct CachedProfileMaterializationPlan {
 
 /// Cache-bound source graph preparation with namespace/resource preview, not a
 /// file publication plan or proof of runtime/network behavior.
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct CachedProfileSectionGraphPreparation {
     requested_path: PathBuf,
     cache_dir: PathBuf,
@@ -116,7 +118,8 @@ pub async fn prepare_cached_profile_section_unlink(
     }
 }
 
-#[derive(PartialEq, Eq)]
+#[derive(PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct SectionGraphPreview {
     original_digest: String,
     original_conditions: String,

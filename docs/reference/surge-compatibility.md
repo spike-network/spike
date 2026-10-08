@@ -578,7 +578,9 @@ Core 的 `prepare_cached_profile_section_graph` 从现有缓存绑定取得原�
 
 隐藏 Rust `commit_cached_managed_profile_graph` 在原生事务已创建全部文件后，使用 Published 阶段检查准备缓存，再统一选择缺失上游的种子提交、已有上游的实际绑定或全独立副本绑定。缓存写锁仅在此 Core 调用内持有，无需原生界面跨文件创建步骤保存写锁。成功返回缓存交接结果，调用方继续负责后续阶段验证及按文件身份清理；失败不删除已创建文件，不激活 runtime。此前在创建文件前准备种子的入口保持原有行为。此统一入口已通过下述私有 FFI 提供，Mac 保存及崩溃恢复尚未接入。
 
-静态编辑器私有 FFI 提供 `prepare_cached_managed_profile_graph`、`commit_cached_managed_profile_graph`、`verify_cached_managed_profile_graph` 和 `release_cached_managed_profile_graph` 命令。准备绑定完整请求及目标，在 Core 保留最多八个不可序列化规划，原生端只取得句柄和待创建文件正文。提交按句柄串行，缓存交接结果先留在 Core 再执行交接后检查；重复提交验证并返回同一结果，不重复发布。验证的 Published / Restored 参数不能同时出现；提交前复用物理阶段检查，提交后使用保留的缓存交接结果检查。释放幂等，但不删除文件、不清理缓存或恢复运行时；原生调用方必须先完成文件事务。Mac 保存接线及崩溃恢复仍未完成。
+静态编辑器私有 FFI 提供 `prepare_cached_managed_profile_graph`、`commit_cached_managed_profile_graph`、`verify_cached_managed_profile_graph` 和 `release_cached_managed_profile_graph` 命令。准备绑定完整请求及目标，在 Core 保留最多八个进程内私有规划，原生端只取得句柄和待创建文件正文。提交按句柄串行，缓存交接结果先留在 Core 再执行交接后检查；重复提交验证并返回同一结果，不重复发布。验证的 Published / Restored 参数不能同时出现；提交前复用物理阶段检查，提交后使用保留的缓存交接结果检查。释放幂等，但不删除文件、不清理缓存或恢复运行时；原生调用方必须先完成文件事务。Mac 已接入创建、提交及当前进程内的受保护恢复，持久日志和崩溃恢复尚未完成。
+
+Rust 来源图准备对象及缓存交接结果支持内部序列化往返，保留物理身份、来源正文、缓存绑定、依赖及命名空间摘要。读回的对象仍必须通过对应 Original / Published / Restored 检查，不因可读回而取得发布或删除权限。这不是稳定磁盘格式、恢复日志或公共 API；私有 FFI 仍只使用进程内句柄，没有导入 / 导出检查点入口。序列化正文可能包含凭据，不得记录到日志、偏好或对客响应；实际持久存储、事务决定、重启收养与进程崩溃验收仍未完成。
 
 托管来源图准备同样绑定同目录的新 `.conf` 目标，在新根路径解析候选而不替换原根。隐藏 Rust `verify_cached_managed_profile_graph_phase` 复用独立副本的完整创建身份检查：Original / Restored 要求新根及独立子文件全部不存在，Published 要求完整且唯一的身份集合、普通文件及预期正文；恢复不替换原根，不接受原根恢复身份。各阶段继续复核原来源、缓存代以及私有本地 / 虚拟远程种子候选。同内容的外部 inode 替换和恢复残留文件均拒绝，检查不删除文件。回归覆盖全独立、部分同步及全部 include 同步的图。此入口只验证文件与私有候选，不发布种子缓存，也不验证实际落盘配置的缓存 / runtime 绑定；正式缓存交接另有上述 Rust 和私有 FFI 入口，Mac 保存、多文件事务及崩溃恢复仍未完成。
 

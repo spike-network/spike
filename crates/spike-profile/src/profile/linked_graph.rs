@@ -14,6 +14,8 @@ pub struct LinkedSectionGraphReference {
 }
 
 #[doc(hidden)]
+#[derive(serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct PlannedLinkedSectionDocument {
     pub origin: PathBuf,
     pub path: PathBuf,
@@ -21,6 +23,8 @@ pub struct PlannedLinkedSectionDocument {
 }
 
 #[doc(hidden)]
+#[derive(serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct LinkedSectionGraphPlan {
     pub root: PolicyFileEdit,
     pub new_documents: Vec<PlannedLinkedSectionDocument>,
