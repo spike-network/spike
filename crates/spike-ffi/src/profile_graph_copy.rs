@@ -81,7 +81,7 @@ mod tests {
         let mut fixture = Cleanup(directory.canonicalize().unwrap(), None);
         let path = fixture.0.join("Original.conf");
         let upstream = fixture.0.join("Nodes.dconf");
-        let target = fixture.0.join("Independent.conf");
+        let target = directory.join("Independent.conf");
         let cache = fixture.0.join("cache");
         std::fs::create_dir(&cache).unwrap();
         let source = "[Proxy]\n#!include Nodes.dconf #!MACOS-ONLY\n[Rule]\nFINAL,One\n";
@@ -94,7 +94,10 @@ mod tests {
         let plan = request(input.clone()).unwrap();
         let id = plan["id"].as_u64().unwrap();
         fixture.1 = Some(id);
-        assert_eq!(plan["document"]["path"], target.to_str().unwrap());
+        assert_eq!(
+            plan["document"]["path"],
+            fixture.0.join("Independent.conf").to_str().unwrap()
+        );
         assert_eq!(plan["creations"].as_array().unwrap().len(), 1);
         assert!(!target.exists());
         let original_binding = request(

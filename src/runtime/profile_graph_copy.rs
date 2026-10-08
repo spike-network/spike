@@ -38,11 +38,20 @@ pub async fn prepare_cached_profile_graph_copy(
         .ok_or_else(|| anyhow!("Configuration folder is unavailable"))?;
     ensure!(
         target.is_absolute()
-            && target.parent() == Some(folder)
+            && target
+                .parent()
+                .and_then(|parent| parent.canonicalize().ok())
+                .as_deref()
+                == Some(folder)
             && target
                 .extension()
                 .is_some_and(|extension| extension.eq_ignore_ascii_case("conf")),
         "Graph copy requires a new configuration in the original folder"
+    );
+    let target = folder.join(
+        target
+            .file_name()
+            .ok_or_else(|| anyhow!("Graph copy name is unavailable"))?,
     );
     let physical = profile::parse_str(
         &String::from_utf8(super::super::profile_import::read_file(&cached.root)?)?,
@@ -81,12 +90,12 @@ pub async fn prepare_cached_profile_graph_copy(
         &origin.sources,
         &origin.graph,
         installed_dir,
-        target,
+        &target,
     )
     .await?;
     let prepared = CachedProfileGraphCopyPreparation {
         origin,
-        target: target.into(),
+        target,
         preview,
     };
     verify_cached_profile_graph_copy(&prepared, ProfileSourceEditPhase::Original).await?;
