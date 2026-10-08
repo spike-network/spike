@@ -1144,5 +1144,16 @@ changed local/remote originals, unrelated included sections, stale bindings,
 managed in-place roots, occupied destinations and cache-generation replacement.
 Filesystem and offline-cache regressions exercise these checks without network
 listeners, writes by the planner or identity copying. This is an original-source
-binding only; module-overlay/candidate validation, node-source composition,
+binding only; module-overlay/candidate validation,
 creation/publication receipts and native save integration remain separate work.
+
+The bound graph's `plan_node_draft` joins an authoritative cached node source view
+to the prepared original section and new section name. It checks the node/source
+binding, original duplicated declaration, editable root/node ownership, complete
+reference inventory and new-name availability before composing. Tunnel edits may
+target only the generated root section or generated dependency copies; original
+tunnel files are not field-edit targets. Source guards are rechecked afterward.
+A separate-node-file regression expands the joint in-memory result and verifies
+old/new MTU values and node references, stale binding/reference/source rejection,
+and rejection of field edits directed at the original tunnel file. This remains
+planning, not module-overlay validation, file creation or authorized save.

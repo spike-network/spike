@@ -111,6 +111,8 @@ pub struct CachedNamedTunnelCopyGraphSources {
     installed_dir: Option<PathBuf>,
     binding: String,
     cache_generation: PathBuf,
+    section: LinkedProfileSection,
+    new_name: String,
     sources: Vec<PolicyFileEdit>,
     graph: profile::LinkedSectionGraphPlan,
 }
@@ -126,6 +128,102 @@ impl CachedNamedTunnelCopyGraphSources {
 
     pub fn namespace_binding(&self) -> &str {
         &self.binding
+    }
+
+    /// Join a bound node draft to this original graph. Only copied tunnel
+    /// declarations may change; candidate validation and publication are separate.
+    pub async fn plan_node_draft(
+        &self,
+        draft: super::named_tunnel_proxy_sources::BoundNamedTunnelProxyDraft,
+    ) -> Result<super::named_tunnel_proxy_editor::NamedTunnelProxyGraphEditPlan> {
+        ensure!(
+            draft.profile_path.canonicalize()? == self.graph.root.path
+                && draft.installed_dir == self.installed_dir,
+            "Copied node draft belongs to a different configuration environment"
+        );
+        self.verify_sources().await?;
+        let snapshot = preview::read_cached_named_tunnel_proxy_sources(
+            &draft.profile_path,
+            &draft.proxy_path,
+            &self.cache_dir,
+            self.installed_dir.as_deref(),
+            draft.mutation.definition(),
+            Some(&self.binding),
+        )
+        .await?;
+        ensure!(
+            snapshot.sources.binding == draft.expected_binding,
+            "Configuration sources changed; reopen the editor"
+        );
+        ensure!(
+            snapshot.sources.section == self.section.name && snapshot.sources.name == self.new_name,
+            "Copied node draft does not reference the prepared tunnel"
+        );
+        let original_name = self
+            .section
+            .arg
+            .as_deref()
+            .ok_or_else(|| anyhow!("Copy origin section is unavailable"))?;
+        super::named_tunnel_proxy_sources::validate_copy_origin(
+            &draft,
+            &snapshot.sources,
+            original_name,
+        )?;
+        let cached = preview::load_cached_sources(
+            &self.requested_path,
+            &self.cache_dir,
+            self.installed_dir.as_deref(),
+            Some(&self.binding),
+        )
+        .await?;
+        super::named_tunnel_proxy_sources::validate_copy_namespace(
+            &snapshot.sources,
+            &cached.loaded.profile,
+            original_name,
+        )?;
+        ensure!(
+            snapshot
+                .sources
+                .tunnel_sources
+                .iter()
+                .any(|source| source.path == self.graph.root.path && !source.read_only),
+            "Copy destination is read-only"
+        );
+        for source in &draft.tunnel_sources {
+            ensure!(
+                source.path == self.graph.root.path
+                    || self
+                        .graph
+                        .new_documents
+                        .iter()
+                        .any(|document| document.path == source.path),
+                "Tunnel changes must target the prepared copy"
+            );
+        }
+        let graph = profile::LinkedSectionGraphPlan {
+            root: self.graph.root.clone(),
+            new_documents: self
+                .graph
+                .new_documents
+                .iter()
+                .map(|document| profile::PlannedLinkedSectionDocument {
+                    origin: document.origin.clone(),
+                    path: document.path.clone(),
+                    source: document.source.clone(),
+                })
+                .collect(),
+        };
+        let plan = super::named_tunnel_proxy_editor::plan_copied_named_tunnel_graph_edit(
+            super::named_tunnel_proxy_editor::NamedTunnelProxyDraft {
+                documents: snapshot.sources.documents,
+                proxy_path: snapshot.sources.proxy_path,
+                mutation: draft.mutation,
+                tunnel_sources: draft.tunnel_sources,
+            },
+            graph,
+        )?;
+        self.verify_sources().await?;
+        Ok(plan)
     }
 
     /// Original inputs and generated destination absence only; not save approval.
@@ -244,6 +342,8 @@ pub async fn prepare_cached_named_tunnel_copy_graph_sources(
         installed_dir: installed_dir.map(Path::to_path_buf),
         binding: cached.binding.clone(),
         cache_generation: cached.lease.root.clone(),
+        section: section.clone(),
+        new_name: new_name.into(),
         sources,
         graph,
     };
@@ -3240,6 +3340,162 @@ mod tests {
         }
         assert_eq!(std::fs::read_to_string(&fixture.path).unwrap(), source);
         assert_eq!(std::fs::read_to_string(&child).unwrap(), child_source);
+    }
+
+    #[tokio::test]
+    async fn named_tunnel_copy_graph_joins_bound_node_drafts_in_separate_sources() {
+        use super::super::named_tunnel_proxy_editor::{NamedTunnelSourceDraft, ProxyDraftMutation};
+        use super::super::named_tunnel_proxy_sources::BoundNamedTunnelProxyDraft;
+        let fixture = Fixture::new();
+        let source = "[Proxy]\n#!include Original.conf\n[Tailscale Original]\n#!include Original.conf #!MACOS-ONLY\n[Rule]\nFINAL,DIRECT\n";
+        let upstream = "[Proxy]\nExample = tailscale,section-name=Original\n[Tailscale Original]\nmtu = 1280 #!IOS-ONLY\n";
+        std::fs::write(&fixture.path, source).unwrap();
+        std::fs::write(&fixture.upstream, upstream).unwrap();
+        let entry = profile::proxy_profile_entries(upstream).unwrap().remove(0);
+        let definition =
+            profile::parse_proxy_definition("tailscale,section-name=Independent").unwrap();
+        let snapshot = preview::read_cached_named_tunnel_proxy_sources(
+            &fixture.path,
+            &fixture.upstream,
+            &fixture.cache,
+            None,
+            &definition,
+            None,
+        )
+        .await
+        .unwrap();
+        let prepared = prepare_cached_named_tunnel_copy_graph_sources(
+            &fixture.path,
+            &fixture.cache,
+            None,
+            &LinkedProfileSection {
+                name: "Tailscale".into(),
+                arg: Some("Original".into()),
+            },
+            "Independent",
+            Some(&snapshot.namespace_binding),
+        )
+        .await
+        .unwrap();
+        let destination = prepared.graph().new_documents[0].path.clone();
+        let draft = || BoundNamedTunnelProxyDraft {
+            profile_path: fixture.path.clone(),
+            proxy_path: fixture.upstream.clone(),
+            installed_dir: None,
+            expected_binding: snapshot.sources.binding.clone(),
+            mutation: ProxyDraftMutation::Duplicate {
+                line: entry.line,
+                expected_raw_line: entry.raw_line.clone(),
+                name: "Copy".into(),
+                definition: definition.clone(),
+            },
+            tunnel_sources: vec![NamedTunnelSourceDraft {
+                path: destination.clone(),
+                section: "Tailscale".into(),
+                name: "Independent".into(),
+                changes: vec![],
+                blocks: vec![],
+                declarations: vec![profile::ProfileEntryValueChange {
+                    line: 2,
+                    expected_raw_line: "mtu = 1280 #!IOS-ONLY\n".into(),
+                    value: "1300".into(),
+                }],
+            }],
+            acknowledge_shared_references: false,
+        };
+        let plan = prepared.plan_node_draft(draft()).await.unwrap();
+        assert_eq!(plan.new_documents.len(), 1);
+        assert_eq!(plan.new_documents[0].path, destination);
+        assert_eq!(
+            plan.new_documents[0].source,
+            "[Tailscale Independent]\nmtu = 1300 #!IOS-ONLY\n"
+        );
+        let proxy = plan
+            .edit
+            .documents
+            .iter()
+            .find(|document| document.path == fixture.upstream)
+            .unwrap();
+        assert_eq!(proxy.original, upstream);
+        assert!(
+            proxy
+                .source
+                .contains("Example = tailscale,section-name=Original")
+        );
+        let copied_node = profile::proxy_profile_entries(&proxy.source)
+            .unwrap()
+            .into_iter()
+            .find(|entry| entry.name == "Copy")
+            .unwrap()
+            .definition
+            .unwrap();
+        assert!(copied_node.protocol.eq_ignore_ascii_case("tailscale"));
+        assert_eq!(
+            profile::proxy_editor_presentation(&copied_node)
+                .unwrap()
+                .effective_section_name
+                .as_deref(),
+            Some("Independent")
+        );
+        assert!(
+            proxy
+                .source
+                .ends_with("[Tailscale Original]\nmtu = 1280 #!IOS-ONLY\n")
+        );
+        let sources = plan
+            .edit
+            .documents
+            .iter()
+            .map(|document| (document.path.clone(), document.source.clone()))
+            .chain(
+                plan.new_documents
+                    .iter()
+                    .map(|document| (document.path.clone(), document.source.clone())),
+            )
+            .collect();
+        let candidate = profile::parse_planned_profile(
+            &fixture.path,
+            &ParseOptions::default(),
+            sources,
+            HashMap::new(),
+        )
+        .unwrap();
+        let values = |name| {
+            candidate
+                .sections_named("Tailscale")
+                .find(|section| section.arg.as_deref() == Some(name))
+                .unwrap()
+                .entries
+                .iter()
+                .filter_map(|entry| match entry {
+                    profile::Entry::KeyValue { key, value, .. } if key == "mtu" => {
+                        Some(value.as_str())
+                    }
+                    _ => None,
+                })
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(values("Original"), ["1280"]);
+        assert_eq!(values("Independent"), ["1300"]);
+        let mut stale = draft();
+        stale.expected_binding = "stale".into();
+        assert!(prepared.plan_node_draft(stale).await.is_err());
+        let mut wrong_origin = draft();
+        wrong_origin.mutation = ProxyDraftMutation::Duplicate {
+            line: entry.line,
+            expected_raw_line: entry.raw_line.clone(),
+            name: "Copy".into(),
+            definition: profile::parse_proxy_definition("tailscale,section-name=Original").unwrap(),
+        };
+        wrong_origin.tunnel_sources.clear();
+        assert!(prepared.plan_node_draft(wrong_origin).await.is_err());
+        let mut modifies_original = draft();
+        modifies_original.tunnel_sources[0].path = fixture.upstream.clone();
+        assert!(prepared.plan_node_draft(modifies_original).await.is_err());
+        std::fs::write(&fixture.upstream, upstream.replace("Example", "Changed")).unwrap();
+        assert!(prepared.plan_node_draft(draft()).await.is_err());
+        assert_eq!(std::fs::read_to_string(&fixture.path).unwrap(), source);
+        assert!(!destination.exists());
     }
 
     #[tokio::test]

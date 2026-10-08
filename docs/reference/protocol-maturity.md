@@ -222,7 +222,9 @@ Profile 的命名隧道引用图规划接口可在内存中复制 WireGuard / Ta
 
 Core 草稿组合可把副本节点及逐声明字段改动应用到生成的多文件图，输出已有文件修改与新文件创建两类计划；新文件保留来源，不冒充原文件替换 receipt。两种命名协议的展开回归核对原隧道旧值 / 副本新值和条件保留，条件字段的统一覆盖仍拒绝。该接口未授予来源 / 创建准入或接入 FFI / 原生保存，不提升协议成熟度。
 
-条件图副本的 Core 来源准备已绑定完整缓存命名空间和缓存代，保留未选中的 include 来源，生成根目录旁尚不存在的 `.dconf` 目标；两个文件 / 离线缓存回归覆盖原隧道、无关 Host 来源、远程缓存正文及缓存代变化、旧 binding、托管根和已占用目标拒绝。准备和复核不写配置或身份；该对象仅证明原来源保持，仍缺模块 / 候选语义验证、节点来源联合组合、创建 / 发布 receipt 及 FFI / Mac 保存接入，不提升成熟度。
+条件图副本的 Core 来源准备已绑定完整缓存命名空间和缓存代，保留未选中的 include 来源，生成根目录旁尚不存在的 `.dconf` 目标；两个文件 / 离线缓存回归覆盖原隧道、无关 Host 来源、远程缓存正文及缓存代变化、旧 binding、托管根和已占用目标拒绝。准备和复核不写配置或身份；该对象仅证明原来源保持，仍缺模块 / 候选语义验证、创建 / 发布 receipt 及 FFI / Mac 保存接入，不提升成熟度。
+
+绑定图来源对象已接入缓存节点来源联合规划，固定原 / 新节名、原节点声明、环境、只读状态、完整引用与新名准入；字段只能改生成副本，不改原隧道文件，组合后再次复核来源。分文件节点回归以展开解析核对旧 / 新 MTU 和节点引用，并覆盖过期 binding、错节、原文件字段改动及来源变化拒绝。模块 / 完整候选验证、创建 / 发布 receipt、FFI / Mac 保存及实际授权仍未完成，不提升成熟度。
 
 Core 授权任务可将已退役身份暂存到私有 `pending-v1` 文件，只返回窗口 / 任务绑定的不透明 ID，不写 registry、不激活节点，也不延长授权时限。暂存文件保留内容和 inode 守护，取消 / 失效后的清理继续持有 admission；请求中断的 blocking worker 仍归原 session 所有。五项文件 / owner 准入回归通过；后续环境变更后，完整 mock 授权任务暂存及最终保存准备 / 退役联动通过。该暂存不是 durable publication 或恢复 journal，未接入私有 FFI / 原生 UI，不增加真实授权、崩溃恢复或协议成熟度声明。
 | External `exec`, `args`, `local-port`, `addresses`, `udp-relay` | 🟡 External 生效 | `exec` 与 `local-port` 必填；`args`/`addresses` 可重复且保持声明顺序。进程仅在首次使用时启动，退出后按需重建；`addresses` 在 Linux capture plan 中成为精确 `/32` 或 `/128` bypass route；`udp-relay=true` 启用本地 SOCKS5 UDP。参数不会经 shell 展开，stdout/stderr 写入 `${runtime-dir}/external/` 的私有 log；`underlying-proxy` 与 ShadowTLS 明确拒绝 |
