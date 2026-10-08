@@ -1,6 +1,8 @@
 use anyhow::{Context, Result, anyhow, ensure};
 use serde::Deserialize;
 use serde_json::{Value, json};
+#[path = "profile_graph_copy.rs"]
+mod graph_copy;
 #[path = "profile_section_graph.rs"]
 mod section_graph;
 use spike_core::profile::{
@@ -152,6 +154,21 @@ enum Request {
         cache_handoff: bool,
     },
     ReleaseCachedProfileSectionGraph {
+        id: u64,
+    },
+    PrepareCachedProfileGraphCopy {
+        path: std::path::PathBuf,
+        target: std::path::PathBuf,
+        cache_dir: std::path::PathBuf,
+        installed_dir: Option<std::path::PathBuf>,
+        expected_binding: Option<String>,
+    },
+    VerifyCachedProfileGraphCopy {
+        id: u64,
+        published: Option<Vec<spike_core::runtime::profile_source_edit::PublishedProfileSource>>,
+        restored: Option<Vec<spike_core::runtime::profile_source_edit::PublishedProfileSource>>,
+    },
+    ReleaseCachedProfileGraphCopy {
         id: u64,
     },
     VerifyCachedProfileUnlink {
@@ -2466,6 +2483,29 @@ pub(super) fn request(source: &str) -> Result<Value> {
             })
         },
         Request::ReleaseCachedProfileSectionGraph { id } => section_graph::release(id),
+        Request::PrepareCachedProfileGraphCopy { path, target, cache_dir, installed_dir, expected_binding } =>
+            cached_editor_request(move || async move {
+                graph_copy::retain(spike_core::runtime::profile_unlink_transaction::prepare_cached_profile_graph_copy(
+                    &path, &target, &cache_dir, installed_dir.as_deref(), expected_binding.as_deref(),
+                ).await?)
+            }),
+        Request::VerifyCachedProfileGraphCopy { id, published, restored } => {
+            ensure!(published.is_none() || restored.is_none(), "Graph copy phase is ambiguous");
+            let prepared = graph_copy::get(id)?;
+            cached_editor_request(move || async move {
+                use spike_core::runtime::profile_source_edit::ProfileSourceEditPhase;
+                let phase = if let Some(ref restored) = restored {
+                    ProfileSourceEditPhase::Restored(restored)
+                } else if let Some(ref published) = published {
+                    ProfileSourceEditPhase::Published(published)
+                } else {
+                    ProfileSourceEditPhase::Original
+                };
+                let binding = spike_core::runtime::profile_unlink_transaction::verify_cached_profile_graph_copy(&prepared, phase).await?;
+                Ok(json!({"valid":true,"binding":binding}))
+            })
+        },
+        Request::ReleaseCachedProfileGraphCopy { id } => graph_copy::release(id),
         Request::VerifyCachedProfileUnlink { plan, published_identity } =>
             cached_editor_request(move || async move {
                 spike_core::runtime::profile_unlink_transaction::verify_cached_profile_unlink(
