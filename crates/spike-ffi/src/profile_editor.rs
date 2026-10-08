@@ -182,6 +182,18 @@ enum Request {
     CommitCachedManagedProfileGraph {
         id: u64,
         published: Vec<spike_core::runtime::profile_source_edit::PublishedProfileSource>,
+        checkpoint: Option<std::path::PathBuf>,
+    },
+    #[cfg(unix)]
+    SaveCachedManagedProfileGraphCheckpoint {
+        id: u64,
+        path: std::path::PathBuf,
+        published: Option<Vec<spike_core::runtime::profile_source_edit::PublishedProfileSource>>,
+    },
+    #[cfg(unix)]
+    RestoreCachedManagedProfileGraphCheckpoint {
+        path: std::path::PathBuf,
+        kind: managed_graph::CheckpointKind,
     },
     VerifyCachedManagedProfileGraph {
         id: u64,
@@ -2529,10 +2541,18 @@ pub(super) fn request(source: &str) -> Result<Value> {
         Request::PrepareCachedManagedProfileGraph { request, target } => cached_editor_request(move || async move {
             managed_graph::retain(spike_core::runtime::profile_unlink_transaction::prepare_cached_managed_profile_graph(&request, &target).await?)
         }),
-        Request::CommitCachedManagedProfileGraph { id, published } => {
+        Request::CommitCachedManagedProfileGraph { id, published, checkpoint } => {
             let prepared = managed_graph::get(id)?;
-            cached_editor_request(move || async move { prepared.lock().await.commit(&published).await })
+            cached_editor_request(move || async move { prepared.lock().await.commit(&published, checkpoint.as_deref()).await })
         },
+        #[cfg(unix)]
+        Request::SaveCachedManagedProfileGraphCheckpoint {id, path, published} => {
+            let prepared = managed_graph::get(id)?;
+            cached_editor_request(move || async move { prepared.lock().await.save_checkpoint(&path, published.as_deref()).await })
+        },
+        #[cfg(unix)]
+        Request::RestoreCachedManagedProfileGraphCheckpoint {path, kind} =>
+            cached_editor_request(move || async move { managed_graph::restore(&path, kind).await }),
         Request::VerifyCachedManagedProfileGraph { id, published, restored } => {
             ensure!(published.is_none() || restored.is_none(), "Managed graph phase is ambiguous");
             let prepared = managed_graph::get(id)?;

@@ -54,6 +54,16 @@ pub struct PublishedManagedGraphCheckpoint {
 }
 
 impl PublishedManagedGraphCheckpoint {
+    pub fn into_parts(
+        self,
+    ) -> (
+        CachedManagedProfileGraphPreparation,
+        Vec<PublishedProfileSource>,
+        Option<ManagedLinkedCacheReceipt>,
+    ) {
+        (self.plan, self.files, self.cache_receipt)
+    }
+
     pub fn plan(&self) -> &CachedManagedProfileGraphPreparation {
         &self.plan
     }
@@ -100,6 +110,19 @@ pub struct ManagedGraphCacheCommitCheckpoint {
 }
 
 impl ManagedGraphCacheCommitCheckpoint {
+    pub fn into_parts(
+        self,
+    ) -> (
+        CachedManagedProfileGraphPreparation,
+        Vec<PublishedProfileSource>,
+        Option<ManagedLinkedCacheReceipt>,
+        ManagedGraphCacheCommitOutcome,
+    ) {
+        let receipt = (self.outcome == ManagedGraphCacheCommitOutcome::Committed)
+            .then_some(self.record.expected_receipt);
+        (self.record.plan, self.record.files, receipt, self.outcome)
+    }
+
     pub fn plan(&self) -> &CachedManagedProfileGraphPreparation {
         &self.record.plan
     }

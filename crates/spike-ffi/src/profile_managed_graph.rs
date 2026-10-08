@@ -5,6 +5,7 @@ use spike_core::runtime::profile_unlink_transaction::{
     self as graph, CachedManagedProfileGraphPreparation, ManagedLinkedCacheReceipt,
 };
 use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, LazyLock, Mutex};
 
 static PREPARATIONS: LazyLock<Mutex<Preparations>> = LazyLock::new(Mutex::default);
@@ -18,9 +19,18 @@ struct Preparations {
 pub(super) struct Preparation {
     plan: CachedManagedProfileGraphPreparation,
     receipt: Option<ManagedLinkedCacheReceipt>,
+    checkpoint: Option<PathBuf>,
 }
 
 pub(super) fn retain(plan: CachedManagedProfileGraphPreparation) -> Result<Value> {
+    retain_preparation(Preparation {
+        plan,
+        receipt: None,
+        checkpoint: None,
+    })
+}
+
+fn retain_preparation(preparation: Preparation) -> Result<Value> {
     let mut store = PREPARATIONS
         .lock()
         .map_err(|_| anyhow!("Managed graph store unavailable"))?;
@@ -29,19 +39,67 @@ pub(super) fn retain(plan: CachedManagedProfileGraphPreparation) -> Result<Value
         .next
         .checked_add(1)
         .ok_or_else(|| anyhow!("Managed graph ID exhausted"))?;
+    let plan = &preparation.plan;
     let result = json!({
         "id": id,
         "document": {"path": plan.target(), "source": plan.source()},
         "creations": plan.creations().iter().map(|document| json!({"path": document.path, "source": document.source})).collect::<Vec<_>>(),
     });
     store.next = id;
-    store.entries.insert(
-        id,
-        Arc::new(tokio::sync::Mutex::new(Preparation {
-            plan,
-            receipt: None,
-        })),
-    );
+    store
+        .entries
+        .insert(id, Arc::new(tokio::sync::Mutex::new(preparation)));
+    Ok(result)
+}
+
+#[cfg(unix)]
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(super) enum CheckpointKind {
+    Prepared,
+    Published,
+    CacheCommit,
+}
+
+#[cfg(unix)]
+pub(super) async fn restore(path: &Path, kind: CheckpointKind) -> Result<Value> {
+    let (plan, files, receipt, outcome, checkpoint) = match kind {
+        CheckpointKind::Prepared => (
+            Box::pin(graph::load_prepared_managed_graph_checkpoint(path)).await?,
+            Vec::new(),
+            None,
+            "prepared",
+            None,
+        ),
+        CheckpointKind::Published => {
+            let (plan, files, receipt) =
+                Box::pin(graph::load_published_managed_graph_checkpoint(path))
+                    .await?
+                    .into_parts();
+            (plan, files, receipt, "published", None)
+        }
+        CheckpointKind::CacheCommit => {
+            let (plan, files, receipt, outcome) =
+                Box::pin(graph::load_managed_graph_cache_commit_checkpoint(path))
+                    .await?
+                    .into_parts();
+            let committed = outcome == graph::ManagedGraphCacheCommitOutcome::Committed;
+            (
+                plan,
+                files,
+                receipt,
+                if committed { "committed" } else { "pending" },
+                committed.then(|| path.to_path_buf()),
+            )
+        }
+    };
+    let mut result = retain_preparation(Preparation {
+        plan,
+        receipt,
+        checkpoint,
+    })?;
+    result["published"] = serde_json::to_value(files)?;
+    result["checkpoint_phase"] = json!(outcome);
     Ok(result)
 }
 
@@ -68,16 +126,40 @@ impl Preparation {
     pub(super) async fn commit(
         &mut self,
         published: &[spike_core::runtime::profile_source_edit::PublishedProfileSource],
+        checkpoint: Option<&Path>,
     ) -> Result<Value> {
+        if self.receipt.is_some()
+            && let Some(path) = checkpoint
+        {
+            ensure!(
+                self.checkpoint.as_deref() == Some(path),
+                "Managed graph was not committed with this checkpoint"
+            );
+        }
         if self.receipt.is_none() {
             // Retain the receipt before any further await: committed cache
             // state must remain available for later cleanup verification.
-            self.receipt = Some(
+            let receipt = if let Some(path) = checkpoint {
+                #[cfg(unix)]
+                {
+                    Box::pin(graph::commit_cached_managed_profile_graph_with_checkpoint(
+                        &self.plan, published, path,
+                    ))
+                    .await?
+                }
+                #[cfg(not(unix))]
+                {
+                    let _ = path;
+                    return Err(anyhow!("Managed graph checkpoints require Unix"));
+                }
+            } else {
                 Box::pin(graph::commit_cached_managed_profile_graph(
                     &self.plan, published,
                 ))
-                .await?,
-            );
+                .await?
+            };
+            self.receipt = Some(receipt);
+            self.checkpoint = checkpoint.map(Path::to_path_buf);
         }
         let receipt = self
             .receipt
@@ -92,6 +174,33 @@ impl Preparation {
         Ok(
             json!({"binding": receipt.candidate_binding(), "original_binding": receipt.original_binding(), "cache_changed": receipt.cache_changed()}),
         )
+    }
+
+    #[cfg(unix)]
+    pub(super) async fn save_checkpoint(
+        &self,
+        path: &Path,
+        published: Option<&[spike_core::runtime::profile_source_edit::PublishedProfileSource]>,
+    ) -> Result<Value> {
+        if let Some(files) = published {
+            Box::pin(graph::save_published_managed_graph_checkpoint(
+                path,
+                &self.plan,
+                files,
+                self.receipt.as_ref(),
+            ))
+            .await?;
+        } else {
+            ensure!(
+                self.receipt.is_none(),
+                "Committed graph requires published identities"
+            );
+            Box::pin(graph::save_prepared_managed_graph_checkpoint(
+                path, &self.plan,
+            ))
+            .await?;
+        }
+        Ok(json!({"saved": true}))
     }
 
     pub(super) async fn verify(&self, phase: ProfileSourceEditPhase<'_>) -> Result<Value> {
@@ -144,8 +253,22 @@ mod tests {
     }
 
     fn verify_requests(synchronized: bool) {
+        verify_checkpoint_requests(synchronized, false);
+    }
+
+    #[test]
+    fn managed_graph_checkpoint_requests_restore_synchronized_cache_handoff() {
+        verify_checkpoint_requests(true, true);
+    }
+
+    #[test]
+    fn managed_graph_checkpoint_requests_restore_independent_cache_handoff() {
+        verify_checkpoint_requests(false, true);
+    }
+
+    fn verify_checkpoint_requests(synchronized: bool, checkpointed: bool) {
         let directory = std::env::temp_dir().join(format!(
-            "spike-managed-graph-ffi-{}-{}",
+            "spike-managed-graph-ffi-{}-{}-{synchronized}-{checkpointed}",
             std::process::id(),
             std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
@@ -158,6 +281,10 @@ mod tests {
         let cache = fixture.0.join("cache");
         let target = directory.join("Copy.conf");
         std::fs::create_dir(&cache).unwrap();
+        let recovery = fixture.0.join("recovery");
+        std::fs::create_dir(&recovery).unwrap();
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&recovery, std::fs::Permissions::from_mode(0o700)).unwrap();
         let source = "#!MANAGED-CONFIG https://profiles.example.test/managed\n[General]\n#!include Child.conf #!MACOS-ONLY\n[Proxy]\n#!include Child.conf #!IOS-ONLY\n[Rule]\nFINAL,One\n";
         std::fs::write(&path, source).unwrap();
         std::fs::write(
@@ -176,9 +303,26 @@ mod tests {
             let mut stale = input.clone();
             stale["request"]["expected_binding"] = json!("stale");
             assert!(request(stale).is_err());
-            let plan = request(input).unwrap();
-            let id = plan["id"].as_u64().unwrap();
+            let mut plan = request(input).unwrap();
+            let mut id = plan["id"].as_u64().unwrap();
             fixture.1 = Some(id);
+            let prepared_path = recovery.join(format!("prepared-{round}.json"));
+            let published_path = recovery.join(format!("published-{round}.json"));
+            let commit_path = recovery.join(format!("commit-{round}.json"));
+            if checkpointed {
+                assert_eq!(request(json!({"command":"save_cached_managed_profile_graph_checkpoint", "id":id, "path":prepared_path})).unwrap(), json!({"saved":true}));
+                request(json!({"command":"release_cached_managed_profile_graph", "id":id}))
+                    .unwrap();
+                let restored = request(json!({"command":"restore_cached_managed_profile_graph_checkpoint", "path":prepared_path, "kind":"prepared"})).unwrap();
+                assert_ne!(restored["id"], plan["id"]);
+                assert_eq!(restored["document"], plan["document"]);
+                assert_eq!(restored["creations"], plan["creations"]);
+                assert_eq!(restored["checkpoint_phase"], "prepared");
+                assert!(!target.exists());
+                plan = restored;
+                id = plan["id"].as_u64().unwrap();
+                fixture.1 = Some(id);
+            }
             request(json!({"command":"verify_cached_managed_profile_graph", "id":id})).unwrap();
             assert!(
                 request(
@@ -207,9 +351,50 @@ mod tests {
                     .push(json!({"path":destination,"identity":[metadata.dev(),metadata.ino()]}));
             }
             request(json!({"command":"verify_cached_managed_profile_graph","id":id,"published":published})).unwrap();
-            let committed = request(json!({"command":"commit_cached_managed_profile_graph","id":id,"published":published})).unwrap();
+            if checkpointed {
+                request(json!({"command":"save_cached_managed_profile_graph_checkpoint", "id":id, "path":published_path, "published":published})).unwrap();
+                request(json!({"command":"release_cached_managed_profile_graph", "id":id}))
+                    .unwrap();
+                let restored = request(json!({"command":"restore_cached_managed_profile_graph_checkpoint", "path":published_path, "kind":"published"})).unwrap();
+                assert_eq!(restored["published"], json!(published));
+                assert_eq!(restored["checkpoint_phase"], "published");
+                id = restored["id"].as_u64().unwrap();
+                fixture.1 = Some(id);
+            }
+            let commit_input = |id| json!({"command":"commit_cached_managed_profile_graph","id":id,"published":published,"checkpoint": if checkpointed {json!(commit_path)} else {Value::Null}});
+            let committed = request(commit_input(id)).unwrap();
             assert_eq!(committed["cache_changed"], synchronized && round == 0);
-            assert_eq!(request(json!({"command":"commit_cached_managed_profile_graph","id":id,"published":published})).unwrap(), committed);
+            assert_eq!(request(commit_input(id)).unwrap(), committed);
+            if checkpointed {
+                assert!(request(json!({"command":"save_cached_managed_profile_graph_checkpoint","id":id,"path":recovery.join("invalid-prepared.json")})).is_err());
+                if synchronized && round == 0 {
+                    // Restore the fixture's original pointer state to exercise Pending import.
+                    let current = cache.join("remote-cache.json");
+                    let parked = cache.join("parked-remote-cache.json");
+                    std::fs::rename(&current, &parked).unwrap();
+                    let pending = request(json!({"command":"restore_cached_managed_profile_graph_checkpoint", "path":commit_path, "kind":"cache_commit"})).unwrap();
+                    assert_eq!(pending["checkpoint_phase"], "pending");
+                    assert_eq!(pending["published"], json!(published));
+                    let pending_id = pending["id"].as_u64().unwrap();
+                    let verified = request(json!({"command":"verify_cached_managed_profile_graph", "id":pending_id, "published":published})).unwrap();
+                    assert_eq!(verified, json!({"valid":true}));
+                    request(
+                        json!({"command":"release_cached_managed_profile_graph", "id":pending_id}),
+                    )
+                    .unwrap();
+                    std::fs::rename(&parked, &current).unwrap();
+                }
+                request(json!({"command":"release_cached_managed_profile_graph", "id":id}))
+                    .unwrap();
+                let restored = request(json!({"command":"restore_cached_managed_profile_graph_checkpoint", "path":commit_path, "kind":"cache_commit"})).unwrap();
+                assert_eq!(restored["checkpoint_phase"], "committed");
+                assert_eq!(restored["published"], json!(published));
+                id = restored["id"].as_u64().unwrap();
+                fixture.1 = Some(id);
+                assert_eq!(request(commit_input(id)).unwrap(), committed);
+                assert!(request(json!({"command":"restore_cached_managed_profile_graph_checkpoint", "path":commit_path, "kind":"prepared"})).is_err());
+                assert!(request(json!({"command":"commit_cached_managed_profile_graph", "id":id, "published":published, "checkpoint":published_path})).is_err());
+            }
             assert_eq!(request(json!({"command":"verify_cached_managed_profile_graph","id":id,"published":published})).unwrap()["binding"], committed["binding"]);
             assert!(
                 request(
