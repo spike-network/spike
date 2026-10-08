@@ -151,6 +151,13 @@ enum Request {
         new_name: String,
         expected_binding: Option<String>,
     },
+    PrepareCopiedNamedTunnelProxyGraph {
+        path: std::path::PathBuf,
+        proxy_path: std::path::PathBuf,
+        cache_dir: std::path::PathBuf,
+        installed_dir: Option<std::path::PathBuf>,
+        definition: spike_core::profile::ProxyDefinition,
+    },
     PrepareCachedNamedTunnelCopySave {
         id: u64,
         draft: Box<spike_core::runtime::named_tunnel_proxy_sources::BoundNamedTunnelProxyDraft>,
@@ -2569,6 +2576,15 @@ pub(super) fn request(source: &str) -> Result<Value> {
                 named_tunnel_copy::freeze(id, &sources, prepared)
             })
         },
+        Request::PrepareCopiedNamedTunnelProxyGraph { path, proxy_path, cache_dir, installed_dir, definition } =>
+            cached_editor_request(move || async move {
+                let draft = spike_core::runtime::profile_unlink_transaction::prepare_copied_named_tunnel_proxy_graph(
+                    &path, &proxy_path, &cache_dir, installed_dir.as_deref(), definition,
+                ).await?;
+                let mut result = json!({"definition":draft.definition,"sources":draft.sources});
+                result["graph"] = named_tunnel_copy::retain(draft.graph)?;
+                Ok(result)
+            }),
         Request::VerifyCachedNamedTunnelCopySave { id, published, restored, cache_handoff } => {
             ensure!(published.is_none() || restored.is_none(), "Copied tunnel save phase is ambiguous");
             let prepared = named_tunnel_copy::save(id)?;

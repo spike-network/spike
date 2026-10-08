@@ -1238,3 +1238,14 @@ that the active runtime adopted the candidate. Regressions cover remote cache
 generation changes, changed successor content rejection, and actual direct and
 nested WireGuard module publication/restoration. Native editor integration,
 active-runtime acceptance and fresh identity publication are pending.
+
+`prepare_copied_named_tunnel_proxy_graph` combines the existing new-node name
+allocator with the bound graph preparation for an independent node copy. It
+returns the allocated definition, complete cached node-source snapshot and
+retained graph through the private FFI, so the native client does not allocate
+names or infer the original tunnel reference. Case-insensitive reserved names,
+conditional includes and direct/nested WireGuard module graphs use the existing
+namespace and graph rules. Preparation and final-plan freezing do not write
+files, activate a runtime or copy login state. The editor still needs virtual
+source/module form projections and window lifecycle integration; this factory
+alone does not complete native copy editing or fresh identity authorization.

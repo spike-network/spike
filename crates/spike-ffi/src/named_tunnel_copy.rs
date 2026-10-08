@@ -140,12 +140,47 @@ mod tests {
         let child = fixture.0.join("Original.conf");
         let leaf = fixture.0.join("Leaf.conf");
         let cache = fixture.0.join("cache");
-        let original = "[Proxy]\nExample = tailscale,section-name=Original\n[Tailscale Original]\n#!include Original.conf #!MACOS-ONLY\n[Rule]\nFINAL,DIRECT\n";
+        let original = "[Proxy]\nExample = tailscale,section-name=Original\n[Tailscale Original]\n#!include Original.conf #!MACOS-ONLY\n[Tailscale tailscale]\nmtu = 1200\n[Rule]\nFINAL,DIRECT\n";
         let child_source = "[Tailscale Original]\n#!include Leaf.conf\n";
         std::fs::write(&root, original).unwrap();
         std::fs::write(&child, child_source).unwrap();
         std::fs::write(&leaf, "[Tailscale Original]\nmtu = 1280\n").unwrap();
         let request = |value: Value| super::super::request(&value.to_string());
+        let allocated = request(json!({"command":"prepare_copied_named_tunnel_proxy_graph",
+            "path":root,"proxy_path":root,"cache_dir":cache,
+            "definition":{"protocol":"tailscale","positional":[],"parameters":[["section-name","Original"]]}}))
+        .unwrap();
+        let allocated_id = allocated["graph"]["id"].as_u64().unwrap();
+        fixture.1 = Some(allocated_id);
+        assert_eq!(allocated["sources"]["sources"]["name"], "Tailscale 2");
+        assert_eq!(
+            allocated["definition"]["parameters"],
+            json!([["section-name", "Tailscale 2"]])
+        );
+        assert_eq!(allocated["graph"]["creations"].as_array().unwrap().len(), 2);
+        assert_eq!(
+            allocated["graph"]["namespace_binding"],
+            allocated["sources"]["namespace_binding"]
+        );
+        for document in allocated["graph"]["creations"].as_array().unwrap() {
+            assert!(!Path::new(document["path"].as_str().unwrap()).exists());
+        }
+        assert_eq!(std::fs::read_to_string(&root).unwrap(), original);
+        let entry = spike_core::profile::proxy_profile_entries(original)
+            .unwrap()
+            .remove(0);
+        let allocated_plan = request(json!({"command":"prepare_cached_named_tunnel_copy_save",
+            "id":allocated_id,"draft":{"profile_path":root,"proxy_path":root,
+            "expected_binding":allocated["sources"]["sources"]["binding"],
+            "mutation":{"kind":"duplicate","line":entry.line,"expected_raw_line":entry.raw_line,
+                "name":"Allocated Copy","definition":allocated["definition"]},"tunnel_sources":[]}}))
+        .unwrap();
+        assert_eq!(allocated_plan["name"], "Tailscale 2");
+        assert_eq!(allocated_plan["creations"], allocated["graph"]["creations"]);
+        request(json!({"command":"verify_cached_named_tunnel_copy_save","id":allocated_id}))
+            .unwrap();
+        release(allocated_id).unwrap();
+        fixture.1 = None;
         let definition = json!({"protocol":"tailscale","positional":[],"parameters":[["section-name","Independent"]]});
         let snapshot = request(json!({"command":"cached_named_tunnel_proxy_sources",
             "path":root,"proxy_path":root,"cache_dir":cache,"definition":definition}))
@@ -160,9 +195,6 @@ mod tests {
         assert!(
             request(json!({"command":"verify_cached_named_tunnel_copy_save","id":id})).is_err()
         );
-        let entry = spike_core::profile::proxy_profile_entries(original)
-            .unwrap()
-            .remove(0);
         let mut draft = json!({"profile_path":root,"proxy_path":root,
             "expected_binding":"stale", "mutation":{"kind":"duplicate",
                 "line":entry.line,"expected_raw_line":entry.raw_line,"name":"Copy","definition":definition},

@@ -50,6 +50,68 @@ pub use graph_copy::{
 mod named_tunnel_copy_save;
 pub use named_tunnel_copy_save::PreparedNamedTunnelCopySave;
 
+#[doc(hidden)]
+pub struct CopiedNamedTunnelProxyGraphDraft {
+    pub definition: profile::ProxyDefinition,
+    pub sources: preview::CachedNamedTunnelProxySources,
+    pub graph: CachedNamedTunnelCopyGraphSources,
+}
+
+/// Allocate a copy reference using the existing node namespace rules, then
+/// bind its complete original graph. Nothing is written or activated.
+pub async fn prepare_copied_named_tunnel_proxy_graph(
+    path: &Path,
+    proxy_path: &Path,
+    cache_dir: &Path,
+    installed_dir: Option<&Path>,
+    mut definition: profile::ProxyDefinition,
+) -> Result<CopiedNamedTunnelProxyGraphDraft> {
+    let original_name = profile::proxy_editor_presentation(&definition)
+        .and_then(|presentation| presentation.effective_section_name)
+        .ok_or_else(|| anyhow!("Node has no effective named tunnel reference"))?;
+    definition
+        .parameters
+        .retain(|(key, _)| !key.eq_ignore_ascii_case("section-name"));
+    let allocated = preview::prepare_new_named_tunnel_proxy(
+        path,
+        proxy_path,
+        cache_dir,
+        installed_dir,
+        definition,
+    )
+    .await?;
+    let sources = if let Some(cached) = allocated.cached_sources {
+        cached
+    } else {
+        preview::read_cached_named_tunnel_proxy_sources(
+            path,
+            proxy_path,
+            cache_dir,
+            installed_dir,
+            &allocated.definition,
+            None,
+        )
+        .await?
+    };
+    let graph = prepare_cached_named_tunnel_copy_graph_sources(
+        path,
+        cache_dir,
+        installed_dir,
+        &LinkedProfileSection {
+            name: sources.sources.section.clone(),
+            arg: Some(original_name),
+        },
+        &sources.sources.name,
+        Some(&sources.namespace_binding),
+    )
+    .await?;
+    Ok(CopiedNamedTunnelProxyGraphDraft {
+        definition: allocated.definition,
+        sources,
+        graph,
+    })
+}
+
 #[path = "profile_managed_graph_copy.rs"]
 mod managed_graph_copy;
 pub use managed_graph_copy::{
@@ -3819,6 +3881,50 @@ mod tests {
             assert!(copied_module.source.contains("mtu = 1300"));
             assert!(copied_module.source.contains("#!MACOS-ONLY"));
             let entry = profile::proxy_profile_entries(source).unwrap().remove(0);
+            let allocated = prepare_copied_named_tunnel_proxy_graph(
+                &fixture.path,
+                &fixture.path,
+                &fixture.cache,
+                None,
+                entry.definition.clone().unwrap(),
+            )
+            .await
+            .unwrap();
+            assert_eq!(allocated.sources.sources.name, "WireGuard");
+            assert_eq!(
+                allocated.graph.namespace_binding(),
+                allocated.sources.namespace_binding
+            );
+            let allocated_plan = allocated
+                .graph
+                .validate_node_draft(BoundNamedTunnelProxyDraft {
+                    profile_path: fixture.path.clone(),
+                    proxy_path: fixture.path.clone(),
+                    installed_dir: None,
+                    expected_binding: allocated.sources.sources.binding,
+                    mutation: ProxyDraftMutation::Duplicate {
+                        line: entry.line,
+                        expected_raw_line: entry.raw_line.clone(),
+                        name: "Allocated Copy".into(),
+                        definition: allocated.definition,
+                    },
+                    tunnel_sources: vec![],
+                    acknowledge_shared_references: false,
+                })
+                .await
+                .unwrap();
+            assert_eq!(allocated_plan.edit.name, "WireGuard");
+            assert_eq!(
+                allocated_plan.new_documents.len(),
+                if nested { 4 } else { 2 }
+            );
+            assert!(
+                allocated_plan
+                    .new_documents
+                    .iter()
+                    .all(|document| !document.path.exists())
+            );
+            assert_eq!(std::fs::read_to_string(&fixture.path).unwrap(), source);
             let draft = || BoundNamedTunnelProxyDraft {
                 profile_path: fixture.path.clone(),
                 proxy_path: fixture.path.clone(),
