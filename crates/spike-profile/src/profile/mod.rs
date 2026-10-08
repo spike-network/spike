@@ -126,7 +126,7 @@ pub use linked_editor::{
 #[doc(hidden)]
 pub use linked_graph::{
     LinkedSectionGraphPlan, LinkedSectionGraphReference, PlannedLinkedSectionDocument,
-    plan_linked_section_graph,
+    merge_linked_section_graphs, plan_linked_section_graph,
 };
 pub use linked_materialization::materialize_linked_profile_section;
 pub use managed::ManagedConfig;

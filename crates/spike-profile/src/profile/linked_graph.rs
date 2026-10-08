@@ -26,6 +26,62 @@ pub struct LinkedSectionGraphPlan {
     pub new_documents: Vec<PlannedLinkedSectionDocument>,
 }
 
+/// Combine section-scoped retargeting without changing physical row order.
+/// Each input must be prepared from the same original root document.
+#[doc(hidden)]
+pub fn merge_linked_section_graphs(
+    plans: Vec<LinkedSectionGraphPlan>,
+) -> Result<LinkedSectionGraphPlan, String> {
+    if plans.is_empty() || plans.len() > 128 {
+        return Err("Section graph composition requires bounded plans".into());
+    }
+    let root = &plans[0].root;
+    let path = root.path.clone();
+    let original = root.original.clone();
+    let rows: Vec<_> = original.split_inclusive('\n').collect();
+    let mut combined: Vec<_> = rows.iter().map(|row| row.to_string()).collect();
+    let mut new_documents = Vec::new();
+    let mut paths = BTreeSet::new();
+    for plan in plans {
+        if plan.root.path != path || plan.root.original != original {
+            return Err("Section graph composition requires the same original root".into());
+        }
+        let candidate: Vec<_> = plan.root.source.split_inclusive('\n').collect();
+        if candidate.len() != rows.len() {
+            return Err("Section graph composition must preserve physical rows".into());
+        }
+        for ((current, original), candidate) in combined.iter_mut().zip(&rows).zip(candidate) {
+            if candidate != *original {
+                if current.as_str() != *original && current.as_str() != candidate {
+                    return Err("Section graph root edits conflict".into());
+                }
+                *current = candidate.into();
+            }
+        }
+        for document in plan.new_documents {
+            if !paths.insert(document.path.clone()) {
+                return Err("Section graph copy paths conflict".into());
+            }
+            new_documents.push(document);
+        }
+    }
+    let source = combined.concat();
+    let bytes = new_documents.iter().fold(source.len(), |size, document| {
+        size.saturating_add(document.source.len())
+    });
+    if source.len() > 8 * 1024 * 1024 || bytes > 32 * 1024 * 1024 {
+        return Err("Combined section graph exceeds the size limit".into());
+    }
+    Ok(LinkedSectionGraphPlan {
+        root: PolicyFileEdit {
+            path,
+            original,
+            source,
+        },
+        new_documents,
+    })
+}
+
 /// Copy only the selected section's reachable physical graph. References must
 /// already be resolved by the caller using the original local/remote namespace.
 /// All destinations are in the root folder; existing-file checks, resource-path
@@ -300,6 +356,72 @@ mod tests {
             line,
             expected_paths: paths.iter().map(|path| (*path).into()).collect(),
             targets: targets.to_vec(),
+        }
+    }
+
+    #[test]
+    fn graph_composition_keeps_conditions_and_separates_shared_section_copies() {
+        let root = PathBuf::from("/profiles/Root.conf");
+        let child = PathBuf::from("/profiles/Child.dconf");
+        let original = "# root\r\n[General]\r\nloglevel = info\r\n[Proxy]\r\n#!include Child.dconf #!MACOS-ONLY\r\n[Rule]\r\n#!include Child.dconf //!REQUIREMENT CORE_VERSION<0\r\n";
+        let documents = [
+            document(&root, original),
+            document(
+                &child,
+                "[Proxy]\r\nLeaf = direct\r\n[Rule]\r\nFINAL,Leaf\r\n",
+            ),
+        ];
+        let references = [
+            edge(&root, 5, &["Child.dconf"], std::slice::from_ref(&child)),
+            edge(&root, 7, &["Child.dconf"], std::slice::from_ref(&child)),
+        ];
+        for conflict in [false, true] {
+            let proxy_path = PathBuf::from("/profiles/Proxy.dconf");
+            let rule_path = if conflict {
+                proxy_path.clone()
+            } else {
+                PathBuf::from("/profiles/Rule.dconf")
+            };
+            let proxy = plan_linked_section_graph(
+                &root,
+                &target(),
+                &documents,
+                &references,
+                &BTreeMap::from([(child.clone(), proxy_path)]),
+            )
+            .unwrap();
+            let rule = plan_linked_section_graph(
+                &root,
+                &LinkedProfileSection {
+                    name: "Rule".into(),
+                    arg: None,
+                },
+                &documents,
+                &references,
+                &BTreeMap::from([(child.clone(), rule_path)]),
+            )
+            .unwrap();
+            let merged = merge_linked_section_graphs(vec![proxy, rule]);
+            if conflict {
+                assert!(merged.is_err());
+            } else {
+                let merged = merged.unwrap();
+                assert_eq!(merged.root.original, original);
+                assert_eq!(
+                    merged.root.source,
+                    original.replacen("Child.dconf", "Proxy.dconf", 1).replacen(
+                        "Child.dconf",
+                        "Rule.dconf",
+                        1
+                    )
+                );
+                assert_eq!(merged.new_documents.len(), 2);
+                assert_eq!(
+                    merged.new_documents[0].source,
+                    "[Proxy]\r\nLeaf = direct\r\n"
+                );
+                assert_eq!(merged.new_documents[1].source, "[Rule]\r\nFINAL,Leaf\r\n");
+            }
         }
     }
 

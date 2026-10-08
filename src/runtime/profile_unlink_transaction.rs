@@ -132,7 +132,34 @@ pub async fn prepare_cached_profile_section_graph(
     section: &LinkedProfileSection,
     expected_binding: Option<&str>,
 ) -> Result<CachedProfileSectionGraphPreparation> {
-    preview::validate_editor_section(&section.name, section.arg.as_deref())?;
+    prepare_cached_profile_sections_graph(
+        path,
+        cache_dir,
+        installed_dir,
+        std::slice::from_ref(section),
+        expected_binding,
+    )
+    .await
+}
+
+/// Prepare a joint source graph for multiple independent sections, without
+/// writing the original or any generated dependency documents.
+pub async fn prepare_cached_profile_sections_graph(
+    path: &Path,
+    cache_dir: &Path,
+    installed_dir: Option<&Path>,
+    sections: &[LinkedProfileSection],
+    expected_binding: Option<&str>,
+) -> Result<CachedProfileSectionGraphPreparation> {
+    ensure!(
+        !sections.is_empty()
+            && sections.len() <= 128
+            && sections.iter().collect::<BTreeSet<_>>().len() == sections.len(),
+        "Section graph requires unique bounded sections"
+    );
+    for section in sections {
+        preview::validate_editor_section(&section.name, section.arg.as_deref())?;
+    }
     ensure!(
         path.is_absolute(),
         "Section graph requires an absolute configuration path"
@@ -161,60 +188,71 @@ pub async fn prepare_cached_profile_section_graph(
             .any(|meta| meta.key == "MANAGED-CONFIG"),
         "Convert the managed configuration before unlinking a section"
     );
-    ensure!(
-        physical
-            .sections
-            .iter()
-            .filter(|block| block.name == section.name && block.arg == section.arg)
-            .flat_map(|block| &block.entries)
-            .any(|entry| matches!(entry, profile::Entry::Include { .. })),
-        "The selected section is no longer synchronized"
-    );
+    for section in sections {
+        ensure!(
+            physical
+                .sections
+                .iter()
+                .filter(|block| block.name == section.name && block.arg == section.arg)
+                .flat_map(|block| &block.entries)
+                .any(|entry| matches!(entry, profile::Entry::Include { .. })),
+            "The selected section is no longer synchronized"
+        );
+    }
     let folder = cached
         .root
         .parent()
         .ok_or_else(|| anyhow!("Configuration folder is unavailable"))?;
     let id = format!("{:032x}", rand::random::<u128>());
-    let destinations = sources
-        .iter()
-        .filter(|document| document.path != cached.root)
-        .enumerate()
-        .map(|(index, document)| {
-            (
-                document.path.clone(),
-                folder.join(format!("spike-section-{id}-{index}.dconf")),
-            )
-        })
-        .collect();
-    let mut graph = super::profile_unlink::plan_unlinked_section_graph(
-        &cached.root,
-        &sources,
-        section,
-        &destinations,
-    )?;
-    for document in &mut graph.new_documents {
-        let source = sources
+    let mut composed = None;
+    for (section_index, section) in sections.iter().enumerate() {
+        let destinations = sources
             .iter()
-            .find(|source| source.path == document.origin)
-            .ok_or_else(|| anyhow!("Section graph resource origin is unavailable"))?;
-        let physical = profile::parse_str(
-            &source.original,
-            &ParseOptions {
-                expand_includes: false,
-                keep_comments: true,
-                ..Default::default()
-            },
-        )
-        .map_err(|_| anyhow!("Section graph resource origin is invalid"))?;
-        document.source = super::profile_unlink::relocate_section_resources(
-            &original,
-            &physical,
-            section,
+            .filter(|document| document.path != cached.root)
+            .enumerate()
+            .map(|(index, document)| {
+                (
+                    document.path.clone(),
+                    folder.join(format!("spike-section-{id}-{section_index}-{index}.dconf")),
+                )
+            })
+            .collect();
+        let mut graph = super::profile_unlink::plan_unlinked_section_graph(
             &cached.root,
-            &document.source,
-            Some(&document.origin),
+            &sources,
+            section,
+            &destinations,
         )?;
+        for document in &mut graph.new_documents {
+            let source = sources
+                .iter()
+                .find(|source| source.path == document.origin)
+                .ok_or_else(|| anyhow!("Section graph resource origin is unavailable"))?;
+            let physical = profile::parse_str(
+                &source.original,
+                &ParseOptions {
+                    expand_includes: false,
+                    keep_comments: true,
+                    ..Default::default()
+                },
+            )
+            .map_err(|_| anyhow!("Section graph resource origin is invalid"))?;
+            document.source = super::profile_unlink::relocate_section_resources(
+                &original,
+                &physical,
+                section,
+                &cached.root,
+                &document.source,
+                Some(&document.origin),
+            )?;
+        }
+        composed = Some(match composed {
+            Some(previous) => profile::merge_linked_section_graphs(vec![previous, graph])
+                .map_err(anyhow::Error::msg)?,
+            None => graph,
+        });
     }
+    let graph = composed.ok_or_else(|| anyhow!("Section graph selection is empty"))?;
     ensure!(
         graph
             .new_documents
@@ -1912,6 +1950,138 @@ mod tests {
         fn drop(&mut self) {
             let _ = std::fs::remove_dir_all(&self.root);
         }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn section_graph_composition_validates_shared_sources_resources_and_publication() {
+        let fixture = Fixture::new();
+        let sub = fixture.root.join("sub");
+        std::fs::create_dir(&sub).unwrap();
+        let shared = sub.join("Shared.dconf");
+        let leaf = sub.join("Leaf.dconf");
+        let resource = sub.join("routes.rules");
+        let source = "[General]\r\n#!include sub/Shared.dconf #!MACOS-ONLY\r\n[Proxy]\r\n#!include sub/Shared.dconf\r\n[Rule]\r\n#!include sub/Shared.dconf //!REQUIREMENT CORE_VERSION<0\r\n";
+        let shared_source = "[General]\r\nloglevel = info\r\n[Proxy]\r\nOne = direct\r\n[Rule]\r\n#!include Leaf.dconf #!IOS-ONLY\r\n";
+        let leaf_source = "[Rule]\r\nRULE-SET,routes.rules,DIRECT\r\nFINAL,One\r\n";
+        std::fs::write(&fixture.path, source).unwrap();
+        std::fs::write(&shared, shared_source).unwrap();
+        std::fs::write(&leaf, leaf_source).unwrap();
+        std::fs::write(&resource, "DOMAIN,route.example.test\n").unwrap();
+        let sections = [
+            LinkedProfileSection {
+                name: "General".into(),
+                arg: None,
+            },
+            LinkedProfileSection {
+                name: "Rule".into(),
+                arg: None,
+            },
+        ];
+        let prepared = prepare_cached_profile_sections_graph(
+            &fixture.path,
+            &fixture.cache,
+            None,
+            &sections,
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(prepared.graph.new_documents.len(), 3);
+        assert!(
+            prepared
+                .graph
+                .root
+                .source
+                .contains("[Proxy]\r\n#!include sub/Shared.dconf\r\n")
+        );
+        assert!(prepared.graph.root.source.contains("#!MACOS-ONLY\r\n"));
+        assert!(
+            prepared
+                .graph
+                .root
+                .source
+                .contains("//!REQUIREMENT CORE_VERSION<0\r\n")
+        );
+        assert!(
+            prepared
+                .graph
+                .new_documents
+                .iter()
+                .any(|document| document.source.contains("RULE-SET,sub/routes.rules,DIRECT"))
+        );
+        assert!(
+            prepared
+                .graph
+                .new_documents
+                .iter()
+                .any(|document| document.source.contains("#!IOS-ONLY\r\n"))
+        );
+        assert!(
+            prepared
+                .graph
+                .new_documents
+                .iter()
+                .all(|document| !document.path.exists())
+        );
+        verify_cached_profile_section_graph(&prepared)
+            .await
+            .unwrap();
+        assert_eq!(std::fs::read_to_string(&fixture.path).unwrap(), source);
+        assert_eq!(std::fs::read_to_string(&shared).unwrap(), shared_source);
+        assert_eq!(std::fs::read_to_string(&leaf).unwrap(), leaf_source);
+        assert!(
+            prepare_cached_profile_sections_graph(&fixture.path, &fixture.cache, None, &[], None)
+                .await
+                .is_err()
+        );
+        assert!(
+            prepare_cached_profile_sections_graph(
+                &fixture.path,
+                &fixture.cache,
+                None,
+                &[sections[0].clone(), sections[0].clone()],
+                None
+            )
+            .await
+            .is_err()
+        );
+        let receipts = publish_section_graph(&fixture, &prepared);
+        verify_section_graph_publication(&prepared, &receipts)
+            .await
+            .unwrap();
+        std::fs::write(&resource, "DOMAIN,changed.example.test\n").unwrap();
+        assert!(
+            verify_section_graph_publication(&prepared, &receipts)
+                .await
+                .is_err()
+        );
+        std::fs::write(&resource, "DOMAIN,route.example.test\n").unwrap();
+        let restored = fixture.root.join("GraphRestoration.conf");
+        std::fs::write(&restored, source).unwrap();
+        std::fs::rename(restored, &fixture.path).unwrap();
+        let restored = [super::super::profile_source_edit::PublishedProfileSource {
+            path: fixture.path.clone(),
+            identity: super::super::profile_file_management::file_identity(
+                &std::fs::metadata(&fixture.path).unwrap(),
+            )
+            .unwrap(),
+        }];
+        assert!(
+            verify_section_graph_restoration(&prepared, &restored)
+                .await
+                .is_err()
+        );
+        for document in &prepared.graph.new_documents {
+            std::fs::remove_file(&document.path).unwrap();
+        }
+        assert_eq!(
+            verify_section_graph_restoration(&prepared, &restored)
+                .await
+                .unwrap()["valid"],
+            true
+        );
+        assert_eq!(std::fs::read_to_string(&fixture.path).unwrap(), source);
     }
 
     #[cfg(unix)]
