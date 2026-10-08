@@ -118,8 +118,15 @@ fn plan_named_tunnel_copy_graph_at(
     {
         return Err("Detached module destination conflicts with the graph".into());
     }
-    let mut plan =
-        plan_linked_section_graph_at(root, target, documents, references, destinations, folder)?;
+    let mut plan = plan_linked_section_graph_at(
+        root,
+        target,
+        documents,
+        references,
+        destinations,
+        folder,
+        false,
+    )?;
     let options = ParseOptions {
         expand_includes: false,
         ..Default::default()
@@ -240,7 +247,15 @@ pub fn plan_linked_section_graph(
     destinations: &BTreeMap<PathBuf, PathBuf>,
 ) -> Result<LinkedSectionGraphPlan, String> {
     let folder = root.parent().ok_or("Section graph folder is unavailable")?;
-    plan_linked_section_graph_at(root, target, documents, references, destinations, folder)
+    plan_linked_section_graph_at(
+        root,
+        target,
+        documents,
+        references,
+        destinations,
+        folder,
+        true,
+    )
 }
 
 fn plan_linked_section_graph_at(
@@ -250,6 +265,7 @@ fn plan_linked_section_graph_at(
     references: &[LinkedSectionGraphReference],
     destinations: &BTreeMap<PathBuf, PathBuf>,
     folder: &Path,
+    require_root_include: bool,
 ) -> Result<LinkedSectionGraphPlan, String> {
     if !root.is_absolute() || documents.len() > 128 {
         return Err("Section graph requires an absolute root and bounded sources".into());
@@ -278,6 +294,7 @@ fn plan_linked_section_graph_at(
     }
     let mut graph = Graph {
         root,
+        require_root_include,
         folder,
         target,
         sources,
@@ -318,6 +335,7 @@ fn plan_linked_section_graph_at(
 
 struct Graph<'a> {
     root: &'a Path,
+    require_root_include: bool,
     folder: &'a Path,
     target: &'a LinkedProfileSection,
     sources: BTreeMap<PathBuf, &'a String>,
@@ -362,6 +380,7 @@ impl Graph<'_> {
             .filter(|(_, block)| block.name == self.target.name && block.arg == self.target.arg)
             .collect();
         if origin == self.root
+            && self.require_root_include
             && !selected.iter().any(|(_, block)| {
                 block
                     .entries
@@ -515,6 +534,55 @@ mod tests {
             line,
             expected_paths: paths.iter().map(|path| (*path).into()).collect(),
             targets: targets.to_vec(),
+        }
+    }
+
+    #[test]
+    fn named_tunnel_inline_copy_does_not_relax_unlink_admission() {
+        let root = std::env::temp_dir().join("spike-inline-copy.conf");
+        for section in ["WireGuard", "Tailscale"] {
+            let source = format!(
+                "# retained\r\n[{section} Original] # declaration\r\nmtu = 1280 #!IOS-ONLY\r\n[General]\r\nloglevel = info"
+            );
+            let documents = [document(&root, &source)];
+            let target = LinkedProfileSection {
+                name: section.into(),
+                arg: Some("Original".into()),
+            };
+            let plan = plan_named_tunnel_copy_graph(
+                &root,
+                &target,
+                "Independent",
+                &documents,
+                &[],
+                &BTreeMap::new(),
+            )
+            .unwrap();
+            assert_eq!(plan.root.original, source);
+            assert!(plan.root.source.starts_with(&source));
+            assert!(plan.root.source.contains(&format!(
+                "[{section} Independent] # declaration\r\nmtu = 1280 #!IOS-ONLY\r\n"
+            )));
+            assert!(plan.new_documents.is_empty());
+            assert!(
+                plan_linked_section_graph(&root, &target, &documents, &[], &BTreeMap::new())
+                    .is_err()
+            );
+            let duplicate = [document(
+                &root,
+                &format!("{source}\n[{section} Independent]\n"),
+            )];
+            assert!(
+                plan_named_tunnel_copy_graph(
+                    &root,
+                    &target,
+                    "Independent",
+                    &duplicate,
+                    &[],
+                    &BTreeMap::new()
+                )
+                .is_err()
+            );
         }
     }
 

@@ -3929,14 +3929,18 @@ mod tests {
     async fn named_tunnel_copy_graph_preserves_module_layers() {
         use super::super::named_tunnel_proxy_editor::{NamedTunnelSourceDraft, ProxyDraftMutation};
         use super::super::named_tunnel_proxy_sources::BoundNamedTunnelProxyDraft;
-        for nested in [false, true] {
+        for (inline, nested) in [(false, false), (false, true), (true, false), (true, true)] {
             let fixture = Fixture::new();
             let module_folder = fixture.root.join("Modules");
             std::fs::create_dir(&module_folder).unwrap();
             let module = module_folder.join("Overrides.sgmodule");
             let child = module_folder.join("child.conf");
             let leaf = module_folder.join("leaf.conf");
-            let source = "[Proxy]\nExample = wireguard,section-name=Original\n[WireGuard Original]\n#!include Original.conf\n[Module]\nOverrides = Modules/Overrides.sgmodule,mtu=1300\n[Rule]\nFINAL,DIRECT\n";
+            let source = if inline {
+                "[Proxy]\nExample = wireguard,section-name=Original\n[WireGuard Original]\nmtu = 1280\ndns-server = 192.0.2.1\n[Module]\nOverrides = Modules/Overrides.sgmodule,mtu=1300\n[Rule]\nFINAL,DIRECT\n"
+            } else {
+                "[Proxy]\nExample = wireguard,section-name=Original\n[WireGuard Original]\n#!include Original.conf\n[Module]\nOverrides = Modules/Overrides.sgmodule,mtu=1300\n[Rule]\nFINAL,DIRECT\n"
+            };
             let upstream = "[WireGuard Original]\nmtu = 1280\ndns-server = 192.0.2.1\n";
             let module_source = if nested {
                 "#!arguments=mtu=1290\n[WireGuard Original]\nmtu = %mtu% #!MACOS-ONLY\n#!include child.conf #!IOS-ONLY\n"
@@ -3980,7 +3984,7 @@ mod tests {
             let prepared = std::sync::Arc::new(prepared);
             assert_eq!(
                 prepared.graph.new_documents.len(),
-                if nested { 4 } else { 2 }
+                (if nested { 4 } else { 2 }) - usize::from(inline)
             );
             let copied_module = prepared
                 .graph
@@ -4017,7 +4021,10 @@ mod tests {
             .unwrap();
             assert_eq!(allocated.sources.sources.name, "WireGuard");
             let editor_sources = allocated.graph.editor_sources().unwrap();
-            assert_eq!(editor_sources.len(), if nested { 5 } else { 3 });
+            assert_eq!(
+                editor_sources.len(),
+                (if nested { 5 } else { 3 }) - usize::from(inline)
+            );
             assert_eq!(
                 editor_sources.iter().filter(|source| source.module).count(),
                 if nested { 3 } else { 1 }
@@ -4050,7 +4057,7 @@ mod tests {
             assert_eq!(allocated_plan.edit.name, "WireGuard");
             assert_eq!(
                 allocated_plan.new_documents.len(),
-                if nested { 4 } else { 2 }
+                (if nested { 4 } else { 2 }) - usize::from(inline)
             );
             assert!(
                 allocated_plan
@@ -4200,14 +4207,16 @@ mod tests {
                 .graph
                 .new_documents
                 .iter()
-                .find(|document| document.origin == fixture.upstream)
-                .unwrap();
-            assert!(
-                prepared
-                    .plan_node_draft(declaration_draft(baseline, "mtu", "%APPEND% 1400"))
-                    .await
-                    .is_err()
-            );
+                .find(|document| document.origin == fixture.upstream);
+            assert_eq!(baseline.is_none(), inline);
+            if let Some(baseline) = baseline {
+                assert!(
+                    prepared
+                        .plan_node_draft(declaration_draft(baseline, "mtu", "%APPEND% 1400"))
+                        .await
+                        .is_err()
+                );
+            }
             if nested {
                 let copied_leaf = prepared
                     .graph

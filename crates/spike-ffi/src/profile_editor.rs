@@ -3770,8 +3770,18 @@ mod tests {
             .unwrap();
         let input = json!({"command":"prepare_named_tunnel_proxy_copy",
             "path":path,"proxy_path":path,"cache_dir":cache,"definition":definition});
-        // The graph planner currently requires a detached base declaration.
-        assert!(super::request(&input.to_string()).is_err());
+        let inline_base = super::request(&input.to_string()).unwrap();
+        assert_eq!(inline_base["kind"], "graph");
+        assert_eq!(
+            inline_base["graph"]["creations"].as_array().unwrap().len(),
+            2
+        );
+        super::request(
+            &json!({"command":"release_cached_named_tunnel_copy","id":inline_base["graph"]["id"]})
+                .to_string(),
+        )
+        .unwrap();
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), source);
         let base = fixture.0.join("Base.dconf");
         std::fs::write(&base, "[WireGuard shared]\nmtu = 1280\n").unwrap();
         let source = "[WireGuard shared]\n#!include Base.dconf\n[Module]\nOverlay = Example.sgmodule\n[Proxy]\nOriginal = wireguard, section-name=shared\n";

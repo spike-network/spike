@@ -1273,7 +1273,10 @@ or `graph` draft from Core source structure, without interpreting error text.
 Ordinary materializable declarations retain the inline path. Conditional tunnel
 include scopes and WireGuard module includes use the retained graph path; the
 namespace binding is checked again after preparation. Selection performs no
-writes, activation or identity copying. A module include over an inline base
-currently fails visibly because the graph planner requires a detached base;
-it is not flattened as a fallback. Native menu selection, joint graph Keystore
+writes, activation or identity copying. Named tunnel graph copying also accepts
+an inline base declaration, retaining its raw bytes and copying the independent
+module include tree. Ordinary section unlinking still requires an include;
+the copy path does not relax that admission. Inline/detached bases with
+direct/nested modules have candidate, isolated field edit, physical publication,
+restoration and draft-rebind regressions. Native menu selection, joint graph Keystore
 and fresh authorization integration remain pending.
