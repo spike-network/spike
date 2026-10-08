@@ -572,6 +572,8 @@ Core 的 `prepare_cached_profile_section_graph` 从现有缓存绑定取得原�
 
 隐藏 Rust `verify_cached_managed_profile_graph_existing_cache` 为已有上游缓存或全独立副本检查完整创建身份，并实际从当前缓存加载原配置及新配置。同步段使用已有上游的真实内容，不以准备时的种子替代；全独立副本额外核对准备时的配置和条件摘要。返回两份配置的 binding，`cache_changed=false`，不写缓存、不激活 runtime、不删除文件；缺失或无效上游、文件集合及正文变化明确失败。提交后的失败恢复、FFI / Mac 保存及崩溃恢复仍待接入，不将这些底层检查计作完整 GUI 保存或运行时验收。
 
+隐藏 Rust `verify_cached_managed_profile_graph_cache_handoff` 使用缓存交接返回的 binding 验证正式缓存：Published 要求新根及全部独立子文件仍具有发布身份和预期正文，并验证新配置的实际 binding；Restored 要求新文件全部不存在。两阶段均核对保留原件的身份、原依赖、原配置实际 binding 和配置 / 条件摘要，最终确认缓存代未切换。它不执行文件清理、不回退缓存指针、不激活或验证 runtime。恢复后可以保留已提交的种子缓存，因为保留原件仍使用自己的来源；取消与失败恢复协调器、FFI / Mac 保存及崩溃恢复尚未接入。
+
 托管来源图准备同样绑定同目录的新 `.conf` 目标，在新根路径解析候选而不替换原根。隐藏 Rust `verify_cached_managed_profile_graph_phase` 复用独立副本的完整创建身份检查：Original / Restored 要求新根及独立子文件全部不存在，Published 要求完整且唯一的身份集合、普通文件及预期正文；恢复不替换原根，不接受原根恢复身份。各阶段继续复核原来源、缓存代以及私有本地 / 虚拟远程种子候选。同内容的外部 inode 替换和恢复残留文件均拒绝，检查不删除文件。回归覆盖全独立、部分同步及全部 include 同步的图。此入口只验证文件与私有候选，不发布种子缓存，也不验证实际落盘配置的缓存 / runtime 绑定；缓存交接、FFI / Mac 保存、多文件事务及崩溃恢复仍未完成。
 
 隐藏 Rust 接口 `prepare_cached_linked_graph_copy` 进一步接受同步段选择：仅为未选择且含 include 的段生成独立 `.dconf`，选择段复用关联副本的原件引用重写；候选在新根路径联合展开并复核条件图、声明及规则资源。非空同步选择沿用普通关联副本的有效原件要求，不把重写后的物理行号当成已有错误定位；来源文本层 `linked_profile_graph_copy` 仅供已绑定来源图的调用方使用，普通 `linked_profile_copy` 仍拒绝未物化的独立 include。完整创建身份与原依赖守护、发布和恢复检查继续共用独立副本入口。此流程要求至少一个独立 include 段，全部同步或无独立 include 时仍用普通关联复制；不写文件，不求值条件。静态 FFI 的 `prepare_cached_profile_graph_copy` 已接受可选 `sections` 同步选择，省略或空数组保留全独立行为，私有句柄及 verify / release 格式不变。JSON 请求回归验证上游更新只影响同步 Proxy 而独立 General 不变，发布期间依赖变化拒绝、清理恢复及原件不变。Mac 已将同步选择传给 Core 并接入既有来源图创建事务；独立 General 的实际文件编辑、同步 Proxy 跟随原件、取消清理和依赖变化拒绝已有回归，不改变原件、启动配置或激活 runtime。托管条件转换、缓存交接、崩溃恢复和完整 GUI 验收继续待补。

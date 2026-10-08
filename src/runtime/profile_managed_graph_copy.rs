@@ -418,19 +418,8 @@ impl PreparedManagedProfileGraphSeed<'_> {
     pub fn verify(&self) -> Result<()> {
         self.generation.verify_source()?;
         let origin = &self.plan.seed;
-        ensure!(
-            origin.requested_path.canonicalize()? == origin.root_fingerprint.path
-                && super::super::profile_file_management::fingerprint(
-                    &origin.root_fingerprint.path,
-                    None
-                )? == origin.root_fingerprint,
-            "Managed graph original changed"
-        );
+        verify_original_sources(self.plan)?;
         let dependencies = &origin.preview.dependencies;
-        ensure!(
-            dependency_fingerprints(&dependencies.keys().cloned().collect())? == *dependencies,
-            "Managed graph dependencies changed"
-        );
         for (path, expected) in dependencies {
             if let Ok(relative) = path.strip_prefix(&origin.cache_generation) {
                 let copied = self.generation.directory().join(relative);
@@ -568,6 +557,80 @@ pub async fn verify_cached_managed_profile_graph_existing_cache(
         candidate_binding,
         false,
     ))
+}
+
+/// Check the live cache bindings after handoff or caller-owned file cleanup.
+/// Restoration leaves committed seed caches intact; it does not roll back the
+/// cache pointer, delete files, or certify a runtime revision.
+pub async fn verify_cached_managed_profile_graph_cache_handoff(
+    plan: &CachedManagedProfileGraphPreparation,
+    receipt: &ManagedLinkedCacheReceipt,
+    phase: super::super::profile_source_edit::ProfileSourceEditPhase<'_>,
+) -> Result<()> {
+    use super::super::profile_source_edit::ProfileSourceEditPhase;
+    ensure!(
+        !matches!(phase, ProfileSourceEditPhase::Original),
+        "Managed cache handoff requires a published or restored phase"
+    );
+    verify_created(plan, &phase)?;
+    verify_original_sources(plan)?;
+    let origin = &plan.seed;
+    let original = preview::validate_cached_document(
+        &origin.requested_path,
+        &origin.cache_dir,
+        origin.installed_dir.as_deref(),
+        Some(receipt.original_binding()),
+    )
+    .await?;
+    ensure!(original["valid"] == true, "Managed original is invalid");
+    let loaded = preview::load_cached_sources(
+        &origin.requested_path,
+        &origin.cache_dir,
+        origin.installed_dir.as_deref(),
+        Some(receipt.original_binding()),
+    )
+    .await?;
+    ensure!(
+        profile_digest(&loaded.loaded.profile)? == origin.preview.original_digest
+            && include_conditions_digest(&loaded.loaded.profile)?
+                == origin.preview.original_conditions,
+        "Managed original namespace changed after cache handoff"
+    );
+    if matches!(phase, ProfileSourceEditPhase::Published(_)) {
+        let candidate = preview::validate_cached_document(
+            plan.target(),
+            &origin.cache_dir,
+            origin.installed_dir.as_deref(),
+            Some(receipt.candidate_binding()),
+        )
+        .await?;
+        ensure!(candidate["valid"] == true, "Managed candidate is invalid");
+    }
+    verify_original_sources(plan)?;
+    verify_created(plan, &phase)?;
+    ensure!(
+        CacheRead::open(&origin.cache_dir).await?.root == loaded.lease.root,
+        "Managed cache changed during handoff verification"
+    );
+    Ok(())
+}
+
+fn verify_original_sources(plan: &CachedManagedProfileGraphPreparation) -> Result<()> {
+    let origin = &plan.seed;
+    ensure!(
+        origin.requested_path.canonicalize()? == origin.root_fingerprint.path
+            && super::super::profile_file_management::fingerprint(
+                &origin.root_fingerprint.path,
+                None
+            )? == origin.root_fingerprint,
+        "Managed graph original changed"
+    );
+    let dependencies = &origin.preview.dependencies;
+    ensure!(
+        dependency_fingerprints(&dependencies.keys().cloned().collect())? == *dependencies,
+        "Managed graph dependencies changed"
+    );
+    Ok(())
 }
 
 async fn check_candidate(
@@ -834,7 +897,114 @@ mod seed_tests {
     }
 
     #[tokio::test]
+    async fn graph_cache_handoff_checks_published_and_cleaned_files_in_both_cache_branches() {
+        use super::super::super::profile_source_edit::ProfileSourceEditPhase;
+        for synchronized in [false, true] {
+            let fixture = Fixture::new();
+            fixture.add_independent_general();
+            let original = std::fs::read(&fixture.original).unwrap();
+            let plan = fixture.plan(synchronized).await;
+            let stage = prepare_cached_managed_profile_graph_seed(&plan)
+                .await
+                .unwrap();
+            let receipts = fixture.create(&plan);
+            let receipt = if let Some(stage) = stage {
+                stage.commit(&receipts).await.unwrap()
+            } else {
+                verify_cached_managed_profile_graph_existing_cache(&plan, &receipts)
+                    .await
+                    .unwrap()
+            };
+            verify_cached_managed_profile_graph_cache_handoff(
+                &plan,
+                &receipt,
+                ProfileSourceEditPhase::Published(&receipts),
+            )
+            .await
+            .unwrap();
+            assert!(
+                verify_cached_managed_profile_graph_cache_handoff(
+                    &plan,
+                    &receipt,
+                    ProfileSourceEditPhase::Restored(&[])
+                )
+                .await
+                .is_err()
+            );
+            assert!(
+                verify_cached_managed_profile_graph_cache_handoff(
+                    &plan,
+                    &receipt,
+                    ProfileSourceEditPhase::Published(&[])
+                )
+                .await
+                .is_err()
+            );
+            for file in &receipts {
+                std::fs::remove_file(&file.path).unwrap();
+            }
+            verify_cached_managed_profile_graph_cache_handoff(
+                &plan,
+                &receipt,
+                ProfileSourceEditPhase::Restored(&[]),
+            )
+            .await
+            .unwrap();
+            assert_eq!(std::fs::read(&fixture.original).unwrap(), original);
+            assert_eq!(
+                fixture.cache.join("remote-cache.json").exists(),
+                synchronized
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn graph_cache_handoff_rejects_changed_cache_and_foreign_original_identity() {
+        use super::super::super::profile_source_edit::ProfileSourceEditPhase;
+        for change in ["cache", "original"] {
+            let fixture = Fixture::new();
+            let plan = fixture.plan(true).await;
+            let stage = prepare_cached_managed_profile_graph_seed(&plan)
+                .await
+                .unwrap()
+                .unwrap();
+            let receipts = fixture.create(&plan);
+            let receipt = stage.commit(&receipts).await.unwrap();
+            match change {
+                "cache" => {
+                    let cache = CacheRead::open(&fixture.cache).await.unwrap();
+                    let target = remote_cache::cache_file(
+                        &cache.root,
+                        "include",
+                        "https://profiles.example.test/managed",
+                    );
+                    std::fs::write(target, "[Proxy]\nOne = reject\n").unwrap();
+                }
+                "original" => {
+                    let replacement = fixture.root.join("Replacement.tmp");
+                    std::fs::write(&replacement, std::fs::read(&fixture.original).unwrap())
+                        .unwrap();
+                    std::fs::rename(replacement, &fixture.original).unwrap();
+                }
+                _ => unreachable!(),
+            }
+            assert!(
+                verify_cached_managed_profile_graph_cache_handoff(
+                    &plan,
+                    &receipt,
+                    ProfileSourceEditPhase::Published(&receipts)
+                )
+                .await
+                .is_err(),
+                "{change}"
+            );
+            assert!(plan.target().exists());
+        }
+    }
+
+    #[tokio::test]
     async fn existing_cache_binding_uses_latest_upstream_without_overwriting_it() {
+        use super::super::super::profile_source_edit::ProfileSourceEditPhase;
         let fixture = Fixture::new();
         fixture.add_independent_general();
         let upstream = remote_cache::cache_file(
@@ -851,6 +1021,13 @@ mod seed_tests {
             .await
             .unwrap();
         assert!(!receipt.cache_changed());
+        verify_cached_managed_profile_graph_cache_handoff(
+            &plan,
+            &receipt,
+            ProfileSourceEditPhase::Published(&receipts),
+        )
+        .await
+        .unwrap();
         let loaded = preview::load_cached_sources(
             plan.target(),
             &fixture.cache,
