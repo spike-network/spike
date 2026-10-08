@@ -594,6 +594,8 @@ Unix 私有 FFI 已提供 `save_cached_managed_profile_graph_checkpoint`，以�
 
 Unix 隐藏 Rust `verify_cached_managed_profile_graph_rollback` 及 `save_managed_graph_rollback_checkpoint` / `load_managed_graph_rollback_checkpoint` 提供单独的 restoring 阶段记录，沿用私有独占存储。记录保留完整已知创建身份及可选成功缓存凭据；读回允许记录内的文件已删除，尚存文件须匹配原身份 / 正文，未记录计划目标须不存在，未知或重复身份拒绝。无缓存交接凭据时核验原缓存与完整私有候选；有凭据时复核原来源、缓存绑定与原命名空间，不要求已撤销的候选完整可加载。检查不删除文件、不回拨已提交缓存、不激活 runtime。合成回归覆盖独立 / 同步两分支的提交前 / 后逐项删除和读回、删除完成后的 Restored 核验、原配置变化、未知缺失路径和同正文身份替换拒绝。撤销阶段实际进程退出 / 断电仍未验收。
 
+Unix 隐藏 Rust `save_managed_graph_publication_checkpoint` / `load_managed_graph_publication_checkpoint` 提供独立的 publishing 阶段写前记录，沿用私有版本化独占存储。原生调用方先持有已写好暂存文件的物理身份，再记录计划目标与该身份，后续须将同一文件发布到目标；Core 不创建、链接或删除暂存文件。记录内目标允许尚不存在，存在时必须匹配身份 / 正文；未记录目标必须不存在，同时复核原来源、缓存和完整私有候选。不能当作已创建证明或成功缓存交接凭据；创建阶段旧记录仍要求已记录文件存在，两种格式不能混用。合成两分支回归覆盖目标尚不存在时读回、同 inode 硬链接发布后读回、同内容其他 inode / 正文变化 / 未记录目标 / 原来源变化拒绝、独占重写拒绝，以及文件未齐时缓存提交拒绝。不发布缓存或激活 runtime。FFI 与 Mac 暂存 / 发布流程尚未接线，文件创建到记录之间的窗口因此还未在实际 App 中关闭。
+
 撤销记录的保存只核验计划内文件的物理所有权，不要求原来源仍未变化。严格的 `load_managed_graph_rollback_checkpoint` 保留上述原来源 / 缓存绑定检查；另有 `load_managed_graph_rollback_cleanup_checkpoint` 仅核验记录内尚存文件的身份 / 正文及未记录目标不存在，供清理 App 自己创建的文件使用。原来源变化不能阻止这种清理，但清理成功不证明旧绑定有效，也不回拨缓存或激活配置。回归覆盖提交前 / 后原来源变化时保存清理记录、严格绑定读回拒绝、物理清理读回成功及残留目标拒绝。
 
 私有 FFI 保存检查点命令另接受可选 `restoring=true` 与已记录身份，读回使用 `kind=restoring`，采用上述物理清理核验。不能同时指定 creating 和 restoring；成功写入后句柄进入撤销阶段，不得重新提交或切回创建 / 发布阶段。相同路径重试核验既有记录，不重写身份集合，换路径拒绝；读回保留成功缓存凭据并分配新句柄。`verify_cached_managed_profile_graph_rollback` 要求句柄已有撤销记录，仅核验全部计划目标已删除，返回 `valid` 而不返回绑定证明。原有完整绑定 verify 不变。JSON 回归覆盖独立 / 同步 / 既有缓存分支、逐项删除后释放旧句柄并读回、清理完成与原绑定分别核验、同路径重试及阶段 / 路径拒绝。省略 restoring 保持旧请求格式，入口不执行原生删除或启动恢复。

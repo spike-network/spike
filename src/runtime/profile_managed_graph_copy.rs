@@ -1312,6 +1312,106 @@ mod seed_tests {
     }
 
     #[cfg(unix)]
+    #[tokio::test]
+    async fn publication_checkpoint_retains_staged_identities_before_and_after_linking() {
+        use super::super::super::profile_source_edit::PublishedProfileSource;
+        use super::super::{
+            load_managed_graph_creation_checkpoint, load_managed_graph_publication_checkpoint,
+            save_managed_graph_publication_checkpoint,
+        };
+        for synchronized in [false, true] {
+            let fixture = Fixture::new();
+            fixture.add_independent_general();
+            let directory = checkpoint_directory(&fixture);
+            let plan = fixture.plan(synchronized).await;
+            let documents: Vec<_> = plan
+                .creations()
+                .iter()
+                .map(|document| (document.path.as_path(), document.source.as_str()))
+                .chain(std::iter::once((plan.target(), plan.source())))
+                .collect();
+            let mut files = Vec::new();
+            for (index, (target, source)) in documents.iter().enumerate() {
+                let stage = directory.join(format!("staged-{index}"));
+                std::fs::write(&stage, source).unwrap();
+                files.push(PublishedProfileSource {
+                    path: target.to_path_buf(),
+                    identity: super::super::super::profile_file_management::file_identity(
+                        &std::fs::metadata(&stage).unwrap(),
+                    )
+                    .unwrap(),
+                });
+                let checkpoint = directory.join(format!("publishing-{index}.json"));
+                save_managed_graph_publication_checkpoint(&checkpoint, &plan, &files)
+                    .await
+                    .unwrap();
+                assert!(
+                    save_managed_graph_publication_checkpoint(&checkpoint, &plan, &files)
+                        .await
+                        .is_err()
+                );
+                assert!(
+                    load_managed_graph_creation_checkpoint(&checkpoint)
+                        .await
+                        .is_err()
+                );
+                let (restored, recorded) = load_managed_graph_publication_checkpoint(&checkpoint)
+                    .await
+                    .unwrap()
+                    .into_parts();
+                assert_eq!(recorded.len(), index + 1);
+                assert_eq!(recorded[index].identity, files[index].identity);
+                assert!(!target.exists());
+                assert!(
+                    commit_cached_managed_profile_graph(&restored, &recorded)
+                        .await
+                        .is_err()
+                );
+                std::fs::write(target, source).unwrap();
+                assert!(
+                    load_managed_graph_publication_checkpoint(&checkpoint)
+                        .await
+                        .is_err()
+                );
+                std::fs::remove_file(target).unwrap();
+                std::fs::hard_link(&stage, target).unwrap();
+                std::fs::remove_file(&stage).unwrap();
+                load_managed_graph_publication_checkpoint(&checkpoint)
+                    .await
+                    .unwrap();
+                std::fs::write(target, "# changed mock publication\n").unwrap();
+                assert!(
+                    load_managed_graph_publication_checkpoint(&checkpoint)
+                        .await
+                        .is_err()
+                );
+                std::fs::write(target, source).unwrap();
+                if let Some((unrecorded, body)) = documents.get(index + 1) {
+                    std::fs::write(unrecorded, body).unwrap();
+                    assert!(
+                        load_managed_graph_publication_checkpoint(&checkpoint)
+                            .await
+                            .is_err()
+                    );
+                    std::fs::remove_file(unrecorded).unwrap();
+                }
+                let original = std::fs::read(&fixture.original).unwrap();
+                std::fs::write(&fixture.original, "[Rule]\nFINAL,REJECT\n").unwrap();
+                assert!(
+                    load_managed_graph_publication_checkpoint(&checkpoint)
+                        .await
+                        .is_err()
+                );
+                std::fs::write(&fixture.original, original).unwrap();
+            }
+            verify_cached_managed_profile_graph_creation(&plan, &files)
+                .await
+                .unwrap();
+            assert!(!fixture.cache.join("remote-cache.json").exists());
+        }
+    }
+
+    #[cfg(unix)]
     fn checkpoint_directory(fixture: &Fixture) -> PathBuf {
         use std::os::unix::fs::PermissionsExt;
         let directory = fixture.root.join("recovery");

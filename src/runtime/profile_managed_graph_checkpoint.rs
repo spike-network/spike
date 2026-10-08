@@ -188,6 +188,75 @@ pub async fn load_managed_graph_creation_checkpoint(
     Ok(record)
 }
 
+#[derive(Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum PublicationPhase {
+    Publishing,
+}
+
+#[derive(Serialize)]
+struct PublicationRecordRef<'a> {
+    version: u32,
+    phase: PublicationPhase,
+    plan: &'a CachedManagedProfileGraphPreparation,
+    files: &'a [PublishedProfileSource],
+}
+
+#[doc(hidden)]
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ManagedGraphPublicationCheckpoint {
+    version: u32,
+    phase: PublicationPhase,
+    plan: CachedManagedProfileGraphPreparation,
+    files: Vec<PublishedProfileSource>,
+}
+
+impl ManagedGraphPublicationCheckpoint {
+    pub fn into_parts(
+        self,
+    ) -> (
+        CachedManagedProfileGraphPreparation,
+        Vec<PublishedProfileSource>,
+    ) {
+        (self.plan, self.files)
+    }
+}
+
+/// Record native staged-file identities before linking them to planned destinations.
+/// Missing recorded destinations are permitted; existing ones must match exactly.
+#[doc(hidden)]
+pub async fn save_managed_graph_publication_checkpoint(
+    path: &Path,
+    plan: &CachedManagedProfileGraphPreparation,
+    files: &[PublishedProfileSource],
+) -> Result<()> {
+    verify_cached_managed_profile_graph_rollback(plan, files, None).await?;
+    write_record(
+        path,
+        &PublicationRecordRef {
+            version: VERSION,
+            phase: PublicationPhase::Publishing,
+            plan,
+            files,
+        },
+    )
+}
+
+#[doc(hidden)]
+pub async fn load_managed_graph_publication_checkpoint(
+    path: &Path,
+) -> Result<ManagedGraphPublicationCheckpoint> {
+    let record: ManagedGraphPublicationCheckpoint = read_record(path)?;
+    ensure!(
+        record.version == VERSION,
+        "Checkpoint version is unsupported"
+    );
+    let PublicationPhase::Publishing = record.phase;
+    verify_cached_managed_profile_graph_rollback(&record.plan, &record.files, None).await?;
+    Ok(record)
+}
+
 #[derive(Serialize)]
 struct PublishedRecordRef<'a> {
     version: u32,
