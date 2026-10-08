@@ -64,6 +64,18 @@ pub struct ManagedLinkedCacheReceipt {
 }
 
 impl ManagedLinkedCacheReceipt {
+    pub(super) fn new(
+        original_binding: String,
+        candidate_binding: String,
+        cache_changed: bool,
+    ) -> Self {
+        Self {
+            original_binding,
+            candidate_binding,
+            cache_changed,
+        }
+    }
+
     pub fn original_binding(&self) -> &str {
         &self.original_binding
     }

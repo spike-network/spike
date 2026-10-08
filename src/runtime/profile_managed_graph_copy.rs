@@ -234,7 +234,7 @@ pub async fn prepare_cached_managed_profile_graph(
     Ok(prepared)
 }
 
-/// Private seed stage only. Drop discards it; it cannot publish cache state.
+/// Private seed stage. Drop discards it unless a guarded commit succeeds.
 pub struct PreparedManagedProfileGraphSeed<'a> {
     plan: &'a CachedManagedProfileGraphPreparation,
     generation: CacheGeneration,
@@ -306,6 +306,113 @@ pub async fn prepare_cached_managed_profile_graph_seed(
 }
 
 impl PreparedManagedProfileGraphSeed<'_> {
+    /// Publish cache state only after jointly checking all created files and
+    /// the actual staged namespace. The caller still owns file cleanup and
+    /// runtime activation; this receipt is not an activation receipt.
+    pub async fn commit(
+        self,
+        receipts: &[super::super::profile_source_edit::PublishedProfileSource],
+    ) -> Result<ManagedLinkedCacheReceipt> {
+        use super::super::profile_source_edit::ProfileSourceEditPhase;
+        self.verify()?;
+        verify_created(self.plan, &ProfileSourceEditPhase::Published(receipts))?;
+        let origin = &self.plan.seed;
+        let directory = self.generation.directory();
+        let original = preview::validate_cached_document(
+            &origin.requested_path,
+            directory,
+            origin.installed_dir.as_deref(),
+            None,
+        )
+        .await?;
+        ensure!(original["valid"] == true, "Managed original is invalid");
+        let loaded_original = preview::load_cached_sources(
+            &origin.requested_path,
+            directory,
+            origin.installed_dir.as_deref(),
+            original["binding"].as_str(),
+        )
+        .await?;
+        ensure!(
+            profile_digest(&loaded_original.loaded.profile)? == origin.preview.original_digest
+                && include_conditions_digest(&loaded_original.loaded.profile)?
+                    == origin.preview.original_conditions,
+            "Managed original namespace changed"
+        );
+        let candidate = preview::validate_cached_document(
+            self.plan.target(),
+            directory,
+            origin.installed_dir.as_deref(),
+            None,
+        )
+        .await?;
+        ensure!(candidate["valid"] == true, "Managed candidate is invalid");
+        let loaded = preview::load_cached_sources(
+            self.plan.target(),
+            directory,
+            origin.installed_dir.as_deref(),
+            candidate["binding"].as_str(),
+        )
+        .await?;
+        ensure!(
+            profile_digest(&loaded.loaded.profile)? == self.plan.candidate_digest
+                && include_conditions_digest(&loaded.loaded.profile)?
+                    == self.plan.candidate_conditions,
+            "Managed candidate namespace changed"
+        );
+        let mut options =
+            preview::resource_expand_options(&loaded, origin.installed_dir.as_deref(), &[]).await?;
+        options.retain_local_texts = true;
+        let mut resources = BTreeSet::new();
+        ensure!(
+            rule_digest(
+                &loaded.loaded.profile,
+                self.plan.target(),
+                &mut options,
+                &mut resources
+            )? == origin.preview.expanded_rule_digest,
+            "Managed candidate rule resources changed"
+        );
+        let mut inputs = preview::input_fingerprints(
+            &loaded.loaded.profile,
+            &loaded.root,
+            &loaded.lease.root,
+            origin.installed_dir.as_deref(),
+        )?;
+        inputs.extend(preview::input_fingerprints(
+            &loaded_original.loaded.profile,
+            &loaded_original.root,
+            &loaded_original.lease.root,
+            origin.installed_dir.as_deref(),
+        )?);
+        let paths = inputs
+            .into_keys()
+            .map(|path| dependency_path(&path, directory))
+            .collect();
+        let staged_inputs = dependency_fingerprints(&paths)?;
+        let original_binding = original["binding"]
+            .as_str()
+            .ok_or_else(|| anyhow!("Original binding is missing"))?
+            .to_owned();
+        let candidate_binding = candidate["binding"]
+            .as_str()
+            .ok_or_else(|| anyhow!("Candidate binding is missing"))?
+            .to_owned();
+        self.generation.prepare_commit()?;
+        self.verify()?;
+        verify_created(self.plan, &ProfileSourceEditPhase::Published(receipts))?;
+        ensure!(
+            dependency_fingerprints(&paths)? == staged_inputs,
+            "Managed staged inputs changed"
+        );
+        self.generation.commit()?;
+        Ok(ManagedLinkedCacheReceipt::new(
+            original_binding,
+            candidate_binding,
+            true,
+        ))
+    }
+
     /// Recheck source ownership and the complete private seed, without loading
     /// the old cache through its reader lock while holding the writer lock.
     pub fn verify(&self) -> Result<()> {
@@ -482,21 +589,7 @@ pub async fn verify_cached_managed_profile_graph_phase(
     plan: &CachedManagedProfileGraphPreparation,
     phase: super::super::profile_source_edit::ProfileSourceEditPhase<'_>,
 ) -> Result<()> {
-    let folder = plan
-        .seed
-        .graph
-        .root
-        .path
-        .parent()
-        .ok_or_else(|| anyhow!("Configuration folder is unavailable"))?;
-    let files: Vec<_> = std::iter::once((plan.target.as_path(), plan.source.as_str()))
-        .chain(
-            plan.creations()
-                .iter()
-                .map(|document| (document.path.as_path(), document.source.as_str())),
-        )
-        .collect();
-    super::graph_copy::verify_created_files(folder, &files, &phase)?;
+    verify_created(plan, &phase)?;
     verify_cached_profile_section_graph(&plan.seed).await?;
     if let Some(independent) = &plan.independent {
         let cached = load_section_graph_sources(independent).await?;
@@ -520,8 +613,29 @@ pub async fn verify_cached_managed_profile_graph_phase(
         "Managed graph candidate changed"
     );
     load_section_graph_sources(&plan.seed).await?;
-    super::graph_copy::verify_created_files(folder, &files, &phase)?;
+    verify_created(plan, &phase)?;
     Ok(())
+}
+
+fn verify_created(
+    plan: &CachedManagedProfileGraphPreparation,
+    phase: &super::super::profile_source_edit::ProfileSourceEditPhase<'_>,
+) -> Result<()> {
+    let folder = plan
+        .seed
+        .graph
+        .root
+        .path
+        .parent()
+        .ok_or_else(|| anyhow!("Configuration folder is unavailable"))?;
+    let files: Vec<_> = std::iter::once((plan.target.as_path(), plan.source.as_str()))
+        .chain(
+            plan.creations()
+                .iter()
+                .map(|document| (document.path.as_path(), document.source.as_str())),
+        )
+        .collect();
+    super::graph_copy::verify_created_files(folder, &files, phase)
 }
 
 #[cfg(test)]
@@ -581,11 +695,151 @@ mod seed_tests {
             .await
             .unwrap()
         }
+
+        fn add_independent_general(&self) {
+            std::fs::write(&self.original, "#!MANAGED-CONFIG https://profiles.example.test/managed\n[General]\n#!include Child.conf #!MACOS-ONLY\n[Proxy]\n#!include Child.conf #!IOS-ONLY\n[Rule]\nFINAL,One\n").unwrap();
+            std::fs::write(
+                self.root.join("Child.conf"),
+                "[General]\nloglevel = info\n[Proxy]\nOne = direct\n",
+            )
+            .unwrap();
+        }
+
+        fn create(
+            &self,
+            plan: &CachedManagedProfileGraphPreparation,
+        ) -> Vec<super::super::super::profile_source_edit::PublishedProfileSource> {
+            use std::io::Write;
+            plan.creations()
+                .iter()
+                .map(|document| (document.path.as_path(), document.source.as_str()))
+                .chain(std::iter::once((plan.target(), plan.source())))
+                .map(|(path, source)| {
+                    let mut file = std::fs::OpenOptions::new()
+                        .write(true)
+                        .create_new(true)
+                        .open(path)
+                        .unwrap();
+                    file.write_all(source.as_bytes()).unwrap();
+                    super::super::super::profile_source_edit::PublishedProfileSource {
+                        path: path.into(),
+                        identity: super::super::super::profile_file_management::file_identity(
+                            &file.metadata().unwrap(),
+                        )
+                        .unwrap(),
+                    }
+                })
+                .collect()
+        }
     }
 
     impl Drop for Fixture {
         fn drop(&mut self) {
             std::fs::remove_dir_all(&self.root).unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn graph_cache_commit_checks_actual_namespace_and_returns_live_bindings() {
+        let fixture = Fixture::new();
+        fixture.add_independent_general();
+        let original = std::fs::read(&fixture.original).unwrap();
+        let plan = fixture.plan(true).await;
+        assert!(!plan.creations().is_empty());
+        let prepared = prepare_cached_managed_profile_graph_seed(&plan)
+            .await
+            .unwrap()
+            .unwrap();
+        let directory = prepared.generation.directory().to_owned();
+        let receipts = fixture.create(&plan);
+        let receipt = tokio::time::timeout(
+            std::time::Duration::from_secs(3),
+            prepared.commit(&receipts),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert!(receipt.cache_changed());
+        assert_eq!(
+            CacheRead::open(&fixture.cache).await.unwrap().root,
+            directory
+        );
+        preview::validate_cached_document(
+            &fixture.original,
+            &fixture.cache,
+            None,
+            Some(receipt.original_binding()),
+        )
+        .await
+        .unwrap();
+        preview::validate_cached_document(
+            plan.target(),
+            &fixture.cache,
+            None,
+            Some(receipt.candidate_binding()),
+        )
+        .await
+        .unwrap();
+        assert_eq!(std::fs::read(&fixture.original).unwrap(), original);
+        assert_eq!(
+            std::fs::read_to_string(plan.target()).unwrap(),
+            plan.source()
+        );
+        for document in plan.seed_documents() {
+            let target =
+                remote_cache::cache_file(&directory, "include", document.path.to_str().unwrap());
+            assert_eq!(std::fs::read_to_string(target).unwrap(), document.source);
+        }
+    }
+
+    #[tokio::test]
+    async fn failed_graph_cache_commit_discards_stage_but_keeps_caller_files() {
+        for change in ["receipts", "candidate", "local", "seed", "original"] {
+            let fixture = Fixture::new();
+            fixture.add_independent_general();
+            let plan = fixture.plan(true).await;
+            let prepared = prepare_cached_managed_profile_graph_seed(&plan)
+                .await
+                .unwrap()
+                .unwrap();
+            let directory = prepared.generation.directory().to_owned();
+            let mut receipts = fixture.create(&plan);
+            match change {
+                "receipts" => {
+                    receipts.pop();
+                }
+                "candidate" => {
+                    std::fs::write(plan.target(), "# changed candidate\n").unwrap();
+                }
+                "local" => {
+                    let target = &plan.creations()[0].path;
+                    let replacement = fixture.root.join("Replacement.tmp");
+                    std::fs::write(&replacement, std::fs::read(target).unwrap()).unwrap();
+                    std::fs::rename(replacement, target).unwrap();
+                }
+                "seed" => {
+                    let target =
+                        remote_cache::cache_file(&directory, "include", &prepared.upstream);
+                    std::fs::write(target, "# changed seed\n").unwrap();
+                }
+                "original" => {
+                    std::fs::write(&fixture.original, "# changed original\n").unwrap();
+                }
+                _ => unreachable!(),
+            }
+            assert!(prepared.commit(&receipts).await.is_err(), "{change}");
+            assert!(!directory.exists(), "{change}");
+            assert!(
+                !fixture.cache.join("remote-cache.json").exists(),
+                "{change}"
+            );
+            assert!(plan.target().exists(), "{change}");
+            assert!(
+                plan.creations()
+                    .iter()
+                    .all(|document| document.path.exists()),
+                "{change}"
+            );
         }
     }
 
