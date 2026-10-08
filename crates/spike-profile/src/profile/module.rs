@@ -314,7 +314,7 @@ pub fn parse_module_source_with_arguments(
     overrides: &BTreeMap<String, String>,
 ) -> Result<Profile, ParseError> {
     let expanded = expand_module_source_arguments(text, path, options, overrides)?;
-    let mut module = parse_str(
+    let module = parse_str(
         &expanded,
         &ParseOptions {
             base_dir: path.parent().map(Path::to_path_buf),
@@ -322,12 +322,48 @@ pub fn parse_module_source_with_arguments(
         },
     )
     .map_err(|error| module_parse_error(path, error))?;
+    finish_module_source(module, path, Path::new("<string>"), &expanded, options)
+}
+
+/// Parse a module candidate and its supplied local include documents without
+/// creating files. Only the module root receives module argument expansion,
+/// matching the ordinary loader. Source binding and publication are external.
+#[doc(hidden)]
+pub fn parse_planned_module_source_with_arguments(
+    text: &str,
+    path: &Path,
+    options: &ParseOptions,
+    overrides: &BTreeMap<String, String>,
+    mut sources: std::collections::HashMap<PathBuf, String>,
+) -> Result<Profile, ParseError> {
+    let expanded = expand_module_source_arguments(text, path, options, overrides)?;
+    sources.insert(path.to_path_buf(), expanded.clone());
+    let module = super::parse::parse_planned_profile(
+        path,
+        &ParseOptions {
+            base_dir: path.parent().map(Path::to_path_buf),
+            ..options.clone()
+        },
+        sources,
+        Default::default(),
+    )
+    .map_err(|error| module_parse_error(path, error))?;
+    finish_module_source(module, path, path, &expanded, options)
+}
+
+fn finish_module_source(
+    mut module: Profile,
+    path: &Path,
+    root_origin: &Path,
+    expanded: &str,
+    options: &ParseOptions,
+) -> Result<Profile, ParseError> {
     // Editor loads distinguish expansions of the same physical module. Default
     // runtime loads keep their existing AST and binding representation unchanged.
     if options.keep_comments {
-        let origin = module_editor_source_origin(path, &expanded);
+        let origin = module_editor_source_origin(path, expanded);
         for section in &mut module.sections {
-            if section.file.as_deref() == Some(Path::new("<string>")) {
+            if section.file.as_deref() == Some(root_origin) {
                 section.file = Some(origin.clone());
             }
             for entry in &mut section.entries {
@@ -338,7 +374,7 @@ pub fn parse_module_source_with_arguments(
                     | Entry::Include { file, .. }
                     | Entry::Comment { file, .. } => file,
                 };
-                if file.as_deref() == Some(Path::new("<string>")) {
+                if file.as_deref() == Some(root_origin) {
                     *file = Some(origin.clone());
                 }
             }
@@ -1317,6 +1353,118 @@ fn display_resource_url(value: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn planned_module_expands_nested_sources_without_files() {
+        struct Cleanup(PathBuf);
+        impl Drop for Cleanup {
+            fn drop(&mut self) {
+                let _ = fs::remove_dir_all(&self.0);
+            }
+        }
+        let dir = Cleanup(temp_dir("planned-includes").canonicalize().unwrap());
+        let module = dir.0.join("Copy.sgmodule");
+        let child = dir.0.join("child.conf");
+        let leaf = dir.0.join("leaf.conf");
+        let text = "#!arguments=mtu=1280\n[WireGuard Copy]\nmtu = %mtu% #!MACOS-ONLY\n#!include child.conf #!IOS-ONLY\n";
+        let child_text =
+            "[WireGuard Copy]\ndns-server = %APPEND% 192.0.2.1\n#!include leaf.conf #!TVOS-ONLY\n";
+        let leaf_text = "[WireGuard Copy]\ndns-server = %INSERT% 192.0.2.2\n";
+        let sources = std::collections::HashMap::from([
+            (child.clone(), child_text.to_string()),
+            (leaf.clone(), leaf_text.to_string()),
+        ]);
+        let arguments = BTreeMap::from([("mtu".to_string(), "1300".to_string())]);
+        let options = ParseOptions {
+            keep_comments: true,
+            ..Default::default()
+        };
+        let planned = parse_planned_module_source_with_arguments(
+            text,
+            &module,
+            &options,
+            &arguments,
+            sources.clone(),
+        )
+        .unwrap();
+        assert!(!module.exists() && !child.exists() && !leaf.exists());
+        assert_eq!(planned.include_requirements[1].parent, Some(0));
+        assert_eq!(planned.include_requirements[0].requirement, "#!IOS-ONLY");
+        assert_eq!(planned.include_requirements[1].requirement, "#!TVOS-ONLY");
+        assert_eq!(
+            planned.sections[0].file.as_ref(),
+            Some(&module_editor_source_origin(
+                &module,
+                &expand_module_source_arguments(text, &module, &options, &arguments).unwrap()
+            ))
+        );
+        let values = |profile: &Profile| {
+            profile
+                .sections
+                .iter()
+                .flat_map(|section| &section.entries)
+                .filter_map(|entry| match entry {
+                    Entry::KeyValue {
+                        key,
+                        value,
+                        requirement,
+                        ..
+                    } => Some((key.clone(), value.clone(), requirement.clone())),
+                    _ => None,
+                })
+                .collect::<Vec<_>>()
+        };
+        assert!(
+            values(&planned)
+                .iter()
+                .any(|(key, value, _)| key == "mtu" && value == "1300")
+        );
+        let mut missing = sources.clone();
+        missing.remove(&leaf);
+        assert!(
+            parse_planned_module_source_with_arguments(
+                text, &module, &options, &arguments, missing
+            )
+            .is_err()
+        );
+        assert!(
+            parse_planned_module_source_with_arguments(
+                "[Tailscale Copy]\nmtu = 1280\n",
+                &module,
+                &options,
+                &BTreeMap::new(),
+                sources.clone()
+            )
+            .is_err()
+        );
+        let mut cycle = sources;
+        cycle.insert(
+            leaf.clone(),
+            "[WireGuard Copy]\n#!include child.conf\n".into(),
+        );
+        assert!(
+            parse_planned_module_source_with_arguments(text, &module, &options, &arguments, cycle)
+                .is_err()
+        );
+        fs::write(&module, text).unwrap();
+        fs::write(&child, child_text).unwrap();
+        fs::write(&leaf, leaf_text).unwrap();
+        let ordinary =
+            parse_module_source_with_arguments(text, &module, &options, &arguments).unwrap();
+        assert_eq!(values(&planned), values(&ordinary));
+        assert_eq!(
+            planned
+                .include_requirements
+                .iter()
+                .map(|scope| (&scope.requirement, scope.parent))
+                .collect::<Vec<_>>(),
+            ordinary
+                .include_requirements
+                .iter()
+                .map(|scope| (&scope.requirement, scope.parent))
+                .collect::<Vec<_>>()
+        );
+    }
 
     #[test]
     fn module_merge_retains_include_condition_diagnostics() {

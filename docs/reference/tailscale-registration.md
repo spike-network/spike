@@ -1168,3 +1168,12 @@ no files are created. Modules whose selected tunnel requires an include graph
 still fail explicitly rather than losing those declarations. Tailscale module
 sections remain unsupported. Candidate validation is not a publication receipt,
 identity authorization, runtime activation or native save integration.
+
+`parse_planned_module_source_with_arguments` provides the parser prerequisite for
+module include graph candidates. It expands arguments only in the module root,
+loads supplied local include text through the existing planned-profile parser,
+preserves nested condition scopes, and uses the ordinary module section whitelist
+and editor provenance. Missing files and cycles still fail. A filesystem fixture
+compares a two-level in-memory module with the ordinary on-disk parse. This API
+does not copy a graph, bind sources, publish files or change the runtime loader;
+the bound copy planner still rejects selected module include graphs.
