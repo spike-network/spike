@@ -1174,6 +1174,14 @@ fn merge_module(profile: &mut Profile, module: Profile) -> Result<(), ParseError
     merge_module_with_offsets(profile, module, &mut BTreeMap::new())
 }
 
+/// Apply one parsed module layer without file access or argument expansion.
+#[doc(hidden)]
+pub fn apply_module_layer(mut profile: Profile, module: Profile) -> Result<Profile, ParseError> {
+    validate_module_sections(&module, is_spike_managed_policy_module(&module))?;
+    merge_module_with_offsets(&mut profile, module, &mut BTreeMap::new())?;
+    Ok(profile)
+}
+
 fn merge_module_with_offsets(
     profile: &mut Profile,
     module: Profile,

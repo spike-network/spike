@@ -83,6 +83,14 @@ pub fn plan_copied_named_tunnel_graph_edit(
     draft: NamedTunnelProxyDraft,
     graph: profile::LinkedSectionGraphPlan,
 ) -> Result<NamedTunnelProxyGraphEditPlan> {
+    plan_copied_named_tunnel_graph_edit_with_modules(draft, graph, &BTreeSet::new())
+}
+
+pub(super) fn plan_copied_named_tunnel_graph_edit_with_modules(
+    draft: NamedTunnelProxyDraft,
+    graph: profile::LinkedSectionGraphPlan,
+    module_documents: &BTreeSet<PathBuf>,
+) -> Result<NamedTunnelProxyGraphEditPlan> {
     let profile::LinkedSectionGraphPlan {
         root,
         mut new_documents,
@@ -99,7 +107,12 @@ pub fn plan_copied_named_tunnel_graph_edit(
         },
     )
     .map_err(|_| anyhow!("Copied tunnel section is invalid"))?;
-    let mut edit = plan_named_tunnel_proxy_edit_with_creation(draft, Some(root), &new_documents)?;
+    let mut edit = plan_named_tunnel_proxy_edit_with_creation(
+        draft,
+        Some(root),
+        &new_documents,
+        module_documents,
+    )?;
     ensure!(
         !copied.sections.is_empty()
             && copied
@@ -149,13 +162,14 @@ pub(super) fn plan_named_tunnel_proxy_edit_with_seed(
     draft: NamedTunnelProxyDraft,
     seed: Option<PolicyFileEdit>,
 ) -> Result<NamedTunnelProxyEditPlan> {
-    plan_named_tunnel_proxy_edit_with_creation(draft, seed, &[])
+    plan_named_tunnel_proxy_edit_with_creation(draft, seed, &[], &BTreeSet::new())
 }
 
 fn plan_named_tunnel_proxy_edit_with_creation(
     mut draft: NamedTunnelProxyDraft,
     seed: Option<PolicyFileEdit>,
     new_documents: &[profile::PlannedLinkedSectionDocument],
+    module_documents: &BTreeSet<PathBuf>,
 ) -> Result<NamedTunnelProxyEditPlan> {
     ensure!(
         draft.documents.len().saturating_add(new_documents.len()) <= 128,
@@ -273,7 +287,15 @@ fn plan_named_tunnel_proxy_edit_with_creation(
             .iter_mut()
             .find(|document| document.path == tunnel.path)
             .ok_or_else(|| anyhow!("Tunnel source is missing from the draft"))?;
-        document.source = if section == "WireGuard" {
+        document.source = if section == "WireGuard" && module_documents.contains(&tunnel.path) {
+            super::outbound::wireguard::editor::update_wireguard_editor_module_draft(
+                &document.source,
+                &name,
+                &tunnel.changes,
+                &tunnel.declarations,
+                &tunnel.blocks,
+            )?
+        } else if section == "WireGuard" {
             super::update_wireguard_editor_draft(
                 &document.source,
                 &name,

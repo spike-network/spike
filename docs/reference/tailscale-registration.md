@@ -1188,8 +1188,16 @@ unchanged errors are not reclassified solely due to the new parser context.
 The module regression covers direct and nested declarations in a separate source
 folder, root argument expansion, APPEND/INSERT, matching condition scopes and
 effective values, untouched originals, and original nested dependency changes.
-Editing a generated root containing ordinary fields and includes changes only
-the copy. Editing a fragment that itself contains APPEND/INSERT still fails the
-ordinary WireGuard field validator; module-aware field editing remains work,
-and that explicit limitation is tested. Copy/validation does not grant file
-creation, identity publication or native save permission.
+Generated module roots and dependencies are marked by the immutable Core source
+preparation, not by a client flag or filename suffix. Their field edits retain
+the ordinary raw-line, block and target preconditions, while physical module
+fields are checked after applying the existing module merger to an empty base.
+Unexpanded includes remain in the source and are checked in the full candidate.
+`validate_node_draft` checks tunnel field drafts in a copied module context again
+against the actual merged tunnel, including edits to base documents: a scalar
+APPEND can pass physical planning but fail merged validation.
+Ordinary WireGuard source edits still reject module tokens. Direct/nested module
+regressions verify MTU and operation-valued DNS edits affect only the copy,
+invalid merged scalar rejection, ordinary-source rejection, stale block guards
+and value-redacted errors. Copy/validation does not grant file creation, identity
+publication or native save permission.
