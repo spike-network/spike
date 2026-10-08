@@ -22,6 +22,13 @@ pub use graph_copy::{
     prepare_cached_profile_graph_copy, verify_cached_profile_graph_copy,
 };
 
+#[path = "profile_managed_graph_copy.rs"]
+mod managed_graph_copy;
+pub use managed_graph_copy::{
+    CachedManagedProfileGraphPreparation, prepare_cached_managed_profile_graph,
+    verify_cached_managed_profile_graph,
+};
+
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct CachedProfileUnlinkPlan {
@@ -158,6 +165,25 @@ pub async fn prepare_cached_profile_sections_graph(
     sections: &[LinkedProfileSection],
     expected_binding: Option<&str>,
 ) -> Result<CachedProfileSectionGraphPreparation> {
+    prepare_cached_profile_sections_graph_kind(
+        path,
+        cache_dir,
+        installed_dir,
+        sections,
+        expected_binding,
+        false,
+    )
+    .await
+}
+
+async fn prepare_cached_profile_sections_graph_kind(
+    path: &Path,
+    cache_dir: &Path,
+    installed_dir: Option<&Path>,
+    sections: &[LinkedProfileSection],
+    expected_binding: Option<&str>,
+    managed_conversion: bool,
+) -> Result<CachedProfileSectionGraphPreparation> {
     ensure!(
         !sections.is_empty()
             && sections.len() <= 128
@@ -189,10 +215,11 @@ pub async fn prepare_cached_profile_sections_graph(
     )
     .map_err(|_| anyhow!("Cannot inspect the linked configuration"))?;
     ensure!(
-        !physical
-            .meta
-            .iter()
-            .any(|meta| meta.key == "MANAGED-CONFIG"),
+        managed_conversion
+            || !physical
+                .meta
+                .iter()
+                .any(|meta| meta.key == "MANAGED-CONFIG"),
         "Convert the managed configuration before unlinking a section"
     );
     for section in sections {
@@ -3424,6 +3451,155 @@ mod tests {
             .await
             .is_err()
         );
+    }
+
+    #[tokio::test]
+    async fn managed_graph_preparation_separates_editable_sources_from_upstream_seed() {
+        let fixture = Fixture::new();
+        let root_source = "#!MANAGED-CONFIG https://profiles.example.test/managed\r\n[General]\r\n#!include Original.conf #!IOS-ONLY\r\n[Proxy]\r\n#!include Original.conf #!MACOS-ONLY\r\n[Rule]\r\nFINAL,One\r\n";
+        let child_source = "[General]\r\n#!include Leaf.conf #!MACOS-ONLY\r\n[Proxy]\r\n#!include Leaf.conf #!IOS-ONLY\r\n";
+        let leaf = fixture.root.join("Leaf.conf");
+        let leaf_source = "[General]\r\nloglevel = info #!TVOS-ONLY\r\n[Proxy]\r\nOne = direct\r\n";
+        std::fs::write(&fixture.path, root_source).unwrap();
+        std::fs::write(&fixture.upstream, child_source).unwrap();
+        std::fs::write(&leaf, leaf_source).unwrap();
+        let checked = preview::validate_cached_document(&fixture.path, &fixture.cache, None, None)
+            .await
+            .unwrap();
+        assert_eq!(checked["valid"], true);
+        for selected in [
+            vec![],
+            vec![LinkedProfileSection {
+                name: "Proxy".into(),
+                arg: None,
+            }],
+        ] {
+            let request = CachedManagedLinkedCopyRequest {
+                path: fixture.path.clone(),
+                cache_dir: fixture.cache.clone(),
+                installed_dir: None,
+                sections: selected,
+                editable_sections: vec![LinkedProfileSection {
+                    name: "General".into(),
+                    arg: None,
+                }],
+                expected_binding: checked["binding"].as_str().unwrap().into(),
+            };
+            let plan = prepare_cached_managed_profile_graph(&request)
+                .await
+                .unwrap();
+            assert!(plan.source().contains("#!IOS-ONLY\r\n"));
+            assert!(!plan.source().contains("MANAGED-CONFIG"));
+            assert!(plan.upstream_seed().contains("#!IOS-ONLY\r\n"));
+            assert!(plan.upstream_seed().contains("#!MACOS-ONLY\r\n"));
+            assert_eq!(plan.seed_documents().len(), 4);
+            assert_eq!(
+                plan.creations().len(),
+                if request.sections.is_empty() { 4 } else { 2 }
+            );
+            for document in plan.creations() {
+                assert!(!document.path.exists());
+                let name = document.path.file_name().unwrap().to_str().unwrap();
+                assert!(!plan.upstream_seed().contains(name));
+                assert!(
+                    plan.seed_documents()
+                        .iter()
+                        .all(|seed| !seed.source.contains(name))
+                );
+            }
+            verify_cached_managed_profile_graph(&plan).await.unwrap();
+            std::fs::write(&leaf, leaf_source.replace("info", "debug")).unwrap();
+            assert!(verify_cached_managed_profile_graph(&plan).await.is_err());
+            std::fs::write(&leaf, leaf_source).unwrap();
+            assert_eq!(std::fs::read_to_string(&fixture.path).unwrap(), root_source);
+            assert!(std::fs::read_dir(&fixture.cache).unwrap().next().is_none());
+        }
+        // The public unlink path still refuses managed originals.
+        assert!(
+            prepare_cached_profile_section_graph(
+                &fixture.path,
+                &fixture.cache,
+                None,
+                &LinkedProfileSection {
+                    name: "General".into(),
+                    arg: None
+                },
+                Some(checked["binding"].as_str().unwrap())
+            )
+            .await
+            .is_err()
+        );
+    }
+
+    #[tokio::test]
+    async fn managed_graph_preparation_keeps_offline_remote_seed_sources_bound() {
+        let fixture = Fixture::new();
+        let url = "https://sources.example.test/folder/child";
+        let leaf_url = "https://sources.example.test/folder/leaf";
+        let source = format!(
+            "#!MANAGED-CONFIG https://profiles.example.test/managed\n[General]\nloglevel = info\n[Proxy]\n#!include {url} #!MACOS-ONLY\n[Rule]\nFINAL,One\n"
+        );
+        std::fs::write(&fixture.path, &source).unwrap();
+        let child = remote_cache::cache_file(&fixture.cache, "include", url);
+        let leaf = remote_cache::cache_file(&fixture.cache, "include", leaf_url);
+        std::fs::create_dir_all(child.parent().unwrap()).unwrap();
+        let child_source = "[Proxy]\n#!include leaf #!IOS-ONLY\n";
+        let leaf_source = "[Proxy]\nOne = direct #!TVOS-ONLY\n";
+        std::fs::write(&child, child_source).unwrap();
+        std::fs::write(&leaf, leaf_source).unwrap();
+        let checked = preview::validate_cached_document(&fixture.path, &fixture.cache, None, None)
+            .await
+            .unwrap();
+        assert_eq!(checked["valid"], true);
+        let request = CachedManagedLinkedCopyRequest {
+            path: fixture.path.clone(),
+            cache_dir: fixture.cache.clone(),
+            installed_dir: None,
+            sections: vec![LinkedProfileSection {
+                name: "Proxy".into(),
+                arg: None,
+            }],
+            editable_sections: vec![LinkedProfileSection {
+                name: "General".into(),
+                arg: None,
+            }],
+            expected_binding: checked["binding"].as_str().unwrap().into(),
+        };
+        let plan = prepare_cached_managed_profile_graph(&request)
+            .await
+            .unwrap();
+        assert!(plan.creations().is_empty());
+        assert_eq!(plan.seed_documents().len(), 2);
+        assert!(
+            plan.source()
+                .contains("#!include https://profiles.example.test/managed\n")
+        );
+        assert!(
+            plan.seed_documents()
+                .iter()
+                .any(|document| document.source.contains("#!IOS-ONLY"))
+        );
+        assert!(
+            plan.seed_documents()
+                .iter()
+                .any(|document| document.source.contains("#!TVOS-ONLY"))
+        );
+        verify_cached_managed_profile_graph(&plan).await.unwrap();
+        assert_eq!(std::fs::read_to_string(&child).unwrap(), child_source);
+        assert_eq!(std::fs::read_to_string(&leaf).unwrap(), leaf_source);
+        assert_eq!(std::fs::read_to_string(&fixture.path).unwrap(), source);
+        for document in plan.seed_documents() {
+            assert!(
+                !remote_cache::cache_file(
+                    &fixture.cache,
+                    "include",
+                    &document.path.to_string_lossy()
+                )
+                .exists()
+            );
+        }
+        std::fs::write(&leaf, leaf_source.replace("direct", "reject")).unwrap();
+        assert!(verify_cached_managed_profile_graph(&plan).await.is_err());
     }
 
     #[tokio::test]
