@@ -592,7 +592,9 @@ Unix 私有 FFI 已提供 `save_cached_managed_profile_graph_checkpoint`，以�
 
 隐藏 Rust `verify_cached_managed_profile_graph_creation` 核验创建中的完整已记录子集：只接受计划内唯一身份，已记录文件须匹配身份 / 正文，未记录目标须不存在，同时复核原配置、缓存及完整私有候选，不发布缓存。Unix `save_managed_graph_creation_checkpoint` / `load_managed_graph_creation_checkpoint` 沿用私有版本化独占存储，将该子集作为 creating 记录保存 / 读回；FFI 保存传 `creating=true` 且提供 `published` 身份数组，读回使用 `kind=creating`。已提交句柄不能回到创建阶段。两条缓存分支回归覆盖零个至全部文件的记录、部分状态不能提交缓存、未知 / 重复身份、未记录文件出现、正文变化及同内容 inode 替换拒绝；FFI 在每次创建后释放旧句柄再读回。文件创建与记录写入仍非共同原子动作，未记录的现存文件不会被收养；原生逐项保存接线见下文，尚无启动续建 / 清理或该阶段真实进程退出验收。
 
-Unix 隐藏 Rust `verify_cached_managed_profile_graph_rollback` 及 `save_managed_graph_rollback_checkpoint` / `load_managed_graph_rollback_checkpoint` 提供单独的 restoring 阶段记录，沿用私有独占存储。记录保留完整已知创建身份及可选成功缓存凭据；读回允许记录内的文件已删除，尚存文件须匹配原身份 / 正文，未记录计划目标须不存在，未知或重复身份拒绝。无缓存交接凭据时核验原缓存与完整私有候选；有凭据时复核原来源、缓存绑定与原命名空间，不要求已撤销的候选完整可加载。检查不删除文件、不回拨已提交缓存、不激活 runtime。合成回归覆盖独立 / 同步两分支的提交前 / 后逐项删除和读回、删除完成后的 Restored 核验、原配置变化、未知缺失路径和同正文身份替换拒绝。此撤销记录尚未接入 FFI 或原生删除流程，也未完成撤销阶段实际进程退出 / 断电验收。
+Unix 隐藏 Rust `verify_cached_managed_profile_graph_rollback` 及 `save_managed_graph_rollback_checkpoint` / `load_managed_graph_rollback_checkpoint` 提供单独的 restoring 阶段记录，沿用私有独占存储。记录保留完整已知创建身份及可选成功缓存凭据；读回允许记录内的文件已删除，尚存文件须匹配原身份 / 正文，未记录计划目标须不存在，未知或重复身份拒绝。无缓存交接凭据时核验原缓存与完整私有候选；有凭据时复核原来源、缓存绑定与原命名空间，不要求已撤销的候选完整可加载。检查不删除文件、不回拨已提交缓存、不激活 runtime。合成回归覆盖独立 / 同步两分支的提交前 / 后逐项删除和读回、删除完成后的 Restored 核验、原配置变化、未知缺失路径和同正文身份替换拒绝。撤销阶段实际进程退出 / 断电仍未验收。
+
+私有 FFI 保存检查点命令另接受可选 `restoring=true` 与已记录身份，读回使用 `kind=restoring`。不能同时指定 creating 和 restoring；成功写入后句柄进入撤销阶段，不得重新提交或切回创建 / 发布阶段。相同路径重试核验既有记录，不重写身份集合，换路径拒绝；读回保留成功缓存凭据并分配新句柄。JSON 回归覆盖独立 / 同步 / 既有缓存分支、逐项删除后释放旧句柄并读回、全部删除后原绑定核验、同路径重试及阶段 / 路径拒绝。省略 restoring 保持旧请求格式，入口不执行原生删除或启动恢复。
 
 Mac `ProfileManagedGraphJournal` 已接入托管来源图复制的实际保存流程：状态目录中的私有 UUID 日志先保存 Prepared，每个原生文件同步后、下一个文件创建前保存 Creating，缓存提交采用写前记录入口。记录失败沿用批量撤销；恢复失败时日志随保留的恢复对象留存，成功重试后清理。最终原生检查通过后写接受标记，或撤销及 Core 核验完成后写恢复标记；完成标记先持久写入，清理检查点后最后移除标记 / 日志目录，清理失败不反向撤销已完成操作。新建日志目录链同步目录项，原配置和启动配置不变，不激活 runtime。Swift→真实 Core 非窗口回归覆盖逐项读回、记录失败、成功 / 取消清理及外部替换保护。没有启动扫描或跨进程收养，也未完成实际 App 崩溃 / 断电验收；早期 Rust 入口段落中关于 Mac 检查点未接线的前置状态由本保存流程补齐，完整恢复缺口仍保留。
 

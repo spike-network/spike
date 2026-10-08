@@ -20,6 +20,7 @@ pub(super) struct Preparation {
     plan: CachedManagedProfileGraphPreparation,
     receipt: Option<ManagedLinkedCacheReceipt>,
     checkpoint: Option<PathBuf>,
+    rollback_checkpoint: Option<PathBuf>,
 }
 
 pub(super) fn retain(plan: CachedManagedProfileGraphPreparation) -> Result<Value> {
@@ -27,6 +28,7 @@ pub(super) fn retain(plan: CachedManagedProfileGraphPreparation) -> Result<Value
         plan,
         receipt: None,
         checkpoint: None,
+        rollback_checkpoint: None,
     })
 }
 
@@ -60,11 +62,19 @@ pub(super) enum CheckpointKind {
     Creating,
     Published,
     CacheCommit,
+    Restoring,
 }
 
 #[cfg(unix)]
 pub(super) async fn restore(path: &Path, kind: CheckpointKind) -> Result<Value> {
     let (plan, files, receipt, outcome, checkpoint) = match kind {
+        CheckpointKind::Restoring => {
+            let (plan, files, receipt) =
+                Box::pin(graph::load_managed_graph_rollback_checkpoint(path))
+                    .await?
+                    .into_parts();
+            (plan, files, receipt, "restoring", None)
+        }
         CheckpointKind::Creating => {
             let (plan, files) = Box::pin(graph::load_managed_graph_creation_checkpoint(path))
                 .await?
@@ -104,6 +114,7 @@ pub(super) async fn restore(path: &Path, kind: CheckpointKind) -> Result<Value> 
         plan,
         receipt,
         checkpoint,
+        rollback_checkpoint: (outcome == "restoring").then(|| path.to_path_buf()),
     })?;
     result["published"] = serde_json::to_value(files)?;
     result["checkpoint_phase"] = json!(outcome);
@@ -135,6 +146,10 @@ impl Preparation {
         published: &[spike_core::runtime::profile_source_edit::PublishedProfileSource],
         checkpoint: Option<&Path>,
     ) -> Result<Value> {
+        ensure!(
+            self.rollback_checkpoint.is_none(),
+            "Restoring graph cannot be committed"
+        );
         if self.receipt.is_some()
             && let Some(path) = checkpoint
         {
@@ -185,12 +200,34 @@ impl Preparation {
 
     #[cfg(unix)]
     pub(super) async fn save_checkpoint(
-        &self,
+        &mut self,
         path: &Path,
         published: Option<&[spike_core::runtime::profile_source_edit::PublishedProfileSource]>,
         creating: bool,
+        restoring: bool,
     ) -> Result<Value> {
-        if creating {
+        ensure!(!(creating && restoring), "Checkpoint phase is ambiguous");
+        ensure!(
+            restoring || self.rollback_checkpoint.is_none(),
+            "Restoring graph cannot change phase"
+        );
+        if restoring {
+            if let Some(existing) = &self.rollback_checkpoint {
+                ensure!(existing == path, "Rollback checkpoint path changed");
+                Box::pin(graph::load_managed_graph_rollback_checkpoint(path)).await?;
+            } else {
+                let files =
+                    published.ok_or_else(|| anyhow!("Rollback requires recorded identities"))?;
+                Box::pin(graph::save_managed_graph_rollback_checkpoint(
+                    path,
+                    &self.plan,
+                    files,
+                    self.receipt.as_ref(),
+                ))
+                .await?;
+                self.rollback_checkpoint = Some(path.to_path_buf());
+            }
+        } else if creating {
             ensure!(
                 self.receipt.is_none(),
                 "Committed graph cannot enter creation phase"
@@ -433,8 +470,31 @@ mod tests {
                 .is_err()
             );
             assert!(request(json!({"command":"verify_cached_managed_profile_graph","id":id,"published":published,"restored":[]})).is_err());
+            let rollback_path = recovery.join(format!("restoring-{round}.json"));
+            if checkpointed {
+                let save = json!({"command":"save_cached_managed_profile_graph_checkpoint","id":id,"path":rollback_path,"published":published,"restoring":true});
+                let mut ambiguous = save.clone();
+                ambiguous["creating"] = json!(true);
+                assert!(request(ambiguous).is_err());
+                assert!(!rollback_path.exists());
+                request(save.clone()).unwrap();
+                request(save).unwrap();
+                assert!(request(commit_input(id)).is_err());
+                assert!(request(json!({"command":"save_cached_managed_profile_graph_checkpoint","id":id,"path":recovery.join("other-restoring.json"),"published":published,"restoring":true})).is_err());
+            }
             for file in &published {
                 std::fs::remove_file(file["path"].as_str().unwrap()).unwrap();
+                if checkpointed {
+                    request(json!({"command":"release_cached_managed_profile_graph","id":id}))
+                        .unwrap();
+                    let restored = request(json!({"command":"restore_cached_managed_profile_graph_checkpoint","path":rollback_path,"kind":"restoring"})).unwrap();
+                    assert_eq!(restored["checkpoint_phase"], "restoring");
+                    assert_eq!(restored["published"], json!(published));
+                    id = restored["id"].as_u64().unwrap();
+                    fixture.1 = Some(id);
+                    assert!(request(commit_input(id)).is_err());
+                    request(json!({"command":"save_cached_managed_profile_graph_checkpoint","id":id,"path":rollback_path,"published":[],"restoring":true})).unwrap();
+                }
             }
             assert_eq!(
                 request(
