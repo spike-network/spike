@@ -15,6 +15,7 @@ mod host_editor;
 mod keystore_editor;
 mod keystore_rename;
 mod linked_editor;
+mod linked_graph;
 mod linked_materialization;
 mod managed;
 mod mitm;
@@ -121,6 +122,11 @@ pub use linked_editor::{
     LinkedProfileEditPlan, LinkedProfileSection, linked_managed_profile_edit_copy,
     linked_profile_copy, linked_profile_edit_copy, linked_profile_edit_plan,
     linked_profile_sections, unlink_materialized_profile_section,
+};
+#[doc(hidden)]
+pub use linked_graph::{
+    LinkedSectionGraphPlan, LinkedSectionGraphReference, PlannedLinkedSectionDocument,
+    plan_linked_section_graph,
 };
 pub use linked_materialization::materialize_linked_profile_section;
 pub use managed::ManagedConfig;

@@ -1,0 +1,570 @@
+//! Source-only section graph copying. Binding, resource relocation and publication
+//! belong to the caller; an include target supplied here is not a trusted receipt.
+
+use super::{Entry, LinkedProfileSection, ParseOptions, PolicyFileEdit, parse_str};
+use std::collections::{BTreeMap, BTreeSet};
+use std::path::{Path, PathBuf};
+
+#[doc(hidden)]
+pub struct LinkedSectionGraphReference {
+    pub source: PathBuf,
+    pub line: usize,
+    pub expected_paths: Vec<String>,
+    pub targets: Vec<PathBuf>,
+}
+
+#[doc(hidden)]
+pub struct PlannedLinkedSectionDocument {
+    pub origin: PathBuf,
+    pub path: PathBuf,
+    pub source: String,
+}
+
+#[doc(hidden)]
+pub struct LinkedSectionGraphPlan {
+    pub root: PolicyFileEdit,
+    pub new_documents: Vec<PlannedLinkedSectionDocument>,
+}
+
+/// Copy only the selected section's reachable physical graph. References must
+/// already be resolved by the caller using the original local/remote namespace.
+/// All destinations are in the root folder; existing-file checks, resource-path
+/// relocation and expanded-candidate validation are required before publication.
+#[doc(hidden)]
+pub fn plan_linked_section_graph(
+    root: &Path,
+    target: &LinkedProfileSection,
+    documents: &[PolicyFileEdit],
+    references: &[LinkedSectionGraphReference],
+    destinations: &BTreeMap<PathBuf, PathBuf>,
+) -> Result<LinkedSectionGraphPlan, String> {
+    if !root.is_absolute() || documents.len() > 128 {
+        return Err("Section graph requires an absolute root and bounded sources".into());
+    }
+    let mut sources = BTreeMap::new();
+    let mut bytes = 0usize;
+    for document in documents {
+        bytes = bytes.saturating_add(document.original.len());
+        if document.original.len() > 8 * 1024 * 1024
+            || bytes > 32 * 1024 * 1024
+            || sources
+                .insert(document.path.clone(), &document.original)
+                .is_some()
+        {
+            return Err("Section graph requires unique bounded sources".into());
+        }
+    }
+    let mut edges = BTreeMap::new();
+    for reference in references {
+        if edges
+            .insert((reference.source.clone(), reference.line), reference)
+            .is_some()
+        {
+            return Err("Section graph references must be unique".into());
+        }
+    }
+    let mut graph = Graph {
+        root,
+        target,
+        sources,
+        edges,
+        destinations,
+        visiting: BTreeSet::new(),
+        copied: BTreeMap::new(),
+        heights: BTreeMap::new(),
+        paths: BTreeSet::new(),
+    };
+    graph.copy(root, 0)?;
+    if graph.copied.values().map(String::len).sum::<usize>() > 32 * 1024 * 1024 {
+        return Err("Copied section graph exceeds the aggregate size limit".into());
+    }
+    let original = graph.sources[root].to_string();
+    let source = graph
+        .copied
+        .remove(root)
+        .ok_or("Section graph root is missing")?;
+    let new_documents = graph
+        .copied
+        .into_iter()
+        .map(|(origin, source)| PlannedLinkedSectionDocument {
+            path: destinations[&origin].clone(),
+            origin,
+            source,
+        })
+        .collect();
+    Ok(LinkedSectionGraphPlan {
+        root: PolicyFileEdit {
+            path: root.into(),
+            original,
+            source,
+        },
+        new_documents,
+    })
+}
+
+struct Graph<'a> {
+    root: &'a Path,
+    target: &'a LinkedProfileSection,
+    sources: BTreeMap<PathBuf, &'a String>,
+    edges: BTreeMap<(PathBuf, usize), &'a LinkedSectionGraphReference>,
+    destinations: &'a BTreeMap<PathBuf, PathBuf>,
+    visiting: BTreeSet<PathBuf>,
+    copied: BTreeMap<PathBuf, String>,
+    heights: BTreeMap<PathBuf, usize>,
+    paths: BTreeSet<PathBuf>,
+}
+
+impl Graph<'_> {
+    fn copy(&mut self, origin: &Path, depth: usize) -> Result<usize, String> {
+        if self.visiting.contains(origin) || depth > ParseOptions::default().max_include_depth {
+            return Err("Section graph contains a cycle or exceeds include depth".into());
+        }
+        if self.copied.contains_key(origin) {
+            let height = self.heights[origin];
+            if depth + height > ParseOptions::default().max_include_depth {
+                return Err("Section graph exceeds include depth".into());
+            }
+            return Ok(height);
+        }
+        self.visiting.insert(origin.into());
+        let source = *self
+            .sources
+            .get(origin)
+            .ok_or("Section graph source is not bound")?;
+        let parsed = parse_str(
+            source,
+            &ParseOptions {
+                expand_includes: false,
+                ..Default::default()
+            },
+        )
+        .map_err(|_| "Section graph source is invalid")?;
+        let mut lines: Vec<String> = source.split_inclusive('\n').map(str::to_string).collect();
+        let selected: Vec<_> = parsed
+            .sections
+            .iter()
+            .enumerate()
+            .filter(|(_, block)| block.name == self.target.name && block.arg == self.target.arg)
+            .collect();
+        if origin == self.root
+            && !selected.iter().any(|(_, block)| {
+                block
+                    .entries
+                    .iter()
+                    .any(|entry| matches!(entry, Entry::Include { .. }))
+            })
+        {
+            return Err("The selected section is no longer synchronized".into());
+        }
+        let mut height = 0;
+        for (_, block) in &selected {
+            for entry in &block.entries {
+                let Entry::Include { paths, line, .. } = entry else {
+                    continue;
+                };
+                let reference = *self
+                    .edges
+                    .get(&(origin.into(), *line))
+                    .ok_or("Section graph include is not bound")?;
+                if reference.expected_paths != *paths || reference.targets.len() != paths.len() {
+                    return Err("Section graph include changed".into());
+                }
+                let mut replacements = Vec::new();
+                for child in &reference.targets {
+                    let destination = self
+                        .destinations
+                        .get(child)
+                        .ok_or("Section graph destination is missing")?;
+                    if destination.parent() != self.root.parent()
+                        || !destination.is_absolute()
+                        || self.sources.contains_key(destination)
+                    {
+                        return Err(
+                            "Section graph destinations must be new files in the root folder"
+                                .into(),
+                        );
+                    }
+                    if !self.copied.contains_key(child)
+                        && !self.visiting.contains(child)
+                        && !self.paths.insert(destination.clone())
+                    {
+                        return Err("Section graph destinations must be distinct".into());
+                    }
+                    let filename = destination
+                        .file_name()
+                        .and_then(|name| name.to_str())
+                        .ok_or("Section graph destination cannot be represented")?;
+                    replacements.push(filename.to_string());
+                    height = height.max(self.copy(child, depth + 1)? + 1);
+                }
+                lines[*line - 1] = retarget(&lines[*line - 1], paths, &replacements)?;
+            }
+        }
+        let result = if origin == self.root {
+            lines.concat()
+        } else {
+            let mut result = String::new();
+            for (index, block) in selected {
+                let end = parsed
+                    .sections
+                    .get(index + 1)
+                    .map_or(lines.len(), |next| next.line - 1);
+                for line in &lines[block.line - 1..end] {
+                    result.push_str(line);
+                }
+            }
+            result
+        };
+        if result.len() > 8 * 1024 * 1024 {
+            return Err("Copied section graph document exceeds the size limit".into());
+        }
+        self.visiting.remove(origin);
+        self.heights.insert(origin.into(), height);
+        self.copied.insert(origin.into(), result);
+        Ok(height)
+    }
+}
+
+fn retarget(raw: &str, expected: &[String], replacements: &[String]) -> Result<String, String> {
+    if expected.is_empty() && replacements.is_empty() {
+        return Ok(raw.into());
+    }
+    let (logical, _) = super::strip_inline_comment(raw.trim());
+    let (code, _) = super::comment::split_requirement(logical);
+    let tail = &code["#!include".len()..];
+    let paths = tail.trim();
+    let start = raw
+        .find(&code)
+        .ok_or("Include is not bound to its physical row")?
+        + "#!include".len()
+        + tail.len()
+        - tail.trim_start().len();
+    let mut updated = raw.to_string();
+    updated.replace_range(start..start + paths.len(), &replacements.join(","));
+    let parse = |line: &str| {
+        parse_str(
+            &format!("[Rule]\n{line}"),
+            &ParseOptions {
+                expand_includes: false,
+                ..Default::default()
+            },
+        )
+        .map_err(|_| "Include reference cannot be represented")
+    };
+    let before = parse(raw)?;
+    let after = parse(&updated)?;
+    if !matches!(before.sections[0].entries.as_slice(), [Entry::Include { paths, .. }] if paths == expected)
+        || !matches!(after.sections[0].entries.as_slice(), [Entry::Include { paths, .. }] if paths == replacements)
+        || before
+            .include_requirements
+            .iter()
+            .map(|scope| &scope.requirement)
+            .collect::<Vec<_>>()
+            != after
+                .include_requirements
+                .iter()
+                .map(|scope| &scope.requirement)
+                .collect::<Vec<_>>()
+    {
+        return Err("Include retargeting changed its condition or structure".into());
+    }
+    Ok(updated)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::HashMap;
+
+    fn target() -> LinkedProfileSection {
+        LinkedProfileSection {
+            name: "Proxy".into(),
+            arg: None,
+        }
+    }
+    fn document(path: &Path, text: &str) -> PolicyFileEdit {
+        PolicyFileEdit {
+            path: path.into(),
+            original: text.into(),
+            source: text.into(),
+        }
+    }
+    fn edge(
+        source: &Path,
+        line: usize,
+        paths: &[&str],
+        targets: &[PathBuf],
+    ) -> LinkedSectionGraphReference {
+        LinkedSectionGraphReference {
+            source: source.into(),
+            line,
+            expected_paths: paths.iter().map(|path| (*path).into()).collect(),
+            targets: targets.to_vec(),
+        }
+    }
+
+    #[test]
+    fn graph_keeps_nested_conditions_duplicates_and_unselected_root_bytes_without_writes() {
+        let folder =
+            std::env::temp_dir().join(format!("spike-linked-graph-{:x}", rand::random::<u64>()));
+        std::fs::create_dir(&folder).unwrap();
+        let folder = folder.canonicalize().unwrap();
+        let root = folder.join("Root.conf");
+        let child = folder.join("Child.conf");
+        let leaf = folder.join("Leaf.conf");
+        let texts = [
+            (
+                &root,
+                "# root\r\n[Proxy]\r\n  #!include Child.conf,Child.conf  #!MACOS-ONLY # pair\r\nLocal = direct\r\n[Rule]\r\nFINAL,DIRECT # unchanged\r\n",
+            ),
+            (
+                &child,
+                "[Proxy]\r\n#!REQUIREMENT CORE_VERSION<0 #!include Leaf.conf ; child\r\n[Rule]\r\n#!include Missing.conf\r\n",
+            ),
+            (
+                &leaf,
+                "[Proxy]\r\n\r\n[Proxy]\r\nLeaf = direct #!IOS-ONLY\r\n",
+            ),
+        ];
+        let documents: Vec<_> = texts
+            .iter()
+            .map(|(path, text)| {
+                std::fs::write(path, text).unwrap();
+                document(path, text)
+            })
+            .collect();
+        let references = [
+            edge(
+                &root,
+                3,
+                &["Child.conf", "Child.conf"],
+                &[child.clone(), child.clone()],
+            ),
+            edge(&child, 2, &["Leaf.conf"], std::slice::from_ref(&leaf)),
+        ];
+        let destinations = BTreeMap::from([
+            (child.clone(), folder.join("Copy-1.conf")),
+            (leaf.clone(), folder.join("Copy-2.conf")),
+        ]);
+        let plan =
+            plan_linked_section_graph(&root, &target(), &documents, &references, &destinations)
+                .unwrap();
+        assert_eq!(plan.new_documents.len(), 2);
+        assert_eq!(
+            plan.root.source,
+            texts[0]
+                .1
+                .replace("Child.conf,Child.conf", "Copy-1.conf,Copy-1.conf")
+        );
+        assert_eq!(
+            plan.new_documents
+                .iter()
+                .find(|doc| doc.origin == child)
+                .unwrap()
+                .source,
+            "[Proxy]\r\n#!REQUIREMENT CORE_VERSION<0 #!include Copy-2.conf ; child\r\n"
+        );
+        assert_eq!(
+            plan.new_documents
+                .iter()
+                .find(|doc| doc.origin == leaf)
+                .unwrap()
+                .source,
+            texts[2].1
+        );
+        let options = ParseOptions::default();
+        let original = super::super::parse_file(&root, &options).unwrap();
+        let mut sources = HashMap::from([(root.clone(), plan.root.source)]);
+        sources.extend(
+            plan.new_documents
+                .into_iter()
+                .map(|doc| (doc.path, doc.source)),
+        );
+        let candidate =
+            super::super::parse_planned_profile(&root, &options, sources, HashMap::new()).unwrap();
+        let names = |profile: &super::super::Profile| {
+            profile.sections[0]
+                .entries
+                .iter()
+                .map(|entry| {
+                    let Entry::Named {
+                        name,
+                        body,
+                        requirement,
+                        ..
+                    } = entry
+                    else {
+                        panic!("unexpected entry")
+                    };
+                    (name.clone(), body.clone(), requirement.clone())
+                })
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(names(&original), names(&candidate));
+        let conditions = |profile: &super::super::Profile| {
+            profile
+                .include_requirements
+                .iter()
+                .map(|scope| (scope.requirement.clone(), scope.parent, scope.entries.len()))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(conditions(&original), conditions(&candidate));
+        assert_eq!(
+            original.expanded_includes.len(),
+            candidate.expanded_includes.len()
+        );
+        for (path, text) in texts {
+            assert_eq!(std::fs::read_to_string(path).unwrap(), text);
+        }
+        assert_eq!(std::fs::read_dir(&folder).unwrap().count(), 3);
+        std::fs::remove_dir_all(folder).unwrap();
+    }
+
+    #[test]
+    fn graph_uses_bound_remote_targets_and_retains_empty_named_sections() {
+        let root = PathBuf::from("/mock/Root.conf");
+        let remote = PathBuf::from("https://config.example.test/parent.conf");
+        let leaf = PathBuf::from("https://config.example.test/leaf.conf");
+        let target = LinkedProfileSection {
+            name: "WireGuard".into(),
+            arg: Some("Mock".into()),
+        };
+        let docs = [
+            document(
+                &root,
+                "[WireGuard Mock]\n#!include https://config.example.test/parent.conf //!REQUIREMENT CORE_VERSION<0\n",
+            ),
+            document(
+                &remote,
+                "[WireGuard Other]\nmtu=1280\n[WireGuard Mock]\n#!include leaf.conf #!MACOS-ONLY\n",
+            ),
+            document(&leaf, "[WireGuard Mock]\n"),
+        ];
+        let edges = [
+            edge(
+                &root,
+                2,
+                &["https://config.example.test/parent.conf"],
+                std::slice::from_ref(&remote),
+            ),
+            edge(&remote, 4, &["leaf.conf"], std::slice::from_ref(&leaf)),
+        ];
+        let destinations = BTreeMap::from([
+            (remote.clone(), "/mock/Copy-1.conf".into()),
+            (leaf.clone(), "/mock/Copy-2.conf".into()),
+        ]);
+        let plan = plan_linked_section_graph(&root, &target, &docs, &edges, &destinations).unwrap();
+        assert_eq!(
+            plan.root.source,
+            "[WireGuard Mock]\n#!include Copy-1.conf //!REQUIREMENT CORE_VERSION<0\n"
+        );
+        assert_eq!(
+            plan.new_documents
+                .iter()
+                .find(|doc| doc.origin == remote)
+                .unwrap()
+                .source,
+            "[WireGuard Mock]\n#!include Copy-2.conf #!MACOS-ONLY\n"
+        );
+        assert_eq!(
+            plan.new_documents
+                .iter()
+                .find(|doc| doc.origin == leaf)
+                .unwrap()
+                .source,
+            "[WireGuard Mock]\n"
+        );
+    }
+
+    #[test]
+    fn graph_rejects_stale_missing_cyclic_and_colliding_inputs() {
+        let root = PathBuf::from("/mock/Root.conf");
+        let child = PathBuf::from("/mock/Child.conf");
+        let leaf = PathBuf::from("/mock/Leaf.conf");
+        let docs = [
+            document(&root, "[Proxy]\n#!include Child.conf,Leaf.conf\n"),
+            document(&child, "[Proxy]\n"),
+            document(&leaf, "[Proxy]\n"),
+        ];
+        let destinations = BTreeMap::from([
+            (child.clone(), "/mock/Copy.conf".into()),
+            (leaf.clone(), "/mock/Copy.conf".into()),
+        ]);
+        let edges = [edge(
+            &root,
+            2,
+            &["Child.conf", "Leaf.conf"],
+            &[child.clone(), leaf.clone()],
+        )];
+        assert!(
+            plan_linked_section_graph(&root, &target(), &docs, &edges, &destinations)
+                .err()
+                .unwrap()
+                .contains("distinct")
+        );
+        assert!(plan_linked_section_graph(&root, &target(), &docs, &[], &destinations).is_err());
+        let stale = [edge(
+            &root,
+            2,
+            &["Other.conf", "Leaf.conf"],
+            &[child.clone(), leaf],
+        )];
+        assert!(plan_linked_section_graph(&root, &target(), &docs, &stale, &destinations).is_err());
+        let cyclic = [
+            document(&root, "[Proxy]\n#!include Child.conf\n"),
+            document(&child, "[Proxy]\n#!include Child.conf\n"),
+        ];
+        let edges = [
+            edge(&root, 2, &["Child.conf"], std::slice::from_ref(&child)),
+            edge(&child, 2, &["Child.conf"], std::slice::from_ref(&child)),
+        ];
+        assert!(
+            plan_linked_section_graph(&root, &target(), &cyclic, &edges, &destinations).is_err()
+        );
+    }
+
+    #[test]
+    fn shared_graph_still_checks_the_longest_include_path() {
+        let root = PathBuf::from("/mock/Root.conf");
+        let shared = PathBuf::from("/mock/Shared.conf");
+        let leaf = PathBuf::from("/mock/Leaf.conf");
+        let chain: Vec<_> = (0..31)
+            .map(|index| PathBuf::from(format!("/mock/Chain{index}.conf")))
+            .collect();
+        let mut docs = vec![
+            document(&root, "[Proxy]\n#!include Shared.conf,Chain0.conf\n"),
+            document(&shared, "[Proxy]\n#!include Leaf.conf\n"),
+            document(&leaf, "[Proxy]\n"),
+        ];
+        let mut edges = vec![
+            edge(
+                &root,
+                2,
+                &["Shared.conf", "Chain0.conf"],
+                &[shared.clone(), chain[0].clone()],
+            ),
+            edge(&shared, 2, &["Leaf.conf"], std::slice::from_ref(&leaf)),
+        ];
+        for (index, path) in chain.iter().enumerate() {
+            let next = chain.get(index + 1).unwrap_or(&shared);
+            let name = next.file_name().unwrap().to_str().unwrap();
+            docs.push(document(path, &format!("[Proxy]\n#!include {name}\n")));
+            edges.push(edge(path, 2, &[name], std::slice::from_ref(next)));
+        }
+        let destinations = docs
+            .iter()
+            .filter(|doc| doc.path != root)
+            .enumerate()
+            .map(|(index, doc)| {
+                (
+                    doc.path.clone(),
+                    PathBuf::from(format!("/mock/Copy{index}.conf")),
+                )
+            })
+            .collect();
+        let error = plan_linked_section_graph(&root, &target(), &docs, &edges, &destinations)
+            .err()
+            .unwrap();
+        assert!(error.contains("depth"), "{error}");
+    }
+}
