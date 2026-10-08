@@ -496,8 +496,8 @@ fn private_directory(path: &Path) -> Result<Dir> {
 }
 
 /// Persist a verified Original-stage plan without overwriting any checkpoint.
-/// The caller provides an existing private directory. Failed writes may leave
-/// an incomplete record; no configuration files have been authorized by this call.
+/// The caller provides an existing private directory. A record is published only
+/// after its complete body is synced; this call does not publish configuration files.
 #[doc(hidden)]
 pub async fn save_prepared_managed_graph_checkpoint(
     path: &Path,
@@ -523,6 +523,9 @@ fn write_record(path: &Path, record: &impl Serialize) -> Result<()> {
     let name = path
         .file_name()
         .ok_or_else(|| anyhow!("Checkpoint name is missing"))?;
+    let name = CString::new(name.as_bytes()).map_err(|_| anyhow!("Checkpoint name is invalid"))?;
+    let temporary = format!(".checkpoint-{:032x}.tmp", rand::random::<u128>());
+    let temporary_name = CString::new(temporary.as_bytes())?;
     let mut options = cap_std::fs::OpenOptions::new();
     options
         .write(true)
@@ -530,19 +533,58 @@ fn write_record(path: &Path, record: &impl Serialize) -> Result<()> {
         .mode(0o600)
         .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC);
     let mut file = directory
-        .open_with(Path::new(name), &options)
+        .open_with(Path::new(&temporary), &options)
         .map_err(|_| anyhow!("Checkpoint cannot be created"))?
         .into_std();
-    file.write_all(&bytes)
-        .map_err(|_| anyhow!("Checkpoint write failed"))?;
-    file.sync_all()
-        .map_err(|_| anyhow!("Checkpoint file sync failed"))?;
-    directory
-        .try_clone()?
-        .into_std_file()
-        .sync_all()
-        .map_err(|_| anyhow!("Checkpoint directory sync failed"))?;
-    Ok(())
+    let result = (|| {
+        #[cfg(test)]
+        checkpoint_write_boundary(path, "partial", &mut file, &bytes);
+        file.write_all(&bytes)
+            .map_err(|_| anyhow!("Checkpoint write failed"))?;
+        file.sync_all()
+            .map_err(|_| anyhow!("Checkpoint file sync failed"))?;
+        #[cfg(test)]
+        checkpoint_write_boundary(path, "synced", &mut file, &bytes);
+        let published = unsafe {
+            libc::linkat(
+                directory.as_raw_fd(),
+                temporary_name.as_ptr(),
+                directory.as_raw_fd(),
+                name.as_ptr(),
+                0,
+            )
+        };
+        ensure!(published == 0, "Checkpoint cannot be published");
+        directory
+            .try_clone()?
+            .into_std_file()
+            .sync_all()
+            .map_err(|_| anyhow!("Checkpoint directory sync failed"))?;
+        #[cfg(test)]
+        checkpoint_write_boundary(path, "published", &mut file, &bytes);
+        Ok(())
+    })();
+    // The final record is already durable; leftover scratch files do not revoke it.
+    if directory.remove_file(&temporary).is_ok() {
+        let _ = directory
+            .try_clone()
+            .and_then(|dir| dir.into_std_file().sync_all());
+    }
+    result
+}
+
+#[cfg(test)]
+fn checkpoint_write_boundary(path: &Path, boundary: &str, file: &mut std::fs::File, bytes: &[u8]) {
+    if std::env::var_os("SPIKE_TEST_CHECKPOINT_PATH").as_deref() != Some(path.as_os_str())
+        || std::env::var("SPIKE_TEST_CHECKPOINT_BOUNDARY").as_deref() != Ok(boundary)
+    {
+        return;
+    }
+    if boundary == "partial" {
+        file.write_all(&bytes[..bytes.len() / 2]).unwrap();
+        file.sync_all().unwrap();
+    }
+    std::process::exit(73);
 }
 
 /// Load a private versioned record and revalidate the complete Original phase.
@@ -592,4 +634,91 @@ fn read_record<T: DeserializeOwned>(path: &Path) -> Result<T> {
         "Checkpoint exceeds the size limit"
     );
     serde_json::from_slice(&bytes).map_err(|_| anyhow!("Checkpoint format is invalid"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+    use std::os::unix::fs::PermissionsExt;
+
+    struct Fixture(PathBuf);
+    impl Drop for Fixture {
+        fn drop(&mut self) {
+            std::fs::remove_dir_all(&self.0).unwrap();
+        }
+    }
+
+    fn record() -> serde_json::Value {
+        json!({"version":1,"payload":"mock-snapshot".repeat(64)})
+    }
+
+    #[test]
+    fn checkpoint_publication_survives_process_exit_without_partial_final_records() {
+        for boundary in ["partial", "synced", "published"] {
+            let root = std::env::temp_dir()
+                .join(format!("spike-checkpoint-{:032x}", rand::random::<u128>()));
+            std::fs::create_dir(&root).unwrap();
+            std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o700)).unwrap();
+            let fixture = Fixture(root.canonicalize().unwrap());
+            let old = fixture.0.join("previous.json");
+            write_record(&old, &json!({"version":1,"previous":true})).unwrap();
+            let path = fixture.0.join("next.json");
+            let child = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "runtime::profile_unlink_transaction::managed_graph_checkpoint::tests::checkpoint_write_process_fixture", "--ignored"])
+                .env("SPIKE_TEST_CHECKPOINT_PATH", &path)
+                .env("SPIKE_TEST_CHECKPOINT_BOUNDARY", boundary)
+                .output().unwrap();
+            assert_eq!(
+                child.status.code(),
+                Some(73),
+                "child did not reach {boundary}: {}",
+                String::from_utf8_lossy(&child.stderr)
+            );
+            assert_eq!(
+                read_record::<serde_json::Value>(&old).unwrap(),
+                json!({"version":1,"previous":true})
+            );
+            assert_eq!(path.exists(), boundary == "published");
+            if path.exists() {
+                assert_eq!(read_record::<serde_json::Value>(&path).unwrap(), record());
+            }
+            let scratch: Vec<_> = std::fs::read_dir(&fixture.0)
+                .unwrap()
+                .map(|entry| entry.unwrap())
+                .filter(|entry| {
+                    entry
+                        .file_name()
+                        .to_string_lossy()
+                        .starts_with(".checkpoint-")
+                })
+                .collect();
+            assert_eq!(scratch.len(), 1);
+            let staged = scratch[0].metadata().unwrap();
+            assert_eq!(staged.permissions().mode() & 0o777, 0o600);
+            if boundary == "partial" {
+                assert!(staged.len() < serde_json::to_vec(&record()).unwrap().len() as u64);
+            } else {
+                assert_eq!(
+                    read_record::<serde_json::Value>(&scratch[0].path()).unwrap(),
+                    record()
+                );
+            }
+            let before = std::fs::read(&old).unwrap();
+            assert!(write_record(&old, &record()).is_err());
+            assert_eq!(std::fs::read(&old).unwrap(), before);
+            assert_eq!(
+                std::fs::read_dir(&fixture.0).unwrap().count(),
+                if path.exists() { 3 } else { 2 }
+            );
+        }
+    }
+
+    #[test]
+    #[ignore = "subprocess fixture invoked by checkpoint publication test"]
+    fn checkpoint_write_process_fixture() {
+        let path = PathBuf::from(std::env::var_os("SPIKE_TEST_CHECKPOINT_PATH").unwrap());
+        write_record(&path, &record()).unwrap();
+        panic!("checkpoint boundary was not reached");
+    }
 }
