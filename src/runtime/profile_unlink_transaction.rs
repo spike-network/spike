@@ -50,6 +50,7 @@ pub struct CachedProfileSectionGraphPreparation {
     sources: Vec<PolicyFileEdit>,
     graph: profile::LinkedSectionGraphPlan,
     preview: SectionGraphPreview,
+    root_fingerprint: super::profile_file_management::ProfileFileFingerprint,
 }
 
 #[derive(PartialEq, Eq)]
@@ -136,6 +137,10 @@ pub async fn prepare_cached_profile_section_graph(
         "Relocated section graph exceeds the aggregate size limit"
     );
     let preview = check_section_graph_candidate(&cached, &sources, &graph, installed_dir).await?;
+    let root_fingerprint = super::profile_file_management::fingerprint(
+        &graph.root.path,
+        Some(graph.root.original.as_bytes()),
+    )?;
     let prepared = CachedProfileSectionGraphPreparation {
         requested_path: path.into(),
         cache_dir: cache_dir.into(),
@@ -145,6 +150,7 @@ pub async fn prepare_cached_profile_section_graph(
         sources,
         graph,
         preview,
+        root_fingerprint,
     };
     verify_cached_profile_section_graph(&prepared).await?;
     Ok(prepared)
@@ -164,6 +170,10 @@ pub async fn verify_cached_profile_section_graph_sources(
 pub async fn verify_cached_profile_section_graph(
     prepared: &CachedProfileSectionGraphPreparation,
 ) -> Result<()> {
+    verify_section_graph_files(
+        prepared,
+        super::profile_source_edit::ProfileSourceEditPhase::Original,
+    )?;
     let cached = load_section_graph_sources(prepared).await?;
     let preview = check_section_graph_candidate(
         &cached,
@@ -176,6 +186,105 @@ pub async fn verify_cached_profile_section_graph(
         preview == prepared.preview,
         "Section graph candidate or dependencies changed"
     );
+    Ok(())
+}
+
+/// Verify physical files as a group. Identities come from the native publisher;
+/// this does not grant write/cleanup authority or validate a runtime reload.
+pub fn verify_section_graph_files(
+    prepared: &CachedProfileSectionGraphPreparation,
+    phase: super::profile_source_edit::ProfileSourceEditPhase<'_>,
+) -> Result<()> {
+    use super::profile_source_edit::{
+        ProfileSourceEditPhase, ProfileSourceTarget, PublishedProfileSource,
+    };
+    let root = &prepared.graph.root;
+    ensure!(
+        prepared.requested_path.canonicalize().ok().as_ref() == Some(&root.path),
+        "Section graph root path changed"
+    );
+    let folder = root
+        .path
+        .parent()
+        .ok_or_else(|| anyhow!("Section graph folder is unavailable"))?;
+    let (receipts, restored) = match &phase {
+        ProfileSourceEditPhase::Original => (None, false),
+        ProfileSourceEditPhase::Published(receipts) => (Some(*receipts), false),
+        ProfileSourceEditPhase::Restored(receipts) => (Some(*receipts), true),
+    };
+    let identities: BTreeMap<_, _> = receipts
+        .unwrap_or_default()
+        .iter()
+        .map(|receipt| (&receipt.path, receipt.identity))
+        .collect();
+    if let Some(receipts) = receipts {
+        let mut expected = BTreeSet::new();
+        if root.original != root.source {
+            expected.insert(&root.path);
+        }
+        if !restored {
+            expected.extend(
+                prepared
+                    .graph
+                    .new_documents
+                    .iter()
+                    .map(|document| &document.path),
+            );
+        }
+        ensure!(
+            identities.len() == receipts.len()
+                && identities.keys().copied().eq(expected.into_iter()),
+            "Section graph publication identities do not match its files"
+        );
+    }
+    let root_receipts: Vec<_> = identities
+        .get(&root.path)
+        .map(|identity| PublishedProfileSource {
+            path: root.path.clone(),
+            identity: *identity,
+        })
+        .into_iter()
+        .collect();
+    let root_phase = match phase {
+        ProfileSourceEditPhase::Original => ProfileSourceEditPhase::Original,
+        ProfileSourceEditPhase::Published(_) => ProfileSourceEditPhase::Published(&root_receipts),
+        ProfileSourceEditPhase::Restored(_) => ProfileSourceEditPhase::Restored(&root_receipts),
+    };
+    super::profile_source_edit::verify_profile_source_edit(
+        std::slice::from_ref(root),
+        std::slice::from_ref(&prepared.root_fingerprint),
+        &[ProfileSourceTarget {
+            path: root.path.clone(),
+            target: root.path.clone(),
+        }],
+        root_phase,
+    )?;
+    for document in &prepared.graph.new_documents {
+        ensure!(
+            document.path.parent() == Some(folder) && folder.canonicalize()?.as_path() == folder,
+            "Section graph copy folder changed"
+        );
+        if receipts.is_none() || restored {
+            ensure!(
+                std::fs::symlink_metadata(&document.path)
+                    .is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound),
+                "Section graph copy must not exist in this phase"
+            );
+        } else {
+            ensure!(
+                std::fs::symlink_metadata(&document.path)?.is_file(),
+                "Section graph copy must be a regular file"
+            );
+            let actual = super::profile_file_management::fingerprint(
+                &document.path,
+                Some(document.source.as_bytes()),
+            )?;
+            ensure!(
+                actual.identity == Some(identities[&document.path]),
+                "Section graph copy identity changed"
+            );
+        }
+    }
     Ok(())
 }
 
@@ -1531,6 +1640,179 @@ mod tests {
         fn drop(&mut self) {
             let _ = std::fs::remove_dir_all(&self.root);
         }
+    }
+
+    #[cfg(unix)]
+    fn publish_section_graph(
+        fixture: &Fixture,
+        prepared: &CachedProfileSectionGraphPreparation,
+    ) -> Vec<super::super::profile_source_edit::PublishedProfileSource> {
+        use super::super::profile_source_edit::PublishedProfileSource;
+        use std::io::Write;
+        let mut receipts = Vec::new();
+        for document in &prepared.graph.new_documents {
+            let mut file = std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&document.path)
+                .unwrap();
+            file.write_all(document.source.as_bytes()).unwrap();
+            receipts.push(PublishedProfileSource {
+                path: document.path.clone(),
+                identity: super::super::profile_file_management::file_identity(
+                    &file.metadata().unwrap(),
+                )
+                .unwrap(),
+            });
+        }
+        let temporary = fixture.root.join("GraphPublication.conf");
+        std::fs::write(&temporary, &prepared.graph.root.source).unwrap();
+        std::fs::rename(temporary, &fixture.path).unwrap();
+        receipts.insert(
+            0,
+            PublishedProfileSource {
+                path: fixture.path.clone(),
+                identity: super::super::profile_file_management::file_identity(
+                    &std::fs::metadata(&fixture.path).unwrap(),
+                )
+                .unwrap(),
+            },
+        );
+        receipts
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn section_graph_files_require_all_publication_identities_and_original_absence() {
+        use super::super::profile_source_edit::ProfileSourceEditPhase;
+        let fixture = Fixture::new();
+        std::fs::write(
+            &fixture.upstream,
+            "[Proxy]\n#!include Leaf.conf #!MACOS-ONLY\n",
+        )
+        .unwrap();
+        std::fs::write(fixture.root.join("Leaf.conf"), "[Proxy]\nOne = direct\n").unwrap();
+        let section = LinkedProfileSection {
+            name: "Proxy".into(),
+            arg: None,
+        };
+        let prepared = prepare_cached_profile_section_graph(
+            &fixture.path,
+            &fixture.cache,
+            None,
+            &section,
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(prepared.graph.new_documents.len(), 2);
+        verify_section_graph_files(&prepared, ProfileSourceEditPhase::Original).unwrap();
+        let copy = &prepared.graph.new_documents[0];
+        std::fs::write(&copy.path, "").unwrap();
+        assert!(verify_section_graph_files(&prepared, ProfileSourceEditPhase::Original).is_err());
+        std::fs::remove_file(&copy.path).unwrap();
+        let receipts = publish_section_graph(&fixture, &prepared);
+        verify_section_graph_files(&prepared, ProfileSourceEditPhase::Published(&receipts))
+            .unwrap();
+        assert!(verify_section_graph_files(&prepared, ProfileSourceEditPhase::Original).is_err());
+        assert!(
+            verify_section_graph_files(
+                &prepared,
+                ProfileSourceEditPhase::Published(&receipts[1..])
+            )
+            .is_err()
+        );
+        assert!(
+            verify_section_graph_files(
+                &prepared,
+                ProfileSourceEditPhase::Published(&receipts[..receipts.len() - 1])
+            )
+            .is_err()
+        );
+        std::fs::write(&copy.path, "[Proxy]\nOne = reject\n").unwrap();
+        assert!(
+            verify_section_graph_files(&prepared, ProfileSourceEditPhase::Published(&receipts))
+                .is_err()
+        );
+        std::fs::write(&copy.path, &copy.source).unwrap();
+        verify_section_graph_files(&prepared, ProfileSourceEditPhase::Published(&receipts))
+            .unwrap();
+        let foreign = fixture.root.join("Replacement.dconf");
+        std::fs::write(&foreign, &copy.source).unwrap();
+        std::fs::rename(&foreign, &copy.path).unwrap();
+        assert!(
+            verify_section_graph_files(&prepared, ProfileSourceEditPhase::Published(&receipts))
+                .is_err()
+        );
+        assert_eq!(
+            std::fs::read_to_string(&fixture.upstream).unwrap(),
+            prepared
+                .sources
+                .iter()
+                .find(|source| source.path == fixture.upstream)
+                .unwrap()
+                .original
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn section_graph_files_verify_restore_and_do_not_remove_remaining_copies() {
+        use super::super::profile_source_edit::{ProfileSourceEditPhase, PublishedProfileSource};
+        let fixture = Fixture::new();
+        let section = LinkedProfileSection {
+            name: "Proxy".into(),
+            arg: None,
+        };
+        let prepared = prepare_cached_profile_section_graph(
+            &fixture.path,
+            &fixture.cache,
+            None,
+            &section,
+            None,
+        )
+        .await
+        .unwrap();
+        let receipts = publish_section_graph(&fixture, &prepared);
+        verify_section_graph_files(&prepared, ProfileSourceEditPhase::Published(&receipts))
+            .unwrap();
+        let restored = fixture.root.join("GraphRestoration.conf");
+        std::fs::write(&restored, &prepared.graph.root.original).unwrap();
+        std::fs::rename(restored, &fixture.path).unwrap();
+        let restored = [PublishedProfileSource {
+            path: fixture.path.clone(),
+            identity: super::super::profile_file_management::file_identity(
+                &std::fs::metadata(&fixture.path).unwrap(),
+            )
+            .unwrap(),
+        }];
+        assert!(
+            verify_section_graph_files(&prepared, ProfileSourceEditPhase::Restored(&restored))
+                .is_err()
+        );
+        for document in &prepared.graph.new_documents {
+            assert!(document.path.exists());
+            std::fs::remove_file(&document.path).unwrap();
+        }
+        verify_section_graph_files(&prepared, ProfileSourceEditPhase::Restored(&restored)).unwrap();
+        assert!(
+            verify_section_graph_files(&prepared, ProfileSourceEditPhase::Restored(&receipts))
+                .is_err()
+        );
+        assert_eq!(
+            std::fs::read_to_string(&fixture.path).unwrap(),
+            prepared.graph.root.original
+        );
+        let copy = &prepared.graph.new_documents[0];
+        std::fs::write(&copy.path, "mock replacement").unwrap();
+        assert!(
+            verify_section_graph_files(&prepared, ProfileSourceEditPhase::Restored(&restored))
+                .is_err()
+        );
+        assert_eq!(
+            std::fs::read_to_string(&copy.path).unwrap(),
+            "mock replacement"
+        );
     }
 
     #[tokio::test]
