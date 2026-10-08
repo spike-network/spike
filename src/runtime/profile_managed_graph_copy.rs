@@ -673,6 +673,31 @@ pub async fn verify_cached_managed_profile_graph_cache_handoff(
         "Managed cache handoff requires a published or restored phase"
     );
     verify_created(plan, &phase)?;
+    let generation = verify_handoff_original(plan, receipt).await?;
+    let origin = &plan.seed;
+    if matches!(phase, ProfileSourceEditPhase::Published(_)) {
+        let candidate = preview::validate_cached_document(
+            plan.target(),
+            &origin.cache_dir,
+            origin.installed_dir.as_deref(),
+            Some(receipt.candidate_binding()),
+        )
+        .await?;
+        ensure!(candidate["valid"] == true, "Managed candidate is invalid");
+    }
+    verify_original_sources(plan)?;
+    verify_created(plan, &phase)?;
+    ensure!(
+        CacheRead::open(&origin.cache_dir).await?.root == generation,
+        "Managed cache changed during handoff verification"
+    );
+    Ok(())
+}
+
+async fn verify_handoff_original(
+    plan: &CachedManagedProfileGraphPreparation,
+    receipt: &ManagedLinkedCacheReceipt,
+) -> Result<PathBuf> {
     verify_original_sources(plan)?;
     let origin = &plan.seed;
     let original = preview::validate_cached_document(
@@ -696,23 +721,65 @@ pub async fn verify_cached_managed_profile_graph_cache_handoff(
                 == origin.preview.original_conditions,
         "Managed original namespace changed after cache handoff"
     );
-    if matches!(phase, ProfileSourceEditPhase::Published(_)) {
-        let candidate = preview::validate_cached_document(
-            plan.target(),
-            &origin.cache_dir,
-            origin.installed_dir.as_deref(),
-            Some(receipt.candidate_binding()),
-        )
-        .await?;
-        ensure!(candidate["valid"] == true, "Managed candidate is invalid");
-    }
     verify_original_sources(plan)?;
-    verify_created(plan, &phase)?;
     ensure!(
         CacheRead::open(&origin.cache_dir).await?.root == loaded.lease.root,
         "Managed cache changed during handoff verification"
     );
-    Ok(())
+    Ok(loaded.lease.root.clone())
+}
+
+/// Revalidate a rollback's recorded identities. Removed files stay absent;
+/// remaining files must still match, and unrecorded destinations are not adopted.
+#[cfg(unix)]
+#[doc(hidden)]
+pub async fn verify_cached_managed_profile_graph_rollback(
+    plan: &CachedManagedProfileGraphPreparation,
+    recorded: &[super::super::profile_source_edit::PublishedProfileSource],
+    receipt: Option<&ManagedLinkedCacheReceipt>,
+) -> Result<()> {
+    verify_rollback_files(plan, recorded)?;
+    if let Some(receipt) = receipt {
+        verify_handoff_original(plan, receipt).await?;
+    } else {
+        verify_bound_graph_candidate(plan).await?;
+    }
+    verify_rollback_files(plan, recorded)
+}
+
+#[cfg(unix)]
+fn verify_rollback_files(
+    plan: &CachedManagedProfileGraphPreparation,
+    recorded: &[super::super::profile_source_edit::PublishedProfileSource],
+) -> Result<()> {
+    let paths: BTreeSet<_> = recorded.iter().map(|file| file.path.as_path()).collect();
+    ensure!(
+        paths.len() == recorded.len(),
+        "Rollback identities are duplicated"
+    );
+    let planned: BTreeSet<_> = std::iter::once(plan.target())
+        .chain(
+            plan.creations()
+                .iter()
+                .map(|document| document.path.as_path()),
+        )
+        .collect();
+    ensure!(
+        paths.is_subset(&planned),
+        "Rollback contains an unknown destination"
+    );
+    let mut remaining = Vec::new();
+    for file in recorded {
+        match std::fs::symlink_metadata(&file.path) {
+            Ok(_) => remaining.push(super::super::profile_source_edit::PublishedProfileSource {
+                path: file.path.clone(),
+                identity: file.identity,
+            }),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error.into()),
+        }
+    }
+    verify_creation_subset(plan, &remaining)
 }
 
 fn verify_original_sources(plan: &CachedManagedProfileGraphPreparation) -> Result<()> {
@@ -951,6 +1018,148 @@ fn verify_created(
 #[cfg(test)]
 mod seed_tests {
     use super::*;
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn rollback_checkpoint_reloads_after_each_removal_before_and_after_cache_commit() {
+        use super::super::super::profile_source_edit::ProfileSourceEditPhase;
+        use super::super::{
+            load_managed_graph_rollback_checkpoint, save_managed_graph_rollback_checkpoint,
+        };
+        for synchronized in [false, true] {
+            for committed in [false, true] {
+                let fixture = Fixture::new();
+                fixture.add_independent_general();
+                let path = checkpoint_directory(&fixture).join("restoring.json");
+                let plan = fixture.plan(synchronized).await;
+                let files = fixture.create(&plan);
+                let receipt = if committed {
+                    Some(
+                        commit_cached_managed_profile_graph(&plan, &files)
+                            .await
+                            .unwrap(),
+                    )
+                } else {
+                    None
+                };
+                save_managed_graph_rollback_checkpoint(&path, &plan, &files, receipt.as_ref())
+                    .await
+                    .unwrap();
+                let cache = CacheRead::open(&fixture.cache).await.unwrap().root.clone();
+                drop(receipt);
+                drop(plan);
+                for count in 0..=files.len() {
+                    let (restored, recorded, receipt) =
+                        load_managed_graph_rollback_checkpoint(&path)
+                            .await
+                            .unwrap()
+                            .into_parts();
+                    assert_eq!(recorded.len(), files.len());
+                    assert_eq!(receipt.is_some(), committed);
+                    if count == files.len() {
+                        if let Some(receipt) = &receipt {
+                            verify_cached_managed_profile_graph_cache_handoff(
+                                &restored,
+                                receipt,
+                                ProfileSourceEditPhase::Restored(&[]),
+                            )
+                            .await
+                            .unwrap();
+                        } else {
+                            verify_cached_managed_profile_graph_phase(
+                                &restored,
+                                ProfileSourceEditPhase::Restored(&[]),
+                            )
+                            .await
+                            .unwrap();
+                        }
+                    } else {
+                        std::fs::remove_file(&files[count].path).unwrap();
+                    }
+                    assert_eq!(CacheRead::open(&fixture.cache).await.unwrap().root, cache);
+                }
+                std::fs::write(&fixture.original, "[Rule]\nFINAL,REJECT\n").unwrap();
+                assert!(load_managed_graph_rollback_checkpoint(&path).await.is_err());
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn rollback_checkpoint_rejects_replacements_and_unknown_missing_destinations() {
+        use super::super::super::profile_source_edit::PublishedProfileSource;
+        use super::super::{
+            load_managed_graph_rollback_checkpoint, save_managed_graph_rollback_checkpoint,
+        };
+        let fixture = Fixture::new();
+        fixture.add_independent_general();
+        let path = checkpoint_directory(&fixture).join("restoring.json");
+        let plan = fixture.plan(false).await;
+        let files = fixture.create(&plan);
+        let unknown = [PublishedProfileSource {
+            path: fixture.root.join("unknown.conf"),
+            identity: [0, 0],
+        }];
+        assert!(
+            save_managed_graph_rollback_checkpoint(&path, &plan, &unknown, None)
+                .await
+                .is_err()
+        );
+        assert!(!path.exists());
+        let duplicated = [
+            PublishedProfileSource {
+                path: files[0].path.clone(),
+                identity: files[0].identity,
+            },
+            PublishedProfileSource {
+                path: files[0].path.clone(),
+                identity: files[0].identity,
+            },
+        ];
+        assert!(
+            save_managed_graph_rollback_checkpoint(&path, &plan, &duplicated, None)
+                .await
+                .is_err()
+        );
+        assert!(!path.exists());
+        save_managed_graph_rollback_checkpoint(&path, &plan, &files, None)
+            .await
+            .unwrap();
+        assert!(
+            super::super::load_published_managed_graph_checkpoint(&path)
+                .await
+                .is_err()
+        );
+        let replacement = fixture.root.join("replacement.tmp");
+        std::fs::write(&replacement, std::fs::read(&files[0].path).unwrap()).unwrap();
+        std::fs::rename(&replacement, &files[0].path).unwrap();
+        assert!(load_managed_graph_rollback_checkpoint(&path).await.is_err());
+        assert!(files.iter().all(|file| file.path.exists()));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn rollback_checkpoint_does_not_adopt_unrecorded_files() {
+        use super::super::{
+            load_managed_graph_rollback_checkpoint, save_managed_graph_rollback_checkpoint,
+        };
+        let fixture = Fixture::new();
+        fixture.add_independent_general();
+        let path = checkpoint_directory(&fixture).join("restoring.json");
+        let plan = fixture.plan(false).await;
+        let files = fixture.create_count(&plan, 1);
+        save_managed_graph_rollback_checkpoint(&path, &plan, &files, None)
+            .await
+            .unwrap();
+        assert!(!plan.target().exists());
+        std::fs::write(plan.target(), plan.source()).unwrap();
+        assert!(load_managed_graph_rollback_checkpoint(&path).await.is_err());
+        assert_eq!(
+            std::fs::read_to_string(plan.target()).unwrap(),
+            plan.source()
+        );
+        assert!(files[0].path.exists());
+    }
 
     #[cfg(unix)]
     #[tokio::test]

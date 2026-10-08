@@ -5,6 +5,7 @@ use super::{
     CachedManagedProfileGraphPreparation, ManagedLinkedCacheReceipt,
     verify_cached_managed_profile_graph, verify_cached_managed_profile_graph_cache_handoff,
     verify_cached_managed_profile_graph_creation, verify_cached_managed_profile_graph_phase,
+    verify_cached_managed_profile_graph_rollback,
 };
 use anyhow::{Result, anyhow, ensure};
 use cap_std::fs::{Dir, OpenOptionsExt as _};
@@ -20,6 +21,85 @@ use std::path::PathBuf;
 
 const VERSION: u32 = 1;
 const MAX_BYTES: u64 = 128 * 1024 * 1024;
+
+#[derive(Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum RollbackPhase {
+    Restoring,
+}
+
+#[derive(Serialize)]
+struct RollbackRecordRef<'a> {
+    version: u32,
+    phase: RollbackPhase,
+    plan: &'a CachedManagedProfileGraphPreparation,
+    files: &'a [PublishedProfileSource],
+    cache_receipt: Option<&'a ManagedLinkedCacheReceipt>,
+}
+
+#[doc(hidden)]
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ManagedGraphRollbackCheckpoint {
+    version: u32,
+    phase: RollbackPhase,
+    plan: CachedManagedProfileGraphPreparation,
+    files: Vec<PublishedProfileSource>,
+    cache_receipt: Option<ManagedLinkedCacheReceipt>,
+}
+
+impl ManagedGraphRollbackCheckpoint {
+    pub fn into_parts(
+        self,
+    ) -> (
+        CachedManagedProfileGraphPreparation,
+        Vec<PublishedProfileSource>,
+        Option<ManagedLinkedCacheReceipt>,
+    ) {
+        (self.plan, self.files, self.cache_receipt)
+    }
+}
+
+/// Persist rollback intent without deleting files or rewinding a committed cache.
+#[doc(hidden)]
+pub async fn save_managed_graph_rollback_checkpoint(
+    path: &Path,
+    plan: &CachedManagedProfileGraphPreparation,
+    files: &[PublishedProfileSource],
+    cache_receipt: Option<&ManagedLinkedCacheReceipt>,
+) -> Result<()> {
+    verify_cached_managed_profile_graph_rollback(plan, files, cache_receipt).await?;
+    write_record(
+        path,
+        &RollbackRecordRef {
+            version: VERSION,
+            phase: RollbackPhase::Restoring,
+            plan,
+            files,
+            cache_receipt,
+        },
+    )
+}
+
+/// Revalidate remaining recorded files and bound inputs after partial removal.
+#[doc(hidden)]
+pub async fn load_managed_graph_rollback_checkpoint(
+    path: &Path,
+) -> Result<ManagedGraphRollbackCheckpoint> {
+    let record: ManagedGraphRollbackCheckpoint = read_record(path)?;
+    ensure!(
+        record.version == VERSION,
+        "Checkpoint version is unsupported"
+    );
+    let RollbackPhase::Restoring = record.phase;
+    verify_cached_managed_profile_graph_rollback(
+        &record.plan,
+        &record.files,
+        record.cache_receipt.as_ref(),
+    )
+    .await?;
+    Ok(record)
+}
 
 #[derive(Serialize)]
 struct PreparedRecordRef<'a> {

@@ -15,15 +15,18 @@ mod managed_graph_checkpoint;
 #[cfg(unix)]
 pub use managed_graph_checkpoint::{
     ManagedGraphCacheCommitCheckpoint, ManagedGraphCacheCommitOutcome,
-    ManagedGraphCreationCheckpoint, PublishedManagedGraphCheckpoint,
-    load_managed_graph_cache_commit_checkpoint, load_managed_graph_creation_checkpoint,
+    ManagedGraphCreationCheckpoint, ManagedGraphRollbackCheckpoint,
+    PublishedManagedGraphCheckpoint, load_managed_graph_cache_commit_checkpoint,
+    load_managed_graph_creation_checkpoint, load_managed_graph_rollback_checkpoint,
     load_prepared_managed_graph_checkpoint, load_published_managed_graph_checkpoint,
-    save_managed_graph_creation_checkpoint, save_prepared_managed_graph_checkpoint,
-    save_published_managed_graph_checkpoint,
+    save_managed_graph_creation_checkpoint, save_managed_graph_rollback_checkpoint,
+    save_prepared_managed_graph_checkpoint, save_published_managed_graph_checkpoint,
 };
 
 #[cfg(unix)]
 pub use managed_graph_copy::commit_cached_managed_profile_graph_with_checkpoint;
+#[cfg(unix)]
+pub use managed_graph_copy::verify_cached_managed_profile_graph_rollback;
 
 #[path = "profile_managed_copy_cache.rs"]
 mod managed_cache;
