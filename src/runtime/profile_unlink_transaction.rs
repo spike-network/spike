@@ -184,6 +184,15 @@ pub struct CachedNamedTunnelCopyGraphSources {
     graph: profile::LinkedSectionGraphPlan,
 }
 
+/// Private editor projection of an immutable, not-yet-published copy source.
+#[derive(Serialize)]
+pub struct NamedTunnelCopyEditorSource {
+    pub path: PathBuf,
+    pub origin: PathBuf,
+    pub module: bool,
+    pub local_declarations: usize,
+}
+
 impl CachedNamedTunnelCopyGraphSources {
     pub fn graph(&self) -> &profile::LinkedSectionGraphPlan {
         &self.graph
@@ -195,6 +204,43 @@ impl CachedNamedTunnelCopyGraphSources {
 
     pub fn namespace_binding(&self) -> &str {
         &self.binding
+    }
+
+    pub fn editor_sources(&self) -> Result<Vec<NamedTunnelCopyEditorSource>> {
+        std::iter::once((
+            &self.graph.root.path,
+            &self.graph.root.path,
+            &self.graph.root.source,
+        ))
+        .chain(
+            self.graph
+                .new_documents
+                .iter()
+                .map(|document| (&document.path, &document.origin, &document.source)),
+        )
+        .map(|(path, origin, source)| {
+            let physical = profile::parse_str(
+                source,
+                &ParseOptions {
+                    expand_includes: false,
+                    ..Default::default()
+                },
+            )
+            .map_err(|_| anyhow!("Copied tunnel editor source is invalid"))?;
+            let local_declarations = physical
+                .sections_named(&self.section.name)
+                .filter(|block| block.arg.as_deref() == Some(&self.new_name))
+                .flat_map(|block| &block.entries)
+                .filter(|entry| matches!(entry, profile::Entry::KeyValue { .. }))
+                .count();
+            Ok(NamedTunnelCopyEditorSource {
+                path: path.clone(),
+                origin: origin.clone(),
+                module: self.module_documents.contains(path),
+                local_declarations,
+            })
+        })
+        .collect()
     }
 
     /// Join a bound node draft to this original graph. Only copied tunnel
@@ -3891,6 +3937,15 @@ mod tests {
             .await
             .unwrap();
             assert_eq!(allocated.sources.sources.name, "WireGuard");
+            let editor_sources = allocated.graph.editor_sources().unwrap();
+            assert_eq!(editor_sources.len(), if nested { 5 } else { 3 });
+            assert_eq!(
+                editor_sources.iter().filter(|source| source.module).count(),
+                if nested { 3 } else { 1 }
+            );
+            assert!(editor_sources.iter().any(|source| source.module
+                && source.local_declarations > 0
+                && source.origin == module));
             assert_eq!(
                 allocated.graph.namespace_binding(),
                 allocated.sources.namespace_binding

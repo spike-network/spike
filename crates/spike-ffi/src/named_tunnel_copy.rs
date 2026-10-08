@@ -22,6 +22,7 @@ enum Preparation {
 }
 
 pub(super) fn retain(prepared: CachedNamedTunnelCopyGraphSources) -> Result<Value> {
+    let editor_sources = prepared.editor_sources()?;
     let mut store = PREPARATIONS
         .lock()
         .map_err(|_| anyhow!("Copy store unavailable"))?;
@@ -40,6 +41,7 @@ pub(super) fn retain(prepared: CachedNamedTunnelCopyGraphSources) -> Result<Valu
             json!({"path":document.path,"source":document.source})).collect::<Vec<_>>(),
         "source_documents":prepared.source_documents(),
         "namespace_binding":prepared.namespace_binding(),
+        "editor_sources":editor_sources,
     });
     store.next = id;
     store
@@ -158,6 +160,18 @@ mod tests {
             json!([["section-name", "Tailscale 2"]])
         );
         assert_eq!(allocated["graph"]["creations"].as_array().unwrap().len(), 2);
+        let editor_sources = allocated["graph"]["editor_sources"].as_array().unwrap();
+        assert_eq!(editor_sources.len(), 3);
+        assert!(
+            editor_sources
+                .iter()
+                .all(|source| source["module"] == false)
+        );
+        assert!(
+            editor_sources
+                .iter()
+                .any(|source| source["local_declarations"] == 1 && source["origin"] == json!(leaf))
+        );
         assert_eq!(
             allocated["graph"]["namespace_binding"],
             allocated["sources"]["namespace_binding"]

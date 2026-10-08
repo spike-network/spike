@@ -1249,3 +1249,10 @@ namespace and graph rules. Preparation and final-plan freezing do not write
 files, activate a runtime or copy login state. The editor still needs virtual
 source/module form projections and window lifecycle integration; this factory
 alone does not complete native copy editing or fresh identity authorization.
+
+Retained graph preparations also expose private `editor_sources`: the immutable
+root and generated documents, their original locations, physical declaration
+counts and Core-assigned module context. The projection parses only physical
+text without expanding includes or evaluating conditions. Native forms can
+edit virtual documents before they exist on disk; final preparation still uses
+the retained graph and its module set, not a caller-provided context flag.
