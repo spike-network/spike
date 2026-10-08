@@ -55,7 +55,10 @@ pub struct CachedProfileSectionGraphPreparation {
 
 #[derive(PartialEq, Eq)]
 struct SectionGraphPreview {
+    original_digest: String,
+    original_conditions: String,
     candidate_digest: String,
+    candidate_conditions: String,
     expanded_rule_digest: String,
     dependencies: BTreeMap<PathBuf, Option<String>>,
 }
@@ -288,6 +291,140 @@ pub fn verify_section_graph_files(
     Ok(())
 }
 
+/// Verify the actual published graph before a cache handoff, without activation.
+pub async fn verify_section_graph_publication(
+    prepared: &CachedProfileSectionGraphPreparation,
+    identities: &[super::profile_source_edit::PublishedProfileSource],
+) -> Result<serde_json::Value> {
+    verify_section_graph_state(prepared, identities, false, false).await
+}
+
+/// Accept only a byte-equivalent cache successor. This checks loaded sources,
+/// not the active runtime revision or network behavior.
+pub async fn verify_section_graph_cache_handoff(
+    prepared: &CachedProfileSectionGraphPreparation,
+    identities: &[super::profile_source_edit::PublishedProfileSource],
+) -> Result<serde_json::Value> {
+    verify_section_graph_state(prepared, identities, false, true).await
+}
+
+/// Verify restored source contents and remaining dependencies without deleting
+/// files or performing the restore itself.
+pub async fn verify_section_graph_restoration(
+    prepared: &CachedProfileSectionGraphPreparation,
+    identities: &[super::profile_source_edit::PublishedProfileSource],
+) -> Result<serde_json::Value> {
+    verify_section_graph_state(prepared, identities, true, true).await
+}
+
+async fn verify_section_graph_state(
+    prepared: &CachedProfileSectionGraphPreparation,
+    identities: &[super::profile_source_edit::PublishedProfileSource],
+    restored: bool,
+    after_cache_handoff: bool,
+) -> Result<serde_json::Value> {
+    use super::profile_source_edit::ProfileSourceEditPhase;
+    let phase = || {
+        if restored {
+            ProfileSourceEditPhase::Restored(identities)
+        } else {
+            ProfileSourceEditPhase::Published(identities)
+        }
+    };
+    verify_section_graph_files(prepared, phase())?;
+    let lease = CacheRead::open(&prepared.cache_dir).await?;
+    ensure!(
+        after_cache_handoff || lease.root == prepared.cache_generation,
+        "Section graph cache generation changed before handoff"
+    );
+    let paths: BTreeSet<_> = prepared.preview.dependencies.keys().cloned().collect();
+    ensure!(
+        prepared.preview.dependencies == dependency_fingerprints(&paths)?,
+        "Section graph original dependencies changed"
+    );
+    verify_cache_dependency_successor(
+        &prepared.preview.dependencies,
+        &prepared.cache_generation,
+        &lease.root,
+    )?;
+    for document in &prepared.sources {
+        if document.path != prepared.graph.root.path {
+            let path = dependency_path(&document.path, &prepared.cache_generation);
+            ensure!(
+                prepared.preview.dependencies.contains_key(&path)
+                    && super::profile_import::read_file(&path)? == document.original.as_bytes(),
+                "Section graph original source changed"
+            );
+        }
+    }
+    let current = preview::load_cached_sources(
+        &prepared.requested_path,
+        &prepared.cache_dir,
+        prepared.installed_dir.as_deref(),
+        None,
+    )
+    .await?;
+    ensure!(
+        current.lease.root == lease.root,
+        "Section graph cache changed during verification"
+    );
+    let (digest, conditions) = if restored {
+        (
+            &prepared.preview.original_digest,
+            &prepared.preview.original_conditions,
+        )
+    } else {
+        (
+            &prepared.preview.candidate_digest,
+            &prepared.preview.candidate_conditions,
+        )
+    };
+    ensure!(
+        profile_digest(&current.loaded.profile)? == *digest
+            && include_conditions_digest(&current.loaded.profile)? == *conditions,
+        "Section graph loaded configuration does not match its phase"
+    );
+    let mut options =
+        preview::resource_expand_options(&current, prepared.installed_dir.as_deref(), &[]).await?;
+    options.retain_local_texts = true;
+    let mut resources = BTreeSet::new();
+    ensure!(
+        rule_digest(
+            &current.loaded.profile,
+            &prepared.graph.root.path,
+            &mut options,
+            &mut resources
+        )? == prepared.preview.expanded_rule_digest,
+        "Section graph loaded rule resources changed"
+    );
+    for path in resources {
+        let path = dependency_path(&path, &lease.root);
+        let original = path.strip_prefix(&lease.root).map_or_else(
+            |_| path.clone(),
+            |relative| prepared.cache_generation.join(relative),
+        );
+        ensure!(
+            prepared.preview.dependencies.contains_key(&original),
+            "Section graph acquired an unbound resource"
+        );
+    }
+    verify_section_graph_files(prepared, phase())?;
+    ensure!(
+        prepared.preview.dependencies == dependency_fingerprints(&paths)?,
+        "Section graph original dependencies changed"
+    );
+    verify_cache_dependency_successor(
+        &prepared.preview.dependencies,
+        &prepared.cache_generation,
+        &lease.root,
+    )?;
+    ensure!(
+        CacheRead::open(&prepared.cache_dir).await?.root == lease.root,
+        "Section graph cache changed during verification"
+    );
+    Ok(serde_json::json!({"valid": true, "binding": current.binding}))
+}
+
 async fn load_section_graph_sources(
     prepared: &CachedProfileSectionGraphPreparation,
 ) -> Result<preview::CachedSources> {
@@ -329,7 +466,8 @@ async fn check_section_graph_candidate(
             remote.insert(
                 document.path.to_string_lossy().into_owned(),
                 profile::RemoteIncludeDocument {
-                    source: document.path.clone(),
+                    source: remote_cache::display_remote_resource(&document.path.to_string_lossy())
+                        .into(),
                     text: document.original.clone(),
                 },
             );
@@ -357,23 +495,8 @@ async fn check_section_graph_candidate(
     let parsed = profile::parse_planned_profile(root, &ParseOptions::default(), local, remote)
         .map_err(|_| anyhow!("Section graph candidate is invalid"))?;
     let original = parse_snapshot(root, sources, &graph.root.original, false)?;
-    let conditions = |profile: &Profile| {
-        profile
-            .include_requirements
-            .iter()
-            .map(|scope| {
-                (
-                    scope.requirement.clone(),
-                    scope.section.clone(),
-                    scope.section_arg.clone(),
-                    scope.parent,
-                    scope.entries.len(),
-                )
-            })
-            .collect::<Vec<_>>()
-    };
     ensure!(
-        conditions(&parsed) == conditions(&original),
+        include_conditions_digest(&parsed)? == include_conditions_digest(&original)?,
         "Section graph include conditions changed"
     );
     let candidate = remote_include::apply_loaded_modules(
@@ -411,10 +534,32 @@ async fn check_section_graph_candidate(
     }
     paths.remove(root);
     Ok(SectionGraphPreview {
+        original_digest: profile_digest(&cached.loaded.profile)?,
+        original_conditions: include_conditions_digest(&cached.loaded.profile)?,
         candidate_digest: profile_digest(&candidate)?,
+        candidate_conditions: include_conditions_digest(&candidate)?,
         expanded_rule_digest: rules,
         dependencies: dependency_fingerprints(&paths)?,
     })
+}
+
+fn include_conditions_digest(profile: &Profile) -> Result<String> {
+    let conditions: Vec<_> = profile
+        .include_requirements
+        .iter()
+        .map(|scope| {
+            (
+                &scope.requirement,
+                &scope.section,
+                &scope.section_arg,
+                scope.parent,
+                scope.entries.len(),
+            )
+        })
+        .collect();
+    Ok(hex::encode(Sha256::digest(serde_json::to_vec(
+        &conditions,
+    )?)))
 }
 
 fn restore_section_graph_diagnostic_origins(
@@ -429,6 +574,13 @@ fn restore_section_graph_diagnostic_origins(
     };
     let mut origins = BTreeMap::new();
     for document in &graph.new_documents {
+        let origin = if remote_cache::looks_like_url(&document.origin.to_string_lossy()) {
+            PathBuf::from(remote_cache::display_remote_resource(
+                &document.origin.to_string_lossy(),
+            ))
+        } else {
+            document.origin.clone()
+        };
         let before = sources
             .iter()
             .find(|source| source.path == document.origin)
@@ -456,12 +608,12 @@ fn restore_section_graph_diagnostic_origins(
             );
             origins.insert(
                 (document.path.clone(), after.line),
-                (document.origin.clone(), before.line),
+                (origin.clone(), before.line),
             );
             for (before, after) in before.entries.iter().zip(&after.entries) {
                 origins.insert(
                     (document.path.clone(), after.line()),
-                    (document.origin.clone(), before.line()),
+                    (origin.clone(), before.line()),
                 );
             }
         }
@@ -1291,12 +1443,20 @@ async fn verify_unlink(
 }
 
 fn verify_cache_successor(plan: &CachedProfileUnlinkPlan, current: &Path) -> Result<()> {
-    if current == plan.cache_generation {
+    verify_cache_dependency_successor(&plan.dependencies, &plan.cache_generation, current)
+}
+
+fn verify_cache_dependency_successor(
+    dependencies: &BTreeMap<PathBuf, Option<String>>,
+    previous: &Path,
+    current: &Path,
+) -> Result<()> {
+    if current == previous {
         return Ok(());
     }
     let mut total = 0usize;
-    for path in plan.dependencies.keys() {
-        let Ok(relative) = path.strip_prefix(&plan.cache_generation) else {
+    for path in dependencies.keys() {
+        let Ok(relative) = path.strip_prefix(previous) else {
             continue;
         };
         let previous = super::profile_import::read_file(path)?;
@@ -1715,6 +1875,12 @@ mod tests {
         verify_section_graph_files(&prepared, ProfileSourceEditPhase::Published(&receipts))
             .unwrap();
         assert!(verify_section_graph_files(&prepared, ProfileSourceEditPhase::Original).is_err());
+        assert_eq!(
+            verify_section_graph_publication(&prepared, &receipts)
+                .await
+                .unwrap()["valid"],
+            true
+        );
         assert!(
             verify_section_graph_files(
                 &prepared,
@@ -1795,6 +1961,12 @@ mod tests {
             std::fs::remove_file(&document.path).unwrap();
         }
         verify_section_graph_files(&prepared, ProfileSourceEditPhase::Restored(&restored)).unwrap();
+        assert_eq!(
+            verify_section_graph_restoration(&prepared, &restored)
+                .await
+                .unwrap()["valid"],
+            true
+        );
         assert!(
             verify_section_graph_files(&prepared, ProfileSourceEditPhase::Restored(&receipts))
                 .is_err()
@@ -1813,6 +1985,102 @@ mod tests {
             std::fs::read_to_string(&copy.path).unwrap(),
             "mock replacement"
         );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn section_graph_publication_keeps_guards_on_detached_original_sources() {
+        let fixture = Fixture::new();
+        let section = LinkedProfileSection {
+            name: "Proxy".into(),
+            arg: None,
+        };
+        let prepared = prepare_cached_profile_section_graph(
+            &fixture.path,
+            &fixture.cache,
+            None,
+            &section,
+            None,
+        )
+        .await
+        .unwrap();
+        let receipts = publish_section_graph(&fixture, &prepared);
+        verify_section_graph_publication(&prepared, &receipts)
+            .await
+            .unwrap();
+        std::fs::write(&fixture.upstream, "[Proxy]\nOne = reject\n").unwrap();
+        verify_section_graph_files(
+            &prepared,
+            super::super::profile_source_edit::ProfileSourceEditPhase::Published(&receipts),
+        )
+        .unwrap();
+        let error = verify_section_graph_publication(&prepared, &receipts)
+            .await
+            .unwrap_err();
+        assert!(
+            error.to_string().contains("original dependencies changed"),
+            "{error}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn section_graph_publication_verifies_retained_remote_sources_and_cache_handoff() {
+        let fixture = Fixture::new();
+        let url = "https://sources.example.test/managed?token=mock-secret";
+        let source = format!("[Proxy]\n#!include {url} #!MACOS-ONLY\n[Rule]\n#!include {url}\n");
+        let body = "[Proxy]\nOne = direct\n[Rule]\nFINAL,One\n";
+        std::fs::write(&fixture.path, &source).unwrap();
+        let cached = remote_cache::cache_file(&fixture.cache, "include", url);
+        std::fs::create_dir_all(cached.parent().unwrap()).unwrap();
+        std::fs::write(&cached, body).unwrap();
+        let section = LinkedProfileSection {
+            name: "Proxy".into(),
+            arg: None,
+        };
+        let prepared = prepare_cached_profile_section_graph(
+            &fixture.path,
+            &fixture.cache,
+            None,
+            &section,
+            None,
+        )
+        .await
+        .unwrap();
+        assert!(
+            prepared
+                .graph
+                .root
+                .source
+                .contains(&format!("[Rule]\n#!include {url}\n"))
+        );
+        let receipts = publish_section_graph(&fixture, &prepared);
+        verify_section_graph_publication(&prepared, &receipts)
+            .await
+            .unwrap();
+        let next = super::super::provider::cache_generation::CacheGeneration::begin(&fixture.cache)
+            .await
+            .unwrap();
+        next.prepare_commit().unwrap();
+        next.commit().unwrap();
+        assert!(
+            verify_section_graph_publication(&prepared, &receipts)
+                .await
+                .is_err()
+        );
+        verify_section_graph_cache_handoff(&prepared, &receipts)
+            .await
+            .unwrap();
+        let successor = remote_cache::cache_file(next.directory(), "include", url);
+        // Generations can share hardlinks; cache updates replace the entry.
+        let replacement = fixture.root.join("CacheReplacement.tmp");
+        std::fs::write(&replacement, format!("{body}# changed cache source\n")).unwrap();
+        std::fs::rename(replacement, &successor).unwrap();
+        let error = verify_section_graph_cache_handoff(&prepared, &receipts)
+            .await
+            .unwrap_err();
+        assert!(!error.to_string().contains("mock-secret"));
+        assert_eq!(std::fs::read_to_string(&cached).unwrap(), body);
     }
 
     #[tokio::test]
