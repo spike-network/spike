@@ -222,6 +222,26 @@ pub fn linked_profile_copy(
     reference: &str,
     selected: &[LinkedProfileSection],
 ) -> Result<String, String> {
+    linked_profile_copy_kind(source, reference, selected, false)
+}
+
+/// Retain prepared detached copies in independent sections. The runtime caller
+/// must bind and validate the complete source graph before publishing it.
+#[doc(hidden)]
+pub fn linked_profile_graph_copy(
+    source: &str,
+    reference: &str,
+    selected: &[LinkedProfileSection],
+) -> Result<String, String> {
+    linked_profile_copy_kind(source, reference, selected, true)
+}
+
+fn linked_profile_copy_kind(
+    source: &str,
+    reference: &str,
+    selected: &[LinkedProfileSection],
+    allow_detached: bool,
+) -> Result<String, String> {
     if reference.is_empty()
         || reference.trim() != reference
         || reference.chars().any(char::is_control)
@@ -232,13 +252,22 @@ pub fn linked_profile_copy(
     {
         return Err("Linked configuration requires an original file in the same folder".into());
     }
-    linked_profile_copy_source(source, reference, selected)
+    linked_profile_copy_source_with_detached(source, reference, selected, allow_detached)
 }
 
 fn linked_profile_copy_source(
     source: &str,
     reference: &str,
     selected: &[LinkedProfileSection],
+) -> Result<String, String> {
+    linked_profile_copy_source_with_detached(source, reference, selected, false)
+}
+
+fn linked_profile_copy_source_with_detached(
+    source: &str,
+    reference: &str,
+    selected: &[LinkedProfileSection],
+    allow_detached: bool,
 ) -> Result<String, String> {
     let probe = parse_str(&format!("[Rule]\n#!include {reference}\n"), &options()).map_err(
         |_| "Original configuration reference cannot be represented as a section reference",
@@ -258,17 +287,18 @@ fn linked_profile_copy_source(
     if selected_set.len() != selected.len() || !selected_set.is_subset(&available) {
         return Err("Linked section selection changed; reopen the configuration action".into());
     }
-    if parsed
-        .sections
-        .iter()
-        .filter(|section| {
-            !selected_set.contains(&LinkedProfileSection {
-                name: section.name.clone(),
-                arg: section.arg.clone(),
+    if !allow_detached
+        && parsed
+            .sections
+            .iter()
+            .filter(|section| {
+                !selected_set.contains(&LinkedProfileSection {
+                    name: section.name.clone(),
+                    arg: section.arg.clone(),
+                })
             })
-        })
-        .flat_map(|section| &section.entries)
-        .any(|entry| matches!(entry, Entry::Include { .. }))
+            .flat_map(|section| &section.entries)
+            .any(|entry| matches!(entry, Entry::Include { .. }))
     {
         return Err("Original configuration already uses detached section references".into());
     }
@@ -323,6 +353,30 @@ mod tests {
             name: name.into(),
             arg: arg.map(str::to_string),
         }
+    }
+
+    #[test]
+    fn graph_copy_retains_independent_includes_and_links_selected_sections() {
+        let source = "# keep\r\n[Proxy]\r\nOne = direct\r\n[Rule]\r\n#!include Independent.dconf //!REQUIREMENT CORE_VERSION<0\r\n";
+        let selected = [section("Proxy", None)];
+        assert!(linked_profile_copy(source, "Original.conf", &selected).is_err());
+        let copy = linked_profile_graph_copy(source, "Original.conf", &selected).unwrap();
+        assert_eq!(
+            copy,
+            "# keep\r\n[Proxy]\r\n#!include Original.conf\r\n[Rule]\r\n#!include Independent.dconf //!REQUIREMENT CORE_VERSION<0\r\n"
+        );
+        assert!(
+            linked_profile_graph_copy(source, "Original.conf", &[section("Host", None)]).is_err()
+        );
+        assert!(linked_profile_graph_copy(source, "../Original.conf", &selected).is_err());
+        assert!(
+            linked_profile_graph_copy(
+                source,
+                "Original.conf",
+                &[selected[0].clone(), selected[0].clone()]
+            )
+            .is_err()
+        );
     }
 
     #[test]

@@ -18,8 +18,8 @@ pub use managed_cache::{
 #[path = "profile_graph_copy.rs"]
 mod graph_copy;
 pub use graph_copy::{
-    CachedProfileGraphCopyPreparation, prepare_cached_profile_graph_copy,
-    verify_cached_profile_graph_copy,
+    CachedProfileGraphCopyPreparation, prepare_cached_linked_graph_copy,
+    prepare_cached_profile_graph_copy, verify_cached_profile_graph_copy,
 };
 
 #[derive(Serialize, Deserialize)]
@@ -2004,10 +2004,28 @@ mod tests {
     #[cfg(unix)]
     #[tokio::test]
     async fn independent_graph_copy_binds_new_root_without_replacing_original() {
+        verify_graph_copy(None).await;
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn linked_graph_copy_keeps_selected_proxy_synchronized_and_other_graphs_independent() {
+        verify_graph_copy(Some("Proxy")).await;
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn linked_graph_copy_preserves_synchronized_general_and_rule_conditions() {
+        verify_graph_copy(Some("General")).await;
+        verify_graph_copy(Some("Rule")).await;
+    }
+
+    #[cfg(unix)]
+    async fn verify_graph_copy(synchronized_section: Option<&str>) {
         use super::super::profile_source_edit::{ProfileSourceEditPhase, PublishedProfileSource};
         use std::io::Write;
         let fixture = Fixture::new();
-        let original = "[General]\r\n#!include Original.conf #!MACOS-ONLY\r\n[Proxy]\r\n#!include Original.conf\r\n[Rule]\r\n#!include Original.conf //!REQUIREMENT CORE_VERSION<0\r\n";
+        let original = "[General]\r\n#!include Original.conf #!MACOS-ONLY\r\n[Proxy]\r\n#!include Original.conf\r\nTwo = direct\r\n[Rule]\r\n#!include Original.conf //!REQUIREMENT CORE_VERSION<0\r\n";
         let upstream = "[General]\r\nloglevel = info\r\n[Proxy]\r\nOne = direct\r\n[Rule]\r\nRULE-SET,sub/routes.rules,One\r\nFINAL,One\r\n";
         std::fs::create_dir(fixture.root.join("sub")).unwrap();
         let resource = fixture.root.join("sub/routes.rules");
@@ -2016,10 +2034,45 @@ mod tests {
         std::fs::write(&fixture.path, original).unwrap();
         std::fs::write(&fixture.upstream, upstream).unwrap();
         let target = fixture.root.join("Independent.conf");
-        let prepared =
-            prepare_cached_profile_graph_copy(&fixture.path, &target, &fixture.cache, None, None)
-                .await
-                .unwrap();
+        let synchronized = if let Some(name) = synchronized_section {
+            vec![LinkedProfileSection {
+                name: name.into(),
+                arg: None,
+            }]
+        } else {
+            Vec::new()
+        };
+        let prepared = prepare_cached_linked_graph_copy(
+            &fixture.path,
+            &target,
+            &fixture.cache,
+            None,
+            &synchronized,
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            prepared.creations().len(),
+            if synchronized_section.is_some() { 2 } else { 3 }
+        );
+        assert_eq!(
+            prepared.source().contains(&format!(
+                "[Proxy]\r\n#!include {}\r\n",
+                fixture.path.file_name().unwrap().to_str().unwrap()
+            )),
+            synchronized_section == Some("Proxy")
+        );
+        if synchronized_section != Some("General") {
+            assert!(prepared.source().contains("#!MACOS-ONLY\r\n"));
+        }
+        if synchronized_section != Some("Rule") {
+            assert!(
+                prepared
+                    .source()
+                    .contains("//!REQUIREMENT CORE_VERSION<0\r\n")
+            );
+        }
         assert_eq!(prepared.target(), target);
         assert!(!target.exists());
         assert!(
@@ -2084,7 +2137,10 @@ mod tests {
         );
         std::fs::write(
             &fixture.upstream,
-            upstream.replace("One = direct", "One = reject"),
+            upstream
+                .replace("One = direct", "One = reject")
+                .replace("loglevel = info", "loglevel = warning")
+                .replace("FINAL,One", "FINAL,DIRECT"),
         )
         .unwrap();
         let parsed = profile::parse_file(&target, &ParseOptions::default()).unwrap();
@@ -2093,8 +2149,39 @@ mod tests {
             .iter()
             .find(|section| section.name == "Proxy")
             .unwrap();
+        let expected = if synchronized_section == Some("Proxy") {
+            "reject"
+        } else {
+            "direct"
+        };
         assert!(
-            matches!(&proxy.entries[0], profile::Entry::Named { body, .. } if body == "direct")
+            matches!(&proxy.entries[0], profile::Entry::Named { body, .. } if body == expected)
+        );
+        let general = parsed
+            .sections
+            .iter()
+            .find(|section| section.name == "General")
+            .unwrap();
+        let expected = if synchronized_section == Some("General") {
+            "warning"
+        } else {
+            "info"
+        };
+        assert!(
+            matches!(&general.entries[0], profile::Entry::KeyValue { value, .. } if value == expected)
+        );
+        let rules = parsed
+            .sections
+            .iter()
+            .find(|section| section.name == "Rule")
+            .unwrap();
+        let expected = if synchronized_section == Some("Rule") {
+            "FINAL,DIRECT"
+        } else {
+            "FINAL,One"
+        };
+        assert!(
+            matches!(rules.entries.last().unwrap(), profile::Entry::List { value, .. } if value == expected)
         );
         assert!(
             verify_cached_profile_graph_copy(

@@ -30,6 +30,28 @@ pub async fn prepare_cached_profile_graph_copy(
     installed_dir: Option<&Path>,
     expected_binding: Option<&str>,
 ) -> Result<CachedProfileGraphCopyPreparation> {
+    prepare_cached_linked_graph_copy(
+        path,
+        target,
+        cache_dir,
+        installed_dir,
+        &[],
+        expected_binding,
+    )
+    .await
+}
+
+/// Prepare a new root with selected sections synchronized and all other include
+/// sections copied independently. Nonempty synchronization requires a valid original.
+pub async fn prepare_cached_linked_graph_copy(
+    path: &Path,
+    target: &Path,
+    cache_dir: &Path,
+    installed_dir: Option<&Path>,
+    synchronized: &[LinkedProfileSection],
+    expected_binding: Option<&str>,
+) -> Result<CachedProfileGraphCopyPreparation> {
+    ensure!(synchronized.len() <= 128, "Too many synchronized sections");
     let cached =
         preview::load_cached_sources(path, cache_dir, installed_dir, expected_binding).await?;
     let folder = cached
@@ -61,6 +83,19 @@ pub async fn prepare_cached_profile_graph_copy(
         },
     )
     .map_err(|_| anyhow!("Cannot inspect the original configuration"))?;
+    if !synchronized.is_empty() {
+        let validation = preview::validate_cached_document(
+            path,
+            cache_dir,
+            installed_dir,
+            Some(&cached.binding),
+        )
+        .await?;
+        ensure!(
+            validation["valid"] == true,
+            "Original configuration is invalid"
+        );
+    }
     let mut seen = BTreeSet::new();
     let sections: Vec<_> = physical
         .sections
@@ -76,8 +111,9 @@ pub async fn prepare_cached_profile_graph_copy(
             arg: block.arg.clone(),
         })
         .filter(|section| seen.insert(section.clone()))
+        .filter(|section| !synchronized.contains(section))
         .collect();
-    let origin = prepare_cached_profile_sections_graph(
+    let mut origin = prepare_cached_profile_sections_graph(
         path,
         cache_dir,
         installed_dir,
@@ -85,6 +121,27 @@ pub async fn prepare_cached_profile_graph_copy(
         Some(&cached.binding),
     )
     .await?;
+    if !synchronized.is_empty() {
+        let reference = cached
+            .root
+            .file_name()
+            .and_then(|name| name.to_str())
+            .ok_or_else(|| anyhow!("Original filename cannot be represented"))?;
+        origin.graph.root.source =
+            profile::linked_profile_graph_copy(&origin.graph.root.source, reference, synchronized)
+                .map_err(anyhow::Error::msg)?;
+        ensure!(
+            origin.graph.root.source.len() <= 8 * 1024 * 1024
+                && origin
+                    .graph
+                    .new_documents
+                    .iter()
+                    .fold(origin.graph.root.source.len(), |size, document| size
+                        .saturating_add(document.source.len()))
+                    <= 32 * 1024 * 1024,
+            "Linked graph copy exceeds its source size limit"
+        );
+    }
     let preview = check_section_graph_candidate_at(
         &cached,
         &origin.sources,
