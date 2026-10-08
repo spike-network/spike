@@ -1665,6 +1665,7 @@ mod tests {
             leaves: 3,
             rules: 4,
             geoip_loaded: false,
+            geodata: None,
             dns_servers: vec!["198.51.100.53".into()],
             listeners: Vec::new(),
             gateway: Some(ControlGatewayPlan {

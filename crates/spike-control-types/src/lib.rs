@@ -223,6 +223,8 @@ pub struct ControlStatusPayload<G> {
     pub leaves: usize,
     pub rules: usize,
     pub geoip_loaded: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub geodata: Option<ControlGeodataStatus>,
     pub dns_servers: Vec<String>,
     /// Active explicit proxy and TCP forwarding listeners.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -242,6 +244,26 @@ pub struct ControlStatusPayload<G> {
 
 /// Default wire status used by the standalone client.
 pub type ControlStatus = ControlStatusPayload<ControlGatewayPlan>;
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ControlGeodataStatus {
+    pub automatic_updates: bool,
+    pub country: ControlGeodataDatabaseStatus,
+    pub asn: ControlGeodataDatabaseStatus,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ControlGeodataDatabaseStatus {
+    pub loaded: bool,
+    pub update_source_configured: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub database_type: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub database_build_unix: Option<u64>,
+    /// Local cache-file modification time, not the database build or download time.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cache_modified_unix: Option<u64>,
+}
 
 fn connection_schema_version() -> u32 {
     CONTROL_CONNECTION_SCHEMA_VERSION
@@ -1979,11 +2001,34 @@ mod tests {
             GatewayClientRestriction::Lan
         );
         assert!(status.revision.is_none());
+        assert!(status.geodata.is_none());
         assert!(status.listeners.is_empty());
         assert!(status.features.is_empty());
 
         let explicit: ControlStatusPayload<ControlGatewayPlan> = status;
         assert_eq!(explicit.profile, "profile.conf");
+    }
+
+    #[test]
+    fn geodata_status_roundtrips_distinct_optional_timestamps() {
+        let value = serde_json::json!({
+            "automatic_updates": false,
+            "country": {
+                "loaded": true,
+                "update_source_configured": true,
+                "database_type": "GeoLite2-Country",
+                "database_build_unix": 123,
+                "cache_modified_unix": 456
+            },
+            "asn": { "loaded": false, "update_source_configured": false }
+        });
+        let status: ControlGeodataStatus = serde_json::from_value(value.clone()).unwrap();
+        assert_eq!(status.country.database_build_unix, Some(123));
+        assert_eq!(status.country.cache_modified_unix, Some(456));
+        assert!(status.asn.database_type.is_none());
+        assert!(status.asn.database_build_unix.is_none());
+        assert!(status.asn.cache_modified_unix.is_none());
+        assert_eq!(serde_json::to_value(status).unwrap(), value);
     }
 
     #[test]

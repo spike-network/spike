@@ -823,6 +823,49 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn geodata_status_reads_active_metadata_without_refreshing() {
+        let fixture = Fixture::new();
+        std::fs::write(&fixture.active, "[General]\ndns-server = 192.0.2.53\ngeoip-maxmind-url = https://country.example.test/database.mmdb\ndisable-geoip-db-auto-update = true\n[Rule]\nFINAL,DIRECT\n").unwrap();
+        let cache = crate::runtime::geoip::db_path(&fixture.directories.cache_dir);
+        let source = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("testdata/fixtures/GeoLite2-Country-Test.mmdb");
+        std::fs::copy(source, &cache).unwrap();
+        let before = std::fs::read(&cache).unwrap();
+        let profile = std::fs::read(&fixture.active).unwrap();
+        let modified = std::fs::metadata(&cache).unwrap().modified().unwrap();
+        let plane = fixture.plane().await;
+        let status = plane.status();
+        assert_eq!(status.revision, Some(7));
+        assert!(status.geoip_loaded);
+        let geodata = status.geodata.unwrap();
+        assert!(!geodata.automatic_updates);
+        assert!(geodata.country.loaded);
+        assert!(geodata.country.update_source_configured);
+        assert_eq!(
+            geodata.country.database_type.as_deref(),
+            Some("GeoLite2-Country")
+        );
+        assert_eq!(
+            geodata.country.cache_modified_unix,
+            Some(
+                modified
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap()
+                    .as_secs()
+            )
+        );
+        assert!(!geodata.asn.loaded);
+        assert!(!geodata.asn.update_source_configured);
+        assert_eq!(std::fs::read(&cache).unwrap(), before);
+        assert_eq!(std::fs::read(&fixture.active).unwrap(), profile);
+        assert_eq!(
+            std::fs::metadata(&cache).unwrap().modified().unwrap(),
+            modified
+        );
+        assert_eq!(plane.current().revision, 7);
+    }
+
+    #[tokio::test]
     async fn geodata_only_manual_task_reaches_refresh_and_preserves_runtime_on_failure() {
         for (key, expected) in [
             ("geoip-maxmind-url", "refresh geoip database"),

@@ -37,6 +37,20 @@ requires retrying the load, rather than expanding an unleased dependency.
 Older binaries/processes do not advertise this capability. Ordinary Profiles
 without the versioned store do not create lock files or opt into reclamation.
 
+## Geodata status
+
+`GET /spike/status` includes optional `geodata` metadata for the active snapshot:
+`automatic_updates`, and separate `country` / `asn` objects with `loaded`,
+`update_source_configured`, `database_type`, `database_build_unix`, and
+`cache_modified_unix`. Older responses omit `geodata`; clients must allow this.
+
+Database type and build time come from the loaded reader. Cache modification
+time comes from the current configured cache file (including environment path
+overrides), not necessarily the bytes retained by that reader. Missing files,
+directories, or unavailable timestamps omit the cache time. It is not proof of
+a successful download or activation. Status reads neither refresh nor reload
+databases; the new metadata does not expose source URLs or cache paths.
+
 ## Runtime profile switching
 
 Named profile switching builds against an explicit candidate path. The selected

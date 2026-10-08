@@ -16,6 +16,26 @@ pub(crate) const GEOIP_REFRESH_INTERVAL: std::time::Duration =
     std::time::Duration::from_secs(24 * 60 * 60);
 const MAX_GEOIP_SIZE: usize = 100 * 1024 * 1024;
 
+pub(crate) fn database_status(
+    database: Option<(String, u64)>,
+    update_source: Option<&str>,
+    path: &Path,
+) -> crate::runtime::ControlGeodataDatabaseStatus {
+    let cache_modified_unix = std::fs::metadata(path)
+        .ok()
+        .filter(|metadata| metadata.is_file())
+        .and_then(|metadata| metadata.modified().ok())
+        .and_then(|modified| modified.duration_since(std::time::UNIX_EPOCH).ok())
+        .map(|duration| duration.as_secs());
+    crate::runtime::ControlGeodataDatabaseStatus {
+        loaded: database.is_some(),
+        update_source_configured: update_source.is_some_and(|source| !source.is_empty()),
+        database_type: database.as_ref().map(|(kind, _)| kind.clone()),
+        database_build_unix: database.map(|(_, build)| build),
+        cache_modified_unix,
+    }
+}
+
 /// GeoIP database handle.
 pub struct GeoDb {
     reader: Option<maxminddb::Reader<Vec<u8>>>,
@@ -422,6 +442,62 @@ pub(crate) fn cache_refresh_after(
 mod tests {
     use super::*;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    #[test]
+    fn database_status_keeps_build_and_cache_times_distinct_without_writes() {
+        let path = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("testdata/fixtures/GeoLite2-Country-Test.mmdb");
+        let before = std::fs::read(&path).unwrap();
+        let modified = std::fs::metadata(&path).unwrap().modified().unwrap();
+        let database = GeoDb::open(&path).unwrap();
+        let status = database_status(database.database_info(), Some("mock-source"), &path);
+        assert!(status.loaded);
+        assert!(status.update_source_configured);
+        assert_eq!(status.database_type.as_deref(), Some("GeoLite2-Country"));
+        assert_eq!(
+            status.database_build_unix,
+            database.database_info().map(|(_, time)| time)
+        );
+        assert_eq!(
+            status.cache_modified_unix,
+            Some(
+                modified
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap()
+                    .as_secs()
+            )
+        );
+        let value = serde_json::to_string(&status).unwrap();
+        assert!(!value.contains("mock-source"));
+        assert!(!value.contains(&path.display().to_string()));
+        assert_eq!(std::fs::read(&path).unwrap(), before);
+        assert_eq!(
+            std::fs::metadata(&path).unwrap().modified().unwrap(),
+            modified
+        );
+    }
+
+    #[test]
+    fn database_status_handles_missing_cache_and_reader_independently() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+        for source in [None, Some("")] {
+            let status = database_status(None, source, root);
+            assert!(!status.loaded);
+            assert!(!status.update_source_configured);
+            assert!(status.database_type.is_none());
+            assert!(status.database_build_unix.is_none());
+            assert!(status.cache_modified_unix.is_none());
+        }
+        let status = database_status(
+            Some(("mock-db".into(), 123)),
+            Some("mock-source"),
+            &root.join("missing-geodata.mmdb"),
+        );
+        assert!(status.loaded);
+        assert!(status.update_source_configured);
+        assert_eq!(status.database_build_unix, Some(123));
+        assert!(status.cache_modified_unix.is_none());
+    }
 
     #[test]
     fn archived_database_is_validated_before_replacing_the_cache() {

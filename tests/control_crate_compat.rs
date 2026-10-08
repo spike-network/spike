@@ -23,6 +23,7 @@ fn legacy_status(gateway: Option<GatewayPlan>) -> ControlStatus {
         leaves: 0,
         rules: 1,
         geoip_loaded: false,
+        geodata: None,
         dns_servers: Vec::new(),
         listeners: Vec::new(),
         gateway,
@@ -71,6 +72,7 @@ fn omitted_gateway_decodes_without_requiring_a_default_gateway_plan() {
     let value = serde_json::to_value(legacy_status(None)).unwrap();
     for field in [
         "gateway",
+        "geodata",
         "revision",
         "listeners",
         "provider_refresh",

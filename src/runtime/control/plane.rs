@@ -418,6 +418,19 @@ impl ControlPlane {
             leaves: snap.engine.table().leaves.len(),
             rules: snap.router.rule_count(),
             geoip_loaded: snap.geoip.loaded(),
+            geodata: Some(crate::runtime::ControlGeodataStatus {
+                automatic_updates: !snap.general.disable_geoip_db_auto_update,
+                country: super::super::geoip::database_status(
+                    snap.geoip.database_info(),
+                    snap.general.geoip_maxmind_url.as_deref(),
+                    &super::super::geoip::db_path(&self.directories.cache_dir),
+                ),
+                asn: super::super::geoip::database_status(
+                    snap.geoip.asn_database_info(),
+                    snap.general.asn_maxmind_url.as_deref(),
+                    &super::super::geoip::asn_db_path(&self.directories.cache_dir),
+                ),
+            }),
             dns_servers: snap
                 .dns
                 .config()
