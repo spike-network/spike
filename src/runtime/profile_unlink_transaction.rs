@@ -1049,15 +1049,14 @@ pub async fn prepare_cached_linked_copy(
         None
     };
     let materialized = if detached && managed_materialized.is_none() {
-        Some(
-            plan_cached_profile_materialization(
-                path,
-                cache_dir,
-                installed_dir,
-                Some(expected_binding),
-            )
-            .await?,
+        plan_cached_profile_materialization_except(
+            path,
+            cache_dir,
+            installed_dir,
+            Some(expected_binding),
+            sections,
         )
+        .await?
     } else {
         None
     };
@@ -1093,6 +1092,24 @@ pub async fn plan_cached_profile_materialization(
     installed_dir: Option<&Path>,
     expected_binding: Option<&str>,
 ) -> Result<CachedProfileMaterializationPlan> {
+    plan_cached_profile_materialization_except(
+        path,
+        cache_dir,
+        installed_dir,
+        expected_binding,
+        &[],
+    )
+    .await?
+    .ok_or_else(|| anyhow!("Materialization requires bounded detached sections"))
+}
+
+async fn plan_cached_profile_materialization_except(
+    path: &Path,
+    cache_dir: &Path,
+    installed_dir: Option<&Path>,
+    expected_binding: Option<&str>,
+    synchronized: &[LinkedProfileSection],
+) -> Result<Option<CachedProfileMaterializationPlan>> {
     let cached =
         preview::load_cached_sources(path, cache_dir, installed_dir, expected_binding).await?;
     let source = String::from_utf8(super::profile_import::read_file(&cached.root)?)?;
@@ -1118,9 +1135,13 @@ pub async fn plan_cached_profile_materialization(
             name: section.name.clone(),
             arg: section.arg.clone(),
         })
+        .filter(|section| !synchronized.contains(section))
         .collect();
+    if sections.is_empty() {
+        return Ok(None);
+    }
     ensure!(
-        !sections.is_empty() && sections.len() <= 128,
+        sections.len() <= 128,
         "Materialization requires bounded detached sections"
     );
     let mut plans = Vec::new();
@@ -1175,7 +1196,7 @@ pub async fn plan_cached_profile_materialization(
         source: candidate_source,
     };
     verify_cached_profile_materialization(&plan).await?;
-    Ok(plan)
+    Ok(Some(plan))
 }
 
 /// Recheck all original inputs and the joint candidate, without publication.
@@ -2961,27 +2982,17 @@ mod tests {
             name: "General".into(),
             arg: None,
         }];
-        for (invalid_include, source) in [
-            (
-                true,
-                "#!MANAGED-CONFIG https://profiles.example.test/managed\n[Proxy]\n#!include Original.conf #!MACOS-ONLY\n[Rule]\nFINAL,One\n",
-            ),
-            (
-                false,
-                "[Proxy]\n#!include Original.conf\n[Rule]\nFINAL,One\n",
-            ),
+        for source in [
+            "#!MANAGED-CONFIG https://profiles.example.test/managed\n[Proxy]\n#!include Original.conf #!MACOS-ONLY\n[Rule]\nFINAL,One\n",
+            "[Proxy]\n#!include Original.conf\n[Rule]\nFINAL,One\n",
         ] {
             std::fs::write(&fixture.path, source).unwrap();
             let checked =
-                preview::validate_cached_document(&fixture.path, &fixture.cache, None, None).await;
-            let binding = if invalid_include {
-                assert!(checked.is_err());
-                "unavailable-binding".to_string()
-            } else {
-                let checked = checked.unwrap();
-                assert_eq!(checked["valid"], true);
-                checked["binding"].as_str().unwrap().to_string()
-            };
+                preview::validate_cached_document(&fixture.path, &fixture.cache, None, None)
+                    .await
+                    .unwrap();
+            assert_eq!(checked["valid"], true);
+            let binding = checked["binding"].as_str().unwrap();
             assert!(
                 plan_cached_managed_linked_copy(
                     &fixture.path,
@@ -2989,7 +3000,7 @@ mod tests {
                     None,
                     &[],
                     &editable,
-                    &binding
+                    binding
                 )
                 .await
                 .is_err()
@@ -2997,6 +3008,83 @@ mod tests {
             assert_eq!(std::fs::read_to_string(&fixture.path).unwrap(), source);
         }
         assert!(std::fs::read_dir(&fixture.cache).unwrap().next().is_none());
+    }
+
+    #[tokio::test]
+    async fn linked_copy_keeps_conditional_synchronized_sections_bound_to_original() {
+        for independent_include in [false, true] {
+            let fixture = Fixture::new();
+            let general = if independent_include {
+                "[General]\r\n#!include Original.conf\r\n"
+            } else {
+                "[General]\r\nloglevel = info\r\n"
+            };
+            let source = format!(
+                "{general}[Proxy]\r\n#!include Original.conf #!MACOS-ONLY\r\n[Rule]\r\nFINAL,One\r\n"
+            );
+            let upstream = "[General]\r\nloglevel = info\r\n[Proxy]\r\nOne = direct\r\n";
+            std::fs::write(&fixture.path, &source).unwrap();
+            std::fs::write(&fixture.upstream, upstream).unwrap();
+            let checked =
+                preview::validate_cached_document(&fixture.path, &fixture.cache, None, None)
+                    .await
+                    .unwrap();
+            assert_eq!(checked["valid"], true);
+            let binding = checked["binding"].as_str().unwrap();
+            let selected = [LinkedProfileSection {
+                name: "Proxy".into(),
+                arg: None,
+            }];
+            let prepared =
+                prepare_cached_linked_copy(&fixture.path, &fixture.cache, None, &selected, binding)
+                    .await
+                    .unwrap();
+            let candidate = prepared["source"].as_str().unwrap();
+            assert!(candidate.contains("[Proxy]\r\n#!include Linked.conf\r\n"));
+            assert!(candidate.contains("loglevel = info\r\n"));
+            assert!(!candidate.contains("Original.conf"));
+            assert_eq!(std::fs::read_to_string(&fixture.path).unwrap(), source);
+            assert_eq!(
+                std::fs::read_to_string(&fixture.upstream).unwrap(),
+                upstream
+            );
+            assert!(!fixture.root.join("Copy.conf").exists());
+            assert!(
+                prepare_cached_linked_copy(&fixture.path, &fixture.cache, None, &[], binding)
+                    .await
+                    .is_err(),
+                "Independent conditional sections must not be flattened"
+            );
+            let copy = fixture.root.join("Copy.conf");
+            std::fs::write(&copy, candidate).unwrap();
+            std::fs::write(
+                &fixture.upstream,
+                "[General]\r\nloglevel = warning\r\n[Proxy]\r\nOne = reject\r\n",
+            )
+            .unwrap();
+            let parsed = profile::parse_file(&copy, &ParseOptions::default()).unwrap();
+            let proxy = parsed
+                .sections
+                .iter()
+                .find(|section| section.name == "Proxy")
+                .unwrap();
+            assert!(
+                matches!(&proxy.entries[0], profile::Entry::Named { name, body, .. } if name == "One" && body == "reject")
+            );
+            let general = parsed
+                .sections
+                .iter()
+                .find(|section| section.name == "General")
+                .unwrap();
+            assert!(
+                matches!(&general.entries[0], profile::Entry::KeyValue { value, .. } if value == "info")
+            );
+            assert!(
+                prepare_cached_linked_copy(&fixture.path, &fixture.cache, None, &selected, binding)
+                    .await
+                    .is_err()
+            );
+        }
     }
 
     #[tokio::test]

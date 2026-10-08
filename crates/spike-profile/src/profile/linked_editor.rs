@@ -215,7 +215,8 @@ pub fn unlink_materialized_profile_section(
 
 /// Retain selected sections as references and copy other sections independently.
 /// The caller must bind the original file and keep the copy in the same folder
-/// so copied relative resource paths retain their meaning.
+/// so copied relative resource paths retain their meaning. Detached references
+/// are allowed only in sections that remain synchronized with the original.
 pub fn linked_profile_copy(
     source: &str,
     reference: &str,
@@ -252,18 +253,24 @@ fn linked_profile_copy_source(
         local_profile_copy(source).map_err(|_| "Cannot prepare a local linked configuration")?;
     let parsed = parse_str(&local, &options())
         .map_err(|_| "Cannot inspect sections for a linked configuration")?;
-    if parsed
-        .sections
-        .iter()
-        .flat_map(|section| &section.entries)
-        .any(|entry| matches!(entry, Entry::Include { .. }))
-    {
-        return Err("Original configuration already uses detached section references".into());
-    }
     let available: BTreeSet<_> = linked_profile_sections(&local)?.into_iter().collect();
     let selected_set: BTreeSet<_> = selected.iter().cloned().collect();
     if selected_set.len() != selected.len() || !selected_set.is_subset(&available) {
         return Err("Linked section selection changed; reopen the configuration action".into());
+    }
+    if parsed
+        .sections
+        .iter()
+        .filter(|section| {
+            !selected_set.contains(&LinkedProfileSection {
+                name: section.name.clone(),
+                arg: section.arg.clone(),
+            })
+        })
+        .flat_map(|section| &section.entries)
+        .any(|entry| matches!(entry, Entry::Include { .. }))
+    {
+        return Err("Original configuration already uses detached section references".into());
     }
     let lines: Vec<_> = local.split_inclusive('\n').collect();
     let ending = if local.contains("\r\n") { "\r\n" } else { "\n" };
@@ -573,6 +580,20 @@ mod tests {
             )
             .is_err()
         );
+    }
+
+    #[test]
+    fn selected_detached_sections_reference_the_original_without_flattening() {
+        let source = "[General]\r\nloglevel = info\r\n[Proxy]\r\n#!include Child.conf #!MACOS-ONLY\r\n# keep\r\n[WireGuard First]\r\n#!include Tunnel.dconf\r\n";
+        let selected = [section("Proxy", None), section("WireGuard", Some("First"))];
+        let copy = linked_profile_copy(source, "Original.conf", &selected).unwrap();
+        assert!(copy.contains("[Proxy]\r\n#!include Original.conf\r\n# keep\r\n"));
+        assert!(copy.contains("[WireGuard First]\r\n#!include Original.conf\r\n"));
+        assert!(copy.contains("loglevel = info\r\n"));
+        assert!(!copy.contains("Child.conf"));
+        assert!(!copy.contains("Tunnel.dconf"));
+        assert!(linked_profile_copy(source, "Original.conf", &selected[..1]).is_err());
+        assert!(linked_profile_copy(source, "Original.conf", &[]).is_err());
     }
 
     #[test]
