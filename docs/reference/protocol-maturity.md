@@ -216,6 +216,8 @@ Tailscale 声明复制已接入 Core 本地与缓存来源计划，沿用完整�
 
 交互式登录保存候选回归覆盖原节点 / 独立副本各自带与不带 Keystore 的四种组合，准确核对最终选定的新节及字段、原节不变、发布 / 恢复身份守护与外部修改拒绝。候选准备不启动授权任务，不代表副本完整授权提交已验收；实际模拟授权仍需要可用的 loopback 监听环境。
 
+Profile 的命名隧道引用图规划接口可在内存中复制 WireGuard / Tailscale 的条件 include 图，统一重命名副本各文件的节名、重定向引用并保留原配置。回归覆盖嵌套条件、重复引用、重复节、CRLF、无尾换行和展开字段 / 条件一致性，不执行条件求值或文件写入。该接口尚未接入运行时复制及 Mac 保存事务；现有 inline 复制仍拒绝条件 include，不增加授权或协议成熟度证据。
+
 Core 授权任务可将已退役身份暂存到私有 `pending-v1` 文件，只返回窗口 / 任务绑定的不透明 ID，不写 registry、不激活节点，也不延长授权时限。暂存文件保留内容和 inode 守护，取消 / 失效后的清理继续持有 admission；请求中断的 blocking worker 仍归原 session 所有。五项文件 / owner 准入回归通过；后续环境变更后，完整 mock 授权任务暂存及最终保存准备 / 退役联动通过。该暂存不是 durable publication 或恢复 journal，未接入私有 FFI / 原生 UI，不增加真实授权、崩溃恢复或协议成熟度声明。
 | External `exec`, `args`, `local-port`, `addresses`, `udp-relay` | 🟡 External 生效 | `exec` 与 `local-port` 必填；`args`/`addresses` 可重复且保持声明顺序。进程仅在首次使用时启动，退出后按需重建；`addresses` 在 Linux capture plan 中成为精确 `/32` 或 `/128` bypass route；`udp-relay=true` 启用本地 SOCKS5 UDP。参数不会经 shell 展开，stdout/stderr 写入 `${runtime-dir}/external/` 的私有 log；`underlying-proxy` 与 ShadowTLS 明确拒绝 |
 | `shadow-tls-password`, `shadow-tls-sni`, `shadow-tls-version` | 🟢 TCP 生效 | 支持 v2（默认）与 v3 strict；在 direct 或 stream `underlying-proxy` 建立的 TCP transport 上完成 camouflage TLS，再承载内层 HTTP(S)、SOCKS5(-TLS)、Shadowsocks、Trojan、Snell、AnyTLS、VMess、SSH 或 h2 系协议；v2 首帧 challenge response、v3 ClientHello/session-id 与逐帧 HMAC 均对官方 `shadow-tls v0.2.25` 做 reference CI。v3 必须配置 `shadow-tls-sni`；QUIC/L3 policy、Shadowsocks SIP003 plugin 与 ShadowTLS 组合会 fail closed。Shadowsocks 原生 UDP 不经过这个 TCP wrapper；使用独立 `udp-port` |

@@ -30,6 +30,80 @@ pub struct LinkedSectionGraphPlan {
     pub new_documents: Vec<PlannedLinkedSectionDocument>,
 }
 
+/// Prepare an independent named tunnel without flattening include conditions.
+/// This is source-only: the caller still owns namespace binding, resource
+/// relocation, candidate validation and transactional publication.
+#[doc(hidden)]
+pub fn plan_named_tunnel_copy_graph(
+    root: &Path,
+    target: &LinkedProfileSection,
+    new_name: &str,
+    documents: &[PolicyFileEdit],
+    references: &[LinkedSectionGraphReference],
+    destinations: &BTreeMap<PathBuf, PathBuf>,
+) -> Result<LinkedSectionGraphPlan, String> {
+    use super::wireguard_editor::{check_named_editor_target, copy_named_profile_graph_fragment};
+
+    if !matches!(target.name.as_str(), "WireGuard" | "Tailscale") {
+        return Err("Named tunnel graph requires a supported tunnel section".into());
+    }
+    let original_name = target
+        .arg
+        .as_deref()
+        .ok_or("Named tunnel section is missing")?;
+    check_named_editor_target("", &target.name, original_name, true)?;
+    check_named_editor_target("", &target.name, new_name, true)?;
+    if original_name.eq_ignore_ascii_case(new_name) {
+        return Err("Named tunnel copy requires an independent section name".into());
+    }
+    let mut plan = plan_linked_section_graph(root, target, documents, references, destinations)?;
+    let options = ParseOptions {
+        expand_includes: false,
+        ..Default::default()
+    };
+    for document in documents {
+        let parsed = parse_str(&document.original, &options)
+            .map_err(|_| "Cannot inspect named tunnel graph namespace")?;
+        if parsed.sections_named(&target.name).any(|section| {
+            section
+                .arg
+                .as_ref()
+                .is_some_and(|name| name.eq_ignore_ascii_case(new_name))
+        }) {
+            return Err("Named tunnel copy section name is already in use".into());
+        }
+    }
+    let fragment = copy_named_profile_graph_fragment(
+        &plan.root.source,
+        &target.name,
+        original_name,
+        new_name,
+    )?;
+    plan.root.source = plan.root.original.clone();
+    if !plan.root.source.ends_with('\n') {
+        plan.root.source.push('\n');
+    }
+    plan.root.source.push_str(&fragment);
+    for document in &mut plan.new_documents {
+        document.source = copy_named_profile_graph_fragment(
+            &document.source,
+            &target.name,
+            original_name,
+            new_name,
+        )?;
+    }
+    let bytes = plan
+        .new_documents
+        .iter()
+        .fold(plan.root.source.len(), |size, document| {
+            size.saturating_add(document.source.len())
+        });
+    if plan.root.source.len() > 8 * 1024 * 1024 || bytes > 32 * 1024 * 1024 {
+        return Err("Named tunnel copy graph exceeds the size limit".into());
+    }
+    Ok(plan)
+}
+
 /// Combine section-scoped retargeting without changing physical row order.
 /// Each input must be prepared from the same original root document.
 #[doc(hidden)]
@@ -361,6 +435,188 @@ mod tests {
             expected_paths: paths.iter().map(|path| (*path).into()).collect(),
             targets: targets.to_vec(),
         }
+    }
+
+    #[test]
+    fn named_tunnel_copy_graph_keeps_originals_and_nested_conditions() {
+        let folder =
+            std::env::temp_dir().join(format!("spike-named-copy-{:x}", rand::random::<u64>()));
+        std::fs::create_dir(&folder).unwrap();
+        let folder = folder.canonicalize().unwrap();
+        let root = folder.join("Root.conf");
+        let child = folder.join("Child.conf");
+        let leaf = folder.join("Leaf.conf");
+        for protocol in ["WireGuard", "Tailscale"] {
+            let original = format!(
+                "# root\r\n[{protocol} Original]\r\n#!include Child.conf,Child.conf #!MACOS-ONLY # pair\r\n[General]\r\nloglevel = info"
+            );
+            let child_source = format!(
+                "[{protocol} Original]\r\n#!REQUIREMENT CORE_VERSION<0 #!include Leaf.conf ; nested\r\n[Rule]\r\nFINAL,DIRECT\r\n"
+            );
+            let leaf_source = format!(
+                "[{protocol} Original] # first\r\nmtu = 1280 #!IOS-ONLY\r\n[{protocol} Original]\r\n"
+            );
+            let documents = [
+                document(&root, &original),
+                document(&child, &child_source),
+                document(&leaf, &leaf_source),
+            ];
+            let references = [
+                edge(
+                    &root,
+                    3,
+                    &["Child.conf", "Child.conf"],
+                    &[child.clone(), child.clone()],
+                ),
+                edge(&child, 2, &["Leaf.conf"], std::slice::from_ref(&leaf)),
+            ];
+            let destinations = BTreeMap::from([
+                (child.clone(), folder.join("CopyChild.conf")),
+                (leaf.clone(), folder.join("CopyLeaf.conf")),
+            ]);
+            let target = LinkedProfileSection {
+                name: protocol.into(),
+                arg: Some("Original".into()),
+            };
+            let plan = plan_named_tunnel_copy_graph(
+                &root,
+                &target,
+                "Independent",
+                &documents,
+                &references,
+                &destinations,
+            )
+            .unwrap();
+            assert_eq!(plan.root.original, original);
+            assert_eq!(
+                plan.root.source,
+                format!(
+                    "{original}\n[{protocol} Independent]\r\n#!include CopyChild.conf,CopyChild.conf #!MACOS-ONLY # pair\r\n"
+                )
+            );
+            assert_eq!(plan.new_documents.len(), 2);
+            assert_eq!(
+                plan.new_documents[0].source,
+                format!(
+                    "[{protocol} Independent]\r\n#!REQUIREMENT CORE_VERSION<0 #!include CopyLeaf.conf ; nested\r\n"
+                )
+            );
+            assert_eq!(
+                plan.new_documents[1].source,
+                leaf_source.replace(
+                    &format!("[{protocol} Original]"),
+                    &format!("[{protocol} Independent]")
+                )
+            );
+            assert_eq!(documents[0].original, original);
+            assert_eq!(documents[1].original, child_source);
+            assert_eq!(documents[2].original, leaf_source);
+            let mut sources: HashMap<_, _> = documents
+                .iter()
+                .map(|doc| (doc.path.clone(), doc.original.clone()))
+                .collect();
+            sources.insert(root.clone(), plan.root.source.clone());
+            sources.extend(
+                plan.new_documents
+                    .iter()
+                    .map(|doc| (doc.path.clone(), doc.source.clone())),
+            );
+            let expanded = super::super::parse_planned_profile(
+                &root,
+                &ParseOptions::default(),
+                sources,
+                HashMap::new(),
+            )
+            .unwrap();
+            let entries = |name| {
+                expanded
+                    .sections_named(protocol)
+                    .filter(|section| section.arg.as_deref() == Some(name))
+                    .flat_map(|section| section.entries.iter())
+                    .map(|entry| {
+                        let Entry::KeyValue {
+                            key,
+                            value,
+                            requirement,
+                            ..
+                        } = entry
+                        else {
+                            panic!("unexpected tunnel entry")
+                        };
+                        (key.clone(), value.clone(), requirement.clone())
+                    })
+                    .collect::<Vec<_>>()
+            };
+            assert_eq!(entries("Original"), entries("Independent"));
+            assert!(!entries("Independent").is_empty());
+            let conditions = |name| {
+                expanded
+                    .include_requirements
+                    .iter()
+                    .filter(|scope| scope.section_arg.as_deref() == Some(name))
+                    .map(|scope| {
+                        (
+                            scope.requirement.clone(),
+                            scope.parent.is_some(),
+                            scope.entries.len(),
+                        )
+                    })
+                    .collect::<Vec<_>>()
+            };
+            assert_eq!(conditions("Original"), conditions("Independent"));
+            assert_eq!(conditions("Independent").len(), 3);
+            assert!(
+                super::super::wireguard_editor::copy_named_profile_fragment(
+                    &original,
+                    protocol,
+                    "Original",
+                    "Independent",
+                )
+                .is_err()
+            );
+
+            for new_name in ["original", "bad\nname"] {
+                assert!(
+                    plan_named_tunnel_copy_graph(
+                        &root,
+                        &target,
+                        new_name,
+                        &documents,
+                        &references,
+                        &destinations,
+                    )
+                    .is_err()
+                );
+            }
+            let mut colliding = documents.to_vec();
+            colliding[2]
+                .original
+                .push_str(&format!("[{protocol} INDEPENDENT]\n"));
+            assert!(
+                plan_named_tunnel_copy_graph(
+                    &root,
+                    &target,
+                    "Independent",
+                    &colliding,
+                    &references,
+                    &destinations,
+                )
+                .is_err()
+            );
+            assert!(
+                plan_named_tunnel_copy_graph(
+                    &root,
+                    &target,
+                    "Independent",
+                    &documents,
+                    &[],
+                    &destinations,
+                )
+                .is_err()
+            );
+        }
+        assert_eq!(std::fs::read_dir(&folder).unwrap().count(), 0);
+        std::fs::remove_dir(folder).unwrap();
     }
 
     #[test]

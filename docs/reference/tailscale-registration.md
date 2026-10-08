@@ -1107,3 +1107,13 @@ Real-account authorized acceptance, full native GUI/keyboard acceptance,
 remaining post-decision fault acceptance,
 retry/adoption of uncertain decisions and old artifact collection remain required
 work. Core-only current-profile activation is described above.
+
+The source-only `plan_named_tunnel_copy_graph` helper prepares independent
+WireGuard or Tailscale declarations while retaining conditional include graphs.
+It preserves the original root, renames the copied sections in every generated
+document and retargets nested/repeated references. In-memory expanded parsing
+checks equivalent field values and condition scopes without evaluating conditions
+or writing files. Callers still must bind the complete namespace, relocate
+resources, validate candidates and publish through the existing transaction.
+Runtime/native copying does not yet use this helper; inline copying continues to
+reject conditional includes. No identity state is copied by this operation.

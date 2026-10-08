@@ -387,6 +387,25 @@ pub(super) fn copy_named_profile_fragment(
     original_name: &str,
     new_name: &str,
 ) -> Result<String, String> {
+    copy_named_profile_fragment_kind(source, section_name, original_name, new_name, false)
+}
+
+pub(super) fn copy_named_profile_graph_fragment(
+    source: &str,
+    section_name: &str,
+    original_name: &str,
+    new_name: &str,
+) -> Result<String, String> {
+    copy_named_profile_fragment_kind(source, section_name, original_name, new_name, true)
+}
+
+fn copy_named_profile_fragment_kind(
+    source: &str,
+    section_name: &str,
+    original_name: &str,
+    new_name: &str,
+    allow_includes: bool,
+) -> Result<String, String> {
     const LIMIT: usize = 8 * 1024 * 1024;
     if source.len() > LIMIT || original_name.len() > LIMIT || new_name.len() > LIMIT {
         return Err(format!("{section_name} copy source exceeds the size limit"));
@@ -420,10 +439,11 @@ pub(super) fn copy_named_profile_fragment(
         if section.name != section_name || section.arg.as_deref() != Some(original_name) {
             continue;
         }
-        if section
-            .entries
-            .iter()
-            .any(|entry| matches!(entry, Entry::Include { .. }))
+        if !allow_includes
+            && section
+                .entries
+                .iter()
+                .any(|entry| matches!(entry, Entry::Include { .. }))
         {
             return Err(format!(
                 "{section_name} copy requires materialized detached content"
