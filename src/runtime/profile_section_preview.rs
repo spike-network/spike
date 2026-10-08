@@ -5171,7 +5171,9 @@ mod tests {
     async fn tailscale_identity_save_candidate_preserves_joint_source_guards() {
         use super::super::named_tunnel_proxy_editor::{NamedTunnelSourceDraft, ProxyDraftMutation};
         use super::super::profile_source_edit::{ProfileSourceEditPhase, PublishedProfileSource};
-        for with_keystore in [false, true] {
+        for (with_keystore, independent_copy) in
+            [(false, false), (true, false), (false, true), (true, true)]
+        {
             let fixture = Fixture::new();
             let root = fixture.0.join("Root.conf");
             let cache = fixture.0.join("cache");
@@ -5183,7 +5185,22 @@ mod tests {
             let entry = crate::profile::proxy_profile_entries(text)
                 .unwrap()
                 .remove(0);
-            let definition = entry.definition.unwrap();
+            let original_definition = entry.definition.unwrap();
+            let definition = if independent_copy {
+                super::super::named_tunnel_proxy_sources::prepare_copied_named_tunnel_proxy(
+                    &root,
+                    &root,
+                    &cache,
+                    None,
+                    original_definition.clone(),
+                )
+                .await
+                .unwrap()
+                .draft
+                .definition
+            } else {
+                original_definition
+            };
             let context = read_cached_named_tunnel_proxy_sources(
                 &root,
                 &root,
@@ -5195,21 +5212,30 @@ mod tests {
             .await
             .unwrap();
             let node = || EditorProxySaveDraft::NamedTunnel {
-                original_name: None,
+                original_name: independent_copy.then(|| "mock-tunnel".into()),
                 draft: super::super::named_tunnel_proxy_sources::BoundNamedTunnelProxyDraft {
                     profile_path: root.clone(),
                     proxy_path: root.clone(),
                     installed_dir: None,
                     expected_binding: context.sources.binding.clone(),
-                    mutation: ProxyDraftMutation::Update {
-                        line: entry.line,
-                        expected_raw_line: entry.raw_line.clone(),
-                        definition: definition.clone(),
+                    mutation: if independent_copy {
+                        ProxyDraftMutation::Duplicate {
+                            line: entry.line,
+                            expected_raw_line: entry.raw_line.clone(),
+                            name: "Independent".into(),
+                            definition: definition.clone(),
+                        }
+                    } else {
+                        ProxyDraftMutation::Update {
+                            line: entry.line,
+                            expected_raw_line: entry.raw_line.clone(),
+                            definition: definition.clone(),
+                        }
                     },
                     tunnel_sources: vec![NamedTunnelSourceDraft {
                         path: context.sources.tunnel_sources[0].path.clone(),
                         section: "Tailscale".into(),
-                        name: "mock-tunnel".into(),
+                        name: context.sources.name.clone(),
                         changes: vec![crate::profile::ProfileValueChange {
                             key: "hostname".into(),
                             expected_value: "mock-before".into(),
@@ -5229,15 +5255,35 @@ mod tests {
                 .unwrap();
             super::super::outbound::tailscale::config_from_profile(
                 &candidate.profile,
-                "mock-tunnel",
+                &context.sources.name,
             )
             .unwrap();
-            assert!(
-                serde_json::to_string(&candidate.profile)
-                    .unwrap()
-                    .contains("mock-after")
+            let selected = candidate
+                .profile
+                .sections_named("Tailscale")
+                .find(|section| section.arg.as_deref() == Some(context.sources.name.as_str()))
+                .unwrap();
+            assert!(selected.entries.iter().any(|entry| matches!(entry,
+                crate::profile::Entry::KeyValue { key, value, .. } if key == "hostname" && value == "mock-after")));
+            assert_eq!(
+                plan.sections[0].arg.as_deref(),
+                Some(context.sources.name.as_str())
             );
-            assert_eq!(plan.sections[0].arg.as_deref(), Some("mock-tunnel"));
+            if independent_copy {
+                assert_ne!(context.sources.name, "mock-tunnel");
+                let original = candidate
+                    .profile
+                    .sections_named("Tailscale")
+                    .find(|section| section.arg.as_deref() == Some("mock-tunnel"))
+                    .unwrap();
+                assert!(original.entries.iter().any(|entry| matches!(entry,
+                    crate::profile::Entry::KeyValue { key, value, .. } if key == "hostname" && value == "mock-before")));
+                assert!(
+                    plan.documents
+                        .iter()
+                        .any(|document| document.source.contains("Independent = tailscale"))
+                );
+            }
             assert_eq!(fs::read_to_string(&root).unwrap(), text);
             assert_eq!(
                 plan.documents
