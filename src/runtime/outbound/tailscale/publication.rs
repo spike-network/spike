@@ -896,6 +896,9 @@ pub(crate) mod tests {
             .checkpoint_files(&"4".repeat(32), &plan, &files, &restore_files)
             .unwrap();
         journal.begin_file_publication(&"4".repeat(32)).unwrap();
+        let held_original = fixture.parent.join("held-original.conf");
+        assert_eq!(candidates.len(), 1);
+        std::fs::rename(&owner, &held_original).unwrap();
         for file in &candidates {
             std::fs::rename(&file.path, &file.target).unwrap();
         }
@@ -1020,6 +1023,17 @@ pub(crate) mod tests {
             inspect(),
             EditorTailscaleJournalState::RuntimeActivationUnconfirmed
         );
+        let held_candidate = fixture.parent.join("held-candidate.conf");
+        std::fs::rename(&owner, &held_candidate).unwrap();
+        std::fs::rename(&held_original, &owner).unwrap();
+        assert_eq!(inspect(), EditorTailscaleJournalState::SourceChanged);
+        assert_eq!(std::fs::read_to_string(&owner).unwrap(), text);
+        std::fs::rename(&owner, &held_original).unwrap();
+        std::fs::rename(&held_candidate, &owner).unwrap();
+        assert_eq!(
+            inspect(),
+            EditorTailscaleJournalState::RuntimeActivationUnconfirmed
+        );
         for (key, value) in [
             (
                 "active_profile",
@@ -1125,6 +1139,9 @@ pub(crate) mod tests {
                 .checkpoint_files(&"4".repeat(32), &plan, &files, &restore_files)
                 .unwrap();
             journal.begin_file_publication(&"4".repeat(32)).unwrap();
+            let held_original = fixture.parent.join("held-original.conf");
+            assert_eq!(candidates.len(), 1);
+            std::fs::rename(&owner, &held_original).unwrap();
             for file in &candidates {
                 std::fs::rename(&file.path, &file.target).unwrap();
             }
@@ -1340,6 +1357,21 @@ pub(crate) mod tests {
             assert_eq!(inspections.len(), 1);
             assert_eq!(
                 inspections[0].state,
+                EditorTailscaleJournalState::SaveCommitUnconfirmed
+            );
+            let held_candidate = fixture.parent.join("held-candidate.conf");
+            std::fs::rename(&owner, &held_candidate).unwrap();
+            std::fs::rename(&held_original, &owner).unwrap();
+            assert_eq!(
+                inspect_all(&fixture.active.state_dir, &CancellationToken::new()).unwrap()[0].state,
+                EditorTailscaleJournalState::SourceChanged
+            );
+            assert_eq!(std::fs::read_to_string(&owner).unwrap(), text);
+            assert!(saved_directory.join("tailscaled.state").exists());
+            std::fs::rename(&owner, &held_original).unwrap();
+            std::fs::rename(&held_candidate, &owner).unwrap();
+            assert_eq!(
+                inspect_all(&fixture.active.state_dir, &CancellationToken::new()).unwrap()[0].state,
                 EditorTailscaleJournalState::SaveCommitUnconfirmed
             );
             for (key, value) in [

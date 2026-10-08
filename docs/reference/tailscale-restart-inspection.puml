@@ -1,0 +1,11 @@
+@startuml
+title Tailscale editor recovery progress
+start
+:Authorization and joint save\nImplemented;
+:Read-only restart inspection\nImplemented;
+:Detect restored original sources\nafter durable decisions\nRegression covered;
+:Recovery / adoption of unknown outcomes\nPending;
+:Identity migration and orphan retirement\nPending;
+:Real account, crash and GUI acceptance\nPending;
+stop
+@enduml

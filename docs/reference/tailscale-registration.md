@@ -1058,7 +1058,12 @@ session ownership. An uncertain decision append or failed finalization retains
 the owner/artifacts and requires recovery, not original-source rollback.
 
 Restart inspection accepts strictly bound seven-record journals and reports
-`save_commit_unconfirmed`, without repairing or adopting them. Admitted official
+`save_commit_unconfirmed`, without repairing or adopting them, only while changed
+sources still match the published candidates. Restoring all changed sources to
+their original bytes and inodes after a durable save-only or runtime-activation
+decision reports `source_changed`, not an unconfirmed commit. A mixture of
+original and candidate sources remains `mixed_sources`. Inspection never changes
+these files or grants rollback authority. Admitted official
 state may change contents; inspection still checks private storage, public and
 retired record fingerprints, source guards and journal bytes. Unknown fields,
 wrong active profile/revision or exchange digest remain invalid. Local mock and
@@ -1066,6 +1071,9 @@ filesystem regressions cover prepared/fresh admission, writer exclusion, subsequ
 replacement and foreign retired-record rejection, unchanged active state, joint
 cleanup, foreign replacements and old compiled-binding lifetime; they are not real
 account, actual process-crash, Linux filesystem or GUI acceptance evidence.
+
+The editable [recovery progress diagram](tailscale-restart-inspection.puml) is
+PlantUML source only, not a rendered artifact or additional acceptance evidence.
 
 The private embedded `editor_tailscale_save` channel exposes this operation as
 `commit_inactive_save`, with the same exact owner/task and stage bindings. Strict

@@ -909,6 +909,7 @@ fn inspect(
     }
     Ok(match (original, candidate) {
         (true, true) => MixedSources,
+        (true, false) if save_only.is_some() || runtime_activation.is_some() => SourceChanged,
         _ if save_only.is_some() => SaveCommitUnconfirmed,
         _ if runtime_activated.is_some() => RuntimeActivatedUnconfirmed,
         _ if runtime_activation.is_some() => RuntimeActivationUnconfirmed,
