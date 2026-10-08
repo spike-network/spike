@@ -106,11 +106,24 @@ pub fn materialize_unlinked_section(
     );
     let fragment = profile::materialize_linked_profile_section(original, documents, target)
         .map_err(anyhow::Error::msg)?;
+    relocate_section_resources(original, original, target, root, &fragment, None)
+}
+
+/// Relocate physical copied rows using the same resource rules as flattened
+/// unlinking. Include rows and their conditions are not changed here.
+pub(super) fn relocate_section_resources(
+    namespace: &Profile,
+    original: &Profile,
+    target: &LinkedProfileSection,
+    root: &Path,
+    fragment: &str,
+    physical_origin: Option<&Path>,
+) -> Result<String> {
     if !matches!(target.name.as_str(), "Rule" | "Host" | "Ruleset") {
-        return Ok(fragment);
+        return Ok(fragment.into());
     }
     let parsed = profile::parse_str(
-        &fragment,
+        fragment,
         &ParseOptions {
             expand_includes: false,
             keep_comments: true,
@@ -135,6 +148,9 @@ pub fn materialize_unlinked_section(
         );
         let header = lines[after.line - 1].clone();
         for (origin, entry) in before.entries.iter().zip(&after.entries) {
+            let origin_file = physical_origin
+                .or_else(|| origin.file().map(PathBuf::as_path))
+                .ok_or_else(|| anyhow!("Rule resource origin is unavailable"))?;
             let index = entry.line() - 1;
             let source = format!("{header}{}", lines[index]);
             let updated = match (target.name.as_str(), entry) {
@@ -156,7 +172,8 @@ pub fn materialize_unlinked_section(
                         .value
                         .as_deref()
                         .ok_or_else(|| anyhow!("Unlinked rule resource is invalid"))?;
-                    let Some(replacement) = relocate_reference(original, root, origin, reference)?
+                    let Some(replacement) =
+                        relocate_reference(namespace, root, origin_file, reference)?
                     else {
                         continue;
                     };
@@ -190,7 +207,8 @@ pub fn materialize_unlinked_section(
                         .value
                         .as_deref()
                         .ok_or_else(|| anyhow!("Unlinked ruleset resource is invalid"))?;
-                    let Some(replacement) = relocate_reference(original, root, origin, reference)?
+                    let Some(replacement) =
+                        relocate_reference(namespace, root, origin_file, reference)?
                     else {
                         continue;
                     };
@@ -216,7 +234,8 @@ pub fn materialize_unlinked_section(
                     let Some((_, reference)) = profile::host_set_reference(&definition.name) else {
                         continue;
                     };
-                    let Some(replacement) = relocate_reference(original, root, origin, reference)?
+                    let Some(replacement) =
+                        relocate_reference(namespace, root, origin_file, reference)?
                     else {
                         continue;
                     };
@@ -262,7 +281,7 @@ fn is_set(kind: &str) -> bool {
 fn relocate_reference(
     profile: &Profile,
     root: &Path,
-    origin: &Entry,
+    source: &Path,
     reference: &str,
 ) -> Result<Option<String>> {
     if super::provider::remote_cache::looks_like_url(reference)
@@ -280,9 +299,6 @@ fn relocate_reference(
     let base = root
         .parent()
         .ok_or_else(|| anyhow!("Configuration folder is unavailable"))?;
-    let source = origin
-        .file()
-        .ok_or_else(|| anyhow!("Rule resource origin is unavailable"))?;
     let before = profile::resolve_ruleset_local_path(base, Some(source), reference);
     let after = profile::resolve_ruleset_local_path(base, Some(root), reference);
     if before == after {

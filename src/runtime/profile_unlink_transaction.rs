@@ -39,8 +39,8 @@ pub struct CachedProfileMaterializationPlan {
     source: String,
 }
 
-/// Cache-bound source graph preparation, not a file publication plan. Resource
-/// relocation and joint publication verification are deliberately not implied.
+/// Cache-bound source graph preparation, not a file publication plan. Complete
+/// candidate semantics and joint publication verification are not implied.
 pub struct CachedProfileSectionGraphPreparation {
     requested_path: PathBuf,
     cache_dir: PathBuf,
@@ -72,7 +72,7 @@ pub async fn prepare_cached_profile_section_graph(
     );
     let cached =
         preview::load_cached_sources(path, cache_dir, installed_dir, expected_binding).await?;
-    let (_, sources) = include_source_documents(&cached)?;
+    let (original, sources) = include_source_documents(&cached)?;
     let folder = cached
         .root
         .parent()
@@ -89,12 +89,44 @@ pub async fn prepare_cached_profile_section_graph(
             )
         })
         .collect();
-    let graph = super::profile_unlink::plan_unlinked_section_graph(
+    let mut graph = super::profile_unlink::plan_unlinked_section_graph(
         &cached.root,
         &sources,
         section,
         &destinations,
     )?;
+    for document in &mut graph.new_documents {
+        let source = sources
+            .iter()
+            .find(|source| source.path == document.origin)
+            .ok_or_else(|| anyhow!("Section graph resource origin is unavailable"))?;
+        let physical = profile::parse_str(
+            &source.original,
+            &ParseOptions {
+                expand_includes: false,
+                keep_comments: true,
+                ..Default::default()
+            },
+        )
+        .map_err(|_| anyhow!("Section graph resource origin is invalid"))?;
+        document.source = super::profile_unlink::relocate_section_resources(
+            &original,
+            &physical,
+            section,
+            &cached.root,
+            &document.source,
+            Some(&document.origin),
+        )?;
+    }
+    ensure!(
+        graph
+            .new_documents
+            .iter()
+            .fold(graph.root.source.len(), |size, document| size
+                .saturating_add(document.source.len()))
+            <= 32 * 1024 * 1024,
+        "Relocated section graph exceeds the aggregate size limit"
+    );
     let prepared = CachedProfileSectionGraphPreparation {
         requested_path: path.into(),
         cache_dir: cache_dir.into(),
@@ -109,7 +141,7 @@ pub async fn prepare_cached_profile_section_graph(
 }
 
 /// Recheck the original inputs only. Success does not authorize publishing the
-/// generated texts or mean their resource references have been relocated.
+/// generated texts or certify complete candidate resource semantics.
 pub async fn verify_cached_profile_section_graph_sources(
     prepared: &CachedProfileSectionGraphPreparation,
 ) -> Result<()> {
@@ -1282,6 +1314,133 @@ mod tests {
         fn drop(&mut self) {
             let _ = std::fs::remove_dir_all(&self.root);
         }
+    }
+
+    #[tokio::test]
+    async fn section_graph_preparation_relocates_rule_host_and_named_resources() {
+        let fixture = Fixture::new();
+        let nested = fixture.root.join("Nested Folder");
+        std::fs::create_dir(&nested).unwrap();
+        let child = nested.join("Child.conf");
+        let leaf = nested.join("Leaf.conf");
+        let source = "[Proxy]\nOne = direct\n[Rule]\n#!include Nested Folder/Child.conf,Nested Folder/Child.conf #!MACOS-ONLY\nRULE-SET,Inline,One\nFINAL,One\n[Host]\n#!include Nested Folder/Child.conf\n[Ruleset Inline]\n#!include Nested Folder/Child.conf\n";
+        let child_source = "[Rule]\n#!include Leaf.conf //!REQUIREMENT CORE_VERSION<0\nRULE-SET,rules.list,One #!IOS-ONLY # keep rule\n[Host]\nDOMAIN-SET:domains.list = server:127.0.0.1 # keep host\n[Ruleset Inline]\nRULE-SET,rules.list # keep member\n";
+        std::fs::write(&fixture.path, source).unwrap();
+        std::fs::write(&child, child_source).unwrap();
+        std::fs::write(&leaf, "[Rule]\nDOMAIN,leaf.example.test,One\n").unwrap();
+        std::fs::write(nested.join("rules.list"), "DOMAIN,nested.example.test\n").unwrap();
+        std::fs::write(nested.join("domains.list"), "nested.example.test\n").unwrap();
+        std::fs::write(
+            fixture.root.join("rules.list"),
+            "DOMAIN,wrong.example.test\n",
+        )
+        .unwrap();
+        std::fs::write(fixture.root.join("domains.list"), "wrong.example.test\n").unwrap();
+        let original = profile::parse_file(&fixture.path, &ParseOptions::default()).unwrap();
+        let rule_signature = |profile: &Profile| {
+            let report = profile::expand_profile_rules(
+                profile,
+                &profile::ExpandOptions {
+                    base_dir: fixture.root.clone(),
+                    ..Default::default()
+                },
+            );
+            assert!(
+                !report
+                    .diagnostics
+                    .iter()
+                    .any(|diagnostic| diagnostic.severity == profile::Severity::Error)
+            );
+            report
+                .rules
+                .into_iter()
+                .map(|entry| {
+                    (
+                        entry.rule.rtype,
+                        entry.rule.value,
+                        entry.rule.policy,
+                        entry.rule.flags,
+                    )
+                })
+                .collect::<Vec<_>>()
+        };
+        for (name, arg) in [("Rule", None), ("Host", None), ("Ruleset", Some("Inline"))] {
+            let section = LinkedProfileSection {
+                name: name.into(),
+                arg: arg.map(str::to_string),
+            };
+            let prepared = prepare_cached_profile_section_graph(
+                &fixture.path,
+                &fixture.cache,
+                None,
+                &section,
+                None,
+            )
+            .await
+            .unwrap();
+            let graph = prepared.graph();
+            let copied = graph
+                .new_documents
+                .iter()
+                .find(|document| document.origin == child)
+                .unwrap();
+            assert!(copied.source.contains(if name == "Host" {
+                "Nested Folder/domains.list"
+            } else {
+                "Nested Folder/rules.list"
+            }));
+            assert!(copied.source.contains(if name == "Host" {
+                "# keep host"
+            } else if name == "Ruleset" {
+                "# keep member"
+            } else {
+                "#!IOS-ONLY # keep rule"
+            }));
+            if name == "Rule" {
+                assert!(copied.source.contains("//!REQUIREMENT CORE_VERSION<0"));
+            }
+            let mut sources = HashMap::from([(graph.root.path.clone(), graph.root.source.clone())]);
+            sources.extend(
+                graph
+                    .new_documents
+                    .iter()
+                    .map(|document| (document.path.clone(), document.source.clone())),
+            );
+            let candidate = profile::parse_planned_profile(
+                &fixture.path,
+                &ParseOptions::default(),
+                sources,
+                HashMap::new(),
+            )
+            .unwrap();
+            assert_eq!(rule_signature(&original), rule_signature(&candidate));
+            if name == "Host" {
+                let view =
+                    profile::profile_section_view_source(&candidate, "Host", None, None).unwrap();
+                let entries = profile::host_profile_entries(&view).unwrap();
+                let (_, reference) =
+                    profile::host_set_reference(&entries[0].definition.name).unwrap();
+                assert_eq!(
+                    profile::resolve_ruleset_local_path(
+                        &fixture.root,
+                        Some(&copied.path),
+                        reference
+                    ),
+                    nested.join("domains.list")
+                );
+            }
+            verify_cached_profile_section_graph_sources(&prepared)
+                .await
+                .unwrap();
+            assert!(
+                graph
+                    .new_documents
+                    .iter()
+                    .all(|document| !document.path.exists())
+            );
+        }
+        assert_eq!(std::fs::read_to_string(&fixture.path).unwrap(), source);
+        assert_eq!(std::fs::read_to_string(&child).unwrap(), child_source);
     }
 
     #[tokio::test]
