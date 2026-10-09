@@ -231,8 +231,7 @@ fn decode(bytes: &[u8], id: &str) -> Result<DecodedJournal> {
     {
         let discard: DiscardUnpublishedRecord = serde_json::from_slice(remaining)?;
         ensure!(
-            record.version == 1
-                && discard.id == record.id
+            discard.id == record.id
                 && discard.prepared_sha256
                     == hex::encode(Sha256::digest(serde_json::to_vec(&record)?)),
             "Invalid unpublished discard decision"
@@ -879,6 +878,8 @@ fn sources(record: &PreparedRecord, budget: &mut Budget<'_>) -> Result<Vec<Obser
 fn creation_sources(
     record: &PreparedRecord,
     budget: &mut Budget<'_>,
+    discarding: bool,
+    remove: bool,
 ) -> Result<Vec<Option<Observation>>> {
     for path in &record.absent_dependencies {
         ensure!(
@@ -932,6 +933,7 @@ fn creation_sources(
                 Err(error) if error.kind() == std::io::ErrorKind::NotFound => false,
                 Err(error) => return Err(error.into()),
             };
+            ensure!(!remove || !published, "Copy creation has been published");
             let name = if published {
                 target
             } else {
@@ -944,7 +946,25 @@ fn creation_sources(
             options
                 .read(true)
                 .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC);
-            let mut file = directory.open_with(name, &options)?;
+            let mut file = match directory.open_with(name, &options) {
+                Ok(file) => file,
+                Err(error)
+                    if discarding && !published && error.kind() == std::io::ErrorKind::NotFound =>
+                {
+                    ensure!(
+                        directory
+                            .symlink_metadata(target)
+                            .is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound),
+                        "Creation target appeared during inspection"
+                    );
+                    verify_directory()?;
+                    if remove {
+                        directory.try_clone()?.into_std_file().sync_all()?;
+                    }
+                    return Ok(None);
+                }
+                Err(error) => return Err(error.into()),
+            };
             let verify_file = |metadata: cap_std::fs::Metadata| -> Result<()> {
                 ensure!(
                     metadata.is_file()
@@ -975,6 +995,12 @@ fn creation_sources(
                 );
             }
             verify_directory()?;
+            if remove {
+                budget.consume(0)?;
+                directory.remove_file(name)?;
+                directory.try_clone()?.into_std_file().sync_all()?;
+                verify_directory()?;
+            }
             Ok(published.then_some(observed))
         })
         .collect()
@@ -1082,7 +1108,7 @@ fn inspect(
     };
     let mut original = false;
     let mut candidate = false;
-    let creations = match creation_sources(&record, budget) {
+    let creations = match creation_sources(&record, budget, discarding, false) {
         Ok(value) => value,
         Err(error) if budget.cancel.is_cancelled() || budget.remaining == 0 => return Err(error),
         Err(_) => return Ok(SourceChanged),
@@ -1124,7 +1150,7 @@ fn inspect(
     if sources(&record, budget)? != observed {
         return Ok(SourceChanged);
     }
-    if creation_sources(&record, budget)? != creations {
+    if creation_sources(&record, budget, discarding, false)? != creations {
         return Ok(SourceChanged);
     }
     if let Err(error) = verify_identity(budget) {
@@ -1234,7 +1260,7 @@ fn discard_unpublished_in(
     let (observed, mut bytes) = read(&mut file, MAX_JOURNAL_BYTES as u64, budget, true)?;
     let decoded = decode(&bytes, id)?;
     ensure!(
-        decoded.record.version == 1 && decoded.checkpoint.is_none(),
+        decoded.checkpoint.is_none(),
         "Publication has advanced beyond unpublished preparation"
     );
     let record = &decoded.record;
@@ -1254,6 +1280,12 @@ fn discard_unpublished_in(
         Ok(())
     };
     verify_original(budget)?;
+    ensure!(
+        creation_sources(record, budget, decoded.discarding, false)?
+            .iter()
+            .all(Option::is_none),
+        "Copy creation has been published"
+    );
     // A retained preparation may be referenced by another attempt after restart.
     for (index, entry) in journal.dir.entries()?.enumerate() {
         ensure!(index < 32, "Publication journal count exceeds the limit");
@@ -1270,9 +1302,19 @@ fn discard_unpublished_in(
             .ok_or_else(|| anyhow!("Unexpected publication journal entry"))?;
         let mut other = private_file(journal, &other_name, MAX_JOURNAL_BYTES as u64)?;
         let (_, other_bytes) = read(&mut other, MAX_JOURNAL_BYTES as u64, budget, true)?;
+        let other_record = decode(&other_bytes, other_id)?.record;
         ensure!(
-            decode(&other_bytes, other_id)?.record.staged.id != record.staged.id,
+            other_record.staged.id != record.staged.id,
             "Pending identity is referenced by another publication"
+        );
+        ensure!(
+            !record.creations.iter().any(|creation| {
+                other_record
+                    .creations
+                    .iter()
+                    .any(|other| creation.path == other.path || creation.inode == other.inode)
+            }),
+            "Copy creation is referenced by another publication"
         );
     }
     let pending = anchors[1]
@@ -1355,6 +1397,7 @@ fn discard_unpublished_in(
         &bytes,
         bytes.len(),
     )?;
+    creation_sources(record, budget, true, true)?;
     if verify_pending(budget, true)? {
         pending.dir.remove_file(&state_name)?;
     }
@@ -1454,10 +1497,44 @@ mod tests {
         copy_lifecycle(CopyOutcome::Activate).await;
     }
 
+    #[tokio::test]
+    async fn unpublished_copy_cleanup_removes_only_recorded_materials() {
+        copy_lifecycle(CopyOutcome::Discard(CopyDiscard::Prepared)).await;
+    }
+
+    #[tokio::test]
+    async fn unpublished_copy_cleanup_resumes_a_durable_partial_discard() {
+        copy_lifecycle(CopyOutcome::Discard(CopyDiscard::Interrupted)).await;
+    }
+
+    #[tokio::test]
+    async fn unpublished_copy_cleanup_rejects_changed_or_published_materials() {
+        for case in [
+            CopyDiscard::Missing,
+            CopyDiscard::Foreign,
+            CopyDiscard::Published,
+            CopyDiscard::SourceChanged,
+            CopyDiscard::Shared,
+        ] {
+            copy_lifecycle(CopyOutcome::Discard(case)).await;
+        }
+    }
+
     enum CopyOutcome {
         Rollback,
         Save,
         Activate,
+        Discard(CopyDiscard),
+    }
+
+    enum CopyDiscard {
+        Prepared,
+        Interrupted,
+        Missing,
+        Foreign,
+        Published,
+        SourceChanged,
+        Shared,
     }
 
     async fn copy_lifecycle(outcome: CopyOutcome) {
@@ -1470,6 +1547,18 @@ mod tests {
         let original = "[Proxy]\nOriginal = tailscale,section-name=Original\n[Tailscale Original]\n#!include Tunnel.conf #!MACOS-ONLY\n[Rule]\nFINAL,DIRECT\n";
         std::fs::write(&owner, original).unwrap();
         std::fs::write(owner.parent().unwrap().join("Tunnel.conf"), "[Tailscale Original]\ninteractive-login=true\ncontrol-url=https://control.example.test\n").unwrap();
+        if matches!(outcome, CopyOutcome::Discard(_)) {
+            std::fs::write(
+                owner.parent().unwrap().join("Tunnel.conf"),
+                "[Tailscale Original]\n#!include Realm.conf\ninteractive-login=true\n",
+            )
+            .unwrap();
+            std::fs::write(
+                owner.parent().unwrap().join("Realm.conf"),
+                "[Tailscale Original]\ncontrol-url=https://control.example.test\n",
+            )
+            .unwrap();
+        }
         let entry = crate::profile::proxy_profile_entries(original)
             .unwrap()
             .remove(0);
@@ -1511,24 +1600,30 @@ mod tests {
         );
         let document = &save.plan().new_documents[0];
         let candidate = document.path.with_extension("candidate");
-        let private = |path: &std::path::Path| {
+        let private = |path: &std::path::Path, source: &str| {
             let mut file = std::fs::OpenOptions::new()
                 .write(true)
                 .create_new(true)
                 .mode(0o600)
                 .open(path)
                 .unwrap();
-            std::io::Write::write_all(&mut file, document.source.as_bytes()).unwrap();
+            std::io::Write::write_all(&mut file, source.as_bytes()).unwrap();
         };
-        private(&candidate);
-        let files = super::super::creations::SealedCreations::seal(
-            &save,
-            &[super::super::files::EditorTailscaleCandidateFile {
-                target: document.path.clone(),
-                path: candidate.clone(),
-            }],
-        )
-        .unwrap();
+        let creation_inputs = save
+            .plan()
+            .new_documents
+            .iter()
+            .map(|doc| {
+                let path = doc.path.with_extension("candidate");
+                private(&path, &doc.source);
+                super::super::files::EditorTailscaleCandidateFile {
+                    target: doc.path.clone(),
+                    path,
+                }
+            })
+            .collect::<Vec<_>>();
+        let files =
+            super::super::creations::SealedCreations::seal(&save, &creation_inputs).unwrap();
         let guards = files.checkpoint_guards().unwrap();
         let replacement_plan = save.replacement_file_plan();
         let stage_replacements = |restore: bool| {
@@ -1580,6 +1675,110 @@ mod tests {
         )
         .unwrap();
         journal.populate().unwrap();
+        if let CopyOutcome::Discard(case) = outcome {
+            assert_eq!(creation_inputs.len(), 2);
+            let id = journal.id.clone();
+            let journal_path = fixture
+                .active
+                .state_dir
+                .join("tailscale/transactions-v1")
+                .join(format!("{id}.json"));
+            let pending_path = fixture
+                .active
+                .state_dir
+                .join("tailscale/pending-v1")
+                .join(format!("{}.state", staged.id().unwrap()));
+            assert_eq!(state(&fixture), InUse);
+            drop(journal);
+            assert!(
+                inspect_all(&fixture.active.state_dir, &CancellationToken::new()).unwrap()[0]
+                    .can_discard_unpublished
+            );
+            let accepted = matches!(case, CopyDiscard::Prepared | CopyDiscard::Interrupted);
+            match case {
+                CopyDiscard::Prepared => {}
+                CopyDiscard::Interrupted => {
+                    let bytes = std::fs::read(&journal_path).unwrap();
+                    let record = decode(&bytes, &id).unwrap().record;
+                    let decision = DiscardUnpublishedRecord {
+                        phase: "discard_unpublished".into(),
+                        id: id.clone(),
+                        prepared_sha256: hex::encode(Sha256::digest(
+                            serde_json::to_vec(&record).unwrap(),
+                        )),
+                    };
+                    let mut writer = std::fs::OpenOptions::new()
+                        .append(true)
+                        .open(&journal_path)
+                        .unwrap();
+                    std::io::Write::write_all(&mut writer, b"\n").unwrap();
+                    std::io::Write::write_all(&mut writer, &serde_json::to_vec(&decision).unwrap())
+                        .unwrap();
+                    writer.sync_all().unwrap();
+                    std::fs::remove_file(&candidate).unwrap();
+                    assert_eq!(state(&fixture), OriginalSources);
+                }
+                CopyDiscard::Missing => std::fs::remove_file(&candidate).unwrap(),
+                CopyDiscard::Foreign => {
+                    std::fs::rename(&candidate, candidate.with_extension("foreign-old")).unwrap();
+                    private(&candidate, &document.source);
+                }
+                CopyDiscard::Published => {
+                    std::fs::rename(&candidate, &document.path).unwrap();
+                }
+                CopyDiscard::SourceChanged => std::fs::write(&owner, "changed").unwrap(),
+                CopyDiscard::Shared => {
+                    let bytes = std::fs::read(&journal_path).unwrap();
+                    let mut record = decode(&bytes, &id).unwrap().record;
+                    record.id = "2".repeat(32);
+                    record.staged.id = "3".repeat(32);
+                    let other = journal_path.with_file_name(format!("{}.json", record.id));
+                    std::fs::write(&other, serde_json::to_vec(&record).unwrap()).unwrap();
+                    std::fs::set_permissions(&other, std::fs::Permissions::from_mode(0o600))
+                        .unwrap();
+                }
+            }
+            let before_journal = std::fs::read(&journal_path).unwrap();
+            let before_pending = std::fs::read(&pending_path).unwrap();
+            let before_owner = std::fs::read(&owner).unwrap();
+            let before_creation = std::fs::read(&candidate).ok();
+            let before_target = std::fs::read(&document.path).ok();
+            let eligible = inspect_all(&fixture.active.state_dir, &CancellationToken::new())
+                .unwrap()
+                .into_iter()
+                .find(|inspection| inspection.id == id)
+                .unwrap()
+                .can_discard_unpublished;
+            assert_eq!(eligible, accepted);
+            let result =
+                discard_unpublished(&fixture.active.state_dir, &id, &CancellationToken::new());
+            if accepted {
+                assert!(result.unwrap());
+                assert!(!journal_path.exists());
+                assert!(!pending_path.exists());
+                assert!(!candidate.exists());
+                assert!(!document.path.exists());
+                for input in &creation_inputs {
+                    assert!(!input.path.exists());
+                    assert!(!input.target.exists());
+                }
+                assert!(
+                    !discard_unpublished(&fixture.active.state_dir, &id, &CancellationToken::new())
+                        .unwrap()
+                );
+            } else {
+                assert!(result.is_err());
+                assert_eq!(std::fs::read(&journal_path).unwrap(), before_journal);
+                assert_eq!(std::fs::read(&pending_path).unwrap(), before_pending);
+                assert_eq!(std::fs::read(&candidate).ok(), before_creation);
+                assert_eq!(std::fs::read(&document.path).ok(), before_target);
+            }
+            assert_eq!(std::fs::read(&owner).unwrap(), before_owner);
+            for input in candidate_inputs.iter().chain(&restore_inputs) {
+                assert!(input.path.exists(), "Unrecorded staging must be retained");
+            }
+            return;
+        }
         journal
             .checkpoint_copy_files(&"1".repeat(32), &save, &guards, &replacements, &restores)
             .unwrap();
@@ -1617,6 +1816,20 @@ mod tests {
         );
         drop(journal);
         assert_eq!(state(&fixture), OriginalSources);
+        assert!(
+            !inspect_all(&fixture.active.state_dir, &CancellationToken::new()).unwrap()[0]
+                .can_discard_unpublished
+        );
+        assert!(
+            discard_unpublished(
+                &fixture.active.state_dir,
+                header["id"].as_str().unwrap(),
+                &CancellationToken::new()
+            )
+            .is_err()
+        );
+        assert_eq!(std::fs::read(&path).unwrap(), bytes);
+        assert!(candidate.exists());
         let root = save
             .plan()
             .edit
@@ -1636,7 +1849,7 @@ mod tests {
         assert_eq!(state(&fixture), CandidateSourcesUnconfirmed);
         let owned = document.path.with_extension("owned");
         std::fs::rename(&document.path, &owned).unwrap();
-        private(&document.path);
+        private(&document.path, &document.source);
         assert_eq!(state(&fixture), SourceChanged);
         std::fs::remove_file(&document.path).unwrap();
         std::fs::rename(&owned, &document.path).unwrap();
