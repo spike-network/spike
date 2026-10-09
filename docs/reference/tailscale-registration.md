@@ -18,11 +18,15 @@ startup warning. Uncertain-decision adoption and recovery remain unfinished.
 `can_discard_unpublished` is a read-only filesystem eligibility observation,
 not deletion authority. Core runs the same locked preflight as explicit cleanup,
 without appending a decision or removing files, and shares the inspection read
-budget. Only original sources with valid uncheckpointed preparation,
-unchanged guarded artifacts and no shared identity or creation reference qualify.
+budget. Only original sources with valid preparation that has not started
+publication, unchanged guarded artifacts and no shared identity or staging
+reference qualify.
 This includes version-2 independent copies whose creation targets remain absent.
 A valid interrupted discard also qualifies after recorded staging files or its
-identity have already been removed. Checkpointed original sources do not qualify. Cleanup rechecks
+identity have already been removed. A sealed file checkpoint qualifies only while
+its guarded candidates and backups remain staged, or a matching durable discard
+decision permits their prior removal. A `publishing` record excludes
+cleanup even when the configuration still has its original content. Cleanup rechecks
 everything and additionally reserves authorization recovery admission; an open
 authorization owner or a change after inspection can still reject the action.
 The existing state remains unchanged, and no private paths or contents are added
@@ -41,24 +45,29 @@ The client submits each confirmed ID, stops on failure and refreshes inspection
 after either outcome. It does not infer cleanup authority from the state name or
 remove files itself. Actual confirmation-window acceptance remains unverified.
 
-Cleanup is limited to version-1 or version-2 preparation with no file checkpoint or subsequent
-publication records. It requires an exclusively locked journal, original source
+Cleanup is limited to version-1 or version-2 preparation before the `publishing`
+record. It requires an exclusively locked journal, original source
 inodes and digests, the guarded pending identity, and no other journal referring
-to that identity or the same creation staging path / inode. Copy creations must
-retain their sealed directory and file guards, with targets and recorded absent
-dependencies still absent. A live authorization owner or unfinished authorization resource
+to that identity or the same staging path / inode. If a file checkpoint exists,
+its replacement candidates and original-content backups must match their recorded
+private staging files and directories. Copy creations must retain their sealed
+directory and file guards, with targets and recorded absent dependencies still
+absent. A live authorization owner or unfinished authorization resource
 blocks the operation; its blocking worker retains the recovery admission until
 completion even if the caller stops waiting. New authorization owners cannot be
 created during recovery.
 
 Before deletion, Core appends and syncs a `discard_unpublished` decision bound to
-the prepared record digest. It then removes recorded copy staging files and syncs
-their directories, removes the guarded pending identity and syncs its directory,
+the prepared record digest and, when present, the sealed checkpoint digest. A
+checkpointed decision without the matching digest is invalid; older uncheckpointed
+decisions remain valid without that optional field. It then removes recorded copy,
+replacement and backup staging files and syncs their directories, removes the
+guarded pending identity and syncs its directory,
 and retires and syncs the journal. Retrying a valid decision works after a subset
 of staging files or the identity was removed and synchronizes the decision again first.
 Read-only inspection continues to report original sources for that decision,
 including when recorded staging or its pending identity was already removed. Changed artifacts,
-sources, shared references, partial/invalid journal records, file checkpoints,
+sources, shared references, partial/invalid journal records, publication transitions,
 published copy creations, registrations and committed decisions are preserved and refused.
 This command does not restore configuration, activate an identity, recover an
 unknown save outcome, clean orphan daemons, or authorize deletion of unrecorded
@@ -68,7 +77,11 @@ Filesystem regressions cover a two-file copied include graph, explicit cleanup,
 a durable decision with one staging file already removed, missing staging without
 a decision, identical-content foreign replacement, a published creation, changed
 original sources and a creation shared by another journal. Unrecorded replacement
-and restore staging remains untouched. These are filesystem tests, not a full
+and restore staging remains untouched without a file checkpoint. Additional
+filesystem regressions cover sealed ordinary-node and two-file-copy cleanup,
+partial candidate / backup / identity removal, foreign or missing backups,
+staging shared by another checkpoint, and an incorrect checkpoint decision
+digest. These are filesystem tests, not a full
 authorization, mid-cleanup process-exit, power-loss or native GUI acceptance.
 
 When a file checkpoint exists, candidate-source classification requires the

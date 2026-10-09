@@ -196,6 +196,7 @@ struct DecodedJournal {
     runtime_activation: Option<RuntimeActivationDecisionRecord>,
     runtime_activated: Option<RuntimeActivatedRecord>,
     discarding: bool,
+    publishing: bool,
 }
 
 #[derive(serde::Serialize, serde::Deserialize)]
@@ -204,6 +205,51 @@ struct DiscardUnpublishedRecord {
     phase: String,
     id: String,
     prepared_sha256: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    checkpoint_sha256: Option<String>,
+}
+
+fn is_discard(bytes: &[u8]) -> Result<bool> {
+    Ok(serde_json::Deserializer::from_slice(bytes)
+        .into_iter::<serde_json::Value>()
+        .next()
+        .transpose()?
+        .is_some_and(|value| {
+            value.get("phase").and_then(serde_json::Value::as_str) == Some("discard_unpublished")
+        }))
+}
+
+fn decode_discard(
+    record: PreparedRecord,
+    checkpoint: Option<FileCheckpoint>,
+    bytes: &[u8],
+) -> Result<DecodedJournal> {
+    let discard: DiscardUnpublishedRecord = serde_json::from_slice(bytes)?;
+    ensure!(
+        discard.id == record.id
+            && discard.prepared_sha256 == hex::encode(Sha256::digest(serde_json::to_vec(&record)?))
+            && discard.checkpoint_sha256
+                == checkpoint
+                    .as_ref()
+                    .map(|checkpoint| {
+                        serde_json::to_vec(checkpoint)
+                            .map(|bytes| hex::encode(Sha256::digest(bytes)))
+                    })
+                    .transpose()?,
+        "Invalid unpublished discard decision"
+    );
+    Ok(DecodedJournal {
+        record,
+        checkpoint,
+        registration: None,
+        runtime_commit: None,
+        selection_exchange: None,
+        save_only: None,
+        runtime_activation: None,
+        runtime_activated: None,
+        discarding: true,
+        publishing: false,
+    })
 }
 
 fn decode(bytes: &[u8], id: &str) -> Result<DecodedJournal> {
@@ -213,40 +259,15 @@ fn decode(bytes: &[u8], id: &str) -> Result<DecodedJournal> {
     let mut save_only = None;
     let mut runtime_activation = None;
     let mut runtime_activated = None;
+    let mut publishing_started = false;
     let mut records = serde_json::Deserializer::from_slice(bytes).into_iter::<PreparedRecord>();
     let record = records
         .next()
         .ok_or_else(|| anyhow!("Empty publication journal"))??;
     validate(&record, id)?;
     let remaining = &bytes[records.byte_offset()..];
-    if !remaining.iter().all(u8::is_ascii_whitespace)
-        && serde_json::Deserializer::from_slice(remaining)
-            .into_iter::<serde_json::Value>()
-            .next()
-            .transpose()?
-            .is_some_and(|value| {
-                value.get("phase").and_then(serde_json::Value::as_str)
-                    == Some("discard_unpublished")
-            })
-    {
-        let discard: DiscardUnpublishedRecord = serde_json::from_slice(remaining)?;
-        ensure!(
-            discard.id == record.id
-                && discard.prepared_sha256
-                    == hex::encode(Sha256::digest(serde_json::to_vec(&record)?)),
-            "Invalid unpublished discard decision"
-        );
-        return Ok(DecodedJournal {
-            record,
-            checkpoint: None,
-            registration: None,
-            runtime_commit: None,
-            selection_exchange: None,
-            save_only: None,
-            runtime_activation: None,
-            runtime_activated: None,
-            discarding: true,
-        });
+    if is_discard(remaining)? {
+        return decode_discard(record, None, remaining);
     }
     let checkpoint = if remaining.iter().all(u8::is_ascii_whitespace) {
         None
@@ -258,6 +279,9 @@ fn decode(bytes: &[u8], id: &str) -> Result<DecodedJournal> {
             .ok_or_else(|| anyhow!("Missing file checkpoint"))??;
         validate_checkpoint(&record, &checkpoint)?;
         let transition = &remaining[checkpoints.byte_offset()..];
+        if is_discard(transition)? {
+            return decode_discard(record, Some(checkpoint), transition);
+        }
         if !transition.iter().all(u8::is_ascii_whitespace) {
             let mut transitions =
                 serde_json::Deserializer::from_slice(transition).into_iter::<PublishingRecord>();
@@ -272,6 +296,7 @@ fn decode(bytes: &[u8], id: &str) -> Result<DecodedJournal> {
                     && hex(&publishing.token, 32),
                 "Invalid publication transition"
             );
+            publishing_started = true;
             let remaining = &transition[transitions.byte_offset()..];
             if !remaining.iter().all(u8::is_ascii_whitespace) {
                 let mut registrations = serde_json::Deserializer::from_slice(remaining)
@@ -357,6 +382,7 @@ fn decode(bytes: &[u8], id: &str) -> Result<DecodedJournal> {
         runtime_activation,
         runtime_activated,
         discarding: false,
+        publishing: publishing_started,
     })
 }
 
@@ -891,102 +917,76 @@ fn creation_sources(
     record
         .creations
         .iter()
-        .map(|guard| {
-            let parent = guard
-                .target
-                .parent()
-                .ok_or_else(|| anyhow!("Creation directory missing"))?;
-            ensure!(
-                parent.canonicalize()? == parent,
-                "Creation directory is not physical"
-            );
-            let directory = std::fs::OpenOptions::new()
-                .read(true)
-                .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC)
-                .open(parent)?;
-            let directory = cap_std::fs::Dir::from_std_file(directory);
-            let verify_directory = || -> Result<()> {
-                let observed = directory.dir_metadata()?;
-                let reopened = std::fs::OpenOptions::new()
-                    .read(true)
-                    .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC)
-                    .open(parent)?;
-                let reopened = cap_std::fs::Dir::from_std_file(reopened).dir_metadata()?;
-                ensure!(
-                    [observed.dev(), observed.ino()] == guard.directory_inode
-                        && [reopened.dev(), reopened.ino()] == guard.directory_inode
-                        && observed.mode() == guard.directory_mode
-                        && reopened.mode() == guard.directory_mode
-                        && observed.uid() == unsafe { libc::geteuid() }
-                        && reopened.uid() == observed.uid(),
-                    "Creation directory changed"
-                );
-                Ok(())
-            };
-            verify_directory()?;
-            let target = guard
-                .target
-                .file_name()
-                .ok_or_else(|| anyhow!("Creation target missing"))?;
-            let published = match directory.symlink_metadata(target) {
-                Ok(_) => true,
-                Err(error) if error.kind() == std::io::ErrorKind::NotFound => false,
-                Err(error) => return Err(error.into()),
-            };
-            ensure!(!remove || !published, "Copy creation has been published");
-            let name = if published {
-                target
-            } else {
-                guard
-                    .path
-                    .file_name()
-                    .ok_or_else(|| anyhow!("Creation candidate missing"))?
-            };
-            let mut options = cap_std::fs::OpenOptions::new();
-            options
-                .read(true)
-                .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC);
-            let mut file = match directory.open_with(name, &options) {
-                Ok(file) => file,
-                Err(error)
-                    if discarding && !published && error.kind() == std::io::ErrorKind::NotFound =>
-                {
-                    ensure!(
-                        directory
-                            .symlink_metadata(target)
-                            .is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound),
-                        "Creation target appeared during inspection"
-                    );
-                    verify_directory()?;
-                    if remove {
-                        directory.try_clone()?.into_std_file().sync_all()?;
-                    }
-                    return Ok(None);
-                }
-                Err(error) => return Err(error.into()),
-            };
-            let verify_file = |metadata: cap_std::fs::Metadata| -> Result<()> {
-                ensure!(
-                    metadata.is_file()
-                        && [metadata.dev(), metadata.ino()] == guard.inode
-                        && metadata.mode() == guard.mode
-                        && metadata.uid() == unsafe { libc::geteuid() }
-                        && metadata.nlink() == 1
-                        && metadata.len() == guard.length
-                        && metadata.modified()?.into_std() == guard.modified,
-                    "Creation candidate changed"
-                );
-                Ok(())
-            };
-            verify_file(file.metadata()?)?;
-            let observed = read(&mut file, 64 * 1024 * 1024, budget, false)?.0;
-            ensure!(
-                observed.inode == guard.inode && observed.sha256 == guard.sha256,
-                "Creation contents changed"
-            );
-            verify_file(file.metadata()?)?;
-            verify_file(directory.symlink_metadata(name)?)?;
-            if !published {
+        .map(|guard| guarded_artifact(guard, budget, discarding, remove, false))
+        .collect()
+}
+
+fn guarded_artifact(
+    guard: &super::SealedCreationGuard,
+    budget: &mut Budget<'_>,
+    discarding: bool,
+    remove: bool,
+    staging_only: bool,
+) -> Result<Option<Observation>> {
+    let parent = guard
+        .target
+        .parent()
+        .ok_or_else(|| anyhow!("Creation directory missing"))?;
+    ensure!(
+        parent.canonicalize()? == parent,
+        "Creation directory is not physical"
+    );
+    let directory = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC)
+        .open(parent)?;
+    let directory = cap_std::fs::Dir::from_std_file(directory);
+    let verify_directory = || -> Result<()> {
+        let observed = directory.dir_metadata()?;
+        let reopened = std::fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC)
+            .open(parent)?;
+        let reopened = cap_std::fs::Dir::from_std_file(reopened).dir_metadata()?;
+        ensure!(
+            [observed.dev(), observed.ino()] == guard.directory_inode
+                && [reopened.dev(), reopened.ino()] == guard.directory_inode
+                && observed.mode() == guard.directory_mode
+                && reopened.mode() == guard.directory_mode
+                && observed.uid() == unsafe { libc::geteuid() }
+                && reopened.uid() == observed.uid(),
+            "Creation directory changed"
+        );
+        Ok(())
+    };
+    verify_directory()?;
+    let target = guard
+        .target
+        .file_name()
+        .ok_or_else(|| anyhow!("Creation target missing"))?;
+    let published = !staging_only
+        && match directory.symlink_metadata(target) {
+            Ok(_) => true,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => false,
+            Err(error) => return Err(error.into()),
+        };
+    ensure!(!remove || !published, "Copy creation has been published");
+    let name = if published {
+        target
+    } else {
+        guard
+            .path
+            .file_name()
+            .ok_or_else(|| anyhow!("Creation candidate missing"))?
+    };
+    let mut options = cap_std::fs::OpenOptions::new();
+    options
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC);
+    let mut file = match directory.open_with(name, &options) {
+        Ok(file) => file,
+        Err(error) if discarding && !published && error.kind() == std::io::ErrorKind::NotFound => {
+            if !staging_only {
                 ensure!(
                     directory
                         .symlink_metadata(target)
@@ -996,14 +996,72 @@ fn creation_sources(
             }
             verify_directory()?;
             if remove {
-                budget.consume(0)?;
-                directory.remove_file(name)?;
                 directory.try_clone()?.into_std_file().sync_all()?;
-                verify_directory()?;
             }
-            Ok(published.then_some(observed))
-        })
-        .collect()
+            return Ok(None);
+        }
+        Err(error) => return Err(error.into()),
+    };
+    let verify_file = |metadata: cap_std::fs::Metadata| -> Result<()> {
+        ensure!(
+            metadata.is_file()
+                && [metadata.dev(), metadata.ino()] == guard.inode
+                && metadata.mode() == guard.mode
+                && metadata.uid() == unsafe { libc::geteuid() }
+                && metadata.nlink() == 1
+                && metadata.len() == guard.length
+                && metadata.modified()?.into_std() == guard.modified,
+            "Creation candidate changed"
+        );
+        Ok(())
+    };
+    verify_file(file.metadata()?)?;
+    let observed = read(&mut file, 64 * 1024 * 1024, budget, false)?.0;
+    ensure!(
+        observed.inode == guard.inode && observed.sha256 == guard.sha256,
+        "Creation contents changed"
+    );
+    verify_file(file.metadata()?)?;
+    verify_file(directory.symlink_metadata(name)?)?;
+    if !published && !staging_only {
+        ensure!(
+            directory
+                .symlink_metadata(target)
+                .is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound),
+            "Creation target appeared during inspection"
+        );
+    }
+    verify_directory()?;
+    if remove {
+        budget.consume(0)?;
+        directory.remove_file(name)?;
+        directory.try_clone()?.into_std_file().sync_all()?;
+        verify_directory()?;
+    }
+    Ok((published || staging_only).then_some(observed))
+}
+
+fn checkpoint_artifacts(
+    checkpoint: &FileCheckpoint,
+    budget: &mut Budget<'_>,
+    discarding: bool,
+    remove: bool,
+) -> Result<()> {
+    for file in checkpoint.candidates.iter().chain(&checkpoint.restores) {
+        let guard = super::SealedCreationGuard {
+            target: file.target.clone(),
+            path: file.path.clone(),
+            directory_inode: file.directory_inode,
+            directory_mode: file.directory_mode,
+            inode: file.inode,
+            length: file.length,
+            modified: file.modified,
+            mode: file.mode,
+            sha256: file.sha256.clone(),
+        };
+        guarded_artifact(&guard, budget, discarding, remove, true)?;
+    }
+    Ok(())
 }
 
 fn inspect(
@@ -1040,6 +1098,7 @@ fn inspect(
         runtime_activation,
         runtime_activated,
         discarding,
+        publishing: _,
     } = match decode(&bytes, id) {
         Ok(record) => record,
         Err(_) => return Ok(InvalidJournal),
@@ -1237,6 +1296,22 @@ pub(crate) fn discard_unpublished(
     discard_unpublished_in(&anchors, id, &mut budget, true)
 }
 
+fn staging_references(decoded: &DecodedJournal) -> Vec<(&Path, [u64; 2])> {
+    decoded
+        .record
+        .creations
+        .iter()
+        .map(|file| (file.path.as_path(), file.inode))
+        .chain(decoded.checkpoint.iter().flat_map(|checkpoint| {
+            checkpoint
+                .candidates
+                .iter()
+                .chain(&checkpoint.restores)
+                .map(|file| (file.path.as_path(), file.inode))
+        }))
+        .collect()
+}
+
 fn discard_unpublished_in(
     anchors: &[Anchor],
     id: &str,
@@ -1260,7 +1335,7 @@ fn discard_unpublished_in(
     let (observed, mut bytes) = read(&mut file, MAX_JOURNAL_BYTES as u64, budget, true)?;
     let decoded = decode(&bytes, id)?;
     ensure!(
-        decoded.checkpoint.is_none(),
+        !decoded.publishing,
         "Publication has advanced beyond unpublished preparation"
     );
     let record = &decoded.record;
@@ -1280,12 +1355,16 @@ fn discard_unpublished_in(
         Ok(())
     };
     verify_original(budget)?;
+    if let Some(checkpoint) = &decoded.checkpoint {
+        checkpoint_artifacts(checkpoint, budget, decoded.discarding, false)?;
+    }
     ensure!(
         creation_sources(record, budget, decoded.discarding, false)?
             .iter()
             .all(Option::is_none),
         "Copy creation has been published"
     );
+    let references = staging_references(&decoded);
     // A retained preparation may be referenced by another attempt after restart.
     for (index, entry) in journal.dir.entries()?.enumerate() {
         ensure!(index < 32, "Publication journal count exceeds the limit");
@@ -1302,19 +1381,19 @@ fn discard_unpublished_in(
             .ok_or_else(|| anyhow!("Unexpected publication journal entry"))?;
         let mut other = private_file(journal, &other_name, MAX_JOURNAL_BYTES as u64)?;
         let (_, other_bytes) = read(&mut other, MAX_JOURNAL_BYTES as u64, budget, true)?;
-        let other_record = decode(&other_bytes, other_id)?.record;
+        let other = decode(&other_bytes, other_id)?;
+        let other_references = staging_references(&other);
         ensure!(
-            other_record.staged.id != record.staged.id,
+            other.record.staged.id != record.staged.id,
             "Pending identity is referenced by another publication"
         );
         ensure!(
-            !record.creations.iter().any(|creation| {
-                other_record
-                    .creations
+            !references.iter().any(|(path, inode)| {
+                other_references
                     .iter()
-                    .any(|other| creation.path == other.path || creation.inode == other.inode)
+                    .any(|(other_path, other_inode)| path == other_path || inode == other_inode)
             }),
-            "Copy creation is referenced by another publication"
+            "Staging file is referenced by another publication"
         );
     }
     let pending = anchors[1]
@@ -1365,6 +1444,13 @@ fn discard_unpublished_in(
             phase: "discard_unpublished".into(),
             id: id.to_owned(),
             prepared_sha256: hex::encode(Sha256::digest(serde_json::to_vec(record)?)),
+            checkpoint_sha256: decoded
+                .checkpoint
+                .as_ref()
+                .map(|checkpoint| {
+                    serde_json::to_vec(checkpoint).map(|bytes| hex::encode(Sha256::digest(bytes)))
+                })
+                .transpose()?,
         };
         let mut suffix = vec![b'\n'];
         suffix.extend(serde_json::to_vec(&decision)?);
@@ -1398,6 +1484,9 @@ fn discard_unpublished_in(
         bytes.len(),
     )?;
     creation_sources(record, budget, true, true)?;
+    if let Some(checkpoint) = &decoded.checkpoint {
+        checkpoint_artifacts(checkpoint, budget, true, true)?;
+    }
     if verify_pending(budget, true)? {
         pending.dir.remove_file(&state_name)?;
     }
@@ -1508,6 +1597,38 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn unpublished_sealed_copy_cleanup_removes_all_recorded_staging() {
+        copy_lifecycle(CopyOutcome::Discard(CopyDiscard::Sealed)).await;
+    }
+
+    #[tokio::test]
+    async fn unpublished_sealed_copy_cleanup_resumes_partial_staging_or_identity_removal() {
+        for case in [
+            CopyDiscard::SealedInterrupted,
+            CopyDiscard::SealedIdentityRemoved,
+        ] {
+            copy_lifecycle(CopyOutcome::Discard(case)).await;
+        }
+    }
+
+    #[tokio::test]
+    async fn unpublished_sealed_copy_cleanup_rejects_foreign_backup_and_unbound_decision() {
+        for case in [
+            CopyDiscard::SealedForeign,
+            CopyDiscard::SealedInvalidDecision,
+        ] {
+            copy_lifecycle(CopyOutcome::Discard(case)).await;
+        }
+    }
+
+    #[tokio::test]
+    async fn unpublished_sealed_copy_cleanup_rejects_missing_or_shared_staging() {
+        for case in [CopyDiscard::SealedMissing, CopyDiscard::SealedShared] {
+            copy_lifecycle(CopyOutcome::Discard(case)).await;
+        }
+    }
+
+    #[tokio::test]
     async fn unpublished_copy_cleanup_rejects_changed_or_published_materials() {
         for case in [
             CopyDiscard::Missing,
@@ -1535,6 +1656,13 @@ mod tests {
         Published,
         SourceChanged,
         Shared,
+        Sealed,
+        SealedInterrupted,
+        SealedIdentityRemoved,
+        SealedForeign,
+        SealedInvalidDecision,
+        SealedMissing,
+        SealedShared,
     }
 
     async fn copy_lifecycle(outcome: CopyOutcome) {
@@ -1676,6 +1804,27 @@ mod tests {
         .unwrap();
         journal.populate().unwrap();
         if let CopyOutcome::Discard(case) = outcome {
+            let sealed = matches!(
+                case,
+                CopyDiscard::Sealed
+                    | CopyDiscard::SealedInterrupted
+                    | CopyDiscard::SealedIdentityRemoved
+                    | CopyDiscard::SealedForeign
+                    | CopyDiscard::SealedInvalidDecision
+                    | CopyDiscard::SealedMissing
+                    | CopyDiscard::SealedShared
+            );
+            if sealed {
+                journal
+                    .checkpoint_copy_files(
+                        &"1".repeat(32),
+                        &save,
+                        &guards,
+                        &replacements,
+                        &restores,
+                    )
+                    .unwrap();
+            }
             assert_eq!(creation_inputs.len(), 2);
             let id = journal.id.clone();
             let journal_path = fixture
@@ -1694,18 +1843,36 @@ mod tests {
                 inspect_all(&fixture.active.state_dir, &CancellationToken::new()).unwrap()[0]
                     .can_discard_unpublished
             );
-            let accepted = matches!(case, CopyDiscard::Prepared | CopyDiscard::Interrupted);
+            let accepted = matches!(
+                case,
+                CopyDiscard::Prepared
+                    | CopyDiscard::Interrupted
+                    | CopyDiscard::Sealed
+                    | CopyDiscard::SealedInterrupted
+                    | CopyDiscard::SealedIdentityRemoved
+            );
             match case {
-                CopyDiscard::Prepared => {}
-                CopyDiscard::Interrupted => {
+                CopyDiscard::Prepared | CopyDiscard::Sealed => {}
+                CopyDiscard::Interrupted
+                | CopyDiscard::SealedInterrupted
+                | CopyDiscard::SealedIdentityRemoved
+                | CopyDiscard::SealedInvalidDecision => {
                     let bytes = std::fs::read(&journal_path).unwrap();
-                    let record = decode(&bytes, &id).unwrap().record;
+                    let decoded = decode(&bytes, &id).unwrap();
+                    let record = &decoded.record;
                     let decision = DiscardUnpublishedRecord {
                         phase: "discard_unpublished".into(),
                         id: id.clone(),
                         prepared_sha256: hex::encode(Sha256::digest(
-                            serde_json::to_vec(&record).unwrap(),
+                            serde_json::to_vec(record).unwrap(),
                         )),
+                        checkpoint_sha256: decoded.checkpoint.as_ref().map(|checkpoint| {
+                            if matches!(case, CopyDiscard::SealedInvalidDecision) {
+                                "0".repeat(64)
+                            } else {
+                                hex::encode(Sha256::digest(serde_json::to_vec(checkpoint).unwrap()))
+                            }
+                        }),
                     };
                     let mut writer = std::fs::OpenOptions::new()
                         .append(true)
@@ -1715,8 +1882,28 @@ mod tests {
                     std::io::Write::write_all(&mut writer, &serde_json::to_vec(&decision).unwrap())
                         .unwrap();
                     writer.sync_all().unwrap();
-                    std::fs::remove_file(&candidate).unwrap();
-                    assert_eq!(state(&fixture), OriginalSources);
+                    if matches!(case, CopyDiscard::SealedInvalidDecision) {
+                        assert_eq!(state(&fixture), InvalidJournal);
+                    } else {
+                        std::fs::remove_file(&candidate).unwrap();
+                        if sealed {
+                            std::fs::remove_file(&candidate_inputs[0].path).unwrap();
+                            std::fs::remove_file(&restore_inputs[0].path).unwrap();
+                        }
+                        if matches!(case, CopyDiscard::SealedIdentityRemoved) {
+                            std::fs::remove_file(&pending_path).unwrap();
+                        }
+                        assert_eq!(state(&fixture), OriginalSources);
+                    }
+                }
+                CopyDiscard::SealedForeign => {
+                    let path = &restore_inputs[0].path;
+                    let contents = std::fs::read_to_string(path).unwrap();
+                    std::fs::rename(path, path.with_extension("foreign-backup")).unwrap();
+                    private(path, &contents);
+                }
+                CopyDiscard::SealedMissing => {
+                    std::fs::remove_file(&restore_inputs[0].path).unwrap()
                 }
                 CopyDiscard::Missing => std::fs::remove_file(&candidate).unwrap(),
                 CopyDiscard::Foreign => {
@@ -1727,22 +1914,37 @@ mod tests {
                     std::fs::rename(&candidate, &document.path).unwrap();
                 }
                 CopyDiscard::SourceChanged => std::fs::write(&owner, "changed").unwrap(),
-                CopyDiscard::Shared => {
+                CopyDiscard::Shared | CopyDiscard::SealedShared => {
                     let bytes = std::fs::read(&journal_path).unwrap();
-                    let mut record = decode(&bytes, &id).unwrap().record;
-                    record.id = "2".repeat(32);
-                    record.staged.id = "3".repeat(32);
-                    let other = journal_path.with_file_name(format!("{}.json", record.id));
-                    std::fs::write(&other, serde_json::to_vec(&record).unwrap()).unwrap();
+                    let mut decoded = decode(&bytes, &id).unwrap();
+                    decoded.record.id = "2".repeat(32);
+                    decoded.record.staged.id = "3".repeat(32);
+                    if sealed {
+                        decoded.record.creations.clear();
+                        decoded.checkpoint.as_mut().unwrap().id = decoded.record.id.clone();
+                    }
+                    let other = journal_path.with_file_name(format!("{}.json", decoded.record.id));
+                    let mut bytes = serde_json::to_vec(&decoded.record).unwrap();
+                    if let Some(checkpoint) = decoded.checkpoint {
+                        bytes.push(b'\n');
+                        bytes.extend(serde_json::to_vec(&checkpoint).unwrap());
+                    }
+                    assert!(decode(&bytes, &decoded.record.id).is_ok());
+                    std::fs::write(&other, bytes).unwrap();
                     std::fs::set_permissions(&other, std::fs::Permissions::from_mode(0o600))
                         .unwrap();
                 }
             }
             let before_journal = std::fs::read(&journal_path).unwrap();
-            let before_pending = std::fs::read(&pending_path).unwrap();
+            let before_pending = std::fs::read(&pending_path).ok();
             let before_owner = std::fs::read(&owner).unwrap();
             let before_creation = std::fs::read(&candidate).ok();
             let before_target = std::fs::read(&document.path).ok();
+            let before_staging = candidate_inputs
+                .iter()
+                .chain(&restore_inputs)
+                .map(|input| (input.path.clone(), std::fs::read(&input.path).ok()))
+                .collect::<Vec<_>>();
             let eligible = inspect_all(&fixture.active.state_dir, &CancellationToken::new())
                 .unwrap()
                 .into_iter()
@@ -1769,13 +1971,20 @@ mod tests {
             } else {
                 assert!(result.is_err());
                 assert_eq!(std::fs::read(&journal_path).unwrap(), before_journal);
-                assert_eq!(std::fs::read(&pending_path).unwrap(), before_pending);
+                assert_eq!(std::fs::read(&pending_path).ok(), before_pending);
                 assert_eq!(std::fs::read(&candidate).ok(), before_creation);
                 assert_eq!(std::fs::read(&document.path).ok(), before_target);
+                for (path, contents) in &before_staging {
+                    assert_eq!(&std::fs::read(path).ok(), contents);
+                }
             }
             assert_eq!(std::fs::read(&owner).unwrap(), before_owner);
             for input in candidate_inputs.iter().chain(&restore_inputs) {
-                assert!(input.path.exists(), "Unrecorded staging must be retained");
+                if accepted && sealed {
+                    assert!(!input.path.exists(), "Recorded staging must be removed");
+                } else if !sealed {
+                    assert!(input.path.exists(), "Unrecorded staging must be retained");
+                }
             }
             return;
         }
@@ -2636,6 +2845,7 @@ mod tests {
                 phase: "discard_unpublished".into(),
                 id: id.clone(),
                 prepared_sha256: hex::encode(Sha256::digest(serde_json::to_vec(&record).unwrap())),
+                checkpoint_sha256: None,
             };
             let mut bytes = journal.bytes.clone();
             bytes.push(b'\n');
@@ -2674,7 +2884,52 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn unpublished_discard_preserves_live_shared_changed_and_checkpointed_materials() {
+    async fn unpublished_sealed_node_cleanup_removes_candidate_and_restore_files() {
+        let fixture = Fixture::new();
+        let (mut storage, identity, staged, plan, owner, original) =
+            prepared_fixture(&fixture).await;
+        let candidates = super::super::tests::stage_contents(&plan, false);
+        let restores = super::super::tests::stage_contents(&plan, true);
+        let files = super::super::files::SealedFiles::seal(&plan, &candidates).unwrap();
+        let restore_files =
+            super::super::files::SealedFiles::seal_restore(&plan, &restores).unwrap();
+        let mut journal = PreparedPublication::create(
+            &fixture.active.state_dir,
+            &staged,
+            identity.scope_digest(),
+            &"1".repeat(32),
+            &plan,
+        )
+        .unwrap();
+        journal.populate().unwrap();
+        journal
+            .checkpoint_files(&"1".repeat(32), &plan, &files, &restore_files)
+            .unwrap();
+        let id = journal.id().unwrap().to_owned();
+        drop(journal);
+        assert!(
+            inspect_all(&fixture.active.state_dir, &CancellationToken::new()).unwrap()[0]
+                .can_discard_unpublished
+        );
+        assert!(
+            discard_unpublished(&fixture.active.state_dir, &id, &CancellationToken::new()).unwrap()
+        );
+        for input in candidates.iter().chain(&restores) {
+            assert!(!input.path.exists());
+        }
+        assert!(
+            inspect_all(&fixture.active.state_dir, &CancellationToken::new())
+                .unwrap()
+                .is_empty()
+        );
+        assert_eq!(std::fs::read_to_string(owner).unwrap(), original);
+        drop(staged);
+        drop(identity);
+        storage.cleanup().unwrap();
+    }
+
+    #[tokio::test]
+    async fn unpublished_discard_preserves_live_shared_changed_and_publishing_materials() {
         let fixture = Fixture::new();
         let (mut storage, identity, staged, plan, owner, original) =
             prepared_fixture(&fixture).await;
@@ -2703,6 +2958,7 @@ mod tests {
         journal
             .checkpoint_files(&"1".repeat(32), &plan, &files, &restore_files)
             .unwrap();
+        journal.begin_file_publication(&"1".repeat(32)).unwrap();
         let path = fixture
             .active
             .state_dir
