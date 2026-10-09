@@ -792,21 +792,27 @@ mod tests {
         }
 
         async fn plane(&self) -> ControlPlane {
+            self.plane_with_default_listener(true).await
+        }
+
+        async fn plane_with_default_listener(&self, enabled: bool) -> ControlPlane {
             let snapshot = self.snapshot(7).await;
             let stores =
                 RuntimeStores::open_for_reload(&self.active, &self.directories.state_dir).await;
-            let plan = crate::runtime::listen::ListenPlan::from_profile_and_overrides(
+            let plan = crate::runtime::listen::ListenPlan::from_profile_and_startup(
                 &snapshot.profile,
-                None,
-                None,
-                None,
-                None,
-                None,
+                &crate::runtime::listen::ListenerOverrides {
+                    disable_default_mixed_listener: !enabled,
+                    ..Default::default()
+                },
             );
             let reload = super::super::ReloadRuntimeConfig::new(
                 &plan,
                 &snapshot.profile,
-                Default::default(),
+                crate::runtime::EffectiveConfigOptions {
+                    disable_default_mixed_listener: !enabled,
+                    ..Default::default()
+                },
                 false,
                 None,
             )
@@ -8851,6 +8857,116 @@ mod tests {
         );
         drop(draft);
         storage.cleanup().unwrap();
+    }
+
+    #[tokio::test]
+    async fn saved_rewrite_edits_replace_execution_and_failed_reload_keeps_prior_snapshot() {
+        use crate::runtime::http_inspect::{BodyDirection, UrlRewriteOutcome};
+
+        async fn verify(snapshot: &RuntimeSnapshot, version: &str) {
+            let inspect = &snapshot.http_inspect;
+            assert_eq!(
+                inspect
+                    .rewrite
+                    .apply_url_rewrite("http://probe.example.test/old", None, None,),
+                UrlRewriteOutcome::Redirect {
+                    status: 307,
+                    location: format!("http://probe.example.test/{version}"),
+                }
+            );
+            let mut request = vec![("X-Mock".into(), "original".into())];
+            inspect
+                .rewrite
+                .apply_request_headers("http://probe.example.test/", &mut request)
+                .unwrap();
+            assert_eq!(request, vec![("X-Mock".into(), version.into())]);
+            let mut response = vec![("Server".into(), "original".into())];
+            inspect
+                .rewrite
+                .apply_response_headers("http://probe.example.test/", &mut response)
+                .unwrap();
+            assert_eq!(response, vec![("Server".into(), version.into())]);
+            for direction in [BodyDirection::Request, BodyDirection::Response] {
+                let mut body = b"original".to_vec();
+                assert!(
+                    inspect
+                        .body
+                        .apply(direction, "http://probe.example.test/", &mut body)
+                );
+                assert_eq!(body, version.as_bytes());
+            }
+            let mapped = inspect
+                .map_local
+                .resolve("http://probe.example.test/local")
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(mapped.status, 203);
+            assert_eq!(mapped.body, version.as_bytes());
+        }
+
+        for included in [false, true] {
+            let fixture = Fixture::new();
+            let rules = "[URL Rewrite]\r\n^http://probe.example.test/old http://probe.example.test/first 307\r\n\
+                [Header Rewrite]\r\nhttp-request ^http://probe.example.test/ header-replace X-Mock first\r\n\
+                http-response ^http://probe.example.test/ header-replace Server first\r\n\
+                [Body Rewrite]\r\nhttp-request ^http://probe.example.test/ original first\r\n\
+                http-response ^http://probe.example.test/ original first\r\n\
+                [Map Local]\r\n^http://probe.example.test/local data-type=text data=first status-code=203\r\n";
+            let child = fixture.root.join("Rewrites.conf");
+            let source = format!(
+                "[General]\r\ndns-server=192.0.2.53\r\n{}[Rule]\r\nFINAL,DIRECT\r\n",
+                if included {
+                    "[URL Rewrite]\r\n#!include Rewrites.conf\r\n\
+                    [Header Rewrite]\r\n#!include Rewrites.conf\r\n\
+                    [Body Rewrite]\r\n#!include Rewrites.conf\r\n\
+                    [Map Local]\r\n#!include Rewrites.conf\r\n"
+                } else {
+                    rules
+                }
+            );
+            std::fs::write(&fixture.active, &source).unwrap();
+            if included {
+                std::fs::write(&child, rules).unwrap();
+            }
+            let plane = fixture.plane_with_default_listener(false).await;
+            let old = plane.current();
+            verify(&old, "first").await;
+            let path = if included { &child } else { &fixture.active };
+            let mut edited = std::fs::read_to_string(path).unwrap();
+            for section in ["URL Rewrite", "Header Rewrite", "Body Rewrite", "Map Local"] {
+                let entries =
+                    crate::runtime::http_inspect::editor::rewrite_editor_entries(&edited, section)
+                        .unwrap();
+                for entry in entries.into_iter().rev() {
+                    edited = crate::runtime::http_inspect::editor::edit_rewrite_editor_entry(
+                        &edited,
+                        section,
+                        &crate::profile::RewriteProfileMutation::Update {
+                            line: entry.entry.line,
+                            expected_raw_line: entry.entry.raw_line,
+                            body: entry.entry.body.replace("first", "second"),
+                        },
+                    )
+                    .unwrap();
+                }
+            }
+            std::fs::write(path, &edited).unwrap();
+            plane.reload().await.unwrap();
+            let saved = plane.current();
+            assert_eq!(saved.revision, old.revision + 1);
+            assert!(!Arc::ptr_eq(&old, &saved));
+            verify(&saved, "second").await;
+            verify(&old, "first").await;
+            std::fs::write(path, edited.replace("^http://probe.example.test/old", "[")).unwrap();
+            assert!(plane.reload().await.is_err());
+            assert!(Arc::ptr_eq(&saved, &plane.current()));
+            verify(&plane.current(), "second").await;
+            std::fs::write(path, &edited).unwrap();
+            if included {
+                assert_eq!(std::fs::read_to_string(&fixture.active).unwrap(), source);
+            }
+        }
     }
 
     #[cfg(unix)]
