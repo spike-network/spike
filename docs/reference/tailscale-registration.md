@@ -18,12 +18,16 @@ startup warning. Uncertain-decision adoption and recovery remain unfinished.
 A process-exit regression creates the journal and pending identity through the
 production preparation path, checks that the live journal is `in_use`, then exits
 the child with `_exit(73)` without running destructors. A new process observes
-`original_sources` before configuration publication, or
-`candidate_sources_unconfirmed` after the candidate write. Repeated inspection
-preserves the source, journal and pending identity bytes and inodes and creates
-no registry. This verifies lock release and read-only classification after
-process exit, not transaction adoption, automatic recovery, power-loss durability
-or successful live authorization.
+`original_sources` before configuration publication,
+`candidate_sources_unconfirmed` after the candidate write, or
+`save_commit_unconfirmed` after sealed file publication, registration selection
+and the final non-current-profile save decision. The final decision admits the
+prepared identity and rejects rollback before abrupt exit. Repeated inspection
+preserves source, journal, pending and registered identity bytes and inodes;
+only the committed case already has a registry. This verifies lock release,
+durable-decision classification and read-only inspection after process exit, not
+transaction adoption, automatic recovery, power-loss durability or successful
+live authorization.
 
 Runtime registration uses the official userspace daemon and `tailscale up
 --reset --json`. The progress reader follows the

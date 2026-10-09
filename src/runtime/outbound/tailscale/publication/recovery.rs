@@ -1935,7 +1935,8 @@ mod tests {
                 },
                 parent,
             });
-            let (_storage, identity, staged, plan, owner, _) = prepared_fixture(&fixture).await;
+            let (_storage, identity, staged, plan, owner, original) =
+                prepared_fixture(&fixture).await;
             let mut journal = PreparedPublication::create(
                 &fixture.active.state_dir,
                 &staged,
@@ -1945,8 +1946,89 @@ mod tests {
             )
             .unwrap();
             journal.populate().unwrap();
-            if std::env::var(CHILD_PHASE).unwrap() == "candidate" {
-                std::fs::write(owner, &plan.documents[0].source).unwrap();
+            match std::env::var(CHILD_PHASE).unwrap().as_str() {
+                "candidate" => std::fs::write(&owner, &plan.documents[0].source).unwrap(),
+                "saved" => {
+                    use super::super::{
+                        files::SealedFiles, registration::Registration, tests::stage_contents,
+                    };
+                    let candidates = stage_contents(&plan, false);
+                    let restores = stage_contents(&plan, true);
+                    let files = SealedFiles::seal(&plan, &candidates).unwrap();
+                    let restore_files = SealedFiles::seal_restore(&plan, &restores).unwrap();
+                    journal
+                        .checkpoint_files(&"1".repeat(32), &plan, &files, &restore_files)
+                        .unwrap();
+                    journal.begin_file_publication(&"1".repeat(32)).unwrap();
+                    std::fs::rename(&owner, fixture.parent.join("held-original.conf")).unwrap();
+                    for file in &candidates {
+                        std::fs::rename(&file.path, &file.target).unwrap();
+                    }
+                    let mut registration = Registration::create(
+                        &fixture.active.state_dir,
+                        &hex::encode(identity.scope_digest()),
+                        journal.id().unwrap(),
+                    )
+                    .unwrap();
+                    registration.populate(&staged).unwrap();
+                    journal
+                        .publish_registration(&mut registration, &plan, &files)
+                        .unwrap();
+                    journal
+                        .prepare_runtime_commit(
+                            &registration,
+                            &plan,
+                            &files,
+                            7,
+                            &hex::encode(Sha256::digest(b"mock-profile")),
+                        )
+                        .unwrap();
+                    let config = crate::runtime::outbound::tailscale::config_from_profile(
+                        &crate::profile::parse_str(
+                            &original,
+                            &crate::profile::ParseOptions::default(),
+                        )
+                        .unwrap(),
+                        "mock-tailnet",
+                    )
+                    .unwrap();
+                    let prepared = registration
+                        .prepare_runtime_binding(&owner, &config, &fixture.active.state_dir)
+                        .unwrap();
+                    let candidate = prepared
+                        .bind(&owner, &config, &fixture.active.state_dir)
+                        .unwrap();
+                    let handoff = registration.prepare_previous_runtime_handoff().unwrap();
+                    journal
+                        .exchange_registration_selection(
+                            &mut registration,
+                            &handoff,
+                            &plan,
+                            &files,
+                            &|| Ok(()),
+                        )
+                        .unwrap();
+                    let active = fixture.parent.join("Active.conf");
+                    std::fs::write(&active, b"[Rule]\nFINAL,DIRECT\n").unwrap();
+                    journal
+                        .commit_save_only(
+                            &mut registration,
+                            &handoff,
+                            &plan,
+                            &files,
+                            (&active, 7),
+                            &|| Ok(()),
+                        )
+                        .unwrap();
+                    assert!(registration.rollback().is_err());
+                    assert!(registration.discard().is_err());
+                    candidate.state_directory(&fixture.active).unwrap();
+                    assert_eq!(state(&fixture), EditorTailscaleJournalState::InUse);
+                    // Keep the committed registration and its leases alive at abrupt exit.
+                    unsafe { libc::_exit(73) }
+                }
+                "prepared" => {}
+                phase => panic!("Unexpected publication exit phase: {phase}"),
             }
             assert_eq!(state(&fixture), EditorTailscaleJournalState::InUse);
             // Leave the real journal and staged identity behind without running Drop.
@@ -1959,6 +2041,7 @@ mod tests {
                 "candidate",
                 EditorTailscaleJournalState::CandidateSourcesUnconfirmed,
             ),
+            ("saved", EditorTailscaleJournalState::SaveCommitUnconfirmed),
         ] {
             let fixture = Fixture::new();
             let output = std::process::Command::new(std::env::current_exe().unwrap())
@@ -1982,6 +2065,23 @@ mod tests {
                 assert_eq!(entries.len(), 1);
                 paths.extend(entries);
             }
+            let registry = fixture.active.state_dir.join("tailscale/registry-v1");
+            if phase == "saved" {
+                fn collect_files(directory: &Path, paths: &mut Vec<std::path::PathBuf>) {
+                    for entry in std::fs::read_dir(directory).unwrap() {
+                        let entry = entry.unwrap();
+                        if entry.file_type().unwrap().is_dir() {
+                            collect_files(&entry.path(), paths);
+                        } else {
+                            paths.push(entry.path());
+                        }
+                    }
+                }
+                collect_files(&fixture.active.state_dir.join("tailscale"), &mut paths);
+                paths.sort();
+                paths.dedup();
+                assert!(paths.len() > 3);
+            }
             let snapshot = || {
                 paths
                     .iter()
@@ -1995,13 +2095,7 @@ mod tests {
             assert_eq!(state(&fixture), expected);
             assert_eq!(state(&fixture), expected);
             assert_eq!(snapshot(), before);
-            assert!(
-                !fixture
-                    .active
-                    .state_dir
-                    .join("tailscale/registry-v1")
-                    .exists()
-            );
+            assert_eq!(registry.exists(), phase == "saved");
         }
     }
 
