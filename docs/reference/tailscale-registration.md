@@ -4,7 +4,7 @@
 
 The embedded-only `inspect_editor_tailscale_publications` command delegates to
 the existing read-only restart inspector and returns an array of opaque journal
-IDs and typed states. It accepts no state root, owner, file path or activation
+IDs, typed states and a `can_discard_unpublished` boolean. It accepts no state root, owner, file path or activation
 parameters. Inspection errors return a fixed message rather than filesystem
 details. It is not exposed through the public Control API.
 
@@ -14,6 +14,18 @@ URLs, publication receipts or permission to adopt a transaction. In particular,
 not a `saved` result. Inspection does not restore, delete, publish or activate
 anything. The native client decodes these observations and displays a read-only
 startup warning. Uncertain-decision adoption and recovery remain unfinished.
+
+`can_discard_unpublished` is a read-only filesystem eligibility observation,
+not deletion authority. Core runs the same locked preflight as explicit cleanup,
+without appending a decision or removing files, and shares the inspection read
+budget. Only original sources with valid version-1 uncheckpointed preparation,
+unchanged guarded artifacts and no shared identity reference qualify. A valid
+interrupted discard also qualifies after its identity has already been removed.
+Checkpointed original sources and copy graphs do not qualify. Cleanup rechecks
+everything and additionally reserves authorization recovery admission; an open
+authorization owner or a change after inspection can still reject the action.
+The existing state remains unchanged, and no private paths or contents are added
+to the response.
 
 ## Discarding unpublished preparation
 

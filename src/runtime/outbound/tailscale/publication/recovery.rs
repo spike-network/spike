@@ -41,6 +41,7 @@ pub enum EditorTailscaleJournalState {
 pub struct EditorTailscaleJournalInspection {
     pub id: String,
     pub state: EditorTailscaleJournalState,
+    pub can_discard_unpublished: bool,
 }
 
 struct Budget<'a> {
@@ -1203,6 +1204,19 @@ pub(crate) fn discard_unpublished(
     let Some(anchors) = open_anchors(state_root)? else {
         return Ok(false);
     };
+    let mut budget = Budget {
+        remaining: 256 * 1024 * 1024,
+        cancel,
+    };
+    discard_unpublished_in(&anchors, id, &mut budget, true)
+}
+
+fn discard_unpublished_in(
+    anchors: &[Anchor],
+    id: &str,
+    budget: &mut Budget<'_>,
+    execute: bool,
+) -> Result<bool> {
     let journal = &anchors[2];
     let name = format!("{id}.json");
     if journal
@@ -1217,11 +1231,7 @@ pub(crate) fn discard_unpublished(
         unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } == 0,
         "Publication journal is in use"
     );
-    let mut budget = Budget {
-        remaining: 256 * 1024 * 1024,
-        cancel,
-    };
-    let (observed, mut bytes) = read(&mut file, MAX_JOURNAL_BYTES as u64, &mut budget, true)?;
+    let (observed, mut bytes) = read(&mut file, MAX_JOURNAL_BYTES as u64, budget, true)?;
     let decoded = decode(&bytes, id)?;
     ensure!(
         decoded.record.version == 1 && decoded.checkpoint.is_none(),
@@ -1243,7 +1253,7 @@ pub(crate) fn discard_unpublished(
         );
         Ok(())
     };
-    verify_original(&mut budget)?;
+    verify_original(budget)?;
     // A retained preparation may be referenced by another attempt after restart.
     for (index, entry) in journal.dir.entries()?.enumerate() {
         ensure!(index < 32, "Publication journal count exceeds the limit");
@@ -1259,7 +1269,7 @@ pub(crate) fn discard_unpublished(
             .filter(|id| hex(id, 32))
             .ok_or_else(|| anyhow!("Unexpected publication journal entry"))?;
         let mut other = private_file(journal, &other_name, MAX_JOURNAL_BYTES as u64)?;
-        let (_, other_bytes) = read(&mut other, MAX_JOURNAL_BYTES as u64, &mut budget, true)?;
+        let (_, other_bytes) = read(&mut other, MAX_JOURNAL_BYTES as u64, budget, true)?;
         ensure!(
             decode(&other_bytes, other_id)?.record.staged.id != record.staged.id,
             "Pending identity is referenced by another publication"
@@ -1297,14 +1307,17 @@ pub(crate) fn discard_unpublished(
         pending.verify()?;
         Ok(true)
     };
-    verify_pending(&mut budget, decoded.discarding)?;
+    verify_pending(budget, decoded.discarding)?;
     super::PreparedPublication::verify_snapshot(
-        &anchors,
+        anchors,
         &name,
         (observed.inode[0], observed.inode[1]),
         &bytes,
         bytes.len(),
     )?;
+    if !execute {
+        return Ok(true);
+    }
     if !decoded.discarding {
         let decision = DiscardUnpublishedRecord {
             phase: "discard_unpublished".into(),
@@ -1334,21 +1347,21 @@ pub(crate) fn discard_unpublished(
     // A retry must also make a previously observed decision durable before deletion.
     file.sync_all()?;
     journal.sync()?;
-    verify_original(&mut budget)?;
+    verify_original(budget)?;
     super::PreparedPublication::verify_snapshot(
-        &anchors,
+        anchors,
         &name,
         (observed.inode[0], observed.inode[1]),
         &bytes,
         bytes.len(),
     )?;
-    if verify_pending(&mut budget, true)? {
+    if verify_pending(budget, true)? {
         pending.dir.remove_file(&state_name)?;
     }
     // Complete directory durability even when a prior attempt already removed the state.
     pending.sync()?;
     super::PreparedPublication::verify_snapshot(
-        &anchors,
+        anchors,
         &name,
         (observed.inode[0], observed.inode[1]),
         &bytes,
@@ -1394,7 +1407,22 @@ pub(crate) fn inspect_all(
         .map(|id| {
             budget.consume(0)?;
             let state = inspect(&anchors, &id, &mut budget)?;
-            Ok(EditorTailscaleJournalInspection { id, state })
+            let can_discard_unpublished = if state == EditorTailscaleJournalState::OriginalSources {
+                match discard_unpublished_in(&anchors, &id, &mut budget, false) {
+                    Ok(value) => value,
+                    Err(error) if budget.cancel.is_cancelled() || budget.remaining == 0 => {
+                        return Err(error);
+                    }
+                    Err(_) => false,
+                }
+            } else {
+                false
+            };
+            Ok(EditorTailscaleJournalInspection {
+                id,
+                state,
+                can_discard_unpublished,
+            })
         })
         .collect::<Result<Vec<_>>>()?;
     for anchor in &anchors {
@@ -2341,10 +2369,12 @@ mod tests {
             assert_eq!(state(&fixture), expected);
             assert_eq!(snapshot(), before);
             assert_eq!(registry.exists(), phase == "saved");
-            let id = inspect_all(&fixture.active.state_dir, &CancellationToken::new())
+            let inspection = inspect_all(&fixture.active.state_dir, &CancellationToken::new())
                 .unwrap()
-                .remove(0)
-                .id;
+                .remove(0);
+            assert_eq!(inspection.can_discard_unpublished, phase == "prepared");
+            assert_eq!(snapshot(), before);
+            let id = inspection.id;
             if phase == "prepared" {
                 assert!(
                     discard_unpublished(&fixture.active.state_dir, &id, &CancellationToken::new())
@@ -2414,6 +2444,11 @@ mod tests {
                 EditorTailscaleJournalState::OriginalSources
             );
             assert!(
+                inspect_all(&fixture.active.state_dir, &CancellationToken::new()).unwrap()[0]
+                    .can_discard_unpublished
+            );
+            assert_eq!(std::fs::read(&path).unwrap(), bytes);
+            assert!(
                 discard_unpublished(&fixture.active.state_dir, &id, &CancellationToken::new())
                     .unwrap()
             );
@@ -2441,6 +2476,10 @@ mod tests {
         journal.populate().unwrap();
         let id = journal.id().unwrap().to_owned();
         assert!(
+            !inspect_all(&fixture.active.state_dir, &CancellationToken::new()).unwrap()[0]
+                .can_discard_unpublished
+        );
+        assert!(
             discard_unpublished(&fixture.active.state_dir, &id, &CancellationToken::new()).is_err()
         );
         let candidates = super::super::tests::stage_contents(&plan, false);
@@ -2458,6 +2497,14 @@ mod tests {
             .join(format!("{id}.json"));
         let checkpointed = std::fs::read(&path).unwrap();
         drop(journal);
+        let inspection = inspect_all(&fixture.active.state_dir, &CancellationToken::new())
+            .unwrap()
+            .remove(0);
+        assert_eq!(
+            inspection.state,
+            EditorTailscaleJournalState::OriginalSources
+        );
+        assert!(!inspection.can_discard_unpublished);
         assert!(
             discard_unpublished(&fixture.active.state_dir, &id, &CancellationToken::new()).is_err()
         );
@@ -2490,13 +2537,28 @@ mod tests {
         .unwrap();
         other.populate().unwrap();
         assert!(
+            inspect_all(&fixture.active.state_dir, &CancellationToken::new())
+                .unwrap()
+                .iter()
+                .all(|inspection| !inspection.can_discard_unpublished)
+        );
+        assert!(
             discard_unpublished(&fixture.active.state_dir, &id, &CancellationToken::new()).is_err()
         );
         other.discard().unwrap();
+        assert!(
+            inspect_all(&fixture.active.state_dir, &CancellationToken::new()).unwrap()[0]
+                .can_discard_unpublished
+        );
+        assert_eq!(std::fs::read(&path).unwrap(), bytes);
         let cancelled = CancellationToken::new();
         cancelled.cancel();
         assert!(discard_unpublished(&fixture.active.state_dir, &id, &cancelled).is_err());
         std::fs::write(&owner, "# mock-external\n").unwrap();
+        assert!(
+            !inspect_all(&fixture.active.state_dir, &CancellationToken::new()).unwrap()[0]
+                .can_discard_unpublished
+        );
         assert!(
             discard_unpublished(&fixture.active.state_dir, &id, &CancellationToken::new()).is_err()
         );
@@ -2507,6 +2569,10 @@ mod tests {
             .join("tailscale/pending-v1")
             .join(format!("{}.state", staged.id().unwrap()));
         std::fs::write(&pending, b"mock-changed-state").unwrap();
+        assert!(
+            !inspect_all(&fixture.active.state_dir, &CancellationToken::new()).unwrap()[0]
+                .can_discard_unpublished
+        );
         assert!(
             discard_unpublished(&fixture.active.state_dir, &id, &CancellationToken::new()).is_err()
         );

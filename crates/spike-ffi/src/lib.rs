@@ -1753,7 +1753,7 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn editor_publication_inspection_contract_returns_only_id_and_state() {
+    fn editor_publication_inspection_contract_returns_state_and_cleanup_eligibility() {
         let pending: RuntimeRequest = serde_json::from_value(json!({
             "command": "inspect_editor_tailscale_pending_count"
         }))
@@ -1809,9 +1809,13 @@ mod tests {
             let value = serde_json::to_value(vec![EditorTailscaleJournalInspection {
                 id: id.clone(),
                 state,
+                can_discard_unpublished: false,
             }])
             .unwrap();
-            assert_eq!(value, json!([{"id": id, "state": expected}]));
+            assert_eq!(
+                value,
+                json!([{"id": id, "state": expected, "can_discard_unpublished": false}])
+            );
         }
     }
 
