@@ -413,6 +413,10 @@ enum RuntimeRequest {
     #[cfg(unix)]
     InspectEditorTailscalePublications,
     #[cfg(unix)]
+    DiscardUnpublishedEditorTailscalePublication {
+        id: String,
+    },
+    #[cfg(unix)]
     InspectEditorTailscalePendingCount,
     StartProviderRefresh {
         id: Option<String>,
@@ -894,6 +898,14 @@ impl SpikeRuntime {
                         .map_err(|_| anyhow!("Editor publication inspection failed"))?;
                     serde_json::to_value(inspections)
                         .context("serialize editor publication inspections")
+                }
+                #[cfg(unix)]
+                RuntimeRequest::DiscardUnpublishedEditorTailscalePublication { id } => {
+                    let discarded = plane
+                        .discard_unpublished_editor_tailscale_publication(id)
+                        .await
+                        .map_err(|_| anyhow!("Editor unpublished publication cleanup failed"))?;
+                    Ok(serde_json::json!({"discarded": discarded}))
                 }
                 #[cfg(unix)]
                 RuntimeRequest::InspectEditorTailscalePendingCount => {
@@ -1712,6 +1724,31 @@ mod tests {
             requests.push(json!({"command":"editor_tailscale_save","request":request}));
         }
         requests
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn unpublished_publication_cleanup_contract_accepts_only_an_opaque_id() {
+        let id = "1".repeat(32);
+        let request: RuntimeRequest = serde_json::from_value(json!({
+            "command": "discard_unpublished_editor_tailscale_publication", "id": id,
+        }))
+        .unwrap();
+        assert!(
+            matches!(request, RuntimeRequest::DiscardUnpublishedEditorTailscalePublication { id: value } if value == id)
+        );
+        for field in ["state_root", "owner", "path", "force"] {
+            let mut request =
+                json!({"command": "discard_unpublished_editor_tailscale_publication", "id": id});
+            request[field] = json!("mock");
+            assert!(serde_json::from_value::<RuntimeRequest>(request).is_err());
+        }
+        assert!(
+            serde_json::from_value::<RuntimeRequest>(json!({
+                "command": "discard_unpublished_editor_tailscale_publication",
+            }))
+            .is_err()
+        );
     }
 
     #[cfg(unix)]

@@ -86,8 +86,37 @@ struct Entry {
 #[derive(Default)]
 struct State {
     closed: bool,
+    recovering: bool,
     owners: BTreeSet<String>,
     entries: VecDeque<Entry>,
+}
+
+struct RecoveryGuard(Arc<Mutex<State>>);
+
+#[cfg(test)]
+#[test]
+fn recovery_admission_excludes_authorization_owners_and_releases_on_drop() {
+    let tasks = EditorTailscaleAuthorizationTasks::new(2, 32, Duration::from_secs(300));
+    let owner = tasks.create_owner().unwrap();
+    assert!(tasks.reserve_recovery().is_err());
+    tasks.close_owner(&owner);
+    let recovery = tasks.reserve_recovery().unwrap();
+    assert!(tasks.create_owner().is_err());
+    assert!(tasks.reserve_recovery().is_err());
+    drop(recovery);
+    let owner = tasks.create_owner().unwrap();
+    tasks.close_owner(&owner);
+    tasks.close();
+    assert!(tasks.reserve_recovery().is_err());
+}
+
+impl Drop for RecoveryGuard {
+    fn drop(&mut self) {
+        self.0
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .recovering = false;
+    }
 }
 
 pub(in crate::runtime::control) struct EditorTailscaleAuthorizationTasks {
@@ -949,12 +978,27 @@ impl EditorTailscaleAuthorizationTasks {
     pub(super) fn create_owner(&self) -> Result<String> {
         let mut state = self.state.lock().unwrap_or_else(|error| error.into_inner());
         ensure!(
-            !state.closed && state.owners.len() < 32,
+            !state.closed && !state.recovering && state.owners.len() < 32,
             "Editor authorization owner limit reached or runtime is stopping"
         );
         let owner = format!("{:032x}", rand::random::<u128>());
         state.owners.insert(owner.clone());
         Ok(owner)
+    }
+
+    pub(super) fn reserve_recovery(&self) -> Result<impl Send + 'static> {
+        let mut state = self.state.lock().unwrap_or_else(|error| error.into_inner());
+        ensure!(
+            !state.closed
+                && !state.recovering
+                && state.owners.is_empty()
+                && state.entries.iter().all(|entry| entry.permit.is_none()
+                    && !entry.joining
+                    && entry.worker.as_ref().is_none_or(JoinHandle::is_finished)),
+            "Editor authorization resources are still in use"
+        );
+        state.recovering = true;
+        Ok(RecoveryGuard(Arc::clone(&self.state)))
     }
 
     pub(super) fn close_owner(&self, owner: &str) -> Vec<EditorTailscaleAuthorizationTask> {

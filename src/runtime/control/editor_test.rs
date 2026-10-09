@@ -226,6 +226,25 @@ impl EditorTestInputs {
 impl ControlPlane {
     #[cfg(unix)]
     #[doc(hidden)]
+    pub async fn discard_unpublished_editor_tailscale_publication(
+        self: &Arc<Self>,
+        id: String,
+    ) -> Result<bool> {
+        let admission = self.editor_authorizations.reserve_recovery()?;
+        let root = self.directories.state_dir.clone();
+        let cancel = self.stop_token.clone();
+        tokio::task::spawn_blocking(move || {
+            let _admission = admission;
+            crate::runtime::outbound::tailscale::publication::recovery::discard_unpublished(
+                &root, &id, &cancel,
+            )
+        })
+        .await
+        .map_err(|_| anyhow::anyhow!("Publication recovery worker interrupted"))?
+    }
+
+    #[cfg(unix)]
+    #[doc(hidden)]
     pub async fn inspect_editor_tailscale_pending_count(self: &Arc<Self>) -> Result<usize> {
         let root = self.directories.state_dir.clone();
         let cancel = self.stop_token.clone();

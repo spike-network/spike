@@ -15,6 +15,34 @@ not a `saved` result. Inspection does not restore, delete, publish or activate
 anything. The native client decodes these observations and displays a read-only
 startup warning. Uncertain-decision adoption and recovery remain unfinished.
 
+## Discarding unpublished preparation
+
+The embedded-only `discard_unpublished_editor_tailscale_publication` command
+accepts one opaque journal `id` and returns `{"discarded":true}` on cleanup or
+`{"discarded":false}` if the journal is already absent. It accepts no filesystem
+root, source path, owner override or force flag; failures use a fixed FFI message.
+It is not a public Control API or CLI command, and the native UI is not yet wired.
+
+Cleanup is limited to version-1 preparation with no file checkpoint or subsequent
+publication records. It requires an exclusively locked journal, original source
+inodes and digests, the guarded pending identity, and no other journal referring
+to that identity. A live authorization owner or unfinished authorization resource
+blocks the operation; its blocking worker retains the recovery admission until
+completion even if the caller stops waiting. New authorization owners cannot be
+created during recovery.
+
+Before deletion, Core appends and syncs a `discard_unpublished` decision bound to
+the prepared record digest. It then removes only the guarded pending identity,
+syncs its directory, and retires and syncs the journal. Retrying a valid decision
+works before or after identity removal and synchronizes the decision again first.
+Read-only inspection continues to report original sources for that decision,
+including when its pending identity was already removed. Changed artifacts,
+sources, shared references, partial/invalid journal records, file checkpoints,
+copy graphs, registrations and committed decisions are preserved and refused.
+This command does not restore configuration, activate an identity, recover an
+unknown save outcome, clean orphan daemons, or authorize deletion of unrecorded
+materials. Arbitrary crash and power-loss recovery remain unverified.
+
 When a file checkpoint exists, candidate-source classification requires the
 recorded sealed inode as well as the candidate digest. Writing candidate text
 into the original inode or substituting an unrelated file with identical text
