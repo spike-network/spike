@@ -1057,6 +1057,13 @@ fn inspect(
             original |= source.original_sha256 != source.candidate_sha256;
         } else if source.original_sha256 != source.candidate_sha256
             && observed.sha256 == source.candidate_sha256
+            && checkpoint.as_ref().is_none_or(|checkpoint| {
+                checkpoint.candidates.iter().any(|candidate| {
+                    candidate.target == source.target
+                        && candidate.inode == observed.inode
+                        && candidate.sha256 == observed.sha256
+                })
+            })
         {
             candidate = true;
         } else {
@@ -1367,6 +1374,12 @@ mod tests {
             .find(|document| document.original != document.source)
             .unwrap();
         std::fs::write(&root.path, &root.source).unwrap();
+        assert_eq!(state(&fixture), SourceChanged);
+        std::fs::write(&root.path, &root.original).unwrap();
+        assert_eq!(state(&fixture), OriginalSources);
+        let root_original = root.path.with_extension("inspection-original");
+        std::fs::rename(&root.path, &root_original).unwrap();
+        std::fs::rename(&candidate_inputs[0].path, &root.path).unwrap();
         assert_eq!(state(&fixture), MixedSources);
         std::fs::rename(&candidate, &document.path).unwrap();
         assert_eq!(state(&fixture), CandidateSourcesUnconfirmed);
@@ -1377,7 +1390,8 @@ mod tests {
         std::fs::remove_file(&document.path).unwrap();
         std::fs::rename(&owned, &document.path).unwrap();
         assert_eq!(state(&fixture), CandidateSourcesUnconfirmed);
-        std::fs::write(&root.path, &root.original).unwrap();
+        std::fs::rename(&root.path, &candidate_inputs[0].path).unwrap();
+        std::fs::rename(&root_original, &root.path).unwrap();
         assert_eq!(state(&fixture), MixedSources);
         std::fs::rename(&document.path, &candidate).unwrap();
         assert_eq!(state(&fixture), OriginalSources);
@@ -1889,7 +1903,7 @@ mod tests {
         std::fs::write(&path, &transitioned).unwrap();
         assert_eq!(state(&fixture), OriginalSources);
         std::fs::write(&owner, &plan.documents[0].source).unwrap();
-        assert_eq!(state(&fixture), CandidateSourcesUnconfirmed);
+        assert_eq!(state(&fixture), SourceChanged);
         // Persisted metadata is not a retained descriptor or publication permission.
         assert!(
             candidates
@@ -1897,6 +1911,14 @@ mod tests {
                 .chain(&restores)
                 .all(|file| file.path.exists())
         );
+        std::fs::rename(&candidates[0].path, &owner).unwrap();
+        assert_eq!(state(&fixture), CandidateSourcesUnconfirmed);
+        let held_candidate = owner.with_extension("held-candidate");
+        std::fs::rename(&owner, &held_candidate).unwrap();
+        std::fs::write(&owner, &plan.documents[0].source).unwrap();
+        assert_eq!(state(&fixture), SourceChanged);
+        std::fs::rename(&held_candidate, &owner).unwrap();
+        assert_eq!(state(&fixture), CandidateSourcesUnconfirmed);
         std::fs::rename(&restores[0].path, &owner).unwrap();
         assert_eq!(state(&fixture), OriginalSources);
         let observed_journal = std::fs::read(&path).unwrap();

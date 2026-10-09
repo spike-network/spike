@@ -15,6 +15,13 @@ not a `saved` result. Inspection does not restore, delete, publish or activate
 anything. The native client decodes these observations and displays a read-only
 startup warning. Uncertain-decision adoption and recovery remain unfinished.
 
+When a file checkpoint exists, candidate-source classification requires the
+recorded sealed inode as well as the candidate digest. Writing candidate text
+into the original inode or substituting an unrelated file with identical text
+is `source_changed`. The recorded candidate and restore inodes remain valid in
+their respective phases. Without a checkpoint, matching candidate text remains
+unconfirmed and grants no recovery authority.
+
 A process-exit regression creates the journal and pending identity through the
 production preparation path, checks that the live journal is `in_use`, then exits
 the child with `_exit(73)` without running destructors. A new process observes
