@@ -8969,6 +8969,143 @@ mod tests {
         }
     }
 
+    #[tokio::test]
+    async fn active_rewrite_reload_changes_http_responses_and_captured_requests() {
+        use crate::runtime::inbound::{ConnectionActivity, InboundCtx};
+        use base64::Engine as _;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        async fn exchange(snapshot: &RuntimeSnapshot, redirect: bool, version: &str) {
+            let capture = Arc::new(crate::runtime::http_capture::HttpCaptureStore::new(
+                snapshot
+                    .profile_path
+                    .parent()
+                    .unwrap()
+                    .join(format!("capture-{:032x}", rand::random::<u128>())),
+            ));
+            capture
+                .configure(crate::runtime::ControlHttpCaptureSettings {
+                    enabled: true,
+                    capture_bodies: true,
+                    ..Default::default()
+                })
+                .await
+                .unwrap();
+            let ctx = InboundCtx {
+                router: Arc::clone(&snapshot.router),
+                general: Arc::clone(&snapshot.general),
+                dns: Arc::clone(&snapshot.dns),
+                geoip: Arc::clone(&snapshot.geoip),
+                proxy_auth: None,
+                in_port: 18080,
+                activity: ConnectionActivity::channel().0,
+                udp_session_idle_timeout: std::time::Duration::from_secs(60),
+                http_inspect: Arc::clone(&snapshot.http_inspect),
+                http_capture: Arc::clone(&capture),
+                process: Default::default(),
+            };
+            let (mut client, server) = tokio::io::duplex(16 * 1024);
+            let path = if redirect { "redirect" } else { "old" };
+            let request = format!(
+                "POST http://probe.example.test/{path} HTTP/1.1\r\nHost: probe.example.test\r\nX-Mock: original\r\nContent-Length: 8\r\nConnection: close\r\n\r\noriginal"
+            );
+            let (server_result, response) =
+                tokio::time::timeout(std::time::Duration::from_secs(5), async {
+                    tokio::join!(
+                        crate::runtime::inbound::run_inspect_session(
+                            &ctx,
+                            &snapshot.engine,
+                            server,
+                            &[],
+                            "127.0.0.1:18081".parse().unwrap(),
+                            crate::runtime::http_inspect::InspectAction::InspectHttp {
+                                host: "probe.example.test".into(),
+                            },
+                            80,
+                        ),
+                        async {
+                            client.write_all(request.as_bytes()).await.unwrap();
+                            let mut response = Vec::new();
+                            client.read_to_end(&mut response).await.unwrap();
+                            response
+                        },
+                    )
+                })
+                .await
+                .expect("HTTP exchange exceeded the test deadline");
+            server_result.unwrap();
+            let response = String::from_utf8(response).unwrap();
+            let records = capture.records().await;
+            assert_eq!(records.records.len(), 1);
+            let record = capture.record(records.records[0].id).await.unwrap();
+            assert!(record.error.is_none());
+            assert!(record.request_headers.iter().any(|header| {
+                header.name.eq_ignore_ascii_case("X-Mock") && header.value == version
+            }));
+            if redirect {
+                assert!(response.starts_with("HTTP/1.1 307 "));
+                assert!(response.contains(&format!(
+                    "Location: http://probe.example.test/{version}\r\n"
+                )));
+                assert_eq!(record.status_code, Some(307));
+            } else {
+                assert!(response.starts_with("HTTP/1.1 203 "));
+                assert!(response.ends_with(&format!("\r\n\r\n{version}")));
+                assert_eq!(record.url, format!("http://probe.example.test/{version}"));
+                assert_eq!(record.status_code, Some(203));
+                let base64 = base64::engine::general_purpose::STANDARD;
+                assert_eq!(
+                    base64.decode(record.request_body_base64.unwrap()).unwrap(),
+                    version.as_bytes()
+                );
+                assert_eq!(
+                    base64.decode(record.response_body_base64.unwrap()).unwrap(),
+                    version.as_bytes()
+                );
+                assert_eq!(record.request_body_bytes, version.len() as u64);
+                assert!(!record.request_body_truncated);
+                assert!(!record.response_body_truncated);
+            }
+        }
+
+        for included in [false, true] {
+            let fixture = Fixture::new();
+            let rules = "[URL Rewrite]\n^http://probe.example.test/redirect http://probe.example.test/first 307\n^http://probe.example.test/old http://probe.example.test/first header\n[Header Rewrite]\nhttp-request ^http://probe.example.test/ header-replace X-Mock first\n[Body Rewrite]\nhttp-request ^http://probe.example.test/ original first\n[Map Local]\n^http://probe.example.test/first data-type=text data=first status-code=203\n";
+            let includes = ["URL Rewrite", "Header Rewrite", "Body Rewrite", "Map Local"]
+                .map(|section| format!("[{section}]\n#!include Rewrites.conf\n"))
+                .join("");
+            let source = format!(
+                "[General]\ndns-server=192.0.2.53\n{}[Rule]\nFINAL,DIRECT\n",
+                if included { &includes } else { rules }
+            );
+            std::fs::write(&fixture.active, &source).unwrap();
+            let child = fixture.root.join("Rewrites.conf");
+            if included {
+                std::fs::write(&child, rules).unwrap();
+            }
+            let plane = fixture.plane_with_default_listener(false).await;
+            let old = plane.current();
+            for redirect in [false, true] {
+                exchange(&old, redirect, "first").await;
+            }
+            let path = if included { &child } else { &fixture.active };
+            let updated = std::fs::read_to_string(path)
+                .unwrap()
+                .replace("first", "second");
+            std::fs::write(path, &updated).unwrap();
+            plane.reload().await.unwrap();
+            let saved = plane.current();
+            assert_eq!(saved.revision, old.revision + 1);
+            for redirect in [false, true] {
+                exchange(&saved, redirect, "second").await;
+                exchange(&old, redirect, "first").await;
+            }
+            if included {
+                assert_eq!(std::fs::read_to_string(&fixture.active).unwrap(), source);
+            }
+        }
+    }
+
     #[cfg(unix)]
     #[tokio::test]
     async fn editor_draft_binds_local_and_cached_mapping_contents_and_keeps_responses_frozen() {
