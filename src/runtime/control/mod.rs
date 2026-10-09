@@ -732,6 +732,28 @@ fn component_readiness_check(
     }
 }
 
+struct ManagedProfileCandidate {
+    path: PathBuf,
+}
+
+impl ManagedProfileCandidate {
+    fn new(base_dir: &Path) -> Self {
+        Self {
+            path: base_dir.join(format!(
+                ".managed-profile-candidate-{}-{:016x}.conf",
+                std::process::id(),
+                rand::random::<u64>()
+            )),
+        }
+    }
+}
+
+impl Drop for ManagedProfileCandidate {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.path);
+    }
+}
+
 impl ControlPlane {
     pub(crate) async fn refresh_managed_profile(&self, force: bool) -> Result<bool> {
         let snap = self.state.load_full();
@@ -779,20 +801,17 @@ impl ControlPlane {
             "active profile changed while managed refresh was in progress"
         );
 
-        let staged = base_dir.join(format!(
-            ".managed-profile-candidate-{}-{:016x}.conf",
-            std::process::id(),
-            rand::random::<u64>()
-        ));
+        let staged = ManagedProfileCandidate::new(&base_dir);
         let validation = async {
             ensure!(
-                crate::profile::ManagedConfig::apply_downloaded_text(&staged, &text)?,
+                crate::profile::ManagedConfig::apply_downloaded_text(&staged.path, &text)?,
                 "managed profile candidate lost #!MANAGED-CONFIG"
             );
-            self.validate_profile_candidate_locked(&staged, None).await
+            self.validate_profile_candidate_locked(&staged.path, None)
+                .await
         }
         .await;
-        let _ = std::fs::remove_file(&staged);
+        drop(staged);
         validation.context("validate managed profile candidate")?;
 
         let previous = std::fs::read_to_string(&dest)
@@ -853,6 +872,74 @@ fn activate_mtproto_runtime(snap: &RuntimeSnapshot) {
             Arc::clone(&snap.engine),
             Arc::clone(&snap.geoip),
         );
+    }
+}
+
+#[cfg(test)]
+mod managed_profile_candidate_tests {
+    use super::ManagedProfileCandidate;
+    use crate::profile::ManagedConfig;
+
+    const SOURCE: &str =
+        "#!MANAGED-CONFIG https://profiles.example.test/managed\n[Rule]\nFINAL,DIRECT\n";
+
+    #[test]
+    fn completed_managed_candidate_is_removed_without_touching_neighbor_files() {
+        let candidate = ManagedProfileCandidate::new(&std::env::temp_dir());
+        let neighbor = ManagedProfileCandidate::new(&std::env::temp_dir());
+        let path = candidate.path.clone();
+        assert!(ManagedConfig::apply_downloaded_text(&candidate.path, SOURCE).unwrap());
+        assert!(ManagedConfig::apply_downloaded_text(&neighbor.path, SOURCE).unwrap());
+        drop(candidate);
+        assert!(!path.exists());
+        assert_eq!(std::fs::read_to_string(&neighbor.path).unwrap(), SOURCE);
+    }
+
+    #[test]
+    fn rejected_managed_candidate_leaves_no_file() {
+        let candidate = ManagedProfileCandidate::new(&std::env::temp_dir());
+        let path = candidate.path.clone();
+        assert!(
+            ManagedConfig::apply_downloaded_text(&candidate.path, "#!MANAGED-CONFIG invalid\n")
+                .is_err()
+        );
+        drop(candidate);
+        assert!(!path.exists());
+    }
+
+    #[tokio::test]
+    async fn cancelled_managed_candidate_validation_removes_staged_file() {
+        let candidate = ManagedProfileCandidate::new(&std::env::temp_dir());
+        let path = candidate.path.clone();
+        let (ready, staged) = tokio::sync::oneshot::channel();
+        let task = tokio::spawn(async move {
+            assert!(ManagedConfig::apply_downloaded_text(&candidate.path, SOURCE).unwrap());
+            ready.send(()).unwrap();
+            std::future::pending::<()>().await;
+            drop(candidate);
+        });
+        staged.await.unwrap();
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), SOURCE);
+        task.abort();
+        assert!(task.await.unwrap_err().is_cancelled());
+        assert!(!path.exists());
+    }
+
+    #[test]
+    fn failed_managed_candidate_validation_removes_written_file() {
+        let candidate = ManagedProfileCandidate::new(&std::env::temp_dir());
+        let path = candidate.path.clone();
+        let malformed = "#!MANAGED-CONFIG https://profiles.example.test/managed\n[Rule\n";
+        assert!(ManagedConfig::apply_downloaded_text(&candidate.path, malformed).unwrap());
+        assert!(
+            crate::profile::parse_str(
+                &std::fs::read_to_string(&candidate.path).unwrap(),
+                &crate::profile::ParseOptions::default(),
+            )
+            .is_err()
+        );
+        drop(candidate);
+        assert!(!path.exists());
     }
 }
 
