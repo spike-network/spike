@@ -828,6 +828,156 @@ async fn forwarded_response(
 }
 
 #[tokio::test]
+async fn response_rewrites_capture_final_headers_and_body_without_consuming_next_response() {
+    use crate::runtime::snapshot::{RuntimeStores, load_snapshot};
+    use base64::Engine as _;
+
+    struct Fixture(std::path::PathBuf);
+    impl Drop for Fixture {
+        fn drop(&mut self) {
+            std::fs::remove_dir_all(&self.0).unwrap();
+        }
+    }
+    let fixture = Fixture(std::env::temp_dir().join(format!(
+        "spike-response-rewrite-{:032x}",
+        rand::random::<u128>()
+    )));
+    let directories = crate::runtime::RuntimeDirectories {
+        cache_dir: fixture.0.join("cache"),
+        state_dir: fixture.0.join("state"),
+        runtime_dir: fixture.0.join("run"),
+    };
+    directories.prepare().unwrap();
+    let profile = fixture.0.join("Profile.conf");
+    let source = "[General]\ndns-server=192.0.2.53\n\
+        [Header Rewrite]\n\
+        http-response ^http://response.example.test/ header-replace X-Step first\n\
+        http-response ^http://response.example.test/ header-replace X-Step second\n\
+        [Body Rewrite]\n\
+        http-response ^http://response.example.test/ original intermediate\n\
+        http-response ^http://response.example.test/ intermediate final\n\
+        [Rule]\nFINAL,DIRECT\n";
+    std::fs::write(&profile, source).unwrap();
+    let stores = RuntimeStores::open(&profile, &directories.state_dir).await;
+    let snapshot = load_snapshot(
+        &profile,
+        Vec::new(),
+        &stores,
+        &directories,
+        &Default::default(),
+        None,
+        &crate::runtime::listen::ListenerSecurityConfig::new(Default::default(), false),
+        None,
+        false,
+        None,
+        &crate::runtime::stats::RuntimeMetrics::new(),
+        false,
+    )
+    .await
+    .unwrap();
+    let capture = Arc::new(crate::runtime::http_capture::HttpCaptureStore::new(
+        fixture.0.join("capture"),
+    ));
+    capture
+        .configure(crate::runtime::ControlHttpCaptureSettings {
+            enabled: true,
+            capture_bodies: true,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    let ctx = InboundCtx {
+        router: Arc::clone(&snapshot.router),
+        general: Arc::clone(&snapshot.general),
+        dns: Arc::clone(&snapshot.dns),
+        geoip: Arc::clone(&snapshot.geoip),
+        proxy_auth: None,
+        in_port: 0,
+        activity: ConnectionActivity::channel().0,
+        udp_session_idle_timeout: std::time::Duration::from_secs(60),
+        http_inspect: Arc::clone(&snapshot.http_inspect),
+        http_capture: Arc::clone(&capture),
+        process: Default::default(),
+    };
+    let url = "http://response.example.test/check";
+    let next = b"HTTP/1.1 204 No Content\r\n\r\n";
+    for (method, status) in [("GET", 200), ("HEAD", 200), ("GET", 304)] {
+        let has_body = method == "GET" && status == 200;
+        let id = capture
+            .begin(crate::runtime::http_capture::HttpCaptureBegin {
+                capture_session: None,
+                connection_id: None,
+                method: method.into(),
+                url: url.into(),
+                request_headers: Vec::new(),
+                policy: None,
+                process: None,
+                client: None,
+            })
+            .await
+            .unwrap();
+        let mut upstream =
+            format!("HTTP/1.1 {status} Mock\r\nX-Step: original\r\nContent-Length: 8\r\n\r\n")
+                .into_bytes();
+        if has_body {
+            upstream.extend_from_slice(b"original");
+        }
+        upstream.extend_from_slice(next);
+        let mut remote = BufferedStream::new(Cursor::new(Vec::<u8>::new()), &upstream);
+        let (client_stream, mut reader) = tokio::io::duplex(4096);
+        let mut client = BufferedStream::new(client_stream, &[]);
+        let outcome = forward_http_response(
+            &mut remote,
+            &mut client,
+            method,
+            "HTTP/1.1",
+            &parse_request_headers(&[]).unwrap(),
+            ForwardResponseOptions {
+                request_url: Some(url),
+                ctx: Some(&ctx),
+                preserve_origin: true,
+                capture: Some((Arc::clone(&capture), id)),
+            },
+        )
+        .await
+        .unwrap();
+        assert!(matches!(
+            outcome,
+            HttpResponseOutcome::Complete {
+                downstream_keep_alive: true,
+                origin_keep_alive: true,
+            }
+        ));
+        drop(client);
+        let mut output = String::new();
+        reader.read_to_string(&mut output).await.unwrap();
+        let expected_body = if has_body { "final" } else { "" };
+        let expected_length = if has_body { "5" } else { "8" };
+        assert!(output.contains("X-Step: second\r\n"));
+        assert!(output.contains(&format!("Content-Length: {expected_length}\r\n")));
+        assert!(output.ends_with(&format!("\r\n\r\n{expected_body}")));
+        assert_eq!(remote.buffered, next);
+        let record = capture.record(id).await.unwrap();
+        assert!(record.error.is_none());
+        assert_eq!(record.status_code, Some(status));
+        for (name, value) in [("X-Step", "second"), ("Content-Length", expected_length)] {
+            assert!(
+                record.response_headers.iter().any(|header| {
+                    header.name.eq_ignore_ascii_case(name) && header.value == value
+                })
+            );
+        }
+        assert_eq!(
+            base64::engine::general_purpose::STANDARD
+                .decode(record.response_body_base64.unwrap_or_default())
+                .unwrap(),
+            expected_body.as_bytes(),
+        );
+    }
+    assert_eq!(std::fs::read_to_string(profile).unwrap(), source);
+}
+
+#[tokio::test]
 async fn self_delimited_responses_keep_the_client_connection_alive() {
     let (content_length_keep_alive, content_length) = forwarded_response(
         b"HTTP/1.1 200 OK\r\nContent-Length: 3\r\nConnection: close\r\n\r\none",

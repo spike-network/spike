@@ -2849,6 +2849,9 @@ where
     let Some(ctx) = ctx else {
         return Ok(None);
     };
+    if response.body == ResponseBodyKind::None {
+        return Ok(None);
+    }
     let script = matching_http_script(ctx, ScriptKind::HttpResponse, url);
     let script_wants = script.as_ref().is_some_and(|script| script.requires_body);
     let rewrite_wants = ctx.http_inspect.body.wants(BodyDirection::Response, url);
