@@ -703,6 +703,38 @@ impl PreparedPublication {
         plan: &EditorProxyKeystoreEditPlan,
         candidates: &files::SealedFiles,
     ) -> Result<()> {
+        let digest = hex::encode(Sha256::digest(serde_json::to_vec(plan)?));
+        self.publish_registration_for_plan(registration, 1, &digest, plan, candidates)
+    }
+
+    pub(crate) fn publish_copy_registration(
+        &mut self,
+        registration: &mut registration::Registration,
+        plan: &crate::runtime::profile_unlink_transaction::PreparedNamedTunnelCopySave,
+        creations: &creations::SealedCreations,
+        candidates: &files::SealedFiles,
+    ) -> Result<()> {
+        creations.published_sources()?;
+        let binding = plan.journal_binding()?;
+        self.publish_registration_for_plan(
+            registration,
+            2,
+            &binding.plan_sha256,
+            &plan.replacement_file_plan(),
+            candidates,
+        )?;
+        creations.published_sources()?;
+        Ok(())
+    }
+
+    fn publish_registration_for_plan(
+        &mut self,
+        registration: &mut registration::Registration,
+        version: u32,
+        plan_sha256: &str,
+        plan: &impl files::FilePlan,
+        candidates: &files::SealedFiles,
+    ) -> Result<()> {
         let token = self.file_publication_token()?;
         candidates.published_sources(plan)?;
         if self.registration.is_none() {
@@ -713,7 +745,8 @@ impl PreparedPublication {
             let guard = registration.checkpoint()?;
             let root = self.anchors[0].dir.dir_metadata()?;
             ensure!(
-                prepared.plan_sha256 == hex::encode(Sha256::digest(serde_json::to_vec(plan)?))
+                prepared.version == version
+                    && prepared.plan_sha256 == plan_sha256
                     && guard.transaction == self.id
                     && guard.storage_inode == [root.dev(), root.ino()]
                     && guard.scope == prepared.scope

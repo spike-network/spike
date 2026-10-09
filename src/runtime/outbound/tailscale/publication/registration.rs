@@ -84,11 +84,26 @@ pub(in crate::runtime::outbound::tailscale) struct FileGuard {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::runtime::editor_storage::tests::Fixture;
     use crate::runtime::outbound::tailscale::{config_from_profile, registry};
     use std::os::unix::fs::{MetadataExt as _, PermissionsExt};
+
+    pub(crate) fn assert_unadmitted(
+        config: &super::super::super::TailscaleConfig,
+        directories: &crate::runtime::RuntimeDirectories,
+    ) {
+        assert!(config.state_directory(directories).is_err());
+        assert!(
+            config
+                .registered_identity
+                .as_ref()
+                .unwrap()
+                .acquire_writer()
+                .is_err()
+        );
+    }
 
     fn private_write(path: &Path, bytes: &[u8]) {
         std::fs::write(path, bytes).unwrap();

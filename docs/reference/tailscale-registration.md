@@ -1344,7 +1344,7 @@ auth key. The task's live owner, permit, cancellation and original deadline gove
 preparation; source/runtime checks surround the operation. The retained preview
 exposes an opaque ID and immutable graph save plan, without Debug/Serialize views.
 It does not enter the existing replacement-only identity publication path.
-Graph registration/activation, FFI/native transport and end-to-end authorized
+Graph selection/activation, FFI/native transport and end-to-end authorized
 task acceptance remain separate work.
 
 Copy previews can now seal the complete creation-file mapping into a process-local
@@ -1380,9 +1380,9 @@ identity is rejected before journal creation.
 Read-only restart inspection accepts version-2 prepared records, distinguishing
 original, mixed and unconfirmed candidate files. It verifies pinned creation
 inodes and contents, parent directories and absent dependencies; foreign files
-with identical contents are not adopted. Version-2 registration transitions are
+with identical contents are not adopted. Version-2 runtime commit transitions are
 explicitly unsupported. Isolated filesystem and session regressions cover these checks,
-but do not prove a complete authorized task. Registry changes, automatic recovery,
+but do not prove a complete authorized task. Final registry selection, automatic recovery,
 runtime activation and FFI/native wiring
 remain pending. The inspector never modifies configuration or journal files.
 
@@ -1425,13 +1425,34 @@ After acknowledged worker retirement, cleanup accepts only the untouched origina
 namespace or the whole receipt's pinned restore files with every creation removed;
 otherwise it retains the journal, identity and admission for a retry.
 
-Version-2 restart inspection accepts up to three bound records, including
-`publishing`, but remains read-only and never grants activation. A fourth
-registration record is rejected until graph registration is implemented.
+Version-2 restart inspection accepts up to four bound records, including
+`publishing` and `identity_prepared`, but remains read-only and never grants
+activation. Runtime commit records remain rejected until graph runtime commits
+are implemented.
 Synthetic identity/session tests exercise the durable handoff, staged/partial/full
 file phases, dependency and foreign-file rejection, failed restoration retention
 and cleanup retry. They do not prove a complete live authorization task, real
 login, arbitrary crash recovery or native UI integration.
+
+The existing Core registration request now handles retained graph copy receipts.
+It requires the same publishing token, journal and preview, plus all pinned
+replacements and creations already published and restore backups still staged.
+The existing registration preparation and writer are reused with the frozen graph
+plan digest and original identity scope/state guard. Partial file publication is
+rejected before registration preparation. The durable fourth record remains
+metadata-only; the public pending selection and marker keep the new identity
+unadmitted. A prepared binding may compile the candidate but cannot access state
+or acquire its writer, and becomes unusable after transaction retirement.
+
+Guarded cleanup retains the pending registry record when copy restoration is
+incomplete or foreign, then rolls it back and removes owned artifacts only after
+the full original graph is restored. Synthetic session tests cover repeated
+registration, wrong tokens, closed state/writer admission and cleanup retry.
+Filesystem restart tests cover four-record copy journals, unchanged read-only
+inspection and `registration_unconfirmed`, with fifth records rejected. This is
+provisional identity registration, not a completed save, runtime activation or
+automatic crash recovery; complete live authorization and FFI/native acceptance
+remain unverified or unimplemented.
 
 An isolated WireGuard configuration regression covers copied conditional sources
 and nested module fields, with and without a Keystore draft. It compiles a private

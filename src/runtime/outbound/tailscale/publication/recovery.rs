@@ -233,10 +233,6 @@ fn decode(bytes: &[u8], id: &str) -> Result<DecodedJournal> {
                 "Invalid publication transition"
             );
             let remaining = &transition[transitions.byte_offset()..];
-            ensure!(
-                record.version == 1 || remaining.iter().all(u8::is_ascii_whitespace),
-                "Copy registration transitions are not supported yet"
-            );
             if !remaining.iter().all(u8::is_ascii_whitespace) {
                 let mut registrations = serde_json::Deserializer::from_slice(remaining)
                     .into_iter::<RegistrationCheckpoint>();
@@ -256,6 +252,10 @@ fn decode(bytes: &[u8], id: &str) -> Result<DecodedJournal> {
                     "Registration state does not match authorized identity"
                 );
                 let remaining = &remaining[registrations.byte_offset()..];
+                ensure!(
+                    record.version == 1 || remaining.iter().all(u8::is_ascii_whitespace),
+                    "Copy runtime commit transitions are not supported yet"
+                );
                 if !remaining.iter().all(u8::is_ascii_whitespace) {
                     let mut commits = serde_json::Deserializer::from_slice(remaining)
                         .into_iter::<RuntimeCommitRecord>();
@@ -1345,9 +1345,68 @@ mod tests {
         assert_eq!(state(&fixture), OriginalSources);
         assert_eq!(std::fs::read(&path).unwrap(), bytes);
         assert_eq!(std::fs::read_to_string(&owner).unwrap(), original);
+        let held_candidate = candidate.with_extension("held");
+        std::fs::rename(&candidate, &held_candidate).unwrap();
+        assert_eq!(state(&fixture), SourceChanged);
+        std::fs::rename(&held_candidate, &candidate).unwrap();
+        assert_eq!(state(&fixture), OriginalSources);
+        std::fs::remove_file(path).unwrap();
+        let mut registered_journal = PreparedPublication::create_copy(
+            &fixture.active.state_dir,
+            &staged,
+            identity.scope_digest(),
+            &"1".repeat(32),
+            &save,
+            &guards,
+        )
+        .unwrap();
+        registered_journal.populate().unwrap();
+        registered_journal
+            .checkpoint_copy_files(&"1".repeat(32), &save, &guards, &replacements, &restores)
+            .unwrap();
+        registered_journal
+            .begin_file_publication(&"1".repeat(32))
+            .unwrap();
+        let held_original = owner.with_extension("held-original");
+        std::fs::rename(&owner, &held_original).unwrap();
+        std::fs::rename(&candidate_inputs[0].path, &owner).unwrap();
+        std::fs::rename(&candidate, &document.path).unwrap();
+        let mut registration = super::super::registration::Registration::create(
+            &fixture.active.state_dir,
+            &hex::encode(identity.scope_digest()),
+            registered_journal.id().unwrap(),
+        )
+        .unwrap();
+        registration.populate(&staged).unwrap();
+        registered_journal
+            .publish_copy_registration(&mut registration, &save, &files, &replacements)
+            .unwrap();
+        let registered_path = fixture
+            .active
+            .state_dir
+            .join("tailscale/transactions-v1")
+            .join(format!("{}.json", registered_journal.id().unwrap()));
+        let registered_bytes = std::fs::read(&registered_path).unwrap();
+        let registered_records = serde_json::Deserializer::from_slice(&registered_bytes)
+            .into_iter::<serde_json::Value>()
+            .collect::<Result<Vec<_>, _>>()
+            .unwrap();
+        assert_eq!(registered_records.len(), 4);
+        assert_eq!(registered_records[3]["phase"], "identity_prepared");
+        let mut unsupported = registered_bytes.clone();
+        unsupported.extend_from_slice(b"\n{}");
+        assert!(decode(&unsupported, registered_journal.id().unwrap()).is_err());
+        drop(registered_journal);
+        assert_eq!(state(&fixture), RegistrationUnconfirmed);
+        assert_eq!(std::fs::read(&registered_path).unwrap(), registered_bytes);
+        std::fs::rename(&held_original, &owner).unwrap();
+        std::fs::rename(&document.path, &candidate).unwrap();
+        assert_eq!(state(&fixture), RegistrationUnconfirmed);
         std::fs::remove_file(&candidate).unwrap();
         assert_eq!(state(&fixture), SourceChanged);
-        std::fs::remove_file(path).unwrap();
+        std::fs::remove_file(registered_path).unwrap();
+        registration.rollback().unwrap();
+        registration.discard().unwrap();
         staged.discard().unwrap();
         drop(identity);
         storage.cleanup().unwrap();

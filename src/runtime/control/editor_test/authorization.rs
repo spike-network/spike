@@ -1036,24 +1036,66 @@ impl EditorTailscaleAuthorizationSession {
             self.phase == Phase::Publishing && self.publication_token.as_deref() == Some(token),
             "Registration publication is not authorized"
         );
+        let publication = self
+            .publication
+            .as_ref()
+            .ok_or_else(|| anyhow!("Registration journal missing"))?;
+        ensure!(
+            publication.id()? == publication_id && publication.file_publication_token()? == token,
+            "Registration journal binding changed"
+        );
+        if let Some(receipt) = self.copy_file_receipt.clone() {
+            ensure!(
+                receipt.preview_id() == preview_id,
+                "Registration copy binding changed"
+            );
+            let plan = receipt.creations.preview.plan.replacement_file_plan();
+            receipt.creations.files.published_sources()?;
+            receipt.candidates.published_sources(&plan)?;
+            receipt.restores.verify_staging_only(&plan)?;
+            self.prepare_registration(state_root, publication_id)?;
+            self.publication
+                .as_mut()
+                .expect("owned registration journal")
+                .publish_copy_registration(
+                    self.registration.as_mut().expect("owned registration"),
+                    &receipt.creations.preview.plan,
+                    &receipt.creations.files,
+                    &receipt.candidates,
+                )?;
+            receipt.restores.verify_staging_only(&plan)?;
+            self.prepare_registered_identity_binding(state_root)?;
+            return Ok(publication_id.into());
+        }
         let candidate = self
             .file_receipt
             .as_ref()
             .filter(|receipt| {
                 receipt.preview.id == preview_id && receipt.publication_id == publication_id
             })
+            .cloned()
             .ok_or_else(|| anyhow!("Registration candidate binding changed"))?;
         candidate
             .files
             .published_sources(candidate.preview.plan())?;
-        let publication = self
-            .publication
+        self.prepare_registration(state_root, publication_id)?;
+        self.publication
             .as_mut()
-            .ok_or_else(|| anyhow!("Registration journal missing"))?;
-        ensure!(
-            publication.id()? == publication_id && publication.file_publication_token()? == token,
-            "Registration journal binding changed"
-        );
+            .expect("owned registration journal")
+            .publish_registration(
+                self.registration.as_mut().expect("owned registration"),
+                candidate.preview.plan(),
+                &candidate.files,
+            )?;
+        self.prepare_registered_identity_binding(state_root)?;
+        Ok(publication_id.into())
+    }
+
+    fn prepare_registration(
+        &mut self,
+        state_root: &std::path::Path,
+        publication_id: &str,
+    ) -> Result<()> {
         let staged = self
             .staged
             .as_ref()
@@ -1079,11 +1121,10 @@ impl EditorTailscaleAuthorizationSession {
                 .expect("owned registration")
                 .populate(staged)?;
         }
-        publication.publish_registration(
-            self.registration.as_mut().expect("owned registration"),
-            candidate.preview.plan(),
-            &candidate.files,
-        )?;
+        Ok(())
+    }
+
+    fn prepare_registered_identity_binding(&mut self, state_root: &std::path::Path) -> Result<()> {
         if let Some(login) = &self.login {
             self.prepared_identity = Some(
                 login.prepare_runtime_binding(
@@ -1098,7 +1139,7 @@ impl EditorTailscaleAuthorizationSession {
                 )?,
             );
         }
-        Ok(publication_id.into())
+        Ok(())
     }
 
     fn verify_candidate_runtime(&self, state_root: &std::path::Path) -> Result<()> {
@@ -2766,10 +2807,83 @@ mod publication_tests {
         assert!(receipt.verify_published(&published, false).await.is_err());
         assert!(batch.verify_published(false).await.is_err());
         session.verify_save_preview(&preview.id).await.unwrap();
+        assert!(
+            session
+                .publish_registration(
+                    &fixture.active.state_dir,
+                    &preview.id,
+                    &publication_id,
+                    &token
+                )
+                .is_err()
+        );
+        assert!(session.registration.is_none());
         std::fs::rename(&staged, &document.path).unwrap();
         receipt.verify_published(&published, false).await.unwrap();
         batch.verify_published(false).await.unwrap();
         session.verify_save_preview(&preview.id).await.unwrap();
+        assert!(
+            session
+                .publish_registration(
+                    &fixture.active.state_dir,
+                    &preview.id,
+                    &publication_id,
+                    &"2".repeat(32)
+                )
+                .is_err()
+        );
+        assert_eq!(
+            session
+                .publish_registration(
+                    &fixture.active.state_dir,
+                    &preview.id,
+                    &publication_id,
+                    &token
+                )
+                .unwrap(),
+            publication_id
+        );
+        assert_eq!(
+            session
+                .publish_registration(
+                    &fixture.active.state_dir,
+                    &preview.id,
+                    &publication_id,
+                    &token
+                )
+                .unwrap(),
+            publication_id
+        );
+        let config = crate::runtime::outbound::tailscale::config_from_profile(
+            preview.plan().candidate_profile(),
+            &preview.plan().plan().edit.name,
+        )
+        .unwrap();
+        assert!(
+            config
+                .with_registered_identity(&owner, &fixture.active.state_dir)
+                .is_err()
+        );
+        let binding = session
+            .registration
+            .as_ref()
+            .unwrap()
+            .prepare_runtime_binding(&owner, &config, &fixture.active.state_dir)
+            .unwrap();
+        let registered_candidate = binding
+            .bind(&owner, &config, &fixture.active.state_dir)
+            .unwrap();
+        crate::runtime::outbound::tailscale::publication::registration::tests::assert_unadmitted(
+            &registered_candidate,
+            &fixture.active,
+        );
+        let scope = hex::encode(session.identity.as_ref().unwrap().scope_digest());
+        let marker = fixture
+            .active
+            .state_dir
+            .join("tailscale/registry-v1")
+            .join(format!(".{scope}.pending"));
+        let marker_before = std::fs::read(&marker).unwrap();
         assert!(batch.verify_staged().await.is_err());
         assert!(checkpoint.verify_staged().await.is_err());
         assert!(receipt.verify_staged().await.is_err());
@@ -2794,6 +2908,8 @@ mod publication_tests {
         assert!(session.discard().await.is_err());
         assert!(session.publication.is_some());
         assert!(session.staged.is_some());
+        assert!(session.registration.is_some());
+        assert_eq!(std::fs::read(&marker).unwrap(), marker_before);
         std::fs::rename(&backup, &root_document.path).unwrap();
         batch.verify_restored(false).await.unwrap();
         assert!(batch.verify_published(false).await.is_err());
@@ -2802,6 +2918,12 @@ mod publication_tests {
         session.discard().await.unwrap();
         assert!(session.publication.is_none());
         assert!(session.staged.is_none());
+        assert!(session.registration.is_none());
+        assert!(!marker.exists());
+        crate::runtime::outbound::tailscale::publication::registration::tests::assert_unadmitted(
+            &registered_candidate,
+            &fixture.active,
+        );
     }
 
     #[tokio::test]
