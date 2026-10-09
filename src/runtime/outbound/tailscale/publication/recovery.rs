@@ -268,10 +268,6 @@ fn decode(bytes: &[u8], id: &str) -> Result<DecodedJournal> {
                             .ok_or_else(|| anyhow!("Selection exchange missing"))??;
                         validate_selection_exchange(&commit, &exchange)?;
                         let remaining = &remaining[exchanges.byte_offset()..];
-                        ensure!(
-                            record.version == 1 || remaining.iter().all(u8::is_ascii_whitespace),
-                            "Copy activation decisions are not supported yet"
-                        );
                         if !remaining.iter().all(u8::is_ascii_whitespace) {
                             let mut decisions = serde_json::Deserializer::from_slice(remaining)
                                 .into_iter::<serde_json::Value>();
@@ -281,6 +277,10 @@ fn decode(bytes: &[u8], id: &str) -> Result<DecodedJournal> {
                             if decision.get("phase").and_then(serde_json::Value::as_str)
                                 == Some("runtime_activation_decided")
                             {
+                                ensure!(
+                                    record.version == 1,
+                                    "Copy activation decisions are not supported yet"
+                                );
                                 let activation =
                                     serde_json::from_slice(&remaining[..decisions.byte_offset()])?;
                                 validate_runtime_activation_decision(
@@ -1175,11 +1175,21 @@ mod tests {
 
     #[tokio::test]
     async fn restart_inspection_classifies_prepared_copy_creations_without_adoption() {
+        copy_lifecycle(false).await;
+    }
+
+    #[tokio::test]
+    async fn inactive_copy_save_is_durable_and_cannot_be_rolled_back() {
+        copy_lifecycle(true).await;
+    }
+
+    async fn copy_lifecycle(commit_save: bool) {
         use crate::runtime::named_tunnel_proxy_editor::ProxyDraftMutation;
         use crate::runtime::named_tunnel_proxy_sources::BoundNamedTunnelProxyDraft;
         use EditorTailscaleJournalState::*;
         let fixture = Fixture::new();
-        let (mut storage, identity, mut staged, _, owner, _) = prepared_fixture(&fixture).await;
+        let (mut storage, old_identity, mut old_stage, _, owner, _) =
+            prepared_fixture(&fixture).await;
         let original = "[Proxy]\nOriginal = tailscale,section-name=Original\n[Tailscale Original]\n#!include Tunnel.conf #!MACOS-ONLY\n[Rule]\nFINAL,DIRECT\n";
         std::fs::write(&owner, original).unwrap();
         std::fs::write(owner.parent().unwrap().join("Tunnel.conf"), "[Tailscale Original]\ninteractive-login=true\ncontrol-url=https://control.example.test\n").unwrap();
@@ -1213,6 +1223,15 @@ mod tests {
             })
             .await
             .unwrap();
+        old_stage.discard().unwrap();
+        drop(old_identity);
+        let (identity, mut staged) = super::super::tests::stage_identity(
+            &storage,
+            &fixture.active.state_dir,
+            &owner,
+            save.candidate_profile(),
+            &save.plan().edit.name,
+        );
         let document = &save.plan().new_documents[0];
         let candidate = document.path.with_extension("candidate");
         let private = |path: &std::path::Path| {
@@ -1516,6 +1535,75 @@ mod tests {
         let mut unsupported = exchanged_bytes.clone();
         unsupported.extend_from_slice(b"\n{}");
         assert!(decode(&unsupported, registered_journal.id().unwrap()).is_err());
+        if commit_save {
+            let active = fixture.parent.join("Active.conf");
+            let active_text = "[Rule]\nFINAL,DIRECT\n";
+            std::fs::write(&active, active_text).unwrap();
+            let config = crate::runtime::outbound::tailscale::config_from_profile(
+                save.candidate_profile(),
+                &save.plan().edit.name,
+            )
+            .unwrap();
+            assert!(
+                config
+                    .with_registered_identity(&owner, &fixture.active.state_dir)
+                    .is_err()
+            );
+            std::fs::rename(&document.path, &candidate).unwrap();
+            assert!(
+                registered_journal
+                    .commit_copy_save_only(
+                        &mut registration,
+                        &handoff,
+                        &save,
+                        (&files, &replacements),
+                        (&active, 1),
+                        &check,
+                    )
+                    .is_err()
+            );
+            assert!(!registered_journal.has_save_decision());
+            assert_eq!(std::fs::read(&registered_path).unwrap(), exchanged_bytes);
+            std::fs::rename(&candidate, &document.path).unwrap();
+            assert_eq!(
+                registered_journal
+                    .commit_copy_save_only(
+                        &mut registration,
+                        &handoff,
+                        &save,
+                        (&files, &replacements),
+                        (&active, 1),
+                        &check,
+                    )
+                    .unwrap(),
+                intent
+            );
+            assert!(registered_journal.has_save_decision());
+            assert!(registration.rollback().is_err());
+            let saved_bytes = std::fs::read(&registered_path).unwrap();
+            let records = serde_json::Deserializer::from_slice(&saved_bytes)
+                .into_iter::<serde_json::Value>()
+                .collect::<Result<Vec<_>, _>>()
+                .unwrap();
+            assert_eq!(records.len(), 7);
+            assert_eq!(records[6]["phase"], "save_only_committed");
+            assert!(
+                config
+                    .with_registered_identity(&owner, &fixture.active.state_dir)
+                    .is_ok()
+            );
+            assert_eq!(std::fs::read_to_string(&active).unwrap(), active_text);
+            drop(registered_journal);
+            assert_eq!(state(&fixture), SaveCommitUnconfirmed);
+            assert_eq!(std::fs::read(&registered_path).unwrap(), saved_bytes);
+            std::fs::remove_file(registered_path).unwrap();
+            drop(registration);
+            drop(handoff);
+            staged.discard().unwrap();
+            drop(identity);
+            storage.cleanup().unwrap();
+            return;
+        }
         drop(registered_journal);
         assert_eq!(state(&fixture), SelectionExchangeUnconfirmed);
         assert_eq!(std::fs::read(&registered_path).unwrap(), exchanged_bytes);

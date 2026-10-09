@@ -740,36 +740,71 @@ impl EditorTailscaleAuthorizationSession {
         else {
             return Err(anyhow!("Current profile requires a runtime commit"));
         };
-        let preview = self
-            .save_preview
-            .as_ref()
-            .filter(|preview| preview.id == preview_id)
-            .ok_or_else(|| anyhow!("Inactive save preview changed"))?;
+        ensure!(
+            self.copy_save_preview
+                .as_ref()
+                .map(|preview| preview.id.as_str())
+                .or_else(|| self
+                    .save_preview
+                    .as_ref()
+                    .map(|preview| preview.id.as_str()))
+                == Some(preview_id),
+            "Inactive save preview changed"
+        );
         let publication = self.publication.as_mut().expect("verified journal");
         ensure!(
             publication.id()? == publication_id && publication.runtime_commit_intent()? == intent,
             "Inactive save intent changed"
         );
-        let files = &self.file_receipt.as_ref().expect("verified files").files;
         let inputs = &self.draft.as_ref().expect("verified draft").inputs;
-        let check = || {
+        let runtime_check = || -> Result<()> {
             timed_check()?;
             control.read_editor_test_runtime_snapshot(inputs)?;
-            files.published_sources(preview.plan())?;
             Ok(())
         };
-        check()?;
+        runtime_check()?;
         // Any uncertain append is retained for recovery, never interpreted as
         // cancellation authority to restore files or delete registered state.
         self.phase = Phase::CommitDecided;
-        let result = publication.commit_save_only(
-            self.registration.as_mut().expect("verified registration"),
-            &candidate.previous_selection,
-            preview.plan(),
-            files,
-            (original_profile, *original_revision),
-            &check,
-        );
+        let registration = self.registration.as_mut().expect("verified registration");
+        let result = if let Some(preview) = &self.copy_save_preview {
+            let receipt = self
+                .copy_file_receipt
+                .as_ref()
+                .expect("verified copy files");
+            let plan = preview.plan.replacement_file_plan();
+            let check = || {
+                runtime_check()?;
+                receipt.creations.files.published_sources()?;
+                receipt.candidates.published_sources(&plan)?;
+                receipt.restores.verify_staging_only(&plan)?;
+                Ok(())
+            };
+            publication.commit_copy_save_only(
+                registration,
+                &candidate.previous_selection,
+                &preview.plan,
+                (&receipt.creations.files, &receipt.candidates),
+                (original_profile, *original_revision),
+                &check,
+            )
+        } else {
+            let preview = self.save_preview.as_ref().expect("verified preview");
+            let files = &self.file_receipt.as_ref().expect("verified files").files;
+            let check = || {
+                runtime_check()?;
+                files.published_sources(preview.plan())?;
+                Ok(())
+            };
+            publication.commit_save_only(
+                registration,
+                &candidate.previous_selection,
+                preview.plan(),
+                files,
+                (original_profile, *original_revision),
+                &check,
+            )
+        };
         let saved = match result {
             Ok(saved) => saved,
             Err(error) => {

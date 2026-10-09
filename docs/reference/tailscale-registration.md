@@ -1381,10 +1381,11 @@ Read-only restart inspection accepts version-2 prepared records, distinguishing
 original, mixed and unconfirmed candidate files. It verifies pinned creation
 inodes and contents, parent directories and absent dependencies; foreign files
 with identical contents are not adopted. Version-2 runtime commit preparations are
-and selection exchanges are supported, but final activation decisions remain
-unsupported. Isolated filesystem and session regressions cover these checks,
-but do not prove a complete authorized task. Final registry selection, automatic recovery,
-runtime activation and FFI/native wiring
+and selection exchanges are supported. Inactive saves also support final decisions;
+current-profile activation remains unsupported for graph copies.
+Isolated filesystem and session regressions cover these checks,
+but do not prove a complete authorized task. Automatic recovery,
+current runtime activation and FFI/native wiring
 remain pending. The inspector never modifies configuration or journal files.
 
 The copy preview's `seal_files` pins the complete creation, replacement and
@@ -1426,10 +1427,11 @@ After acknowledged worker retirement, cleanup accepts only the untouched origina
 namespace or the whole receipt's pinned restore files with every creation removed;
 otherwise it retains the journal, identity and admission for a retry.
 
-Version-2 restart inspection accepts up to six bound records, including
+Version-2 restart inspection accepts up to seven bound records, including
 `publishing`, `identity_prepared`, `runtime_commit_prepared` and
-`selection_exchange_prepared`, but remains read-only and never grants activation.
-Final activation/save decisions remain rejected until graph admission is implemented.
+`selection_exchange_prepared` and inactive `save_only_committed`, but remains
+read-only and never grants activation. Current-profile activation decisions remain
+rejected until the graph activation path is implemented.
 Synthetic identity/session tests exercise the durable handoff, staged/partial/full
 file phases, dependency and foreign-file rejection, failed restoration retention
 and cleanup retry. They do not prove a complete live authorization task, real
@@ -1450,8 +1452,8 @@ incomplete or foreign, then rolls it back and removes owned artifacts only after
 the full original graph is restored. Synthetic session tests cover repeated
 registration, wrong tokens, closed state/writer admission and cleanup retry.
 Filesystem restart tests cover bound copy registration and commit records,
-unchanged read-only inspection and `selection_exchange_unconfirmed`, with seventh
-records rejected. This is
+unchanged read-only inspection for pending exchange and inactive save. Unsupported
+current activation decisions remain rejected. Provisional registration itself is
 provisional identity registration, not a completed save, runtime activation or
 automatic crash recovery; complete live authorization and FFI/native acceptance
 remain unverified or unimplemented.
@@ -1465,7 +1467,7 @@ construction alone does not append a runtime commit record or activate the candi
 Synthetic session/file regressions check the retained namespace, missing receipt,
 staged and partial publication rejection, complete publication acceptance and
 retired preview rejection. They do not execute a complete authorized graph
-candidate build; that integration, final commit and native wiring remain pending.
+candidate build; that integration, current activation and native wiring remain pending.
 
 After candidate verification, the existing live session commit-preparation request
 accepts the graph preview and whole receipt. It reuses the ordinary durable writer,
@@ -1487,9 +1489,30 @@ backups around the exchange. The durable sixth record precedes reversible regist
 selection exchange, keeping the pending identity unadmitted and old bindings under
 the existing previous-runtime handoff. File tests check incomplete creation
 rejection without journal changes, repeated exchange, six bound records, read-only
-`selection_exchange_unconfirmed` and rollback. Unsupported seventh records are
-rejected. Complete live production construction/exchange remains unverified;
-final save/current activation, admission and FFI/native wiring remain pending.
+`selection_exchange_unconfirmed` and rollback. Seventh records are accepted only
+for valid inactive save decisions. Complete live production
+construction/exchange remains unverified; current activation and FFI/native wiring
+remain pending.
+
+Inactive graph saves reuse the ordinary final-decision writer and committed
+identity permit. Before the durable seventh record, pinned creation files and
+their directories are synchronized in addition to replacements; checks retain
+the complete published graph and staged restore backups. The record binds the
+unchanged active profile/revision. Once durable, rollback is fenced and the
+existing registration handoff admits the saved identity without switching the
+running profile. Successful sessions proceed to cleanup, not another identity
+commit. Read-only restart
+inspection reports `save_commit_unconfirmed`, never automatically adopts it.
+The existing saved-session cleanup drops private graph receipts without restoring
+published files or deleting committed identity state.
+
+An isolated file/journal regression stages a synthetic identity from the actual
+frozen copy scope, checks incomplete creation rejection without a decision,
+final save, seven records, public identity binding admission, unchanged
+active configuration text and forbidden rollback. It does not run a live
+authorization task or prove an unchanged running snapshot. The separate rollback
+regression retains the six-record exchange path. Complete owner/task save and
+native acceptance remain unverified.
 
 An isolated WireGuard configuration regression covers copied conditional sources
 and nested module fields, with and without a Keystore draft. It compiles a private

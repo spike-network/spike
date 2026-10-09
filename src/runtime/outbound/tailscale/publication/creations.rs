@@ -121,6 +121,15 @@ impl SealedCreations {
             .collect()
     }
 
+    pub(super) fn sync_published_sources(&self) -> Result<()> {
+        self.published_sources()?;
+        for file in &self.files {
+            file.sync()?;
+        }
+        self.published_sources()?;
+        Ok(())
+    }
+
     pub(crate) fn verify_removed(&self) -> Result<()> {
         for file in &self.files {
             file.verify_creation_absent()?;

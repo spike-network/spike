@@ -41,7 +41,7 @@ impl PreparedPublication {
         &mut self,
         registration: &mut registration::Registration,
         handoff: &registration::PreviousSelectionHandoff,
-        plan: &EditorProxyKeystoreEditPlan,
+        plan: &impl files::FilePlan,
         candidates: &files::SealedFiles,
         active: (&Path, u64),
         check: &dyn Fn() -> Result<()>,
@@ -122,5 +122,34 @@ impl PreparedPublication {
         permit.verify_journal()?;
         self.save_only_complete = true;
         Ok(record.intent)
+    }
+
+    pub(crate) fn commit_copy_save_only(
+        &mut self,
+        registration: &mut registration::Registration,
+        handoff: &registration::PreviousSelectionHandoff,
+        plan: &crate::runtime::profile_unlink_transaction::PreparedNamedTunnelCopySave,
+        files: (&creations::SealedCreations, &files::SealedFiles),
+        active: (&Path, u64),
+        check: &dyn Fn() -> Result<()>,
+    ) -> Result<String> {
+        let (creations, candidates) = files;
+        check()?;
+        creations.sync_published_sources()?;
+        let guarded_check = || {
+            check()?;
+            creations.published_sources()?;
+            Ok(())
+        };
+        let intent = self.commit_save_only(
+            registration,
+            handoff,
+            &plan.replacement_file_plan(),
+            candidates,
+            active,
+            &guarded_check,
+        )?;
+        creations.published_sources()?;
+        Ok(intent)
     }
 }

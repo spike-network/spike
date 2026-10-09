@@ -108,7 +108,7 @@ fn file_options() -> cap_std::fs::OpenOptions {
 }
 
 impl Candidate {
-    fn sync(&self) -> Result<()> {
+    pub(super) fn sync(&self) -> Result<()> {
         self.file
             .sync_all()
             .map_err(|_| anyhow!("Sync sealed file failed"))?;
