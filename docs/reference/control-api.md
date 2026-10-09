@@ -235,6 +235,19 @@ even comment-only edits invalidate the binding. Responses carry `kind`,
 fetch, script execution, writable remote document or HTTP endpoint is provided.
 These original documents can contain private material and must never be logged.
 
+## Active rule declarations
+
+The embedded FFI command `rules` returns the loaded snapshot's `[Rule]`
+declarations in matching order, after any temporary rules. Each declaration has
+the displayed `rule`, parsed `rule_type`, optional `value` and `policy`, its
+`line` and optional source `file`, the number of concrete `expanded_rules`, and
+`hits` summed over those concrete rules since the router was built. A RULE-SET
+or DOMAIN-SET is one declaration however many rules it expanded to; an
+unavailable set reports zero expanded rules. Temporary rules use the existing
+rule-usage entry shape. Counts are observational and do not change matching.
+This view has no HTTP endpoint; `/spike/rules/usage` keeps its per-concrete-rule
+pagination.
+
 ## Connection snapshots
 
 `GET /spike/connections` returns every live connection and the bounded recent

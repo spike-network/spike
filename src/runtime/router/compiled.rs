@@ -1,7 +1,9 @@
 //! Rule compilation and immutable indexes over already-expanded input.
 //! No resource loading, DNS lookup, or script execution happens here.
 
-use crate::profile::{ExpandedRule, ParsedRule, parse_rule_line, split_rule_csv};
+use crate::profile::{
+    ExpandedRule, ExpandedRuleDeclaration, ParsedRule, parse_rule_line, split_rule_csv,
+};
 use crate::runtime::domain_pattern::DomainWildcardPattern;
 use crate::runtime::network::NetworkExpression;
 use regex::Regex;
@@ -13,6 +15,8 @@ use tracing::debug;
 #[derive(Debug, Clone)]
 pub(super) struct CompiledRules {
     pub(super) rules: Vec<CompiledMatchRule>,
+    /// Profile `[Rule]` declarations spanning contiguous ranges of `rules`.
+    pub(super) declarations: Vec<ExpandedRuleDeclaration>,
     /// Extracted `pre-matching` rules, kept in original declaration order.
     pub(super) pre_matching_rules: Vec<usize>,
     /// Address-dependent rules that cannot use the plain CIDR index.
@@ -129,6 +133,7 @@ impl CompiledRules {
             .any(|compiled| rule_observes_process(&compiled.matcher));
         Self {
             rules,
+            declarations: Vec::new(),
             pre_matching_rules,
             address_dependent_unindexed_rules,
             scripts,

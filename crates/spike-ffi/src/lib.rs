@@ -321,6 +321,7 @@ enum RuntimeRequest {
     },
     ClearHttpCapture,
     Devices,
+    Rules,
     RecentEvents {
         #[serde(default)]
         after: u64,
@@ -764,6 +765,8 @@ impl SpikeRuntime {
                 RuntimeRequest::Devices => {
                     serde_json::to_value(plane.devices()).context("serialize runtime devices")
                 }
+                RuntimeRequest::Rules => serde_json::to_value(plane.rule_declarations())
+                    .context("serialize active rules"),
                 RuntimeRequest::RecentEvents { after, limit } => {
                     serde_json::to_value(plane.recent_events(after, limit))
                         .context("serialize runtime events")
@@ -3330,6 +3333,7 @@ mod tests {
         let runtime = SpikeRuntime::start(config).unwrap();
         let ready = runtime.wait_ready(Some(Duration::from_secs(10)));
         let status = ready.and_then(|_| runtime.request(RuntimeRequest::Status));
+        let rules = runtime.request(RuntimeRequest::Rules);
         runtime.control.shutdown();
         runtime.join();
         std::fs::remove_dir_all(root).unwrap();
@@ -3337,6 +3341,14 @@ mod tests {
             serde_json::from_value(status.unwrap()).unwrap();
         assert!(status.ok);
         assert!(status.listeners.is_empty());
+        let rules: spike_core::runtime::ControlRuleDeclarations =
+            serde_json::from_value(rules.unwrap()).unwrap();
+        assert!(rules.temporary_rules.is_empty());
+        assert_eq!(rules.rules.len(), 1);
+        assert_eq!(rules.rules[0].rule, "FINAL,DIRECT");
+        assert_eq!(rules.rules[0].policy.as_deref(), Some("DIRECT"));
+        assert_eq!(rules.rules[0].line, 4);
+        assert_eq!(rules.rules[0].expanded_rules, 1);
     }
 
     #[test]
@@ -3609,6 +3621,9 @@ mod tests {
         let devices: RuntimeRequest =
             serde_json::from_str(r#"{"command":"devices"}"#).expect("devices parses");
         assert!(matches!(devices, RuntimeRequest::Devices));
+        let rules: RuntimeRequest =
+            serde_json::from_str(r#"{"command":"rules"}"#).expect("rules parses");
+        assert!(matches!(rules, RuntimeRequest::Rules));
         let overview: RuntimeRequest = serde_json::from_str(r#"{"command":"traffic_overview"}"#)
             .expect("traffic overview parses");
         assert!(matches!(overview, RuntimeRequest::TrafficOverview));

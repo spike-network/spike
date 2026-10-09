@@ -319,10 +319,10 @@ impl Router {
     }
 
     fn from_expand_report(report: crate::profile::ExpandReport, profile: &Profile) -> Self {
-        Self::from_compiled(CompiledRules::from_expanded_rules(
-            report.rules,
-            resources::collect_scripts(profile),
-        ))
+        let mut compiled =
+            CompiledRules::from_expanded_rules(report.rules, resources::collect_scripts(profile));
+        compiled.declarations = report.declarations;
+        Self::from_compiled(compiled)
     }
 
     fn from_compiled(compiled: CompiledRules) -> Self {
@@ -410,6 +410,19 @@ impl Router {
                 .matcher
                 .as_ref()
                 .is_some_and(|matcher| matcher.observes_process())
+    }
+
+    /// Profile `[Rule]` declarations with hits summed over their concrete rules.
+    pub(crate) fn rule_declaration_usage(
+        &self,
+    ) -> impl Iterator<Item = (&crate::profile::ExpandedRuleDeclaration, u64)> {
+        self.compiled.declarations.iter().map(|declaration| {
+            let hits = self.rule_hits[declaration.rules.clone()]
+                .iter()
+                .map(|counter| counter.load(Ordering::Relaxed))
+                .fold(0u64, u64::saturating_add);
+            (declaration, hits)
+        })
     }
 
     pub(crate) fn record_rule_use(&self, detail: &MatchDetail) {

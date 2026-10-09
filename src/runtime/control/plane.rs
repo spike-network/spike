@@ -1004,6 +1004,54 @@ impl ControlPlane {
         }
     }
 
+    /// Active `[Rule]` declarations with hits aggregated across expanded sets.
+    pub fn rule_declarations(&self) -> crate::runtime::ControlRuleDeclarations {
+        let snap = self.state.load();
+        let temporary_count = snap.router.temporary_rule_count();
+        let (_, temporary_generation, temporary_rules) =
+            snap.router.rule_usage_page(0, temporary_count);
+        let display_value = |value: &str| {
+            if crate::runtime::provider::remote_cache::looks_like_url(value) {
+                crate::runtime::provider::remote_cache::display_remote_resource(value)
+            } else {
+                value.to_string()
+            }
+        };
+        let rules = snap
+            .router
+            .rule_declaration_usage()
+            .map(
+                |(declaration, hits)| crate::runtime::ControlRuleDeclaration {
+                    rule: Self::display_control_rule(&declaration.rule.raw),
+                    rule_type: declaration.rule.rtype.clone(),
+                    value: declaration.rule.value.as_deref().map(display_value),
+                    policy: declaration.rule.policy.clone(),
+                    line: declaration.line,
+                    file: declaration
+                        .file
+                        .as_ref()
+                        .map(|path| path.display().to_string()),
+                    expanded_rules: declaration.rules.len(),
+                    hits,
+                },
+            )
+            .collect();
+        crate::runtime::ControlRuleDeclarations {
+            schema_version: crate::runtime::CONTROL_RULE_DECLARATIONS_SCHEMA_VERSION,
+            ok: true,
+            revision: snap.revision,
+            temporary_generation,
+            temporary_rules: temporary_rules
+                .into_iter()
+                .map(|mut entry| {
+                    entry.rule = Self::display_control_rule(&entry.rule);
+                    entry
+                })
+                .collect(),
+            rules,
+        }
+    }
+
     pub async fn connections(&self) -> crate::runtime::ControlConnections {
         self.connections_after(None).await
     }

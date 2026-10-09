@@ -143,9 +143,20 @@ pub struct ExpandedRule {
     pub file: Option<PathBuf>,
 }
 
+/// One `[Rule]` declaration and the contiguous concrete rules it produced.
+#[derive(Debug, Clone)]
+pub struct ExpandedRuleDeclaration {
+    pub rule: ParsedRule,
+    pub line: usize,
+    pub file: Option<PathBuf>,
+    pub rules: std::ops::Range<usize>,
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct ExpandReport {
     pub rules: Vec<ExpandedRule>,
+    /// Parsed `[Rule]` declarations in order; empty for single set references.
+    pub declarations: Vec<ExpandedRuleDeclaration>,
     pub diagnostics: Vec<Diagnostic>,
     /// Remote set refs not fetched.
     pub remote_refs: Vec<String>,
@@ -253,6 +264,7 @@ pub fn expand_profile_rules(profile: &Profile, options: &ExpandOptions) -> Expan
                 }
             };
 
+            let start = report.rules.len();
             expand_one(
                 profile,
                 &parsed,
@@ -266,6 +278,12 @@ pub fn expand_profile_rules(profile: &Profile, options: &ExpandOptions) -> Expan
                 /*parent_policy*/ None,
                 /*parent_flags*/ &[],
             );
+            report.declarations.push(ExpandedRuleDeclaration {
+                rule: parsed,
+                line: *line,
+                file: file.clone(),
+                rules: start..report.rules.len(),
+            });
         }
     }
 

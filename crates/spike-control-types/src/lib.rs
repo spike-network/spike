@@ -17,6 +17,7 @@ pub const CONTROL_HTTP_CAPTURE_SCHEMA_VERSION: u32 = 1;
 pub const CONTROL_GEOIP_SCHEMA_VERSION: u32 = 1;
 pub const CONTROL_HTTP_PROBE_SCHEMA_VERSION: u32 = 1;
 pub const CONTROL_RULE_USAGE_SCHEMA_VERSION: u32 = 1;
+pub const CONTROL_RULE_DECLARATIONS_SCHEMA_VERSION: u32 = 1;
 pub const CONTROL_VIRTUAL_IP_SCHEMA_VERSION: u32 = 1;
 pub const CONTROL_PERFORMANCE_SCHEMA_VERSION: u32 = 1;
 /// Process-wide rule evaluation mode controlled through the runtime API.
@@ -1820,6 +1821,33 @@ pub struct ControlRuleUsage {
     pub offset: usize,
     pub total: usize,
     pub rules: Vec<ControlRuleUsageEntry>,
+}
+
+/// One active profile `[Rule]` declaration with hits over its expanded rules.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ControlRuleDeclaration {
+    pub rule: String,
+    pub rule_type: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub value: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub policy: Option<String>,
+    pub line: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub file: Option<String>,
+    pub expanded_rules: usize,
+    pub hits: u64,
+}
+
+/// Active rules in matching order: temporary rules precede declarations.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ControlRuleDeclarations {
+    pub schema_version: u32,
+    pub ok: bool,
+    pub revision: u64,
+    pub temporary_generation: u64,
+    pub temporary_rules: Vec<ControlRuleUsageEntry>,
+    pub rules: Vec<ControlRuleDeclaration>,
 }
 
 /// A bounded benchmark of the active rule matcher.

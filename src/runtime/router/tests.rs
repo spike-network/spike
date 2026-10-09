@@ -279,6 +279,51 @@ fn rule_usage_counts_only_recorded_decisions_and_tracks_temporary_rule_identity(
 }
 
 #[test]
+fn rule_declaration_usage_sums_hits_across_expanded_sets() {
+    let profile = parse_str(
+        "[Rule]\nDOMAIN,a.example.test,REJECT\nRULE-SET,Local,DIRECT\nFINAL,DIRECT\n[Ruleset Local]\nDOMAIN,b.example.test\nDOMAIN,c.example.test\n",
+        &ParseOptions::default(),
+    )
+    .unwrap();
+    let router = Router::from_profile(&profile, PathBuf::from("."));
+    for host in [
+        "b.example.test",
+        "c.example.test",
+        "c.example.test",
+        "d.example.test",
+    ] {
+        let detail = router.match_detail(
+            &RequestMeta {
+                host: host.into(),
+                port: 443,
+                ..Default::default()
+            },
+            None,
+        );
+        router.record_rule_use(&detail);
+    }
+    let usage: Vec<_> = router
+        .rule_declaration_usage()
+        .map(|(declaration, hits)| {
+            (
+                declaration.rule.rtype.clone(),
+                declaration.line,
+                declaration.rules.len(),
+                hits,
+            )
+        })
+        .collect();
+    assert_eq!(
+        usage,
+        [
+            ("DOMAIN".to_string(), 2, 1, 0),
+            ("RULE-SET".to_string(), 3, 2, 3),
+            ("FINAL".to_string(), 4, 1, 1),
+        ]
+    );
+}
+
+#[test]
 fn temporary_rules_reject_undefined_policies_and_unexpanded_sets() {
     let profile = parse_str("[Rule]\nFINAL,DIRECT\n", &ParseOptions::default()).unwrap();
     let router = Router::from_profile(&profile, PathBuf::from("."));
