@@ -85,7 +85,7 @@ spike effective -f profile.conf --select PROXY=HK
 | Module 元数据 `#!name` / `#!desc` / `#!system` / `#!arguments` | 🟡 部分生效 | 当前范围 | `.sgmodule` overlay 保留元数据；Control API 返回名称、描述、参数默认值与实例覆盖。`#!arguments` 默认值参与参数替换，已安装及本地实例覆盖持久化且可事务式设置或重置；Profile 显式参数优先。`#!system` / `#!requirement` 继续只保留不求值 |
 | `#!REQUIREMENT` / `//!REQUIREMENT` / platform-only 标记 | 🟠 仅解析 | 设计冻结 | 保留原文但不求值；在版本变量、未知条件和 fail-closed 语义确定前不进入 backlog |
 | Module 本地叠加、`%APPEND%` / `%INSERT%` / 参数替换 | 🟡 部分生效 | 当前范围 | Spike headless 使用 Profile 中显式 `[Module]` enable list 加载同目录树内 `.sgmodule`，并叠加 XDG state 中独立启用的本地实例和已安装远程模块；支持 General/MITM/WireGuard 覆盖或插入/追加，以及 Rule/Script/URL Rewrite/Header Rewrite/Host/Ruleset 前插。普通 module rule 仍只允许内置 policy；`#!spike-managed-client-policy=true` 是供受控管理面生成 LAN `SRC-IP` 规则的 Spike 扩展，最终目标 policy 继续由完整 Profile validation 校验。签名/信任不在当前范围 |
-| `#!MANAGED-CONFIG` | 🟡 部分生效 | 当前范围 | 解析 URL/`interval`/`strict` 并后台有界拉取；成功后校验托管行并原子写回后 reload。候选校验正常完成、失败或任务取消均清理临时候选文件；不提供进程崩溃后的候选回收。`#!FORBIDDEN-AUTO-UPGRADE` 仍只保留 |
+| `#!MANAGED-CONFIG` | 🟡 部分生效 | 当前范围 | 解析 URL/`interval`/`strict` 并后台有界拉取；成功后校验托管行并原子写回后 reload。下载使用实例缓存目录，不提前写入；根正文随候选资源缓存代和运行快照发布，验证或加载失败保留已发布缓存。候选校验正常完成、失败或任务取消均清理临时候选文件；不提供进程崩溃后的候选回收或根文件与缓存的崩溃联合恢复。`#!FORBIDDEN-AUTO-UPGRADE` 仍只保留 |
 | `[URL Rewrite]`、`[Header Rewrite]` | 🟢 生效 | 当前范围 | HTTP 引擎路径按官方顺序先 Header Rewrite 再 URL Rewrite 再 Body Rewrite 再 Script；HTTPS 仅在 MITM 解密后生效 |
 | `[Body Rewrite]` | 🟡 部分生效 | 当前范围 | UTF-8 regex 与 jq 请求/响应改写在 HTTP 引擎路径生效，上限 1 MiB，跳过 chunked / Expect: 100-continue / 压缩体；非法 JSON 或空 jq 输出保留原文 |
 | `[Map Local]` | 🟡 部分生效 | 当前范围 | 支持 text / tiny-gif / base64 / 本地 file / 远程 HTTP(S) `data=`，1 MiB 上限；相对路径相对 Profile 目录。远程文件在 snapshot 加载时按 policy 拉取并缓存，失败 fail closed |

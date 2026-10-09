@@ -778,7 +778,8 @@ impl ControlPlane {
             "managed-profile",
             managed.interval,
             &crate::runtime::provider::remote_cache::RemoteCacheOptions {
-                cache_writes: true,
+                cache_dir: self.directories.cache_dir.clone(),
+                cache_writes: false,
                 force_refresh: force,
                 allow_stale_on_error: !force && !managed.strict,
                 ..crate::runtime::provider::remote_cache::RemoteCacheOptions::default()
@@ -801,10 +802,22 @@ impl ControlPlane {
             "active profile changed while managed refresh was in progress"
         );
 
-        let staged = ManagedProfileCandidate::new(&base_dir);
+        self.apply_managed_profile_download_locked(&dest, &managed.url, &text)
+            .await
+    }
+
+    async fn apply_managed_profile_download_locked(
+        &self,
+        dest: &Path,
+        url: &str,
+        text: &str,
+    ) -> Result<bool> {
+        let base_dir = dest.parent().unwrap_or_else(|| Path::new("."));
+
+        let staged = ManagedProfileCandidate::new(base_dir);
         let validation = async {
             ensure!(
-                crate::profile::ManagedConfig::apply_downloaded_text(&staged.path, &text)?,
+                crate::profile::ManagedConfig::apply_downloaded_text(&staged.path, text)?,
                 "managed profile candidate lost #!MANAGED-CONFIG"
             );
             self.validate_profile_candidate_locked(&staged.path, None)
@@ -814,18 +827,18 @@ impl ControlPlane {
         drop(staged);
         validation.context("validate managed profile candidate")?;
 
-        let previous = std::fs::read_to_string(&dest)
+        let previous = std::fs::read_to_string(dest)
             .with_context(|| format!("read active managed profile {}", dest.display()))?;
         ensure!(
-            crate::profile::ManagedConfig::apply_downloaded_text(&dest, &text)?,
+            crate::profile::ManagedConfig::apply_downloaded_text(dest, text)?,
             "managed profile candidate lost #!MANAGED-CONFIG"
         );
-        let reload = match self.reload_snapshot_locked(false, false, false).await {
+        let reload = match self.reload_managed_profile_locked(dest, url, text).await {
             Ok(reload) => reload,
             Err(error) => {
                 let message = format!("{error:#}");
                 if let Err(rollback) =
-                    crate::profile::ManagedConfig::replace_profile_text(&dest, &previous)
+                    crate::profile::ManagedConfig::replace_profile_text(dest, &previous)
                 {
                     self.events.publish(
                         "runtime.reload-failed",

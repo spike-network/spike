@@ -20,7 +20,14 @@ const MAX_GENERATIONS: usize = 32;
 const WRITE_LOCK_TIMEOUT: Duration = Duration::from_secs(10);
 const LOCK_RETRY: Duration = Duration::from_millis(25);
 const READ_LOCK_TIMEOUT: Duration = Duration::from_secs(10);
-const NAMESPACES: &[&str] = &["include", "policy-path", "ruleset", "map-local", "scripts"];
+const NAMESPACES: &[&str] = &[
+    "include",
+    "policy-path",
+    "ruleset",
+    "map-local",
+    "scripts",
+    "managed-profile",
+];
 
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]

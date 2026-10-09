@@ -2672,6 +2672,40 @@ impl ControlPlane {
         .await
     }
 
+    pub(super) async fn reload_managed_profile_locked(
+        &self,
+        profile_path: &Path,
+        url: &str,
+        text: &str,
+    ) -> Result<crate::runtime::ControlReload> {
+        let cache_generation = Arc::new(
+            crate::runtime::provider::cache_generation::CacheGeneration::begin(
+                &self.directories.cache_dir,
+            )
+            .await?,
+        );
+        crate::runtime::provider::remote_cache::write_staged_cache_entry(
+            &cache_generation,
+            cache_generation.directory(),
+            "managed-profile",
+            url,
+            text.as_bytes(),
+        )
+        .await?;
+        self.reload_snapshot_with_cache_generation_locked(
+            false,
+            false,
+            false,
+            ReloadCacheTarget {
+                profile_path: profile_path.to_path_buf(),
+                targeted_provider_refresh: false,
+            },
+            None,
+            cache_generation,
+        )
+        .await
+    }
+
     async fn reload_snapshot_with_cache_generation_locked(
         &self,
         scheduled_provider_refresh: bool,

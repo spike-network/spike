@@ -861,6 +861,121 @@ mod tests {
         }
     }
 
+    const MANAGED_URL: &str = "https://profiles.example.test/managed";
+
+    fn managed_text(policy: &str) -> String {
+        format!(
+            "#!MANAGED-CONFIG {MANAGED_URL}\n[General]\ndns-server = 192.0.2.53\n[Rule]\nFINAL,{policy}\n"
+        )
+    }
+
+    fn seed_managed_cache(fixture: &Fixture, text: &str) {
+        let path = crate::runtime::provider::remote_cache::cache_file(
+            &fixture.directories.cache_dir,
+            "managed-profile",
+            MANAGED_URL,
+        );
+        crate::runtime::directories::ensure_private_directory(path.parent().unwrap()).unwrap();
+        crate::runtime::provider::remote_cache::write_cache_atomic(&path, text.as_bytes()).unwrap();
+    }
+
+    async fn managed_cache(fixture: &Fixture) -> Vec<u8> {
+        let reader = crate::runtime::provider::cache_generation::CacheRead::open(
+            &fixture.directories.cache_dir,
+        )
+        .await
+        .unwrap();
+        std::fs::read(crate::runtime::provider::remote_cache::cache_file(
+            &reader.root,
+            "managed-profile",
+            MANAGED_URL,
+        ))
+        .unwrap()
+    }
+
+    #[tokio::test]
+    async fn managed_update_publishes_cache_only_with_valid_snapshot() {
+        let fixture = Fixture::new();
+        let original = managed_text("DIRECT");
+        std::fs::write(&fixture.active, &original).unwrap();
+        seed_managed_cache(&fixture, &original);
+        let plane = fixture.plane_with_default_listener(false).await;
+        let retained = plane.current();
+        let _lock = plane.reload_lock.lock().await;
+        let invalid = managed_text("Missing");
+        assert!(
+            plane
+                .apply_managed_profile_download_locked(&fixture.active, MANAGED_URL, &invalid,)
+                .await
+                .is_err()
+        );
+        assert_eq!(std::fs::read_to_string(&fixture.active).unwrap(), original);
+        assert_eq!(managed_cache(&fixture).await, original.as_bytes());
+        assert_eq!(plane.current().revision, 7);
+
+        let updated = managed_text("REJECT");
+        assert!(
+            plane
+                .apply_managed_profile_download_locked(&fixture.active, MANAGED_URL, &updated,)
+                .await
+                .unwrap()
+        );
+        assert_eq!(std::fs::read_to_string(&fixture.active).unwrap(), updated);
+        assert_eq!(managed_cache(&fixture).await, updated.as_bytes());
+        assert_eq!(plane.current().revision, 8);
+        assert_eq!(retained.revision, 7);
+        assert!(plane.current().profile.sections.iter().any(|section| {
+            section.name == "Rule" && section.entries.iter().any(|entry| {
+                matches!(entry, crate::profile::Entry::List { value, .. } if value == "FINAL,REJECT")
+            })
+        }));
+        plane
+            .reload_snapshot_locked(false, false, false)
+            .await
+            .unwrap();
+        assert_eq!(managed_cache(&fixture).await, updated.as_bytes());
+    }
+
+    #[tokio::test]
+    async fn managed_cache_staging_is_abandoned_when_snapshot_load_fails() {
+        let fixture = Fixture::new();
+        let original = managed_text("DIRECT");
+        std::fs::write(&fixture.active, &original).unwrap();
+        seed_managed_cache(&fixture, &original);
+        let plane = fixture.plane_with_default_listener(false).await;
+        let _lock = plane.reload_lock.lock().await;
+        plane
+            .reload_snapshot_locked(false, false, false)
+            .await
+            .unwrap();
+        let pointer = fixture.directories.cache_dir.join("remote-cache.json");
+        let previous_pointer = std::fs::read(&pointer).unwrap();
+        let invalid = managed_text("Missing");
+        std::fs::write(&fixture.active, &invalid).unwrap();
+        assert!(
+            plane
+                .reload_managed_profile_locked(&fixture.active, MANAGED_URL, &invalid,)
+                .await
+                .is_err()
+        );
+        assert_eq!(std::fs::read(&pointer).unwrap(), previous_pointer);
+        assert_eq!(managed_cache(&fixture).await, original.as_bytes());
+        assert_eq!(plane.current().revision, 8);
+    }
+
+    #[tokio::test]
+    async fn managed_refresh_uses_the_instance_cache() {
+        let fixture = Fixture::new();
+        std::fs::write(&fixture.active, managed_text("DIRECT")).unwrap();
+        let updated = managed_text("REJECT");
+        seed_managed_cache(&fixture, &updated);
+        let plane = fixture.plane_with_default_listener(false).await;
+        assert!(plane.refresh_managed_profile(false).await.unwrap());
+        assert_eq!(std::fs::read_to_string(&fixture.active).unwrap(), updated);
+        assert_eq!(managed_cache(&fixture).await, updated.as_bytes());
+        assert_eq!(plane.current().revision, 8);
+    }
+
     #[tokio::test]
     async fn geodata_status_reads_active_metadata_without_refreshing() {
         let fixture = Fixture::new();
