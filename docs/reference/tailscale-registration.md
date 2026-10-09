@@ -1328,6 +1328,13 @@ without graph ownership, foreign section/node origins and occupied destinations.
 This is not identity publication approval: authorization transport and identity
 save receipts/journals for graph creations remain unimplemented.
 
+The immutable named-tunnel graph save now retains the complete final candidate
+namespace, including cached remote documents and resource metadata, instead of
+discarding it after digest generation. Its read-only candidate Profile is the
+one validated when freezing the existing/new-file plan. This supports later
+authorized-scope comparison without rebuilding a candidate from mutable inputs;
+it does not add identity publication or runtime activation permission.
+
 An isolated WireGuard configuration regression covers copied conditional sources
 and nested module fields, with and without a Keystore draft. It compiles a private
 target, preserves original fields and active revision, rejects occupied virtual

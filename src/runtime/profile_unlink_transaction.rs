@@ -4349,6 +4349,14 @@ mod tests {
                     .await
                     .unwrap();
                 assert_eq!(frozen.shared_references().len(), 1);
+                assert_eq!(
+                    profile_digest(frozen.candidate_profile()).unwrap(),
+                    profile_digest(&candidate).unwrap(),
+                );
+                assert_eq!(
+                    include_conditions_digest(frozen.candidate_profile()).unwrap(),
+                    include_conditions_digest(&candidate).unwrap(),
+                );
                 #[cfg(unix)]
                 {
                     use super::super::profile_source_edit::{
@@ -5500,6 +5508,68 @@ mod tests {
                 assert!(!destination.exists());
             }
         }
+    }
+
+    #[tokio::test]
+    async fn named_tunnel_copy_save_retains_offline_remote_namespace() {
+        use super::super::named_tunnel_proxy_editor::ProxyDraftMutation;
+        use super::super::named_tunnel_proxy_sources::BoundNamedTunnelProxyDraft;
+        let fixture = Fixture::new();
+        let url = "https://sources.example.test/tunnels/child";
+        let text = format!(
+            "[Proxy]\nOriginal = tailscale,section-name=Original\n[Tailscale Original]\n#!include {url} #!MACOS-ONLY\n[Rule]\nFINAL,DIRECT\n"
+        );
+        std::fs::write(&fixture.path, &text).unwrap();
+        let cached = remote_cache::cache_file(&fixture.cache, "include", url);
+        std::fs::create_dir_all(cached.parent().unwrap()).unwrap();
+        let remote = "[Tailscale Original]\ninteractive-login=true\ncontrol-url=https://control.example.test\n";
+        std::fs::write(&cached, remote).unwrap();
+        let entry = profile::proxy_profile_entries(&text).unwrap().remove(0);
+        let prepared = prepare_copied_named_tunnel_proxy_graph(
+            &fixture.path,
+            &fixture.path,
+            &fixture.cache,
+            None,
+            entry.definition.unwrap(),
+        )
+        .await
+        .unwrap();
+        let definition = prepared.definition.clone();
+        let save = std::sync::Arc::new(prepared.graph)
+            .prepare_node_save(BoundNamedTunnelProxyDraft {
+                profile_path: fixture.path.clone(),
+                proxy_path: fixture.path.clone(),
+                installed_dir: None,
+                expected_binding: prepared.sources.sources.binding,
+                mutation: ProxyDraftMutation::Duplicate {
+                    line: entry.line,
+                    expected_raw_line: entry.raw_line,
+                    name: "Copy".into(),
+                    definition,
+                },
+                tunnel_sources: Vec::new(),
+                acknowledge_shared_references: false,
+            })
+            .await
+            .unwrap();
+        let namespace = save.candidate_namespace();
+        assert_eq!(namespace.remote_documents.len(), 1);
+        assert_eq!(namespace.remote_documents[url].text.as_ref(), remote);
+        assert!(
+            namespace
+                .remote_resources
+                .iter()
+                .any(|resource| resource.url == url)
+        );
+        assert_eq!(namespace.profile.sections_named("Tailscale").count(), 2);
+        assert!(
+            save.plan()
+                .new_documents
+                .iter()
+                .all(|document| !document.path.exists())
+        );
+        assert_eq!(std::fs::read_to_string(&fixture.path).unwrap(), text);
+        assert_eq!(std::fs::read_to_string(cached).unwrap(), remote);
     }
 
     #[tokio::test]

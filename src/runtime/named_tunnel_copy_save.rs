@@ -23,6 +23,7 @@ pub struct PreparedNamedTunnelCopySave {
     candidate_conditions: String,
     expanded_rule_digest: String,
     shared_references: Vec<profile::KeystoreReferenceChange>,
+    candidate: remote_include::ProfileWithDocuments,
 }
 
 impl CachedNamedTunnelCopyGraphSources {
@@ -33,7 +34,7 @@ impl CachedNamedTunnelCopyGraphSources {
     ) -> Result<PreparedNamedTunnelCopySave> {
         let proxy_path = draft.proxy_path.canonicalize()?;
         let (plan, candidate) = self.validate_node_draft_candidate(draft).await?;
-        self.prepare_save_plan(proxy_path, plan, candidate.profile, Vec::new())
+        self.prepare_save_plan(proxy_path, plan, candidate, Vec::new())
             .await
     }
 
@@ -52,7 +53,7 @@ impl CachedNamedTunnelCopyGraphSources {
         self.prepare_save_plan(
             proxy_path,
             joint.plan,
-            joint.candidate.profile,
+            joint.candidate,
             joint.shared_references,
         )
         .await
@@ -62,7 +63,7 @@ impl CachedNamedTunnelCopyGraphSources {
         self: Arc<Self>,
         proxy_path: PathBuf,
         plan: crate::runtime::named_tunnel_proxy_editor::NamedTunnelProxyGraphEditPlan,
-        candidate: Profile,
+        candidate: remote_include::ProfileWithDocuments,
         shared_references: Vec<profile::KeystoreReferenceChange>,
     ) -> Result<PreparedNamedTunnelCopySave> {
         let cached = preview::load_cached_sources(
@@ -103,8 +104,12 @@ impl CachedNamedTunnelCopyGraphSources {
         )?;
         options.local_texts_only = true;
         ensure!(
-            rule_digest(&candidate, &cached.root, &mut options, &mut resources)?
-                == expanded_rule_digest,
+            rule_digest(
+                &candidate.profile,
+                &cached.root,
+                &mut options,
+                &mut resources
+            )? == expanded_rule_digest,
             "Copied node changed expanded rule resources"
         );
         paths.extend(
@@ -134,8 +139,8 @@ impl CachedNamedTunnelCopyGraphSources {
         let prepared = PreparedNamedTunnelCopySave {
             original_digest: profile_digest(&cached.loaded.profile)?,
             original_conditions: include_conditions_digest(&cached.loaded.profile)?,
-            candidate_digest: profile_digest(&candidate)?,
-            candidate_conditions: include_conditions_digest(&candidate)?,
+            candidate_digest: profile_digest(&candidate.profile)?,
+            candidate_conditions: include_conditions_digest(&candidate.profile)?,
             expanded_rule_digest,
             origin: self,
             proxy_path,
@@ -144,6 +149,7 @@ impl CachedNamedTunnelCopyGraphSources {
             targets,
             dependencies,
             shared_references,
+            candidate,
         };
         prepared.verify(ProfileSourceEditPhase::Original).await?;
         Ok(prepared)
@@ -151,6 +157,16 @@ impl CachedNamedTunnelCopyGraphSources {
 }
 
 impl PreparedNamedTunnelCopySave {
+    /// The same final candidate used to freeze the physical save plan.
+    /// Reading it does not authorize identity publication or runtime activation.
+    pub fn candidate_profile(&self) -> &Profile {
+        &self.candidate_namespace().profile
+    }
+
+    pub(crate) fn candidate_namespace(&self) -> &remote_include::ProfileWithDocuments {
+        &self.candidate
+    }
+
     pub fn shared_references(&self) -> &[profile::KeystoreReferenceChange] {
         &self.shared_references
     }
