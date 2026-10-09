@@ -1179,7 +1179,7 @@ mod tests {
     use super::super::{PreparedPublication, tests::prepared_fixture};
     use super::*;
     use crate::runtime::editor_storage::tests::Fixture;
-    use std::os::unix::fs::{OpenOptionsExt, PermissionsExt, symlink};
+    use std::os::unix::fs::{MetadataExt as _, OpenOptionsExt, PermissionsExt, symlink};
 
     #[tokio::test]
     async fn restart_inspection_classifies_prepared_copy_creations_without_adoption() {
@@ -1919,6 +1919,90 @@ mod tests {
             inspect_all(&fixture.active.state_dir, &CancellationToken::new()).unwrap();
         assert_eq!(inspections.len(), 1);
         inspections[0].state
+    }
+
+    #[tokio::test]
+    async fn restart_inspection_after_process_exit_preserves_unconfirmed_publication() {
+        const CHILD_ROOT: &str = "SPIKE_PUBLICATION_EXIT_TEST_ROOT";
+        const CHILD_PHASE: &str = "SPIKE_PUBLICATION_EXIT_TEST_PHASE";
+        if let Some(root) = std::env::var_os(CHILD_ROOT) {
+            let parent = std::path::PathBuf::from(root);
+            let fixture = std::mem::ManuallyDrop::new(Fixture {
+                active: crate::runtime::directories::RuntimeDirectories {
+                    cache_dir: parent.join("active-cache"),
+                    state_dir: parent.join("active-state"),
+                    runtime_dir: parent.join("active-runtime"),
+                },
+                parent,
+            });
+            let (_storage, identity, staged, plan, owner, _) = prepared_fixture(&fixture).await;
+            let mut journal = PreparedPublication::create(
+                &fixture.active.state_dir,
+                &staged,
+                identity.scope_digest(),
+                &"1".repeat(32),
+                &plan,
+            )
+            .unwrap();
+            journal.populate().unwrap();
+            if std::env::var(CHILD_PHASE).unwrap() == "candidate" {
+                std::fs::write(owner, &plan.documents[0].source).unwrap();
+            }
+            assert_eq!(state(&fixture), EditorTailscaleJournalState::InUse);
+            // Leave the real journal and staged identity behind without running Drop.
+            unsafe { libc::_exit(73) }
+        }
+
+        for (phase, expected) in [
+            ("prepared", EditorTailscaleJournalState::OriginalSources),
+            (
+                "candidate",
+                EditorTailscaleJournalState::CandidateSourcesUnconfirmed,
+            ),
+        ] {
+            let fixture = Fixture::new();
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "runtime::outbound::tailscale::publication::recovery::tests::restart_inspection_after_process_exit_preserves_unconfirmed_publication",
+                    "--exact",
+                ])
+                .env(CHILD_ROOT, &fixture.parent)
+                .env(CHILD_PHASE, phase)
+                .output()
+                .unwrap();
+            assert_eq!(output.status.code(), Some(73), "{phase}: {output:?}");
+            let transactions = fixture.active.state_dir.join("tailscale/transactions-v1");
+            let pending = fixture.active.state_dir.join("tailscale/pending-v1");
+            let mut paths = vec![fixture.parent.join("Owner.conf")];
+            for directory in [&transactions, &pending] {
+                let entries = std::fs::read_dir(directory)
+                    .unwrap()
+                    .map(|entry| entry.unwrap().path())
+                    .collect::<Vec<_>>();
+                assert_eq!(entries.len(), 1);
+                paths.extend(entries);
+            }
+            let snapshot = || {
+                paths
+                    .iter()
+                    .map(|path| {
+                        let metadata = std::fs::symlink_metadata(path).unwrap();
+                        (metadata.dev(), metadata.ino(), std::fs::read(path).unwrap())
+                    })
+                    .collect::<Vec<_>>()
+            };
+            let before = snapshot();
+            assert_eq!(state(&fixture), expected);
+            assert_eq!(state(&fixture), expected);
+            assert_eq!(snapshot(), before);
+            assert!(
+                !fixture
+                    .active
+                    .state_dir
+                    .join("tailscale/registry-v1")
+                    .exists()
+            );
+        }
     }
 
     #[tokio::test]

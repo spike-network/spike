@@ -12,8 +12,18 @@ The response does not contain source text, official identity state, authorizatio
 URLs, publication receipts or permission to adopt a transaction. In particular,
 `runtime_activated_unconfirmed` remains unconfirmed after a host restart; it is
 not a `saved` result. Inspection does not restore, delete, publish or activate
-anything. The native client can decode these observations, but startup handling
-and uncertain-decision adoption remain separate unfinished work.
+anything. The native client decodes these observations and displays a read-only
+startup warning. Uncertain-decision adoption and recovery remain unfinished.
+
+A process-exit regression creates the journal and pending identity through the
+production preparation path, checks that the live journal is `in_use`, then exits
+the child with `_exit(73)` without running destructors. A new process observes
+`original_sources` before configuration publication, or
+`candidate_sources_unconfirmed` after the candidate write. Repeated inspection
+preserves the source, journal and pending identity bytes and inodes and creates
+no registry. This verifies lock release and read-only classification after
+process exit, not transaction adoption, automatic recovery, power-loss durability
+or successful live authorization.
 
 Runtime registration uses the official userspace daemon and `tailscale up
 --reset --json`. The progress reader follows the
