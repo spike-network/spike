@@ -226,6 +226,18 @@ impl EditorTestInputs {
 impl ControlPlane {
     #[cfg(unix)]
     #[doc(hidden)]
+    pub async fn inspect_editor_tailscale_pending_count(self: &Arc<Self>) -> Result<usize> {
+        let root = self.directories.state_dir.clone();
+        let cancel = self.stop_token.clone();
+        tokio::task::spawn_blocking(move || {
+            crate::runtime::outbound::tailscale::staging::inspect_pending_count(&root, &cancel)
+        })
+        .await
+        .map_err(|_| anyhow::anyhow!("Identity staging inspection worker interrupted"))?
+    }
+
+    #[cfg(unix)]
+    #[doc(hidden)]
     pub async fn inspect_editor_tailscale_publications(
         self: &Arc<Self>,
     ) -> Result<Vec<EditorTailscaleJournalInspection>> {

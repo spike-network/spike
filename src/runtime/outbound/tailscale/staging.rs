@@ -10,6 +10,75 @@ use std::path::Path;
 
 const MAX_STATE_BYTES: u64 = 16 * 1024 * 1024;
 
+pub(crate) fn inspect_pending_count(
+    state_root: &Path,
+    cancel: &tokio_util::sync::CancellationToken,
+) -> Result<usize> {
+    ensure!(
+        !cancel.is_cancelled(),
+        "Identity staging inspection cancelled"
+    );
+    let file = match std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC)
+        .open(state_root)
+    {
+        Ok(file) => file,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(0),
+        Err(_) => return Err(anyhow!("Identity staging storage unavailable")),
+    };
+    let root = Anchor::from_file(
+        state_root.canonicalize()?,
+        cap_std::fs::File::from_std(file),
+    )?;
+    root.verify()?;
+    let Some(tail) = root.child("tailscale")? else {
+        return Ok(0);
+    };
+    tail.verify()?;
+    let Some(pending) = tail.child("pending-v1")? else {
+        return Ok(0);
+    };
+    pending.verify()?;
+    let mut count = 0;
+    for entry in pending.dir.entries()? {
+        ensure!(
+            !cancel.is_cancelled(),
+            "Identity staging inspection cancelled"
+        );
+        ensure!(count < 32, "Identity staging count exceeds the limit");
+        let name = entry?.file_name();
+        let valid_name = name
+            .to_str()
+            .and_then(|name| name.strip_suffix(".state"))
+            .is_some_and(|id| {
+                id.len() == 32
+                    && id
+                        .bytes()
+                        .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+            });
+        ensure!(valid_name, "Unexpected identity staging entry");
+        let metadata = pending.dir.symlink_metadata(&name)?;
+        ensure!(
+            metadata.is_file()
+                && metadata.uid() == unsafe { libc::geteuid() }
+                && metadata.mode() & 0o777 == 0o600
+                && metadata.nlink() == 1
+                && metadata.len() <= MAX_STATE_BYTES,
+            "Invalid identity staging entry"
+        );
+        count += 1;
+    }
+    for anchor in [&root, &tail, &pending] {
+        anchor.verify()?;
+    }
+    ensure!(
+        !cancel.is_cancelled(),
+        "Identity staging inspection cancelled"
+    );
+    Ok(count)
+}
+
 #[derive(serde::Serialize, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct StagedIdentityGuard {
@@ -275,6 +344,66 @@ mod tests {
     use super::*;
     use crate::runtime::{ProxyEditorStorage, editor_storage::tests::Fixture};
     use std::os::unix::fs::{PermissionsExt, symlink};
+
+    #[test]
+    fn pending_inventory_counts_unpublished_files_without_mutation() {
+        let fixture = Fixture::new();
+        let cancel = tokio_util::sync::CancellationToken::new();
+        assert_eq!(
+            inspect_pending_count(&fixture.active.state_dir, &cancel).unwrap(),
+            0
+        );
+        let mut stage = StagedIdentity::create(&fixture.active.state_dir).unwrap();
+        let path = fixture
+            .active
+            .state_dir
+            .join("tailscale/pending-v1")
+            .join(&stage.name);
+        let before = std::fs::metadata(&path).unwrap();
+        assert_eq!(
+            inspect_pending_count(&fixture.active.state_dir, &cancel).unwrap(),
+            1
+        );
+        assert_eq!(std::fs::read(&path).unwrap(), b"");
+        use std::os::unix::fs::MetadataExt as _;
+        assert_eq!(std::fs::metadata(&path).unwrap().ino(), before.ino());
+        assert!(
+            !fixture
+                .active
+                .state_dir
+                .join("tailscale/transactions-v1")
+                .exists()
+        );
+        stage.discard().unwrap();
+        assert_eq!(
+            inspect_pending_count(&fixture.active.state_dir, &cancel).unwrap(),
+            0
+        );
+        cancel.cancel();
+        assert!(inspect_pending_count(&fixture.parent.join("missing"), &cancel).is_err());
+    }
+
+    #[test]
+    fn pending_inventory_rejects_unknown_entries_and_excess_without_cleanup() {
+        let fixture = Fixture::new();
+        let cancel = tokio_util::sync::CancellationToken::new();
+        let mut stage = StagedIdentity::create(&fixture.active.state_dir).unwrap();
+        let pending = fixture.active.state_dir.join("tailscale/pending-v1");
+        let foreign = pending.join("unknown");
+        std::fs::write(&foreign, b"mock-foreign").unwrap();
+        assert!(inspect_pending_count(&fixture.active.state_dir, &cancel).is_err());
+        assert_eq!(std::fs::read(&foreign).unwrap(), b"mock-foreign");
+        std::fs::remove_file(&foreign).unwrap();
+        let mut stages = (0..32)
+            .map(|_| StagedIdentity::create(&fixture.active.state_dir).unwrap())
+            .collect::<Vec<_>>();
+        assert!(inspect_pending_count(&fixture.active.state_dir, &cancel).is_err());
+        assert_eq!(std::fs::read_dir(&pending).unwrap().count(), 33);
+        for item in &mut stages {
+            item.discard().unwrap();
+        }
+        stage.discard().unwrap();
+    }
 
     fn source(fixture: &Fixture) -> (ProxyEditorStorage, AuthorizedIdentity, std::path::PathBuf) {
         let owner = fixture.parent.join("Owner.conf");

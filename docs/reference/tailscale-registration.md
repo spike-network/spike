@@ -208,6 +208,14 @@ crash recovery has been added by this read-only integration.
 
 ## Unpublished identity staging
 
+The private embedded `inspect_editor_tailscale_pending_count` request returns
+only `{ "count": N }` for up to 32 private pending state files, including empty
+or incomplete files. Inspection checks directory anchors and file metadata;
+it never reads state contents, publishes identities, or removes files. The count
+does not establish authorization success, journal ownership, or orphan status:
+a live authorization or a saved transaction may still own these files. Consumers
+must not use this observation as cleanup or publication authority.
+
 The Core-only `stage_editor_tailscale_identity` operation accepts an existing
 window owner and an authorized task ID. It returns only an opaque staging ID,
 not a file path, official state, authorization URL or permission to publish a

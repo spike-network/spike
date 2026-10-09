@@ -409,6 +409,8 @@ enum RuntimeRequest {
     },
     #[cfg(unix)]
     InspectEditorTailscalePublications,
+    #[cfg(unix)]
+    InspectEditorTailscalePendingCount,
     StartProviderRefresh {
         id: Option<String>,
     },
@@ -889,6 +891,14 @@ impl SpikeRuntime {
                         .map_err(|_| anyhow!("Editor publication inspection failed"))?;
                     serde_json::to_value(inspections)
                         .context("serialize editor publication inspections")
+                }
+                #[cfg(unix)]
+                RuntimeRequest::InspectEditorTailscalePendingCount => {
+                    let count = plane
+                        .inspect_editor_tailscale_pending_count()
+                        .await
+                        .map_err(|_| anyhow!("Editor identity staging inspection failed"))?;
+                    Ok(serde_json::json!({"count": count}))
                 }
                 RuntimeRequest::StartProviderRefresh { id } => {
                     serde_json::to_value(plane.start_embedded_provider_refresh_task(id)?)
@@ -1704,6 +1714,14 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn editor_publication_inspection_contract_returns_only_id_and_state() {
+        let pending: RuntimeRequest = serde_json::from_value(json!({
+            "command": "inspect_editor_tailscale_pending_count"
+        }))
+        .unwrap();
+        assert!(matches!(
+            pending,
+            RuntimeRequest::InspectEditorTailscalePendingCount
+        ));
         use spike_core::runtime::{
             EditorTailscaleJournalInspection, EditorTailscaleJournalState as State,
         };
