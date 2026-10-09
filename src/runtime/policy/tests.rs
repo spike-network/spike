@@ -1173,6 +1173,19 @@ fn interface_binding_parameters_are_compiled() {
 
 #[test]
 fn ip_version_parameter_is_compiled_per_policy() {
+    for body in [
+        "http, proxy.example.test, 8080",
+        "ssh, proxy.example.test, 22, username=mock-user, password=mock-pass",
+        "direct",
+    ] {
+        let definition = crate::profile::parse_proxy_definition(body).unwrap();
+        let presentation = crate::profile::proxy_editor_presentation(&definition).unwrap();
+        let default = presentation.default_values["ip-version"];
+        assert_eq!(
+            leaf_from_proxy_body(body).unwrap().ip_version,
+            crate::runtime::outbound::IpVersion::parse(default).unwrap()
+        );
+    }
     let leaf =
         leaf_from_proxy_body("http, proxy.example.test, 8080, ip-version=prefer-v6").unwrap();
     assert_eq!(

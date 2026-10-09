@@ -7367,6 +7367,38 @@ mod tests {
     }
 
     #[test]
+    fn proxy_editor_ip_version_default_matches_schema_and_draft_presentation() {
+        let schema = request(r#"{"command":"proxy_schema"}"#).unwrap();
+        for metadata in schema["types"].as_array().unwrap() {
+            let protocol = metadata["name"].as_str().unwrap();
+            let has_field = metadata["editor_parameters"]
+                .as_array()
+                .is_some_and(|fields| fields.contains(&json!("ip-version")));
+            let expected = if has_field {
+                json!("dual")
+            } else {
+                Value::Null
+            };
+            assert_eq!(metadata["default_values"]["ip-version"], expected);
+            for parameters in [
+                json!([]),
+                json!([["IP-VERSION", ""]]),
+                json!([["ip-version", "prefer-v6"]]),
+            ] {
+                let presentation = request(
+                    &json!({"command":"proxy_editor_presentation", "definition":{
+                        "protocol":protocol.to_ascii_uppercase(), "server":null, "port":null,
+                        "positional":[], "parameters":parameters,
+                    }})
+                    .to_string(),
+                )
+                .unwrap();
+                assert_eq!(presentation["default_values"]["ip-version"], expected);
+            }
+        }
+    }
+
+    #[test]
     fn proxy_editor_optional_credentials_match_schema_and_presentation() {
         let schema = request(r#"{"command":"proxy_schema"}"#).unwrap();
         for protocol in [
@@ -7442,7 +7474,7 @@ mod tests {
             assert!(!fields.contains(&json!("username")));
             assert_eq!(
                 entry["default_values"],
-                json!({"alpn":"h3", "port-hopping-interval":"30"})
+                json!({"alpn":"h3", "ip-version":"dual", "port-hopping-interval":"30"})
             );
             assert_eq!(entry["advanced_editor_parameters"], json!([]));
         }
@@ -7489,7 +7521,7 @@ mod tests {
         );
         assert_eq!(
             entry["default_values"],
-            json!({"port-hopping-interval":"30"})
+            json!({"ip-version":"dual", "port-hopping-interval":"30"})
         );
     }
 
@@ -7581,7 +7613,7 @@ mod tests {
                 assert!(!fields.contains(&json!(key)));
             }
             assert_eq!(entry["advanced_editor_parameters"], json!([]));
-            assert_eq!(entry["default_values"], json!({}));
+            assert_eq!(entry["default_values"], json!({"ip-version":"dual"}));
         }
     }
 
@@ -7612,7 +7644,10 @@ mod tests {
                 .unwrap()
                 .contains(&json!("h3"))
         );
-        assert_eq!(entry["default_values"], json!({"max-streams":"3"}));
+        assert_eq!(
+            entry["default_values"],
+            json!({"ip-version":"dual", "max-streams":"3"})
+        );
     }
 
     #[test]
@@ -7641,7 +7676,10 @@ mod tests {
                 .unwrap()
                 .contains(&json!("udp-relay"))
         );
-        assert_eq!(entry["default_values"], json!({"max-streams":"3"}));
+        assert_eq!(
+            entry["default_values"],
+            json!({"ip-version":"dual", "max-streams":"3"})
+        );
     }
 
     #[test]
@@ -7666,7 +7704,7 @@ mod tests {
         );
         assert_eq!(
             entry["default_values"],
-            json!({"alpn":"h3", "port-hopping-interval":"30"})
+            json!({"alpn":"h3", "ip-version":"dual", "port-hopping-interval":"30"})
         );
     }
 

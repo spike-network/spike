@@ -359,6 +359,13 @@ pub fn proxy_editor_presentation(definition: &ProxyDefinition) -> Option<ProxyEd
             None
         },
     };
+    if presentation
+        .editor_parameters
+        .as_ref()
+        .is_some_and(|fields| fields.contains(&"ip-version"))
+    {
+        presentation.default_values.insert("ip-version", "dual");
+    }
     if matches!(schema.name, "tuic" | "tuic-v5" | "hysteria2") {
         presentation.default_values.insert("alpn", "h3");
         presentation
@@ -1688,6 +1695,34 @@ AnonymousH2 = h2-connect, 192.0.2.1, 443\n\
     }
 
     #[test]
+    fn editor_ip_version_default_is_scoped_and_preserves_declarations() {
+        for schema in PROXY_TYPES {
+            for value in [None, Some(""), Some("dual"), Some("prefer-v6")] {
+                let definition = ProxyDefinition {
+                    protocol: schema.name.to_ascii_uppercase(),
+                    server: None,
+                    port: None,
+                    positional: Vec::new(),
+                    parameters: value
+                        .map(|value| vec![("IP-VERSION".into(), value.into())])
+                        .unwrap_or_default(),
+                };
+                let original = definition.clone();
+                let presentation = proxy_editor_presentation(&definition).unwrap();
+                let has_field = presentation
+                    .editor_parameters
+                    .as_ref()
+                    .is_some_and(|fields| fields.contains(&"ip-version"));
+                assert_eq!(
+                    presentation.default_values.get("ip-version").copied(),
+                    has_field.then_some("dual")
+                );
+                assert_eq!(definition, original);
+            }
+        }
+    }
+
+    #[test]
     fn editor_optional_credentials_are_protocol_scoped_and_do_not_change_drafts() {
         for schema in PROXY_TYPES {
             let definition = ProxyDefinition {
@@ -1958,7 +1993,10 @@ AnonymousH2 = h2-connect, 192.0.2.1, 443\n\
             }
             assert!(presentation.advanced_editor_parameters.unwrap().is_empty());
             assert!(presentation.repeatable_parameters.is_empty());
-            assert!(presentation.default_values.is_empty());
+            assert_eq!(
+                presentation.default_values,
+                BTreeMap::from([("ip-version", "dual")])
+            );
             assert_eq!(definition, before);
         }
     }
@@ -2057,7 +2095,7 @@ AnonymousH2 = h2-connect, 192.0.2.1, 443\n\
         );
         assert_eq!(
             presentation.default_values,
-            BTreeMap::from([("port-hopping-interval", "30")])
+            BTreeMap::from([("ip-version", "dual"), ("port-hopping-interval", "30")])
         );
         assert!(presentation.repeatable_parameters.is_empty());
         assert!(definition.parameters.is_empty());
@@ -2102,7 +2140,10 @@ AnonymousH2 = h2-connect, 192.0.2.1, 443\n\
         }
         assert_eq!(presentation.repeatable_parameters, ["args", "addresses"]);
         assert!(presentation.advanced_editor_parameters.unwrap().is_empty());
-        assert!(presentation.default_values.is_empty());
+        assert_eq!(
+            presentation.default_values,
+            BTreeMap::from([("ip-version", "dual")])
+        );
         assert_eq!(definition, before);
     }
 
@@ -2141,7 +2182,10 @@ AnonymousH2 = h2-connect, 192.0.2.1, 443\n\
                 ]
             );
             assert!(presentation.advanced_editor_parameters.unwrap().is_empty());
-            assert!(presentation.default_values.is_empty());
+            assert_eq!(
+                presentation.default_values,
+                BTreeMap::from([("ip-version", "dual")])
+            );
             assert_eq!(definition, before);
         }
     }
@@ -2189,7 +2233,7 @@ AnonymousH2 = h2-connect, 192.0.2.1, 443\n\
         );
         assert_eq!(
             presentation.default_values,
-            BTreeMap::from([("max-streams", "3")])
+            BTreeMap::from([("ip-version", "dual"), ("max-streams", "3")])
         );
         assert_eq!(definition, before);
     }
@@ -2231,7 +2275,7 @@ AnonymousH2 = h2-connect, 192.0.2.1, 443\n\
         assert_eq!(fields.iter().collect::<BTreeSet<_>>().len(), fields.len());
         assert_eq!(
             presentation.default_values,
-            BTreeMap::from([("max-streams", "3")])
+            BTreeMap::from([("ip-version", "dual"), ("max-streams", "3")])
         );
         assert_eq!(definition, before);
     }

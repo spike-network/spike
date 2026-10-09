@@ -10,6 +10,8 @@
 
 SSH 节点编辑元数据提示空闲超时默认 180 秒，与现有运行时默认一致；仅用于未声明字段的提示，不写入配置或覆盖显式值。
 
+带 `ip-version` 编辑字段的节点，其私有编辑元数据提示默认 `dual`（IPv4 和 IPv6），与现有出站策略默认一致；不为没有该控件的类型添加提示，不写入缺省参数或覆盖显式空值 / 策略。此项不改变全局 IPv6 开关或实际选址行为。
+
 私有策略组编辑元数据 `group_schema.creation_types` 提供新建组的六种规范类型；`types` 仍包含 `ssid`、`url` 旧版别名，供现有声明编辑和保留。该元数据只区分新建表单候选，不改变 Profile 解析、校验、序列化或运行时对旧版类型的支持。
 
 `group_schema.types[].primary_parameters` 标识各类型编辑器的常用字段，供薄客户端将其余字段放入高级区域。手动组为 hidden / underlying-proxy；自动测速、故障转移、负载均衡分别包含其测试控制，no-alert 只在前两者的常用区域；Smart 为 hidden / underlying-proxy / policy-priority / evaluate-before-use；Subnet 为 hidden / default，旧版别名复用对应分类。分类参考 [Surge 自动测速](https://manual.nssurge.com/policy-groups/url-test.html)、[负载均衡](https://manual.nssurge.com/policy-groups/load-balance.html)、[Smart](https://manual.nssurge.com/policy-groups/smart.html) 和 [Subnet](https://manual.nssurge.com/policy-groups/subnet.html) 文档，仅表达编辑强调程度，不是有效性或运行能力清单：全部原 schema、显式高级值、重复及未知参数仍由既有 codec 保留，不移除 Spike 自身支持的历史参数或扩展。
