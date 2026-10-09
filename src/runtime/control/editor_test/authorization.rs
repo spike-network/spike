@@ -117,6 +117,47 @@ impl EditorTailscaleCopyFileReceipt {
         self.restores.restored_sources(&plan)?;
         Ok(())
     }
+
+    async fn verify_progress(&self) -> Result<()> {
+        let graph = &self.creations.preview.plan;
+        let plan = graph.replacement_file_plan();
+        let count = || -> Result<(usize, usize)> {
+            Ok((
+                self.candidates.progress_count(&plan)?,
+                self.creations.files.progress_count()?,
+            ))
+        };
+        for _ in 0..=graph.plan().edit.documents.len() + graph.plan().new_documents.len() {
+            let before = count()?;
+            let verified = async {
+                self.restores.verify_staging_only(&plan)?;
+                let replacements = self.candidates.verify_progress(&plan)?;
+                let creations = self.creations.files.verify_progress()?;
+                graph.verify_publication_dependencies().await?;
+                if replacements && creations {
+                    self.verify_published(false).await?;
+                }
+                self.restores.verify_staging_only(&plan)?;
+                ensure!(
+                    self.candidates.verify_progress(&plan)? == replacements
+                        && self.creations.files.verify_progress()? == creations,
+                    "Copy publication changed during verification"
+                );
+                Ok(())
+            }
+            .await;
+            let after = count()?;
+            ensure!(
+                after.0 >= before.0 && after.1 >= before.1,
+                "Copy publication moved backwards"
+            );
+            if after == before {
+                return verified;
+            }
+            tokio::task::yield_now().await;
+        }
+        Err(anyhow!("Copy publication did not settle"))
+    }
 }
 
 /// Process-local physical proof for created copy files, not identity authority.
@@ -831,6 +872,18 @@ impl EditorTailscaleAuthorizationSession {
             self.publication_token.as_ref() == Some(&publication.file_publication_token()?),
             "File publication token changed"
         );
+        if let Some(receipt) = &self.copy_file_receipt {
+            let preview = self
+                .copy_save_preview
+                .as_ref()
+                .ok_or_else(|| anyhow!("Copy publication preview missing"))?;
+            ensure!(
+                receipt.preview_id() == preview.id
+                    && Arc::ptr_eq(&receipt.creations.preview.plan, &preview.plan),
+                "Copy publication receipt changed"
+            );
+            return receipt.verify_progress().await;
+        }
         let candidate = self
             .file_receipt
             .as_ref()
@@ -917,6 +970,56 @@ impl EditorTailscaleAuthorizationSession {
         let token = publication.begin_file_publication(preview_id)?;
         candidate.files.verify_staged(candidate.preview.plan())?;
         restore.files.verify_staged(candidate.preview.plan())?;
+        self.publication_token = Some(token.clone());
+        self.phase = Phase::Publishing;
+        Ok(token)
+    }
+
+    pub(super) fn begin_copy_file_publication(
+        &mut self,
+        preview_id: &str,
+        publication_id: &str,
+        receipt_id: &str,
+    ) -> Result<String> {
+        ensure!(self.is_authorized(), "Draft identity is not authorized");
+        let receipt = self
+            .copy_file_receipt
+            .as_ref()
+            .filter(|receipt| receipt.id == receipt_id && receipt.preview_id() == preview_id)
+            .ok_or_else(|| anyhow!("Copy publication receipt changed"))?;
+        let checkpoint = self
+            .copy_creation_checkpoint
+            .as_ref()
+            .ok_or_else(|| anyhow!("Copy creation checkpoint missing"))?;
+        let publication = self
+            .publication
+            .as_mut()
+            .ok_or_else(|| anyhow!("Copy publication journal missing"))?;
+        ensure!(
+            publication.id()? == publication_id,
+            "Copy publication journal changed"
+        );
+        if let Some(token) = &self.publication_token {
+            ensure!(
+                publication.file_publication_token()? == *token,
+                "Copy publication token changed"
+            );
+            return Ok(token.clone());
+        }
+        let plan = receipt.creations.preview.plan.replacement_file_plan();
+        receipt
+            .creations
+            .files
+            .verify_checkpoint(&checkpoint.guards)?;
+        receipt.candidates.verify_staged(&plan)?;
+        receipt.restores.verify_staged(&plan)?;
+        let token = publication.begin_file_publication(preview_id)?;
+        receipt
+            .creations
+            .files
+            .verify_checkpoint(&checkpoint.guards)?;
+        receipt.candidates.verify_staged(&plan)?;
+        receipt.restores.verify_staged(&plan)?;
         self.publication_token = Some(token.clone());
         self.phase = Phase::Publishing;
         Ok(token)
@@ -1870,6 +1973,9 @@ impl EditorTailscaleAuthorizationSession {
             .as_ref()
             .filter(|preview| preview.id == preview_id)
         {
+            if self.phase == Phase::Publishing {
+                return self.verify_publishing_sources().await;
+            }
             ensure!(
                 self.phase == Phase::Authorized,
                 "Copy publication is not active"
@@ -2212,15 +2318,18 @@ impl EditorTailscaleAuthorizationSession {
                     .await
             };
             if original.is_err() {
-                let restore = self
-                    .restore_receipt
-                    .as_ref()
-                    .ok_or_else(|| anyhow!("Original sources changed without an owned restore"))?;
-                ensure!(
-                    restore.publication_id == publication.id()?,
-                    "Restore publication changed"
-                );
-                restore.verify_restored(false).await?;
+                if let Some(receipt) = &self.copy_file_receipt {
+                    receipt.verify_restored(false).await?;
+                } else {
+                    let restore = self.restore_receipt.as_ref().ok_or_else(|| {
+                        anyhow!("Original sources changed without an owned restore")
+                    })?;
+                    ensure!(
+                        restore.publication_id == publication.id()?,
+                        "Restore publication changed"
+                    );
+                    restore.verify_restored(false).await?;
+                }
             }
             if let Some(registration) = &mut self.registration {
                 registration.rollback()?;
@@ -2589,6 +2698,60 @@ mod publication_tests {
                 .contains("another preview")
         );
         assert!(session.copy_file_receipt.is_none());
+        let (identity, identity_stage) =
+            crate::runtime::outbound::tailscale::publication::tests::stage_identity(
+                &session.storage,
+                &fixture.active.state_dir,
+                &owner,
+                preview.plan().candidate_profile(),
+                &preview.plan().plan().edit.name,
+            );
+        session.identity = Some(identity);
+        session.staged = Some(identity_stage);
+        let publication_id = session
+            .prepare_publication(&fixture.active.state_dir, &preview.id)
+            .unwrap();
+        assert!(
+            session
+                .begin_copy_file_publication(&preview.id, &publication_id, &batch.id)
+                .is_err()
+        );
+        session
+            .checkpoint_copy_files(&publication_id, batch.clone())
+            .unwrap();
+        session
+            .checkpoint_copy_files(&publication_id, batch.clone())
+            .unwrap();
+        assert!(
+            session
+                .begin_copy_file_publication(&preview.id, &"2".repeat(32), &batch.id)
+                .is_err()
+        );
+        assert!(
+            session
+                .begin_copy_file_publication(&preview.id, &publication_id, &"2".repeat(32))
+                .is_err()
+        );
+        let token = session
+            .begin_copy_file_publication(&preview.id, &publication_id, &batch.id)
+            .unwrap();
+        assert_eq!(
+            session
+                .begin_copy_file_publication(&preview.id, &publication_id, &batch.id)
+                .unwrap(),
+            token
+        );
+        session.verify_save_preview(&preview.id).await.unwrap();
+        let dependency = fixture.parent.join("Tunnel.conf");
+        let original_dependency = std::fs::read_to_string(&dependency).unwrap();
+        std::fs::write(
+            &dependency,
+            format!("{original_dependency}# changed dependency\n"),
+        )
+        .unwrap();
+        assert!(session.verify_save_preview(&preview.id).await.is_err());
+        std::fs::write(&dependency, original_dependency).unwrap();
+        session.verify_save_preview(&preview.id).await.unwrap();
         assert!(batch.verify_published(false).await.is_err());
         assert!(batch.verify_restored(false).await.is_err());
         std::fs::rename(&replacement, &root_document.path).unwrap();
@@ -2602,9 +2765,11 @@ mod publication_tests {
         let published = [observed(&root_document.path)];
         assert!(receipt.verify_published(&published, false).await.is_err());
         assert!(batch.verify_published(false).await.is_err());
+        session.verify_save_preview(&preview.id).await.unwrap();
         std::fs::rename(&staged, &document.path).unwrap();
         receipt.verify_published(&published, false).await.unwrap();
         batch.verify_published(false).await.unwrap();
+        session.verify_save_preview(&preview.id).await.unwrap();
         assert!(batch.verify_staged().await.is_err());
         assert!(checkpoint.verify_staged().await.is_err());
         assert!(receipt.verify_staged().await.is_err());
@@ -2614,6 +2779,7 @@ mod publication_tests {
         write_private(&document.path, &document.source);
         assert!(receipt.verify_published(&published, false).await.is_err());
         assert!(batch.verify_published(false).await.is_err());
+        assert!(session.verify_save_preview(&preview.id).await.is_err());
         std::fs::remove_file(&document.path).unwrap();
         std::fs::rename(&owned, &document.path).unwrap();
         receipt.verify_published(&published, false).await.unwrap();
@@ -2625,12 +2791,17 @@ mod publication_tests {
         std::fs::remove_file(&document.path).unwrap();
         receipt.verify_restored(&restored, false).await.unwrap();
         assert!(batch.verify_restored(false).await.is_err());
+        assert!(session.discard().await.is_err());
+        assert!(session.publication.is_some());
+        assert!(session.staged.is_some());
         std::fs::rename(&backup, &root_document.path).unwrap();
         batch.verify_restored(false).await.unwrap();
         assert!(batch.verify_published(false).await.is_err());
         assert_eq!(std::fs::read_to_string(&owner).unwrap(), text);
         drop(original_handle);
-        session.storage.cleanup().unwrap();
+        session.discard().await.unwrap();
+        assert!(session.publication.is_none());
+        assert!(session.staged.is_none());
     }
 
     #[tokio::test]

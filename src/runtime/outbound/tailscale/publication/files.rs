@@ -218,6 +218,29 @@ impl Candidate {
         })
     }
 
+    pub(super) fn creation_is_published(&self) -> Result<bool> {
+        self.directory.verify()?;
+        let name = self.target.file_name().expect("physical target");
+        match self.directory.dir.symlink_metadata(name) {
+            Ok(metadata) => {
+                ensure!(
+                    self.safe(&metadata, false),
+                    "Creation target has an unowned identity"
+                );
+                Ok(true)
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                ensure!(
+                    self.safe(&self.file.metadata()?, false)
+                        && self.safe(&self.directory.dir.symlink_metadata(&self.name)?, false),
+                    "Creation staging identity changed"
+                );
+                Ok(false)
+            }
+            Err(error) => Err(error.into()),
+        }
+    }
+
     fn safe(&self, metadata: &cap_std::fs::Metadata, published: bool) -> bool {
         metadata.is_file()
             && [metadata.dev(), metadata.ino()] == self.inode

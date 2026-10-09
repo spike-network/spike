@@ -1344,7 +1344,7 @@ auth key. The task's live owner, permit, cancellation and original deadline gove
 preparation; source/runtime checks surround the operation. The retained preview
 exposes an opaque ID and immutable graph save plan, without Debug/Serialize views.
 It does not enter the existing replacement-only identity publication path.
-Graph publication transitions, FFI/native transport and end-to-end authorized
+Graph registration/activation, FFI/native transport and end-to-end authorized
 task acceptance remain separate work.
 
 Copy previews can now seal the complete creation-file mapping into a process-local
@@ -1380,10 +1380,10 @@ identity is rejected before journal creation.
 Read-only restart inspection accepts version-2 prepared records, distinguishing
 original, mixed and unconfirmed candidate files. It verifies pinned creation
 inodes and contents, parent directories and absent dependencies; foreign files
-with identical contents are not adopted. Version-2 publication transitions are
+with identical contents are not adopted. Version-2 registration transitions are
 explicitly unsupported. Isolated filesystem and session regressions cover these checks,
-but do not prove a complete authorized task. Graph publication/restore handoff,
-registry changes, automatic recovery, runtime activation and FFI/native wiring
+but do not prove a complete authorized task. Registry changes, automatic recovery,
+runtime activation and FFI/native wiring
 remain pending. The inspector never modifies configuration or journal files.
 
 The copy preview's `seal_files` pins the complete creation, replacement and
@@ -1401,12 +1401,37 @@ receipt in the original live authorized session and requires its exact preview,
 plan, prepared journal and creation checkpoint. It synchronizes replacement and
 restore files and parent directories, then appends a `files_sealed` record through
 the existing partial-append ownership and retry path. Version-2 restart inspection
-accepts prepared-only or prepared-plus-checkpoint records, without adopting files;
-starting publication remains explicitly rejected. Tests cover complete physical
+accepts prepared-only or prepared-plus-checkpoint records, without adopting files.
+Tests cover complete physical
 publication/restoration, missing or incorrect backups, foreign restore inodes,
 checkpoint idempotence and unchanged read-only inspection. A full authorized
-owner/task success path, publication handoff and FFI/native transport are still
+owner/task success path and FFI/native transport are still
 unverified or unimplemented.
+
+Core-only `begin_editor_tailscale_copy_file_publication` now requires the original
+live authorized owner/task, exact preview, prepared journal and retained whole-file
+receipt with a durable checkpoint. It synchronizes the existing `publishing`
+record before switching the session's source guard to graph publication checks.
+The opaque token is idempotent and remains bound to that journal. Cancellation,
+the original deadline, runtime/network/resource and captured identity checks
+remain active. The operation does not itself move configuration files.
+
+During publication, existing files must be original or pinned replacements and
+new files must be absent with their pinned staging file, or pinned creations.
+Forward moves can retry raced observations; backward moves during verification,
+foreign identities, changed dependencies or cache generations fail. A complete
+batch must match the frozen loaded namespace. Restore backups remain staged.
+After acknowledged worker retirement, cleanup accepts only the untouched original
+namespace or the whole receipt's pinned restore files with every creation removed;
+otherwise it retains the journal, identity and admission for a retry.
+
+Version-2 restart inspection accepts up to three bound records, including
+`publishing`, but remains read-only and never grants activation. A fourth
+registration record is rejected until graph registration is implemented.
+Synthetic identity/session tests exercise the durable handoff, staged/partial/full
+file phases, dependency and foreign-file rejection, failed restoration retention
+and cleanup retry. They do not prove a complete live authorization task, real
+login, arbitrary crash recovery or native UI integration.
 
 An isolated WireGuard configuration regression covers copied conditional sources
 and nested module fields, with and without a Keystore draft. It compiles a private

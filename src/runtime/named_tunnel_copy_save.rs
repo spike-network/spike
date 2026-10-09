@@ -204,6 +204,24 @@ impl PreparedNamedTunnelCopySave {
         }
     }
 
+    pub(crate) async fn verify_publication_dependencies(&self) -> Result<()> {
+        let lease = CacheRead::open(&self.origin.cache_dir).await?;
+        ensure!(
+            lease.root == self.origin.cache_generation,
+            "Copied node cache generation changed during publication"
+        );
+        ensure!(
+            self.origin.requested_path.canonicalize()? == self.origin.graph.root.path,
+            "Copied node root location changed"
+        );
+        let paths = self.dependencies.keys().cloned().collect();
+        ensure!(
+            dependency_fingerprints(&paths)? == self.dependencies,
+            "Copied node publication dependencies changed"
+        );
+        Ok(())
+    }
+
     pub(crate) fn journal_binding(&self) -> Result<CopyJournalBinding> {
         ensure!(
             dependency_fingerprints(&self.dependencies.keys().cloned().collect())?

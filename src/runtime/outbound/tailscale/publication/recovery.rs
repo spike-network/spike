@@ -218,10 +218,6 @@ fn decode(bytes: &[u8], id: &str) -> Result<DecodedJournal> {
             .ok_or_else(|| anyhow!("Missing file checkpoint"))??;
         validate_checkpoint(&record, &checkpoint)?;
         let transition = &remaining[checkpoints.byte_offset()..];
-        ensure!(
-            record.version == 1 || transition.iter().all(u8::is_ascii_whitespace),
-            "Copy journal publication transitions are not supported yet"
-        );
         if !transition.iter().all(u8::is_ascii_whitespace) {
             let mut transitions =
                 serde_json::Deserializer::from_slice(transition).into_iter::<PublishingRecord>();
@@ -237,6 +233,10 @@ fn decode(bytes: &[u8], id: &str) -> Result<DecodedJournal> {
                 "Invalid publication transition"
             );
             let remaining = &transition[transitions.byte_offset()..];
+            ensure!(
+                record.version == 1 || remaining.iter().all(u8::is_ascii_whitespace),
+                "Copy registration transitions are not supported yet"
+            );
             if !remaining.iter().all(u8::is_ascii_whitespace) {
                 let mut registrations = serde_json::Deserializer::from_slice(remaining)
                     .into_iter::<RegistrationCheckpoint>();
@@ -1290,7 +1290,11 @@ mod tests {
         journal
             .checkpoint_copy_files(&"1".repeat(32), &save, &guards, &replacements, &restores)
             .unwrap();
-        assert!(journal.begin_file_publication(&"1".repeat(32)).is_err());
+        let token = journal.begin_file_publication(&"1".repeat(32)).unwrap();
+        assert_eq!(
+            journal.begin_file_publication(&"1".repeat(32)).unwrap(),
+            token
+        );
         assert_eq!(state(&fixture), InUse);
         let path = fixture
             .active
@@ -1303,6 +1307,7 @@ mod tests {
         let header = records.next().unwrap().unwrap();
         assert_eq!(header["version"], 2);
         assert_eq!(records.next().unwrap().unwrap()["phase"], "files_sealed");
+        assert_eq!(records.next().unwrap().unwrap()["phase"], "publishing");
         assert!(records.next().is_none());
         assert!(decode(&bytes, header["id"].as_str().unwrap()).is_ok());
         let mut unsupported = bytes.clone();

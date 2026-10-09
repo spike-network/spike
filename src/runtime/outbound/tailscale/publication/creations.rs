@@ -73,6 +73,25 @@ impl SealedCreations {
         Ok(())
     }
 
+    pub(crate) fn progress_count(&self) -> Result<usize> {
+        self.files.iter().try_fold(0, |count, file| {
+            Ok(count + usize::from(file.creation_is_published()?))
+        })
+    }
+
+    pub(crate) fn verify_progress(&self) -> Result<bool> {
+        let mut published = 0;
+        for file in &self.files {
+            if file.creation_is_published()? {
+                file.verify_creation_published()?;
+                published += 1;
+            } else {
+                file.verify_creation_staged()?;
+            }
+        }
+        Ok(published == self.files.len())
+    }
+
     pub(crate) fn checkpoint_guards(&self) -> Result<Vec<super::SealedCreationGuard>> {
         self.verify_staged()?;
         let guards = self

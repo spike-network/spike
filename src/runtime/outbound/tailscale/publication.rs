@@ -660,10 +660,6 @@ impl PreparedPublication {
             .into_iter::<PreparedRecord>()
             .next()
             .ok_or_else(|| anyhow!("Prepared journal missing"))??;
-        ensure!(
-            prepared.version == 1,
-            "Copy journal publication transitions are not supported yet"
-        );
         ensure!(prepared.preview == preview, "Publication preview changed");
         if self.publishing.is_none() {
             let record = PublishingRecord {
@@ -2328,8 +2324,25 @@ pub(crate) mod tests {
             .plan_tailscale_identity_save(node, None, false)
             .await
             .unwrap();
-        let config = super::super::config_from_profile(sources.profile(), "mock-tailnet").unwrap();
         let storage = ProxyEditorStorage::create(&fixture.parent, &fixture.active).unwrap();
+        let (identity, staged) = stage_identity(
+            &storage,
+            &fixture.active.state_dir,
+            &owner,
+            sources.profile(),
+            "mock-tailnet",
+        );
+        (storage, identity, staged, plan, owner, text.into())
+    }
+
+    pub(crate) fn stage_identity(
+        storage: &ProxyEditorStorage,
+        state_root: &Path,
+        owner: &Path,
+        profile: &crate::profile::Profile,
+        section: &str,
+    ) -> (AuthorizedIdentity, StagedIdentity) {
+        let config = super::super::config_from_profile(profile, section).unwrap();
         let lease = storage.lease().unwrap();
         let directory = lease
             .directories()
@@ -2340,10 +2353,10 @@ pub(crate) mod tests {
         let state = directory.join("tailscaled.state");
         std::fs::write(&state, b"mock-private-state").unwrap();
         std::fs::set_permissions(&state, std::fs::Permissions::from_mode(0o600)).unwrap();
-        let identity = AuthorizedIdentity::capture(&owner, &config, lease).unwrap();
-        let mut staged = StagedIdentity::create(&fixture.active.state_dir).unwrap();
+        let identity = AuthorizedIdentity::capture(owner, &config, lease).unwrap();
+        let mut staged = StagedIdentity::create(state_root).unwrap();
         staged.populate(&identity).unwrap();
-        (storage, identity, staged, plan, owner, text.into())
+        (identity, staged)
     }
 
     #[tokio::test]

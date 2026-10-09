@@ -1860,6 +1860,33 @@ impl ControlPlane {
     }
 
     #[doc(hidden)]
+    pub async fn begin_editor_tailscale_copy_file_publication(
+        self: &Arc<Self>,
+        owner: &str,
+        id: &str,
+        preview: &str,
+        publication: &str,
+        receipt: &str,
+    ) -> Result<String> {
+        ensure!(
+            [preview, publication, receipt]
+                .iter()
+                .all(|id| id.len() == 32),
+            "Copy publication ID is invalid"
+        );
+        let ids = [
+            preview.to_owned(),
+            publication.to_owned(),
+            receipt.to_owned(),
+        ];
+        self.editor_authorizations
+            .with_prepared_session(Arc::clone(self), owner, id, preview, move |session| {
+                session.begin_copy_file_publication(&ids[0], &ids[1], &ids[2])
+            })
+            .await
+    }
+
+    #[doc(hidden)]
     pub async fn prepare_editor_tailscale_copy_save_preview(
         self: &Arc<Self>,
         owner: &str,
