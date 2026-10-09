@@ -977,6 +977,99 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn managed_update_preserves_nested_resources_and_parameterized_modules() {
+        use crate::runtime::provider::{cache_generation::CacheRead, remote_cache};
+        use crate::runtime::router::RequestMeta;
+
+        let fixture = Fixture::new();
+        let include = "https://profiles.example.test/nodes";
+        let nested = "https://profiles.example.test/nested";
+        let rules = "https://resources.example.test/rules";
+        let resources = [
+            ("include", include, format!("[Proxy]\n#!include {nested}\n")),
+            ("include", nested, "[Proxy]\nCached = direct\n".to_owned()),
+            (
+                "ruleset",
+                rules,
+                "DOMAIN,resource.example.test\n".to_owned(),
+            ),
+        ];
+        for (namespace, url, text) in &resources {
+            let path = remote_cache::cache_file(&fixture.directories.cache_dir, namespace, url);
+            crate::runtime::directories::ensure_private_directory(path.parent().unwrap()).unwrap();
+            remote_cache::write_cache_atomic(&path, text.as_bytes()).unwrap();
+        }
+        let module = fixture.root.join("Overrides.sgmodule");
+        let module_text = "#!arguments=host=default.example.test\n[Rule]\nDOMAIN,%host%,REJECT\n";
+        std::fs::write(&module, module_text).unwrap();
+        let text = |policy: &str| {
+            format!(
+                "#!MANAGED-CONFIG {MANAGED_URL}\n[General]\ndns-server = 192.0.2.53\n\
+            [Proxy]\n#!include {include}\n[Module]\n\
+            Overrides = Overrides.sgmodule,host=module.example.test\n[Rule]\n\
+            RULE-SET,{rules},REJECT\nDOMAIN,root.example.test,{policy}\nFINAL,Cached\n"
+            )
+        };
+        let original = text("DIRECT");
+        std::fs::write(&fixture.active, &original).unwrap();
+        seed_managed_cache(&fixture, &original);
+        let plane = fixture.plane_with_default_listener(false).await;
+        let retained = plane.current();
+        let policy = |snapshot: &RuntimeSnapshot, host: &str| {
+            snapshot.router.match_policy(&RequestMeta {
+                host: host.to_owned(),
+                port: 443,
+                ..Default::default()
+            })
+        };
+        let _lock = plane.reload_lock.lock().await;
+        assert!(
+            plane
+                .apply_managed_profile_download_locked(
+                    &fixture.active,
+                    MANAGED_URL,
+                    &text("Missing"),
+                )
+                .await
+                .is_err()
+        );
+        assert_eq!(std::fs::read_to_string(&fixture.active).unwrap(), original);
+        assert_eq!(managed_cache(&fixture).await, original.as_bytes());
+        assert_eq!(plane.current().revision, 7);
+        assert_eq!(policy(&plane.current(), "root.example.test"), "DIRECT");
+
+        let updated = text("REJECT");
+        assert!(
+            plane
+                .apply_managed_profile_download_locked(&fixture.active, MANAGED_URL, &updated,)
+                .await
+                .unwrap()
+        );
+        assert_eq!(plane.current().revision, 8);
+        assert_eq!(policy(&retained, "root.example.test"), "DIRECT");
+        for snapshot in [Arc::clone(&plane.current()), fixture.snapshot(9).await] {
+            assert_eq!(policy(&snapshot, "root.example.test"), "REJECT");
+            assert_eq!(policy(&snapshot, "module.example.test"), "REJECT");
+            assert_eq!(policy(&snapshot, "resource.example.test"), "REJECT");
+            assert_eq!(policy(&snapshot, "default.example.test"), "Cached");
+            assert_eq!(policy(&snapshot, "unmatched.example.test"), "Cached");
+            assert!(snapshot.engine.table().has_policy("Cached"));
+        }
+        assert_eq!(std::fs::read_to_string(&module).unwrap(), module_text);
+        assert_eq!(std::fs::read_to_string(&fixture.active).unwrap(), updated);
+        assert_eq!(managed_cache(&fixture).await, updated.as_bytes());
+        let reader = CacheRead::open(&fixture.directories.cache_dir)
+            .await
+            .unwrap();
+        for (namespace, url, text) in &resources {
+            assert_eq!(
+                std::fs::read(remote_cache::cache_file(&reader.root, namespace, url)).unwrap(),
+                text.as_bytes()
+            );
+        }
+    }
+
+    #[tokio::test]
     async fn geodata_status_reads_active_metadata_without_refreshing() {
         let fixture = Fixture::new();
         std::fs::write(&fixture.active, "[General]\ndns-server = 192.0.2.53\ngeoip-maxmind-url = https://country.example.test/database.mmdb\ndisable-geoip-db-auto-update = true\n[Rule]\nFINAL,DIRECT\n").unwrap();
