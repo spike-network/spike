@@ -1,8 +1,8 @@
 use crate::runtime::{
-    CONTROL_HTTP_CAPTURE_SCHEMA_VERSION, ControlClientMetadata, ControlHttpCaptureFilter,
-    ControlHttpCaptureFilterMode, ControlHttpCaptureHeader, ControlHttpCaptureRecord,
-    ControlHttpCaptureRecords, ControlHttpCaptureSettings, ControlHttpCaptureStatus,
-    ControlProcessMetadata,
+    CONTROL_HTTP_CAPTURE_SCHEMA_VERSION, ControlClientMetadata, ControlHttpCaptureEdit,
+    ControlHttpCaptureFilter, ControlHttpCaptureFilterMode, ControlHttpCaptureHeader,
+    ControlHttpCaptureRecord, ControlHttpCaptureRecords, ControlHttpCaptureSettings,
+    ControlHttpCaptureStatus, ControlProcessMetadata,
 };
 use anyhow::{Result, bail};
 use base64::Engine as _;
@@ -176,6 +176,25 @@ impl HttpCaptureStore {
             stop(&mut state, now, "user");
         }
         expire(&mut state, now);
+        Ok(status(&state, &self.storage_path))
+    }
+
+    pub(crate) async fn edit(
+        &self,
+        edit: ControlHttpCaptureEdit,
+    ) -> Result<ControlHttpCaptureStatus> {
+        let mut state = self.state.write().await;
+        let mut settings = state.settings.clone();
+        match edit {
+            ControlHttpCaptureEdit::MemoryFilter { filter } => settings.memory_filter = filter,
+            ControlHttpCaptureEdit::CaptureFilter { filter } => settings.capture_filter = filter,
+            ControlHttpCaptureEdit::AutoMitmHostnames { hostnames } => {
+                settings.auto_mitm_hostnames = hostnames
+            }
+        }
+        validate_settings(&settings)?;
+        state.settings = settings;
+        expire(&mut state, unix_time_millis());
         Ok(status(&state, &self.storage_path))
     }
 
@@ -891,6 +910,98 @@ mod tests {
             process: None,
             client: None,
         }
+    }
+
+    #[tokio::test]
+    async fn edits_preserve_stopped_session_and_unrelated_settings() {
+        let store = store("edit-stopped");
+        store
+            .configure(ControlHttpCaptureSettings {
+                enabled: true,
+                request_limit: 1,
+                time_limit_seconds: 3600,
+                merge_system_processes: false,
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        assert!(
+            store
+                .begin(begin("http://example.test/first"))
+                .await
+                .is_some()
+        );
+        assert!(
+            store
+                .begin(begin("http://example.test/second"))
+                .await
+                .is_none()
+        );
+        let stopped = store.status().await;
+        assert_eq!(stopped.stop_reason.as_deref(), Some("request_limit"));
+        let filter = ControlHttpCaptureFilter {
+            keywords: vec!["example.test".into()],
+            ..Default::default()
+        };
+        let mut expected = stopped.settings.clone();
+        for edit in [
+            ControlHttpCaptureEdit::MemoryFilter {
+                filter: filter.clone(),
+            },
+            ControlHttpCaptureEdit::CaptureFilter {
+                filter: filter.clone(),
+            },
+            ControlHttpCaptureEdit::AutoMitmHostnames {
+                hostnames: vec!["*.example.test".into()],
+            },
+        ] {
+            match &edit {
+                ControlHttpCaptureEdit::MemoryFilter { filter } => {
+                    expected.memory_filter = filter.clone()
+                }
+                ControlHttpCaptureEdit::CaptureFilter { filter } => {
+                    expected.capture_filter = filter.clone()
+                }
+                ControlHttpCaptureEdit::AutoMitmHostnames { hostnames } => {
+                    expected.auto_mitm_hostnames = hostnames.clone()
+                }
+            }
+            let edited = store.edit(edit).await.unwrap();
+            assert_eq!(edited.settings, expected);
+            assert_eq!(edited.stop_reason, stopped.stop_reason);
+            assert_eq!(edited.started_unix_ms, stopped.started_unix_ms);
+            assert_eq!(edited.stopped_unix_ms, stopped.stopped_unix_ms);
+            assert_eq!(edited.captured_requests, stopped.captured_requests);
+            assert_eq!(edited.captured_bytes, stopped.captured_bytes);
+        }
+        std::fs::remove_dir_all(&store.storage_path).unwrap();
+    }
+
+    #[tokio::test]
+    async fn invalid_edits_leave_capture_settings_unchanged() {
+        let store = store("invalid-edit");
+        let before = store.status().await;
+        for edit in [
+            ControlHttpCaptureEdit::MemoryFilter {
+                filter: ControlHttpCaptureFilter {
+                    keywords: vec!["example.test".into(); 1001],
+                    ..Default::default()
+                },
+            },
+            ControlHttpCaptureEdit::CaptureFilter {
+                filter: ControlHttpCaptureFilter {
+                    keywords: vec!["example.test".into(); 1001],
+                    ..Default::default()
+                },
+            },
+            ControlHttpCaptureEdit::AutoMitmHostnames {
+                hostnames: vec!["example.test".into(); 1001],
+            },
+        ] {
+            assert!(store.edit(edit).await.is_err());
+            assert_eq!(store.status().await.settings, before.settings);
+        }
+        assert!(!store.storage_path.exists());
     }
 
     #[tokio::test]

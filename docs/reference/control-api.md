@@ -300,6 +300,14 @@ control one bounded session through these authenticated routes:
 - `GET /spike/http-capture/records/{id}` returns one authorized detail record,
   loading captured bodies from disk and encoding them as base64.
 
+The private embedded command `edit_http_capture` edits one setting through an
+`edit` object tagged by `setting`: `memory_filter` or `capture_filter` with a
+`filter`, or `auto_mitm_hostnames` with `hostnames`. Core applies the edit under
+the capture state lock and preserves session enablement, limits, counters and
+stop metadata. Editing a filter does not restart a stopped capture. Existing
+filter and hostname bounds still apply; a rejected edit leaves settings intact.
+This command does not change the HTTP routes or the complete replacement API.
+
 Each record may contain `capture_session` when a matching rule supplied
 `always-capture=<session-name>`, and `error` when processing terminated without
 an HTTP response. Both are absent for ordinary successful captures.

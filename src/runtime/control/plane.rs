@@ -1050,6 +1050,13 @@ impl ControlPlane {
         self.conn_log.http_capture().configure(settings).await
     }
 
+    pub async fn edit_http_capture(
+        &self,
+        edit: crate::runtime::ControlHttpCaptureEdit,
+    ) -> Result<crate::runtime::ControlHttpCaptureStatus> {
+        self.conn_log.http_capture().edit(edit).await
+    }
+
     pub async fn clear_http_capture(&self) -> crate::runtime::ControlHttpCaptureStatus {
         self.conn_log.http_capture().clear().await
     }

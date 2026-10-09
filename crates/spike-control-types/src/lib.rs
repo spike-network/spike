@@ -1260,6 +1260,14 @@ pub struct ControlConnectionHttp {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "setting", rename_all = "snake_case")]
+pub enum ControlHttpCaptureEdit {
+    MemoryFilter { filter: ControlHttpCaptureFilter },
+    CaptureFilter { filter: ControlHttpCaptureFilter },
+    AutoMitmHostnames { hostnames: Vec<String> },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ControlHttpCaptureSettings {
     pub enabled: bool,
     pub capture_bodies: bool,

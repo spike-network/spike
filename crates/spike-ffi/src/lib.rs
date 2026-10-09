@@ -313,6 +313,9 @@ enum RuntimeRequest {
     ConfigureHttpCapture {
         settings: ControlHttpCaptureSettings,
     },
+    EditHttpCapture {
+        edit: spike_core::runtime::ControlHttpCaptureEdit,
+    },
     ClearHttpCapture,
     Devices,
     RecentEvents {
@@ -740,6 +743,10 @@ impl SpikeRuntime {
                 RuntimeRequest::ConfigureHttpCapture { settings } => {
                     serde_json::to_value(plane.configure_http_capture(settings).await?)
                         .context("serialize HTTP capture status")
+                }
+                RuntimeRequest::EditHttpCapture { edit } => {
+                    serde_json::to_value(plane.edit_http_capture(edit).await?)
+                        .context("serialize edited HTTP capture status")
                 }
                 RuntimeRequest::ClearHttpCapture => {
                     serde_json::to_value(plane.clear_http_capture().await)
@@ -3385,6 +3392,22 @@ mod tests {
         )
         .unwrap();
         assert!(SpikeRuntime::start(config).is_err());
+    }
+
+    #[test]
+    fn request_contract_accepts_capture_edits_without_session_settings() {
+        for setting in ["memory_filter", "capture_filter", "auto_mitm_hostnames"] {
+            let edit = if setting == "auto_mitm_hostnames" {
+                serde_json::json!({"setting": setting, "hostnames": ["*.example.test"]})
+            } else {
+                serde_json::json!({"setting": setting, "filter": spike_core::runtime::ControlHttpCaptureFilter::default()})
+            };
+            let request: RuntimeRequest = serde_json::from_value(serde_json::json!({
+                "command": "edit_http_capture", "edit": edit
+            }))
+            .unwrap();
+            assert!(matches!(request, RuntimeRequest::EditHttpCapture { .. }));
+        }
     }
 
     #[test]
