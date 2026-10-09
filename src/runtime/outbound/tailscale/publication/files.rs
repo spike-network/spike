@@ -15,6 +15,26 @@ use std::io::Read;
 use std::os::unix::fs::OpenOptionsExt as _;
 use std::path::{Path, PathBuf};
 
+pub(crate) trait FilePlan: serde::Serialize {
+    fn documents(&self) -> &[crate::profile::PolicyFileEdit];
+    fn fingerprints(&self) -> &[crate::runtime::profile_file_management::ProfileFileFingerprint];
+    fn source_targets(&self) -> &[crate::runtime::profile_source_edit::ProfileSourceTarget];
+}
+
+impl FilePlan for EditorProxyKeystoreEditPlan {
+    fn documents(&self) -> &[crate::profile::PolicyFileEdit] {
+        &self.documents
+    }
+
+    fn fingerprints(&self) -> &[crate::runtime::profile_file_management::ProfileFileFingerprint] {
+        &self.fingerprints
+    }
+
+    fn source_targets(&self) -> &[crate::runtime::profile_source_edit::ProfileSourceTarget] {
+        &self.source_targets
+    }
+}
+
 #[doc(hidden)]
 #[derive(Clone, serde::Serialize, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -274,7 +294,7 @@ pub(crate) struct SealedFiles {
 }
 
 impl SealedFiles {
-    pub(crate) fn verify_staging_only(&self, plan: &EditorProxyKeystoreEditPlan) -> Result<()> {
+    pub(crate) fn verify_staging_only(&self, plan: &impl FilePlan) -> Result<()> {
         ensure!(
             Self::digest(plan)? == self.plan_digest,
             "Sealed save plan changed"
@@ -287,7 +307,7 @@ impl SealedFiles {
 
     /// Observe an entire batch containing only original sources or pinned
     /// candidates. Incomplete batches are not valid activation candidates.
-    pub(crate) fn verify_progress(&self, plan: &EditorProxyKeystoreEditPlan) -> Result<bool> {
+    pub(crate) fn verify_progress(&self, plan: &impl FilePlan) -> Result<bool> {
         for _ in 0..=self.files.len() {
             let before = self.progress_count(plan)?;
             match self.verify_progress_snapshot(plan) {
@@ -304,7 +324,7 @@ impl SealedFiles {
 
     /// Detect only forward moves among already-owned inodes. This does not
     /// verify bodies and cannot by itself authorize publication or activation.
-    pub(crate) fn progress_count(&self, plan: &EditorProxyKeystoreEditPlan) -> Result<usize> {
+    pub(crate) fn progress_count(&self, plan: &impl FilePlan) -> Result<usize> {
         ensure!(
             self.contents == Contents::Candidate,
             "Invalid publication role"
@@ -325,7 +345,7 @@ impl SealedFiles {
                     metadata.is_file()
                         && metadata.mode() == file.original_mode
                         && plan
-                            .fingerprints
+                            .fingerprints()
                             .iter()
                             .find(|source| source.path == file.target)
                             .and_then(|source| source.identity)
@@ -337,12 +357,12 @@ impl SealedFiles {
         Ok(count)
     }
 
-    fn verify_progress_snapshot(&self, plan: &EditorProxyKeystoreEditPlan) -> Result<bool> {
+    fn verify_progress_snapshot(&self, plan: &impl FilePlan) -> Result<bool> {
         ensure!(
             self.contents == Contents::Candidate && Self::digest(plan)? == self.plan_digest,
             "Publication progress plan changed"
         );
-        let mut documents = plan.documents.clone();
+        let mut documents = plan.documents().to_vec();
         let mut published = Vec::new();
         for file in &self.files {
             let name = file
@@ -368,8 +388,8 @@ impl SealedFiles {
         }
         verify_profile_source_edit(
             &documents,
-            &plan.fingerprints,
-            &plan.source_targets,
+            plan.fingerprints(),
+            plan.source_targets(),
             ProfileSourceEditPhase::Published(&published),
         )?;
         for file in &self.files {
@@ -382,8 +402,8 @@ impl SealedFiles {
         }
         verify_profile_source_edit(
             &documents,
-            &plan.fingerprints,
-            &plan.source_targets,
+            plan.fingerprints(),
+            plan.source_targets(),
             ProfileSourceEditPhase::Published(&published),
         )?;
         Ok(published.len() == self.files.len())
@@ -391,7 +411,7 @@ impl SealedFiles {
 
     pub(super) fn checkpoint_guards(
         &self,
-        plan: &EditorProxyKeystoreEditPlan,
+        plan: &impl FilePlan,
         restore: bool,
     ) -> Result<Vec<super::SealedFileGuard>> {
         ensure!(
@@ -431,7 +451,7 @@ impl SealedFiles {
         Ok(())
     }
 
-    pub(super) fn sync_published_sources(&self, plan: &EditorProxyKeystoreEditPlan) -> Result<()> {
+    pub(super) fn sync_published_sources(&self, plan: &impl FilePlan) -> Result<()> {
         self.published_sources(plan)?;
         self.sync_files()?;
         self.published_sources(plan)?;
@@ -439,21 +459,21 @@ impl SealedFiles {
     }
 
     pub(crate) fn seal(
-        plan: &EditorProxyKeystoreEditPlan,
+        plan: &impl FilePlan,
         inputs: &[EditorTailscaleCandidateFile],
     ) -> Result<Self> {
         Self::seal_with(plan, inputs, Contents::Candidate)
     }
 
     pub(crate) fn seal_restore(
-        plan: &EditorProxyKeystoreEditPlan,
+        plan: &impl FilePlan,
         inputs: &[EditorTailscaleCandidateFile],
     ) -> Result<Self> {
         Self::seal_with(plan, inputs, Contents::Original)
     }
 
     fn seal_with(
-        plan: &EditorProxyKeystoreEditPlan,
+        plan: &impl FilePlan,
         inputs: &[EditorTailscaleCandidateFile],
         contents: Contents,
     ) -> Result<Self> {
@@ -462,13 +482,13 @@ impl SealedFiles {
             "Candidate file count exceeds the limit"
         );
         verify_profile_source_edit(
-            &plan.documents,
-            &plan.fingerprints,
-            &plan.source_targets,
+            plan.documents(),
+            plan.fingerprints(),
+            plan.source_targets(),
             ProfileSourceEditPhase::Original,
         )?;
         let changed: BTreeMap<_, _> = plan
-            .documents
+            .documents()
             .iter()
             .filter(|document| document.original != document.source)
             .map(|document| (document.path.clone(), document))
@@ -483,12 +503,12 @@ impl SealedFiles {
         );
         let mut paths = BTreeSet::new();
         let original_inodes: BTreeSet<_> = plan
-            .fingerprints
+            .fingerprints()
             .iter()
             .filter_map(|file| file.identity)
             .collect();
         let original_paths: BTreeSet<_> = plan
-            .source_targets
+            .source_targets()
             .iter()
             .flat_map(|source| [&source.path, &source.target])
             .collect();
@@ -528,7 +548,7 @@ impl SealedFiles {
             ensure!(
                 original.is_file()
                     && plan
-                        .fingerprints
+                        .fingerprints()
                         .iter()
                         .find(|file| file.path == *target)
                         .and_then(|file| file.identity)
@@ -567,7 +587,7 @@ impl SealedFiles {
         Ok(result)
     }
 
-    fn digest(plan: &EditorProxyKeystoreEditPlan) -> Result<[u8; 32]> {
+    fn digest(plan: &impl FilePlan) -> Result<[u8; 32]> {
         Ok(Sha256::digest(serde_json::to_vec(plan)?).into())
     }
 
@@ -584,15 +604,15 @@ impl SealedFiles {
                 == inputs.len()
     }
 
-    pub(crate) fn verify_staged(&self, plan: &EditorProxyKeystoreEditPlan) -> Result<()> {
+    pub(crate) fn verify_staged(&self, plan: &impl FilePlan) -> Result<()> {
         ensure!(
             Self::digest(plan)? == self.plan_digest,
             "Candidate save plan changed"
         );
         verify_profile_source_edit(
-            &plan.documents,
-            &plan.fingerprints,
-            &plan.source_targets,
+            plan.documents(),
+            plan.fingerprints(),
+            plan.source_targets(),
             ProfileSourceEditPhase::Original,
         )?;
         for file in &self.files {
@@ -600,9 +620,9 @@ impl SealedFiles {
             file.verify_at(&file.name, false)?;
         }
         verify_profile_source_edit(
-            &plan.documents,
-            &plan.fingerprints,
-            &plan.source_targets,
+            plan.documents(),
+            plan.fingerprints(),
+            plan.source_targets(),
             ProfileSourceEditPhase::Original,
         )?;
         for file in &self.files {
@@ -613,7 +633,7 @@ impl SealedFiles {
 
     pub(crate) fn published_sources(
         &self,
-        plan: &EditorProxyKeystoreEditPlan,
+        plan: &impl FilePlan,
     ) -> Result<Vec<PublishedProfileSource>> {
         ensure!(
             self.contents == Contents::Candidate,
@@ -624,7 +644,7 @@ impl SealedFiles {
 
     pub(crate) fn restored_sources(
         &self,
-        plan: &EditorProxyKeystoreEditPlan,
+        plan: &impl FilePlan,
     ) -> Result<Vec<PublishedProfileSource>> {
         ensure!(
             self.contents == Contents::Original,
@@ -633,10 +653,7 @@ impl SealedFiles {
         self.written_sources(plan)
     }
 
-    fn written_sources(
-        &self,
-        plan: &EditorProxyKeystoreEditPlan,
-    ) -> Result<Vec<PublishedProfileSource>> {
+    fn written_sources(&self, plan: &impl FilePlan) -> Result<Vec<PublishedProfileSource>> {
         ensure!(
             Self::digest(plan)? == self.plan_digest,
             "Candidate save plan changed"
@@ -659,9 +676,9 @@ impl SealedFiles {
                 )?;
             }
             verify_profile_source_edit(
-                &plan.documents,
-                &plan.fingerprints,
-                &plan.source_targets,
+                plan.documents(),
+                plan.fingerprints(),
+                plan.source_targets(),
                 match self.contents {
                     Contents::Candidate => ProfileSourceEditPhase::Published(&identities),
                     Contents::Original => ProfileSourceEditPhase::Restored(&identities),

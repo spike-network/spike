@@ -564,6 +564,46 @@ impl PreparedPublication {
         candidates: &files::SealedFiles,
         restores: &files::SealedFiles,
     ) -> Result<&str> {
+        let digest = hex::encode(Sha256::digest(serde_json::to_vec(plan)?));
+        self.checkpoint_file_plan(preview, 1, &digest, plan, candidates, restores)
+    }
+
+    pub(crate) fn checkpoint_copy_files(
+        &mut self,
+        preview: &str,
+        plan: &crate::runtime::profile_unlink_transaction::PreparedNamedTunnelCopySave,
+        creations: &[SealedCreationGuard],
+        candidates: &files::SealedFiles,
+        restores: &files::SealedFiles,
+    ) -> Result<&str> {
+        let record = serde_json::Deserializer::from_slice(&self.bytes)
+            .into_iter::<PreparedRecord>()
+            .next()
+            .ok_or_else(|| anyhow!("Prepared copy journal is unavailable"))??;
+        ensure!(
+            record.creations == creations,
+            "Copy creation checkpoint changed"
+        );
+        let binding = plan.journal_binding()?;
+        self.checkpoint_file_plan(
+            preview,
+            2,
+            &binding.plan_sha256,
+            &plan.replacement_file_plan(),
+            candidates,
+            restores,
+        )
+    }
+
+    fn checkpoint_file_plan(
+        &mut self,
+        preview: &str,
+        version: u32,
+        plan_sha256: &str,
+        plan: &impl files::FilePlan,
+        candidates: &files::SealedFiles,
+        restores: &files::SealedFiles,
+    ) -> Result<&str> {
         ensure!(
             self.publishing.is_none(),
             "File publication has already begun"
@@ -573,16 +613,17 @@ impl PreparedPublication {
             .into_iter::<PreparedRecord>()
             .next()
             .ok_or_else(|| anyhow!("Prepared journal is unavailable"))??;
-        let plan_sha256 = hex::encode(Sha256::digest(serde_json::to_vec(plan)?));
         ensure!(
-            record.preview == preview && record.plan_sha256 == plan_sha256,
+            record.version == version
+                && record.preview == preview
+                && record.plan_sha256 == plan_sha256,
             "File checkpoint plan changed"
         );
         let checkpoint = FileCheckpoint {
             phase: "files_sealed".into(),
             id: self.id.clone(),
             preview: preview.into(),
-            plan_sha256,
+            plan_sha256: plan_sha256.into(),
             candidates: candidates.checkpoint_guards(plan, false)?,
             restores: restores.checkpoint_guards(plan, true)?,
         };
@@ -619,6 +660,10 @@ impl PreparedPublication {
             .into_iter::<PreparedRecord>()
             .next()
             .ok_or_else(|| anyhow!("Prepared journal missing"))??;
+        ensure!(
+            prepared.version == 1,
+            "Copy journal publication transitions are not supported yet"
+        );
         ensure!(prepared.preview == preview, "Publication preview changed");
         if self.publishing.is_none() {
             let record = PublishingRecord {

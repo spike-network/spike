@@ -1380,11 +1380,33 @@ identity is rejected before journal creation.
 Read-only restart inspection accepts version-2 prepared records, distinguishing
 original, mixed and unconfirmed candidate files. It verifies pinned creation
 inodes and contents, parent directories and absent dependencies; foreign files
-with identical contents are not adopted. Version-2 transitions are explicitly
-unsupported. Isolated filesystem and session regressions cover these checks,
+with identical contents are not adopted. Version-2 publication transitions are
+explicitly unsupported. Isolated filesystem and session regressions cover these checks,
 but do not prove a complete authorized task. Graph publication/restore handoff,
 registry changes, automatic recovery, runtime activation and FFI/native wiring
 remain pending. The inspector never modifies configuration or journal files.
+
+The copy preview's `seal_files` pins the complete creation, replacement and
+original-content restore sets in one physical receipt. It reuses the existing
+sealed-file checks through a borrowed copy replacement plan, retaining the
+ordinary plan's serialization/digest behavior. Published verification requires
+all pinned candidates and the complete frozen namespace, with restore files still
+staged. Restored verification requires the pinned restore inodes, removal of all
+creations and the original namespace. Equal original text written through a
+foreign inode is not a restore receipt. These checks remain physical diagnosis,
+not permission to write or activate.
+
+Core-only `checkpoint_editor_tailscale_copy_publication_files` retains this
+receipt in the original live authorized session and requires its exact preview,
+plan, prepared journal and creation checkpoint. It synchronizes replacement and
+restore files and parent directories, then appends a `files_sealed` record through
+the existing partial-append ownership and retry path. Version-2 restart inspection
+accepts prepared-only or prepared-plus-checkpoint records, without adopting files;
+starting publication remains explicitly rejected. Tests cover complete physical
+publication/restoration, missing or incorrect backups, foreign restore inodes,
+checkpoint idempotence and unchanged read-only inspection. A full authorized
+owner/task success path, publication handoff and FFI/native transport are still
+unverified or unimplemented.
 
 An isolated WireGuard configuration regression covers copied conditional sources
 and nested module fields, with and without a Keystore draft. It compiles a private

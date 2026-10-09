@@ -32,6 +32,7 @@ pub use authorization::EditorTailscaleAuthorizationSession;
 pub use authorization::EditorTailscaleCopyCreationCheckpoint;
 #[cfg(unix)]
 pub use authorization::EditorTailscaleCopyCreationReceipt;
+pub use authorization::EditorTailscaleCopyFileReceipt;
 #[cfg(unix)]
 pub use authorization::EditorTailscaleCopySavePreview;
 #[cfg(unix)]

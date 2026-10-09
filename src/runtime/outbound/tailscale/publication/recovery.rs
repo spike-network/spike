@@ -208,10 +208,6 @@ fn decode(bytes: &[u8], id: &str) -> Result<DecodedJournal> {
         .ok_or_else(|| anyhow!("Empty publication journal"))??;
     validate(&record, id)?;
     let remaining = &bytes[records.byte_offset()..];
-    ensure!(
-        record.version == 1 || remaining.iter().all(u8::is_ascii_whitespace),
-        "Copy journal transitions are not supported yet"
-    );
     let _checkpoint = if remaining.iter().all(u8::is_ascii_whitespace) {
         None
     } else {
@@ -222,6 +218,10 @@ fn decode(bytes: &[u8], id: &str) -> Result<DecodedJournal> {
             .ok_or_else(|| anyhow!("Missing file checkpoint"))??;
         validate_checkpoint(&record, &checkpoint)?;
         let transition = &remaining[checkpoints.byte_offset()..];
+        ensure!(
+            record.version == 1 || transition.iter().all(u8::is_ascii_whitespace),
+            "Copy journal publication transitions are not supported yet"
+        );
         if !transition.iter().all(u8::is_ascii_whitespace) {
             let mut transitions =
                 serde_json::Deserializer::from_slice(transition).into_iter::<PublishingRecord>();
@@ -506,8 +506,13 @@ pub(super) fn validate_checkpoint(
         .iter()
         .map(|source| source.original_identity)
         .collect();
-    let mut paths = BTreeSet::new();
-    let mut inodes = BTreeSet::new();
+    let mut paths: BTreeSet<_> = record
+        .creations
+        .iter()
+        .flat_map(|file| [&file.path, &file.target])
+        .chain(record.absent_dependencies.iter())
+        .collect();
+    let mut inodes: BTreeSet<_> = record.creations.iter().map(|file| file.inode).collect();
     for (files, restore) in [
         (&checkpoint.candidates, false),
         (&checkpoint.restores, true),
@@ -1229,6 +1234,46 @@ mod tests {
         )
         .unwrap();
         let guards = files.checkpoint_guards().unwrap();
+        let replacement_plan = save.replacement_file_plan();
+        let stage_replacements = |restore: bool| {
+            save.plan()
+                .edit
+                .documents
+                .iter()
+                .filter(|doc| doc.original != doc.source)
+                .map(|doc| {
+                    let path =
+                        doc.path
+                            .with_extension(if restore { "restore" } else { "replacement" });
+                    let mut file = std::fs::OpenOptions::new()
+                        .write(true)
+                        .create_new(true)
+                        .mode(0o600)
+                        .open(&path)
+                        .unwrap();
+                    std::io::Write::write_all(
+                        &mut file,
+                        if restore {
+                            doc.original.as_bytes()
+                        } else {
+                            doc.source.as_bytes()
+                        },
+                    )
+                    .unwrap();
+                    super::super::files::EditorTailscaleCandidateFile {
+                        target: doc.path.clone(),
+                        path,
+                    }
+                })
+                .collect::<Vec<_>>()
+        };
+        let candidate_inputs = stage_replacements(false);
+        let restore_inputs = stage_replacements(true);
+        let replacements =
+            super::super::files::SealedFiles::seal(&replacement_plan, &candidate_inputs).unwrap();
+        let restores =
+            super::super::files::SealedFiles::seal_restore(&replacement_plan, &restore_inputs)
+                .unwrap();
         let mut journal = PreparedPublication::create_copy(
             &fixture.active.state_dir,
             &staged,
@@ -1239,6 +1284,13 @@ mod tests {
         )
         .unwrap();
         journal.populate().unwrap();
+        journal
+            .checkpoint_copy_files(&"1".repeat(32), &save, &guards, &replacements, &restores)
+            .unwrap();
+        journal
+            .checkpoint_copy_files(&"1".repeat(32), &save, &guards, &replacements, &restores)
+            .unwrap();
+        assert!(journal.begin_file_publication(&"1".repeat(32)).is_err());
         assert_eq!(state(&fixture), InUse);
         let path = fixture
             .active
@@ -1246,8 +1298,16 @@ mod tests {
             .join("tailscale/transactions-v1")
             .join(format!("{}.json", journal.id().unwrap()));
         let bytes = std::fs::read(&path).unwrap();
-        let header: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        let mut records =
+            serde_json::Deserializer::from_slice(&bytes).into_iter::<serde_json::Value>();
+        let header = records.next().unwrap().unwrap();
         assert_eq!(header["version"], 2);
+        assert_eq!(records.next().unwrap().unwrap()["phase"], "files_sealed");
+        assert!(records.next().is_none());
+        assert!(decode(&bytes, header["id"].as_str().unwrap()).is_ok());
+        let mut unsupported = bytes.clone();
+        unsupported.extend_from_slice(b"\n{}");
+        assert!(decode(&unsupported, header["id"].as_str().unwrap()).is_err());
         assert!(header["creations"][0].get("original_mode").is_none());
         assert!(
             !String::from_utf8(bytes.clone())

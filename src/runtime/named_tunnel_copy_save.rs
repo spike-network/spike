@@ -40,6 +40,30 @@ pub(crate) struct CopyJournalBinding {
     pub absent_dependencies: Vec<PathBuf>,
 }
 
+#[derive(Serialize)]
+pub(crate) struct CopyReplacementFilePlan<'a> {
+    edit: &'a crate::runtime::named_tunnel_proxy_editor::NamedTunnelProxyEditPlan,
+    candidate_sha256: &'a str,
+    fingerprints: &'a [ProfileFileFingerprint],
+    source_targets: &'a [ProfileSourceTarget],
+}
+
+impl crate::runtime::outbound::tailscale::publication::files::FilePlan
+    for CopyReplacementFilePlan<'_>
+{
+    fn documents(&self) -> &[profile::PolicyFileEdit] {
+        &self.edit.documents
+    }
+
+    fn fingerprints(&self) -> &[ProfileFileFingerprint] {
+        self.fingerprints
+    }
+
+    fn source_targets(&self) -> &[ProfileSourceTarget] {
+        self.source_targets
+    }
+}
+
 impl CachedNamedTunnelCopyGraphSources {
     /// Freeze the final candidate before entering a multi-file transaction.
     pub async fn prepare_node_save(
@@ -171,6 +195,15 @@ impl CachedNamedTunnelCopyGraphSources {
 }
 
 impl PreparedNamedTunnelCopySave {
+    pub(crate) fn replacement_file_plan(&self) -> CopyReplacementFilePlan<'_> {
+        CopyReplacementFilePlan {
+            edit: &self.plan.edit,
+            candidate_sha256: &self.candidate_digest,
+            fingerprints: &self.fingerprints,
+            source_targets: &self.targets,
+        }
+    }
+
     pub(crate) fn journal_binding(&self) -> Result<CopyJournalBinding> {
         ensure!(
             dependency_fingerprints(&self.dependencies.keys().cloned().collect())?

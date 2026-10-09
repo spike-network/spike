@@ -29,6 +29,29 @@ impl EditorTailscaleCopySavePreview {
             .await
     }
 
+    /// Pin every creation, replacement and original-content restore candidate.
+    /// This is physical evidence only, not permission to publish or activate.
+    pub async fn seal_files(
+        &self,
+        creations: &[super::EditorTailscaleCandidateFile],
+        candidates: &[super::EditorTailscaleCandidateFile],
+        restores: &[super::EditorTailscaleCandidateFile],
+    ) -> Result<EditorTailscaleCopyFileReceipt> {
+        use crate::runtime::outbound::tailscale::publication::files::SealedFiles;
+        let creations = self.seal_creation_files(creations).await?;
+        let plan = self.plan.replacement_file_plan();
+        let candidates = SealedFiles::seal(&plan, candidates)?;
+        let restores = SealedFiles::seal_restore(&plan, restores)?;
+        let receipt = EditorTailscaleCopyFileReceipt {
+            id: format!("{:032x}", rand::random::<u128>()),
+            creations,
+            candidates: Arc::new(candidates),
+            restores: Arc::new(restores),
+        };
+        receipt.verify_staged().await?;
+        Ok(receipt)
+    }
+
     /// Physical sealing only, including after owner retirement. This cannot
     /// create a publication journal or authorize identity/runtime changes.
     pub async fn seal_creation_files(
@@ -47,6 +70,52 @@ impl EditorTailscaleCopySavePreview {
             preview: self.clone(),
             files: Arc::new(files),
         })
+    }
+}
+
+/// Physical proof of the whole copy batch, including pinned restoration files.
+#[doc(hidden)]
+#[derive(Clone)]
+pub struct EditorTailscaleCopyFileReceipt {
+    pub id: String,
+    creations: EditorTailscaleCopyCreationReceipt,
+    candidates: Arc<crate::runtime::outbound::tailscale::publication::files::SealedFiles>,
+    restores: Arc<crate::runtime::outbound::tailscale::publication::files::SealedFiles>,
+}
+
+impl EditorTailscaleCopyFileReceipt {
+    pub(super) fn preview_id(&self) -> &str {
+        &self.creations.preview.id
+    }
+
+    pub async fn verify_staged(&self) -> Result<()> {
+        let plan = self.creations.preview.plan.replacement_file_plan();
+        self.candidates.verify_staged(&plan)?;
+        self.restores.verify_staged(&plan)?;
+        self.creations.verify_staged().await?;
+        self.candidates.verify_staged(&plan)?;
+        self.restores.verify_staged(&plan)
+    }
+
+    pub async fn verify_published(&self, cache_handoff: bool) -> Result<()> {
+        let plan = self.creations.preview.plan.replacement_file_plan();
+        let replacements = self.candidates.published_sources(&plan)?;
+        self.restores.verify_staging_only(&plan)?;
+        self.creations
+            .verify_published(&replacements, cache_handoff)
+            .await?;
+        self.candidates.published_sources(&plan)?;
+        self.restores.verify_staging_only(&plan)
+    }
+
+    pub async fn verify_restored(&self, cache_handoff: bool) -> Result<()> {
+        let plan = self.creations.preview.plan.replacement_file_plan();
+        let replacements = self.restores.restored_sources(&plan)?;
+        self.creations
+            .verify_restored(&replacements, cache_handoff)
+            .await?;
+        self.restores.restored_sources(&plan)?;
+        Ok(())
     }
 }
 
@@ -284,6 +353,7 @@ pub struct EditorTailscaleAuthorizationSession {
     save_preview: Option<EditorTailscaleSavePreview>,
     copy_save_preview: Option<EditorTailscaleCopySavePreview>,
     copy_creation_checkpoint: Option<EditorTailscaleCopyCreationCheckpoint>,
+    copy_file_receipt: Option<EditorTailscaleCopyFileReceipt>,
     publication: Option<crate::runtime::outbound::tailscale::publication::PreparedPublication>,
     file_receipt: Option<EditorTailscaleFileReceipt>,
     restore_receipt: Option<EditorTailscaleRestoreReceipt>,
@@ -402,6 +472,7 @@ impl EditorTailscaleAuthorizationSession {
             save_preview: None,
             copy_save_preview: None,
             copy_creation_checkpoint: None,
+            copy_file_receipt: None,
             publication: None,
             file_receipt: None,
             restore_receipt: None,
@@ -1620,6 +1691,70 @@ impl EditorTailscaleAuthorizationSession {
         Ok(())
     }
 
+    pub(super) fn checkpoint_copy_files(
+        &mut self,
+        publication_id: &str,
+        receipt: EditorTailscaleCopyFileReceipt,
+    ) -> Result<String> {
+        ensure!(
+            self.phase == Phase::Authorized,
+            "File publication has already begun"
+        );
+        let preview = self
+            .copy_save_preview
+            .as_ref()
+            .ok_or_else(|| anyhow!("Copy save preview is unavailable"))?;
+        ensure!(
+            preview.id == receipt.creations.preview.id
+                && Arc::ptr_eq(&preview.plan, &receipt.creations.preview.plan),
+            "Copy files belong to another preview"
+        );
+        let checkpoint = self
+            .copy_creation_checkpoint
+            .as_ref()
+            .ok_or_else(|| anyhow!("Copy creation checkpoint is not prepared"))?;
+        receipt
+            .creations
+            .files
+            .verify_checkpoint(&checkpoint.guards)?;
+        let plan = preview.plan.replacement_file_plan();
+        receipt.candidates.verify_staged(&plan)?;
+        receipt.restores.verify_staged(&plan)?;
+        let publication = self
+            .publication
+            .as_mut()
+            .ok_or_else(|| anyhow!("Identity publication is not prepared"))?;
+        ensure!(
+            publication.id()? == publication_id,
+            "Identity publication changed"
+        );
+        if let Some(current) = &self.copy_file_receipt {
+            ensure!(
+                current.id == receipt.id
+                    && Arc::ptr_eq(&current.candidates, &receipt.candidates)
+                    && Arc::ptr_eq(&current.restores, &receipt.restores),
+                "Copy file receipt is already bound"
+            );
+        } else {
+            self.copy_file_receipt = Some(receipt);
+        }
+        let receipt = self.copy_file_receipt.as_ref().expect("owned copy files");
+        let id = publication
+            .checkpoint_copy_files(
+                &preview.id,
+                &preview.plan,
+                &checkpoint.guards,
+                &receipt.candidates,
+                &receipt.restores,
+            )?
+            .to_owned();
+        receipt
+            .creations
+            .files
+            .verify_checkpoint(&checkpoint.guards)?;
+        Ok(id)
+    }
+
     pub(super) async fn prepare_copy_save_preview(
         &mut self,
         node: crate::runtime::named_tunnel_proxy_sources::BoundNamedTunnelProxyDraft,
@@ -1672,6 +1807,7 @@ impl EditorTailscaleAuthorizationSession {
         self.save_preview.take();
         self.copy_save_preview = Some(preview.clone());
         self.copy_creation_checkpoint.take();
+        self.copy_file_receipt.take();
         Ok(preview)
     }
 
@@ -1724,6 +1860,7 @@ impl EditorTailscaleAuthorizationSession {
         self.save_preview = Some(preview.clone());
         self.copy_save_preview.take();
         self.copy_creation_checkpoint.take();
+        self.copy_file_receipt.take();
         Ok(preview)
     }
 
@@ -1740,6 +1877,9 @@ impl EditorTailscaleAuthorizationSession {
             preview.verify_sources().await?;
             if let Some(checkpoint) = &self.copy_creation_checkpoint {
                 checkpoint.verify_staged().await?;
+            }
+            if let Some(receipt) = &self.copy_file_receipt {
+                receipt.verify_staged().await?;
             }
             return Ok(());
         }
@@ -1773,6 +1913,7 @@ impl EditorTailscaleAuthorizationSession {
             save_preview: None,
             copy_save_preview: None,
             copy_creation_checkpoint: None,
+            copy_file_receipt: None,
             publication: None,
             file_receipt: None,
             restore_receipt: None,
@@ -2101,6 +2242,7 @@ impl EditorTailscaleAuthorizationSession {
         self.save_preview.take();
         self.copy_save_preview.take();
         self.copy_creation_checkpoint.take();
+        self.copy_file_receipt.take();
         self.staged.take();
         self.draft.take();
         self.identity.take();
@@ -2133,6 +2275,7 @@ impl EditorTailscaleAuthorizationSession {
         self.save_preview.take();
         self.copy_save_preview.take();
         self.copy_creation_checkpoint.take();
+        self.copy_file_receipt.take();
         self.draft.take();
         self.identity.take();
         self.storage.cleanup()?;
@@ -2402,7 +2545,52 @@ mod publication_tests {
             .find(|document| document.original != document.source)
             .unwrap();
         let replacement = root_document.path.with_extension("replacement");
-        std::fs::write(&replacement, &root_document.source).unwrap();
+        let backup = root_document.path.with_extension("restore");
+        write_private(&replacement, &root_document.source);
+        write_private(&backup, &root_document.source);
+        let candidates = [crate::runtime::EditorTailscaleCandidateFile {
+            target: root_document.path.clone(),
+            path: replacement.clone(),
+        }];
+        let restores = [crate::runtime::EditorTailscaleCandidateFile {
+            target: root_document.path.clone(),
+            path: backup.clone(),
+        }];
+        assert!(preview.seal_files(&inputs, &[], &restores).await.is_err());
+        assert!(preview.seal_files(&inputs, &candidates, &[]).await.is_err());
+        assert!(
+            preview
+                .seal_files(&inputs, &candidates, &restores)
+                .await
+                .is_err()
+        );
+        std::fs::remove_file(&backup).unwrap();
+        write_private(&backup, &root_document.original);
+        let batch = preview
+            .seal_files(&inputs, &candidates, &restores)
+            .await
+            .unwrap();
+        batch.verify_staged().await.unwrap();
+        assert!(
+            session
+                .checkpoint_copy_files(&"2".repeat(32), batch.clone())
+                .unwrap_err()
+                .to_string()
+                .contains("Identity publication is not prepared")
+        );
+        assert!(session.copy_file_receipt.is_none());
+        let mut foreign = batch.clone();
+        foreign.creations.preview.id = "3".repeat(32);
+        assert!(
+            session
+                .checkpoint_copy_files(&"2".repeat(32), foreign)
+                .unwrap_err()
+                .to_string()
+                .contains("another preview")
+        );
+        assert!(session.copy_file_receipt.is_none());
+        assert!(batch.verify_published(false).await.is_err());
+        assert!(batch.verify_restored(false).await.is_err());
         std::fs::rename(&replacement, &root_document.path).unwrap();
         let observed = |path: &std::path::Path| PublishedProfileSource {
             path: path.into(),
@@ -2413,8 +2601,11 @@ mod publication_tests {
         };
         let published = [observed(&root_document.path)];
         assert!(receipt.verify_published(&published, false).await.is_err());
+        assert!(batch.verify_published(false).await.is_err());
         std::fs::rename(&staged, &document.path).unwrap();
         receipt.verify_published(&published, false).await.unwrap();
+        batch.verify_published(false).await.unwrap();
+        assert!(batch.verify_staged().await.is_err());
         assert!(checkpoint.verify_staged().await.is_err());
         assert!(receipt.verify_staged().await.is_err());
         assert!(receipt.verify_published(&[], false).await.is_err());
@@ -2422,6 +2613,7 @@ mod publication_tests {
         std::fs::rename(&document.path, &owned).unwrap();
         write_private(&document.path, &document.source);
         assert!(receipt.verify_published(&published, false).await.is_err());
+        assert!(batch.verify_published(false).await.is_err());
         std::fs::remove_file(&document.path).unwrap();
         std::fs::rename(&owned, &document.path).unwrap();
         receipt.verify_published(&published, false).await.unwrap();
@@ -2429,8 +2621,13 @@ mod publication_tests {
         std::fs::rename(&replacement, &root_document.path).unwrap();
         let restored = [observed(&root_document.path)];
         assert!(receipt.verify_restored(&restored, false).await.is_err());
+        assert!(batch.verify_restored(false).await.is_err());
         std::fs::remove_file(&document.path).unwrap();
         receipt.verify_restored(&restored, false).await.unwrap();
+        assert!(batch.verify_restored(false).await.is_err());
+        std::fs::rename(&backup, &root_document.path).unwrap();
+        batch.verify_restored(false).await.unwrap();
+        assert!(batch.verify_published(false).await.is_err());
         assert_eq!(std::fs::read_to_string(&owner).unwrap(), text);
         drop(original_handle);
         session.storage.cleanup().unwrap();

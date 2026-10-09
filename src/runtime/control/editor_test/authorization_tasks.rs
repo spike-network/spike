@@ -1840,6 +1840,26 @@ impl ControlPlane {
     }
 
     #[doc(hidden)]
+    pub async fn checkpoint_editor_tailscale_copy_publication_files(
+        self: &Arc<Self>,
+        owner: &str,
+        id: &str,
+        publication: &str,
+        receipt: super::EditorTailscaleCopyFileReceipt,
+    ) -> Result<EditorPreparedTailscalePublication> {
+        ensure!(publication.len() == 32, "File checkpoint ID is invalid");
+        let preview = receipt.preview_id().to_owned();
+        let publication = publication.to_owned();
+        let id = self
+            .editor_authorizations
+            .with_prepared_session(Arc::clone(self), owner, id, &preview, move |session| {
+                session.checkpoint_copy_files(&publication, receipt)
+            })
+            .await?;
+        Ok(EditorPreparedTailscalePublication { id })
+    }
+
+    #[doc(hidden)]
     pub async fn prepare_editor_tailscale_copy_save_preview(
         self: &Arc<Self>,
         owner: &str,

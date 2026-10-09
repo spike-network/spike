@@ -21,9 +21,10 @@ pub use editor_test::{
     EditorTailscaleAuthorizationStage, EditorTailscaleAuthorizationTask,
     EditorTailscaleAuthorizationTaskStatus, EditorTailscaleAuthorizationTaskView,
     EditorTailscaleCandidateFile, EditorTailscaleCopyCreationCheckpoint,
-    EditorTailscaleCopyCreationReceipt, EditorTailscaleCopySavePreview, EditorTailscaleFileReceipt,
-    EditorTailscaleJournalInspection, EditorTailscaleJournalState, EditorTailscaleRestoreReceipt,
-    EditorTailscaleSavePreview, EditorUdpProbeResult,
+    EditorTailscaleCopyCreationReceipt, EditorTailscaleCopyFileReceipt,
+    EditorTailscaleCopySavePreview, EditorTailscaleFileReceipt, EditorTailscaleJournalInspection,
+    EditorTailscaleJournalState, EditorTailscaleRestoreReceipt, EditorTailscaleSavePreview,
+    EditorUdpProbeResult,
 };
 mod encryption_benchmark;
 pub(crate) mod events;
