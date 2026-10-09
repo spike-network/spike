@@ -964,6 +964,52 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn managed_update_restores_root_when_cache_preparation_fails_and_can_retry() {
+        let fixture = Fixture::new();
+        let original = managed_text("DIRECT");
+        let updated = managed_text("REJECT");
+        std::fs::write(&fixture.active, &original).unwrap();
+        std::fs::write(&fixture.edited, &updated).unwrap();
+        seed_managed_cache(&fixture, &original);
+        let plane = fixture.plane_with_default_listener(false).await;
+        let _lock = plane.reload_lock.lock().await;
+        plane
+            .validate_profile_candidate_locked(&fixture.edited, None)
+            .await
+            .unwrap();
+
+        let obstacle = fixture.directories.cache_dir.join("remote-generations");
+        std::fs::write(&obstacle, b"mock cache obstacle").unwrap();
+        let error = plane
+            .apply_managed_profile_download_locked(&fixture.active, MANAGED_URL, &updated)
+            .await
+            .unwrap_err();
+        assert!(format!("{error:#}").contains("remote-generations"));
+        assert_eq!(std::fs::read(&obstacle).unwrap(), b"mock cache obstacle");
+        assert_eq!(std::fs::read_to_string(&fixture.active).unwrap(), original);
+        assert_eq!(managed_cache(&fixture).await, original.as_bytes());
+        assert_eq!(plane.current().revision, 7);
+        assert!(
+            !fixture
+                .directories
+                .cache_dir
+                .join("remote-cache.json")
+                .exists()
+        );
+
+        std::fs::remove_file(&obstacle).unwrap();
+        assert!(
+            plane
+                .apply_managed_profile_download_locked(&fixture.active, MANAGED_URL, &updated,)
+                .await
+                .unwrap()
+        );
+        assert_eq!(std::fs::read_to_string(&fixture.active).unwrap(), updated);
+        assert_eq!(managed_cache(&fixture).await, updated.as_bytes());
+        assert_eq!(plane.current().revision, 8);
+    }
+
+    #[tokio::test]
     async fn managed_refresh_uses_the_instance_cache() {
         let fixture = Fixture::new();
         std::fs::write(&fixture.active, managed_text("DIRECT")).unwrap();
