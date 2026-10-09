@@ -1,8 +1,8 @@
 //! Embedded spike-web SPA payloads supplied to the core control API.
 //!
 //! The application build script writes these payloads under Cargo's
-//! `OUT_DIR`. Responses carry `Content-Encoding: br` so the browser
-//! decompresses them; no runtime brotli dependency is needed.
+//! `OUT_DIR`. Brotli and identity payloads are negotiated per request;
+//! no runtime decompression dependency is needed.
 
 use spike_core::runtime::DashboardAssets;
 
@@ -13,7 +13,11 @@ pub(crate) const UI_CSS_BR: &[u8] =
     include_bytes!(concat!(env!("OUT_DIR"), "/ui/assets/ui.css.br"));
 
 pub(crate) fn assets() -> DashboardAssets {
-    DashboardAssets::new(INDEX_HTML_BR, UI_JS_BR, UI_CSS_BR)
+    DashboardAssets::new(INDEX_HTML_BR, UI_JS_BR, UI_CSS_BR).with_uncompressed(
+        include_bytes!(concat!(env!("OUT_DIR"), "/ui/index.html")),
+        include_bytes!(concat!(env!("OUT_DIR"), "/ui/assets/ui.js")),
+        include_bytes!(concat!(env!("OUT_DIR"), "/ui/assets/ui.css")),
+    )
 }
 
 #[cfg(test)]

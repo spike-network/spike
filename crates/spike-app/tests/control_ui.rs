@@ -1,6 +1,6 @@
 //! Embedded spike-web SPA contract (`http-api-web-dashboard`).
 //!
-//! When the dashboard is enabled, `GET /` serves the brotli-compressed SPA
+//! When the dashboard is enabled, `GET /` serves the negotiated SPA
 //! shell and `/assets/{name}` serves its build assets. The shell must be
 //! browsable without credentials (a browser navigation cannot carry an
 //! `Authorization` header; the secret is entered in the UI and stored in
@@ -117,6 +117,7 @@ impl RunningSpike {
 
     fn client(&self) -> reqwest::blocking::Client {
         reqwest::blocking::Client::builder()
+            .gzip(false)
             .timeout(Duration::from_secs(5))
             .no_proxy()
             .build()
@@ -177,6 +178,63 @@ fn decode_br(bytes: &[u8]) -> Vec<u8> {
     out
 }
 
+#[test]
+fn ui_encoding_negotiation_preserves_every_asset_for_plain_http_clients() {
+    let runtime = RunningSpike::start(true, true);
+    let client = runtime.client();
+    for path in ["/", "/assets/ui.js", "/assets/ui.css"] {
+        let url = format!("{}{path}", runtime.base_url);
+        let compressed = client
+            .get(&url)
+            .header("Accept-Encoding", "br")
+            .send()
+            .unwrap();
+        assert_eq!(compressed.status(), 200);
+        assert_eq!(compressed.headers()["Content-Encoding"], "br");
+        let expected = decode_br(&compressed.bytes().unwrap());
+        for (accept, brotli, acceptable) in [
+            (None, false, true),
+            (Some(""), false, true),
+            (Some("gzip, deflate"), false, true),
+            (Some("br;q=0"), false, true),
+            (Some("br;q=0, *;q=1"), false, true),
+            (Some("BR;Q=1"), true, true),
+            (Some("*;q=1"), true, true),
+            (Some("br;q=0.5, identity;q=0.2"), true, true),
+            (Some("br;q=invalid"), false, true),
+            (Some("*;q=0"), false, false),
+            (Some("br;q=0, identity;q=0"), false, false),
+        ] {
+            let mut request = client.get(&url);
+            if let Some(accept) = accept {
+                request = request.header("Accept-Encoding", accept);
+            }
+            let response = request.send().unwrap();
+            assert_eq!(response.headers()["Vary"], "Accept-Encoding");
+            if !acceptable {
+                assert_eq!(response.status(), 406, "{path}: {accept:?}");
+                continue;
+            }
+            assert_eq!(response.status(), 200, "{path}: {accept:?}");
+            assert_eq!(
+                response
+                    .headers()
+                    .get("Content-Encoding")
+                    .map(|value| value.to_str().unwrap()),
+                brotli.then_some("br"),
+                "{path}: {accept:?}"
+            );
+            let bytes = response.bytes().unwrap();
+            let actual = if brotli {
+                decode_br(&bytes)
+            } else {
+                bytes.to_vec()
+            };
+            assert_eq!(actual, expected, "{path}: {accept:?}");
+        }
+    }
+}
+
 /// Dashboard on + password set: the SPA shell and assets are browsable
 /// without credentials, but Control API calls still 401.
 #[test]
@@ -186,6 +244,7 @@ fn ui_shell_and_assets_are_public_but_api_stays_authed() {
     let index = runtime
         .client()
         .get(runtime.base_url.clone())
+        .header("accept-encoding", "br")
         .send()
         .unwrap();
     assert_eq!(index.status(), 200, "GET / must serve the SPA shell");
@@ -211,6 +270,7 @@ fn ui_shell_and_assets_are_public_but_api_stays_authed() {
     let js = runtime
         .client()
         .get(format!("{}/assets/ui.js", runtime.base_url))
+        .header("accept-encoding", "br")
         .send()
         .unwrap();
     assert_eq!(js.status(), 200, "build asset must be served");
@@ -233,6 +293,7 @@ fn ui_shell_and_assets_are_public_but_api_stays_authed() {
     let css = runtime
         .client()
         .get(format!("{}/assets/ui.css", runtime.base_url))
+        .header("accept-encoding", "br")
         .send()
         .unwrap();
     assert_eq!(css.status(), 200);
@@ -300,6 +361,7 @@ fn ui_serves_without_any_password() {
         .send()
         .unwrap();
     assert_eq!(index.status(), 200);
-    let html = String::from_utf8(decode_br(&index.bytes().unwrap())).unwrap();
+    assert_eq!(index.headers().get("content-encoding"), None);
+    let html = index.text().unwrap();
     assert!(html.contains("assets/ui.js"));
 }

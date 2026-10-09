@@ -101,6 +101,9 @@ fn main() {
     let up_to_date = out_dir.join("index.html.br").exists()
         && out_dir.join("assets/ui.js.br").exists()
         && out_dir.join("assets/ui.css.br").exists()
+        && out_dir.join("index.html").exists()
+        && out_dir.join("assets/ui.js").exists()
+        && out_dir.join("assets/ui.css").exists()
         && std::fs::read_to_string(&manifest).ok().as_deref() == Some(fingerprint.as_str());
     if up_to_date {
         return;
@@ -120,6 +123,7 @@ fn main() {
         let data = std::fs::read(dist.join(src))
             .unwrap_or_else(|e| panic!("missing ui build output {src}: {e}"));
         let compressed = compress_brotli(&data);
+        std::fs::write(out_dir.join(src), &data).unwrap_or_else(|e| panic!("write {src}: {e}"));
         std::fs::write(out_dir.join(dst), compressed)
             .unwrap_or_else(|e| panic!("write {dst}: {e}"));
     }

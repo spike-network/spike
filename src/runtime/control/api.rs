@@ -874,9 +874,9 @@ fn parse_retest_active(value: &Value) -> Result<bool, &'static str> {
     }
 }
 
-async fn control_root(State(state): State<ControlApiState>) -> Response {
+async fn control_root(State(state): State<ControlApiState>, headers: HeaderMap) -> Response {
     match state.dashboard_assets {
-        Some(assets) => assets.serve_index(),
+        Some(assets) => assets.serve_index(&headers),
         None => control_status(State(state)).await,
     }
 }
@@ -885,10 +885,11 @@ async fn control_root(State(state): State<ControlApiState>) -> Response {
 async fn control_ui_asset(
     AxumPath(name): AxumPath<String>,
     State(state): State<ControlApiState>,
+    headers: HeaderMap,
 ) -> Response {
     match state
         .dashboard_assets
-        .and_then(|assets| assets.serve_asset(&name))
+        .and_then(|assets| assets.serve_asset(&name, &headers))
     {
         Some(response) => response,
         None => control_not_found().await,
