@@ -60,6 +60,20 @@ pub struct EditorTailscaleCopyCreationReceipt {
 }
 
 impl EditorTailscaleCopyCreationReceipt {
+    /// Sync candidates and parent entries before preparing journal material.
+    /// This does not write a journal or grant permission to publish.
+    pub async fn prepare_checkpoint(&self) -> Result<EditorTailscaleCopyCreationCheckpoint> {
+        self.verify_staged().await?;
+        let guards = self.files.checkpoint_guards()?;
+        self.verify_staged().await?;
+        self.files.verify_checkpoint(&guards)?;
+        Ok(EditorTailscaleCopyCreationCheckpoint {
+            id: format!("{:032x}", rand::random::<u128>()),
+            receipt: self.clone(),
+            guards: Arc::new(guards),
+        })
+    }
+
     pub async fn verify_staged(&self) -> Result<()> {
         self.files.verify_staged()?;
         self.preview.verify_sources().await?;
@@ -103,6 +117,23 @@ impl EditorTailscaleCopyCreationReceipt {
             )
             .await?;
         self.files.verify_removed()
+    }
+}
+
+/// Synchronized creation metadata for a future journal, not a durable decision.
+#[doc(hidden)]
+#[derive(Clone)]
+pub struct EditorTailscaleCopyCreationCheckpoint {
+    pub id: String,
+    receipt: EditorTailscaleCopyCreationReceipt,
+    guards: Arc<Vec<crate::runtime::outbound::tailscale::publication::SealedCreationGuard>>,
+}
+
+impl EditorTailscaleCopyCreationCheckpoint {
+    pub async fn verify_staged(&self) -> Result<()> {
+        self.receipt.files.verify_checkpoint(&self.guards)?;
+        self.receipt.verify_staged().await?;
+        self.receipt.files.verify_checkpoint(&self.guards)
     }
 }
 
@@ -2231,6 +2262,21 @@ mod publication_tests {
         assert!(preview.seal_creation_files(&duplicates).await.is_err());
         let receipt = preview.seal_creation_files(&inputs).await.unwrap();
         receipt.verify_staged().await.unwrap();
+        let checkpoint = receipt.prepare_checkpoint().await.unwrap();
+        checkpoint.verify_staged().await.unwrap();
+        let serialized = serde_json::to_value(checkpoint.guards.as_ref()).unwrap();
+        let guard = &serialized.as_array().unwrap()[0];
+        assert!(guard.get("original_mode").is_none());
+        assert!(guard.get("original_identity").is_none());
+        assert!(guard.get("source").is_none());
+        assert!(!serialized.to_string().contains("control-url"));
+        let retained = staged.with_extension("retained");
+        std::fs::rename(&staged, &retained).unwrap();
+        write_private(&staged, &document.source);
+        assert!(checkpoint.verify_staged().await.is_err());
+        std::fs::remove_file(&staged).unwrap();
+        std::fs::rename(&retained, &staged).unwrap();
+        checkpoint.verify_staged().await.unwrap();
         let original_handle = std::fs::File::open(&owner).unwrap();
         let root_document = preview
             .plan()
@@ -2254,6 +2300,7 @@ mod publication_tests {
         assert!(receipt.verify_published(&published, false).await.is_err());
         std::fs::rename(&staged, &document.path).unwrap();
         receipt.verify_published(&published, false).await.unwrap();
+        assert!(checkpoint.verify_staged().await.is_err());
         assert!(receipt.verify_staged().await.is_err());
         assert!(receipt.verify_published(&[], false).await.is_err());
         let owned = document.path.with_extension("owned");

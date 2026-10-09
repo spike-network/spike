@@ -73,6 +73,28 @@ impl SealedCreations {
         Ok(())
     }
 
+    pub(crate) fn checkpoint_guards(&self) -> Result<Vec<super::SealedCreationGuard>> {
+        self.verify_staged()?;
+        let guards = self
+            .files
+            .iter()
+            .map(Candidate::creation_checkpoint)
+            .collect::<Result<Vec<_>>>()?;
+        self.verify_staged()?;
+        Ok(guards)
+    }
+
+    pub(crate) fn verify_checkpoint(&self, guards: &[super::SealedCreationGuard]) -> Result<()> {
+        ensure!(
+            guards.len() == self.files.len(),
+            "Creation checkpoint file set changed"
+        );
+        for (file, guard) in self.files.iter().zip(guards) {
+            file.verify_creation_checkpoint(guard)?;
+        }
+        Ok(())
+    }
+
     pub(crate) fn published_sources(&self) -> Result<Vec<PublishedProfileSource>> {
         self.files
             .iter()

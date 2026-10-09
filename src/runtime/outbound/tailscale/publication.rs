@@ -171,6 +171,20 @@ pub(super) struct SealedFileGuard {
     sha256: String,
 }
 
+#[derive(Serialize, serde::Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct SealedCreationGuard {
+    target: PathBuf,
+    path: PathBuf,
+    directory_inode: [u64; 2],
+    directory_mode: u32,
+    inode: [u64; 2],
+    length: u64,
+    modified: std::time::SystemTime,
+    mode: u32,
+    sha256: String,
+}
+
 #[derive(Serialize, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 struct FileCheckpoint {

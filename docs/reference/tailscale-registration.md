@@ -1358,6 +1358,16 @@ restored. These methods do not write/delete files, authorize identity publicatio
 create a durable journal or activate a runtime; physical diagnosis can outlive
 the authorization owner. The creation receipt has no Debug/Serialize view.
 
+Creation receipts can prepare synchronized checkpoint material. Candidate files
+and their parent directory entries are synced and revalidated, with original
+source checks before and after preparation. The retained creation guard records
+only paths, inode/directory identity, private mode, length, modification time and
+digest; it has no original-file identity or permission fields and no source text.
+The opaque checkpoint can revalidate its original pinned candidates without
+resyncing. It is not yet written into an owner-bound durable graph journal and
+does not survive host restart or authorize publication. Version-1 replacement
+journal and checkpoint formats remain unchanged.
+
 An isolated WireGuard configuration regression covers copied conditional sources
 and nested module fields, with and without a Keystore draft. It compiles a private
 target, preserves original fields and active revision, rejects occupied virtual

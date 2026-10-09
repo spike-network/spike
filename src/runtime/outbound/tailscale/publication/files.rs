@@ -88,6 +88,53 @@ fn file_options() -> cap_std::fs::OpenOptions {
 }
 
 impl Candidate {
+    fn sync(&self) -> Result<()> {
+        self.file
+            .sync_all()
+            .map_err(|_| anyhow!("Sync sealed file failed"))?;
+        self.directory.verify()?;
+        self.directory
+            .dir
+            .try_clone()?
+            .into_std_file()
+            .sync_all()
+            .map_err(|_| anyhow!("Sync candidate directory failed"))?;
+        self.directory.verify()
+    }
+
+    pub(super) fn creation_checkpoint(&self) -> Result<super::SealedCreationGuard> {
+        self.verify_creation_staged()?;
+        self.sync()?;
+        self.verify_creation_staged()?;
+        Ok(self.creation_guard())
+    }
+
+    fn creation_guard(&self) -> super::SealedCreationGuard {
+        super::SealedCreationGuard {
+            target: self.target.clone(),
+            path: self.directory.path.join(&self.name),
+            directory_inode: self.directory.inode,
+            directory_mode: self.directory.mode,
+            inode: self.inode,
+            length: self.length,
+            modified: self.modified.into_std(),
+            mode: self.mode,
+            sha256: hex::encode(self.digest),
+        }
+    }
+
+    pub(super) fn verify_creation_checkpoint(
+        &self,
+        expected: &super::SealedCreationGuard,
+    ) -> Result<()> {
+        self.verify_creation_staged()?;
+        ensure!(
+            self.creation_guard() == *expected,
+            "Creation checkpoint changed"
+        );
+        Ok(())
+    }
+
     pub(super) fn seal_creation(target: &Path, path: &Path, source: &str) -> Result<Self> {
         ensure!(
             path.is_absolute() && path.parent() == target.parent() && path != target,
@@ -379,16 +426,7 @@ impl SealedFiles {
 
     fn sync_files(&self) -> Result<()> {
         for file in &self.files {
-            file.file
-                .sync_all()
-                .map_err(|_| anyhow!("Sync sealed file failed"))?;
-            file.directory.verify()?;
-            file.directory
-                .dir
-                .try_clone()?
-                .into_std_file()
-                .sync_all()
-                .map_err(|_| anyhow!("Sync sealed file directory failed"))?;
+            file.sync()?;
         }
         Ok(())
     }
