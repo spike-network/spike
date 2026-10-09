@@ -1064,6 +1064,147 @@ mod tests {
         use crate::runtime::inbound::{ConnectionActivity, InboundCtx};
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
+        async fn exchange_h2(snapshot: &RuntimeSnapshot, host: &str, ca: &[u8], body: &[u8]) {
+            use base64::Engine as _;
+
+            let capture = Arc::new(crate::runtime::http_capture::HttpCaptureStore::new(
+                snapshot
+                    .profile_path
+                    .parent()
+                    .unwrap()
+                    .join(format!("capture-h2-{:032x}", rand::random::<u128>())),
+            ));
+            capture
+                .configure(crate::runtime::ControlHttpCaptureSettings {
+                    enabled: true,
+                    capture_bodies: true,
+                    ..Default::default()
+                })
+                .await
+                .unwrap();
+            let ctx = InboundCtx {
+                router: Arc::clone(&snapshot.router),
+                general: Arc::clone(&snapshot.general),
+                dns: Arc::clone(&snapshot.dns),
+                geoip: Arc::clone(&snapshot.geoip),
+                proxy_auth: None,
+                in_port: 18080,
+                activity: ConnectionActivity::channel().0,
+                udp_session_idle_timeout: std::time::Duration::from_secs(60),
+                http_inspect: Arc::clone(&snapshot.http_inspect),
+                http_capture: Arc::clone(&capture),
+                process: Default::default(),
+            };
+            let mut roots = rustls::RootCertStore::empty();
+            roots
+                .add(rustls_pki_types::CertificateDer::from(ca.to_vec()))
+                .unwrap();
+            let mut config = rustls::ClientConfig::builder_with_provider(Arc::new(
+                rustls::crypto::ring::default_provider(),
+            ))
+            .with_protocol_versions(&[&rustls::version::TLS13, &rustls::version::TLS12])
+            .unwrap()
+            .with_root_certificates(roots)
+            .with_no_client_auth();
+            config.alpn_protocols = vec![b"h2".to_vec()];
+            let connector = tokio_rustls::TlsConnector::from(Arc::new(config));
+            let (client, server) = tokio::io::duplex(16 * 1024);
+            let (server_finished, server_retired) = tokio::sync::oneshot::channel();
+            let client_exchange = async {
+                let mut tls = connector
+                    .connect(
+                        rustls_pki_types::ServerName::try_from(host.to_string()).unwrap(),
+                        client,
+                    )
+                    .await
+                    .unwrap();
+                assert_eq!(tls.get_ref().1.alpn_protocol(), Some(b"h2".as_slice()));
+                let (mut sender, connection) = h2::client::handshake(&mut tls).await.unwrap();
+                let requests = async {
+                    for method in ["GET", "HEAD"] {
+                        sender = sender.ready().await.unwrap();
+                        let request = http::Request::builder()
+                            .method(method)
+                            .uri(format!("https://{host}/test"))
+                            .body(())
+                            .unwrap();
+                        let (response, _) = sender.send_request(request, true).unwrap();
+                        let response = response.await.unwrap();
+                        assert_eq!(response.status(), 201);
+                        assert_eq!(response.headers()["content-length"], body.len().to_string());
+                        let mut response_body = response.into_body();
+                        let mut received = Vec::new();
+                        while let Some(chunk) = response_body.data().await {
+                            let chunk = chunk.unwrap();
+                            received.extend_from_slice(&chunk);
+                            response_body
+                                .flow_control()
+                                .release_capacity(chunk.len())
+                                .unwrap();
+                        }
+                        let expected = if method == "HEAD" { &[][..] } else { body };
+                        assert_eq!(received, expected);
+                    }
+                    drop(sender);
+                };
+                let (driver_result, ()) = tokio::join!(connection, requests);
+                driver_result.unwrap();
+                tls.shutdown().await.unwrap();
+                server_retired.await.unwrap();
+            };
+            let (server_result, ()) =
+                tokio::time::timeout(std::time::Duration::from_secs(5), async {
+                    tokio::join!(
+                        async {
+                            let result = crate::runtime::inbound::run_inspect_session(
+                                &ctx,
+                                &snapshot.engine,
+                                server,
+                                &[],
+                                "127.0.0.1:18081".parse().unwrap(),
+                                InspectAction::MitmTls { host: host.into() },
+                                443,
+                            )
+                            .await;
+                            let _ = server_finished.send(());
+                            result
+                        },
+                        client_exchange,
+                    )
+                })
+                .await
+                .expect("HTTP/2 MITM exchange exceeded the test deadline");
+            server_result.unwrap();
+            let records = capture.records().await;
+            assert_eq!(records.records.len(), 2);
+            for method in ["GET", "HEAD"] {
+                assert!(records.records.iter().any(|record| record.method == method));
+            }
+            for record in records.records {
+                let record = capture.record(record.id).await.unwrap();
+                let expected = if record.method == "HEAD" {
+                    &[][..]
+                } else {
+                    body
+                };
+                assert!(record.error.is_none());
+                assert_eq!(record.status_code, Some(201));
+                assert_eq!(record.url, format!("https://{host}/test"));
+                assert_eq!(record.response_body_bytes, expected.len() as u64);
+                assert!(!record.response_body_truncated);
+                assert_eq!(
+                    base64::engine::general_purpose::STANDARD
+                        .decode(record.response_body_base64.unwrap_or_default())
+                        .unwrap(),
+                    expected
+                );
+                assert!(record.response_headers.iter().any(|header| {
+                    header.name.eq_ignore_ascii_case("content-length")
+                        && header.value == body.len().to_string()
+                }));
+            }
+        }
+
         async fn exchange(
             snapshot: &RuntimeSnapshot,
             host: &str,
@@ -1271,6 +1412,29 @@ mod tests {
         assert!(format!("{error:#}").contains("CA PKCS#12 data or passphrase is invalid"));
         exchange(&active, "old.example.test", &old_ca, b"old", true).await;
         exchange(&candidate, "draft.example.test", &draft_ca, b"draft", true).await;
+        namespace.profile = crate::profile::parse_file_with_local_sources(
+            &path,
+            &ParseOptions::default(),
+            std::collections::HashMap::from([(
+                path.canonicalize().unwrap(),
+                draft.replace("h2=false", "h2=true"),
+            )]),
+        )
+        .unwrap();
+        let (h2_candidate, _) = load_editor_snapshot_with_draft(
+            &path,
+            3,
+            &stores,
+            lease.directories(),
+            editor_options(&source, &security, &metrics),
+            &definition,
+            &physical,
+            &namespace,
+        )
+        .await
+        .unwrap();
+        exchange_h2(&h2_candidate, "draft.example.test", &draft_ca, b"draft").await;
+        drop(h2_candidate);
         assert_eq!(std::fs::read_to_string(&path).unwrap(), original);
         assert_eq!(
             tree_bytes(source.cache_dir.parent().unwrap()),
