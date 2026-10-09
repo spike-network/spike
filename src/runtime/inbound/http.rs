@@ -2674,17 +2674,18 @@ where
         }
         ctx.http_capture.complete(id, mapped.status, fields).await;
         let budget = ctx.http_capture.body_budget().await;
-        let stored = mapped.body.len().min(budget);
+        let response_body = mapped.body_for_method(method);
+        let stored = response_body.len().min(budget);
         ctx.http_capture
             .record_response_body(
                 id,
-                &mapped.body[..stored],
-                mapped.body.len() as u64,
-                stored < mapped.body.len(),
+                &response_body[..stored],
+                response_body.len() as u64,
+                stored < response_body.len(),
             )
             .await;
     }
-    client.write_all(&mapped.bytes()).await?;
+    client.write_all(&mapped.bytes(method)).await?;
     Ok(true)
 }
 
@@ -3391,19 +3392,20 @@ async fn handle_h2_stream(
                 .complete(id, mapped.status, response_headers)
                 .await;
             let budget = ctx.http_capture.body_budget().await;
-            let stored = mapped.body.len().min(budget);
+            let response_body = mapped.body_for_method(&method);
+            let stored = response_body.len().min(budget);
             ctx.http_capture
                 .record_response_body(
                     id,
-                    &mapped.body[..stored],
-                    mapped.body.len() as u64,
-                    stored < mapped.body.len(),
+                    &response_body[..stored],
+                    response_body.len() as u64,
+                    stored < response_body.len(),
                 )
                 .await;
         } else if request_body.is_none() {
             discard_h2_body(&mut recv_body).await?;
         }
-        send_h2_mapped(&mut respond, &mapped).await?;
+        send_h2_mapped(&mut respond, &mapped, &method).await?;
         return Ok(());
     }
     if let Some(body) = request_body.as_ref() {
@@ -3844,8 +3846,9 @@ async fn send_h2_early(
 async fn send_h2_mapped(
     respond: &mut h2::server::SendResponse<bytes::Bytes>,
     mapped: &crate::runtime::http_inspect::map_local::MappedResponse,
+    method: &str,
 ) -> Result<()> {
-    let fields = mapped
+    let mut fields = mapped
         .headers
         .iter()
         .map(|(name, value)| HeaderField {
@@ -3853,7 +3856,22 @@ async fn send_h2_mapped(
             value: value.clone(),
         })
         .collect::<Vec<_>>();
-    send_h2_response(respond, mapped.status, &fields, mapped.body.clone()).await
+    if !fields
+        .iter()
+        .any(|field| field.name.eq_ignore_ascii_case("content-length"))
+    {
+        fields.push(HeaderField {
+            name: "content-length".into(),
+            value: mapped.body.len().to_string(),
+        });
+    }
+    send_h2_response(
+        respond,
+        mapped.status,
+        &fields,
+        mapped.body_for_method(method).to_vec(),
+    )
+    .await
 }
 
 async fn send_h2_response(

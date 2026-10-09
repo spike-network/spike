@@ -3,6 +3,65 @@ use crate::runtime::inbound::{ActivityStream, ConnectionActivity};
 use std::sync::atomic::{AtomicBool, Ordering};
 
 #[tokio::test]
+async fn mapped_h2_head_preserves_representation_length_without_body() {
+    for method in ["GET", "HEAD"] {
+        let (client_io, server_io) = tokio::io::duplex(16 * 1024);
+        let server = tokio::spawn(async move {
+            let mut connection = h2::server::Builder::new()
+                .handshake::<_, Bytes>(server_io)
+                .await
+                .unwrap();
+            serve_mitm_h2_streams(&mut connection, move |request, mut respond| async move {
+                let mapped = crate::runtime::http_inspect::map_local::MappedResponse {
+                    status: 203,
+                    headers: vec![("content-type".into(), "text/plain".into())],
+                    body: b"mock-body".to_vec(),
+                };
+                send_h2_mapped(&mut respond, &mapped, request.method().as_str())
+                    .await
+                    .unwrap();
+            })
+            .await
+            .unwrap();
+        });
+        let (mut sender, connection) = h2::client::handshake(client_io).await.unwrap();
+        let driver = tokio::spawn(async move {
+            let _ = connection.await;
+        });
+        let request = http::Request::builder()
+            .method(method)
+            .uri("https://mock.example.test/mapped")
+            .body(())
+            .unwrap();
+        let (response, _) = sender.send_request(request, true).unwrap();
+        let response = tokio::time::timeout(std::time::Duration::from_secs(5), response)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(response.status(), 203);
+        assert_eq!(response.headers()["content-length"], "9");
+        let mut body = response.into_body();
+        let mut received = Vec::new();
+        while let Some(chunk) = body.data().await {
+            let chunk = chunk.unwrap();
+            received.extend_from_slice(&chunk);
+            body.flow_control().release_capacity(chunk.len()).unwrap();
+        }
+        assert_eq!(
+            received,
+            if method == "HEAD" {
+                &b""[..]
+            } else {
+                &b"mock-body"[..]
+            }
+        );
+        drop(sender);
+        driver.abort();
+        server.await.unwrap();
+    }
+}
+
+#[tokio::test]
 async fn mitm_h2_streams_are_processed_concurrently() {
     let (client_io, server_io) = tokio::io::duplex(256 * 1024);
     let release = Arc::new(tokio::sync::Notify::new());

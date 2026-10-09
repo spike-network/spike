@@ -1099,7 +1099,7 @@ mod tests {
                 .unwrap()
                 .unwrap();
             assert_eq!(mapped.body, body);
-            let expected = mapped.bytes();
+            let expected = mapped.bytes("GET");
             let mut roots = rustls::RootCertStore::empty();
             roots
                 .add(rustls_pki_types::CertificateDer::from(ca.to_vec()))

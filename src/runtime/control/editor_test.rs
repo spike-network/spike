@@ -8987,7 +8987,7 @@ mod tests {
         use base64::Engine as _;
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
-        async fn exchange(snapshot: &RuntimeSnapshot, redirect: bool, version: &str) {
+        async fn exchange(snapshot: &RuntimeSnapshot, redirect: bool, version: &str, method: &str) {
             let capture = Arc::new(crate::runtime::http_capture::HttpCaptureStore::new(
                 snapshot
                     .profile_path
@@ -9019,7 +9019,7 @@ mod tests {
             let (mut client, server) = tokio::io::duplex(16 * 1024);
             let path = if redirect { "redirect" } else { "old" };
             let request = format!(
-                "POST http://probe.example.test/{path} HTTP/1.1\r\nHost: probe.example.test\r\nX-Mock: original\r\nContent-Length: 8\r\nConnection: close\r\n\r\noriginal"
+                "{method} http://probe.example.test/{path} HTTP/1.1\r\nHost: probe.example.test\r\nX-Mock: original\r\nContent-Length: 8\r\nConnection: close\r\n\r\noriginal"
             );
             let (server_result, response) =
                 tokio::time::timeout(std::time::Duration::from_secs(5), async {
@@ -9062,7 +9062,9 @@ mod tests {
                 assert_eq!(record.status_code, Some(307));
             } else {
                 assert!(response.starts_with("HTTP/1.1 203 "));
-                assert!(response.ends_with(&format!("\r\n\r\n{version}")));
+                let expected_body = if method == "HEAD" { "" } else { version };
+                assert!(response.ends_with(&format!("\r\n\r\n{expected_body}")));
+                assert!(response.contains(&format!("Content-Length: {}\r\n", version.len())));
                 assert_eq!(record.url, format!("http://probe.example.test/{version}"));
                 assert_eq!(record.status_code, Some(203));
                 let base64 = base64::engine::general_purpose::STANDARD;
@@ -9071,10 +9073,13 @@ mod tests {
                     version.as_bytes()
                 );
                 assert_eq!(
-                    base64.decode(record.response_body_base64.unwrap()).unwrap(),
-                    version.as_bytes()
+                    base64
+                        .decode(record.response_body_base64.unwrap_or_default())
+                        .unwrap(),
+                    expected_body.as_bytes()
                 );
                 assert_eq!(record.request_body_bytes, version.len() as u64);
+                assert_eq!(record.response_body_bytes, expected_body.len() as u64);
                 assert!(!record.request_body_truncated);
                 assert!(!record.response_body_truncated);
             }
@@ -9098,7 +9103,9 @@ mod tests {
             let plane = fixture.plane_with_default_listener(false).await;
             let old = plane.current();
             for redirect in [false, true] {
-                exchange(&old, redirect, "first").await;
+                for method in ["POST", "HEAD"] {
+                    exchange(&old, redirect, "first", method).await;
+                }
             }
             let path = if included { &child } else { &fixture.active };
             let updated = std::fs::read_to_string(path)
@@ -9109,8 +9116,10 @@ mod tests {
             let saved = plane.current();
             assert_eq!(saved.revision, old.revision + 1);
             for redirect in [false, true] {
-                exchange(&saved, redirect, "second").await;
-                exchange(&old, redirect, "first").await;
+                for method in ["POST", "HEAD"] {
+                    exchange(&saved, redirect, "second", method).await;
+                    exchange(&old, redirect, "first", method).await;
+                }
             }
             if included {
                 assert_eq!(std::fs::read_to_string(&fixture.active).unwrap(), source);

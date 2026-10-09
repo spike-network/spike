@@ -51,7 +51,15 @@ pub(crate) struct MappedResponse {
 }
 
 impl MappedResponse {
-    pub(crate) fn bytes(&self) -> Vec<u8> {
+    pub(crate) fn body_for_method(&self, method: &str) -> &[u8] {
+        if method.eq_ignore_ascii_case("HEAD") {
+            &[]
+        } else {
+            &self.body
+        }
+    }
+
+    pub(crate) fn bytes(&self, method: &str) -> Vec<u8> {
         let reason = if self.status == 200 { "OK" } else { "Mapped" };
         let mut out = format!("HTTP/1.1 {} {reason}\r\n", self.status);
         for (name, value) in &self.headers {
@@ -65,7 +73,7 @@ impl MappedResponse {
             self.body.len()
         ));
         let mut bytes = out.into_bytes();
-        bytes.extend_from_slice(&self.body);
+        bytes.extend_from_slice(self.body_for_method(method));
         bytes
     }
 }
@@ -745,6 +753,23 @@ mod tests {
         assert!(!fixture.0.join("cache").exists());
     }
 
+    #[test]
+    fn mapped_head_preserves_representation_length_without_body() {
+        let mapped = MappedResponse {
+            status: 200,
+            headers: vec![("Content-Type".into(), "text/plain".into())],
+            body: b"mock-body".to_vec(),
+        };
+        let get = mapped.bytes("GET");
+        for method in ["HEAD", "head"] {
+            let head = mapped.bytes(method);
+            assert!(head.ends_with(b"\r\n\r\n"));
+            assert!(String::from_utf8_lossy(&head).contains("Content-Length: 9\r\n"));
+            assert_eq!(&get[..head.len()], head);
+            assert_eq!(&get[head.len()..], b"mock-body");
+        }
+    }
+
     #[tokio::test]
     async fn text_rule_renders_status_and_default_type() {
         let rules =
@@ -762,7 +787,7 @@ mod tests {
             .unwrap();
         assert_eq!(mapped.status, 500);
         assert_eq!(mapped.body, b"{}");
-        let response = String::from_utf8(mapped.bytes()).unwrap();
+        let response = String::from_utf8(mapped.bytes("GET")).unwrap();
         assert!(response.starts_with("HTTP/1.1 500 "));
         assert!(response.contains("Content-Type: text/plain"));
     }
