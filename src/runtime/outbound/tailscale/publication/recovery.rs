@@ -252,10 +252,6 @@ fn decode(bytes: &[u8], id: &str) -> Result<DecodedJournal> {
                     "Registration state does not match authorized identity"
                 );
                 let remaining = &remaining[registrations.byte_offset()..];
-                ensure!(
-                    record.version == 1 || remaining.iter().all(u8::is_ascii_whitespace),
-                    "Copy runtime commit transitions are not supported yet"
-                );
                 if !remaining.iter().all(u8::is_ascii_whitespace) {
                     let mut commits = serde_json::Deserializer::from_slice(remaining)
                         .into_iter::<RuntimeCommitRecord>();
@@ -264,6 +260,10 @@ fn decode(bytes: &[u8], id: &str) -> Result<DecodedJournal> {
                         .ok_or_else(|| anyhow!("Runtime commit missing"))??;
                     validate_runtime_commit(&record, &registration, &commit)?;
                     let remaining = &remaining[commits.byte_offset()..];
+                    ensure!(
+                        record.version == 1 || remaining.iter().all(u8::is_ascii_whitespace),
+                        "Copy selection exchange transitions are not supported yet"
+                    );
                     if !remaining.iter().all(u8::is_ascii_whitespace) {
                         let mut exchanges = serde_json::Deserializer::from_slice(remaining)
                             .into_iter::<SelectionExchangeRecord>();
@@ -1396,12 +1396,76 @@ mod tests {
         let mut unsupported = registered_bytes.clone();
         unsupported.extend_from_slice(b"\n{}");
         assert!(decode(&unsupported, registered_journal.id().unwrap()).is_err());
-        drop(registered_journal);
-        assert_eq!(state(&fixture), RegistrationUnconfirmed);
+        let candidate_digest = hex::encode(Sha256::digest(
+            serde_json::to_vec(save.candidate_profile()).unwrap(),
+        ));
+        std::fs::rename(&document.path, &candidate).unwrap();
+        assert!(
+            registered_journal
+                .prepare_copy_runtime_commit(
+                    &registration,
+                    &save,
+                    &files,
+                    &replacements,
+                    1,
+                    &candidate_digest,
+                )
+                .is_err()
+        );
         assert_eq!(std::fs::read(&registered_path).unwrap(), registered_bytes);
+        std::fs::rename(&candidate, &document.path).unwrap();
+        let intent = registered_journal
+            .prepare_copy_runtime_commit(
+                &registration,
+                &save,
+                &files,
+                &replacements,
+                1,
+                &candidate_digest,
+            )
+            .unwrap();
+        assert_eq!(
+            registered_journal
+                .prepare_copy_runtime_commit(
+                    &registration,
+                    &save,
+                    &files,
+                    &replacements,
+                    1,
+                    &candidate_digest,
+                )
+                .unwrap(),
+            intent
+        );
+        assert!(
+            registered_journal
+                .prepare_copy_runtime_commit(
+                    &registration,
+                    &save,
+                    &files,
+                    &replacements,
+                    2,
+                    &candidate_digest,
+                )
+                .is_err()
+        );
+        let committed_bytes = std::fs::read(&registered_path).unwrap();
+        let committed_records = serde_json::Deserializer::from_slice(&committed_bytes)
+            .into_iter::<serde_json::Value>()
+            .collect::<Result<Vec<_>, _>>()
+            .unwrap();
+        assert_eq!(committed_records.len(), 5);
+        assert_eq!(committed_records[4]["phase"], "runtime_commit_prepared");
+        assert_eq!(committed_records[4]["intent"], intent);
+        let mut unsupported = committed_bytes.clone();
+        unsupported.extend_from_slice(b"\n{}");
+        assert!(decode(&unsupported, registered_journal.id().unwrap()).is_err());
+        drop(registered_journal);
+        assert_eq!(state(&fixture), RuntimeCommitUnconfirmed);
+        assert_eq!(std::fs::read(&registered_path).unwrap(), committed_bytes);
         std::fs::rename(&held_original, &owner).unwrap();
         std::fs::rename(&document.path, &candidate).unwrap();
-        assert_eq!(state(&fixture), RegistrationUnconfirmed);
+        assert_eq!(state(&fixture), RuntimeCommitUnconfirmed);
         std::fs::remove_file(&candidate).unwrap();
         assert_eq!(state(&fixture), SourceChanged);
         std::fs::remove_file(registered_path).unwrap();

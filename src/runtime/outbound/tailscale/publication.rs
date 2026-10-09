@@ -789,6 +789,49 @@ impl PreparedPublication {
         runtime_revision: u64,
         candidate_profile_sha256: &str,
     ) -> Result<String> {
+        let digest = hex::encode(Sha256::digest(serde_json::to_vec(plan)?));
+        self.prepare_runtime_commit_for_plan(
+            registration,
+            (1, &digest),
+            plan,
+            candidates,
+            runtime_revision,
+            candidate_profile_sha256,
+        )
+    }
+
+    pub(crate) fn prepare_copy_runtime_commit(
+        &mut self,
+        registration: &registration::Registration,
+        plan: &crate::runtime::profile_unlink_transaction::PreparedNamedTunnelCopySave,
+        creations: &creations::SealedCreations,
+        candidates: &files::SealedFiles,
+        runtime_revision: u64,
+        candidate_profile_sha256: &str,
+    ) -> Result<String> {
+        creations.published_sources()?;
+        let binding = plan.journal_binding()?;
+        let intent = self.prepare_runtime_commit_for_plan(
+            registration,
+            (2, &binding.plan_sha256),
+            &plan.replacement_file_plan(),
+            candidates,
+            runtime_revision,
+            candidate_profile_sha256,
+        )?;
+        creations.published_sources()?;
+        Ok(intent)
+    }
+
+    fn prepare_runtime_commit_for_plan(
+        &mut self,
+        registration: &registration::Registration,
+        binding: (u32, &str),
+        plan: &impl files::FilePlan,
+        candidates: &files::SealedFiles,
+        runtime_revision: u64,
+        candidate_profile_sha256: &str,
+    ) -> Result<String> {
         self.file_publication_token()?;
         candidates.published_sources(plan)?;
         registration.verify()?;
@@ -803,7 +846,7 @@ impl PreparedPublication {
         )?;
         registration.verify_checkpoint(&checkpoint.registration)?;
         ensure!(
-            prepared.plan_sha256 == hex::encode(Sha256::digest(serde_json::to_vec(plan)?)),
+            prepared.version == binding.0 && prepared.plan_sha256 == binding.1,
             "Runtime commit plan changed"
         );
         let intent = if let Some(bytes) = &self.runtime_commit {

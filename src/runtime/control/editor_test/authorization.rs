@@ -1245,11 +1245,17 @@ impl EditorTailscaleAuthorizationSession {
             "Runtime commit preparation is not authorized"
         );
         self.verify_candidate_runtime(state_root)?;
-        let preview = self
-            .save_preview
-            .as_ref()
-            .filter(|preview| preview.id == preview_id)
-            .ok_or_else(|| anyhow!("Runtime commit preview changed"))?;
+        ensure!(
+            self.copy_save_preview
+                .as_ref()
+                .map(|preview| preview.id.as_str())
+                .or_else(|| self
+                    .save_preview
+                    .as_ref()
+                    .map(|preview| preview.id.as_str()))
+                == Some(preview_id),
+            "Runtime commit preview changed"
+        );
         let revision = self
             .draft
             .as_ref()
@@ -1271,19 +1277,37 @@ impl EditorTailscaleAuthorizationSession {
             publication.id()? == publication_id,
             "Runtime commit journal changed"
         );
-        let intent = publication.prepare_runtime_commit(
-            self.registration
+        let registration = self
+            .registration
+            .as_ref()
+            .ok_or_else(|| anyhow!("Runtime commit registration missing"))?;
+        let intent = if let Some(preview) = &self.copy_save_preview {
+            let receipt = self
+                .copy_file_receipt
                 .as_ref()
-                .ok_or_else(|| anyhow!("Runtime commit registration missing"))?,
-            preview.plan(),
-            &self
-                .file_receipt
-                .as_ref()
-                .ok_or_else(|| anyhow!("Runtime commit files missing"))?
-                .files,
-            revision,
-            &digest,
-        )?;
+                .ok_or_else(|| anyhow!("Runtime commit copy files missing"))?;
+            publication.prepare_copy_runtime_commit(
+                registration,
+                &preview.plan,
+                &receipt.creations.files,
+                &receipt.candidates,
+                revision,
+                &digest,
+            )?
+        } else {
+            let preview = self.save_preview.as_ref().expect("verified preview");
+            publication.prepare_runtime_commit(
+                registration,
+                preview.plan(),
+                &self
+                    .file_receipt
+                    .as_ref()
+                    .ok_or_else(|| anyhow!("Runtime commit files missing"))?
+                    .files,
+                revision,
+                &digest,
+            )?
+        };
         self.verify_candidate_runtime(state_root)?;
         Ok(intent)
     }
