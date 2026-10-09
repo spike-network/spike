@@ -827,18 +827,18 @@ async fn forwarded_response(
     Ok((downstream_keep_alive, output))
 }
 
-#[tokio::test]
-async fn response_rewrites_capture_final_headers_and_body_without_consuming_next_response() {
-    use crate::runtime::snapshot::{RuntimeStores, load_snapshot};
-    use base64::Engine as _;
+struct ResponseRewriteFixture(std::path::PathBuf);
 
-    struct Fixture(std::path::PathBuf);
-    impl Drop for Fixture {
-        fn drop(&mut self) {
-            std::fs::remove_dir_all(&self.0).unwrap();
-        }
+impl Drop for ResponseRewriteFixture {
+    fn drop(&mut self) {
+        std::fs::remove_dir_all(&self.0).unwrap();
     }
-    let fixture = Fixture(std::env::temp_dir().join(format!(
+}
+
+async fn response_rewrite_context(with_script: bool) -> (ResponseRewriteFixture, Arc<InboundCtx>) {
+    use crate::runtime::snapshot::{RuntimeStores, load_snapshot};
+
+    let fixture = ResponseRewriteFixture(std::env::temp_dir().join(format!(
         "spike-response-rewrite-{:032x}",
         rand::random::<u128>()
     )));
@@ -849,15 +849,30 @@ async fn response_rewrites_capture_final_headers_and_body_without_consuming_next
     };
     directories.prepare().unwrap();
     let profile = fixture.0.join("Profile.conf");
-    let source = "[General]\ndns-server=192.0.2.53\n\
+    let mut source = "[General]\ndns-server=192.0.2.53\n\
         [Header Rewrite]\n\
         http-response ^http://response.example.test/ header-replace X-Step first\n\
         http-response ^http://response.example.test/ header-replace X-Step second\n\
         [Body Rewrite]\n\
         http-response ^http://response.example.test/ original intermediate\n\
         http-response ^http://response.example.test/ intermediate final\n\
-        [Rule]\nFINAL,DIRECT\n";
-    std::fs::write(&profile, source).unwrap();
+        [Rule]\nFINAL,DIRECT\n"
+        .to_string();
+    if with_script {
+        let script = fixture.0.join("Response.js");
+        std::fs::write(&script, r#"
+            const step = Object.keys($response.headers).find(name => name.toLowerCase() === "x-step");
+            if ($response.headers[step] !== "second" || $response.body !== "final") {
+                throw new Error("response rewrite order mismatch");
+            }
+            $done({body: "final-script", headers: {...$response.headers, "X-Script": "yes"}});
+        "#).unwrap();
+        source.push_str(&format!(
+            "[Script]\nResponse = type=http-response,pattern=^http://response.example.test/,script-path={},requires-body=true\n",
+            script.display()
+        ));
+    }
+    std::fs::write(&profile, &source).unwrap();
     let stores = RuntimeStores::open(&profile, &directories.state_dir).await;
     let snapshot = load_snapshot(
         &profile,
@@ -886,7 +901,7 @@ async fn response_rewrites_capture_final_headers_and_body_without_consuming_next
         })
         .await
         .unwrap();
-    let ctx = InboundCtx {
+    let ctx = Arc::new(InboundCtx {
         router: Arc::clone(&snapshot.router),
         general: Arc::clone(&snapshot.general),
         dns: Arc::clone(&snapshot.dns),
@@ -898,7 +913,18 @@ async fn response_rewrites_capture_final_headers_and_body_without_consuming_next
         http_inspect: Arc::clone(&snapshot.http_inspect),
         http_capture: Arc::clone(&capture),
         process: Default::default(),
-    };
+    });
+    (fixture, ctx)
+}
+
+#[tokio::test]
+async fn response_rewrites_capture_final_headers_and_body_without_consuming_next_response() {
+    use base64::Engine as _;
+
+    let (fixture, ctx) = response_rewrite_context(false).await;
+    let profile = fixture.0.join("Profile.conf");
+    let source = std::fs::read_to_string(&profile).unwrap();
+    let capture = &ctx.http_capture;
     let url = "http://response.example.test/check";
     let next = b"HTTP/1.1 204 No Content\r\n\r\n";
     for (method, status) in [("GET", 200), ("HEAD", 200), ("GET", 304)] {
@@ -936,7 +962,7 @@ async fn response_rewrites_capture_final_headers_and_body_without_consuming_next
                 request_url: Some(url),
                 ctx: Some(&ctx),
                 preserve_origin: true,
-                capture: Some((Arc::clone(&capture), id)),
+                capture: Some((Arc::clone(capture), id)),
             },
         )
         .await
@@ -975,6 +1001,152 @@ async fn response_rewrites_capture_final_headers_and_body_without_consuming_next
         );
     }
     assert_eq!(std::fs::read_to_string(profile).unwrap(), source);
+}
+
+#[cfg(feature = "scripting")]
+#[tokio::test]
+async fn h2_origin_response_rewrites_preserve_bodyless_lengths_and_capture_final_output() {
+    use base64::Engine as _;
+    use http_body_util::Empty;
+    use hyper_util::rt::TokioIo;
+
+    let (fixture, ctx) = response_rewrite_context(true).await;
+    let profile = fixture.0.join("Profile.conf");
+    let original = std::fs::read_to_string(&profile).unwrap();
+    let url = "http://response.example.test/check";
+    for (method, status) in [("GET", 200), ("HEAD", 200), ("GET", 304)] {
+        let has_body = method == "GET" && status == 200;
+        let capture = &ctx.http_capture;
+        let id = capture
+            .begin(crate::runtime::http_capture::HttpCaptureBegin {
+                capture_session: None,
+                connection_id: None,
+                method: method.into(),
+                url: url.into(),
+                request_headers: Vec::new(),
+                policy: None,
+                process: None,
+                client: None,
+            })
+            .await
+            .unwrap();
+        let (origin_io, mut origin_peer) = tokio::io::duplex(4096);
+        let origin = tokio::spawn(async move {
+            let mut request = Vec::new();
+            while !request.ends_with(b"\r\n\r\n") {
+                request.push(origin_peer.read_u8().await.unwrap());
+            }
+            assert!(request.starts_with(format!("{method} /check HTTP/1.1\r\n").as_bytes()));
+            let head = format!(
+                "HTTP/1.1 {status} Mock\r\nContent-Length: 8\r\nX-Step: original\r\nConnection: close\r\n\r\n"
+            );
+            origin_peer.write_all(head.as_bytes()).await.unwrap();
+            if has_body {
+                origin_peer.write_all(b"original").await.unwrap();
+            }
+            origin_peer.shutdown().await.unwrap();
+        });
+        let (mut origin_sender, connection) =
+            hyper::client::conn::http1::handshake(TokioIo::new(origin_io))
+                .await
+                .unwrap();
+        let _origin_driver = AbortOnDrop(tokio::spawn(async move {
+            connection.await.unwrap();
+        }));
+        let response = origin_sender
+            .send_request(
+                http::Request::builder()
+                    .method(method)
+                    .uri("/check")
+                    .header("Host", "response.example.test")
+                    .body(Empty::<Bytes>::new())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let (client_io, server_io) = tokio::io::duplex(4096);
+        let server_ctx = Arc::clone(&ctx);
+        let server = tokio::spawn(async move {
+            let mut connection = h2::server::Builder::new()
+                .handshake::<_, Bytes>(server_io)
+                .await
+                .unwrap();
+            let mut response = Some(response);
+            serve_mitm_h2_streams(&mut connection, move |request, mut respond| {
+                let response = response.take().unwrap();
+                let ctx = Arc::clone(&server_ctx);
+                async move {
+                    assert_eq!(request.method().as_str(), method);
+                    forward_mitm_h2_origin_response(
+                        &ctx,
+                        url,
+                        method,
+                        response,
+                        &mut respond,
+                        Some(id),
+                    )
+                    .await
+                    .unwrap();
+                }
+            })
+            .await
+            .unwrap();
+        });
+        let (mut sender, connection) = h2::client::handshake(client_io).await.unwrap();
+        let driver = AbortOnDrop(tokio::spawn(async move {
+            let _ = connection.await;
+        }));
+        let (response, _) = sender
+            .send_request(
+                http::Request::builder()
+                    .method(method)
+                    .uri(url)
+                    .body(())
+                    .unwrap(),
+                true,
+            )
+            .unwrap();
+        let response = tokio::time::timeout(std::time::Duration::from_secs(5), response)
+            .await
+            .unwrap()
+            .unwrap();
+        let expected_body = if has_body { "final-script" } else { "" };
+        let expected_length = if has_body { "12" } else { "8" };
+        assert_eq!(response.status().as_u16(), status);
+        assert_eq!(response.headers()["x-step"], "second");
+        assert_eq!(response.headers().get("x-script").is_some(), has_body);
+        assert_eq!(response.headers()["content-length"], expected_length);
+        let mut body = response.into_body();
+        let mut received = Vec::new();
+        while let Some(chunk) = body.data().await {
+            let chunk = chunk.unwrap_or_else(|error| panic!("{method} {status}: {error}"));
+            received.extend_from_slice(&chunk);
+            body.flow_control().release_capacity(chunk.len()).unwrap();
+        }
+        assert_eq!(received, expected_body.as_bytes());
+        let record = capture.record(id).await.unwrap();
+        assert!(record.error.is_none());
+        assert_eq!(record.status_code, Some(status));
+        assert_eq!(record.response_headers.iter().any(|header| header.name.eq_ignore_ascii_case("x-script") && header.value == "yes"), has_body);
+        for (name, value) in [("X-Step", "second"), ("Content-Length", expected_length)] {
+            assert!(
+                record.response_headers.iter().any(|header| {
+                    header.name.eq_ignore_ascii_case(name) && header.value == value
+                })
+            );
+        }
+        assert_eq!(
+            base64::engine::general_purpose::STANDARD
+                .decode(record.response_body_base64.unwrap_or_default())
+                .unwrap(),
+            expected_body.as_bytes(),
+        );
+        drop(sender);
+        drop(driver);
+        server.await.unwrap();
+        origin.await.unwrap();
+    }
+    assert_eq!(std::fs::read_to_string(profile).unwrap(), original);
 }
 
 #[tokio::test]

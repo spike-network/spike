@@ -926,10 +926,7 @@ fn parse_response_head(bytes: &[u8], request_method: &str) -> Result<ParsedRespo
         }
     }
 
-    let body = if request_method.eq_ignore_ascii_case("HEAD")
-        || (100..200).contains(&status)
-        || matches!(status, 204 | 304)
-    {
+    let body = if response_has_no_body(request_method, status) {
         ResponseBodyKind::None
     } else if chunked {
         ResponseBodyKind::Chunked
@@ -1056,6 +1053,12 @@ fn build_downstream_upgrade_head(response: &ParsedResponseHead) -> String {
     }
     head.push_str("Connection: Upgrade\r\n\r\n");
     head
+}
+
+fn response_has_no_body(method: &str, status: u16) -> bool {
+    method.eq_ignore_ascii_case("HEAD")
+        || (100..200).contains(&status)
+        || matches!(status, 204 | 304)
 }
 
 async fn forward_http_response<R, S>(
@@ -3482,8 +3485,28 @@ async fn handle_h2_stream(
             return Err(error);
         }
     };
+    forward_mitm_h2_origin_response(
+        ctx,
+        &request_url,
+        &method,
+        origin_response,
+        &mut respond,
+        capture_id,
+    )
+    .await
+}
+
+async fn forward_mitm_h2_origin_response(
+    ctx: &InboundCtx,
+    request_url: &str,
+    method: &str,
+    origin_response: http::Response<hyper::body::Incoming>,
+    respond: &mut h2::server::SendResponse<Bytes>,
+    capture_id: Option<u64>,
+) -> Result<()> {
     let (parts, mut origin_body) = origin_response.into_parts();
     let status = parts.status.as_u16();
+    let has_body = !response_has_no_body(method, status);
     let fields = response_fields(&parts.headers);
     let mut response = ParsedResponseHead {
         status_line: format!("HTTP/1.1 {status}"),
@@ -3493,11 +3516,12 @@ async fn handle_h2_stream(
         upgrade_protocols: Vec::new(),
         connection_tokens: HashSet::new(),
     };
-    apply_response_rewrites(Some(ctx), &request_url, &mut response)?;
+    apply_response_rewrites(Some(ctx), request_url, &mut response)?;
     let encoded = has_non_identity_content_encoding(&response.fields);
     let content_length = header_content_length(&parts.headers);
-    let response_script = matching_http_script(ctx, ScriptKind::HttpResponse, &request_url);
-    let script_wants = !encoded
+    let response_script = matching_http_script(ctx, ScriptKind::HttpResponse, request_url);
+    let script_wants = has_body
+        && !encoded
         && response_script
             .as_ref()
             .is_some_and(|script| script.requires_body)
@@ -3506,18 +3530,19 @@ async fn handle_h2_stream(
                 .as_ref()
                 .is_some_and(|script| length <= script.max_size as u64)
         });
-    let rewrite_wants = !encoded
+    let rewrite_wants = has_body
+        && !encoded
         && ctx
             .http_inspect
             .body
-            .wants(BodyDirection::Response, &request_url)
+            .wants(BodyDirection::Response, request_url)
         && content_length.is_none_or(|length| length <= MAX_REWRITE_BODY as u64);
 
     if response_script
         .as_ref()
         .is_some_and(|script| !script.requires_body)
         && let Some(body) =
-            apply_response_script_optional(Some(ctx), &request_url, &mut response, None).await?
+            apply_response_script_optional(Some(ctx), request_url, &mut response, None).await?
     {
         if let Some(id) = capture_id {
             ctx.http_capture
@@ -3529,7 +3554,19 @@ async fn handle_h2_stream(
                 .record_response_body(id, &body[..stored], body.len() as u64, stored < body.len())
                 .await;
         }
-        return send_h2_response(&mut respond, response.status, &response.fields, body).await;
+        return send_h2_response(respond, response.status, &response.fields, body).await;
+    }
+
+    if !has_body {
+        if let Some(id) = capture_id {
+            ctx.http_capture
+                .complete(id, response.status, capture_headers(&response.fields))
+                .await;
+            ctx.http_capture
+                .record_response_body(id, &[], 0, false)
+                .await;
+        }
+        return send_h2_response(respond, response.status, &response.fields, Vec::new()).await;
     }
 
     let buffer_limit = match (
@@ -3547,11 +3584,11 @@ async fn handle_h2_stream(
                 if rewrite_wants {
                     ctx.http_inspect
                         .body
-                        .apply(BodyDirection::Response, &request_url, &mut body);
+                        .apply(BodyDirection::Response, request_url, &mut body);
                 }
                 if script_wants {
                     body =
-                        apply_response_script(Some(ctx), &request_url, &mut response, body).await?;
+                        apply_response_script(Some(ctx), request_url, &mut response, body).await?;
                 } else {
                     response.set_content_length(body.len() as u64);
                 }
@@ -3570,7 +3607,7 @@ async fn handle_h2_stream(
                         )
                         .await;
                 }
-                send_h2_response(&mut respond, response.status, &response.fields, body).await
+                send_h2_response(respond, response.status, &response.fields, body).await
             }
             LimitedBody::Overflow(prefix) => {
                 if let Some(id) = capture_id {
@@ -3579,7 +3616,7 @@ async fn handle_h2_stream(
                         .await;
                 }
                 send_h2_streaming_response(
-                    &mut respond,
+                    respond,
                     response.status,
                     &response.fields,
                     prefix,
@@ -3596,7 +3633,7 @@ async fn handle_h2_stream(
                 .await;
         }
         send_h2_streaming_response(
-            &mut respond,
+            respond,
             response.status,
             &response.fields,
             Vec::new(),
