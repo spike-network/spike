@@ -8982,6 +8982,105 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn general_ipv6_edits_change_dns_answers_without_mutating_retained_snapshots() {
+        async fn answers(snapshot: &RuntimeSnapshot, ipv6: bool) {
+            let v4 = snapshot
+                .dns
+                .query_diagnostic("alias.example.test", 1, false)
+                .await
+                .unwrap();
+            assert_eq!(
+                v4.addresses,
+                ["192.0.2.20".parse::<std::net::IpAddr>().unwrap()]
+            );
+            let v6 = snapshot
+                .dns
+                .query_diagnostic("alias.example.test", 28, false)
+                .await
+                .unwrap();
+            assert_eq!(
+                v6.addresses,
+                if ipv6 {
+                    vec!["2001:db8::20".parse::<std::net::IpAddr>().unwrap()]
+                } else {
+                    Vec::new()
+                }
+            );
+            assert!(v4.cached || v4.source == "static-host");
+            assert_eq!(snapshot.dns.config().ipv6, ipv6);
+        }
+
+        for included in [false, true] {
+            let fixture = Fixture::new();
+            let general = "[General]\nipv6=false\nread-etc-hosts=false\ndns-server=192.0.2.53\n";
+            let source = format!(
+                "{}[Host]\nmapped.example.test=192.0.2.20,2001:db8::20\nalias.example.test=mapped.example.test\n[Rule]\nFINAL,DIRECT\n",
+                if included {
+                    "[General]\n#!include General.conf\n"
+                } else {
+                    general
+                }
+            );
+            std::fs::write(&fixture.active, &source).unwrap();
+            let child = fixture.root.join("General.conf");
+            if included {
+                std::fs::write(&child, general).unwrap();
+            }
+            let plane = fixture.plane_with_default_listener(false).await;
+            let old = plane.current();
+            answers(&old, false).await;
+            answers(&old, false).await;
+            let path = if included { &child } else { &fixture.active };
+            let original = std::fs::read_to_string(path).unwrap();
+            let updated = crate::profile::update_general_profile_values(
+                &original,
+                &[crate::profile::GeneralValueChange {
+                    key: "ipv6".into(),
+                    expected_value: "false".into(),
+                    value: Some("true".into()),
+                }],
+            )
+            .unwrap();
+            std::fs::write(path, &updated).unwrap();
+            plane.reload().await.unwrap();
+            let enabled = plane.current();
+            assert_eq!(enabled.revision, old.revision + 1);
+            let first = plane
+                .query_dns("alias.example.test", 28, false, None)
+                .await
+                .unwrap();
+            assert_eq!(first.revision, enabled.revision);
+            assert_eq!(first.addresses, ["2001:db8::20"]);
+            assert!(!first.cached);
+            let cached = plane
+                .query_dns("alias.example.test", 28, false, None)
+                .await
+                .unwrap();
+            assert!(cached.cached);
+            answers(&enabled, true).await;
+            answers(&old, false).await;
+
+            std::fs::write(
+                &fixture.active,
+                source.replace("FINAL,DIRECT", "FINAL,Missing"),
+            )
+            .unwrap();
+            assert!(plane.reload().await.is_err());
+            assert_eq!(plane.current().revision, enabled.revision);
+            answers(&plane.current(), true).await;
+            std::fs::write(&fixture.active, &source).unwrap();
+            std::fs::write(path, &original).unwrap();
+            plane.reload().await.unwrap();
+            let disabled = plane.current();
+            assert_eq!(disabled.revision, enabled.revision + 1);
+            answers(&disabled, false).await;
+            answers(&enabled, true).await;
+            answers(&old, false).await;
+            assert_eq!(std::fs::read_to_string(&fixture.active).unwrap(), source);
+        }
+    }
+
+    #[tokio::test]
     async fn active_rewrite_reload_changes_http_responses_and_captured_requests() {
         use crate::runtime::inbound::{ConnectionActivity, InboundCtx};
         use base64::Engine as _;

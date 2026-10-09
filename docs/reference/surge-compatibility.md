@@ -433,6 +433,8 @@ HTTP 与 SSH 节点的编辑字段元数据将 `test-timeout`、`test-udp`、`hy
 | 🟠 仅解析 | `debug-cpu-usage`, `debug-memory-usage` | **产品形态不适用**：不复制客户端 support mode；使用 metrics、结构化日志和标准 profiler |
 <!-- capability-inventory:general:end -->
 
+常规编辑的 IPv6 DNS 回归覆盖根文件及 General include：使用 `update_general_profile_values` 开启 / 关闭 `ipv6` 并正常重载，以合成双栈 Host / 别名实际查询 A / AAAA。新快照返回新族配置，首次查询不复用旧缓存，重复查询命中新缓存；保留的旧快照及其缓存继续遵循原值。含未知 FINAL 策略的重载失败时活动 revision 与 DNS 回答保持。该测试无监听和外部 DNS，不证明系统 DNS、上游查询、出站连接或 Mac 保存事务 / GUI 验收，也不改变兼容状态。
+
 ## `[Proxy Group]`
 
 ### Group 类型
