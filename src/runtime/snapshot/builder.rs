@@ -1121,14 +1121,21 @@ mod tests {
                 assert_eq!(tls.get_ref().1.alpn_protocol(), Some(b"h2".as_slice()));
                 let (mut sender, connection) = h2::client::handshake(&mut tls).await.unwrap();
                 let requests = async {
-                    for method in ["GET", "HEAD"] {
+                    for method in ["GET", "HEAD", "POST"] {
                         sender = sender.ready().await.unwrap();
                         let request = http::Request::builder()
                             .method(method)
-                            .uri(format!("https://{host}/test"))
+                            .uri(format!("https://{host}/original"))
+                            .header("X-Mock", "original")
                             .body(())
                             .unwrap();
-                        let (response, _) = sender.send_request(request, true).unwrap();
+                        let (response, mut send_body) =
+                            sender.send_request(request, method != "POST").unwrap();
+                        if method == "POST" {
+                            send_body
+                                .send_data(bytes::Bytes::from_static(b"original"), true)
+                                .unwrap();
+                        }
                         let response = response.await.unwrap();
                         assert_eq!(response.status(), 201);
                         assert_eq!(response.headers()["content-length"], body.len().to_string());
@@ -1176,8 +1183,8 @@ mod tests {
                 .expect("HTTP/2 MITM exchange exceeded the test deadline");
             server_result.unwrap();
             let records = capture.records().await;
-            assert_eq!(records.records.len(), 2);
-            for method in ["GET", "HEAD"] {
+            assert_eq!(records.records.len(), 3);
+            for method in ["GET", "HEAD", "POST"] {
                 assert!(records.records.iter().any(|record| record.method == method));
             }
             for record in records.records {
@@ -1190,6 +1197,22 @@ mod tests {
                 assert!(record.error.is_none());
                 assert_eq!(record.status_code, Some(201));
                 assert_eq!(record.url, format!("https://{host}/test"));
+                assert!(record.request_headers.iter().any(|header| {
+                    header.name.eq_ignore_ascii_case("X-Mock") && header.value.as_bytes() == body
+                }));
+                let request_body = if record.method == "POST" {
+                    body
+                } else {
+                    &[][..]
+                };
+                assert_eq!(record.request_body_bytes, request_body.len() as u64);
+                assert!(!record.request_body_truncated);
+                assert_eq!(
+                    base64::engine::general_purpose::STANDARD
+                        .decode(record.request_body_base64.unwrap_or_default())
+                        .unwrap(),
+                    request_body
+                );
                 assert_eq!(record.response_body_bytes, expected.len() as u64);
                 assert!(!record.response_body_truncated);
                 assert_eq!(
@@ -1417,7 +1440,10 @@ mod tests {
             &ParseOptions::default(),
             std::collections::HashMap::from([(
                 path.canonicalize().unwrap(),
-                draft.replace("h2=false", "h2=true"),
+                draft.replace("h2=false", "h2=true").replace(
+                    "[Map Local]\n^https://.*\\.example\\.test/",
+                    "[Header Rewrite]\nhttp-request ^https://draft\\.example\\.test/original$ header-replace X-Mock draft\n[URL Rewrite]\n^https://draft\\.example\\.test/original$ https://draft.example.test/test header\n[Body Rewrite]\nhttp-request ^https://draft\\.example\\.test/test$ original draft\n[Map Local]\n^https://draft\\.example\\.test/test$",
+                ),
             )]),
         )
         .unwrap();

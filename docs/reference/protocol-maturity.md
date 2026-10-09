@@ -1,6 +1,6 @@
 # 协议实现与成熟度
 
-Map Local 的 HEAD 响应在 HTTP/1 与 HTTP/2 路径省略正文，保留表示长度；捕获记录只计实际响应正文。内存 HTTP/1 会话覆盖根文件 / include 重载及旧快照，HTTP/2 双工流覆盖 HEAD / GET 的发送行为。另有 `h2=true` 草稿快照的 TLS / ALPN / HTTP/2 生产入站及捕获回归，核对 GET / HEAD 状态、长度与实际正文，正常退役连接；不证明 TCP listener、上游转发、活动发布或原生 GUI 保存，不提升成熟度。
+Map Local 的 HEAD 响应在 HTTP/1 与 HTTP/2 路径省略正文，保留表示长度；捕获记录只计实际响应正文。内存 HTTP/1 会话覆盖根文件 / include 重载及旧快照，HTTP/2 双工流覆盖 HEAD / GET 的发送行为。另有 `h2=true` 草稿快照的 TLS / ALPN / HTTP/2 生产入站及捕获回归：GET / HEAD / POST 验证请求头先于 URL、URL 先于正文重写，再命中准确新 URL 的本地映射；捕获核对改写后的请求头、POST 正文及响应状态、长度与实际正文，HEAD 响应无正文，连接正常退役且原配置 / 状态 / 缓存保持。该回归不证明 TCP listener、上游转发、响应重写与映射组合、活动发布或原生 GUI 保存，不提升成熟度。
 
 私有 embedded `inspect_editor_tailscale_pending_count` 只统计最多 32 个私有暂存身份文件（包括未完成写入），不读取身份内容或返回路径，不判定孤儿、不清理、不授予发布权限；此项不改变数据路径或提升成熟度。
 
