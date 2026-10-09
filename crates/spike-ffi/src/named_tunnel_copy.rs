@@ -185,7 +185,25 @@ mod tests {
         let preview_input = json!({"command":"preview_cached_named_tunnel_copy_keystore","id":id,"draft":draft,"keystore":keystore});
         let probe = json!({"path":root,"expected_binding":allocated["sources"]["namespace_binding"],"expected_revision":7,
             "definition":allocated["definition"],"timeout_ms":1000,"named_tunnel_draft":draft,"named_tunnel_copy_graph":id,"keystore_draft":keystore});
+        let mut authorization = probe.clone();
+        authorization.as_object_mut().unwrap().remove("timeout_ms");
+        authorization["owner"] = json!("mock-owner");
+        authorization["source_path"] = json!(root);
         for with_keys in [false, true] {
+            let mut input = authorization.clone();
+            if !with_keys {
+                input.as_object_mut().unwrap().remove("keystore_draft");
+            }
+            let parsed: crate::EditorAuthorizationRequest = serde_json::from_value(input).unwrap();
+            assert!(!format!("{parsed:?}").contains("mock-next"));
+            let converted = parsed.into_core().unwrap();
+            let dependency = converted.named_tunnel_draft.unwrap();
+            assert!(Arc::ptr_eq(
+                dependency.copy_graph.as_ref().unwrap(),
+                &sources(id).unwrap()
+            ));
+            assert!(dependency.original_name.is_none());
+            assert_eq!(converted.keystore_draft.is_some(), with_keys);
             let mut input = probe.clone();
             if !with_keys {
                 input.as_object_mut().unwrap().remove("keystore_draft");
@@ -208,6 +226,20 @@ mod tests {
             );
         }
         for variant in ["origin", "missing_draft", "unknown_graph"] {
+            let mut input = authorization.clone();
+            match variant {
+                "origin" => input["named_tunnel_copy_origin"] = json!("mock-original"),
+                "missing_draft" => {
+                    input.as_object_mut().unwrap().remove("named_tunnel_draft");
+                }
+                _ => input["named_tunnel_copy_graph"] = json!(u64::MAX),
+            }
+            assert!(
+                serde_json::from_value::<crate::EditorAuthorizationRequest>(input)
+                    .unwrap()
+                    .into_core()
+                    .is_err()
+            );
             let mut input = probe.clone();
             match variant {
                 "origin" => input["named_tunnel_copy_origin"] = json!("mock-original"),
@@ -233,6 +265,12 @@ mod tests {
         let mut confirmed = freeze;
         confirmed["acknowledge_shared_keystore"] = json!(true);
         let plan = request(confirmed.clone()).unwrap();
+        assert!(
+            serde_json::from_value::<crate::EditorAuthorizationRequest>(authorization)
+                .unwrap()
+                .into_core()
+                .is_err()
+        );
         assert!(
             serde_json::from_value::<crate::EditorDraftProbeRequest>(probe)
                 .unwrap()

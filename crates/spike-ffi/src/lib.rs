@@ -42,6 +42,8 @@ struct EditorAuthorizationRequest {
     #[serde(default)]
     named_tunnel_copy_origin: Option<String>,
     #[serde(default)]
+    named_tunnel_copy_graph: Option<u64>,
+    #[serde(default)]
     keystore_draft: Option<spike_core::runtime::profile_section_preview::EditorKeystoreDraft>,
 }
 
@@ -62,6 +64,15 @@ impl EditorAuthorizationRequest {
             self.named_tunnel_copy_origin.is_none() || self.named_tunnel_draft.is_some(),
             "Copied authorization tunnel requires a dependency draft"
         );
+        anyhow::ensure!(
+            self.named_tunnel_copy_graph.is_none()
+                || (self.named_tunnel_draft.is_some() && self.named_tunnel_copy_origin.is_none()),
+            "Copied graph authorization requires an unambiguous dependency draft"
+        );
+        let copy_graph = self
+            .named_tunnel_copy_graph
+            .map(profile_editor::named_tunnel_copy_sources)
+            .transpose()?;
         Ok(spike_core::runtime::EditorTailscaleAuthorizationRequest {
             owner: self.owner,
             path: self.path,
@@ -73,7 +84,7 @@ impl EditorAuthorizationRequest {
                 spike_core::runtime::named_tunnel_proxy_sources::EditorNamedTunnelDraft {
                     draft,
                     original_name: self.named_tunnel_copy_origin,
-                    copy_graph: None,
+                    copy_graph,
                 }
             }),
             keystore_draft: self.keystore_draft,

@@ -1533,6 +1533,13 @@ execute a snapshot swap or the real completion writer. A complete live graph
 authorization/build/current commit, cache-generation handoff and native acceptance
 remain unverified. No real account or traffic evidence is added.
 
+The private authorization request now accepts `named_tunnel_copy_graph`, resolving
+the same retained Core source object used by draft protocol tests. It requires a
+dependency draft and excludes the inline copy-origin field. The FFI regression
+covers requests with and without Keystore edits, unknown and frozen handles, and
+ambiguous or missing drafts. This verifies request conversion only; graph final
+save transport, native authorization wiring and live task execution remain pending.
+
 An isolated WireGuard configuration regression covers copied conditional sources
 and nested module fields, with and without a Keystore draft. It compiles a private
 target, preserves original fields and active revision, rejects occupied virtual
