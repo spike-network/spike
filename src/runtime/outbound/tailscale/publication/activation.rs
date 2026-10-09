@@ -7,7 +7,7 @@ impl PreparedPublication {
         &mut self,
         registration: &mut registration::Registration,
         handoff: &registration::PreviousSelectionHandoff,
-        plan: &EditorProxyKeystoreEditPlan,
+        plan: &impl files::FilePlan,
         candidates: &files::SealedFiles,
     ) -> Result<()> {
         ensure!(
@@ -90,7 +90,7 @@ impl PreparedPublication {
         &mut self,
         registration: &mut registration::Registration,
         handoff: &registration::PreviousSelectionHandoff,
-        plan: &EditorProxyKeystoreEditPlan,
+        plan: &impl files::FilePlan,
         candidates: &files::SealedFiles,
         active: (&Path, u64),
         check: &dyn Fn() -> Result<()>,
@@ -162,5 +162,53 @@ impl PreparedPublication {
         candidates.published_sources(plan)?;
         registration.verify_exchanged()?;
         Ok(record.intent)
+    }
+
+    pub(crate) fn decide_copy_runtime_activation(
+        &mut self,
+        registration: &mut registration::Registration,
+        handoff: &registration::PreviousSelectionHandoff,
+        plan: &crate::runtime::profile_unlink_transaction::PreparedNamedTunnelCopySave,
+        files: (&creations::SealedCreations, &files::SealedFiles),
+        active: (&Path, u64),
+        check: &dyn Fn() -> Result<()>,
+    ) -> Result<String> {
+        let (creations, candidates) = files;
+        check()?;
+        creations.sync_published_sources()?;
+        let guarded_check = || {
+            check()?;
+            creations.published_sources()?;
+            Ok(())
+        };
+        let intent = self.decide_runtime_activation(
+            registration,
+            handoff,
+            &plan.replacement_file_plan(),
+            candidates,
+            active,
+            &guarded_check,
+        )?;
+        creations.published_sources()?;
+        Ok(intent)
+    }
+
+    pub(crate) fn finalize_copy_runtime_identity(
+        &mut self,
+        registration: &mut registration::Registration,
+        handoff: &registration::PreviousSelectionHandoff,
+        plan: &crate::runtime::profile_unlink_transaction::PreparedNamedTunnelCopySave,
+        files: (&creations::SealedCreations, &files::SealedFiles),
+    ) -> Result<()> {
+        let (creations, candidates) = files;
+        creations.published_sources()?;
+        self.finalize_runtime_identity(
+            registration,
+            handoff,
+            &plan.replacement_file_plan(),
+            candidates,
+        )?;
+        creations.published_sources()?;
+        Ok(())
     }
 }

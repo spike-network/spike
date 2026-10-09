@@ -576,19 +576,44 @@ impl EditorTailscaleAuthorizationSession {
             started.notify_one();
             gate.acquire_owned().await?.forget();
         }
-        let preview = self.save_preview.as_ref().expect("verified preview");
-        let files = &self.file_receipt.as_ref().expect("verified files").files;
+        let copy_files = self.copy_file_receipt.as_ref();
+        let ordinary_files = self.file_receipt.as_ref();
+        let verify_files = || -> Result<()> {
+            if let Some(receipt) = copy_files {
+                let plan = receipt.creations.preview.plan.replacement_file_plan();
+                receipt.creations.files.published_sources()?;
+                receipt.candidates.published_sources(&plan)?;
+                receipt.restores.verify_staging_only(&plan)?;
+            } else {
+                let receipt = ordinary_files.expect("verified files");
+                receipt.files.published_sources(receipt.preview.plan())?;
+            }
+            Ok(())
+        };
+        verify_files()?;
         let publication = self.publication.as_mut().expect("decided journal");
-        publication.finalize_runtime_identity(
-            self.registration.as_mut().expect("verified registration"),
-            &self
-                .production_candidate
-                .as_ref()
-                .expect("verified candidate")
-                .previous_selection,
-            preview.plan(),
-            files,
-        )?;
+        let registration = self.registration.as_mut().expect("verified registration");
+        let handoff = &self
+            .production_candidate
+            .as_ref()
+            .expect("verified candidate")
+            .previous_selection;
+        if let Some(receipt) = copy_files {
+            publication.finalize_copy_runtime_identity(
+                registration,
+                handoff,
+                &receipt.creations.preview.plan,
+                (&receipt.creations.files, &receipt.candidates),
+            )?;
+        } else {
+            let receipt = ordinary_files.expect("verified files");
+            publication.finalize_runtime_identity(
+                registration,
+                handoff,
+                receipt.preview.plan(),
+                &receipt.files,
+            )?;
+        }
         // The owning blocking worker completes this handoff even when its caller
         // stops waiting. A durable decision no longer grants cancellation rollback.
         let candidate = self
@@ -607,7 +632,7 @@ impl EditorTailscaleAuthorizationSession {
             .await;
         control
             .read_editor_test_runtime_snapshot(&self.draft.as_ref().expect("owned draft").inputs)?;
-        files.published_sources(preview.plan())?;
+        verify_files()?;
         let expected_address =
             Arc::as_ptr(candidate.graph.0.as_ref().expect("owned graph")) as usize;
         let snapshot = Arc::get_mut(candidate.graph.0.as_mut().expect("owned graph"))
@@ -637,7 +662,7 @@ impl EditorTailscaleAuthorizationSession {
             started.notify_one();
             gate.acquire_owned().await?.forget();
         }
-        files.published_sources(preview.plan())?;
+        verify_files()?;
         let saved = publication.record_runtime_activation(&active)?;
         #[cfg(test)]
         if let Some((started, gate)) = self.activation_complete_gate.take() {
@@ -678,35 +703,70 @@ impl EditorTailscaleAuthorizationSession {
             Arc::strong_count(graph) == 1 && Arc::weak_count(graph) == 0,
             "Activation candidate is not exclusively owned"
         );
-        let preview = self
-            .save_preview
-            .as_ref()
-            .filter(|preview| preview.id == preview_id)
-            .ok_or_else(|| anyhow!("Current activation preview changed"))?;
+        ensure!(
+            self.copy_save_preview
+                .as_ref()
+                .map(|preview| preview.id.as_str())
+                .or_else(|| self
+                    .save_preview
+                    .as_ref()
+                    .map(|preview| preview.id.as_str()))
+                == Some(preview_id),
+            "Current activation preview changed"
+        );
         let publication = self.publication.as_mut().expect("verified journal");
         ensure!(
             publication.id()? == publication_id && publication.runtime_commit_intent()? == intent,
             "Current activation intent changed"
         );
-        let files = &self.file_receipt.as_ref().expect("verified files").files;
         let inputs = &self.draft.as_ref().expect("verified draft").inputs;
         let current = control.read_editor_test_runtime_snapshot(inputs)?;
-        let check = || {
+        let runtime_check = || -> Result<()> {
             timed_check()?;
             control.read_editor_test_runtime_snapshot(inputs)?;
-            files.published_sources(preview.plan())?;
             Ok(())
         };
-        check()?;
+        runtime_check()?;
         self.phase = Phase::CommitDecided;
-        let result = publication.decide_runtime_activation(
-            self.registration.as_mut().expect("verified registration"),
-            &candidate.previous_selection,
-            preview.plan(),
-            files,
-            (&current.profile_path, current.revision),
-            &check,
-        );
+        let registration = self.registration.as_mut().expect("verified registration");
+        let result = if let Some(preview) = &self.copy_save_preview {
+            let receipt = self
+                .copy_file_receipt
+                .as_ref()
+                .expect("verified copy files");
+            let plan = preview.plan.replacement_file_plan();
+            let check = || {
+                runtime_check()?;
+                receipt.creations.files.published_sources()?;
+                receipt.candidates.published_sources(&plan)?;
+                receipt.restores.verify_staging_only(&plan)?;
+                Ok(())
+            };
+            publication.decide_copy_runtime_activation(
+                registration,
+                &candidate.previous_selection,
+                &preview.plan,
+                (&receipt.creations.files, &receipt.candidates),
+                (&current.profile_path, current.revision),
+                &check,
+            )
+        } else {
+            let preview = self.save_preview.as_ref().expect("verified preview");
+            let files = &self.file_receipt.as_ref().expect("verified files").files;
+            let check = || {
+                runtime_check()?;
+                files.published_sources(preview.plan())?;
+                Ok(())
+            };
+            publication.decide_runtime_activation(
+                registration,
+                &candidate.previous_selection,
+                preview.plan(),
+                files,
+                (&current.profile_path, current.revision),
+                &check,
+            )
+        };
         if result.is_err() && !publication.has_save_decision() {
             self.phase = Phase::Publishing;
         }

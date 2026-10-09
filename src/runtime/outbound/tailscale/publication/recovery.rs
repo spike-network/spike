@@ -277,10 +277,6 @@ fn decode(bytes: &[u8], id: &str) -> Result<DecodedJournal> {
                             if decision.get("phase").and_then(serde_json::Value::as_str)
                                 == Some("runtime_activation_decided")
                             {
-                                ensure!(
-                                    record.version == 1,
-                                    "Copy activation decisions are not supported yet"
-                                );
                                 let activation =
                                     serde_json::from_slice(&remaining[..decisions.byte_offset()])?;
                                 validate_runtime_activation_decision(
@@ -1175,15 +1171,26 @@ mod tests {
 
     #[tokio::test]
     async fn restart_inspection_classifies_prepared_copy_creations_without_adoption() {
-        copy_lifecycle(false).await;
+        copy_lifecycle(CopyOutcome::Rollback).await;
     }
 
     #[tokio::test]
     async fn inactive_copy_save_is_durable_and_cannot_be_rolled_back() {
-        copy_lifecycle(true).await;
+        copy_lifecycle(CopyOutcome::Save).await;
     }
 
-    async fn copy_lifecycle(commit_save: bool) {
+    #[tokio::test]
+    async fn current_copy_decision_precedes_identity_admission() {
+        copy_lifecycle(CopyOutcome::Activate).await;
+    }
+
+    enum CopyOutcome {
+        Rollback,
+        Save,
+        Activate,
+    }
+
+    async fn copy_lifecycle(outcome: CopyOutcome) {
         use crate::runtime::named_tunnel_proxy_editor::ProxyDraftMutation;
         use crate::runtime::named_tunnel_proxy_sources::BoundNamedTunnelProxyDraft;
         use EditorTailscaleJournalState::*;
@@ -1535,7 +1542,121 @@ mod tests {
         let mut unsupported = exchanged_bytes.clone();
         unsupported.extend_from_slice(b"\n{}");
         assert!(decode(&unsupported, registered_journal.id().unwrap()).is_err());
-        if commit_save {
+        if matches!(outcome, CopyOutcome::Activate) {
+            let config = crate::runtime::outbound::tailscale::config_from_profile(
+                save.candidate_profile(),
+                &save.plan().edit.name,
+            )
+            .unwrap();
+            assert!(
+                config
+                    .with_registered_identity(&owner, &fixture.active.state_dir)
+                    .is_err()
+            );
+            std::fs::rename(&document.path, &candidate).unwrap();
+            assert!(
+                registered_journal
+                    .decide_copy_runtime_activation(
+                        &mut registration,
+                        &handoff,
+                        &save,
+                        (&files, &replacements),
+                        (&owner, 1),
+                        &check,
+                    )
+                    .is_err()
+            );
+            assert!(!registered_journal.has_save_decision());
+            assert_eq!(std::fs::read(&registered_path).unwrap(), exchanged_bytes);
+            std::fs::rename(&candidate, &document.path).unwrap();
+            assert_eq!(
+                registered_journal
+                    .decide_copy_runtime_activation(
+                        &mut registration,
+                        &handoff,
+                        &save,
+                        (&files, &replacements),
+                        (&owner, 1),
+                        &check,
+                    )
+                    .unwrap(),
+                intent
+            );
+            assert_eq!(
+                registered_journal
+                    .decide_copy_runtime_activation(
+                        &mut registration,
+                        &handoff,
+                        &save,
+                        (&files, &replacements),
+                        (&owner, 1),
+                        &check,
+                    )
+                    .unwrap(),
+                intent
+            );
+            assert!(registered_journal.has_save_decision());
+            assert!(
+                config
+                    .with_registered_identity(&owner, &fixture.active.state_dir)
+                    .is_err()
+            );
+            registered_journal
+                .finalize_copy_runtime_identity(
+                    &mut registration,
+                    &handoff,
+                    &save,
+                    (&files, &replacements),
+                )
+                .unwrap();
+            assert!(
+                config
+                    .with_registered_identity(&owner, &fixture.active.state_dir)
+                    .is_ok()
+            );
+            assert!(registration.rollback().is_err());
+            let decided_bytes = std::fs::read(&registered_path).unwrap();
+            let records = serde_json::Deserializer::from_slice(&decided_bytes)
+                .into_iter::<serde_json::Value>()
+                .collect::<Result<Vec<_>, _>>()
+                .unwrap();
+            assert_eq!(records.len(), 7);
+            assert_eq!(records[6]["phase"], "runtime_activation_decided");
+            let decision: super::super::RuntimeActivationDecisionRecord =
+                serde_json::from_value(records[6].clone()).unwrap();
+            let receipt = super::super::RuntimeActivatedRecord {
+                phase: "runtime_activated".into(),
+                id: decision.id.clone(),
+                preview: decision.preview.clone(),
+                intent: decision.intent.clone(),
+                decision_sha256: hex::encode(Sha256::digest(
+                    serde_json::to_vec(&decision).unwrap(),
+                )),
+                active_profile: owner.clone(),
+                active_revision: decision.target_revision,
+                candidate_profile_sha256: decision.candidate_profile_sha256.clone(),
+            };
+            let mut receipt_bytes = decided_bytes.clone();
+            receipt_bytes.push(b'\n');
+            receipt_bytes.extend(serde_json::to_vec(&receipt).unwrap());
+            let decoded = decode(&receipt_bytes, registered_journal.id().unwrap()).unwrap();
+            assert!(decoded.runtime_activated.is_some());
+            drop(registered_journal);
+            assert_eq!(state(&fixture), RuntimeActivationUnconfirmed);
+            assert_eq!(std::fs::read(&registered_path).unwrap(), decided_bytes);
+            // Simulated receipt validates restart metadata, not a runtime swap.
+            std::fs::write(&registered_path, &receipt_bytes).unwrap();
+            assert_eq!(state(&fixture), RuntimeActivatedUnconfirmed);
+            assert_eq!(std::fs::read(&registered_path).unwrap(), receipt_bytes);
+            std::fs::remove_file(registered_path).unwrap();
+            drop(registration);
+            drop(handoff);
+            staged.discard().unwrap();
+            drop(identity);
+            storage.cleanup().unwrap();
+            return;
+        }
+        if matches!(outcome, CopyOutcome::Save) {
             let active = fixture.parent.join("Active.conf");
             let active_text = "[Rule]\nFINAL,DIRECT\n";
             std::fs::write(&active, active_text).unwrap();
