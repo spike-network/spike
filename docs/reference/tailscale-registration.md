@@ -337,8 +337,10 @@ stored configuration/cache roots must be absolute; preparation enforces the
 same requirement. Malformed, truncated and unsupported records are reported
 without returning their contents or paths.
 
-The prepared writer retains an exclusive journal file lease from population
-through retirement. Inspection tries a nonblocking lease first; a held lease
+The prepared writer retains an exclusive journal file lease from creation
+through retirement, including before the first write. Failure to acquire the
+lease retires only its own verified empty journal; preparation does not return
+an unlocked writer. Inspection tries a nonblocking lease first; a held lease
 reports `in_use`, including an owned empty file after write failure. A released
 lease permits inspection, but does not by itself prove that a transaction is
 orphaned. The reader verifies private artifacts, staged-state inode/length/hash,

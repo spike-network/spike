@@ -2135,7 +2135,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn restart_inspection_keeps_live_failed_writes_in_use_until_owner_release() {
+    async fn restart_inspection_keeps_new_and_failed_writes_in_use_until_owner_release() {
         let fixture = Fixture::new();
         let (mut storage, identity, mut staged, plan, _, _) = prepared_fixture(&fixture).await;
         let mut journal = PreparedPublication::create(
@@ -2146,6 +2146,9 @@ mod tests {
             &plan,
         )
         .unwrap();
+        assert_eq!(state(&fixture), EditorTailscaleJournalState::InUse);
+        assert_eq!(journal.file.metadata().unwrap().len(), 0);
+        assert!(journal.id().is_err());
         journal.file = journal
             .anchors
             .last()

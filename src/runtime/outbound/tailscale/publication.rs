@@ -491,7 +491,7 @@ impl PreparedPublication {
         let metadata = file
             .metadata()
             .map_err(|_| anyhow!("Inspect identity publication journal failed"))?;
-        Ok(Self {
+        let mut journal = Self {
             anchors,
             id,
             name,
@@ -518,7 +518,12 @@ impl PreparedPublication {
             runtime_activated: None,
             runtime_activated_ready: false,
             lifetime: std::sync::Arc::new(()),
-        })
+        };
+        if unsafe { libc::flock(journal.file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
+            journal.discard()?;
+            return Err(anyhow!("Identity publication journal cannot be locked"));
+        }
+        Ok(journal)
     }
 
     pub(crate) fn populate(&mut self) -> Result<()> {
