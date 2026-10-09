@@ -1561,3 +1561,21 @@ copy files. This does not prove tunnel RTT or valid PKCS#12 material. Of four
 existing draft-configuration regressions, two pass; script and policy-list cases
 cannot enter their resource checks because loopback listener creation returns
 `EPERM` in the current environment. Their assertions remain unchanged.
+
+## Current Copy Activation Regression
+
+`current_profile_copy_save_publishes_new_sources_and_activates_owned_snapshot`
+adds the complete mock-daemon task path for a current-profile independent copy
+with an external Tailscale source. It stages a fresh authorized identity, retains
+the graph preview, prepares all new/replacement/restore files, publishes them,
+registers the identity, exchanges selection and commits the production candidate.
+Assertions cover a distinct active snapshot, incremented revision, unchanged
+original tunnel source, published copy contents and the eighth activation record
+before cleanup removes owned staging and the journal.
+
+The regression compiles, but its explicit loopback precheck fails with `EPERM`
+in the current sandbox. No authorization, publication or activation assertion
+was executed there. The two synthetic copy-file/session tests and the isolated
+graph-configuration test pass; those do not replace this missing full-task run.
+Native UI, real-account authorization, cancellation during a graph commit,
+cache-generation handoff and crash recovery acceptance remain separate gates.

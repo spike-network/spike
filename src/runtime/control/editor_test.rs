@@ -2047,6 +2047,240 @@ mod tests {
 
     #[cfg(unix)]
     #[tokio::test]
+    async fn current_profile_copy_save_publishes_new_sources_and_activates_owned_snapshot() {
+        use crate::runtime::named_tunnel_proxy_editor::ProxyDraftMutation;
+        use crate::runtime::named_tunnel_proxy_sources::{
+            BoundNamedTunnelProxyDraft, EditorNamedTunnelDraft,
+        };
+        use EditorTailscaleAuthorizationTaskStatus as Status;
+        use std::io::Write;
+        use std::os::unix::fs::OpenOptionsExt;
+
+        let listener = std::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
+            .expect("Copy activation integration requires loopback TCP binding");
+        drop(listener);
+        let mut fixture = Fixture::new();
+        let seed = fixture.plane().await;
+        let mut request =
+            authorization_request(&fixture, &seed, "mock-seed-owner", "touch \"$0.approved\"")
+                .await;
+        let source = "[General]\nmixed-port=0\ndns-server=127.0.0.1:9\n[Proxy]\nOriginal=tailscale,section-name=mock-tailnet\n[Tailscale mock-tailnet]\n#!include Tunnel.conf\n[Rule]\nFINAL,DIRECT\n";
+        let tunnel = fixture.root.join("Tunnel.conf");
+        let tunnel_source = "[Tailscale mock-tailnet]\ninteractive-login=true\ncontrol-url=https://control.example.test\nexit-node=auto\nauto-add-magic-dns-rule=false\n";
+        std::fs::write(&fixture.edited, source).unwrap();
+        std::fs::write(&tunnel, tunnel_source).unwrap();
+        fixture.active = fixture.edited.clone();
+        let plane = Arc::new(fixture.plane().await);
+        let tasks = &plane.editor_authorizations;
+        let owner = tasks.create_owner().unwrap();
+        let original = plane.state.load_full();
+        let entry = crate::profile::proxy_profile_entries(source)
+            .unwrap()
+            .remove(0);
+        let prepared =
+            crate::runtime::profile_unlink_transaction::prepare_copied_named_tunnel_proxy_graph(
+                &fixture.edited,
+                &fixture.edited,
+                &fixture.directories.cache_dir,
+                None,
+                entry.definition.unwrap(),
+            )
+            .await
+            .unwrap();
+        let graph = Arc::new(prepared.graph);
+        assert!(!graph.graph().new_documents.is_empty());
+        let copied_section = prepared.sources.sources.name.clone();
+        let draft = BoundNamedTunnelProxyDraft {
+            profile_path: fixture.edited.clone(),
+            proxy_path: fixture.edited.clone(),
+            installed_dir: None,
+            expected_binding: prepared.sources.sources.binding,
+            mutation: ProxyDraftMutation::Duplicate {
+                line: entry.line,
+                expected_raw_line: entry.raw_line,
+                name: "Copy".into(),
+                definition: prepared.definition.clone(),
+            },
+            tunnel_sources: Vec::new(),
+            acknowledge_shared_references: false,
+        };
+        request.owner = owner.clone();
+        request.definition = prepared.definition;
+        request.expected_binding = Some(prepared.sources.namespace_binding);
+        request.named_tunnel_draft = Some(EditorNamedTunnelDraft {
+            draft: serde_json::from_slice(&serde_json::to_vec(&draft).unwrap()).unwrap(),
+            original_name: None,
+            copy_graph: Some(graph),
+        });
+        let task = tasks.start(Arc::clone(&plane), request).unwrap();
+        wait_authorization_task(tasks, &owner, &task.id, Status::Authorized).await;
+        tasks
+            .stage_identity(Arc::clone(&plane), &owner, &task.id)
+            .await
+            .unwrap();
+        let preview = plane
+            .prepare_editor_tailscale_copy_save_preview(&owner, &task.id, draft, None, false)
+            .await
+            .unwrap();
+        let plan = preview.plan().plan();
+        let stage = |target: &Path, body: &str, extension: &str| {
+            let path = target.with_extension(extension);
+            let mut file = std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .mode(0o600)
+                .open(&path)
+                .unwrap();
+            file.write_all(body.as_bytes()).unwrap();
+            EditorTailscaleCandidateFile {
+                target: target.to_path_buf(),
+                path,
+            }
+        };
+        let creations = plan
+            .new_documents
+            .iter()
+            .map(|document| stage(&document.path, &document.source, "candidate"))
+            .collect::<Vec<_>>();
+        let candidates = plan
+            .edit
+            .documents
+            .iter()
+            .map(|document| stage(&document.path, &document.source, "candidate"))
+            .collect::<Vec<_>>();
+        let restores = plan
+            .edit
+            .documents
+            .iter()
+            .map(|document| stage(&document.path, &document.original, "restore"))
+            .collect::<Vec<_>>();
+        let (publication, receipt) = plane
+            .prepare_editor_tailscale_copy_files(
+                &owner,
+                &task.id,
+                &preview.id,
+                (creations.clone(), candidates.clone(), restores.clone()),
+            )
+            .await
+            .unwrap();
+        let token = plane
+            .begin_editor_tailscale_copy_file_publication(
+                &owner,
+                &task.id,
+                &preview.id,
+                &publication,
+                &receipt,
+            )
+            .await
+            .unwrap();
+        for file in creations.iter().chain(&candidates) {
+            std::fs::rename(&file.path, &file.target).unwrap();
+        }
+        let ids = (&preview.id[..], &publication[..], &token[..]);
+        tasks
+            .publish_registration(Arc::clone(&plane), &owner, &task.id, ids)
+            .await
+            .unwrap();
+        tasks
+            .prepare_candidate_runtime(Arc::clone(&plane), &owner, &task.id, ids)
+            .await
+            .unwrap();
+        let intent = tasks
+            .prepare_runtime_commit(Arc::clone(&plane), &owner, &task.id, ids)
+            .await
+            .unwrap();
+        tasks
+            .prepare_production_runtime(Arc::clone(&plane), &owner, &task.id, ids, &intent)
+            .await
+            .unwrap();
+        tasks
+            .exchange_registration_selection(Arc::clone(&plane), &owner, &task.id, ids, &intent)
+            .await
+            .unwrap();
+        let completed = Arc::new(tokio::sync::Notify::new());
+        let gate = Arc::new(tokio::sync::Semaphore::new(0));
+        struct ReleaseGate(Arc<tokio::sync::Semaphore>);
+        impl Drop for ReleaseGate {
+            fn drop(&mut self) {
+                self.0.add_permits(1);
+            }
+        }
+        let _release = ReleaseGate(Arc::clone(&gate));
+        tasks
+            .session_owner(&owner, &task.id)
+            .lock()
+            .await
+            .pause_current_completion(Arc::clone(&completed), Arc::clone(&gate));
+        let worker_plane = Arc::clone(&plane);
+        let worker_owner = owner.clone();
+        let worker_task = task.id.clone();
+        let worker_ids = [
+            preview.id.clone(),
+            publication.clone(),
+            token.clone(),
+            intent.clone(),
+        ];
+        let mut worker = tokio::spawn(async move {
+            worker_plane
+                .commit_editor_tailscale_current_save(
+                    &worker_owner,
+                    &worker_task,
+                    &worker_ids[0],
+                    &worker_ids[1],
+                    &worker_ids[2],
+                    &worker_ids[3],
+                )
+                .await
+        });
+        tokio::select! {
+            _ = completed.notified() => {},
+            outcome = &mut worker => panic!("copy save did not complete activation: {outcome:?}"),
+            _ = tokio::time::sleep(std::time::Duration::from_secs(5)) => panic!("copy save did not reach completion"),
+        }
+        let active = plane.state.load_full();
+        assert!(!Arc::ptr_eq(&active, &original));
+        assert_eq!(active.revision, original.revision + 1);
+        assert!(
+            active
+                .profile
+                .sections_named("Tailscale")
+                .any(|section| section.arg.as_deref() == Some(&copied_section))
+        );
+        assert_eq!(std::fs::read_to_string(&tunnel).unwrap(), tunnel_source);
+        for document in &plan.new_documents {
+            assert_eq!(
+                std::fs::read_to_string(&document.path).unwrap(),
+                document.source
+            );
+        }
+        let journal_path = fixture
+            .directories
+            .state_dir
+            .join("tailscale/transactions-v1")
+            .join(format!("{publication}.json"));
+        let records = serde_json::Deserializer::from_slice(&std::fs::read(&journal_path).unwrap())
+            .into_iter::<serde_json::Value>()
+            .collect::<Result<Vec<_>, _>>()
+            .unwrap();
+        assert_eq!(records.len(), 8);
+        assert_eq!(records[6]["phase"], "runtime_activation_decided");
+        assert_eq!(records[7]["phase"], "runtime_activated");
+        assert_eq!(records[7]["active_revision"], active.revision);
+        gate.add_permits(1);
+        assert_eq!(worker.await.unwrap().unwrap(), intent);
+        wait_authorization_task(tasks, &owner, &task.id, Status::Saved).await;
+        assert!(!journal_path.exists());
+        assert!(restores.iter().all(|file| !file.path.exists()));
+        assert!(!tasks.storage_root(&task.id).exists());
+        plane.listeners.lock().await.stop_accepting().await;
+        tasks
+            .shutdown(std::time::Duration::from_secs(2))
+            .await
+            .unwrap();
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
     async fn current_profile_save_activates_the_owned_graph_after_caller_cancel_or_drop() {
         for interrupted in ["normal", "cancel", "drop"] {
             exercise_current_profile_save(interrupted).await;

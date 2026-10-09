@@ -14,6 +14,8 @@ SSH 编辑器显示既有 180 秒空闲超时默认值，运行时对照测试�
 
 ## 成熟度定义
 
+Tailscale 当前独立副本保存的完整 mock-daemon 回归已补充并编译：覆盖新来源、授权身份、文件发布、登记、生产候选、实际快照切换及第八条完成记录。当前 sandbox 的 loopback bind 预检返回 EPERM，完整任务未执行，不作为登录 / 保存成功或协议成熟度证据；3 项离线图文件 / 来源回归通过不能替代此验收。详见 [身份登记](tailscale-registration.md#current-copy-activation-regression)。
+
 编辑器私钥算法补充（2026-10-07）：同一个显式 opt-in 本机 OpenSSH `10.3p1` 用例已逐一通过加密 Ed25519、ECDSA P-256 / P-384 / P-521、RSA 草稿私钥。每种算法均完整走草稿来源绑定、Keystore 替换、服务器 pin、认证和两轮 HEAD，并验证旧端口未使用、原文件和活动 snapshot / 组状态不变、目标连接及私有目录退役。服务端 host key 仍为 Ed25519，该矩阵只扩展客户端私钥成功链，不证明其他 host-key 算法、逐算法失败 / 恢复 / soak、digest-pinned Linux reference 或原生 GUI 已验收，不提升成熟度或放宽既有配置约束。
 
 编辑器本机 OpenSSH smoke 补充（2026-10-07）：显式 opt-in 的 `editor_ssh_encrypted_draft_interoperates_with_local_openssh` 已对本机 OpenSSH `10.3p1` 通过。完整编辑器会话将有效但未授权的旧 Keystore 私钥替换为加密 Ed25519 草稿，执行服务器 pin、认证和受限 `direct-tcpip` 的两轮 HEAD；旧端口不接收连接，原文件、活动 snapshot 和组状态不变，目标连接与私有目录退役。临时 daemon 只监听 loopback、禁止密码认证及 shell session，仅允许访问测试 origin，结束后退出并清理夹具。初始占位旧私钥被既有来源校验拒绝，改为有效生成密钥后通过，未放松产品约束。该证据不替代 digest-pinned Linux Docker reference、其他算法、失败路径、soak 或 Mac GUI 验收，不提升成熟度；运行方法见 [互操作测试](../guides/interop-testing.md)。
