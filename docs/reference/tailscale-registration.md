@@ -1317,6 +1317,17 @@ publication, evaluate conditions or switch the active runtime. The authorization
 transport does not accept the graph handle yet. Real tunnel probes and native
 copy-menu/authorization acceptance remain separate work.
 
+The internal authorization-source check now accepts retained copy graphs. It
+still requires a writable, related physical Proxy source; the copied Tailscale
+section must match the graph's allocated name, root and namespace binding.
+Section and entry origins must belong to the graph's non-module editor sources,
+and original sources, cache generation and destination absence are rechecked.
+This permits owned virtual origins without treating arbitrary missing files as
+writable. A filesystem regression covers the valid uncreated copy, rejection
+without graph ownership, foreign section/node origins and occupied destinations.
+This is not identity publication approval: authorization transport and identity
+save receipts/journals for graph creations remain unimplemented.
+
 An isolated WireGuard configuration regression covers copied conditional sources
 and nested module fields, with and without a Keystore draft. It compiles a private
 target, preserves original fields and active revision, rejects occupied virtual

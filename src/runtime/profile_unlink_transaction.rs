@@ -699,6 +699,52 @@ impl CachedNamedTunnelCopyGraphSources {
         }
     }
 
+    pub(crate) async fn verify_authorization_sources(
+        &self,
+        path: &Path,
+        binding: &str,
+        name: &str,
+        candidate: &Profile,
+    ) -> Result<()> {
+        ensure!(
+            self.section.name == "Tailscale"
+                && self.new_name == name
+                && self.binding == binding
+                && self.requested_path.canonicalize()? == path.canonicalize()?,
+            "Authorization copy graph does not match the source"
+        );
+        self.verify_sources().await?;
+        let owned: BTreeSet<_> = self
+            .editor_sources()?
+            .into_iter()
+            .filter(|source| !source.module)
+            .map(|source| source.path)
+            .collect();
+        let mut found = false;
+        for section in candidate
+            .sections_named("Tailscale")
+            .filter(|section| section.arg.as_deref() == Some(name))
+        {
+            found = true;
+            ensure!(
+                section.file.is_some(),
+                "Authorization tunnel has no owned source"
+            );
+            for origin in section
+                .file
+                .iter()
+                .chain(section.entries.iter().filter_map(|entry| entry.file()))
+            {
+                ensure!(
+                    owned.contains(origin),
+                    "Authorization copy source is unrelated"
+                );
+            }
+        }
+        ensure!(found, "Authorization tunnel is unavailable");
+        self.verify_sources().await
+    }
+
     /// Original inputs and generated destination absence only; not save approval.
     pub async fn verify_sources(&self) -> Result<()> {
         let cached = preview::load_cached_sources(

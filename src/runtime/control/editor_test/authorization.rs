@@ -1562,6 +1562,7 @@ impl EditorTailscaleAuthorizationSession {
                     &request.source_path,
                     &request.definition,
                     &draft.snapshot.profile,
+                    draft.copy_graph.as_deref(),
                 )
                 .await?;
             self.login = Some(

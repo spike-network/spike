@@ -3241,6 +3241,7 @@ impl EditorTestSources {
         selected: &Path,
         definition: &crate::profile::ProxyDefinition,
         candidate: &Profile,
+        copy_graph: Option<&super::profile_unlink_transaction::CachedNamedTunnelCopyGraphSources>,
     ) -> Result<()> {
         self.verify().await?;
         ensure!(
@@ -3283,6 +3284,12 @@ impl EditorTestSources {
             writable("Proxy", None)?.contains(&selected),
             "Authorization node source is read-only or unrelated"
         );
+        if let Some(graph) = copy_graph {
+            graph
+                .verify_authorization_sources(&self.path, &self.binding, &name, candidate)
+                .await?;
+            return self.verify().await;
+        }
         let tunnel_sources = writable("Tailscale", Some(&name))?;
         let mut found = false;
         for section in candidate
@@ -5246,6 +5253,135 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(fs::read_to_string(&root).unwrap(), eof);
+    }
+
+    #[tokio::test]
+    async fn tailscale_graph_authorization_checks_virtual_source_ownership() {
+        use super::super::named_tunnel_proxy_editor::ProxyDraftMutation;
+        use super::super::named_tunnel_proxy_sources::{
+            BoundNamedTunnelProxyDraft, EditorNamedTunnelDraft,
+        };
+        let fixture = Fixture::new();
+        let root = fixture.0.join("Root.conf");
+        let leaf = fixture.0.join("Tunnel.conf");
+        let cache = fixture.0.join("cache");
+        let text = "[Proxy]\nOriginal = tailscale,section-name=Original\n[Tailscale Original]\n#!include Tunnel.conf #!MACOS-ONLY\n[Rule]\nFINAL,DIRECT\n";
+        fs::write(&root, text).unwrap();
+        fs::write(&leaf, "[Tailscale Original]\ninteractive-login=true\ncontrol-url=https://control.example.test\n").unwrap();
+        let entry = crate::profile::proxy_profile_entries(text)
+            .unwrap()
+            .remove(0);
+        let prepared =
+            super::super::profile_unlink_transaction::prepare_copied_named_tunnel_proxy_graph(
+                &root,
+                &root,
+                &cache,
+                None,
+                entry.definition.clone().unwrap(),
+            )
+            .await
+            .unwrap();
+        let graph = std::sync::Arc::new(prepared.graph);
+        let sources = EditorTestSources::load(&root, &cache, None, None)
+            .await
+            .unwrap();
+        let dependency = EditorNamedTunnelDraft {
+            draft: BoundNamedTunnelProxyDraft {
+                profile_path: root.clone(),
+                proxy_path: root.clone(),
+                installed_dir: None,
+                expected_binding: prepared.sources.sources.binding.clone(),
+                mutation: ProxyDraftMutation::Duplicate {
+                    line: entry.line,
+                    expected_raw_line: entry.raw_line,
+                    name: "Copy".into(),
+                    definition: prepared.definition.clone(),
+                },
+                tunnel_sources: Vec::new(),
+                acknowledge_shared_references: false,
+            },
+            original_name: None,
+            copy_graph: Some(graph.clone()),
+        };
+        let candidate = sources
+            .named_tunnel_draft_namespace(&prepared.definition, dependency, None)
+            .await
+            .unwrap();
+        sources
+            .validate_tailscale_authorization_source(
+                &root,
+                &prepared.definition,
+                &candidate.profile,
+                Some(&graph),
+            )
+            .await
+            .unwrap();
+        assert!(
+            sources
+                .validate_tailscale_authorization_source(
+                    &root,
+                    &prepared.definition,
+                    &candidate.profile,
+                    None
+                )
+                .await
+                .is_err()
+        );
+        let mut foreign = candidate.profile.clone();
+        let name = &prepared.sources.sources.name;
+        let section = foreign
+            .sections
+            .iter_mut()
+            .find(|section| section.name == "Tailscale" && section.arg.as_ref() == Some(name))
+            .unwrap();
+        section.file = Some(leaf.canonicalize().unwrap());
+        assert!(
+            sources
+                .validate_tailscale_authorization_source(
+                    &root,
+                    &prepared.definition,
+                    &foreign,
+                    Some(&graph)
+                )
+                .await
+                .is_err()
+        );
+        assert!(
+            sources
+                .validate_tailscale_authorization_source(
+                    &leaf,
+                    &prepared.definition,
+                    &candidate.profile,
+                    Some(&graph)
+                )
+                .await
+                .is_err()
+        );
+        let target = &graph.graph().new_documents[0].path;
+        assert!(!target.exists());
+        fs::write(target, "foreign").unwrap();
+        assert!(
+            sources
+                .validate_tailscale_authorization_source(
+                    &root,
+                    &prepared.definition,
+                    &candidate.profile,
+                    Some(&graph)
+                )
+                .await
+                .is_err()
+        );
+        fs::remove_file(target).unwrap();
+        sources
+            .validate_tailscale_authorization_source(
+                &root,
+                &prepared.definition,
+                &candidate.profile,
+                Some(&graph),
+            )
+            .await
+            .unwrap();
+        assert_eq!(fs::read_to_string(&root).unwrap(), text);
     }
 
     #[tokio::test]
