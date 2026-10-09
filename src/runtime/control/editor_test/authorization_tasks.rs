@@ -742,6 +742,18 @@ impl EditorTailscaleAuthorizationTasks {
         id: &str,
         preview_id: &str,
     ) -> Result<EditorPreparedTailscalePublication> {
+        self.prepare_publication_with_copy_checkpoint(control, owner, id, preview_id, None)
+            .await
+    }
+
+    async fn prepare_publication_with_copy_checkpoint(
+        &self,
+        control: Arc<ControlPlane>,
+        owner: &str,
+        id: &str,
+        preview_id: &str,
+        copy_checkpoint: Option<super::EditorTailscaleCopyCreationCheckpoint>,
+    ) -> Result<EditorPreparedTailscalePublication> {
         let (session, cancel, deadline) = {
             let state = self.state.lock().unwrap_or_else(|error| error.into_inner());
             ensure!(
@@ -778,6 +790,23 @@ impl EditorTailscaleAuthorizationTasks {
             }
         };
         verify().await?;
+        if let Some(checkpoint) = copy_checkpoint {
+            ensure!(
+                checkpoint.preview_id() == preview_id,
+                "Copy creation checkpoint preview changed"
+            );
+            tokio::select! {
+                biased;
+                _ = cancel.cancelled() => return Err(anyhow::anyhow!("Identity publication cancelled")),
+                _ = control.stop_token.cancelled() => return Err(anyhow::anyhow!("Authorization runtime is stopping")),
+                _ = tokio::time::sleep_until(deadline) => return Err(anyhow::anyhow!("Identity publication expired")),
+                result = async {
+                    let mut session = session.lock().await;
+                    session.verify_authorized_until(&control, &cancel, deadline).await?;
+                    session.bind_copy_creation_checkpoint(checkpoint).await
+                } => result?,
+            }
+        }
         let worker_session = Arc::clone(&session);
         let worker_control = Arc::clone(&control);
         let worker_cancel = cancel.clone();
@@ -1788,6 +1817,25 @@ impl ControlPlane {
     ) -> Result<EditorPreparedTailscalePublication> {
         self.editor_authorizations
             .prepare_publication(Arc::clone(self), owner, id, preview_id)
+            .await
+    }
+
+    #[doc(hidden)]
+    pub async fn prepare_editor_tailscale_copy_publication(
+        self: &Arc<Self>,
+        owner: &str,
+        id: &str,
+        checkpoint: super::EditorTailscaleCopyCreationCheckpoint,
+    ) -> Result<EditorPreparedTailscalePublication> {
+        let preview = checkpoint.preview_id().to_owned();
+        self.editor_authorizations
+            .prepare_publication_with_copy_checkpoint(
+                Arc::clone(self),
+                owner,
+                id,
+                &preview,
+                Some(checkpoint),
+            )
             .await
     }
 

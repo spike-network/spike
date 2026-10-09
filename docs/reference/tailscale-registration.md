@@ -1325,8 +1325,8 @@ and original sources, cache generation and destination absence are rechecked.
 This permits owned virtual origins without treating arbitrary missing files as
 writable. A filesystem regression covers the valid uncreated copy, rejection
 without graph ownership, foreign section/node origins and occupied destinations.
-This is not identity publication approval: authorization transport and identity
-save receipts/journals for graph creations remain unimplemented.
+This is not identity publication approval: authorization transport still needs
+graph support, and the preparation-only creation journal below cannot publish.
 
 The immutable named-tunnel graph save now retains the complete final candidate
 namespace, including cached remote documents and resource metadata, instead of
@@ -1344,7 +1344,7 @@ auth key. The task's live owner, permit, cancellation and original deadline gove
 preparation; source/runtime checks surround the operation. The retained preview
 exposes an opaque ID and immutable graph save plan, without Debug/Serialize views.
 It does not enter the existing replacement-only identity publication path.
-Graph creation receipts/journals, FFI/native transport and end-to-end authorized
+Graph publication transitions, FFI/native transport and end-to-end authorized
 task acceptance remain separate work.
 
 Copy previews can now seal the complete creation-file mapping into a process-local
@@ -1364,9 +1364,27 @@ source checks before and after preparation. The retained creation guard records
 only paths, inode/directory identity, private mode, length, modification time and
 digest; it has no original-file identity or permission fields and no source text.
 The opaque checkpoint can revalidate its original pinned candidates without
-resyncing. It is not yet written into an owner-bound durable graph journal and
-does not survive host restart or authorize publication. Version-1 replacement
-journal and checkpoint formats remain unchanged.
+resyncing. The process-local checkpoint itself does not survive host restart or
+authorize publication. Version-1 replacement journal and checkpoint formats
+remain unchanged.
+
+Core-only `prepare_editor_tailscale_copy_publication` binds this checkpoint to
+the exact retained copy preview and original live authorized owner/task. It uses
+the existing cancellation, deadline, session ownership and durable journal writer
+to persist a version-2 prepared record. The record includes creation guards,
+original physical sources and present dependencies, absent dependencies, and the
+frozen candidate digest; it contains no configuration text or official state.
+Repeated binding requires the same preview, plan and checkpoint. Missing staged
+identity is rejected before journal creation.
+
+Read-only restart inspection accepts version-2 prepared records, distinguishing
+original, mixed and unconfirmed candidate files. It verifies pinned creation
+inodes and contents, parent directories and absent dependencies; foreign files
+with identical contents are not adopted. Version-2 transitions are explicitly
+unsupported. Isolated filesystem and session regressions cover these checks,
+but do not prove a complete authorized task. Graph publication/restore handoff,
+registry changes, automatic recovery, runtime activation and FFI/native wiring
+remain pending. The inspector never modifies configuration or journal files.
 
 An isolated WireGuard configuration regression covers copied conditional sources
 and nested module fields, with and without a Keystore draft. It compiles a private

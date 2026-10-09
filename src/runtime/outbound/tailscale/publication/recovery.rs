@@ -76,9 +76,17 @@ fn hex(value: &str, length: usize) -> bool {
             .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
 }
 
-fn validate(record: &PreparedRecord, id: &str) -> Result<()> {
+pub(super) fn validate(record: &PreparedRecord, id: &str) -> Result<()> {
     ensure!(
-        record.version == 1
+        ((record.version == 1
+            && record.creations.is_empty()
+            && record.absent_dependencies.is_empty()
+            && record.copy_candidate_sha256.is_none())
+            || (record.version == 2
+                && record
+                    .copy_candidate_sha256
+                    .as_ref()
+                    .is_some_and(|value| hex(value, 64))))
             && record.phase == "prepared"
             && record.id == id
             && hex(&record.preview, 32)
@@ -129,6 +137,51 @@ fn validate(record: &PreparedRecord, id: &str) -> Result<()> {
         ),
         "Publication root is missing"
     );
+    ensure!(
+        record.creations.len() <= 256 && record.absent_dependencies.len() <= 1024,
+        "Copy journal exceeds the source limit"
+    );
+    let mut creation_paths = BTreeSet::new();
+    let mut creation_inodes = BTreeSet::new();
+    let original_inodes: BTreeSet<_> = record
+        .sources
+        .iter()
+        .map(|source| source.original_identity)
+        .collect();
+    for creation in &record.creations {
+        ensure!(
+            creation.target.is_absolute()
+                && creation.path.is_absolute()
+                && creation.path.parent() == creation.target.parent()
+                && creation.path != creation.target
+                && !paths.contains(&creation.target)
+                && !targets.contains_key(&creation.target)
+                && !paths.contains(&creation.path)
+                && !targets.contains_key(&creation.path)
+                && creation_paths.insert(&creation.target)
+                && creation_paths.insert(&creation.path)
+                && !original_inodes.contains(&creation.inode)
+                && creation_inodes.insert(creation.inode)
+                && hex(&creation.sha256, 64)
+                && creation.length <= 64 * 1024 * 1024
+                && creation.mode & 0o170000 == 0o100000
+                && creation.mode & 0o077 == 0
+                && creation.directory_mode & 0o170000 == 0o040000
+                && creation.directory_mode & 0o022 == 0,
+            "Invalid creation checkpoint binding"
+        );
+    }
+    let mut absent = BTreeSet::new();
+    for path in &record.absent_dependencies {
+        ensure!(
+            path.is_absolute()
+                && absent.insert(path)
+                && !paths.contains(path)
+                && !targets.contains_key(path)
+                && !creation_paths.contains(path),
+            "Invalid absent dependency binding"
+        );
+    }
     Ok(())
 }
 
@@ -155,6 +208,10 @@ fn decode(bytes: &[u8], id: &str) -> Result<DecodedJournal> {
         .ok_or_else(|| anyhow!("Empty publication journal"))??;
     validate(&record, id)?;
     let remaining = &bytes[records.byte_offset()..];
+    ensure!(
+        record.version == 1 || remaining.iter().all(u8::is_ascii_whitespace),
+        "Copy journal transitions are not supported yet"
+    );
     let _checkpoint = if remaining.iter().all(u8::is_ascii_whitespace) {
         None
     } else {
@@ -775,6 +832,110 @@ fn sources(record: &PreparedRecord, budget: &mut Budget<'_>) -> Result<Vec<Obser
         .collect()
 }
 
+fn creation_sources(
+    record: &PreparedRecord,
+    budget: &mut Budget<'_>,
+) -> Result<Vec<Option<Observation>>> {
+    for path in &record.absent_dependencies {
+        ensure!(
+            std::fs::symlink_metadata(path)
+                .is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound),
+            "Absent copy dependency appeared"
+        );
+    }
+    record
+        .creations
+        .iter()
+        .map(|guard| {
+            let parent = guard
+                .target
+                .parent()
+                .ok_or_else(|| anyhow!("Creation directory missing"))?;
+            ensure!(
+                parent.canonicalize()? == parent,
+                "Creation directory is not physical"
+            );
+            let directory = std::fs::OpenOptions::new()
+                .read(true)
+                .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC)
+                .open(parent)?;
+            let directory = cap_std::fs::Dir::from_std_file(directory);
+            let verify_directory = || -> Result<()> {
+                let observed = directory.dir_metadata()?;
+                let reopened = std::fs::OpenOptions::new()
+                    .read(true)
+                    .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC)
+                    .open(parent)?;
+                let reopened = cap_std::fs::Dir::from_std_file(reopened).dir_metadata()?;
+                ensure!(
+                    [observed.dev(), observed.ino()] == guard.directory_inode
+                        && [reopened.dev(), reopened.ino()] == guard.directory_inode
+                        && observed.mode() == guard.directory_mode
+                        && reopened.mode() == guard.directory_mode
+                        && observed.uid() == unsafe { libc::geteuid() }
+                        && reopened.uid() == observed.uid(),
+                    "Creation directory changed"
+                );
+                Ok(())
+            };
+            verify_directory()?;
+            let target = guard
+                .target
+                .file_name()
+                .ok_or_else(|| anyhow!("Creation target missing"))?;
+            let published = match directory.symlink_metadata(target) {
+                Ok(_) => true,
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => false,
+                Err(error) => return Err(error.into()),
+            };
+            let name = if published {
+                target
+            } else {
+                guard
+                    .path
+                    .file_name()
+                    .ok_or_else(|| anyhow!("Creation candidate missing"))?
+            };
+            let mut options = cap_std::fs::OpenOptions::new();
+            options
+                .read(true)
+                .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC);
+            let mut file = directory.open_with(name, &options)?;
+            let verify_file = |metadata: cap_std::fs::Metadata| -> Result<()> {
+                ensure!(
+                    metadata.is_file()
+                        && [metadata.dev(), metadata.ino()] == guard.inode
+                        && metadata.mode() == guard.mode
+                        && metadata.uid() == unsafe { libc::geteuid() }
+                        && metadata.nlink() == 1
+                        && metadata.len() == guard.length
+                        && metadata.modified()?.into_std() == guard.modified,
+                    "Creation candidate changed"
+                );
+                Ok(())
+            };
+            verify_file(file.metadata()?)?;
+            let observed = read(&mut file, 64 * 1024 * 1024, budget, false)?.0;
+            ensure!(
+                observed.inode == guard.inode && observed.sha256 == guard.sha256,
+                "Creation contents changed"
+            );
+            verify_file(file.metadata()?)?;
+            verify_file(directory.symlink_metadata(name)?)?;
+            if !published {
+                ensure!(
+                    directory
+                        .symlink_metadata(target)
+                        .is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound),
+                    "Creation target appeared during inspection"
+                );
+            }
+            verify_directory()?;
+            Ok(published.then_some(observed))
+        })
+        .collect()
+}
+
 fn inspect(
     anchors: &[Anchor],
     id: &str,
@@ -866,6 +1027,18 @@ fn inspect(
     };
     let mut original = false;
     let mut candidate = false;
+    let creations = match creation_sources(&record, budget) {
+        Ok(value) => value,
+        Err(error) if budget.cancel.is_cancelled() || budget.remaining == 0 => return Err(error),
+        Err(_) => return Ok(SourceChanged),
+    };
+    for creation in &creations {
+        if creation.is_some() {
+            candidate = true;
+        } else {
+            original = true;
+        }
+    }
     for (source, observed) in record.sources.iter().zip(&observed) {
         if observed.sha256 == source.original_sha256 && observed.inode == source.original_identity {
             original |= source.original_sha256 != source.candidate_sha256;
@@ -878,6 +1051,9 @@ fn inspect(
         }
     }
     if sources(&record, budget)? != observed {
+        return Ok(SourceChanged);
+    }
+    if creation_sources(&record, budget)? != creations {
         return Ok(SourceChanged);
     }
     if let Err(error) = verify_identity(budget) {
@@ -990,7 +1166,127 @@ mod tests {
     use super::super::{PreparedPublication, tests::prepared_fixture};
     use super::*;
     use crate::runtime::editor_storage::tests::Fixture;
-    use std::os::unix::fs::{PermissionsExt, symlink};
+    use std::os::unix::fs::{OpenOptionsExt, PermissionsExt, symlink};
+
+    #[tokio::test]
+    async fn restart_inspection_classifies_prepared_copy_creations_without_adoption() {
+        use crate::runtime::named_tunnel_proxy_editor::ProxyDraftMutation;
+        use crate::runtime::named_tunnel_proxy_sources::BoundNamedTunnelProxyDraft;
+        use EditorTailscaleJournalState::*;
+        let fixture = Fixture::new();
+        let (mut storage, identity, mut staged, _, owner, _) = prepared_fixture(&fixture).await;
+        let original = "[Proxy]\nOriginal = tailscale,section-name=Original\n[Tailscale Original]\n#!include Tunnel.conf #!MACOS-ONLY\n[Rule]\nFINAL,DIRECT\n";
+        std::fs::write(&owner, original).unwrap();
+        std::fs::write(owner.parent().unwrap().join("Tunnel.conf"), "[Tailscale Original]\ninteractive-login=true\ncontrol-url=https://control.example.test\n").unwrap();
+        let entry = crate::profile::proxy_profile_entries(original)
+            .unwrap()
+            .remove(0);
+        let prepared =
+            crate::runtime::profile_unlink_transaction::prepare_copied_named_tunnel_proxy_graph(
+                &owner,
+                &owner,
+                &fixture.parent.join("copy-cache"),
+                None,
+                entry.definition.unwrap(),
+            )
+            .await
+            .unwrap();
+        let save = std::sync::Arc::new(prepared.graph)
+            .prepare_node_save(BoundNamedTunnelProxyDraft {
+                profile_path: owner.clone(),
+                proxy_path: owner.clone(),
+                installed_dir: None,
+                expected_binding: prepared.sources.sources.binding,
+                mutation: ProxyDraftMutation::Duplicate {
+                    line: entry.line,
+                    expected_raw_line: entry.raw_line,
+                    name: "Copy".into(),
+                    definition: prepared.definition,
+                },
+                tunnel_sources: Vec::new(),
+                acknowledge_shared_references: false,
+            })
+            .await
+            .unwrap();
+        let document = &save.plan().new_documents[0];
+        let candidate = document.path.with_extension("candidate");
+        let private = |path: &std::path::Path| {
+            let mut file = std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .mode(0o600)
+                .open(path)
+                .unwrap();
+            std::io::Write::write_all(&mut file, document.source.as_bytes()).unwrap();
+        };
+        private(&candidate);
+        let files = super::super::creations::SealedCreations::seal(
+            &save,
+            &[super::super::files::EditorTailscaleCandidateFile {
+                target: document.path.clone(),
+                path: candidate.clone(),
+            }],
+        )
+        .unwrap();
+        let guards = files.checkpoint_guards().unwrap();
+        let mut journal = PreparedPublication::create_copy(
+            &fixture.active.state_dir,
+            &staged,
+            identity.scope_digest(),
+            &"1".repeat(32),
+            &save,
+            &guards,
+        )
+        .unwrap();
+        journal.populate().unwrap();
+        assert_eq!(state(&fixture), InUse);
+        let path = fixture
+            .active
+            .state_dir
+            .join("tailscale/transactions-v1")
+            .join(format!("{}.json", journal.id().unwrap()));
+        let bytes = std::fs::read(&path).unwrap();
+        let header: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(header["version"], 2);
+        assert!(header["creations"][0].get("original_mode").is_none());
+        assert!(
+            !String::from_utf8(bytes.clone())
+                .unwrap()
+                .contains("interactive-login")
+        );
+        drop(journal);
+        assert_eq!(state(&fixture), OriginalSources);
+        let root = save
+            .plan()
+            .edit
+            .documents
+            .iter()
+            .find(|document| document.original != document.source)
+            .unwrap();
+        std::fs::write(&root.path, &root.source).unwrap();
+        assert_eq!(state(&fixture), MixedSources);
+        std::fs::rename(&candidate, &document.path).unwrap();
+        assert_eq!(state(&fixture), CandidateSourcesUnconfirmed);
+        let owned = document.path.with_extension("owned");
+        std::fs::rename(&document.path, &owned).unwrap();
+        private(&document.path);
+        assert_eq!(state(&fixture), SourceChanged);
+        std::fs::remove_file(&document.path).unwrap();
+        std::fs::rename(&owned, &document.path).unwrap();
+        assert_eq!(state(&fixture), CandidateSourcesUnconfirmed);
+        std::fs::write(&root.path, &root.original).unwrap();
+        assert_eq!(state(&fixture), MixedSources);
+        std::fs::rename(&document.path, &candidate).unwrap();
+        assert_eq!(state(&fixture), OriginalSources);
+        assert_eq!(std::fs::read(&path).unwrap(), bytes);
+        assert_eq!(std::fs::read_to_string(&owner).unwrap(), original);
+        std::fs::remove_file(&candidate).unwrap();
+        assert_eq!(state(&fixture), SourceChanged);
+        std::fs::remove_file(path).unwrap();
+        staged.discard().unwrap();
+        drop(identity);
+        storage.cleanup().unwrap();
+    }
 
     #[tokio::test]
     async fn restart_inspection_validates_file_checkpoint_schema_without_adopting_files() {

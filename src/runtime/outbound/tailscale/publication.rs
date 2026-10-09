@@ -154,6 +154,12 @@ struct PreparedRecord {
     plan_sha256: String,
     staged: super::staging::StagedIdentityGuard,
     sources: Vec<SourceGuard>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    creations: Vec<SealedCreationGuard>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    absent_dependencies: Vec<PathBuf>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    copy_candidate_sha256: Option<String>,
 }
 
 #[derive(Serialize, serde::Deserialize)]
@@ -171,7 +177,7 @@ pub(super) struct SealedFileGuard {
     sha256: String,
 }
 
-#[derive(Serialize, serde::Deserialize, PartialEq, Eq)]
+#[derive(Clone, Serialize, serde::Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct SealedCreationGuard {
     target: PathBuf,
@@ -332,7 +338,109 @@ impl PreparedPublication {
             plan_sha256: hex::encode(Sha256::digest(serde_json::to_vec(plan)?)),
             staged: staged.publication_guard(state_root)?,
             sources,
+            creations: Vec::new(),
+            absent_dependencies: Vec::new(),
+            copy_candidate_sha256: None,
         };
+        Self::create_record(state_root, record)
+    }
+
+    pub(crate) fn create_copy(
+        state_root: &Path,
+        staged: &StagedIdentity,
+        scope: [u8; 32],
+        preview: &str,
+        plan: &crate::runtime::profile_unlink_transaction::PreparedNamedTunnelCopySave,
+        creations: &[SealedCreationGuard],
+    ) -> Result<Self> {
+        let binding = plan.journal_binding()?;
+        crate::runtime::profile_source_edit::verify_profile_source_edit(
+            &plan.plan().edit.documents,
+            &binding.fingerprints,
+            &binding.targets,
+            crate::runtime::profile_source_edit::ProfileSourceEditPhase::Original,
+        )?;
+        ensure!(
+            plan.plan().edit.section == "Tailscale",
+            "Copy publication requires a Tailscale tunnel"
+        );
+        let targets: BTreeMap<_, _> = binding
+            .targets
+            .iter()
+            .map(|source| (&source.path, &source.target))
+            .collect();
+        let documents: BTreeMap<_, _> = plan
+            .plan()
+            .edit
+            .documents
+            .iter()
+            .map(|document| (&document.path, document))
+            .collect();
+        let sources = binding
+            .fingerprints
+            .iter()
+            .map(|original| {
+                let target = targets
+                    .get(&original.path)
+                    .ok_or_else(|| anyhow!("Copy publication source target is missing"))?;
+                Ok(SourceGuard {
+                    path: original.path.clone(),
+                    target: (*target).clone(),
+                    original_identity: original
+                        .identity
+                        .ok_or_else(|| anyhow!("Copy publication source identity is missing"))?,
+                    original_sha256: original.sha256.clone(),
+                    candidate_sha256: documents.get(*target).map_or_else(
+                        || original.sha256.clone(),
+                        |document| hex::encode(Sha256::digest(document.source.as_bytes())),
+                    ),
+                })
+            })
+            .collect::<Result<Vec<_>>>()?;
+        let expected: BTreeMap<_, _> = plan
+            .plan()
+            .new_documents
+            .iter()
+            .map(|document| {
+                (
+                    &document.path,
+                    hex::encode(Sha256::digest(document.source.as_bytes())),
+                )
+            })
+            .collect();
+        ensure!(
+            expected.len() == creations.len()
+                && creations
+                    .iter()
+                    .all(|guard| expected.get(&guard.target) == Some(&guard.sha256)),
+            "Copy creation checkpoint does not match the plan"
+        );
+        let record = PreparedRecord {
+            version: 2,
+            phase: "prepared".into(),
+            id: format!("{:032x}", rand::random::<u128>()),
+            preview: preview.into(),
+            scope: hex::encode(scope),
+            profile_path: binding.profile_path,
+            section: plan.plan().edit.name.clone(),
+            cache_dir: binding.cache_dir,
+            installed_dir: binding.installed_dir,
+            namespace_binding: binding.namespace_binding,
+            generation_guard: binding.generation_guard,
+            publication_guard: binding.publication_guard,
+            plan_sha256: binding.plan_sha256,
+            staged: staged.publication_guard(state_root)?,
+            sources,
+            creations: creations.to_vec(),
+            absent_dependencies: binding.absent_dependencies,
+            copy_candidate_sha256: Some(binding.candidate_profile_sha256),
+        };
+        recovery::validate(&record, &record.id)?;
+        Self::create_record(state_root, record)
+    }
+
+    fn create_record(state_root: &Path, record: PreparedRecord) -> Result<Self> {
+        let id = record.id.clone();
         let bytes = serde_json::to_vec(&record)?;
         ensure!(
             bytes.len() <= MAX_JOURNAL_BYTES,

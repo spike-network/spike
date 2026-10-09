@@ -26,6 +26,20 @@ pub struct PreparedNamedTunnelCopySave {
     candidate: remote_include::ProfileWithDocuments,
 }
 
+pub(crate) struct CopyJournalBinding {
+    pub profile_path: PathBuf,
+    pub cache_dir: PathBuf,
+    pub installed_dir: Option<PathBuf>,
+    pub namespace_binding: String,
+    pub generation_guard: String,
+    pub publication_guard: String,
+    pub plan_sha256: String,
+    pub candidate_profile_sha256: String,
+    pub fingerprints: Vec<ProfileFileFingerprint>,
+    pub targets: Vec<ProfileSourceTarget>,
+    pub absent_dependencies: Vec<PathBuf>,
+}
+
 impl CachedNamedTunnelCopyGraphSources {
     /// Freeze the final candidate before entering a multi-file transaction.
     pub async fn prepare_node_save(
@@ -157,6 +171,72 @@ impl CachedNamedTunnelCopyGraphSources {
 }
 
 impl PreparedNamedTunnelCopySave {
+    pub(crate) fn journal_binding(&self) -> Result<CopyJournalBinding> {
+        ensure!(
+            dependency_fingerprints(&self.dependencies.keys().cloned().collect())?
+                == self.dependencies,
+            "Copy journal dependencies changed"
+        );
+        fn digest(value: &impl Serialize) -> Result<String> {
+            Ok(hex::encode(Sha256::digest(serde_json::to_vec(value)?)))
+        }
+        let mut fingerprints = self.fingerprints.clone();
+        let mut targets: Vec<_> = self
+            .targets
+            .iter()
+            .map(|source| ProfileSourceTarget {
+                path: source.path.clone(),
+                target: source.target.clone(),
+            })
+            .collect();
+        let mut absent_dependencies = Vec::new();
+        for (path, expected) in &self.dependencies {
+            if expected.is_some() {
+                fingerprints.push(fingerprint(path, None)?);
+                targets.push(ProfileSourceTarget {
+                    path: path.clone(),
+                    target: path.canonicalize()?,
+                });
+            } else {
+                absent_dependencies.push(path.clone());
+            }
+        }
+        let creations: Vec<_> = self
+            .plan
+            .new_documents
+            .iter()
+            .map(|document| (&document.path, &document.origin, &document.source))
+            .collect();
+        ensure!(
+            dependency_fingerprints(&self.dependencies.keys().cloned().collect())?
+                == self.dependencies,
+            "Copy journal dependencies changed"
+        );
+        Ok(CopyJournalBinding {
+            profile_path: self.origin.graph.root.path.clone(),
+            cache_dir: self.origin.cache_dir.clone(),
+            installed_dir: self.origin.installed_dir.clone(),
+            namespace_binding: self.origin.binding.clone(),
+            generation_guard: digest(&(
+                &self.origin.cache_generation,
+                &self.dependencies,
+                &self.original_digest,
+                &self.original_conditions,
+            ))?,
+            publication_guard: digest(&(
+                &self.dependencies,
+                &self.candidate_digest,
+                &self.candidate_conditions,
+                &self.expanded_rule_digest,
+            ))?,
+            plan_sha256: digest(&(&self.plan.edit, creations, &fingerprints, &targets))?,
+            candidate_profile_sha256: self.candidate_digest.clone(),
+            fingerprints,
+            targets,
+            absent_dependencies,
+        })
+    }
+
     /// The same final candidate used to freeze the physical save plan.
     /// Reading it does not authorize identity publication or runtime activation.
     pub fn candidate_profile(&self) -> &Profile {

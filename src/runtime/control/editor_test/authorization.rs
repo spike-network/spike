@@ -130,6 +130,9 @@ pub struct EditorTailscaleCopyCreationCheckpoint {
 }
 
 impl EditorTailscaleCopyCreationCheckpoint {
+    pub(super) fn preview_id(&self) -> &str {
+        &self.receipt.preview.id
+    }
     pub async fn verify_staged(&self) -> Result<()> {
         self.receipt.files.verify_checkpoint(&self.guards)?;
         self.receipt.verify_staged().await?;
@@ -280,6 +283,7 @@ pub struct EditorTailscaleAuthorizationSession {
     staged: Option<crate::runtime::outbound::tailscale::staging::StagedIdentity>,
     save_preview: Option<EditorTailscaleSavePreview>,
     copy_save_preview: Option<EditorTailscaleCopySavePreview>,
+    copy_creation_checkpoint: Option<EditorTailscaleCopyCreationCheckpoint>,
     publication: Option<crate::runtime::outbound::tailscale::publication::PreparedPublication>,
     file_receipt: Option<EditorTailscaleFileReceipt>,
     restore_receipt: Option<EditorTailscaleRestoreReceipt>,
@@ -397,6 +401,7 @@ impl EditorTailscaleAuthorizationSession {
             staged: None,
             save_preview: None,
             copy_save_preview: None,
+            copy_creation_checkpoint: None,
             publication: None,
             file_receipt: None,
             restore_receipt: None,
@@ -1473,13 +1478,49 @@ impl EditorTailscaleAuthorizationSession {
             self.phase == Phase::Authorized,
             "File publication has already begun"
         );
-        ensure!(
-            !self
-                .copy_save_preview
+        if let Some(preview) = self
+            .copy_save_preview
+            .as_ref()
+            .filter(|preview| preview.id == preview_id)
+        {
+            let checkpoint = self
+                .copy_creation_checkpoint
                 .as_ref()
-                .is_some_and(|preview| preview.id == preview_id),
-            "Identity publication for copied graph files is not supported yet"
-        );
+                .ok_or_else(|| anyhow!("Copy creation checkpoint is not prepared"))?;
+            ensure!(
+                checkpoint.preview_id() == preview_id,
+                "Copy creation checkpoint changed"
+            );
+            checkpoint
+                .receipt
+                .files
+                .verify_checkpoint(&checkpoint.guards)?;
+            if let Some(publication) = self.publication.as_mut() {
+                if let Ok(id) = publication.id() {
+                    return Ok(id.to_owned());
+                }
+                publication.discard()?;
+                self.publication.take();
+            }
+            let publication =
+                crate::runtime::outbound::tailscale::publication::PreparedPublication::create_copy(
+                    state_root,
+                    self.staged
+                        .as_ref()
+                        .ok_or_else(|| anyhow!("Identity is not staged"))?,
+                    self.identity
+                        .as_ref()
+                        .ok_or_else(|| anyhow!("Identity is not authorized"))?
+                        .scope_digest(),
+                    preview_id,
+                    preview.plan(),
+                    &checkpoint.guards,
+                )?;
+            self.publication = Some(publication);
+            let publication = self.publication.as_mut().expect("owned copy journal");
+            publication.populate()?;
+            return Ok(publication.id()?.to_owned());
+        }
         let preview = self
             .save_preview
             .as_ref()
@@ -1546,6 +1587,39 @@ impl EditorTailscaleAuthorizationSession {
             .to_string())
     }
 
+    pub(super) async fn bind_copy_creation_checkpoint(
+        &mut self,
+        checkpoint: EditorTailscaleCopyCreationCheckpoint,
+    ) -> Result<()> {
+        ensure!(
+            self.phase == Phase::Authorized,
+            "File publication has already begun"
+        );
+        let preview = self
+            .copy_save_preview
+            .as_ref()
+            .ok_or_else(|| anyhow!("Copy save preview is unavailable"))?;
+        ensure!(
+            preview.id == checkpoint.preview_id()
+                && Arc::ptr_eq(&preview.plan, &checkpoint.receipt.preview.plan),
+            "Copy creation checkpoint belongs to another preview"
+        );
+        checkpoint.verify_staged().await?;
+        if let Some(current) = &self.copy_creation_checkpoint {
+            ensure!(
+                current.guards == checkpoint.guards,
+                "Copy creation checkpoint is already bound"
+            );
+        } else {
+            ensure!(
+                self.publication.is_none(),
+                "Identity publication is already prepared"
+            );
+            self.copy_creation_checkpoint = Some(checkpoint);
+        }
+        Ok(())
+    }
+
     pub(super) async fn prepare_copy_save_preview(
         &mut self,
         node: crate::runtime::named_tunnel_proxy_sources::BoundNamedTunnelProxyDraft,
@@ -1597,6 +1671,7 @@ impl EditorTailscaleAuthorizationSession {
         };
         self.save_preview.take();
         self.copy_save_preview = Some(preview.clone());
+        self.copy_creation_checkpoint.take();
         Ok(preview)
     }
 
@@ -1648,10 +1723,26 @@ impl EditorTailscaleAuthorizationSession {
         };
         self.save_preview = Some(preview.clone());
         self.copy_save_preview.take();
+        self.copy_creation_checkpoint.take();
         Ok(preview)
     }
 
     pub(super) async fn verify_save_preview(&self, preview_id: &str) -> Result<()> {
+        if let Some(preview) = self
+            .copy_save_preview
+            .as_ref()
+            .filter(|preview| preview.id == preview_id)
+        {
+            ensure!(
+                self.phase == Phase::Authorized,
+                "Copy publication is not active"
+            );
+            preview.verify_sources().await?;
+            if let Some(checkpoint) = &self.copy_creation_checkpoint {
+                checkpoint.verify_staged().await?;
+            }
+            return Ok(());
+        }
         if self.phase == Phase::Publishing {
             ensure!(
                 self.save_preview
@@ -1681,6 +1772,7 @@ impl EditorTailscaleAuthorizationSession {
             staged: None,
             save_preview: None,
             copy_save_preview: None,
+            copy_creation_checkpoint: None,
             publication: None,
             file_receipt: None,
             restore_receipt: None,
@@ -1966,15 +2058,18 @@ impl EditorTailscaleAuthorizationSession {
         self.retire_workers(RETIREMENT_TIMEOUT).await?;
         self.phase = Phase::Drained;
         if let Some(publication) = self.publication.as_mut() {
-            let original = self
-                .save_preview
-                .as_ref()
-                .expect("owned publication preview")
-                .verify_sources(
-                    crate::runtime::profile_source_edit::ProfileSourceEditPhase::Original,
-                    false,
-                )
-                .await;
+            let original = if let Some(preview) = &self.copy_save_preview {
+                preview.verify_sources().await
+            } else {
+                self.save_preview
+                    .as_ref()
+                    .expect("owned publication preview")
+                    .verify_sources(
+                        crate::runtime::profile_source_edit::ProfileSourceEditPhase::Original,
+                        false,
+                    )
+                    .await
+            };
             if original.is_err() {
                 let restore = self
                     .restore_receipt
@@ -2005,6 +2100,7 @@ impl EditorTailscaleAuthorizationSession {
         }
         self.save_preview.take();
         self.copy_save_preview.take();
+        self.copy_creation_checkpoint.take();
         self.staged.take();
         self.draft.take();
         self.identity.take();
@@ -2036,6 +2132,7 @@ impl EditorTailscaleAuthorizationSession {
         self.staged.take();
         self.save_preview.take();
         self.copy_save_preview.take();
+        self.copy_creation_checkpoint.take();
         self.draft.take();
         self.identity.take();
         self.storage.cleanup()?;
@@ -2214,7 +2311,7 @@ mod publication_tests {
         assert!(
             error
                 .to_string()
-                .contains("copied graph files is not supported")
+                .contains("Copy creation checkpoint is not prepared")
         );
         assert!(session.publication.is_none());
         assert!(session.save_preview.is_none());
@@ -2264,6 +2361,24 @@ mod publication_tests {
         receipt.verify_staged().await.unwrap();
         let checkpoint = receipt.prepare_checkpoint().await.unwrap();
         checkpoint.verify_staged().await.unwrap();
+        session.copy_save_preview = Some(preview.clone());
+        session
+            .bind_copy_creation_checkpoint(checkpoint.clone())
+            .await
+            .unwrap();
+        session
+            .bind_copy_creation_checkpoint(checkpoint.clone())
+            .await
+            .unwrap();
+        session.verify_save_preview(&preview.id).await.unwrap();
+        assert!(
+            session
+                .prepare_publication(&fixture.active.state_dir, &preview.id)
+                .unwrap_err()
+                .to_string()
+                .contains("Identity is not staged")
+        );
+        assert!(session.publication.is_none());
         let serialized = serde_json::to_value(checkpoint.guards.as_ref()).unwrap();
         let guard = &serialized.as_array().unwrap()[0];
         assert!(guard.get("original_mode").is_none());
