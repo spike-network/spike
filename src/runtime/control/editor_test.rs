@@ -2048,6 +2048,19 @@ mod tests {
     #[cfg(unix)]
     #[tokio::test]
     async fn current_profile_copy_save_publishes_new_sources_and_activates_owned_snapshot() {
+        exercise_current_profile_copy_save("normal").await;
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn current_profile_copy_save_keeps_activation_owner_after_caller_cancel_or_drop() {
+        for interrupted in ["cancel", "drop"] {
+            exercise_current_profile_copy_save(interrupted).await;
+        }
+    }
+
+    #[cfg(unix)]
+    async fn exercise_current_profile_copy_save(interrupted: &str) {
         use crate::runtime::named_tunnel_proxy_editor::ProxyDraftMutation;
         use crate::runtime::named_tunnel_proxy_sources::{
             BoundNamedTunnelProxyDraft, EditorNamedTunnelDraft,
@@ -2112,6 +2125,7 @@ mod tests {
             original_name: None,
             copy_graph: Some(graph),
         });
+        let available_permits = tasks.available_permits();
         let task = tasks.start(Arc::clone(&plane), request).unwrap();
         wait_authorization_task(tasks, &owner, &task.id, Status::Authorized).await;
         tasks
@@ -2199,6 +2213,8 @@ mod tests {
             .unwrap();
         let completed = Arc::new(tokio::sync::Notify::new());
         let gate = Arc::new(tokio::sync::Semaphore::new(0));
+        let decided = Arc::new(tokio::sync::Notify::new());
+        let decision_gate = Arc::new(tokio::sync::Semaphore::new(0));
         struct ReleaseGate(Arc<tokio::sync::Semaphore>);
         impl Drop for ReleaseGate {
             fn drop(&mut self) {
@@ -2206,11 +2222,13 @@ mod tests {
             }
         }
         let _release = ReleaseGate(Arc::clone(&gate));
-        tasks
-            .session_owner(&owner, &task.id)
-            .lock()
-            .await
-            .pause_current_completion(Arc::clone(&completed), Arc::clone(&gate));
+        let _release_decision = ReleaseGate(Arc::clone(&decision_gate));
+        {
+            let session = tasks.session_owner(&owner, &task.id);
+            let mut session = session.lock().await;
+            session.pause_current_activation(Arc::clone(&decided), Arc::clone(&decision_gate));
+            session.pause_current_completion(Arc::clone(&completed), Arc::clone(&gate));
+        }
         let worker_plane = Arc::clone(&plane);
         let worker_owner = owner.clone();
         let worker_task = task.id.clone();
@@ -2233,10 +2251,24 @@ mod tests {
                 .await
         });
         tokio::select! {
-            _ = completed.notified() => {},
-            outcome = &mut worker => panic!("copy save did not complete activation: {outcome:?}"),
-            _ = tokio::time::sleep(std::time::Duration::from_secs(5)) => panic!("copy save did not reach completion"),
+            _ = decided.notified() => {},
+            outcome = &mut worker => panic!("copy save did not decide activation: {outcome:?}"),
+            _ = tokio::time::sleep(std::time::Duration::from_secs(5)) => panic!("copy save did not reach decision"),
         }
+        assert!(Arc::ptr_eq(&plane.state.load_full(), &original));
+        assert_eq!(tasks.available_permits(), available_permits - 1);
+        match interrupted {
+            "normal" => {}
+            "cancel" => {
+                tasks.cancel(&owner, &task.id).unwrap();
+            }
+            "drop" => worker.abort(),
+            _ => unreachable!(),
+        }
+        decision_gate.add_permits(1);
+        tokio::time::timeout(std::time::Duration::from_secs(5), completed.notified())
+            .await
+            .unwrap();
         let active = plane.state.load_full();
         assert!(!Arc::ptr_eq(&active, &original));
         assert_eq!(active.revision, original.revision + 1);
@@ -2267,8 +2299,15 @@ mod tests {
         assert_eq!(records[7]["phase"], "runtime_activated");
         assert_eq!(records[7]["active_revision"], active.revision);
         gate.add_permits(1);
-        assert_eq!(worker.await.unwrap().unwrap(), intent);
+        let outcome = worker.await;
+        match interrupted {
+            "normal" => assert_eq!(outcome.unwrap().unwrap(), intent),
+            "cancel" => assert!(outcome.unwrap().is_err()),
+            "drop" => assert!(outcome.unwrap_err().is_cancelled()),
+            _ => unreachable!(),
+        }
         wait_authorization_task(tasks, &owner, &task.id, Status::Saved).await;
+        assert_eq!(tasks.available_permits(), available_permits);
         assert!(!journal_path.exists());
         assert!(restores.iter().all(|file| !file.path.exists()));
         assert!(!tasks.storage_root(&task.id).exists());

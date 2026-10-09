@@ -1573,9 +1573,15 @@ Assertions cover a distinct active snapshot, incremented revision, unchanged
 original tunnel source, published copy contents and the eighth activation record
 before cleanup removes owned staging and the journal.
 
-The regression compiles, but its explicit loopback precheck fails with `EPERM`
+`current_profile_copy_save_keeps_activation_owner_after_caller_cancel_or_drop`
+reuses that task path for cancellation and dropped callers after the durable
+decision. It checks that the old snapshot remains active before activation,
+the original task retains admission until completion, and the owned worker
+finishes activation and cleanup even when its caller cannot receive success.
+
+Both regressions compile, but their explicit loopback precheck fails with `EPERM`
 in the current sandbox. No authorization, publication or activation assertion
 was executed there. The two synthetic copy-file/session tests and the isolated
 graph-configuration test pass; those do not replace this missing full-task run.
-Native UI, real-account authorization, cancellation during a graph commit,
+Native UI, real-account authorization, executed cancellation during a graph commit,
 cache-generation handoff and crash recovery acceptance remain separate gates.
