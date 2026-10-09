@@ -26,6 +26,28 @@ enum Operation {
         id: String,
         preview_id: String,
     },
+    PrepareCopyPreview {
+        owner: String,
+        id: String,
+        node: Box<spike_core::runtime::named_tunnel_proxy_sources::BoundNamedTunnelProxyDraft>,
+        keystore: Option<EditorKeystoreDraft>,
+        acknowledge_shared_references: bool,
+    },
+    PrepareCopyFiles {
+        owner: String,
+        id: String,
+        preview_id: String,
+        creations: Vec<EditorTailscaleCandidateFile>,
+        candidates: Vec<EditorTailscaleCandidateFile>,
+        restores: Vec<EditorTailscaleCandidateFile>,
+    },
+    BeginCopyFiles {
+        owner: String,
+        id: String,
+        preview_id: String,
+        publication_id: String,
+        receipt_id: String,
+    },
     SealCandidates {
         owner: String,
         id: String,
@@ -138,6 +160,69 @@ impl Request {
 
     async fn execute_inner(self, plane: &Arc<ControlPlane>) -> Result<Value> {
         match self.0 {
+            Operation::PrepareCopyPreview {
+                owner,
+                id,
+                node,
+                keystore,
+                acknowledge_shared_references,
+            } => {
+                let preview = Box::pin(plane.prepare_editor_tailscale_copy_save_preview(
+                    &owner,
+                    &id,
+                    *node,
+                    keystore,
+                    acknowledge_shared_references,
+                ))
+                .await?;
+                let prepared = preview.plan();
+                let plan = prepared.plan();
+                let plan = json!({"documents":plan.edit.documents,
+                    "creations":plan.new_documents.iter().map(|document|
+                        json!({"path":document.path,"source":document.source})).collect::<Vec<_>>(),
+                    "fingerprints":prepared.fingerprints(),"section":plan.edit.section,
+                    "name":plan.edit.name,"shared_references":prepared.shared_references()});
+                let bytes = serde_json::to_vec(&plan)?;
+                ensure!(
+                    bytes.len() <= 60 * 1024 * 1024,
+                    "Editor save preview exceeds its limit"
+                );
+                Ok(json!({"id":preview.id,"plan":plan}))
+            }
+            Operation::PrepareCopyFiles {
+                owner,
+                id,
+                preview_id,
+                creations,
+                candidates,
+                restores,
+            } => {
+                let (publication, receipt) = Box::pin(plane.prepare_editor_tailscale_copy_files(
+                    &owner,
+                    &id,
+                    &preview_id,
+                    (creations, candidates, restores),
+                ))
+                .await?;
+                Ok(json!({"id":publication,"receipt_id":receipt}))
+            }
+            Operation::BeginCopyFiles {
+                owner,
+                id,
+                preview_id,
+                publication_id,
+                receipt_id,
+            } => {
+                let token = Box::pin(plane.begin_editor_tailscale_copy_file_publication(
+                    &owner,
+                    &id,
+                    &preview_id,
+                    &publication_id,
+                    &receipt_id,
+                ))
+                .await?;
+                Ok(json!({"token":token}))
+            }
             Operation::StageIdentity { owner, id } => {
                 let staged = Box::pin(plane.stage_editor_tailscale_identity(&owner, &id)).await?;
                 Ok(json!({"id": staged.id}))

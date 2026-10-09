@@ -2034,6 +2034,40 @@ impl EditorTailscaleAuthorizationSession {
         Ok(())
     }
 
+    pub(super) async fn prepare_copy_files(
+        &mut self,
+        state_root: &std::path::Path,
+        preview_id: &str,
+        files: (
+            &[super::EditorTailscaleCandidateFile],
+            &[super::EditorTailscaleCandidateFile],
+            &[super::EditorTailscaleCandidateFile],
+        ),
+    ) -> Result<(String, String)> {
+        ensure!(
+            self.phase == Phase::Authorized,
+            "File publication has already begun"
+        );
+        ensure!(
+            self.publication.is_none() && self.copy_file_receipt.is_none(),
+            "Copy files are already prepared"
+        );
+        let preview = self
+            .copy_save_preview
+            .as_ref()
+            .filter(|preview| preview.id == preview_id)
+            .ok_or_else(|| anyhow!("Copy save preview changed"))?
+            .clone();
+        let receipt = preview.seal_files(files.0, files.1, files.2).await?;
+        let checkpoint = receipt.creations.prepare_checkpoint().await?;
+        self.bind_copy_creation_checkpoint(checkpoint).await?;
+        // Keep all pinned files in the original session before writing a journal.
+        self.copy_file_receipt = Some(receipt.clone());
+        let publication = self.prepare_publication(state_root, preview_id)?;
+        self.checkpoint_copy_files(&publication, receipt.clone())?;
+        Ok((publication, receipt.id))
+    }
+
     pub(super) fn checkpoint_copy_files(
         &mut self,
         publication_id: &str,
@@ -2749,6 +2783,15 @@ mod publication_tests {
 
     #[tokio::test]
     async fn copy_save_preview_retains_graph_and_cannot_use_replacement_publication() {
+        copy_save_preview_files(false).await;
+    }
+
+    #[tokio::test]
+    async fn copy_file_transport_retains_complete_publication_receipts() {
+        copy_save_preview_files(true).await;
+    }
+
+    async fn copy_save_preview_files(combined: bool) {
         use crate::runtime::named_tunnel_proxy_editor::ProxyDraftMutation;
         use crate::runtime::named_tunnel_proxy_sources::BoundNamedTunnelProxyDraft;
         use crate::runtime::profile_source_edit::PublishedProfileSource;
@@ -2955,14 +2998,50 @@ mod publication_tests {
             );
         session.identity = Some(identity);
         session.staged = Some(identity_stage);
-        let publication_id = session
-            .prepare_publication(&fixture.active.state_dir, &preview.id)
-            .unwrap();
-        assert!(
-            session
-                .begin_copy_file_publication(&preview.id, &publication_id, &batch.id)
-                .is_err()
-        );
+        let (publication_id, batch) = if combined {
+            assert!(
+                session
+                    .prepare_copy_files(
+                        &fixture.active.state_dir,
+                        &"2".repeat(32),
+                        (&inputs, &candidates, &restores)
+                    )
+                    .await
+                    .is_err()
+            );
+            assert!(session.publication.is_none());
+            let (publication, receipt) = session
+                .prepare_copy_files(
+                    &fixture.active.state_dir,
+                    &preview.id,
+                    (&inputs, &candidates, &restores),
+                )
+                .await
+                .unwrap();
+            let batch = session.copy_file_receipt.as_ref().unwrap().clone();
+            assert_eq!(batch.id, receipt);
+            assert!(
+                session
+                    .prepare_copy_files(
+                        &fixture.active.state_dir,
+                        &preview.id,
+                        (&inputs, &candidates, &restores)
+                    )
+                    .await
+                    .is_err()
+            );
+            (publication, batch)
+        } else {
+            let publication = session
+                .prepare_publication(&fixture.active.state_dir, &preview.id)
+                .unwrap();
+            assert!(
+                session
+                    .begin_copy_file_publication(&preview.id, &publication, &batch.id)
+                    .is_err()
+            );
+            (publication, batch)
+        };
         session
             .checkpoint_copy_files(&publication_id, batch.clone())
             .unwrap();

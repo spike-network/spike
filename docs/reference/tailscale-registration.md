@@ -1540,6 +1540,19 @@ covers requests with and without Keystore edits, unknown and frozen handles, and
 ambiguous or missing drafts. This verifies request conversion only; graph final
 save transport, native authorization wiring and live task execution remain pending.
 
+The private save transport now exposes `prepare_copy_preview`,
+`prepare_copy_files` and `begin_copy_files`. Core retains the graph preview and
+pins all creation, replacement and restoration files in the original session
+before writing the prepared journal and whole-file checkpoint. The preparation
+worker uses the existing owner, permit, absolute deadline and cleanup ownership;
+it does not publish files or grant identity admission. Preparation is single-use:
+an uncertain result must be reconciled or cleaned up, not resubmitted. Later
+registration/runtime/commit operations use the existing shared transport.
+The synthetic-session file regression exercises both the separate receipt path
+and combined preparation; it is not a live authorization or native-save test.
+Native graph publication, installation and complete authorization acceptance
+remain pending.
+
 An isolated WireGuard configuration regression covers copied conditional sources
 and nested module fields, with and without a Keystore draft. It compiles a private
 target, preserves original fields and active revision, rejects occupied virtual

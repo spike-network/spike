@@ -1608,6 +1608,9 @@ mod tests {
         for operation in [
             "stage_identity",
             "prepare_preview",
+            "prepare_copy_preview",
+            "prepare_copy_files",
+            "begin_copy_files",
             "prepare_publication",
             "seal_candidates",
             "seal_restores",
@@ -1623,6 +1626,24 @@ mod tests {
         ] {
             let mut request = json!({"operation":operation,"owner":owner,"id":"1".repeat(32)});
             match operation {
+                "prepare_copy_preview" => {
+                    request["node"] = json!({"profile_path":"/mock-private/profile.conf","proxy_path":"/mock-private/profile.conf",
+                        "expected_binding":"mock-private-binding","mutation":{"kind":"add","name":"Copy","definition":definition},
+                        "tunnel_sources":[]});
+                    request["keystore"] = Value::Null;
+                    request["acknowledge_shared_references"] = json!(false);
+                }
+                "prepare_copy_files" => {
+                    request["preview_id"] = json!("2".repeat(32));
+                    for field in ["creations", "candidates", "restores"] {
+                        request[field] = json!([{"target":"/mock-private/profile.conf","path":"/mock-private/staged.tmp"}]);
+                    }
+                }
+                "begin_copy_files" => {
+                    request["preview_id"] = json!("2".repeat(32));
+                    request["publication_id"] = json!("3".repeat(32));
+                    request["receipt_id"] = json!("4".repeat(32));
+                }
                 "prepare_preview" => {
                     request["node"] = json!({"kind":"proxy","proxy_path":"/mock-private/profile.conf",
                         "mutation":{"kind":"add","name":"Mock","definition":definition}});
@@ -1751,7 +1772,18 @@ mod tests {
                 missing["request"].as_object_mut().unwrap().remove(required);
                 assert!(serde_json::from_value::<RuntimeRequest>(missing).is_err());
             }
-            for required in ["preview_id", "publication_id", "token", "intent"] {
+            for required in [
+                "preview_id",
+                "publication_id",
+                "token",
+                "intent",
+                "receipt_id",
+                "creations",
+                "candidates",
+                "restores",
+                "node",
+                "acknowledge_shared_references",
+            ] {
                 if value["request"].get(required).is_some() {
                     let mut missing = value.clone();
                     missing["request"].as_object_mut().unwrap().remove(required);

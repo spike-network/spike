@@ -1908,6 +1908,50 @@ impl ControlPlane {
     }
 
     #[doc(hidden)]
+    pub async fn prepare_editor_tailscale_copy_files(
+        self: &Arc<Self>,
+        owner: &str,
+        id: &str,
+        preview: &str,
+        files: (
+            Vec<super::EditorTailscaleCandidateFile>,
+            Vec<super::EditorTailscaleCandidateFile>,
+            Vec<super::EditorTailscaleCandidateFile>,
+        ),
+    ) -> Result<(String, String)> {
+        ensure!(preview.len() == 32, "Copy preview ID is invalid");
+        ensure!(
+            files.0.len() <= 256
+                && files.1.len() <= 256
+                && files.2.len() <= 256
+                && files
+                    .0
+                    .iter()
+                    .chain(&files.1)
+                    .chain(&files.2)
+                    .all(
+                        |file| file.path.as_os_str().as_encoded_bytes().len() <= 4096
+                            && file.target.as_os_str().as_encoded_bytes().len() <= 4096
+                    )
+                && serde_json::to_vec(&files.0)?.len() <= 1024 * 1024
+                && serde_json::to_vec(&files.1)?.len() <= 1024 * 1024
+                && serde_json::to_vec(&files.2)?.len() <= 1024 * 1024,
+            "File request exceeds the input limit"
+        );
+        let state_root = self.directories.state_dir.clone();
+        let owned_preview = preview.to_owned();
+        self.editor_authorizations
+            .with_prepared_session(Arc::clone(self), owner, id, preview, move |session| {
+                tokio::runtime::Handle::current().block_on(session.prepare_copy_files(
+                    &state_root,
+                    &owned_preview,
+                    (&files.0, &files.1, &files.2),
+                ))
+            })
+            .await
+    }
+
+    #[doc(hidden)]
     pub async fn prepare_editor_tailscale_save_preview(
         self: &Arc<Self>,
         owner: &str,

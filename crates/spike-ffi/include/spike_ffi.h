@@ -530,7 +530,7 @@ char *spike_runtime_wait_ready_timeout(SpikeRuntime *runtime, uint64_t timeout_m
  * withdraws URLs, cancels owned tasks, and permanently rejects late starts.
  * start_editor_tailscale_authorization {request:{owner,path,source_path,
  * expected_binding?,expected_revision,definition,named_tunnel_draft?,
- * named_tunnel_copy_origin?,keystore_draft?}} returns {id,status}.
+ * named_tunnel_copy_origin?,named_tunnel_copy_graph?,keystore_draft?}} returns {id,status}.
  * Dependencies use the same shapes as editor protocol tests. Core requires an
  * interactive-login Tailscale draft and related writable local node/tunnel sources;
  * managed, remote, module, installed and cache sources cannot authorize.
@@ -549,6 +549,16 @@ char *spike_runtime_wait_ready_timeout(SpikeRuntime *runtime, uint64_t timeout_m
  * Admission remains held through cleanup. Source/network changes invalidate
  * unpublished identities; saved outcomes cannot be cancelled or rolled back.
  * Private editor_tailscale_save {request:{operation,...}} retains Core ownership.
+ * Graph copies use prepare_copy_preview {owner,id,node,keystore?,
+ * acknowledge_shared_references} returning {id,plan}; node is the bound tunnel
+ * draft, and plan uses the existing documents/creations/fingerprints copy shape.
+ * prepare_copy_files
+ * {owner,id,preview_id,creations,candidates,restores} pins staged files, prepares
+ * the journal and checkpoints the complete batch, returning {id,receipt_id}.
+ * This preparation is single-use; uncertain outcomes require original task
+ * reconciliation/cleanup, not replay. begin_copy_files
+ * {owner,id,preview_id,publication_id,receipt_id} returns {token}; subsequent
+ * registration/runtime/commit commands are shared with ordinary saves.
  * After the existing preview/sealing/publication/production/exchange stages,
  * commit_inactive_save requires {owner,id,preview_id,publication_id,token,intent}.
  * It returns {id:intent} only after Core commits a verified inactive SaveOnly plan.
