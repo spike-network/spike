@@ -66,7 +66,7 @@ impl Directory {
     }
 }
 
-struct Candidate {
+pub(super) struct Candidate {
     target: PathBuf,
     name: OsString,
     directory: Directory,
@@ -88,6 +88,69 @@ fn file_options() -> cap_std::fs::OpenOptions {
 }
 
 impl Candidate {
+    pub(super) fn seal_creation(target: &Path, path: &Path, source: &str) -> Result<Self> {
+        ensure!(
+            path.is_absolute() && path.parent() == target.parent() && path != target,
+            "Creation candidate must be separate in the target directory"
+        );
+        let directory = Directory::open(
+            target
+                .parent()
+                .ok_or_else(|| anyhow!("Creation target is invalid"))?,
+        )?;
+        let name = path
+            .file_name()
+            .ok_or_else(|| anyhow!("Creation candidate name is invalid"))?
+            .to_owned();
+        let file = directory.dir.open_with(&name, &file_options())?;
+        let metadata = file.metadata()?;
+        let candidate = Self {
+            target: target.into(),
+            name,
+            directory,
+            file,
+            inode: [metadata.dev(), metadata.ino()],
+            length: source.len() as u64,
+            modified: metadata.modified()?,
+            mode: metadata.mode(),
+            digest: Sha256::digest(source.as_bytes()).into(),
+            original_mode: metadata.mode(),
+        };
+        candidate.verify_creation_absent()?;
+        candidate.verify_at(&candidate.name, false)?;
+        Ok(candidate)
+    }
+
+    pub(super) fn inode(&self) -> [u64; 2] {
+        self.inode
+    }
+
+    pub(super) fn verify_creation_absent(&self) -> Result<()> {
+        self.directory.verify()?;
+        ensure!(
+            self.directory
+                .dir
+                .symlink_metadata(self.target.file_name().expect("physical target"))
+                .is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound),
+            "Creation target exists or is unavailable"
+        );
+        Ok(())
+    }
+
+    pub(super) fn verify_creation_staged(&self) -> Result<()> {
+        self.verify_creation_absent()?;
+        self.verify_at(&self.name, false)?;
+        self.verify_creation_absent()
+    }
+
+    pub(super) fn verify_creation_published(&self) -> Result<PublishedProfileSource> {
+        self.verify_at(self.target.file_name().expect("physical target"), false)?;
+        Ok(PublishedProfileSource {
+            path: self.target.clone(),
+            identity: self.inode,
+        })
+    }
+
     fn safe(&self, metadata: &cap_std::fs::Metadata, published: bool) -> bool {
         metadata.is_file()
             && [metadata.dev(), metadata.ino()] == self.inode

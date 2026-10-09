@@ -1347,6 +1347,17 @@ It does not enter the existing replacement-only identity publication path.
 Graph creation receipts/journals, FFI/native transport and end-to-end authorized
 task acceptance remain separate work.
 
+Copy previews can now seal the complete creation-file mapping into a process-local
+physical receipt. It reuses the existing candidate descriptor/directory checks,
+pins private staged bytes and inodes, rejects aliases of originals or other
+candidates, and requires every frozen creation target to remain absent. Published
+verification combines pinned creation identities with supplied replacement
+identities and the frozen graph's complete namespace/phase validation. Restored
+verification requires all creation targets absent and the original namespace
+restored. These methods do not write/delete files, authorize identity publication,
+create a durable journal or activate a runtime; physical diagnosis can outlive
+the authorization owner. The creation receipt has no Debug/Serialize view.
+
 An isolated WireGuard configuration regression covers copied conditional sources
 and nested module fields, with and without a Keystore draft. It compiles a private
 target, preserves original fields and active revision, rejects occupied virtual

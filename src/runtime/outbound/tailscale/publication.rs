@@ -15,6 +15,7 @@ use std::path::{Path, PathBuf};
 const MAX_JOURNAL_BYTES: usize = 1024 * 1024;
 
 mod activation;
+pub(crate) mod creations;
 pub(crate) mod files;
 pub(crate) mod recovery;
 pub(crate) mod registration;

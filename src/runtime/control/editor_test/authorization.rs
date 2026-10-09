@@ -28,6 +28,82 @@ impl EditorTailscaleCopySavePreview {
             .verify(crate::runtime::profile_source_edit::ProfileSourceEditPhase::Original)
             .await
     }
+
+    /// Physical sealing only, including after owner retirement. This cannot
+    /// create a publication journal or authorize identity/runtime changes.
+    pub async fn seal_creation_files(
+        &self,
+        inputs: &[super::EditorTailscaleCandidateFile],
+    ) -> Result<EditorTailscaleCopyCreationReceipt> {
+        self.verify_sources().await?;
+        let files =
+            crate::runtime::outbound::tailscale::publication::creations::SealedCreations::seal(
+                &self.plan, inputs,
+            )?;
+        self.verify_sources().await?;
+        files.verify_staged()?;
+        Ok(EditorTailscaleCopyCreationReceipt {
+            id: format!("{:032x}", rand::random::<u128>()),
+            preview: self.clone(),
+            files: Arc::new(files),
+        })
+    }
+}
+
+/// Process-local physical proof for created copy files, not identity authority.
+#[doc(hidden)]
+#[derive(Clone)]
+pub struct EditorTailscaleCopyCreationReceipt {
+    pub id: String,
+    preview: EditorTailscaleCopySavePreview,
+    files: Arc<crate::runtime::outbound::tailscale::publication::creations::SealedCreations>,
+}
+
+impl EditorTailscaleCopyCreationReceipt {
+    pub async fn verify_staged(&self) -> Result<()> {
+        self.files.verify_staged()?;
+        self.preview.verify_sources().await?;
+        self.files.verify_staged()
+    }
+
+    pub async fn verify_published(
+        &self,
+        replacements: &[crate::runtime::profile_source_edit::PublishedProfileSource],
+        cache_handoff: bool,
+    ) -> Result<()> {
+        let mut published = self.files.published_sources()?;
+        published.extend(replacements.iter().map(|source| {
+            crate::runtime::profile_source_edit::PublishedProfileSource {
+                path: source.path.clone(),
+                identity: source.identity,
+            }
+        }));
+        self.preview
+            .plan
+            .verify_loaded(
+                crate::runtime::profile_source_edit::ProfileSourceEditPhase::Published(&published),
+                cache_handoff,
+            )
+            .await?;
+        self.files.published_sources()?;
+        Ok(())
+    }
+
+    pub async fn verify_restored(
+        &self,
+        replacements: &[crate::runtime::profile_source_edit::PublishedProfileSource],
+        cache_handoff: bool,
+    ) -> Result<()> {
+        self.files.verify_removed()?;
+        self.preview
+            .plan
+            .verify_loaded(
+                crate::runtime::profile_source_edit::ProfileSourceEditPhase::Restored(replacements),
+                cache_handoff,
+            )
+            .await?;
+        self.files.verify_removed()
+    }
 }
 
 /// Immutable Core-generated physical plan, not permission to publish identity state.
@@ -2055,10 +2131,13 @@ mod publication_tests {
     async fn copy_save_preview_retains_graph_and_cannot_use_replacement_publication() {
         use crate::runtime::named_tunnel_proxy_editor::ProxyDraftMutation;
         use crate::runtime::named_tunnel_proxy_sources::BoundNamedTunnelProxyDraft;
+        use crate::runtime::profile_source_edit::PublishedProfileSource;
+        use std::os::unix::fs::OpenOptionsExt;
         let fixture = Fixture::new();
         let owner = fixture.parent.join("Owner.conf");
-        let text = "[Proxy]\nOriginal = tailscale,section-name=Original\n[Tailscale Original]\ninteractive-login=true\ncontrol-url=https://control.example.test\n[Rule]\nFINAL,DIRECT\n";
+        let text = "[Proxy]\nOriginal = tailscale,section-name=Original\n[Tailscale Original]\n#!include Tunnel.conf #!MACOS-ONLY\n[Rule]\nFINAL,DIRECT\n";
         std::fs::write(&owner, text).unwrap();
+        std::fs::write(fixture.parent.join("Tunnel.conf"), "[Tailscale Original]\ninteractive-login=true\ncontrol-url=https://control.example.test\n").unwrap();
         let entry = crate::profile::proxy_profile_entries(text)
             .unwrap()
             .remove(0);
@@ -2119,6 +2198,79 @@ mod publication_tests {
         assert_eq!(std::fs::read_to_string(&owner).unwrap(), text);
         session.copy_save_preview.take();
         preview.verify_sources().await.unwrap();
+        let document = &preview.plan().plan().new_documents[0];
+        let staged = document.path.with_extension("candidate");
+        let write_private = |path: &std::path::Path, text: &str| {
+            let mut file = std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .mode(0o600)
+                .open(path)
+                .unwrap();
+            std::io::Write::write_all(&mut file, text.as_bytes()).unwrap();
+        };
+        let inputs = [crate::runtime::EditorTailscaleCandidateFile {
+            target: document.path.clone(),
+            path: staged.clone(),
+        }];
+        write_private(&staged, "wrong candidate");
+        assert!(preview.seal_creation_files(&inputs).await.is_err());
+        std::fs::remove_file(&staged).unwrap();
+        write_private(&staged, &document.source);
+        assert!(preview.seal_creation_files(&[]).await.is_err());
+        let duplicates = [
+            crate::runtime::EditorTailscaleCandidateFile {
+                target: document.path.clone(),
+                path: staged.clone(),
+            },
+            crate::runtime::EditorTailscaleCandidateFile {
+                target: document.path.clone(),
+                path: staged.clone(),
+            },
+        ];
+        assert!(preview.seal_creation_files(&duplicates).await.is_err());
+        let receipt = preview.seal_creation_files(&inputs).await.unwrap();
+        receipt.verify_staged().await.unwrap();
+        let original_handle = std::fs::File::open(&owner).unwrap();
+        let root_document = preview
+            .plan()
+            .plan()
+            .edit
+            .documents
+            .iter()
+            .find(|document| document.original != document.source)
+            .unwrap();
+        let replacement = root_document.path.with_extension("replacement");
+        std::fs::write(&replacement, &root_document.source).unwrap();
+        std::fs::rename(&replacement, &root_document.path).unwrap();
+        let observed = |path: &std::path::Path| PublishedProfileSource {
+            path: path.into(),
+            identity: crate::runtime::profile_file_management::fingerprint(path, None)
+                .unwrap()
+                .identity
+                .unwrap(),
+        };
+        let published = [observed(&root_document.path)];
+        assert!(receipt.verify_published(&published, false).await.is_err());
+        std::fs::rename(&staged, &document.path).unwrap();
+        receipt.verify_published(&published, false).await.unwrap();
+        assert!(receipt.verify_staged().await.is_err());
+        assert!(receipt.verify_published(&[], false).await.is_err());
+        let owned = document.path.with_extension("owned");
+        std::fs::rename(&document.path, &owned).unwrap();
+        write_private(&document.path, &document.source);
+        assert!(receipt.verify_published(&published, false).await.is_err());
+        std::fs::remove_file(&document.path).unwrap();
+        std::fs::rename(&owned, &document.path).unwrap();
+        receipt.verify_published(&published, false).await.unwrap();
+        std::fs::write(&replacement, &root_document.original).unwrap();
+        std::fs::rename(&replacement, &root_document.path).unwrap();
+        let restored = [observed(&root_document.path)];
+        assert!(receipt.verify_restored(&restored, false).await.is_err());
+        std::fs::remove_file(&document.path).unwrap();
+        receipt.verify_restored(&restored, false).await.unwrap();
+        assert_eq!(std::fs::read_to_string(&owner).unwrap(), text);
+        drop(original_handle);
         session.storage.cleanup().unwrap();
     }
 
