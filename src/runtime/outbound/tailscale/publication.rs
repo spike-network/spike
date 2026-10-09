@@ -905,7 +905,7 @@ impl PreparedPublication {
     fn prepare_selection_exchange(
         &mut self,
         registration: &registration::Registration,
-        plan: &EditorProxyKeystoreEditPlan,
+        plan: &impl files::FilePlan,
         candidates: &files::SealedFiles,
     ) -> Result<SelectionExchangePermit> {
         let intent = self.runtime_commit_intent()?;
@@ -960,7 +960,7 @@ impl PreparedPublication {
         &mut self,
         registration: &mut registration::Registration,
         handoff: &registration::PreviousSelectionHandoff,
-        plan: &EditorProxyKeystoreEditPlan,
+        plan: &impl files::FilePlan,
         candidates: &files::SealedFiles,
         check: &dyn Fn() -> Result<()>,
     ) -> Result<String> {

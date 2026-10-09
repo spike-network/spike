@@ -1327,7 +1327,7 @@ impl EditorTailscaleAuthorizationSession {
             &candidate.graph,
             &control.transparent.reload_config,
         )?;
-        let preview = self.save_preview.as_ref().expect("verified preview");
+        let (profile_path, _) = self.candidate_namespace()?;
         let revision = self
             .draft
             .as_ref()
@@ -1338,8 +1338,8 @@ impl EditorTailscaleAuthorizationSession {
             .ok_or_else(|| anyhow!("Runtime revision exhausted"))?;
         ensure!(
             candidate.graph.revision == revision
-                && candidate.graph.profile_path == preview.plan.profile_path
-                && candidate.stores.profile == std::fs::canonicalize(&preview.plan.profile_path)?
+                && candidate.graph.profile_path == profile_path
+                && candidate.stores.profile == std::fs::canonicalize(profile_path)?
                 && candidate.graph.engine.runtime_directories() == &control.directories
                 && candidate.graph.engine.editor_storage_lease().is_none()
                 && !candidate.graph.scripts.enabled()
@@ -1370,11 +1370,17 @@ impl EditorTailscaleAuthorizationSession {
         );
         self.verify_candidate_runtime(&control.directories.state_dir)?;
         self.verify_production_candidate(control)?;
-        let preview = self
-            .save_preview
-            .as_ref()
-            .filter(|preview| preview.id == preview_id)
-            .ok_or_else(|| anyhow!("Selection preview changed"))?;
+        ensure!(
+            self.copy_save_preview
+                .as_ref()
+                .map(|preview| preview.id.as_str())
+                .or_else(|| self
+                    .save_preview
+                    .as_ref()
+                    .map(|preview| preview.id.as_str()))
+                == Some(preview_id),
+            "Selection preview changed"
+        );
         let publication = self
             .publication
             .as_mut()
@@ -1384,34 +1390,62 @@ impl EditorTailscaleAuthorizationSession {
             "Selection intent changed"
         );
         let inputs = &self.draft.as_ref().expect("verified draft").inputs;
-        let files = &self
-            .file_receipt
-            .as_ref()
-            .expect("verified candidate files")
-            .files;
-        let check = || {
+        let runtime_check = || -> Result<()> {
             timed_check()?;
             control.read_editor_test_runtime_snapshot(inputs)?;
-            files.published_sources(preview.plan())?;
             Ok(())
         };
-        let receipt = publication.exchange_registration_selection(
-            self.registration
-                .as_mut()
-                .ok_or_else(|| anyhow!("Selection registration missing"))?,
-            &self
-                .production_candidate
+        let registration = self
+            .registration
+            .as_mut()
+            .ok_or_else(|| anyhow!("Selection registration missing"))?;
+        let handoff = &self
+            .production_candidate
+            .as_ref()
+            .expect("verified production candidate")
+            .previous_selection;
+        let receipt = if let Some(preview) = &self.copy_save_preview {
+            let receipt = self
+                .copy_file_receipt
                 .as_ref()
-                .expect("verified production candidate")
-                .previous_selection,
-            preview.plan(),
-            &self
+                .expect("verified copy files");
+            let plan = preview.plan.replacement_file_plan();
+            let check = || {
+                runtime_check()?;
+                receipt.creations.files.published_sources()?;
+                receipt.candidates.published_sources(&plan)?;
+                receipt.restores.verify_staging_only(&plan)?;
+                Ok(())
+            };
+            let exchanged = publication.exchange_registration_selection(
+                registration,
+                handoff,
+                &plan,
+                &receipt.candidates,
+                &check,
+            )?;
+            check()?;
+            exchanged
+        } else {
+            let preview = self.save_preview.as_ref().expect("verified preview");
+            let files = &self
                 .file_receipt
                 .as_ref()
                 .expect("verified candidate files")
-                .files,
-            &check,
-        )?;
+                .files;
+            let check = || {
+                runtime_check()?;
+                files.published_sources(preview.plan())?;
+                Ok(())
+            };
+            publication.exchange_registration_selection(
+                registration,
+                handoff,
+                preview.plan(),
+                files,
+                &check,
+            )?
+        };
         self.verify_candidate_runtime(&control.directories.state_dir)?;
         self.verify_production_candidate(control)?;
         Ok(receipt)
@@ -1430,11 +1464,17 @@ impl EditorTailscaleAuthorizationSession {
             "Production candidate is not authorized"
         );
         self.verify_candidate_runtime(&control.directories.state_dir)?;
-        let preview = self
-            .save_preview
-            .as_ref()
-            .filter(|preview| preview.id == preview_id)
-            .ok_or_else(|| anyhow!("Production candidate preview changed"))?;
+        ensure!(
+            self.copy_save_preview
+                .as_ref()
+                .map(|preview| preview.id.as_str())
+                .or_else(|| self
+                    .save_preview
+                    .as_ref()
+                    .map(|preview| preview.id.as_str()))
+                == Some(preview_id),
+            "Production candidate preview changed"
+        );
         let publication = self
             .publication
             .as_ref()
@@ -1454,15 +1494,16 @@ impl EditorTailscaleAuthorizationSession {
                 started.notify_one();
                 gate.acquire_owned().await?.forget();
             }
+            let (profile_path, namespace) = self.candidate_namespace()?;
             let draft = self.draft.as_ref().expect("verified draft");
             let current = control.read_editor_test_runtime_snapshot(&draft.inputs)?;
             let original_stores = control.current_stores();
-            let stores = if original_stores.is_profile(&preview.plan.profile_path).await {
+            let stores = if original_stores.is_profile(profile_path).await {
                 Arc::clone(&original_stores)
             } else {
                 Arc::new(
                     crate::runtime::snapshot::RuntimeStores::open_for_reload(
-                        &preview.plan.profile_path,
+                        profile_path,
                         &control.directories.state_dir,
                     )
                     .await,
@@ -1485,7 +1526,7 @@ impl EditorTailscaleAuthorizationSession {
             );
             // An inactive save validates the target profile, not the running
             // process's listener overrides. Only reload inherits its port.
-            options.mtproto_port = if current.profile_path == preview.plan.profile_path {
+            options.mtproto_port = if current.profile_path == profile_path {
                 control.transparent.reload_config.effective.mtproto_port
             } else {
                 None
@@ -1498,12 +1539,12 @@ impl EditorTailscaleAuthorizationSession {
                 .checked_add(1)
                 .ok_or_else(|| anyhow!("Runtime revision exhausted"))?;
             let graph = crate::runtime::snapshot::load_publication_runtime_snapshot(
-                &preview.plan.profile_path,
+                profile_path,
                 revision,
                 &stores,
                 &control.directories,
                 options,
-                preview.namespace.as_ref().expect("verified namespace"),
+                namespace,
                 self.prepared_identity.as_ref().expect("verified identity"),
             )
             .await

@@ -260,10 +260,6 @@ fn decode(bytes: &[u8], id: &str) -> Result<DecodedJournal> {
                         .ok_or_else(|| anyhow!("Runtime commit missing"))??;
                     validate_runtime_commit(&record, &registration, &commit)?;
                     let remaining = &remaining[commits.byte_offset()..];
-                    ensure!(
-                        record.version == 1 || remaining.iter().all(u8::is_ascii_whitespace),
-                        "Copy selection exchange transitions are not supported yet"
-                    );
                     if !remaining.iter().all(u8::is_ascii_whitespace) {
                         let mut exchanges = serde_json::Deserializer::from_slice(remaining)
                             .into_iter::<SelectionExchangeRecord>();
@@ -272,6 +268,10 @@ fn decode(bytes: &[u8], id: &str) -> Result<DecodedJournal> {
                             .ok_or_else(|| anyhow!("Selection exchange missing"))??;
                         validate_selection_exchange(&commit, &exchange)?;
                         let remaining = &remaining[exchanges.byte_offset()..];
+                        ensure!(
+                            record.version == 1 || remaining.iter().all(u8::is_ascii_whitespace),
+                            "Copy activation decisions are not supported yet"
+                        );
                         if !remaining.iter().all(u8::is_ascii_whitespace) {
                             let mut decisions = serde_json::Deserializer::from_slice(remaining)
                                 .into_iter::<serde_json::Value>();
@@ -1460,12 +1460,68 @@ mod tests {
         let mut unsupported = committed_bytes.clone();
         unsupported.extend_from_slice(b"\n{}");
         assert!(decode(&unsupported, registered_journal.id().unwrap()).is_err());
-        drop(registered_journal);
-        assert_eq!(state(&fixture), RuntimeCommitUnconfirmed);
+        let handoff = registration.prepare_previous_runtime_handoff().unwrap();
+        let replacement_plan = save.replacement_file_plan();
+        let check = || {
+            files.published_sources()?;
+            replacements.published_sources(&replacement_plan)?;
+            restores.verify_staging_only(&replacement_plan)?;
+            Ok(())
+        };
+        std::fs::rename(&document.path, &candidate).unwrap();
+        assert!(
+            registered_journal
+                .exchange_registration_selection(
+                    &mut registration,
+                    &handoff,
+                    &replacement_plan,
+                    &replacements,
+                    &check,
+                )
+                .is_err()
+        );
         assert_eq!(std::fs::read(&registered_path).unwrap(), committed_bytes);
+        std::fs::rename(&candidate, &document.path).unwrap();
+        assert_eq!(
+            registered_journal
+                .exchange_registration_selection(
+                    &mut registration,
+                    &handoff,
+                    &replacement_plan,
+                    &replacements,
+                    &check,
+                )
+                .unwrap(),
+            intent
+        );
+        assert_eq!(
+            registered_journal
+                .exchange_registration_selection(
+                    &mut registration,
+                    &handoff,
+                    &replacement_plan,
+                    &replacements,
+                    &check,
+                )
+                .unwrap(),
+            intent
+        );
+        let exchanged_bytes = std::fs::read(&registered_path).unwrap();
+        let exchanged_records = serde_json::Deserializer::from_slice(&exchanged_bytes)
+            .into_iter::<serde_json::Value>()
+            .collect::<Result<Vec<_>, _>>()
+            .unwrap();
+        assert_eq!(exchanged_records.len(), 6);
+        assert_eq!(exchanged_records[5]["phase"], "selection_exchange_prepared");
+        let mut unsupported = exchanged_bytes.clone();
+        unsupported.extend_from_slice(b"\n{}");
+        assert!(decode(&unsupported, registered_journal.id().unwrap()).is_err());
+        drop(registered_journal);
+        assert_eq!(state(&fixture), SelectionExchangeUnconfirmed);
+        assert_eq!(std::fs::read(&registered_path).unwrap(), exchanged_bytes);
         std::fs::rename(&held_original, &owner).unwrap();
         std::fs::rename(&document.path, &candidate).unwrap();
-        assert_eq!(state(&fixture), RuntimeCommitUnconfirmed);
+        assert_eq!(state(&fixture), SelectionExchangeUnconfirmed);
         std::fs::remove_file(&candidate).unwrap();
         assert_eq!(state(&fixture), SourceChanged);
         std::fs::remove_file(registered_path).unwrap();
