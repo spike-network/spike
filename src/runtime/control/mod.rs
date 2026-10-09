@@ -20,9 +20,9 @@ pub use editor_test::{
     EditorTailscaleAuthorizationRequest, EditorTailscaleAuthorizationSession,
     EditorTailscaleAuthorizationStage, EditorTailscaleAuthorizationTask,
     EditorTailscaleAuthorizationTaskStatus, EditorTailscaleAuthorizationTaskView,
-    EditorTailscaleCandidateFile, EditorTailscaleFileReceipt, EditorTailscaleJournalInspection,
-    EditorTailscaleJournalState, EditorTailscaleRestoreReceipt, EditorTailscaleSavePreview,
-    EditorUdpProbeResult,
+    EditorTailscaleCandidateFile, EditorTailscaleCopySavePreview, EditorTailscaleFileReceipt,
+    EditorTailscaleJournalInspection, EditorTailscaleJournalState, EditorTailscaleRestoreReceipt,
+    EditorTailscaleSavePreview, EditorUdpProbeResult,
 };
 mod encryption_benchmark;
 pub(crate) mod events;

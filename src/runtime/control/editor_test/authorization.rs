@@ -10,6 +10,26 @@ use tokio_util::sync::CancellationToken;
 const AUTHORIZATION_TIMEOUT: Duration = Duration::from_secs(300);
 const RETIREMENT_TIMEOUT: Duration = Duration::from_secs(5);
 
+/// Frozen copy candidate bound to an authorized identity, not publication authority.
+#[doc(hidden)]
+#[derive(Clone)]
+pub struct EditorTailscaleCopySavePreview {
+    pub id: String,
+    plan: Arc<crate::runtime::profile_unlink_transaction::PreparedNamedTunnelCopySave>,
+}
+
+impl EditorTailscaleCopySavePreview {
+    pub fn plan(&self) -> &crate::runtime::profile_unlink_transaction::PreparedNamedTunnelCopySave {
+        &self.plan
+    }
+
+    pub async fn verify_sources(&self) -> Result<()> {
+        self.plan
+            .verify(crate::runtime::profile_source_edit::ProfileSourceEditPhase::Original)
+            .await
+    }
+}
+
 /// Immutable Core-generated physical plan, not permission to publish identity state.
 #[doc(hidden)]
 #[derive(Clone)]
@@ -152,6 +172,7 @@ pub struct EditorTailscaleAuthorizationSession {
     identity: Option<crate::runtime::outbound::tailscale::identity::AuthorizedIdentity>,
     staged: Option<crate::runtime::outbound::tailscale::staging::StagedIdentity>,
     save_preview: Option<EditorTailscaleSavePreview>,
+    copy_save_preview: Option<EditorTailscaleCopySavePreview>,
     publication: Option<crate::runtime::outbound::tailscale::publication::PreparedPublication>,
     file_receipt: Option<EditorTailscaleFileReceipt>,
     restore_receipt: Option<EditorTailscaleRestoreReceipt>,
@@ -268,6 +289,7 @@ impl EditorTailscaleAuthorizationSession {
             identity: None,
             staged: None,
             save_preview: None,
+            copy_save_preview: None,
             publication: None,
             file_receipt: None,
             restore_receipt: None,
@@ -1344,6 +1366,13 @@ impl EditorTailscaleAuthorizationSession {
             self.phase == Phase::Authorized,
             "File publication has already begun"
         );
+        ensure!(
+            !self
+                .copy_save_preview
+                .as_ref()
+                .is_some_and(|preview| preview.id == preview_id),
+            "Identity publication for copied graph files is not supported yet"
+        );
         let preview = self
             .save_preview
             .as_ref()
@@ -1410,6 +1439,60 @@ impl EditorTailscaleAuthorizationSession {
             .to_string())
     }
 
+    pub(super) async fn prepare_copy_save_preview(
+        &mut self,
+        node: crate::runtime::named_tunnel_proxy_sources::BoundNamedTunnelProxyDraft,
+        keystore: Option<&crate::runtime::profile_section_preview::EditorKeystoreDraft>,
+        acknowledge_shared_references: bool,
+    ) -> Result<EditorTailscaleCopySavePreview> {
+        ensure!(
+            self.phase == Phase::Authorized,
+            "File publication has already begun"
+        );
+        ensure!(
+            self.publication.is_none(),
+            "Identity publication is already prepared"
+        );
+        self.staged
+            .as_ref()
+            .ok_or_else(|| anyhow!("Identity is not staged"))?
+            .id()?;
+        let draft = self.draft.as_ref().expect("authorized draft");
+        let graph = draft
+            .copy_graph
+            .as_ref()
+            .ok_or_else(|| anyhow!("Authorized copy graph is unavailable"))?;
+        let candidate = if let Some(keystore) = keystore {
+            Arc::clone(graph)
+                .prepare_node_keystore_save(node, keystore, acknowledge_shared_references)
+                .await?
+        } else {
+            Arc::clone(graph).prepare_node_save(node).await?
+        };
+        let plan = candidate.plan();
+        ensure!(
+            plan.edit.section == "Tailscale",
+            "Identity save requires a Tailscale copy"
+        );
+        self.login
+            .as_ref()
+            .expect("authorized login")
+            .verify_save_identity(
+                draft.inputs.sources.path(),
+                candidate.candidate_profile(),
+                &plan.edit.name,
+                self.identity.as_ref().expect("authorized identity"),
+            )
+            .map_err(|_| anyhow!("Identity save does not match the authorized scope"))?;
+        let preview = EditorTailscaleCopySavePreview {
+            id: format!("{:032x}", rand::random::<u128>()),
+            plan: Arc::new(candidate),
+        };
+        self.save_preview.take();
+        self.copy_save_preview = Some(preview.clone());
+        Ok(preview)
+    }
+
     pub(super) async fn prepare_save_preview(
         &mut self,
         node: crate::runtime::profile_section_preview::EditorProxySaveDraft,
@@ -1457,6 +1540,7 @@ impl EditorTailscaleAuthorizationSession {
             namespace: Some(Arc::new(candidate)),
         };
         self.save_preview = Some(preview.clone());
+        self.copy_save_preview.take();
         Ok(preview)
     }
 
@@ -1489,6 +1573,7 @@ impl EditorTailscaleAuthorizationSession {
             identity: None,
             staged: None,
             save_preview: None,
+            copy_save_preview: None,
             publication: None,
             file_receipt: None,
             restore_receipt: None,
@@ -1812,6 +1897,7 @@ impl EditorTailscaleAuthorizationSession {
             staged.discard()?;
         }
         self.save_preview.take();
+        self.copy_save_preview.take();
         self.staged.take();
         self.draft.take();
         self.identity.take();
@@ -1842,6 +1928,7 @@ impl EditorTailscaleAuthorizationSession {
         }
         self.staged.take();
         self.save_preview.take();
+        self.copy_save_preview.take();
         self.draft.take();
         self.identity.take();
         self.storage.cleanup()?;
@@ -1963,6 +2050,77 @@ mod publication_tests {
     use crate::runtime::outbound::tailscale::publication::{
         PreparedPublication, tests::prepared_fixture,
     };
+
+    #[tokio::test]
+    async fn copy_save_preview_retains_graph_and_cannot_use_replacement_publication() {
+        use crate::runtime::named_tunnel_proxy_editor::ProxyDraftMutation;
+        use crate::runtime::named_tunnel_proxy_sources::BoundNamedTunnelProxyDraft;
+        let fixture = Fixture::new();
+        let owner = fixture.parent.join("Owner.conf");
+        let text = "[Proxy]\nOriginal = tailscale,section-name=Original\n[Tailscale Original]\ninteractive-login=true\ncontrol-url=https://control.example.test\n[Rule]\nFINAL,DIRECT\n";
+        std::fs::write(&owner, text).unwrap();
+        let entry = crate::profile::proxy_profile_entries(text)
+            .unwrap()
+            .remove(0);
+        let prepared =
+            crate::runtime::profile_unlink_transaction::prepare_copied_named_tunnel_proxy_graph(
+                &owner,
+                &owner,
+                &fixture.parent.join("cache"),
+                None,
+                entry.definition.unwrap(),
+            )
+            .await
+            .unwrap();
+        let plan = Arc::new(prepared.graph)
+            .prepare_node_save(BoundNamedTunnelProxyDraft {
+                profile_path: owner.clone(),
+                proxy_path: owner.clone(),
+                installed_dir: None,
+                expected_binding: prepared.sources.sources.binding,
+                mutation: ProxyDraftMutation::Duplicate {
+                    line: entry.line,
+                    expected_raw_line: entry.raw_line,
+                    name: "Copy".into(),
+                    definition: prepared.definition,
+                },
+                tunnel_sources: Vec::new(),
+                acknowledge_shared_references: false,
+            })
+            .await
+            .unwrap();
+        let preview = EditorTailscaleCopySavePreview {
+            id: "1".repeat(32),
+            plan: Arc::new(plan),
+        };
+        preview.verify_sources().await.unwrap();
+        let storage = ProxyEditorStorage::create(&fixture.parent, &fixture.active).unwrap();
+        let mut session = EditorTailscaleAuthorizationSession::unprepared(storage);
+        session.phase = Phase::Authorized;
+        session.copy_save_preview = Some(preview.clone());
+        let error = session
+            .prepare_publication(&fixture.active.state_dir, &preview.id)
+            .unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("copied graph files is not supported")
+        );
+        assert!(session.publication.is_none());
+        assert!(session.save_preview.is_none());
+        assert_eq!(
+            preview
+                .plan()
+                .candidate_profile()
+                .sections_named("Tailscale")
+                .count(),
+            2
+        );
+        assert_eq!(std::fs::read_to_string(&owner).unwrap(), text);
+        session.copy_save_preview.take();
+        preview.verify_sources().await.unwrap();
+        session.storage.cleanup().unwrap();
+    }
 
     #[tokio::test]
     async fn registration_publication_requires_the_complete_candidate_and_joint_restore() {

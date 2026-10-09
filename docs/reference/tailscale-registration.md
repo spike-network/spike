@@ -1335,6 +1335,18 @@ one validated when freezing the existing/new-file plan. This supports later
 authorized-scope comparison without rebuilding a candidate from mutable inputs;
 it does not add identity publication or runtime activation permission.
 
+The Core-only `prepare_editor_tailscale_copy_save_preview` uses the graph already
+retained by the authorized task, not a caller-supplied replacement graph. It
+requires staged identity state and freezes the final node plus optional Keystore
+draft using the existing graph planner. The selected section and final candidate
+must match the original login's identity scope and remain interactive without an
+auth key. The task's live owner, permit, cancellation and original deadline govern
+preparation; source/runtime checks surround the operation. The retained preview
+exposes an opaque ID and immutable graph save plan, without Debug/Serialize views.
+It does not enter the existing replacement-only identity publication path.
+Graph creation receipts/journals, FFI/native transport and end-to-end authorized
+task acceptance remain separate work.
+
 An isolated WireGuard configuration regression covers copied conditional sources
 and nested module fields, with and without a Keystore draft. It compiles a private
 target, preserves original fields and active revision, rejects occupied virtual

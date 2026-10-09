@@ -29,6 +29,8 @@ pub use authorization::EditorTailscaleAuthorizationRequest;
 #[cfg(unix)]
 pub use authorization::EditorTailscaleAuthorizationSession;
 #[cfg(unix)]
+pub use authorization::EditorTailscaleCopySavePreview;
+#[cfg(unix)]
 pub use authorization::EditorTailscaleFileReceipt;
 #[cfg(unix)]
 pub use authorization::EditorTailscaleRestoreReceipt;
