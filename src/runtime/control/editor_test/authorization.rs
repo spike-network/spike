@@ -1156,14 +1156,7 @@ impl EditorTailscaleAuthorizationSession {
         state_root: &std::path::Path,
         candidate: &crate::runtime::snapshot::RuntimeSnapshot,
     ) -> Result<()> {
-        let preview = self
-            .save_preview
-            .as_ref()
-            .ok_or_else(|| anyhow!("Candidate preview missing"))?;
-        let namespace = preview
-            .namespace
-            .as_ref()
-            .ok_or_else(|| anyhow!("Candidate namespace missing"))?;
+        let (_, namespace) = self.candidate_namespace()?;
         let draft = self
             .draft
             .as_ref()
@@ -1184,8 +1177,55 @@ impl EditorTailscaleAuthorizationSession {
                     == draft.map_local_binding,
             "Candidate runtime namespace or dependencies changed"
         );
+        self.verify_candidate_files()?;
+        Ok(())
+    }
+
+    fn candidate_namespace(
+        &self,
+    ) -> Result<(
+        &std::path::Path,
+        &crate::runtime::provider::remote_include::ProfileWithDocuments,
+    )> {
+        if let Some(preview) = &self.copy_save_preview {
+            return Ok((
+                preview.plan.profile_path(),
+                preview.plan.candidate_namespace(),
+            ));
+        }
+        let preview = self
+            .save_preview
+            .as_ref()
+            .ok_or_else(|| anyhow!("Candidate preview missing"))?;
+        Ok((
+            &preview.plan.profile_path,
+            preview
+                .namespace
+                .as_ref()
+                .ok_or_else(|| anyhow!("Candidate namespace missing"))?,
+        ))
+    }
+
+    fn verify_candidate_files(&self) -> Result<()> {
+        if let Some(preview) = &self.copy_save_preview {
+            let receipt = self
+                .copy_file_receipt
+                .as_ref()
+                .filter(|receipt| receipt.preview_id() == preview.id)
+                .ok_or_else(|| anyhow!("Candidate copy file receipt missing"))?;
+            let plan = preview.plan.replacement_file_plan();
+            receipt.creations.files.published_sources()?;
+            receipt.candidates.published_sources(&plan)?;
+            receipt.restores.verify_staging_only(&plan)?;
+            return Ok(());
+        }
+        let preview = self
+            .save_preview
+            .as_ref()
+            .ok_or_else(|| anyhow!("Candidate preview missing"))?;
         self.file_receipt
             .as_ref()
+            .filter(|receipt| receipt.preview.id == preview.id)
             .ok_or_else(|| anyhow!("Candidate file receipt missing"))?
             .files
             .published_sources(preview.plan())?;
@@ -1470,11 +1510,17 @@ impl EditorTailscaleAuthorizationSession {
             self.phase == Phase::Publishing && self.publication_token.as_deref() == Some(token),
             "Candidate runtime is not authorized"
         );
-        let preview = self
-            .save_preview
-            .as_ref()
-            .filter(|preview| preview.id == preview_id)
-            .ok_or_else(|| anyhow!("Candidate preview changed"))?;
+        ensure!(
+            self.copy_save_preview
+                .as_ref()
+                .map(|preview| preview.id.as_str())
+                .or_else(|| self
+                    .save_preview
+                    .as_ref()
+                    .map(|preview| preview.id.as_str()))
+                == Some(preview_id),
+            "Candidate preview changed"
+        );
         ensure!(
             self.publication
                 .as_ref()
@@ -1488,21 +1534,14 @@ impl EditorTailscaleAuthorizationSession {
             .as_ref()
             .ok_or_else(|| anyhow!("Candidate identity is not published"))?;
         binding.verify(&control.directories.state_dir)?;
-        self.file_receipt
-            .as_ref()
-            .ok_or_else(|| anyhow!("Candidate file receipt missing"))?
-            .files
-            .published_sources(preview.plan())?;
+        self.verify_candidate_files()?;
         if self.candidate_runtime.is_none() {
             #[cfg(test)]
             if let Some((started, gate)) = self.candidate_build_gate.take() {
                 started.notify_one();
                 gate.acquire_owned().await?.forget();
             }
-            let namespace = preview
-                .namespace
-                .as_ref()
-                .ok_or_else(|| anyhow!("Candidate namespace missing"))?;
+            let (profile_path, namespace) = self.candidate_namespace()?;
             let draft = self
                 .draft
                 .as_ref()
@@ -1510,7 +1549,7 @@ impl EditorTailscaleAuthorizationSession {
             let storage = self.storage.lease()?;
             storage.verify()?;
             let stores = crate::runtime::snapshot::RuntimeStores::open_for_editor(
-                &preview.plan.profile_path,
+                profile_path,
                 &storage.directories().state_dir,
             )
             .await;
@@ -1518,7 +1557,7 @@ impl EditorTailscaleAuthorizationSession {
                 crate::runtime::listen::ListenerSecurityConfig::new(Default::default(), false);
             let metrics = crate::runtime::stats::RuntimeMetrics::new();
             let snapshot = crate::runtime::snapshot::load_editor_publication_snapshot(
-                &preview.plan.profile_path,
+                profile_path,
                 draft.inputs.runtime_revision(),
                 &stores,
                 storage.directories(),
@@ -2598,6 +2637,13 @@ mod publication_tests {
         let mut session = EditorTailscaleAuthorizationSession::unprepared(storage);
         session.phase = Phase::Authorized;
         session.copy_save_preview = Some(preview.clone());
+        let (candidate_path, namespace) = session.candidate_namespace().unwrap();
+        assert_eq!(candidate_path, owner.canonicalize().unwrap());
+        assert!(std::ptr::eq(
+            namespace,
+            preview.plan().candidate_namespace()
+        ));
+        assert!(session.verify_candidate_files().is_err());
         let error = session
             .prepare_publication(&fixture.active.state_dir, &preview.id)
             .unwrap_err();
@@ -2760,6 +2806,7 @@ mod publication_tests {
         session
             .checkpoint_copy_files(&publication_id, batch.clone())
             .unwrap();
+        assert!(session.verify_candidate_files().is_err());
         session
             .checkpoint_copy_files(&publication_id, batch.clone())
             .unwrap();
@@ -2807,6 +2854,7 @@ mod publication_tests {
         assert!(receipt.verify_published(&published, false).await.is_err());
         assert!(batch.verify_published(false).await.is_err());
         session.verify_save_preview(&preview.id).await.unwrap();
+        assert!(session.verify_candidate_files().is_err());
         assert!(
             session
                 .publish_registration(
@@ -2822,6 +2870,11 @@ mod publication_tests {
         receipt.verify_published(&published, false).await.unwrap();
         batch.verify_published(false).await.unwrap();
         session.verify_save_preview(&preview.id).await.unwrap();
+        session.verify_candidate_files().unwrap();
+        let retained_receipt = session.copy_file_receipt.take().unwrap();
+        assert!(session.verify_candidate_files().is_err());
+        session.copy_file_receipt = Some(retained_receipt);
+        session.verify_candidate_files().unwrap();
         assert!(
             session
                 .publish_registration(
@@ -2919,6 +2972,8 @@ mod publication_tests {
         assert!(session.publication.is_none());
         assert!(session.staged.is_none());
         assert!(session.registration.is_none());
+        assert!(session.verify_candidate_files().is_err());
+        assert!(session.candidate_namespace().is_err());
         assert!(!marker.exists());
         crate::runtime::outbound::tailscale::publication::registration::tests::assert_unadmitted(
             &registered_candidate,

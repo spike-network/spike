@@ -1454,6 +1454,17 @@ provisional identity registration, not a completed save, runtime activation or
 automatic crash recovery; complete live authorization and FFI/native acceptance
 remain unverified or unimplemented.
 
+Candidate runtime preparation also accepts the retained graph preview. It uses
+the original graph root and the exact frozen full namespace, reusing the ordinary
+isolated snapshot loader and post-build dependency checks. Before and after
+construction, all pinned creations and replacements must be published and the
+restore backups must remain staged. The prepared identity stays unadmitted;
+this does not append a runtime commit record or activate the candidate.
+Synthetic session/file regressions check the retained namespace, missing receipt,
+staged and partial publication rejection, complete publication acceptance and
+retired preview rejection. They do not execute a complete authorized graph
+candidate build; that integration, final commit and native wiring remain pending.
+
 An isolated WireGuard configuration regression covers copied conditional sources
 and nested module fields, with and without a Keystore draft. It compiles a private
 target, preserves original fields and active revision, rejects occupied virtual

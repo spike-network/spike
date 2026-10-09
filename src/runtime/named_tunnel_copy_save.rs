@@ -298,6 +298,10 @@ impl PreparedNamedTunnelCopySave {
         &self.candidate
     }
 
+    pub(crate) fn profile_path(&self) -> &Path {
+        &self.origin.graph.root.path
+    }
+
     pub fn shared_references(&self) -> &[profile::KeystoreReferenceChange] {
         &self.shared_references
     }
