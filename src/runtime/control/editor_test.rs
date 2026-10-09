@@ -363,8 +363,11 @@ impl ControlPlane {
         )
         .await?;
         self.verify_editor_test_inputs(&inputs).await?;
-        let geoip_binding =
-            crate::runtime::geoip::read_editor_geoip_binding(&self.directories.cache_dir).await?;
+        let geoip_binding = crate::runtime::geoip::read_editor_geoip_binding(
+            &self.directories.cache_dir,
+            &self.bundled_geodata,
+        )
+        .await?;
         self.verify_editor_test_inputs(&inputs).await?;
         let map_local_binding = crate::runtime::http_inspect::read_editor_map_local_binding(
             inputs.profile(),
@@ -386,7 +389,10 @@ impl ControlPlane {
             inputs.runtime_revision(),
             &stores,
             storage.directories(),
-            SnapshotLoadOptions::for_editor(&self.directories, &security, &metrics),
+            SnapshotLoadOptions {
+                bundled_geodata: Some(&self.bundled_geodata),
+                ..SnapshotLoadOptions::for_editor(&self.directories, &security, &metrics)
+            },
             definition,
             &physical,
             namespace,
@@ -464,7 +470,11 @@ impl ControlPlane {
         );
         self.verify_editor_test_inputs(&inputs).await?;
         ensure!(
-            crate::runtime::geoip::read_editor_geoip_binding(&self.directories.cache_dir).await?
+            crate::runtime::geoip::read_editor_geoip_binding(
+                &self.directories.cache_dir,
+                &self.bundled_geodata
+            )
+            .await?
                 == geoip_binding,
             "Editor geodata sources changed; reload the sources"
         );
@@ -623,7 +633,11 @@ impl ControlPlane {
         );
         verify_sources().await?;
         ensure!(
-            crate::runtime::geoip::read_editor_geoip_binding(&self.directories.cache_dir).await?
+            crate::runtime::geoip::read_editor_geoip_binding(
+                &self.directories.cache_dir,
+                &self.bundled_geodata
+            )
+            .await?
                 == draft.geoip_binding,
             "Editor geodata sources changed; reload the sources"
         );
@@ -758,6 +772,15 @@ mod tests {
         }
 
         async fn snapshot(&self, revision: u64) -> Arc<RuntimeSnapshot> {
+            self.snapshot_with_bundled(revision, &Default::default())
+                .await
+        }
+
+        async fn snapshot_with_bundled(
+            &self,
+            revision: u64,
+            bundled: &crate::runtime::BundledGeodata,
+        ) -> Arc<RuntimeSnapshot> {
             let stores =
                 RuntimeStores::open_for_reload(&self.active, &self.directories.state_dir).await;
             let metrics = crate::runtime::stats::RuntimeMetrics::new();
@@ -794,6 +817,7 @@ mod tests {
                     activate_selection_state: false,
                     remote_policy: None,
                     reuse_geoip: None,
+                    bundled_geodata: Some(bundled),
                     installed_modules_dir: None,
                     module_source_overrides: None,
                     runtime_metrics: &metrics,
@@ -808,7 +832,15 @@ mod tests {
         }
 
         async fn plane_with_default_listener(&self, enabled: bool) -> ControlPlane {
-            let snapshot = self.snapshot(7).await;
+            self.plane_with_bundled(&Default::default(), enabled).await
+        }
+
+        async fn plane_with_bundled(
+            &self,
+            bundled: &crate::runtime::BundledGeodata,
+            enabled: bool,
+        ) -> ControlPlane {
+            let snapshot = self.snapshot_with_bundled(7, bundled).await;
             let stores =
                 RuntimeStores::open_for_reload(&self.active, &self.directories.state_dir).await;
             let plan = crate::runtime::listen::ListenPlan::from_profile_and_startup(
@@ -891,6 +923,78 @@ mod tests {
             MANAGED_URL,
         ))
         .unwrap()
+    }
+
+    #[tokio::test]
+    async fn bundled_geodata_survives_reload_and_guards_draft_source_changes() {
+        let fixture = Fixture::new();
+        let fixtures = Path::new(env!("CARGO_MANIFEST_DIR")).join("testdata/fixtures");
+        let country = fixture.root.join("Bundled-Country.mmdb");
+        let asn = fixture.root.join("Bundled-ASN.mmdb");
+        let country_bytes = std::fs::read(fixtures.join("GeoLite2-Country-Test.mmdb")).unwrap();
+        let asn_bytes = std::fs::read(fixtures.join("GeoLite2-ASN-Test.mmdb")).unwrap();
+        std::fs::write(&country, &country_bytes).unwrap();
+        std::fs::write(&asn, &asn_bytes).unwrap();
+        let bundled = crate::runtime::BundledGeodata {
+            country: Some(country.clone()),
+            asn: Some(asn.clone()),
+        };
+        let plane = fixture.plane_with_bundled(&bundled, false).await;
+        assert_eq!(plane.bundled_geodata, bundled);
+        let retained = plane.current();
+        assert!(retained.geoip.loaded());
+        assert!(retained.geoip.asn_database_info().is_some());
+        plane.reload().await.unwrap();
+        assert_eq!(plane.current().geoip.bundled(), &bundled);
+        let inputs = plane
+            .read_editor_test_inputs(&fixture.edited, None, plane.current().revision)
+            .await
+            .unwrap();
+        let mut storage = draft_storage(&fixture);
+        let definition = crate::profile::parse_proxy_definition("direct").unwrap();
+        let draft = plane
+            .build_editor_draft_configuration(inputs, &definition, storage.lease().unwrap())
+            .await
+            .unwrap();
+        plane
+            .verify_editor_draft_configuration(&draft)
+            .await
+            .unwrap();
+        std::fs::write(&country, &asn_bytes).unwrap();
+        assert!(
+            plane
+                .verify_editor_draft_configuration(&draft)
+                .await
+                .is_err()
+        );
+        assert_eq!(
+            draft.snapshot.geoip.database_info().unwrap().0,
+            "GeoLite2-Country"
+        );
+        assert_eq!(
+            retained.geoip.database_info().unwrap().0,
+            "GeoLite2-Country"
+        );
+        std::fs::write(&country, &country_bytes).unwrap();
+        plane
+            .verify_editor_draft_configuration(&draft)
+            .await
+            .unwrap();
+        std::fs::write(
+            crate::runtime::geoip::db_path(&fixture.directories.cache_dir),
+            &country_bytes,
+        )
+        .unwrap();
+        assert!(
+            plane
+                .verify_editor_draft_configuration(&draft)
+                .await
+                .is_err()
+        );
+        drop(draft);
+        storage.cleanup().unwrap();
+        assert_eq!(std::fs::read(&country).unwrap(), country_bytes);
+        assert_eq!(std::fs::read(&asn).unwrap(), asn_bytes);
     }
 
     #[tokio::test]

@@ -136,6 +136,8 @@ struct EmbeddedConfig {
     state_dir: Option<PathBuf>,
     runtime_dir: Option<PathBuf>,
     #[serde(default)]
+    bundled_geodata: spike_core::runtime::BundledGeodata,
+    #[serde(default)]
     profile_watch: bool,
     #[serde(default)]
     disable_skip_proxy: bool,
@@ -196,6 +198,7 @@ impl EmbeddedConfig {
             log_level: None,
             log_format: LogFormat::Text,
             directories,
+            bundled_geodata: self.bundled_geodata,
             proxy_auth: None,
             tun: self.tun.then(TunDeviceConfig::default),
             packet_tunnel_socket: None,
@@ -3340,6 +3343,31 @@ mod tests {
         )
         .expect_err("unknown fields must fail");
         assert!(error.to_string().contains("unknown field"));
+    }
+
+    #[test]
+    fn embedded_bundled_geodata_is_optional_and_separate_from_cache() {
+        let country = PathBuf::from("/tmp/resources.example.test/Country.mmdb");
+        let asn = PathBuf::from("/tmp/resources.example.test/ASN.mmdb");
+        for supplied in [false, true] {
+            let mut value = json!({"profile_path":"/tmp/profile.example.test.conf", "cache_dir":"/tmp/cache.example.test"});
+            if supplied {
+                value["bundled_geodata"] = json!({"country":country, "asn":asn});
+            }
+            let options = serde_json::from_value::<EmbeddedConfig>(value)
+                .unwrap()
+                .into_options()
+                .unwrap();
+            assert_eq!(
+                options.bundled_geodata.country,
+                supplied.then(|| country.clone())
+            );
+            assert_eq!(options.bundled_geodata.asn, supplied.then(|| asn.clone()));
+            assert_eq!(
+                options.directories.cache_dir,
+                PathBuf::from("/tmp/cache.example.test")
+            );
+        }
     }
 
     #[test]

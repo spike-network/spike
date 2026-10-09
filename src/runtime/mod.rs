@@ -22,6 +22,7 @@ mod etc_hosts;
 mod general;
 mod general_service_preview;
 mod geoip;
+pub use geoip::BundledGeodata;
 mod group;
 mod group_test_tasks;
 mod http_capture;

@@ -2528,6 +2528,7 @@ async fn slow_session_open_does_not_hold_other_association_traffic() {
         Vec::new(),
         &stores,
         &directories,
+        &Default::default(),
         None,
         &crate::runtime::listen::ListenerSecurityConfig::new(Default::default(), false),
         None,

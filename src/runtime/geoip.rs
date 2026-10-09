@@ -1,7 +1,7 @@
 //! GEOIP lookup for rule matching.
 //!
 //! Uses MaxMind MMDB when available (`geoip-maxmind-url` download or
-//! `$SPIKE_GEOIP_DB` / cache path). Falls back to a small built-in CN
+//! `$SPIKE_GEOIP_DB` / cache path / read-only host resources). Falls back to a small built-in CN
 //! private/special range set for offline unit tests (not full CN coverage).
 
 use anyhow::{Context, Result};
@@ -15,6 +15,55 @@ use tracing::{info, warn};
 pub(crate) const GEOIP_REFRESH_INTERVAL: std::time::Duration =
     std::time::Duration::from_secs(7 * 24 * 60 * 60);
 const MAX_GEOIP_SIZE: usize = 100 * 1024 * 1024;
+
+/// Read-only host resources, never used as download destinations.
+#[derive(Clone, Debug, Default, PartialEq, Eq, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct BundledGeodata {
+    pub country: Option<PathBuf>,
+    pub asn: Option<PathBuf>,
+}
+
+impl BundledGeodata {
+    fn read_paths(&self, cache_root: &Path) -> Result<(PathBuf, PathBuf)> {
+        anyhow::ensure!(
+            self.country
+                .iter()
+                .chain(&self.asn)
+                .all(|path| path.is_absolute()),
+            "Bundled geodata paths must be absolute"
+        );
+        Ok((
+            Self::choose_path(
+                cache_root.join("GeoLite2-Country.mmdb"),
+                self.country.as_ref(),
+                absolute_override("SPIKE_GEOIP_DB"),
+            ),
+            Self::choose_path(
+                cache_root.join("GeoLite2-ASN.mmdb"),
+                self.asn.as_ref(),
+                absolute_override("SPIKE_ASN_DB"),
+            ),
+        ))
+    }
+
+    fn choose_path(
+        primary: PathBuf,
+        bundled: Option<&PathBuf>,
+        explicit: Option<PathBuf>,
+    ) -> PathBuf {
+        if let Some(explicit) = explicit {
+            return explicit;
+        }
+        if std::fs::symlink_metadata(&primary)
+            .is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound)
+            && let Some(bundled) = bundled
+        {
+            return bundled.clone();
+        }
+        primary
+    }
+}
 
 pub(crate) fn database_status(
     database: Option<(String, u64)>,
@@ -41,6 +90,7 @@ pub struct GeoDb {
     reader: Option<maxminddb::Reader<Vec<u8>>>,
     asn_reader: Option<maxminddb::Reader<Vec<u8>>>,
     editor_source_binding: Option<blake3::Hash>,
+    bundled: BundledGeodata,
 }
 
 impl GeoDb {
@@ -50,6 +100,7 @@ impl GeoDb {
             reader: None,
             asn_reader: None,
             editor_source_binding: None,
+            bundled: BundledGeodata::default(),
         })
     }
 
@@ -82,11 +133,23 @@ impl GeoDb {
             reader: Some(reader),
             asn_reader: None,
             editor_source_binding: None,
+            bundled: BundledGeodata::default(),
         }))
     }
 
     pub(crate) fn editor_source_binding(&self) -> Option<blake3::Hash> {
         self.editor_source_binding
+    }
+
+    pub(crate) fn bundled(&self) -> &BundledGeodata {
+        &self.bundled
+    }
+
+    fn with_bundled(mut db: Arc<Self>, bundled: &BundledGeodata) -> Arc<Self> {
+        Arc::get_mut(&mut db)
+            .expect("new GeoDB has one owner")
+            .bundled = bundled.clone();
+        db
     }
 
     fn with_asn_path(mut db: Arc<Self>, path: &Path) -> Arc<Self> {
@@ -159,25 +222,25 @@ fn is_privateish(ip: IpAddr) -> bool {
 
 /// Resolve the GeoIP database path from its file override or the configured cache root.
 pub fn db_path(cache_root: &Path) -> PathBuf {
-    if let Ok(p) = std::env::var("SPIKE_GEOIP_DB") {
+    absolute_override("SPIKE_GEOIP_DB").unwrap_or_else(|| cache_root.join("GeoLite2-Country.mmdb"))
+}
+
+fn absolute_override(key: &str) -> Option<PathBuf> {
+    if let Ok(p) = std::env::var(key) {
         let path = PathBuf::from(p);
         if path.is_absolute() {
-            return path;
+            return Some(path);
         }
-        warn!("ignoring relative SPIKE_GEOIP_DB; file override must be absolute");
+        warn!(
+            key,
+            "ignoring relative geodata file override; file override must be absolute"
+        );
     }
-    cache_root.join("GeoLite2-Country.mmdb")
+    None
 }
 
 pub fn asn_db_path(cache_root: &Path) -> PathBuf {
-    if let Ok(p) = std::env::var("SPIKE_ASN_DB") {
-        let path = PathBuf::from(p);
-        if path.is_absolute() {
-            return path;
-        }
-        warn!("ignoring relative SPIKE_ASN_DB; file override must be absolute");
-    }
-    cache_root.join("GeoLite2-ASN.mmdb")
+    absolute_override("SPIKE_ASN_DB").unwrap_or_else(|| cache_root.join("GeoLite2-ASN.mmdb"))
 }
 
 const MAX_EDITOR_DATABASE_BYTES: usize = 100 * 1024 * 1024;
@@ -237,13 +300,16 @@ fn load_editor_geoip_paths(country: &Path, asn: &Path) -> Result<Arc<GeoDb>> {
         reader: readers.next().flatten(),
         asn_reader: readers.next().flatten(),
         editor_source_binding: Some(hash.finalize()),
+        bundled: BundledGeodata::default(),
     }))
 }
 
 /// Load exact local bytes without downloads, cache writes or silent parse fallback.
-pub(crate) async fn load_editor_geoip(cache_root: &Path) -> Result<Arc<GeoDb>> {
-    let country = db_path(cache_root);
-    let asn = asn_db_path(cache_root);
+pub(crate) async fn load_editor_geoip(
+    cache_root: &Path,
+    bundled: &BundledGeodata,
+) -> Result<Arc<GeoDb>> {
+    let (country, asn) = bundled.read_paths(cache_root)?;
     let expected_country = country.clone();
     let expected_asn = asn.clone();
     let database = tokio::task::spawn_blocking(move || load_editor_geoip_paths(&country, &asn))
@@ -255,15 +321,22 @@ pub(crate) async fn load_editor_geoip(cache_root: &Path) -> Result<Arc<GeoDb>> {
             anyhow::anyhow!("Editor geodata sources are unavailable or invalid; reload the sources")
         })?;
     anyhow::ensure!(
-        db_path(cache_root) == expected_country && asn_db_path(cache_root) == expected_asn,
+        bundled.read_paths(cache_root)? == (expected_country, expected_asn),
         "Editor geodata sources changed; reload the sources"
     );
-    Ok(database)
+    Ok(GeoDb::with_bundled(database, bundled))
 }
 
-pub(crate) async fn read_editor_geoip_binding(cache_root: &Path) -> Result<blake3::Hash> {
-    let first = load_editor_geoip(cache_root).await?.editor_source_binding();
-    let second = load_editor_geoip(cache_root).await?.editor_source_binding();
+pub(crate) async fn read_editor_geoip_binding(
+    cache_root: &Path,
+    bundled: &BundledGeodata,
+) -> Result<blake3::Hash> {
+    let first = load_editor_geoip(cache_root, bundled)
+        .await?
+        .editor_source_binding();
+    let second = load_editor_geoip(cache_root, bundled)
+        .await?
+        .editor_source_binding();
     anyhow::ensure!(
         first == second,
         "Editor geodata sources changed; reload the sources"
@@ -274,6 +347,7 @@ pub(crate) async fn read_editor_geoip_binding(cache_root: &Path) -> Result<blake
 }
 
 /// Load geoip: env path → cache path → optional download from URL.
+#[cfg(test)]
 pub async fn load_geoip(
     maxmind_url: Option<&str>,
     asn_url: Option<&str>,
@@ -283,9 +357,37 @@ pub async fn load_geoip(
     force_refresh: bool,
     fetch_policy: &crate::runtime::provider::remote_cache::RemoteFetchPolicy,
 ) -> Result<Arc<GeoDb>> {
+    load_geoip_with_bundled(
+        maxmind_url,
+        asn_url,
+        disable_auto_update,
+        cache_root,
+        refresh_if_due,
+        force_refresh,
+        fetch_policy,
+        &BundledGeodata::default(),
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn load_geoip_with_bundled(
+    maxmind_url: Option<&str>,
+    asn_url: Option<&str>,
+    disable_auto_update: bool,
+    cache_root: &Path,
+    refresh_if_due: bool,
+    force_refresh: bool,
+    fetch_policy: &crate::runtime::provider::remote_cache::RemoteFetchPolicy,
+    bundled: &BundledGeodata,
+) -> Result<Arc<GeoDb>> {
     let path = db_path(cache_root);
     let asn_path = asn_db_path(cache_root);
-    let cached = path.is_file().then(|| GeoDb::open(&path)).transpose();
+    let (read_country, _) = bundled.read_paths(cache_root)?;
+    let cached = read_country
+        .is_file()
+        .then(|| GeoDb::open(&read_country))
+        .transpose();
     let mut cached = match cached {
         Ok(cached) => cached,
         Err(error) => {
@@ -320,14 +422,21 @@ pub async fn load_geoip(
         return Err(error).context("refresh ASN database");
     }
 
+    let (_, read_asn) = bundled.read_paths(cache_root)?;
     if let Some(cached) = cached {
-        return Ok(GeoDb::with_asn_path(cached, &asn_path));
+        return Ok(GeoDb::with_bundled(
+            GeoDb::with_asn_path(cached, &read_asn),
+            bundled,
+        ));
     }
 
     warn!(
         "geoip database not available; GEOIP rules will not match until MMDB is installed (SPIKE_GEOIP_DB or geoip-maxmind-url)"
     );
-    Ok(GeoDb::with_asn_path(GeoDb::empty(), &asn_path))
+    Ok(GeoDb::with_bundled(
+        GeoDb::with_asn_path(GeoDb::empty(), &read_asn),
+        bundled,
+    ))
 }
 
 pub(crate) async fn update_database(
@@ -461,6 +570,110 @@ pub(crate) fn cache_refresh_after(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn bundled_geodata_preserves_explicit_paths_even_when_absent() {
+        let root = std::env::temp_dir().join(format!(
+            "spike-geodata-paths-{:032x}",
+            rand::random::<u128>()
+        ));
+        let primary = root.join("cache.mmdb");
+        let bundled = root.join("bundled.mmdb");
+        let explicit = root.join("explicit.mmdb");
+        assert_eq!(
+            BundledGeodata::choose_path(primary.clone(), Some(&bundled), None),
+            bundled
+        );
+        assert_eq!(
+            BundledGeodata::choose_path(primary.clone(), Some(&bundled), Some(explicit.clone())),
+            explicit
+        );
+        assert_eq!(
+            BundledGeodata::choose_path(primary.clone(), Some(&bundled), Some(primary.clone())),
+            primary
+        );
+        assert!(!root.exists());
+    }
+
+    #[tokio::test]
+    async fn bundled_geodata_loads_without_writing_resources_and_binds_cache_precedence() {
+        struct Fixture(PathBuf);
+        impl Drop for Fixture {
+            fn drop(&mut self) {
+                std::fs::remove_dir_all(&self.0).unwrap();
+            }
+        }
+        let fixture = Fixture(std::env::temp_dir().join(format!(
+            "spike-bundled-geodata-{:032x}",
+            rand::random::<u128>()
+        )));
+        std::fs::create_dir_all(&fixture.0).unwrap();
+        let resources = fixture.0.join("resources");
+        std::fs::create_dir(&resources).unwrap();
+        let cache = fixture.0.join("cache");
+        let fixtures = Path::new(env!("CARGO_MANIFEST_DIR")).join("testdata/fixtures");
+        let country_bytes = std::fs::read(fixtures.join("GeoLite2-Country-Test.mmdb")).unwrap();
+        let asn_bytes = std::fs::read(fixtures.join("GeoLite2-ASN-Test.mmdb")).unwrap();
+        let country = resources.join("Country.mmdb");
+        let asn = resources.join("ASN.mmdb");
+        std::fs::write(&country, &country_bytes).unwrap();
+        std::fs::write(&asn, &asn_bytes).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            for path in [&country, &asn] {
+                std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o444)).unwrap();
+            }
+        }
+        let bundled = BundledGeodata {
+            country: Some(country.clone()),
+            asn: Some(asn.clone()),
+        };
+        let policy = crate::runtime::provider::remote_cache::RemoteFetchPolicy::default();
+        let loaded =
+            load_geoip_with_bundled(None, None, false, &cache, true, false, &policy, &bundled)
+                .await
+                .unwrap();
+        assert_eq!(loaded.database_info().unwrap().0, "GeoLite2-Country");
+        assert_eq!(loaded.asn_database_info().unwrap().0, "GeoLite2-ASN");
+        assert_eq!(loaded.bundled(), &bundled);
+        assert!(!cache.exists());
+        let first = read_editor_geoip_binding(&cache, &bundled).await.unwrap();
+        let draft = load_editor_geoip(&cache, &bundled).await.unwrap();
+        assert_eq!(draft.editor_source_binding(), Some(first));
+        assert_eq!(draft.bundled(), &bundled);
+        std::fs::create_dir(&cache).unwrap();
+        cache_database_download(
+            country_bytes.clone(),
+            "GeoLite2-Country.mmdb",
+            &db_path(&cache),
+            "mock cache",
+        )
+        .unwrap();
+        cache_database_download(
+            asn_bytes.clone(),
+            "GeoLite2-ASN.mmdb",
+            &asn_db_path(&cache),
+            "mock cache",
+        )
+        .unwrap();
+        assert_eq!(
+            bundled.read_paths(&cache).unwrap(),
+            (db_path(&cache), asn_db_path(&cache))
+        );
+        assert_ne!(
+            read_editor_geoip_binding(&cache, &bundled).await.unwrap(),
+            first
+        );
+        assert_eq!(draft.editor_source_binding(), Some(first));
+        assert_eq!(std::fs::read(&country).unwrap(), country_bytes);
+        assert_eq!(std::fs::read(&asn).unwrap(), asn_bytes);
+        let relative = BundledGeodata {
+            country: Some("relative.mmdb".into()),
+            asn: None,
+        };
+        assert!(load_editor_geoip(&cache, &relative).await.is_err());
+    }
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
     #[test]

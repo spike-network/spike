@@ -81,6 +81,8 @@ pub struct RunOptions {
     pub log_level: Option<LogLevel>,
     pub log_format: LogFormat,
     pub directories: RuntimeDirectories,
+    /// Read-only host MMDB inputs, separate from writable cache destinations.
+    pub bundled_geodata: crate::runtime::BundledGeodata,
     /// Shared HTTP Basic / SOCKS5 username-password credentials.
     pub proxy_auth: Option<ProxyAuth>,
     /// Optional TUN interface and TCP/UDP forwarding loop.
@@ -740,6 +742,7 @@ async fn run_with_shutdown_source(
         opts.selects.clone(),
         &stores,
         &opts.directories,
+        &opts.bundled_geodata,
         gateway_config.as_ref(),
         &listener_security,
         opts.mtproto_port,

@@ -2202,6 +2202,7 @@ fn run_cli(cli: Cli, allow_interactive: bool) -> Result<ExitCode> {
                     log_level: log_level.map(Into::into),
                     log_format: log_format.into(),
                     directories,
+                    bundled_geodata: Default::default(),
                     proxy_auth,
                     tun,
                     packet_tunnel_socket,

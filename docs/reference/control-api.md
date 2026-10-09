@@ -39,6 +39,18 @@ without the versioned store do not create lock files or opt into reclamation.
 
 ## Geodata status
 
+Embedded hosts may supply optional `bundled_geodata` with absolute `country`
+and/or `asn` MMDB paths in their FFI startup JSON (`RunOptions.bundled_geodata`
+for Rust hosts). These are read-only fallback resources: explicit environment
+file overrides remain authoritative, otherwise an existing cache wins, and
+only a missing cache selects the bundled file. Downloads still target the
+original writable cache/override paths, never the bundled inputs. Ordinary
+reload and isolated editor drafts retain the host inputs; editor source guards
+bind the actually selected paths and contents and reject cache appearance or
+resource changes. No complete database or default update URL is supplied by
+this input mechanism. Bundled reader metadata may be present with no cache
+timestamp; actual distribution and download/activation acceptance are separate.
+
 `GET /spike/status` includes optional `geodata` metadata for the active snapshot:
 `automatic_updates`, and separate `country` / `asn` objects with `loaded`,
 `update_source_configured`, `database_type`, `database_build_unix`, and

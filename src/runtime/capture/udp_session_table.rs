@@ -979,6 +979,7 @@ mod tests {
                     Vec::new(),
                     &stores,
                     &directories,
+                    &Default::default(),
                     None,
                     &crate::runtime::listen::ListenerSecurityConfig::new(Default::default(), false),
                     None,

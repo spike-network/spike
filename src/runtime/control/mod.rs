@@ -318,6 +318,7 @@ pub struct ControlPlane {
     pub(crate) profile_path: PathBuf,
     active_profile: StdMutex<PathBuf>,
     directories: crate::runtime::RuntimeDirectories,
+    bundled_geodata: crate::runtime::BundledGeodata,
     stores: ArcSwap<RuntimeStores>,
     events: Arc<RuntimeEventLog>,
     group_tests: Arc<GroupTestTaskManager>,

@@ -1612,6 +1612,7 @@ impl EditorTailscaleAuthorizationSession {
                 &metrics,
             );
             options.editor_source_directories = None;
+            options.bundled_geodata = Some(&control.bundled_geodata);
             options.gateway_config = gateway.as_deref();
             options.candidate_listener_security = Some(
                 &control
@@ -1721,11 +1722,14 @@ impl EditorTailscaleAuthorizationSession {
                 draft.inputs.runtime_revision(),
                 &stores,
                 storage.directories(),
-                crate::runtime::snapshot::SnapshotLoadOptions::for_editor(
-                    &control.directories,
-                    &security,
-                    &metrics,
-                ),
+                crate::runtime::snapshot::SnapshotLoadOptions {
+                    bundled_geodata: Some(&control.bundled_geodata),
+                    ..crate::runtime::snapshot::SnapshotLoadOptions::for_editor(
+                        &control.directories,
+                        &security,
+                        &metrics,
+                    )
+                },
                 &draft.physical,
                 namespace,
                 binding,

@@ -28,6 +28,7 @@ impl ControlPlane {
         let provider_refresh = current.provider_refresh;
         let profile_path = current.profile_path.clone();
         let current_revision = current.revision;
+        let bundled_geodata = current.geoip.bundled().clone();
         drop(current);
         let group_tests = GroupTestTaskManager::new(
             Arc::clone(&events),
@@ -47,6 +48,7 @@ impl ControlPlane {
             profile_path: profile_path.clone(),
             active_profile: StdMutex::new(profile_path),
             directories,
+            bundled_geodata,
             stores: ArcSwap::from_pointee(stores),
             events,
             group_tests,
@@ -1936,6 +1938,7 @@ impl ControlPlane {
                 activate_selection_state: false,
                 remote_policy: Some(&current),
                 reuse_geoip: Some(&current.geoip),
+                bundled_geodata: Some(&self.bundled_geodata),
                 installed_modules_dir: None,
                 module_source_overrides: None,
                 runtime_metrics: &runtime_metrics,
@@ -2770,6 +2773,7 @@ impl ControlPlane {
                 activate_selection_state: false,
                 remote_policy: Some(&current),
                 reuse_geoip: None,
+                bundled_geodata: Some(&self.bundled_geodata),
                 installed_modules_dir: None,
                 module_source_overrides: None,
                 runtime_metrics: &runtime_metrics,
@@ -3133,6 +3137,7 @@ impl ControlPlane {
                 activate_selection_state: false,
                 remote_policy: Some(&current),
                 reuse_geoip: None,
+                bundled_geodata: Some(&self.bundled_geodata),
                 installed_modules_dir,
                 module_source_overrides,
                 runtime_metrics: &runtime_metrics,
