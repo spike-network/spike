@@ -33,7 +33,12 @@ The embedded-only `discard_unpublished_editor_tailscale_publication` command
 accepts one opaque journal `id` and returns `{"discarded":true}` on cleanup or
 `{"discarded":false}` if the journal is already absent. It accepts no filesystem
 root, source path, owner override or force flag; failures use a fixed FFI message.
-It is not a public Control API or CLI command, and the native UI is not yet wired.
+It is not a public Control API or CLI command. The native Profiles warning area
+offers explicit cleanup only for records with Core's eligibility flag. A system
+confirmation captures those IDs; older responses without the flag offer no action.
+The client submits each confirmed ID, stops on failure and refreshes inspection
+after either outcome. It does not infer cleanup authority from the state name or
+remove files itself. Actual confirmation-window acceptance remains unverified.
 
 Cleanup is limited to version-1 preparation with no file checkpoint or subsequent
 publication records. It requires an exclusively locked journal, original source
