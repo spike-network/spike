@@ -349,8 +349,12 @@ cancellation and exhausted read budgets fail explicitly.
 
 `original_sources`, `candidate_sources_unconfirmed`, `mixed_sources` and
 `source_changed` describe only the recorded physical sources. Identical original
-bytes with a replacement inode are external changes. Candidate bytes alone do
-not prove a Core-owned write or authorization scope: inspection does not check
+bytes with a replacement inode are external changes unless that inode and digest
+match the original-content restore file in the validated `files_sealed`
+checkpoint. Such restored sources are classified as `original_sources`; this
+does not grant rollback permission or undo a durable save/activation decision.
+Candidate bytes alone do not prove a Core-owned write or authorization scope:
+inspection does not check
 the complete current namespace/cache guards or mint a publication/restore
 receipt. Private-state changes and invalid journals have separate states.
 

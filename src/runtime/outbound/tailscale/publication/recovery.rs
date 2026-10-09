@@ -187,6 +187,7 @@ pub(super) fn validate(record: &PreparedRecord, id: &str) -> Result<()> {
 
 struct DecodedJournal {
     record: PreparedRecord,
+    checkpoint: Option<FileCheckpoint>,
     registration: Option<RegistrationCheckpoint>,
     runtime_commit: Option<RuntimeCommitRecord>,
     selection_exchange: Option<SelectionExchangeRecord>,
@@ -208,7 +209,7 @@ fn decode(bytes: &[u8], id: &str) -> Result<DecodedJournal> {
         .ok_or_else(|| anyhow!("Empty publication journal"))??;
     validate(&record, id)?;
     let remaining = &bytes[records.byte_offset()..];
-    let _checkpoint = if remaining.iter().all(u8::is_ascii_whitespace) {
+    let checkpoint = if remaining.iter().all(u8::is_ascii_whitespace) {
         None
     } else {
         let mut checkpoints =
@@ -309,6 +310,7 @@ fn decode(bytes: &[u8], id: &str) -> Result<DecodedJournal> {
     };
     Ok(DecodedJournal {
         record,
+        checkpoint,
         registration: registration_checkpoint,
         runtime_commit,
         selection_exchange,
@@ -963,6 +965,7 @@ fn inspect(
     };
     let DecodedJournal {
         record,
+        checkpoint,
         registration,
         runtime_commit,
         selection_exchange,
@@ -1041,7 +1044,16 @@ fn inspect(
         }
     }
     for (source, observed) in record.sources.iter().zip(&observed) {
-        if observed.sha256 == source.original_sha256 && observed.inode == source.original_identity {
+        let restored = checkpoint.as_ref().is_some_and(|checkpoint| {
+            checkpoint.restores.iter().any(|restore| {
+                restore.target == source.target
+                    && restore.inode == observed.inode
+                    && restore.sha256 == observed.sha256
+            })
+        });
+        if observed.sha256 == source.original_sha256
+            && (observed.inode == source.original_identity || restored)
+        {
             original |= source.original_sha256 != source.candidate_sha256;
         } else if source.original_sha256 != source.candidate_sha256
             && observed.sha256 == source.candidate_sha256
@@ -1885,6 +1897,18 @@ mod tests {
                 .chain(&restores)
                 .all(|file| file.path.exists())
         );
+        std::fs::rename(&restores[0].path, &owner).unwrap();
+        assert_eq!(state(&fixture), OriginalSources);
+        let observed_journal = std::fs::read(&path).unwrap();
+        let restored_bytes = std::fs::read(&owner).unwrap();
+        assert_eq!(restored_bytes, plan.documents[0].original.as_bytes());
+        assert_eq!(observed_journal, transitioned);
+        // Equal original bytes from an unrecorded file remain an external change.
+        let foreign = owner.with_extension("foreign");
+        std::fs::write(&foreign, &restored_bytes).unwrap();
+        std::fs::rename(&foreign, &owner).unwrap();
+        assert_eq!(state(&fixture), SourceChanged);
+        assert_eq!(std::fs::read(&path).unwrap(), observed_journal);
         staged.discard().unwrap();
         drop(identity);
         storage.cleanup().unwrap();
