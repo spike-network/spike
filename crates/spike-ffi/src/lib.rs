@@ -437,6 +437,13 @@ enum RuntimeRequest {
         database: spike_core::runtime::ControlGeodataDatabase,
         expected_profile: Option<PathBuf>,
     },
+    UpdateManagedProfile {
+        expected_profile: Option<PathBuf>,
+    },
+    PlanProfileUrlInstall {
+        url: String,
+        directory: PathBuf,
+    },
     SwitchProfile {
         name: String,
         expected_profile: Option<PathBuf>,
@@ -956,6 +963,16 @@ impl SpikeRuntime {
                         .await?,
                 )
                 .context("serialize geodata update result"),
+                RuntimeRequest::UpdateManagedProfile { expected_profile } => {
+                    let revision = plane
+                        .update_managed_profile_if_profile_matches(expected_profile.as_deref())
+                        .await?;
+                    Ok(json!({ "updated": true, "revision": revision }))
+                }
+                RuntimeRequest::PlanProfileUrlInstall { url, directory } => {
+                    serde_json::to_value(plane.plan_profile_url_install(&url, &directory).await?)
+                        .context("serialize profile URL install plan")
+                }
                 RuntimeRequest::SwitchProfile {
                     name,
                     expected_profile,
@@ -2960,6 +2977,101 @@ mod tests {
         runtime
             .request(serde_json::from_value(json!({"command":"reload"})).unwrap())
             .unwrap();
+        runtime.control.shutdown();
+        runtime.join();
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn embedded_runtime_plans_url_installs_and_updates_the_active_managed_profile() {
+        use base64::Engine as _;
+        let (runtime, root, _) = start_test_runtime();
+        let server = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let url = format!(
+            "http://127.0.0.1:{}/Remote.conf?token=mock-secret",
+            server.local_addr().unwrap().port()
+        );
+        let managed = |policy: &str| {
+            format!("#!MANAGED-CONFIG {url} interval=86400\n[Rule]\nFINAL,{policy}\n")
+        };
+        let body = std::sync::Arc::new(std::sync::Mutex::new(managed("DIRECT")));
+        let served = std::sync::Arc::clone(&body);
+        std::thread::spawn(move || {
+            for mut stream in server.incoming().flatten() {
+                let mut request = [0_u8; 2048];
+                let _ = stream.read(&mut request);
+                let text = served.lock().unwrap().clone();
+                let _ = write!(
+                    stream,
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{text}",
+                    text.len()
+                );
+            }
+        });
+        let plan = |url: &str| {
+            runtime.request(RuntimeRequest::PlanProfileUrlInstall {
+                url: url.into(),
+                directory: root.clone(),
+            })
+        };
+        for rejected in [
+            "/etc/hosts",
+            "http://192.0.2.1/Remote.conf",
+            "ftp://127.0.0.1/Remote.conf",
+        ] {
+            assert!(plan(rejected).is_err(), "{rejected}");
+        }
+        assert!(
+            runtime
+                .request(RuntimeRequest::UpdateManagedProfile {
+                    expected_profile: None
+                })
+                .unwrap_err()
+                .to_string()
+                .contains("not managed")
+        );
+
+        std::fs::write(root.join("Remote.conf"), "[Rule]\nFINAL,DIRECT\n").unwrap();
+        let installed = plan(&url).unwrap();
+        assert_eq!(installed["main_file"], "Remote 2.conf");
+        assert_eq!(installed["files"].as_array().unwrap().len(), 1);
+        let data = base64::engine::general_purpose::STANDARD
+            .decode(installed["files"][0]["data_base64"].as_str().unwrap())
+            .unwrap();
+        assert_eq!(data, managed("DIRECT").as_bytes());
+        assert!(!root.join("Remote 2.conf").exists());
+        for invalid in [
+            " \n".to_owned(),
+            format!("#!MANAGED-CONFIG {url} unknown=1\n"),
+        ] {
+            *body.lock().unwrap() = invalid;
+            assert!(plan(&url).is_err());
+        }
+
+        let active = root.join("Managed.conf");
+        std::fs::write(&active, managed("DIRECT")).unwrap();
+        runtime
+            .request(RuntimeRequest::SwitchProfile {
+                name: "Managed".into(),
+                expected_profile: None,
+            })
+            .unwrap();
+        *body.lock().unwrap() = managed("REJECT");
+        assert!(
+            runtime
+                .request(RuntimeRequest::UpdateManagedProfile {
+                    expected_profile: Some(root.join("profile.conf"))
+                })
+                .is_err()
+        );
+        assert_eq!(std::fs::read_to_string(&active).unwrap(), managed("DIRECT"));
+        let updated = runtime
+            .request(RuntimeRequest::UpdateManagedProfile {
+                expected_profile: Some(active.clone()),
+            })
+            .unwrap();
+        assert_eq!(updated["updated"], true);
+        assert_eq!(std::fs::read_to_string(&active).unwrap(), managed("REJECT"));
         runtime.control.shutdown();
         runtime.join();
         std::fs::remove_dir_all(root).unwrap();

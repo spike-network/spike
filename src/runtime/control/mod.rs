@@ -756,6 +756,57 @@ impl Drop for ManagedProfileCandidate {
 }
 
 impl ControlPlane {
+    /// Explicit update of the active managed profile; returns the new revision.
+    pub async fn update_managed_profile_if_profile_matches(
+        &self,
+        expected: Option<&Path>,
+    ) -> Result<u64> {
+        ensure!(
+            expected.is_none_or(|path| self.active_profile_path() == path),
+            "Active configuration changed; retry the operation"
+        );
+        ensure!(
+            self.refresh_managed_profile(true).await?,
+            "active profile is not managed"
+        );
+        Ok(self.current().revision)
+    }
+
+    /// Downloads a profile through the active policy without caching it; the
+    /// native client installs the returned plan without overwriting files.
+    pub async fn plan_profile_url_install(
+        &self,
+        url: &str,
+        directory: &Path,
+    ) -> Result<crate::runtime::profile_import::ProfileImportPlan> {
+        crate::profile::ManagedConfig::parse(url)
+            .context("profile URL must use HTTPS or loopback HTTP")?;
+        ensure!(directory.is_dir(), "profile folder is unavailable");
+        let snap = self.state.load_full();
+        let fetch_policy = crate::runtime::provider::remote_cache::RemoteFetchPolicy::active(
+            Arc::clone(&snap.router),
+            Arc::clone(&snap.engine),
+            Arc::clone(&snap.geoip),
+        );
+        let (text, _) = crate::runtime::provider::remote_cache::load_text_with_policy(
+            url,
+            directory,
+            "profile-install",
+            "profile",
+            Duration::ZERO,
+            &crate::runtime::provider::remote_cache::RemoteCacheOptions {
+                cache_dir: self.directories.cache_dir.clone(),
+                cache_writes: false,
+                force_refresh: true,
+                redact_resource_urls: true,
+                ..crate::runtime::provider::remote_cache::RemoteCacheOptions::default()
+            },
+            &fetch_policy,
+        )
+        .await?;
+        crate::runtime::profile_import::plan_downloaded_profile(url, &text, directory)
+    }
+
     pub(crate) async fn refresh_managed_profile(&self, force: bool) -> Result<bool> {
         let snap = self.state.load_full();
         let Some(managed) = crate::profile::ManagedConfig::from_profile(&snap.profile)? else {

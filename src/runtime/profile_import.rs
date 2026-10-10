@@ -127,6 +127,57 @@ pub fn plan_profile_import(path: &Path) -> Result<ProfileImportPlan> {
     })
 }
 
+/// Single-file plan for a downloaded profile, named after the URL's last path
+/// segment and suffixed until it does not collide with an existing file.
+pub fn plan_downloaded_profile(
+    url: &str,
+    text: &str,
+    directory: &Path,
+) -> Result<ProfileImportPlan> {
+    ensure!(!text.trim().is_empty(), "downloaded profile is empty");
+    ensure!(
+        text.len() as u64 <= MAX_FILE_BYTES,
+        "downloaded profile exceeds 8 MiB"
+    );
+    if profile::ManagedConfig::still_managed(text) {
+        profile::ManagedConfig::validate_downloaded_text(text)?;
+    }
+    profile::parse_str(text, &ParseOptions::default()).context("downloaded profile is invalid")?;
+    let segment = url
+        .split(['?', '#'])
+        .next()
+        .and_then(|path| path.split_once("://"))
+        .and_then(|(_, rest)| rest.split_once('/'))
+        .and_then(|(_, path)| path.rsplit('/').next())
+        .unwrap_or("");
+    let stem = segment
+        .get(segment.len().saturating_sub(5)..)
+        .filter(|ext| ext.eq_ignore_ascii_case(".conf"))
+        .map_or(segment, |_| &segment[..segment.len() - 5]);
+    let stem: String = stem
+        .chars()
+        .filter(|ch| !ch.is_control() && !matches!(ch, '/' | '\\' | ':'))
+        .collect();
+    let stem = match stem.trim().trim_start_matches('.') {
+        "" => "Profile",
+        stem => stem,
+    };
+    let main_file = (1..=MAX_FILES)
+        .map(|index| match index {
+            1 => PathBuf::from(format!("{stem}.conf")),
+            index => PathBuf::from(format!("{stem} {index}.conf")),
+        })
+        .find(|name| !directory.join(name).exists())
+        .context("no free profile name for the download")?;
+    Ok(ProfileImportPlan {
+        files: vec![ProfileImportFile {
+            relative_path: main_file.clone(),
+            data_base64: base64::engine::general_purpose::STANDARD.encode(text),
+        }],
+        main_file,
+    })
+}
+
 fn collect_resources(
     profile: &Profile,
     namespace: &Profile,
@@ -474,6 +525,36 @@ mod tests {
         fn drop(&mut self) {
             let _ = std::fs::remove_dir_all(&self.0);
         }
+    }
+
+    #[test]
+    fn downloaded_profile_names_follow_the_url_without_query_or_separators() {
+        let fixture = Fixture::new();
+        fixture.write("Taken.conf", b"[Rule]\nFINAL,DIRECT\n");
+        let text = "[Rule]\nFINAL,DIRECT\n";
+        for (url, expected) in [
+            (
+                "https://profiles.example.test/a/Home.CONF?token=mock-secret#x",
+                "Home.conf",
+            ),
+            (
+                "https://profiles.example.test/subscribe?token=mock-secret",
+                "subscribe.conf",
+            ),
+            ("https://profiles.example.test/", "Profile.conf"),
+            (
+                "https://profiles.example.test/..%2F.hidden:name",
+                "%2F.hiddenname.conf",
+            ),
+            ("http://127.0.0.1:9/Taken.conf", "Taken 2.conf"),
+        ] {
+            let plan = plan_downloaded_profile(url, text, &fixture.0).unwrap();
+            assert_eq!(plan.main_file, PathBuf::from(expected), "{url}");
+            assert_eq!(plan.files[0].relative_path, plan.main_file);
+        }
+        assert!(
+            plan_downloaded_profile("https://profiles.example.test/x", "\n", &fixture.0).is_err()
+        );
     }
 
     #[test]
