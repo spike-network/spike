@@ -2254,3 +2254,100 @@ async fn response_script_receives_decoded_chunked_gzip_body() {
     );
     assert_eq!(body, b"final-script");
 }
+
+#[tokio::test]
+async fn retired_engine_closes_idle_keep_alive_client_connections() {
+    use crate::runtime::snapshot::{RuntimeStores, load_snapshot};
+    use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+
+    let fixture = ResponseRewriteFixture(std::env::temp_dir().join(format!(
+        "spike-retired-keep-alive-{:032x}",
+        rand::random::<u128>()
+    )));
+    let directories = crate::runtime::RuntimeDirectories {
+        cache_dir: fixture.0.join("cache"),
+        state_dir: fixture.0.join("state"),
+        runtime_dir: fixture.0.join("run"),
+    };
+    directories.prepare().unwrap();
+    let profile = fixture.0.join("Profile.conf");
+    std::fs::write(
+        &profile,
+        "[General]\ndns-server=192.0.2.53\n[Rule]\nFINAL,DIRECT\n",
+    )
+    .unwrap();
+    let stores = RuntimeStores::open(&profile, &directories.state_dir).await;
+    let snapshot = load_snapshot(
+        &profile,
+        Vec::new(),
+        &stores,
+        &directories,
+        &Default::default(),
+        None,
+        &crate::runtime::listen::ListenerSecurityConfig::new(Default::default(), false),
+        None,
+        false,
+        None,
+        &crate::runtime::stats::RuntimeMetrics::new(),
+        false,
+    )
+    .await
+    .unwrap();
+    let ctx = InboundCtx {
+        router: Arc::clone(&snapshot.router),
+        general: Arc::clone(&snapshot.general),
+        dns: Arc::clone(&snapshot.dns),
+        geoip: Arc::clone(&snapshot.geoip),
+        proxy_auth: None,
+        in_port: 0,
+        activity: ConnectionActivity::channel().0,
+        udp_session_idle_timeout: std::time::Duration::from_secs(60),
+        http_inspect: Arc::clone(&snapshot.http_inspect),
+        http_capture: Arc::new(crate::runtime::http_capture::HttpCaptureStore::new(
+            fixture.0.join("capture"),
+        )),
+        process: Default::default(),
+    };
+    let origin = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = origin.local_addr().unwrap();
+    let origin = tokio::spawn(async move {
+        let (mut stream, _) = origin.accept().await.unwrap();
+        let mut request = vec![0; 1024];
+        let _ = stream.read(&mut request).await.unwrap();
+        stream
+            .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok")
+            .await
+            .unwrap();
+        stream
+    });
+    let (mut client, server) = tokio::io::duplex(1 << 16);
+    let engine = Arc::clone(&snapshot.engine);
+    let handler = tokio::spawn(handle_http(
+        server,
+        "127.0.0.1:1000".parse().unwrap(),
+        &[],
+        ctx,
+        engine,
+        ConnectionLog::new(16),
+    ));
+    client
+        .write_all(format!("GET http://{address}/ HTTP/1.1\r\nHost: {address}\r\n\r\n").as_bytes())
+        .await
+        .unwrap();
+    let mut response = vec![0; 1024];
+    let read = client.read(&mut response).await.unwrap();
+    assert!(response[..read].starts_with(b"HTTP/1.1 200 OK"));
+    assert!(response[..read].ends_with(b"ok"));
+    let _origin = origin.await.unwrap();
+    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    assert!(!handler.is_finished(), "keep-alive client was closed early");
+
+    snapshot.engine.retire();
+
+    tokio::time::timeout(std::time::Duration::from_secs(2), handler)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert_eq!(client.read(&mut response).await.unwrap(), 0);
+}

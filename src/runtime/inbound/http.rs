@@ -230,10 +230,23 @@ where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
     let mut client = BufferedStream::new(client, first);
+    let mut served = false;
     loop {
-        let Some(header_bytes) = client.read_header_block().await? else {
+        let header_block = if served {
+            // Later requests must follow the active profile, so an idle
+            // keep-alive connection closes once its snapshot is replaced.
+            tokio::select! {
+                biased;
+                header_block = client.read_header_block() => header_block?,
+                () = engine.retired() => return Ok(()),
+            }
+        } else {
+            client.read_header_block().await?
+        };
+        let Some(header_bytes) = header_block else {
             return Ok(());
         };
+        served = true;
 
         let header_text = std::str::from_utf8(&header_bytes).context("HTTP headers not utf-8")?;
         let mut lines = header_text.split("\r\n");

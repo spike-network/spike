@@ -81,6 +81,8 @@ pub struct PolicyEngine {
     pub(in crate::runtime::group) runtime_router:
         StdMutex<Option<std::sync::Weak<crate::runtime::router::Router>>>,
     runtime_geoip: StdMutex<Option<std::sync::Weak<crate::runtime::geoip::GeoDb>>>,
+    /// Cancelled once a newer runtime snapshot replaces this engine.
+    retired: tokio_util::sync::CancellationToken,
 }
 
 pub(crate) async fn with_dial_deadline<T>(
@@ -270,6 +272,7 @@ impl PolicyEngine {
             connection_log: StdMutex::new(None),
             runtime_router: StdMutex::new(None),
             runtime_geoip: StdMutex::new(None),
+            retired: tokio_util::sync::CancellationToken::new(),
         })
     }
 
@@ -1129,6 +1132,19 @@ impl PolicyEngine {
 
     pub(crate) fn clear_policy_scoped_sessions(&self) {
         self.clear_policy_scoped_sessions_with_wireguard(true);
+    }
+
+    /// Mark this engine as replaced by a newer snapshot. Live connections
+    /// may still hold it, so its pooled transports are released now rather
+    /// than when the last connection closes.
+    pub(crate) fn retire(&self) {
+        self.retired.cancel();
+        self.clear_policy_scoped_sessions();
+    }
+
+    /// Resolves once [`Self::retire`] has been called.
+    pub(crate) async fn retired(&self) {
+        self.retired.cancelled().await;
     }
 
     /// Invalidate decisions and long-lived transports tied to the previous

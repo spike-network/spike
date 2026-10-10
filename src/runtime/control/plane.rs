@@ -3076,7 +3076,7 @@ impl ControlPlane {
         // engine may drop long after activation. Release its pooled
         // transports now: exclusive owners such as a Tailscale identity must
         // be free for the new engine, and streams keep their own sessions.
-        prev.engine.clear_policy_scoped_sessions();
+        prev.engine.retire();
         log_selection_warning_entries(&selection_warnings);
         if scheduled_provider_refresh {
             info!(
