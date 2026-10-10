@@ -281,7 +281,7 @@ fn invalid_list_members_and_credentials_fail_run_and_effective_without_echo() {
     for value in [
         "127.0.0.1:18080,",
         "127.0.0.1:18080,proxy.example.test:18081",
-        "mock-secret@127.0.0.1:18080",
+        "mock-secret@proxy.example.test:18080",
     ] {
         let profile = root.0.join("invalid-listener-list.conf");
         fs::write(
