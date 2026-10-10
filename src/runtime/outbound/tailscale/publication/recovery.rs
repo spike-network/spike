@@ -2623,6 +2623,86 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn abrupt_exit_at_any_point_of_a_save_leaves_a_recoverable_journal() {
+        use EditorTailscaleJournalState::{InUse, InvalidJournal};
+        let reference = Fixture::new();
+        let original = prepared_fixture(&reference).await.5;
+        let run = |delay: Option<std::time::Duration>| {
+            let fixture = Fixture::new();
+            let mut child = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "runtime::outbound::tailscale::publication::recovery::tests::restart_inspection_after_process_exit_preserves_unconfirmed_publication",
+                    "--exact",
+                ])
+                .env("SPIKE_PUBLICATION_EXIT_TEST_ROOT", &fixture.parent)
+                .env("SPIKE_PUBLICATION_EXIT_TEST_PHASE", "sweep")
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .spawn()
+                .unwrap();
+            let ready = fixture.parent.join("sweep-ready");
+            while !ready.exists() {
+                assert!(child.try_wait().unwrap().is_none());
+                std::thread::sleep(std::time::Duration::from_micros(200));
+            }
+            let started = std::time::Instant::now();
+            if let Some(delay) = delay {
+                std::thread::sleep(delay);
+                unsafe { libc::kill(child.id() as libc::pid_t, libc::SIGKILL) };
+            }
+            let status = child.wait().unwrap();
+            (fixture, status, started.elapsed())
+        };
+        let (_, status, span) = run(None);
+        assert_eq!(status.code(), Some(73));
+        let points = 24;
+        let mut states = std::collections::BTreeSet::new();
+        for point in 0..=points {
+            let delay = span * point / points;
+            let (fixture, _, _) = run(Some(delay));
+            let inspections = released(&fixture);
+            assert!(inspections.len() <= 1, "{delay:?}");
+            let Some(inspection) = inspections.into_iter().next() else {
+                states.insert("none".to_owned());
+                continue;
+            };
+            assert_ne!(inspection.state, InUse, "{delay:?}");
+            assert_eq!(state(&fixture), inspection.state, "{delay:?}");
+            if inspection.state == InvalidJournal {
+                // Only an exit between creating and populating the journal
+                // leaves it unreadable; every write after that is whole.
+                let journal = fixture
+                    .active
+                    .state_dir
+                    .join("tailscale/transactions-v1")
+                    .join(format!("{}.json", inspection.id));
+                assert_eq!(std::fs::metadata(journal).unwrap().len(), 0, "{delay:?}");
+                states.insert("empty".to_owned());
+                continue;
+            }
+            states.insert(format!("{:?}", inspection.state));
+            if inspection.can_discard_unpublished {
+                assert!(
+                    discard_unpublished(
+                        &fixture.active.state_dir,
+                        &inspection.id,
+                        &CancellationToken::new()
+                    )
+                    .unwrap(),
+                    "{delay:?}"
+                );
+                assert_eq!(
+                    std::fs::read_to_string(fixture.parent.join("Owner.conf")).unwrap(),
+                    original,
+                    "{delay:?}"
+                );
+            }
+        }
+        // The sweep must reach beyond the first durable step.
+        assert!(states.len() > 1, "{states:?}");
+    }
+
+    #[tokio::test]
     async fn restart_inspection_after_process_exit_preserves_unconfirmed_publication() {
         const CHILD_ROOT: &str = "SPIKE_PUBLICATION_EXIT_TEST_ROOT";
         const CHILD_PHASE: &str = "SPIKE_PUBLICATION_EXIT_TEST_PHASE";
@@ -2638,6 +2718,10 @@ mod tests {
             });
             let (_storage, identity, staged, plan, owner, original) =
                 prepared_fixture(&fixture).await;
+            let phase = std::env::var(CHILD_PHASE).unwrap();
+            if phase == "sweep" {
+                std::fs::write(fixture.parent.join("sweep-ready"), b"").unwrap();
+            }
             let mut journal = PreparedPublication::create(
                 &fixture.active.state_dir,
                 &staged,
@@ -2647,9 +2731,9 @@ mod tests {
             )
             .unwrap();
             journal.populate().unwrap();
-            match std::env::var(CHILD_PHASE).unwrap().as_str() {
+            match phase.as_str() {
                 "candidate" => std::fs::write(&owner, &plan.documents[0].source).unwrap(),
-                "saved" => {
+                "saved" | "sweep" => {
                     use super::super::{
                         files::SealedFiles, registration::Registration, tests::stage_contents,
                     };
