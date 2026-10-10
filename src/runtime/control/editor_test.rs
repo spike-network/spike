@@ -5202,7 +5202,12 @@ mod tests {
             }
         })
         .await
-        .expect("task transition timed out")
+        .unwrap_or_else(|_| {
+            panic!(
+                "task did not reach {expected:?}: {:?}",
+                tasks.get(owner, id).map(|view| view.task.status)
+            )
+        })
     }
 
     #[cfg(unix)]
@@ -5286,14 +5291,13 @@ mod tests {
     #[tokio::test]
     async fn editor_authorization_tasks_release_idle_identity_lock_and_retain_cleanup_ownership() {
         use EditorTailscaleAuthorizationTaskStatus as Status;
+        // Expiry advances the clock past this lifetime once the session is
+        // borrowed, so it only needs to outlast authorization in a loaded run.
+        let lifetime = std::time::Duration::from_secs(60);
         for retirement in ["cancel", "expire", "abort"] {
             let fixture = Fixture::new();
             let plane = Arc::new(fixture.plane().await);
-            let tasks = authorization_tasks::EditorTailscaleAuthorizationTasks::new(
-                1,
-                2,
-                std::time::Duration::from_secs(if retirement == "expire" { 2 } else { 10 }),
-            );
+            let tasks = authorization_tasks::EditorTailscaleAuthorizationTasks::new(1, 2, lifetime);
             let owner = tasks.create_owner().unwrap();
             let task = tasks
                 .start(
@@ -5313,7 +5317,11 @@ mod tests {
                     tasks.cancel(&owner, &task.id).unwrap();
                 }
                 "abort" => tasks.abort_worker(&task.id),
-                _ => {}
+                _ => {
+                    tokio::time::pause();
+                    tokio::time::advance(lifetime).await;
+                    tokio::time::resume();
+                }
             }
             let pending = if retirement == "abort" {
                 Status::CleanupRequired
@@ -5357,11 +5365,8 @@ mod tests {
         use EditorTailscaleAuthorizationTaskStatus as Status;
         let fixture = Fixture::new();
         let plane = Arc::new(fixture.plane().await);
-        let tasks = authorization_tasks::EditorTailscaleAuthorizationTasks::new(
-            1,
-            2,
-            std::time::Duration::from_secs(2),
-        );
+        let lifetime = std::time::Duration::from_secs(60);
+        let tasks = authorization_tasks::EditorTailscaleAuthorizationTasks::new(1, 2, lifetime);
         let up = "touch \"$0.approved\"";
         let owner = tasks.create_owner().unwrap();
         let mut oldest = None;
@@ -5376,6 +5381,9 @@ mod tests {
             assert!(tasks.get(&owner, &task.id).unwrap().auth_url.is_none());
             let root = tasks.storage_root(&task.id);
             assert!(root.exists());
+            tokio::time::pause();
+            tokio::time::advance(lifetime).await;
+            tokio::time::resume();
             wait_authorization_task(&tasks, &owner, &task.id, Status::Expired).await;
             assert!(!root.exists());
             oldest.get_or_insert(task.id);
