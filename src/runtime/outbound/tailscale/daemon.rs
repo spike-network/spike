@@ -139,6 +139,7 @@ impl StartedDaemon {
 
 #[cfg(all(test, unix))]
 mod tests {
+    use super::super::registry::tests::released_writer;
     use super::*;
     use crate::profile::{ParseOptions, parse_str};
     use crate::runtime::ProxyEditorStorage;
@@ -248,13 +249,7 @@ mod tests {
             })
             .await;
         acknowledge(context).await;
-        let lock = bound
-            .registered_identity
-            .as_ref()
-            .unwrap()
-            .acquire_writer()
-            .unwrap();
-        drop(lock);
+        drop(released_writer(bound.registered_identity.as_ref().unwrap()));
         assert_eq!(
             std::fs::read(identity.join("tailscaled.state")).unwrap(),
             b"mock-official-state"
@@ -278,13 +273,7 @@ mod tests {
             .await
             .is_err()
         );
-        let lock = bound
-            .registered_identity
-            .as_ref()
-            .unwrap()
-            .acquire_writer()
-            .unwrap();
-        drop(lock);
+        drop(released_writer(bound.registered_identity.as_ref().unwrap()));
     }
 
     #[tokio::test]

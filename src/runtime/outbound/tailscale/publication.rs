@@ -1113,10 +1113,31 @@ pub(crate) mod tests {
         std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600)).unwrap();
     }
 
+    /// Inspects once a journal lock its owner just dropped is free. A child
+    /// forked by a concurrent test shares every descriptor until it execs,
+    /// so only a lasting lock means the owner leaked it.
+    pub(crate) fn released(fixture: &Fixture) -> Vec<recovery::EditorTailscaleJournalInspection> {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        loop {
+            let inspections = recovery::inspect_all(
+                &fixture.active.state_dir,
+                &tokio_util::sync::CancellationToken::new(),
+            )
+            .unwrap();
+            if inspections
+                .iter()
+                .all(|inspection| inspection.state != recovery::EditorTailscaleJournalState::InUse)
+                || std::time::Instant::now() >= deadline
+            {
+                return inspections;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+    }
+
     #[tokio::test]
     async fn current_activation_decision_is_durable_but_keeps_candidate_admission_closed() {
-        use recovery::{EditorTailscaleJournalState, inspect_all};
-        use tokio_util::sync::CancellationToken;
+        use recovery::EditorTailscaleJournalState;
         let fixture = Fixture::new();
         let (mut storage, identity, mut staged, plan, owner, text) =
             prepared_fixture(&fixture).await;
@@ -1262,8 +1283,7 @@ pub(crate) mod tests {
         drop(journal);
         drop(registration);
         drop(handoff);
-        let inspect =
-            || inspect_all(&fixture.active.state_dir, &CancellationToken::new()).unwrap()[0].state;
+        let inspect = || released(&fixture)[0].state;
         assert_eq!(
             inspect(),
             EditorTailscaleJournalState::RuntimeActivationUnconfirmed
@@ -1340,9 +1360,8 @@ pub(crate) mod tests {
     #[tokio::test]
     async fn inactive_save_commit_admits_prepared_bindings_and_retains_old_connections() {
         use super::super::registry;
-        use recovery::{EditorTailscaleJournalState, inspect_all};
+        use recovery::EditorTailscaleJournalState;
         use std::sync::Arc;
-        use tokio_util::sync::CancellationToken;
         for previous in [false, true] {
             let fixture = Fixture::new();
             let (mut storage, identity, mut staged, plan, owner, text) =
@@ -1512,14 +1531,9 @@ pub(crate) mod tests {
                     .is_err()
             );
             drop(writer);
-            drop(
-                saved
-                    .registered_identity
-                    .as_ref()
-                    .unwrap()
-                    .acquire_writer()
-                    .unwrap(),
-            );
+            drop(super::super::registry::tests::released_writer(
+                saved.registered_identity.as_ref().unwrap(),
+            ));
             private_write(
                 &saved_directory.join("tailscaled.state"),
                 b"mock-updated-official-state",
@@ -1552,14 +1566,9 @@ pub(crate) mod tests {
                 candidate.state_directory(&fixture.active).unwrap(),
                 saved_directory
             );
-            drop(
-                candidate
-                    .registered_identity
-                    .as_ref()
-                    .unwrap()
-                    .acquire_writer()
-                    .unwrap(),
-            );
+            drop(super::super::registry::tests::released_writer(
+                candidate.registered_identity.as_ref().unwrap(),
+            ));
             // A later replacement must include the admitted precompiled binding.
             let next_transaction = "5".repeat(32);
             let mut next = registration::Registration::create(
@@ -1597,8 +1606,7 @@ pub(crate) mod tests {
                 candidate.state_directory(&fixture.active).unwrap(),
                 saved_directory
             );
-            let inspections =
-                inspect_all(&fixture.active.state_dir, &CancellationToken::new()).unwrap();
+            let inspections = released(&fixture);
             assert_eq!(inspections.len(), 1);
             assert_eq!(
                 inspections[0].state,
@@ -1608,7 +1616,7 @@ pub(crate) mod tests {
             std::fs::rename(&owner, &held_candidate).unwrap();
             std::fs::rename(&held_original, &owner).unwrap();
             assert_eq!(
-                inspect_all(&fixture.active.state_dir, &CancellationToken::new()).unwrap()[0].state,
+                released(&fixture)[0].state,
                 EditorTailscaleJournalState::SourceChanged
             );
             assert_eq!(std::fs::read_to_string(&owner).unwrap(), text);
@@ -1616,7 +1624,7 @@ pub(crate) mod tests {
             std::fs::rename(&owner, &held_original).unwrap();
             std::fs::rename(&held_candidate, &owner).unwrap();
             assert_eq!(
-                inspect_all(&fixture.active.state_dir, &CancellationToken::new()).unwrap()[0].state,
+                released(&fixture)[0].state,
                 EditorTailscaleJournalState::SaveCommitUnconfirmed
             );
             for (key, value) in [
@@ -1638,8 +1646,7 @@ pub(crate) mod tests {
                     .join("\n");
                 private_write(&journal_path, bytes.as_bytes());
                 assert_eq!(
-                    inspect_all(&fixture.active.state_dir, &CancellationToken::new()).unwrap()[0]
-                        .state,
+                    released(&fixture)[0].state,
                     EditorTailscaleJournalState::InvalidJournal
                 );
                 assert!(saved_directory.join("tailscaled.state").exists());
@@ -1821,7 +1828,7 @@ pub(crate) mod tests {
                         .is_err()
                 );
                 if let Some(old_identity) = &old.registered_identity {
-                    drop(old_identity.acquire_writer().unwrap());
+                    drop(super::super::registry::tests::released_writer(old_identity));
                 }
                 assert!(
                     config
@@ -1851,7 +1858,6 @@ pub(crate) mod tests {
             std::fs::remove_file(&public).unwrap();
             std::fs::rename(&held, &public).unwrap();
             binding.verify(&fixture.active.state_dir).unwrap();
-            let cancel = tokio_util::sync::CancellationToken::new();
             drop(journal);
             assert!(
                 registration
@@ -1859,7 +1865,7 @@ pub(crate) mod tests {
                     .is_err()
             );
             assert_eq!(
-                recovery::inspect_all(&fixture.active.state_dir, &cancel).unwrap()[0].state,
+                released(&fixture)[0].state,
                 recovery::EditorTailscaleJournalState::SelectionExchangeUnconfirmed
             );
             for mutation in 0..5 {
@@ -1879,7 +1885,7 @@ pub(crate) mod tests {
                 }
                 std::fs::write(&journal_path, changed_bytes).unwrap();
                 assert_eq!(
-                    recovery::inspect_all(&fixture.active.state_dir, &cancel).unwrap()[0].state,
+                    released(&fixture)[0].state,
                     recovery::EditorTailscaleJournalState::InvalidJournal
                 );
             }
@@ -1901,7 +1907,7 @@ pub(crate) mod tests {
             assert!(binding.verify(&fixture.active.state_dir).is_err());
             assert_eq!(old.state_directory(&fixture.active).unwrap(), old_directory);
             assert_eq!(
-                recovery::inspect_all(&fixture.active.state_dir, &cancel).unwrap()[0].state,
+                released(&fixture)[0].state,
                 recovery::EditorTailscaleJournalState::SelectionExchangeUnconfirmed
             );
             registration.discard().unwrap();
@@ -2039,7 +2045,7 @@ pub(crate) mod tests {
             );
             drop(journal);
             assert_eq!(
-                recovery::inspect_all(&fixture.active.state_dir, &cancel).unwrap()[0].state,
+                released(&fixture)[0].state,
                 recovery::EditorTailscaleJournalState::RuntimeCommitUnconfirmed
             );
             let registered = records[3]["registration"]["identity"].as_str().unwrap();
@@ -2055,7 +2061,7 @@ pub(crate) mod tests {
             }
             std::fs::write(&journal_path, legacy_bytes).unwrap();
             assert_eq!(
-                recovery::inspect_all(&fixture.active.state_dir, &cancel).unwrap()[0].state,
+                released(&fixture)[0].state,
                 recovery::EditorTailscaleJournalState::RegistrationUnconfirmed
             );
             std::fs::write(&journal_path, &bytes).unwrap();
@@ -2075,7 +2081,7 @@ pub(crate) mod tests {
                 let original = std::fs::read(&path).unwrap();
                 std::fs::write(&path, contents).unwrap();
                 assert_eq!(
-                    recovery::inspect_all(&fixture.active.state_dir, &cancel).unwrap()[0].state,
+                    released(&fixture)[0].state,
                     recovery::EditorTailscaleJournalState::RegistrationChanged
                 );
                 assert_eq!(std::fs::read(&path).unwrap(), contents);
@@ -2091,7 +2097,7 @@ pub(crate) mod tests {
                 let original = std::fs::read(&held).unwrap();
                 private_write(&path, &original);
                 assert_eq!(
-                    recovery::inspect_all(&fixture.active.state_dir, &cancel).unwrap()[0].state,
+                    released(&fixture)[0].state,
                     recovery::EditorTailscaleJournalState::RegistrationChanged
                 );
                 assert_eq!(std::fs::read(&path).unwrap(), original);
@@ -2102,7 +2108,7 @@ pub(crate) mod tests {
             let extra = directory.join("mock-foreign-entry");
             private_write(&extra, b"mock-extra");
             assert_eq!(
-                recovery::inspect_all(&fixture.active.state_dir, &cancel).unwrap()[0].state,
+                released(&fixture)[0].state,
                 recovery::EditorTailscaleJournalState::RegistrationChanged
             );
             assert_eq!(std::fs::read(&extra).unwrap(), b"mock-extra");
@@ -2112,7 +2118,7 @@ pub(crate) mod tests {
             std::fs::create_dir(&directory).unwrap();
             std::fs::set_permissions(&directory, std::fs::Permissions::from_mode(0o700)).unwrap();
             assert_eq!(
-                recovery::inspect_all(&fixture.active.state_dir, &cancel).unwrap()[0].state,
+                released(&fixture)[0].state,
                 recovery::EditorTailscaleJournalState::RegistrationChanged
             );
             std::fs::remove_dir(&directory).unwrap();
@@ -2123,7 +2129,7 @@ pub(crate) mod tests {
             }
             private_write(&public, b"mock-foreign-record");
             assert_eq!(
-                recovery::inspect_all(&fixture.active.state_dir, &cancel).unwrap()[0].state,
+                released(&fixture)[0].state,
                 recovery::EditorTailscaleJournalState::RegistrationChanged
             );
             assert_eq!(std::fs::read(&public).unwrap(), b"mock-foreign-record");
@@ -2134,7 +2140,7 @@ pub(crate) mod tests {
             let source = &plan.documents[0];
             std::fs::write(&source.path, "mock-foreign-source").unwrap();
             assert_eq!(
-                recovery::inspect_all(&fixture.active.state_dir, &cancel).unwrap()[0].state,
+                released(&fixture)[0].state,
                 recovery::EditorTailscaleJournalState::SourceChanged
             );
             assert_eq!(
@@ -2143,7 +2149,7 @@ pub(crate) mod tests {
             );
             std::fs::write(&source.path, &source.source).unwrap();
             assert_eq!(
-                recovery::inspect_all(&fixture.active.state_dir, &cancel).unwrap()[0].state,
+                released(&fixture)[0].state,
                 recovery::EditorTailscaleJournalState::RuntimeCommitUnconfirmed
             );
             // Older version-1 transactions prepared directly in the public slot.
@@ -2154,7 +2160,7 @@ pub(crate) mod tests {
             }
             std::fs::rename(&pending, &public).unwrap();
             assert_eq!(
-                recovery::inspect_all(&fixture.active.state_dir, &cancel).unwrap()[0].state,
+                released(&fixture)[0].state,
                 recovery::EditorTailscaleJournalState::RuntimeCommitUnconfirmed
             );
             std::fs::rename(&public, pending).unwrap();
@@ -2213,7 +2219,7 @@ pub(crate) mod tests {
                 }
                 std::fs::write(&journal_path, malformed).unwrap();
                 assert_eq!(
-                    recovery::inspect_all(&fixture.active.state_dir, &cancel).unwrap()[0].state,
+                    released(&fixture)[0].state,
                     recovery::EditorTailscaleJournalState::InvalidJournal,
                     "accepted {kind}"
                 );

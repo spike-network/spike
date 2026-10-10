@@ -1566,7 +1566,10 @@ pub(crate) fn inspect_all(
 
 #[cfg(test)]
 mod tests {
-    use super::super::{PreparedPublication, tests::prepared_fixture};
+    use super::super::{
+        PreparedPublication,
+        tests::{prepared_fixture, released},
+    };
     use super::*;
     use crate::runtime::editor_storage::tests::Fixture;
     use std::os::unix::fs::{MetadataExt as _, OpenOptionsExt, PermissionsExt, symlink};
@@ -1837,12 +1840,9 @@ mod tests {
                 .state_dir
                 .join("tailscale/pending-v1")
                 .join(format!("{}.state", staged.id().unwrap()));
-            assert_eq!(state(&fixture), InUse);
+            assert_eq!(held(&fixture), InUse);
             drop(journal);
-            assert!(
-                inspect_all(&fixture.active.state_dir, &CancellationToken::new()).unwrap()[0]
-                    .can_discard_unpublished
-            );
+            assert!(released(&fixture)[0].can_discard_unpublished);
             let accepted = matches!(
                 case,
                 CopyDiscard::Prepared
@@ -1999,7 +1999,7 @@ mod tests {
             journal.begin_file_publication(&"1".repeat(32)).unwrap(),
             token
         );
-        assert_eq!(state(&fixture), InUse);
+        assert_eq!(held(&fixture), InUse);
         let path = fixture
             .active
             .state_dir
@@ -2610,6 +2610,12 @@ mod tests {
     }
 
     fn state(fixture: &Fixture) -> EditorTailscaleJournalState {
+        let inspections = released(fixture);
+        assert_eq!(inspections.len(), 1);
+        inspections[0].state
+    }
+
+    fn held(fixture: &Fixture) -> EditorTailscaleJournalState {
         let inspections =
             inspect_all(&fixture.active.state_dir, &CancellationToken::new()).unwrap();
         assert_eq!(inspections.len(), 1);
@@ -2718,14 +2724,14 @@ mod tests {
                     assert!(registration.rollback().is_err());
                     assert!(registration.discard().is_err());
                     candidate.state_directory(&fixture.active).unwrap();
-                    assert_eq!(state(&fixture), EditorTailscaleJournalState::InUse);
+                    assert_eq!(held(&fixture), EditorTailscaleJournalState::InUse);
                     // Keep the committed registration and its leases alive at abrupt exit.
                     unsafe { libc::_exit(73) }
                 }
                 "prepared" => {}
                 phase => panic!("Unexpected publication exit phase: {phase}"),
             }
-            assert_eq!(state(&fixture), EditorTailscaleJournalState::InUse);
+            assert_eq!(held(&fixture), EditorTailscaleJournalState::InUse);
             // Leave the real journal and staged identity behind without running Drop.
             unsafe { libc::_exit(73) }
         }
@@ -2907,10 +2913,7 @@ mod tests {
             .unwrap();
         let id = journal.id().unwrap().to_owned();
         drop(journal);
-        assert!(
-            inspect_all(&fixture.active.state_dir, &CancellationToken::new()).unwrap()[0]
-                .can_discard_unpublished
-        );
+        assert!(released(&fixture)[0].can_discard_unpublished);
         assert!(
             discard_unpublished(&fixture.active.state_dir, &id, &CancellationToken::new()).unwrap()
         );
@@ -2966,9 +2969,7 @@ mod tests {
             .join(format!("{id}.json"));
         let checkpointed = std::fs::read(&path).unwrap();
         drop(journal);
-        let inspection = inspect_all(&fixture.active.state_dir, &CancellationToken::new())
-            .unwrap()
-            .remove(0);
+        let inspection = released(&fixture).remove(0);
         assert_eq!(
             inspection.state,
             EditorTailscaleJournalState::OriginalSources
@@ -3090,7 +3091,7 @@ mod tests {
         )
         .unwrap();
         journal.populate().unwrap();
-        assert_eq!(state(&fixture), InUse);
+        assert_eq!(held(&fixture), InUse);
         let id = journal.id().unwrap().to_owned();
         drop(journal);
         assert_eq!(state(&fixture), OriginalSources);
@@ -3277,7 +3278,7 @@ mod tests {
             &plan,
         )
         .unwrap();
-        assert_eq!(state(&fixture), EditorTailscaleJournalState::InUse);
+        assert_eq!(held(&fixture), EditorTailscaleJournalState::InUse);
         assert_eq!(journal.file.metadata().unwrap().len(), 0);
         assert!(journal.id().is_err());
         journal.file = journal
@@ -3287,8 +3288,9 @@ mod tests {
             .dir
             .open(&journal.name)
             .unwrap();
+        released(&fixture);
         assert!(journal.populate().is_err());
-        assert_eq!(state(&fixture), EditorTailscaleJournalState::InUse);
+        assert_eq!(held(&fixture), EditorTailscaleJournalState::InUse);
         drop(journal);
         assert_eq!(state(&fixture), EditorTailscaleJournalState::InvalidJournal);
         staged.discard().unwrap();

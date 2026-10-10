@@ -598,6 +598,20 @@ pub(crate) mod tests {
         super::super::config_from_profile(&profile, "mock-tailnet").unwrap()
     }
 
+    /// Acquires once a lock its holder just released is free. A child forked
+    /// by a concurrent test shares every descriptor until it execs, so only a
+    /// lasting lock means the holder leaked it.
+    pub(in super::super) fn released_writer(identity: &RegisteredIdentity) -> IdentityWriter {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        loop {
+            match identity.acquire_writer() {
+                Ok(writer) => return writer,
+                Err(error) => assert!(std::time::Instant::now() < deadline, "{error}"),
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+    }
+
     fn private_write(path: &Path, bytes: &[u8]) {
         std::fs::write(path, bytes).unwrap();
         std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600)).unwrap();
