@@ -7,7 +7,37 @@ use std::os::unix::fs::{FileTypeExt, PermissionsExt};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Output, Stdio};
+use std::sync::{Mutex, MutexGuard};
 use std::time::{Duration, Instant};
+
+/// A child shares every open descriptor until it execs, so a reservation
+/// dropped while another test spawns can keep its port or socket path
+/// occupied when the runtime binds it. Reservations exist only between spawns.
+static SPAWN: Mutex<()> = Mutex::new(());
+
+fn spawn_lock() -> MutexGuard<'static, ()> {
+    SPAWN
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+fn spawn(command: &mut Command) -> Child {
+    let _spawning = spawn_lock();
+    command.spawn().unwrap()
+}
+
+fn output(command: &mut Command) -> Output {
+    let child = {
+        let _spawning = spawn_lock();
+        command
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap()
+    };
+    child.wait_with_output().unwrap()
+}
 
 struct TestRoot(PathBuf);
 
@@ -71,7 +101,7 @@ impl RunningSpike {
             .stdout(Stdio::null())
             .stderr(Stdio::piped());
         Self {
-            child: command.spawn().unwrap(),
+            child: spawn(command),
         }
     }
 
@@ -143,6 +173,7 @@ impl Drop for RunningSpike {
 }
 
 fn reserve_port() -> u16 {
+    let _reserving = spawn_lock();
     TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
         .unwrap()
         .local_addr()
@@ -386,10 +417,7 @@ fn private_client_configuration_tracks_actual_startup_and_rejects_old_runtime_re
 }
 
 fn spike_output(args: &[&str]) -> Output {
-    Command::new(env!("CARGO_BIN_EXE_spike"))
-        .args(args)
-        .output()
-        .unwrap()
+    output(Command::new(env!("CARGO_BIN_EXE_spike")).args(args))
 }
 
 /// The Unix listener is published (bind) before the accept loop is ready,
@@ -570,11 +598,11 @@ fn bare_socket_flags_resolve_through_xdg_runtime_dir() {
 
     let deadline = Instant::now() + Duration::from_secs(10);
     loop {
-        let output = Command::new(env!("CARGO_BIN_EXE_spike"))
-            .env("XDG_RUNTIME_DIR", &xdg)
-            .args(["status", "--socket", "--json"])
-            .output()
-            .unwrap();
+        let output = output(
+            Command::new(env!("CARGO_BIN_EXE_spike"))
+                .env("XDG_RUNTIME_DIR", &xdg)
+                .args(["status", "--socket", "--json"]),
+        );
         if output.status.success() {
             let status: Value = serde_json::from_slice(&output.stdout).unwrap();
             assert_eq!(status["schema_version"], 1);
@@ -597,7 +625,10 @@ fn stale_socket_is_replaced_but_active_and_regular_paths_are_preserved() {
     let root = TestRoot::new("control-unix-conflicts");
     let profile = root.profile(None);
     let stale = root.path().join("stale.sock");
-    drop(UnixListener::bind(&stale).unwrap());
+    {
+        let _reserving = spawn_lock();
+        drop(UnixListener::bind(&stale).unwrap());
+    }
     let mut stale_command = root.command();
     stale_command.args([
         "run",
@@ -616,7 +647,7 @@ fn stale_socket_is_replaced_but_active_and_regular_paths_are_preserved() {
     let active = root.path().join("active.sock");
     let active_listener = UnixListener::bind(&active).unwrap();
     let mut active_command = root.command();
-    let active_child = active_command
+    active_command
         .args([
             "run",
             "--file",
@@ -628,9 +659,8 @@ fn stale_socket_is_replaced_but_active_and_regular_paths_are_preserved() {
         ])
         .stdin(Stdio::null())
         .stdout(Stdio::null())
-        .stderr(Stdio::piped())
-        .spawn()
-        .unwrap();
+        .stderr(Stdio::piped());
+    let active_child = spawn(&mut active_command);
     let stderr = wait_for_failure(active_child);
     assert!(stderr.contains("already active"), "{stderr}");
     assert!(
@@ -644,7 +674,7 @@ fn stale_socket_is_replaced_but_active_and_regular_paths_are_preserved() {
     let regular = root.path().join("regular.sock");
     std::fs::write(&regular, "operator-owned").unwrap();
     let mut regular_command = root.command();
-    let regular_child = regular_command
+    regular_command
         .args([
             "run",
             "--file",
@@ -656,9 +686,8 @@ fn stale_socket_is_replaced_but_active_and_regular_paths_are_preserved() {
         ])
         .stdin(Stdio::null())
         .stdout(Stdio::null())
-        .stderr(Stdio::piped())
-        .spawn()
-        .unwrap();
+        .stderr(Stdio::piped());
+    let regular_child = spawn(&mut regular_command);
     let stderr = wait_for_failure(regular_child);
     assert!(
         stderr.contains("refusing to replace non-socket"),
@@ -675,7 +704,7 @@ fn later_startup_failure_removes_only_the_owned_socket() {
     let occupied = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
     let port = occupied.local_addr().unwrap().port();
     let mut command = root.command();
-    let child = command
+    command
         .args([
             "run",
             "--file",
@@ -687,9 +716,8 @@ fn later_startup_failure_removes_only_the_owned_socket() {
         ])
         .stdin(Stdio::null())
         .stdout(Stdio::null())
-        .stderr(Stdio::piped())
-        .spawn()
-        .unwrap();
+        .stderr(Stdio::piped());
+    let child = spawn(&mut command);
     let stderr = wait_for_failure(child);
     assert!(stderr.contains("bind"), "{stderr}");
     assert!(!socket.exists(), "failed startup leaked its Unix socket");
