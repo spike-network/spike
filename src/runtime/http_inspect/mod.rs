@@ -1,6 +1,7 @@
 //! Bounded HTTP inspection: MITM, URL Rewrite, and Header Rewrite.
 
 pub(crate) mod body;
+pub(crate) mod content_coding;
 pub(crate) mod editor;
 pub(crate) mod editor_form;
 pub(crate) mod map_local;

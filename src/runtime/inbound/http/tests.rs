@@ -1893,3 +1893,219 @@ async fn generated_error_response_reports_the_exact_captured_payload() {
     assert!(wire.starts_with("HTTP/1.1 502 Bad Gateway\r\n"));
     assert!(wire.ends_with(std::str::from_utf8(&response.body).unwrap()));
 }
+
+fn gzip_body(data: &[u8]) -> Vec<u8> {
+    use std::io::Write as _;
+    let mut encoder = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
+    encoder.write_all(data).unwrap();
+    encoder.finish().unwrap()
+}
+
+fn chunked(parts: &[&[u8]]) -> Vec<u8> {
+    let mut body = Vec::new();
+    for part in parts {
+        body.extend_from_slice(format!("{:x}\r\n", part.len()).as_bytes());
+        body.extend_from_slice(part);
+        body.extend_from_slice(b"\r\n");
+    }
+    body.extend_from_slice(b"0\r\nX-Mock-Trailer: yes\r\n\r\n");
+    body
+}
+
+/// Forwards one HTTP/1 response through the Body Rewrite fixture and returns
+/// the downstream bytes and what remained buffered from the origin.
+async fn forward_rewritten_h1(ctx: &InboundCtx, head: &str, body: &[u8]) -> (Vec<u8>, Vec<u8>) {
+    let next = b"HTTP/1.1 204 No Content\r\n\r\n";
+    let mut upstream = head.as_bytes().to_vec();
+    upstream.extend_from_slice(body);
+    upstream.extend_from_slice(next);
+    let mut remote = BufferedStream::new(Cursor::new(Vec::<u8>::new()), &upstream);
+    let (client_stream, mut reader) = tokio::io::duplex(4 * 1024 * 1024);
+    let mut client = BufferedStream::new(client_stream, &[]);
+    forward_http_response(
+        &mut remote,
+        &mut client,
+        "GET",
+        "HTTP/1.1",
+        &parse_request_headers(&[]).unwrap(),
+        ForwardResponseOptions {
+            request_url: Some("http://response.example.test/check"),
+            ctx: Some(ctx),
+            preserve_origin: true,
+            capture: None,
+        },
+    )
+    .await
+    .unwrap();
+    drop(client);
+    let mut output = Vec::new();
+    reader.read_to_end(&mut output).await.unwrap();
+    assert_eq!(remote.buffered, next);
+    (output, remote.buffered.to_vec())
+}
+
+fn split_head(output: &[u8]) -> (String, &[u8]) {
+    let end = output
+        .windows(4)
+        .position(|window| window == b"\r\n\r\n")
+        .unwrap()
+        + 4;
+    (
+        String::from_utf8(output[..end].to_vec()).unwrap(),
+        &output[end..],
+    )
+}
+
+#[tokio::test]
+async fn response_body_rewrite_decodes_chunked_and_compressed_bodies() {
+    let (_fixture, ctx) = response_rewrite_context(false).await;
+    let gzip = gzip_body(b"original");
+    let cases: [(&str, Vec<u8>); 3] = [
+        (
+            "Transfer-Encoding: chunked\r\n",
+            chunked(&[b"orig", b"inal"]),
+        ),
+        (
+            &format!(
+                "Content-Encoding: gzip\r\nContent-Length: {}\r\n",
+                gzip.len()
+            ),
+            gzip.clone(),
+        ),
+        (
+            "Content-Encoding: gzip\r\nTransfer-Encoding: chunked\r\n",
+            chunked(&[&gzip[..5], &gzip[5..]]),
+        ),
+    ];
+    for (framing, body) in cases {
+        let head = format!("HTTP/1.1 200 Mock\r\nX-Step: original\r\n{framing}\r\n");
+        let (output, _) = forward_rewritten_h1(&ctx, &head, &body).await;
+        let (head, body) = split_head(&output);
+        assert!(head.contains("X-Step: second\r\n"), "{head}");
+        assert!(head.contains("Content-Length: 5\r\n"), "{head}");
+        let lower = head.to_ascii_lowercase();
+        assert!(!lower.contains("content-encoding"), "{head}");
+        assert!(!lower.contains("transfer-encoding"), "{head}");
+        assert_eq!(body, b"final");
+    }
+}
+
+#[tokio::test]
+async fn response_body_rewrite_passes_through_undecodable_and_oversized_bodies() {
+    let (_fixture, ctx) = response_rewrite_context(false).await;
+
+    let head = "HTTP/1.1 200 Mock\r\nContent-Encoding: zstd\r\nContent-Length: 8\r\n\r\n";
+    let (output, _) = forward_rewritten_h1(&ctx, head, b"original").await;
+    let (head, body) = split_head(&output);
+    assert!(head.contains("Content-Encoding: zstd\r\n"), "{head}");
+    assert!(head.contains("Content-Length: 8\r\n"), "{head}");
+    assert_eq!(body, b"original");
+
+    let large = vec![b'x'; MAX_REWRITE_BODY];
+    let upstream = chunked(&[b"original", &large]);
+    let head = "HTTP/1.1 200 Mock\r\nTransfer-Encoding: chunked\r\n\r\n";
+    let (output, _) = forward_rewritten_h1(&ctx, head, &upstream).await;
+    let (head, body) = split_head(&output);
+    assert!(head.contains("Transfer-Encoding: chunked\r\n"), "{head}");
+    assert_eq!(body, upstream.as_slice());
+}
+
+#[tokio::test]
+async fn h2_origin_response_body_rewrite_decodes_compressed_bodies() {
+    use http_body_util::Empty;
+    use hyper_util::rt::TokioIo;
+
+    let (_fixture, ctx) = response_rewrite_context(false).await;
+    let url = "http://response.example.test/check";
+    let (origin_io, mut origin_peer) = tokio::io::duplex(4096);
+    let origin = tokio::spawn(async move {
+        let mut request = Vec::new();
+        while !request.ends_with(b"\r\n\r\n") {
+            request.push(origin_peer.read_u8().await.unwrap());
+        }
+        let body = gzip_body(b"original");
+        let head = format!(
+            "HTTP/1.1 200 Mock\r\nContent-Encoding: gzip\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+            body.len()
+        );
+        origin_peer.write_all(head.as_bytes()).await.unwrap();
+        origin_peer.write_all(&body).await.unwrap();
+        origin_peer.shutdown().await.unwrap();
+    });
+    let (mut origin_sender, connection) =
+        hyper::client::conn::http1::handshake(TokioIo::new(origin_io))
+            .await
+            .unwrap();
+    let _origin_driver = AbortOnDrop(tokio::spawn(async move {
+        connection.await.unwrap();
+    }));
+    let response = origin_sender
+        .send_request(
+            http::Request::get("/check")
+                .header("Host", "response.example.test")
+                .body(Empty::<Bytes>::new())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let (client_io, server_io) = tokio::io::duplex(4096);
+    let server_ctx = Arc::clone(&ctx);
+    let server = tokio::spawn(async move {
+        let mut connection = h2::server::Builder::new()
+            .handshake::<_, Bytes>(server_io)
+            .await
+            .unwrap();
+        let mut response = Some(response);
+        serve_mitm_h2_streams(&mut connection, move |_, mut respond| {
+            let response = response.take().unwrap();
+            let ctx = Arc::clone(&server_ctx);
+            async move {
+                forward_mitm_h2_origin_response(&ctx, url, "GET", response, &mut respond, None)
+                    .await
+                    .unwrap();
+            }
+        })
+        .await
+        .unwrap();
+    });
+    let (mut sender, connection) = h2::client::handshake(client_io).await.unwrap();
+    let driver = AbortOnDrop(tokio::spawn(async move {
+        let _ = connection.await;
+    }));
+    let (response, _) = sender
+        .send_request(http::Request::get(url).body(()).unwrap(), true)
+        .unwrap();
+    let response = tokio::time::timeout(std::time::Duration::from_secs(5), response)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(response.headers().get("content-encoding").is_none());
+    assert_eq!(response.headers()["content-length"], "5");
+    let mut body = response.into_body();
+    let mut received = Vec::new();
+    while let Some(chunk) = body.data().await {
+        let chunk = chunk.unwrap();
+        received.extend_from_slice(&chunk);
+        body.flow_control().release_capacity(chunk.len()).unwrap();
+    }
+    assert_eq!(received, b"final");
+    drop(sender);
+    drop(driver);
+    server.await.unwrap();
+    origin.await.unwrap();
+}
+
+#[cfg(feature = "scripting")]
+#[tokio::test]
+async fn response_script_receives_decoded_chunked_gzip_body() {
+    let (_fixture, ctx) = response_rewrite_context(true).await;
+    let gzip = gzip_body(b"original");
+    let head = "HTTP/1.1 200 Mock\r\nX-Step: original\r\nContent-Encoding: gzip\r\nTransfer-Encoding: chunked\r\n\r\n";
+    let (output, _) = forward_rewritten_h1(&ctx, head, &chunked(&[&gzip])).await;
+    let (head, body) = split_head(&output);
+    assert!(
+        !head.to_ascii_lowercase().contains("content-encoding"),
+        "{head}"
+    );
+    assert_eq!(body, b"final-script");
+}

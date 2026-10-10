@@ -1105,11 +1105,23 @@ where
                 apply_response_script(ctx, request_url.unwrap_or(""), &mut response, Vec::new())
                     .await?;
         }
-        if let Some(rewritten) =
-            take_rewritten_response_body(ctx, request_url.unwrap_or(""), remote, &mut response)
-                .await?
+        let (buffered, mut chunked_prefix) = match take_rewritten_response_body(
+            ctx,
+            request_url.unwrap_or(""),
+            remote,
+            &mut response,
+        )
+        .await?
         {
-            let rewritten = if response_script_needs_body {
+            Some(BufferedResponseBody::Inspectable(body)) => (Some((body, true)), None),
+            Some(BufferedResponseBody::Passthrough(body)) => (Some((body, false)), None),
+            Some(BufferedResponseBody::Overflow { prefix, next_chunk }) => {
+                (None, Some((prefix, next_chunk)))
+            }
+            None => (None, None),
+        };
+        if let Some((rewritten, inspectable)) = buffered {
+            let rewritten = if inspectable && response_script_needs_body {
                 apply_response_script(ctx, request_url.unwrap_or(""), &mut response, rewritten)
                     .await?
             } else {
@@ -1189,9 +1201,19 @@ where
                     }
                 }
             }
-            ResponseBodyKind::Chunked => {
-                forward_chunked_body_captured(remote, client, captured.as_mut()).await?
-            }
+            ResponseBodyKind::Chunked => match chunked_prefix.take() {
+                Some((prefix, next_chunk)) => {
+                    resume_chunked_body_captured(
+                        remote,
+                        client,
+                        &prefix,
+                        next_chunk,
+                        captured.as_mut(),
+                    )
+                    .await?
+                }
+                None => forward_chunked_body_captured(remote, client, captured.as_mut()).await?,
+            },
             ResponseBodyKind::UntilEof => {
                 if let Some(captured) = captured.as_mut() {
                     forward_until_eof_captured(remote, client, captured).await?;
@@ -1646,80 +1668,180 @@ where
     S: AsyncRead + Unpin,
     W: AsyncWrite + Unpin,
 {
-    const MAX_CHUNK_LINE: usize = 8 * 1024;
-    const MAX_TRAILER_BYTES: usize = 64 * 1024;
-    const MAX_TRAILER_FIELDS: usize = 256;
-
     loop {
-        let line = client.read_crlf_line(MAX_CHUNK_LINE).await?;
-        let line_text = std::str::from_utf8(&line).context("chunk line is not UTF-8")?;
-        let size_text = line_text
-            .split_once(';')
-            .map_or(line_text, |(size, _)| size);
-        let size_text = size_text.trim();
-        if size_text.is_empty() || !size_text.bytes().all(|byte| byte.is_ascii_hexdigit()) {
-            bail!("invalid chunk size");
-        }
-        let size = u64::from_str_radix(size_text, 16).context("chunk size out of range")?;
+        let size = read_chunk_size(client).await?;
         remote.write_all(format!("{size:x}\r\n").as_bytes()).await?;
-
         if size == 0 {
-            let mut trailer_bytes = 0usize;
-            let mut trailer_fields = 0usize;
-            loop {
-                let trailer = client.read_crlf_line(MAX_CHUNK_LINE).await?;
-                trailer_bytes = trailer_bytes.saturating_add(trailer.len() + 2);
-                if trailer_bytes > MAX_TRAILER_BYTES {
-                    bail!("HTTP chunk trailers too large");
-                }
-                if trailer.is_empty() {
-                    remote.write_all(b"\r\n").await?;
-                    return Ok(());
-                }
-                trailer_fields += 1;
-                if trailer_fields > MAX_TRAILER_FIELDS {
-                    bail!("too many HTTP chunk trailers");
-                }
-                let trailer_text =
-                    std::str::from_utf8(&trailer).context("chunk trailer is not UTF-8")?;
-                let field = parse_header_field(trailer_text)?;
-                if matches!(
-                    field.name.to_ascii_lowercase().as_str(),
-                    "content-length"
-                        | "transfer-encoding"
-                        | "host"
-                        | "connection"
-                        | "proxy-connection"
-                ) {
-                    bail!("prohibited chunk trailer `{}`", field.name);
-                }
+            for trailer in read_chunk_trailers(client).await? {
                 remote.write_all(&trailer).await?;
                 remote.write_all(b"\r\n").await?;
             }
+            remote.write_all(b"\r\n").await?;
+            return Ok(());
         }
-
-        let mut remaining = size;
-        let mut buffer = [0_u8; 16 * 1024];
-        while remaining > 0 {
-            let wanted =
-                usize::try_from(remaining.min(buffer.len() as u64)).unwrap_or(buffer.len());
-            let read = client.read(&mut buffer[..wanted]).await?;
-            if read == 0 {
-                bail!("client closed before chunk completed");
-            }
-            remote.write_all(&buffer[..read]).await?;
-            if let Some(capture) = capture.as_deref_mut() {
-                capture.observe(&buffer[..read]).await;
-            }
-            remaining = remaining.saturating_sub(read as u64);
-        }
-        let mut terminator = [0u8; 2];
-        client.read_exact(&mut terminator).await?;
-        if terminator != *b"\r\n" {
-            bail!("invalid chunk terminator");
-        }
+        forward_chunk_data(client, remote, size, capture.as_deref_mut()).await?;
         remote.write_all(b"\r\n").await?;
     }
+}
+
+const MAX_CHUNK_LINE: usize = 8 * 1024;
+
+async fn read_chunk_size<S>(client: &mut BufferedStream<S>) -> Result<u64>
+where
+    S: AsyncRead + Unpin,
+{
+    let line = client.read_crlf_line(MAX_CHUNK_LINE).await?;
+    let line_text = std::str::from_utf8(&line).context("chunk line is not UTF-8")?;
+    let size_text = line_text
+        .split_once(';')
+        .map_or(line_text, |(size, _)| size);
+    let size_text = size_text.trim();
+    if size_text.is_empty() || !size_text.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+        bail!("invalid chunk size");
+    }
+    u64::from_str_radix(size_text, 16).context("chunk size out of range")
+}
+
+/// Reads the validated trailer lines after the last chunk, without their CRLF.
+async fn read_chunk_trailers<S>(client: &mut BufferedStream<S>) -> Result<Vec<Vec<u8>>>
+where
+    S: AsyncRead + Unpin,
+{
+    const MAX_TRAILER_BYTES: usize = 64 * 1024;
+    const MAX_TRAILER_FIELDS: usize = 256;
+
+    let mut trailers = Vec::new();
+    let mut trailer_bytes = 0usize;
+    loop {
+        let trailer = client.read_crlf_line(MAX_CHUNK_LINE).await?;
+        trailer_bytes = trailer_bytes.saturating_add(trailer.len() + 2);
+        if trailer_bytes > MAX_TRAILER_BYTES {
+            bail!("HTTP chunk trailers too large");
+        }
+        if trailer.is_empty() {
+            return Ok(trailers);
+        }
+        if trailers.len() >= MAX_TRAILER_FIELDS {
+            bail!("too many HTTP chunk trailers");
+        }
+        let trailer_text = std::str::from_utf8(&trailer).context("chunk trailer is not UTF-8")?;
+        let field = parse_header_field(trailer_text)?;
+        if matches!(
+            field.name.to_ascii_lowercase().as_str(),
+            "content-length" | "transfer-encoding" | "host" | "connection" | "proxy-connection"
+        ) {
+            bail!("prohibited chunk trailer `{}`", field.name);
+        }
+        trailers.push(trailer);
+    }
+}
+
+/// Copies one chunk's data and consumes its CRLF terminator; the caller writes
+/// the downstream terminator.
+async fn forward_chunk_data<S, W>(
+    client: &mut BufferedStream<S>,
+    remote: &mut W,
+    size: u64,
+    mut capture: Option<&mut crate::runtime::http_capture::HttpCaptureBodyWriter>,
+) -> Result<()>
+where
+    S: AsyncRead + Unpin,
+    W: AsyncWrite + Unpin,
+{
+    let mut remaining = size;
+    let mut buffer = [0_u8; 16 * 1024];
+    while remaining > 0 {
+        let wanted = usize::try_from(remaining.min(buffer.len() as u64)).unwrap_or(buffer.len());
+        let read = client.read(&mut buffer[..wanted]).await?;
+        if read == 0 {
+            bail!("client closed before chunk completed");
+        }
+        remote.write_all(&buffer[..read]).await?;
+        if let Some(capture) = capture.as_deref_mut() {
+            capture.observe(&buffer[..read]).await;
+        }
+        remaining = remaining.saturating_sub(read as u64);
+    }
+    read_chunk_terminator(client).await
+}
+
+async fn read_chunk_terminator<S>(client: &mut BufferedStream<S>) -> Result<()>
+where
+    S: AsyncRead + Unpin,
+{
+    let mut terminator = [0u8; 2];
+    client.read_exact(&mut terminator).await?;
+    if terminator != *b"\r\n" {
+        bail!("invalid chunk terminator");
+    }
+    Ok(())
+}
+
+enum ChunkedBody {
+    Complete(Vec<u8>),
+    /// The data read so far, and the size of the next chunk whose data is still unread.
+    Overflow {
+        prefix: Vec<u8>,
+        next_chunk: u64,
+    },
+}
+
+/// Reads a chunked body into memory, dropping trailers, unless it exceeds `limit`.
+async fn read_chunked_body_limited<S>(
+    client: &mut BufferedStream<S>,
+    limit: usize,
+) -> Result<ChunkedBody>
+where
+    S: AsyncRead + Unpin,
+{
+    let mut body = Vec::new();
+    loop {
+        let size = read_chunk_size(client).await?;
+        if size == 0 {
+            read_chunk_trailers(client).await?;
+            return Ok(ChunkedBody::Complete(body));
+        }
+        if (body.len() as u64).saturating_add(size) > limit as u64 {
+            return Ok(ChunkedBody::Overflow {
+                prefix: body,
+                next_chunk: size,
+            });
+        }
+        let start = body.len();
+        body.resize(start + size as usize, 0);
+        client.read_exact(&mut body[start..]).await?;
+        read_chunk_terminator(client).await?;
+    }
+}
+
+/// Forwards a chunked body whose first `prefix` bytes were already buffered.
+async fn resume_chunked_body_captured<S, W>(
+    client: &mut BufferedStream<S>,
+    remote: &mut W,
+    prefix: &[u8],
+    next_chunk: u64,
+    mut capture: Option<&mut crate::runtime::http_capture::HttpCaptureBodyWriter>,
+) -> Result<()>
+where
+    S: AsyncRead + Unpin,
+    W: AsyncWrite + Unpin,
+{
+    if !prefix.is_empty() {
+        remote
+            .write_all(format!("{:x}\r\n", prefix.len()).as_bytes())
+            .await?;
+        remote.write_all(prefix).await?;
+        remote.write_all(b"\r\n").await?;
+        if let Some(capture) = capture.as_deref_mut() {
+            capture.observe(prefix).await;
+        }
+    }
+    remote
+        .write_all(format!("{next_chunk:x}\r\n").as_bytes())
+        .await?;
+    forward_chunk_data(client, remote, next_chunk, capture.as_deref_mut()).await?;
+    remote.write_all(b"\r\n").await?;
+    forward_chunked_body_captured(client, remote, capture).await
 }
 
 async fn write_empty_response<S>(client: &mut S, status: u16, reason: &str) -> Result<()>
@@ -2840,12 +2962,21 @@ async fn record_captured_request_body(
     }
 }
 
+enum BufferedResponseBody {
+    /// Decoded body after Body Rewrite; a `requires-body` script may replace it.
+    Inspectable(Vec<u8>),
+    /// Complete body whose content coding could not be removed; sent unchanged.
+    Passthrough(Vec<u8>),
+    /// Chunked body that exceeded the limit; the rest is streamed unchanged.
+    Overflow { prefix: Vec<u8>, next_chunk: u64 },
+}
+
 async fn take_rewritten_response_body<R>(
     ctx: Option<&InboundCtx>,
     url: &str,
     remote: &mut BufferedStream<R>,
     response: &mut ParsedResponseHead,
-) -> Result<Option<Vec<u8>>>
+) -> Result<Option<BufferedResponseBody>>
 where
     R: AsyncRead + Unpin,
 {
@@ -2861,30 +2992,43 @@ where
     if !script_wants && !rewrite_wants {
         return Ok(None);
     }
-    if has_non_identity_content_encoding(&response.fields) {
-        return Ok(None);
-    }
-    let length = match response.body {
-        ResponseBodyKind::None => 0,
-        ResponseBodyKind::ContentLength(length) => length,
-        _ => return Ok(None),
+    let limit = match script.as_ref().filter(|script| script.requires_body) {
+        Some(script) => script.max_size,
+        None => MAX_REWRITE_BODY,
     };
-    if let Some(script) = script.as_ref().filter(|script| script.requires_body)
-        && length as usize > script.max_size
-    {
-        return Ok(None);
-    }
-    if rewrite_wants && !script_wants && length as usize > MAX_REWRITE_BODY {
-        return Ok(None);
-    }
-    let mut body = match response.body {
+    let raw = match response.body {
         ResponseBodyKind::None => Vec::new(),
         ResponseBodyKind::ContentLength(length) => {
+            if length > limit as u64 {
+                return Ok(None);
+            }
             let mut body = vec![0u8; usize::try_from(length).context("response body too large")?];
             remote.read_exact(&mut body).await?;
             body
         }
-        _ => return Ok(None),
+        ResponseBodyKind::Chunked => match read_chunked_body_limited(remote, limit).await? {
+            ChunkedBody::Complete(body) => body,
+            ChunkedBody::Overflow { prefix, next_chunk } => {
+                return Ok(Some(BufferedResponseBody::Overflow { prefix, next_chunk }));
+            }
+        },
+        ResponseBodyKind::UntilEof => return Ok(None),
+    };
+    let mut body = if has_non_identity_content_encoding(&response.fields) {
+        match decode_content_codings(&response.fields, &raw, limit) {
+            Some(decoded) => {
+                response
+                    .fields
+                    .retain(|field| !field.name.eq_ignore_ascii_case("content-encoding"));
+                decoded
+            }
+            None => {
+                response.set_content_length(raw.len() as u64);
+                return Ok(Some(BufferedResponseBody::Passthrough(raw)));
+            }
+        }
+    } else {
+        raw
     };
     if rewrite_wants && body.len() <= MAX_REWRITE_BODY {
         ctx.http_inspect
@@ -2892,7 +3036,17 @@ where
             .apply(BodyDirection::Response, url, &mut body);
     }
     response.set_content_length(body.len() as u64);
-    Ok(Some(body))
+    Ok(Some(BufferedResponseBody::Inspectable(body)))
+}
+
+fn decode_content_codings(fields: &[HeaderField], body: &[u8], limit: usize) -> Option<Vec<u8>> {
+    let codings = fields
+        .iter()
+        .filter(|field| field.name.eq_ignore_ascii_case("content-encoding"))
+        .map(|field| field.value.as_str())
+        .collect::<Vec<_>>()
+        .join(",");
+    crate::runtime::http_inspect::content_coding::decode(&codings, body, limit)
 }
 
 impl ParsedResponseHead {
@@ -3521,7 +3675,6 @@ async fn forward_mitm_h2_origin_response(
     let content_length = header_content_length(&parts.headers);
     let response_script = matching_http_script(ctx, ScriptKind::HttpResponse, request_url);
     let script_wants = has_body
-        && !encoded
         && response_script
             .as_ref()
             .is_some_and(|script| script.requires_body)
@@ -3531,7 +3684,6 @@ async fn forward_mitm_h2_origin_response(
                 .is_some_and(|script| length <= script.max_size as u64)
         });
     let rewrite_wants = has_body
-        && !encoded
         && ctx
             .http_inspect
             .body
@@ -3581,12 +3733,23 @@ async fn forward_mitm_h2_origin_response(
     if let Some(limit) = buffer_limit {
         match collect_hyper_body_limited(&mut origin_body, limit).await? {
             LimitedBody::Complete(mut body) => {
-                if rewrite_wants {
+                let inspectable = !encoded
+                    || match decode_content_codings(&response.fields, &body, limit) {
+                        Some(decoded) => {
+                            response.fields.retain(|field| {
+                                !field.name.eq_ignore_ascii_case("content-encoding")
+                            });
+                            body = decoded;
+                            true
+                        }
+                        None => false,
+                    };
+                if inspectable && rewrite_wants {
                     ctx.http_inspect
                         .body
                         .apply(BodyDirection::Response, request_url, &mut body);
                 }
-                if script_wants {
+                if inspectable && script_wants {
                     body =
                         apply_response_script(Some(ctx), request_url, &mut response, body).await?;
                 } else {

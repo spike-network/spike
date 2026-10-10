@@ -4089,6 +4089,8 @@ dependencies = [
  "base64 0.22.1",
  "blake3",
  "boringtun",
+ "brotli",
+ "brotli-decompressor",
  "bytes",
  "cap-std",
  "chrono",
