@@ -1135,6 +1135,23 @@ pub(crate) mod tests {
         }
     }
 
+    /// Discards an inspected preparation once such a briefly shared lock is
+    /// free; a lasting failure is still reported.
+    pub(crate) fn discarded(fixture: &Fixture, id: &str) -> bool {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        loop {
+            let result = recovery::discard_unpublished(
+                &fixture.active.state_dir,
+                id,
+                &tokio_util::sync::CancellationToken::new(),
+            );
+            if result.is_ok() || std::time::Instant::now() >= deadline {
+                return result.unwrap();
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+    }
+
     #[tokio::test]
     async fn current_activation_decision_is_durable_but_keeps_candidate_admission_closed() {
         use recovery::EditorTailscaleJournalState;

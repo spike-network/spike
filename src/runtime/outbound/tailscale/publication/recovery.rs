@@ -10,7 +10,7 @@ use anyhow::{Result, anyhow, ensure};
 use cap_std::fs::{MetadataExt, OpenOptionsExt};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
-use std::io::Read;
+use std::io::{Read, Seek};
 use std::os::fd::AsRawFd;
 use std::os::unix::fs::OpenOptionsExt as _;
 use std::path::Path;
@@ -1064,31 +1064,58 @@ fn checkpoint_artifacts(
     Ok(())
 }
 
+/// Classifies a journal and whether its preparation can be discarded under
+/// one lock. A child spawned in between would share a reopened descriptor
+/// until it execs and make a discardable preparation look otherwise.
 fn inspect(
     anchors: &[Anchor],
     id: &str,
+    budget: &mut Budget<'_>,
+) -> Result<(EditorTailscaleJournalState, bool)> {
+    use EditorTailscaleJournalState::*;
+    let journal = &anchors[2];
+    let name = format!("{id}.json");
+    let Ok(mut file) = private_file(journal, &name, MAX_JOURNAL_BYTES as u64) else {
+        return Ok((InvalidJournal, false));
+    };
+    if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
+        let error = std::io::Error::last_os_error();
+        return Ok((
+            if error.kind() == std::io::ErrorKind::WouldBlock {
+                InUse
+            } else {
+                InvalidJournal
+            },
+            false,
+        ));
+    }
+    let state = classify(anchors, id, &mut file, budget)?;
+    if state != OriginalSources {
+        return Ok((state, false));
+    }
+    file.rewind()?;
+    match discard_unpublished_in(anchors, id, budget, false, Some(file)) {
+        Ok(value) => Ok((state, value)),
+        Err(error) if budget.cancel.is_cancelled() || budget.remaining == 0 => Err(error),
+        Err(_) => Ok((state, false)),
+    }
+}
+
+fn classify(
+    anchors: &[Anchor],
+    id: &str,
+    file: &mut cap_std::fs::File,
     budget: &mut Budget<'_>,
 ) -> Result<EditorTailscaleJournalState> {
     use EditorTailscaleJournalState::*;
     let journal = &anchors[2];
     let name = format!("{id}.json");
-    let Ok(mut file) = private_file(journal, &name, MAX_JOURNAL_BYTES as u64) else {
-        return Ok(InvalidJournal);
-    };
-    if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
-        let error = std::io::Error::last_os_error();
-        return Ok(if error.kind() == std::io::ErrorKind::WouldBlock {
-            InUse
-        } else {
-            InvalidJournal
-        });
-    }
     // The creator populates its journal under this lock, so an empty one it no
     // longer holds was abandoned before recording any preparation.
     if file.metadata().is_ok_and(|metadata| metadata.len() == 0) {
         return Ok(OriginalSources);
     }
-    let (fingerprint, bytes) = match read(&mut file, MAX_JOURNAL_BYTES as u64, budget, true) {
+    let (fingerprint, bytes) = match read(file, MAX_JOURNAL_BYTES as u64, budget, true) {
         Ok(value) => value,
         Err(error) if budget.cancel.is_cancelled() || budget.remaining == 0 => return Err(error),
         Err(_) => return Ok(InvalidJournal),
@@ -1298,7 +1325,7 @@ pub(crate) fn discard_unpublished(
         remaining: 256 * 1024 * 1024,
         cancel,
     };
-    discard_unpublished_in(&anchors, id, &mut budget, true)
+    discard_unpublished_in(&anchors, id, &mut budget, true, None)
 }
 
 fn staging_references(decoded: &DecodedJournal) -> Vec<(&Path, [u64; 2])> {
@@ -1322,6 +1349,7 @@ fn discard_unpublished_in(
     id: &str,
     budget: &mut Budget<'_>,
     execute: bool,
+    locked: Option<cap_std::fs::File>,
 ) -> Result<bool> {
     let journal = &anchors[2];
     let name = format!("{id}.json");
@@ -1332,11 +1360,17 @@ fn discard_unpublished_in(
     {
         return Ok(false);
     }
-    let mut file = private_file(journal, &name, MAX_JOURNAL_BYTES as u64)?;
-    ensure!(
-        unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } == 0,
-        "Publication journal is in use"
-    );
+    let mut file = match locked {
+        Some(file) => file,
+        None => {
+            let file = private_file(journal, &name, MAX_JOURNAL_BYTES as u64)?;
+            ensure!(
+                unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } == 0,
+                "Publication journal is in use"
+            );
+            file
+        }
+    };
     let (observed, mut bytes) = read(&mut file, MAX_JOURNAL_BYTES as u64, budget, true)?;
     if bytes.is_empty() {
         // Abandoned before population: no source, staging file or identity
@@ -1562,18 +1596,7 @@ pub(crate) fn inspect_all(
         .into_iter()
         .map(|id| {
             budget.consume(0)?;
-            let state = inspect(&anchors, &id, &mut budget)?;
-            let can_discard_unpublished = if state == EditorTailscaleJournalState::OriginalSources {
-                match discard_unpublished_in(&anchors, &id, &mut budget, false) {
-                    Ok(value) => value,
-                    Err(error) if budget.cancel.is_cancelled() || budget.remaining == 0 => {
-                        return Err(error);
-                    }
-                    Err(_) => false,
-                }
-            } else {
-                false
-            };
+            let (state, can_discard_unpublished) = inspect(&anchors, &id, &mut budget)?;
             Ok(EditorTailscaleJournalInspection {
                 id,
                 state,
@@ -1592,7 +1615,7 @@ pub(crate) fn inspect_all(
 mod tests {
     use super::super::{
         PreparedPublication,
-        tests::{prepared_fixture, released},
+        tests::{discarded, prepared_fixture, released},
     };
     use super::*;
     use crate::runtime::editor_storage::tests::Fixture;
@@ -1988,10 +2011,7 @@ mod tests {
                     assert!(!input.path.exists());
                     assert!(!input.target.exists());
                 }
-                assert!(
-                    !discard_unpublished(&fixture.active.state_dir, &id, &CancellationToken::new())
-                        .unwrap()
-                );
+                assert!(!discarded(&fixture, &id));
             } else {
                 assert!(result.is_err());
                 assert_eq!(std::fs::read(&journal_path).unwrap(), before_journal);
@@ -2708,15 +2728,7 @@ mod tests {
                 states.insert(format!("{:?}", inspection.state));
             }
             if inspection.can_discard_unpublished {
-                assert!(
-                    discard_unpublished(
-                        &fixture.active.state_dir,
-                        &inspection.id,
-                        &CancellationToken::new()
-                    )
-                    .unwrap(),
-                    "{delay:?}"
-                );
+                assert!(discarded(&fixture, &inspection.id), "{delay:?}");
                 assert_eq!(
                     std::fs::read_to_string(fixture.parent.join("Owner.conf")).unwrap(),
                     original,
@@ -2914,14 +2926,8 @@ mod tests {
             assert_eq!(snapshot(), before);
             let id = inspection.id;
             if phase == "prepared" {
-                assert!(
-                    discard_unpublished(&fixture.active.state_dir, &id, &CancellationToken::new())
-                        .unwrap()
-                );
-                assert!(
-                    !discard_unpublished(&fixture.active.state_dir, &id, &CancellationToken::new())
-                        .unwrap()
-                );
+                assert!(discarded(&fixture, &id));
+                assert!(!discarded(&fixture, &id));
                 assert_eq!(std::fs::read(&paths[0]).unwrap(), before[0].2);
                 assert_eq!(std::fs::read_dir(&transactions).unwrap().count(), 0);
                 assert_eq!(std::fs::read_dir(&pending).unwrap().count(), 0);
@@ -2987,10 +2993,7 @@ mod tests {
                     .can_discard_unpublished
             );
             assert_eq!(std::fs::read(&path).unwrap(), bytes);
-            assert!(
-                discard_unpublished(&fixture.active.state_dir, &id, &CancellationToken::new())
-                    .unwrap()
-            );
+            assert!(discarded(&fixture, &id));
             assert!(!path.exists());
             assert_eq!(std::fs::read_to_string(owner).unwrap(), original);
             drop(staged);
@@ -3024,9 +3027,7 @@ mod tests {
         let id = journal.id().unwrap().to_owned();
         drop(journal);
         assert!(released(&fixture)[0].can_discard_unpublished);
-        assert!(
-            discard_unpublished(&fixture.active.state_dir, &id, &CancellationToken::new()).unwrap()
-        );
+        assert!(discarded(&fixture, &id));
         for input in candidates.iter().chain(&restores) {
             assert!(!input.path.exists());
         }
@@ -3086,10 +3087,7 @@ mod tests {
         );
         drop(held);
         for id in [&empty, &id] {
-            assert!(
-                discard_unpublished(&fixture.active.state_dir, id, &CancellationToken::new())
-                    .unwrap()
-            );
+            assert!(discarded(&fixture, id));
         }
         assert!(released(&fixture).is_empty());
         assert_eq!(std::fs::read_to_string(owner).unwrap(), original);
