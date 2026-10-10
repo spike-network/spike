@@ -334,8 +334,8 @@ without treating an externally modified artifact as the original.
 
 Filesystem staging and owner rejection regressions pass in isolated fixtures.
 The complete authorized-task staging/retirement regression requires loopback
-TCP binding for its mock daemon policy bridge; the current restricted environment
-denies that binding with `EPERM`, so that integration is not verified here.
+TCP binding for its mock daemon policy bridge. A restricted sandbox denies that
+binding with `EPERM`; on an unrestricted macOS host both staging regressions pass.
 
 Typed failure categories, durable identity publication/recovery, and the native
 login UI are still pending. There is no new public Control API or automatic
@@ -1661,10 +1661,10 @@ An isolated WireGuard configuration regression covers copied conditional sources
 and nested module fields, with and without a Keystore draft. It compiles a private
 target, preserves original fields and active revision, rejects occupied virtual
 destinations and changed key sources, and retires the session without creating
-copy files. This does not prove tunnel RTT or valid PKCS#12 material. Of four
-existing draft-configuration regressions, two pass; script and policy-list cases
-cannot enter their resource checks because loopback listener creation returns
-`EPERM` in the current environment. Their assertions remain unchanged.
+copy files. This does not prove tunnel RTT or valid PKCS#12 material. All four
+existing draft-configuration regressions pass on an unrestricted macOS host; in a
+restricted sandbox the script and policy-list cases stop at loopback listener
+creation with `EPERM`. Their assertions remain unchanged.
 
 ## Current Copy Activation Regression
 
@@ -1683,9 +1683,9 @@ decision. It checks that the old snapshot remains active before activation,
 the original task retains admission until completion, and the owned worker
 finishes activation and cleanup even when its caller cannot receive success.
 
-Both regressions compile, but their explicit loopback precheck fails with `EPERM`
-in the current sandbox. No authorization, publication or activation assertion
-was executed there. The two synthetic copy-file/session tests and the isolated
-graph-configuration test pass; those do not replace this missing full-task run.
+Both regressions pass on an unrestricted macOS host. In a restricted sandbox
+their explicit loopback precheck fails with `EPERM` before any authorization,
+publication or activation assertion runs. They use a mock daemon, so they are
+not real-account or native-save evidence.
 Native UI, real-account authorization, executed cancellation during a graph commit,
 cache-generation handoff and crash recovery acceptance remain separate gates.

@@ -24,7 +24,7 @@ SSH 编辑器显示既有 180 秒空闲超时默认值，运行时对照测试�
 
 ## 成熟度定义
 
-Tailscale 当前独立副本保存的完整 mock-daemon 回归已补充并编译：覆盖新来源、授权身份、文件发布、登记、生产候选、实际快照切换及第八条完成记录；另有持久决定后取消 / 丢失调用方的任务所有权、准入保留和最终清理回归。当前 sandbox 的 loopback bind 预检返回 EPERM，两项完整任务测试均未执行保存断言，不作为登录 / 保存成功或协议成熟度证据；3 项离线图文件 / 来源回归通过不能替代此验收。详见 [身份登记](tailscale-registration.md#current-copy-activation-regression)。
+Tailscale 当前独立副本保存的完整 mock-daemon 回归已补充并编译：覆盖新来源、授权身份、文件发布、登记、生产候选、实际快照切换及第八条完成记录；另有持久决定后取消 / 丢失调用方的任务所有权、准入保留和最终清理回归。两项完整任务测试在不受限的 macOS 主机上通过；受限 sandbox 中 loopback bind 预检返回 EPERM，不执行保存断言。二者使用 mock daemon，不作为真实账号登录 / 原生保存证据。详见 [身份登记](tailscale-registration.md#current-copy-activation-regression)。
 
 编辑器私钥算法补充（2026-10-07）：同一个显式 opt-in 本机 OpenSSH `10.3p1` 用例已逐一通过加密 Ed25519、ECDSA P-256 / P-384 / P-521、RSA 草稿私钥。每种算法均完整走草稿来源绑定、Keystore 替换、服务器 pin、认证和两轮 HEAD，并验证旧端口未使用、原文件和活动 snapshot / 组状态不变、目标连接及私有目录退役。服务端 host key 仍为 Ed25519，该矩阵只扩展客户端私钥成功链，不证明其他 host-key 算法、逐算法失败 / 恢复 / soak、digest-pinned Linux reference 或原生 GUI 已验收，不提升成熟度或放宽既有配置约束。
 
