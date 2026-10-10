@@ -861,23 +861,34 @@ mod tests {
             bundled: &crate::runtime::BundledGeodata,
             enabled: bool,
         ) -> ControlPlane {
+            let effective = crate::runtime::EffectiveConfigOptions {
+                disable_default_mixed_listener: !enabled,
+                ..Default::default()
+            };
+            self.plane_with_effective(bundled, effective).await
+        }
+
+        /// The active listeners stay on loopback; `effective` sets the
+        /// overrides applied to saved and reloaded profiles.
+        async fn plane_with_effective(
+            &self,
+            bundled: &crate::runtime::BundledGeodata,
+            effective: crate::runtime::EffectiveConfigOptions,
+        ) -> ControlPlane {
             let snapshot = self.snapshot_with_bundled(7, bundled).await;
             let stores =
                 RuntimeStores::open_for_reload(&self.active, &self.directories.state_dir).await;
             let plan = crate::runtime::listen::ListenPlan::from_profile_and_startup(
                 &snapshot.profile,
                 &crate::runtime::listen::ListenerOverrides {
-                    disable_default_mixed_listener: !enabled,
+                    disable_default_mixed_listener: effective.disable_default_mixed_listener,
                     ..Default::default()
                 },
             );
             let reload = super::super::ReloadRuntimeConfig::new(
                 &plan,
                 &snapshot.profile,
-                crate::runtime::EffectiveConfigOptions {
-                    disable_default_mixed_listener: !enabled,
-                    ..Default::default()
-                },
+                effective,
                 false,
                 None,
             )
@@ -2745,6 +2756,12 @@ mod tests {
     }
 
     #[cfg(unix)]
+    #[tokio::test]
+    async fn current_profile_save_reports_unsafe_target_listeners() {
+        exercise_current_profile_save("unsafe-listener").await;
+    }
+
+    #[cfg(unix)]
     async fn exercise_current_profile_save(interrupted: &str) {
         use crate::runtime::outbound::tailscale::publication::tests::stage_contents;
         use EditorTailscaleAuthorizationTaskStatus as Status;
@@ -2784,7 +2801,18 @@ mod tests {
                 initial_source.clone()
             };
             std::fs::write(&fixture.active, &initial_source).unwrap();
-            let mut plane = fixture.plane().await;
+            let mut plane = if interrupted == "unsafe-listener" {
+                // Saved profiles inherit a public listener without a LAN guard.
+                let effective = crate::runtime::EffectiveConfigOptions {
+                    listen: Some("0.0.0.0".into()),
+                    ..Default::default()
+                };
+                fixture
+                    .plane_with_effective(&Default::default(), effective)
+                    .await
+            } else {
+                fixture.plane().await
+            };
             plane.editor_authorizations =
                 authorization_tasks::EditorTailscaleAuthorizationTasks::new(
                     1,
@@ -2885,10 +2913,42 @@ mod tests {
                 .prepare_runtime_commit(Arc::clone(&plane), &owner, &task.id, ids)
                 .await
                 .unwrap();
-            tasks
+            let production = tasks
                 .prepare_production_runtime(Arc::clone(&plane), &owner, &task.id, ids, &intent)
-                .await
-                .unwrap();
+                .await;
+            if interrupted == "unsafe-listener" {
+                let error = production.err().unwrap();
+                assert_eq!(
+                    error.to_string(),
+                    "Profile proxy listeners are reachable from other devices without access control"
+                );
+                assert!(
+                    error
+                        .downcast_ref::<EditorTailscaleSaveRejection>()
+                        .is_some()
+                );
+                assert!(Arc::ptr_eq(&plane.state.load_full(), &original));
+                tasks.cancel(&owner, &task.id).unwrap();
+                wait_authorization_task(tasks, &owner, &task.id, Status::CleanupRequired).await;
+                for file in &restores {
+                    std::fs::rename(&file.path, &file.target).unwrap();
+                }
+                assert_eq!(
+                    tasks.retry_cleanup(&owner, &task.id).await.unwrap().status,
+                    Status::Failed
+                );
+                assert_eq!(
+                    std::fs::read_to_string(&fixture.edited).unwrap(),
+                    production_source
+                );
+                assert!(Arc::ptr_eq(&plane.state.load_full(), &original));
+                tasks
+                    .shutdown(std::time::Duration::from_secs(2))
+                    .await
+                    .unwrap();
+                return;
+            }
+            production.unwrap();
             tasks
                 .exchange_registration_selection(Arc::clone(&plane), &owner, &task.id, ids, &intent)
                 .await
