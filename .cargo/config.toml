@@ -17,3 +17,8 @@ rustflags = ["-C", "target-feature=+aes", "--cfg", "aes_armv8"]
 
 [target.aarch64-unknown-linux-musl]
 rustflags = ["-C", "target-feature=+aes", "--cfg", "aes_armv8"]
+
+# Debug builds poll nested group-probe futures on the libtest thread; the
+# default 2 MiB stack overflows there, while release builds stay well within it.
+[env]
+RUST_MIN_STACK = "8388608"
