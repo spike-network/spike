@@ -1083,6 +1083,11 @@ fn inspect(
             InvalidJournal
         });
     }
+    // The creator populates its journal under this lock, so an empty one it no
+    // longer holds was abandoned before recording any preparation.
+    if file.metadata().is_ok_and(|metadata| metadata.len() == 0) {
+        return Ok(OriginalSources);
+    }
     let (fingerprint, bytes) = match read(&mut file, MAX_JOURNAL_BYTES as u64, budget, true) {
         Ok(value) => value,
         Err(error) if budget.cancel.is_cancelled() || budget.remaining == 0 => return Err(error),
@@ -1333,6 +1338,22 @@ fn discard_unpublished_in(
         "Publication journal is in use"
     );
     let (observed, mut bytes) = read(&mut file, MAX_JOURNAL_BYTES as u64, budget, true)?;
+    if bytes.is_empty() {
+        // Abandoned before population: no source, staging file or identity
+        // was ever bound to it.
+        super::PreparedPublication::verify_snapshot(
+            anchors,
+            &name,
+            (observed.inode[0], observed.inode[1]),
+            &bytes,
+            0,
+        )?;
+        if execute {
+            journal.dir.remove_file(&name)?;
+            journal.sync()?;
+        }
+        return Ok(true);
+    }
     let decoded = decode(&bytes, id)?;
     ensure!(
         !decoded.publishing,
@@ -1381,6 +1402,9 @@ fn discard_unpublished_in(
             .ok_or_else(|| anyhow!("Unexpected publication journal entry"))?;
         let mut other = private_file(journal, &other_name, MAX_JOURNAL_BYTES as u64)?;
         let (_, other_bytes) = read(&mut other, MAX_JOURNAL_BYTES as u64, budget, true)?;
+        if other_bytes.is_empty() {
+            continue;
+        }
         let other = decode(&other_bytes, other_id)?;
         let other_references = staging_references(&other);
         ensure!(
@@ -2666,21 +2690,23 @@ mod tests {
                 states.insert("none".to_owned());
                 continue;
             };
-            assert_ne!(inspection.state, InUse, "{delay:?}");
+            assert!(
+                !matches!(inspection.state, InUse | InvalidJournal),
+                "{delay:?}"
+            );
             assert_eq!(state(&fixture), inspection.state, "{delay:?}");
-            if inspection.state == InvalidJournal {
-                // Only an exit between creating and populating the journal
-                // leaves it unreadable; every write after that is whole.
-                let journal = fixture
-                    .active
-                    .state_dir
-                    .join("tailscale/transactions-v1")
-                    .join(format!("{}.json", inspection.id));
-                assert_eq!(std::fs::metadata(journal).unwrap().len(), 0, "{delay:?}");
+            let journal = fixture
+                .active
+                .state_dir
+                .join("tailscale/transactions-v1")
+                .join(format!("{}.json", inspection.id));
+            if std::fs::metadata(journal).unwrap().len() == 0 {
+                // Exit between creating and populating the journal.
+                assert!(inspection.can_discard_unpublished, "{delay:?}");
                 states.insert("empty".to_owned());
-                continue;
+            } else {
+                states.insert(format!("{:?}", inspection.state));
             }
-            states.insert(format!("{:?}", inspection.state));
             if inspection.can_discard_unpublished {
                 assert!(
                     discard_unpublished(
@@ -3009,6 +3035,63 @@ mod tests {
                 .unwrap()
                 .is_empty()
         );
+        assert_eq!(std::fs::read_to_string(owner).unwrap(), original);
+        drop(staged);
+        drop(identity);
+        storage.cleanup().unwrap();
+    }
+
+    #[tokio::test]
+    async fn abandoned_empty_journal_is_discardable_and_references_nothing() {
+        use EditorTailscaleJournalState::{InUse, OriginalSources};
+        let fixture = Fixture::new();
+        let (mut storage, identity, staged, plan, owner, original) =
+            prepared_fixture(&fixture).await;
+        let mut journal = PreparedPublication::create(
+            &fixture.active.state_dir,
+            &staged,
+            identity.scope_digest(),
+            &"1".repeat(32),
+            &plan,
+        )
+        .unwrap();
+        journal.populate().unwrap();
+        let id = journal.id().unwrap().to_owned();
+        drop(journal);
+        let empty = "0".repeat(32);
+        let path = fixture
+            .active
+            .state_dir
+            .join("tailscale/transactions-v1")
+            .join(format!("{empty}.json"));
+        std::fs::write(&path, b"").unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        let inspections = released(&fixture);
+        assert_eq!(inspections.len(), 2);
+        for inspection in &inspections {
+            assert_eq!(inspection.state, OriginalSources, "{}", inspection.id);
+            assert!(inspection.can_discard_unpublished, "{}", inspection.id);
+        }
+        let held = std::fs::File::open(&path).unwrap();
+        assert_eq!(
+            unsafe { libc::flock(held.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) },
+            0
+        );
+        let inspections =
+            inspect_all(&fixture.active.state_dir, &CancellationToken::new()).unwrap();
+        assert!(
+            inspections
+                .iter()
+                .any(|inspection| inspection.id == empty && inspection.state == InUse)
+        );
+        drop(held);
+        for id in [&empty, &id] {
+            assert!(
+                discard_unpublished(&fixture.active.state_dir, id, &CancellationToken::new())
+                    .unwrap()
+            );
+        }
+        assert!(released(&fixture).is_empty());
         assert_eq!(std::fs::read_to_string(owner).unwrap(), original);
         drop(staged);
         drop(identity);
@@ -3376,7 +3459,12 @@ mod tests {
         assert!(journal.populate().is_err());
         assert_eq!(held(&fixture), EditorTailscaleJournalState::InUse);
         drop(journal);
-        assert_eq!(state(&fixture), EditorTailscaleJournalState::InvalidJournal);
+        // Released before its first write, the journal recorded nothing.
+        assert_eq!(
+            state(&fixture),
+            EditorTailscaleJournalState::OriginalSources
+        );
+        assert!(released(&fixture)[0].can_discard_unpublished);
         staged.discard().unwrap();
         drop(identity);
         storage.cleanup().unwrap();
