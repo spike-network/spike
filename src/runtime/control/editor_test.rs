@@ -3107,11 +3107,23 @@ mod tests {
                 use crate::runtime::outbound::tailscale::publication::recovery::{
                     EditorTailscaleJournalState, inspect_all,
                 };
-                let inspection = inspect_all(
-                    &fixture.directories.state_dir,
-                    &tokio_util::sync::CancellationToken::new(),
-                )
-                .unwrap();
+                // A child forked by a concurrent test shares the journal lock
+                // until it execs, so only a lasting lock means a leaked owner.
+                let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+                let inspection = loop {
+                    let inspection = inspect_all(
+                        &fixture.directories.state_dir,
+                        &tokio_util::sync::CancellationToken::new(),
+                    )
+                    .unwrap();
+                    if inspection.first().map(|journal| journal.state)
+                        != Some(EditorTailscaleJournalState::InUse)
+                        || std::time::Instant::now() >= deadline
+                    {
+                        break inspection;
+                    }
+                    tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+                };
                 assert_eq!(inspection.len(), 1);
                 assert_eq!(
                     inspection[0].state,
