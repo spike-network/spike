@@ -321,6 +321,7 @@ enum RuntimeRequest {
     },
     ClearHttpCapture,
     Devices,
+    Processes,
     Rules,
     RecentEvents {
         #[serde(default)]
@@ -765,6 +766,8 @@ impl SpikeRuntime {
                 RuntimeRequest::Devices => {
                     serde_json::to_value(plane.devices()).context("serialize runtime devices")
                 }
+                RuntimeRequest::Processes => serde_json::to_value(plane.processes().await)
+                    .context("serialize runtime processes"),
                 RuntimeRequest::Rules => serde_json::to_value(plane.rule_declarations())
                     .context("serialize active rules"),
                 RuntimeRequest::RecentEvents { after, limit } => {
@@ -3624,6 +3627,9 @@ mod tests {
         let rules: RuntimeRequest =
             serde_json::from_str(r#"{"command":"rules"}"#).expect("rules parses");
         assert!(matches!(rules, RuntimeRequest::Rules));
+        let processes: RuntimeRequest =
+            serde_json::from_str(r#"{"command":"processes"}"#).expect("processes parses");
+        assert!(matches!(processes, RuntimeRequest::Processes));
         let overview: RuntimeRequest = serde_json::from_str(r#"{"command":"traffic_overview"}"#)
             .expect("traffic overview parses");
         assert!(matches!(overview, RuntimeRequest::TrafficOverview));

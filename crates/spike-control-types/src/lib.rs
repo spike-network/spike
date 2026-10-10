@@ -116,6 +116,7 @@ pub const CONTROL_ROUTE_EXPLAIN_SCHEMA_VERSION: u32 = 2;
 pub const CONTROL_OUTBOUND_SCHEMA_VERSION: u32 = 1;
 pub const CONTROL_POLICIES_SCHEMA_VERSION: u32 = 1;
 pub const CONTROL_DEVICE_SCHEMA_VERSION: u32 = 1;
+pub const CONTROL_PROCESSES_SCHEMA_VERSION: u32 = 1;
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct ControlApiInfo {
@@ -1552,6 +1553,31 @@ pub struct ControlDevices {
     pub ok: bool,
     pub revision: u64,
     pub devices: Vec<ControlDevice>,
+}
+
+/// Live and recent connections aggregated by the local process that opened them.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ControlProcess {
+    /// Process name, else executable path, else `Unknown`.
+    pub name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub path: Option<String>,
+    /// Distinct PIDs seen, ascending.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub pids: Vec<u32>,
+    pub active_connections: u64,
+    pub total_connections: u64,
+    pub upload_bytes: u64,
+    pub download_bytes: u64,
+    pub last_started_unix_ms: u128,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ControlProcesses {
+    pub schema_version: u32,
+    pub ok: bool,
+    pub sequence: u64,
+    pub processes: Vec<ControlProcess>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

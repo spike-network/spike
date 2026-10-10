@@ -1067,6 +1067,13 @@ impl ControlPlane {
         connections_view(snapshot, &filter, recent_after)
     }
 
+    /// Live and recent connections visible under the memory filter, grouped by process.
+    pub async fn processes(&self) -> crate::runtime::ControlProcesses {
+        let snapshot = self.conn_log.snapshot_shared().await;
+        let filter = self.conn_log.http_capture().memory_filter().await;
+        processes_view(&snapshot, &filter)
+    }
+
     pub async fn http_capture_status(&self) -> crate::runtime::ControlHttpCaptureStatus {
         self.conn_log.http_capture().status().await
     }
@@ -4628,6 +4635,80 @@ fn connections_view(
     }
 }
 
+fn processes_view(
+    snapshot: &crate::runtime::stats::ConnectionSnapshot,
+    filter: &crate::runtime::ControlHttpCaptureFilter,
+) -> crate::runtime::ControlProcesses {
+    use crate::runtime::http_capture::connection_filter_allows;
+
+    let mut processes = BTreeMap::<String, crate::runtime::ControlProcess>::new();
+    let live = snapshot.live.iter().map(|connection| (connection, true));
+    let recent = snapshot
+        .recent
+        .iter()
+        .map(|connection| (connection.as_ref(), false));
+    for (connection, active) in live.chain(recent) {
+        if !connection_filter_allows(filter, connection) {
+            continue;
+        }
+        let metadata = connection.process.as_ref();
+        let name = metadata
+            .and_then(|process| process.name.as_deref().or(process.path.as_deref()))
+            .map(str::trim)
+            .filter(|name| !name.is_empty())
+            .unwrap_or("Unknown");
+        let entry =
+            processes
+                .entry(name.to_string())
+                .or_insert_with(|| crate::runtime::ControlProcess {
+                    name: name.to_string(),
+                    path: None,
+                    pids: Vec::new(),
+                    active_connections: 0,
+                    total_connections: 0,
+                    upload_bytes: 0,
+                    download_bytes: 0,
+                    last_started_unix_ms: 0,
+                });
+        if let Some(metadata) = metadata {
+            if entry.path.is_none() {
+                entry.path.clone_from(&metadata.path);
+            }
+            if let Some(pid) = metadata.pid
+                && let Err(index) = entry.pids.binary_search(&pid)
+            {
+                entry.pids.insert(index, pid);
+            }
+        }
+        entry.active_connections += u64::from(active);
+        entry.total_connections += 1;
+        entry.upload_bytes = entry.upload_bytes.saturating_add(connection.upload_bytes);
+        entry.download_bytes = entry
+            .download_bytes
+            .saturating_add(connection.download_bytes);
+        entry.last_started_unix_ms = entry.last_started_unix_ms.max(connection.started_unix_ms);
+    }
+    let mut processes = processes.into_values().collect::<Vec<_>>();
+    processes.sort_by(|left, right| {
+        right
+            .active_connections
+            .cmp(&left.active_connections)
+            .then_with(|| {
+                right
+                    .upload_bytes
+                    .saturating_add(right.download_bytes)
+                    .cmp(&left.upload_bytes.saturating_add(left.download_bytes))
+            })
+            .then_with(|| left.name.cmp(&right.name))
+    });
+    crate::runtime::ControlProcesses {
+        schema_version: crate::runtime::CONTROL_PROCESSES_SCHEMA_VERSION,
+        ok: true,
+        sequence: snapshot.sequence,
+        processes,
+    }
+}
+
 #[cfg(test)]
 mod connections_view_tests {
     use super::*;
@@ -4719,6 +4800,60 @@ mod connections_view_tests {
         let full = connections_view(log.snapshot_shared().await, &hide_udp, None);
         assert_eq!(ids(&full.recent), vec![tcp]);
         assert_ne!(udp, tcp);
+    }
+
+    async fn start_for(
+        log: &Arc<ConnectionLog>,
+        host: &str,
+        process: Option<(&str, u32)>,
+    ) -> crate::runtime::stats::TrackedConnection {
+        let connection = log
+            .start(
+                "127.0.0.1:1000".into(),
+                host.into(),
+                443,
+                "DIRECT".into(),
+                "tun-tcp",
+            )
+            .await;
+        let metadata = process.map(|(name, pid)| crate::runtime::ControlProcessMetadata {
+            pid: Some(pid),
+            uid: None,
+            name: Some(name.into()),
+            path: Some(format!("/mock/bin/{name}")),
+            cgroup: None,
+            container: None,
+            lookup: "matched".into(),
+        });
+        log.set_process_metadata(connection.id(), metadata).await;
+        connection
+    }
+
+    #[tokio::test]
+    async fn processes_group_live_and_recent_connections() {
+        let log = ConnectionLog::new(16);
+        let filter = ControlHttpCaptureFilter::default();
+        let first = start_for(&log, "a.test", Some(("mock-browser", 20))).await;
+        log.finish(first.id(), true, None).await;
+        let _live = start_for(&log, "b.test", Some(("mock-browser", 10))).await;
+        let _other = start_for(&log, "c.test", Some(("mock-agent", 30))).await;
+        let unknown = start_for(&log, "d.test", None).await;
+        log.finish(unknown.id(), true, None).await;
+
+        let view = processes_view(&log.snapshot_shared().await, &filter);
+        let names = view
+            .processes
+            .iter()
+            .map(|process| process.name.as_str())
+            .collect::<Vec<_>>();
+        assert_eq!(names, vec!["mock-agent", "mock-browser", "Unknown"]);
+        let browser = &view.processes[1];
+        assert_eq!(browser.path.as_deref(), Some("/mock/bin/mock-browser"));
+        assert_eq!(browser.pids, vec![10, 20]);
+        assert_eq!(browser.active_connections, 1);
+        assert_eq!(browser.total_connections, 2);
+        assert_eq!(view.processes[2].active_connections, 0);
+        assert!(view.processes[2].pids.is_empty());
     }
 }
 

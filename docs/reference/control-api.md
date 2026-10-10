@@ -248,6 +248,18 @@ rule-usage entry shape. Counts are observational and do not change matching.
 This view has no HTTP endpoint; `/spike/rules/usage` keeps its per-concrete-rule
 pagination.
 
+## Process activity
+
+The embedded FFI command `processes` groups the live and bounded recent
+connections that pass the HTTP capture memory filter by originating process.
+The key is the process name, else its executable path, else `Unknown`, matching
+the traffic ranking. Each entry carries the first known `path`, ascending
+distinct `pids`, `active_connections`, `total_connections`, summed
+`upload_bytes` and `download_bytes`, and `last_started_unix_ms`. Entries with
+active connections sort first, then by total bytes. Totals cover only the
+connections still held in memory; persisted per-process history stays in the
+traffic overview rankings. This view has no HTTP endpoint.
+
 ## Connection snapshots
 
 `GET /spike/connections` returns every live connection and the bounded recent
