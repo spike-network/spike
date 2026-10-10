@@ -81,6 +81,8 @@ impl InspectResolvedAddressesKey {
 struct BufferedStream<S> {
     inner: S,
     buffered: Vec<u8>,
+    /// Raw bytes consumed while recording, so a body can be pushed back.
+    recorded: Option<Vec<u8>>,
 }
 
 impl<S> BufferedStream<S> {
@@ -88,7 +90,30 @@ impl<S> BufferedStream<S> {
         Self {
             inner,
             buffered: buffered.to_vec(),
+            recorded: None,
         }
+    }
+
+    fn start_recording(&mut self) {
+        self.recorded = Some(Vec::new());
+    }
+
+    fn stop_recording(&mut self) -> Vec<u8> {
+        self.recorded.take().unwrap_or_default()
+    }
+
+    /// Returns consumed bytes to the front of the stream.
+    fn unread(&mut self, mut bytes: Vec<u8>) {
+        bytes.append(&mut self.buffered);
+        self.buffered = bytes;
+    }
+
+    fn consume_buffered(&mut self, count: usize) -> Vec<u8> {
+        let bytes: Vec<u8> = self.buffered.drain(..count).collect();
+        if let Some(recorded) = self.recorded.as_mut() {
+            recorded.extend_from_slice(&bytes);
+        }
+        bytes
     }
 
     async fn read_header_block(&mut self) -> Result<Option<Vec<u8>>>
@@ -130,8 +155,8 @@ impl<S> BufferedStream<S> {
                 if line_end > max_len {
                     bail!("HTTP body line too large");
                 }
-                let line = self.buffered.drain(..line_end).collect();
-                self.buffered.drain(..2);
+                let mut line = self.consume_buffered(line_end + 2);
+                line.truncate(line_end);
                 return Ok(line);
             }
             if self.buffered.len() >= max_len.saturating_add(2) {
@@ -155,11 +180,17 @@ impl<S: AsyncRead + Unpin> AsyncRead for BufferedStream<S> {
     ) -> std::task::Poll<std::io::Result<()>> {
         if !self.buffered.is_empty() {
             let read = self.buffered.len().min(buffer.remaining());
-            buffer.put_slice(&self.buffered[..read]);
-            self.buffered.drain(..read);
+            let bytes = self.consume_buffered(read);
+            buffer.put_slice(&bytes);
             return std::task::Poll::Ready(Ok(()));
         }
-        std::pin::Pin::new(&mut self.inner).poll_read(context, buffer)
+        let start = buffer.filled().len();
+        let this = &mut *self;
+        let poll = std::pin::Pin::new(&mut this.inner).poll_read(context, buffer);
+        if let (std::task::Poll::Ready(Ok(())), Some(recorded)) = (&poll, this.recorded.as_mut()) {
+            recorded.extend_from_slice(&buffer.filled()[start..]);
+        }
+        poll
     }
 }
 
@@ -2834,10 +2865,7 @@ where
 }
 
 fn can_buffer_request_body(headers: &ParsedRequestHeaders) -> bool {
-    !headers.expect_continue
-        && !headers.upgrade_requested
-        && !has_non_identity_content_encoding(&headers.fields)
-        && !matches!(headers.body, RequestBodyKind::Chunked)
+    !headers.upgrade_requested
 }
 
 fn matching_http_script(
@@ -2851,6 +2879,12 @@ fn matching_http_script(
         .cloned()
 }
 
+/// Buffers a request body for Body Rewrite and `requires-body` scripts.
+///
+/// Chunked framing and gzip / deflate / br content codings are removed and
+/// the body is forwarded with Content-Length. A body that cannot be inspected
+/// (oversized for a rewrite, or an unsupported or invalid coding) is pushed
+/// back and forwarded unchanged; a `requires-body` script never sees it.
 async fn take_rewritten_request_body<S>(
     ctx: &InboundCtx,
     url: &str,
@@ -2858,43 +2892,69 @@ async fn take_rewritten_request_body<S>(
     headers: &mut ParsedRequestHeaders,
 ) -> Result<Option<Vec<u8>>>
 where
-    S: AsyncRead + Unpin,
+    S: AsyncRead + AsyncWrite + Unpin,
 {
     let script = matching_http_script(ctx, ScriptKind::HttpRequest, url);
-    let script_wants = script.as_ref().is_some_and(|script| script.requires_body);
+    let script = script.as_ref().filter(|script| script.requires_body);
     let rewrite_wants = ctx.http_inspect.body.wants(BodyDirection::Request, url);
-    if !script_wants && !rewrite_wants {
+    if script.is_none() && !rewrite_wants {
         return Ok(None);
     }
     if !can_buffer_request_body(headers) {
         return Ok(None);
     }
-    let length = match headers.body {
-        RequestBodyKind::None | RequestBodyKind::ContentLength(0) => 0,
-        RequestBodyKind::ContentLength(length) => length,
-        RequestBodyKind::Chunked => return Ok(None),
-    };
-    if let Some(script) = script.as_ref().filter(|script| script.requires_body)
-        && length as usize > script.max_size
-    {
-        bail!(
+    let limit = script.map_or(MAX_REWRITE_BODY, |script| script.max_size);
+    let exceeded = || match script {
+        Some(script) => Err(anyhow::anyhow!(
             "http-request script `{}` body exceeds max-size {}",
             script.name,
             script.max_size
-        );
+        )),
+        None => Ok(None),
+    };
+    if let RequestBodyKind::ContentLength(length) = headers.body
+        && length > limit as u64
+    {
+        return exceeded();
     }
-    if rewrite_wants && !script_wants && length as usize > MAX_REWRITE_BODY {
-        return Ok(None);
+    if headers.expect_continue && headers.body.has_body() {
+        // The body is needed before the origin is chosen; accept it here.
+        client.write_all(b"HTTP/1.1 100 Continue\r\n\r\n").await?;
+        client.flush().await?;
+        headers.expect_continue = false;
     }
-    let mut body = match headers.body {
-        RequestBodyKind::None | RequestBodyKind::ContentLength(0) => Vec::new(),
+    client.start_recording();
+    let body = match headers.body {
+        RequestBodyKind::None => Ok(ChunkedBody::Complete(Vec::new())),
         RequestBodyKind::ContentLength(length) => {
             let mut body = vec![0u8; usize::try_from(length).context("request body too large")?];
-            client.read_exact(&mut body).await?;
-            body
+            client
+                .read_exact(&mut body)
+                .await
+                .map(|_| ChunkedBody::Complete(body))
+                .map_err(Into::into)
         }
-        RequestBodyKind::Chunked => return Ok(None),
+        RequestBodyKind::Chunked => read_chunked_body_limited(client, limit).await,
     };
+    let raw = client.stop_recording();
+    let mut body = match body? {
+        ChunkedBody::Complete(body) => body,
+        ChunkedBody::Overflow { .. } => {
+            client.unread(raw);
+            return exceeded();
+        }
+    };
+    if has_non_identity_content_encoding(&headers.fields) {
+        let Some(decoded) = decode_content_codings(&headers.fields, &body, limit) else {
+            // Unsupported or invalid coding: forward the original bytes as-is.
+            client.unread(raw);
+            return Ok(None);
+        };
+        headers
+            .fields
+            .retain(|field| !field.name.eq_ignore_ascii_case("content-encoding"));
+        body = decoded;
+    }
     if rewrite_wants && body.len() <= MAX_REWRITE_BODY {
         ctx.http_inspect
             .body
@@ -3426,18 +3486,48 @@ async fn handle_h2_stream(
         (None, true) => Some(MAX_REWRITE_BODY),
         (None, false) => None,
     };
+    // Bytes already read from the client that are forwarded without inspection.
+    let mut passthrough = None;
     let mut request_body = if let Some(limit) = body_limit {
-        let body = drain_h2_body_limited(&mut recv_body, limit).await?;
-        if let Some(script) = script.as_ref().filter(|script| script.requires_body)
-            && body.len() > script.max_size
-        {
-            bail!(
-                "http-request script `{}` body exceeds max-size {}",
-                script.name,
-                script.max_size
-            );
+        let required = script.as_ref().filter(|script| script.requires_body);
+        match drain_h2_body_limited(&mut recv_body, limit).await? {
+            H2Body::Complete(body)
+                if required.is_some_and(|script| body.len() > script.max_size) =>
+            {
+                let script = required.expect("checked above");
+                bail!(
+                    "http-request script `{}` body exceeds max-size {}",
+                    script.name,
+                    script.max_size
+                );
+            }
+            H2Body::Complete(body) if has_non_identity_content_encoding(&headers.fields) => {
+                match decode_content_codings(&headers.fields, &body, limit) {
+                    Some(decoded) => {
+                        headers
+                            .fields
+                            .retain(|field| !field.name.eq_ignore_ascii_case("content-encoding"));
+                        Some(decoded)
+                    }
+                    None => {
+                        passthrough = Some(body);
+                        None
+                    }
+                }
+            }
+            H2Body::Complete(body) => Some(body),
+            H2Body::Overflow(_) if let Some(script) = required => {
+                bail!(
+                    "http-request script `{}` body exceeds max-size {}",
+                    script.name,
+                    script.max_size
+                );
+            }
+            H2Body::Overflow(prefix) => {
+                passthrough = Some(prefix);
+                None
+            }
         }
-        Some(body)
     } else {
         None
     };
@@ -3598,6 +3688,7 @@ async fn handle_h2_stream(
         Some(body) => full_origin_body(body),
         None => {
             streaming_origin_body(
+                passthrough.take().unwrap_or_default(),
                 recv_body,
                 capture_id.map(|id| (Arc::clone(&ctx.http_capture), id)),
             )
@@ -3821,14 +3912,20 @@ fn full_origin_body(body: Vec<u8>) -> OriginRequestBody {
         .boxed_unsync()
 }
 
+/// Streams the remaining client body, after any `prefix` already read from it.
 async fn streaming_origin_body(
+    prefix: Vec<u8>,
     recv: h2::RecvStream,
     capture: Option<(Arc<crate::runtime::http_capture::HttpCaptureStore>, u64)>,
 ) -> OriginRequestBody {
-    let captured = match capture.as_ref() {
+    let mut captured = match capture.as_ref() {
         Some((store, id)) => store.body_writer(*id, true).await,
         None => None,
     };
+    if let Some(captured) = captured.as_mut() {
+        captured.observe(&prefix).await;
+    }
+    let prefix = (!prefix.is_empty()).then(|| Ok(Frame::data(Bytes::from(prefix))));
     let body = stream::try_unfold(
         (recv, capture, captured),
         |(mut recv, capture, mut captured)| async move {
@@ -3845,7 +3942,7 @@ async fn streaming_origin_body(
             Ok::<_, io::Error>(Some((Frame::data(chunk), (recv, capture, captured))))
         },
     );
-    StreamBody::new(body).boxed_unsync()
+    StreamBody::new(stream::iter(prefix).chain(body)).boxed_unsync()
 }
 
 fn build_hyper_origin_request(
@@ -3986,18 +4083,24 @@ fn headers_from_http(headers: http::HeaderMap) -> ParsedRequestHeaders {
     parsed
 }
 
-async fn drain_h2_body_limited(recv: &mut h2::RecvStream, limit: usize) -> Result<Vec<u8>> {
+enum H2Body {
+    Complete(Vec<u8>),
+    /// Data read before the limit was crossed; the stream still has more.
+    Overflow(Vec<u8>),
+}
+
+async fn drain_h2_body_limited(recv: &mut h2::RecvStream, limit: usize) -> Result<H2Body> {
     let mut body = Vec::new();
     while let Some(chunk) = recv.data().await {
         let chunk = chunk.context("MITM HTTP/2 request body")?;
-        if body.len().saturating_add(chunk.len()) > limit {
-            bail!("MITM HTTP/2 request body exceeds {limit} bytes");
-        }
         let released = chunk.len();
         body.extend_from_slice(&chunk);
         let _ = recv.flow_control().release_capacity(released);
+        if body.len() > limit {
+            return Ok(H2Body::Overflow(body));
+        }
     }
-    Ok(body)
+    Ok(H2Body::Complete(body))
 }
 
 async fn discard_h2_body(recv: &mut h2::RecvStream) -> Result<()> {
@@ -4412,6 +4515,11 @@ where
                 ctx.http_capture.fail(id, error.to_string()).await;
             }
             return Err(error.into());
+        }
+        if headers.expect_continue && headers.body.has_body() {
+            // The origin never sees Expect; let the client send its body now.
+            client.write_all(b"HTTP/1.1 100 Continue\r\n\r\n").await?;
+            client.flush().await?;
         }
         if let Err(error) = write_or_forward_request_body(
             &mut client,

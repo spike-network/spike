@@ -856,6 +856,7 @@ async fn response_rewrite_context(with_script: bool) -> (ResponseRewriteFixture,
         [Body Rewrite]\n\
         http-response ^http://response.example.test/ original intermediate\n\
         http-response ^http://response.example.test/ intermediate final\n\
+        http-request ^http://request.example.test/ original final\n\
         [Rule]\nFINAL,DIRECT\n"
         .to_string();
     if with_script {
@@ -2093,6 +2094,150 @@ async fn h2_origin_response_body_rewrite_decodes_compressed_bodies() {
     drop(driver);
     server.await.unwrap();
     origin.await.unwrap();
+}
+
+/// Buffers one HTTP/1 request body through the Body Rewrite fixture. Returns
+/// the inspected body, the rewritten headers, the client bytes left unread and
+/// what was written back to the client.
+async fn take_rewritten_h1(
+    ctx: &InboundCtx,
+    fields: &[&str],
+    body: &[u8],
+) -> (Option<Vec<u8>>, ParsedRequestHeaders, Vec<u8>, Vec<u8>) {
+    let (client_io, mut peer) = tokio::io::duplex(4 * 1024 * 1024);
+    peer.write_all(body).await.unwrap();
+    peer.write_all(b"NEXT").await.unwrap();
+    peer.shutdown().await.unwrap();
+    let mut client = BufferedStream::new(client_io, &[]);
+    let mut headers = parse_request_headers(fields).unwrap();
+    let inspected = take_rewritten_request_body(
+        ctx,
+        "http://request.example.test/upload",
+        &mut client,
+        &mut headers,
+    )
+    .await
+    .unwrap();
+    let mut rest = Vec::new();
+    client.read_to_end(&mut rest).await.unwrap();
+    drop(client);
+    let mut written = Vec::new();
+    peer.read_to_end(&mut written).await.unwrap();
+    (inspected, headers, rest, written)
+}
+
+#[tokio::test]
+async fn request_body_rewrite_decodes_chunked_compressed_and_expect_bodies() {
+    let (_fixture, ctx) = response_rewrite_context(false).await;
+    let gzip = gzip_body(b"original");
+    let gzip_length = format!("Content-Length: {}", gzip.len());
+    let cases: [(Vec<&str>, Vec<u8>, &[u8]); 4] = [
+        (
+            vec!["Transfer-Encoding: chunked"],
+            chunked(&[b"orig", b"inal"]),
+            b"",
+        ),
+        (
+            vec!["Content-Encoding: gzip", &gzip_length],
+            gzip.clone(),
+            b"",
+        ),
+        (
+            vec!["Content-Encoding: gzip", "Transfer-Encoding: chunked"],
+            chunked(&[&gzip[..5], &gzip[5..]]),
+            b"",
+        ),
+        (
+            vec!["Expect: 100-continue", "Content-Length: 8"],
+            b"original".to_vec(),
+            b"HTTP/1.1 100 Continue\r\n\r\n",
+        ),
+    ];
+    for (mut fields, body, interim) in cases {
+        fields.push("Host: request.example.test");
+        let (inspected, headers, rest, written) = take_rewritten_h1(&ctx, &fields, &body).await;
+        assert_eq!(inspected.as_deref(), Some(&b"final"[..]), "{fields:?}");
+        assert_eq!(headers.body, RequestBodyKind::ContentLength(5));
+        assert!(!headers.expect_continue);
+        assert!(headers.first_value("content-encoding").is_none());
+        assert!(headers.first_value("transfer-encoding").is_none());
+        assert_eq!(rest, b"NEXT");
+        assert_eq!(written, interim);
+    }
+}
+
+#[tokio::test]
+async fn request_body_rewrite_leaves_undecodable_and_oversized_bodies_unread() {
+    let (_fixture, ctx) = response_rewrite_context(false).await;
+    let large = vec![b'x'; MAX_REWRITE_BODY];
+    let cases: [(&[&str], Vec<u8>); 2] = [
+        (
+            &["Content-Encoding: zstd", "Content-Length: 8"],
+            b"original".to_vec(),
+        ),
+        (
+            &["Transfer-Encoding: chunked"],
+            chunked(&[b"original", &large]),
+        ),
+    ];
+    for (fields, body) in cases {
+        let original = parse_request_headers(fields).unwrap();
+        let (inspected, headers, rest, written) = take_rewritten_h1(&ctx, fields, &body).await;
+        assert!(inspected.is_none());
+        assert_eq!(headers.body, original.body);
+        assert_eq!(headers.fields.len(), original.fields.len());
+        assert_eq!(rest, [body.as_slice(), b"NEXT"].concat());
+        assert!(written.is_empty());
+    }
+}
+
+#[tokio::test]
+async fn h2_request_body_overflow_streams_the_buffered_prefix_first() {
+    let (client_io, server_io) = tokio::io::duplex(64 * 1024);
+    let server = tokio::spawn(async move {
+        let mut connection = h2::server::Builder::new()
+            .handshake::<_, Bytes>(server_io)
+            .await
+            .unwrap();
+        let (request, mut respond) = connection.accept().await.unwrap().unwrap();
+        let driver = tokio::spawn(async move { while connection.accept().await.is_some() {} });
+        let mut recv = request.into_body();
+        let H2Body::Overflow(prefix) = drain_h2_body_limited(&mut recv, 4).await.unwrap() else {
+            panic!("body within limit");
+        };
+        assert!(prefix.len() > 4);
+        let body = streaming_origin_body(prefix, recv, None)
+            .await
+            .collect()
+            .await
+            .unwrap()
+            .to_bytes();
+        respond
+            .send_response(http::Response::new(()), true)
+            .unwrap();
+        (body, AbortOnDrop(driver))
+    });
+    let (mut sender, connection) = h2::client::handshake(client_io).await.unwrap();
+    let driver = AbortOnDrop(tokio::spawn(async move {
+        let _ = connection.await;
+    }));
+    let (response, mut stream) = sender
+        .send_request(
+            http::Request::post("https://request.example.test/upload")
+                .body(())
+                .unwrap(),
+            false,
+        )
+        .unwrap();
+    for part in [&b"orig"[..], b"inal", b"-tail"] {
+        stream.send_data(Bytes::from_static(part), false).unwrap();
+    }
+    stream.send_data(Bytes::new(), true).unwrap();
+    response.await.unwrap();
+    let (body, _server_driver) = server.await.unwrap();
+    assert_eq!(body, &b"original-tail"[..]);
+    drop(sender);
+    drop(driver);
 }
 
 #[cfg(feature = "scripting")]
