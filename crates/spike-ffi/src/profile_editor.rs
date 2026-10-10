@@ -4957,7 +4957,6 @@ mod tests {
             ),
             ("example.test", "script:Resolver", "script"),
             ("DOMAIN-SET:domains.list", "server:syslib", "resolvers"),
-            ("domain-set:domains.list", "script:MockResolver", "script"),
             ("RULE-SET:rules.list", "192.0.2.1", "addresses"),
         ] {
             let definition = json!({"name": name, "value": value});
@@ -4983,6 +4982,9 @@ mod tests {
             "bad alias",
         ] {
             assert!(request(&json!({"command":"serialize_host", "definition":{"name":"example.test", "value":value}}).to_string()).is_err());
+        }
+        for value in ["script:MockResolver", "alias.example.test"] {
+            assert!(request(&json!({"command":"serialize_host", "definition":{"name":"domain-set:domains.list", "value":value}}).to_string()).is_err());
         }
         let source = "[Host]\nexample.test = 192.0.2.1 #!MACOS-ONLY\n";
         let entry = request(&json!({"command":"host_entries", "source":source}).to_string())
