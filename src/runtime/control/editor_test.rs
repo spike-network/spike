@@ -3347,14 +3347,12 @@ mod tests {
                 plane.transparent.reload_config.effective.mtproto_port = Some(43125);
             }
             let plane = Arc::new(plane);
+            // Expiring scenarios advance the clock past this lifetime once
+            // they reach the step under test, so it only needs to outlast
+            // every step of a loaded test run.
+            let lifetime = std::time::Duration::from_secs(60);
             let tasks = Arc::new(authorization_tasks::EditorTailscaleAuthorizationTasks::new(
-                1,
-                4,
-                std::time::Duration::from_secs(if retirement.ends_with("expire") {
-                    3
-                } else {
-                    10
-                }),
+                1, 4, lifetime,
             ));
             let owner = tasks.create_owner().unwrap();
             let other = tasks.create_owner().unwrap();
@@ -4012,7 +4010,11 @@ mod tests {
                                         "publish-candidate-inflight-stop" => {
                                             plane.stop_token.cancel()
                                         }
-                                        "publish-candidate-inflight-expire" => {}
+                                        "publish-candidate-inflight-expire" => {
+                                            tokio::time::pause();
+                                            tokio::time::advance(lifetime).await;
+                                            tokio::time::resume();
+                                        }
                                         _ => unreachable!(),
                                     }
                                     assert!(
@@ -4625,7 +4627,11 @@ mod tests {
                         "publish-stop" | "publish-candidate-inflight-stop" => {
                             plane.stop_token.cancel()
                         }
-                        "publish-expire" | "publish-candidate-inflight-expire" => {}
+                        "publish-expire" | "publish-candidate-inflight-expire" => {
+                            tokio::time::pause();
+                            tokio::time::advance(lifetime).await;
+                            tokio::time::resume();
+                        }
                         "publish-network"
                         | "publish-candidate-network"
                         | "publish-candidate-production-exchange-network" => {
@@ -4709,6 +4715,9 @@ mod tests {
                     wait_authorization_task(&tasks, &owner, &task.id, Status::Cancelled).await;
                 }
                 "expire" => {
+                    tokio::time::pause();
+                    tokio::time::advance(lifetime).await;
+                    tokio::time::resume();
                     wait_authorization_task(&tasks, &owner, &task.id, Status::Expired).await;
                 }
                 "stop" => {
@@ -4967,7 +4976,7 @@ mod tests {
             .authorize_until(
                 &plane,
                 &CancellationToken::new(),
-                tokio::time::Instant::now() + std::time::Duration::from_secs(3),
+                tokio::time::Instant::now() + std::time::Duration::from_secs(60),
                 |progress| {
                     if progress.stage == EditorTailscaleAuthorizationStage::WaitingForUser {
                         assert!(progress.auth_url.is_some());
@@ -5036,7 +5045,7 @@ mod tests {
             .authorize_until(
                 &plane,
                 &CancellationToken::new(),
-                tokio::time::Instant::now() + std::time::Duration::from_secs(3),
+                tokio::time::Instant::now() + std::time::Duration::from_secs(60),
                 |progress| {
                     assert!(progress.auth_url.is_none());
                     if progress.stage == EditorTailscaleAuthorizationStage::WaitingForUser {
@@ -5075,14 +5084,19 @@ mod tests {
                 .authorize_until(
                     &plane,
                     &cancellation,
-                    tokio::time::Instant::now()
-                        + std::time::Duration::from_millis(if reason == "timeout" {
-                            500
-                        } else {
-                            3000
-                        }),
+                    tokio::time::Instant::now() + std::time::Duration::from_secs(60),
                     |progress| {
                         if progress.stage == EditorTailscaleAuthorizationStage::WaitingForUser {
+                            // A loaded run may take seconds to get here, so the
+                            // timeout case jumps the clock past the deadline
+                            // instead of racing a short one.
+                            if reason == "timeout" && !observed {
+                                tokio::time::pause();
+                                tokio::spawn(async {
+                                    tokio::time::advance(std::time::Duration::from_secs(60)).await;
+                                    tokio::time::resume();
+                                });
+                            }
                             observed = true;
                             match reason {
                                 "cancel" => cancellation.cancel(),
@@ -5103,7 +5117,10 @@ mod tests {
                 .unwrap_err();
             assert!(observed);
             assert!(!format!("{error:#}").contains("mock-secret"));
-            assert!(!session.is_authorized() && !root.exists());
+            assert!(
+                !session.is_authorized() && !root.exists(),
+                "{reason}: {error:#}"
+            );
             session.discard().await.unwrap();
             if reason == "source" {
                 assert!(
