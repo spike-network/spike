@@ -253,7 +253,7 @@ pub use limits::{
     DEFAULT_TCP_IDLE_TIMEOUT, DEFAULT_UDP_SESSION_IDLE_TIMEOUT, MAX_CONFIGURED_CONNECTIONS,
     MAX_CONFIGURED_TIMEOUT, RuntimeLimits,
 };
-pub use listen::ListenPlan;
+pub use listen::{ListenPlan, UnsafeListenerConfiguration};
 pub use mtproto_editor::{
     MTPROTO_EDITOR_FIELDS, update_mtproto_editor_source, validate_mtproto_editor_file,
 };

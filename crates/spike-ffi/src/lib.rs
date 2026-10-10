@@ -11,7 +11,7 @@ use spike_core::runtime::{
     ControlHttpCaptureSettings, ControlOutboundRequest, ControlPlane, ControlRouteExplainRequest,
     ControlThroughputTestRequest, DirectoryOverrides, GatewayConfig, LinuxRouteConfig, LogFormat,
     OutboundMode, RunOptions, RuntimeControl, RuntimeDirectories, RuntimeLimits, TunDeviceConfig,
-    run_embedded,
+    UnsafeListenerConfiguration, run_embedded,
 };
 use std::ffi::{CStr, CString, c_char};
 use std::os::fd::BorrowedFd;
@@ -1280,13 +1280,25 @@ fn owned_string(value: impl Serialize) -> *mut c_char {
         .unwrap_or(ptr::null_mut())
 }
 
+/// The app cannot act on listener addresses or command-line advice.
+fn error_message(error: &anyhow::Error) -> String {
+    if error
+        .downcast_ref::<UnsafeListenerConfiguration>()
+        .is_some()
+    {
+        UnsafeListenerConfiguration::SUMMARY.into()
+    } else {
+        format!("{error:#}")
+    }
+}
+
 fn response(result: Result<Value>) -> *mut c_char {
     match result {
         Ok(result) => owned_string(Response::success(result)),
         Err(error) => owned_string(Response::<Value> {
             ok: false,
             result: None,
-            error: Some(format!("{error:#}")),
+            error: Some(error_message(&error)),
         }),
     }
 }
@@ -1295,7 +1307,7 @@ fn set_error(error_out: *mut *mut c_char, error: anyhow::Error) {
     if error_out.is_null() {
         return;
     }
-    let message = CString::new(format!("{error:#}"))
+    let message = CString::new(error_message(&error))
         .map(CString::into_raw)
         .unwrap_or(ptr::null_mut());
     // SAFETY: A non-null error_out is caller-owned storage for one pointer.
@@ -2924,6 +2936,32 @@ mod tests {
         });
         assert_eq!(static_view["source"], cached["source"]);
         assert!(!root.join("absent-editor-cache").exists());
+        runtime.control.shutdown();
+        runtime.join();
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn unsafe_listener_switch_reports_a_fixed_reason_across_c_abi() {
+        let (mut runtime, root, _) = start_test_runtime();
+        let before = abi_request(&mut runtime, json!({"command":"status"}));
+        std::fs::write(
+            root.join("Unsafe.conf"),
+            format!(
+                "[General]\nhttp-listen = 0.0.0.0:{}\n[Rule]\nFINAL,DIRECT\n",
+                reserve_port()
+            ),
+        )
+        .unwrap();
+        let denied = abi_request(
+            &mut runtime,
+            json!({"command":"switch_profile","name":"Unsafe"}),
+        );
+        assert_eq!(denied["ok"], false);
+        assert_eq!(denied["error"], UnsafeListenerConfiguration::SUMMARY);
+        let after = abi_request(&mut runtime, json!({"command":"status"}));
+        assert_eq!(after["result"]["profile"], before["result"]["profile"]);
+        assert_eq!(after["result"]["revision"], before["result"]["revision"]);
         runtime.control.shutdown();
         runtime.join();
         std::fs::remove_dir_all(root).unwrap();

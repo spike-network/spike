@@ -116,6 +116,12 @@ impl std::fmt::Display for UnsafeListenerConfiguration {
 
 impl std::error::Error for UnsafeListenerConfiguration {}
 
+impl UnsafeListenerConfiguration {
+    /// Fixed reason for embedding hosts, without addresses or command-line advice.
+    pub const SUMMARY: &str =
+        "Profile proxy listeners are reachable from other devices without access control";
+}
+
 impl ListenerSecurityReport {
     pub fn is_safe(&self) -> bool {
         self.unauthenticated_public_control.is_none() && self.unrestricted_public_data.is_empty()

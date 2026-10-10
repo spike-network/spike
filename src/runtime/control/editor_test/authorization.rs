@@ -16,7 +16,7 @@ pub struct EditorTailscaleSaveRejection(&'static str);
 
 impl EditorTailscaleSaveRejection {
     const UNSAFE_LISTENERS: Self =
-        Self("Profile proxy listeners are reachable from other devices without access control");
+        Self(crate::runtime::listen::UnsafeListenerConfiguration::SUMMARY);
 
     /// Keeps the listener reason and masks every other production build error.
     fn from_production_build(error: &anyhow::Error) -> anyhow::Error {
