@@ -10,10 +10,12 @@ use std::process::{Child, Command, Stdio};
 use std::sync::mpsc::{self, Receiver};
 use std::sync::{
     Arc, Mutex, MutexGuard,
-    atomic::{AtomicBool, Ordering},
+    atomic::{AtomicBool, AtomicU64, Ordering},
 };
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+static NEXT_TEMP_ID: AtomicU64 = AtomicU64::new(0);
 
 const AUTH_HEADER: &str = "dXNlcjpzZWNyZXQ=";
 const AUTH_SECRET: &str = "secret";
@@ -143,12 +145,13 @@ impl LoggedRuntime {
         first_address: Option<SocketAddr>,
     ) -> Self {
         let profile = std::env::temp_dir().join(format!(
-            "spike-logging-cli-{}-{}.conf",
+            "spike-logging-cli-{}-{}-{}.conf",
             std::process::id(),
             SystemTime::now()
                 .duration_since(UNIX_EPOCH)
                 .unwrap()
-                .as_nanos()
+                .as_nanos(),
+            NEXT_TEMP_ID.fetch_add(1, Ordering::Relaxed)
         ));
         std::fs::write(
             &profile,

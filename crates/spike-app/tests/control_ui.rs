@@ -10,7 +10,10 @@ use std::io::Read;
 use std::net::{Ipv4Addr, SocketAddr, TcpListener, TcpStream};
 use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+static NEXT_TEMP_ID: AtomicU64 = AtomicU64::new(0);
 
 const CONTROL_PASSWORD: &str = "control-secret";
 
@@ -44,12 +47,13 @@ impl RunningSpike {
         drop(listeners);
 
         let root = std::env::temp_dir().join(format!(
-            "control-ui-{}-{:x}",
+            "control-ui-{}-{:x}-{}",
             std::process::id(),
             SystemTime::now()
                 .duration_since(UNIX_EPOCH)
                 .unwrap()
-                .as_nanos()
+                .as_nanos(),
+            NEXT_TEMP_ID.fetch_add(1, Ordering::Relaxed)
         ));
         std::fs::create_dir_all(&root).unwrap();
         let profile = root.join("profile.conf");

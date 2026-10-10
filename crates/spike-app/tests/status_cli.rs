@@ -5,9 +5,12 @@ use std::io::{Read, Write};
 use std::net::{Ipv4Addr, SocketAddr, TcpListener, TcpStream};
 use std::path::PathBuf;
 use std::process::{Child, Command, Output, Stdio};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver};
 use std::thread::JoinHandle;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+static NEXT_TEMP_ID: AtomicU64 = AtomicU64::new(0);
 
 const STATUS_BODY: &str = r#"{
   "schema_version": 1,
@@ -152,12 +155,13 @@ impl RunningSpike {
         let mixed_port = ports[0];
         let api_port = ports[1];
         let profile = std::env::temp_dir().join(format!(
-            "spike-status-cli-{}-{}.conf",
+            "spike-status-cli-{}-{}-{}.conf",
             std::process::id(),
             SystemTime::now()
                 .duration_since(UNIX_EPOCH)
                 .unwrap()
-                .as_nanos()
+                .as_nanos(),
+            NEXT_TEMP_ID.fetch_add(1, Ordering::Relaxed)
         ));
         std::fs::write(
             &profile,

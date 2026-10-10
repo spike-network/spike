@@ -1,9 +1,12 @@
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
+
+static NEXT_TEMP_ID: AtomicU64 = AtomicU64::new(0);
 
 static RUNTIME_BOUNDARIES_TEST_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
@@ -32,12 +35,13 @@ fn reserve_ports(count: usize) -> Vec<u16> {
 
 fn temp_profile() -> PathBuf {
     let path = std::env::temp_dir().join(format!(
-        "spike-runtime-boundaries-{}-{}.conf",
+        "spike-runtime-boundaries-{}-{}-{}.conf",
         std::process::id(),
         SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .unwrap()
-            .as_nanos()
+            .as_nanos(),
+        NEXT_TEMP_ID.fetch_add(1, Ordering::Relaxed)
     ));
     std::fs::write(
         &path,
@@ -51,12 +55,13 @@ fn temp_profile() -> PathBuf {
 
 fn in_port_profile(listener_ports: &[u16], wifi_http: u16, wifi_socks: u16) -> PathBuf {
     let path = std::env::temp_dir().join(format!(
-        "spike-in-port-{}-{}.conf",
+        "spike-in-port-{}-{}-{}.conf",
         std::process::id(),
         SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .unwrap()
-            .as_nanos()
+            .as_nanos(),
+        NEXT_TEMP_ID.fetch_add(1, Ordering::Relaxed)
     ));
     let rules = listener_ports
         .iter()

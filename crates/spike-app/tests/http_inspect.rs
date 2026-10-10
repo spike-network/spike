@@ -8,10 +8,13 @@ use std::net::{Ipv4Addr, SocketAddr};
 use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use tokio_rustls::TlsConnector;
+
+static NEXT_TEMP_ID: AtomicU64 = AtomicU64::new(0);
 
 const PASSWORD: &str = "mock-secret";
 static SPIKE_TEST_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
@@ -89,12 +92,13 @@ async fn start_spike_inner(profile_body: String, socks: bool) -> RunningSpike {
     let address = SocketAddr::from((Ipv4Addr::LOCALHOST, port));
     let socks_address = socks_port.map(|port| SocketAddr::from((Ipv4Addr::LOCALHOST, port)));
     let profile = std::env::temp_dir().join(format!(
-        "spike-http-inspect-{}-{}.conf",
+        "spike-http-inspect-{}-{}-{}.conf",
         std::process::id(),
         SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .unwrap()
-            .as_nanos()
+            .as_nanos(),
+        NEXT_TEMP_ID.fetch_add(1, Ordering::Relaxed)
     ));
     std::fs::write(&profile, profile_body).unwrap();
     let mut args = vec![
@@ -424,12 +428,13 @@ async fn map_local_returns_text_without_origin() {
 #[tokio::test]
 async fn http_request_script_receives_body_and_can_mock() {
     let dir = std::env::temp_dir().join(format!(
-        "spike-http-script-{}-{}",
+        "spike-http-script-{}-{}-{}",
         std::process::id(),
         SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .unwrap()
-            .as_nanos()
+            .as_nanos(),
+        NEXT_TEMP_ID.fetch_add(1, Ordering::Relaxed)
     ));
     std::fs::create_dir_all(&dir).unwrap();
     let script = dir.join("req.js");

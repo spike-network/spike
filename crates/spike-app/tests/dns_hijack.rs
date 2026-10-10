@@ -4,19 +4,23 @@ use std::io::{Read, Write};
 use std::net::{Ipv4Addr, Shutdown, SocketAddr, TcpListener, TcpStream, UdpSocket};
 use std::path::PathBuf;
 use std::process::{Child, Command, Output, Stdio};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+static NEXT_TEMP_ID: AtomicU64 = AtomicU64::new(0);
 
 struct TempProfile(PathBuf);
 
 impl TempProfile {
     fn new(dns_port: u16) -> Self {
         let path = std::env::temp_dir().join(format!(
-            "spike-dns-hijack-{}-{}.conf",
+            "spike-dns-hijack-{}-{}-{}.conf",
             std::process::id(),
             SystemTime::now()
                 .duration_since(UNIX_EPOCH)
                 .unwrap()
-                .as_nanos()
+                .as_nanos(),
+            NEXT_TEMP_ID.fetch_add(1, Ordering::Relaxed)
         ));
         let large = (1..=80)
             .map(|last| format!("203.0.113.{last}"))
@@ -42,12 +46,13 @@ impl TempProfile {
 
     fn with_upstream(dns_port: u16, upstream: SocketAddr) -> Self {
         let path = std::env::temp_dir().join(format!(
-            "spike-dns-relay-{}-{}.conf",
+            "spike-dns-relay-{}-{}-{}.conf",
             std::process::id(),
             SystemTime::now()
                 .duration_since(UNIX_EPOCH)
                 .unwrap()
-                .as_nanos()
+                .as_nanos(),
+            NEXT_TEMP_ID.fetch_add(1, Ordering::Relaxed)
         ));
         std::fs::write(
             &path,

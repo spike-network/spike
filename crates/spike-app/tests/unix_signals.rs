@@ -4,8 +4,11 @@ use std::io::{Read, Write};
 use std::net::{Ipv4Addr, TcpListener, TcpStream};
 use std::path::PathBuf;
 use std::process::{Child, Command, ExitStatus, Stdio};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+static NEXT_TEMP_ID: AtomicU64 = AtomicU64::new(0);
 
 struct ChildGuard {
     child: Child,
@@ -49,12 +52,13 @@ fn reserve_port() -> u16 {
 
 fn temp_profile() -> PathBuf {
     let path = std::env::temp_dir().join(format!(
-        "spike-unix-signals-{}-{}.conf",
+        "spike-unix-signals-{}-{}-{}.conf",
         std::process::id(),
         SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .unwrap()
-            .as_nanos()
+            .as_nanos(),
+        NEXT_TEMP_ID.fetch_add(1, Ordering::Relaxed)
     ));
     std::fs::write(&path, "[General]\nloglevel = info\n[Rule]\nFINAL,DIRECT\n").unwrap();
     path

@@ -1,9 +1,12 @@
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
+
+static NEXT_TEMP_ID: AtomicU64 = AtomicU64::new(0);
 
 struct ChildGuard {
     child: Child,
@@ -30,12 +33,13 @@ fn reserve_ports(count: usize) -> Vec<u16> {
 
 fn temp_profile() -> PathBuf {
     let path = std::env::temp_dir().join(format!(
-        "spike-runtime-limits-{}-{}.conf",
+        "spike-runtime-limits-{}-{}-{}.conf",
         std::process::id(),
         SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .unwrap()
-            .as_nanos()
+            .as_nanos(),
+        NEXT_TEMP_ID.fetch_add(1, Ordering::Relaxed)
     ));
     std::fs::write(&path, "[General]\nloglevel = error\n[Rule]\nFINAL,DIRECT\n").unwrap();
     path

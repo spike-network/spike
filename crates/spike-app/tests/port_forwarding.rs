@@ -1,9 +1,12 @@
 use std::net::{Ipv4Addr, TcpListener as StdTcpListener};
 use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
+
+static NEXT_TEMP_ID: AtomicU64 = AtomicU64::new(0);
 
 struct RunningSpike {
     child: Child,
@@ -79,12 +82,13 @@ async fn forwards_with_fixed_policy_and_rule_matching() {
     });
 
     let profile = std::env::temp_dir().join(format!(
-        "spike-port-forward-{}-{}.conf",
+        "spike-port-forward-{}-{}-{}.conf",
         std::process::id(),
         SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .unwrap()
-            .as_nanos()
+            .as_nanos(),
+        NEXT_TEMP_ID.fetch_add(1, Ordering::Relaxed)
     ));
     std::fs::write(
         &profile,
@@ -127,12 +131,13 @@ async fn forwards_with_fixed_policy_and_rule_matching() {
 fn effective_config_lists_port_forward_listener() {
     let ports = reserve_ports(2);
     let profile = std::env::temp_dir().join(format!(
-        "spike-port-forward-effective-{}-{}.conf",
+        "spike-port-forward-effective-{}-{}-{}.conf",
         std::process::id(),
         SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .unwrap()
-            .as_nanos()
+            .as_nanos(),
+        NEXT_TEMP_ID.fetch_add(1, Ordering::Relaxed)
     ));
     std::fs::write(
         &profile,

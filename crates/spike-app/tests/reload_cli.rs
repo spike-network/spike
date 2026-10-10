@@ -4,8 +4,11 @@ use serde_json::Value;
 use std::net::{Ipv4Addr, SocketAddr, TcpListener, TcpStream};
 use std::path::PathBuf;
 use std::process::{Child, Command, Output, Stdio};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, MutexGuard};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+static NEXT_TEMP_ID: AtomicU64 = AtomicU64::new(0);
 
 const CONTROL_PASSWORD: &str = "control-secret";
 static RUNTIME_LOCK: Mutex<()> = Mutex::new(());
@@ -45,12 +48,13 @@ impl RunningSpike {
         // Keep the name short: spike also binds a scratch socket next to
         // the API socket and Unix paths are capped at SUN_LEN.
         let root = std::env::temp_dir().join(format!(
-            "srl-{}-{:x}",
+            "srl-{}-{:x}-{}",
             std::process::id(),
             SystemTime::now()
                 .duration_since(UNIX_EPOCH)
                 .unwrap()
-                .as_nanos()
+                .as_nanos(),
+            NEXT_TEMP_ID.fetch_add(1, Ordering::Relaxed)
         ));
         std::fs::create_dir_all(&root).unwrap();
         let profile = root.join("profile.conf");

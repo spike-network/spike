@@ -6,8 +6,11 @@ use std::io::Read as _;
 use std::net::{Ipv4Addr, SocketAddr, TcpListener, TcpStream};
 use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Barrier, Mutex, MutexGuard};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+static NEXT_TEMP_ID: AtomicU64 = AtomicU64::new(0);
 
 const CONTROL_PASSWORD: &str = "control-secret";
 static RUNTIME_LOCK: Mutex<()> = Mutex::new(());
@@ -43,12 +46,13 @@ impl RunningSpike {
         let mixed_port = ports[0];
         let api_port = ports[1];
         let dir = std::env::temp_dir().join(format!(
-            "spike-api-{}-{}",
+            "spike-api-{}-{}-{}",
             std::process::id(),
             SystemTime::now()
                 .duration_since(UNIX_EPOCH)
                 .unwrap()
-                .as_nanos()
+                .as_nanos(),
+            NEXT_TEMP_ID.fetch_add(1, Ordering::Relaxed)
         ));
         std::fs::create_dir(&dir).unwrap();
         let script = dir.join("httpapi.js");
