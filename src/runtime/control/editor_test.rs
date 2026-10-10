@@ -42,6 +42,8 @@ pub use authorization::EditorTailscaleRestoreReceipt;
 #[cfg(unix)]
 pub use authorization::EditorTailscaleSavePreview;
 #[cfg(unix)]
+pub use authorization::EditorTailscaleSaveRejection;
+#[cfg(unix)]
 pub(super) mod authorization_tasks;
 #[cfg(unix)]
 pub use authorization_tasks::{

@@ -104,6 +104,18 @@ impl ListenerSecurityConfig {
     }
 }
 
+/// Listeners reachable beyond loopback without authentication or a LAN guard.
+#[derive(Debug)]
+pub struct UnsafeListenerConfiguration(String);
+
+impl std::fmt::Display for UnsafeListenerConfiguration {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(formatter, "unsafe listener configuration: {}", self.0)
+    }
+}
+
+impl std::error::Error for UnsafeListenerConfiguration {}
+
 impl ListenerSecurityReport {
     pub fn is_safe(&self) -> bool {
         self.unauthenticated_public_control.is_none() && self.unrestricted_public_data.is_empty()
@@ -131,7 +143,7 @@ impl ListenerSecurityReport {
         if issues.is_empty() {
             Ok(())
         } else {
-            bail!("unsafe listener configuration: {}", issues.join("; "))
+            Err(UnsafeListenerConfiguration(issues.join("; ")).into())
         }
     }
 }
@@ -1253,7 +1265,12 @@ mod tests {
         let plan = ListenPlan::from_profile_and_cli(&profile, "0.0.0.0", None, None, None, None);
         assert!(plan.validate_security(true, false).is_ok());
         assert!(plan.validate_security(false, true).is_ok());
-        assert!(plan.validate_security(false, false).is_err());
+        let error = plan.validate_security(false, false).unwrap_err();
+        assert!(
+            error
+                .downcast_ref::<UnsafeListenerConfiguration>()
+                .is_some()
+        );
     }
 
     #[test]
@@ -1334,6 +1351,11 @@ mod tests {
             error
                 .to_string()
                 .contains("invalid mixed proxy listen address")
+        );
+        assert!(
+            error
+                .downcast_ref::<UnsafeListenerConfiguration>()
+                .is_none()
         );
 
         let plan = ListenPlan::from_profile_and_cli(&profile, "127.0.0.1", None, None, None, None);

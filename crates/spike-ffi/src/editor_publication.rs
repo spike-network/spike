@@ -4,7 +4,9 @@ use anyhow::{Result, anyhow, ensure};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use spike_core::runtime::profile_section_preview::{EditorKeystoreDraft, EditorProxySaveDraft};
-use spike_core::runtime::{ControlPlane, EditorTailscaleCandidateFile};
+use spike_core::runtime::{
+    ControlPlane, EditorTailscaleCandidateFile, EditorTailscaleSaveRejection,
+};
 use std::sync::Arc;
 
 #[derive(Deserialize)]
@@ -155,7 +157,12 @@ impl Request {
     pub(super) async fn execute(self, plane: &Arc<ControlPlane>) -> Result<Value> {
         Box::pin(self.execute_inner(plane))
             .await
-            .map_err(|_| anyhow!("Editor save operation unavailable or changed"))
+            .map_err(
+                |error| match error.downcast_ref::<EditorTailscaleSaveRejection>() {
+                    Some(rejection) => anyhow!("{rejection}"),
+                    None => anyhow!("Editor save operation unavailable or changed"),
+                },
+            )
     }
 
     async fn execute_inner(self, plane: &Arc<ControlPlane>) -> Result<Value> {

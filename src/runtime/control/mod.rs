@@ -24,7 +24,7 @@ pub use editor_test::{
     EditorTailscaleCopyCreationReceipt, EditorTailscaleCopyFileReceipt,
     EditorTailscaleCopySavePreview, EditorTailscaleFileReceipt, EditorTailscaleJournalInspection,
     EditorTailscaleJournalState, EditorTailscaleRestoreReceipt, EditorTailscaleSavePreview,
-    EditorUdpProbeResult,
+    EditorTailscaleSaveRejection, EditorUdpProbeResult,
 };
 mod encryption_benchmark;
 pub(crate) mod events;

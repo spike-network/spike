@@ -208,7 +208,7 @@ pub use control::{
     EditorTailscaleCopyCreationReceipt, EditorTailscaleCopyFileReceipt,
     EditorTailscaleCopySavePreview, EditorTailscaleFileReceipt, EditorTailscaleJournalInspection,
     EditorTailscaleJournalState, EditorTailscaleRestoreReceipt, EditorTailscaleSavePreview,
-    EditorUdpProbeResult,
+    EditorTailscaleSaveRejection, EditorUdpProbeResult,
 };
 pub use directories::{DirectoryOverrides, RuntimeDirectories};
 pub use dns::{dns_script_names, inspect_host_mapping};

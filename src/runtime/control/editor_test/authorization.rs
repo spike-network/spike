@@ -10,6 +10,35 @@ use tokio_util::sync::CancellationToken;
 const AUTHORIZATION_TIMEOUT: Duration = Duration::from_secs(300);
 const RETIREMENT_TIMEOUT: Duration = Duration::from_secs(5);
 
+/// A save failure whose fixed reason may be shown in the editor.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct EditorTailscaleSaveRejection(&'static str);
+
+impl EditorTailscaleSaveRejection {
+    const UNSAFE_LISTENERS: Self =
+        Self("Profile proxy listeners are reachable from other devices without access control");
+
+    /// Keeps the listener reason and masks every other production build error.
+    fn from_production_build(error: &anyhow::Error) -> anyhow::Error {
+        if error
+            .downcast_ref::<crate::runtime::listen::UnsafeListenerConfiguration>()
+            .is_some()
+        {
+            Self::UNSAFE_LISTENERS.into()
+        } else {
+            anyhow!("Production candidate dependencies are unavailable or invalid")
+        }
+    }
+}
+
+impl std::fmt::Display for EditorTailscaleSaveRejection {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str(self.0)
+    }
+}
+
+impl std::error::Error for EditorTailscaleSaveRejection {}
+
 /// Frozen copy candidate bound to an authorized identity, not publication authority.
 #[doc(hidden)]
 #[derive(Clone)]
@@ -1644,7 +1673,7 @@ impl EditorTailscaleAuthorizationSession {
                 self.prepared_identity.as_ref().expect("verified identity"),
             )
             .await
-            .map_err(|_| anyhow!("Production candidate dependencies are unavailable or invalid"))?;
+            .map_err(|error| EditorTailscaleSaveRejection::from_production_build(&error))?;
             let save_plan =
                 ProductionSavePlan::new(&current, &graph, &control.transparent.reload_config)?;
             self.production_candidate = Some(ProductionCandidate {
@@ -2774,6 +2803,50 @@ impl Drop for EditorTailscaleAuthorizationSession {
             }
         }
         // Unacknowledged drops preserve storage, as with other editor owners.
+    }
+}
+
+#[cfg(test)]
+mod rejection_tests {
+    use super::*;
+    use anyhow::Context;
+
+    #[test]
+    fn production_build_reports_only_unsafe_listener_rejections() {
+        let profile = crate::profile::parse_str(
+            "[General]\nmixed-port = 6152\n[Rule]\nFINAL,DIRECT\n",
+            &crate::profile::ParseOptions {
+                expand_includes: false,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let plan = crate::runtime::listen::ListenPlan::from_profile_and_cli(
+            &profile, "0.0.0.0", None, None, None, None,
+        );
+        let unsafe_listeners = plan
+            .validate_security(false, false)
+            .context("validate listener security")
+            .context("load mock-private-profile.conf")
+            .unwrap_err();
+        let rejection = EditorTailscaleSaveRejection::from_production_build(&unsafe_listeners);
+        assert_eq!(
+            rejection.downcast_ref::<EditorTailscaleSaveRejection>(),
+            Some(&EditorTailscaleSaveRejection::UNSAFE_LISTENERS)
+        );
+        assert!(!format!("{rejection:#}").contains("0.0.0.0"));
+
+        let other = anyhow!("mock-private-dependency").context("load mock-private-profile.conf");
+        let masked = EditorTailscaleSaveRejection::from_production_build(&other);
+        assert!(
+            masked
+                .downcast_ref::<EditorTailscaleSaveRejection>()
+                .is_none()
+        );
+        assert_eq!(
+            format!("{masked:#}"),
+            "Production candidate dependencies are unavailable or invalid"
+        );
     }
 }
 
