@@ -1283,7 +1283,11 @@ fn general_key_classification(name: &str) -> Classification {
             CapabilityStatus::ParseOnly,
             "iOS Network Extension or cellular behavior has no Linux runtime equivalent",
         ),
-        "set-system-socks-proxy" | "subnet-exp-wifi-always-match" => classified(
+        "set-system-socks-proxy" => classified(
+            CapabilityStatus::ParseOnly,
+            "parsed for the macOS host system-proxy settings; the Linux headless runtime does not manage system proxies",
+        ),
+        "subnet-exp-wifi-always-match" => classified(
             CapabilityStatus::ParseOnly,
             "macOS system-proxy or primary-Wi-Fi integration is not part of the Linux headless runtime",
         ),

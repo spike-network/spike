@@ -449,14 +449,16 @@ impl ControlPlane {
         }
     }
 
-    /// Effective `[General] skip-proxy` entries from the active runtime snapshot.
-    pub fn system_proxy_bypass_domains(&self) -> Vec<String> {
-        self.current()
+    /// Desktop system-proxy settings from one active runtime snapshot.
+    pub fn system_proxy_settings(&self) -> (Vec<String>, bool) {
+        let snapshot = self.current();
+        let domains = snapshot
             .general
             .skip_proxy
             .iter()
             .map(crate::runtime::general::SkipPattern::to_config_string)
-            .collect()
+            .collect();
+        (domains, snapshot.general.set_system_socks_proxy)
     }
 
     /// Active explicit proxy, MTProto, and TCP forwarding listeners for `/status`.

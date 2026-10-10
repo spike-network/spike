@@ -464,6 +464,8 @@ pub struct GeneralSettings {
     pub skip_proxy: Vec<SkipPattern>,
     /// Parsed desktop system-proxy setting; it does not affect routing.
     pub exclude_simple_hostnames: bool,
+    /// Whether the desktop host also manages the system SOCKS proxy.
+    pub set_system_socks_proxy: bool,
     /// Prefer `http-api` when both are set.
     pub http_api: Option<ControllerAccess>,
     pub external_controller: Option<ControllerAccess>,
@@ -550,6 +552,7 @@ impl Default for GeneralSettings {
             skip_proxy_enabled: true,
             skip_proxy: Vec::new(),
             exclude_simple_hostnames: false,
+            set_system_socks_proxy: true,
             http_api: None,
             external_controller: None,
             http_api_tls: false,
@@ -653,6 +656,12 @@ impl GeneralSettings {
                     if let Some(b) = parse_bool(v) {
                         s.exclude_simple_hostnames = b;
                     }
+                }
+                "set-system-socks-proxy" => {
+                    if let Some(enabled) = parse_bool(v) {
+                        s.set_system_socks_proxy = enabled;
+                    }
+                    s.platform_noop_keys.push(key.to_ascii_lowercase());
                 }
                 "http-api" => {
                     s.http_api = ControllerAccess::parse(v);
@@ -871,7 +880,6 @@ impl GeneralSettings {
                 | "include-apns"
                 | "include-cellular-services"
                 | "hide-vpn-icon"
-                | "set-system-socks-proxy"
                 | "subnet-exp-wifi-always-match"
                 | "debug-cpu-usage"
                 | "debug-memory-usage"
@@ -1303,6 +1311,24 @@ mod tests {
                 .iter()
                 .any(|key| key == "dns-failed-server")
         );
+    }
+
+    #[test]
+    fn system_socks_proxy_defaults_on_and_parses() {
+        for (setting, expected) in [("", true), ("true", true), ("false", false)] {
+            let entry = if setting.is_empty() {
+                String::new()
+            } else {
+                format!("set-system-socks-proxy={setting}\n")
+            };
+            let profile = parse_str(
+                &format!("[General]\n{entry}socks5-listen=127.0.0.1:2083\n[Rule]\nFINAL,DIRECT\n"),
+                &ParseOptions::default(),
+            )
+            .unwrap();
+            let settings = GeneralSettings::from_profile(&profile);
+            assert_eq!(settings.set_system_socks_proxy, expected);
+        }
     }
 
     #[test]

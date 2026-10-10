@@ -101,7 +101,7 @@ spike effective -f profile.conf --select PROXY=HK
 | 未知 section | 🟠 仅解析 | 未知扩展 | 默认保留并告警；`check --strict` 拒绝，补齐 registry 后才能决定方向 |
 | General `exclude-simple-hostnames` | 🟠 仅解析 | 平台不适用 | 官方语义在系统代理与 VIF 间切换；Spike 不接管桌面系统代理 |
 | General 当前 iOS/Network Extension 键 | 🟠 仅解析 | 平台不适用 | 包括 `allow-hotspot-access`、`wifi-assist`、`all-hybrid`、`compatibility-mode`、`auto-suspend`、`include-all-networks`、`include-local-networks`、`include-apns`、`include-cellular-services`、`hide-vpn-icon` |
-| General 当前 macOS 系统集成键 | 🟠 仅解析 | 平台不适用 | 包括 `set-system-socks-proxy`、`subnet-exp-wifi-always-match`；Linux 使用显式 listener、route/netlink 与外部系统集成 |
+| General 当前 macOS 系统集成键 | 🟠 仅解析 | 平台不适用 | Linux 不管理系统代理；`set-system-socks-proxy` 的有效值提供给 Mac 宿主（默认 true），不改变 SOCKS listener；`subnet-exp-wifi-always-match` 仍仅保留 |
 | General 旧代理监听地址 | 🟢 生效 | 当前范围 | `interface` 与 `socks-interface` 接受 IPv4 / IPv6 literal，分别设置已有 HTTP / SOCKS 端口的地址，不开启额外服务或改变 mixed 地址；与规范监听声明按原文顺序覆盖首个地址，启动 host / port 覆盖仍生效。公开监听仍要求认证或 LAN 限制。私有编辑器迁移独立、无条件的数值端口（可选接口）为 `http-listen` / `socks5-listen`，保留注释和换行；含 mixed、同协议多个端口别名 / 规范声明、重复、条件、多 General 或 General include 时不自动迁移，完整命名空间迁移尚未实现 |
 | General 旧平台键 | 🟠 仅解析 | 历史兼容 | `bypass-system`、`all-networks`、`use-default-policy-if-wifi-not-primary`、`proxy-settings-interface`、`show-primary-interface-changed-notification`、`network-framework` 仅供旧 Profile 通过解析 |
 | General `debug-cpu-usage` / `debug-memory-usage` | 🟠 仅解析 | 产品形态不适用 | 使用 metrics、结构化日志和标准 Linux profiler，不复制客户端 support mode |
@@ -429,7 +429,7 @@ HTTP 与 SSH 节点的编辑字段元数据将 `test-timeout`、`test-udp`、`hy
 | ✅ 生效 | Outbound Mode | Control API/CLI 可在进程内原子切换 `rule`、`direct`、`global`；所有显式/透明入站、端口转发、follow-outbound DNS 与 provider fetch 共享同一 Router 决策；兼容 reload 保留状态，global policy 消失时安全回退 `rule` |
 | 🟡 部分生效 | `ipv6-vif` | `disabled`/legacy `off`、`auto`、`always` 控制 Linux TUN IPv6 address/route，并控制 TPROXY 是否启用 IPv6 listener、`inet` capture rule 与 IPv6 local route/rule；TUN `auto` 要求 namespace 已有 global IPv6 address/default route，CLI 可显式 override。IPv6 TCP/UDP/DNS/fragment/echo 与 forwarded gateway admission 已进入数据面 |
 | 🟠 仅解析 | `bypass-system`, `proxy-settings-interface`, `show-primary-interface-changed-notification`, `network-framework`, `use-default-policy-if-wifi-not-primary` | **历史兼容**：旧 Apple 平台键可通过解析，但不属于当前 Linux runtime 目标 |
-| 🟠 仅解析 | `set-system-socks-proxy`, `subnet-exp-wifi-always-match` | **平台不适用**：macOS 系统代理/primary Wi-Fi 集成；Linux 使用显式 listener、route/netlink 与外部系统集成 |
+| 🟠 仅解析 | `set-system-socks-proxy`, `subnet-exp-wifi-always-match` | **Linux 平台不适用**：前者提供默认 true 的有效值给 Mac 宿主；false 只关闭系统 SOCKS 设置，不关闭 listener；后者仍仅保留 |
 | 🟠 仅解析 | `wifi-assist`, `all-hybrid`, `allow-hotspot-access`, `compatibility-mode`, `auto-suspend`, `include-all-networks`, `include-local-networks`, `include-apns`, `include-cellular-services`, `hide-vpn-icon` | **平台不适用**：iOS Network Extension、蜂窝或状态栏语义没有 Linux 等价合同；`include-all/local-networks` 仅出现在只读 Linux plan，不进入数据面 |
 | 🟠 仅解析 | legacy `all-networks` | **历史兼容**：接受旧 iOS Profile，但不建立 tunnel scope |
 | 🟠 仅解析 | `debug-cpu-usage`, `debug-memory-usage` | **产品形态不适用**：不复制客户端 support mode；使用 metrics、结构化日志和标准 profiler |

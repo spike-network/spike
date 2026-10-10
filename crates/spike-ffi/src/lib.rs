@@ -699,9 +699,13 @@ impl SpikeRuntime {
                 }
                 RuntimeRequest::TrafficOverview => serde_json::to_value(plane.traffic_overview())
                     .context("serialize traffic overview"),
-                RuntimeRequest::SystemProxyBypass => Ok(json!({
-                    "domains": plane.system_proxy_bypass_domains(),
-                })),
+                RuntimeRequest::SystemProxyBypass => {
+                    let (domains, set_system_socks_proxy) = plane.system_proxy_settings();
+                    Ok(json!({
+                        "domains": domains,
+                        "set_system_socks_proxy": set_system_socks_proxy,
+                    }))
+                }
                 RuntimeRequest::Groups => serde_json::to_value(plane.list_groups().await)
                     .context("serialize policy groups"),
                 RuntimeRequest::Profiles => Ok(json!({

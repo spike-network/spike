@@ -201,6 +201,7 @@ pub struct EffectiveRuntime {
     pub proxy_restricted_to_lan: bool,
     pub gateway_restricted_to_lan: bool,
     pub exclude_simple_hostnames: bool,
+    pub set_system_socks_proxy: bool,
     pub skip_proxy: Vec<String>,
     pub show_error_page: bool,
     pub show_error_page_for_reject: bool,
@@ -791,6 +792,7 @@ fn effective_runtime(general: &GeneralSettings, limits: &RuntimeLimits) -> Effec
         proxy_restricted_to_lan: general.proxy_restricted_to_lan,
         gateway_restricted_to_lan: general.gateway_restricted_to_lan,
         exclude_simple_hostnames: general.exclude_simple_hostnames,
+        set_system_socks_proxy: general.set_system_socks_proxy,
         skip_proxy: general
             .skip_proxy
             .iter()
