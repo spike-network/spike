@@ -413,12 +413,13 @@ mod tests {
 
     fn verify_checkpoint_requests(synchronized: bool, checkpointed: bool, publishing: bool) {
         let directory = std::env::temp_dir().join(format!(
-            "spike-managed-graph-ffi-{}-{}-{synchronized}-{checkpointed}",
+            "spike-managed-graph-ffi-{}-{}-{synchronized}-{checkpointed}-{}",
             std::process::id(),
             std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
                 .unwrap()
-                .as_nanos()
+                .as_nanos(),
+            crate::tests::NEXT_TEST_ROOT_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
         ));
         std::fs::create_dir(&directory).unwrap();
         let mut fixture = Fixture(directory.canonicalize().unwrap(), None);

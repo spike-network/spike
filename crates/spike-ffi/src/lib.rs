@@ -1638,7 +1638,7 @@ mod tests {
     use std::sync::atomic::{AtomicU64, Ordering};
     use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
-    static NEXT_TEST_ROOT_ID: AtomicU64 = AtomicU64::new(0);
+    pub(crate) static NEXT_TEST_ROOT_ID: AtomicU64 = AtomicU64::new(0);
 
     #[test]
     fn geodata_update_command_decodes_database_and_profile_binding() {

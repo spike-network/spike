@@ -3842,12 +3842,13 @@ mod tests {
             }
         }
         let directory = std::env::temp_dir().join(format!(
-            "spike-copy-ffi-{}-{}",
+            "spike-copy-ffi-{}-{}-{}",
             std::process::id(),
             std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
                 .unwrap()
-                .as_nanos()
+                .as_nanos(),
+            crate::tests::NEXT_TEST_ROOT_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
         ));
         std::fs::create_dir(&directory).unwrap();
         let fixture = Cleanup(directory.canonicalize().unwrap());
@@ -6741,12 +6742,13 @@ mod tests {
 
     fn verify_cached_linked_copy(managed: bool, conditional: bool) {
         let directory = std::env::temp_dir().join(format!(
-            "spike-ffi-linked-preparation-{}-{}",
+            "spike-ffi-linked-preparation-{}-{}-{}",
             std::process::id(),
             std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
                 .unwrap()
-                .as_nanos()
+                .as_nanos(),
+            crate::tests::NEXT_TEST_ROOT_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
         ));
         std::fs::create_dir_all(&directory).unwrap();
         struct Cleanup(std::path::PathBuf);
