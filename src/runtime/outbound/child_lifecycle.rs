@@ -84,9 +84,14 @@ struct ExitState {
 }
 
 #[derive(Default)]
-pub(crate) struct ChildExitTracker {
+struct ExitSignal {
     state: Mutex<ExitState>,
     changed: Notify,
+}
+
+#[derive(Default)]
+pub(crate) struct ChildExitTracker {
+    exit: Arc<ExitSignal>,
     #[cfg(unix)]
     storage: Option<crate::runtime::ProxyEditorStorageLease>,
 }
@@ -109,12 +114,16 @@ impl ChildExitTracker {
     }
 
     fn mark_failed(&self) {
-        self.state.lock().unwrap_or_else(|e| e.into_inner()).failed = true;
+        self.exit
+            .state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .failed = true;
         #[cfg(unix)]
         if let Some(storage) = &self.storage {
             storage.mark_failed();
         }
-        self.changed.notify_waiters();
+        self.exit.changed.notify_waiters();
     }
 
     fn register(self: &Arc<Self>) -> Result<ChildLease> {
@@ -122,7 +131,7 @@ impl ChildExitTracker {
         if let Some(storage) = &self.storage {
             storage.verify()?;
         }
-        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let mut state = self.exit.state.lock().unwrap_or_else(|e| e.into_inner());
         ensure!(!state.closed, "Editor child process scope is closed");
         ensure!(
             !state.failed,
@@ -134,13 +143,16 @@ impl ChildExitTracker {
         );
         state.active += 1;
         Ok(ChildLease {
-            tracker: Arc::clone(self),
-            completed: false,
+            tracker: Some(Arc::clone(self)),
         })
     }
 
     pub(crate) fn close(&self) {
-        self.state.lock().unwrap_or_else(|e| e.into_inner()).closed = true;
+        self.exit
+            .state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .closed = true;
     }
 
     pub(crate) async fn close_and_wait(&self, timeout: Duration) -> Result<()> {
@@ -151,11 +163,11 @@ impl ChildExitTracker {
         self.close();
         let wait = async {
             loop {
-                let changed = self.changed.notified();
+                let changed = self.exit.changed.notified();
                 tokio::pin!(changed);
                 changed.as_mut().enable();
                 {
-                    let state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+                    let state = self.exit.state.lock().unwrap_or_else(|e| e.into_inner());
                     if state.failed {
                         bail!("Editor child process retirement was not acknowledged");
                     }
@@ -173,8 +185,7 @@ impl ChildExitTracker {
 }
 
 pub(super) struct ChildLease {
-    tracker: Arc<ChildExitTracker>,
-    completed: bool,
+    tracker: Option<Arc<ChildExitTracker>>,
 }
 
 impl ChildLease {
@@ -183,18 +194,20 @@ impl ChildLease {
     }
 
     fn finish(&mut self, acknowledged: bool) {
-        if self.completed {
+        let Some(tracker) = self.tracker.take() else {
             return;
+        };
+        if !acknowledged {
+            tracker.mark_failed();
         }
-        self.completed = true;
-        let mut state = self.tracker.state.lock().unwrap_or_else(|e| e.into_inner());
+        // Release the storage lease before a waiter can observe this exit.
+        let exit = Arc::clone(&tracker.exit);
+        drop(tracker);
+        let mut state = exit.state.lock().unwrap_or_else(|e| e.into_inner());
         state.active -= 1;
         state.failed |= !acknowledged;
         drop(state);
-        if !acknowledged {
-            self.tracker.mark_failed();
-        }
-        self.tracker.changed.notify_waiters();
+        exit.changed.notify_waiters();
     }
 }
 
@@ -538,7 +551,7 @@ mod tests {
                     result = &mut output => panic!("mock command exited early: {result:?}"),
                     _ = tokio::time::sleep(Duration::from_millis(10)) => {}
                 }
-                assert_eq!(context.children.state.lock().unwrap().active, 1);
+                assert_eq!(context.children.exit.state.lock().unwrap().active, 1);
                 drop(output);
             })
             .await;
@@ -584,6 +597,20 @@ mod tests {
             .unwrap();
         assert_eq!(unsafe { libc::kill(pid, 0) }, -1);
         reaper.join().unwrap();
+    }
+
+    #[tokio::test]
+    async fn acknowledged_exit_releases_tracker_before_waiters_observe_it() {
+        let tracker = Arc::new(ChildExitTracker::default());
+        let mut lease = tracker.register().unwrap();
+        // A reaper finishes the receipt before it drops it.
+        lease.finish(true);
+        tracker
+            .close_and_wait(Duration::from_secs(1))
+            .await
+            .unwrap();
+        assert_eq!(Arc::strong_count(&tracker), 1);
+        drop(lease);
     }
 
     #[tokio::test]
