@@ -560,7 +560,7 @@ struct RunArgs {
     /// LAN/Wi-Fi SOCKS5 proxy port override
     #[arg(long, env = "SPIKE_WIFI_SOCKS_PORT")]
     wifi_socks_port: Option<u16>,
-    /// MTProto inbound port override (requires a configured `[MTProto]` section)
+    /// MTProto inbound port override (unused when the profile has no `[MTProto]` section)
     #[arg(long, env = "SPIKE_MTPROTO_PORT")]
     mtproto_port: Option<u16>,
     /// Enable the control API on a Unix socket (default: runtime/control.sock)

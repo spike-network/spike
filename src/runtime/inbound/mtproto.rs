@@ -89,10 +89,9 @@ impl MtprotoConfig {
         profile: &Profile,
         port_override: Option<u16>,
     ) -> Result<Option<Self>> {
+        // Like the Wi-Fi port overrides, the startup port applies only to
+        // profiles that configure the listener.
         let Some(section) = profile.first_section("MTProto") else {
-            if port_override.is_some() {
-                bail!("MTProto port override requires a configured [MTProto] section");
-            }
             return Ok(None);
         };
         let mut interface = None;
@@ -1737,7 +1736,7 @@ mod tests {
     }
 
     #[test]
-    fn port_override_requires_mtproto_section() {
+    fn port_override_is_unused_without_mtproto_section() {
         let profile = crate::profile::parse_str(
             "[Rule]\nFINAL,DIRECT\n",
             &crate::profile::ParseOptions {
@@ -1746,11 +1745,10 @@ mod tests {
             },
         )
         .unwrap();
-        let error = MtprotoConfig::from_profile_with_port(&profile, Some(6753)).unwrap_err();
         assert!(
-            error
-                .to_string()
-                .contains("requires a configured [MTProto] section")
+            MtprotoConfig::from_profile_with_port(&profile, Some(6753))
+                .unwrap()
+                .is_none()
         );
     }
 
