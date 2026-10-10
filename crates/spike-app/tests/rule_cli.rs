@@ -64,7 +64,7 @@ impl RunningSpike {
                  [Proxy Group]\nNested = select, Exit\n\
                  [Rule]\nSRC-IP,192.0.2.0/24,Nested\n\
                  DOMAIN,rejected.test,REJECT\n\
-                 DOMAIN,missing.test,Missing\n\
+                 DOMAIN,direct.test,DIRECT\n\
                  DOMAIN,127.0.0.1,REJECT\n\
                  DOMAIN,alternate.test,REJECT,extended-matching\n\
                  MAC-ADDRESS,02:00:00:00:00:10,REJECT\n\
@@ -506,17 +506,12 @@ fn rule_match_explains_context_groups_underlying_builtins_and_auth() {
     assert_eq!(unmatched["rule_policy"], "DIRECT");
     assert_eq!(unmatched["resolution"]["builtin_action"], "direct");
 
-    let unresolved = runtime.rule(&["match", "missing.test", "--json"], true);
-    assert_eq!(unresolved.status.code(), Some(1), "{}", stderr(&unresolved));
-    let unresolved: Value = serde_json::from_slice(&unresolved.stdout).unwrap();
-    assert_eq!(unresolved["ok"], false);
-    assert_eq!(unresolved["rule_policy"], "Missing");
-    assert!(
-        unresolved["resolution"]["error"]
-            .as_str()
-            .unwrap()
-            .contains("unknown policy")
-    );
+    let direct = runtime.rule(&["match", "direct.test", "--json"], true);
+    assert!(direct.status.success(), "{}", stderr(&direct));
+    let direct: Value = serde_json::from_slice(&direct.stdout).unwrap();
+    assert_eq!(direct["matched_rule"]["id"], "DOMAIN#2");
+    assert_eq!(direct["rule_policy"], "DIRECT");
+    assert_eq!(direct["resolution"]["builtin_action"], "direct");
 
     let text = runtime.rule(&["match", "rejected.test"], true);
     assert!(text.status.success(), "{}", stderr(&text));

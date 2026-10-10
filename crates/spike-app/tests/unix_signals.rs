@@ -267,8 +267,14 @@ fn unix_signals_reload_or_shutdown_as_documented() {
         logs.contains("aborted=1"),
         "missing aborted task count:\n{logs}"
     );
+    // Editor task shutdown time is charged against the configured deadline.
+    let deadline = logs
+        .split("deadline_seconds=")
+        .nth(1)
+        .and_then(|rest| rest.split_whitespace().next())
+        .and_then(|value| value.parse::<f64>().ok());
     assert!(
-        logs.contains("deadline_seconds=1"),
+        deadline.is_some_and(|deadline| deadline > 0.9 && deadline <= 1.0),
         "missing configured deadline:\n{logs}"
     );
     drop(tunnel);

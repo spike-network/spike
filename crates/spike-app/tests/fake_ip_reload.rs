@@ -6,7 +6,10 @@ use std::collections::BTreeSet;
 use std::net::{Ipv4Addr, TcpListener, TcpStream};
 use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+static NEXT_ROOT_ID: AtomicU64 = AtomicU64::new(0);
 
 struct RunningSpike {
     root: PathBuf,
@@ -25,12 +28,13 @@ impl RunningSpike {
         let api_port = api.local_addr().unwrap().port();
         let mixed_port = mixed.local_addr().unwrap().port();
         let root = std::env::temp_dir().join(format!(
-            "fake-ip-http-{}-{:x}",
+            "fake-ip-http-{}-{:x}-{}",
             std::process::id(),
             SystemTime::now()
                 .duration_since(UNIX_EPOCH)
                 .unwrap()
                 .as_nanos(),
+            NEXT_ROOT_ID.fetch_add(1, Ordering::Relaxed)
         ));
         std::fs::create_dir_all(&root).unwrap();
         for name in ["a", "b"] {
