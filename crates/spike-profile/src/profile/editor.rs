@@ -232,16 +232,21 @@ pub(super) fn insert_named_profile_declaration(
         .iter()
         .position(|section| section.name == section_name && section.arg.as_deref() == arg)
     {
-        let offset = profile
+        let line_offset =
+            |line: usize| -> usize { source.split_inclusive('\n').take(line).map(str::len).sum() };
+        let mut offset = profile
             .sections
             .get(index + 1)
-            .map_or(source.len(), |section| {
-                source
-                    .split_inclusive('\n')
-                    .take(section.line - 1)
-                    .map(str::len)
-                    .sum()
-            });
+            .map_or(source.len(), |section| line_offset(section.line - 1));
+        // Keep blank lines separating this section from the next one below the new declaration.
+        let body_start = line_offset(profile.sections[index].line);
+        while offset > body_start && source[..offset].ends_with('\n') {
+            let start = source[..offset - 1].rfind('\n').map_or(0, |end| end + 1);
+            if start < body_start || !source[start..offset].trim().is_empty() {
+                break;
+            }
+            offset = start;
+        }
         let prefix = if offset > 0 && !source[..offset].ends_with('\n') {
             newline
         } else {
@@ -701,6 +706,26 @@ mod tests {
         let missing =
             add_proxy_profile_entry("[Rule]\nFINAL,DIRECT", "Example", &definition).unwrap();
         assert!(missing.starts_with("[Rule]\nFINAL,DIRECT\n\n[Proxy]\n"));
+    }
+
+    #[test]
+    fn insertion_stays_above_blank_lines_separating_sections() {
+        let definition = parse_proxy_definition("http, proxy.example.test, 8080").unwrap();
+        let source = "[Proxy]\r\nOld = direct\r\n\r\n \r\n[Rule]\r\nFINAL,Old\r\n";
+        assert_eq!(
+            add_proxy_profile_entry(source, "New", &definition).unwrap(),
+            "[Proxy]\r\nOld = direct\r\nNew = http, proxy.example.test, 8080\r\n\r\n \r\n[Rule]\r\nFINAL,Old\r\n"
+        );
+        let last = "[Rule]\nFINAL,DIRECT\n[Proxy]\nOld = direct\n\n";
+        assert_eq!(
+            add_proxy_profile_entry(last, "New", &definition).unwrap(),
+            "[Rule]\nFINAL,DIRECT\n[Proxy]\nOld = direct\nNew = http, proxy.example.test, 8080\n\n"
+        );
+        let empty_section = "[Proxy]\n\n[Rule]\nFINAL,DIRECT\n";
+        assert_eq!(
+            add_proxy_profile_entry(empty_section, "New", &definition).unwrap(),
+            "[Proxy]\nNew = http, proxy.example.test, 8080\n\n[Rule]\nFINAL,DIRECT\n"
+        );
     }
 
     #[test]
