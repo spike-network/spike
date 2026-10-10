@@ -395,9 +395,14 @@ mod tests {
             updated,
             source.replacen("#!include Old.conf", "#!include New.conf", 1)
         );
-        // The existing parser retains the leading requirement/include text as
-        // a comment. File editing must not change that parser behavior.
-        assert_eq!(file_profile_references(&updated).unwrap().len(), 2);
+        // A leading requirement is a line condition, so its include remains a
+        // separate reference and is not rewritten with the selected field.
+        let references = file_profile_references(&updated).unwrap();
+        assert_eq!(references.len(), 3);
+        assert_eq!(
+            (references[2].line, references[2].value.as_str()),
+            (4, "Old.conf")
+        );
     }
 
     #[test]

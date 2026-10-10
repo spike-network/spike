@@ -2477,7 +2477,8 @@ mod tests {
         let tunnel_source = "[Tailscale mock-tailnet]\ninteractive-login=true\ncontrol-url=https://control.example.test\nexit-node=auto\nauto-add-magic-dns-rule=false\n";
         std::fs::write(&fixture.edited, source).unwrap();
         std::fs::write(&tunnel, tunnel_source).unwrap();
-        fixture.active = fixture.edited.clone();
+        // Copy graphs address their root canonically; temp directories may be symlinks.
+        fixture.active = fixture.edited.canonicalize().unwrap();
         let plane = Arc::new(fixture.plane().await);
         let tasks = &plane.editor_authorizations;
         let owner = tasks.create_owner().unwrap();
@@ -2485,12 +2486,14 @@ mod tests {
         let entry = crate::profile::proxy_profile_entries(source)
             .unwrap()
             .remove(0);
+        // The control plane binds drafts to its installed module directory.
+        let installed_dir = fixture.directories.state_dir.join("modules");
         let prepared =
             crate::runtime::profile_unlink_transaction::prepare_copied_named_tunnel_proxy_graph(
                 &fixture.edited,
                 &fixture.edited,
                 &fixture.directories.cache_dir,
-                None,
+                Some(&installed_dir),
                 entry.definition.unwrap(),
             )
             .await
@@ -2501,7 +2504,7 @@ mod tests {
         let draft = BoundNamedTunnelProxyDraft {
             profile_path: fixture.edited.clone(),
             proxy_path: fixture.edited.clone(),
-            installed_dir: None,
+            installed_dir: Some(installed_dir),
             expected_binding: prepared.sources.sources.binding,
             mutation: ProxyDraftMutation::Duplicate {
                 line: entry.line,
@@ -2555,12 +2558,14 @@ mod tests {
             .edit
             .documents
             .iter()
+            .filter(|document| document.original != document.source)
             .map(|document| stage(&document.path, &document.source, "candidate"))
             .collect::<Vec<_>>();
         let restores = plan
             .edit
             .documents
             .iter()
+            .filter(|document| document.original != document.source)
             .map(|document| stage(&document.path, &document.original, "restore"))
             .collect::<Vec<_>>();
         let (publication, receipt) = plane
@@ -2704,7 +2709,10 @@ mod tests {
         wait_authorization_task(tasks, &owner, &task.id, Status::Saved).await;
         assert_eq!(tasks.available_permits(), available_permits);
         assert!(!journal_path.exists());
-        assert!(restores.iter().all(|file| !file.path.exists()));
+        // Restore staging remains owned by the caller that created it.
+        for file in &restores {
+            std::fs::remove_file(&file.path).unwrap();
+        }
         assert!(!tasks.storage_root(&task.id).exists());
         plane.listeners.lock().await.stop_accepting().await;
         tasks
