@@ -1030,6 +1030,65 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn reload_releases_transports_pooled_by_a_retained_snapshot() {
+        use crate::runtime::outbound::snell::v6::{Mode, reuse};
+        use crate::runtime::stream::AnyStream;
+        use spike_snell::v6::SnellV6Client;
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+
+        const PSK: &[u8] = b"retained-snapshot-psk";
+        let fixture = Fixture::new();
+        let plane = fixture.plane().await;
+        // A live client connection holds its accept-time snapshot.
+        let retained = plane.current();
+        let scope = format!("{:p}:Proxy", &*retained.engine);
+        let client = SnellV6Client::new(PSK.to_vec(), Vec::new(), Mode::Default);
+        let (local, remote) = tokio::io::duplex(1 << 16);
+        let server = tokio::spawn(async move {
+            spike_snell::test_support::serve_reuse_session(
+                AnyStream::new(remote),
+                PSK,
+                Mode::Default,
+                1,
+            )
+            .await
+            .unwrap()
+        });
+        let mut stream = reuse::dial_reused(
+            client.clone(),
+            &scope,
+            "snell.example.test",
+            4400,
+            "target.example.test",
+            443,
+            std::time::Duration::from_secs(5),
+            |_| None,
+            || async move { Ok(AnyStream::new(local)) },
+        )
+        .await
+        .unwrap();
+        stream.write_all(b"ping").await.unwrap();
+        let mut echo = [0; 4];
+        stream.read_exact(&mut echo).await.unwrap();
+        stream.shutdown().await.unwrap();
+        let _ = stream.read_to_end(&mut Vec::new()).await;
+        drop(stream);
+        assert_eq!(
+            reuse::ready_session_count(&client, &scope, "snell.example.test", 4400),
+            1
+        );
+
+        plane.reload().await.unwrap();
+
+        assert_eq!(
+            reuse::ready_session_count(&client, &scope, "snell.example.test", 4400),
+            0
+        );
+        assert_eq!(server.await.unwrap(), 1);
+        drop(retained);
+    }
+
+    #[tokio::test]
     async fn managed_update_publishes_cache_only_with_valid_snapshot() {
         let fixture = Fixture::new();
         let original = managed_text("DIRECT");

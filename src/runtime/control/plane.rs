@@ -3072,6 +3072,11 @@ impl ControlPlane {
         };
         // Abort previous hijack listeners so :53 can re-bind.
         prev.hijack.abort();
+        // Live client connections keep the replaced snapshot alive, so its
+        // engine may drop long after activation. Release its pooled
+        // transports now: exclusive owners such as a Tailscale identity must
+        // be free for the new engine, and streams keep their own sessions.
+        prev.engine.clear_policy_scoped_sessions();
         log_selection_warning_entries(&selection_warnings);
         if scheduled_provider_refresh {
             info!(
