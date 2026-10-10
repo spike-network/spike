@@ -5,8 +5,33 @@ use std::fs;
 use std::io::{Read, Write};
 use std::net::{Ipv4Addr, Ipv6Addr, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Stdio};
+use std::process::{Child, Command, Output, Stdio};
+use std::sync::{Mutex, MutexGuard};
 use std::time::{Duration, Instant};
+
+/// A child shares every open descriptor until it execs, so a port reservation
+/// dropped while another test spawns can keep accepting, and then reset,
+/// connections meant for the runtime. Reservations exist only between spawns.
+static SPAWN: Mutex<()> = Mutex::new(());
+
+fn spawn_lock() -> MutexGuard<'static, ()> {
+    SPAWN
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+fn output(command: &mut Command) -> Output {
+    let child = {
+        let _spawning = spawn_lock();
+        command
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap()
+    };
+    child.wait_with_output().unwrap()
+}
 
 struct TestRoot(PathBuf);
 
@@ -83,6 +108,7 @@ struct RunningSpike(Child);
 
 impl RunningSpike {
     fn spawn(command: &mut Command) -> Self {
+        let _spawning = spawn_lock();
         Self(command.spawn().unwrap())
     }
 
@@ -119,6 +145,7 @@ impl Drop for RunningSpike {
 }
 
 fn reserve_port() -> u16 {
+    let _reserving = spawn_lock();
     TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
         .unwrap()
         .local_addr()
@@ -127,6 +154,7 @@ fn reserve_port() -> u16 {
 }
 
 fn reserve_distinct_ports(count: usize) -> Vec<u16> {
+    let _reserving = spawn_lock();
     let listeners = (0..count)
         .map(|_| TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap())
         .collect::<Vec<_>>();
@@ -164,6 +192,7 @@ fn connect_status(proxy_port: u16, target_port: u16) -> String {
 fn protocol_specific_hosts_start_separate_listeners_on_the_same_port() {
     for reverse in [false, true] {
         let root = TestRoot::new();
+        let reserving = spawn_lock();
         let reservation = TcpListener::bind((Ipv6Addr::LOCALHOST, 0)).unwrap();
         let port = reservation.local_addr().unwrap().port();
         let ipv4_reservation = TcpListener::bind((Ipv4Addr::LOCALHOST, port)).unwrap();
@@ -182,6 +211,7 @@ fn protocol_specific_hosts_start_separate_listeners_on_the_same_port() {
         .unwrap();
         drop(reservation);
         drop(ipv4_reservation);
+        drop(reserving);
         let mut command = root.command(&profile);
         let mut runtime = RunningSpike::spawn(&mut command);
         runtime.wait_for_tcp((Ipv4Addr::LOCALHOST, port));
@@ -216,11 +246,11 @@ fn profile_listener_lists_bind_every_address_and_match_effective_output() {
         "[General]\nloglevel=error\nhttp-listen=127.0.0.1:{},127.0.0.1:{}\nsocks5-listen=127.0.0.1:{},127.0.0.1:{}\n[Rule]\nFINAL,REJECT\n",
         ports[0], ports[1], ports[2], ports[3],
     )).unwrap();
-    let output = Command::new(env!("CARGO_BIN_EXE_spike"))
-        .args(["effective", "--file"])
-        .arg(&profile)
-        .output()
-        .unwrap();
+    let output = output(
+        Command::new(env!("CARGO_BIN_EXE_spike"))
+            .args(["effective", "--file"])
+            .arg(&profile),
+    );
     assert!(
         output.status.success(),
         "{}",
@@ -291,13 +321,13 @@ fn invalid_list_members_and_credentials_fail_run_and_effective_without_echo() {
         .unwrap();
         for command in ["run", "effective"] {
             let output = if command == "run" {
-                root.command(&profile).output().unwrap()
+                output(&mut root.command(&profile))
             } else {
-                Command::new(env!("CARGO_BIN_EXE_spike"))
-                    .args([command, "--file"])
-                    .arg(&profile)
-                    .output()
-                    .unwrap()
+                output(
+                    Command::new(env!("CARGO_BIN_EXE_spike"))
+                        .args([command, "--file"])
+                        .arg(&profile),
+                )
             };
             assert!(!output.status.success(), "{command}");
             let error = String::from_utf8_lossy(&output.stderr);
@@ -409,14 +439,14 @@ fn run_only_environment_variables_do_not_change_effective() {
     let profile_port = ports[0];
     let environment_port = ports[1];
     let profile = root.profile(profile_port);
-    let output = Command::new(env!("CARGO_BIN_EXE_spike"))
-        .arg("effective")
-        .arg("--file")
-        .arg(&profile)
-        .env("SPIKE_LISTEN", "127.0.0.1")
-        .env("SPIKE_HTTP_PORT", environment_port.to_string())
-        .output()
-        .unwrap();
+    let output = output(
+        Command::new(env!("CARGO_BIN_EXE_spike"))
+            .arg("effective")
+            .arg("--file")
+            .arg(&profile)
+            .env("SPIKE_LISTEN", "127.0.0.1")
+            .env("SPIKE_HTTP_PORT", environment_port.to_string()),
+    );
     assert!(
         output.status.success(),
         "{}",
@@ -433,19 +463,19 @@ fn run_only_environment_variables_do_not_change_effective() {
 fn explicit_cli_runtime_limit_overrides_environment() {
     let root = TestRoot::new();
     let profile = root.profile(reserve_port());
-    let output = Command::new(env!("CARGO_BIN_EXE_spike"))
-        .arg("run")
-        .arg("--file")
-        .arg(profile)
-        .env("SPIKE_MAX_CONNECTIONS", "not-a-number")
-        .args([
-            "--max-connections",
-            "7",
-            "--tun-name",
-            "invalid-without-tun",
-        ])
-        .output()
-        .unwrap();
+    let output = output(
+        Command::new(env!("CARGO_BIN_EXE_spike"))
+            .arg("run")
+            .arg("--file")
+            .arg(profile)
+            .env("SPIKE_MAX_CONNECTIONS", "not-a-number")
+            .args([
+                "--max-connections",
+                "7",
+                "--tun-name",
+                "invalid-without-tun",
+            ]),
+    );
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(
         stderr.contains("--tun-name <NAME>") && stderr.contains("--tun"),
@@ -458,13 +488,13 @@ fn explicit_cli_runtime_limit_overrides_environment() {
 fn invalid_runtime_limit_environment_value_is_rejected() {
     let root = TestRoot::new();
     let profile = root.profile(reserve_port());
-    let output = Command::new(env!("CARGO_BIN_EXE_spike"))
-        .arg("run")
-        .arg("--file")
-        .arg(profile)
-        .env("SPIKE_MAX_CONNECTIONS", "not-a-number")
-        .output()
-        .unwrap();
+    let output = output(
+        Command::new(env!("CARGO_BIN_EXE_spike"))
+            .arg("run")
+            .arg("--file")
+            .arg(profile)
+            .env("SPIKE_MAX_CONNECTIONS", "not-a-number"),
+    );
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(!output.status.success());
     assert!(stderr.contains("--max-connections <COUNT>"), "{stderr}");
