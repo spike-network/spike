@@ -186,9 +186,10 @@ pub use rewrite_editor::{
     edit_rewrite_profile_entry, rewrite_profile_entries,
 };
 pub use rule_editor::{
-    RuleDefinition, RuleProfileEntry, add_rule_profile_entry, delete_rule_profile_entry,
-    move_rule_profile_entry, parse_rule_definition, parse_rule_modifiers, rule_profile_entries,
-    serialize_rule_definition, update_rule_profile_entry,
+    RuleDefinition, RuleProfileEntry, RuleProfileNote, add_rule_profile_entry,
+    delete_rule_profile_entry, move_rule_profile_entry, parse_rule_definition,
+    parse_rule_modifiers, rule_profile_entries, rule_profile_notes, serialize_rule_definition,
+    set_rule_profile_entry_enabled, update_rule_profile_entry,
 };
 #[doc(hidden)]
 pub use rule_schema::validate_expanded_pre_matching_rule;

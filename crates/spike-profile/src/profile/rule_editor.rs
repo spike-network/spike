@@ -25,6 +25,17 @@ pub struct RuleProfileEntry {
     pub error: Option<String>,
 }
 
+/// A full-line comment in a `[Rule]` section.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct RuleProfileNote {
+    pub line: usize,
+    pub section_line: usize,
+    pub raw_line: String,
+    pub text: String,
+    /// Rule kept behind `#`; enabling removes the marker in place.
+    pub disabled: Option<RuleDefinition>,
+}
+
 pub fn parse_rule_definition(body: &str) -> Result<RuleDefinition, String> {
     let parsed = parse_rule_line(body)?;
     super::lookup_rule_type(&parsed.rtype).ok_or("unknown rule types must be edited as text")?;
@@ -148,6 +159,48 @@ pub fn rule_profile_entries(source: &str) -> Result<Vec<RuleProfileEntry>, Strin
     Ok(entries)
 }
 
+pub fn rule_profile_notes(source: &str) -> Result<Vec<RuleProfileNote>, String> {
+    let profile = parse_str(
+        source,
+        &ParseOptions {
+            expand_includes: false,
+            keep_comments: true,
+            ..Default::default()
+        },
+    )
+    .map_err(|error| error.to_string())?;
+    let lines: Vec<_> = source.split_inclusive('\n').collect();
+    let mut notes = Vec::new();
+    for section in profile.sections_named("Rule") {
+        for entry in &section.entries {
+            if let Entry::Comment { text, line, .. } = entry {
+                notes.push(RuleProfileNote {
+                    line: *line,
+                    section_line: section.line,
+                    raw_line: lines
+                        .get(line - 1)
+                        .ok_or("rule source line is missing")?
+                        .to_string(),
+                    text: text.clone(),
+                    disabled: disabled_rule(text),
+                });
+            }
+        }
+    }
+    Ok(notes)
+}
+
+fn disabled_rule(text: &str) -> Option<RuleDefinition> {
+    let body = text.strip_prefix('#')?;
+    match rule_profile_entries(&format!("[Rule]\n{body}\n"))
+        .ok()?
+        .as_slice()
+    {
+        [entry] if entry.requirement.is_none() => entry.definition.clone(),
+        _ => None,
+    }
+}
+
 fn selected<'a>(
     entries: &'a [RuleProfileEntry],
     line: usize,
@@ -248,18 +301,93 @@ pub fn add_rule_profile_entry(
     checked(result)
 }
 
+/// Deletes a rule or a comment line from a `[Rule]` section.
 pub fn delete_rule_profile_entry(source: &str, line: usize, raw: &str) -> Result<String, String> {
     super::validate_profile_source_edit(source, source)?;
     let entries = rule_profile_entries(source)?;
-    let entry = selected(&entries, line, raw)?;
-    let offset: usize = source
+    if selected(&entries, line, raw).is_err() {
+        rule_profile_notes(source)?
+            .iter()
+            .find(|note| note.line == line && note.raw_line == raw)
+            .ok_or("rule changed outside the editor; reopen the editor")?;
+    }
+    let offset = line_offset(source, line);
+    let mut result = source.to_string();
+    result.replace_range(offset..offset + raw.len(), "");
+    checked(result)
+}
+
+/// Comments a rule out with `#`, or restores a rule disabled that way.
+pub fn set_rule_profile_entry_enabled(
+    source: &str,
+    line: usize,
+    raw: &str,
+    enabled: bool,
+) -> Result<String, String> {
+    super::validate_profile_source_edit(source, source)?;
+    let entries = rule_profile_entries(source)?;
+    let notes = rule_profile_notes(source)?;
+    let offset = line_offset(source, line);
+    let mut result = source.to_string();
+    let definition = if enabled {
+        let note = notes
+            .iter()
+            .find(|note| note.line == line && note.raw_line == raw)
+            .ok_or("rule changed outside the editor; reopen the editor")?;
+        let definition = note
+            .disabled
+            .clone()
+            .ok_or("this comment is not a disabled rule")?;
+        let marker = raw.find('#').ok_or("this comment is not a disabled rule")?;
+        let body = &raw[marker + 1..];
+        let end = marker + 1 + body.len() - body.trim_start_matches([' ', '\t']).len();
+        result.replace_range(offset + marker..offset + end, "");
+        definition
+    } else {
+        let entry = selected(&entries, line, raw)?;
+        if entry.requirement.is_some() {
+            return Err("rules with conditions cannot be disabled".into());
+        }
+        let definition = entry
+            .definition
+            .clone()
+            .ok_or("unknown rule types cannot be disabled")?;
+        result.insert(offset + raw.len() - raw.trim_start().len(), '#');
+        definition
+    };
+    let updated_entries = rule_profile_entries(&result)?;
+    let updated_notes = rule_profile_notes(&result)?;
+    let toggled = if enabled {
+        updated_entries.iter().any(|entry| {
+            entry.line == line
+                && entry.requirement.is_none()
+                && entry.definition.as_ref() == Some(&definition)
+        })
+    } else {
+        updated_notes
+            .iter()
+            .any(|note| note.line == line && note.disabled.as_ref() == Some(&definition))
+    };
+    let unchanged = updated_entries
+        .iter()
+        .filter(|entry| entry.line != line)
+        .eq(entries.iter().filter(|entry| entry.line != line))
+        && updated_notes
+            .iter()
+            .filter(|note| note.line != line)
+            .eq(notes.iter().filter(|note| note.line != line));
+    if !toggled || !unchanged {
+        return Err("rule cannot be toggled without altering its annotations".into());
+    }
+    checked(result)
+}
+
+fn line_offset(source: &str, line: usize) -> usize {
+    source
         .split_inclusive('\n')
         .take(line - 1)
         .map(str::len)
-        .sum();
-    let mut result = source.to_string();
-    result.replace_range(offset..offset + entry.raw_line.len(), "");
-    checked(result)
+        .sum()
 }
 
 pub fn move_rule_profile_entry(
@@ -382,5 +510,57 @@ mod tests {
         assert!(move_rule_profile_entry(split, first.line, &first.raw_line, 1).is_err());
         assert!(move_rule_profile_entry(split, first.line, &first.raw_line, -1).is_err());
         assert!(move_rule_profile_entry(split, first.line, &first.raw_line, 2).is_err());
+    }
+
+    #[test]
+    fn notes_identify_disabled_rules_that_toggle_and_delete_in_place() {
+        let source = "[Rule]\r\n# Example services\r\n  # DOMAIN-SUFFIX,example.test,DIRECT,no-resolve\r\nDOMAIN,a.example.test,REJECT\r\nDOMAIN,b.example.test,DIRECT #!MACOS-ONLY\r\n#DOMAIN,c.example.test,DIRECT #!MACOS-ONLY\r\nFINAL,DIRECT";
+        let notes = rule_profile_notes(source).unwrap();
+        assert_eq!(
+            notes
+                .iter()
+                .map(|note| (note.line, note.text.as_str(), note.disabled.is_some()))
+                .collect::<Vec<_>>(),
+            [
+                (2, "# Example services", false),
+                (3, "# DOMAIN-SUFFIX,example.test,DIRECT,no-resolve", true),
+                (6, "#DOMAIN,c.example.test,DIRECT #!MACOS-ONLY", false),
+            ]
+        );
+        assert_eq!(
+            notes[1].disabled.as_ref().unwrap().modifiers,
+            ["no-resolve"]
+        );
+        let enabled = set_rule_profile_entry_enabled(source, 3, &notes[1].raw_line, true).unwrap();
+        assert_eq!(
+            enabled,
+            source.replace("  # DOMAIN-SUFFIX", "  DOMAIN-SUFFIX")
+        );
+        let entries = rule_profile_entries(source).unwrap();
+        let disabled =
+            set_rule_profile_entry_enabled(source, entries[0].line, &entries[0].raw_line, false)
+                .unwrap();
+        assert_eq!(
+            disabled,
+            source.replace("\nDOMAIN,a.example", "\n#DOMAIN,a.example")
+        );
+        assert_eq!(
+            set_rule_profile_entry_enabled(&disabled, 4, "#DOMAIN,a.example.test,REJECT\r\n", true)
+                .unwrap(),
+            source
+        );
+        for (line, raw, enabled) in [
+            (entries[1].line, entries[1].raw_line.as_str(), false),
+            (2, notes[0].raw_line.as_str(), true),
+            (6, notes[2].raw_line.as_str(), true),
+            (3, "changed", true),
+        ] {
+            assert!(set_rule_profile_entry_enabled(source, line, raw, enabled).is_err());
+        }
+        assert_eq!(
+            delete_rule_profile_entry(source, 2, &notes[0].raw_line).unwrap(),
+            source.replace("# Example services\r\n", "")
+        );
+        assert!(delete_rule_profile_entry(source, 2, "changed").is_err());
     }
 }

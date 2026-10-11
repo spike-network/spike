@@ -792,6 +792,15 @@ enum Request {
         expected_raw_line: String,
         direction: i32,
     },
+    RuleNotes {
+        source: String,
+    },
+    SetRuleEntryEnabled {
+        source: String,
+        line: usize,
+        expected_raw_line: String,
+        enabled: bool,
+    },
     GeneralEntries {
         source: String,
     },
@@ -1300,6 +1309,8 @@ pub(super) fn request(source: &str) -> Result<Value> {
         | Request::AddRuleEntry { .. }
         | Request::DeleteRuleEntry { .. }
         | Request::MoveRuleEntry { .. }
+        | Request::RuleNotes { .. }
+        | Request::SetRuleEntryEnabled { .. }
         | Request::GeneralEntries { .. }
         | Request::MigrateGeneralProxyListeners { .. }
         | Request::UpdateGeneralValues { .. }
@@ -2024,6 +2035,17 @@ pub(super) fn request(source: &str) -> Result<Value> {
             direction,
         } => Ok(
             json!({ "source": spike_core::profile::move_rule_profile_entry(&source, line, &expected_raw_line, direction).map_err(|error| anyhow!(error))? }),
+        ),
+        Request::RuleNotes { source } => Ok(
+            json!({ "notes": spike_core::profile::rule_profile_notes(&source).map_err(|error| anyhow!(error))? }),
+        ),
+        Request::SetRuleEntryEnabled {
+            source,
+            line,
+            expected_raw_line,
+            enabled,
+        } => Ok(
+            json!({ "source": spike_core::profile::set_rule_profile_entry_enabled(&source, line, &expected_raw_line, enabled).map_err(|error| anyhow!(error))? }),
         ),
         Request::GeneralEntries { source } => {
             let entries = general_profile_entries(&source).map_err(|error| anyhow!(error))?;
@@ -5108,6 +5130,13 @@ mod tests {
                 .iter()
                 .any(|rule| rule["name"] == "FINAL")
         );
+        let disabled = request(&json!({"command":"set_rule_entry_enabled", "source":original, "line":5, "expected_raw_line":"FINAL,DIRECT\n", "enabled":false}).to_string()).unwrap();
+        let disabled = disabled["source"].as_str().unwrap();
+        assert_eq!(disabled, original.replace("\nFINAL", "\n#FINAL"));
+        let notes =
+            request(&json!({"command":"rule_notes", "source":disabled}).to_string()).unwrap();
+        assert_eq!(notes["notes"][0]["disabled"]["rule_type"], "FINAL");
+        assert!(request(&json!({"command":"set_rule_entry_enabled", "source":original, "line":entry["line"], "expected_raw_line":entry["raw_line"], "enabled":false}).to_string()).is_err());
     }
 
     #[test]
