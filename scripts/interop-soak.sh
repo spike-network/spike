@@ -34,7 +34,11 @@ readonly warmup_seconds
 readonly max_final_fd_growth="${SPIKE_SOAK_MAX_FINAL_FD_GROWTH:-16}"
 readonly max_final_rss_growth_kib="${SPIKE_SOAK_MAX_FINAL_RSS_GROWTH_KIB:-65536}"
 readonly max_final_task_growth="${SPIKE_SOAK_MAX_FINAL_TASK_GROWTH:-8}"
-readonly log_root="${SPIKE_SOAK_LOG_DIR:-target/interop-soak}"
+log_root="${SPIKE_SOAK_LOG_DIR:-target/interop-soak}"
+# Cargo runs test binaries from their package directory, so the marker and
+# service-log paths handed to them must not be relative.
+[[ "${log_root}" == /* ]] || log_root="${PWD}/${log_root}"
+readonly log_root
 readonly toolchain="${SPIKE_SOAK_TOOLCHAIN:-}"
 readonly prebuilt_dir="${SPIKE_SOAK_PREBUILT_DIR:-}"
 if [[ -n "${prebuilt_dir}" ]]; then
