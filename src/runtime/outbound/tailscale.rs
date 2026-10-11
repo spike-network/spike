@@ -35,6 +35,7 @@ pub(crate) mod authorization;
 mod daemon;
 mod daemon_output;
 pub(crate) mod identity;
+mod orphan;
 pub(crate) mod publication;
 mod registration;
 mod registry;

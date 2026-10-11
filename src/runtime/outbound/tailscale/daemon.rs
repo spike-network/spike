@@ -33,6 +33,7 @@ impl StartedDaemon {
         transport_dials: PolicyTransportDials,
     ) -> Result<Self> {
         let state_directory = config.state_directory(directories)?;
+        super::orphan::reclaim(&binaries.tailscaled, &state_directory).await;
         let writer = config
             .registered_identity
             .as_ref()

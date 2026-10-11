@@ -1001,7 +1001,7 @@ fn scan_libproc(flows: &[LookupFlow]) -> Vec<ProcessMetadata> {
 }
 
 #[cfg(target_os = "macos")]
-fn list_pids() -> Result<Vec<i32>, ()> {
+pub(super) fn list_pids() -> Result<Vec<i32>, ()> {
     let hinted = unsafe { libc::proc_listallpids(std::ptr::null_mut(), 0) };
     if hinted <= 0 {
         return Err(());
