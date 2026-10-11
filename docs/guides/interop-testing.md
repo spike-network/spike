@@ -327,9 +327,10 @@ This is local opt-in evidence, not an automatically scheduled macOS CI job.
 
 ## Long-running lifecycle soak
 
-`scripts/interop-soak.sh` is the opt-in Linux endurance runner around the pinned
-reference suites. It does not add a second protocol implementation to the
-repository and is never invoked by the ordinary CI workflow. Its versioned case
+`scripts/interop-soak.sh` is the opt-in endurance runner around the pinned
+reference suites. It samples Spike processes through `/proc` on Linux and with
+`ps` and `lsof` on macOS; network impairment remains Linux-only. It does not add
+a second protocol implementation to the repository and is never invoked by the ordinary CI workflow. Its versioned case
 registry covers the standard HTTP(S) and SOCKS5(-TLS) proxies, Shadowsocks,
 ShadowTLS, SSH, WireGuard, Tailscale, External, Snell v1-v6, h2-connect, Trust
 Tunnel, MASQUE, Trojan, VMess, Hysteria2, TUIC v4/v5, AnyTLS, and dedicated UDP,
@@ -408,6 +409,15 @@ pinned reference services restart. The AnyTLS case runs concurrent mux and UoT
 flows while holding an unread logical stream, retires that stream, and verifies
 fresh TCP/UoT traffic after reference restarts. `SPIKE_SOAK_PROTOCOLS` accepts
 comma-separated suite or family names such as `snell,tuic,dns`.
+
+On macOS the workloads open several hundred loopback TCP connections per second.
+With the default 30-second TIME_WAIT this exhausts the ephemeral port range and
+connects fail with `EADDRNOTAVAIL`; lower `net.inet.tcp.msl` for the campaign and
+restore it afterwards. The reference images run as emulated `linux/amd64` there.
+At the default workload concurrency of 32, UDP bursts sent by Spike to the
+published Shadowsocks relay under the chained WireGuard path can fail to reach
+the WireGuard server, so the WireGuard case needs
+`SPIKE_SOAK_WORKLOAD_CONCURRENCY=8`.
 
 Stable qualification is an explicit stricter runner mode. It requires at least
 a one-hour elapsed campaign, runs the test and Spike binaries with the release

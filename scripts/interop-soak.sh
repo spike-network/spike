@@ -305,8 +305,8 @@ require_commands() {
         exit 2
     fi
 
-    if [[ "${command}" == "run" && ! -r /proc/self/status ]]; then
-        printf '%s\n' 'the soak runner requires Linux /proc process metrics' >&2
+    if [[ "${command}" == "run" && ! -r /proc/self/status && "$(uname -s)" != "Darwin" ]]; then
+        printf '%s\n' 'the soak runner requires Linux /proc or macOS process metrics' >&2
         exit 2
     fi
 
@@ -430,7 +430,9 @@ descendant_spike_pids() {
         {
             pid[NR] = $1
             parent[NR] = $2
+            # macOS reports the executable path rather than its name.
             command[NR] = $3
+            sub(/.*\//, "", command[NR])
         }
         END {
             descendant[root] = 1
@@ -529,10 +531,17 @@ sample_processes() {
             phase="final"
         fi
         while IFS= read -r pid; do
-            [[ -d "/proc/${pid}" ]] || continue
-            fd_count="$(find "/proc/${pid}/fd" -mindepth 1 -maxdepth 1 -print 2>/dev/null | wc -l | tr -d ' ')"
-            rss_kib="$(awk '/^VmRSS:/ { print $2; found = 1 } END { if (!found) print 0 }' "/proc/${pid}/status" 2>/dev/null || printf '0\n')"
-            task_count="$(find "/proc/${pid}/task" -mindepth 1 -maxdepth 1 -print 2>/dev/null | wc -l | tr -d ' ')"
+            if [[ -d /proc/self ]]; then
+                [[ -d "/proc/${pid}" ]] || continue
+                fd_count="$(find "/proc/${pid}/fd" -mindepth 1 -maxdepth 1 -print 2>/dev/null | wc -l | tr -d ' ')"
+                rss_kib="$(awk '/^VmRSS:/ { print $2; found = 1 } END { if (!found) print 0 }' "/proc/${pid}/status" 2>/dev/null || printf '0\n')"
+                task_count="$(find "/proc/${pid}/task" -mindepth 1 -maxdepth 1 -print 2>/dev/null | wc -l | tr -d ' ')"
+            else
+                rss_kib="$(ps -o rss= -p "${pid}" 2>/dev/null | tr -d ' ')"
+                [[ -n "${rss_kib}" ]] || continue
+                fd_count="$(lsof -nP -p "${pid}" -Ff 2>/dev/null | grep -cE '^f[0-9]+$' || true)"
+                task_count="$(ps -M -p "${pid}" 2>/dev/null | awk 'NR > 1' | wc -l | tr -d ' ')"
+            fi
             printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n' \
                 "${schema_version}" "${campaign_id}" "${round}" "${suite}" \
                 "${observed_at}" "${pid}" "${fd_count}" "${rss_kib}" "${task_count}" \
