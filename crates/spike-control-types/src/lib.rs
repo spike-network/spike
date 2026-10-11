@@ -1237,6 +1237,10 @@ pub struct ControlConnection {
     pub client: Option<ControlClientMetadata>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub http: Option<ControlConnectionHttp>,
+    /// Application protocol seen in the client's first bytes on transparent
+    /// TCP flows (`HTTPS`, `HTTP`, or `TCP`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub protocol: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub decision_trace: Option<ControlConnectionDecisionTrace>,
     /// Bounded lifecycle observations, in monotonic elapsed-time order.

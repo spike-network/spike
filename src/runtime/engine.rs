@@ -2458,17 +2458,29 @@ where
                 %capture,
                 "transparent TCP flow"
             );
+            let (sniffed, protocol) = tokio::sync::oneshot::channel();
             let client = inbound::ActivityStream::new(
-                crate::runtime::http_inspect::PrefixedStream::new(client, prefix),
+                crate::runtime::http_inspect::ProtocolSniffStream::new(
+                    crate::runtime::http_inspect::PrefixedStream::new(client, prefix),
+                    sniffed,
+                ),
                 activity.clone(),
             );
             let remote = inbound::ActivityStream::remote(remote, activity);
-            inbound::enforce_idle_timeout(
-                inbound::relay(client, remote),
-                activity_receiver,
-                tcp_idle_timeout,
-            )
-            .await
+            let record_protocol = async {
+                if let Ok(protocol) = protocol.await {
+                    conn_log.set_protocol(connection_id, protocol).await;
+                }
+            };
+            let (result, ()) = tokio::join!(
+                inbound::enforce_idle_timeout(
+                    inbound::relay(client, remote),
+                    activity_receiver,
+                    tcp_idle_timeout,
+                ),
+                record_protocol,
+            );
+            result
         })
         .await;
     let killed = connection.kill_requested();

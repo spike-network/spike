@@ -1291,6 +1291,7 @@ impl ConnectionLog {
                     process: None,
                     client: None,
                     http: None,
+                    protocol: None,
                     decision_trace: None,
                     timeline: vec![spike_control_types::ControlConnectionEvent {
                         elapsed_us: 0,
@@ -1383,6 +1384,14 @@ impl ConnectionLog {
         if let Some(connection) = state.live.get_mut(&id) {
             Arc::make_mut(&mut connection.view).http =
                 Some(crate::runtime::ControlConnectionHttp { method, url });
+            state.sequence = state.sequence.saturating_add(1);
+        }
+    }
+
+    pub(crate) async fn set_protocol(&self, id: u64, protocol: &'static str) {
+        let mut state = self.state.write().await;
+        if let Some(connection) = state.live.get_mut(&id) {
+            Arc::make_mut(&mut connection.view).protocol = Some(protocol.into());
             state.sequence = state.sequence.saturating_add(1);
         }
     }
@@ -3051,6 +3060,7 @@ mod auth_tests {
                 lookup: "matched".into(),
             }),
             http: None,
+            protocol: None,
             decision_trace: None,
             timeline: Vec::new(),
         }

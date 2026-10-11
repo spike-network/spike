@@ -22,7 +22,7 @@ pub(crate) use body::{BodyDirection, BodyRewriteRules};
 pub(crate) use map_local::MapLocalRules;
 pub(crate) use map_local::read_editor_map_local_binding;
 pub(crate) use mitm::MitmRuntime;
-pub(crate) use peek::{InspectHint, PrefixedStream, peek_inspect_hint};
+pub(crate) use peek::{InspectHint, PrefixedStream, ProtocolSniffStream, peek_inspect_hint};
 pub(crate) use quic_sni::quic_initial_sni;
 pub(crate) use rewrite::{RewriteRules, UrlRewriteOutcome};
 

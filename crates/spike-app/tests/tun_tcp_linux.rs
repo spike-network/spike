@@ -398,6 +398,7 @@ fn privileged_tun_tcp_roundtrip_half_close_backpressure_and_cancellation() {
 
     let first = wait_for_recent(&runtime, first_connection_id);
     assert_eq!(first["kind"], "tun-tcp");
+    assert_eq!(first["protocol"], "TCP");
     assert_eq!(first["host"], "fake.example.test");
     assert_eq!(first["policy"], "DIRECT");
     assert_eq!(first["ok"], true);

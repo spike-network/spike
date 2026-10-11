@@ -100,6 +100,76 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for PrefixedStream<S> {
     }
 }
 
+/// Stream that reports the client's application protocol from the first
+/// bytes it reads, without holding them back from the relay.
+pub(crate) struct ProtocolSniffStream<S> {
+    inner: S,
+    report: Option<tokio::sync::oneshot::Sender<&'static str>>,
+}
+
+impl<S> ProtocolSniffStream<S> {
+    pub(crate) fn new(inner: S, report: tokio::sync::oneshot::Sender<&'static str>) -> Self {
+        Self {
+            inner,
+            report: Some(report),
+        }
+    }
+}
+
+impl<S: AsyncRead + Unpin> AsyncRead for ProtocolSniffStream<S> {
+    fn poll_read(
+        self: Pin<&mut Self>,
+        context: &mut Context<'_>,
+        buffer: &mut ReadBuf<'_>,
+    ) -> Poll<std::io::Result<()>> {
+        let this = self.get_mut();
+        let start = buffer.filled().len();
+        let poll = Pin::new(&mut this.inner).poll_read(context, buffer);
+        if matches!(poll, Poll::Ready(Ok(())))
+            && buffer.filled().len() > start
+            && let Some(report) = this.report.take()
+        {
+            let _ = report.send(client_protocol(&buffer.filled()[start..]));
+        }
+        poll
+    }
+}
+
+impl<S: AsyncWrite + Unpin> AsyncWrite for ProtocolSniffStream<S> {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        context: &mut Context<'_>,
+        buffer: &[u8],
+    ) -> Poll<std::io::Result<usize>> {
+        Pin::new(&mut self.inner).poll_write(context, buffer)
+    }
+
+    fn poll_flush(
+        mut self: Pin<&mut Self>,
+        context: &mut Context<'_>,
+    ) -> Poll<std::io::Result<()>> {
+        Pin::new(&mut self.inner).poll_flush(context)
+    }
+
+    fn poll_shutdown(
+        mut self: Pin<&mut Self>,
+        context: &mut Context<'_>,
+    ) -> Poll<std::io::Result<()>> {
+        Pin::new(&mut self.inner).poll_shutdown(context)
+    }
+}
+
+/// Display protocol for a client's first bytes: TLS is reported as `HTTPS`.
+fn client_protocol(first: &[u8]) -> &'static str {
+    if first.first() == Some(&TLS_HANDSHAKE) {
+        "HTTPS"
+    } else if looks_like_http(first) {
+        "HTTP"
+    } else {
+        "TCP"
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Classify {
     NeedMore,
@@ -387,6 +457,30 @@ mod tests {
         assert_eq!(parse_http_host(request).as_deref(), Some("2001:db8::1"));
         let with_port = b"GET / HTTP/1.1\r\nHost: [2001:db8::1]:8443\r\n\r\n";
         assert_eq!(parse_http_host(with_port).as_deref(), Some("2001:db8::1"));
+    }
+
+    #[tokio::test]
+    async fn sniff_stream_reports_first_client_bytes_once() {
+        for (first, expected) in [
+            (client_hello_with_sni("example.test"), "HTTPS"),
+            (
+                b"GET / HTTP/1.1\r\nHost: example.test\r\n\r\n".to_vec(),
+                "HTTP",
+            ),
+            (b"SSH-2.0-client\r\n".to_vec(), "TCP"),
+        ] {
+            let (mut client, server) = tokio::io::duplex(64 * 1024);
+            let (report, protocol) = tokio::sync::oneshot::channel();
+            let mut stream =
+                ProtocolSniffStream::new(PrefixedStream::new(server, Vec::new()), report);
+            client.write_all(&first).await.unwrap();
+            client.write_all(b"GET / HTTP/1.1\r\n").await.unwrap();
+            drop(client);
+            let mut relayed = Vec::new();
+            stream.read_to_end(&mut relayed).await.unwrap();
+            assert_eq!(&relayed[..first.len()], first.as_slice());
+            assert_eq!(protocol.await.unwrap(), expected);
+        }
     }
 
     #[tokio::test]
