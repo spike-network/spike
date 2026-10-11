@@ -634,7 +634,9 @@ fn resolve_module_path(
         }
     }
     let resolved = base_dir.join(relative);
-    let canonical = resolved.canonicalize().unwrap_or_else(|_| resolved.clone());
+    let canonical = resolved
+        .canonicalize()
+        .unwrap_or_else(|_| base_canonical.join(relative));
     if resolved.is_file() && !lexically_escapes && canonical.starts_with(base_canonical) {
         return Ok(resolved);
     }
@@ -2048,6 +2050,33 @@ mod tests {
         .to_string();
         assert!(
             error.contains("escapes profile directory"),
+            "unexpected error: {error}"
+        );
+    }
+
+    #[test]
+    fn missing_module_in_a_linked_profile_directory_is_not_an_escape() {
+        let dir = temp_dir("linked");
+        fs::create_dir(dir.join("real")).unwrap();
+        std::os::unix::fs::symlink(dir.join("real"), dir.join("link")).unwrap();
+        let profile_path = dir.join("link").join("profile.conf");
+        fs::write(
+            &profile_path,
+            "[Module]\nMissing = missing.sgmodule\n[Rule]\nFINAL,DIRECT\n",
+        )
+        .unwrap();
+        let parsed = parse_file(&profile_path, &ParseOptions::default()).unwrap();
+        let error = apply_profile_modules_with_installs(
+            parsed,
+            &profile_path,
+            &ParseOptions::default(),
+            None,
+        )
+        .unwrap_err()
+        .to_string();
+        fs::remove_dir_all(&dir).unwrap();
+        assert!(
+            error.contains("failed to read module"),
             "unexpected error: {error}"
         );
     }
