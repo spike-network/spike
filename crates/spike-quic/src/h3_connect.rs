@@ -1191,8 +1191,8 @@ fn make_endpoint(
     let socket = match socket {
         Some(socket) => socket,
         None => {
-            let socket =
-                bind_udp_socket_std(peer.is_ipv6(), opts).context("bind UDP socket for HTTP/3")?;
+            let socket = bind_udp_socket_std(peer.is_ipv6(), opts.for_peer(peer.ip()))
+                .context("bind UDP socket for HTTP/3")?;
             runtime
                 .wrap_udp_socket(socket)
                 .context("wrap HTTP/3 UDP socket")?

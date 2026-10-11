@@ -625,7 +625,9 @@ fn direct_quic_socket(
     };
     let socket = spike_transport::bind_udp_socket_std(
         peer.is_ipv6(),
-        DialOptions::default().with_interface(Some(interface)),
+        DialOptions::default()
+            .with_interface(Some(interface))
+            .for_peer(peer.ip()),
     )?;
     let runtime =
         spike_quic::runtime::default_runtime().context("no async runtime for bound DNS QUIC")?;

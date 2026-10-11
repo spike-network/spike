@@ -698,8 +698,8 @@ fn make_endpoint(
     let socket = match socket {
         Some(socket) => socket,
         None => {
-            let socket =
-                bind_udp_socket_std(peer.is_ipv6(), dial_opts).context("bind UDP for TUIC")?;
+            let socket = bind_udp_socket_std(peer.is_ipv6(), dial_opts.for_peer(peer.ip()))
+                .context("bind UDP for TUIC")?;
             runtime
                 .wrap_udp_socket(socket)
                 .context("wrap TUIC UDP socket")?

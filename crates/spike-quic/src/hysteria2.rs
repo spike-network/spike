@@ -769,8 +769,8 @@ fn make_endpoint(
     let inner = match transport {
         Some(transport) => transport,
         None => {
-            let std_sock =
-                bind_udp_socket_std(peer.is_ipv6(), dial_opts).context("bind udp for hy2")?;
+            let std_sock = bind_udp_socket_std(peer.is_ipv6(), dial_opts.for_peer(peer.ip()))
+                .context("bind udp for hy2")?;
             runtime
                 .wrap_udp_socket(std_sock)
                 .context("wrap udp socket")?

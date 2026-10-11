@@ -231,6 +231,16 @@ impl DialOptions {
         self
     }
 
+    /// Options for a socket that talks to `peer`. Loopback stays on the host,
+    /// and macOS rejects loopback connects from interface-bound sockets
+    /// (`EADDRNOTAVAIL`), so the physical binding is dropped for them.
+    pub fn for_peer(mut self, peer: IpAddr) -> Self {
+        if peer.to_canonical().is_loopback() {
+            self.interface = None;
+        }
+        self
+    }
+
     pub fn with_ip_version(mut self, ip_version: IpVersion) -> Self {
         self.ip_version = ip_version;
         self
@@ -314,7 +324,11 @@ fn configured_tcp_socket(
         socket2::Domain::IPV6
     };
     let socket = socket2::Socket::new(domain, socket2::Type::STREAM, Some(socket2::Protocol::TCP))?;
-    bind_socket_interface(&socket, candidate.is_ipv6(), opts.interface)?;
+    bind_socket_interface(
+        &socket,
+        candidate.is_ipv6(),
+        opts.for_peer(candidate.ip()).interface,
+    )?;
     apply_tcp_socket_settings(&socket, candidate.is_ipv6(), opts)?;
     Ok(socket)
 }
@@ -827,6 +841,74 @@ mod tests {
 
         let fallback = InterfaceBinding::new(missing, true, false).unwrap();
         bind_udp_socket_std(false, DialOptions::default().with_interface(Some(fallback))).unwrap();
+    }
+
+    #[test]
+    fn loopback_peers_drop_interface_binding() {
+        let binding = InterfaceBinding::new("spike-test0", false, false).unwrap();
+        let opts = DialOptions::default().with_interface(Some(binding));
+        for peer in ["127.0.0.1", "127.8.9.10", "::1", "::ffff:127.0.0.1"] {
+            assert_eq!(
+                opts.for_peer(peer.parse().unwrap()).interface,
+                None,
+                "{peer}"
+            );
+        }
+        for peer in ["192.0.2.1", "2001:db8::1"] {
+            assert_eq!(
+                opts.for_peer(peer.parse().unwrap()).interface,
+                Some(binding),
+                "{peer}"
+            );
+        }
+    }
+
+    /// First non-loopback interface reported by the OS, if any.
+    #[cfg(target_os = "macos")]
+    fn physical_interface() -> Option<InterfaceBinding> {
+        // SAFETY: `if_nameindex` returns a list terminated by a zero entry,
+        // which stays valid until the matching `if_freenameindex`.
+        unsafe {
+            let list = libc::if_nameindex();
+            if list.is_null() {
+                return None;
+            }
+            let mut entry = list;
+            let mut found = None;
+            while (*entry).if_index != 0 {
+                let name = std::ffi::CStr::from_ptr((*entry).if_name).to_string_lossy();
+                if !name.starts_with("lo") {
+                    found = InterfaceBinding::new(&name, false, false).ok();
+                    break;
+                }
+                entry = entry.add(1);
+            }
+            libc::if_freenameindex(list);
+            found
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    async fn interface_bound_sockets_still_reach_loopback() {
+        let Some(binding) = physical_interface() else {
+            return;
+        };
+        let opts = DialOptions::default().with_interface(Some(binding));
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let target = listener.local_addr().unwrap();
+        connect_candidates("localhost", target.port(), vec![target], opts)
+            .await
+            .unwrap();
+
+        let receiver = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let target = receiver.local_addr().unwrap();
+        let sender = bind_udp_socket(false, opts.for_peer(target.ip())).unwrap();
+        sender.send_to(b"ping", target).await.unwrap();
+        let mut buf = [0_u8; 4];
+        let (len, _) = receiver.recv_from(&mut buf).await.unwrap();
+        assert_eq!(&buf[..len], b"ping");
     }
 
     #[cfg(any(

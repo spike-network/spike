@@ -1552,7 +1552,10 @@ async fn session_ss(
         .into_iter()
         .next()
         .with_context(|| format!("no usable Shadowsocks UDP address for {server}:{sport}"))?;
-    let sock = crate::runtime::outbound::bind_udp_socket(destination.is_ipv6(), opts)?;
+    let sock = crate::runtime::outbound::bind_udp_socket(
+        destination.is_ipv6(),
+        opts.for_peer(destination.ip()),
+    )?;
     let mut crypto = SsUdpCrypto::new(method, password)?;
     let mut buf = vec![0u8; 65535];
     let mut idle = IdleTimer::new(idle_timeout);
@@ -1731,7 +1734,8 @@ pub(crate) async fn session_socks5(
         .into_iter()
         .next()
         .with_context(|| format!("no usable SOCKS5 UDP relay address for {udp_host}:{bnd_port}"))?;
-    let sock = crate::runtime::outbound::bind_udp_socket(udp_dst.is_ipv6(), opts)?;
+    let sock =
+        crate::runtime::outbound::bind_udp_socket(udp_dst.is_ipv6(), opts.for_peer(udp_dst.ip()))?;
     let mut buf = vec![0u8; 65535];
     let mut ctrl_buf = [0u8; 1];
     let mut idle = IdleTimer::new(idle_timeout);
@@ -2143,8 +2147,11 @@ async fn connect_snell_v5_quic_proxy_socket(
     destination: SocketAddr,
     opts: DialOptions,
 ) -> Result<UdpSocket> {
-    let socket = crate::runtime::outbound::bind_udp_socket(destination.is_ipv6(), opts)
-        .context("bind Snell QUIC proxy socket")?;
+    let socket = crate::runtime::outbound::bind_udp_socket(
+        destination.is_ipv6(),
+        opts.for_peer(destination.ip()),
+    )
+    .context("bind Snell QUIC proxy socket")?;
     socket
         .connect(destination)
         .await

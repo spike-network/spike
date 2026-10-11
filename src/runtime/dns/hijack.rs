@@ -1076,7 +1076,10 @@ pub(crate) async fn udp_exchange_on_interface(
 ) -> Result<AddressAnswer> {
     tokio::time::timeout(QUERY_TIMEOUT, async {
         let options = DialOptions::default().with_interface(Some(binding));
-        let socket = crate::runtime::outbound::bind_udp_socket(server.is_ipv6(), options)?;
+        let socket = crate::runtime::outbound::bind_udp_socket(
+            server.is_ipv6(),
+            options.for_peer(server.ip()),
+        )?;
         socket.connect(server).await?;
         socket.send(query).await?;
         let mut response = vec![0_u8; MAX_DNS_MESSAGE_SIZE];
