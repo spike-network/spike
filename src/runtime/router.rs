@@ -425,6 +425,18 @@ impl Router {
         })
     }
 
+    /// Zero profile and temporary rule hit counters.
+    pub(crate) fn reset_rule_hits(&self) {
+        let temporary = self.temporary_rules.load();
+        for counter in self
+            .rule_hits
+            .iter()
+            .chain(temporary.hits.values().map(Arc::as_ref))
+        {
+            counter.store(0, Ordering::Relaxed);
+        }
+    }
+
     pub(crate) fn record_rule_use(&self, detail: &MatchDetail) {
         if let Some(hits) = &detail.temporary_rule_hits {
             hits.fetch_add(1, Ordering::Relaxed);

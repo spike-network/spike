@@ -323,6 +323,7 @@ enum RuntimeRequest {
     Devices,
     Processes,
     Rules,
+    ResetRuleHits,
     RecentEvents {
         #[serde(default)]
         after: u64,
@@ -781,6 +782,9 @@ impl SpikeRuntime {
                     .context("serialize runtime processes"),
                 RuntimeRequest::Rules => serde_json::to_value(plane.rule_declarations())
                     .context("serialize active rules"),
+                RuntimeRequest::ResetRuleHits => {
+                    serde_json::to_value(plane.reset_rule_hits()).context("serialize active rules")
+                }
                 RuntimeRequest::RecentEvents { after, limit } => {
                     serde_json::to_value(plane.recent_events(after, limit))
                         .context("serialize runtime events")
@@ -3476,7 +3480,7 @@ mod tests {
         let profile = root.join("profile.conf");
         std::fs::write(
             &profile,
-            "[General]\nloglevel=warning\n[Rule]\nFINAL,DIRECT\n",
+            "[General]\nloglevel=warning\n[Rule]\nFINAL,DIRECT,dns-failed\n",
         )
         .unwrap();
         let config = serde_json::from_value(json!({
@@ -3491,6 +3495,7 @@ mod tests {
         let ready = runtime.wait_ready(Some(Duration::from_secs(10)));
         let status = ready.and_then(|_| runtime.request(RuntimeRequest::Status));
         let rules = runtime.request(RuntimeRequest::Rules);
+        let reset = runtime.request(RuntimeRequest::ResetRuleHits);
         runtime.control.shutdown();
         runtime.join();
         std::fs::remove_dir_all(root).unwrap();
@@ -3502,8 +3507,12 @@ mod tests {
             serde_json::from_value(rules.unwrap()).unwrap();
         assert!(rules.temporary_rules.is_empty());
         assert_eq!(rules.rules.len(), 1);
-        assert_eq!(rules.rules[0].rule, "FINAL,DIRECT");
+        assert_eq!(rules.rules[0].rule, "FINAL,DIRECT,dns-failed");
         assert_eq!(rules.rules[0].policy.as_deref(), Some("DIRECT"));
+        assert_eq!(rules.rules[0].modifiers, ["dns-failed"]);
+        let reset: spike_core::runtime::ControlRuleDeclarations =
+            serde_json::from_value(reset.unwrap()).unwrap();
+        assert_eq!(reset.rules, rules.rules);
         assert_eq!(rules.rules[0].line, 4);
         assert_eq!(rules.rules[0].expanded_rules, 1);
     }
@@ -3781,6 +3790,9 @@ mod tests {
         let rules: RuntimeRequest =
             serde_json::from_str(r#"{"command":"rules"}"#).expect("rules parses");
         assert!(matches!(rules, RuntimeRequest::Rules));
+        let reset: RuntimeRequest = serde_json::from_str(r#"{"command":"reset_rule_hits"}"#)
+            .expect("rule hit reset parses");
+        assert!(matches!(reset, RuntimeRequest::ResetRuleHits));
         let processes: RuntimeRequest =
             serde_json::from_str(r#"{"command":"processes"}"#).expect("processes parses");
         assert!(matches!(processes, RuntimeRequest::Processes));

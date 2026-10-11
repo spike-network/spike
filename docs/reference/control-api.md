@@ -240,13 +240,15 @@ These original documents can contain private material and must never be logged.
 The embedded FFI command `rules` returns the loaded snapshot's `[Rule]`
 declarations in matching order, after any temporary rules. Each declaration has
 the displayed `rule`, parsed `rule_type`, optional `value` and `policy`, its
-`line` and optional source `file`, the number of concrete `expanded_rules`, and
-`hits` summed over those concrete rules since the router was built. A RULE-SET
+`line` and optional source `file`, any `modifiers` after the policy in source
+order (omitted when empty), the number of concrete `expanded_rules`, and `hits`
+summed over those concrete rules since the router was built. A RULE-SET
 or DOMAIN-SET is one declaration however many rules it expanded to; an
 unavailable set reports zero expanded rules. Temporary rules use the existing
 rule-usage entry shape. Counts are observational and do not change matching.
-This view has no HTTP endpoint; `/spike/rules/usage` keeps its per-concrete-rule
-pagination.
+`reset_rule_hits` zeroes the profile and temporary rule counters of the loaded
+router and returns the same view. This view has no HTTP endpoint;
+`/spike/rules/usage` keeps its per-concrete-rule pagination.
 
 ## Process activity
 

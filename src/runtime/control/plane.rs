@@ -1033,6 +1033,9 @@ impl ControlPlane {
                         .file
                         .as_ref()
                         .map(|path| path.display().to_string()),
+                    modifiers: crate::profile::parse_rule_definition(&declaration.rule.raw)
+                        .map(|definition| definition.modifiers)
+                        .unwrap_or_default(),
                     expanded_rules: declaration.rules.len(),
                     hits,
                 },
@@ -1052,6 +1055,12 @@ impl ControlPlane {
                 .collect(),
             rules,
         }
+    }
+
+    /// Zero rule hit counters and return the refreshed declarations.
+    pub fn reset_rule_hits(&self) -> crate::runtime::ControlRuleDeclarations {
+        self.state.load().router.reset_rule_hits();
+        self.rule_declarations()
     }
 
     pub async fn connections(&self) -> crate::runtime::ControlConnections {

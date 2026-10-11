@@ -1861,6 +1861,9 @@ pub struct ControlRuleDeclaration {
     pub line: usize,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub file: Option<String>,
+    /// Flags and parameters after the policy, in source order.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub modifiers: Vec<String>,
     pub expanded_rules: usize,
     pub hits: u64,
 }

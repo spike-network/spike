@@ -276,6 +276,12 @@ fn rule_usage_counts_only_recorded_decisions_and_tracks_temporary_rule_identity(
         .unwrap();
     router.record_rule_use(&in_flight);
     assert_eq!(router.rule_usage()[0].hits, 0);
+
+    let temporary = router.match_detail(&request, None);
+    router.record_rule_use(&temporary);
+    assert!(router.rule_usage().iter().any(|usage| usage.hits > 0));
+    router.reset_rule_hits();
+    assert!(router.rule_usage().iter().all(|usage| usage.hits == 0));
 }
 
 #[test]
