@@ -25,7 +25,7 @@ pub struct RuleProfileEntry {
     pub error: Option<String>,
 }
 
-/// A full-line comment in a `[Rule]` section.
+/// A full-line comment, or a blank line between rules, in a `[Rule]` section.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct RuleProfileNote {
     pub line: usize,
@@ -172,6 +172,7 @@ pub fn rule_profile_notes(source: &str) -> Result<Vec<RuleProfileNote>, String> 
     let lines: Vec<_> = source.split_inclusive('\n').collect();
     let mut notes = Vec::new();
     for section in profile.sections_named("Rule") {
+        let start = notes.len();
         for entry in &section.entries {
             if let Entry::Comment { text, line, .. } = entry {
                 notes.push(RuleProfileNote {
@@ -186,6 +187,23 @@ pub fn rule_profile_notes(source: &str) -> Result<Vec<RuleProfileNote>, String> 
                 });
             }
         }
+        // Blank lines between entries separate groups of rules.
+        let entry_lines = section.entries.iter().map(Entry::line);
+        if let (Some(first), Some(last)) = (entry_lines.clone().min(), entry_lines.max()) {
+            for line in first + 1..last {
+                let raw = lines.get(line - 1).ok_or("rule source line is missing")?;
+                if raw.trim().is_empty() {
+                    notes.push(RuleProfileNote {
+                        line,
+                        section_line: section.line,
+                        raw_line: raw.to_string(),
+                        text: String::new(),
+                        disabled: None,
+                    });
+                }
+            }
+        }
+        notes[start..].sort_by_key(|note| note.line);
     }
     Ok(notes)
 }
@@ -562,5 +580,25 @@ mod tests {
             source.replace("# Example services\r\n", "")
         );
         assert!(delete_rule_profile_entry(source, 2, "changed").is_err());
+
+        let grouped =
+            "[Rule]\n\nDOMAIN,a.example.test,DIRECT\n \n# tail\nFINAL,DIRECT\n\n[General]\n";
+        let notes = rule_profile_notes(grouped).unwrap();
+        assert_eq!(
+            notes
+                .iter()
+                .map(|note| (note.line, note.raw_line.as_str(), note.text.as_str()))
+                .collect::<Vec<_>>(),
+            [(4, " \n", ""), (5, "# tail\n", "# tail")]
+        );
+        assert_eq!(
+            delete_rule_profile_entry(grouped, 4, " \n").unwrap(),
+            grouped.replace("\n \n", "\n")
+        );
+        let entries = rule_profile_entries(grouped).unwrap();
+        assert!(
+            set_rule_profile_entry_enabled(grouped, entries[0].line, &entries[0].raw_line, false)
+                .is_ok()
+        );
     }
 }
