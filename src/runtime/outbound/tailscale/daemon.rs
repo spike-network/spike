@@ -33,7 +33,12 @@ impl StartedDaemon {
         transport_dials: PolicyTransportDials,
     ) -> Result<Self> {
         let state_directory = config.state_directory(directories)?;
-        super::orphan::reclaim(&binaries.tailscaled, &state_directory).await;
+        // Temporary editor drafts are never resumed, so their orphans are abandoned.
+        super::orphan::reclaim(&binaries.tailscaled, |directory| {
+            directory == state_directory
+                || crate::runtime::ProxyEditorStorage::is_temporary_path(directory)
+        })
+        .await;
         let writer = config
             .registered_identity
             .as_ref()

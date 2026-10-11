@@ -4,10 +4,13 @@ use super::RuntimeDirectories;
 use anyhow::{Context, Result, ensure};
 use cap_std::fs::{Dir, DirBuilder, DirBuilderExt, MetadataExt};
 use std::fs::OpenOptions;
+use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+
+const ROOT_PREFIX: &str = "spike-editor-";
 
 struct PinnedDirectory {
     path: PathBuf,
@@ -116,6 +119,19 @@ impl ProxyEditorStorage {
         Self::create_in_temporary_parent(&std::env::temp_dir(), active)
     }
 
+    /// Whether `path` lies in a tree made by [`Self::create_temporary`].
+    pub(crate) fn is_temporary_path(path: &Path) -> bool {
+        std::env::temp_dir()
+            .canonicalize()
+            .ok()
+            .and_then(|base| path.strip_prefix(base).ok()?.components().next())
+            .is_some_and(|root| {
+                root.as_os_str()
+                    .as_bytes()
+                    .starts_with(ROOT_PREFIX.as_bytes())
+            })
+    }
+
     fn create_in_temporary_parent(parent: &Path, active: &RuntimeDirectories) -> Result<Self> {
         // The OS temporary base may be shared (e.g. /tmp). Only this base is
         // exempt from private permissions; every newly created directory is 0700.
@@ -142,7 +158,7 @@ impl ProxyEditorStorage {
         active: &RuntimeDirectories,
         parent_lease: Option<ProxyEditorStorageLease>,
     ) -> Result<Self> {
-        let name = format!("spike-editor-{:032x}", rand::random::<u128>());
+        let name = format!("{ROOT_PREFIX}{:032x}", rand::random::<u128>());
         let mut builder = DirBuilder::new();
         builder.mode(0o700);
         parent

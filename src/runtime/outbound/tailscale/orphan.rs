@@ -9,16 +9,13 @@ use std::path::Path;
 #[cfg(target_os = "macos")]
 use std::path::PathBuf;
 
-/// Stops orphaned `daemon` processes started on `state_directory`.
-pub(super) async fn reclaim(daemon: &OsStr, state_directory: &Path) {
+/// Stops orphaned `daemon` processes whose `--statedir` is `abandoned`.
+pub(super) async fn reclaim(daemon: &OsStr, abandoned: impl Fn(&Path) -> bool) {
     #[cfg(target_os = "macos")]
     {
-        use std::os::unix::ffi::OsStrExt;
         let Some(executable) = resolve_executable(daemon) else {
             return;
         };
-        let mut argument = std::ffi::OsString::from("--statedir=");
-        argument.push(state_directory);
         let uid = unsafe { libc::getuid() };
         let orphans: Vec<i32> = crate::runtime::process::list_pids()
             .unwrap_or_default()
@@ -26,7 +23,7 @@ pub(super) async fn reclaim(daemon: &OsStr, state_directory: &Path) {
             .filter(|&pid| {
                 orphaned(pid, uid)
                     && executable_path(pid).as_deref() == Some(executable.as_path())
-                    && has_argument(pid, argument.as_bytes())
+                    && state_directory(pid).is_some_and(|directory| abandoned(&directory))
             })
             .collect();
         for pid in orphans {
@@ -34,7 +31,7 @@ pub(super) async fn reclaim(daemon: &OsStr, state_directory: &Path) {
         }
     }
     #[cfg(not(target_os = "macos"))]
-    let _ = (daemon, state_directory);
+    let _ = (daemon, abandoned);
 }
 
 #[cfg(target_os = "macos")]
@@ -71,10 +68,11 @@ fn executable_path(pid: i32) -> Option<PathBuf> {
         .ok()
 }
 
-/// Whether `pid` was started with `argument`, read from `KERN_PROCARGS2`:
-/// argc, the executable path, padding, then argv.
+/// The `--statedir` argument of `pid`, read from `KERN_PROCARGS2`: argc, the
+/// executable path, padding, then argv.
 #[cfg(target_os = "macos")]
-fn has_argument(pid: i32, argument: &[u8]) -> bool {
+fn state_directory(pid: i32) -> Option<PathBuf> {
+    use std::os::unix::ffi::OsStrExt;
     let mut maximum: libc::c_int = 0;
     let mut size = std::mem::size_of::<libc::c_int>();
     let mut name = [libc::CTL_KERN, libc::KERN_ARGMAX];
@@ -89,7 +87,7 @@ fn has_argument(pid: i32, argument: &[u8]) -> bool {
         )
     };
     if read != 0 || maximum <= 0 {
-        return false;
+        return None;
     }
     let mut buffer = vec![0_u8; maximum as usize];
     let mut size = buffer.len();
@@ -105,20 +103,17 @@ fn has_argument(pid: i32, argument: &[u8]) -> bool {
         )
     };
     if read != 0 || size < 4 {
-        return false;
+        return None;
     }
     let argc = i32::from_ne_bytes([buffer[0], buffer[1], buffer[2], buffer[3]]);
     let rest = &buffer[4..size];
-    let Some(path_end) = rest.iter().position(|&byte| byte == 0) else {
-        return false;
-    };
-    let Some(padding) = rest[path_end..].iter().position(|&byte| byte != 0) else {
-        return false;
-    };
+    let path_end = rest.iter().position(|&byte| byte == 0)?;
+    let padding = rest[path_end..].iter().position(|&byte| byte != 0)?;
     rest[path_end + padding..]
         .split(|&byte| byte == 0)
         .take(usize::try_from(argc).unwrap_or(0))
-        .any(|value| value == argument)
+        .find_map(|value| value.strip_prefix(b"--statedir="))
+        .map(|value| PathBuf::from(OsStr::from_bytes(value)))
 }
 
 #[cfg(target_os = "macos")]
@@ -138,6 +133,7 @@ async fn stop(pid: i32) {
 
 #[cfg(all(test, target_os = "macos"))]
 mod tests {
+    use crate::runtime::ProxyEditorStorage;
     use crate::runtime::editor_storage::tests::Fixture;
     use std::path::Path;
 
@@ -164,24 +160,31 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn stops_only_orphans_of_the_configured_daemon_on_the_same_state() {
+    async fn stops_only_orphans_of_the_configured_daemon_on_abandoned_state() {
         let fixture = Fixture::new();
         let daemon = fixture.parent.join("mock-tailscaled");
         std::os::unix::fs::symlink("/usr/bin/tail", &daemon).unwrap();
         let state = fixture.parent.join("state");
         let other = fixture.parent.join("other-state");
+        let mut storage = ProxyEditorStorage::create_temporary(&fixture.active).unwrap();
+        let draft_state = storage.lease().unwrap().directories().state_dir.clone();
         let target = orphan(&daemon, &state).await;
+        let draft = orphan(&daemon, &draft_state).await;
         let unrelated = orphan(&daemon, &other).await;
         tokio::time::sleep(std::time::Duration::from_millis(200)).await;
-        assert!(alive(target) && alive(unrelated));
+        assert!(alive(target) && alive(draft) && alive(unrelated));
 
-        super::reclaim("/bin/cat".as_ref(), &state).await;
-        assert!(alive(target));
-        super::reclaim(daemon.as_os_str(), &state).await;
-        let stopped = !alive(target);
+        let abandoned = |directory: &Path| {
+            directory == state || ProxyEditorStorage::is_temporary_path(directory)
+        };
+        super::reclaim("/bin/cat".as_ref(), abandoned).await;
+        assert!(alive(target) && alive(draft));
+        super::reclaim(daemon.as_os_str(), abandoned).await;
+        let stopped = !alive(target) && !alive(draft);
         let kept = alive(unrelated);
         unsafe { libc::kill(unrelated, libc::SIGKILL) };
-        assert!(stopped, "orphan on the same state kept running");
+        storage.cleanup().unwrap();
+        assert!(stopped, "orphan on abandoned state kept running");
         assert!(kept, "orphan on another state was stopped");
     }
 }
