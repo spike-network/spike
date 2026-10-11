@@ -1048,31 +1048,7 @@ impl Registration {
         root.verify()?;
         let tail = child(&root, "tailscale", false)?;
         let registry = child(&tail, "registry-v1", false)?;
-        let lock = registry.dir.open_with(
-            "spike-publication.lock",
-            cap_std::fs::OpenOptions::new()
-                .read(true)
-                .write(true)
-                .create(true)
-                .mode(0o600)
-                .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC),
-        )?;
-        let info = lock.metadata()?;
-        let named = registry.dir.symlink_metadata("spike-publication.lock")?;
-        ensure!(
-            info.is_file()
-                && info.uid() == unsafe { libc::geteuid() }
-                && info.mode() & 0o7777 == 0o600
-                && info.nlink() == 1
-                && info.len() == 0
-                && info.dev() == named.dev()
-                && info.ino() == named.ino(),
-            "Registry writer lock is unsafe"
-        );
-        ensure!(
-            unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } == 0,
-            "Registry writer is already in use"
-        );
+        let lock = super::super::registry::lock_writer(&registry)?;
         let record_name = format!("{scope}.json");
         let previous = File::previous(&registry, record_name.clone(), scope)?;
         ensure!(

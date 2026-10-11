@@ -14,6 +14,7 @@ const MAX_RECORD_BYTES: u64 = 1024;
 const MAX_STATE_BYTES: u64 = 16 * 1024 * 1024;
 
 mod handoff;
+pub(crate) mod maintenance;
 pub(in crate::runtime) use handoff::PreviousSelectionHandoff;
 
 #[derive(Deserialize, serde::Serialize)]
@@ -94,6 +95,36 @@ impl Anchor {
         );
         self.verify()
     }
+}
+
+/// Takes the registry writer lock shared by publication and maintenance.
+pub(super) fn lock_writer(registry: &Anchor) -> Result<cap_std::fs::File> {
+    let lock = registry.dir.open_with(
+        "spike-publication.lock",
+        cap_std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .mode(0o600)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC),
+    )?;
+    let info = lock.metadata()?;
+    let named = registry.dir.symlink_metadata("spike-publication.lock")?;
+    ensure!(
+        info.is_file()
+            && info.uid() == unsafe { libc::geteuid() }
+            && info.mode() & 0o7777 == 0o600
+            && info.nlink() == 1
+            && info.len() == 0
+            && info.dev() == named.dev()
+            && info.ino() == named.ino(),
+        "Registry writer lock is unsafe"
+    );
+    ensure!(
+        unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } == 0,
+        "Registry writer is already in use"
+    );
+    Ok(lock)
 }
 
 fn directory_options() -> cap_std::fs::OpenOptions {

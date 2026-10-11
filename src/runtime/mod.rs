@@ -66,6 +66,8 @@ mod stats;
 mod stream;
 mod systemd;
 mod tailscale_editor;
+#[doc(hidden)]
+pub mod tailscale_identities;
 mod throughput_tasks;
 pub(crate) mod transport;
 pub(crate) mod udp_relay;

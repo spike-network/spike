@@ -60,6 +60,25 @@ pub(super) fn track(identity: &Arc<RegisteredIdentity>) -> Result<()> {
     Ok(())
 }
 
+/// Public record and identity directory names held by live compiled bindings.
+pub(super) fn live_selections() -> Vec<(String, String)> {
+    let mut compiled = COMPILED.lock().unwrap_or_else(|error| error.into_inner());
+    compiled.retain(|binding| binding.strong_count() > 0);
+    compiled
+        .iter()
+        .filter_map(Weak::upgrade)
+        .map(|identity| {
+            let directory = identity.anchors[4]
+                .path
+                .file_name()
+                .and_then(|name| name.to_str())
+                .unwrap_or_default()
+                .to_owned();
+            (identity.public_record_name.clone(), directory)
+        })
+        .collect()
+}
+
 pub(super) fn admit_committed(
     identity: &Arc<RegisteredIdentity>,
     permit: &super::super::publication::CommittedIdentityPermit,

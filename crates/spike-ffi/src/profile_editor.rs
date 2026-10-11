@@ -1072,6 +1072,33 @@ enum Request {
         plan: spike_core::runtime::profile_section_preview::CachedProfileRenamePlan,
         identities: std::collections::BTreeMap<std::path::PathBuf, Option<[u64; 2]>>,
     },
+    InspectUnusedTailscaleIdentities {
+        state_dir: std::path::PathBuf,
+        cache_dir: std::path::PathBuf,
+        installed_dir: Option<std::path::PathBuf>,
+        profiles: Vec<std::path::PathBuf>,
+    },
+    ReclaimUnusedTailscaleIdentities {
+        state_dir: std::path::PathBuf,
+        cache_dir: std::path::PathBuf,
+        installed_dir: Option<std::path::PathBuf>,
+        profiles: Vec<std::path::PathBuf>,
+        plan: String,
+    },
+    LinkRenamedTailscaleIdentities {
+        state_dir: std::path::PathBuf,
+        cache_dir: std::path::PathBuf,
+        installed_dir: Option<std::path::PathBuf>,
+        from: std::path::PathBuf,
+        to: std::path::PathBuf,
+    },
+    UnlinkRenamedTailscaleIdentities {
+        state_dir: std::path::PathBuf,
+        cache_dir: std::path::PathBuf,
+        installed_dir: Option<std::path::PathBuf>,
+        kept: std::path::PathBuf,
+        dropped: std::path::PathBuf,
+    },
     PlanFilePolicyRename {
         path: std::path::PathBuf,
         source_path: std::path::PathBuf,
@@ -2515,6 +2542,76 @@ pub(super) fn request(source: &str) -> Result<Value> {
             )
             .await?;
             Ok(json!({"valid": true}))
+        }),
+        Request::InspectUnusedTailscaleIdentities {
+            state_dir,
+            cache_dir,
+            installed_dir,
+            profiles,
+        } => cached_editor_request(move || async move {
+            Ok(serde_json::to_value(
+                spike_core::runtime::tailscale_identities::inspect_unused_tailscale_identities(
+                    &state_dir,
+                    &cache_dir,
+                    installed_dir.as_deref(),
+                    &profiles,
+                )
+                .await?,
+            )?)
+        }),
+        Request::ReclaimUnusedTailscaleIdentities {
+            state_dir,
+            cache_dir,
+            installed_dir,
+            profiles,
+            plan,
+        } => cached_editor_request(move || async move {
+            Ok(serde_json::to_value(
+                spike_core::runtime::tailscale_identities::reclaim_unused_tailscale_identities(
+                    &state_dir,
+                    &cache_dir,
+                    installed_dir.as_deref(),
+                    &profiles,
+                    &plan,
+                )
+                .await?,
+            )?)
+        }),
+        Request::LinkRenamedTailscaleIdentities {
+            state_dir,
+            cache_dir,
+            installed_dir,
+            from,
+            to,
+        } => cached_editor_request(move || async move {
+            let count =
+                spike_core::runtime::tailscale_identities::link_renamed_tailscale_identities(
+                    &state_dir,
+                    &cache_dir,
+                    installed_dir.as_deref(),
+                    &from,
+                    &to,
+                )
+                .await?;
+            Ok(json!({"count": count}))
+        }),
+        Request::UnlinkRenamedTailscaleIdentities {
+            state_dir,
+            cache_dir,
+            installed_dir,
+            kept,
+            dropped,
+        } => cached_editor_request(move || async move {
+            let count =
+                spike_core::runtime::tailscale_identities::unlink_renamed_tailscale_identities(
+                    &state_dir,
+                    &cache_dir,
+                    installed_dir.as_deref(),
+                    &kept,
+                    &dropped,
+                )
+                .await?;
+            Ok(json!({"count": count}))
         }),
         Request::FilePolicyNames { path } => {
             let profile = spike_core::profile::parse_file(&path, &ParseOptions::default())?;
@@ -7790,5 +7887,66 @@ mod tests {
         )
         .unwrap();
         assert_eq!(deleted["source"], added["source"]);
+    }
+
+    #[test]
+    fn tailscale_identity_maintenance_requests_leave_empty_storage_untouched() {
+        let directory = std::env::temp_dir().join(format!(
+            "spike-ffi-identities-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&directory).unwrap();
+        struct Cleanup(std::path::PathBuf);
+        impl Drop for Cleanup {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+        let _cleanup = Cleanup(directory.clone());
+        let old = directory.join("Old.conf");
+        let new = directory.join("New.conf");
+        let state = directory.join("state");
+        let cache = directory.join("cache");
+        std::fs::write(
+            &new,
+            "[Tailscale mock-tailnet]\ninteractive-login=true\ncontrol-url=https://control.example.test\n",
+        )
+        .unwrap();
+        let inspected = request(
+            &json!({"command":"inspect_unused_tailscale_identities", "state_dir":state,
+                "cache_dir":cache, "profiles":[new]})
+            .to_string(),
+        )
+        .unwrap();
+        assert_eq!(
+            (
+                inspected["identities"].as_u64(),
+                inspected["records"].as_u64()
+            ),
+            (Some(0), Some(0))
+        );
+        let reclaimed = request(
+            &json!({"command":"reclaim_unused_tailscale_identities", "state_dir":state,
+                "cache_dir":cache, "profiles":[new], "plan":inspected["plan"]})
+            .to_string(),
+        )
+        .unwrap();
+        assert_eq!(reclaimed, inspected);
+        for (command, keys) in [
+            ("link_renamed_tailscale_identities", ["from", "to"]),
+            ("unlink_renamed_tailscale_identities", ["dropped", "kept"]),
+        ] {
+            let mut input = json!({"command":command, "state_dir":state, "cache_dir":cache});
+            input[keys[0]] = json!(old);
+            input[keys[1]] = json!(new);
+            assert_eq!(request(&input.to_string()).unwrap()["count"], 0);
+            input["unexpected"] = true.into();
+            assert!(request(&input.to_string()).is_err());
+        }
+        assert!(!state.exists() && !cache.exists());
     }
 }

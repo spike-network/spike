@@ -18,6 +18,11 @@ impl IdentityScope {
         let owner = owner
             .canonicalize()
             .map_err(|_| anyhow::anyhow!("Identity configuration is unavailable"))?;
+        Self::canonical(&owner, config)
+    }
+
+    /// Scope of an owner path that is already canonical, which need not exist.
+    pub(super) fn canonical(owner: &Path, config: &TailscaleConfig) -> Result<Self> {
         let realm = config
             .control_url
             .parse::<http::Uri>()

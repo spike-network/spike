@@ -39,10 +39,11 @@ mod orphan;
 pub(crate) mod publication;
 mod registration;
 mod registry;
+pub(crate) use registry::maintenance;
 pub(crate) mod staging;
 mod status;
 
-#[cfg(all(test, feature = "scripting"))]
+#[cfg(test)]
 pub(crate) use registry::tests::install_fixture as install_mock_registered_identity;
 
 const DEFAULT_CONTROL_URL: &str = "https://controlplane.tailscale.com";
