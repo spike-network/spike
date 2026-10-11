@@ -2186,6 +2186,33 @@ fn track_tproxy_connection(
     );
 }
 
+/// Fills routing metadata from a transparent TCP sniff (`PROTOCOL`, TLS SNI,
+/// HTTP Host and URL) and returns the first HTTP request's method and URL.
+fn apply_sniffed_request(
+    meta: &mut crate::runtime::router::RequestMeta,
+    sniffed: Option<&crate::runtime::http_inspect::InspectHint>,
+) -> Option<(String, String)> {
+    use crate::runtime::http_inspect::InspectHint;
+    meta.protocol = Some(sniffed.map_or("TCP", InspectHint::protocol).into());
+    match sniffed? {
+        InspectHint::Tls { sni, .. } => {
+            meta.tls_sni = sni.clone();
+            None
+        }
+        InspectHint::Http { host, prefix } => {
+            meta.http_host = host.clone();
+            let request = crate::runtime::http_inspect::http_request_url(
+                prefix,
+                host.as_deref().unwrap_or(&meta.host),
+                meta.port,
+            );
+            meta.url = request.as_ref().map(|(_, url)| url.clone());
+            request
+        }
+        InspectHint::Unknown { .. } => None,
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn handle_transparent_tcp<S>(
     client: S,
@@ -2237,7 +2264,12 @@ where
     }
     let dns_target = dns.transparent_target(source.ip(), destination.ip()).await;
     let host = dns_target.host.clone();
-    let (process, mut client_metadata) = tokio::join!(
+    // Web ports wait for the client's first bytes so rules can see the
+    // request protocol, TLS SNI, and HTTP Host; other ports stay raw TCP.
+    let sniff = matches!(destination.port(), 80 | 443)
+        && !general.is_always_raw_tcp(&host, destination.port());
+    let mut client = client;
+    let (process, mut client_metadata, sniffed) = tokio::join!(
         process_resolver.resolve_for_routing(
             router.observes_process(),
             crate::runtime::process::TransportProtocol::Tcp,
@@ -2246,18 +2278,28 @@ where
             client_scope,
         ),
         client_resolver.resolve(source.ip(), client_scope, &gateway.plan().interfaces),
+        async {
+            if sniff {
+                Some(crate::runtime::http_inspect::peek_inspect_hint(&mut client).await)
+            } else {
+                None
+            }
+        },
     );
     devices.enrich(&mut client_metadata);
+    let protocol = sniffed
+        .as_ref()
+        .map_or("TCP", crate::runtime::http_inspect::InspectHint::protocol);
     let mut meta = crate::runtime::router::RequestMeta {
         host: host.clone(),
         port: destination.port(),
         ip: dns_target.ip,
         src_ip: Some(source.ip()),
         src_port: Some(source.port()),
-        protocol: Some("TCP".into()),
         network_ssid: crate::runtime::network::launch_ssid(),
         ..Default::default()
     };
+    let http_request = apply_sniffed_request(&mut meta, sniffed.as_ref());
     process.apply_to_request(&mut meta);
     client_metadata.apply_to_request(&mut meta);
     let route = inbound::resolve_policy_meta_with_metadata(
@@ -2289,6 +2331,12 @@ where
     conn_log
         .set_client_metadata(connection_id, route.client.clone())
         .await;
+    conn_log.set_protocol(connection_id, protocol).await;
+    if let Some((method, url)) = http_request {
+        conn_log
+            .record_http_request(connection_id, method, url)
+            .await;
+    }
     activity.bind(connection_id, connection.activity_marker());
     inbound::record_data_plane_request(&conn_log, connection_id, &route, &host).await;
     if let Some(policy) = crate::runtime::reject::RejectPolicy::from_name(&policy_name) {
@@ -2361,7 +2409,9 @@ where
                         &ctx,
                         &engine,
                         inbound::ActivityStream::new(client, activity.clone()),
-                        &[],
+                        sniffed
+                            .as_ref()
+                            .map_or(&[][..], crate::runtime::http_inspect::InspectHint::prefix),
                         source,
                         named,
                         destination.port(),
@@ -2372,58 +2422,74 @@ where
                 .await;
             }
 
-            let (client, prefix) =
-                if ctx
+            let mut client = client;
+            let hint = match sniffed {
+                Some(hint) => Some(hint),
+                None if ctx
                     .http_inspect
                     .may_need_peek(&ctx.general, &host, destination.port())
-                    || (capture_auto_mitm && host.parse::<std::net::IpAddr>().is_ok())
+                    || (capture_auto_mitm && host.parse::<std::net::IpAddr>().is_ok()) =>
                 {
-                    let mut client = client;
-                    let hint = crate::runtime::http_inspect::peek_inspect_hint(&mut client).await;
-                    let mut action = ctx.http_inspect.peeked_action(
-                        &ctx.general,
-                        source.ip(),
+                    Some(crate::runtime::http_inspect::peek_inspect_hint(&mut client).await)
+                }
+                None => None,
+            };
+            let prefix = if let Some(hint) = hint {
+                let mut action = ctx.http_inspect.peeked_action(
+                    &ctx.general,
+                    source.ip(),
+                    &host,
+                    destination.port(),
+                    &hint,
+                );
+                if capture_auto_mitm
+                    && matches!(action, crate::runtime::http_inspect::InspectAction::None)
+                {
+                    action = ctx.http_inspect.automatic_capture_action(
                         &host,
                         destination.port(),
-                        &hint,
+                        Some(&hint),
                     );
-                    if capture_auto_mitm
-                        && matches!(action, crate::runtime::http_inspect::InspectAction::None)
-                    {
-                        action = ctx.http_inspect.automatic_capture_action(
-                            &host,
+                }
+                // Sniffed web-port HTTP goes through the HTTP engine.
+                if sniff
+                    && matches!(action, crate::runtime::http_inspect::InspectAction::None)
+                    && let crate::runtime::http_inspect::InspectHint::Http {
+                        host: http_host, ..
+                    } = &hint
+                {
+                    action = crate::runtime::http_inspect::InspectAction::InspectHttp {
+                        host: http_host.clone().unwrap_or_else(|| host.clone()),
+                    };
+                }
+                if !matches!(action, crate::runtime::http_inspect::InspectAction::None) {
+                    info!(
+                        peer = %source,
+                        %host,
+                        port = destination.port(),
+                        id = connection_id,
+                        %capture,
+                        "transparent TCP MITM"
+                    );
+                    return inbound::enforce_idle_timeout(
+                        Box::pin(inbound::run_inspect_session(
+                            &ctx,
+                            &engine,
+                            inbound::ActivityStream::new(client, activity.clone()),
+                            hint.prefix(),
+                            source,
+                            action,
                             destination.port(),
-                            Some(&hint),
-                        );
-                    }
-                    if !matches!(action, crate::runtime::http_inspect::InspectAction::None) {
-                        info!(
-                            peer = %source,
-                            %host,
-                            port = destination.port(),
-                            id = connection_id,
-                            %capture,
-                            "transparent TCP MITM"
-                        );
-                        return inbound::enforce_idle_timeout(
-                            Box::pin(inbound::run_inspect_session(
-                                &ctx,
-                                &engine,
-                                inbound::ActivityStream::new(client, activity.clone()),
-                                hint.prefix(),
-                                source,
-                                action,
-                                destination.port(),
-                            )),
-                            activity_receiver,
-                            tcp_idle_timeout,
-                        )
-                        .await;
-                    }
-                    (client, hint.into_prefix())
-                } else {
-                    (client, Vec::new())
-                };
+                        )),
+                        activity_receiver,
+                        tcp_idle_timeout,
+                    )
+                    .await;
+                }
+                hint.into_prefix()
+            } else {
+                Vec::new()
+            };
 
             let remote = match engine
                 .dial_with_resolution(
@@ -2458,29 +2524,17 @@ where
                 %capture,
                 "transparent TCP flow"
             );
-            let (sniffed, protocol) = tokio::sync::oneshot::channel();
             let client = inbound::ActivityStream::new(
-                crate::runtime::http_inspect::ProtocolSniffStream::new(
-                    crate::runtime::http_inspect::PrefixedStream::new(client, prefix),
-                    sniffed,
-                ),
+                crate::runtime::http_inspect::PrefixedStream::new(client, prefix),
                 activity.clone(),
             );
             let remote = inbound::ActivityStream::remote(remote, activity);
-            let record_protocol = async {
-                if let Ok(protocol) = protocol.await {
-                    conn_log.set_protocol(connection_id, protocol).await;
-                }
-            };
-            let (result, ()) = tokio::join!(
-                inbound::enforce_idle_timeout(
-                    inbound::relay(client, remote),
-                    activity_receiver,
-                    tcp_idle_timeout,
-                ),
-                record_protocol,
-            );
-            result
+            inbound::enforce_idle_timeout(
+                inbound::relay(client, remote),
+                activity_receiver,
+                tcp_idle_timeout,
+            )
+            .await
         })
         .await;
     let killed = connection.kill_requested();
@@ -2844,6 +2898,59 @@ async fn watch_profile(path: PathBuf, plane: Arc<ControlPlane>) -> Result<()> {
 mod tests {
     use super::*;
     use std::sync::atomic::{AtomicBool, Ordering};
+
+    #[test]
+    fn sniffed_transparent_requests_drive_protocol_and_extended_rules() {
+        use crate::runtime::http_inspect::InspectHint;
+        let profile = crate::profile::parse_str(
+            "[Rule]\n\
+             DOMAIN,tls.example.test,SNI,extended-matching\n\
+             URL-REGEX,^http://web\\.example\\.test/upload,URL,extended-matching\n\
+             PROTOCOL,HTTPS,SECURE\n\
+             PROTOCOL,TCP,RAW\n\
+             FINAL,DIRECT\n",
+            &crate::profile::ParseOptions {
+                expand_includes: false,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let router =
+            crate::runtime::router::Router::from_profile(&profile, std::path::PathBuf::from("."));
+        let meta = |port| crate::runtime::router::RequestMeta {
+            host: "192.0.2.10".into(),
+            port,
+            ..Default::default()
+        };
+
+        let mut tls = meta(443);
+        let hint = InspectHint::Tls {
+            sni: Some("tls.example.test".into()),
+            prefix: Vec::new(),
+        };
+        assert_eq!(apply_sniffed_request(&mut tls, Some(&hint)), None);
+        assert_eq!(tls.protocol.as_deref(), Some("HTTPS"));
+        assert_eq!(router.match_policy(&tls), "SNI");
+        tls.tls_sni = Some("other.example.test".into());
+        assert_eq!(router.match_policy(&tls), "SECURE");
+
+        let mut http = meta(80);
+        let hint = InspectHint::Http {
+            host: Some("web.example.test".into()),
+            prefix: b"POST /upload HTTP/1.1\r\nHost: web.example.test\r\n\r\n".to_vec(),
+        };
+        assert_eq!(
+            apply_sniffed_request(&mut http, Some(&hint)),
+            Some(("POST".into(), "http://web.example.test/upload".into()))
+        );
+        assert_eq!(http.protocol.as_deref(), Some("HTTP"));
+        assert_eq!(router.match_policy(&http), "URL");
+
+        let mut raw = meta(8443);
+        assert_eq!(apply_sniffed_request(&mut raw, None), None);
+        assert_eq!(raw.protocol.as_deref(), Some("TCP"));
+        assert_eq!(router.match_policy(&raw), "RAW");
+    }
 
     #[test]
     fn dashboard_plan_requires_assets_when_enabled() {

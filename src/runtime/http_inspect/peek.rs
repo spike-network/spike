@@ -39,6 +39,15 @@ impl InspectHint {
         }
     }
 
+    /// Request protocol after a port 80/443 sniff: TLS is `HTTPS`.
+    pub(crate) fn protocol(&self) -> &'static str {
+        match self {
+            Self::Tls { .. } => "HTTPS",
+            Self::Http { .. } => "HTTP",
+            Self::Unknown { .. } => "TCP",
+        }
+    }
+
     pub(crate) fn into_prefix(self) -> Vec<u8> {
         match self {
             Self::Tls { prefix, .. } | Self::Http { prefix, .. } | Self::Unknown { prefix } => {
@@ -97,76 +106,6 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for PrefixedStream<S> {
         context: &mut Context<'_>,
     ) -> Poll<std::io::Result<()>> {
         Pin::new(&mut self.inner).poll_shutdown(context)
-    }
-}
-
-/// Stream that reports the client's application protocol from the first
-/// bytes it reads, without holding them back from the relay.
-pub(crate) struct ProtocolSniffStream<S> {
-    inner: S,
-    report: Option<tokio::sync::oneshot::Sender<&'static str>>,
-}
-
-impl<S> ProtocolSniffStream<S> {
-    pub(crate) fn new(inner: S, report: tokio::sync::oneshot::Sender<&'static str>) -> Self {
-        Self {
-            inner,
-            report: Some(report),
-        }
-    }
-}
-
-impl<S: AsyncRead + Unpin> AsyncRead for ProtocolSniffStream<S> {
-    fn poll_read(
-        self: Pin<&mut Self>,
-        context: &mut Context<'_>,
-        buffer: &mut ReadBuf<'_>,
-    ) -> Poll<std::io::Result<()>> {
-        let this = self.get_mut();
-        let start = buffer.filled().len();
-        let poll = Pin::new(&mut this.inner).poll_read(context, buffer);
-        if matches!(poll, Poll::Ready(Ok(())))
-            && buffer.filled().len() > start
-            && let Some(report) = this.report.take()
-        {
-            let _ = report.send(client_protocol(&buffer.filled()[start..]));
-        }
-        poll
-    }
-}
-
-impl<S: AsyncWrite + Unpin> AsyncWrite for ProtocolSniffStream<S> {
-    fn poll_write(
-        mut self: Pin<&mut Self>,
-        context: &mut Context<'_>,
-        buffer: &[u8],
-    ) -> Poll<std::io::Result<usize>> {
-        Pin::new(&mut self.inner).poll_write(context, buffer)
-    }
-
-    fn poll_flush(
-        mut self: Pin<&mut Self>,
-        context: &mut Context<'_>,
-    ) -> Poll<std::io::Result<()>> {
-        Pin::new(&mut self.inner).poll_flush(context)
-    }
-
-    fn poll_shutdown(
-        mut self: Pin<&mut Self>,
-        context: &mut Context<'_>,
-    ) -> Poll<std::io::Result<()>> {
-        Pin::new(&mut self.inner).poll_shutdown(context)
-    }
-}
-
-/// Display protocol for a client's first bytes: TLS is reported as `HTTPS`.
-fn client_protocol(first: &[u8]) -> &'static str {
-    if first.first() == Some(&TLS_HANDSHAKE) {
-        "HTTPS"
-    } else if looks_like_http(first) {
-        "HTTP"
-    } else {
-        "TCP"
     }
 }
 
@@ -349,6 +288,31 @@ fn parse_sni_extension(mut extensions: &[u8]) -> Option<String> {
     None
 }
 
+/// Method and absolute URL of the first request in a peeked HTTP prefix.
+/// Origin-form targets are joined with `host` and the destination port.
+pub(crate) fn http_request_url(prefix: &[u8], host: &str, port: u16) -> Option<(String, String)> {
+    let line = prefix.split(|byte| *byte == b'\r').next()?;
+    let mut parts = std::str::from_utf8(line).ok()?.split(' ');
+    let (method, target) = (parts.next()?, parts.next()?);
+    let url = if target.starts_with("http://") {
+        target.to_string()
+    } else if target.starts_with('/') {
+        let authority = if host.contains(':') {
+            format!("[{host}]")
+        } else {
+            host.to_string()
+        };
+        if port == 80 {
+            format!("http://{authority}{target}")
+        } else {
+            format!("http://{authority}:{port}{target}")
+        }
+    } else {
+        return None;
+    };
+    Some((method.to_string(), url))
+}
+
 pub(crate) fn parse_http_host(headers: &[u8]) -> Option<String> {
     let text = std::str::from_utf8(headers).ok()?;
     for line in text.split("\r\n").skip(1) {
@@ -459,28 +423,46 @@ mod tests {
         assert_eq!(parse_http_host(with_port).as_deref(), Some("2001:db8::1"));
     }
 
-    #[tokio::test]
-    async fn sniff_stream_reports_first_client_bytes_once() {
-        for (first, expected) in [
-            (client_hello_with_sni("example.test"), "HTTPS"),
-            (
-                b"GET / HTTP/1.1\r\nHost: example.test\r\n\r\n".to_vec(),
-                "HTTP",
-            ),
-            (b"SSH-2.0-client\r\n".to_vec(), "TCP"),
-        ] {
-            let (mut client, server) = tokio::io::duplex(64 * 1024);
-            let (report, protocol) = tokio::sync::oneshot::channel();
-            let mut stream =
-                ProtocolSniffStream::new(PrefixedStream::new(server, Vec::new()), report);
-            client.write_all(&first).await.unwrap();
-            client.write_all(b"GET / HTTP/1.1\r\n").await.unwrap();
-            drop(client);
-            let mut relayed = Vec::new();
-            stream.read_to_end(&mut relayed).await.unwrap();
-            assert_eq!(&relayed[..first.len()], first.as_slice());
-            assert_eq!(protocol.await.unwrap(), expected);
-        }
+    #[test]
+    fn sniffed_hints_name_request_protocols() {
+        let tls = InspectHint::Tls {
+            sni: Some("example.test".into()),
+            prefix: Vec::new(),
+        };
+        let http = InspectHint::Http {
+            host: None,
+            prefix: Vec::new(),
+        };
+        let raw = InspectHint::Unknown { prefix: Vec::new() };
+        assert_eq!(tls.protocol(), "HTTPS");
+        assert_eq!(http.protocol(), "HTTP");
+        assert_eq!(raw.protocol(), "TCP");
+    }
+
+    #[test]
+    fn http_request_url_builds_absolute_urls() {
+        let origin = b"POST /upload?a=1 HTTP/1.1\r\nHost: example.test\r\n\r\n";
+        assert_eq!(
+            http_request_url(origin, "example.test", 80),
+            Some(("POST".into(), "http://example.test/upload?a=1".into()))
+        );
+        assert_eq!(
+            http_request_url(origin, "example.test", 8080).map(|(_, url)| url),
+            Some("http://example.test:8080/upload?a=1".into())
+        );
+        assert_eq!(
+            http_request_url(b"GET / HTTP/1.1\r\n", "2001:db8::1", 80).map(|(_, url)| url),
+            Some("http://[2001:db8::1]/".into())
+        );
+        let absolute = b"GET http://example.test/a HTTP/1.1\r\n\r\n";
+        assert_eq!(
+            http_request_url(absolute, "192.0.2.1", 80).map(|(_, url)| url),
+            Some("http://example.test/a".into())
+        );
+        assert_eq!(
+            http_request_url(b"OPTIONS * HTTP/1.1\r\n", "example.test", 80),
+            None
+        );
     }
 
     #[tokio::test]
