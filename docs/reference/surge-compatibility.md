@@ -172,7 +172,7 @@ URL 的本地、缓存或内置数据库归属为 null。重载重新计算来�
 | `[Ruleset Name]` | ✅ 生效 | 可由 `RULE-SET` / `DOMAIN-SET` 引用并展开，含嵌套深度与循环检查 |
 | `[Script]` | 🟡 部分生效 | QuickJS-NG 执行已声明脚本。`script-path` 可为本地或远程资源；`requires-body` 会缓冲请求/响应体并允许脚本改写（响应体与 Body Rewrite 相同：合并 chunked、解除 gzip / deflate / br 编码后交给脚本，无法解码时透传并跳过脚本；请求体同样处理 chunked、压缩体与 `Expect: 100-continue`，无法解码的请求体透传且脚本拿不到 body；超限请求 fail closed、超限响应跳过脚本）。`engine=jsc/webview/auto` 只解析，运行时是单一引擎。内置全局对象已提供，`$httpAPI` 调用 Surge 兼容控制面；`POST /v1/scripting/evaluate` 可求值临时 `script_text`；Spike 原生控制面在 `/spike/*`。FFI 配置编辑器可读取绑定本地声明的源码并生成带 SHA-256 冲突检查与配置源快照的编辑计划（8 MiB 上限）；仅编译校验语法，不执行脚本或写文件；包含托管源的配置上下文只读，远程源码尚不支持此文件编辑接口 |
 | `[URL Rewrite]` | ✅ 生效 | 支持 `header` / `302` / `307` / `reject`；按完整 URL、Host 头重建 URL 和连接主机名匹配；`header` 模式只应用首条命中；非法 `http`/`https`/`ws` 替换会被丢弃 |
-| `[IP Rewrite]` | 🟠 仅解析 | IPv4/IPv6 地址及 CIDR 的 `reflect` / `reject` / `drop` 声明按原顺序解析、校验并可编辑；模块按既有声明顺序前插。本地 include 保留物理来源，条件继续只保留不求值。TUN 包处理、计数和 Mac 编辑页面尚未接入，不改变显式代理或增强模式的数据面行为 |
+| `[IP Rewrite]` | 🟠 仅解析 | IPv4/IPv6 地址及 CIDR 的 `reflect` / `reject` / `drop` 声明按原顺序解析、校验并可编辑；模块按既有声明顺序前插。本地 include 保留物理来源，条件继续只保留不求值。Core 编辑接口包含保存时的 section 边界校验，Mac 使用同一组接口。TUN 包处理和计数尚未接入，不改变显式代理或增强模式的数据面行为 |
 | `[Header Rewrite]` | ✅ 生效 | 支持 `http-request`/`http-response` 的 add/del/replace/replace-regex；改写 `Content-Length`/`Transfer-Encoding` 会显式失败 |
 | `[Body Rewrite]` | 🟡 部分生效 | UTF-8 regex 与 jq 改写请求/响应 body，1 MiB 上限；请求/响应体合并 chunked 并解除 gzip / deflate / br 编码后改写，以未编码体转发，其他编码、解码失败或超限时原样透传；`Expect: 100-continue` 请求由 Spike 先回 100 Continue。非法 JSON 或空 jq 输出保留原文 |
 | `[Map Local]` | 🟡 部分生效 | 命中后跳过出站并返回映射响应；支持 `text` / `tiny-gif` / `base64` / 本地 `file` / 远程 HTTP(S) `data=`，1 MiB 上限。HTTP/1 与 HTTP/2 的 HEAD 响应保留映射正文长度，但不发送或捕获正文。远程文件在启动与 reload 时按 policy 拉取并写入 remote cache，失败则拒绝该 snapshot |

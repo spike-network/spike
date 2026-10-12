@@ -2281,6 +2281,7 @@ pub(super) fn request(source: &str) -> Result<Value> {
                         | "SSID Setting"
                         | "Keystore"
                         | "URL Rewrite"
+                        | "IP Rewrite"
                         | "Header Rewrite"
                         | "Body Rewrite"
                         | "Map Local"
@@ -5817,6 +5818,9 @@ mod tests {
             changed["source"],
             source.replace("192.0.2.1 = reflect", "2001:db8::/32 = reject")
         );
+        request(&json!({"command":"validate_section_edit","section":"IP Rewrite","original":source,"source":changed["source"]}).to_string()).unwrap();
+        assert!(request(&json!({"command":"validate_section_edit","section":"IP Rewrite","original":source,"source":changed["source"].as_str().unwrap().replace("FINAL,DIRECT", "FINAL,REJECT")}).to_string()).is_err());
+        assert!(request(&json!({"command":"validate_section_edit","section":"IP Rewrite","arg":"unexpected","original":source,"source":changed["source"]}).to_string()).is_err());
         for body in [
             "192.0.2.1/33 = drop",
             "2001:db8::/129 = reject",
