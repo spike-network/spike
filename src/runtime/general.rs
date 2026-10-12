@@ -522,6 +522,8 @@ pub struct GeneralSettings {
     pub proxy_test_udp: Option<UdpProbeTarget>,
     pub geoip_maxmind_url: Option<String>,
     pub asn_maxmind_url: Option<String>,
+    pub(crate) geoip_maxmind_module: Option<String>,
+    pub(crate) asn_maxmind_module: Option<String>,
     pub disable_geoip_db_auto_update: bool,
     pub always_real_ip: HostList,
     pub dns_server: Option<String>,
@@ -583,6 +585,8 @@ impl Default for GeneralSettings {
             proxy_test_udp: None,
             geoip_maxmind_url: None,
             asn_maxmind_url: None,
+            geoip_maxmind_module: None,
+            asn_maxmind_module: None,
             disable_geoip_db_auto_update: false,
             always_real_ip: HostList::default(),
             dns_server: None,
@@ -810,9 +814,11 @@ impl GeneralSettings {
                 },
                 "geoip-maxmind-url" => {
                     s.geoip_maxmind_url = Some(v.to_string());
+                    s.geoip_maxmind_module = entry.module().map(str::to_owned);
                 }
                 "asn-maxmind-url" => {
                     s.asn_maxmind_url = Some(v.to_string());
+                    s.asn_maxmind_module = entry.module().map(str::to_owned);
                 }
                 "disable-geoip-db-auto-update" => {
                     if let Some(b) = parse_bool(v) {
@@ -1047,6 +1053,51 @@ mod tests {
         assert_eq!(
             settings.asn_maxmind_url.as_deref(),
             Some("https://example.test/asn.mmdb")
+        );
+        assert_eq!(settings.asn_maxmind_module, None);
+    }
+
+    #[test]
+    fn database_url_origins_follow_the_winning_general_entries() {
+        let mut profile = parse_str(
+            "[General]\ngeoip-maxmind-url=https://main.example.test/country.mmdb\n\
+             asn-maxmind-url=https://main.example.test/asn.mmdb\n\
+             geoip-maxmind-url=https://module.example.test/country.mmdb\n\
+             asn-maxmind-url=https://module.example.test/asn.mmdb\n",
+            &Default::default(),
+        )
+        .unwrap();
+        let entries = &mut profile.sections[0].entries;
+        let main = entries[..2].to_vec();
+        for (entry, owner) in entries[2..].iter_mut().zip(["Alpha", "Beta"]) {
+            let Entry::KeyValue { module, .. } = entry else {
+                unreachable!();
+            };
+            *module = Some(owner.into());
+        }
+        let settings = GeneralSettings::from_profile(&profile);
+        assert_eq!(settings.geoip_maxmind_module.as_deref(), Some("Alpha"));
+        assert_eq!(settings.asn_maxmind_module.as_deref(), Some("Beta"));
+        assert_eq!(
+            settings.geoip_maxmind_url.as_deref(),
+            Some("https://module.example.test/country.mmdb")
+        );
+        assert_eq!(
+            settings.asn_maxmind_url.as_deref(),
+            Some("https://module.example.test/asn.mmdb")
+        );
+
+        profile.sections[0].entries.extend(main);
+        let settings = GeneralSettings::from_profile(&profile);
+        assert_eq!(settings.geoip_maxmind_module, None);
+        assert_eq!(settings.asn_maxmind_module, None);
+        assert_eq!(
+            settings.geoip_maxmind_url.as_deref(),
+            Some("https://main.example.test/country.mmdb")
+        );
+        assert_eq!(
+            settings.asn_maxmind_url.as_deref(),
+            Some("https://main.example.test/asn.mmdb")
         );
     }
 

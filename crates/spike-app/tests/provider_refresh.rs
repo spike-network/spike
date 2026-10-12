@@ -1078,6 +1078,73 @@ fn geodata_resources_support_targeted_and_all_refresh_with_auto_updates_disabled
 }
 
 #[test]
+fn database_resource_origins_follow_module_precedence_on_reload() {
+    let _test_guard = lock_provider_refresh_test();
+    let server = ProviderServer::start("Node-A");
+    let country_url = server.url("/country.mmdb");
+    let asn_url = server.url("/asn.mmdb");
+    let profile = format!(
+        "[General]\nloglevel=error\nhttp-api={CONTROL_PASSWORD}@127.0.0.1:1\n\
+         geoip-maxmind-url={country_url}\nasn-maxmind-url={asn_url}\ndisable-geoip-db-auto-update=true\n\
+         [Module]\nAlpha=feature.sgmodule\nBeta=feature.sgmodule\n\
+         [Rule]\nFINAL,DIRECT\n"
+    );
+    let module = format!(
+        "#!name=Display title\n[General]\ngeoip-maxmind-url={country_url}\n#!include databases.inc\n"
+    );
+    let included = format!("[General]\nasn-maxmind-url={asn_url}\n");
+    let mut runtime = RunningSpike::start_with_profile_and_files(
+        profile.clone(),
+        &[("feature.sgmodule", &module), ("databases.inc", &included)],
+    );
+    let initial = runtime.providers();
+    assert_eq!(initial.len(), 2);
+    let assert_origins = |providers: &[Value], module: Option<&str>| {
+        assert_eq!(providers.len(), 2);
+        for (row, previous) in providers.iter().zip(&initial) {
+            assert_eq!(row["id"], previous["id"]);
+            assert_eq!(row["source"], previous["source"]);
+            assert_eq!(row["source_kind"], "remote");
+            assert_eq!(row["update_interval_seconds"], 0);
+            assert_eq!(
+                row["references"],
+                serde_json::json!([{"type": "data", "from_module": module}])
+            );
+        }
+    };
+    assert_origins(&initial, Some("Beta"));
+    assert_eq!(server.country_requests.load(Ordering::Relaxed), 0);
+    assert_eq!(server.asn_requests.load(Ordering::Relaxed), 0);
+    for kind in ["geoip", "asn"] {
+        let row = runtime.provider(kind);
+        assert_eq!(row["status"], "missing");
+        let updated = runtime.force_refresh_target(row["id"].as_str());
+        assert!(updated.status().is_success(), "{}", updated.text().unwrap());
+        assert_eq!(runtime.provider(kind)["status"], "ready");
+    }
+    assert_eq!(server.country_requests.load(Ordering::Relaxed), 1);
+    assert_eq!(server.asn_requests.load(Ordering::Relaxed), 1);
+    let without_beta = profile.replace("Beta=feature.sgmodule\n", "");
+    for (contents, module) in [
+        (without_beta.clone(), Some("Alpha")),
+        (without_beta.replace("Alpha=feature.sgmodule\n", ""), None),
+    ] {
+        std::fs::write(runtime.root.join("profile.conf"), contents).unwrap();
+        assert_eq!(runtime.reload()["ok"], true);
+        assert_origins(&runtime.providers(), module);
+        for kind in ["geoip", "asn"] {
+            assert_eq!(runtime.provider(kind)["status"], "ready");
+        }
+        assert_eq!(server.country_requests.load(Ordering::Relaxed), 1);
+        assert_eq!(server.asn_requests.load(Ordering::Relaxed), 1);
+    }
+    runtime.restart();
+    assert_origins(&runtime.providers(), None);
+    assert_eq!(server.country_requests.load(Ordering::Relaxed), 1);
+    assert_eq!(server.asn_requests.load(Ordering::Relaxed), 1);
+}
+
+#[test]
 fn local_geodata_resources_retain_loaded_paths_and_validate_before_refresh() {
     let _test_guard = lock_provider_refresh_test();
     let runtime = RunningSpike::start_with_profile_and_binary_files(
@@ -1100,6 +1167,12 @@ fn local_geodata_resources_retain_loaded_paths_and_validate_before_refresh() {
     assert_eq!(country["source_kind"], "local");
     assert_eq!(country["status"], "ready");
     assert_eq!(country["update_interval_seconds"], 0);
+    for row in runtime.providers() {
+        assert_eq!(
+            row["references"],
+            serde_json::json!([{"type": "data", "from_module": null}])
+        );
+    }
     assert_eq!(runtime.status()["provider_refresh"]["enabled"], false);
     let path = runtime.root.join("cache/spike/GeoLite2-Country.mmdb");
     assert_eq!(country["source"], path.to_str().unwrap());

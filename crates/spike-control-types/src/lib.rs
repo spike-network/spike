@@ -651,7 +651,7 @@ pub struct ControlProvider {
     /// Reference types for a rule resource: RULE-SET and/or DOMAIN-SET.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub ruleset_types: Vec<String>,
-    /// Paired logical references; currently available for rule and script resources.
+    /// Paired logical references; available for rule, script and database resources.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub references: Vec<ControlProviderReference>,
     #[serde(default, skip_serializing_if = "Option::is_none")]

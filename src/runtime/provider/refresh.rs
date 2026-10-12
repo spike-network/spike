@@ -687,6 +687,7 @@ pub(crate) fn list_geodata_providers(
             ControlGeodataDatabase::Country,
             "geoip",
             general.geoip_maxmind_url.as_deref(),
+            general.geoip_maxmind_module.as_deref(),
             database.database_info().is_some(),
             crate::runtime::geoip::db_path(cache_root),
         ),
@@ -694,12 +695,13 @@ pub(crate) fn list_geodata_providers(
             ControlGeodataDatabase::Asn,
             "asn",
             general.asn_maxmind_url.as_deref(),
+            general.asn_maxmind_module.as_deref(),
             database.asn_database_info().is_some(),
             crate::runtime::geoip::asn_db_path(cache_root),
         ),
     ]
     .into_iter()
-    .filter_map(|(kind, type_name, url, loaded, cache_path)| {
+    .filter_map(|(kind, type_name, url, module, loaded, cache_path)| {
         let remote = url.filter(|url| !url.is_empty());
         let (source, path) = if let Some(url) = remote {
             (url.to_owned(), cache_path.as_path())
@@ -713,7 +715,10 @@ pub(crate) fn list_geodata_providers(
             source,
             source_kind: if remote.is_some() { "remote" } else { "local" }.into(),
             ruleset_types: Vec::new(),
-            references: Vec::new(),
+            references: vec![ControlProviderReference {
+                type_name: "data".into(),
+                from_module: remote.and(module).map(str::to_owned),
+            }],
             group: None,
             status: if loaded { "ready" } else { "missing" }.into(),
             last_updated_unix: remote_cache::file_mtime_unix(path),
@@ -830,17 +835,33 @@ mod tests {
             assert_eq!(row.source, path.to_string_lossy());
             assert_eq!(row.status, "ready");
             assert_eq!(row.update_interval_seconds, 0);
+            assert_eq!(
+                row.references,
+                [ControlProviderReference {
+                    type_name: "data".into(),
+                    from_module: None,
+                }]
+            );
         }
         let mut general = crate::runtime::general::GeneralSettings {
             geoip_maxmind_url: Some("https://geo.example.test/country.mmdb".into()),
             asn_maxmind_url: Some("https://geo.example.test/asn.mmdb".into()),
+            geoip_maxmind_module: Some("Alpha".into()),
+            asn_maxmind_module: Some("Beta".into()),
             ..Default::default()
         };
         let remote = list_geodata_providers(&general, &database, &root);
-        for row in &remote {
+        for (row, owner) in remote.iter().zip(["Alpha", "Beta"]) {
             assert_eq!(row.source_kind, "remote");
             assert_eq!(row.status, "ready");
             assert_eq!(row.last_updated_unix, None);
+            assert_eq!(
+                row.references,
+                [ControlProviderReference {
+                    type_name: "data".into(),
+                    from_module: Some(owner.into()),
+                }]
+            );
             assert_eq!(
                 row.update_interval_seconds,
                 crate::runtime::geoip::GEOIP_REFRESH_INTERVAL.as_secs()
@@ -853,6 +874,7 @@ mod tests {
             assert_eq!(row.id, previous.id);
             assert_eq!(row.status, "missing");
             assert_eq!(row.update_interval_seconds, 0);
+            assert_eq!(row.references, previous.references);
         }
         assert!(!root.exists());
     }

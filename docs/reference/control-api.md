@@ -627,8 +627,8 @@ the contributing declaration's module; references inside named inline rulesets
 use those definitions' own origins, not the invoking rule's origin. Host-only
 resources follow the same rules. Reload rebuilds this metadata from the effective
 profile, so removing a module removes its references. Older responses omit the
-array; script origins are described below, and other resource kinds do not yet
-supply it. This is native inventory metadata, not the compatible
+array; script and database origins are described below, and other resource kinds
+do not yet supply it. This is native inventory metadata, not the compatible
 `/v1/external_resources` interface.
 
 File-backed scripts appear as `type = script`, once per `script-path` source;
@@ -660,6 +660,15 @@ validate the file and reread it without rewriting it. Database bytes must decode
 and pass MMDB validation before atomic cache replacement. These binary caches
 remain outside remote text-cache generations: an activation failure retains the
 old runtime, but does not roll back an already validated database cache.
+
+Database rows supply one `references` entry with `type = data`. For a configured
+download URL, `from_module` is the module instance that supplied the winning
+General setting (including declarations in local includes), or null for the main
+profile. Overridden declarations do not create additional references. Without a
+download URL, the loaded local, cached or bundled database has a null origin.
+Reload rebuilds this metadata from the effective settings. When the URL is
+unchanged, module removal updates ownership without changing resource IDs or
+causing additional downloads.
 
 Both full and single-provider refreshes stage remote text resources before rebuilding
 the candidate runtime. A failed download, UTF-8 decode, or provider parse keeps
