@@ -1022,7 +1022,7 @@ fn section_classification(name: &str, kind: SectionKind) -> Classification {
         ),
         "module" => classified(
             CapabilityStatus::Partial,
-            "local and catalog-enabled .sgmodule overlays are applied before validation; declared case-sensitive parameters support name:default with triple-brace placeholders and legacy query-string defaults with percent placeholders; undeclared placeholders remain literal; the Control API exposes arguments-desc and supports installed module management, source-scoped local enable states and persistent parameters, and transactional local source imports and edits; requirement and platform metadata are retained without evaluation",
+            "local and catalog-enabled .sgmodule overlays are applied before validation; MTProto and parse-only Snell Server replace their entire sections, without inheriting earlier keys; declared case-sensitive parameters support name:default with triple-brace placeholders and legacy query-string defaults with percent placeholders; undeclared placeholders remain literal; the Control API exposes arguments-desc and supports installed module management, source-scoped local enable states and persistent parameters, and transactional local source imports and edits; requirement and platform metadata are retained without evaluation",
         ),
         "mtproto" => classified(
             CapabilityStatus::Active,

@@ -569,6 +569,122 @@ fn wait_module_task(client: &Client, runtime: &RunningSpike, id: &str) -> Value 
 }
 
 #[test]
+fn server_modules_replace_and_restore_the_mtproto_listener_transactionally() {
+    let runtime = RunningSpike::start();
+    let client = Client::builder()
+        .no_proxy()
+        .timeout(Duration::from_secs(10))
+        .build()
+        .unwrap();
+    let reservations: Vec<_> = (0..3)
+        .map(|_| TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap())
+        .collect();
+    let ports: Vec<_> = reservations
+        .iter()
+        .map(|socket| socket.local_addr().unwrap().port())
+        .collect();
+    let profile = runtime.dir.join("profile.conf");
+    let original = std::fs::read_to_string(&profile).unwrap();
+    let section = |port: u16| {
+        format!(
+            "[MTProto]\ninterface = 127.0.0.1\nport = {port}\nsecret = 0123456789abcdef0123456789abcdef\ndc-config-url = http://127.0.0.1:1/dc.json\n"
+        )
+    };
+    let base = format!(
+        "{}{}",
+        original.replace("[Rule]\n", "[Rule]\nDOMAIN,127.0.0.1,REJECT\n"),
+        section(ports[0])
+    );
+    std::fs::write(&profile, &base).unwrap();
+    drop(reservations);
+    let response = post_json(
+        &client,
+        format!("{}/spike/reload", runtime.base_url),
+        serde_json::json!({}),
+    )
+    .bearer_auth(CONTROL_PASSWORD)
+    .send()
+    .unwrap();
+    assert_eq!(response_json(response)["ok"], true);
+    let assert_listener = |port: u16| {
+        let status = read_native(&client, &runtime, "status");
+        let listeners: Vec<_> = status["listeners"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|listener| listener["kind"] == "mtproto")
+            .collect();
+        assert_eq!(listeners.len(), 1, "{status}");
+        assert_eq!(listeners[0]["address"], format!("127.0.0.1:{port}"));
+        assert!(TcpStream::connect((Ipv4Addr::LOCALHOST, port)).is_ok());
+        assert!(
+            status["listeners"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .all(|listener| listener["kind"] != "snell")
+        );
+    };
+    assert_listener(ports[0]);
+    let module = runtime.dir.join("Server.sgmodule");
+    std::fs::write(
+        &module,
+        format!(
+            "{}[Snell Server]\nport = 6160\npsk = mock-psk\nversion = 6\n",
+            section(ports[1])
+        ),
+    )
+    .unwrap();
+    let namespace = read_native(&client, &runtime, "module-updates")["task_namespace"].clone();
+    let submit = |id: &str, enabled: bool| {
+        let response = post_json(&client, format!("{}/spike/module-updates", runtime.base_url),
+            serde_json::json!({"id":id,"task_namespace":namespace,"changes":{"source":"local","file":"Server.sgmodule","enabled":enabled}}))
+            .bearer_auth(CONTROL_PASSWORD).send().unwrap();
+        assert_eq!(response.status(), reqwest::StatusCode::ACCEPTED);
+        wait_module_task(&client, &runtime, id)
+    };
+    assert_eq!(submit("enable-server", true)["status"], "succeeded");
+    assert_listener(ports[1]);
+    assert!(TcpStream::connect((Ipv4Addr::LOCALHOST, ports[0])).is_err());
+    assert_eq!(std::fs::read_to_string(&profile).unwrap(), base);
+
+    // A missing secret must not inherit the base secret or replace a live socket.
+    std::fs::write(
+        &module,
+        format!("[MTProto]\ninterface = 127.0.0.1\nport = {}\n", ports[2]),
+    )
+    .unwrap();
+    let response = post_json(
+        &client,
+        format!("{}/spike/reload", runtime.base_url),
+        serde_json::json!({}),
+    )
+    .bearer_auth(CONTROL_PASSWORD)
+    .send()
+    .unwrap();
+    assert!(!response.status().is_success());
+    assert_listener(ports[1]);
+
+    let occupied = TcpListener::bind((Ipv4Addr::LOCALHOST, ports[2])).unwrap();
+    std::fs::write(&module, section(ports[2])).unwrap();
+    let response = post_json(
+        &client,
+        format!("{}/spike/reload", runtime.base_url),
+        serde_json::json!({}),
+    )
+    .bearer_auth(CONTROL_PASSWORD)
+    .send()
+    .unwrap();
+    assert!(!response.status().is_success());
+    assert_listener(ports[1]);
+    drop(occupied);
+    assert_eq!(submit("disable-server", false)["status"], "succeeded");
+    assert_listener(ports[0]);
+    assert!(TcpStream::connect((Ipv4Addr::LOCALHOST, ports[1])).is_err());
+    assert_eq!(std::fs::read_to_string(&profile).unwrap(), base);
+}
+
+#[test]
 fn module_update_tasks_survive_client_disconnect_and_reject_conflicts() {
     let mut runtime = RunningSpike::start();
     let client = Client::builder()

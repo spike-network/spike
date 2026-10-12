@@ -1183,6 +1183,7 @@ fn is_supported_module_section(section: &Section) -> bool {
         || section.name.eq_ignore_ascii_case("URL Rewrite")
         || section.name.eq_ignore_ascii_case("Header Rewrite")
         || section.name.eq_ignore_ascii_case("Host")
+        || is_whole_section_replacement(section)
     {
         return true;
     }
@@ -1225,6 +1226,14 @@ fn merge_module_with_offsets(
     module: Profile,
     prepend_offsets: &mut BTreeMap<(String, Option<String>), usize>,
 ) -> Result<(), ParseError> {
+    // Remove earlier layers once, preserving all blocks of this module's section.
+    profile.sections.retain(|existing| {
+        !is_whole_section_replacement(existing)
+            || !module
+                .sections
+                .iter()
+                .any(|section| section.name.eq_ignore_ascii_case(&existing.name))
+    });
     let requirement_offset = profile.include_requirements.len();
     profile
         .include_requirements
@@ -1238,13 +1247,20 @@ fn merge_module_with_offsets(
                 }),
         );
     for section in module.sections {
-        if is_key_value_merge_section(&section) {
+        if is_whole_section_replacement(&section) {
+            profile.sections.push(section);
+        } else if is_key_value_merge_section(&section) {
             merge_key_value_section(profile, section)?;
         } else {
             prepend_section_entries(profile, section, prepend_offsets);
         }
     }
     Ok(())
+}
+
+fn is_whole_section_replacement(section: &Section) -> bool {
+    section.name.eq_ignore_ascii_case("MTProto")
+        || section.name.eq_ignore_ascii_case("Snell Server")
 }
 
 fn is_key_value_merge_section(section: &Section) -> bool {
@@ -2165,6 +2181,132 @@ mod tests {
                 "FINAL,DIRECT"
             ]
         );
+    }
+
+    #[test]
+    fn server_module_sections_replace_earlier_layers_without_inheriting_keys() {
+        let options = ParseOptions::default();
+        let base = parse_str(
+            "[General]\nloglevel = error\n[MTProto]\ninterface = 127.0.0.1\nport = 1083\nsecret = mock-secret\n[Snell Server]\nport = 6160\npsk = mock-psk\nversion = 1\n[Rule]\nFINAL,DIRECT\n",
+            &options,
+        ).unwrap();
+        let first = parse_str(
+            "[MTProto]\nport = 1084\n[Snell Server]\nversion = 6\nmode = unshaped\n",
+            &options,
+        )
+        .unwrap();
+        let applied = apply_module_layer(base, first).unwrap();
+        for name in ["MTProto", "Snell Server"] {
+            assert_eq!(
+                applied.sections.iter().filter(|s| s.name == name).count(),
+                1
+            );
+            assert!(applied.first_section(name).unwrap().entries.iter().all(|entry| {
+                !matches!(entry, Entry::KeyValue {key, ..} if key == "secret" || key == "psk" || key == "interface")
+                    && !matches!(entry, Entry::Named {name, ..} if name == "psk" || name == "port")
+            }));
+        }
+        assert_eq!(key_value(&applied, "MTProto", "port"), "1084");
+        let snell_fields = |profile: &Profile| {
+            profile
+                .first_section("Snell Server")
+                .unwrap()
+                .entries
+                .iter()
+                .filter_map(|entry| match entry {
+                    Entry::Named { name, body, .. } => Some((name.clone(), body.clone())),
+                    _ => None,
+                })
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            snell_fields(&applied),
+            vec![
+                ("version".into(), "6".into()),
+                ("mode".into(), "unshaped".into())
+            ]
+        );
+        assert_eq!(key_value(&applied, "General", "loglevel"), "error");
+        assert_eq!(list_values(&applied, "Rule"), vec!["FINAL,DIRECT"]);
+
+        let second = parse_str("[mtproto]\n[Snell Server]\nport = 6161\n", &options).unwrap();
+        let replaced = apply_module_layer(applied, second).unwrap();
+        assert!(
+            replaced
+                .first_section("MTProto")
+                .unwrap()
+                .entries
+                .is_empty()
+        );
+        assert_eq!(
+            snell_fields(&replaced),
+            vec![("port".into(), "6161".into())]
+        );
+        assert_eq!(
+            replaced
+                .first_section("Snell Server")
+                .unwrap()
+                .entries
+                .len(),
+            1
+        );
+    }
+
+    #[test]
+    fn server_module_replacement_retains_repeated_blocks_and_annotations() {
+        let options = ParseOptions {
+            keep_comments: true,
+            ..Default::default()
+        };
+        let base = parse_str(
+            "[MTProto]\nport = 1083\n[MTProto]\nsecret = mock-old\n",
+            &options,
+        )
+        .unwrap();
+        let module = parse_str(
+            "[MTProto]\n# retained comment\ninterface = 127.0.0.1 #!MACOS-ONLY\n[MTProto]\nport = 1084 #!REQUIREMENT CORE_VERSION>=99999\nsecret = mock-new\n",
+            &options,
+        ).unwrap();
+        let expected = module.sections.clone();
+        let applied = apply_module_layer(base, module).unwrap();
+        assert_eq!(applied.sections.len(), expected.len());
+        for (actual, expected) in applied.sections.iter().zip(expected) {
+            assert_eq!(actual.raw_name, expected.raw_name);
+            assert_eq!(actual.line, expected.line);
+            assert_eq!(actual.file, expected.file);
+            assert_eq!(actual.entries.len(), expected.entries.len());
+            for (actual, expected) in actual.entries.iter().zip(&expected.entries) {
+                assert_eq!(actual.file(), expected.file());
+                assert_eq!(actual.line(), expected.line());
+                assert_eq!(actual.requirement(), expected.requirement());
+                match (actual, expected) {
+                    (
+                        Entry::KeyValue {
+                            key, value, raw, ..
+                        },
+                        Entry::KeyValue {
+                            key: expected_key,
+                            value: expected_value,
+                            raw: expected_raw,
+                            ..
+                        },
+                    ) => {
+                        assert_eq!(
+                            (key, value, raw),
+                            (expected_key, expected_value, expected_raw)
+                        );
+                    }
+                    (
+                        Entry::Comment { text, .. },
+                        Entry::Comment {
+                            text: expected_text,
+                            ..
+                        },
+                    ) => assert_eq!(text, expected_text),
+                    _ => panic!("unexpected replacement entry"),
+                }
+            }
+        }
     }
 
     #[test]

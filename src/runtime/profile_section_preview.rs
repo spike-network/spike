@@ -9459,6 +9459,56 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn cached_server_module_validation_requires_complete_replacements() {
+        let fixture = Fixture::new();
+        let root = fixture.0.join("Example.conf");
+        let cache = fixture.0.join("cache");
+        let module = fixture.0.join("Server.sgmodule");
+        let source = "[MTProto]\ninterface = 127.0.0.1\nport = 1083\nsecret = 0123456789abcdef0123456789abcdef\n[Snell Server]\nport = 6160\npsk = mock-old\nversion = 1\n[Module]\nServer = Server.sgmodule\n[Rule]\nFINAL,DIRECT\n";
+        fs::write(&root, source).unwrap();
+        let replacement = "[MTProto]\ninterface = 127.0.0.1\nport = 1084\nsecret = 0123456789abcdef0123456789abcdef\n[Snell Server]\nport = 6161\npsk = mock-new\nversion = 6\nmode = unshaped\n";
+        fs::write(&module, replacement).unwrap();
+        let checked = validate_cached_section(&root, &cache, None, "MTProto", None, None)
+            .await
+            .unwrap();
+        validate_cached_section(&root, &cache, None, "Snell Server", None, None)
+            .await
+            .unwrap();
+        fs::write(
+            &module,
+            replacement.replace("secret = 0123456789abcdef0123456789abcdef\n", ""),
+        )
+        .unwrap();
+        assert!(
+            validate_cached_section(
+                &root,
+                &cache,
+                None,
+                "MTProto",
+                None,
+                checked["binding"].as_str()
+            )
+            .await
+            .is_err()
+        );
+        let error = validate_cached_section(&root, &cache, None, "MTProto", None, None)
+            .await
+            .unwrap_err();
+        assert_eq!(error.to_string(), "Cached section configuration is invalid");
+        fs::write(&module, replacement.replace("psk = mock-new\n", "")).unwrap();
+        let view = read_cached_section_view(&root, &cache, None, "Snell Server", None, None)
+            .await
+            .unwrap();
+        assert!(!view["source"].as_str().unwrap().contains("psk ="));
+        // Parse-only settings keep their existing field-validation boundary.
+        validate_cached_section(&root, &cache, None, "Snell Server", None, None)
+            .await
+            .unwrap();
+        assert_eq!(fs::read_to_string(&root).unwrap(), source);
+        assert!(!cache.exists());
+    }
+
+    #[tokio::test]
     async fn cached_section_validation_merges_installed_fields_and_rejects_module_changes() {
         let fixture = Fixture::new();
         let root = fixture.0.join("Example.conf");

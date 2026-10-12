@@ -84,7 +84,7 @@ spike effective -f profile.conf --select PROXY=HK
 |--------|----------|----------|------|
 | Module 元数据 `#!name` / `#!desc` / `#!system` / `#!arguments` | 🟡 部分生效 | 当前范围 | `.sgmodule` overlay 保留元数据；Control API 返回名称、描述、参数表说明 `#!arguments-desc`、参数默认值与实例覆盖。支持 Surge 当前 `name:default` 加 `{{{name}}}` 写法，也保留 legacy query-string 加 `%name%`；仅替换已声明的大小写敏感参数，未声明占位符和 URL percent 编码保持字面。已安装及本地实例覆盖持久化且可事务式设置或重置；Profile 显式参数优先。`#!system` / `#!requirement` 继续只保留不求值 |
 | `#!REQUIREMENT` / `//!REQUIREMENT` / platform-only 标记 | 🟠 仅解析 | 设计冻结 | 保留原文但不求值；在版本变量、未知条件和 fail-closed 语义确定前不进入 backlog |
-| Module 本地叠加、`%APPEND%` / `%INSERT%` / 参数替换 | 🟡 部分生效 | 当前范围 | Spike headless 使用 Profile 中显式 `[Module]` enable list 加载同目录树内 `.sgmodule`，并叠加 XDG state 中独立启用的本地实例和已安装远程模块；支持 General/MITM/WireGuard 覆盖或插入/追加，以及 Rule/Script/URL Rewrite/Header Rewrite/Host/Ruleset 前插。普通 module rule 仍只允许内置 policy；`#!spike-managed-client-policy=true` 是供受控管理面生成 LAN `SRC-IP` 规则的 Spike 扩展，最终目标 policy 继续由完整 Profile validation 校验。签名/信任不在当前范围 |
+| Module 本地叠加、`%APPEND%` / `%INSERT%` / 参数替换 | 🟡 部分生效 | 当前范围 | Spike headless 使用 Profile 中显式 `[Module]` enable list 加载同目录树内 `.sgmodule`，并叠加 XDG state 中独立启用的本地实例和已安装远程模块；支持 General/MITM/WireGuard 覆盖或插入/追加，以及 Rule/Script/URL Rewrite/Header Rewrite/Host/Ruleset 前插。MTProto 与仅解析的 Snell Server 整段替换，不继承被覆盖段的字段；后加载模块优先。普通 module rule 仍只允许内置 policy；`#!spike-managed-client-policy=true` 是供受控管理面生成 LAN `SRC-IP` 规则的 Spike 扩展，最终目标 policy 继续由完整 Profile validation 校验。签名/信任不在当前范围 |
 | `#!MANAGED-CONFIG` | 🟡 部分生效 | 当前范围 | 解析 URL/`interval`/`strict` 并后台有界拉取；成功后校验托管行并原子写回后 reload。下载使用实例缓存目录，不提前写入；根正文随候选资源缓存代和运行快照发布，验证或加载失败保留已发布缓存。候选校验正常完成、失败或任务取消均清理临时候选文件；不提供进程崩溃后的候选回收或根文件与缓存的崩溃联合恢复。`#!FORBIDDEN-AUTO-UPGRADE` 仍只保留 |
 | `[URL Rewrite]`、`[Header Rewrite]` | 🟢 生效 | 当前范围 | HTTP 引擎路径按官方顺序先 Header Rewrite 再 URL Rewrite 再 Body Rewrite 再 Script；HTTPS 仅在 MITM 解密后生效 |
 | `[Body Rewrite]` | 🟡 部分生效 | 当前范围 | UTF-8 regex 与 jq 请求/响应改写在 HTTP 引擎路径生效，上限 1 MiB；请求体与响应体都会先合并 chunked 并解除 gzip / deflate / br 编码后改写，以未编码体和 Content-Length 转发，其他编码、解码失败或超限时原样透传；请求体带 `Expect: 100-continue` 时由 Spike 先回 100 Continue 再读取；非法 JSON 或空 jq 输出保留原文 |
@@ -182,11 +182,11 @@ URL 的本地、缓存或内置数据库归属为 null。重载重新计算来�
 | `[Tailscale name]` | 🟡 部分生效 | `tailscale, section-name=…` 会启动隔离的官方 userspace daemon，通过 loopback SOCKS5 提供 TCP/UDP、MagicDNS、持久 identity、DERP-only/exit-node/idle lifecycle 与 DERP underlying bridge；`auto-add-magic-dns-rule` 默认把动态 MagicDNS suffix 和可见 peer 双栈地址注入 Router 并随 daemon 状态刷新；`dns-server` 查询经该 policy 传输，`prefer-ipv6` 控制 TCP/UDP 双栈目标顺序；`control-url` 的系统 bootstrap 地址进入 Router 的 Rule/Direct/Global 与普通 policy chain，递归选择会拒绝；无 exit node/显式 URL 时使用官方 daemon 的 peer/DERP 原生 probe；`/policies` 与 `spike policy list` 提供无 key material 的 lifecycle、transport、exit-node、DERP 与 peer path 状态 |
 | `[SSID Setting]` | 🟠 仅解析 | **范围延期**：不应用 per-network DNS/TFO/suspend override；其中蜂窝、计费网络和 App suspend 属于平台边界 |
 | `[Testing]` | 🟢 生效 | `download-url` / `upload-url`、对应 `-proxy` URL、并发、时长与上传 body 上限可作为显式 throughput task 默认值；CLI/Control API 必须由用户手工发起并指定 policy，运行时施加独立的全局任务、连接、时长与 4 GiB 硬上限，支持取消与 SSE 进度；不实现自动后台测速 |
-| `[Snell Server]` | 🟠 仅解析 | **范围延期**：当前按 unknown section 保留，`check --strict` 会拒绝；不创建 Snell 入站 server，出站 Snell v1-v6 支持不受影响 |
+| `[Snell Server]` | 🟠 仅解析 | **范围延期**：当前按 unknown section 保留，`check --strict` 会拒绝；模块可以整段替换此配置，但不创建 Snell 入站 server，出站 Snell v1-v6 支持不受影响 |
 | `[Ponte]` | 🟠 仅解析 | **产品形态不适用**：当前按 unknown section 保留，`check --strict` 会拒绝；不实现由应用、设备身份和 iCloud 管理的 mesh 生命周期 |
 | `[DHCP]` | 🟠 仅解析 | **产品形态不适用**：当前按 unknown section 保留，`check --strict` 会拒绝；Linux 网关将地址租约交给独立 DHCP 服务 |
 | `[Replica]` | 🟠 仅解析 | **历史兼容**：保留旧 section，不提供流量复制/HTTP capture runtime |
-| `[MTProto]` | ✅ 生效 | 对齐 [Surge MTProto 手册](https://manual.nssurge.com/others/mtproto.html)：secret/`dd`、严格 IPv4|IPv6 DC 选择、static/media/tcpo/secret flags、失败轮转、30 天 DC 缓存刷新（**更新请求走 profile 规则/策略**）、`PROTOCOL,MTProto`；不支持 Fake-TLS `ee…` |
+| `[MTProto]` | ✅ 生效 | 对齐 [Surge MTProto 手册](https://manual.nssurge.com/features/mtproto.html)：secret/`dd`、严格 IPv4|IPv6 DC 选择、static/media/tcpo/secret flags、失败轮转、30 天 DC 缓存刷新（**更新请求走 profile 规则/策略**）、`PROTOCOL,MTProto`；不支持 Fake-TLS `ee…` |
 | `[Port Forwarding]` | ✅ 生效 | 每行 `<listen-address:port> <target-host:port> [policy=<name>]` 创建独立 raw TCP listener；显式 policy 固定出站，否则使用普通规则。双栈目标、全局连接上限、TCP idle、连接日志/kill 与优雅排空生效；listener 无应用层认证，非 loopback 暴露会告警；配置 reload 后标记需重启 |
 | 未知 section | 🟠 仅解析 | **未知扩展**：默认保留并警告；`check --strict` 将其视为错误；运行时忽略 |
 
