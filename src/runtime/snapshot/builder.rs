@@ -825,6 +825,7 @@ async fn load_snapshot_inner(
     } else {
         scripts
     };
+    let provider_refresh = provider_refresh.with_scripts(scripts.definitions(), cache_root);
     router.attach_scripts(Arc::clone(&scripts));
     if sealed_sources {
         scripts.attach_for_editor(&router, &engine, &dns, Arc::clone(&geoip));

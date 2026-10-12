@@ -496,6 +496,8 @@ pub struct ControlProviderRefresh {
     pub ruleset_providers: usize,
     #[serde(default)]
     pub include_providers: usize,
+    #[serde(default)]
+    pub script_providers: usize,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub interval_seconds: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]

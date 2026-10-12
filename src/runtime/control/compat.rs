@@ -1018,7 +1018,7 @@ fn section_classification(name: &str, kind: SectionKind) -> Classification {
         ),
         "script" => classified(
             CapabilityStatus::Partial,
-            "JavaScript runs in a bounded QuickJS-NG sandbox with network-changed, engine-started, profile-reloaded and notification events; notification handlers cannot post notifications; $httpAPI invokes the in-process Surge-compatible control surface without network credentials",
+            "JavaScript runs in a bounded QuickJS-NG sandbox with network-changed, engine-started, profile-reloaded and notification events; file-backed scripts support individual, batch and scheduled resource refreshes; notification handlers cannot post notifications; $httpAPI invokes the in-process Surge-compatible control surface without network credentials",
         ),
         "module" => classified(
             CapabilityStatus::Partial,

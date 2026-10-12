@@ -608,6 +608,16 @@ Their IDs support the same individual and batch refresh tasks as policy lists an
 rule sets. Refreshing an include updates only the sections that reference it;
 independent sections in a linked profile remain in the local document.
 
+File-backed scripts appear as `type = script`, once per `script-path` source;
+inline scripts do not create resource rows. Remote scripts support individual,
+full, and scheduled refreshes through the same cache-generation pipeline.
+Local scripts are reread on reload without downloading. Repeated references to
+one URL share a row and use the shortest declared `script-update-interval` (default
+86400 seconds). `/status.provider_refresh.script_providers` and the
+`spike_provider_sources{kind="script"}` metric count unique remote script sources;
+older responses may omit the status field. A failed download or UTF-8 decode
+preserves the published script cache, including across offline restart.
+
 Both full and single-provider refreshes stage remote resources before rebuilding
 the candidate runtime. A failed download, UTF-8 decode, or provider parse keeps
 that resource's published disk cache. Ordinary reload and offline restart

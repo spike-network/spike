@@ -234,6 +234,12 @@ pub(crate) struct ScriptSourceContent {
 }
 
 #[derive(Debug, Clone)]
+pub(crate) struct ScriptResource {
+    pub source: String,
+    pub update_interval: Duration,
+}
+
+#[derive(Debug, Clone)]
 pub(crate) struct ScriptDefinition {
     pub name: String,
     pub kind: ScriptKind,
@@ -254,6 +260,7 @@ pub(crate) struct ScriptDefinition {
     #[allow(dead_code)]
     pub local_path: Option<PathBuf>,
     pub source_content: Option<ScriptSourceContent>,
+    pub resource: Option<ScriptResource>,
 }
 
 impl ScriptDefinition {
@@ -285,6 +292,7 @@ impl ScriptDefinition {
             event_name: None,
             local_path: None,
             source_content: None,
+            resource: None,
         })
     }
 
@@ -390,6 +398,7 @@ async fn load_definition(
             event_name: None,
             local_path: None,
             source_content: None,
+            resource: None,
         });
     }
 
@@ -442,6 +451,10 @@ async fn load_definition(
         event_name,
         local_path,
         source_content,
+        resource: params.get("script-path").map(|source| ScriptResource {
+            source: source.clone(),
+            update_interval,
+        }),
     })
 }
 

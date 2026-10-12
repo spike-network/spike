@@ -2820,6 +2820,7 @@ async fn local_named_and_host_lists_discover_nested_remote_dependencies() {
         &cache_root,
         Path::new("."),
         &[],
+        &[],
     );
     assert_eq!(inventory.len(), 2);
     assert!(

@@ -31,6 +31,7 @@ pub(crate) struct ProviderRefreshPlan {
     pub(crate) policy_providers: usize,
     pub(crate) ruleset_providers: usize,
     pub(crate) include_providers: usize,
+    pub(crate) script_providers: usize,
     pub(crate) geoip_provider: bool,
     pub(crate) next_refresh_after: Option<Duration>,
     pub(crate) interval: Option<Duration>,
@@ -122,6 +123,24 @@ impl ProviderRefreshPlan {
 
     pub(crate) fn enabled(self) -> bool {
         self.next_refresh_after.is_some() && self.interval.is_some()
+    }
+
+    pub(crate) fn with_scripts(
+        mut self,
+        scripts: &[crate::runtime::script::ScriptDefinition],
+        cache_root: &Path,
+    ) -> Self {
+        for (source, interval) in script_resources(scripts) {
+            if !remote_cache::looks_like_url(source) {
+                continue;
+            }
+            self.script_providers += 1;
+            self.consider(
+                remote_cache::next_refresh_after(cache_root, "scripts", source, interval),
+                interval,
+            );
+        }
+        self
     }
 
     fn consider(&mut self, remaining: Duration, interval: Duration) {
@@ -273,6 +292,7 @@ impl ProviderRefreshState {
             policy_providers: state.plan.policy_providers,
             ruleset_providers: state.plan.ruleset_providers,
             include_providers: state.plan.include_providers,
+            script_providers: state.plan.script_providers,
             interval_seconds: state.plan.interval.map(|duration| duration.as_secs()),
             next_attempt_unix: state.next_attempt_unix,
             refreshing: state.refreshing,
@@ -410,7 +430,7 @@ impl Drop for ProviderItemRefreshGuard<'_> {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct ExternalProvider {
     pub(crate) id: String,
-    /// `policy-group`, `ruleset`, or `include`
+    /// `policy-group`, `ruleset`, `include`, or `script`
     pub(crate) type_name: String,
     pub(crate) source: String,
     /// `remote` or `local`
@@ -469,6 +489,7 @@ pub(crate) fn list_external_providers(
     cache_root: &Path,
     base_dir: &Path,
     includes: &[super::remote_include::RemoteIncludeResource],
+    scripts: &[crate::runtime::script::ScriptDefinition],
 ) -> Vec<ExternalProvider> {
     let policy_cache = cache_root.join("policy-path");
     let mut providers = Vec::new();
@@ -548,7 +569,45 @@ pub(crate) fn list_external_providers(
         });
     }
 
+    for (source, interval) in script_resources(scripts) {
+        let remote = remote_cache::looks_like_url(source);
+        let last_updated_unix = if remote {
+            remote_cache::cache_mtime_unix(cache_root, "scripts", source)
+        } else {
+            remote_cache::file_mtime_unix(&remote_cache::resolve_local(base_dir, source))
+        };
+        providers.push(ExternalProvider {
+            id: provider_id("script", "", source),
+            type_name: "script".into(),
+            source: source.to_owned(),
+            source_kind: if remote { "remote" } else { "local" }.into(),
+            group: None,
+            status: if last_updated_unix.is_some() {
+                "ready"
+            } else {
+                "missing"
+            }
+            .into(),
+            last_updated_unix,
+            update_interval_seconds: interval.as_secs(),
+        });
+    }
+
     providers
+}
+
+fn script_resources(
+    scripts: &[crate::runtime::script::ScriptDefinition],
+) -> std::collections::BTreeMap<&str, Duration> {
+    let mut resources = std::collections::BTreeMap::<&str, Duration>::new();
+    for resource in scripts.iter().filter_map(|script| script.resource.as_ref()) {
+        let interval = normalize_interval(resource.update_interval);
+        resources
+            .entry(&resource.source)
+            .and_modify(|current| *current = (*current).min(interval))
+            .or_insert(interval);
+    }
+    resources
 }
 
 /// Providers the background refresh should fetch now, one per cache entry.
@@ -591,6 +650,93 @@ mod tests {
     use super::*;
     use crate::profile::{ParseOptions, parse_str};
 
+    #[tokio::test]
+    async fn script_inventory_and_schedule_share_loaded_source_metadata() {
+        let root =
+            std::env::temp_dir().join(format!("spike-script-plan-{:x}", rand::random::<u64>()));
+        let url = "https://scripts.example.test/gate.js";
+        let cache = remote_cache::cache_file(&root, "scripts", url);
+        std::fs::create_dir_all(cache.parent().unwrap()).unwrap();
+        std::fs::write(&cache, "true\n").unwrap();
+        std::fs::write(root.join("local.js"), "$done({});\n").unwrap();
+        let profile = parse_str(
+            &format!(
+                "[Script]\nFirst = type=rule,script-path={url},script-update-interval=3600\n\
+                 Second = type=rule,script-path={url},script-update-interval=60\n\
+                 Local = type=generic,script-path=local.js\nInline = false\n\
+                 [Rule]\nFINAL,DIRECT\n"
+            ),
+            &ParseOptions::default(),
+        )
+        .unwrap();
+        let scripts = crate::runtime::script::load_scripts(
+            &profile,
+            &root,
+            &remote_cache::RemoteCacheOptions {
+                cache_dir: root.clone(),
+                cache_only: true,
+                cache_writes: false,
+                ..Default::default()
+            },
+            &remote_cache::RemoteFetchPolicy::default(),
+        )
+        .await
+        .unwrap();
+        let table = PolicyTable::from_profile(&profile).unwrap();
+        let list = list_external_providers(&[], &table, &root, &root, &[], &scripts);
+        assert_eq!(list.len(), 2);
+        let remote = list.iter().find(|p| p.source_kind == "remote").unwrap();
+        assert_eq!(remote.type_name, "script");
+        assert_eq!(remote.source, url);
+        assert_eq!(remote.id, provider_id("script", "", url));
+        assert_eq!(remote.update_interval_seconds, 60);
+        assert_eq!(remote.status, "ready");
+        assert!(
+            list.iter()
+                .any(|p| p.source == "local.js" && p.source_kind == "local")
+        );
+        let fresh = ProviderRefreshPlan::default().with_scripts(&scripts, &root);
+        assert_eq!(fresh.script_providers, 1);
+        assert_eq!(fresh.interval, Some(Duration::from_secs(60)));
+        assert!(fresh.next_refresh_after.unwrap() > Duration::from_secs(55));
+        assert_eq!(
+            ProviderRefreshState::new(fresh).snapshot().script_providers,
+            1
+        );
+        assert!(due_external_providers(list.clone()).is_empty());
+
+        std::fs::File::open(&cache)
+            .unwrap()
+            .set_modified(SystemTime::now() - Duration::from_secs(120))
+            .unwrap();
+        let expired = ProviderRefreshPlan::default().with_scripts(&scripts, &root);
+        assert_eq!(expired.next_refresh_after, Some(Duration::ZERO));
+        let due = due_external_providers(list_external_providers(
+            &[],
+            &table,
+            &root,
+            &root,
+            &[],
+            &scripts,
+        ));
+        assert_eq!(due.len(), 1);
+        assert_eq!(due[0].id, remote.id);
+
+        std::fs::remove_file(cache).unwrap();
+        let missing = ProviderRefreshPlan::default().with_scripts(&scripts, &root);
+        assert_eq!(missing.next_refresh_after, Some(Duration::ZERO));
+        assert_eq!(missing.script_providers, 1);
+        let list = list_external_providers(&[], &table, &root, &root, &[], &scripts);
+        assert!(
+            list.iter()
+                .any(|p| p.source == url && p.status == "missing")
+        );
+        let local_only = ProviderRefreshPlan::default().with_scripts(&scripts[2..], &root);
+        assert!(!local_only.enabled());
+        assert_eq!(local_only.script_providers, 0);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
     #[test]
     fn list_includes_remote_and_local_policy_paths() {
         let profile = parse_str(
@@ -614,6 +760,7 @@ mod tests {
             &table,
             &cache_root,
             &base,
+            &[],
             &[],
         );
         assert_eq!(list.len(), 3);
@@ -801,6 +948,7 @@ mod tests {
             &cache_root,
             &std::env::temp_dir(),
             &[],
+            &[],
         );
         assert_eq!(providers.len(), 1);
         assert_eq!(providers[0].update_interval_seconds, 0);
@@ -820,7 +968,7 @@ mod tests {
             &parse_str("[Rule]\nFINAL,DIRECT\n", &ParseOptions::default()).unwrap(),
         )
         .unwrap();
-        let inventory = list_external_providers(&[], &table, &root, &root, &resources);
+        let inventory = list_external_providers(&[], &table, &root, &root, &resources, &[]);
         assert_eq!(inventory.len(), 1);
         assert_eq!(inventory[0].type_name, "include");
         assert_eq!(inventory[0].status, "missing");
@@ -838,6 +986,7 @@ mod tests {
             &root,
             &root,
             &[resources[0].clone(), resources[0].clone()],
+            &[],
         );
         assert_eq!(inventory.len(), 1);
         assert_eq!(inventory[0].status, "ready");
@@ -863,6 +1012,7 @@ mod tests {
             policy_providers: 1,
             ruleset_providers: 0,
             include_providers: 0,
+            script_providers: 0,
             geoip_provider: false,
             next_refresh_after: Some(Duration::from_secs(10)),
             interval: Some(Duration::from_secs(10)),
@@ -888,6 +1038,7 @@ mod tests {
                 policy_providers: 1,
                 ruleset_providers: 0,
                 include_providers: 0,
+                script_providers: 0,
                 geoip_provider: false,
                 next_refresh_after: Some(Duration::MAX),
                 interval: Some(Duration::MAX),
@@ -903,6 +1054,7 @@ mod tests {
             policy_providers: 1,
             ruleset_providers: 0,
             include_providers: 0,
+            script_providers: 0,
             geoip_provider: false,
             next_refresh_after: Some(Duration::ZERO),
             interval: Some(Duration::from_secs(24 * 60 * 60)),
@@ -937,6 +1089,7 @@ mod tests {
             policy_providers: 1,
             ruleset_providers: 1,
             include_providers: 0,
+            script_providers: 0,
             geoip_provider: false,
             next_refresh_after: Some(Duration::from_secs(600)),
             interval: Some(Duration::from_secs(3_600)),
@@ -970,6 +1123,7 @@ mod tests {
             policy_providers: 2,
             ruleset_providers: 1,
             include_providers: 0,
+            script_providers: 0,
             geoip_provider: false,
             next_refresh_after: Some(Duration::from_secs(5)),
             interval: Some(Duration::from_secs(5)),

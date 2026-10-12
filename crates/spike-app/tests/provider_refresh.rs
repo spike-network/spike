@@ -23,6 +23,7 @@ fn lock_provider_refresh_test() -> std::sync::MutexGuard<'static, ()> {
 struct ProviderResponse {
     policy_body: Vec<u8>,
     rules_body: Vec<u8>,
+    script_body: Vec<u8>,
 }
 
 struct ProviderServer {
@@ -30,6 +31,7 @@ struct ProviderServer {
     response: Arc<Mutex<ProviderResponse>>,
     policy_requests: Arc<AtomicU64>,
     rules_requests: Arc<AtomicU64>,
+    script_requests: Arc<AtomicU64>,
     block_policy_fetches: Arc<AtomicBool>,
     block_rules_fetches: Arc<AtomicBool>,
     request_log: Arc<Mutex<Vec<String>>>,
@@ -45,9 +47,11 @@ impl ProviderServer {
         let response = Arc::new(Mutex::new(ProviderResponse {
             policy_body: policy_body(policy_name).into_bytes(),
             rules_body: b"DOMAIN,blocked.example\n".to_vec(),
+            script_body: b"true\n".to_vec(),
         }));
         let policy_requests = Arc::new(AtomicU64::new(0));
         let rules_requests = Arc::new(AtomicU64::new(0));
+        let script_requests = Arc::new(AtomicU64::new(0));
         let block_policy_fetches = Arc::new(AtomicBool::new(false));
         let block_rules_fetches = Arc::new(AtomicBool::new(false));
         let request_log = Arc::new(Mutex::new(Vec::new()));
@@ -55,6 +59,7 @@ impl ProviderServer {
         let thread_response = Arc::clone(&response);
         let thread_requests = Arc::clone(&policy_requests);
         let thread_rules_requests = Arc::clone(&rules_requests);
+        let thread_script_requests = Arc::clone(&script_requests);
         let thread_block_policy_fetches = Arc::clone(&block_policy_fetches);
         let thread_block_rules_fetches = Arc::clone(&block_rules_fetches);
         let thread_request_log = Arc::clone(&request_log);
@@ -104,6 +109,12 @@ impl ProviderServer {
                             }
                             let response = thread_response.lock().unwrap();
                             ("200 OK", response.rules_body.clone())
+                        } else if path == "/script.js" {
+                            thread_script_requests.fetch_add(1, Ordering::Relaxed);
+                            (
+                                "200 OK",
+                                thread_response.lock().unwrap().script_body.clone(),
+                            )
                         } else {
                             ("404 Not Found", b"not found".to_vec())
                         };
@@ -126,6 +137,7 @@ impl ProviderServer {
             response,
             policy_requests,
             rules_requests,
+            script_requests,
             block_policy_fetches,
             block_rules_fetches,
             request_log,
@@ -817,6 +829,151 @@ fn single_provider_refresh_publishes_only_the_target_without_fetching_other_sour
     runtime.restart();
     assert_eq!(selected_members(&runtime.groups()), ["Node-B"]);
     assert_eq!(runtime.matched_policy("blocked.example"), "REJECT");
+}
+
+#[cfg(feature = "scripting")]
+#[test]
+fn script_refresh_is_targeted_and_preserves_last_good_cache() {
+    let _test_guard = lock_provider_refresh_test();
+    let server = ProviderServer::start("Node-A");
+    let mut runtime = RunningSpike::start_with_profile(format!(
+        "[General]\nloglevel=error\nhttp-api={CONTROL_PASSWORD}@127.0.0.1:1\n\
+         [Proxy Group]\nRemote = select,policy-path={},update-interval=3600\n\
+         [Script]\nGate = type=rule,script-path={},script-update-interval=3600\n\
+         [Rule]\nDOMAIN,127.0.0.1,DIRECT\nRULE-SET,{},REJECT\nSCRIPT,Gate,REJECT\nFINAL,DIRECT\n",
+        server.url("/policies"),
+        server.url("/script.js"),
+        server.url("/rules"),
+    ));
+    wait_for_member(&mut runtime, &server, "Node-A");
+    assert_eq!(runtime.status()["provider_refresh"]["script_providers"], 1);
+    assert_eq!(runtime.matched_policy("gate.example.test"), "REJECT");
+    let id = runtime.provider_id("script");
+    let policy_requests = server.policy_requests.load(Ordering::Relaxed);
+    let rules_requests = server.rules_requests.load(Ordering::Relaxed);
+    let script_requests = server.script_requests.load(Ordering::Relaxed);
+    server.response.lock().unwrap().script_body = b"false\n".to_vec();
+    let refreshed = runtime.force_refresh_target(Some(&id));
+    assert!(
+        refreshed.status().is_success(),
+        "{}",
+        refreshed.text().unwrap()
+    );
+    assert_eq!(
+        server.script_requests.load(Ordering::Relaxed),
+        script_requests + 1
+    );
+    assert_eq!(
+        server.policy_requests.load(Ordering::Relaxed),
+        policy_requests
+    );
+    assert_eq!(
+        server.rules_requests.load(Ordering::Relaxed),
+        rules_requests
+    );
+    assert_eq!(runtime.provider_id("script"), id);
+    assert_eq!(runtime.cached_resource("scripts"), b"false\n");
+    assert_eq!(runtime.matched_policy("gate.example.test"), "DIRECT");
+
+    let revision = runtime.status()["revision"].clone();
+    server.response.lock().unwrap().script_body = vec![0xff, 0xfe];
+    let failed = runtime.force_refresh_target(Some(&id));
+    assert_eq!(failed.status(), reqwest::StatusCode::INTERNAL_SERVER_ERROR);
+    assert_eq!(runtime.status()["revision"], revision);
+    assert!(runtime.provider("script")["last_refresh_error"].is_string());
+    assert_eq!(runtime.cached_resource("scripts"), b"false\n");
+    assert_eq!(runtime.reload()["ok"], true);
+    assert_eq!(runtime.matched_policy("gate.example.test"), "DIRECT");
+
+    server.response.lock().unwrap().script_body = b"true\n".to_vec();
+    let recovered = runtime.force_refresh_target(Some(&id));
+    assert!(
+        recovered.status().is_success(),
+        "{}",
+        recovered.text().unwrap()
+    );
+    assert!(
+        runtime
+            .provider("script")
+            .get("last_refresh_error")
+            .is_none()
+    );
+    assert_eq!(runtime.matched_policy("gate.example.test"), "REJECT");
+    drop(server);
+    runtime.restart();
+    assert_eq!(runtime.matched_policy("gate.example.test"), "REJECT");
+    assert_eq!(runtime.cached_resource("scripts"), b"true\n");
+}
+
+#[cfg(feature = "scripting")]
+#[test]
+fn full_refresh_keeps_failed_scripts_and_activates_successful_resources() {
+    let _test_guard = lock_provider_refresh_test();
+    let server = ProviderServer::start("Node-A");
+    let mut runtime = RunningSpike::start_with_profile(format!(
+        "[General]\nloglevel=error\nhttp-api={CONTROL_PASSWORD}@127.0.0.1:1\n\
+         [Proxy Group]\nRemote = select,policy-path={},update-interval=3600\n\
+         [Script]\nGate = type=rule,script-path={},script-update-interval=3600\n\
+         [Rule]\nDOMAIN,127.0.0.1,DIRECT\nSCRIPT,Gate,REJECT\nFINAL,DIRECT\n",
+        server.url("/policies"),
+        server.url("/script.js"),
+    ));
+    wait_for_member(&mut runtime, &server, "Node-A");
+    server.serve_policy("Node-B");
+    server.response.lock().unwrap().script_body = vec![0xff, 0xfe];
+    let revision = runtime.status()["revision"].as_u64().unwrap();
+    let failed = runtime.force_refresh();
+    assert_eq!(failed.status(), reqwest::StatusCode::INTERNAL_SERVER_ERROR);
+    assert!(runtime.status()["revision"].as_u64().unwrap() > revision);
+    assert_eq!(selected_members(&runtime.groups()), ["Node-B"]);
+    assert_eq!(runtime.matched_policy("gate.example.test"), "REJECT");
+    assert_eq!(runtime.cached_resource("scripts"), b"true\n");
+    assert!(runtime.provider("script")["last_refresh_error"].is_string());
+
+    server.serve_invalid_policy();
+    server.response.lock().unwrap().script_body = b"false\n".to_vec();
+    let script_requests = server.script_requests.load(Ordering::Relaxed);
+    let failed = runtime.force_refresh();
+    assert_eq!(failed.status(), reqwest::StatusCode::INTERNAL_SERVER_ERROR);
+    assert_eq!(
+        server.script_requests.load(Ordering::Relaxed),
+        script_requests + 1
+    );
+    assert_eq!(selected_members(&runtime.groups()), ["Node-B"]);
+    assert_eq!(runtime.matched_policy("gate.example.test"), "DIRECT");
+    assert_eq!(runtime.cached_resource("scripts"), b"false\n");
+    assert!(
+        runtime
+            .provider("script")
+            .get("last_refresh_error")
+            .is_none()
+    );
+}
+
+#[cfg(feature = "scripting")]
+#[test]
+fn script_only_profile_refreshes_on_its_declared_interval() {
+    let _test_guard = lock_provider_refresh_test();
+    let server = ProviderServer::start("Node-A");
+    let runtime = RunningSpike::start_with_profile(format!(
+        "[General]\nloglevel=error\nhttp-api={CONTROL_PASSWORD}@127.0.0.1:1\n\
+         [Script]\nGate = type=rule,script-path={},script-update-interval=1\n\
+         [Rule]\nDOMAIN,127.0.0.1,DIRECT\nSCRIPT,Gate,REJECT\nFINAL,DIRECT\n",
+        server.url("/script.js"),
+    ));
+    assert_eq!(runtime.matched_policy("gate.example.test"), "REJECT");
+    assert_eq!(runtime.status()["provider_refresh"]["script_providers"], 1);
+    server.response.lock().unwrap().script_body = b"false\n".to_vec();
+    for _ in 0..240 {
+        if runtime.matched_policy("gate.example.test") == "DIRECT" {
+            assert!(server.script_requests.load(Ordering::Relaxed) >= 2);
+            assert!(runtime.status()["revision"].as_u64().unwrap() > 1);
+            assert_eq!(runtime.cached_resource("scripts"), b"false\n");
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(25));
+    }
+    panic!("script-only profile did not refresh: {}", runtime.status());
 }
 
 #[test]

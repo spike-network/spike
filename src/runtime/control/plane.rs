@@ -2099,6 +2099,7 @@ impl ControlPlane {
             &self.directories.cache_dir,
             base_dir,
             &snap.remote_include_resources,
+            snap.scripts.definitions(),
         )
         .into_iter()
         .map(|provider| {
@@ -2130,6 +2131,7 @@ impl ControlPlane {
             &self.directories.cache_dir,
             base_dir,
             &snap.remote_include_resources,
+            snap.scripts.definitions(),
         );
         let plan = snap.provider_refresh;
         if inventory.is_empty() && !plan.geoip_provider {
@@ -2318,6 +2320,7 @@ impl ControlPlane {
             &self.directories.cache_dir,
             base_dir,
             &snap.remote_include_resources,
+            snap.scripts.definitions(),
         );
         let plan = snap.provider_refresh;
         if inventory.is_empty() && !plan.geoip_provider {
@@ -2339,6 +2342,7 @@ impl ControlPlane {
                 "policy_providers": plan.policy_providers,
                 "ruleset_providers": plan.ruleset_providers,
                 "include_providers": plan.include_providers,
+                "script_providers": plan.script_providers,
                 "geoip_provider": plan.geoip_provider,
                 "id": selected.as_ref().map(|provider| provider.id.clone()),
             }),
@@ -2450,6 +2454,7 @@ impl ControlPlane {
         let (cache_dir, namespace) = match provider.type_name.as_str() {
             "policy-group" => (self.directories.cache_dir.join("policy-path"), ""),
             "include" => (self.directories.cache_dir.clone(), "include"),
+            "script" => (self.directories.cache_dir.clone(), "scripts"),
             _ => (self.directories.cache_dir.clone(), "ruleset"),
         };
         let _ = crate::runtime::provider::remote_cache::touch_cache_mtime(
@@ -2485,6 +2490,7 @@ impl ControlPlane {
         let (cache_dir, namespace, resource_kind) = match provider.type_name.as_str() {
             "policy-group" => (cache_root.join("policy-path"), "", "policy-path"),
             "include" => (cache_root.to_path_buf(), "include", "include"),
+            "script" => (cache_root.to_path_buf(), "scripts", "script"),
             _ => (cache_root.to_path_buf(), "ruleset", "ruleset"),
         };
         let opts = crate::runtime::provider::remote_cache::RemoteCacheOptions {
@@ -2627,6 +2633,7 @@ impl ControlPlane {
                 &self.directories.cache_dir,
                 base_dir,
                 &snap.remote_include_resources,
+                snap.scripts.definitions(),
             ));
         let geodata = Self::geodata_sources(&snap, &self.directories.cache_dir)
             .into_iter()
@@ -3119,7 +3126,8 @@ impl ControlPlane {
             ),
             !prepared.general.disable_geoip_db_auto_update,
         )
-        .with_remote_includes(&prepared.remote_include_resources, cache_view);
+        .with_remote_includes(&prepared.remote_include_resources, cache_view)
+        .with_scripts(prepared.scripts.definitions(), cache_view);
         let super::reload::SnapshotActivationPlan {
             reload,
             current_plan,
