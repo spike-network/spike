@@ -4326,6 +4326,7 @@ impl ControlPlane {
                     "effective_enabled": !shadowed && (module.enabled || declared_installed),
                     "display_name": info.name,
                     "description": info.description,
+                    "arguments_description": info.arguments_description,
                     "system": info.system,
                     "requirement": info.requirement,
                     "argument_defaults": info.arguments,

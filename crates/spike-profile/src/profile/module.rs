@@ -43,6 +43,7 @@ pub struct ModuleResolvedDeclaration {
 pub struct ModuleSourceInfo {
     pub name: Option<String>,
     pub description: Option<String>,
+    pub arguments_description: Option<String>,
     pub system: Option<String>,
     pub requirement: Option<String>,
     pub arguments: BTreeMap<String, String>,
@@ -73,6 +74,7 @@ pub fn inspect_module_source(source: &str) -> Result<ModuleSourceInfo, ParseErro
     Ok(ModuleSourceInfo {
         name: value("name"),
         description: value("desc"),
+        arguments_description: value("arguments-desc"),
         system: value("system"),
         requirement: value("requirement"),
         arguments: module_default_arguments(&profile.meta)?,
@@ -491,8 +493,12 @@ pub fn expand_module_source_arguments(
     )
     .map_err(|error| module_parse_error(path, error))?;
     let mut arguments = module_default_arguments(&discovery.meta)?;
-    arguments.extend(overrides.clone());
-    substitute_module_arguments(text, &arguments)
+    for (key, value) in &mut arguments {
+        if let Some(value_override) = overrides.get(key) {
+            *value = value_override.clone();
+        }
+    }
+    Ok(substitute_module_arguments(text, &arguments))
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -742,8 +748,14 @@ fn module_default_arguments(meta: &[Meta]) -> Result<BTreeMap<String, String>, P
     let mut arguments = BTreeMap::new();
     for item in meta {
         if item.key.eq_ignore_ascii_case("arguments") {
-            for pair in item.value.split('&').filter(|value| !value.is_empty()) {
-                let (key, value) = parse_query_pair(pair, item.file.as_ref(), item.line)?;
+            let query = is_query_argument_list(&item.value);
+            for pair in item
+                .value
+                .split(if query { '&' } else { ',' })
+                .filter(|value| !value.trim().is_empty())
+            {
+                let (key, value) =
+                    parse_default_argument(pair, query, item.file.as_ref(), item.line)?;
                 arguments.insert(key, value);
             }
         }
@@ -751,8 +763,33 @@ fn module_default_arguments(meta: &[Meta]) -> Result<BTreeMap<String, String>, P
     Ok(arguments)
 }
 
+fn is_query_argument_list(value: &str) -> bool {
+    let first = value.split(',').next().unwrap_or_default();
+    value.contains('&')
+        || first
+            .find('=')
+            .is_some_and(|equals| first.find(':').is_none_or(|colon| equals < colon))
+}
+
+fn parse_default_argument(
+    pair: &str,
+    query: bool,
+    file: Option<&PathBuf>,
+    line: usize,
+) -> Result<(String, String), ParseError> {
+    if query {
+        parse_query_pair(pair, file, line)
+    } else {
+        let (key, value) = pair.split_once(':').unwrap_or((pair, ""));
+        Ok((
+            validate_argument_key(key.trim(), file, line)?,
+            value.trim().to_string(),
+        ))
+    }
+}
+
 /// Update the last physical default for a decoded key without rewriting other
-/// query pairs, metadata, comments, or line endings.
+/// parameters, metadata, comments, or line endings.
 pub fn update_module_default_argument(
     source: &str,
     key: &str,
@@ -772,26 +809,42 @@ pub fn update_module_default_argument(
     let mut selected = None;
     for meta in &parsed.meta {
         if meta.key.eq_ignore_ascii_case("arguments") {
+            let query = is_query_argument_list(&meta.value);
+            let separator = if query { '=' } else { ':' };
             let mut offset = 0;
-            for pair in meta.value.split('&') {
-                if !pair.is_empty() && parse_query_pair(pair, None, meta.line)?.0 == key {
-                    let start = pair.find('=').map(|index| index + 1).unwrap_or(pair.len());
+            for pair in meta.value.split(if query { '&' } else { ',' }) {
+                if !pair.trim().is_empty()
+                    && parse_default_argument(pair, query, None, meta.line)?.0 == key
+                {
+                    let start = pair
+                        .find(separator)
+                        .map(|index| index + 1)
+                        .unwrap_or(pair.len());
                     selected = Some((
                         meta,
                         offset + start,
                         offset + pair.len(),
-                        pair.contains('='),
+                        pair.contains(separator),
+                        query,
                     ));
                 }
                 offset += pair.len() + 1;
             }
         }
     }
-    let (meta, start, end, has_equals) =
+    let (meta, start, end, has_separator, query) =
         selected.ok_or_else(|| anyhow!("Module argument default changed"))?;
-    let mut encoded: String = url::form_urlencoded::byte_serialize(value.as_bytes()).collect();
-    if !has_equals {
-        encoded.insert(0, '=');
+    let mut encoded = if query {
+        url::form_urlencoded::byte_serialize(value.as_bytes()).collect::<String>()
+    } else {
+        ensure!(
+            !value.contains([',', '\r', '\n']) && value.trim() == value,
+            "Module argument default cannot contain commas, newlines, or surrounding whitespace"
+        );
+        value.to_string()
+    };
+    if !has_separator {
+        encoded.insert(0, if query { '=' } else { ':' });
     }
     let mut expected = meta.value.clone();
     expected.replace_range(start..end, &encoded);
@@ -1008,43 +1061,19 @@ fn validate_argument_key(
     Ok(key.to_string())
 }
 
-fn substitute_module_arguments(
-    text: &str,
-    arguments: &BTreeMap<String, String>,
-) -> Result<String, ParseError> {
-    let mut out = text.to_string();
-    for (key, value) in arguments {
-        let placeholder = format!("%{key}%");
-        out = out.replace(&placeholder, value);
-    }
-    if let Some(placeholder) = find_unresolved_placeholder(&out) {
-        return Err(ParseError::Message(format!(
-            "unresolved module argument placeholder `{placeholder}`"
-        )));
-    }
-    Ok(out)
+/// Current and legacy placeholders for a case-sensitive parameter name.
+pub fn module_argument_placeholders(key: &str) -> [String; 2] {
+    [format!("{{{{{{{key}}}}}}}"), format!("%{key}%")]
 }
 
-fn find_unresolved_placeholder(input: &str) -> Option<String> {
-    let bytes = input.as_bytes();
-    let mut i = 0;
-    while i < bytes.len() {
-        if bytes[i] == b'%' {
-            let start = i;
-            i += 1;
-            while i < bytes.len() && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') {
-                i += 1;
-            }
-            if i > start + 1 && i < bytes.len() && bytes[i] == b'%' {
-                let name = &input[start + 1..i];
-                if !name.eq_ignore_ascii_case("APPEND") && !name.eq_ignore_ascii_case("INSERT") {
-                    return Some(input[start..=i].to_string());
-                }
-            }
+fn substitute_module_arguments(text: &str, arguments: &BTreeMap<String, String>) -> String {
+    let mut out = text.to_string();
+    for (key, value) in arguments {
+        for placeholder in module_argument_placeholders(key) {
+            out = out.replace(&placeholder, value);
         }
-        i += 1;
     }
-    None
+    out
 }
 
 fn is_spike_managed_policy_module(module: &Profile) -> bool {
@@ -1636,6 +1665,86 @@ mod tests {
     use crate::profile::{Entry, ParseOptions, parse_file};
 
     #[test]
+    fn current_arguments_preserve_literal_values_and_replace_only_declared_names() {
+        let source = "#!arguments= host : default.example.test , url:https://assets.example.test:8443/%E4%B8%AD,empty\n#!arguments-desc=Choose a host\n[Host]\n{{{host}}} = 192.0.2.1\n%host% = 192.0.2.2\n[Script]\nMock = type=generic,script-path={{{url}}},argument=\"{{{empty}}} {{{missing}}} %missing% {{{HOST}}}\"\n";
+        let info = inspect_module_source(source).unwrap();
+        assert_eq!(info.arguments_description.as_deref(), Some("Choose a host"));
+        assert_eq!(info.arguments["host"], "default.example.test");
+        assert_eq!(
+            info.arguments["url"],
+            "https://assets.example.test:8443/%E4%B8%AD"
+        );
+        assert_eq!(info.arguments["empty"], "");
+        let expanded = expand_module_source_arguments(
+            source,
+            Path::new("Module.sgmodule"),
+            &ParseOptions::default(),
+            &BTreeMap::from([
+                ("host".into(), "override.example.test".into()),
+                ("missing".into(), "ignored".into()),
+            ]),
+        )
+        .unwrap();
+        assert!(expanded.contains("override.example.test = 192.0.2.1"));
+        assert!(expanded.contains("override.example.test = 192.0.2.2"));
+        assert!(expanded.contains("script-path=https://assets.example.test:8443/%E4%B8%AD"));
+        assert!(expanded.contains("argument=\" {{{missing}}} %missing% {{{HOST}}}\""));
+        parse_module_source_with_arguments(
+            source,
+            Path::new("Module.sgmodule"),
+            &ParseOptions::default(),
+            &BTreeMap::new(),
+        )
+        .unwrap();
+        assert_eq!(
+            module_argument_placeholders("host"),
+            ["{{{host}}}", "%host%"]
+        );
+    }
+
+    #[test]
+    fn current_argument_edits_preserve_other_defaults_and_line_endings() {
+        let source = "#!arguments=path:Shadow.conf\r\n#!arguments=path:Old.conf, url:https://assets.example.test:8443/%E4%B8%AD,empty\r\n[Rule]\r\nRULE-SET,{{{path}}},DIRECT\r\n";
+        let updated = update_module_default_argument(source, "path", "New.conf").unwrap();
+        assert_eq!(
+            updated,
+            source.replacen("path:Old.conf", "path:New.conf", 1)
+        );
+        assert_eq!(
+            inspect_module_source(&updated).unwrap().arguments["path"],
+            "New.conf"
+        );
+        assert_eq!(
+            update_module_default_argument(source, "empty", "https://a.example.test:8443/x")
+                .unwrap(),
+            source.replacen(",empty\r\n", ",empty:https://a.example.test:8443/x\r\n", 1)
+        );
+        for value in ["one,two", "one\ntwo", "one\rtwo", " leading", "trailing "] {
+            assert!(
+                update_module_default_argument(source, "path", value).is_err(),
+                "{value}"
+            );
+        }
+    }
+
+    #[test]
+    fn argument_syntax_detection_retains_legacy_query_decoding() {
+        for source in [
+            "#!arguments=url=https://a.example.test:8443/x\n",
+            "#!arguments=url=https%3A%2F%2Fa.example.test%3A8443%2Fx&empty=\n",
+        ] {
+            assert_eq!(
+                inspect_module_source(source).unwrap().arguments["url"],
+                "https://a.example.test:8443/x"
+            );
+        }
+        let info =
+            inspect_module_source("#!arguments=url:https://a.example.test/x?q=value,empty\n")
+                .unwrap();
+        assert_eq!(info.arguments["url"], "https://a.example.test/x?q=value");
+    }
+
+    #[test]
     fn argument_source_updates_preserve_duplicate_defaults_and_encoded_pairs() {
         let source = "#!arguments=path=Shadow.conf\r\n#!arguments=%70ath=Old+Name.conf&other=keep%2Bvalue\r\n[Rule]\r\nRULE-SET,%path%,DIRECT # keep\r\n";
         let updated = update_module_default_argument(source, "path", "New Name.conf").unwrap();
@@ -1649,7 +1758,7 @@ mod tests {
         );
         assert_eq!(
             update_module_default_argument("#!arguments=empty\n", "empty", "new").unwrap(),
-            "#!arguments=empty=new\n"
+            "#!arguments=empty:new\n"
         );
         assert!(update_module_default_argument(source, "missing", "new").is_err());
     }

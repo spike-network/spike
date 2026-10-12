@@ -158,6 +158,7 @@ pub(crate) fn local_module_inventory(
             "profile_declared": declared, "source_error": info.is_err(),
             "display_name": info.as_ref().ok().and_then(|info| info.name.as_ref()),
             "description": info.as_ref().ok().and_then(|info| info.description.as_ref()),
+            "arguments_description": info.as_ref().ok().and_then(|info| info.arguments_description.as_ref()),
             "system": info.as_ref().ok().and_then(|info| info.system.as_ref()),
             "requirement": info.as_ref().ok().and_then(|info| info.requirement.as_ref()),
             "argument_defaults": info.as_ref().ok().map(|info| &info.arguments).cloned().unwrap_or_default(),
@@ -187,13 +188,14 @@ mod tests {
     #[test]
     fn discovery_preserves_frozen_metadata_and_reports_uninspectable_sources() {
         let (root, catalog, profile) = fixture();
-        std::fs::write(root.join("Example.sgmodule"), "#!name=Example Module\n#!system=ios\n#!requirement=CORE_VERSION>=99999\n#!arguments=host=default.example.test\n[Rule]\nDOMAIN,%host%,REJECT\n").unwrap();
+        std::fs::write(root.join("Example.sgmodule"), "#!name=Example Module\n#!system=ios\n#!requirement=CORE_VERSION>=99999\n#!arguments=host:default.example.test\n#!arguments-desc=Choose a hostname\n[Rule]\nDOMAIN,{{{host}}},REJECT\n").unwrap();
         std::fs::write(root.join("Broken.sgmodule"), "[Rule\n").unwrap();
         let modules = local_module_inventory(&profile, &catalog, &[], None).unwrap();
         assert_eq!(modules.len(), 2);
         assert_eq!(modules[0]["source_error"], true);
         assert_eq!(modules[1]["system"], "ios");
         assert_eq!(modules[1]["requirement"], "CORE_VERSION>=99999");
+        assert_eq!(modules[1]["arguments_description"], "Choose a hostname");
         assert_eq!(modules[1]["effective_enabled"], false);
         assert_eq!(
             modules[1]["argument_defaults"]["host"],

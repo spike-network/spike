@@ -412,11 +412,18 @@ Do not remove or replace a live companion lock.
 ## Module update tasks
 
 `GET /spike/modules` includes installed-module `display_name`, `description`,
-`system`, `requirement`, `argument_defaults` and instance `arguments` alongside
+`system`, `requirement`, `arguments_description`, `argument_defaults` and instance `arguments` alongside
 the existing name, source, URL and enabled state. `profile_declared` identifies
 an explicit active-profile enable entry, whose fields remain authoritative.
 Metadata inspection does not
 load script resources or evaluate requirement/platform conditions.
+
+`arguments_description` is the optional `#!arguments-desc` parameter-table description.
+Defaults accept `#!arguments=host:default.example.test,empty` with `{{{host}}}`
+placeholders, as well as legacy query-string defaults and `%host%` placeholders.
+Only declared, case-sensitive names are substituted; undeclared placeholders
+and percent-encoded URLs are retained literally. Current-syntax default edits
+reject commas, line breaks and surrounding whitespace instead of encoding them.
 
 The same inventory includes `source: "local"` entries discovered beside the
 active profile and local sources referenced by its Module declarations. `file`

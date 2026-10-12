@@ -141,7 +141,7 @@ pub use module::{
     apply_profile_modules_with_arguments, apply_profile_modules_with_installs,
     apply_profile_modules_with_planned_sources, apply_profile_modules_with_source_arguments,
     apply_profile_modules_with_sources, expand_module_source_arguments, inspect_module_source,
-    module_editor_source_origin, parse_module_source_with_arguments,
+    module_argument_placeholders, module_editor_source_origin, parse_module_source_with_arguments,
     parse_planned_module_source_with_arguments, profile_has_remote_modules,
     profile_local_module_import, profile_module_names, read_module_declaration_arguments,
     resolve_profile_module_sources, resolve_profile_module_sources_with_arguments,

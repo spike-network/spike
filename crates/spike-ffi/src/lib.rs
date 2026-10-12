@@ -3252,12 +3252,16 @@ mod tests {
         );
         let modules = root.join("state/modules");
         std::fs::create_dir_all(&modules).unwrap();
-        std::fs::write(modules.join("Example.sgmodule"),"#!name=Example Module\n#!arguments=host=default.example.test\n[Rule]\nDOMAIN,%host%,REJECT\n[MITM]\nhostname = %host%\nskip-server-cert-verify = true\n").unwrap();
+        std::fs::write(modules.join("Example.sgmodule"),"#!name=Example Module\n#!arguments=host:default.example.test\n#!arguments-desc=Choose a hostname\n[Rule]\nDOMAIN,{{{host}}},REJECT\n[MITM]\nhostname = {{{host}}}\nskip-server-cert-verify = true\n").unwrap();
         let initial_mitm = runtime.request(RuntimeRequest::MitmState).unwrap();
         assert_eq!(initial_mitm["hostnames"], json!(["source.example.test"]));
         std::fs::write(modules.join("index.json"),r#"{"modules":[{"name":"Example","url":"https://modules.example.test/example.sgmodule","file":"Example.sgmodule","enabled":false}]}"#).unwrap();
         let inventory = runtime.request(RuntimeRequest::Modules).unwrap();
         assert_eq!(inventory["modules"][0]["display_name"], "Example Module");
+        assert_eq!(
+            inventory["modules"][0]["arguments_description"],
+            "Choose a hostname"
+        );
         assert_eq!(
             inventory["modules"][0]["argument_defaults"]["host"],
             "default.example.test"
