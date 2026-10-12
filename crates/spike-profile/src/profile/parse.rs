@@ -383,6 +383,7 @@ impl Context {
                     )?;
                 } else {
                     sec.entries.push(Entry::Include {
+                        module: None,
                         paths,
                         line: line_no,
                         file: Some(file_owned.clone()),
@@ -607,6 +608,7 @@ pub(crate) fn read_bounded_text(path: &Path, max_bytes: usize) -> std::io::Resul
 
 fn record_include(section: &mut Section, path: &str, site: IncludeSite<'_>) {
     section.entries.push(Entry::Include {
+        module: None,
         paths: vec![path.to_string()],
         line: site.line,
         file: Some(site.file.to_path_buf()),
@@ -649,6 +651,7 @@ fn merge_matching_section(
             site.raw.to_string()
         };
         section.entries.push(Entry::Include {
+            module: None,
             paths: vec![display.clone()],
             line: site.line,
             file: Some(site.file.to_path_buf()),
@@ -825,6 +828,7 @@ fn entry_for_section(
     if let Some((left, right)) = assignment {
         return Ok(match section.kind {
             SectionKind::KeyValue => Entry::KeyValue {
+                module: None,
                 key: left,
                 value: right,
                 requirement,
@@ -833,6 +837,7 @@ fn entry_for_section(
                 raw,
             },
             SectionKind::Named | SectionKind::Unknown => Entry::Named {
+                module: None,
                 name: left,
                 body: right,
                 requirement,
@@ -844,6 +849,7 @@ fn entry_for_section(
                 // Ordered sections usually don't use kv, but RULE-SET inline etc. may.
                 // Keep as list line to preserve exact rule text.
                 Entry::List {
+                    module: None,
                     value: code.to_string(),
                     requirement,
                     line,
@@ -857,6 +863,7 @@ fn entry_for_section(
     // No '=' form
     match section.kind {
         SectionKind::Ordered | SectionKind::Unknown => Ok(Entry::List {
+            module: None,
             value: code.to_string(),
             requirement,
             line,
@@ -864,6 +871,7 @@ fn entry_for_section(
             raw,
         }),
         SectionKind::KeyValue | SectionKind::Named => Ok(Entry::List {
+            module: None,
             // tolerate bare lines
             value: code.to_string(),
             requirement,

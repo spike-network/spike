@@ -636,6 +636,7 @@ mod tests {
                 .is_err()
         );
         parsed.sections[0].entries.push(Entry::Include {
+            module: None,
             paths: vec!["missing.conf".into()],
             line: 1,
             file: None,

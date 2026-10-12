@@ -327,7 +327,7 @@ fn load_profile_modules(
             arguments.extend(overrides.clone());
         }
         arguments.extend(reference.arguments.clone());
-        let module = if planned_sources {
+        let mut module = if planned_sources {
             parse_planned_module_source_with_arguments(
                 &text,
                 &module_path,
@@ -341,6 +341,13 @@ fn load_profile_modules(
         } else {
             parse_module_source_with_arguments(&text, &module_path, options, &arguments)?
         };
+        for entry in module
+            .sections
+            .iter_mut()
+            .flat_map(|section| &mut section.entries)
+        {
+            entry.set_module(&reference.name);
+        }
         if local_only {
             sources.push(module_path);
             sources.extend(module.expanded_includes.iter().cloned());
@@ -1257,7 +1264,7 @@ fn merge_key_value_section(
             target.entries.push(entry);
             continue;
         }
-        let (key, value, requirement, line, file, raw) = match entry {
+        let (key, value, requirement, line, file, raw, module) = match entry {
             Entry::KeyValue {
                 key,
                 value,
@@ -1265,7 +1272,8 @@ fn merge_key_value_section(
                 line,
                 file,
                 raw,
-            } => (key, value, requirement, line, file, raw),
+                module,
+            } => (key, value, requirement, line, file, raw, module),
             unsupported => {
                 return Err(ParseError::At {
                     file: unsupported
@@ -1297,6 +1305,7 @@ fn merge_key_value_section(
             (MergeValue::Append(value) | MergeValue::Insert(value), None) => value.to_string(),
         };
         let new_entry = Entry::KeyValue {
+            module,
             key,
             value: merged_value,
             requirement,
@@ -1952,6 +1961,123 @@ mod tests {
     }
 
     #[test]
+    fn loaded_entries_keep_module_instance_ownership_across_shared_includes_and_overrides() {
+        let dir = temp_dir("entry-provenance");
+        let profile_path = dir.join("profile.conf");
+        let shared = dir.join("shared.inc");
+        fs::write(
+            &shared,
+            "[Rule]\nRULE-SET,https://sets.example.test/shared.list,DIRECT\n",
+        )
+        .unwrap();
+        fs::write(
+            dir.join("feature.sgmodule"),
+            "#!name=Display title\n#!arguments=scope:default\n#!MACOS-ONLY\n\
+             [General]\ngeoip-maxmind-url=https://geo.example.test/{{{scope}}}.mmdb\n\
+             [Script]\n{{{scope}}}=generic,script-path=https://scripts.example.test/shared.js\n\
+             [Rule]\n#!include shared.inc\n",
+        )
+        .unwrap();
+        fs::write(
+            &profile_path,
+            "[General]\ngeoip-maxmind-url=https://geo.example.test/base.mmdb\nskip-proxy=local.example.test\n\
+             [Module]\nAlpha=feature.sgmodule,scope=alpha\nBeta=feature.sgmodule,scope=beta\n\
+             [Rule]\n#!include shared.inc\nFINAL,DIRECT\n",
+        ).unwrap();
+        let options = ParseOptions::default();
+        let parsed = parse_file(&profile_path, &options).unwrap();
+        assert!(
+            parsed
+                .sections
+                .iter()
+                .flat_map(|s| &s.entries)
+                .all(|entry| entry.module().is_none())
+        );
+        let applied =
+            apply_profile_modules_with_installs(parsed, &profile_path, &options, None).unwrap();
+        let rules = &applied.first_section("Rule").unwrap().entries;
+        assert_eq!(
+            rules.iter().map(Entry::module).collect::<Vec<_>>(),
+            [Some("Alpha"), Some("Beta"), None, None]
+        );
+        for entry in &rules[..3] {
+            assert_eq!(entry.file(), Some(&shared));
+            assert_eq!(entry.line(), 2);
+        }
+        let general = &applied.first_section("General").unwrap().entries;
+        assert_eq!(general[0].module(), Some("Beta"));
+        assert_eq!(
+            key_value(&applied, "General", "geoip-maxmind-url"),
+            "https://geo.example.test/beta.mmdb"
+        );
+        assert_eq!(general[1].module(), None);
+        let scripts = &applied.first_section("Script").unwrap().entries;
+        assert_eq!(
+            scripts.iter().map(Entry::module).collect::<Vec<_>>(),
+            [Some("Alpha"), Some("Beta")]
+        );
+        let clone = applied.clone();
+        assert_eq!(
+            clone.first_section("Rule").unwrap().entries[0].module(),
+            Some("Alpha")
+        );
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn planned_module_sources_keep_instance_ownership_without_rewriting_files() {
+        let dir = temp_dir("planned-entry-provenance").canonicalize().unwrap();
+        let profile_path = dir.join("profile.conf");
+        let module_path = dir.join("feature.sgmodule");
+        let original = "[General]\nloglevel=warn\n[Rule]\nDOMAIN,old.example.test,DIRECT\n";
+        fs::write(&module_path, original).unwrap();
+        fs::write(
+            &profile_path,
+            "[Module]\nAlias=feature.sgmodule\n[Rule]\nFINAL,DIRECT\n",
+        )
+        .unwrap();
+        let options = ParseOptions {
+            keep_comments: true,
+            ..Default::default()
+        };
+        let parsed = parse_file(&profile_path, &options).unwrap();
+        let include = dir.join("planned.inc");
+        let sources = BTreeMap::from([
+            (
+                module_path.canonicalize().unwrap(),
+                "#!REQUIREMENT IOS\n[General]\nloglevel=debug\n[Rule]\n#!include planned.inc\n"
+                    .into(),
+            ),
+            (
+                include.clone(),
+                "[Rule]\nDOMAIN,planned.example.test,DIRECT\n".into(),
+            ),
+        ]);
+        let applied = apply_profile_modules_with_planned_sources(
+            parsed,
+            &profile_path,
+            &options,
+            None,
+            &BTreeMap::new(),
+            &BTreeMap::new(),
+            &sources,
+        )
+        .unwrap();
+        assert_eq!(
+            applied.first_section("General").unwrap().entries[0].module(),
+            Some("Alias")
+        );
+        let rules = &applied.first_section("Rule").unwrap().entries;
+        assert_eq!(rules[0].module(), Some("Alias"));
+        assert_eq!(rules[0].file(), Some(&include));
+        assert_eq!(rules[1].module(), None);
+        assert_eq!(key_value(&applied, "General", "loglevel"), "debug");
+        assert_eq!(fs::read_to_string(&module_path).unwrap(), original);
+        assert!(!include.exists());
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
     fn local_module_overlays_key_values_and_prepends_rules() {
         let dir = temp_dir("overlay");
         let profile_path = dir.join("profile.conf");
@@ -2219,5 +2345,16 @@ mod tests {
             list_values(&applied, "Rule"),
             vec!["DOMAIN,ads.example.test,REJECT", "FINAL,DIRECT"]
         );
+        assert_eq!(
+            applied
+                .first_section("Rule")
+                .unwrap()
+                .entries
+                .iter()
+                .map(Entry::module)
+                .collect::<Vec<_>>(),
+            [Some("Remote"), None]
+        );
+        fs::remove_dir_all(dir).unwrap();
     }
 }

@@ -199,6 +199,7 @@ impl ModuleCatalog {
             let body = crate::profile::encode_profile_csv_token(&relative.to_string_lossy())
                 .map_err(anyhow::Error::msg)?;
             entries.push(Entry::Named {
+                module: None,
                 raw: format!("{name} = {body}"),
                 name,
                 body,
@@ -379,6 +380,7 @@ impl ModuleCatalog {
                 let body = crate::profile::encode_profile_csv_token(&module.url)
                     .map_err(anyhow::Error::msg)?;
                 Ok(Entry::Named {
+                    module: None,
                     name: module.name.clone(),
                     body: body.clone(),
                     requirement: None,

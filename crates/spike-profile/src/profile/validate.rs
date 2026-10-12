@@ -608,6 +608,7 @@ FINAL,Media
         )
         .unwrap();
         profile.sections[0].entries.push(Entry::Include {
+            module: None,
             paths: vec!["https://provider.example.test/private?token=mock-secret".into()],
             line: 2,
             file: None,

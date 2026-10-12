@@ -93,6 +93,9 @@ pub enum Entry {
     KeyValue {
         key: String,
         value: String,
+        #[doc(hidden)]
+        #[serde(skip)]
+        module: Option<String>,
         #[serde(skip_serializing_if = "Option::is_none")]
         requirement: Option<String>,
         line: usize,
@@ -103,6 +106,9 @@ pub enum Entry {
     Named {
         name: String,
         body: String,
+        #[doc(hidden)]
+        #[serde(skip)]
+        module: Option<String>,
         #[serde(skip_serializing_if = "Option::is_none")]
         requirement: Option<String>,
         line: usize,
@@ -112,6 +118,9 @@ pub enum Entry {
     },
     List {
         value: String,
+        #[doc(hidden)]
+        #[serde(skip)]
+        module: Option<String>,
         #[serde(skip_serializing_if = "Option::is_none")]
         requirement: Option<String>,
         line: usize,
@@ -121,6 +130,9 @@ pub enum Entry {
     },
     Include {
         paths: Vec<String>,
+        #[doc(hidden)]
+        #[serde(skip)]
+        module: Option<String>,
         line: usize,
         #[serde(skip_serializing_if = "Option::is_none")]
         file: Option<PathBuf>,
@@ -136,6 +148,27 @@ pub enum Entry {
 }
 
 impl Entry {
+    /// Enabled module instance that contributed this entry, including its includes.
+    pub fn module(&self) -> Option<&str> {
+        match self {
+            Self::KeyValue { module, .. }
+            | Self::Named { module, .. }
+            | Self::List { module, .. }
+            | Self::Include { module, .. } => module.as_deref(),
+            Self::Comment { .. } => None,
+        }
+    }
+
+    pub(crate) fn set_module(&mut self, name: &str) {
+        match self {
+            Self::KeyValue { module, .. }
+            | Self::Named { module, .. }
+            | Self::List { module, .. }
+            | Self::Include { module, .. } => *module = Some(name.to_owned()),
+            Self::Comment { .. } => {}
+        }
+    }
+
     pub fn include_has_no_matching_section(&self) -> bool {
         matches!(
             self,

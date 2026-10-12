@@ -1023,6 +1023,32 @@ mod control_provider_source_tests {
     use crate::runtime::{ControlProviderAvailability, ControlProviderFreshness};
 
     #[test]
+    fn module_entry_ownership_does_not_change_profile_json() {
+        use crate::profile::{Entry, ParseOptions, parse_str};
+        let mut profile = parse_str(
+            "[General]\nloglevel=info\n[Script]\nExample=generic,script-path=https://scripts.example.test/example.js\n[Rule]\n#!include rules.list\nFINAL,DIRECT\n",
+            &ParseOptions { expand_includes: false, ..Default::default() },
+        ).unwrap();
+        let before = serde_json::to_value(&profile).unwrap();
+        for entry in profile
+            .sections
+            .iter_mut()
+            .flat_map(|section| &mut section.entries)
+        {
+            match entry {
+                Entry::KeyValue { module, .. }
+                | Entry::Named { module, .. }
+                | Entry::List { module, .. }
+                | Entry::Include { module, .. } => {
+                    *module = Some("ExampleModule".into());
+                }
+                Entry::Comment { .. } => {}
+            }
+        }
+        assert_eq!(serde_json::to_value(&profile).unwrap(), before);
+    }
+
+    #[test]
     fn remote_source_preserves_the_complete_resource_identity() {
         let expected = "https://provider.example.test/private/list?token=resource-identity";
         assert_eq!(control_provider_source(expected.into()), expected);

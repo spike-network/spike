@@ -229,6 +229,7 @@ mod tests {
         parsed.sections[0]
             .entries
             .push(super::super::Entry::Include {
+                module: None,
                 paths: vec!["missing.conf".into()],
                 line: 1,
                 file: None,
