@@ -2744,8 +2744,14 @@ mod permit_tests {
     #[tokio::test(flavor = "multi_thread")]
     async fn editor_script_control_api_does_not_fall_back_to_an_active_plane() {
         let harness = EditorHarness::new().await;
+        let error = harness
+            .evaluate("$httpAPI('GET','/v1/external_resources',{},function(v){$done(v);});".into())
+            .await
+            .unwrap_err();
+        assert!(format!("{error:#}").contains("unsupported editor $httpAPI route"));
         for path in [
             "/profiles/reload",
+            "/external_resources/update",
             "/profiles/switch",
             "/stop",
             "/log/level",

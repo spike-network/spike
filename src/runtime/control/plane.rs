@@ -1554,6 +1554,17 @@ impl ControlPlane {
                 Err(error) => Ok(control_error_value(format!("{error:#}"))),
             },
             ("GET", "/dns") => Ok(self.surge_dns_cache().await),
+            ("GET", "/external_resources") => Ok(self.surge_external_resources()),
+            ("POST", "/external_resources/update") => {
+                let key = match super::external_resources::resource_key(&body) {
+                    Ok(key) => key,
+                    Err(error) => return Ok(control_error_value(error)),
+                };
+                match self.surge_external_resources_update(key).await {
+                    Ok(value) => Ok(value),
+                    Err(error) => Ok(control_error_value(error.to_string())),
+                }
+            }
             ("GET", "/geoip") => {
                 let Some(ip) = http_api_param(&body, &query, "ip") else {
                     return Ok(control_error_value("ip is required"));
@@ -2199,6 +2210,7 @@ impl ControlPlane {
                 .force_refresh_providers_request_with_progress(
                     provider_id.as_deref(),
                     Some(&progress),
+                    false,
                 )
                 .await;
             plane.finish_provider_refresh_task(id, result, &inventory);
@@ -2297,14 +2309,15 @@ impl ControlPlane {
         crate::runtime::ControlProviderRefreshResult,
         ProviderRefreshRequestError,
     > {
-        self.force_refresh_providers_request_with_progress(id, None)
+        self.force_refresh_providers_request_with_progress(id, None, false)
             .await
     }
 
-    async fn force_refresh_providers_request_with_progress(
+    pub(super) async fn force_refresh_providers_request_with_progress(
         &self,
         id: Option<&str>,
         progress: Option<&crate::runtime::provider::refresh::ProviderRefreshProgress>,
+        remote_only: bool,
     ) -> std::result::Result<
         crate::runtime::ControlProviderRefreshResult,
         ProviderRefreshRequestError,
@@ -2314,7 +2327,11 @@ impl ControlPlane {
             .try_lock()
             .map_err(|_| ProviderRefreshRequestError::Busy)?;
         let snap = self.current();
-        let inventory = self.external_provider_inventory(&snap);
+        let inventory = self
+            .external_provider_inventory(&snap)
+            .into_iter()
+            .filter(|provider| !remote_only || provider.source_kind == "remote")
+            .collect::<Vec<_>>();
         let plan = snap.provider_refresh;
         if inventory.is_empty() {
             return Err(ProviderRefreshRequestError::Disabled);
@@ -2328,6 +2345,19 @@ impl ControlPlane {
         } else {
             None
         };
+        // Record the exact request scope before staging can fail.
+        if let Some(progress) = progress {
+            for provider in inventory
+                .iter()
+                .filter(|provider| id.is_none_or(|id| provider.id == id))
+            {
+                progress(crate::runtime::ControlProviderRefreshItem {
+                    provider_id: provider.id.clone(),
+                    status: crate::runtime::ControlProviderRefreshItemStatus::Pending,
+                    error: None,
+                });
+            }
+        }
         self.provider_refresh_state.begin_attempt();
         self.events.publish(
             "provider.refresh-requested",
@@ -2389,7 +2419,7 @@ impl ControlPlane {
                 for entry in &mut providers {
                     let touched = match &refreshed_id {
                         Some(id) => entry.id == *id,
-                        None => true,
+                        None => !remote_only || entry.source_kind == "remote",
                     };
                     if touched {
                         entry.last_updated_unix = Some(

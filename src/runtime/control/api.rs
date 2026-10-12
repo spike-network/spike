@@ -436,6 +436,14 @@ fn surge_compat_routes() -> AxumRouter<ControlApiState> {
             .route(&format!("{prefix}/profiles/reload"), post(control_reload))
             .route(&format!("{prefix}/dns/flush"), post(control_dns_flush))
             .route(&format!("{prefix}/dns"), get(control_dns_cache))
+            .route(
+                &format!("{prefix}/external_resources"),
+                get(surge_external_resources),
+            )
+            .route(
+                &format!("{prefix}/external_resources/update"),
+                post(surge_external_resources_update),
+            )
             .route(&format!("{prefix}/geoip"), get(surge_geoip_lookup))
             .route(&format!("{prefix}/test/dns_delay"), post(control_dns_delay))
             .route(
@@ -2326,6 +2334,37 @@ async fn control_reload_preview(State(state): State<ControlApiState>) -> Respons
 
 async fn control_providers(State(state): State<ControlApiState>) -> Response {
     control_json(StatusCode::OK, state.plane.list_providers())
+}
+
+async fn surge_external_resources(State(state): State<ControlApiState>) -> Response {
+    control_json(StatusCode::OK, state.plane.surge_external_resources())
+}
+
+async fn surge_external_resources_update(
+    State(state): State<ControlApiState>,
+    body: Bytes,
+) -> Response {
+    let body = match parse_json_value(&body) {
+        Ok(body) => body,
+        Err(error) => return control_error(StatusCode::BAD_REQUEST, error),
+    };
+    let key = match super::external_resources::resource_key(&body) {
+        Ok(key) => key,
+        Err(error) => return control_error(StatusCode::BAD_REQUEST, error),
+    };
+    match state.plane.surge_external_resources_update(key).await {
+        Ok(value) => control_json(StatusCode::OK, value),
+        Err(error @ ProviderRefreshRequestError::NotFound) => {
+            control_error(StatusCode::BAD_REQUEST, error.to_string())
+        }
+        Err(error @ ProviderRefreshRequestError::Busy)
+        | Err(error @ ProviderRefreshRequestError::Disabled) => {
+            control_error(StatusCode::CONFLICT, error.to_string())
+        }
+        Err(ProviderRefreshRequestError::Failed(error)) => {
+            control_error(StatusCode::INTERNAL_SERVER_ERROR, format!("{error:#}"))
+        }
+    }
 }
 
 async fn control_provider_refresh(State(state): State<ControlApiState>, body: Bytes) -> Response {

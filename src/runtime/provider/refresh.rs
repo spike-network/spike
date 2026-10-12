@@ -525,7 +525,10 @@ pub(crate) fn list_external_providers(
             source: source.to_string(),
             source_kind: if remote { "remote" } else { "local" }.into(),
             ruleset_types: Vec::new(),
-            references: Vec::new(),
+            references: vec![ControlProviderReference {
+                type_name: "policy-group".into(),
+                from_module: None,
+            }],
             group: Some(group.name.clone()),
             status: if last_updated_unix.is_some() {
                 "ready".into()
@@ -614,7 +617,10 @@ pub(crate) fn list_external_providers(
             source: resource.url.clone(),
             source_kind: "remote".into(),
             ruleset_types: Vec::new(),
-            references: Vec::new(),
+            references: vec![ControlProviderReference {
+                type_name: "data".into(),
+                from_module: None,
+            }],
             group: None,
             status: if last_updated_unix.is_some() {
                 "ready"

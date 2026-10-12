@@ -33,6 +33,7 @@ struct ProviderServer {
     response: Arc<Mutex<ProviderResponse>>,
     policy_requests: Arc<AtomicU64>,
     rules_requests: Arc<AtomicU64>,
+    include_requests: Arc<AtomicU64>,
     script_requests: Arc<AtomicU64>,
     country_requests: Arc<AtomicU64>,
     asn_requests: Arc<AtomicU64>,
@@ -58,6 +59,7 @@ impl ProviderServer {
         }));
         let policy_requests = Arc::new(AtomicU64::new(0));
         let rules_requests = Arc::new(AtomicU64::new(0));
+        let include_requests = Arc::new(AtomicU64::new(0));
         let script_requests = Arc::new(AtomicU64::new(0));
         let country_requests = Arc::new(AtomicU64::new(0));
         let asn_requests = Arc::new(AtomicU64::new(0));
@@ -68,6 +70,7 @@ impl ProviderServer {
         let thread_response = Arc::clone(&response);
         let thread_requests = Arc::clone(&policy_requests);
         let thread_rules_requests = Arc::clone(&rules_requests);
+        let thread_include_requests = Arc::clone(&include_requests);
         let thread_script_requests = Arc::clone(&script_requests);
         let thread_country_requests = Arc::clone(&country_requests);
         let thread_asn_requests = Arc::clone(&asn_requests);
@@ -120,6 +123,12 @@ impl ProviderServer {
                             }
                             let response = thread_response.lock().unwrap();
                             ("200 OK", response.rules_body.clone())
+                        } else if path == "/include.conf" {
+                            thread_include_requests.fetch_add(1, Ordering::Relaxed);
+                            (
+                                "200 OK",
+                                b"[Host]\nincluded.example.test = 192.0.2.33\n".to_vec(),
+                            )
                         } else if path == "/script.js" {
                             thread_script_requests.fetch_add(1, Ordering::Relaxed);
                             (
@@ -157,6 +166,7 @@ impl ProviderServer {
             response,
             policy_requests,
             rules_requests,
+            include_requests,
             script_requests,
             country_requests,
             asn_requests,
@@ -580,6 +590,45 @@ impl RunningSpike {
             .unwrap();
         let inventory: Value = serde_json::from_str(&response).unwrap();
         inventory["providers"].as_array().unwrap().clone()
+    }
+
+    fn compatible_request(
+        &self,
+        method: reqwest::Method,
+        path: &str,
+        body: Value,
+    ) -> reqwest::blocking::Response {
+        let request = reqwest::blocking::Client::builder()
+            .no_proxy()
+            .timeout(Duration::from_secs(10))
+            .build()
+            .unwrap()
+            .request(method.clone(), format!("{}{path}", self.base_url))
+            .header("X-Key", CONTROL_PASSWORD);
+        let request = if method == reqwest::Method::POST {
+            request
+                .header("content-type", "application/json")
+                .body(body.to_string())
+        } else {
+            request
+        };
+        request.send().unwrap()
+    }
+
+    fn compatible_resources(&self) -> Vec<Value> {
+        let response =
+            self.compatible_json(reqwest::Method::GET, "/v1/external_resources", Value::Null);
+        response["defines"].as_array().unwrap().clone()
+    }
+
+    fn compatible_json(&self, method: reqwest::Method, path: &str, body: Value) -> Value {
+        let response = self
+            .compatible_request(method, path, body)
+            .error_for_status()
+            .unwrap()
+            .text()
+            .unwrap();
+        serde_json::from_str(&response).unwrap()
     }
 
     fn force_refresh_target(&self, id: Option<&str>) -> reqwest::blocking::Response {
@@ -1077,6 +1126,250 @@ fn geodata_resources_support_targeted_and_all_refresh_with_auto_updates_disabled
     assert_eq!(server.asn_requests.load(Ordering::Relaxed), asn_requests);
 }
 
+#[cfg(feature = "scripting")]
+#[test]
+fn compatible_resources_list_all_kinds_and_update_only_remote_sources() {
+    let _test_guard = lock_provider_refresh_test();
+    let server = ProviderServer::start("Node-A");
+    let mut runtime = RunningSpike::start_with_profile_and_files(
+        format!(
+            "[General]\nloglevel=error\nhttp-api={CONTROL_PASSWORD}@127.0.0.1:1\n\
+         geoip-maxmind-url={}\nasn-maxmind-url={}\ndisable-geoip-db-auto-update=true\n\
+         [Proxy Group]\nRemote=select,policy-path={},update-interval=3600\nLocal=select,policy-path=local.list\n\
+         [Host]\n#!include {}\n\
+         [Script]\nRemoteScript=type=generic,script-path={}\nLocalScript=type=generic,script-path=local.js\n\
+         [Rule]\nRULE-SET,{},REJECT\nDOMAIN-SET,domains.list,REJECT\nFINAL,DIRECT\n",
+            server.url("/country.mmdb"),
+            server.url("/asn.mmdb"),
+            server.url("/policies"),
+            server.url("/include.conf"),
+            server.url("/script.js"),
+            server.url("/rules")
+        ),
+        &[
+            ("local.list", "Local-A=http,127.0.0.1,8080\n"),
+            ("local.js", "true\n"),
+            ("domains.list", "local.example.test\n"),
+        ],
+    );
+    wait_for_member(&mut runtime, &server, "Node-A");
+    wait_for_status(
+        &runtime,
+        |status| status["provider_refresh"]["refreshing"] == false,
+        "initial provider load",
+    );
+    let rows = runtime.compatible_resources();
+    let providers = runtime.providers();
+    assert_eq!(rows.len(), 9);
+    assert_eq!(
+        rows.iter()
+            .map(|row| row["type"].as_str().unwrap())
+            .collect::<std::collections::BTreeSet<_>>(),
+        std::collections::BTreeSet::from([
+            "ruleset",
+            "domainset",
+            "policy-group",
+            "script",
+            "data"
+        ])
+    );
+    for provider in &providers {
+        let row = rows
+            .iter()
+            .find(|row| row["key"] == provider["id"])
+            .unwrap();
+        assert_eq!(row["path"], provider["source"]);
+        assert_eq!(row["fromModule"], Value::Null);
+        assert_eq!(row["ready"], provider["availability"] == "available");
+        assert_eq!(row["updating"], false);
+        assert!(row.get("error").is_none());
+        if provider["source_kind"] == "local" {
+            assert_eq!(row["local"], true);
+            assert!(row.get("updatedAt").is_none());
+        } else {
+            assert_eq!(row["local"], false);
+            assert_eq!(
+                row["updatedAt"],
+                provider["last_updated_unix"].as_u64().unwrap_or(0)
+            );
+        }
+    }
+    let alias: Value =
+        runtime.compatible_json(reqwest::Method::GET, "/external_resources", Value::Null);
+    assert_eq!(alias["defines"], serde_json::json!(rows));
+    let script: Value = runtime.compatible_json(reqwest::Method::POST, "/v1/scripting/evaluate", serde_json::json!({
+        "mock_type": "generic", "script_text": "$httpAPI('GET','/v1/external_resources',{},function(data){$done(data);});"
+    }));
+    assert_eq!(script["ok"], true, "{script}");
+    assert_eq!(script["result"], alias);
+    for body in [
+        serde_json::json!({}),
+        serde_json::json!({"key": 1}),
+        serde_json::json!({"key": ""}),
+        serde_json::json!({"key": "unknown"}),
+    ] {
+        assert_eq!(
+            runtime
+                .compatible_request(reqwest::Method::POST, "/v1/external_resources/update", body)
+                .status(),
+            reqwest::StatusCode::BAD_REQUEST
+        );
+    }
+    assert_eq!(
+        reqwest::blocking::Client::builder()
+            .no_proxy()
+            .build()
+            .unwrap()
+            .get(format!(
+                "{}/v1/external_resources?x-key={CONTROL_PASSWORD}",
+                runtime.base_url
+            ))
+            .send()
+            .unwrap()
+            .status(),
+        reqwest::StatusCode::UNAUTHORIZED
+    );
+    let local_id = providers
+        .iter()
+        .find(|row| row["group"] == "Local")
+        .unwrap()["id"]
+        .as_str()
+        .unwrap();
+    let revision = runtime.status()["revision"].clone();
+    std::fs::write(
+        runtime.root.join("local.list"),
+        "Local-B=http,127.0.0.1,8080\n",
+    )
+    .unwrap();
+    let skipped: Value = runtime.compatible_json(
+        reqwest::Method::POST,
+        "/v1/external_resources/update",
+        serde_json::json!({"key": local_id}),
+    );
+    assert_eq!(skipped, serde_json::json!({}));
+    assert_eq!(runtime.status()["revision"], revision);
+    let rules_id = providers
+        .iter()
+        .find(|row| row["type"] == "ruleset" && row["source_kind"] == "remote")
+        .unwrap()["id"]
+        .as_str()
+        .unwrap();
+    let previous = server.rules_requests.load(Ordering::Relaxed);
+    let updated: Value = runtime.compatible_json(
+        reqwest::Method::POST,
+        "/v1/external_resources/update",
+        serde_json::json!({"key": rules_id}),
+    );
+    assert_eq!(updated, serde_json::json!({rules_id: "success"}));
+    assert_eq!(server.rules_requests.load(Ordering::Relaxed), previous + 1);
+    assert_eq!(server.policy_requests.load(Ordering::Relaxed), 1);
+    assert_eq!(server.include_requests.load(Ordering::Relaxed), 1);
+    assert_eq!(server.script_requests.load(Ordering::Relaxed), 1);
+    assert_eq!(server.country_requests.load(Ordering::Relaxed), 0);
+    assert_eq!(server.asn_requests.load(Ordering::Relaxed), 0);
+    let script: Value = runtime.compatible_json(
+        reqwest::Method::POST,
+        "/v1/scripting/evaluate",
+        serde_json::json!({
+            "mock_type": "generic",
+            "script_text": format!("$httpAPI('POST','/v1/external_resources/update',{{key:{}}},function(data){{$done(data);}});", serde_json::to_string(rules_id).unwrap())
+        }),
+    );
+    assert_eq!(script["ok"], true, "{script}");
+    assert_eq!(script["result"], serde_json::json!({rules_id: "success"}));
+    assert_eq!(server.rules_requests.load(Ordering::Relaxed), previous + 2);
+    server.serve_policy("Node-B");
+    server.serve_rules("updated.example.test");
+    server.response.lock().unwrap().country_body = b"invalid database".to_vec();
+    let country_id = runtime.provider_id("geoip");
+    let all: Value = runtime.compatible_json(
+        reqwest::Method::POST,
+        "/v1/external_resources/update",
+        serde_json::json!({"key": "all"}),
+    );
+    assert_eq!(all.as_object().unwrap().len(), 6);
+    for row in &providers {
+        let id = row["id"].as_str().unwrap();
+        if row["source_kind"] == "local" {
+            assert!(all.get(id).is_none());
+        } else if id == country_id {
+            assert_ne!(all[id], "success");
+        } else {
+            assert_eq!(all[id], "success", "{all}");
+        }
+    }
+    assert_eq!(runtime.matched_policy("updated.example.test"), "REJECT");
+    assert_eq!(server.rules_requests.load(Ordering::Relaxed), previous + 3);
+    assert_eq!(server.include_requests.load(Ordering::Relaxed), 2);
+    assert_eq!(server.script_requests.load(Ordering::Relaxed), 2);
+    assert_eq!(server.country_requests.load(Ordering::Relaxed), 1);
+    assert_eq!(server.asn_requests.load(Ordering::Relaxed), 1);
+    let rows = runtime.compatible_resources();
+    let failed = rows.iter().find(|row| row["key"] == country_id).unwrap();
+    assert_eq!(failed["ready"], false);
+    assert_eq!(failed["updatedAt"], 0);
+    assert!(failed["error"].is_string());
+    assert!(
+        rows.iter()
+            .filter(|row| row["key"] != country_id)
+            .all(|row| row.get("error").is_none())
+    );
+    let revision = runtime.status()["revision"].clone();
+    let occupied = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+    let profile_path = runtime.root.join("profile.conf");
+    let profile = std::fs::read_to_string(&profile_path).unwrap();
+    std::fs::write(
+        &profile_path,
+        format!(
+            "{profile}\n[Port Forwarding]\n127.0.0.1:{} service.example.test:443 policy=DIRECT\n",
+            occupied.local_addr().unwrap().port()
+        ),
+    )
+    .unwrap();
+    let failed: Value = runtime.compatible_json(
+        reqwest::Method::POST,
+        "/v1/external_resources/update",
+        serde_json::json!({"key": "all"}),
+    );
+    assert_eq!(failed.as_object().unwrap().len(), 6);
+    assert!(
+        failed
+            .as_object()
+            .unwrap()
+            .values()
+            .all(|value| value.is_string() && value != "success"),
+        "{failed}"
+    );
+    assert_eq!(runtime.status()["revision"], revision);
+}
+
+#[test]
+fn compatible_update_all_skips_local_only_and_empty_inventories() {
+    let _test_guard = lock_provider_refresh_test();
+    for rules in ["", "DOMAIN-SET:domains.list=192.0.2.1\n"] {
+        let runtime = RunningSpike::start_with_profile_and_files(
+            format!(
+                "[General]\nloglevel=error\nhttp-api={CONTROL_PASSWORD}@127.0.0.1:1\n[Host]\n{rules}[Rule]\nFINAL,DIRECT\n"
+            ),
+            &[("domains.list", "local.example.test\n")],
+        );
+        let rows = runtime.compatible_resources();
+        assert_eq!(rows.len(), usize::from(!rules.is_empty()));
+        assert!(rows.iter().all(|row| row["local"] == true));
+        let revision = runtime.status()["revision"].clone();
+        std::fs::write(runtime.root.join("domains.list"), "updated.example.test\n").unwrap();
+        assert_eq!(
+            runtime.compatible_json(
+                reqwest::Method::POST,
+                "/v1/external_resources/update",
+                serde_json::json!({"key":"all"})
+            ),
+            serde_json::json!({})
+        );
+        assert_eq!(runtime.status()["revision"], revision);
+    }
+}
+
 #[test]
 fn database_resource_origins_follow_module_precedence_on_reload() {
     let _test_guard = lock_provider_refresh_test();
@@ -1297,6 +1590,23 @@ fn module_rule_references_share_downloads_and_rebuild_ownership_on_reload() {
     );
     let requests = server.rules_requests.load(Ordering::Relaxed);
     assert_eq!(requests, 1);
+    let rows = runtime.compatible_resources();
+    let references = rows
+        .iter()
+        .filter(|row| row["key"] == id)
+        .map(|row| serde_json::json!({"type":row["type"], "fromModule":row["fromModule"]}))
+        .collect::<Vec<_>>();
+    assert_eq!(
+        references,
+        serde_json::json!([
+            {"type":"domainset", "fromModule":"Beta"},
+            {"type":"ruleset", "fromModule":null},
+            {"type":"ruleset", "fromModule":"Alpha"}
+        ])
+        .as_array()
+        .unwrap()
+        .clone()
+    );
     assert!(
         runtime
             .force_refresh_target(Some(&id))
@@ -1320,6 +1630,12 @@ fn module_rule_references_share_downloads_and_rebuild_ownership_on_reload() {
     assert_eq!(server.rules_requests.load(Ordering::Relaxed), requests);
     runtime.restart();
     assert_eq!(runtime.provider("ruleset")["references"], expected);
+    assert!(
+        runtime
+            .compatible_resources()
+            .iter()
+            .all(|row| row["fromModule"] != "Beta")
+    );
     assert_eq!(server.rules_requests.load(Ordering::Relaxed), requests);
 }
 
@@ -1883,6 +2199,23 @@ fn operator_refresh_downloads_at_most_ten_resources_concurrently() {
     assert_eq!(server.requests.load(Ordering::Relaxed), 10);
     assert_eq!(server.peak.load(Ordering::Relaxed), 10);
 
+    let rows = runtime.compatible_resources();
+    assert!(rows.iter().all(|row| row["updating"] == true));
+    assert!(
+        rows.iter()
+            .filter(|row| row["type"] == "ruleset")
+            .all(|row| row["ready"] == true)
+    );
+    assert_eq!(
+        runtime
+            .compatible_request(
+                reqwest::Method::POST,
+                "/v1/external_resources/update",
+                serde_json::json!({"key":"all"})
+            )
+            .status(),
+        reqwest::StatusCode::CONFLICT
+    );
     server.release();
     let deadline = Instant::now() + Duration::from_secs(10);
     loop {
@@ -1898,6 +2231,43 @@ fn operator_refresh_downloads_at_most_ten_resources_concurrently() {
     assert_eq!(server.peak.load(Ordering::Relaxed), 10);
     assert_eq!(runtime.provider("geoip")["status"], "ready");
     assert_eq!(runtime.provider("asn")["status"], "ready");
+
+    server.begin_measurement();
+    let base_url = runtime.base_url.clone();
+    let update = std::thread::spawn(move || {
+        let response = reqwest::blocking::Client::builder()
+            .no_proxy()
+            .timeout(Duration::from_secs(10))
+            .build()
+            .unwrap()
+            .post(format!("{base_url}/v1/external_resources/update"))
+            .header("X-Key", CONTROL_PASSWORD)
+            .header("content-type", "application/json")
+            .body("{\"key\":\"all\"}")
+            .send()
+            .unwrap()
+            .error_for_status()
+            .unwrap()
+            .text()
+            .unwrap();
+        serde_json::from_str::<Value>(&response).unwrap()
+    });
+    server.wait_for_requests(10);
+    std::thread::sleep(Duration::from_millis(100));
+    assert_eq!(server.requests.load(Ordering::Relaxed), 10);
+    assert_eq!(server.peak.load(Ordering::Relaxed), 10);
+    server.release();
+    let updated = update.join().unwrap();
+    assert_eq!(updated.as_object().unwrap().len(), 11);
+    assert!(
+        updated
+            .as_object()
+            .unwrap()
+            .values()
+            .all(|value| value == "success")
+    );
+    assert_eq!(server.requests.load(Ordering::Relaxed), 11);
+    assert_eq!(server.peak.load(Ordering::Relaxed), 10);
 }
 
 #[test]

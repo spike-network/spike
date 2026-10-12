@@ -28,6 +28,7 @@ pub use editor_test::{
 };
 mod encryption_benchmark;
 pub(crate) mod events;
+mod external_resources;
 mod module_source;
 mod module_tasks;
 mod performance;

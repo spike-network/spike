@@ -627,9 +627,10 @@ the contributing declaration's module; references inside named inline rulesets
 use those definitions' own origins, not the invoking rule's origin. Host-only
 resources follow the same rules. Reload rebuilds this metadata from the effective
 profile, so removing a module removes its references. Older responses omit the
-array; script and database origins are described below, and other resource kinds
-do not yet supply it. This is native inventory metadata, not the compatible
-`/v1/external_resources` interface.
+array; script and database origins are described below. Policy-list rows supply
+`type = policy-group`, and remote include rows supply `type = data`, both with
+null origins: modules do not contribute proxy groups or resolved remote includes
+under the current loader contract.
 
 File-backed scripts appear as `type = script`, once per `script-path` source;
 inline scripts do not create resource rows. Remote scripts support individual,
@@ -669,6 +670,35 @@ download URL, the loaded local, cached or bundled database has a null origin.
 Reload rebuilds this metadata from the effective settings. When the URL is
 unchanged, module removal updates ownership without changing resource IDs or
 causing additional downloads.
+
+### Compatible external resources
+
+`GET /v1/external_resources` (also `/external_resources`) returns
+`{ "defines": [...] }` from the same native inventory. Each reference becomes a
+row with `path`, `type`, `key`, `local`, `ready`, `updating`, and `fromModule`.
+Types are `ruleset`, `domainset`, `policy-group`, `script`, and `data` (includes
+and country/ASN databases). `key` is the existing native provider ID; multiple
+references to one provider retain their paired types/origins and share that key.
+`ready` describes available content independently of `updating`. Remote rows
+include `updatedAt` (last successful cache download, UNIX seconds, or zero);
+local rows omit it. `error` is present only after a failed refresh attempt.
+
+`POST /v1/external_resources/update` (also `/external_resources/update`) accepts
+`{ "key": "provider-id" }` or `{ "key": "all" }`. Only remote resources are
+updated; a known local key, an empty inventory, or a local-only `all` returns
+`{}` without reloading. Missing/invalid/unknown keys return HTTP `400`; an active
+refresh or unavailable refresh handler returns `409`. Updates reuse the native
+ten-concurrent-download pipeline and return a JSON object mapping each requested
+remote key to `"success"` or its error, with HTTP `200` even for resource failures.
+Successful resources can activate while failed downloads retain old caches.
+If candidate validation or activation fails, those updates report errors, not
+success. A remote update still validates and rereads local dependencies during
+activation; skipping their update does not bypass configuration validation.
+
+Existing header authentication applies; these endpoints do not accept query-string
+credentials. Ordinary runtime `$httpAPI` calls use the same views and update path.
+Private editor scripts reject these host-resource routes instead of falling back
+to the active runtime. Native local-file refresh and task schemas are unchanged.
 
 Both full and single-provider refreshes stage remote text resources before rebuilding
 the candidate runtime. A failed download, UTF-8 decode, or provider parse keeps
