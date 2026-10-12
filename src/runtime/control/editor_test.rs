@@ -1106,7 +1106,7 @@ mod tests {
     #[tokio::test]
     async fn process_policy_totals_survive_reload_and_profile_switch_but_not_a_new_engine() {
         let fixture = Fixture::new();
-        let plane = fixture.plane().await;
+        let plane = fixture.plane_with_default_listener(false).await;
         let connection = plane
             .conn_log
             .start(
@@ -1145,7 +1145,7 @@ mod tests {
                 .policy_traffic_totals
                 .is_empty()
         );
-        let restarted = fixture.plane().await;
+        let restarted = fixture.plane_with_default_listener(false).await;
         assert!(restarted.metrics().await.policy_traffic_totals.is_empty());
     }
 
@@ -1158,7 +1158,7 @@ mod tests {
 
         const PSK: &[u8] = b"retained-snapshot-psk";
         let fixture = Fixture::new();
-        let plane = fixture.plane().await;
+        let plane = fixture.plane_with_default_listener(false).await;
         // A live client connection holds its accept-time snapshot.
         let retained = plane.current();
         let scope = format!("{:p}:Proxy", &*retained.engine);
