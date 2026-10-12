@@ -1243,9 +1243,22 @@ async fn head_response_never_consumes_a_body() {
 }
 
 #[test]
-fn upgrade_requests_require_both_control_headers() {
-    assert!(parse_request_headers(&["Host: origin.example.test", "Connection: Upgrade",]).is_err());
-    assert!(parse_request_headers(&["Host: origin.example.test", "Upgrade: websocket",]).is_err());
+fn incomplete_upgrade_requests_are_ordinary_requests() {
+    for incomplete in ["Connection: Upgrade", "Upgrade: websocket"] {
+        let headers = parse_request_headers(&["Host: origin.example.test", incomplete]).unwrap();
+        assert!(!headers.upgrade_requested);
+        assert!(headers.upgrade_protocols.is_empty());
+        let head = build_origin_request_head(
+            "POST",
+            "/",
+            "HTTP/1.1",
+            "origin.example.test",
+            80,
+            &headers,
+            true,
+        );
+        assert!(!head.to_ascii_lowercase().contains("upgrade"), "{head}");
+    }
     let headers = parse_request_headers(&[
         "Host: origin.example.test",
         "Connection: keep-alive, Upgrade",

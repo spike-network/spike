@@ -1402,12 +1402,13 @@ fn parse_request_headers(lines: &[&str]) -> Result<ParsedRequestHeaders> {
         bail!("unsupported Expect header");
     }
     let expect_continue = !expect_values.is_empty();
-    let upgrade_protocols = parse_upgrade_protocols(&fields)?;
-    let connection_upgrade = connection_tokens.contains("upgrade");
-    if connection_upgrade != !upgrade_protocols.is_empty() {
-        bail!("Upgrade requires both the Upgrade header and `Connection: Upgrade`");
+    let mut upgrade_protocols = parse_upgrade_protocols(&fields)?;
+    // Upgrade only applies to the immediate connection, so a request missing
+    // either half is an ordinary request; forwarding drops both hop headers.
+    let upgrade_requested = connection_tokens.contains("upgrade") && !upgrade_protocols.is_empty();
+    if !upgrade_requested {
+        upgrade_protocols.clear();
     }
-    let upgrade_requested = connection_upgrade;
 
     Ok(ParsedRequestHeaders {
         fields,
