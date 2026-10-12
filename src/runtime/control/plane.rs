@@ -1247,6 +1247,18 @@ impl ControlPlane {
         self.queue_script_event("notification", data);
     }
 
+    pub(crate) fn post_rule_notification(&self, body: &str, rule: &str) {
+        let data = serde_json::json!({
+            "title": "Rule matched",
+            "subtitle": "",
+            "body": body,
+            "identifier": format!("spike-rule-{:032x}", rand::random::<u128>()),
+            "rule": Self::display_control_rule(rule),
+        });
+        self.events.publish("rule.notification", &data);
+        self.queue_script_event("notification", data);
+    }
+
     pub(super) fn active_profile_path(&self) -> PathBuf {
         self.active_profile
             .lock()

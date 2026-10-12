@@ -220,6 +220,25 @@ new invocations against retired dependencies fail rather than borrowing the
 current runtime's graph. This does not transfer prepared identity ownership or
 complete an editor publication transaction.
 
+## Rule notifications
+
+An actual routed request that uses a rule with `notification-text` publishes
+`rule.notification`. Its `data` contains `title`, `subtitle`, `body`, a unique
+`identifier`, and a redacted display `rule`. The same payload is queued for
+configured `notification` event scripts; the existing bounded script-event queue
+and prohibition on posting notifications from notification handlers still apply.
+Use `GET /spike/events?kind=rule.notification` or the normal event stream to
+consume these events. On macOS, the host delivers them through UserNotifications
+when permission allows. The headless runtime does not manage desktop permissions.
+
+Notifications are throttled per used rule, not per host or connection. The default
+`notification-interval` is 300 seconds; zero allows every use. Set-reference
+declarations share one throttle across their expanded members. State is bounded
+by the compiled rules, belongs to the active snapshot, and resets on reload or
+restart. Route explanations, editor forks, skip-proxy and outbound-mode overrides
+do not post a rule notification. Rule hit counters still record all uses, including
+those whose notification was throttled.
+
 ## Runtime shutdown
 
 `POST /spike/stop` (also exposed as `POST /stop` by the compatibility API)

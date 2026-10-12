@@ -175,6 +175,75 @@ fn allow_origin(response: &reqwest::blocking::Response) -> Option<&HeaderValue> 
 }
 
 #[test]
+#[cfg(feature = "scripting")]
+fn rule_notifications_follow_proxy_requests_and_reach_notification_scripts() {
+    let runtime = RunningSpike::start();
+    let client = runtime.client();
+    std::fs::write(runtime.root.join("notify.js"),
+        "var data = JSON.parse($persistentStore.read('notification-data') || '[]');\n\
+         data.push($event.data); $persistentStore.write(JSON.stringify(data), 'notification-data'); $done();\n",
+    ).unwrap();
+    let profile = runtime.root.join("profile.conf");
+    let source = std::fs::read_to_string(&profile).unwrap().replace(
+        "FINAL,DIRECT",
+        "FINAL,REJECT,notification-text=Final matched",
+    );
+    std::fs::write(&profile, format!(
+        "{source}\n[Script]\nNotify = type=event,event-name=notification,script-path=notify.js\n"
+    )).unwrap();
+    client
+        .post(format!("{}/spike/reload", runtime.base_url))
+        .bearer_auth(CONTROL_PASSWORD)
+        .send()
+        .unwrap()
+        .error_for_status()
+        .unwrap();
+    for _ in 0..2 {
+        let mut stream = TcpStream::connect(runtime.mixed_address).unwrap();
+        stream
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        stream.write_all(b"CONNECT matched.example.test:443 HTTP/1.1\r\nHost: matched.example.test:443\r\n\r\n").unwrap();
+        let mut response = String::new();
+        stream.read_to_string(&mut response).unwrap();
+        assert!(response.starts_with("HTTP/1.1 403"));
+    }
+    let events: serde_json::Value = serde_json::from_str(
+        &client
+            .get(format!(
+                "{}/spike/events?kind=rule.notification",
+                runtime.base_url
+            ))
+            .bearer_auth(CONTROL_PASSWORD)
+            .send()
+            .unwrap()
+            .text()
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(events["events"].as_array().unwrap().len(), 1);
+    let data = events["events"][0]["data"].clone();
+    assert_eq!(data["body"], "Final matched");
+    assert!(data["rule"].as_str().unwrap().starts_with("FINAL,REJECT"));
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        let response: serde_json::Value = serde_json::from_str(&client
+            .post(format!("{}/v1/scripting/evaluate", runtime.base_url))
+            .bearer_auth(CONTROL_PASSWORD).header("content-type", "application/json")
+            .body(r#"{"script_text":"$done(JSON.parse($persistentStore.read('notification-data') || '[]'));"}"#)
+            .send().unwrap().text().unwrap()).unwrap();
+        if response["result"] == serde_json::json!([data]) {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "notification script did not receive expected data: {response}"
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+#[test]
 fn policy_metrics_count_live_bytes_survive_reload_and_reset_on_restart() {
     let mut runtime = RunningSpike::start();
     let client = runtime.client();

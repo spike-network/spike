@@ -922,9 +922,15 @@ fn rule_parameter_classification(rule_type: &str, name: &str, value: &str) -> Cl
         };
     }
     if matches!(name, "notification-text" | "notification-interval") {
+        if name == "notification-interval" && value.trim().parse::<u64>().is_err() {
+            return classified(
+                CapabilityStatus::Unsupported,
+                "notification interval must be a non-negative integer number of seconds",
+            );
+        }
         return classified(
-            CapabilityStatus::Unsupported,
-            "client rule-match notifications are outside the CLI/API product shape",
+            CapabilityStatus::Active,
+            "used rules publish throttled rule.notification events and notification script events; macOS host clients deliver system notifications",
         );
     }
     if name == "always-capture" {
@@ -2734,6 +2740,30 @@ enabled = true
             finding.subject.as_deref(),
             Some("https://provider.example.test/private?token=mock-secret")
         );
+    }
+
+    #[test]
+    fn rule_notification_parameters_are_active_and_invalid_intervals_are_visible() {
+        for rule_type in ["DOMAIN", "RULE-SET", "DOMAIN-SET", "FINAL"] {
+            assert_eq!(
+                rule_parameter_classification(rule_type, "notification-text", "Matched").status,
+                CapabilityStatus::Active
+            );
+            for interval in ["0", "300"] {
+                assert_eq!(
+                    rule_parameter_classification(rule_type, "notification-interval", interval)
+                        .status,
+                    CapabilityStatus::Active
+                );
+            }
+            for interval in ["-1", "invalid"] {
+                assert_eq!(
+                    rule_parameter_classification(rule_type, "notification-interval", interval)
+                        .status,
+                    CapabilityStatus::Unsupported
+                );
+            }
+        }
     }
 
     #[test]

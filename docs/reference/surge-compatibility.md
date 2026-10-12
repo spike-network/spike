@@ -114,7 +114,7 @@ spike effective -f profile.conf --select PROXY=HK
 | TLS/credential/obfs/WebSocket/UDP/port-hopping 参数用于不匹配的 proxy 组合 | 🟠 仅解析 | 条件性无效 | `check --compat` 按每个实际 proxy definition 给出原因；应修正协议或配套开关 |
 | rule `force-remote-dns` | 🟠 仅解析 | 历史兼容 | 旧 fake-IP 路由 modifier 不属于当前官方行为 |
 | rule `extended-routing` | 🟠 仅解析 | 未知扩展 | 非现行 modifier，仅保留解析数据 |
-| rule `notification-text` / `notification-interval` | ❌ 不支持 | 产品形态不适用 | 不复制客户端通知；匹配结果通过日志、events 与 metrics 观察 |
+| rule `notification-text` / `notification-interval` | ✅ 生效 | 当前范围 | 实际使用规则时发布 `rule.notification` 并触发 `notification` 脚本事件；默认同一规则每 300 秒最多一次，0 不节流。RULE-SET / DOMAIN-SET 的展开成员共用声明的节流状态。Linux 提供事件，Spike Mac 在系统通知权限允许时投递通知；诊断和编辑器测试不投递 |
 | rule `always-capture=<session-name>` | 🟢 生效 | 当前范围 | 命中规则的 HTTP 请求即使在全局捕获关闭时也会写入命名会话；会话名随记录通过 Control API 返回 |
 
 编辑器迁移接受可选宿主 `mixed_port_override`，复用运行时规划比较前后数据地址和显式控制地址；不能保持地址时返回原文。此上下文用于保留宿主额外开启的 mixed 监听，不修改启动覆盖或授权配置。每协议独立数值端口支持 HTTP 的 `port` / `http-port` / `http-listen-port` 与 SOCKS5 的 `socks-port` / `socks5-port` / `socks-listen-port`：有接口时配成地址，无接口时保留裸端口，避免改动 mixed 地址推导。同协议多个端口别名、规范声明、条件 / 来源歧义及配置 mixed 声明不迁移。等价的 loopback 配对仍可迁移；私有 API 不写文件或启动服务，Mac 保存调用方仍负责来源绑定与发布。
@@ -535,7 +535,7 @@ HTTP 与 SSH 节点的编辑字段元数据将 `test-timeout`、`test-udp`、`hy
 
 | 规则或参数 | 状态 | 差异归因与当前行为 |
 |------------|------|--------------------|
-| `notification-text`, `notification-interval` | ❌ 不支持 | **产品形态不适用**：不发客户端通知；使用日志、events 与 metrics 观察命中 |
+| `notification-text`, `notification-interval` | ✅ 生效 | 实际命中发布规则通知及通知脚本事件，包含 FINAL、pre-matching 和临时规则；默认 300 秒，非负整数秒，0 不节流。当前快照内同一规则共享间隔，重载或重启重置，不持久化。Mac 投递系统通知，Linux 消费 events；未知参数仍保持原有诊断行为 |
 | `always-capture=<session-name>` | ✅ 生效 | 命中规则的 HTTP 请求即使在全局捕获关闭时也会写入命名会话；会话名随记录通过 Control API 返回 |
 
 规则字段支持双引号和单引号保护逗号；双引号内的 `\"` 与 `\\` 按 Profile 转义规则还原，因此带逗号的 `URL-REGEX`、policy 名和 `key=value` 参数不会改变字段边界。未闭合引号在 check/启动阶段报错，不会静默编译成另一条规则。

@@ -488,6 +488,7 @@ fn classify_event(kind: &str, data: &Value) -> EventMetadata {
         "device" => "device",
         "capture" => "capture",
         "script" => "script",
+        "rule" => "rule",
         _ => "runtime",
     };
     let severity = if kind.contains("failed") || kind.contains("error") {
@@ -553,6 +554,7 @@ fn classify_event(kind: &str, data: &Value) -> EventMetadata {
         ),
         "script.log" | "script.logbook" => ("Script log entry", Some(("logs", "Open logs"))),
         "script.notification" => ("Script notification", None),
+        "rule.notification" => ("Rule matched", Some(("config", "Open config"))),
         _ => ("Runtime event", None),
     };
     EventMetadata {

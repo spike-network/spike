@@ -932,6 +932,7 @@ fn bind_script_runtime(
     events: &Arc<crate::runtime::control::events::RuntimeEventLog>,
     control_plane: Option<Weak<ControlPlane>>,
 ) {
+    snap.router.attach_notification_plane(control_plane.clone());
     snap.scripts.attach(
         Arc::clone(&snap.router),
         Arc::clone(&snap.engine),

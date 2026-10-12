@@ -776,6 +776,17 @@ fn validate_parsed_rule(
                 file: file.clone(),
                 section: Some("Rule".into()),
             });
+        } else if key.eq_ignore_ascii_case("notification-interval")
+            && value.trim().parse::<u64>().is_err()
+        {
+            diags.push(Diagnostic {
+                severity: sev(schema_as_error),
+                message: "notification-interval must be a non-negative integer number of seconds"
+                    .into(),
+                line: Some(line),
+                file: file.clone(),
+                section: Some("Rule".into()),
+            });
         } else if key.eq_ignore_ascii_case("always-capture") && value.trim().is_empty() {
             diags.push(Diagnostic {
                 severity: sev(schema_as_error),
@@ -815,6 +826,11 @@ fn validate_parsed_rule(
     // Preserve unknown key=value parameters, but report them so compatibility
     // checks do not imply runtime semantics that are not implemented.
     for (k, _) in &rule.params {
+        if k.eq_ignore_ascii_case("notification-text")
+            || k.eq_ignore_ascii_case("notification-interval")
+        {
+            continue;
+        }
         if k.eq_ignore_ascii_case("update-interval")
             && matches!(schema.name, "RULE-SET" | "DOMAIN-SET")
         {
@@ -1050,6 +1066,29 @@ pub fn collect_rules(profile: &Profile) -> Vec<(ParsedRule, usize, Option<PathBu
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn validates_rule_notification_parameters() {
+        let policies = BTreeSet::from(["DIRECT".into()]);
+        for interval in ["0", "300", "600"] {
+            validate_rule_line(
+                &format!("FINAL,DIRECT,notification-text=Matched,notification-interval={interval}"),
+                &policies,
+            )
+            .unwrap();
+        }
+        for interval in ["-1", "0.5", "invalid", "18446744073709551616"] {
+            assert!(
+                validate_rule_line(
+                    &format!(
+                        "FINAL,DIRECT,notification-text=Matched,notification-interval={interval}"
+                    ),
+                    &policies,
+                )
+                .is_err()
+            );
+        }
+    }
 
     #[test]
     fn validates_unknown_database_rule_values() {

@@ -959,6 +959,160 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn rule_notifications_only_follow_used_rules_and_share_set_throttling() {
+        let fixture = Fixture::new();
+        std::fs::write(fixture.root.join("notify.js"), "$done();").unwrap();
+        std::fs::write(
+            &fixture.active,
+            "[General]\nskip-proxy = skipped.example.test\n\
+             [Script]\nNotify = type=event,event-name=notification,script-path=notify.js\n\
+             [Ruleset Pair]\nDOMAIN,a.example.test\nDOMAIN,b.example.test\n\
+             [Rule]\n\
+             DOMAIN,pre.example.test,REJECT,pre-matching,notification-text=Pre\n\
+             RULE-SET,Pair,REJECT,notification-text=Set matched\n\
+             DOMAIN,c.example.test,REJECT,notification-text=Other\n\
+             FINAL,REJECT,notification-text=Final\n",
+        )
+        .unwrap();
+        let plane = Arc::new(fixture.plane_with_default_listener(false).await);
+        plane.attach_current_runtime();
+        let mut script_events = plane.take_script_events();
+        let snapshot = plane.current();
+        let meta = |host: &str| crate::runtime::router::RequestMeta {
+            host: host.into(),
+            port: 443,
+            ..Default::default()
+        };
+        let explained = snapshot.router.match_detail(&meta("a.example.test"), None);
+        assert_eq!(explained.policy, "REJECT");
+        assert!(
+            plane
+                .events
+                .snapshot(0, 100, Some("rule.notification"))
+                .events
+                .is_empty()
+        );
+        let fork = snapshot.router.fork_proxy_editor_context();
+        fork.record_rule_use(&fork.match_detail(&meta("a.example.test"), None));
+        assert!(
+            plane
+                .events
+                .snapshot(0, 100, Some("rule.notification"))
+                .events
+                .is_empty()
+        );
+        for host in [
+            "a.example.test",
+            "b.example.test",
+            "a.example.test",
+            "c.example.test",
+            "other.example.test",
+            "pre.example.test",
+        ] {
+            let route = crate::runtime::inbound::resolve_policy_meta(
+                &snapshot.general,
+                &snapshot.router,
+                &snapshot.dns,
+                &snapshot.geoip,
+                meta(host),
+            )
+            .await;
+            assert_eq!(route.policy, "REJECT");
+        }
+        let notifications = plane.events.snapshot(0, 100, Some("rule.notification"));
+        assert_eq!(notifications.events.len(), 4);
+        for (event, body) in
+            notifications
+                .events
+                .iter()
+                .zip(["Set matched", "Other", "Final", "Pre"])
+        {
+            assert_eq!(event.category, "rule");
+            assert_eq!(event.data["body"], body);
+            assert_eq!(event.data["title"], "Rule matched");
+            assert_eq!(event.data["subtitle"], "");
+            assert!(
+                event.data["identifier"]
+                    .as_str()
+                    .unwrap()
+                    .starts_with("spike-rule-")
+            );
+            let queued = script_events.try_recv().unwrap();
+            assert_eq!(queued.name, "notification");
+            assert_eq!(queued.data, event.data);
+        }
+        assert!(script_events.try_recv().is_err());
+        let parent_rule = notifications.events[0].data["rule"].as_str().unwrap();
+        assert!(parent_rule.starts_with("RULE-SET,Pair,REJECT"));
+        assert_eq!(
+            snapshot
+                .router
+                .rule_declaration_usage()
+                .map(|(_, hits)| hits)
+                .sum::<u64>(),
+            6
+        );
+        let skipped = crate::runtime::inbound::resolve_policy_meta(
+            &snapshot.general,
+            &snapshot.router,
+            &snapshot.dns,
+            &snapshot.geoip,
+            meta("skipped.example.test"),
+        )
+        .await;
+        assert_eq!(skipped.rule, "SKIP-PROXY");
+        assert_eq!(
+            plane
+                .events
+                .snapshot(0, 100, Some("rule.notification"))
+                .events
+                .len(),
+            4
+        );
+
+        snapshot
+            .router
+            .set_outbound_mode(crate::runtime::OutboundMode::Direct, None);
+        let direct = snapshot.router.match_detail(&meta("c.example.test"), None);
+        snapshot.router.record_rule_use(&direct);
+        assert_eq!(direct.policy, "DIRECT");
+        assert_eq!(
+            plane
+                .events
+                .snapshot(0, 100, Some("rule.notification"))
+                .events
+                .len(),
+            4
+        );
+        snapshot
+            .router
+            .set_outbound_mode(crate::runtime::OutboundMode::Rule, None);
+        snapshot.router.replace_temporary_rules(
+            vec![crate::runtime::router::TemporaryRuleEntry {
+                id: 1,
+                rule: "DOMAIN,temp.example.test,REJECT,notification-text=Temporary,notification-interval=0".into(),
+            }], 2, &snapshot.profile,
+        ).unwrap();
+        for _ in 0..2 {
+            let detail = snapshot
+                .router
+                .match_detail(&meta("temp.example.test"), None);
+            snapshot.router.record_rule_use(&detail);
+        }
+        assert_eq!(
+            plane
+                .events
+                .snapshot(0, 100, Some("rule.notification"))
+                .events
+                .len(),
+            6
+        );
+        drop(snapshot);
+        drop(script_events);
+        drop(plane);
+    }
+
+    #[tokio::test]
     async fn bundled_geodata_survives_reload_and_guards_draft_source_changes() {
         let fixture = Fixture::new();
         let fixtures = Path::new(env!("CARGO_MANIFEST_DIR")).join("testdata/fixtures");

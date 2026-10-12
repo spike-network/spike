@@ -5,6 +5,7 @@
 
 mod compiled;
 mod evaluate;
+mod notification;
 mod resources;
 
 use crate::profile::Profile;
@@ -117,6 +118,7 @@ pub struct Router {
     compiled: CompiledRules,
     rule_hits: Arc<Vec<AtomicU64>>,
     script_runtime: Arc<RwLock<Option<Arc<crate::runtime::script::ScriptRuntime>>>>,
+    notification_plane: Arc<RwLock<Option<std::sync::Weak<crate::runtime::ControlPlane>>>>,
     outbound: Arc<RwLock<OutboundState>>,
     dynamic_routes: Arc<RwLock<BTreeMap<String, OwnedDynamicPolicyRoutes>>>,
     temporary_rules: Arc<ArcSwap<TemporaryRuleState>>,
@@ -209,6 +211,8 @@ pub struct MatchDetail {
     pub temporary_rule_id: Option<u64>,
     #[serde(skip)]
     pub(crate) temporary_rule_hits: Option<Arc<AtomicU64>>,
+    #[serde(skip)]
+    notification: Option<Arc<notification::RuleNotification>>,
     pub rule_type: String,
     pub rule_value: Option<String>,
     pub resolved_ip: Option<String>,
@@ -323,6 +327,14 @@ impl Router {
         let mut compiled =
             CompiledRules::from_expanded_rules(report.rules, resources::collect_scripts(profile));
         compiled.declarations = report.declarations;
+        for declaration in &compiled.declarations {
+            if let Some(notification) = notification::RuleNotification::from_rule(&declaration.rule)
+            {
+                for rule in &mut compiled.rules[declaration.rules.clone()] {
+                    rule.notification = Some(Arc::clone(&notification));
+                }
+            }
+        }
         Self::from_compiled(compiled)
     }
 
@@ -336,6 +348,7 @@ impl Router {
             compiled,
             rule_hits,
             script_runtime: Arc::new(RwLock::new(None)),
+            notification_plane: Arc::new(RwLock::new(None)),
             outbound: Arc::new(RwLock::new(OutboundState::default())),
             dynamic_routes: Arc::new(RwLock::new(BTreeMap::new())),
             temporary_rules: Arc::new(ArcSwap::from_pointee(TemporaryRuleState::default())),
@@ -447,6 +460,27 @@ impl Router {
         {
             hits.fetch_add(1, Ordering::Relaxed);
         }
+        if let Some(notification) = &detail.notification
+            && let Some(plane) = self
+                .notification_plane
+                .read()
+                .unwrap_or_else(|error| error.into_inner())
+                .as_ref()
+                .and_then(std::sync::Weak::upgrade)
+            && notification.claim(std::time::Instant::now())
+        {
+            plane.post_rule_notification(&notification.text, &notification.rule);
+        }
+    }
+
+    pub(crate) fn attach_notification_plane(
+        &self,
+        plane: Option<std::sync::Weak<crate::runtime::ControlPlane>>,
+    ) {
+        *self
+            .notification_plane
+            .write()
+            .unwrap_or_else(|error| error.into_inner()) = plane;
     }
 
     pub(crate) fn rule_usage_page(
@@ -664,6 +698,7 @@ impl Router {
             rule_index: None,
             temporary_rule_id: None,
             temporary_rule_hits: None,
+            notification: None,
             rule_type: "DYNAMIC-POLICY".into(),
             rule_value: None,
             resolved_ip: ip.map(|address| address.to_string()),
@@ -754,6 +789,7 @@ impl Router {
             rule_index: None,
             temporary_rule_id: None,
             temporary_rule_hits: None,
+            notification: None,
             rule_type: "OUTBOUND-MODE".into(),
             rule_value: Some(state.mode.as_str().into()),
             resolved_ip: ip.map(|address| address.to_string()),

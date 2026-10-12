@@ -64,6 +64,7 @@ impl CompiledRules {
                             name.eq_ignore_ascii_case("always-capture") && !value.trim().is_empty()
                         })
                         .map(|(_, value)| value.trim().to_string()),
+                    notification: super::notification::RuleNotification::from_rule(&rule),
                     matcher: if rule.rtype.eq_ignore_ascii_case("FINAL")
                         && Some(idx) != effective_final
                     {
@@ -310,6 +311,7 @@ pub(super) struct CompiledMatchRule {
     pub(super) value: Option<String>,
     pub(super) pre_matching: bool,
     pub(super) always_capture: Option<String>,
+    pub(super) notification: Option<std::sync::Arc<super::notification::RuleNotification>>,
 }
 
 // --- compiled rules ---
