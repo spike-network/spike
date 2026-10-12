@@ -2549,6 +2549,7 @@ async fn local_named_and_host_lists_discover_nested_remote_dependencies() {
         &sources.resources,
         &table,
         &cache_root,
+        &cache_root,
         (None, false),
         (None, false),
         false,

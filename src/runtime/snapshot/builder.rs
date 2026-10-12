@@ -672,6 +672,7 @@ async fn load_snapshot_inner(
         &ruleset_resources,
         engine.table(),
         cache_root,
+        &source_directories.cache_dir,
         (general.geoip_maxmind_url.as_deref(), geoip.loaded()),
         (
             general.asn_maxmind_url.as_deref(),

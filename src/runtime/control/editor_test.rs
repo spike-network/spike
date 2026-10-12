@@ -1518,10 +1518,13 @@ mod tests {
         assert_eq!(std::fs::read_to_string(&fixture.active).unwrap(), text);
     }
 
-    #[tokio::test]
-    async fn due_refresh_activates_successes_and_retries_only_stale_failures() {
-        use crate::runtime::provider::remote_cache;
-        use crate::runtime::router::RequestMeta;
+    /// Serves `DOMAIN,new.example.test` at `/good` and HTTP 500 elsewhere,
+    /// recording each requested path.
+    async fn serve_rule_sets() -> (
+        std::net::SocketAddr,
+        Arc<std::sync::Mutex<Vec<String>>>,
+        tokio::task::JoinHandle<()>,
+    ) {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -1554,30 +1557,79 @@ mod tests {
                 }
             }
         });
+        (address, requests, server)
+    }
 
+    fn seed_rule_set_cache(fixture: &Fixture, url: &str, text: &str, age: std::time::Duration) {
+        let path = crate::runtime::provider::remote_cache::cache_file(
+            &fixture.directories.cache_dir,
+            "ruleset",
+            url,
+        );
+        crate::runtime::directories::ensure_private_directory(path.parent().unwrap()).unwrap();
+        crate::runtime::provider::remote_cache::write_cache_atomic(&path, text.as_bytes()).unwrap();
+        std::fs::File::options()
+            .write(true)
+            .open(&path)
+            .unwrap()
+            .set_modified(std::time::SystemTime::now() - age)
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn refreshed_snapshot_plans_from_the_published_cache() {
+        let (address, requests, server) = serve_rule_sets().await;
+        let fixture = Fixture::new();
+        let url = format!("http://{address}/good");
+        let interval = std::time::Duration::from_secs(3_600);
+        seed_rule_set_cache(&fixture, &url, "DOMAIN,old.example.test\n", 2 * interval);
+        std::fs::write(
+            &fixture.active,
+            format!(
+                "[General]\ndns-server = 192.0.2.53\n[Rule]\n\
+                 RULE-SET,{url},REJECT,update-interval=3600\nFINAL,DIRECT\n"
+            ),
+        )
+        .unwrap();
+        let plane = fixture.plane_with_default_listener(false).await;
+        assert_eq!(
+            plane.current().provider_refresh.next_refresh_after,
+            Some(std::time::Duration::ZERO)
+        );
+
+        let outcome = plane.refresh_due_providers().await.unwrap();
+        assert!(outcome.reload.is_some());
+        assert!(outcome.failures.is_empty());
+        assert_eq!(requests.lock().unwrap().as_slice(), ["/good"]);
+        let plan = plane.current().provider_refresh;
+        let remaining = plan.next_refresh_after.unwrap();
+        assert!(remaining > interval - std::time::Duration::from_secs(60));
+        assert!(
+            crate::runtime::provider::refresh::scheduled_delay_after_success(plan).unwrap()
+                >= remaining
+        );
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn due_refresh_activates_successes_and_retries_only_stale_failures() {
+        use crate::runtime::router::RequestMeta;
+
+        let (address, requests, server) = serve_rule_sets().await;
         let fixture = Fixture::new();
         let url = |name: &str| format!("http://{address}/{name}");
-        let stale = std::time::SystemTime::now() - std::time::Duration::from_secs(2 * 60 * 60);
-        for (name, cached, modified) in [
+        let stale = std::time::Duration::from_secs(2 * 60 * 60);
+        for (name, cached, age) in [
             ("good", "DOMAIN,old.example.test\n", stale),
             ("bad", "DOMAIN,kept.example.test\n", stale),
             (
                 "fresh",
                 "DOMAIN,fresh.example.test\n",
-                std::time::SystemTime::now(),
+                std::time::Duration::ZERO,
             ),
             ("manual", "DOMAIN,manual.example.test\n", stale),
         ] {
-            let path =
-                remote_cache::cache_file(&fixture.directories.cache_dir, "ruleset", &url(name));
-            crate::runtime::directories::ensure_private_directory(path.parent().unwrap()).unwrap();
-            remote_cache::write_cache_atomic(&path, cached.as_bytes()).unwrap();
-            std::fs::File::options()
-                .write(true)
-                .open(&path)
-                .unwrap()
-                .set_modified(modified)
-                .unwrap();
+            seed_rule_set_cache(&fixture, &url(name), cached, age);
         }
         std::fs::write(
             &fixture.active,

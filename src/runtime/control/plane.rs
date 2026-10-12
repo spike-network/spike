@@ -3006,9 +3006,15 @@ impl ControlPlane {
         // Reject retained candidates before listener/network/cache side effects.
         let prepared = Arc::get_mut(&mut snap)
             .context("provider refresh candidate snapshot is unexpectedly shared")?;
+        // Plan from the cache view this activation publishes, not the one it
+        // replaces, so refreshed resources are not immediately due again.
+        let cache_view = prepared
+            .staged_cache_dir()
+            .unwrap_or(&self.directories.cache_dir);
         prepared.provider_refresh = ProviderRefreshPlan::from_resources(
             &prepared.ruleset_resources,
             prepared.engine.table(),
+            cache_view,
             &self.directories.cache_dir,
             (
                 prepared.general.geoip_maxmind_url.as_deref(),
@@ -3020,10 +3026,7 @@ impl ControlPlane {
             ),
             !prepared.general.disable_geoip_db_auto_update,
         )
-        .with_remote_includes(
-            &prepared.remote_include_resources,
-            &self.directories.cache_dir,
-        );
+        .with_remote_includes(&prepared.remote_include_resources, cache_view);
         let super::reload::SnapshotActivationPlan {
             reload,
             current_plan,

@@ -149,6 +149,13 @@ impl RuntimeSnapshot {
         Ok(())
     }
 
+    /// Directory of the cache generation this snapshot will publish, if any.
+    pub(crate) fn staged_cache_dir(&self) -> Option<&std::path::Path> {
+        self.cache_generation
+            .as_deref()
+            .map(crate::runtime::provider::cache_generation::CacheGeneration::directory)
+    }
+
     pub(crate) fn commit_remote_cache(&self) -> anyhow::Result<()> {
         if let Some(generation) = &self.cache_generation {
             generation.commit()?;

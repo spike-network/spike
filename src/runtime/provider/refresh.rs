@@ -50,16 +50,20 @@ impl ProviderRefreshPlan {
             &collect_remote_rulesets(profile, RULESET_REFRESH_INTERVAL),
             table,
             cache_root,
+            cache_root,
             country,
             asn,
             geoip_auto_update,
         )
     }
 
+    /// `cache_root` is the provider cache view the snapshot was built from;
+    /// GeoIP databases live outside cache generations under `geodata_root`.
     pub(crate) fn from_resources(
         rulesets: &[RemoteRuleset],
         table: &PolicyTable,
         cache_root: &std::path::Path,
+        geodata_root: &std::path::Path,
         country: (Option<&str>, bool),
         asn: (Option<&str>, bool),
         geoip_auto_update: bool,
@@ -91,7 +95,8 @@ impl ProviderRefreshPlan {
             plan.consider(remaining, interval);
         }
 
-        for (_, _, remaining) in geodata_refresh_after(cache_root, country, asn, geoip_auto_update)
+        for (_, _, remaining) in
+            geodata_refresh_after(geodata_root, country, asn, geoip_auto_update)
         {
             plan.geoip_provider = true;
             plan.consider(remaining, crate::runtime::geoip::GEOIP_REFRESH_INTERVAL);
@@ -298,14 +303,12 @@ pub(crate) fn scheduled_delay(plan: ProviderRefreshPlan) -> Option<Duration> {
     Some(add_jitter(remaining, interval))
 }
 
-/// A successful refresh has just revalidated every provider in the active
-/// plan. The snapshot was assembled before its cache generation was published,
-/// so its precomputed `next_refresh_after` may still be zero. Use the interval
-/// as the lower bound until the next scheduled attempt instead of immediately
-/// reloading the same snapshot again.
+/// The snapshot activated by a successful refresh plans from the cache view it
+/// published, so wait for the earliest remaining resource. The floor keeps a
+/// resource that is still reported due from re-running the refresh in a loop.
 pub(crate) fn scheduled_delay_after_success(plan: ProviderRefreshPlan) -> Option<Duration> {
-    let interval = normalize_interval(plan.interval?).min(MAX_REFRESH_SLEEP);
-    Some(add_jitter(interval, interval))
+    let floor = normalize_interval(plan.interval?).min(INITIAL_RETRY_CEILING);
+    Some(scheduled_delay(plan)?.max(floor))
 }
 
 pub(crate) fn retry_backoff(interval: Duration, consecutive_failures: u32) -> Duration {
@@ -848,20 +851,36 @@ mod tests {
     }
 
     #[test]
-    fn successful_refresh_waits_for_the_interval_even_if_snapshot_was_due() {
+    fn successful_refresh_waits_for_the_earliest_remaining_resource() {
         let plan = ProviderRefreshPlan {
             policy_providers: 1,
-            ruleset_providers: 0,
+            ruleset_providers: 1,
             include_providers: 0,
             geoip_provider: false,
-            next_refresh_after: Some(Duration::ZERO),
+            next_refresh_after: Some(Duration::from_secs(600)),
             interval: Some(Duration::from_secs(3_600)),
         };
-
-        assert_eq!(scheduled_delay(plan), Some(Duration::ZERO));
         let delay = scheduled_delay_after_success(plan).unwrap();
-        assert!(delay >= Duration::from_secs(3_600));
-        assert!(delay <= Duration::from_secs(3_660));
+        assert!(delay >= Duration::from_secs(600));
+        assert!(delay <= Duration::from_secs(660));
+
+        let still_due = ProviderRefreshPlan {
+            next_refresh_after: Some(Duration::ZERO),
+            ..plan
+        };
+        assert_eq!(scheduled_delay(still_due), Some(Duration::ZERO));
+        assert_eq!(
+            scheduled_delay_after_success(still_due),
+            Some(INITIAL_RETRY_CEILING)
+        );
+        let short = ProviderRefreshPlan {
+            interval: Some(Duration::from_secs(5)),
+            ..still_due
+        };
+        assert_eq!(
+            scheduled_delay_after_success(short),
+            Some(Duration::from_secs(5))
+        );
     }
 
     #[test]
