@@ -484,7 +484,7 @@ HTTP 与 SSH 节点的编辑字段元数据将 `test-timeout`、`test-udp`、`hy
 |------|------|----------------|
 | `DOMAIN`, `DOMAIN-SUFFIX`, `DOMAIN-KEYWORD`, `DOMAIN-WILDCARD` | ✅ 生效 | 域名匹配；wildcard 支持 `*`、`?` 与 `[...]` character class，且忽略大小写与 hostname 尾部 root dot |
 | `IP-CIDR`, `IP-CIDR6` | ✅ 生效 | 可按需先解析目标域名；支持 `no-resolve` |
-| `GEOIP`, `IP-ASN` | 🟡 部分生效 | 需要可用的 Country / ASN MMDB；缺库时不命中 |
+| `GEOIP`, `IP-ASN` | 🟡 部分生效 | 需要可用的 Country / ASN MMDB；支持大小写不敏感的 `UNKNOWN`（规则集内可省略 policy），仅在对应数据库已加载且查询为空时命中；缺库和未解析域名不算 UNKNOWN，沿用 DNS / `no-resolve` 行为 |
 | `USER-AGENT` | 🟡 部分生效 | 显式 HTTP 请求及 CONNECT header 可提供 UA；`*`/`?` glob 大小写敏感。SOCKS5/UDP 无此上下文 |
 | `URL-REGEX` | 🟡 部分生效 | 只有明文 absolute-form HTTP 提供完整 URL；`extended-matching` 可将 URL host 替换为已观察到的 TLS SNI 或 HTTP Host/`:authority`，无 URL 上下文时不伪造匹配 |
 | `PROCESS-NAME`, `PROCESS-PATH` | 🟡 部分生效 | Linux/macOS 本机 TUN/TPROXY 以及同机显式 HTTP/SOCKS/mixed/MTProto/端口转发 TCP/UDP 通过有界 lookup 填充（Linux `/proc`，macOS libproc）；`PROCESS-NAME` 按 value 形态执行大小写敏感的 basename glob、绝对路径 glob 或末尾 `/` 路径前缀，`PROCESS-PATH` 是大小写敏感的 Spike 扩展。远程/转发客户端、非 Linux/macOS、权限不足或歧义时不命中，unknown 原因可在 `/connections` 观察 |

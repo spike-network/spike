@@ -1,6 +1,7 @@
 //! `[Rule]` line schema: types, arity, and modifiers.
 //!
 //! Sources: https://manual.nssurge.com/rule.html and subpages.
+//! GEOIP/IP-ASN values also accept case-insensitive UNKNOWN for empty database results.
 
 use crate::profile::ast::{Entry, Profile, is_builtin_reject_policy};
 use crate::profile::diag::{Diagnostic, Severity};
@@ -1049,6 +1050,23 @@ pub fn collect_rules(profile: &Profile) -> Vec<(ParsedRule, usize, Option<PathBu
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn validates_unknown_database_rule_values() {
+        for kind in ["GEOIP", "IP-ASN"] {
+            for value in ["UNKNOWN", "unknown", "UnKnOwN"] {
+                let rule = validate_rule_line(
+                    &format!("{kind},{value},DIRECT,no-resolve"),
+                    &BTreeSet::from(["DIRECT".into()]),
+                )
+                .unwrap();
+                assert_eq!(rule.value.as_deref(), Some(value));
+                let ruleset = parse_rule_line(&format!("{kind},{value}")).unwrap();
+                assert_eq!(ruleset.value.as_deref(), Some(value));
+                assert!(ruleset.policy.is_none());
+            }
+        }
+    }
 
     #[test]
     fn script_references_include_nested_and_quoted_names() {

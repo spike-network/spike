@@ -480,6 +480,264 @@ fn router(conf: &str) -> Router {
     Router::from_profile(&profile, PathBuf::from("."))
 }
 
+async fn unknown_rule_database(country: bool, asn: bool) -> Arc<GeoDb> {
+    let fixtures = Path::new(env!("CARGO_MANIFEST_DIR")).join("testdata/fixtures");
+    let cache = std::env::temp_dir().join(format!(
+        "spike-unknown-rule-geodata-{:032x}",
+        rand::random::<u128>()
+    ));
+    let database = crate::runtime::geoip::load_editor_geoip(
+        &cache,
+        &crate::runtime::geoip::BundledGeodata {
+            country: country.then(|| fixtures.join("GeoLite2-Country-Test.mmdb")),
+            asn: asn.then(|| fixtures.join("GeoLite2-ASN-Test.mmdb")),
+        },
+    )
+    .await
+    .unwrap();
+    assert!(!cache.exists());
+    database
+}
+
+#[tokio::test]
+async fn unknown_database_rules_match_only_empty_results_from_loaded_databases() {
+    let database = unknown_rule_database(true, true).await;
+    for (kind, known_ip, known_value) in [
+        ("GEOIP", "2.125.160.216", "GB"),
+        ("IP-ASN", "1.0.0.1", "AS15169"),
+    ] {
+        for value in ["UNKNOWN", "unknown", "UnKnOwN"] {
+            let router = router(&format!(
+                "[Rule]\n{kind},{value},REJECT\n{kind},{known_value},DIRECT\nFINAL,REJECT-DROP\n"
+            ));
+            let unknown = router.match_detail(
+                &RequestMeta {
+                    host: "203.0.113.9".into(),
+                    port: 443,
+                    ..Default::default()
+                },
+                Some(&database),
+            );
+            assert_eq!(unknown.policy, "REJECT", "{kind},{value}");
+            assert_eq!(unknown.rule_type, kind);
+            assert_eq!(unknown.rule_value.as_deref(), Some(value));
+            assert_eq!(unknown.rule_index, Some(0));
+            let known = router.match_detail(
+                &RequestMeta {
+                    host: known_ip.into(),
+                    port: 443,
+                    ..Default::default()
+                },
+                Some(&database),
+            );
+            assert_eq!(known.policy, "DIRECT", "{kind},{value}");
+            assert_eq!(known.rule_index, Some(1));
+        }
+    }
+}
+
+#[tokio::test]
+async fn unknown_database_rules_do_not_match_missing_or_unrelated_databases() {
+    let country = unknown_rule_database(true, false).await;
+    let asn = unknown_rule_database(false, true).await;
+    let asn_fallback = GeoDb::open(
+        &Path::new(env!("CARGO_MANIFEST_DIR")).join("testdata/fixtures/GeoLite2-ASN-Test.mmdb"),
+    )
+    .unwrap();
+    let empty = GeoDb::empty();
+    let meta = RequestMeta {
+        host: "203.0.113.9".into(),
+        port: 443,
+        ..Default::default()
+    };
+    for (kind, unrelated) in [("GEOIP", &asn), ("IP-ASN", &country)] {
+        let router = router(&format!("[Rule]\n{kind},UNKNOWN,REJECT\nFINAL,DIRECT\n"));
+        for database in [None, Some(empty.as_ref()), Some(unrelated.as_ref())] {
+            assert_eq!(
+                router.match_detail(&meta, database).policy,
+                "DIRECT",
+                "{kind}"
+            );
+        }
+    }
+    assert_eq!(
+        router("[Rule]\nGEOIP,UNKNOWN,REJECT\nFINAL,DIRECT\n")
+            .match_detail(&meta, Some(&asn_fallback))
+            .policy,
+        "DIRECT"
+    );
+    for database in [&asn, &asn_fallback] {
+        assert_eq!(
+            router("[Rule]\nIP-ASN,UNKNOWN,REJECT\nFINAL,DIRECT\n")
+                .match_detail(&meta, Some(database))
+                .policy,
+            "REJECT"
+        );
+    }
+}
+
+#[tokio::test]
+async fn unknown_database_rules_respect_dns_resolution_and_rule_order() {
+    let database = unknown_rule_database(true, true).await;
+    let mut config = crate::runtime::dns::DnsConfig {
+        read_etc_hosts: false,
+        ..Default::default()
+    };
+    config.static_hosts.insert(
+        "target.example.test".into(),
+        vec!["203.0.113.9".parse().unwrap()],
+    );
+    let dns = DnsResolver::new(config);
+    for kind in ["GEOIP", "IP-ASN"] {
+        let meta = RequestMeta {
+            host: "target.example.test".into(),
+            port: 443,
+            ..Default::default()
+        };
+        let no_resolve = router(&format!(
+            "[Rule]\n{kind},UNKNOWN,REJECT,no-resolve\nFINAL,DIRECT\n"
+        ));
+        let detail = no_resolve
+            .match_meta_async(meta.clone(), Some(&dns), Some(&database))
+            .await;
+        assert_eq!(detail.policy, "DIRECT");
+        assert!(detail.resolved_addresses.is_unresolved());
+        let literal = RequestMeta {
+            host: "203.0.113.9".into(),
+            ..meta.clone()
+        };
+        assert_eq!(
+            no_resolve.match_detail(&literal, Some(&database)).policy,
+            "REJECT"
+        );
+        let failed = RequestMeta {
+            dns_failed: true,
+            ..meta.clone()
+        };
+        assert_eq!(
+            router(&format!(
+                "[Rule]\n{kind},UNKNOWN,REJECT\nFINAL,DIRECT,dns-failed\n"
+            ))
+            .match_detail(&failed, Some(&database))
+            .policy,
+            "DIRECT"
+        );
+        let detail = router(&format!(
+            "[Rule]\n{kind},UNKNOWN,REJECT-DROP,no-resolve\n{kind},UNKNOWN,REJECT\nFINAL,DIRECT\n"
+        ))
+        .match_meta_async(meta.clone(), Some(&dns), Some(&database))
+        .await;
+        assert_eq!(detail.policy, "REJECT");
+        assert_eq!(detail.rule_index, Some(1));
+        assert_eq!(detail.resolved_ip.as_deref(), Some("203.0.113.9"));
+        let detail = router(&format!(
+            "[Rule]\nDOMAIN,target.example.test,DIRECT\n{kind},UNKNOWN,REJECT\nFINAL,REJECT-DROP\n"
+        ))
+        .match_meta_async(meta, Some(&dns), Some(&database))
+        .await;
+        assert_eq!(detail.policy, "DIRECT");
+        assert!(detail.resolved_addresses.is_unresolved());
+    }
+}
+
+#[tokio::test]
+async fn unknown_database_rules_work_in_rulesets_and_logical_conditions() {
+    let database = unknown_rule_database(true, true).await;
+    for kind in ["GEOIP", "IP-ASN"] {
+        for condition in [
+            format!("{kind},UNKNOWN"),
+            format!("AND,(({kind},UNKNOWN),(DEST-PORT,443))"),
+            format!("OR,((DOMAIN,other.example.test),({kind},UNKNOWN))"),
+            format!("NOT,((NOT,(({kind},UNKNOWN))))"),
+        ] {
+            let conf = format!(
+                "[Ruleset Unknown]\n{condition}\n[Rule]\nRULE-SET,Unknown,REJECT,no-resolve\nFINAL,DIRECT\n"
+            );
+            let router = router(&conf);
+            let literal = RequestMeta {
+                host: "203.0.113.9".into(),
+                port: 443,
+                ..Default::default()
+            };
+            assert_eq!(
+                router.match_detail(&literal, Some(&database)).policy,
+                "REJECT",
+                "{condition}"
+            );
+            let unresolved = RequestMeta {
+                host: "target.example.test".into(),
+                ..literal.clone()
+            };
+            assert_eq!(
+                router.match_detail(&unresolved, Some(&database)).policy,
+                "DIRECT",
+                "{condition}"
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn unknown_database_rules_filter_resolved_addresses_in_logical_conditions() {
+    let database = unknown_rule_database(true, true).await;
+    for (kind, known_ip) in [("GEOIP", "2.125.160.216"), ("IP-ASN", "1.0.0.1")] {
+        let mut config = crate::runtime::dns::DnsConfig {
+            read_etc_hosts: false,
+            ..Default::default()
+        };
+        config.static_hosts.insert(
+            "target.example.test".into(),
+            vec![
+                "203.0.113.9".parse().unwrap(),
+                known_ip.parse().unwrap(),
+                "192.0.2.9".parse().unwrap(),
+            ],
+        );
+        let dns = DnsResolver::new(config);
+        for condition in [
+            format!("{kind},UNKNOWN"),
+            format!("AND,(({kind},UNKNOWN),(DEST-PORT,443))"),
+            format!("OR,((DOMAIN,other.example.test),({kind},UNKNOWN))"),
+        ] {
+            let detail = router(&format!("[Rule]\n{condition},DIRECT\nFINAL,REJECT\n"))
+                .match_meta_async(
+                    RequestMeta {
+                        host: "target.example.test".into(),
+                        port: 443,
+                        ..Default::default()
+                    },
+                    Some(&dns),
+                    Some(&database),
+                )
+                .await;
+            assert_eq!(detail.policy, "DIRECT", "{condition}");
+            assert_eq!(detail.rule_index, Some(0));
+            assert_eq!(
+                detail.resolved_addresses.addresses(),
+                Some(["203.0.113.9".parse().unwrap(), "192.0.2.9".parse().unwrap()].as_slice()),
+                "{condition}"
+            );
+        }
+    }
+}
+
+#[test]
+fn unknown_database_rules_validate_policy_references() {
+    for kind in ["GEOIP", "IP-ASN"] {
+        let profile = parse_str(
+            &format!("[Rule]\n{kind},UNKNOWN,Missing\nFINAL,DIRECT\n"),
+            &ParseOptions::default(),
+        )
+        .unwrap();
+        let table = crate::runtime::policy::PolicyTable::from_profile(&profile).unwrap();
+        assert!(
+            Router::from_profile(&profile, PathBuf::from("."))
+                .validate_policy_references(&table)
+                .is_err()
+        );
+    }
+}
+
 #[test]
 fn outbound_mode_bypasses_pre_matching_and_normal_rules() {
     let router =

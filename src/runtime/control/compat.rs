@@ -1315,7 +1315,7 @@ fn rule_classification(name: &str) -> Classification {
         ),
         "GEOIP" | "IP-ASN" => classified(
             CapabilityStatus::Partial,
-            "matcher is active but requires a compatible MaxMind database",
+            "matcher supports UNKNOWN for empty results from a loaded compatible MaxMind database; unresolved domains still follow DNS and no-resolve semantics",
         ),
         "USER-AGENT" | "URL-REGEX" => classified(
             CapabilityStatus::Partial,

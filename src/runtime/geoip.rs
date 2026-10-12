@@ -108,6 +108,21 @@ impl GeoDb {
         self.reader.is_some()
     }
 
+    pub(crate) fn country_loaded(&self) -> bool {
+        self.reader.as_ref().is_some_and(|reader| {
+            let kind = &reader.metadata().database_type;
+            kind.ends_with("-Country") || kind.ends_with("-City") || kind == "GeoIP2-Enterprise"
+        })
+    }
+
+    pub(crate) fn asn_loaded(&self) -> bool {
+        self.asn_reader.is_some()
+            || self.reader.as_ref().is_some_and(|reader| {
+                let kind = &reader.metadata().database_type;
+                kind.ends_with("-ASN") || kind.ends_with("-ISP")
+            })
+    }
+
     pub fn database_info(&self) -> Option<(String, u64)> {
         let metadata = self.reader.as_ref()?.metadata();
         Some((metadata.database_type.clone(), metadata.build_epoch))

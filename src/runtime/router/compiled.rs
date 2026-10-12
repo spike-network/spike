@@ -346,8 +346,16 @@ pub(super) enum MatchRule {
         policy: String,
         no_resolve: bool,
     },
+    GeoIpUnknown {
+        policy: String,
+        no_resolve: bool,
+    },
     IpAsn {
         asn: u32,
+        policy: String,
+        no_resolve: bool,
+    },
+    IpAsnUnknown {
         policy: String,
         no_resolve: bool,
     },
@@ -467,8 +475,14 @@ pub(super) enum MatchCond {
         code: String,
         no_resolve: bool,
     },
+    GeoIpUnknown {
+        no_resolve: bool,
+    },
     IpAsn {
         asn: u32,
+        no_resolve: bool,
+    },
+    IpAsnUnknown {
         no_resolve: bool,
     },
     UserAgent {
@@ -731,11 +745,17 @@ fn compile_rule_with_modifiers(rule: &ParsedRule, inherited: InheritedModifiers)
                 MatchRule::Skip
             }
         }
+        "GEOIP" if value.trim().eq_ignore_ascii_case("UNKNOWN") => {
+            MatchRule::GeoIpUnknown { policy, no_resolve }
+        }
         "GEOIP" => MatchRule::GeoIp {
             code: value.trim().to_ascii_uppercase(),
             policy,
             no_resolve,
         },
+        "IP-ASN" if value.trim().eq_ignore_ascii_case("UNKNOWN") => {
+            MatchRule::IpAsnUnknown { policy, no_resolve }
+        }
         "IP-ASN" => {
             let asn = value
                 .trim_start_matches("AS")
@@ -989,9 +1009,11 @@ fn compile_cond_from_text(text: &str, inherited: InheritedModifiers) -> MatchCon
         MatchRule::GeoIp {
             code, no_resolve, ..
         } => MatchCond::GeoIp { code, no_resolve },
+        MatchRule::GeoIpUnknown { no_resolve, .. } => MatchCond::GeoIpUnknown { no_resolve },
         MatchRule::IpAsn {
             asn, no_resolve, ..
         } => MatchCond::IpAsn { asn, no_resolve },
+        MatchRule::IpAsnUnknown { no_resolve, .. } => MatchCond::IpAsnUnknown { no_resolve },
         MatchRule::UserAgent { pattern, .. } => MatchCond::UserAgent { pattern },
         MatchRule::UrlRegex { re, extended, .. } => MatchCond::UrlRegex { re, extended },
         MatchRule::ProcessName { pattern, .. } => MatchCond::ProcessName { pattern },
@@ -1042,7 +1064,11 @@ fn is_indexed_rule(rule: &MatchRule) -> bool {
 
 pub(super) fn rule_depends_on_destination_ip(rule: &MatchRule) -> bool {
     match rule {
-        MatchRule::IpCidr { .. } | MatchRule::GeoIp { .. } | MatchRule::IpAsn { .. } => true,
+        MatchRule::IpCidr { .. }
+        | MatchRule::GeoIp { .. }
+        | MatchRule::GeoIpUnknown { .. }
+        | MatchRule::IpAsn { .. }
+        | MatchRule::IpAsnUnknown { .. } => true,
         MatchRule::And { children, .. } | MatchRule::Or { children, .. } => {
             children.iter().any(cond_depends_on_destination_ip)
         }
@@ -1053,7 +1079,11 @@ pub(super) fn rule_depends_on_destination_ip(rule: &MatchRule) -> bool {
 
 fn cond_depends_on_destination_ip(cond: &MatchCond) -> bool {
     match cond {
-        MatchCond::IpCidr { .. } | MatchCond::GeoIp { .. } | MatchCond::IpAsn { .. } => true,
+        MatchCond::IpCidr { .. }
+        | MatchCond::GeoIp { .. }
+        | MatchCond::GeoIpUnknown { .. }
+        | MatchCond::IpAsn { .. }
+        | MatchCond::IpAsnUnknown { .. } => true,
         MatchCond::And { children } | MatchCond::Or { children } => {
             children.iter().any(cond_depends_on_destination_ip)
         }
@@ -1121,7 +1151,9 @@ pub(super) fn rule_policy(rule: &MatchRule) -> Option<&str> {
         | MatchRule::DomainWildcard { policy, .. }
         | MatchRule::IpCidr { policy, .. }
         | MatchRule::GeoIp { policy, .. }
+        | MatchRule::GeoIpUnknown { policy, .. }
         | MatchRule::IpAsn { policy, .. }
+        | MatchRule::IpAsnUnknown { policy, .. }
         | MatchRule::UserAgent { policy, .. }
         | MatchRule::UrlRegex { policy, .. }
         | MatchRule::ProcessName { policy, .. }
@@ -1154,8 +1186,8 @@ pub(super) fn rule_type_name(r: &MatchRule) -> &'static str {
         MatchRule::DomainKeyword { .. } => "DOMAIN-KEYWORD",
         MatchRule::DomainWildcard { .. } => "DOMAIN-WILDCARD",
         MatchRule::IpCidr { .. } => "IP-CIDR",
-        MatchRule::GeoIp { .. } => "GEOIP",
-        MatchRule::IpAsn { .. } => "IP-ASN",
+        MatchRule::GeoIp { .. } | MatchRule::GeoIpUnknown { .. } => "GEOIP",
+        MatchRule::IpAsn { .. } | MatchRule::IpAsnUnknown { .. } => "IP-ASN",
         MatchRule::UserAgent { .. } => "USER-AGENT",
         MatchRule::UrlRegex { .. } => "URL-REGEX",
         MatchRule::ProcessName { .. } => "PROCESS-NAME",
