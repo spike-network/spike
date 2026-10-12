@@ -1554,6 +1554,15 @@ impl ControlPlane {
                 Err(error) => Ok(control_error_value(format!("{error:#}"))),
             },
             ("GET", "/dns") => Ok(self.surge_dns_cache().await),
+            ("GET", "/geoip") => {
+                let Some(ip) = http_api_param(&body, &query, "ip") else {
+                    return Ok(control_error_value("ip is required"));
+                };
+                match self.surge_geoip_lookup(&ip) {
+                    Ok(value) => Ok(value),
+                    Err(error) => Ok(control_error_value(error.to_string())),
+                }
+            }
             ("POST", "/test/dns_delay") => Ok(self.surge_dns_delay().await),
             ("GET", "/modules") => Ok(self.surge_modules()),
             ("POST", "/modules") => self.surge_modules_update(&body).await,
@@ -3966,21 +3975,12 @@ impl ControlPlane {
 
     pub fn geoip_lookup(&self, ip: std::net::IpAddr) -> crate::runtime::ControlGeoIpLookup {
         let snap = self.state.load();
-        let database = snap.geoip.database_info();
-        let asn_database = snap.geoip.asn_database_info();
-        crate::runtime::ControlGeoIpLookup {
-            schema_version: crate::runtime::CONTROL_GEOIP_SCHEMA_VERSION,
-            ok: true,
-            ip,
-            database_loaded: database.is_some() || asn_database.is_some(),
-            database_type: database.as_ref().map(|(name, _)| name.clone()),
-            database_build_unix: database.map(|(_, build)| build),
-            asn_database_type: asn_database.as_ref().map(|(name, _)| name.clone()),
-            asn_database_build_unix: asn_database.map(|(_, build)| build),
-            country_code: snap.geoip.country_code(ip),
-            asn: snap.geoip.asn(ip),
-            organization: snap.geoip.aso(ip),
-        }
+        super::context::geoip_lookup(&snap.geoip, ip)
+    }
+
+    pub(crate) fn surge_geoip_lookup(&self, ip: &str) -> Result<Value> {
+        let snap = self.state.load();
+        super::context::surge_geoip_lookup(&snap.geoip, ip)
     }
 
     pub async fn virtual_ip_lookup(

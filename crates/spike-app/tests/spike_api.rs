@@ -1108,6 +1108,32 @@ fn http_api_separates_spike_native_and_surge_compat_routes() {
         .unwrap();
     assert_eq!(unauthenticated.status(), reqwest::StatusCode::UNAUTHORIZED);
 
+    for path in ["/v1/geoip?ip=203.0.113.7", "/geoip?ip=2001%3Adb8%3A%3A7"] {
+        let unauthorized = client
+            .get(format!("{}{path}", runtime.base_url))
+            .send()
+            .unwrap();
+        assert_eq!(unauthorized.status(), reqwest::StatusCode::UNAUTHORIZED);
+        let lookup = response_json(
+            client
+                .get(format!("{}{path}", runtime.base_url))
+                .header("X-Key", CONTROL_PASSWORD)
+                .send()
+                .unwrap(),
+        );
+        assert_eq!(lookup.as_object().unwrap().len(), 6);
+        for field in [
+            "address",
+            "country",
+            "asn",
+            "organization",
+            "geoip-db-date",
+            "asn-db-date",
+        ] {
+            assert!(lookup.get(field).is_some(), "{field}");
+        }
+    }
+
     let outbound = response_json(
         client
             .get(format!("{}/outbound", runtime.base_url))

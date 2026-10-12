@@ -436,6 +436,7 @@ fn surge_compat_routes() -> AxumRouter<ControlApiState> {
             .route(&format!("{prefix}/profiles/reload"), post(control_reload))
             .route(&format!("{prefix}/dns/flush"), post(control_dns_flush))
             .route(&format!("{prefix}/dns"), get(control_dns_cache))
+            .route(&format!("{prefix}/geoip"), get(surge_geoip_lookup))
             .route(&format!("{prefix}/test/dns_delay"), post(control_dns_delay))
             .route(
                 &format!("{prefix}/modules"),
@@ -2068,6 +2069,20 @@ async fn control_geoip_lookup(State(state): State<ControlApiState>, body: Bytes)
         Err(_) => return control_error(StatusCode::BAD_REQUEST, "invalid GeoIP lookup JSON"),
     };
     control_json(StatusCode::OK, state.plane.geoip_lookup(request.ip))
+}
+
+async fn surge_geoip_lookup(
+    State(state): State<ControlApiState>,
+    RawQuery(query): RawQuery,
+) -> Response {
+    let query = parse_http_api_query(query.as_deref());
+    let Some(ip) = query.get("ip") else {
+        return control_error(StatusCode::BAD_REQUEST, "ip is required");
+    };
+    match state.plane.surge_geoip_lookup(ip) {
+        Ok(value) => control_json(StatusCode::OK, value),
+        Err(error) => control_error(StatusCode::BAD_REQUEST, error.to_string()),
+    }
 }
 
 async fn control_geodata_update(State(state): State<ControlApiState>, body: Bytes) -> Response {

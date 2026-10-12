@@ -1176,7 +1176,7 @@ fn general_key_classification(name: &str) -> Classification {
         ),
         "http-api" | "external-controller-access" | "http-api-web-dashboard" => classified(
             CapabilityStatus::Active,
-            "configures the opt-in control API at process start",
+            "configures the opt-in control API at process start, including native and compatible active-database GeoIP lookups",
         ),
         "proxy-restricted-to-lan" => classified(
             CapabilityStatus::Active,

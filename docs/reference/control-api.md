@@ -39,6 +39,19 @@ without the versioned store do not create lock files or opt into reclamation.
 
 ## Geodata status
 
+`GET /v1/geoip?ip=203.0.113.7` and the unversioned `/geoip` alias query the same
+active country and ASN readers as `spike geoip` and routing rules. The response
+contains `address`, `country`, `asn`, `organization`, `geoip-db-date`, and
+`asn-db-date`. Missing lookup results and unavailable database dates are JSON
+`null`; database dates are build timestamps, not download times. Both IPv4 and
+IPv6 are accepted. Missing or invalid `ip` returns HTTP `400`. Existing header
+authentication applies; this endpoint does not accept query-string credentials.
+
+Runtime `$httpAPI` scripts use the same query, accepting `ip` in the URL or the
+parameters object. Script errors return the usual `{ "ok": false, "error": ... }`
+value. Editor scripts query their private database context and never fall back
+to the active runtime. The native `POST /spike/geoip/lookup` schema is unchanged.
+
 Embedded hosts may supply optional `bundled_geodata` with absolute `country`
 and/or `asn` MMDB paths in their FFI startup JSON (`RunOptions.bundled_geodata`
 for Rust hosts). These are read-only fallback resources: explicit environment

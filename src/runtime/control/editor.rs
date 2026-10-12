@@ -22,6 +22,7 @@ pub(crate) struct EditorControlContext<'a> {
     pub router: &'a Router,
     pub engine: &'a Arc<PolicyEngine>,
     pub dns: &'a Arc<DnsResolver>,
+    pub geoip: &'a crate::runtime::geoip::GeoDb,
     pub scripts: &'a ScriptRuntime,
     pub events: &'a RuntimeEventLog,
     pub outbound_lock: &'a Mutex<()>,
@@ -110,6 +111,15 @@ impl EditorControlContext<'_> {
                 list_context_groups(self.engine).await,
             )),
             ("GET", "/dns") => Ok(dns_cache_value(self.dns).await),
+            ("GET", "/geoip") => {
+                let Some(ip) = http_api_param(&body, &query, "ip") else {
+                    return Ok(control_error_value("ip is required"));
+                };
+                match super::context::surge_geoip_lookup(self.geoip, &ip) {
+                    Ok(value) => Ok(value),
+                    Err(error) => Ok(control_error_value(error.to_string())),
+                }
+            }
             ("POST", "/dns/flush") => match self.dns.flush().await {
                 Ok(result) => {
                     let flushed = serde_json::json!({

@@ -6,6 +6,45 @@ use futures_util::stream::{self, StreamExt};
 use serde_json::Value;
 use std::sync::Arc;
 
+pub(super) fn geoip_lookup(
+    database: &crate::runtime::geoip::GeoDb,
+    ip: std::net::IpAddr,
+) -> crate::runtime::ControlGeoIpLookup {
+    let country = database.database_info();
+    let asn = database.asn_database_info();
+    crate::runtime::ControlGeoIpLookup {
+        schema_version: crate::runtime::CONTROL_GEOIP_SCHEMA_VERSION,
+        ok: true,
+        ip,
+        database_loaded: country.is_some() || asn.is_some(),
+        database_type: country.as_ref().map(|(name, _)| name.clone()),
+        database_build_unix: country.map(|(_, build)| build),
+        asn_database_type: asn.as_ref().map(|(name, _)| name.clone()),
+        asn_database_build_unix: asn.map(|(_, build)| build),
+        country_code: database.country_code(ip),
+        asn: database.asn(ip),
+        organization: database.aso(ip),
+    }
+}
+
+pub(super) fn surge_geoip_lookup(
+    database: &crate::runtime::geoip::GeoDb,
+    ip: &str,
+) -> Result<Value> {
+    let ip = ip
+        .parse()
+        .map_err(|_| anyhow::anyhow!("invalid IP address"))?;
+    let lookup = geoip_lookup(database, ip);
+    Ok(serde_json::json!({
+        "address": lookup.ip,
+        "country": lookup.country_code,
+        "asn": lookup.asn,
+        "organization": lookup.organization,
+        "geoip-db-date": lookup.database_build_unix,
+        "asn-db-date": lookup.asn_database_build_unix,
+    }))
+}
+
 pub(super) async fn test_context_policies(
     engine: &Arc<PolicyEngine>,
     dns: &Arc<DnsResolver>,

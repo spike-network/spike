@@ -635,6 +635,10 @@ fn run_session(
                                 .dns
                                 .as_ref()
                                 .context("Editor script DNS is unavailable")?,
+                            geoip: deps
+                                .geoip
+                                .as_deref()
+                                .context("Editor script GeoIP is unavailable")?,
                             scripts: &runtime,
                             events: deps
                                 .events
@@ -1809,6 +1813,34 @@ mod permit_tests {
                 )
                 .await?
         }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn editor_script_http_api_geoip_uses_only_private_databases() {
+        let harness = EditorHarness::new().await;
+        let database = GeoDb::open(
+            &std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+                .join("testdata/fixtures/GeoLite2-Country-Test.mmdb"),
+        )
+        .unwrap();
+        assert_eq!(
+            database
+                .country_code("2.125.160.216".parse().unwrap())
+                .as_deref(),
+            Some("GB")
+        );
+        harness.source_scripts.deps.lock().unwrap().geoip = Some(Arc::clone(&database));
+        let code = "$httpAPI('GET','/v1/geoip?ip=2.125.160.216',{},function(v){$done({lookup:v,utils:$utils.geoip('2.125.160.216')});});";
+        let empty = harness.evaluate(code.into()).await.unwrap().value;
+        assert!(empty["lookup"]["country"].is_null());
+        assert!(empty["lookup"]["geoip-db-date"].is_null());
+        assert!(empty["utils"].is_null());
+        harness.scripts.deps.lock().unwrap().geoip = Some(database);
+        let loaded = harness.evaluate(code.into()).await.unwrap().value;
+        assert_eq!(loaded["lookup"]["country"], "GB");
+        assert!(loaded["lookup"]["geoip-db-date"].as_u64().is_some());
+        assert_eq!(loaded["utils"], "GB");
     }
 
     #[cfg(unix)]
