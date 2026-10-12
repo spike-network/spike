@@ -1617,6 +1617,49 @@ pub unsafe extern "C" fn spike_runtime_destroy(runtime: *mut SpikeRuntime) {
     runtime.join();
 }
 
+/// Host callback that finds a client socket's owner; see
+/// `spike_set_socket_owner_lookup`.
+pub type SpikeSocketOwnerLookup = unsafe extern "C" fn(u8, *const u8, u32, u16) -> i32;
+
+#[unsafe(no_mangle)]
+/// Install or clear (`None`) the lookup macOS process matching uses for
+/// sockets held by processes the runtime may not inspect.
+/// # Safety
+///
+/// `lookup` must stay callable from any thread until it is replaced or cleared.
+pub unsafe extern "C" fn spike_set_socket_owner_lookup(lookup: Option<SpikeSocketOwnerLookup>) {
+    spike_core::runtime::set_socket_owner_lookup(lookup.map(|lookup| {
+        Box::new(move |udp, source| socket_owner(lookup, udp, source))
+            as spike_core::runtime::SocketOwnerLookup
+    }));
+}
+
+fn socket_owner(
+    lookup: SpikeSocketOwnerLookup,
+    udp: bool,
+    source: std::net::SocketAddr,
+) -> Result<Option<u32>, ()> {
+    let address = match source.ip().to_canonical() {
+        std::net::IpAddr::V4(address) => address.octets().to_vec(),
+        std::net::IpAddr::V6(address) => address.octets().to_vec(),
+    };
+    // SAFETY: the installer guarantees `lookup` is callable; the address
+    // outlives the call.
+    let pid = unsafe {
+        lookup(
+            u8::from(udp),
+            address.as_ptr(),
+            address.len() as u32,
+            source.port(),
+        )
+    };
+    match pid {
+        ..0 => Err(()),
+        0 => Ok(None),
+        pid => Ok(Some(pid.unsigned_abs())),
+    }
+}
+
 #[unsafe(no_mangle)]
 /// # Safety
 ///
@@ -1638,6 +1681,31 @@ mod tests {
     mod editor_save_acceptance;
     use super::*;
     use std::io::{Read, Write};
+
+    unsafe extern "C" fn scripted_socket_owner(
+        udp: u8,
+        address: *const u8,
+        length: u32,
+        port: u16,
+    ) -> i32 {
+        let address = unsafe { std::slice::from_raw_parts(address, length as usize) };
+        match (udp, address, port) {
+            (0, [198, 18, 0, 1], 63099) => 581,
+            (1, [198, 18, 0, 1], 63099) => 0,
+            _ => -1,
+        }
+    }
+
+    #[test]
+    fn socket_owner_lookup_passes_canonical_source_addresses() {
+        let lookup = scripted_socket_owner;
+        let mapped = "[::ffff:198.18.0.1]:63099".parse().unwrap();
+        assert_eq!(socket_owner(lookup, false, mapped), Ok(Some(581)));
+        let source = "198.18.0.1:63099".parse().unwrap();
+        assert_eq!(socket_owner(lookup, true, source), Ok(None));
+        let other = "198.18.0.1:63100".parse().unwrap();
+        assert_eq!(socket_owner(lookup, false, other), Err(()));
+    }
     use std::net::{Ipv4Addr, TcpListener, TcpStream};
     use std::sync::atomic::{AtomicU64, Ordering};
     use std::time::{Instant, SystemTime, UNIX_EPOCH};

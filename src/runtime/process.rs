@@ -81,6 +81,22 @@ impl FlowPorts {
     }
 }
 
+/// Finds the process owning a client socket through a host helper that sees
+/// every process: the flow is UDP when the flag is set, and the address is its
+/// source. `Ok(None)` when no socket matches, `Err(())` when it cannot answer.
+pub type SocketOwnerLookup = Box<dyn Fn(bool, SocketAddr) -> Result<Option<u32>, ()> + Send + Sync>;
+
+static SOCKET_OWNER_LOOKUP: std::sync::RwLock<Option<SocketOwnerLookup>> =
+    std::sync::RwLock::new(None);
+
+/// Installs or clears the lookup macOS uses for sockets held by processes this
+/// runtime may not inspect, such as root daemons.
+pub fn set_socket_owner_lookup(lookup: Option<SocketOwnerLookup>) {
+    *SOCKET_OWNER_LOOKUP
+        .write()
+        .unwrap_or_else(std::sync::PoisonError::into_inner) = lookup;
+}
+
 #[derive(Debug, Clone, Default)]
 pub(crate) struct ProcessMetadata {
     pub pid: Option<u32>,
@@ -974,6 +990,14 @@ fn scan_libproc(flows: &[LookupFlow]) -> Vec<ProcessMetadata> {
             Err(_) => {}
         }
     }
+    if permission_denied {
+        let lookup = SOCKET_OWNER_LOOKUP
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(lookup) = lookup.as_ref() {
+            permission_denied = !add_socket_owners(flows, &mut matches, lookup);
+        }
+    }
     let mut processes = std::collections::HashMap::new();
     matches
         .into_iter()
@@ -1034,6 +1058,27 @@ fn prioritize_pid(pids: &mut Vec<i32>, preferred: i32) {
     pids.insert(0, pid);
 }
 
+/// Ask `lookup` for the owners of flows local sockets left unmatched; false
+/// when it could not answer, so those flows may belong to hidden processes.
+#[cfg(any(target_os = "macos", test))]
+fn add_socket_owners(
+    flows: &[LookupFlow],
+    matches: &mut [Vec<(u32, u8)>],
+    lookup: &dyn Fn(bool, SocketAddr) -> Result<Option<u32>, ()>,
+) -> bool {
+    for (flow, found) in flows.iter().zip(matches.iter_mut()) {
+        if !found.is_empty() {
+            continue;
+        }
+        match lookup(flow.protocol == TransportProtocol::Udp, flow.source) {
+            Ok(Some(pid)) => found.push((pid, 4)),
+            Ok(None) => {}
+            Err(()) => return false,
+        }
+    }
+    true
+}
+
 /// Record the score of each socket `pid` holds against the flows on its port.
 #[cfg(target_os = "macos")]
 fn process_socket_scores(
@@ -1042,13 +1087,17 @@ fn process_socket_scores(
     ports: &FlowPorts,
     matches: &mut [Vec<(u32, u8)>],
 ) -> Result<(), i32> {
+    unsafe { *libc::__error() = 0 };
     let needed =
         unsafe { libc::proc_pidinfo(pid, libc::PROC_PIDLISTFDS, 0, std::ptr::null_mut(), 0) };
-    if needed < 0 {
-        return Err(std::io::Error::last_os_error().raw_os_error().unwrap_or(0));
-    }
-    if needed == 0 {
-        return Ok(());
+    if needed <= 0 {
+        // Another user's process answers 0 with EPERM rather than -1.
+        let error = std::io::Error::last_os_error().raw_os_error().unwrap_or(0);
+        return if needed < 0 || error != 0 {
+            Err(error)
+        } else {
+            Ok(())
+        };
     }
     let mut fds = vec![0_u8; needed as usize];
     let written = unsafe {
@@ -1564,6 +1613,53 @@ mod tests {
         assert!(parse_socket_fdinfo(&buf).is_none());
         buf[SOI_PROTOCOL..SOI_PROTOCOL + 4].copy_from_slice(&libc::IPPROTO_UDP.to_ne_bytes());
         assert_eq!(parse_socket_fdinfo(&buf).unwrap().0, TransportProtocol::Udp);
+    }
+
+    #[test]
+    fn socket_owner_lookup_only_fills_unmatched_flows() {
+        let flow = |protocol, source: &str| LookupFlow {
+            protocol,
+            source: source.parse().unwrap(),
+            destination: "198.18.1.4:5223".parse().unwrap(),
+        };
+        let flows = [
+            flow(TransportProtocol::Tcp, "198.18.0.1:63099"),
+            flow(TransportProtocol::Tcp, "198.18.0.1:63100"),
+            flow(TransportProtocol::Udp, "198.18.0.1:63101"),
+        ];
+        let mut matches = vec![Vec::new(), vec![(7, 4)], Vec::new()];
+        let asked = std::sync::Mutex::new(Vec::new());
+        let lookup = |udp: bool, source: SocketAddr| {
+            asked.lock().unwrap().push((udp, source.port()));
+            Ok((!udp).then_some(581))
+        };
+        assert!(add_socket_owners(&flows, &mut matches, &lookup));
+        assert_eq!(matches, vec![vec![(581, 4)], vec![(7, 4)], Vec::new()]);
+        assert_eq!(*asked.lock().unwrap(), vec![(false, 63099), (true, 63101)]);
+
+        let mut matches = vec![Vec::new(); 3];
+        assert!(!add_socket_owners(&flows, &mut matches, &|_, _| Err(())));
+        assert!(matches.iter().all(Vec::is_empty));
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn other_users_processes_report_permission_denied() {
+        if unsafe { libc::geteuid() } == 0 {
+            return;
+        }
+        let flows = [LookupFlow {
+            protocol: TransportProtocol::Tcp,
+            source: "127.0.0.1:9".parse().unwrap(),
+            destination: "127.0.0.1:9".parse().unwrap(),
+        }];
+        let ports = FlowPorts::new(&flows);
+        let mut matches = vec![Vec::new()];
+        // launchd runs as root.
+        assert_eq!(
+            process_socket_scores(1, &flows, &ports, &mut matches),
+            Err(libc::EPERM)
+        );
     }
 
     fn store_net_port(buf: &mut [u8], offset: usize, port: u16) {

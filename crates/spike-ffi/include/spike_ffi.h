@@ -587,6 +587,18 @@ char *spike_runtime_next_event(SpikeRuntime *runtime, uint64_t timeout_ms);
 void spike_runtime_shutdown(SpikeRuntime *runtime);
 void spike_runtime_force_shutdown(SpikeRuntime *runtime);
 void spike_runtime_destroy(SpikeRuntime *runtime);
+/*
+ * Installs (or clears, with NULL) the lookup macOS process matching uses for
+ * client sockets Core may not inspect, such as those of root daemons. Core
+ * calls it from worker threads with the transport (non-zero for UDP) and the
+ * flow's source address: 4 or 16 bytes in network order and a host-order
+ * port. Return the owning pid, 0 when no socket matches, or a negative value
+ * when it cannot answer. Answer promptly: routing waits at most 100 ms.
+ */
+typedef int32_t (*SpikeSocketOwnerLookup)(uint8_t udp, const uint8_t *address,
+                                          uint32_t address_length, uint16_t port);
+void spike_set_socket_owner_lookup(SpikeSocketOwnerLookup lookup);
+
 void spike_string_free(char *value);
 
 #ifdef __cplusplus

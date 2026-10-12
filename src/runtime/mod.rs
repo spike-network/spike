@@ -43,6 +43,7 @@ pub use editor_network::EditorNetworkRevision;
 mod outbound;
 mod policy;
 mod process;
+pub use process::{SocketOwnerLookup, set_socket_owner_lookup};
 pub mod profile_file_management;
 pub mod profile_import;
 #[doc(hidden)]
