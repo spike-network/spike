@@ -634,6 +634,14 @@ pub enum ControlProviderFreshness {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ControlProviderReference {
+    #[serde(rename = "type")]
+    pub type_name: String,
+    /// Enabled module instance; null means the main profile.
+    pub from_module: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ControlProvider {
     pub id: String,
     #[serde(rename = "type")]
@@ -643,6 +651,9 @@ pub struct ControlProvider {
     /// Reference types for a rule resource: RULE-SET and/or DOMAIN-SET.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub ruleset_types: Vec<String>,
+    /// Paired logical references; currently available for rule resources.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub references: Vec<ControlProviderReference>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub group: Option<String>,
     /// `ready` | `missing` | `refreshing`
@@ -2021,6 +2032,45 @@ pub struct ControlLogs {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn provider_reference_metadata_is_optional_and_preserves_pairs() {
+        let mut provider: ControlProvider = serde_json::from_value(serde_json::json!({
+            "id": "ruleset-example", "type": "ruleset",
+            "source": "https://sets.example.test/shared.list", "source_kind": "remote",
+            "status": "ready", "update_interval_seconds": 3600
+        }))
+        .unwrap();
+        assert!(provider.references.is_empty());
+        assert!(
+            serde_json::to_value(&provider)
+                .unwrap()
+                .get("references")
+                .is_none()
+        );
+        provider.references = vec![
+            ControlProviderReference {
+                type_name: "ruleset".into(),
+                from_module: None,
+            },
+            ControlProviderReference {
+                type_name: "domainset".into(),
+                from_module: Some("Alpha".into()),
+            },
+        ];
+        let encoded = serde_json::to_value(&provider).unwrap();
+        assert_eq!(
+            encoded["references"],
+            serde_json::json!([
+                {"type": "ruleset", "from_module": null},
+                {"type": "domainset", "from_module": "Alpha"}
+            ])
+        );
+        assert_eq!(
+            serde_json::from_value::<ControlProvider>(encoded).unwrap(),
+            provider
+        );
+    }
 
     #[test]
     fn connection_rule_value_is_optional_and_round_trips() {

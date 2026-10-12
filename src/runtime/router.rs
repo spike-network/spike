@@ -17,7 +17,7 @@ use anyhow::Result;
 pub(crate) struct LoadedRulesetSources {
     pub(crate) texts: HashMap<String, String>,
     pub(crate) resources: Vec<crate::profile::RemoteRuleset>,
-    pub(crate) source_types: crate::profile::RulesetSourceTypes,
+    pub(crate) source_references: crate::profile::RulesetSourceReferences,
     pub(crate) local_texts: HashMap<PathBuf, Arc<str>>,
 }
 

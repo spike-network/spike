@@ -36,6 +36,16 @@ pub struct RemoteRuleset {
 /// Local paths are canonical; inline and built-in sets are not resources.
 pub type RulesetSourceTypes = BTreeMap<String, BTreeSet<String>>;
 
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub struct RulesetSourceReference {
+    pub rtype: String,
+    /// Enabled module instance, or the main profile when absent.
+    pub module: Option<String>,
+}
+
+/// Format and ownership are paired because one source can have several references.
+pub type RulesetSourceReferences = BTreeMap<String, BTreeSet<RulesetSourceReference>>;
+
 // Surge's published built-in ruleset snapshots. Keep these entries policy-free:
 // expansion attaches the policy and modifiers from the referencing RULE-SET.
 // Source: https://manual.nssurge.com/rule/ruleset.html
@@ -167,6 +177,7 @@ pub struct ExpandReport {
     /// Unique remote dependencies, including nested references and their refresh policy.
     pub remote_rulesets: Vec<RemoteRuleset>,
     pub source_types: RulesetSourceTypes,
+    pub source_references: RulesetSourceReferences,
     /// Local files successfully loaded.
     pub loaded_files: Vec<PathBuf>,
     /// Actual local UTF-8 contents read during this expansion, keyed by canonical path.
@@ -194,6 +205,37 @@ pub fn expand_set_reference(
     file: Option<&Path>,
     options: &ExpandOptions,
 ) -> ExpandReport {
+    expand_set_reference_with_module(profile, set_type, reference, line, file, None, options)
+}
+
+/// Expand a set using the actual contributing declaration's physical and module origin.
+pub fn expand_set_reference_from_entry(
+    profile: &Profile,
+    set_type: &str,
+    reference: &str,
+    entry: &Entry,
+    options: &ExpandOptions,
+) -> ExpandReport {
+    expand_set_reference_with_module(
+        profile,
+        set_type,
+        reference,
+        entry.line(),
+        entry.file().map(PathBuf::as_path),
+        entry.module(),
+        options,
+    )
+}
+
+fn expand_set_reference_with_module(
+    profile: &Profile,
+    set_type: &str,
+    reference: &str,
+    line: usize,
+    file: Option<&Path>,
+    module: Option<&str>,
+    options: &ExpandOptions,
+) -> ExpandReport {
     let mut report = ExpandReport::default();
     let mut stack = HashSet::new();
     let mut state = ExpansionState::default();
@@ -210,6 +252,7 @@ pub fn expand_set_reference(
         &rule,
         line,
         file,
+        module,
         options,
         0,
         &mut stack,
@@ -275,6 +318,7 @@ pub fn expand_profile_rules(profile: &Profile, options: &ExpandOptions) -> Expan
                 &parsed,
                 *line,
                 file.as_deref(),
+                entry.module(),
                 options,
                 0,
                 &mut stack,
@@ -304,6 +348,7 @@ fn expand_one(
     rule: &ParsedRule,
     line: usize,
     file: Option<&Path>,
+    module: Option<&str>,
     options: &ExpandOptions,
     depth: usize,
     stack: &mut HashSet<String>,
@@ -419,11 +464,7 @@ fn expand_one(
 
     // Remote URL
     if looks_like_url(&ref_name) {
-        report
-            .source_types
-            .entry(ref_name.clone())
-            .or_default()
-            .insert(rule.rtype.to_ascii_uppercase());
+        record_source_reference(report, ref_name.clone(), &rule.rtype, module);
         report.remote_refs.push(ref_name.clone());
         merge_remote_ruleset(
             &mut report.remote_rulesets,
@@ -498,6 +539,7 @@ fn expand_one(
                     &rule.flags,
                     idx + 1,
                     None,
+                    module,
                     false,
                     options,
                     depth,
@@ -578,10 +620,16 @@ fn expand_one(
             });
             return;
         }
-        for (sub_line, text, sub_file) in inline {
+        for entry in inline {
             if state.budget_exhausted {
                 break;
             }
+            let text = match entry {
+                Entry::List { value, .. } => value.clone(),
+                Entry::KeyValue { key, value, .. } => format!("{key} = {value}"),
+                Entry::Named { name, body, .. } => format!("{name} = {body}"),
+                _ => continue,
+            };
             if is_comment_or_empty(&text) {
                 continue;
             }
@@ -595,8 +643,9 @@ fn expand_one(
                 &body_line,
                 &policy,
                 &rule.flags,
-                sub_line,
-                sub_file.as_deref().or(file),
+                entry.line(),
+                entry.file().map(PathBuf::as_path).or(file),
+                entry.module(),
                 true,
                 options,
                 depth,
@@ -689,11 +738,12 @@ fn expand_one(
         loaded
     };
 
-    report
-        .source_types
-        .entry(canonical_path.to_string_lossy().into_owned())
-        .or_default()
-        .insert(rule.rtype.to_ascii_uppercase());
+    record_source_reference(
+        report,
+        canonical_path.to_string_lossy().into_owned(),
+        &rule.rtype,
+        module,
+    );
 
     for (idx, raw_line) in text.lines().enumerate() {
         if state.budget_exhausted {
@@ -715,6 +765,7 @@ fn expand_one(
             &rule.flags,
             line_no,
             Some(path.as_path()),
+            module,
             true,
             options,
             depth,
@@ -727,6 +778,28 @@ fn expand_one(
 
     stack.remove(&canon_key);
     propagate_set_extended_matching(&mut report.rules[expanded_start..]);
+}
+
+fn record_source_reference(
+    report: &mut ExpandReport,
+    source: String,
+    rtype: &str,
+    module: Option<&str>,
+) {
+    let rtype = rtype.to_ascii_uppercase();
+    report
+        .source_types
+        .entry(source.clone())
+        .or_default()
+        .insert(rtype.clone());
+    report
+        .source_references
+        .entry(source)
+        .or_default()
+        .insert(RulesetSourceReference {
+            rtype,
+            module: module.map(str::to_owned),
+        });
 }
 
 fn propagate_set_extended_matching(rules: &mut [ExpandedRule]) {
@@ -854,6 +927,7 @@ fn expand_set_body_line(
     flags: &[String],
     line: usize,
     file: Option<&Path>,
+    module: Option<&str>,
     allow_local_references: bool,
     options: &ExpandOptions,
     depth: usize,
@@ -892,6 +966,7 @@ fn expand_set_body_line(
                 &sub,
                 line,
                 file,
+                module,
                 options,
                 depth + 1,
                 stack,
@@ -943,24 +1018,11 @@ pub(super) fn domain_set_line_to_rule(line: &str) -> String {
     }
 }
 
-fn find_inline_ruleset(
-    profile: &Profile,
-    name: &str,
-) -> Option<Vec<(usize, String, Option<PathBuf>)>> {
+fn find_inline_ruleset<'a>(profile: &'a Profile, name: &str) -> Option<&'a [Entry]> {
     for section in profile.sections_named("Ruleset") {
         let arg = section.arg.as_deref().unwrap_or("");
         if arg.eq_ignore_ascii_case(name) {
-            let mut lines = Vec::new();
-            for entry in &section.entries {
-                let body = match entry {
-                    Entry::List { value, .. } => value.clone(),
-                    Entry::KeyValue { key, value, .. } => format!("{key} = {value}"),
-                    Entry::Named { name, body, .. } => format!("{name} = {body}"),
-                    _ => continue,
-                };
-                lines.push((entry.line(), body, entry.file().cloned()));
-            }
-            return Some(lines);
+            return Some(&section.entries);
         }
     }
     None
@@ -1120,6 +1182,107 @@ mod tests {
     use crate::profile::parse::{ParseOptions, parse_file};
     use std::fs;
     use std::io::Write;
+
+    #[test]
+    fn resource_references_pair_module_ownership_with_format_through_nested_sources() {
+        let parent = "https://sets.example.test/parent.list";
+        let shared = "https://sets.example.test/shared.list";
+        let mut profile = crate::profile::parse_str(
+            &format!("[Rule]\nRULE-SET,{parent},DIRECT\nDOMAIN-SET,{shared},DIRECT\nRULE-SET,{shared},DIRECT\n"),
+            &ParseOptions::default(),
+        ).unwrap();
+        profile.sections[0].entries[0].set_module("Alpha");
+        profile.sections[0].entries[1].set_module("Beta");
+        let report = expand_profile_rules(
+            &profile,
+            &ExpandOptions {
+                remote_texts: HashMap::from([
+                    (parent.into(), format!("DOMAIN-SET,{shared}\n")),
+                    (shared.into(), String::new()),
+                ]),
+                ..Default::default()
+            },
+        );
+        assert!(
+            !report
+                .diagnostics
+                .iter()
+                .any(|d| d.severity == Severity::Error)
+        );
+        let reference = |rtype: &str, module: Option<&str>| RulesetSourceReference {
+            rtype: rtype.into(),
+            module: module.map(str::to_owned),
+        };
+        assert_eq!(
+            report.source_references,
+            BTreeMap::from([
+                (
+                    parent.into(),
+                    BTreeSet::from([reference("RULE-SET", Some("Alpha"))])
+                ),
+                (
+                    shared.into(),
+                    BTreeSet::from([
+                        reference("DOMAIN-SET", Some("Alpha")),
+                        reference("DOMAIN-SET", Some("Beta")),
+                        reference("RULE-SET", None),
+                    ])
+                ),
+            ])
+        );
+        assert_eq!(report.remote_rulesets.len(), 2);
+    }
+
+    #[test]
+    fn inline_resource_ownership_comes_from_its_definition_not_its_caller() {
+        let dir = tempfile_dir();
+        fs::write(dir.join("parent.list"), "DOMAIN-SET,child.list\n").unwrap();
+        fs::write(dir.join("child.list"), "nested.example.test\n").unwrap();
+        let remote = "https://sets.example.test/module.list";
+        let mut profile = crate::profile::parse_str(
+            &format!("[Ruleset Main]\nRULE-SET,parent.list\n[Ruleset Module]\nDOMAIN-SET,{remote}\n[Rule]\nRULE-SET,Main,DIRECT\nRULE-SET,Module,DIRECT\nFINAL,DIRECT\n"),
+            &ParseOptions::default(),
+        ).unwrap();
+        profile.sections[1].entries[0].set_module("Definition");
+        profile.sections[2].entries[0].set_module("Caller");
+        let report = expand_profile_rules(
+            &profile,
+            &ExpandOptions {
+                base_dir: dir.clone(),
+                remote_texts: HashMap::from([(remote.into(), String::new())]),
+                ..Default::default()
+            },
+        );
+        assert!(
+            !report
+                .diagnostics
+                .iter()
+                .any(|d| d.severity == Severity::Error)
+        );
+        for name in ["parent.list", "child.list"] {
+            let path = dir
+                .join(name)
+                .canonicalize()
+                .unwrap()
+                .to_string_lossy()
+                .into_owned();
+            assert_eq!(report.source_references[&path].len(), 1);
+            assert!(
+                report.source_references[&path]
+                    .iter()
+                    .all(|r| r.module.is_none())
+            );
+        }
+        assert_eq!(
+            report.source_references[remote],
+            BTreeSet::from([RulesetSourceReference {
+                rtype: "DOMAIN-SET".into(),
+                module: Some("Definition".into()),
+            }])
+        );
+        assert_eq!(report.loaded_files.len(), 2);
+        fs::remove_dir_all(dir).unwrap();
+    }
 
     #[test]
     fn source_types_follow_actual_nested_expansion() {

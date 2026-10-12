@@ -2821,7 +2821,7 @@ async fn local_named_and_host_lists_discover_nested_remote_dependencies() {
         Path::new("."),
         &[],
         &[],
-        &sources.source_types,
+        &sources.source_references,
     );
     assert_eq!(inventory.len(), 3);
     let local = inventory.iter().find(|p| p.source_kind == "local").unwrap();

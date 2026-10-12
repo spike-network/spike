@@ -1170,6 +1170,86 @@ fn remote_rule_resource_types_are_additive_without_changing_ids_or_download_coun
     assert_eq!(server.rules_requests.load(Ordering::Relaxed), requests);
 }
 
+#[test]
+fn module_rule_references_share_downloads_and_rebuild_ownership_on_reload() {
+    let _test_guard = lock_provider_refresh_test();
+    let server = ProviderServer::start("Node-A");
+    server.response.lock().unwrap().rules_body.clear();
+    let url = server.url("/rules");
+    let profile = format!(
+        "[General]\nloglevel=error\nhttp-api={CONTROL_PASSWORD}@127.0.0.1:1\n\
+         [Module]\nAlpha=feature.sgmodule,kind=RULE-SET\nBeta=feature.sgmodule,kind=DOMAIN-SET\n\
+         [Rule]\nDOMAIN,127.0.0.1,DIRECT\nRULE-SET,{url},DIRECT,update-interval=3600\nFINAL,DIRECT\n"
+    );
+    let module = format!(
+        "#!name=Display title\n#!arguments=kind:RULE-SET\n\
+         [Host]\nDOMAIN-SET:host.list=192.0.2.1\n\
+         [Rule]\n{{{{{{kind}}}}}},{url},REJECT,update-interval=3600\n"
+    );
+    let mut runtime = RunningSpike::start_with_profile_and_files(
+        profile.clone(),
+        &[
+            ("feature.sgmodule", &module),
+            ("host.list", "host.example.test\n"),
+        ],
+    );
+    let row = runtime.provider("ruleset");
+    // The remote row precedes canonical local dependencies.
+    assert_eq!(row["source"], url);
+    let id = row["id"].as_str().unwrap().to_owned();
+    assert_eq!(
+        row["ruleset_types"],
+        serde_json::json!(["DOMAIN-SET", "RULE-SET"])
+    );
+    assert_eq!(
+        row["references"],
+        serde_json::json!([
+            {"type": "domainset", "from_module": "Beta"},
+            {"type": "ruleset", "from_module": null},
+            {"type": "ruleset", "from_module": "Alpha"},
+        ])
+    );
+    let providers = runtime.providers();
+    assert_eq!(providers.len(), 2);
+    let host = providers
+        .iter()
+        .find(|p| p["source_kind"] == "local")
+        .unwrap();
+    assert_eq!(
+        host["references"],
+        serde_json::json!([
+            {"type": "domainset", "from_module": "Alpha"},
+            {"type": "domainset", "from_module": "Beta"},
+        ])
+    );
+    let requests = server.rules_requests.load(Ordering::Relaxed);
+    assert_eq!(requests, 1);
+    assert!(
+        runtime
+            .force_refresh_target(Some(&id))
+            .status()
+            .is_success()
+    );
+    assert_eq!(server.rules_requests.load(Ordering::Relaxed), requests + 1);
+    let requests = server.rules_requests.load(Ordering::Relaxed);
+    std::fs::write(
+        runtime.root.join("profile.conf"),
+        profile.replace("Beta=feature.sgmodule,kind=DOMAIN-SET\n", ""),
+    )
+    .unwrap();
+    assert_eq!(runtime.reload()["ok"], true);
+    let expected = serde_json::json!([
+        {"type": "ruleset", "from_module": null},
+        {"type": "ruleset", "from_module": "Alpha"},
+    ]);
+    assert_eq!(runtime.provider("ruleset")["id"], id);
+    assert_eq!(runtime.provider("ruleset")["references"], expected);
+    assert_eq!(server.rules_requests.load(Ordering::Relaxed), requests);
+    runtime.restart();
+    assert_eq!(runtime.provider("ruleset")["references"], expected);
+    assert_eq!(server.rules_requests.load(Ordering::Relaxed), requests);
+}
+
 #[cfg(feature = "scripting")]
 #[test]
 fn script_refresh_is_targeted_and_preserves_last_good_cache() {

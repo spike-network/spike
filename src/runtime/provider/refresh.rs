@@ -7,9 +7,10 @@ use crate::runtime::policy::PolicyTable;
 use crate::runtime::provider::remote_cache;
 use crate::runtime::{
     ControlGeodataDatabase, ControlProviderAvailability, ControlProviderFreshness,
-    ControlProviderRefresh, ControlProviderRefreshItem,
+    ControlProviderReference, ControlProviderRefresh, ControlProviderRefreshItem,
 };
 use sha2::{Digest, Sha256};
+use std::collections::BTreeSet;
 use std::path::Path;
 use std::sync::Mutex;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -436,6 +437,7 @@ pub(crate) struct ExternalProvider {
     /// `remote` or `local`
     pub(crate) source_kind: String,
     pub(crate) ruleset_types: Vec<String>,
+    pub(crate) references: Vec<ControlProviderReference>,
     pub(crate) group: Option<String>,
     /// `ready` when a cache/file is present; `missing` otherwise.
     pub(crate) status: String,
@@ -499,7 +501,7 @@ pub(crate) fn list_external_providers(
     base_dir: &Path,
     includes: &[super::remote_include::RemoteIncludeResource],
     scripts: &[crate::runtime::script::ScriptDefinition],
-    set_sources: &crate::profile::RulesetSourceTypes,
+    set_sources: &crate::profile::RulesetSourceReferences,
 ) -> Vec<ExternalProvider> {
     let policy_cache = cache_root.join("policy-path");
     let mut providers = Vec::new();
@@ -523,6 +525,7 @@ pub(crate) fn list_external_providers(
             source: source.to_string(),
             source_kind: if remote { "remote" } else { "local" }.into(),
             ruleset_types: Vec::new(),
+            references: Vec::new(),
             group: Some(group.name.clone()),
             status: if last_updated_unix.is_some() {
                 "ready".into()
@@ -536,16 +539,25 @@ pub(crate) fn list_external_providers(
 
     for resource in rulesets {
         let source = resource.url.clone();
+        let references = set_sources.get(&source);
         let last_updated_unix = remote_cache::cache_mtime_unix(cache_root, "ruleset", &source);
         providers.push(ExternalProvider {
             id: provider_id("ruleset", "", &source),
             type_name: "ruleset".into(),
             source: source.clone(),
             source_kind: "remote".into(),
-            ruleset_types: set_sources
-                .get(&source)
-                .map(|types| types.iter().cloned().collect())
-                .unwrap_or_default(),
+            ruleset_types: references
+                .into_iter()
+                .flatten()
+                .map(|reference| reference.rtype.clone())
+                .collect::<BTreeSet<_>>()
+                .into_iter()
+                .collect(),
+            references: references
+                .into_iter()
+                .flatten()
+                .map(control_rule_reference)
+                .collect(),
             group: None,
             status: if last_updated_unix.is_some() {
                 "ready".into()
@@ -560,7 +572,7 @@ pub(crate) fn list_external_providers(
         });
     }
 
-    for (source, types) in set_sources {
+    for (source, references) in set_sources {
         if remote_cache::looks_like_url(source) {
             continue;
         }
@@ -570,7 +582,13 @@ pub(crate) fn list_external_providers(
             type_name: "ruleset".into(),
             source: source.clone(),
             source_kind: "local".into(),
-            ruleset_types: types.iter().cloned().collect(),
+            ruleset_types: references
+                .iter()
+                .map(|reference| reference.rtype.clone())
+                .collect::<BTreeSet<_>>()
+                .into_iter()
+                .collect(),
+            references: references.iter().map(control_rule_reference).collect(),
             group: None,
             status: if last_updated_unix.is_some() {
                 "ready"
@@ -596,6 +614,7 @@ pub(crate) fn list_external_providers(
             source: resource.url.clone(),
             source_kind: "remote".into(),
             ruleset_types: Vec::new(),
+            references: Vec::new(),
             group: None,
             status: if last_updated_unix.is_some() {
                 "ready"
@@ -621,6 +640,7 @@ pub(crate) fn list_external_providers(
             source: source.to_owned(),
             source_kind: if remote { "remote" } else { "local" }.into(),
             ruleset_types: Vec::new(),
+            references: Vec::new(),
             group: None,
             status: if last_updated_unix.is_some() {
                 "ready"
@@ -634,6 +654,20 @@ pub(crate) fn list_external_providers(
     }
 
     providers
+}
+
+fn control_rule_reference(
+    reference: &crate::profile::RulesetSourceReference,
+) -> ControlProviderReference {
+    ControlProviderReference {
+        type_name: if reference.rtype == "DOMAIN-SET" {
+            "domainset"
+        } else {
+            "ruleset"
+        }
+        .into(),
+        from_module: reference.module.clone(),
+    }
 }
 
 pub(crate) fn list_geodata_providers(
@@ -672,6 +706,7 @@ pub(crate) fn list_geodata_providers(
             source,
             source_kind: if remote.is_some() { "remote" } else { "local" }.into(),
             ruleset_types: Vec::new(),
+            references: Vec::new(),
             group: None,
             status: if loaded { "ready" } else { "missing" }.into(),
             last_updated_unix: remote_cache::file_mtime_unix(path),
@@ -970,6 +1005,7 @@ mod tests {
             source: "https://rules.example.test/list".into(),
             source_kind: "remote".into(),
             ruleset_types: Vec::new(),
+            references: Vec::new(),
             group: None,
             status: "ready".into(),
             last_updated_unix: Some(100),
@@ -1011,6 +1047,7 @@ mod tests {
                 source: source.into(),
                 source_kind: "remote".into(),
                 ruleset_types: Vec::new(),
+                references: Vec::new(),
                 group: None,
                 status: if updated.is_some() {
                     "ready"

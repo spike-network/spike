@@ -3,7 +3,7 @@
 use super::LoadedRulesetSources;
 use crate::profile::{
     Entry, ExpandOptions, ExpandReport, Profile, Severity, expand_profile_rules,
-    expand_set_reference, host_set_reference, merge_remote_ruleset,
+    expand_set_reference_from_entry, host_set_reference, merge_remote_ruleset,
 };
 use crate::runtime::provider::refresh::{
     ProviderRefreshProgress, bounded_provider_refresh_item_error, provider_id,
@@ -49,22 +49,14 @@ fn expand_resources(
     let mut report = expand_profile_rules(profile, options);
     for section in profile.sections_named("Host") {
         for entry in &section.entries {
-            let (name, line, file) = match entry {
-                Entry::Named {
-                    name, line, file, ..
-                }
-                | Entry::KeyValue {
-                    key: name,
-                    line,
-                    file,
-                    ..
-                } => (name, *line, file.as_deref()),
+            let name = match entry {
+                Entry::Named { name, .. } | Entry::KeyValue { key: name, .. } => name,
                 _ => continue,
             };
             let Some((kind, reference)) = host_set_reference(name) else {
                 continue;
             };
-            let host = expand_set_reference(profile, kind, reference, line, file, options);
+            let host = expand_set_reference_from_entry(profile, kind, reference, entry, options);
             for (path, text) in host.loaded_local_texts {
                 if editor && let Some(previous) = report.loaded_local_texts.get(&path) {
                     anyhow::ensure!(
@@ -81,6 +73,13 @@ fn expand_resources(
             report.remote_refs.extend(host.remote_refs);
             for (source, types) in host.source_types {
                 report.source_types.entry(source).or_default().extend(types);
+            }
+            for (source, references) in host.source_references {
+                report
+                    .source_references
+                    .entry(source)
+                    .or_default()
+                    .extend(references);
             }
             for resource in host.remote_rulesets {
                 merge_remote_ruleset(
@@ -317,7 +316,7 @@ async fn load_inner(
     let sources = LoadedRulesetSources {
         texts: options.remote_texts,
         resources: report.remote_rulesets.clone(),
-        source_types: report.source_types.clone(),
+        source_references: report.source_references.clone(),
         local_texts: report.loaded_local_texts.clone(),
     };
     Ok((report, sources, loaded))

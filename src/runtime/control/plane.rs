@@ -2098,7 +2098,7 @@ impl ControlPlane {
             base_dir,
             &snap.remote_include_resources,
             snap.scripts.definitions(),
-            &snap.ruleset_source_types,
+            &snap.ruleset_source_references,
         );
         providers.extend(crate::runtime::provider::refresh::list_geodata_providers(
             &snap.general,

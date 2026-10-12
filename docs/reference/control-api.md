@@ -619,6 +619,17 @@ download interval (`update_interval_seconds = 0`); an explicit refresh rereads
 them as part of a validated reload. A missing local dependency rejects activation
 and leaves the previous runtime active, without rewriting the local file.
 
+Rule-resource rows also expose an optional `references` array. Each element pairs
+`type` (`ruleset` or `domainset`) with `from_module` (the enabled module instance
+name, or null for the main profile). Shared sources retain distinct pairs without
+creating additional provider IDs or downloads. Nested file/URL references inherit
+the contributing declaration's module; references inside named inline rulesets
+use those definitions' own origins, not the invoking rule's origin. Host-only
+resources follow the same rules. Reload rebuilds this metadata from the effective
+profile, so removing a module removes its references. Older responses omit the
+array; non-rule resources do not yet supply it. This is native inventory metadata,
+not the compatible `/v1/external_resources` interface.
+
 File-backed scripts appear as `type = script`, once per `script-path` source;
 inline scripts do not create resource rows. Remote scripts support individual,
 full, and scheduled refreshes through the same cache-generation pipeline.
