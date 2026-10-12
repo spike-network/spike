@@ -30,8 +30,36 @@ pub(super) fn resident_bytes() -> Option<u64> {
     None
 }
 
+#[cfg(target_os = "macos")]
+pub(super) fn physical_footprint_bytes() -> Option<u64> {
+    let mut info = std::mem::MaybeUninit::<libc::rusage_info_v2>::uninit();
+    // proc_pid_rusage fills the structure selected by its version on success.
+    let result = unsafe {
+        libc::proc_pid_rusage(
+            libc::getpid(),
+            libc::RUSAGE_INFO_V2,
+            info.as_mut_ptr().cast(),
+        )
+    };
+    if result != 0 {
+        return None;
+    }
+    Some(unsafe { info.assume_init().ri_phys_footprint })
+}
+
+#[cfg(not(target_os = "macos"))]
+pub(super) fn physical_footprint_bytes() -> Option<u64> {
+    resident_bytes()
+}
+
 #[cfg(test)]
 mod tests {
+    #[test]
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    fn reports_positive_current_physical_footprint() {
+        assert!(super::physical_footprint_bytes().is_some_and(|bytes| bytes > 0));
+    }
+
     #[test]
     #[cfg(any(target_os = "macos", target_os = "linux"))]
     fn reports_positive_current_resident_memory() {

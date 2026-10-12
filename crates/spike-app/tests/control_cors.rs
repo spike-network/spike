@@ -253,6 +253,14 @@ fn policy_metrics_count_live_bytes_survive_reload_and_reset_on_restart() {
     assert!(text.contains(&format!(
         "spike_policy_download_bytes_total{{policy=\"DIRECT\"}} {download}\n"
     )));
+    let compatible = get("/v1/metrics");
+    assert!(compatible.contains("surge_active_requests 1\n"));
+    assert!(compatible.contains(&format!(
+        "surge_policy_out_bytes_total{{policy=\"DIRECT\"}} {upload}\n"
+    )));
+    assert!(compatible.contains(&format!(
+        "surge_policy_in_bytes_total{{policy=\"DIRECT\"}} {download}\n"
+    )));
     client
         .post(format!("{}/spike/reload", runtime.base_url))
         .bearer_auth(CONTROL_PASSWORD)
@@ -261,6 +269,9 @@ fn policy_metrics_count_live_bytes_survive_reload_and_reset_on_restart() {
         .error_for_status()
         .unwrap();
     assert_eq!(metrics()["policy_traffic_totals"], expected);
+    assert!(get("/v1/metrics").contains(&format!(
+        "surge_policy_out_bytes_total{{policy=\"DIRECT\"}} {upload}\n"
+    )));
     drop(tunnel);
     drop(remote);
     let deadline = Instant::now() + Duration::from_secs(5);
@@ -284,6 +295,177 @@ fn policy_metrics_count_live_bytes_survive_reload_and_reset_on_restart() {
         .unwrap();
     let restarted: serde_json::Value = serde_json::from_str(&response).unwrap();
     assert_eq!(restarted["policy_traffic_totals"], serde_json::json!([]));
+    let text = runtime
+        .client()
+        .get(format!("{}/v1/metrics", runtime.base_url))
+        .bearer_auth(CONTROL_PASSWORD)
+        .send()
+        .unwrap()
+        .text()
+        .unwrap();
+    assert!(
+        !text
+            .lines()
+            .any(|line| line.starts_with("surge_policy_in_bytes_total{")
+                || line.starts_with("surge_policy_out_bytes_total{"))
+    );
+}
+
+#[test]
+fn compatible_metrics_serve_text_and_limit_query_auth_to_scraping() {
+    const PASSWORD: &str = "mock+secret/=";
+    let runtime = RunningSpike::start_with_password(Some(PASSWORD));
+    let client = runtime.client();
+    for path in ["/v1/metrics", "/metrics"] {
+        let response = client
+            .get(format!("{}{path}", runtime.base_url))
+            .query(&[("x-key", PASSWORD)])
+            .send()
+            .unwrap();
+        assert_eq!(response.status(), 200);
+        assert_eq!(allow_origin(&response).unwrap(), "*");
+        assert_eq!(response.headers()["spike-control-api-version"], "1");
+        assert_eq!(
+            response.headers()["content-type"],
+            "text/plain; version=0.0.4; charset=utf-8"
+        );
+        let text = response.text().unwrap();
+        assert!(text.contains("spike_build_info{"));
+        assert!(text.contains("surge_build_info{version=\""));
+        for name in [
+            "surge_active_requests",
+            "surge_dns_cache_entries",
+            "surge_active_bans",
+        ] {
+            assert!(text.contains(&format!("{name} 0\n")), "{text}");
+        }
+        assert!(
+            text.lines()
+                .find_map(|line| line.strip_prefix("surge_uptime_seconds "))
+                .unwrap()
+                .parse::<u64>()
+                .is_ok()
+        );
+        #[cfg(any(target_os = "macos", target_os = "linux"))]
+        assert!(
+            text.lines()
+                .find_map(|line| line.strip_prefix("surge_memory_bytes "))
+                .unwrap()
+                .parse::<u64>()
+                .unwrap()
+                > 0
+        );
+        assert!(!text.contains(PASSWORD));
+        assert!(!text.contains("outbound-secret"));
+        for key in [None, Some("wrong-secret")] {
+            let mut request = client.get(format!("{}{path}", runtime.base_url));
+            if let Some(key) = key {
+                request = request.query(&[("x-key", key)]);
+            }
+            let response = request.send().unwrap();
+            assert_eq!(response.status(), 401);
+            assert_eq!(allow_origin(&response).unwrap(), "*");
+        }
+        assert_eq!(
+            client
+                .get(format!("{}{path}", runtime.base_url))
+                .bearer_auth(PASSWORD)
+                .send()
+                .unwrap()
+                .status(),
+            200
+        );
+    }
+    for path in [
+        "/spike/metrics",
+        "/spike/metrics.json",
+        "/spike/status",
+        "/v1/policies",
+        "/v1/geoip",
+    ] {
+        assert_eq!(
+            client
+                .get(format!("{}{path}", runtime.base_url))
+                .query(&[("x-key", PASSWORD)])
+                .send()
+                .unwrap()
+                .status(),
+            401,
+            "{path}"
+        );
+    }
+    for method in [reqwest::Method::POST, reqwest::Method::HEAD] {
+        assert_eq!(
+            client
+                .request(method, format!("{}/v1/metrics", runtime.base_url))
+                .query(&[("x-key", PASSWORD)])
+                .send()
+                .unwrap()
+                .status(),
+            401
+        );
+    }
+    assert_eq!(
+        client
+            .get(format!("{}/v1/metrics", runtime.base_url))
+            .query(&[("x-key", "wrong-secret"), ("x-key", PASSWORD)])
+            .send()
+            .unwrap()
+            .status(),
+        401
+    );
+    #[cfg(feature = "scripting")]
+    {
+        let response = client.post(format!("{}/v1/scripting/evaluate", runtime.base_url))
+            .bearer_auth(PASSWORD).header("Content-Type", "application/json")
+            .body(serde_json::json!({"mock_type":"generic", "script_text":"$httpAPI(\"GET\",\"/v1/metrics\",{},function(data){$done(data);});"}).to_string()).send().unwrap();
+        assert_eq!(response.status(), 200);
+        let script: serde_json::Value = serde_json::from_str(&response.text().unwrap()).unwrap();
+        assert_eq!(script["ok"], true, "{script}");
+        assert!(
+            script["result"]
+                .as_str()
+                .unwrap()
+                .contains("surge_active_requests 0\n")
+        );
+    }
+}
+
+#[test]
+fn passwordless_metrics_preserve_local_host_and_origin_guards() {
+    let runtime = RunningSpike::start_with_password(None);
+    let client = runtime.client();
+    for path in ["/v1/metrics", "/metrics"] {
+        let url = format!("{}{path}", runtime.base_url);
+        assert_eq!(client.get(&url).send().unwrap().status(), 200);
+        assert_eq!(
+            client
+                .get(&url)
+                .header("Origin", &runtime.base_url)
+                .send()
+                .unwrap()
+                .status(),
+            200
+        );
+        assert_eq!(
+            client
+                .get(&url)
+                .header("Origin", "https://untrusted.example.test")
+                .send()
+                .unwrap()
+                .status(),
+            403
+        );
+        assert_eq!(
+            client
+                .get(&url)
+                .header("Host", "untrusted.example.test")
+                .send()
+                .unwrap()
+                .status(),
+            421
+        );
+    }
 }
 
 #[test]

@@ -1031,6 +1031,79 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn compatible_metrics_read_shared_counters_and_only_active_bans() {
+        use std::time::{Duration, Instant};
+
+        let fixture = Fixture::new();
+        let plane = fixture.plane().await;
+        let connection = plane
+            .conn_log
+            .start(
+                "127.0.0.1:10000".into(),
+                "example.test".into(),
+                443,
+                "Mock \\\"Policy\nNext".into(),
+                "connect",
+            )
+            .await;
+        connection.activity_marker().add_upload_bytes(12);
+        connection.activity_marker().add_download_bytes(34);
+        {
+            let mut tracker = plane.security_bans.lock().unwrap();
+            let expired = Instant::now() - Duration::from_secs(601);
+            for _ in 0..5 {
+                tracker.record_failure("192.0.2.4".parse().unwrap(), expired);
+                tracker.record_failure("192.0.2.5".parse().unwrap(), Instant::now());
+            }
+        }
+        let native = plane.metrics().await;
+        let text = plane.surge_metrics().await;
+        for name in [
+            "surge_build_info",
+            "surge_uptime_seconds",
+            "surge_memory_bytes",
+            "surge_active_requests",
+            "surge_dns_cache_entries",
+            "surge_active_bans",
+        ] {
+            assert!(text.contains(&format!("# TYPE {name} gauge\n")), "{text}");
+        }
+        assert!(text.contains("spike_build_info{"));
+        assert!(text.contains("surge_active_requests 1\n"));
+        assert!(text.contains("surge_active_bans 1\n"));
+        assert!(text.contains(&format!(
+            "surge_dns_cache_entries {}\n",
+            native.dns.cache_entries
+        )));
+        assert!(
+            text.contains(
+                "surge_policy_out_bytes_total{policy=\"Mock \\\\\\\"Policy\\nNext\"} 12\n"
+            ),
+            "{text}"
+        );
+        assert!(
+            text.contains(
+                "surge_policy_in_bytes_total{policy=\"Mock \\\\\\\"Policy\\nNext\"} 34\n"
+            ),
+            "{text}"
+        );
+        assert!(!text.contains("192.0.2."));
+        plane.security_bans.lock().unwrap().clear_all();
+        let script = plane
+            .call_surge_http_api("GET", "/v1/metrics", serde_json::json!({}))
+            .await
+            .unwrap();
+        assert!(script.as_str().unwrap().contains("surge_active_bans 0\n"));
+        let without_memory =
+            crate::runtime::control::api::compatible_prometheus_metrics(&native, None, 0);
+        assert!(
+            !without_memory
+                .lines()
+                .any(|line| line.starts_with("surge_memory_bytes "))
+        );
+    }
+
+    #[tokio::test]
     async fn process_policy_totals_survive_reload_and_profile_switch_but_not_a_new_engine() {
         let fixture = Fixture::new();
         let plane = fixture.plane().await;

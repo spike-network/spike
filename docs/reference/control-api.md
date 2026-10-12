@@ -124,8 +124,50 @@ new labels aggregate into `Other` without evicting or resetting older counters.
 These values belong to the current engine's shared connection log. A new engine
 starts empty even when it restores persisted daily/weekly/monthly traffic history
 or rankings. They are not derived from `/spike/traffic-overview`. Counter values
-saturate rather than wrap. This accounting is groundwork for compatible metrics;
-it does not yet provide `/v1/metrics` or per-interface counters.
+saturate rather than wrap. The compatible metrics endpoint below uses the same
+policy values; per-interface accounting is not yet implemented.
+
+## Scraping compatible metrics
+
+**Partial compatibility:** interface traffic counters remain unimplemented.
+`GET /v1/metrics` and its `/metrics` alias return Prometheus text, not JSON. They
+retain all native `spike_*` metrics and add these compatible names:
+
+| Metric | Type | Source |
+| --- | --- | --- |
+| `surge_build_info{version,build,system}` | gauge | Always 1; Core version, Core commit (unknown if unstamped), OS and available OS version |
+| `surge_uptime_seconds` | gauge | Engine control-plane uptime |
+| `surge_memory_bytes` | gauge | Current engine process physical footprint on macOS; resident bytes on Linux; omitted when unavailable, never fabricated as zero |
+| `surge_active_requests` | gauge | Live data-plane connection count |
+| `surge_dns_cache_entries` | gauge | Current DNS result cache size |
+| `surge_active_bans` | gauge | Active, unexpired unauthorized-access bans; no addresses exposed |
+| `surge_policy_in_bytes_total{policy}` | counter | Policy download bytes from process-local connection accounting |
+| `surge_policy_out_bytes_total{policy}` | counter | Policy upload bytes from process-local connection accounting |
+
+Existing header authentication remains valid. Only GET on these two compatible
+metrics paths also accepts one URL-encoded `x-key` query parameter. Wrong,
+missing or duplicate query keys do not authenticate; other endpoints, including
+native `/spike/metrics` and `/spike/metrics.json`, still require their existing
+header credentials. Version negotiation, runtime preconditions, bans, CORS and
+passwordless local Host/Origin restrictions are unchanged. Query credentials
+are secrets: restrict scraper configuration and access-log visibility.
+
+```yaml
+scrape_configs:
+  - job_name: spike
+    metrics_path: /v1/metrics
+    params:
+      x-key: [mock-secret]
+    static_configs:
+      - targets: [127.0.0.1:6170]
+```
+
+Runtime `$httpAPI('GET', '/v1/metrics', {}, callback)` returns this text as a
+string through the same Core implementation. Private editor scripts reject the
+route rather than inspecting an active engine. macOS footprint includes the
+embedded host process; the existing native performance resident-memory field is
+unchanged. No host-wide network totals or guessed interface labels are exported
+as engine interface traffic.
 
 ## Runtime profile switching
 

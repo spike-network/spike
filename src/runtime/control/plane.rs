@@ -983,6 +983,21 @@ impl ControlPlane {
         }
     }
 
+    pub(crate) async fn surge_metrics(&self) -> String {
+        let metrics = self.metrics().await;
+        let active_bans = self
+            .security_bans
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .active(Instant::now())
+            .len();
+        super::api::compatible_prometheus_metrics(
+            &metrics,
+            performance::physical_footprint_bytes(),
+            active_bans,
+        )
+    }
+
     pub fn traffic_overview(&self) -> crate::runtime::ControlTrafficOverview {
         self.conn_log.runtime_metrics().traffic_overview()
     }
@@ -1555,6 +1570,7 @@ impl ControlPlane {
                 Err(error) => Ok(control_error_value(format!("{error:#}"))),
             },
             ("GET", "/dns") => Ok(self.surge_dns_cache().await),
+            ("GET", "/metrics") => Ok(Value::String(self.surge_metrics().await)),
             ("GET", "/external_resources") => Ok(self.surge_external_resources()),
             ("POST", "/external_resources/update") => {
                 let key = match super::external_resources::resource_key(&body) {

@@ -445,6 +445,7 @@ fn surge_compat_routes() -> AxumRouter<ControlApiState> {
                 post(surge_external_resources_update),
             )
             .route(&format!("{prefix}/geoip"), get(surge_geoip_lookup))
+            .route(&format!("{prefix}/metrics"), get(surge_metrics))
             .route(&format!("{prefix}/test/dns_delay"), post(control_dns_delay))
             .route(
                 &format!("{prefix}/modules"),
@@ -723,6 +724,20 @@ fn control_request_authorized(request: &Request, password: &str) -> bool {
             .is_some_and(|value| {
                 crate::runtime::stats::api_key_authorized_value_pub(value, password)
             })
+        || (request.method() == Method::GET
+            && matches!(request.uri().path(), "/v1/metrics" | "/metrics")
+            && request.uri().query().is_some_and(|query| {
+                let Ok(mut url) = reqwest::Url::parse("http://localhost/") else {
+                    return false;
+                };
+                url.set_query(Some(query));
+                let mut keys = url.query_pairs().filter(|(name, _)| name == "x-key");
+                let Some((_, key)) = keys.next() else {
+                    return false;
+                };
+                keys.next().is_none()
+                    && crate::runtime::stats::api_key_authorized_value_pub(&key, password)
+            }))
 }
 
 fn control_response(mut response: Response) -> Response {
@@ -1386,6 +1401,99 @@ async fn control_metrics_prometheus(State(state): State<ControlApiState>) -> Res
         .into_response()
 }
 
+async fn surge_metrics(State(state): State<ControlApiState>) -> Response {
+    (
+        [(
+            CONTENT_TYPE,
+            HeaderValue::from_static("text/plain; version=0.0.4; charset=utf-8"),
+        )],
+        state.plane.surge_metrics().await,
+    )
+        .into_response()
+}
+
+pub(super) fn compatible_prometheus_metrics(
+    metrics: &crate::runtime::ControlMetrics,
+    memory_bytes: Option<u64>,
+    active_bans: usize,
+) -> String {
+    use std::fmt::Write as _;
+    let mut output = prometheus_metrics(metrics);
+    let version = prometheus_label(env!("CARGO_PKG_VERSION"));
+    let build = prometheus_label(option_env!("SPIKE_CORE_COMMIT").unwrap_or("unknown"));
+    let system = super::platform::details()
+        .os_version
+        .as_deref()
+        .map(|version| format!("{} {version}", std::env::consts::OS))
+        .unwrap_or_else(|| std::env::consts::OS.to_owned());
+    let system = prometheus_label(&system);
+    let _ = writeln!(
+        output,
+        "# HELP surge_build_info Engine build information.\n\
+         # TYPE surge_build_info gauge\n\
+         surge_build_info{{version=\"{version}\",build=\"{build}\",system=\"{system}\"}} 1"
+    );
+    for (name, help, value) in [
+        (
+            "surge_uptime_seconds",
+            "Engine uptime in seconds.",
+            Some(metrics.uptime_seconds),
+        ),
+        (
+            "surge_memory_bytes",
+            "Physical memory footprint of the engine process (resident bytes on Linux).",
+            memory_bytes,
+        ),
+        (
+            "surge_active_requests",
+            "Current live data-plane connections.",
+            Some(metrics.connections.live as u64),
+        ),
+        (
+            "surge_dns_cache_entries",
+            "Current cached DNS results.",
+            Some(metrics.dns.cache_entries as u64),
+        ),
+        (
+            "surge_active_bans",
+            "Current unauthorized-access bans.",
+            Some(active_bans as u64),
+        ),
+    ] {
+        let _ = writeln!(output, "# HELP {name} {help}\n# TYPE {name} gauge");
+        if let Some(value) = value {
+            let _ = writeln!(output, "{name} {value}");
+        }
+    }
+    output.push_str(
+        "# HELP surge_policy_in_bytes_total Bytes sent to clients per entry policy since engine start.\n\
+         # TYPE surge_policy_in_bytes_total counter\n\
+         # HELP surge_policy_out_bytes_total Bytes received from clients per entry policy since engine start.\n\
+         # TYPE surge_policy_out_bytes_total counter\n",
+    );
+    for policy in &metrics.policy_traffic_totals {
+        let label = prometheus_label(&policy.label);
+        let _ = writeln!(
+            output,
+            "surge_policy_in_bytes_total{{policy=\"{label}\"}} {}",
+            policy.download_bytes
+        );
+        let _ = writeln!(
+            output,
+            "surge_policy_out_bytes_total{{policy=\"{label}\"}} {}",
+            policy.upload_bytes
+        );
+    }
+    output
+}
+
+fn prometheus_label(value: &str) -> String {
+    value
+        .replace('\\', "\\\\")
+        .replace('\n', "\\n")
+        .replace('"', "\\\"")
+}
+
 fn prometheus_metrics(metrics: &crate::runtime::ControlMetrics) -> String {
     let mut output = format!(
         concat!(
@@ -1603,11 +1711,7 @@ fn append_policy_traffic_metrics(
          # TYPE spike_policy_download_bytes_total counter\n",
     );
     for policy in policies {
-        let label = policy
-            .label
-            .replace('\\', "\\\\")
-            .replace('\n', "\\n")
-            .replace('"', "\\\"");
+        let label = prometheus_label(&policy.label);
         let _ = writeln!(
             output,
             "spike_policy_upload_bytes_total{{policy=\"{label}\"}} {}",
@@ -3612,7 +3716,7 @@ mod tests {
     }
 
     #[test]
-    fn query_credentials_are_rejected_for_every_endpoint() {
+    fn query_credentials_are_rejected_outside_compatible_metrics() {
         let request = |uri| {
             axum::http::Request::builder()
                 .uri(uri)
@@ -3625,9 +3729,46 @@ mod tests {
             "/spike/logs/stream?X-Key=mock-secret",
             "/spike/status?x-key=mock-secret",
             "/spike/reload?x-key=mock-secret",
+            "/spike/metrics?x-key=mock-secret",
+            "/spike/metrics.json?x-key=mock-secret",
             "/v1/policies?x-key=mock-secret",
         ] {
             assert!(!control_request_authorized(&request(uri), "mock-secret"));
+        }
+    }
+
+    #[test]
+    fn compatible_metrics_query_key_is_decoded_and_scoped_to_one_get_endpoint() {
+        for (method, uri, expected) in [
+            ("GET", "/v1/metrics?x-key=mock%2Bsecret%2F%3D", true),
+            (
+                "GET",
+                "/metrics?x-key=mock%2Bsecret%2F%3D&other=value",
+                true,
+            ),
+            ("GET", "/v1/metrics?x-key=mock+secret%2F%3D", false),
+            ("GET", "/v1/metrics?X-Key=mock%2Bsecret%2F%3D", false),
+            ("GET", "/v1/metrics?x-key=", false),
+            ("GET", "/v1/metrics", false),
+            ("GET", "/v1/metrics/?x-key=mock%2Bsecret%2F%3D", false),
+            (
+                "GET",
+                "/v1/metrics?x-key=wrong&x-key=mock%2Bsecret%2F%3D",
+                false,
+            ),
+            ("POST", "/v1/metrics?x-key=mock%2Bsecret%2F%3D", false),
+            ("HEAD", "/v1/metrics?x-key=mock%2Bsecret%2F%3D", false),
+        ] {
+            let request = axum::http::Request::builder()
+                .method(method)
+                .uri(uri)
+                .body(Body::empty())
+                .unwrap();
+            assert_eq!(
+                control_request_authorized(&request, "mock+secret/="),
+                expected,
+                "{method} {uri}"
+            );
         }
     }
 
