@@ -136,6 +136,7 @@ fn validate_section(section: &str, arg: Option<&str>) -> Result<(), String> {
             | "SSID Setting"
             | "Keystore"
             | "URL Rewrite"
+            | "IP Rewrite"
             | "Header Rewrite"
             | "Body Rewrite"
             | "Map Local"

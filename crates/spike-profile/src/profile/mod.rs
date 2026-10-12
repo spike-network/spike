@@ -12,6 +12,7 @@ mod general_editor;
 mod group_editor;
 mod group_schema;
 mod host_editor;
+mod ip_rewrite;
 mod keystore_editor;
 mod keystore_rename;
 mod linked_editor;
@@ -112,6 +113,7 @@ pub use host_editor::{
     host_profile_entries, move_host_profile_entry, serialize_host_definition,
     update_host_profile_entry,
 };
+pub use ip_rewrite::{IpRewriteAction, IpRewriteRule, IpRewriteRules, parse_ip_rewrite_definition};
 pub use keystore_editor::{
     KeystoreDefinition, KeystoreKind, KeystoreProfileEntry, KeystoreProfileMutation,
     KeystoreReferenceChange, ResolvedKeystoreDefinition, edit_keystore_profile_entry,

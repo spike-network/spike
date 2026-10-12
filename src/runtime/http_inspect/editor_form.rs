@@ -59,6 +59,10 @@ pub fn rewrite_form_schema(section: &str) -> Result<Vec<RewriteFormField>> {
     let pattern = || field("url_pattern", "URL Pattern");
     let direction = || choice("direction", "Direction", &["http-request", "http-response"]);
     Ok(match section {
+        "IP Rewrite" => vec![
+            field("destination", "Destination Address"),
+            choice("action", "Action", &["reflect", "reject", "drop"]),
+        ],
         "URL Rewrite" => vec![
             pattern(),
             choice("mode", "Rewrite Mode", &["header", "302", "307", "reject"]),
@@ -166,6 +170,13 @@ pub fn parse_rewrite_form_definition(section: &str, body: &str) -> Result<Rewrit
         definition.values.insert(key.into(), value);
     };
     match section {
+        "IP Rewrite" => {
+            let (destination, action) = body
+                .split_once('=')
+                .context("missing IP Rewrite assignment")?;
+            set("destination", destination.trim().into());
+            set("action", action.trim().to_ascii_lowercase());
+        }
         "URL Rewrite" => {
             let rule = super::rewrite::parse_url_rewrite(body)?;
             set("url_pattern", rule.pattern.as_str().into());
@@ -318,6 +329,7 @@ pub fn serialize_rewrite_form_definition(
         }
     }
     let body = match section {
+        "IP Rewrite" => format!("{} = {}", value("destination"), value("action")),
         "URL Rewrite" => format!(
             "{} {} {}",
             value("url_pattern"),
@@ -458,6 +470,8 @@ mod tests {
     #[test]
     fn fields_round_trip_runtime_modes_and_ordered_parameters() {
         for (section, body) in [
+            ("IP Rewrite", "192.0.2.1 = reflect"),
+            ("IP Rewrite", "2001:db8::/32 = reject"),
             (
                 "URL Rewrite",
                 "^https://example.test https://other.example.test",

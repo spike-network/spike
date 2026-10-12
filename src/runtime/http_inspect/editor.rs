@@ -40,6 +40,9 @@ pub fn validate_rewrite_editor_body(section: &str, body: &str) -> Result<()> {
         "Port Forwarding" => {
             crate::profile::parse_port_forwarding_definition(body)?;
         }
+        "IP Rewrite" => {
+            crate::profile::parse_ip_rewrite_definition(body).map_err(anyhow::Error::msg)?;
+        }
         _ => anyhow::bail!("unsupported rewrite editor section"),
     }
     Ok(())
@@ -92,6 +95,8 @@ mod tests {
     #[test]
     fn uses_runtime_grammar_without_fetching_files_or_running_jq() {
         for (section, body) in [
+            ("IP Rewrite", "192.0.2.1 = reflect"),
+            ("IP Rewrite", "2001:db8::/32 = drop"),
             (
                 "URL Rewrite",
                 "^https://example.test/old https://example.test/new 307",
@@ -128,6 +133,8 @@ mod tests {
             validate_rewrite_editor_body(section, body).unwrap();
         }
         for (section, body) in [
+            ("IP Rewrite", "192.0.2.1/33 = reflect"),
+            ("IP Rewrite", "192.0.2.1 = pass"),
             ("URL Rewrite", "[ _ reject"),
             ("URL Rewrite", "^https://example.test"),
             (

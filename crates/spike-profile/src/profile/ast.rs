@@ -341,7 +341,7 @@ pub fn classify_section(name: &str) -> SectionKind {
         "proxy" | "proxy group" | "host" | "script" | "scripting" | "panel" | "keystore"
         | "device" | "module" => SectionKind::Named,
         "rule" | "url rewrite" | "header rewrite" | "body rewrite" | "map local"
-        | "ssid setting" | "ruleset" | "port forwarding" => SectionKind::Ordered,
+        | "ssid setting" | "ruleset" | "port forwarding" | "ip rewrite" => SectionKind::Ordered,
         "wireguard" | "tailscale" => SectionKind::KeyValue,
         _ => SectionKind::Unknown,
     }
@@ -364,6 +364,7 @@ pub fn normalize_section_name(name: &str) -> String {
         "snell server" => "Snell Server".into(),
         "ponte" => "Ponte".into(),
         "url rewrite" => "URL Rewrite".into(),
+        "ip rewrite" => "IP Rewrite".into(),
         "header rewrite" => "Header Rewrite".into(),
         "body rewrite" => "Body Rewrite".into(),
         "map local" => "Map Local".into(),
@@ -387,6 +388,7 @@ pub fn split_section_header(raw: &str) -> (String, Option<String>) {
     let multi = [
         "Proxy Group",
         "URL Rewrite",
+        "IP Rewrite",
         "Header Rewrite",
         "Body Rewrite",
         "Map Local",

@@ -1181,6 +1181,7 @@ fn is_supported_module_section(section: &Section) -> bool {
         || section.name.eq_ignore_ascii_case("Rule")
         || section.name.eq_ignore_ascii_case("Script")
         || section.name.eq_ignore_ascii_case("URL Rewrite")
+        || section.name.eq_ignore_ascii_case("IP Rewrite")
         || section.name.eq_ignore_ascii_case("Header Rewrite")
         || section.name.eq_ignore_ascii_case("Host")
         || is_whole_section_replacement(section)
@@ -2180,6 +2181,52 @@ mod tests {
                 "DOMAIN,second.example.test,REJECT",
                 "FINAL,DIRECT"
             ]
+        );
+    }
+
+    #[test]
+    fn ip_rewrite_modules_prepend_in_declaration_order_and_preserve_ownership() {
+        let options = ParseOptions::default();
+        let mut profile = parse_str(
+            "[IP Rewrite]\n203.0.113.0/24 = drop\n[Rule]\nFINAL,DIRECT\n",
+            &options,
+        )
+        .unwrap();
+        let mut first =
+            parse_str("[IP Rewrite]\n203.0.113.1 = reflect #!IOS-ONLY\n", &options).unwrap();
+        let mut second = parse_str("[IP Rewrite]\n203.0.113.1 = reject\n", &options).unwrap();
+        for entry in first.sections.iter_mut().flat_map(|s| &mut s.entries) {
+            entry.set_module("First");
+        }
+        for entry in second.sections.iter_mut().flat_map(|s| &mut s.entries) {
+            entry.set_module("Second");
+        }
+        validate_module_sections(&first, false).unwrap();
+        validate_module_sections(&second, false).unwrap();
+        let mut offsets = BTreeMap::new();
+        merge_module_with_offsets(&mut profile, first, &mut offsets).unwrap();
+        merge_module_with_offsets(&mut profile, second, &mut offsets).unwrap();
+        assert_eq!(
+            list_values(&profile, "IP Rewrite"),
+            vec![
+                "203.0.113.1 = reflect",
+                "203.0.113.1 = reject",
+                "203.0.113.0/24 = drop"
+            ]
+        );
+        let entries = &profile.first_section("IP Rewrite").unwrap().entries;
+        assert_eq!(entries[0].module(), Some("First"));
+        assert_eq!(entries[0].requirement(), Some("#!IOS-ONLY"));
+        assert_eq!(entries[1].module(), Some("Second"));
+        assert_eq!(entries[2].module(), None);
+        let rules = crate::profile::IpRewriteRules::from_profile(&profile).unwrap();
+        assert_eq!(
+            rules.action_for("203.0.113.1".parse().unwrap()),
+            Some(crate::profile::IpRewriteAction::Reflect)
+        );
+        assert_eq!(
+            rules.action_for("203.0.113.2".parse().unwrap()),
+            Some(crate::profile::IpRewriteAction::Drop)
         );
     }
 

@@ -5701,6 +5701,7 @@ mod tests {
     #[test]
     fn rewrite_form_requests_expose_fields_and_validate_serialization() {
         for (section, body) in [
+            ("IP Rewrite", "2001:db8::/32 = drop"),
             (
                 "URL Rewrite",
                 "^https://example.test https://other.example.test 307",
@@ -5798,6 +5799,44 @@ mod tests {
             assert_ne!(entries[0].section_line, entries[2].section_line);
             assert_eq!(entries[2].requirement.as_deref(), Some("#!MACOS-ONLY"));
         }
+    }
+
+    #[test]
+    fn ip_rewrite_requests_preserve_annotations_and_use_the_shared_address_grammar() {
+        let source = "[IP Rewrite]\r\n192.0.2.1 = reflect #!IOS-ONLY # keep\r\n203.0.113.0/24 = drop\r\n[Rule]\r\nFINAL,DIRECT";
+        let entries = request(
+            &json!({"command":"rewrite_entries","section":"IP Rewrite","source":source})
+                .to_string(),
+        )
+        .unwrap();
+        let entry = &entries["entries"][0];
+        assert_eq!(entry["requirement"], "#!IOS-ONLY");
+        assert!(entry["error"].is_null());
+        let changed = request(&json!({"command":"edit_rewrite_entry","source":source,"section":"IP Rewrite","mutation":{"operation":"update","line":entry["line"],"expected_raw_line":entry["raw_line"],"body":"2001:db8::/32 = reject"}}).to_string()).unwrap();
+        assert_eq!(
+            changed["source"],
+            source.replace("192.0.2.1 = reflect", "2001:db8::/32 = reject")
+        );
+        for body in [
+            "192.0.2.1/33 = drop",
+            "2001:db8::/129 = reject",
+            "192.0.2.1 = pass",
+            "192.0.2.1 = reflect #!MACOS-ONLY",
+        ] {
+            assert!(
+                request(
+                    &json!({"command":"validate_rewrite_body","section":"IP Rewrite","body":body})
+                        .to_string()
+                )
+                .is_err()
+            );
+        }
+        let schema =
+            request(r#"{"command":"rewrite_form_schema","section":"IP Rewrite"}"#).unwrap();
+        assert_eq!(
+            schema["fields"][1]["choices"],
+            json!(["reflect", "reject", "drop"])
+        );
     }
 
     #[test]

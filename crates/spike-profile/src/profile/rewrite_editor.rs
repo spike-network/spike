@@ -5,6 +5,7 @@ use serde::{Deserialize, Serialize};
 
 pub const REWRITE_EDITOR_SECTIONS: &[&str] = &[
     "URL Rewrite",
+    "IP Rewrite",
     "Header Rewrite",
     "Body Rewrite",
     "Map Local",

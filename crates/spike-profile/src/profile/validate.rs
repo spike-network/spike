@@ -137,6 +137,8 @@ pub fn validate(profile: &Profile, options: &ValidateOptions) -> ValidationRepor
         });
     }
 
+    diags.extend(super::ip_rewrite::validate_ip_rewrite(profile));
+
     // Duplicate proxy / group names
     if options.unique_policy_names {
         check_unique_named(&mut diags, profile, "Proxy");

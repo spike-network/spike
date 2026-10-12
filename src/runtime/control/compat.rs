@@ -1022,7 +1022,7 @@ fn section_classification(name: &str, kind: SectionKind) -> Classification {
         ),
         "module" => classified(
             CapabilityStatus::Partial,
-            "local and catalog-enabled .sgmodule overlays are applied before validation; MTProto and parse-only Snell Server replace their entire sections, without inheriting earlier keys; declared case-sensitive parameters support name:default with triple-brace placeholders and legacy query-string defaults with percent placeholders; undeclared placeholders remain literal; the Control API exposes arguments-desc and supports installed module management, source-scoped local enable states and persistent parameters, and transactional local source imports and edits; requirement and platform metadata are retained without evaluation",
+            "local and catalog-enabled .sgmodule overlays are applied before validation; MTProto and parse-only Snell Server replace their entire sections, without inheriting earlier keys; parse-only IP Rewrite lines are prepended in module declaration order; declared case-sensitive parameters support name:default with triple-brace placeholders and legacy query-string defaults with percent placeholders; undeclared placeholders remain literal; the Control API exposes arguments-desc and supports installed module management, source-scoped local enable states and persistent parameters, and transactional local source imports and edits; requirement and platform metadata are retained without evaluation",
         ),
         "mtproto" => classified(
             CapabilityStatus::Active,
@@ -1051,6 +1051,10 @@ fn section_classification(name: &str, kind: SectionKind) -> Classification {
         "url rewrite" => classified(
             CapabilityStatus::Active,
             "rewrites, redirects, or rejects HTTP-engine URLs, including MITM-decrypted HTTPS",
+        ),
+        "ip rewrite" => classified(
+            CapabilityStatus::ParseOnly,
+            "ordered IPv4/IPv6 destination actions are validated and editable; TUN packet handling is not yet implemented",
         ),
         "header rewrite" => classified(
             CapabilityStatus::Active,
@@ -3357,6 +3361,7 @@ enabled = true
     fn section_capabilities_report_their_runtime_scope() {
         let profile = parse_str(
             "[Testing]\ndownload-concurrency = 4\n\
+             [IP Rewrite]\n192.0.2.1 = reflect\n\
              [Snell Server]\nport = 6160\n\
              [Ponte]\nclient-proxy-name = DIRECT\n\
              [DHCP]\nmax-lease-time = 86400\n",
@@ -3374,6 +3379,7 @@ enabled = true
         assert_eq!(testing.status, CapabilityStatus::Active);
 
         for (name, reason_fragment) in [
+            ("IP Rewrite", "TUN packet handling is not yet implemented"),
             (
                 "Snell Server",
                 "not implemented in the current runtime scope",

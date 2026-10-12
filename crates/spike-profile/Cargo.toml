@@ -11,6 +11,7 @@ publish = false
 anyhow = "1"
 fancy-regex = "0.19"
 http = "1"
+ipnet = "2"
 rand = "0.10"
 serde = { version = "1", features = ["derive"] }
 sha2 = "0.11"

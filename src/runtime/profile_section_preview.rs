@@ -10154,6 +10154,54 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn cached_ip_rewrite_views_preserve_order_and_read_only_source_bindings() {
+        let fixture = Fixture::new();
+        let root = fixture.0.join("Profile.conf");
+        let cache = fixture.0.join("cache");
+        let url = "https://config.example.test/ip-rewrite";
+        fs::write(
+            &root,
+            format!("[IP Rewrite]\n192.0.2.1 = reflect\n#!include {url}\n192.0.2.0/24 = drop\n[Module]\nRewrite = Rewrite.sgmodule\n[Rule]\nFINAL,DIRECT\n"),
+        )
+        .unwrap();
+        fs::write(
+            fixture.0.join("Rewrite.sgmodule"),
+            "[IP Rewrite]\n2001:db8::/32 = reject #!IOS-ONLY\n",
+        )
+        .unwrap();
+        let remote = "[IP Rewrite]\r\n192.0.2.2 = reject # retained\r\n";
+        let remote_path = fixture.cache(&cache, url, remote);
+        let view = read_cached_section_view(&root, &cache, None, "IP Rewrite", None, None)
+            .await
+            .unwrap();
+        let source = view["source"].as_str().unwrap();
+        let positions = [
+            "2001:db8::/32 = reject",
+            "192.0.2.1 = reflect",
+            "192.0.2.2 = reject",
+            "192.0.2.0/24 = drop",
+        ]
+        .map(|line| source.find(line).unwrap());
+        assert!(positions.windows(2).all(|pair| pair[0] < pair[1]));
+        assert!(source.contains("#!IOS-ONLY"));
+        let binding = view["binding"].as_str().unwrap();
+        let id = hex::encode(Sha256::digest(url.as_bytes()));
+        let document =
+            read_cached_source_document(&root, &cache, None, "IP Rewrite", None, &id, binding)
+                .await
+                .unwrap();
+        assert_eq!(document["source"], remote);
+        assert_eq!(document["read_only"], true);
+        assert_eq!(document["binding"], binding);
+        fs::write(remote_path, "[IP Rewrite]\n192.0.2.2 = drop\n").unwrap();
+        assert!(
+            read_cached_section_view(&root, &cache, None, "IP Rewrite", None, Some(binding))
+                .await
+                .is_err()
+        );
+    }
+
+    #[tokio::test]
     async fn cached_documents_preserve_raw_bytes_empty_origins_and_section_bindings() {
         let fixture = Fixture::new();
         let root = fixture.0.join("Profile.conf");
