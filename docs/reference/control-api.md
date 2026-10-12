@@ -573,11 +573,23 @@ rule sets. Refreshing an include updates only the sections that reference it;
 independent sections in a linked profile remain in the local document.
 
 Both full and single-provider refreshes stage remote resources before rebuilding
-the candidate runtime. A failed download, UTF-8 decode, provider parse, dependent
-snapshot validation, or listener activation keeps the previous runtime and its
-published disk cache. Ordinary reload and offline restart therefore retain the
-last successfully published provider data. A valid empty policy list still
-activates an empty group with the existing `SUBSTITUTE` behavior.
+the candidate runtime. A failed download, UTF-8 decode, or provider parse keeps
+that resource's published disk cache. Ordinary reload and offline restart
+therefore retain the last successfully published provider data. A valid empty
+policy list still activates an empty group with the existing `SUBSTITUTE`
+behavior.
+
+A single-provider refresh activates only when its target succeeds. A full
+refresh (`POST /spike/provider-refreshes` or `POST /providers/refresh` without an
+ID) force-fetches every resource independently and rebuilds once from the
+resources that succeeded; failed ones keep their previous cache. If any resource
+failed, the request still reports failure after that partial result is active:
+the task becomes `failed`, and the synchronous endpoint returns `500` with
+`error`. Compare the status revision to detect a partial activation. When no
+resource succeeds, or dependent snapshot validation or listener activation
+fails, the previous runtime stays active. The synchronous full refresh also
+downloads the configured Country/ASN databases when automatic updates are
+enabled; the asynchronous task includes them only when no other resource exists.
 
 Policy lists, rule sets, includes, Map Local bodies, and scripts share a cache
 generation. Successful activation publishes one generation pointer, rather than

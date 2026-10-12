@@ -719,6 +719,7 @@ fn operator_refresh_forces_fetch_and_preserves_revision_on_failure() {
     assert_eq!(runtime.dns_addresses("operator.example"), ["192.0.2.44"]);
 
     server.serve_invalid_policy();
+    server.response.lock().unwrap().rules_body = vec![0xff, 0xfe];
     let failed = runtime.force_refresh();
     assert_eq!(
         failed.status(),
@@ -756,7 +757,14 @@ fn failed_provider_refresh_preserves_cache_across_reload_and_offline_restart() {
             let failed = runtime.force_refresh_target(targeted.then_some(&id));
             assert_eq!(failed.status(), reqwest::StatusCode::INTERNAL_SERVER_ERROR);
             assert!(server.policy_requests.load(Ordering::Relaxed) > requests);
-            assert_eq!(runtime.status()["revision"], revision);
+            // A full refresh still activates the rule set that downloaded.
+            if targeted {
+                assert_eq!(runtime.status()["revision"], revision);
+            } else {
+                assert!(
+                    runtime.status()["revision"].as_u64().unwrap() > revision.as_u64().unwrap()
+                );
+            }
             assert_eq!(selected_members(&runtime.groups()), ["Node-A"]);
             assert_eq!(
                 runtime.cached_resource("policy-path"),
@@ -807,26 +815,40 @@ fn single_provider_refresh_publishes_only_the_target_without_fetching_other_sour
 }
 
 #[test]
-fn failed_later_provider_does_not_publish_an_earlier_valid_download() {
+fn full_refresh_publishes_valid_downloads_and_keeps_failed_resources() {
     let _test_guard = lock_provider_refresh_test();
     let server = ProviderServer::start("Node-A");
     let mut runtime = RunningSpike::start_with_interval(&server, 3600);
     wait_for_member(&mut runtime, &server, "Node-A");
-    let policies = runtime.cached_resource("policy-path");
+    let revision = runtime.status()["revision"].as_u64().unwrap();
     let rules = runtime.cached_resource("ruleset");
     server.serve_policy("Node-B");
     server.response.lock().unwrap().rules_body = vec![0xff, 0xfe];
     let failed = runtime.force_refresh();
     assert_eq!(failed.status(), reqwest::StatusCode::INTERNAL_SERVER_ERROR);
-    assert_eq!(selected_members(&runtime.groups()), ["Node-A"]);
-    assert_eq!(runtime.cached_resource("policy-path"), policies);
+    let failed: Value = serde_json::from_str(&failed.text().unwrap()).unwrap();
+    assert!(
+        failed["error"]
+            .as_str()
+            .unwrap()
+            .contains("1 external resource"),
+        "{failed}"
+    );
+    let status = runtime.status();
+    assert!(status["revision"].as_u64().unwrap() > revision);
+    assert_eq!(status["provider_refresh"]["last_result"], "error");
+    assert_eq!(selected_members(&runtime.groups()), ["Node-B"]);
+    assert_eq!(
+        runtime.cached_resource("policy-path"),
+        policy_body("Node-B").as_bytes()
+    );
     assert_eq!(runtime.cached_resource("ruleset"), rules);
     assert_eq!(runtime.reload()["ok"], true);
-    assert_eq!(selected_members(&runtime.groups()), ["Node-A"]);
+    assert_eq!(selected_members(&runtime.groups()), ["Node-B"]);
     assert_eq!(runtime.matched_policy("blocked.example"), "REJECT");
     drop(server);
     runtime.restart();
-    assert_eq!(selected_members(&runtime.groups()), ["Node-A"]);
+    assert_eq!(selected_members(&runtime.groups()), ["Node-B"]);
     assert_eq!(runtime.matched_policy("blocked.example"), "REJECT");
 }
 

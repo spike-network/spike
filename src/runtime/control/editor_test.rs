@@ -1447,8 +1447,8 @@ mod tests {
     #[tokio::test]
     async fn geodata_only_manual_task_reaches_refresh_and_preserves_runtime_on_failure() {
         for (key, expected) in [
-            ("geoip-maxmind-url", "refresh geoip database"),
-            ("asn-maxmind-url", "refresh ASN database"),
+            ("geoip-maxmind-url", "geoip: "),
+            ("asn-maxmind-url", "asn: "),
         ] {
             for disabled in [false, true] {
                 let fixture = Fixture::new();
@@ -1697,6 +1697,68 @@ mod tests {
         assert!(requested("/bad") > failed_attempts);
         assert_eq!(requested("/fresh"), 0);
         assert_eq!(requested("/manual"), 0);
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn synchronous_full_refresh_activates_successes_and_reports_failures() {
+        use crate::runtime::router::RequestMeta;
+
+        let (address, requests, server) = serve_rule_sets().await;
+        let fixture = Fixture::new();
+        let url = |name: &str| format!("http://{address}/{name}");
+        for name in ["good", "bad"] {
+            seed_rule_set_cache(
+                &fixture,
+                &url(name),
+                "DOMAIN,old.example.test\n",
+                std::time::Duration::ZERO,
+            );
+        }
+        std::fs::write(
+            &fixture.active,
+            format!(
+                "[General]\ndns-server = 192.0.2.53\ngeoip-maxmind-url = {}\n[Rule]\n\
+                 RULE-SET,{},REJECT,update-interval=3600\n\
+                 RULE-SET,{},REJECT,update-interval=3600\n\
+                 FINAL,DIRECT\n",
+                url("geoip"),
+                url("good"),
+                url("bad"),
+            ),
+        )
+        .unwrap();
+        let plane = fixture.plane_with_default_listener(false).await;
+        let revision = plane.current().revision;
+        let requested = |path: &str| {
+            requests
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|request| *request == path)
+                .count()
+        };
+        let geoip_requests = requested("/geoip");
+
+        let error = match plane.force_refresh_providers_request(None).await {
+            Err(crate::runtime::control::ProviderRefreshRequestError::Failed(error)) => {
+                format!("{error:#}")
+            }
+            Err(error) => panic!("unexpected refresh error: {error}"),
+            Ok(_) => panic!("failed resources are reported"),
+        };
+        assert!(error.contains("failed to refresh 2 external resource(s)"));
+        assert!(error.contains("geoip: "));
+        assert!(plane.current().revision > revision);
+        let policy = plane.current().router.match_policy(&RequestMeta {
+            host: "new.example.test".to_owned(),
+            port: 443,
+            ..Default::default()
+        });
+        assert_eq!(policy, "REJECT");
+        assert_eq!(requested("/good"), 1);
+        assert!(requested("/bad") >= 1);
+        assert!(requested("/geoip") > geoip_requests);
         server.abort();
     }
 

@@ -2141,7 +2141,7 @@ impl ControlPlane {
                 .force_refresh_providers_request_with_progress(
                     provider_id.as_deref(),
                     Some(&progress),
-                    provider_id.is_none(),
+                    false,
                 )
                 .await;
             plane.finish_provider_refresh_task(id, result, &inventory);
@@ -2240,7 +2240,7 @@ impl ControlPlane {
         crate::runtime::ControlProviderRefreshResult,
         ProviderRefreshRequestError,
     > {
-        self.force_refresh_providers_request_with_progress(id, None, false)
+        self.force_refresh_providers_request_with_progress(id, None, true)
             .await
     }
 
@@ -2248,7 +2248,7 @@ impl ControlPlane {
         &self,
         id: Option<&str>,
         progress: Option<&crate::runtime::provider::refresh::ProviderRefreshProgress>,
-        commit_partial_batch: bool,
+        include_geodata: bool,
     ) -> std::result::Result<
         crate::runtime::ControlProviderRefreshResult,
         ProviderRefreshRequestError,
@@ -2312,14 +2312,16 @@ impl ControlPlane {
                     });
                 }
                 result.map_err(ProviderRefreshRequestError::Failed)
-            } else if commit_partial_batch && !inventory.is_empty() {
-                self.refresh_external_providers_concurrently(&inventory, progress)
-                    .await
-                    .map_err(ProviderRefreshRequestError::Failed)
             } else {
-                self.refresh_providers(true, progress)
-                    .await
-                    .map_err(ProviderRefreshRequestError::Failed)
+                // Databases are part of a full refresh when requested, or when
+                // they are the only refreshable resources.
+                self.refresh_external_providers_concurrently(
+                    &inventory,
+                    include_geodata || inventory.is_empty(),
+                    progress,
+                )
+                .await
+                .map_err(ProviderRefreshRequestError::Failed)
             }
         }
         .await;
@@ -2524,23 +2526,137 @@ impl ControlPlane {
         (succeeded, failures)
     }
 
+    /// Operator full refresh: force-fetch every external resource (and the
+    /// configured databases when requested), activate whatever succeeded, and
+    /// report the failures after the partial result is live.
     async fn refresh_external_providers_concurrently(
         &self,
         providers: &[ExternalProvider],
+        include_geodata: bool,
         progress: Option<&crate::runtime::provider::refresh::ProviderRefreshProgress>,
     ) -> Result<crate::runtime::ControlReload> {
         let _reload_guard = self.reload_lock.lock().await;
+        let snap = self.current();
+        let geodata = if include_geodata {
+            Self::geodata_sources(&snap, &self.directories.cache_dir)
+                .into_iter()
+                .map(|(database, source, _)| (database, source))
+                .collect()
+        } else {
+            Vec::new()
+        };
+        let refresh = self
+            .refresh_external_resources_locked(&snap, providers, &geodata, progress)
+            .await?;
+        if !refresh.failures.is_empty() {
+            anyhow::bail!(
+                "failed to refresh {} external resource(s): {}",
+                refresh.failures.len(),
+                refresh.failures.join("; ")
+            );
+        }
+        refresh
+            .reload
+            .context("provider refresh produced no reload")
+    }
+
+    /// Background refresh: fetch only resources whose cache is missing or past
+    /// its interval, activate whatever succeeded, and report the rest so the
+    /// scheduler can retry them without re-fetching fresh resources.
+    pub(super) async fn refresh_due_providers(&self) -> Result<DueProviderRefresh> {
+        let _reload_guard = self.reload_lock.lock().await;
+        let snap = self.current();
+        let base_dir = self.profile_path.parent().unwrap_or_else(|| Path::new("."));
+        let providers =
+            crate::runtime::provider::refresh::due_external_providers(list_external_providers(
+                &snap.ruleset_resources,
+                snap.engine.table(),
+                &self.directories.cache_dir,
+                base_dir,
+                &snap.remote_include_resources,
+            ));
+        let geodata = Self::geodata_sources(&snap, &self.directories.cache_dir)
+            .into_iter()
+            .filter(|(_, _, remaining)| remaining.is_zero())
+            .map(|(database, source, _)| (database, source))
+            .collect::<Vec<_>>();
+        if providers.is_empty() && geodata.is_empty() {
+            return Ok(DueProviderRefresh {
+                reload: None,
+                failures: Vec::new(),
+            });
+        }
+        self.refresh_external_resources_locked(&snap, &providers, &geodata, None)
+            .await
+    }
+
+    fn geodata_sources<'a>(
+        snap: &'a RuntimeSnapshot,
+        cache_root: &Path,
+    ) -> Vec<(crate::runtime::ControlGeodataDatabase, &'a str, Duration)> {
+        crate::runtime::provider::refresh::geodata_refresh_after(
+            cache_root,
+            (
+                snap.general.geoip_maxmind_url.as_deref(),
+                snap.geoip.loaded(),
+            ),
+            (
+                snap.general.asn_maxmind_url.as_deref(),
+                snap.geoip.asn_database_info().is_some(),
+            ),
+            !snap.general.disable_geoip_db_auto_update,
+        )
+    }
+
+    /// Download the given resources independently and rebuild once from
+    /// caches. Fails only when nothing succeeded; otherwise returns the reload
+    /// together with the resources that kept their previous contents.
+    async fn refresh_external_resources_locked(
+        &self,
+        snap: &RuntimeSnapshot,
+        providers: &[ExternalProvider],
+        geodata: &[(crate::runtime::ControlGeodataDatabase, &str)],
+        progress: Option<&crate::runtime::provider::refresh::ProviderRefreshProgress>,
+    ) -> Result<DueProviderRefresh> {
+        let mut refreshed = 0_usize;
+        let mut failures = Vec::new();
+        let policy = crate::runtime::provider::remote_cache::RemoteFetchPolicy::active(
+            Arc::clone(&snap.router),
+            Arc::clone(&snap.engine),
+            Arc::clone(&snap.geoip),
+        );
+        for &(database, source) in geodata {
+            match super::super::geoip::update_database(
+                database,
+                source,
+                &self.directories.cache_dir,
+                &policy,
+            )
+            .await
+            {
+                Ok(()) => refreshed += 1,
+                Err(error) => {
+                    let name = match database {
+                        crate::runtime::ControlGeodataDatabase::Country => "geoip",
+                        crate::runtime::ControlGeodataDatabase::Asn => "asn",
+                    };
+                    failures.push(format!("{name}: {error:#}"));
+                }
+            }
+        }
+
         let cache_generation = Arc::new(
             crate::runtime::provider::cache_generation::CacheGeneration::begin(
                 &self.directories.cache_dir,
             )
             .await?,
         );
-        let (succeeded, failures) = self
+        let (succeeded, provider_failures) = self
             .stage_external_providers(providers, &cache_generation, progress)
             .await;
-
-        if succeeded.is_empty() {
+        refreshed += succeeded.len();
+        failures.extend(provider_failures);
+        if refreshed == 0 {
             anyhow::bail!(
                 "failed to refresh {} external resource(s): {}",
                 failures.len(),
@@ -2548,6 +2664,8 @@ impl ControlPlane {
             );
         }
 
+        // Rebuild from caches only: resources that failed keep their previous
+        // entry and are not fetched a second time during the rebuild.
         let reload = match self
             .reload_snapshot_with_cache_generation_locked(
                 true,
@@ -2580,115 +2698,6 @@ impl ControlPlane {
                 return Err(error);
             }
         };
-
-        if !failures.is_empty() {
-            anyhow::bail!(
-                "failed to refresh {} external resource(s): {}",
-                failures.len(),
-                failures.join("; ")
-            );
-        }
-        Ok(reload)
-    }
-
-    /// Background refresh: fetch only resources whose cache is missing or past
-    /// its interval, activate whatever succeeded, and report the rest so the
-    /// scheduler can retry them without re-fetching fresh resources.
-    pub(super) async fn refresh_due_providers(&self) -> Result<DueProviderRefresh> {
-        let _reload_guard = self.reload_lock.lock().await;
-        let snap = self.current();
-        let base_dir = self.profile_path.parent().unwrap_or_else(|| Path::new("."));
-        let providers =
-            crate::runtime::provider::refresh::due_external_providers(list_external_providers(
-                &snap.ruleset_resources,
-                snap.engine.table(),
-                &self.directories.cache_dir,
-                base_dir,
-                &snap.remote_include_resources,
-            ));
-        let geodata = crate::runtime::provider::refresh::geodata_refresh_after(
-            &self.directories.cache_dir,
-            (
-                snap.general.geoip_maxmind_url.as_deref(),
-                snap.geoip.loaded(),
-            ),
-            (
-                snap.general.asn_maxmind_url.as_deref(),
-                snap.geoip.asn_database_info().is_some(),
-            ),
-            !snap.general.disable_geoip_db_auto_update,
-        )
-        .into_iter()
-        .filter(|(_, _, remaining)| remaining.is_zero())
-        .collect::<Vec<_>>();
-        if providers.is_empty() && geodata.is_empty() {
-            return Ok(DueProviderRefresh {
-                reload: None,
-                failures: Vec::new(),
-            });
-        }
-
-        let mut refreshed = 0_usize;
-        let mut failures = Vec::new();
-        let policy = crate::runtime::provider::remote_cache::RemoteFetchPolicy::active(
-            Arc::clone(&snap.router),
-            Arc::clone(&snap.engine),
-            Arc::clone(&snap.geoip),
-        );
-        for (database, source, _) in geodata {
-            match super::super::geoip::update_database(
-                database,
-                source,
-                &self.directories.cache_dir,
-                &policy,
-            )
-            .await
-            {
-                Ok(()) => refreshed += 1,
-                Err(error) => {
-                    let name = match database {
-                        crate::runtime::ControlGeodataDatabase::Country => "geoip",
-                        crate::runtime::ControlGeodataDatabase::Asn => "asn",
-                    };
-                    failures.push(format!("{name}: {error:#}"));
-                }
-            }
-        }
-
-        let cache_generation = Arc::new(
-            crate::runtime::provider::cache_generation::CacheGeneration::begin(
-                &self.directories.cache_dir,
-            )
-            .await?,
-        );
-        let (succeeded, provider_failures) = self
-            .stage_external_providers(&providers, &cache_generation, None)
-            .await;
-        refreshed += succeeded.len();
-        failures.extend(provider_failures);
-        if refreshed == 0 {
-            anyhow::bail!(
-                "failed to refresh {} external resource(s): {}",
-                failures.len(),
-                failures.join("; ")
-            );
-        }
-
-        // Rebuild from caches only: resources that failed keep their previous
-        // entry and are not fetched a second time during the rebuild.
-        let reload = self
-            .reload_snapshot_with_cache_generation_locked(
-                true,
-                false,
-                true,
-                ReloadCacheTarget {
-                    profile_path: self.active_profile_path(),
-                    targeted_provider_refresh: true,
-                },
-                None,
-                cache_generation,
-            )
-            .await?;
         Ok(DueProviderRefresh {
             reload: Some(reload),
             failures,
@@ -2762,6 +2771,7 @@ impl ControlPlane {
         result
     }
 
+    #[cfg(test)]
     pub(super) async fn refresh_providers(
         &self,
         force_refresh: bool,
@@ -2780,6 +2790,7 @@ impl ControlPlane {
             .await
     }
 
+    #[cfg(test)]
     async fn reload_snapshot_with_progress(
         &self,
         scheduled_provider_refresh: bool,
