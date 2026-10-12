@@ -1447,10 +1447,7 @@ mod tests {
 
     #[tokio::test]
     async fn geodata_only_manual_task_reaches_refresh_and_preserves_runtime_on_failure() {
-        for (key, expected) in [
-            ("geoip-maxmind-url", "geoip: "),
-            ("asn-maxmind-url", "asn: "),
-        ] {
+        for (key, expected) in [("geoip-maxmind-url", "geoip"), ("asn-maxmind-url", "asn")] {
             for disabled in [false, true] {
                 let fixture = Fixture::new();
                 let source = format!(
@@ -1460,14 +1457,15 @@ mod tests {
                 let plane = Arc::new(fixture.plane().await);
                 let baseline = plane.current();
                 let stores = plane.current_stores();
-                assert!(plane.list_providers().providers.is_empty());
+                let providers = plane.list_providers().providers;
+                assert_eq!(providers.len(), 1);
+                assert_eq!(providers[0].type_name, expected);
+                assert_eq!(providers[0].source_kind, "remote");
+                assert_eq!(providers[0].status, "missing");
                 if disabled {
-                    assert!(plane.start_embedded_provider_refresh_task(None).is_err());
-                    assert!(Arc::ptr_eq(&plane.current(), &baseline));
-                    assert!(Arc::ptr_eq(&plane.current_stores(), &stores));
-                    assert_eq!(std::fs::read_to_string(&fixture.active).unwrap(), source);
-                    continue;
+                    assert_eq!(providers[0].update_interval_seconds, 0);
                 }
+                let expected = format!("{}: ", providers[0].id);
                 let started = plane.start_embedded_provider_refresh_task(None).unwrap();
                 let task = tokio::time::timeout(std::time::Duration::from_secs(2), async {
                     loop {
@@ -1485,7 +1483,7 @@ mod tests {
                     task.status,
                     crate::runtime::ControlProviderRefreshTaskStatus::Failed
                 );
-                assert!(task.error.unwrap().contains(expected));
+                assert!(task.error.unwrap().contains(&expected));
                 assert!(Arc::ptr_eq(&plane.current(), &baseline));
                 assert!(Arc::ptr_eq(&plane.current_stores(), &stores));
                 assert_eq!(std::fs::read_to_string(&fixture.active).unwrap(), source);
@@ -1745,6 +1743,13 @@ mod tests {
         .unwrap();
         let plane = fixture.plane_with_default_listener(false).await;
         let revision = plane.current().revision;
+        let geoip_id = plane
+            .list_providers()
+            .providers
+            .into_iter()
+            .find(|provider| provider.type_name == "geoip")
+            .unwrap()
+            .id;
         let requested = |path: &str| {
             requests
                 .lock()
@@ -1763,7 +1768,7 @@ mod tests {
             Ok(_) => panic!("failed resources are reported"),
         };
         assert!(error.contains("failed to refresh 2 external resource(s)"));
-        assert!(error.contains("geoip: "));
+        assert!(error.contains(&format!("{geoip_id}: ")));
         assert!(plane.current().revision > revision);
         let policy = plane.current().router.match_policy(&RequestMeta {
             host: "new.example.test".to_owned(),
