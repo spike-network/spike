@@ -4,7 +4,7 @@ use crate::runtime::provider::remote_include::RemoteProfileDocuments;
 use anyhow::{Result, anyhow, ensure};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
 impl ControlPlane {
@@ -151,10 +151,12 @@ impl ControlPlane {
             expected_revision.is_none_or(|revision| revision == snapshot.revision),
             "Loaded configuration changed; reload the sources"
         );
+        let inventory =
+            named_section_inventory(&snapshot.profile, &snapshot.profile_path, section)?;
         Ok(
             json!({ "kind": "loaded", "profile_path": snapshot.profile_path,
             "revision": snapshot.revision, "binding": null, "section": section,
-            "names": crate::profile::profile_named_section_names(&snapshot.profile, section).map_err(anyhow::Error::msg)? }),
+            "names": inventory["names"], "items": inventory["items"] }),
         )
     }
 
@@ -272,6 +274,69 @@ impl ControlPlane {
     }
 }
 
+pub(crate) fn named_section_inventory(
+    profile: &Profile,
+    path: &Path,
+    section: &str,
+) -> Result<Value> {
+    let names = crate::profile::profile_named_section_names(profile, section)
+        .map_err(anyhow::Error::msg)?;
+    let mut origins = BTreeMap::<&str, Vec<Value>>::new();
+    for block in profile
+        .sections_named(section)
+        .filter(|block| !block.is_named_wildcard())
+    {
+        let sources = origins
+            .entry(block.arg.as_deref().unwrap_or_default())
+            .or_default();
+        let modules: BTreeSet<_> = block
+            .entries
+            .iter()
+            .filter_map(|entry| entry.module())
+            .collect();
+        for module in &modules {
+            let source = json!({"kind":"module", "display":module});
+            if !sources.contains(&source) {
+                sources.push(source);
+            }
+        }
+        for origin in block
+            .file
+            .iter()
+            .chain(block.entries.iter().filter_map(|entry| entry.file()))
+        {
+            let raw = origin.to_string_lossy();
+            let source = if raw == "<string>" || raw.starts_with("<module-editor:") {
+                if !modules.is_empty() {
+                    continue;
+                }
+                json!({"kind":"module", "display":""})
+            } else if crate::runtime::provider::remote_cache::looks_like_url(&raw) {
+                let host = reqwest::Url::parse(&raw)
+                    .ok()
+                    .and_then(|url| url.host_str().map(str::to_owned))
+                    .unwrap_or_default();
+                json!({"kind":"remote", "display":host})
+            } else {
+                let display = origin
+                    .strip_prefix(path.parent().unwrap_or(Path::new("")))
+                    .ok()
+                    .filter(|relative| !relative.as_os_str().is_empty())
+                    .unwrap_or_else(|| origin.file_name().map(Path::new).unwrap_or(origin));
+                json!({"kind":if origin == path {"profile"} else {"local"}, "display":display})
+            };
+            if !sources.contains(&source) {
+                sources.push(source);
+            }
+        }
+    }
+    let items: Vec<_> = names.iter().map(|name| {
+            json!({"name":name, "sources":origins.get(name.as_str()).cloned().unwrap_or_default()})
+        })
+        .collect();
+    Ok(json!({"names":names, "items":items}))
+}
+
 pub(crate) fn loaded_section_view(
     profile: &Profile,
     path: &Path,
@@ -383,6 +448,77 @@ mod tests {
     use super::*;
     use crate::profile::{ParseOptions, RemoteIncludeDocument, parse_file_with_remote_includes};
     use std::collections::HashMap;
+
+    #[test]
+    fn named_inventory_redacts_remote_origins_even_for_empty_imported_sections() {
+        let root =
+            std::env::temp_dir().join(format!("spike-named-remote-{}", rand::random::<u64>()));
+        std::fs::create_dir(&root).unwrap();
+        let path = root.join("Profile.conf");
+        let url = "https://config.example.test/private/members?token=mock-secret";
+        std::fs::write(&path, format!("[Ruleset *]\n#!include {url}\n")).unwrap();
+        let profile = parse_file_with_remote_includes(
+            &path,
+            &ParseOptions::default(),
+            HashMap::from([(
+                url.into(),
+                RemoteIncludeDocument {
+                    source: PathBuf::from(url),
+                    text: "[Ruleset Empty]\n[Ruleset Imported]\nDOMAIN,member.example.test\n"
+                        .into(),
+                },
+            )]),
+        )
+        .unwrap();
+        std::fs::remove_dir_all(root).unwrap();
+        let inventory = named_section_inventory(&profile, &path, "Ruleset").unwrap();
+        assert_eq!(inventory["names"], json!(["Empty", "Imported"]));
+        for item in inventory["items"].as_array().unwrap() {
+            assert_eq!(
+                item["sources"],
+                json!([{"kind":"remote","display":"config.example.test"}])
+            );
+        }
+        let serialized = inventory.to_string();
+        for sensitive in ["private/members", "mock-secret", "member.example.test"] {
+            assert!(!serialized.contains(sensitive));
+        }
+    }
+
+    #[test]
+    fn named_inventory_preserves_wildcard_header_origins_including_empty_sections() {
+        let root =
+            std::env::temp_dir().join(format!("spike-named-origins-{}", rand::random::<u64>()));
+        std::fs::create_dir(&root).unwrap();
+        let path = root.join("Profile.conf");
+        let shared = root.join("Shared.conf");
+        let mut source = String::new();
+        let mut child = String::new();
+        for section in ["Ruleset", "WireGuard", "Tailscale"] {
+            source.push_str(&format!(
+                "[{section} Root]\n[{section} *]\n#!include Shared.conf\n"
+            ));
+            child.push_str(&format!("[{section} Imported]\n[{section} Empty]\n"));
+        }
+        std::fs::write(&path, source).unwrap();
+        std::fs::write(&shared, child).unwrap();
+        let profile = crate::profile::parse_file(&path, &ParseOptions::default()).unwrap();
+        std::fs::remove_dir_all(&root).unwrap();
+        for section in ["Ruleset", "WireGuard", "Tailscale"] {
+            let inventory = named_section_inventory(&profile, &path, section).unwrap();
+            assert_eq!(inventory["names"], json!(["Root", "Imported", "Empty"]));
+            assert_eq!(
+                inventory["items"],
+                json!([
+                    {"name":"Root", "sources":[{"kind":"profile","display":"Profile.conf"}]},
+                    {"name":"Imported", "sources":[{"kind":"local","display":"Shared.conf"}]},
+                    {"name":"Empty", "sources":[{"kind":"local","display":"Shared.conf"}]}
+                ])
+            );
+            assert!(!inventory.to_string().contains(root.to_str().unwrap()));
+        }
+        assert!(named_section_inventory(&profile, &path, "General").is_err());
+    }
 
     #[test]
     fn loaded_mixed_and_nested_remote_views_preserve_order_and_requirements() {

@@ -214,6 +214,8 @@ MITM 原始配置编辑通过 FFI 的 `mitm_schema`、`mitm_entries`、`update_m
 
 私有 `rule_resource_error_ids` 使用本地及完整离线缓存的模块/include 命名空间，复用规则、命名 Ruleset 和 Host 集合的资源展开，返回错误正文的 SHA-256 标识。它不下载、不写来源或返回原始诊断。删除命名 Ruleset 前后比较这些标识，可拒绝新增的失效引用，同时保留无关既有错误；不能仅使用不展开规则资源的通用声明校验来判断删除合法性。
 
+私有命名段名称读取同时返回 `items:[{name,sources:[{kind,display}]}]`，名称及顺序与既有 `names` 一致。来源来自同一已展开 AST 的物理 header、条目和模块归属，不重新读取运行配置文件；空通配导入段保留其 header 来源。`profile` 表示主配置，`local` 表示本地 include 文件，展示相对路径（树外只展示文件名）；`remote` 只展示主机，不输出 URL path/query 或凭据；`module` 使用条目实际模块实例名，空模块段未保留实例名时仅标记模块，不猜文件名，也不改变原有 AST 来源或 binding。合并段可有多个来源，该展示信息不授予写入权限；来源浏览器与保存事务继续使用原有只读及归属检查。缓存读取仍须完整离线命名空间与 binding，活动读取仍绑定 revision。
+
 WireGuard 的本地多来源表单可按命名 section 切换物理文件。`update_wireguard_source` 的可选 `fragment` 模式仍校验本文件声明的字段及 peer，但允许必需字段在其他来源；保存事务必须调用 `validate_wireguard_file` 展开配置后复用 runtime 校验完整命名配置，失败回滚。默认完整源码编辑继续要求本文件包含完整配置。这两个接口不启动隧道、不访问网络、不求值条件，错误不返回字段值或文件路径。
 
 `file_mitm_ca_material` 是本地编辑器专用的 FFI 读取接口，展开本地 include 后复用 runtime 的 CA 解析，支持内联证书及 Keystore 引用，引用错误不会回退到内联材料。无证书声明时返回空材料；不下载远程来源、不叠加模块、不求值条件。结果包含私钥归档和密码，禁止记录日志或公开到控制 API。macOS 客户端可用其检查证书、导出公钥证书及按用户操作安装信任，不改写 Keystore 引用。

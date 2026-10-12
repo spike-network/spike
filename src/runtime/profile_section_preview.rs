@@ -792,10 +792,12 @@ pub async fn read_cached_named_section_names(
     crate::profile::profile_named_section_names(&empty_profile(), section)
         .map_err(anyhow::Error::msg)?;
     let cached = load_cached_sources(path, cache_root, installed_dir, expected_binding).await?;
+    let inventory =
+        super::control::named_section_inventory(&cached.loaded.profile, &cached.root, section)?;
     Ok(
         serde_json::json!({ "kind": "cached", "profile_path": cached.root,
         "revision": null, "binding": cached.binding, "section": section,
-        "names": crate::profile::profile_named_section_names(&cached.loaded.profile, section).map_err(anyhow::Error::msg)? }),
+        "names": inventory["names"], "items": inventory["items"] }),
     )
 }
 
@@ -8060,7 +8062,7 @@ mod tests {
         let cache = fixture.0.join("cache");
         let modules = fixture.0.join("modules");
         fs::create_dir(&modules).unwrap();
-        fs::write(modules.join("Feature.sgmodule"), "[Ruleset ModuleSet]\nDOMAIN,module.example.test\n[WireGuard Tunnel]\nprivate-key = mock-secret\n").unwrap();
+        fs::write(modules.join("Feature.sgmodule"), "[Ruleset ModuleSet]\nDOMAIN,module.example.test\n[Ruleset EmptyModule]\n[WireGuard Tunnel]\nprivate-key = mock-secret\n").unwrap();
         fs::write(&root, format!("[Ruleset Root]\nDOMAIN,root.example.test\n#!include Members.conf\n#!include {url}\n[Module]\nFeature = https://modules.example.test/feature.sgmodule\n[Rule]\nFINAL,DIRECT\n")).unwrap();
         let local = fixture.0.join("Members.conf");
         fs::write(&local, "[Ruleset Root]\nDOMAIN,local.example.test\n").unwrap();
@@ -8074,7 +8076,30 @@ mod tests {
             read_cached_named_section_names(&root, &cache, Some(&modules), "Ruleset", None)
                 .await
                 .unwrap();
-        assert_eq!(result["names"], serde_json::json!(["Root", "ModuleSet"]));
+        assert_eq!(
+            result["names"],
+            serde_json::json!(["Root", "ModuleSet", "EmptyModule"])
+        );
+        assert_eq!(
+            result["items"][0],
+            serde_json::json!({"name":"Root","sources":[
+                {"kind":"profile","display":"Example.conf"},
+                {"kind":"local","display":"Members.conf"},
+                {"kind":"remote","display":"127.0.0.1"}
+            ]})
+        );
+        assert_eq!(
+            result["items"][1],
+            serde_json::json!({"name":"ModuleSet","sources":[
+                {"kind":"module","display":"Feature"}
+            ]})
+        );
+        assert_eq!(
+            result["items"][2],
+            serde_json::json!({"name":"EmptyModule","sources":[
+                {"kind":"module","display":""}
+            ]})
+        );
         assert_eq!(result["kind"], "cached");
         assert!(result["revision"].is_null());
         assert!(!result.to_string().contains("mock-secret"));

@@ -2911,6 +2911,8 @@ mod tests {
         };
         let names = runtime.request(read(path.clone(), revision)).unwrap();
         assert_eq!(names["names"], json!(["Loaded"]));
+        assert_eq!(names["items"][0]["name"], "Loaded");
+        assert_eq!(names["items"][0]["sources"][0]["kind"], "profile");
         assert_eq!(names["kind"], "loaded");
         std::fs::write(
             &path,
