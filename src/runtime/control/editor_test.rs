@@ -1519,6 +1519,136 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn due_refresh_activates_successes_and_retries_only_stale_failures() {
+        use crate::runtime::provider::remote_cache;
+        use crate::runtime::router::RequestMeta;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let requests = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let server = tokio::spawn({
+            let requests = Arc::clone(&requests);
+            async move {
+                loop {
+                    let (mut socket, _) = listener.accept().await.unwrap();
+                    let mut request = [0_u8; 1024];
+                    let read = socket.read(&mut request).await.unwrap();
+                    let path = String::from_utf8_lossy(&request[..read])
+                        .split_whitespace()
+                        .nth(1)
+                        .unwrap_or_default()
+                        .to_owned();
+                    let response = if path == "/good" {
+                        let body = "DOMAIN,new.example.test\n";
+                        format!(
+                            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                            body.len()
+                        )
+                    } else {
+                        "HTTP/1.1 500 Internal Server Error\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                            .to_owned()
+                    };
+                    requests.lock().unwrap().push(path);
+                    let _ = socket.write_all(response.as_bytes()).await;
+                }
+            }
+        });
+
+        let fixture = Fixture::new();
+        let url = |name: &str| format!("http://{address}/{name}");
+        let stale = std::time::SystemTime::now() - std::time::Duration::from_secs(2 * 60 * 60);
+        for (name, cached, modified) in [
+            ("good", "DOMAIN,old.example.test\n", stale),
+            ("bad", "DOMAIN,kept.example.test\n", stale),
+            (
+                "fresh",
+                "DOMAIN,fresh.example.test\n",
+                std::time::SystemTime::now(),
+            ),
+            ("manual", "DOMAIN,manual.example.test\n", stale),
+        ] {
+            let path =
+                remote_cache::cache_file(&fixture.directories.cache_dir, "ruleset", &url(name));
+            crate::runtime::directories::ensure_private_directory(path.parent().unwrap()).unwrap();
+            remote_cache::write_cache_atomic(&path, cached.as_bytes()).unwrap();
+            std::fs::File::options()
+                .write(true)
+                .open(&path)
+                .unwrap()
+                .set_modified(modified)
+                .unwrap();
+        }
+        std::fs::write(
+            &fixture.active,
+            format!(
+                "[General]\ndns-server = 192.0.2.53\n[Rule]\n\
+                 RULE-SET,{},REJECT,update-interval=3600\n\
+                 RULE-SET,{},REJECT,update-interval=3600\n\
+                 RULE-SET,{},REJECT,update-interval=3600\n\
+                 RULE-SET,{},REJECT,update-interval=-1\n\
+                 FINAL,DIRECT\n",
+                url("good"),
+                url("bad"),
+                url("fresh"),
+                url("manual"),
+            ),
+        )
+        .unwrap();
+        let plane = fixture.plane_with_default_listener(false).await;
+        let policy = |host: &str| {
+            plane.current().router.match_policy(&RequestMeta {
+                host: host.to_owned(),
+                port: 443,
+                ..Default::default()
+            })
+        };
+        let requested = |path: &str| {
+            requests
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|request| *request == path)
+                .count()
+        };
+
+        let outcome = plane.refresh_due_providers().await.unwrap();
+        let reload = outcome.reload.expect("successful resources are activated");
+        assert_eq!(reload.revision, 8);
+        assert_eq!(outcome.failures.len(), 1);
+        assert!(
+            outcome.failures[0].starts_with(&crate::runtime::provider::refresh::provider_id(
+                "ruleset",
+                "",
+                &url("bad"),
+            ))
+        );
+        assert_eq!(policy("new.example.test"), "REJECT");
+        assert_eq!(policy("old.example.test"), "DIRECT");
+        assert_eq!(policy("kept.example.test"), "REJECT");
+        assert_eq!(policy("fresh.example.test"), "REJECT");
+        assert_eq!(policy("manual.example.test"), "REJECT");
+        assert_eq!(requested("/good"), 1);
+        assert!(requested("/bad") >= 1);
+        assert_eq!(requested("/fresh"), 0);
+        assert_eq!(requested("/manual"), 0);
+
+        let failed_attempts = requested("/bad");
+        let error = match plane.refresh_due_providers().await {
+            Ok(_) => panic!("the only due resource keeps failing"),
+            Err(error) => format!("{error:#}"),
+        };
+        assert!(error.contains("failed to refresh 1 external resource(s)"));
+        assert_eq!(plane.current().revision, 8);
+        assert_eq!(policy("kept.example.test"), "REJECT");
+        assert_eq!(requested("/good"), 1);
+        assert!(requested("/bad") > failed_attempts);
+        assert_eq!(requested("/fresh"), 0);
+        assert_eq!(requested("/manual"), 0);
+        server.abort();
+    }
+
+    #[tokio::test]
     async fn cancelled_profile_switch_retains_the_active_selection_and_runtime() {
         let fixture = Fixture::new();
         std::fs::write(

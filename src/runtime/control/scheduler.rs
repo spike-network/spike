@@ -62,7 +62,6 @@ pub(crate) async fn run_provider_refresh_scheduler(plane: Arc<ControlPlane>) {
             continue;
         }
 
-        let retrying = retry_delay.is_some();
         let (delay, backoff) = match retry_delay.take() {
             Some(delay) => (delay, Some(delay)),
             None if refresh_succeeded => match scheduled_delay_after_success(plan) {
@@ -96,41 +95,51 @@ pub(crate) async fn run_provider_refresh_scheduler(plane: Arc<ControlPlane>) {
 
         let _refresh_guard = plane.provider_refresh_lock.lock().await;
         plane.provider_refresh_state.begin_attempt();
-        match plane.refresh_providers(retrying, None).await {
-            Ok(reload) => {
-                plane.provider_refresh_state.record_success();
-                retry_delay = None;
-                refresh_succeeded = true;
-                plane.events.publish("provider.refresh-succeeded", &reload);
-                info!(
-                    revision = reload.revision,
-                    attempts_total = plane.provider_refresh_status().attempts_total,
-                    successes_total = plane.provider_refresh_status().successes_total,
-                    "provider refresh completed"
+        let (error, partial) = match plane.refresh_due_providers().await {
+            Ok(outcome) => {
+                if let Some(reload) = &outcome.reload {
+                    plane.events.publish("provider.refresh-succeeded", reload);
+                    info!(
+                        revision = reload.revision,
+                        failed = outcome.failures.len(),
+                        "provider refresh completed"
+                    );
+                }
+                if outcome.failures.is_empty() {
+                    plane.provider_refresh_state.record_success();
+                    retry_delay = None;
+                    refresh_succeeded = true;
+                    continue;
+                }
+                let error = anyhow::anyhow!(
+                    "failed to refresh {} external resource(s): {}",
+                    outcome.failures.len(),
+                    outcome.failures.join("; ")
                 );
+                (error, outcome.reload.is_some())
             }
-            Err(error) => {
-                refresh_succeeded = false;
-                let consecutive_failures = plane.provider_refresh_state.record_failure();
-                let interval = plan.interval.unwrap_or(RULESET_REFRESH_INTERVAL);
-                let backoff = retry_backoff(interval, consecutive_failures);
-                retry_delay = Some(backoff);
-                plane.events.publish(
-                    "provider.refresh-failed",
-                    serde_json::json!({
-                        "error": format!("{error:#}"),
-                        "consecutive_failures": consecutive_failures,
-                        "backoff_seconds": backoff.as_secs(),
-                    }),
-                );
-                error!(
-                    error = %error,
-                    consecutive_failures,
-                    backoff_seconds = backoff.as_secs(),
-                    "provider refresh failed; keeping active snapshot"
-                );
-            }
-        }
+            Err(error) => (error, false),
+        };
+        refresh_succeeded = false;
+        let consecutive_failures = plane.provider_refresh_state.record_failure();
+        let interval = plan.interval.unwrap_or(RULESET_REFRESH_INTERVAL);
+        let backoff = retry_backoff(interval, consecutive_failures);
+        retry_delay = Some(backoff);
+        plane.events.publish(
+            "provider.refresh-failed",
+            serde_json::json!({
+                "error": format!("{error:#}"),
+                "consecutive_failures": consecutive_failures,
+                "backoff_seconds": backoff.as_secs(),
+                "partial": partial,
+            }),
+        );
+        error!(
+            error = %error,
+            consecutive_failures,
+            backoff_seconds = backoff.as_secs(),
+            "provider refresh failed; keeping previous resources"
+        );
     }
 }
 

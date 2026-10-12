@@ -6,8 +6,8 @@ use crate::profile::{Profile, collect_remote_rulesets};
 use crate::runtime::policy::PolicyTable;
 use crate::runtime::provider::remote_cache;
 use crate::runtime::{
-    ControlProviderAvailability, ControlProviderFreshness, ControlProviderRefresh,
-    ControlProviderRefreshItem,
+    ControlGeodataDatabase, ControlProviderAvailability, ControlProviderFreshness,
+    ControlProviderRefresh, ControlProviderRefreshItem,
 };
 use sha2::{Digest, Sha256};
 use std::path::Path;
@@ -91,29 +91,9 @@ impl ProviderRefreshPlan {
             plan.consider(remaining, interval);
         }
 
-        if geoip_auto_update && country.0.is_some_and(|url| !url.is_empty()) {
+        for (_, _, remaining) in geodata_refresh_after(cache_root, country, asn, geoip_auto_update)
+        {
             plan.geoip_provider = true;
-            let remaining = if country.1 {
-                crate::runtime::geoip::cache_refresh_after(
-                    &crate::runtime::geoip::db_path(cache_root),
-                    crate::runtime::geoip::GEOIP_REFRESH_INTERVAL,
-                )
-            } else {
-                Duration::ZERO
-            };
-            plan.consider(remaining, crate::runtime::geoip::GEOIP_REFRESH_INTERVAL);
-        }
-
-        if geoip_auto_update && asn.0.is_some_and(|url| !url.is_empty()) {
-            plan.geoip_provider = true;
-            let remaining = if asn.1 {
-                crate::runtime::geoip::cache_refresh_after(
-                    &crate::runtime::geoip::asn_db_path(cache_root),
-                    crate::runtime::geoip::GEOIP_REFRESH_INTERVAL,
-                )
-            } else {
-                Duration::ZERO
-            };
             plan.consider(remaining, crate::runtime::geoip::GEOIP_REFRESH_INTERVAL);
         }
 
@@ -152,6 +132,45 @@ impl ProviderRefreshPlan {
             self.interval = Some(interval);
         }
     }
+}
+
+/// Auto-updating databases with their source and the time left until due.
+/// An unloaded database is due immediately.
+pub(crate) fn geodata_refresh_after<'a>(
+    cache_root: &Path,
+    country: (Option<&'a str>, bool),
+    asn: (Option<&'a str>, bool),
+    geoip_auto_update: bool,
+) -> Vec<(ControlGeodataDatabase, &'a str, Duration)> {
+    if !geoip_auto_update {
+        return Vec::new();
+    }
+    [
+        (
+            ControlGeodataDatabase::Country,
+            country,
+            crate::runtime::geoip::db_path(cache_root),
+        ),
+        (
+            ControlGeodataDatabase::Asn,
+            asn,
+            crate::runtime::geoip::asn_db_path(cache_root),
+        ),
+    ]
+    .into_iter()
+    .filter_map(|(database, (url, loaded), path)| {
+        let url = url.filter(|url| !url.is_empty())?;
+        let remaining = if loaded {
+            crate::runtime::geoip::cache_refresh_after(
+                &path,
+                crate::runtime::geoip::GEOIP_REFRESH_INTERVAL,
+            )
+        } else {
+            Duration::ZERO
+        };
+        Some((database, url, remaining))
+    })
+    .collect()
 }
 
 #[derive(Debug)]
@@ -353,6 +372,16 @@ impl ExternalProvider {
         self.freshness_at(unix_now())
     }
 
+    /// Remote sources whose cache is missing or older than their interval.
+    /// Sources with automatic updates disabled are only fetched when missing.
+    fn refresh_due_at(&self, now_unix: u64) -> bool {
+        self.source_kind == "remote"
+            && self.last_updated_unix.is_none_or(|updated_unix| {
+                self.update_interval_seconds > 0
+                    && now_unix.saturating_sub(updated_unix) >= self.update_interval_seconds
+            })
+    }
+
     fn freshness_at(&self, now_unix: u64) -> ControlProviderFreshness {
         if self.availability() == ControlProviderAvailability::Missing {
             return ControlProviderFreshness::Unknown;
@@ -457,6 +486,23 @@ pub(crate) fn list_external_providers(
     }
 
     providers
+}
+
+/// Providers the background refresh should fetch now, one per cache entry.
+pub(crate) fn due_external_providers(providers: Vec<ExternalProvider>) -> Vec<ExternalProvider> {
+    due_external_providers_at(providers, unix_now())
+}
+
+fn due_external_providers_at(
+    providers: Vec<ExternalProvider>,
+    now_unix: u64,
+) -> Vec<ExternalProvider> {
+    let mut seen = std::collections::HashSet::new();
+    providers
+        .into_iter()
+        .filter(|provider| provider.refresh_due_at(now_unix))
+        .filter(|provider| seen.insert((provider.type_name.clone(), provider.source.clone())))
+        .collect()
 }
 
 pub(crate) fn find_external_provider<'a>(
@@ -571,6 +617,57 @@ mod tests {
             local.freshness_at(1_000),
             ControlProviderFreshness::Unmanaged
         );
+    }
+
+    #[test]
+    fn due_selection_skips_fresh_local_and_disabled_sources() {
+        let provider =
+            |id: &str, source: &str, updated: Option<u64>, interval: u64| ExternalProvider {
+                id: id.into(),
+                type_name: "ruleset".into(),
+                source: source.into(),
+                source_kind: "remote".into(),
+                group: None,
+                status: if updated.is_some() {
+                    "ready"
+                } else {
+                    "missing"
+                }
+                .into(),
+                last_updated_unix: updated,
+                update_interval_seconds: interval,
+            };
+        let providers = vec![
+            provider("stale", "https://rules.example.test/stale", Some(100), 60),
+            provider("fresh", "https://rules.example.test/fresh", Some(150), 60),
+            provider(
+                "disabled",
+                "https://rules.example.test/disabled",
+                Some(0),
+                0,
+            ),
+            provider("missing", "https://rules.example.test/missing", None, 0),
+            provider(
+                "duplicate",
+                "https://rules.example.test/stale",
+                Some(100),
+                60,
+            ),
+            ExternalProvider {
+                source_kind: "local".into(),
+                ..provider("local", "rules/local.list", Some(0), 60)
+            },
+            ExternalProvider {
+                type_name: "policy-group".into(),
+                ..provider("policy", "https://rules.example.test/stale", Some(100), 60)
+            },
+        ];
+
+        let due = due_external_providers_at(providers, 160)
+            .into_iter()
+            .map(|provider| provider.id)
+            .collect::<Vec<_>>();
+        assert_eq!(due, ["stale", "missing", "policy"]);
     }
 
     #[test]
