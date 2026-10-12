@@ -151,6 +151,7 @@ impl ControlApiInfo {
                 ("runtime_event_stream".into(), 1),
                 ("runtime_log_stream".into(), 1),
                 ("session_pool_metrics".into(), 1),
+                ("policy_traffic_metrics".into(), 1),
             ]),
         }
     }
@@ -859,6 +860,9 @@ pub struct ControlMetrics {
     pub connections: ControlConnectionMetrics,
     #[serde(default)]
     pub traffic: ControlTrafficMetrics,
+    /// Process-local policy totals, including active connections, sorted by label.
+    #[serde(default)]
+    pub policy_traffic_totals: Vec<ControlTrafficRank>,
     #[serde(default)]
     pub latency: ControlLatencyMetrics,
     #[serde(default)]

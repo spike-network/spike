@@ -102,6 +102,31 @@ the expected active path while holding the reload lock, before selecting a
 source or downloading. A stale binding fails instead of updating the newly
 selected configuration. The Mac request model requires this path field.
 
+## Process-local policy traffic
+
+`features.policy_traffic_metrics = 1` advertises the process-local policy counters.
+`GET /spike/metrics.json` includes the additive, optional-on-older-servers
+`policy_traffic_totals` array: `{label, upload_bytes, download_bytes}`, sorted by
+label. It counts the same observed bytes as connection details, including inbound
+protocol framing, under the connection's entry policy (the matched
+rule or outbound-mode policy), not once per nested group or relay hop. TCP and
+UDP use the same accounting. Live bytes are included immediately; completion and
+recent-record eviction do not remove previously counted bytes.
+
+`GET /spike/metrics` exports the same values as
+`spike_policy_upload_bytes_total{policy}` and
+`spike_policy_download_bytes_total{policy}` counters. Labels use Prometheus
+escaping. Existing metrics remain unchanged. A label first appears when a
+connection uses that policy, including zero-byte connections. Labels are retained
+through reload and profile switching, with at most 4096 distinct labels; further
+new labels aggregate into `Other` without evicting or resetting older counters.
+
+These values belong to the current engine's shared connection log. A new engine
+starts empty even when it restores persisted daily/weekly/monthly traffic history
+or rankings. They are not derived from `/spike/traffic-overview`. Counter values
+saturate rather than wrap. This accounting is groundwork for compatible metrics;
+it does not yet provide `/v1/metrics` or per-interface counters.
+
 ## Runtime profile switching
 
 Named profile switching builds against an explicit candidate path. The selected

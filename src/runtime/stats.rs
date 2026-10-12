@@ -65,6 +65,7 @@ const TRAFFIC_HISTORY_BUCKET_SECONDS: u64 = 60;
 const MAX_TRAFFIC_HISTORY_BUCKETS: usize = 24 * 60;
 const MAX_TRAFFIC_RANK_KEYS: usize = 512;
 const MAX_TRAFFIC_RANK_RESULTS: usize = 12;
+const MAX_POLICY_TRAFFIC_KEYS: usize = 4096;
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 struct TrafficRankValue {
@@ -1016,6 +1017,7 @@ struct LiveConn {
     dial_host: String,
     resolved_leaf: String,
     resolved_chain: String,
+    traffic_policy: String,
     resolved_route: Option<ResolvedRouteIdentity>,
     pending_route_retests: std::collections::BTreeSet<String>,
     started: Instant,
@@ -1078,6 +1080,23 @@ struct ConnectionState {
     failed_total: u64,
     idle_timeouts_total: u64,
     kill_requests_total: u64,
+    finished_policy_traffic: BTreeMap<String, TrafficRankValue>,
+}
+
+impl ConnectionState {
+    fn reserve_traffic_policy(&mut self, policy: &str) -> String {
+        let label = if self.finished_policy_traffic.contains_key(policy)
+            || self.finished_policy_traffic.len() < MAX_POLICY_TRAFFIC_KEYS
+        {
+            policy
+        } else {
+            "Other"
+        };
+        self.finished_policy_traffic
+            .entry(label.to_owned())
+            .or_default();
+        label.to_owned()
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1269,6 +1288,7 @@ impl ConnectionLog {
             })
         });
         let mut state = self.state.write().await;
+        let traffic_policy = state.reserve_traffic_policy(&policy);
         state.live.insert(
             id,
             LiveConn {
@@ -1304,6 +1324,7 @@ impl ConnectionLog {
                 dial_host: host,
                 resolved_leaf: String::new(),
                 resolved_chain: String::new(),
+                traffic_policy,
                 resolved_route: None,
                 pending_route_retests: std::collections::BTreeSet::new(),
                 started: Instant::now(),
@@ -1479,6 +1500,14 @@ impl ConnectionLog {
                 ConnectionCancellation::Control | ConnectionCancellation::PolicyChanged
             );
             (record.upload_bytes, record.download_bytes) = connection.activity.bytes();
+            add_traffic(
+                state
+                    .finished_policy_traffic
+                    .get_mut(&connection.traffic_policy)
+                    .expect("policy traffic label was reserved at connection start"),
+                record.upload_bytes,
+                record.download_bytes,
+            );
             let record = Arc::new(record);
             state.recent.push_front(Arc::clone(&record));
             while state.recent.len() > self.max_recent {
@@ -1832,6 +1861,31 @@ impl ConnectionLog {
         )
     }
 
+    /// Completed totals plus current live bytes, with one atomic lifecycle view.
+    /// This state is not persisted and is shared by retained reload snapshots.
+    pub(crate) async fn policy_traffic_totals(&self) -> Vec<crate::runtime::ControlTrafficRank> {
+        let state = self.state.read().await;
+        let mut totals = state.finished_policy_traffic.clone();
+        for connection in state.live.values() {
+            let (upload, download) = connection.activity.bytes();
+            add_traffic(
+                totals
+                    .get_mut(&connection.traffic_policy)
+                    .expect("policy traffic label was reserved at connection start"),
+                upload,
+                download,
+            );
+        }
+        totals
+            .into_iter()
+            .map(|(label, value)| crate::runtime::ControlTrafficRank {
+                label,
+                upload_bytes: value.upload_bytes,
+                download_bytes: value.download_bytes,
+            })
+            .collect()
+    }
+
     pub(crate) async fn metrics(&self) -> ConnectionMetricsSnapshot {
         let state = self.state.read().await;
         let (active_upload_bytes, active_download_bytes) =
@@ -1893,6 +1947,10 @@ fn materialize_live_connections(snapshots: Vec<LiveConnectionSnapshot>) -> Vec<C
 #[cfg(test)]
 #[path = "stats/snapshot_tests.rs"]
 mod snapshot_tests;
+
+#[cfg(test)]
+#[path = "stats/policy_traffic_tests.rs"]
+mod policy_traffic_tests;
 
 #[cfg(feature = "bench-internals")]
 #[doc(hidden)]

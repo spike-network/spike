@@ -8,11 +8,11 @@
 //! instead of a 401.
 
 use axum::http::header::HeaderValue;
-use std::io::Read;
+use std::io::{Read, Write};
 use std::net::{Ipv4Addr, SocketAddr, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 const CONTROL_PASSWORD: &str = "control-secret";
 const TEST_ORIGIN: &str = "http://127.0.0.1:5173";
@@ -22,6 +22,7 @@ struct RunningSpike {
     command: Command,
     root: PathBuf,
     base_url: String,
+    mixed_address: SocketAddr,
 }
 
 impl RunningSpike {
@@ -101,6 +102,7 @@ impl RunningSpike {
             command,
             root,
             base_url: format!("http://{address}"),
+            mixed_address: SocketAddr::from((Ipv4Addr::LOCALHOST, mixed_port)),
         };
         for _ in 0..200 {
             if TcpStream::connect(address).is_ok() {
@@ -170,6 +172,118 @@ impl Drop for RunningSpike {
 
 fn allow_origin(response: &reqwest::blocking::Response) -> Option<&HeaderValue> {
     response.headers().get("access-control-allow-origin")
+}
+
+#[test]
+fn policy_metrics_count_live_bytes_survive_reload_and_reset_on_restart() {
+    let mut runtime = RunningSpike::start();
+    let client = runtime.client();
+    let get = |path: &str| {
+        client
+            .get(format!("{}{path}", runtime.base_url))
+            .bearer_auth(CONTROL_PASSWORD)
+            .send()
+            .unwrap()
+            .error_for_status()
+            .unwrap()
+            .text()
+            .unwrap()
+    };
+    let metrics =
+        || serde_json::from_str::<serde_json::Value>(&get("/spike/metrics.json")).unwrap();
+    assert_eq!(metrics()["policy_traffic_totals"], serde_json::json!([]));
+    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let mut tunnel = TcpStream::connect(runtime.mixed_address).unwrap();
+    tunnel
+        .set_read_timeout(Some(Duration::from_secs(5)))
+        .unwrap();
+    let request = format!(
+        "CONNECT {} HTTP/1.1\r\nHost: {}\r\n\r\n",
+        listener.local_addr().unwrap(),
+        listener.local_addr().unwrap()
+    );
+    tunnel.write_all(request.as_bytes()).unwrap();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let mut remote = loop {
+        match listener.accept() {
+            Ok((stream, _)) => break stream,
+            Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                assert!(
+                    Instant::now() < deadline,
+                    "proxy did not connect to echo listener"
+                );
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            Err(error) => panic!("echo accept failed: {error}"),
+        }
+    };
+    remote.set_nonblocking(false).unwrap();
+    remote
+        .set_read_timeout(Some(Duration::from_secs(5)))
+        .unwrap();
+    let mut header = Vec::new();
+    while !header.ends_with(b"\r\n\r\n") {
+        let mut byte = [0];
+        tunnel.read_exact(&mut byte).unwrap();
+        header.push(byte[0]);
+        assert!(header.len() < 4096);
+    }
+    assert!(header.starts_with(b"HTTP/1.1 200"));
+    tunnel.write_all(b"ping").unwrap();
+    let mut bytes = [0; 4];
+    remote.read_exact(&mut bytes).unwrap();
+    assert_eq!(&bytes, b"ping");
+    remote.write_all(b"pong").unwrap();
+    tunnel.read_exact(&mut bytes).unwrap();
+    assert_eq!(&bytes, b"pong");
+    let live = metrics();
+    assert_eq!(live["connections"]["live"], 1);
+    let upload = request.len() + 4;
+    let download = header.len() + 4;
+    let expected =
+        serde_json::json!([{"label":"DIRECT", "upload_bytes":upload, "download_bytes":download}]);
+    assert_eq!(live["policy_traffic_totals"], expected);
+    let text = get("/spike/metrics");
+    assert!(text.contains("spike_build_info{"));
+    assert!(text.contains("# TYPE spike_policy_upload_bytes_total counter\n"));
+    assert!(text.contains(&format!(
+        "spike_policy_upload_bytes_total{{policy=\"DIRECT\"}} {upload}\n"
+    )));
+    assert!(text.contains(&format!(
+        "spike_policy_download_bytes_total{{policy=\"DIRECT\"}} {download}\n"
+    )));
+    client
+        .post(format!("{}/spike/reload", runtime.base_url))
+        .bearer_auth(CONTROL_PASSWORD)
+        .send()
+        .unwrap()
+        .error_for_status()
+        .unwrap();
+    assert_eq!(metrics()["policy_traffic_totals"], expected);
+    drop(tunnel);
+    drop(remote);
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        let current = metrics();
+        assert_eq!(current["policy_traffic_totals"], expected);
+        if current["connections"]["live"] == 0 {
+            break;
+        }
+        assert!(Instant::now() < deadline);
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    runtime.restart();
+    let response = runtime
+        .client()
+        .get(format!("{}/spike/metrics.json", runtime.base_url))
+        .bearer_auth(CONTROL_PASSWORD)
+        .send()
+        .unwrap()
+        .text()
+        .unwrap();
+    let restarted: serde_json::Value = serde_json::from_str(&response).unwrap();
+    assert_eq!(restarted["policy_traffic_totals"], serde_json::json!([]));
 }
 
 #[test]

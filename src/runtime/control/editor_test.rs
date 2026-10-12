@@ -1031,6 +1031,52 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn process_policy_totals_survive_reload_and_profile_switch_but_not_a_new_engine() {
+        let fixture = Fixture::new();
+        let plane = fixture.plane().await;
+        let connection = plane
+            .conn_log
+            .start(
+                "127.0.0.1:10000".into(),
+                "example.test".into(),
+                443,
+                "DIRECT".into(),
+                "connect",
+            )
+            .await;
+        connection.activity_marker().add_upload_bytes(10);
+        connection.activity_marker().add_download_bytes(20);
+        let expected = vec![crate::runtime::ControlTrafficRank {
+            label: "DIRECT".into(),
+            upload_bytes: 10,
+            download_bytes: 20,
+        }];
+        assert_eq!(plane.metrics().await.policy_traffic_totals, expected);
+        let retained = plane.current();
+        plane.reload().await.unwrap();
+        assert!(!Arc::ptr_eq(&retained, &plane.current()));
+        assert_eq!(plane.metrics().await.policy_traffic_totals, expected);
+        plane.conn_log.finish(connection.id(), true, None).await;
+        assert_eq!(plane.metrics().await.policy_traffic_totals, expected);
+        plane.switch_named_profile("Edited").await.unwrap();
+        assert!(plane.current_stores().is_profile(&fixture.edited).await);
+        assert_eq!(plane.metrics().await.policy_traffic_totals, expected);
+        let mut legacy = serde_json::to_value(plane.metrics().await).unwrap();
+        legacy
+            .as_object_mut()
+            .unwrap()
+            .remove("policy_traffic_totals");
+        assert!(
+            serde_json::from_value::<crate::runtime::ControlMetrics>(legacy)
+                .unwrap()
+                .policy_traffic_totals
+                .is_empty()
+        );
+        let restarted = fixture.plane().await;
+        assert!(restarted.metrics().await.policy_traffic_totals.is_empty());
+    }
+
+    #[tokio::test]
     async fn reload_releases_transports_pooled_by_a_retained_snapshot() {
         use crate::runtime::outbound::snell::v6::{Mode, reuse};
         use crate::runtime::stream::AnyStream;

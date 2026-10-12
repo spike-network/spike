@@ -1587,7 +1587,38 @@ fn prometheus_metrics(metrics: &crate::runtime::ControlMetrics) -> String {
         &metrics.latency.group_probe,
     );
     append_session_pool_metrics(&mut output, &metrics.session_pools);
+    append_policy_traffic_metrics(&mut output, &metrics.policy_traffic_totals);
     output
+}
+
+fn append_policy_traffic_metrics(
+    output: &mut String,
+    policies: &[crate::runtime::ControlTrafficRank],
+) {
+    use std::fmt::Write as _;
+    output.push_str(
+        "# HELP spike_policy_upload_bytes_total Bytes received from clients per entry policy since engine start.\n\
+         # TYPE spike_policy_upload_bytes_total counter\n\
+         # HELP spike_policy_download_bytes_total Bytes sent to clients per entry policy since engine start.\n\
+         # TYPE spike_policy_download_bytes_total counter\n",
+    );
+    for policy in policies {
+        let label = policy
+            .label
+            .replace('\\', "\\\\")
+            .replace('\n', "\\n")
+            .replace('"', "\\\"");
+        let _ = writeln!(
+            output,
+            "spike_policy_upload_bytes_total{{policy=\"{label}\"}} {}",
+            policy.upload_bytes
+        );
+        let _ = writeln!(
+            output,
+            "spike_policy_download_bytes_total{{policy=\"{label}\"}} {}",
+            policy.download_bytes
+        );
+    }
 }
 
 fn append_session_pool_metrics(
@@ -3295,6 +3326,33 @@ mod stream_tests;
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn policy_traffic_prometheus_escapes_labels_and_preserves_counter_values() {
+        let mut output = String::new();
+        append_policy_traffic_metrics(
+            &mut output,
+            &[crate::runtime::ControlTrafficRank {
+                label: "Mock \\\"Policy\nNext".into(),
+                upload_bytes: 12,
+                download_bytes: 34,
+            }],
+        );
+        assert!(output.contains("# TYPE spike_policy_upload_bytes_total counter\n"));
+        assert!(output.contains("# TYPE spike_policy_download_bytes_total counter\n"));
+        assert!(
+            output.contains(
+                "spike_policy_upload_bytes_total{policy=\"Mock \\\\\\\"Policy\\nNext\"} 12\n"
+            ),
+            "{output}"
+        );
+        assert!(
+            output.contains(
+                "spike_policy_download_bytes_total{policy=\"Mock \\\\\\\"Policy\\nNext\"} 34\n"
+            ),
+            "{output}"
+        );
+    }
+
     #[test]
     fn ban_source_uses_only_tcp_peer_and_exempts_loopback() {
         let mut request = axum::http::Request::builder()
