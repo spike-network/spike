@@ -255,11 +255,13 @@ pub(crate) fn dns_http_client_with_resolution(
     interface: Option<&str>,
     resolution: Option<(&str, &[SocketAddr])>,
 ) -> reqwest::Client {
+    // Proxy variables inherited from a shell must not reroute DNS.
     let mut builder = reqwest::Client::builder()
         .timeout(QUERY_TIMEOUT)
-        .pool_max_idle_per_host(4);
+        .pool_max_idle_per_host(4)
+        .no_proxy();
     if let Some(interface) = interface {
-        builder = builder.no_proxy().interface(interface);
+        builder = builder.interface(interface);
     }
     if let Some((host, addresses)) = resolution {
         builder = builder.resolve_to_addrs(host, addresses);
@@ -1022,6 +1024,70 @@ mod outbound_doh_pool_tests {
             .await
             .expect("setup waiter must be released")
             .expect("setup waiter task succeeds");
+    }
+}
+
+#[cfg(test)]
+mod doh_http_client_tests {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    #[test]
+    fn doh_client_ignores_proxy_variables() {
+        // Nothing listens here, so a request routed through it fails.
+        let proxy = std::net::TcpListener::bind("127.0.0.1:0")
+            .and_then(|listener| listener.local_addr())
+            .map(|address| format!("http://{address}"))
+            .unwrap();
+        let mut command = std::process::Command::new(std::env::current_exe().unwrap());
+        command.args([
+            "--exact",
+            "runtime::dns::transports::doh_http_client_tests::direct_request_fixture",
+            "--ignored",
+        ]);
+        for variable in ["NO_PROXY", "no_proxy"] {
+            command.env_remove(variable);
+        }
+        for variable in [
+            "ALL_PROXY",
+            "all_proxy",
+            "HTTP_PROXY",
+            "http_proxy",
+            "HTTPS_PROXY",
+            "https_proxy",
+        ] {
+            command.env(variable, &proxy);
+        }
+        let output = command.output().unwrap();
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            output.status.success() && stdout.contains("1 passed"),
+            "{stdout}{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+
+    #[tokio::test]
+    #[ignore = "subprocess fixture invoked with proxy variables set"]
+    async fn direct_request_fixture() {
+        let server = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/dns-query", server.local_addr().unwrap());
+        let reply = tokio::spawn(async move {
+            let (mut stream, _) = server.accept().await.unwrap();
+            let mut request = [0u8; 1024];
+            let _ = stream.read(&mut request).await.unwrap();
+            stream
+                .write_all(b"HTTP/1.1 200 OK\r\ncontent-length: 0\r\n\r\n")
+                .await
+                .unwrap();
+        });
+        let response = super::dns_http_client(false, None)
+            .post(url)
+            .body(vec![0u8; 12])
+            .send()
+            .await
+            .unwrap();
+        assert!(response.status().is_success());
+        reply.await.unwrap();
     }
 }
 
