@@ -330,6 +330,7 @@ pub struct ControlPlane {
     started_at: Instant,
     started_at_unix: u64,
     provider_refresh_state: ProviderRefreshState,
+    provider_items: crate::runtime::provider::refresh::ProviderItemStates,
     provider_refresh_notify: tokio::sync::Notify,
     resource_resume_notify: tokio::sync::Notify,
     provider_refresh_lock: tokio::sync::Mutex<()>,
@@ -610,10 +611,11 @@ fn provider_error_mentions(provider: &ExternalProvider, error: &str) -> bool {
 
 fn control_provider_from_external(
     provider: ExternalProvider,
-    refreshing: bool,
+    state: crate::runtime::provider::refresh::ProviderItemState,
 ) -> crate::runtime::ControlProvider {
     let availability = provider.availability();
     let freshness = provider.freshness();
+    let refreshing = state.refreshing;
     let status = if refreshing {
         "refreshing".into()
     } else {
@@ -631,6 +633,8 @@ fn control_provider_from_external(
         refreshing,
         last_updated_unix: provider.last_updated_unix,
         update_interval_seconds: provider.update_interval_seconds,
+        last_refresh_attempt_unix: state.last_attempt_unix,
+        last_refresh_error: state.last_error,
     }
 }
 
@@ -1039,10 +1043,16 @@ mod control_provider_source_tests {
                 last_updated_unix: Some(1),
                 update_interval_seconds: 1,
             },
-            true,
+            crate::runtime::provider::refresh::ProviderItemState {
+                refreshing: true,
+                last_attempt_unix: Some(2),
+                last_error: Some("HTTP 500".into()),
+            },
         );
 
         assert_eq!(provider.status, "refreshing");
+        assert_eq!(provider.last_refresh_attempt_unix, Some(2));
+        assert_eq!(provider.last_refresh_error.as_deref(), Some("HTTP 500"));
         assert!(provider.refreshing);
         assert_eq!(
             provider.availability,

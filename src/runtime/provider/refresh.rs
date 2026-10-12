@@ -343,6 +343,66 @@ fn unix_now() -> u64 {
         .unwrap_or(0)
 }
 
+/// Latest refresh outcome of one external resource, keyed by provider ID.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) struct ProviderItemState {
+    pub(crate) refreshing: bool,
+    pub(crate) last_attempt_unix: Option<u64>,
+    pub(crate) last_error: Option<String>,
+}
+
+#[derive(Debug, Default)]
+pub(crate) struct ProviderItemStates {
+    inner: Mutex<std::collections::HashMap<String, ProviderItemState>>,
+}
+
+impl ProviderItemStates {
+    /// Marks the given providers as refreshing until the returned guard drops.
+    pub(crate) fn begin<'a>(&'a self, ids: Vec<String>) -> ProviderItemRefreshGuard<'a> {
+        let mut states = self.lock();
+        for id in &ids {
+            states.entry(id.clone()).or_default().refreshing = true;
+        }
+        ProviderItemRefreshGuard { states: self, ids }
+    }
+
+    pub(crate) fn finish(&self, id: &str, error: Option<String>) {
+        let mut states = self.lock();
+        let state = states.entry(id.to_owned()).or_default();
+        state.refreshing = false;
+        state.last_attempt_unix = Some(unix_now());
+        state.last_error = error.map(bounded_provider_refresh_item_error);
+    }
+
+    pub(crate) fn get(&self, id: &str) -> ProviderItemState {
+        self.lock().get(id).cloned().unwrap_or_default()
+    }
+
+    fn lock(
+        &self,
+    ) -> std::sync::MutexGuard<'_, std::collections::HashMap<String, ProviderItemState>> {
+        self.inner
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+}
+
+pub(crate) struct ProviderItemRefreshGuard<'a> {
+    states: &'a ProviderItemStates,
+    ids: Vec<String>,
+}
+
+impl Drop for ProviderItemRefreshGuard<'_> {
+    fn drop(&mut self) {
+        let mut states = self.states.lock();
+        for id in &self.ids {
+            if let Some(state) = states.get_mut(id) {
+                state.refreshing = false;
+            }
+        }
+    }
+}
+
 // ---------------------------------------------------------------------------
 // External provider inventory (control API / UI)
 // ---------------------------------------------------------------------------
@@ -848,6 +908,27 @@ mod tests {
             interval: Some(Duration::from_secs(24 * 60 * 60)),
         };
         assert_eq!(scheduled_delay(plan), Some(Duration::ZERO));
+    }
+
+    #[test]
+    fn provider_item_state_marks_only_the_running_batch() {
+        let states = ProviderItemStates::default();
+        states.finish("old", Some("HTTP 500".into()));
+        {
+            let _guard = states.begin(vec!["a".into(), "old".into()]);
+            assert!(states.get("a").refreshing);
+            assert!(states.get("old").refreshing);
+            assert!(!states.get("b").refreshing);
+            assert_eq!(states.get("old").last_error.as_deref(), Some("HTTP 500"));
+            states.finish("old", None);
+            assert!(!states.get("old").refreshing);
+        }
+        assert!(!states.get("a").refreshing);
+        assert_eq!(states.get("a").last_attempt_unix, None);
+        assert!(states.get("old").last_attempt_unix.is_some());
+        assert_eq!(states.get("old").last_error, None);
+        states.finish("long", Some("x".repeat(600)));
+        assert_eq!(states.get("long").last_error.unwrap().len(), 512);
     }
 
     #[test]

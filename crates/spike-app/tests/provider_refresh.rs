@@ -488,6 +488,10 @@ impl RunningSpike {
     }
 
     fn provider_id(&self, type_name: &str) -> String {
+        self.provider(type_name)["id"].as_str().unwrap().to_string()
+    }
+
+    fn provider(&self, type_name: &str) -> Value {
         let response = reqwest::blocking::Client::builder()
             .no_proxy()
             .timeout(Duration::from_secs(2))
@@ -507,10 +511,8 @@ impl RunningSpike {
             .unwrap()
             .iter()
             .find(|provider| provider["type"] == type_name)
-            .unwrap()["id"]
-            .as_str()
             .unwrap()
-            .to_string()
+            .clone()
     }
 
     fn force_refresh_target(&self, id: Option<&str>) -> reqwest::blocking::Response {
@@ -766,6 +768,9 @@ fn failed_provider_refresh_preserves_cache_across_reload_and_offline_restart() {
                 );
             }
             assert_eq!(selected_members(&runtime.groups()), ["Node-A"]);
+            let policy = runtime.provider("policy-group");
+            assert_eq!(policy["refreshing"], false);
+            assert!(!policy["last_refresh_error"].as_str().unwrap().is_empty());
             assert_eq!(
                 runtime.cached_resource("policy-path"),
                 before,
@@ -837,6 +842,10 @@ fn full_refresh_publishes_valid_downloads_and_keeps_failed_resources() {
     let status = runtime.status();
     assert!(status["revision"].as_u64().unwrap() > revision);
     assert_eq!(status["provider_refresh"]["last_result"], "error");
+    let policy = runtime.provider("policy-group");
+    assert!(policy["last_refresh_attempt_unix"].as_u64().is_some());
+    assert!(policy.get("last_refresh_error").is_none());
+    assert!(runtime.provider("ruleset")["last_refresh_error"].is_string());
     assert_eq!(selected_members(&runtime.groups()), ["Node-B"]);
     assert_eq!(
         runtime.cached_resource("policy-path"),

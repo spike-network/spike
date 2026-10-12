@@ -68,6 +68,7 @@ impl ControlPlane {
             started_at,
             started_at_unix,
             provider_refresh_state: ProviderRefreshState::new(provider_refresh),
+            provider_items: Default::default(),
             provider_refresh_notify: tokio::sync::Notify::new(),
             resource_resume_notify: tokio::sync::Notify::new(),
             provider_refresh_lock: tokio::sync::Mutex::new(()),
@@ -2051,7 +2052,10 @@ impl ControlPlane {
             &snap.remote_include_resources,
         )
         .into_iter()
-        .map(|provider| control_provider_from_external(provider, refreshing))
+        .map(|provider| {
+            let state = self.provider_items.get(&provider.id);
+            control_provider_from_external(provider, state)
+        })
         .collect();
         crate::runtime::ControlProviders {
             schema_version: crate::runtime::CONTROL_PROVIDERS_SCHEMA_VERSION,
@@ -2485,7 +2489,7 @@ impl ControlPlane {
         providers: &[ExternalProvider],
         cache_generation: &Arc<crate::runtime::provider::cache_generation::CacheGeneration>,
         progress: Option<&crate::runtime::provider::refresh::ProviderRefreshProgress>,
-    ) -> (Vec<ExternalProvider>, Vec<String>) {
+    ) -> (Vec<ExternalProvider>, Vec<(String, String)>) {
         let outcomes = stream::iter(providers.iter().cloned())
             .map(|provider| {
                 let cache_generation = Arc::clone(cache_generation);
@@ -2520,7 +2524,7 @@ impl ControlPlane {
         for (provider, result) in outcomes {
             match result {
                 Ok(()) => succeeded.push(provider),
-                Err(error) => failures.push(format!("{}: {error:#}", provider.id)),
+                Err(error) => failures.push((provider.id, format!("{error:#}"))),
             }
         }
         (succeeded, failures)
@@ -2618,6 +2622,13 @@ impl ControlPlane {
         geodata: &[(crate::runtime::ControlGeodataDatabase, &str)],
         progress: Option<&crate::runtime::provider::refresh::ProviderRefreshProgress>,
     ) -> Result<DueProviderRefresh> {
+        let _refreshing = self.provider_items.begin(
+            providers
+                .iter()
+                .filter(|provider| provider.source_kind == "remote")
+                .map(|provider| provider.id.clone())
+                .collect(),
+        );
         let mut refreshed = 0_usize;
         let mut failures = Vec::new();
         let policy = crate::runtime::provider::remote_cache::RemoteFetchPolicy::active(
@@ -2655,7 +2666,10 @@ impl ControlPlane {
             .stage_external_providers(providers, &cache_generation, progress)
             .await;
         refreshed += succeeded.len();
-        failures.extend(provider_failures);
+        for (id, error) in provider_failures {
+            self.provider_items.finish(&id, Some(error.clone()));
+            failures.push(format!("{id}: {error}"));
+        }
         if refreshed == 0 {
             anyhow::bail!(
                 "failed to refresh {} external resource(s): {}",
@@ -2682,11 +2696,14 @@ impl ControlPlane {
         {
             Ok(reload) => reload,
             Err(error) => {
+                let detail = crate::runtime::provider::refresh::bounded_provider_refresh_item_error(
+                    format!("activation failed: {error:#}"),
+                );
+                for provider in succeeded.iter().filter(|p| p.source_kind == "remote") {
+                    self.provider_items
+                        .finish(&provider.id, Some(detail.clone()));
+                }
                 if let Some(progress) = progress {
-                    let detail =
-                        crate::runtime::provider::refresh::bounded_provider_refresh_item_error(
-                            format!("activation failed: {error:#}"),
-                        );
                     for provider in &succeeded {
                         progress(crate::runtime::ControlProviderRefreshItem {
                             provider_id: provider.id.clone(),
@@ -2698,6 +2715,9 @@ impl ControlPlane {
                 return Err(error);
             }
         };
+        for provider in succeeded.iter().filter(|p| p.source_kind == "remote") {
+            self.provider_items.finish(&provider.id, None);
+        }
         Ok(DueProviderRefresh {
             reload: Some(reload),
             failures,
@@ -2786,8 +2806,20 @@ impl ControlPlane {
         provider: &ExternalProvider,
     ) -> Result<crate::runtime::ControlReload> {
         let _reload_guard = self.reload_lock.lock().await;
-        self.reload_snapshot_with_provider_locked(true, false, true, Some(provider))
-            .await
+        if provider.source_kind != "remote" {
+            return self
+                .reload_snapshot_with_provider_locked(true, false, true, Some(provider))
+                .await;
+        }
+        let _refreshing = self.provider_items.begin(vec![provider.id.clone()]);
+        let result = self
+            .reload_snapshot_with_provider_locked(true, false, true, Some(provider))
+            .await;
+        self.provider_items.finish(
+            &provider.id,
+            result.as_ref().err().map(|error| format!("{error:#}")),
+        );
+        result
     }
 
     #[cfg(test)]

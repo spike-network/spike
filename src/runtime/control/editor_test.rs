@@ -1684,6 +1684,20 @@ mod tests {
         assert!(requested("/bad") >= 1);
         assert_eq!(requested("/fresh"), 0);
         assert_eq!(requested("/manual"), 0);
+        let providers = plane.list_providers().providers;
+        let row = |name: &str| {
+            providers
+                .iter()
+                .find(|provider| provider.source == url(name))
+                .unwrap()
+        };
+        assert!(providers.iter().all(|provider| !provider.refreshing));
+        assert!(row("good").last_refresh_attempt_unix.is_some());
+        assert_eq!(row("good").last_refresh_error, None);
+        assert!(row("bad").last_refresh_attempt_unix.is_some());
+        assert!(row("bad").last_refresh_error.is_some());
+        assert_eq!(row("fresh").last_refresh_attempt_unix, None);
+        assert_eq!(row("manual").last_refresh_attempt_unix, None);
 
         let failed_attempts = requested("/bad");
         let error = match plane.refresh_due_providers().await {

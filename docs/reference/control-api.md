@@ -566,6 +566,15 @@ render these item states on every poll instead of waiting for the aggregate task
 to settle. Item errors are source-specific and bounded; the aggregate task still
 controls whether the staged generation is activated.
 
+`GET /spike/providers` reports refresh state per row. `refreshing` (and the
+`refreshing` status) is set only on remote sources in the batch being
+downloaded and activated, not on every row while any refresh runs; the
+top-level `refreshing` still reflects any refresh in progress. Optional
+`last_refresh_attempt_unix` and `last_refresh_error` describe the latest
+background or manual attempt for that source in this process: the error is
+bounded and absent after a successful attempt, and both are absent before the
+first attempt. Older responses omit them; clients must allow this.
+
 Remote profile includes appear once per URL in the provider
 inventory as `type = include`, including linked profiles with no other providers.
 Their IDs support the same individual and batch refresh tasks as policy lists and

@@ -3421,6 +3421,8 @@ mod tests {
             refreshing: false,
             last_updated_unix: Some(updated),
             update_interval_seconds: provider.update_interval_seconds,
+            last_refresh_attempt_unix: None,
+            last_refresh_error: None,
         }
     }
 

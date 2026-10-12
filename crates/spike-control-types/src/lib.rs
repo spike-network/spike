@@ -654,6 +654,12 @@ pub struct ControlProvider {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_updated_unix: Option<u64>,
     pub update_interval_seconds: u64,
+    /// When this process last finished a download attempt for the source.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_refresh_attempt_unix: Option<u64>,
+    /// Bounded error from that attempt; absent after a successful attempt.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_refresh_error: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
