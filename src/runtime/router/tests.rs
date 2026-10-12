@@ -2821,13 +2821,15 @@ async fn local_named_and_host_lists_discover_nested_remote_dependencies() {
         Path::new("."),
         &[],
         &[],
+        &sources.source_types,
     );
-    assert_eq!(inventory.len(), 2);
-    assert!(
-        inventory
-            .iter()
-            .any(|p| p.source == child && p.update_interval_seconds == 20)
-    );
+    assert_eq!(inventory.len(), 3);
+    let local = inventory.iter().find(|p| p.source_kind == "local").unwrap();
+    assert!(local.source.ends_with("/local.list"));
+    assert_eq!(local.ruleset_types, ["RULE-SET"]);
+    assert!(inventory.iter().any(|p| p.source == child
+        && p.update_interval_seconds == 20
+        && p.ruleset_types == ["DOMAIN-SET"]));
     let router = Router::from_expand_report(report, &profile);
     for host in [
         "local.example.test",

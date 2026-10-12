@@ -354,6 +354,10 @@ impl RunningSpike {
     }
 
     fn start_with_profile(profile_contents: String) -> Self {
+        Self::start_with_profile_and_files(profile_contents, &[])
+    }
+
+    fn start_with_profile_and_files(profile_contents: String, files: &[(&str, &str)]) -> Self {
         spike_core::runtime::ensure_rustls_provider();
         let root = std::env::temp_dir().join(format!(
             "spike-provider-refresh-{}-{}",
@@ -364,6 +368,9 @@ impl RunningSpike {
                 .as_nanos()
         ));
         std::fs::create_dir_all(&root).unwrap();
+        for (name, content) in files {
+            std::fs::write(root.join(name), content).unwrap();
+        }
         let profile = root.join("profile.conf");
         std::fs::write(&profile, profile_contents).unwrap();
 
@@ -504,6 +511,13 @@ impl RunningSpike {
     }
 
     fn provider(&self, type_name: &str) -> Value {
+        self.providers()
+            .into_iter()
+            .find(|provider| provider["type"] == type_name)
+            .unwrap()
+    }
+
+    fn providers(&self) -> Vec<Value> {
         let response = reqwest::blocking::Client::builder()
             .no_proxy()
             .timeout(Duration::from_secs(2))
@@ -518,13 +532,7 @@ impl RunningSpike {
             .text()
             .unwrap();
         let inventory: Value = serde_json::from_str(&response).unwrap();
-        inventory["providers"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .find(|provider| provider["type"] == type_name)
-            .unwrap()
-            .clone()
+        inventory["providers"].as_array().unwrap().clone()
     }
 
     fn force_refresh_target(&self, id: Option<&str>) -> reqwest::blocking::Response {
@@ -829,6 +837,142 @@ fn single_provider_refresh_publishes_only_the_target_without_fetching_other_sour
     runtime.restart();
     assert_eq!(selected_members(&runtime.groups()), ["Node-B"]);
     assert_eq!(runtime.matched_policy("blocked.example"), "REJECT");
+}
+
+#[test]
+fn local_rule_resources_include_nested_and_host_only_sources_and_support_refresh() {
+    let _test_guard = lock_provider_refresh_test();
+    let runtime = RunningSpike::start_with_profile_and_files(
+        format!(
+            "[General]\nloglevel=error\nhttp-api={CONTROL_PASSWORD}@127.0.0.1:1\n\
+                 [Host]\nDOMAIN-SET:hosts.list=192.0.2.44\n\
+                 [Ruleset Inline]\nDOMAIN,inline.example.test\n\
+                 [Rule]\nRULE-SET,rules.list,REJECT\nRULE-SET,Inline,REJECT\n\
+                 DOMAIN-SET,domains.list,DIRECT\nFINAL,DIRECT\n"
+        ),
+        &[
+            (
+                "rules.list",
+                "DOMAIN,blocked.example.test\nRULE-SET,nested.list\n",
+            ),
+            ("nested.list", "DOMAIN,nested.example.test\n"),
+            ("domains.list", "domain.example.test\n"),
+            ("hosts.list", "dns.example.test\n"),
+        ],
+    );
+    let providers = runtime.providers();
+    assert_eq!(providers.len(), 4);
+    for (name, kind) in [
+        ("rules.list", "RULE-SET"),
+        ("nested.list", "RULE-SET"),
+        ("domains.list", "DOMAIN-SET"),
+        ("hosts.list", "DOMAIN-SET"),
+    ] {
+        let source = runtime
+            .root
+            .join(name)
+            .canonicalize()
+            .unwrap()
+            .to_string_lossy()
+            .into_owned();
+        let row = providers
+            .iter()
+            .find(|row| row["source"] == source)
+            .unwrap();
+        assert_eq!(row["type"], "ruleset");
+        assert_eq!(row["source_kind"], "local");
+        assert_eq!(row["ruleset_types"], serde_json::json!([kind]));
+        assert_eq!(row["status"], "ready");
+        assert_eq!(row["freshness"], "unmanaged");
+        assert_eq!(row["update_interval_seconds"], 0);
+    }
+    assert_eq!(runtime.status()["provider_refresh"]["enabled"], false);
+    assert_eq!(runtime.matched_policy("nested.example.test"), "REJECT");
+    assert_eq!(runtime.dns_addresses("dns.example.test"), ["192.0.2.44"]);
+    let path = runtime.root.join("nested.list");
+    let id = providers
+        .iter()
+        .find(|row| row["source"].as_str().unwrap().ends_with("/nested.list"))
+        .unwrap()["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    std::fs::write(&path, "DOMAIN,changed.example.test\n").unwrap();
+    let refreshed = runtime.force_refresh_target(Some(&id));
+    assert!(
+        refreshed.status().is_success(),
+        "{}",
+        refreshed.text().unwrap()
+    );
+    assert_eq!(runtime.matched_policy("nested.example.test"), "DIRECT");
+    assert_eq!(runtime.matched_policy("changed.example.test"), "REJECT");
+    assert!(runtime.providers().iter().any(|row| row["id"] == id));
+
+    let revision = runtime.status()["revision"].clone();
+    std::fs::remove_file(&path).unwrap();
+    let failed = runtime.force_refresh_target(Some(&id));
+    assert_eq!(failed.status(), reqwest::StatusCode::INTERNAL_SERVER_ERROR);
+    assert_eq!(runtime.status()["revision"], revision);
+    assert_eq!(runtime.matched_policy("changed.example.test"), "REJECT");
+    std::fs::write(path, "DOMAIN,changed.example.test\n").unwrap();
+    std::fs::write(runtime.root.join("hosts.list"), "new-dns.example.test\n").unwrap();
+    let refreshed = runtime.force_refresh();
+    assert!(
+        refreshed.status().is_success(),
+        "{}",
+        refreshed.text().unwrap()
+    );
+    assert_eq!(
+        runtime.dns_addresses("new-dns.example.test"),
+        ["192.0.2.44"]
+    );
+    assert_eq!(runtime.providers().len(), 4);
+}
+
+#[test]
+fn remote_rule_resource_types_are_additive_without_changing_ids_or_download_counts() {
+    let _test_guard = lock_provider_refresh_test();
+    let server = ProviderServer::start("Node-A");
+    server.response.lock().unwrap().rules_body = b"domain.example.test\n".to_vec();
+    let profile = format!(
+        "[General]\nloglevel=error\nhttp-api={CONTROL_PASSWORD}@127.0.0.1:1\n\
+                           [Rule]\nDOMAIN,127.0.0.1,DIRECT\nDOMAIN-SET,{},REJECT,update-interval=3600\nFINAL,DIRECT\n",
+        server.url("/rules")
+    );
+    let runtime = RunningSpike::start_with_profile(profile.clone());
+    let row = runtime.provider("ruleset");
+    let id = row["id"].clone();
+    assert_eq!(row["ruleset_types"], serde_json::json!(["DOMAIN-SET"]));
+    assert_eq!(row["source_kind"], "remote");
+    assert_eq!(runtime.matched_policy("domain.example.test"), "REJECT");
+    server.response.lock().unwrap().rules_body.clear();
+    let refreshed = runtime.force_refresh_target(id.as_str());
+    assert!(
+        refreshed.status().is_success(),
+        "{}",
+        refreshed.text().unwrap()
+    );
+    std::fs::write(
+        runtime.root.join("profile.conf"),
+        profile.replace(
+            "FINAL,DIRECT",
+            &format!(
+                "RULE-SET,{},DIRECT,update-interval=3600\nFINAL,DIRECT",
+                server.url("/rules")
+            ),
+        ),
+    )
+    .unwrap();
+    let requests = server.rules_requests.load(Ordering::Relaxed);
+    assert_eq!(runtime.reload()["ok"], true);
+    let providers = runtime.providers();
+    assert_eq!(providers.len(), 1);
+    assert_eq!(providers[0]["id"], id);
+    assert_eq!(
+        providers[0]["ruleset_types"],
+        serde_json::json!(["DOMAIN-SET", "RULE-SET"])
+    );
+    assert_eq!(server.rules_requests.load(Ordering::Relaxed), requests);
 }
 
 #[cfg(feature = "scripting")]

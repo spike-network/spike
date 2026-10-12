@@ -79,6 +79,9 @@ fn expand_resources(
             }
             report.diagnostics.extend(host.diagnostics);
             report.remote_refs.extend(host.remote_refs);
+            for (source, types) in host.source_types {
+                report.source_types.entry(source).or_default().extend(types);
+            }
             for resource in host.remote_rulesets {
                 merge_remote_ruleset(
                     &mut report.remote_rulesets,
@@ -314,6 +317,7 @@ async fn load_inner(
     let sources = LoadedRulesetSources {
         texts: options.remote_texts,
         resources: report.remote_rulesets.clone(),
+        source_types: report.source_types.clone(),
         local_texts: report.loaded_local_texts.clone(),
     };
     Ok((report, sources, loaded))

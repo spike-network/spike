@@ -1335,7 +1335,7 @@ fn rule_classification(name: &str) -> Classification {
         ),
         "RULE-SET" | "DOMAIN-SET" => classified(
             CapabilityStatus::Partial,
-            "inline, local, and cached remote sets load at startup or reload only",
+            "inline, local and cached remote sets load through validated snapshots; provider inventory preserves actual reference types and nested or Host-only sources",
         ),
         "PROCESS-NAME" | "PROCESS-PATH" | "PROCESS-CGROUP" => classified(
             CapabilityStatus::Partial,

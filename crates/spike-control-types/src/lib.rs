@@ -640,6 +640,9 @@ pub struct ControlProvider {
     pub type_name: String,
     pub source: String,
     pub source_kind: String,
+    /// Reference types for a rule resource: RULE-SET and/or DOMAIN-SET.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub ruleset_types: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub group: Option<String>,
     /// `ready` | `missing` | `refreshing`

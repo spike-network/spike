@@ -608,6 +608,17 @@ Their IDs support the same individual and batch refresh tasks as policy lists an
 rule sets. Refreshing an include updates only the sections that reference it;
 independent sections in a linked profile remain in the local document.
 
+Rule resources keep `type = ruleset` and their existing remote IDs. The optional
+`ruleset_types` array records `RULE-SET` and/or `DOMAIN-SET` references to that
+source; older responses omit it. One URL is one resource even when referenced in
+both formats. The inventory also includes canonical local paths, nested set
+dependencies, and sources referenced only by `[Host]`. Inline named and built-in
+sets do not create external-resource rows. This metadata comes from the loaded
+expansion, not a separate parse when the API is read. Local files have no automatic
+download interval (`update_interval_seconds = 0`); an explicit refresh rereads
+them as part of a validated reload. A missing local dependency rejects activation
+and leaves the previous runtime active, without rewriting the local file.
+
 File-backed scripts appear as `type = script`, once per `script-path` source;
 inline scripts do not create resource rows. Remote scripts support individual,
 full, and scheduled refreshes through the same cache-generation pipeline.

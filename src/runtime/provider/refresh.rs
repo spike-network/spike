@@ -435,6 +435,7 @@ pub(crate) struct ExternalProvider {
     pub(crate) source: String,
     /// `remote` or `local`
     pub(crate) source_kind: String,
+    pub(crate) ruleset_types: Vec<String>,
     pub(crate) group: Option<String>,
     /// `ready` when a cache/file is present; `missing` otherwise.
     pub(crate) status: String,
@@ -490,6 +491,7 @@ pub(crate) fn list_external_providers(
     base_dir: &Path,
     includes: &[super::remote_include::RemoteIncludeResource],
     scripts: &[crate::runtime::script::ScriptDefinition],
+    set_sources: &crate::profile::RulesetSourceTypes,
 ) -> Vec<ExternalProvider> {
     let policy_cache = cache_root.join("policy-path");
     let mut providers = Vec::new();
@@ -512,6 +514,7 @@ pub(crate) fn list_external_providers(
             type_name: "policy-group".into(),
             source: source.to_string(),
             source_kind: if remote { "remote" } else { "local" }.into(),
+            ruleset_types: Vec::new(),
             group: Some(group.name.clone()),
             status: if last_updated_unix.is_some() {
                 "ready".into()
@@ -531,6 +534,10 @@ pub(crate) fn list_external_providers(
             type_name: "ruleset".into(),
             source: source.clone(),
             source_kind: "remote".into(),
+            ruleset_types: set_sources
+                .get(&source)
+                .map(|types| types.iter().cloned().collect())
+                .unwrap_or_default(),
             group: None,
             status: if last_updated_unix.is_some() {
                 "ready".into()
@@ -542,6 +549,29 @@ pub(crate) fn list_external_providers(
                 .update_interval
                 .map(|interval| interval.as_secs())
                 .unwrap_or(0),
+        });
+    }
+
+    for (source, types) in set_sources {
+        if remote_cache::looks_like_url(source) {
+            continue;
+        }
+        let last_updated_unix = remote_cache::file_mtime_unix(Path::new(source));
+        providers.push(ExternalProvider {
+            id: provider_id("ruleset", "", source),
+            type_name: "ruleset".into(),
+            source: source.clone(),
+            source_kind: "local".into(),
+            ruleset_types: types.iter().cloned().collect(),
+            group: None,
+            status: if last_updated_unix.is_some() {
+                "ready"
+            } else {
+                "missing"
+            }
+            .into(),
+            last_updated_unix,
+            update_interval_seconds: 0,
         });
     }
 
@@ -557,6 +587,7 @@ pub(crate) fn list_external_providers(
             type_name: "include".into(),
             source: resource.url.clone(),
             source_kind: "remote".into(),
+            ruleset_types: Vec::new(),
             group: None,
             status: if last_updated_unix.is_some() {
                 "ready"
@@ -581,6 +612,7 @@ pub(crate) fn list_external_providers(
             type_name: "script".into(),
             source: source.to_owned(),
             source_kind: if remote { "remote" } else { "local" }.into(),
+            ruleset_types: Vec::new(),
             group: None,
             status: if last_updated_unix.is_some() {
                 "ready"
@@ -683,7 +715,15 @@ mod tests {
         .await
         .unwrap();
         let table = PolicyTable::from_profile(&profile).unwrap();
-        let list = list_external_providers(&[], &table, &root, &root, &[], &scripts);
+        let list = list_external_providers(
+            &[],
+            &table,
+            &root,
+            &root,
+            &[],
+            &scripts,
+            &Default::default(),
+        );
         assert_eq!(list.len(), 2);
         let remote = list.iter().find(|p| p.source_kind == "remote").unwrap();
         assert_eq!(remote.type_name, "script");
@@ -718,6 +758,7 @@ mod tests {
             &root,
             &[],
             &scripts,
+            &Default::default(),
         ));
         assert_eq!(due.len(), 1);
         assert_eq!(due[0].id, remote.id);
@@ -726,7 +767,15 @@ mod tests {
         let missing = ProviderRefreshPlan::default().with_scripts(&scripts, &root);
         assert_eq!(missing.next_refresh_after, Some(Duration::ZERO));
         assert_eq!(missing.script_providers, 1);
-        let list = list_external_providers(&[], &table, &root, &root, &[], &scripts);
+        let list = list_external_providers(
+            &[],
+            &table,
+            &root,
+            &root,
+            &[],
+            &scripts,
+            &Default::default(),
+        );
         assert!(
             list.iter()
                 .any(|p| p.source == url && p.status == "missing")
@@ -762,6 +811,7 @@ mod tests {
             &base,
             &[],
             &[],
+            &Default::default(),
         );
         assert_eq!(list.len(), 3);
         assert!(
@@ -797,6 +847,7 @@ mod tests {
             type_name: "ruleset".into(),
             source: "https://rules.example.test/list".into(),
             source_kind: "remote".into(),
+            ruleset_types: Vec::new(),
             group: None,
             status: "ready".into(),
             last_updated_unix: Some(100),
@@ -837,6 +888,7 @@ mod tests {
                 type_name: "ruleset".into(),
                 source: source.into(),
                 source_kind: "remote".into(),
+                ruleset_types: Vec::new(),
                 group: None,
                 status: if updated.is_some() {
                     "ready"
@@ -949,6 +1001,7 @@ mod tests {
             &std::env::temp_dir(),
             &[],
             &[],
+            &Default::default(),
         );
         assert_eq!(providers.len(), 1);
         assert_eq!(providers[0].update_interval_seconds, 0);
@@ -968,7 +1021,15 @@ mod tests {
             &parse_str("[Rule]\nFINAL,DIRECT\n", &ParseOptions::default()).unwrap(),
         )
         .unwrap();
-        let inventory = list_external_providers(&[], &table, &root, &root, &resources, &[]);
+        let inventory = list_external_providers(
+            &[],
+            &table,
+            &root,
+            &root,
+            &resources,
+            &[],
+            &Default::default(),
+        );
         assert_eq!(inventory.len(), 1);
         assert_eq!(inventory[0].type_name, "include");
         assert_eq!(inventory[0].status, "missing");
@@ -987,6 +1048,7 @@ mod tests {
             &root,
             &[resources[0].clone(), resources[0].clone()],
             &[],
+            &Default::default(),
         );
         assert_eq!(inventory.len(), 1);
         assert_eq!(inventory[0].status, "ready");

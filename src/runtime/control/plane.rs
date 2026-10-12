@@ -2100,6 +2100,7 @@ impl ControlPlane {
             base_dir,
             &snap.remote_include_resources,
             snap.scripts.definitions(),
+            &snap.ruleset_source_types,
         )
         .into_iter()
         .map(|provider| {
@@ -2132,6 +2133,7 @@ impl ControlPlane {
             base_dir,
             &snap.remote_include_resources,
             snap.scripts.definitions(),
+            &snap.ruleset_source_types,
         );
         let plan = snap.provider_refresh;
         if inventory.is_empty() && !plan.geoip_provider {
@@ -2321,6 +2323,7 @@ impl ControlPlane {
             base_dir,
             &snap.remote_include_resources,
             snap.scripts.definitions(),
+            &snap.ruleset_source_types,
         );
         let plan = snap.provider_refresh;
         if inventory.is_empty() && !plan.geoip_provider {
@@ -2634,6 +2637,7 @@ impl ControlPlane {
                 base_dir,
                 &snap.remote_include_resources,
                 snap.scripts.definitions(),
+                &snap.ruleset_source_types,
             ));
         let geodata = Self::geodata_sources(&snap, &self.directories.cache_dir)
             .into_iter()

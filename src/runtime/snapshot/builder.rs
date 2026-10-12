@@ -645,6 +645,7 @@ async fn load_snapshot_inner(
     let local_ruleset_texts = ruleset_sources.local_texts;
     let ruleset_texts = ruleset_sources.texts;
     let ruleset_resources = ruleset_sources.resources;
+    let ruleset_source_types = ruleset_sources.source_types;
     let router = Arc::new(router);
     info!(rulesets_loaded, "remote ruleset load finished");
     let testing = crate::profile::TestingConfig::from_profile(&profile)
@@ -863,6 +864,7 @@ async fn load_snapshot_inner(
         revision,
         profile: Arc::new(profile),
         ruleset_resources,
+        ruleset_source_types,
         ruleset_content_binding,
         remote_profile_documents: loaded.remote_documents,
         remote_rule_documents: super::super::domain_set_editor::retain_remote_rule_documents(

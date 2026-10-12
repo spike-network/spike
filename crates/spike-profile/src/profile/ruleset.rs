@@ -12,7 +12,7 @@ use crate::profile::parse::read_bounded_text;
 use crate::profile::rule_schema::{
     ParsedRule, parse_rule_line, validate_expanded_pre_matching_rule,
 };
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
@@ -31,6 +31,10 @@ pub struct RemoteRuleset {
     /// `None` means automatic refresh is disabled for every reference to URL.
     pub update_interval: Option<Duration>,
 }
+
+/// Actual external sources and their RULE-SET / DOMAIN-SET reference types.
+/// Local paths are canonical; inline and built-in sets are not resources.
+pub type RulesetSourceTypes = BTreeMap<String, BTreeSet<String>>;
 
 // Surge's published built-in ruleset snapshots. Keep these entries policy-free:
 // expansion attaches the policy and modifiers from the referencing RULE-SET.
@@ -162,6 +166,7 @@ pub struct ExpandReport {
     pub remote_refs: Vec<String>,
     /// Unique remote dependencies, including nested references and their refresh policy.
     pub remote_rulesets: Vec<RemoteRuleset>,
+    pub source_types: RulesetSourceTypes,
     /// Local files successfully loaded.
     pub loaded_files: Vec<PathBuf>,
     /// Actual local UTF-8 contents read during this expansion, keyed by canonical path.
@@ -414,6 +419,11 @@ fn expand_one(
 
     // Remote URL
     if looks_like_url(&ref_name) {
+        report
+            .source_types
+            .entry(ref_name.clone())
+            .or_default()
+            .insert(rule.rtype.to_ascii_uppercase());
         report.remote_refs.push(ref_name.clone());
         merge_remote_ruleset(
             &mut report.remote_rulesets,
@@ -678,6 +688,12 @@ fn expand_one(
         report.loaded_files.push(path.clone());
         loaded
     };
+
+    report
+        .source_types
+        .entry(canonical_path.to_string_lossy().into_owned())
+        .or_default()
+        .insert(rule.rtype.to_ascii_uppercase());
 
     for (idx, raw_line) in text.lines().enumerate() {
         if state.budget_exhausted {
@@ -1104,6 +1120,57 @@ mod tests {
     use crate::profile::parse::{ParseOptions, parse_file};
     use std::fs;
     use std::io::Write;
+
+    #[test]
+    fn source_types_follow_actual_nested_expansion() {
+        let dir = tempfile_dir();
+        fs::write(
+            dir.join("rules.list"),
+            "DOMAIN,blocked.example.test\nDOMAIN-SET,domains.list\n",
+        )
+        .unwrap();
+        fs::write(dir.join("domains.list"), "domain.example.test\n").unwrap();
+        let remote = "https://sets.example.test/shared.list";
+        let profile = crate::profile::parse_str(
+            &format!("[Ruleset Inline]\nRULE-SET,rules.list\n[Ruleset Unused]\nRULE-SET,unused.list\n[Rule]\nRULE-SET,Inline,REJECT\nRULE-SET,rules.list,DIRECT\nRULE-SET,LAN,DIRECT\nRULE-SET,{remote},DIRECT\nDOMAIN-SET,{remote},DIRECT\nFINAL,DIRECT\n"),
+            &ParseOptions::default(),
+        ).unwrap();
+        let report = expand_profile_rules(
+            &profile,
+            &ExpandOptions {
+                base_dir: dir.clone(),
+                remote_texts: HashMap::from([(remote.into(), String::new())]),
+                ..Default::default()
+            },
+        );
+        assert!(
+            !report
+                .diagnostics
+                .iter()
+                .any(|d| d.severity == Severity::Error)
+        );
+        let path = |name: &str| {
+            dir.join(name)
+                .canonicalize()
+                .unwrap()
+                .to_string_lossy()
+                .into_owned()
+        };
+        assert_eq!(
+            report.source_types,
+            BTreeMap::from([
+                (path("rules.list"), BTreeSet::from(["RULE-SET".into()])),
+                (path("domains.list"), BTreeSet::from(["DOMAIN-SET".into()])),
+                (
+                    remote.into(),
+                    BTreeSet::from(["RULE-SET".into(), "DOMAIN-SET".into()])
+                ),
+            ])
+        );
+        assert_eq!(report.remote_rulesets.len(), 1);
+        assert_eq!(report.loaded_files.len(), 2);
+        fs::remove_dir_all(dir).unwrap();
+    }
 
     #[test]
     fn expand_remote_ruleset_from_map() {
