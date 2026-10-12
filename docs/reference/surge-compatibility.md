@@ -472,7 +472,7 @@ HTTP 与 SSH 节点的编辑字段元数据将 `test-timeout`、`test-udp`、`hy
 | smart `policy-priority` | ✅ 生效 | 按配置顺序应用首个匹配的 `REGEX:FACTOR`；与 `policy-regex-filter` 共用 fancy-regex 语义：默认区分大小写、支持 look-around、Unicode `\\x{…}` 与内联 `(?i)`。factor 必须为有限正数，`0`、负数、非有限数和无效正则会在 check/启动阶段拒绝；单值最多 64 KiB、256 条规则，单条 regex 最多 4 KiB |
 | smart 成员/嵌套约束 | ✅ 生效 | `DIRECT` / `REJECT*` 与显式 group 成员按 Smart 语义静默忽略，未知名称仍作为配置错误；可通过 `include-other-group` 导入其他组的叶子成员；smart 也不能作为 `url-test`、`fallback`、`load-balance` 的显式成员 |
 | `hidden` | ✅ 生效 | Control API 按 Profile 顺序返回全部组并携带 `hidden` 标志；内嵌 UI 默认过滤隐藏组，用户可通过 “Show all groups” 显示全部 |
-| `category` | ✅ 生效 | 作为纯展示元数据保留并通过 Control API 的 group `category` 字段公开；UI 可按首次出现顺序将同一 category 的可见策略组折叠为分组菜单，不影响路由、选择或测速语义 |
+| `category` | ✅ 生效 | 作为纯展示元数据保留并通过 Control API 的 group `category` 字段公开；Mac 状态栏先按配置顺序展示未分组的可见策略组，再按首次出现顺序展示 category 子菜单，分类内部保留配置顺序；不影响路由、选择或测速语义 |
 | `no-alert`, `icon-url` | 🟠 仅解析 | **产品形态不适用**：不产生客户端通知或图标，不影响 CLI/API 运行时 |
 
 ## `[Rule]`
