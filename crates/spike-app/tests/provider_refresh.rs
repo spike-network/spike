@@ -1076,7 +1076,7 @@ fn provider_refresh_swaps_atomically_backs_off_and_recovers() {
 
     let logs = runtime.stop();
     assert!(
-        logs.contains("provider refresh failed; keeping active snapshot"),
+        logs.contains("provider refresh failed; keeping previous resources"),
         "{logs}"
     );
 }
