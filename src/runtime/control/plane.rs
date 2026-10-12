@@ -459,7 +459,7 @@ impl ControlPlane {
     }
 
     /// Desktop system-proxy settings from one active runtime snapshot.
-    pub fn system_proxy_settings(&self) -> (Vec<String>, bool) {
+    pub fn system_proxy_settings(&self) -> (Vec<String>, bool, bool) {
         let snapshot = self.current();
         let domains = snapshot
             .general
@@ -467,7 +467,11 @@ impl ControlPlane {
             .iter()
             .map(crate::runtime::general::SkipPattern::to_config_string)
             .collect();
-        (domains, snapshot.general.set_system_socks_proxy)
+        (
+            domains,
+            snapshot.general.set_system_socks_proxy,
+            snapshot.general.exclude_simple_hostnames,
+        )
     }
 
     /// Active explicit proxy, MTProto, and TCP forwarding listeners for `/status`.

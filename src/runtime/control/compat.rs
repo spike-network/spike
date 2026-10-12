@@ -141,7 +141,7 @@ const GENERAL_CAPABILITIES: &[CapabilityRegistration] = &[
     registered("allow-dns-svcb", CapabilityStatus::Active),
     registered("use-local-host-item-for-proxy", CapabilityStatus::Active),
     registered("skip-proxy", CapabilityStatus::Active),
-    registered("exclude-simple-hostnames", CapabilityStatus::ParseOnly),
+    registered("exclude-simple-hostnames", CapabilityStatus::Partial),
     registered("bypass-system", CapabilityStatus::ParseOnly),
     registered("bypass-tun", CapabilityStatus::Partial),
     registered("tun-excluded-routes", CapabilityStatus::Partial),
@@ -1163,8 +1163,8 @@ fn general_key_classification(name: &str) -> Classification {
             "bypasses ordered policy rules with DIRECT; run --disable-skip-proxy disables the bypass",
         ),
         "exclude-simple-hostnames" => classified(
-            CapabilityStatus::ParseOnly,
-            "belongs to desktop system-proxy integration and does not override policy routing",
+            CapabilityStatus::Partial,
+            "the embedded macOS host applies the active profile value to the system proxy; defaults to false; Linux has no desktop system-proxy integration and policy routing is unchanged",
         ),
         "proxy-test-url" | "internet-test-url" | "test-timeout" => classified(
             CapabilityStatus::Active,

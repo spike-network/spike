@@ -701,10 +701,12 @@ impl SpikeRuntime {
                 RuntimeRequest::TrafficOverview => serde_json::to_value(plane.traffic_overview())
                     .context("serialize traffic overview"),
                 RuntimeRequest::SystemProxyBypass => {
-                    let (domains, set_system_socks_proxy) = plane.system_proxy_settings();
+                    let (domains, set_system_socks_proxy, exclude_simple_hostnames) =
+                        plane.system_proxy_settings();
                     Ok(json!({
                         "domains": domains,
                         "set_system_socks_proxy": set_system_socks_proxy,
+                        "exclude_simple_hostnames": exclude_simple_hostnames,
                     }))
                 }
                 RuntimeRequest::Groups => serde_json::to_value(plane.list_groups().await)
@@ -3240,6 +3242,37 @@ mod tests {
             before["ca_certificate_base64"]
         );
         assert_eq!(after["revision"], before["revision"]);
+        runtime.control.shutdown();
+        runtime.join();
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn embedded_system_proxy_settings_follow_profile_reload() {
+        let (runtime, root, _) = start_test_runtime_with_mitm("");
+        let defaults = runtime.request(RuntimeRequest::SystemProxyBypass).unwrap();
+        assert_eq!(defaults["exclude_simple_hostnames"], false);
+        assert_eq!(defaults["set_system_socks_proxy"], true);
+        let profile = root.join("profile.conf");
+        let original = std::fs::read_to_string(&profile).unwrap();
+        for enabled in [true, false] {
+            let candidate = original.replacen(
+                "[General]",
+                &format!(
+                    "[General]\nexclude-simple-hostnames={enabled}\nskip-proxy=*.example.test"
+                ),
+                1,
+            );
+            std::fs::write(&profile, candidate).unwrap();
+            runtime
+                .request(RuntimeRequest::Reload {
+                    expected_profile: None,
+                })
+                .unwrap();
+            let settings = runtime.request(RuntimeRequest::SystemProxyBypass).unwrap();
+            assert_eq!(settings["exclude_simple_hostnames"], enabled);
+            assert_eq!(settings["domains"], json!(["*.example.test"]));
+        }
         runtime.control.shutdown();
         runtime.join();
         std::fs::remove_dir_all(root).unwrap();

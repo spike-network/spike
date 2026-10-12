@@ -99,7 +99,7 @@ spike effective -f profile.conf --select PROXY=HK
 | `[DHCP]` | 🟠 仅解析 | 产品形态不适用 | Linux 网关使用独立 DHCP 服务；Spike 不接管地址租约生命周期 |
 | `[Replica]` 与 General `replica` | 🟠 仅解析 | 历史兼容 | 旧 HTTP capture 配置已不在当前官方 section 清单中 |
 | 未知 section | 🟠 仅解析 | 未知扩展 | 默认保留并告警；`check --strict` 拒绝，补齐 registry 后才能决定方向 |
-| General `exclude-simple-hostnames` | 🟠 仅解析 | 平台不适用 | 官方语义在系统代理与 VIF 间切换；Spike 不接管桌面系统代理 |
+| General `exclude-simple-hostnames` | 🟡 部分生效 | 平台相关 | Mac 开启系统代理时按当前 Profile 设置是否排除简单主机名，默认 false；重载后重新应用。Linux 不接管桌面系统代理，不改变 policy routing |
 | General 当前 iOS/Network Extension 键 | 🟠 仅解析 | 平台不适用 | 包括 `allow-hotspot-access`、`wifi-assist`、`all-hybrid`、`compatibility-mode`、`auto-suspend`、`include-all-networks`、`include-local-networks`、`include-apns`、`include-cellular-services`、`hide-vpn-icon` |
 | General 当前 macOS 系统集成键 | 🟠 仅解析 | 平台不适用 | Linux 不管理系统代理；`set-system-socks-proxy` 的有效值提供给 Mac 宿主（默认 true），不改变 SOCKS listener；`subnet-exp-wifi-always-match` 仍仅保留 |
 | General 旧代理监听地址 | 🟢 生效 | 当前范围 | `interface` 与 `socks-interface` 接受 IPv4 / IPv6 literal，分别设置已有 HTTP / SOCKS 端口的地址，不开启额外服务或改变 mixed 地址；与规范监听声明按原文顺序覆盖首个地址，启动 host / port 覆盖仍生效。公开监听仍要求认证或 LAN 限制。私有编辑器迁移独立、无条件的数值端口（可选接口）为 `http-listen` / `socks5-listen`，保留注释和换行；含 mixed、同协议多个端口别名 / 规范声明、重复、条件、多 General 或 General include 时不自动迁移，完整命名空间迁移尚未实现 |
@@ -403,7 +403,7 @@ HTTP 与 SSH 节点的编辑字段元数据将 `test-timeout`、`test-udp`、`hy
 | ✅ 生效 | `always-real-ip` | 命中的域名返回真实地址，并按客户端 IP 建立有界的 60 秒域名映射供透明 TCP/UDP 路由恢复；`*` 选择全局 `redir-host` 等价模式，带排除或局部列表保留 fake-IP 与真实地址混合行为 |
 | ✅ 生效 | `allow-dns-svcb` | 默认对 SVCB/HTTPS type 65 返回 NOTIMP，避免 IP hint 绕过 fake-IP；设为 `true` 后按正常 DNS 上游链原样转发；`use-application-dns.net` 始终由 UDP/TCP DNS responder 返回 NXDOMAIN |
 | ✅ 生效 | `skip-proxy` | 匹配精确主机、`*.` 域名后缀、IP 或 CIDR 时在有序规则和 `pre-matching` 前返回 `DIRECT`；`spike run --disable-skip-proxy` 可关闭该 bypass |
-| 🟠 仅解析 | `exclude-simple-hostnames` | **平台不适用**：官方语义在系统代理与 VIF 间切换；Spike 不接管桌面系统代理，也不改变 policy routing |
+| 🟡 部分生效 | `exclude-simple-hostnames` | Mac 系统代理应用当前 Profile 值，默认 false；Linux 不适用，不改变 policy routing |
 | ✅ 生效 | `proxy-test-url`, `internet-test-url`, `test-timeout` | 策略组健康检查默认值；URL 支持 HTTP/HTTPS，节点 `test-url` 优先。TLS 握手计入总超时但不计入 HTTP RTT，默认仍使用 HTTP；WireGuard/Tailscale 的原生探测条件不变 |
 | ✅ 生效 | `http-api`, `external-controller-access` | 启用控制 API；`http-api` 优先，可携带密码；同一 listener 在 `/spike/*` 暴露 Spike 原生路由，并在 `/v1/*` 与无版本路径暴露 Surge 兼容控制面。兼容面已映射 feature/outbound/policy list/detail/test、group select、requests、profile list/check/switch/redacted export、reload、DNS cache/flush/delay、module 安装/开关/卸载、events/rules/traffic/log-level 与脚本列表/`script_text`/cron 求值；用户发起的兼容 group select 默认重测相关活跃路由并请求取消不匹配连接，原生 `/spike/*` 可用 `retest_active:false` 显式保留；后台 url-test、Smart 观察和 probe 不隐式取消连接；device management、MITM CA download 与 stop 仍显式 unsupported；非 loopback/wildcard TCP bind 必须有非空密码，否则启动前 fail-closed |
 | ✅ 生效 | `http-api-web-dashboard` | 在 API 根路径和 `/assets/*` 提供内嵌的 spike-web 薄客户端；业务能力仍来自同一 Control API，不把 GUI 作为独立产品面 |

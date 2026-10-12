@@ -143,6 +143,13 @@ requires host-managed proxy cleanup or a Core restart, so `POST /spike/features`
 rejects these names instead of applying a partial change. A headless runtime
 reports both as unavailable.
 
+The embedded `system_proxy_bypass` request returns `domains`,
+`set_system_socks_proxy` and `exclude_simple_hostnames` from one active snapshot.
+The macOS host passes these to its Helper and reapplies them after a profile
+reload. `exclude_simple_hostnames` defaults to false in Core; older Core or
+Helper payloads without the field retain the previous Mac behavior (true).
+These settings do not change Linux policy routing.
+
 ## Loaded MITM state
 
 `features.mitm_state = 1` advertises `GET /spike/mitm` and the embedded
