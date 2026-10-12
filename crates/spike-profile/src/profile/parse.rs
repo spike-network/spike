@@ -229,7 +229,11 @@ impl IncludeSection {
     }
 
     fn matches(&self, section: &Section) -> bool {
-        self.name.eq_ignore_ascii_case(&section.name) && self.arg == section.arg
+        self.name.eq_ignore_ascii_case(&section.name)
+            && (self.arg == section.arg
+                || (self.arg.as_deref() == Some("*")
+                    && matches!(self.name.as_str(), "Ruleset" | "WireGuard" | "Tailscale")
+                    && section.arg.as_deref().is_some_and(|name| !name.is_empty())))
     }
 }
 
@@ -270,6 +274,8 @@ impl Context {
         };
 
         let mut current: Option<Section> = None;
+        let mut imported = Vec::new();
+        let mut wildcard_names = HashSet::new();
         let file_owned = file.to_path_buf();
 
         for (idx, raw_line) in input.lines().enumerate() {
@@ -298,7 +304,7 @@ impl Context {
             // Section header
             if let Some(header) = parse_section_header(trimmed) {
                 if let Some(sec) = current.take() {
-                    profile.sections.push(sec);
+                    finish_section(&mut profile, sec, &mut imported, &mut wildcard_names);
                 }
                 let (name, arg) = split_section_header(&header);
                 let kind = classify_section(&name);
@@ -370,6 +376,7 @@ impl Context {
                     }
                     self.expand_include(
                         sec,
+                        &mut imported,
                         &paths,
                         IncludeSite {
                             file,
@@ -397,12 +404,31 @@ impl Context {
                 .as_mut()
                 .ok_or_else(|| ParseError::at(file, line_no, "content outside of any section"))?;
 
+            if sec.is_named_wildcard() {
+                return Err(ParseError::at(
+                    file,
+                    line_no,
+                    "wildcard named sections only accept include directives",
+                ));
+            }
+
             let entry = entry_for_section(sec, code, requirement, line_no, &file_owned, code_part)?;
             sec.entries.push(entry);
         }
 
         if let Some(sec) = current.take() {
-            profile.sections.push(sec);
+            finish_section(&mut profile, sec, &mut imported, &mut wildcard_names);
+        }
+        let mut seen = HashSet::new();
+        for section in &profile.sections {
+            let identity = section_identity(section);
+            if wildcard_names.contains(&identity) && !seen.insert(identity) {
+                return Err(ParseError::at(
+                    section.file.as_deref().unwrap_or(file),
+                    section.line,
+                    format!("duplicate wildcard-imported section [{}]", section.raw_name),
+                ));
+            }
         }
 
         profile.expanded_includes = self.expanded.clone();
@@ -413,6 +439,7 @@ impl Context {
     fn expand_include(
         &mut self,
         section: &mut Section,
+        imported: &mut Vec<Section>,
         paths: &[String],
         site: IncludeSite<'_>,
     ) -> Result<(), ParseError> {
@@ -473,6 +500,7 @@ impl Context {
                 self.stack.remove(&identity);
                 merge_matching_section(
                     section,
+                    imported,
                     included,
                     path_str,
                     site,
@@ -540,6 +568,7 @@ impl Context {
             self.stack.remove(&identity);
             merge_matching_section(
                 section,
+                imported,
                 included,
                 path_str,
                 site,
@@ -550,6 +579,30 @@ impl Context {
         }
         Ok(())
     }
+}
+
+fn finish_section(
+    profile: &mut Profile,
+    section: Section,
+    imported: &mut Vec<Section>,
+    wildcard_names: &mut HashSet<(String, Option<String>)>,
+) {
+    if !section.is_named_wildcard() || !section.entries.is_empty() {
+        profile.sections.push(section);
+    }
+    for section in imported.drain(..) {
+        if !section.is_named_wildcard() {
+            wildcard_names.insert(section_identity(&section));
+        }
+        profile.sections.push(section);
+    }
+}
+
+fn section_identity(section: &Section) -> (String, Option<String>) {
+    (
+        section.name.clone(),
+        section.arg.as_ref().map(|name| name.to_ascii_lowercase()),
+    )
 }
 
 fn local_source_identity(path: &Path, allow_planned: bool) -> std::io::Result<PathBuf> {
@@ -618,6 +671,7 @@ fn record_include(section: &mut Section, path: &str, site: IncludeSite<'_>) {
 
 fn merge_matching_section(
     section: &mut Section,
+    imported: &mut Vec<Section>,
     included: Profile,
     path: &str,
     site: IncludeSite<'_>,
@@ -625,21 +679,32 @@ fn merge_matching_section(
     mut requirement: Option<&mut IncludeRequirement>,
 ) {
     let mut matched = false;
+    let selector = IncludeSection::from_section(section);
     for included_section in included.sections {
-        if included_section.name.eq_ignore_ascii_case(&section.name)
-            && included_section.arg == section.arg
-        {
-            if let Some(requirement) = requirement.as_mut() {
-                requirement.entries.extend(
-                    included_section
-                        .entries
-                        .iter()
-                        .filter_map(|entry| entry.file().map(|file| (file.clone(), entry.line()))),
-                );
-            }
-            section.entries.extend(included_section.entries);
-            matched = true;
+        if !selector.matches(&included_section) {
+            continue;
         }
+        if included_section.is_named_wildcard() {
+            if section.is_named_wildcard() {
+                imported.push(included_section);
+                matched = true;
+            }
+            continue;
+        }
+        if let Some(requirement) = requirement.as_mut() {
+            requirement.entries.extend(
+                included_section
+                    .entries
+                    .iter()
+                    .filter_map(|entry| entry.file().map(|file| (file.clone(), entry.line()))),
+            );
+        }
+        if section.is_named_wildcard() {
+            imported.push(included_section);
+        } else {
+            section.entries.extend(included_section.entries);
+        }
+        matched = true;
     }
     if !matched {
         let display = remote_source
@@ -662,6 +727,10 @@ fn merge_matching_section(
         });
     }
 }
+
+#[cfg(test)]
+#[path = "parse_wildcard_tests.rs"]
+mod wildcard_tests;
 
 pub fn resolve_remote_include_url(parent: Option<&str>, path: &str) -> Result<String, String> {
     let url = match parent {

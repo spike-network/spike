@@ -31,6 +31,16 @@ struct IncludeSection {
     arg: Option<String>,
 }
 
+impl IncludeSection {
+    fn matches(&self, other: &Self) -> bool {
+        self.name == other.name
+            && (self.arg == other.arg
+                || (self.arg.as_deref() == Some("*")
+                    && matches!(self.name.as_str(), "ruleset" | "wireguard" | "tailscale")
+                    && other.arg.as_deref().is_some_and(|name| !name.is_empty())))
+    }
+}
+
 #[derive(Debug)]
 struct IncludeReference {
     path: String,
@@ -52,7 +62,14 @@ pub(crate) struct RetainedRemoteDocument {
 impl RetainedRemoteDocument {
     pub(crate) fn contains_section(&self, section: &str, arg: Option<&str>) -> bool {
         self.sections.iter().any(|(name, argument)| {
-            name.eq_ignore_ascii_case(section) && argument.as_deref() == arg
+            IncludeSection {
+                name: name.to_ascii_lowercase(),
+                arg: argument.clone(),
+            }
+            .matches(&IncludeSection {
+                name: section.to_ascii_lowercase(),
+                arg: arg.map(str::to_owned),
+            })
         })
     }
 }
@@ -386,7 +403,7 @@ pub(crate) async fn load_profile_documents(
             ancestors.push(next.url.clone());
             let nested = include_references(&loaded[&next.url].discovery)
                 .into_iter()
-                .filter(|include| include.section == next.section);
+                .filter(|include| next.section.matches(&include.section));
             for include in nested {
                 let url = resolve_remote_include_url(Some(&next.url), &include.path).map_err(
                     |error| {
@@ -400,7 +417,7 @@ pub(crate) async fn load_profile_documents(
                     url,
                     depth: next.depth + 1,
                     ancestors: ancestors.clone(),
-                    section: next.section.clone(),
+                    section: include.section,
                 });
             }
         }
@@ -553,6 +570,10 @@ fn remote_parse_error_kind(error: &crate::profile::ParseError) -> &'static str {
 #[cfg(test)]
 #[path = "remote_include_lease_tests.rs"]
 mod lease_tests;
+
+#[cfg(test)]
+#[path = "remote_include_wildcard_tests.rs"]
+mod wildcard_tests;
 
 #[cfg(test)]
 mod tests {

@@ -18,6 +18,9 @@ pub fn profile_named_section_names(
     let mut names = Vec::new();
     let mut bytes = 0usize;
     for block in profile.sections_named(section) {
+        if block.is_named_wildcard() {
+            continue;
+        }
         let name = block
             .arg
             .as_deref()
@@ -83,7 +86,7 @@ pub fn profile_section_source_catalog(
         can_unlink: false,
         logical_bindings: BTreeMap::new(),
     };
-    visitor.visit(&logical_root, false, 0)?;
+    visitor.visit(&logical_root, false, 0, false)?;
     for (logical, canonical) in &visitor.logical_bindings {
         if logical.canonicalize().map_err(|error| error.to_string())? != *canonical {
             return Err("profile source path changed; reopen the editor".into());
@@ -235,7 +238,7 @@ struct Visitor<'a> {
     sources: Vec<ProfileSectionPhysicalSource>,
     snapshots: BTreeMap<PathBuf, String>,
     stack: BTreeSet<PathBuf>,
-    visited: BTreeSet<(PathBuf, bool)>,
+    visited: BTreeSet<(PathBuf, bool, bool)>,
     total_bytes: usize,
     has_remote_sources: bool,
     can_unlink: bool,
@@ -248,6 +251,7 @@ impl Visitor<'_> {
         logical: &Path,
         inherited_read_only: bool,
         depth: usize,
+        optional_match: bool,
     ) -> Result<(), String> {
         if depth > ParseOptions::default().max_include_depth {
             return Err("section include depth limit exceeded".into());
@@ -271,7 +275,7 @@ impl Visitor<'_> {
         }
         if !self
             .visited
-            .insert((logical.to_path_buf(), inherited_read_only))
+            .insert((logical.to_path_buf(), inherited_read_only, optional_match))
         {
             self.stack.remove(&path);
             return Ok(());
@@ -308,16 +312,25 @@ impl Visitor<'_> {
         let sections: Vec<_> = profile
             .sections
             .iter()
-            .filter(|block| block.name == self.section && block.arg.as_deref() == self.arg)
+            .filter(|block| {
+                block.name == self.section
+                    && (block.arg.as_deref() == self.arg
+                        || ((depth == 0 || optional_match) && block.is_named_wildcard()))
+            })
             .collect();
         if depth == 0 {
             self.can_unlink = !read_only
                 && sections
                     .iter()
+                    .filter(|block| !block.is_named_wildcard())
                     .flat_map(|block| &block.entries)
                     .any(|entry| matches!(entry, Entry::Include { .. }));
         }
         if depth > 0 && sections.is_empty() {
+            if optional_match {
+                self.stack.remove(&path);
+                return Ok(());
+            }
             return Err("included document does not contain the requested section".into());
         }
         let local_declarations = sections
@@ -343,7 +356,10 @@ impl Visitor<'_> {
                 local_declarations,
             });
         }
-        for entry in sections.iter().flat_map(|block| &block.entries) {
+        for (block, entry) in sections
+            .iter()
+            .flat_map(|block| block.entries.iter().map(move |entry| (block, entry)))
+        {
             if let Entry::Include { paths, .. } = entry {
                 for include in paths {
                     if super::parse::looks_like_url(include) {
@@ -351,7 +367,7 @@ impl Visitor<'_> {
                         continue;
                     }
                     let child = super::parse::resolve_include_path(self.base, logical, include);
-                    self.visit(&child, read_only, depth + 1)?;
+                    self.visit(&child, read_only, depth + 1, block.is_named_wildcard())?;
                 }
             }
         }

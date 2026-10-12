@@ -86,6 +86,13 @@ pub struct Section {
     pub file: Option<PathBuf>,
 }
 
+impl Section {
+    pub fn is_named_wildcard(&self) -> bool {
+        self.arg.as_deref() == Some("*")
+            && matches!(self.name.as_str(), "Ruleset" | "WireGuard" | "Tailscale")
+    }
+}
+
 /// A single logical line inside a section.
 #[derive(Debug, Clone, Serialize)]
 #[serde(tag = "type", rename_all = "kebab-case")]

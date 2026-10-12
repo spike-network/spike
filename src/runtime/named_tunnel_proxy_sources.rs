@@ -783,6 +783,81 @@ mod tests {
     use super::*;
     use crate::profile::ProfileValueChange;
 
+    #[test]
+    fn wildcard_named_tunnel_edit_targets_the_defining_file() {
+        let fixture = Fixture::new();
+        let root_text = "[Proxy]\nLocal = tailscale,section-name=shared\n[Tailscale *]\n#!include Tunnel.dconf\n[Rule]\nFINAL,DIRECT\n";
+        let root = fixture.write("Root.conf", root_text);
+        let tunnel_text = "[Tailscale shared]\ninteractive-login=true\nmtu=1280\n[Tailscale Other]\ninteractive-login=true\nmtu=1400\n[General]\nloglevel=info\n";
+        let tunnel = fixture.write("Tunnel.dconf", tunnel_text);
+        let entry = profile::proxy_profile_entries(root_text).unwrap().remove(0);
+        let definition = entry.definition.unwrap();
+        let snapshot = read_named_tunnel_proxy_sources(&root, &root, &definition, None).unwrap();
+        assert!(snapshot.references_complete);
+        assert_eq!(snapshot.shared_nodes.len(), 1);
+        assert_eq!(snapshot.tunnel_sources.len(), 2);
+        assert_eq!(snapshot.tunnel_sources[0].local_declarations, 0);
+        assert_eq!(snapshot.tunnel_sources[1].path, tunnel);
+        assert!(!snapshot.tunnel_sources[1].read_only);
+        let plan = plan_bound_named_tunnel_proxy_edit(BoundNamedTunnelProxyDraft {
+            profile_path: root.clone(),
+            proxy_path: root.clone(),
+            installed_dir: None,
+            expected_binding: snapshot.binding,
+            mutation: ProxyDraftMutation::Update {
+                line: entry.line,
+                expected_raw_line: entry.raw_line,
+                definition,
+            },
+            tunnel_sources: vec![NamedTunnelSourceDraft {
+                path: tunnel.clone(),
+                section: "Tailscale".into(),
+                name: "shared".into(),
+                changes: vec![ProfileValueChange {
+                    key: "mtu".into(),
+                    expected_value: "1280".into(),
+                    value: Some("1320".into()),
+                }],
+                declarations: vec![],
+                blocks: vec![],
+            }],
+            acknowledge_shared_references: false,
+        })
+        .unwrap();
+        let changed = plan
+            .documents
+            .iter()
+            .find(|doc| doc.path == tunnel)
+            .unwrap();
+        assert_eq!(
+            changed.source,
+            tunnel_text.replacen("mtu=1280", "mtu=1320", 1)
+        );
+        assert_eq!(
+            plan.documents
+                .iter()
+                .find(|doc| doc.path == root)
+                .unwrap()
+                .source,
+            root_text
+        );
+        let candidate = profile::parse_file_with_local_sources(
+            &root,
+            &profile::ParseOptions::default(),
+            plan.documents
+                .iter()
+                .map(|doc| (doc.path.clone(), doc.source.clone()))
+                .collect(),
+        )
+        .unwrap();
+        assert_eq!(
+            profile::profile_named_section_names(&candidate, "Tailscale").unwrap(),
+            ["shared", "Other"]
+        );
+        assert_eq!(std::fs::read_to_string(root).unwrap(), root_text);
+        assert_eq!(std::fs::read_to_string(tunnel).unwrap(), tunnel_text);
+    }
+
     #[tokio::test]
     async fn tailscale_copy_binds_local_sources_and_keeps_login_state_out_of_the_plan() {
         let fixture = Fixture::new();

@@ -1014,7 +1014,7 @@ fn section_classification(name: &str, kind: SectionKind) -> Classification {
         ),
         "ruleset" => classified(
             CapabilityStatus::Active,
-            "inline rulesets are expanded when referenced by a rule",
+            "inline rulesets are expanded when referenced by a rule; wildcard detached includes import named sections with physical origins and reject duplicate names",
         ),
         "script" => classified(
             CapabilityStatus::Partial,
@@ -1038,11 +1038,11 @@ fn section_classification(name: &str, kind: SectionKind) -> Classification {
         ),
         "wireguard" => classified(
             CapabilityStatus::Partial,
-            "WireGuard sections configure the userspace TCP/UDP policy runtime",
+            "WireGuard sections configure the userspace TCP/UDP policy runtime; wildcard detached includes import named sections with physical origins and reject duplicate names",
         ),
         "tailscale" => classified(
             CapabilityStatus::Partial,
-            "Tailscale sections configure an isolated official userspace daemon for TCP/UDP policies",
+            "Tailscale sections configure an isolated official userspace daemon for TCP/UDP policies; wildcard detached includes import named sections with physical origins and reject duplicate names",
         ),
         "mitm" => classified(
             CapabilityStatus::Partial,
