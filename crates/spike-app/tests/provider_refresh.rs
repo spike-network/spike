@@ -1252,6 +1252,97 @@ fn module_rule_references_share_downloads_and_rebuild_ownership_on_reload() {
 
 #[cfg(feature = "scripting")]
 #[test]
+fn module_script_resources_keep_ownership_without_extra_downloads() {
+    let _test_guard = lock_provider_refresh_test();
+    let server = ProviderServer::start("Node-A");
+    let url = server.url("/script.js");
+    let profile = format!(
+        "[General]\nloglevel=error\nhttp-api={CONTROL_PASSWORD}@127.0.0.1:1\n\
+         [Module]\nAlpha=feature.sgmodule,alias=Alpha,interval=3600\nBeta=feature.sgmodule,alias=Beta,interval=7200\n\
+         [Script]\nMain=type=generic,script-path={url},script-update-interval=14400\nMainLocal=type=generic,script-path=shared.js\n\
+         [Rule]\nFINAL,DIRECT\n"
+    );
+    let module = format!(
+        "#!name=Display title\n#!arguments=alias:Feature,interval:3600\n\
+         [Script]\n{{{{{{alias}}}}}}Remote=type=generic,script-path={url},script-update-interval={{{{{{interval}}}}}}\n\
+         {{{{{{alias}}}}}}Local=type=generic,script-path=shared.js\n#!include scripts.inc\n"
+    );
+    let mut runtime = RunningSpike::start_with_profile_and_files(
+        profile.clone(),
+        &[
+            ("feature.sgmodule", &module),
+            (
+                "scripts.inc",
+                "[Script]\nIncluded=type=generic,script-path=included.js\n",
+            ),
+            ("shared.js", "true\n"),
+            ("included.js", "true\n"),
+        ],
+    );
+    let expected = serde_json::json!([
+        {"type": "script", "from_module": null},
+        {"type": "script", "from_module": "Alpha"},
+        {"type": "script", "from_module": "Beta"},
+    ]);
+    let included = serde_json::json!([
+        {"type": "script", "from_module": "Alpha"},
+        {"type": "script", "from_module": "Beta"},
+    ]);
+    let assert_origins = |providers: &[Value], expected: &Value, included: &Value| {
+        assert_eq!(providers.len(), 3);
+        for row in providers {
+            assert_eq!(row["type"], "script");
+            assert_eq!(
+                &row["references"],
+                if row["source"] == "included.js" {
+                    included
+                } else {
+                    expected
+                }
+            );
+        }
+    };
+    let providers = runtime.providers();
+    assert_origins(&providers, &expected, &included);
+    let row = providers
+        .iter()
+        .find(|p| p["source_kind"] == "remote")
+        .unwrap();
+    let id = row["id"].as_str().unwrap().to_owned();
+    assert_eq!(row["source"], url);
+    assert_eq!(row["update_interval_seconds"], 3600);
+    assert_eq!(runtime.status()["provider_refresh"]["script_providers"], 1);
+    let requests = server.script_requests.load(Ordering::Relaxed);
+    assert_eq!(requests, 1);
+    assert!(
+        runtime
+            .force_refresh_target(Some(&id))
+            .status()
+            .is_success()
+    );
+    assert_eq!(server.script_requests.load(Ordering::Relaxed), requests + 1);
+    std::fs::write(
+        runtime.root.join("profile.conf"),
+        profile.replace("Alpha=feature.sgmodule,alias=Alpha,interval=3600\n", ""),
+    )
+    .unwrap();
+    assert_eq!(runtime.reload()["ok"], true);
+    let expected = serde_json::json!([
+        {"type": "script", "from_module": null},
+        {"type": "script", "from_module": "Beta"},
+    ]);
+    let included = serde_json::json!([{ "type": "script", "from_module": "Beta" }]);
+    assert_origins(&runtime.providers(), &expected, &included);
+    assert_eq!(runtime.provider("script")["id"], id);
+    assert_eq!(runtime.provider("script")["update_interval_seconds"], 7200);
+    assert_eq!(server.script_requests.load(Ordering::Relaxed), requests + 1);
+    runtime.restart();
+    assert_origins(&runtime.providers(), &expected, &included);
+    assert_eq!(server.script_requests.load(Ordering::Relaxed), requests + 1);
+}
+
+#[cfg(feature = "scripting")]
+#[test]
 fn script_refresh_is_targeted_and_preserves_last_good_cache() {
     let _test_guard = lock_provider_refresh_test();
     let server = ProviderServer::start("Node-A");

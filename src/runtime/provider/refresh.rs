@@ -131,14 +131,14 @@ impl ProviderRefreshPlan {
         scripts: &[crate::runtime::script::ScriptDefinition],
         cache_root: &Path,
     ) -> Self {
-        for (source, interval) in script_resources(scripts) {
+        for (source, usage) in script_resources(scripts) {
             if !remote_cache::looks_like_url(source) {
                 continue;
             }
             self.script_providers += 1;
             self.consider(
-                remote_cache::next_refresh_after(cache_root, "scripts", source, interval),
-                interval,
+                remote_cache::next_refresh_after(cache_root, "scripts", source, usage.interval),
+                usage.interval,
             );
         }
         self
@@ -627,7 +627,7 @@ pub(crate) fn list_external_providers(
         });
     }
 
-    for (source, interval) in script_resources(scripts) {
+    for (source, usage) in script_resources(scripts) {
         let remote = remote_cache::looks_like_url(source);
         let last_updated_unix = if remote {
             remote_cache::cache_mtime_unix(cache_root, "scripts", source)
@@ -640,7 +640,14 @@ pub(crate) fn list_external_providers(
             source: source.to_owned(),
             source_kind: if remote { "remote" } else { "local" }.into(),
             ruleset_types: Vec::new(),
-            references: Vec::new(),
+            references: usage
+                .modules
+                .into_iter()
+                .map(|module| ControlProviderReference {
+                    type_name: "script".into(),
+                    from_module: module.map(str::to_owned),
+                })
+                .collect(),
             group: None,
             status: if last_updated_unix.is_some() {
                 "ready"
@@ -649,7 +656,7 @@ pub(crate) fn list_external_providers(
             }
             .into(),
             last_updated_unix,
-            update_interval_seconds: interval.as_secs(),
+            update_interval_seconds: usage.interval.as_secs(),
         });
     }
 
@@ -720,16 +727,27 @@ pub(crate) fn list_geodata_providers(
     .collect()
 }
 
+struct ScriptResourceUsage<'a> {
+    interval: Duration,
+    modules: BTreeSet<Option<&'a str>>,
+}
+
 fn script_resources(
     scripts: &[crate::runtime::script::ScriptDefinition],
-) -> std::collections::BTreeMap<&str, Duration> {
-    let mut resources = std::collections::BTreeMap::<&str, Duration>::new();
+) -> std::collections::BTreeMap<&str, ScriptResourceUsage<'_>> {
+    let mut resources = std::collections::BTreeMap::<&str, ScriptResourceUsage<'_>>::new();
     for resource in scripts.iter().filter_map(|script| script.resource.as_ref()) {
         let interval = normalize_interval(resource.update_interval);
         resources
             .entry(&resource.source)
-            .and_modify(|current| *current = (*current).min(interval))
-            .or_insert(interval);
+            .and_modify(|current| {
+                current.interval = current.interval.min(interval);
+                current.modules.insert(resource.module.as_deref());
+            })
+            .or_insert_with(|| ScriptResourceUsage {
+                interval,
+                modules: BTreeSet::from([resource.module.as_deref()]),
+            });
     }
     resources
 }
@@ -848,7 +866,7 @@ mod tests {
         std::fs::create_dir_all(cache.parent().unwrap()).unwrap();
         std::fs::write(&cache, "true\n").unwrap();
         std::fs::write(root.join("local.js"), "$done({});\n").unwrap();
-        let profile = parse_str(
+        let mut profile = parse_str(
             &format!(
                 "[Script]\nFirst = type=rule,script-path={url},script-update-interval=3600\n\
                  Second = type=rule,script-path={url},script-update-interval=60\n\
@@ -858,6 +876,11 @@ mod tests {
             &ParseOptions::default(),
         )
         .unwrap();
+        let crate::profile::Entry::Named { module, .. } = &mut profile.sections[0].entries[0]
+        else {
+            unreachable!();
+        };
+        *module = Some("Alpha".into());
         let scripts = crate::runtime::script::load_scripts(
             &profile,
             &root,
@@ -888,6 +911,19 @@ mod tests {
         assert_eq!(remote.id, provider_id("script", "", url));
         assert_eq!(remote.update_interval_seconds, 60);
         assert_eq!(remote.status, "ready");
+        assert_eq!(
+            remote.references,
+            [
+                ControlProviderReference {
+                    type_name: "script".into(),
+                    from_module: None
+                },
+                ControlProviderReference {
+                    type_name: "script".into(),
+                    from_module: Some("Alpha".into())
+                },
+            ]
+        );
         assert!(
             list.iter()
                 .any(|p| p.source == "local.js" && p.source_kind == "local")

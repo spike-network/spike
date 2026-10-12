@@ -236,6 +236,7 @@ pub(crate) struct ScriptSourceContent {
 #[derive(Debug, Clone)]
 pub(crate) struct ScriptResource {
     pub source: String,
+    pub module: Option<String>,
     pub update_interval: Duration,
 }
 
@@ -347,9 +348,12 @@ async fn load_scripts_inner(
             if editor {
                 anyhow::ensure!(scripts.len() < 512, "Editor scripts exceed the count limit");
             }
-            let definition = load_definition(name, body, base_dir, cache_opts, fetch_policy)
+            let mut definition = load_definition(name, body, base_dir, cache_opts, fetch_policy)
                 .await
                 .with_context(|| format!("script `{name}` on line {line}"))?;
+            if let Some(resource) = &mut definition.resource {
+                resource.module = entry.module().map(str::to_owned);
+            }
             if editor {
                 let bytes = definition
                     .source_content
@@ -453,6 +457,7 @@ async fn load_definition(
         source_content,
         resource: params.get("script-path").map(|source| ScriptResource {
             source: source.clone(),
+            module: None,
             update_interval,
         }),
     })

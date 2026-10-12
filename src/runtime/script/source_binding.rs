@@ -115,11 +115,16 @@ mod tests {
         let fixture = Fixture::new();
         let path = fixture.0.join("Local.js");
         std::fs::write(&path, "true\n").unwrap();
-        let profile = crate::profile::parse_str(
+        let mut profile = crate::profile::parse_str(
             "[Script]\nLocal = type=generic,script-path=Local.js\n",
             &Default::default(),
         )
         .unwrap();
+        let crate::profile::Entry::Named { module, .. } = &mut profile.sections[0].entries[0]
+        else {
+            unreachable!();
+        };
+        *module = Some("Alpha".into());
         let cache = fixture.0.join("cache");
         let first = read_editor_script_binding(&profile, &fixture.0, &cache)
             .await
@@ -143,6 +148,27 @@ mod tests {
         .await
         .unwrap();
         assert!(matches!(scripts[0].body, ScriptBody::Constant(true)));
+        assert_eq!(
+            scripts[0].resource.as_ref().unwrap().module.as_deref(),
+            Some("Alpha")
+        );
+        let runtime_scripts = super::super::parse::load_scripts(
+            &profile,
+            &fixture.0,
+            &RemoteCacheOptions {
+                cache_dir: cache.clone(),
+                cache_only: true,
+                cache_writes: false,
+                ..Default::default()
+            },
+            &RemoteFetchPolicy::default(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            runtime_scripts[0].resource.as_ref().unwrap().module,
+            scripts[0].resource.as_ref().unwrap().module
+        );
         assert_eq!(loaded_script_binding(&scripts), second);
         assert!(!cache.exists());
     }

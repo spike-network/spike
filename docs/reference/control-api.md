@@ -627,8 +627,9 @@ the contributing declaration's module; references inside named inline rulesets
 use those definitions' own origins, not the invoking rule's origin. Host-only
 resources follow the same rules. Reload rebuilds this metadata from the effective
 profile, so removing a module removes its references. Older responses omit the
-array; non-rule resources do not yet supply it. This is native inventory metadata,
-not the compatible `/v1/external_resources` interface.
+array; script origins are described below, and other resource kinds do not yet
+supply it. This is native inventory metadata, not the compatible
+`/v1/external_resources` interface.
 
 File-backed scripts appear as `type = script`, once per `script-path` source;
 inline scripts do not create resource rows. Remote scripts support individual,
@@ -639,6 +640,14 @@ one URL share a row and use the shortest declared `script-update-interval` (defa
 `spike_provider_sources{kind="script"}` metric count unique remote script sources;
 older responses may omit the status field. A failed download or UTF-8 decode
 preserves the published script cache, including across offline restart.
+
+Script rows also supply `references` with `type = script` and `from_module`. The
+module instance name is retained when the actual declaration is loaded, including
+declarations expanded from local includes; null identifies the main profile.
+Shared local files and remote URLs keep all distinct contributing origins in one
+row, without additional downloads or changes to the shortest refresh interval.
+Reload rebuilds these origins and the interval after module changes. Editor
+loading preserves the same metadata while retaining its cache-only source rules.
 
 Country and ASN databases appear as `type = geoip` and `type = asn`. A configured
 download URL creates a remote row even when automatic updates are disabled or the
