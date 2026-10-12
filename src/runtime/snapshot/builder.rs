@@ -67,6 +67,7 @@ pub(crate) async fn load_snapshot(
             activate_selection_state: true,
             remote_policy: None,
             reuse_geoip: None,
+            reuse_script_store: None,
             bundled_geodata: Some(bundled_geodata),
             installed_modules_dir: None,
             module_source_overrides: None,
@@ -105,6 +106,7 @@ pub(in crate::runtime) struct SnapshotLoadOptions<'a> {
     pub(in crate::runtime) activate_selection_state: bool,
     pub(in crate::runtime) remote_policy: Option<&'a RuntimeSnapshot>,
     pub(in crate::runtime) reuse_geoip: Option<&'a Arc<GeoDb>>,
+    pub(in crate::runtime) reuse_script_store: Option<&'a Arc<crate::runtime::script::ScriptStore>>,
     pub(in crate::runtime) bundled_geodata: Option<&'a geoip::BundledGeodata>,
     pub(in crate::runtime) installed_modules_dir: Option<&'a Path>,
     pub(in crate::runtime) module_source_overrides:
@@ -141,6 +143,7 @@ impl<'a> SnapshotLoadOptions<'a> {
             activate_selection_state: false,
             remote_policy: None,
             reuse_geoip: None,
+            reuse_script_store: None,
             bundled_geodata: None,
             installed_modules_dir: None,
             module_source_overrides: None,
@@ -785,7 +788,10 @@ async fn load_snapshot_inner(
         .await
     }
     .context("load HTTP inspection")?;
-    let script_store = crate::runtime::script::ScriptStore::open(&directories.state_dir)?;
+    let script_store = match options.reuse_script_store {
+        Some(store) => Arc::clone(store),
+        None => crate::runtime::script::ScriptStore::open(&directories.state_dir)?,
+    };
     let scripts = if sealed_sources {
         crate::runtime::script::ScriptRuntime::load_for_editor(
             &profile,

@@ -1683,6 +1683,7 @@ mod tests {
     mod editor_save_acceptance;
     use super::*;
     use std::io::{Read, Write};
+    use std::path::Path;
 
     unsafe extern "C" fn scripted_socket_owner(
         udp: u8,
@@ -2588,6 +2589,13 @@ mod tests {
     }
 
     fn start_test_runtime_with_mitm(mitm: &str) -> (SpikeRuntime, PathBuf, u16) {
+        start_test_runtime_with_setup(mitm, |_| {})
+    }
+
+    fn start_test_runtime_with_setup(
+        extra: &str,
+        setup: impl FnOnce(&Path),
+    ) -> (SpikeRuntime, PathBuf, u16) {
         let nonce = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .unwrap()
@@ -2598,10 +2606,11 @@ mod tests {
             NEXT_TEST_ROOT_ID.fetch_add(1, Ordering::Relaxed)
         ));
         std::fs::create_dir(&root).unwrap();
+        setup(&root);
         let profile = root.join("profile.conf");
         std::fs::write(
             &profile,
-            format!("[General]\nloglevel = error\n[Proxy Group]\nPROXY = select, DIRECT, REJECT\n[Rule]\nFINAL,PROXY\n{mitm}"),
+            format!("[General]\nloglevel = error\n[Proxy Group]\nPROXY = select, DIRECT, REJECT\n[Rule]\nFINAL,PROXY\n{extra}"),
         )
         .unwrap();
         let port = reserve_port();
@@ -3276,6 +3285,140 @@ mod tests {
         runtime.control.shutdown();
         runtime.join();
         std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn embedded_script_events_follow_start_reload_and_notifications() {
+        struct Fixture {
+            runtime: SpikeRuntime,
+            root: PathBuf,
+        }
+        impl Drop for Fixture {
+            fn drop(&mut self) {
+                self.runtime.control.shutdown();
+                self.runtime.join();
+                std::fs::remove_dir_all(&self.root).unwrap();
+            }
+        }
+        fn values(root: &Path) -> Value {
+            std::fs::read(root.join("state/script-store.json"))
+                .ok()
+                .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok())
+                .map(|file| file["values"].clone())
+                .unwrap_or_else(|| json!({}))
+        }
+        fn wait_value(fixture: &Fixture, key: &str, expected: &str) {
+            let deadline = Instant::now() + Duration::from_secs(10);
+            loop {
+                if values(&fixture.root)[key] == expected {
+                    return;
+                }
+                assert!(
+                    Instant::now() < deadline,
+                    "event store did not settle: {key}"
+                );
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        }
+        let (runtime, root, _) = start_test_runtime_with_setup(
+            "[Script]\nstart = type=event,event-name=engine-started,script-path=started.js\nreload = type=event,event-name=profile-reloaded,script-path=reloaded.js\nnotice = type=event,event-name=notification,script-path=notification.js\n",
+            |root| {
+                std::fs::write(root.join("started.js"), "$persistentStore.write(String(Number($persistentStore.read('started') || '0') + 1), 'started'); $persistentStore.write(JSON.stringify($network), 'network'); $notification.post('Example', 'Example subtitle', 'Example body', {sound:false}); $done();").unwrap();
+                std::fs::write(root.join("reloaded.js"), "setTimeout(function(){ $persistentStore.write(String(Number($persistentStore.read('reloaded') || '0') + 1), 'reloaded'); $done(); }, 50);").unwrap();
+                std::fs::write(root.join("notification.js"), "$persistentStore.write(JSON.stringify($event), 'notification'); $persistentStore.write(String(Number($persistentStore.read('notified') || '0') + 1), 'notified'); $notification.post('Recursive', '', 'Not allowed'); $persistentStore.write('bad', 'recursive'); $done();").unwrap();
+            },
+        );
+        let fixture = Fixture { runtime, root };
+        wait_value(&fixture, "started", "1");
+        wait_value(&fixture, "notified", "1");
+        let store = values(&fixture.root);
+        assert!(store.get("reloaded").is_none());
+        assert!(store.get("recursive").is_none());
+        assert!(
+            serde_json::from_str::<Value>(store["network"].as_str().unwrap())
+                .unwrap()
+                .is_object()
+        );
+        let notification: Value =
+            serde_json::from_str(store["notification"].as_str().unwrap()).unwrap();
+        assert_eq!(notification["name"], "notification");
+        assert_eq!(notification["data"]["title"], "Example");
+        assert_eq!(notification["data"]["subtitle"], "Example subtitle");
+        assert_eq!(notification["data"]["body"], "Example body");
+        assert!(notification["data"]["identifier"].is_string());
+        assert_eq!(
+            notification["data"]["script-options"],
+            json!({"sound":false})
+        );
+        for _ in 1..=3 {
+            fixture
+                .runtime
+                .request(RuntimeRequest::Reload {
+                    expected_profile: None,
+                })
+                .unwrap();
+        }
+        wait_value(&fixture, "reloaded", "3");
+        let profile = fixture.root.join("profile.conf");
+        let original = std::fs::read_to_string(&profile).unwrap();
+        std::fs::write(&profile, "[Rule]\nFINAL,Missing\n").unwrap();
+        assert!(
+            fixture
+                .runtime
+                .request(RuntimeRequest::Reload {
+                    expected_profile: None
+                })
+                .is_err()
+        );
+        std::fs::write(&profile, &original).unwrap();
+        fixture
+            .runtime
+            .request(RuntimeRequest::Reload {
+                expected_profile: None,
+            })
+            .unwrap();
+        wait_value(&fixture, "reloaded", "4");
+        let modules = fixture.root.join("state/modules");
+        std::fs::create_dir_all(&modules).unwrap();
+        std::fs::write(
+            modules.join("Example.sgmodule"),
+            "#!name=Example\n[Rule]\nDOMAIN,module.example.test,REJECT\n",
+        )
+        .unwrap();
+        std::fs::write(modules.join("index.json"), r#"{"modules":[{"name":"Example","url":"https://modules.example.test/example.sgmodule","file":"Example.sgmodule","enabled":false}]}"#).unwrap();
+        for (id, enabled, count) in [
+            ("enable-event-module", true, "5"),
+            ("disable-event-module", false, "6"),
+        ] {
+            let task = run_module_changes(
+                &fixture.runtime,
+                id,
+                json!({"name":"Example","enabled":enabled}),
+            );
+            assert_eq!(task["status"], "succeeded", "{task}");
+            wait_value(&fixture, "reloaded", count);
+        }
+        std::fs::write(
+            modules.join("Example.sgmodule"),
+            "[Rule]\nDOMAIN,module.example.test,Missing\n",
+        )
+        .unwrap();
+        let failed = run_module_changes(
+            &fixture.runtime,
+            "invalid-event-module",
+            json!({"name":"Example","enabled":true}),
+        );
+        assert_eq!(failed["status"], "failed", "{failed}");
+        fixture
+            .runtime
+            .request(RuntimeRequest::Reload {
+                expected_profile: None,
+            })
+            .unwrap();
+        wait_value(&fixture, "reloaded", "7");
+        assert_eq!(values(&fixture.root)["started"], "1");
+        assert_eq!(values(&fixture.root)["notified"], "1");
+        assert!(values(&fixture.root).get("recursive").is_none());
     }
 
     #[test]

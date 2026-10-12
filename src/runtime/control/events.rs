@@ -552,6 +552,7 @@ fn classify_event(kind: &str, data: &Value) -> EventMetadata {
             Some(("overview", "Open overview")),
         ),
         "script.log" | "script.logbook" => ("Script log entry", Some(("logs", "Open logs"))),
+        "script.notification" => ("Script notification", None),
         _ => ("Runtime event", None),
     };
     EventMetadata {

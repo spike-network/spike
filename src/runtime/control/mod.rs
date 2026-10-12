@@ -354,6 +354,9 @@ pub struct ControlPlane {
     editor_network: crate::runtime::editor_network::EditorNetworkTracker,
     last_network_change: StdMutex<Option<(u64, String)>>,
     script_control_plane: StdMutex<Option<Weak<ControlPlane>>>,
+    script_event_sender: tokio::sync::mpsc::Sender<crate::runtime::script::ScriptEvent>,
+    script_event_receiver:
+        StdMutex<Option<tokio::sync::mpsc::Receiver<crate::runtime::script::ScriptEvent>>>,
     managed_notify: tokio::sync::Notify,
     stop_requested: AtomicBool,
     stop_token: tokio_util::sync::CancellationToken,

@@ -38,6 +38,7 @@ pub(crate) struct ScriptOutput {
 #[derive(Clone)]
 pub(crate) struct ScriptRuntime {
     scripts: Arc<Vec<ScriptDefinition>>,
+    store: Arc<ScriptStore>,
     enabled: Arc<AtomicBool>,
     generation: u64,
 }
@@ -53,17 +54,22 @@ impl std::fmt::Debug for ScriptRuntime {
 }
 
 impl ScriptRuntime {
+    pub(crate) fn persistent_store(&self) -> &Arc<ScriptStore> {
+        &self.store
+    }
+
     pub(crate) fn source_content_binding(&self) -> blake3::Hash {
         super::source_binding::loaded_script_binding(self.scripts.as_slice())
     }
 
     pub(crate) fn new(
         scripts: Vec<ScriptDefinition>,
-        _store: Arc<ScriptStore>,
+        store: Arc<ScriptStore>,
         generation: u64,
     ) -> Self {
         Self {
             scripts: Arc::new(scripts),
+            store,
             enabled: Arc::new(AtomicBool::new(true)),
             generation,
         }
@@ -72,6 +78,7 @@ impl ScriptRuntime {
     pub(crate) fn fork_for_editor(&self) -> Arc<Self> {
         Arc::new(Self {
             scripts: Arc::new(self.scripts.as_ref().clone()),
+            store: self.store.fork_for_editor(),
             enabled: Arc::new(AtomicBool::new(self.enabled())),
             generation: self.generation,
         })

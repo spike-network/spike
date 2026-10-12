@@ -695,9 +695,13 @@ mod editor_tests {
     }
 }
 
-pub(super) fn editor_body_modes(raw: &str) -> Result<(bool, bool)> {
+pub(super) fn editor_options(raw: &str) -> Result<(bool, bool, Option<String>)> {
     let options = parse_script_options(raw)?;
-    Ok((options.binary_body_mode, options.full_header_mode))
+    Ok((
+        options.binary_body_mode,
+        options.full_header_mode,
+        options.event_name,
+    ))
 }
 
 pub(super) fn constant_body(raw: &str) -> Option<ScriptBody> {

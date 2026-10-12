@@ -229,6 +229,10 @@ impl std::fmt::Debug for ScriptRuntime {
 }
 
 impl ScriptRuntime {
+    pub(crate) fn persistent_store(&self) -> &Arc<ScriptStore> {
+        &self.store
+    }
+
     pub(crate) fn source_content_binding(&self) -> blake3::Hash {
         super::source_binding::loaded_script_binding(self.scripts.as_slice())
     }
@@ -549,6 +553,8 @@ fn run_session(
             capture_enabled,
             input.editor_logs.clone(),
             deps.editor.is_some(),
+            script.kind != ScriptKind::Event || input.allow_notification,
+            deps.control_plane.clone(),
         ) {
             return Err(error.context("bind script host"));
         }
@@ -813,8 +819,13 @@ fn bind_host(
     capture_enabled: Arc<AtomicBool>,
     editor_logs: Option<Arc<Mutex<super::editor::EditorLogs>>>,
     editor: bool,
+    allow_notification: bool,
+    control_plane: Option<Weak<crate::runtime::control::ControlPlane>>,
 ) -> Result<()> {
     let globals = ctx.globals();
+    globals
+        .set("__spike_allow_notification", allow_notification)
+        .map_err(|error| anyhow::anyhow!("bind notification permission: {error}"))?;
     globals
         .set(
             "__spike_cmd",
@@ -829,6 +840,26 @@ fn bind_host(
                 let script_name = script_name.clone();
                 let geoip = geoip.clone();
                 move |payload: String| -> String {
+                    if !editor
+                        && let Some(plane) = control_plane.as_ref().and_then(Weak::upgrade)
+                        && let Ok(value) = serde_json::from_str::<Value>(&payload)
+                        && value.get("op").and_then(Value::as_str) == Some("notify")
+                    {
+                        let mut data = Map::new();
+                        for field in ["title", "subtitle", "body"] {
+                            if let Some(value) = value.get(field) {
+                                data.insert(field.into(), value.clone());
+                            }
+                        }
+                        data.insert(
+                            "identifier".into(),
+                            Value::String(format!("spike-script-{:032x}", rand::random::<u128>())),
+                        );
+                        if let Some(options) = value.get("options") {
+                            data.insert("script-options".into(), options.clone());
+                        }
+                        plane.post_script_notification(Value::Object(data));
+                    }
                     if let Some(logs) = &editor_logs
                         && let Ok(value) = serde_json::from_str::<Value>(&payload)
                         && value.get("op").and_then(Value::as_str) == Some("log")
@@ -872,6 +903,7 @@ fn bind_host(
         };
         var $notification = {
           post: function(title, subtitle, body, options) {
+            if (!__spike_allow_notification) throw new Error('notification event scripts cannot post notifications');
             __spike_call('notify', {title: title, subtitle: subtitle, body: body, options: options || {}});
           }
         };

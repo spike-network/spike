@@ -1069,10 +1069,6 @@ async fn run_with_shutdown_source(
         let plane_groups = Arc::clone(&plane);
         tokio::spawn(control::run_group_runtime_scheduler(plane_groups))
     };
-    let script_task = {
-        let plane_scripts = Arc::clone(&plane);
-        tokio::spawn(crate::runtime::script::run_script_scheduler(plane_scripts))
-    };
     let network_change_task = {
         let plane_network = Arc::clone(&plane);
         tokio::spawn(async move {
@@ -1283,6 +1279,10 @@ async fn run_with_shutdown_source(
     let mut connection_tasks = JoinSet::new();
     readiness.mark_serving();
     shutdown_source.mark_running(Arc::clone(&plane));
+    plane.queue_script_event("engine-started", serde_json::json!({}));
+    let script_task = tokio::spawn(crate::runtime::script::run_script_scheduler(Arc::clone(
+        &plane,
+    )));
     if let Err(error) = systemd.ready() {
         warn!(%error, "failed to notify systemd that the runtime is ready");
     }

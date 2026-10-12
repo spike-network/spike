@@ -44,6 +44,13 @@ pub use source_editor::{
 };
 pub(crate) use store::ScriptStore;
 
+pub(crate) struct ScriptEvent {
+    pub name: &'static str,
+    pub data: Value,
+    // Keep the committed revision's dependencies alive until its event finishes.
+    pub snapshot: Arc<crate::runtime::snapshot::RuntimeSnapshot>,
+}
+
 #[cfg(feature = "scripting")]
 pub(super) const MAX_BINARY_BODY_BYTES: usize = 4 * 1024 * 1024;
 
@@ -261,11 +268,20 @@ impl ScriptRuntime {
         input.allow_notification = script
             .event_name
             .as_deref()
-            .is_none_or(|name| name != "notification");
+            .is_none_or(|name| !name.eq_ignore_ascii_case("notification"));
         self.evaluate(script, input).await
     }
 
-    #[allow(dead_code)]
+    pub(crate) fn has_event(&self, event_name: &str) -> bool {
+        self.definitions().iter().any(|script| {
+            script.kind == ScriptKind::Event
+                && script
+                    .event_name
+                    .as_deref()
+                    .is_some_and(|name| name.eq_ignore_ascii_case(event_name))
+        })
+    }
+
     pub(crate) async fn fire_event(&self, event_name: &str, data: Value) {
         let targets: Vec<ScriptDefinition> = self
             .definitions()
@@ -282,7 +298,7 @@ impl ScriptRuntime {
         for script in targets {
             let input = ScriptInput {
                 event: Some(serde_json::json!({ "name": event_name, "data": data })),
-                allow_notification: event_name != "notification",
+                allow_notification: !event_name.eq_ignore_ascii_case("notification"),
                 ..ScriptInput::default()
             };
             if let Err(error) = self.evaluate(&script, input).await {
@@ -315,17 +331,26 @@ impl ScriptRuntime {
 }
 
 pub(crate) async fn run_script_scheduler(plane: Arc<crate::runtime::control::ControlPlane>) {
+    let mut events = plane.take_script_events();
+    let mut interval = tokio::time::interval(Duration::from_millis(500));
+    interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let mut last_slot = current_cron_slot(SystemTime::now());
     loop {
-        tokio::time::sleep(Duration::from_millis(500)).await;
-        let now = SystemTime::now();
-        let slot = current_cron_slot(now);
-        if slot == last_slot {
-            continue;
+        tokio::select! {
+            event = events.recv() => {
+                let Some(event) = event else { return; };
+                event.snapshot.scripts.fire_event(event.name, event.data).await;
+            }
+            _ = interval.tick() => {
+                let now = SystemTime::now();
+                let slot = current_cron_slot(now);
+                if slot != last_slot {
+                    last_slot = slot;
+                    let snapshot = plane.current();
+                    snapshot.scripts.fire_due_crons(now).await;
+                }
+            }
         }
-        last_slot = slot;
-        let scripts = plane.current().scripts.clone();
-        scripts.fire_due_crons(now).await;
     }
 }
 

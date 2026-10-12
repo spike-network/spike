@@ -85,7 +85,7 @@ pub fn script_editor_mock_environment(kind: &str, declaration: Option<&str>) -> 
             json!({"request":{"hostname":"example.test","destPort":443,"protocol":"tcp"}})
         }
         ScriptKind::Cron => json!({"cronexp":"* * * * *"}),
-        ScriptKind::Event => json!({"event":{"name":"network-changed"}}),
+        ScriptKind::Event => json!({"event":{"name":"network-changed","data":{}}}),
         ScriptKind::Generic => json!({"input":{},"intent":{"parameter":""}}),
     };
     if let Some(declaration) = declaration {
@@ -93,7 +93,15 @@ pub fn script_editor_mock_environment(kind: &str, declaration: Option<&str>) -> 
             declaration.len() <= 16 * 1024,
             "editor declaration exceeds 16 KiB"
         );
-        let (binary, full) = super::parse::editor_body_modes(declaration)?;
+        let (binary, full, event_name) = super::parse::editor_options(declaration)?;
+        if let Some(event_name) = event_name
+            && let Some(event) = environment.get_mut("event")
+        {
+            event["name"] = json!(event_name);
+            if event_name.eq_ignore_ascii_case("notification") {
+                event["data"] = json!({"title":"Example","subtitle":"","body":"Example notification","identifier":"mock-notification","script-options":{}});
+            }
+        }
         for key in ["request", "response"] {
             if let Some(object) = environment.get_mut(key).and_then(Value::as_object_mut) {
                 if full && object.contains_key("headers") {
@@ -154,9 +162,10 @@ impl ScriptRuntime {
                 declaration.len() <= 16 * 1024,
                 "editor declaration exceeds 16 KiB"
             );
-            let (binary, full) = super::parse::editor_body_modes(&declaration)?;
+            let (binary, full, event_name) = super::parse::editor_options(&declaration)?;
             script.binary_body_mode = binary;
             script.full_header_mode = full;
+            script.event_name = event_name;
         }
         if let Some(name) = request.name {
             ensure!(
@@ -167,6 +176,12 @@ impl ScriptRuntime {
         }
         let logs = Arc::new(Mutex::new(EditorLogs::default()));
         let start = Instant::now();
+        let allow_notification = kind != ScriptKind::Event
+            || !script
+                .event_name
+                .as_deref()
+                .or_else(|| mock.event.as_ref()?.get("name")?.as_str())
+                .is_some_and(|name| name.eq_ignore_ascii_case("notification"));
         let input = ScriptInput {
             trigger: Some("editor".into()),
             request: mock.request,
@@ -176,7 +191,7 @@ impl ScriptRuntime {
             cronexp: mock.cronexp.or(script.cronexp.clone()),
             intent: mock.intent,
             input: mock.input,
-            allow_notification: true,
+            allow_notification,
             editor_logs: Some(Arc::clone(&logs)),
             deadline: Some(start + script.timeout),
         };
@@ -260,6 +275,39 @@ mod tests {
             argument: Some("mock-argument".into()),
             declaration: None,
             name: None,
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn event_mock_environment_tracks_declaration_and_notification_permission() {
+        let (_fixture, runtime) = runtime().await;
+        for name in [
+            "network-changed",
+            "notification",
+            "engine-started",
+            "profile-reloaded",
+        ] {
+            let declaration = format!("type=event,event-name={name},script-path=event.js");
+            let environment = script_editor_mock_environment("event", Some(&declaration)).unwrap();
+            assert_eq!(environment["event"]["name"], name);
+            assert!(environment["event"]["data"].is_object());
+            let mut evaluation = request("event", "$done($event);");
+            evaluation.mock_json = environment.to_string();
+            evaluation.declaration = Some(declaration.clone());
+            let result = runtime.evaluate_editor(evaluation).await.unwrap();
+            assert!(result.ok, "{:?}", result.error);
+            assert_eq!(result.result.unwrap(), environment["event"]);
+            let mut evaluation = request(
+                "event",
+                "$notification.post('Example', '', 'Example body'); $done();",
+            );
+            evaluation.mock_json = environment.to_string();
+            evaluation.declaration = Some(declaration);
+            let result = runtime.evaluate_editor(evaluation).await.unwrap();
+            assert_eq!(result.ok, name != "notification");
+            if name == "notification" {
+                assert!(result.error.unwrap().contains("cannot post notifications"));
+            }
         }
     }
 

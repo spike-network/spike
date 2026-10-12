@@ -838,6 +838,7 @@ mod tests {
                     activate_selection_state: false,
                     remote_policy: None,
                     reuse_geoip: None,
+                    reuse_script_store: None,
                     bundled_geodata: Some(bundled),
                     installed_modules_dir: None,
                     module_source_overrides: None,

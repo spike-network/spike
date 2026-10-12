@@ -45,6 +45,7 @@ impl ControlPlane {
             current_revision,
         );
         let throughput_tests = ThroughputTaskManager::new(Arc::clone(&events));
+        let (script_event_sender, script_event_receiver) = tokio::sync::mpsc::channel(64);
         let started_at = Instant::now();
         let started_at_unix = SystemTime::now()
             .duration_since(UNIX_EPOCH)
@@ -89,6 +90,8 @@ impl ControlPlane {
             editor_network: Default::default(),
             last_network_change: StdMutex::new(None),
             script_control_plane: StdMutex::new(None),
+            script_event_sender,
+            script_event_receiver: StdMutex::new(Some(script_event_receiver)),
             managed_notify: tokio::sync::Notify::new(),
             stop_requested: AtomicBool::new(false),
             stop_token,
@@ -262,12 +265,7 @@ impl ControlPlane {
             event
         };
         self.events.publish("network.changed", event);
-        let scripts = Arc::clone(&snap.scripts);
-        tokio::spawn(async move {
-            scripts
-                .fire_event("network-changed", serde_json::json!({}))
-                .await;
-        });
+        self.queue_script_event("network-changed", serde_json::json!({}));
         info!(
             source,
             events_total, dns_cache_entries_removed, "network change invalidated runtime state"
@@ -1195,6 +1193,43 @@ impl ControlPlane {
         activate_mtproto_runtime(&snap);
     }
 
+    pub(crate) fn queue_script_event(&self, name: &'static str, data: Value) {
+        let snapshot = self.state.load_full();
+        if !snapshot.scripts.has_event(name) {
+            return;
+        }
+        if self
+            .script_event_sender
+            .try_send(crate::runtime::script::ScriptEvent {
+                name,
+                data,
+                snapshot,
+            })
+            .is_err()
+        {
+            warn!(
+                event = name,
+                "script event queue unavailable; event dropped"
+            );
+        }
+    }
+
+    pub(crate) fn take_script_events(
+        &self,
+    ) -> tokio::sync::mpsc::Receiver<crate::runtime::script::ScriptEvent> {
+        self.script_event_receiver
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .take()
+            .expect("script scheduler starts once")
+    }
+
+    #[cfg(feature = "scripting")]
+    pub(crate) fn post_script_notification(&self, data: Value) {
+        self.events.publish("script.notification", &data);
+        self.queue_script_event("notification", data);
+    }
+
     pub(super) fn active_profile_path(&self) -> PathBuf {
         self.active_profile
             .lock()
@@ -2017,6 +2052,7 @@ impl ControlPlane {
                 activate_selection_state: false,
                 remote_policy: Some(&current),
                 reuse_geoip: Some(&current.geoip),
+                reuse_script_store: None,
                 bundled_geodata: Some(&self.bundled_geodata),
                 installed_modules_dir: None,
                 module_source_overrides: None,
@@ -3010,6 +3046,7 @@ impl ControlPlane {
                 activate_selection_state: false,
                 remote_policy: Some(&current),
                 reuse_geoip: None,
+                reuse_script_store: Some(current.scripts.persistent_store()),
                 bundled_geodata: Some(&self.bundled_geodata),
                 installed_modules_dir: None,
                 module_source_overrides: None,
@@ -3261,6 +3298,7 @@ impl ControlPlane {
         // be free for the new engine, and streams keep their own sessions.
         prev.engine.retire();
         log_selection_warning_entries(&selection_warnings);
+        self.queue_script_event("profile-reloaded", serde_json::json!({}));
         if scheduled_provider_refresh {
             info!(
                 revision = reload.revision,
@@ -3382,6 +3420,7 @@ impl ControlPlane {
                 activate_selection_state: false,
                 remote_policy: Some(&current),
                 reuse_geoip: None,
+                reuse_script_store: None,
                 bundled_geodata: Some(&self.bundled_geodata),
                 installed_modules_dir,
                 module_source_overrides,

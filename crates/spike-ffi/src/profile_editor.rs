@@ -1820,7 +1820,7 @@ pub(super) fn request(source: &str) -> Result<Value> {
                 ("script-path", "text", "", vec![], "active"),
                 ("pattern", "text", "", vec![], "active"),
                 ("cronexp", "text", "", vec![], "active"),
-                ("event-name", "choice", "", vec!["network-changed", "notification"], "active"),
+                ("event-name", "choice", "", vec!["network-changed", "notification", "engine-started", "profile-reloaded"], "active"),
                 ("timeout", "number", timeout.as_str(), vec![], "active"),
                 ("script-update-interval", "integer", interval.as_str(), vec![], "active"),
                 ("argument", "text", "", vec![], "active"),
@@ -5054,6 +5054,15 @@ mod tests {
         assert!(request(&json!({"command":"update_script_entry","source":managed,"line":entry["line"],"expected_raw_line":entry["raw_line"],"name":"Example","definition":definition}).to_string()).is_err());
         let schema = request(r#"{"command":"script_schema"}"#).unwrap();
         assert_eq!(schema["types"].as_array().unwrap().len(), 7);
+        assert_eq!(
+            schema["fields"][3]["choices"],
+            json!([
+                "network-changed",
+                "notification",
+                "engine-started",
+                "profile-reloaded"
+            ])
+        );
         assert_eq!(
             schema["fields"][4]["default_value"],
             spike_core::runtime::SCRIPT_DEFAULT_TIMEOUT_SECS.to_string()
