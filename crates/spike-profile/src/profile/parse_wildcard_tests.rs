@@ -264,11 +264,13 @@ fn concrete_source_catalog_follows_wildcards_and_keeps_managed_sources_read_only
         crate::profile::profile_section_source_catalog(&root, "Ruleset", Some("Alpha")).unwrap();
     assert_eq!(catalog.sources.len(), 2);
     assert_eq!(catalog.sources[0].local_declarations, 0);
+    assert!(!catalog.sources[0].has_section);
     assert!(!catalog.sources[0].read_only);
     assert!(!catalog.can_unlink);
     assert_eq!(catalog.sources[1].path, child.canonicalize().unwrap());
     assert!(catalog.sources[1].read_only);
     assert_eq!(catalog.sources[1].local_declarations, 1);
+    assert!(catalog.sources[1].has_section);
     assert_eq!(catalog.documents.len(), 3);
 }
 

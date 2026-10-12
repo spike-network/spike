@@ -1137,6 +1137,11 @@ enum Request {
         section: String,
         arg: Option<String>,
     },
+    DeleteNamedSection {
+        source: String,
+        section: String,
+        name: String,
+    },
     PreviewPolicyRename {
         source: String,
         line: usize,
@@ -1350,6 +1355,7 @@ pub(super) fn request(source: &str) -> Result<Value> {
         | Request::ValidateDocumentEdit { .. }
         | Request::DocumentInfo { .. }
         | Request::ValidateSectionEdit { .. }
+        | Request::DeleteNamedSection { .. }
         | Request::PreviewPolicyRename { .. }
         | Request::RenamePolicy { .. }
         | Request::AddGroupEntry { .. }
@@ -2241,6 +2247,10 @@ pub(super) fn request(source: &str) -> Result<Value> {
             validate_profile_source_edit(&original, &source).map_err(|error| anyhow!(error))?;
             Ok(json!({ "valid": true }))
         }
+        Request::DeleteNamedSection { source, section, name } => Ok(json!({
+            "source": spike_core::profile::delete_named_profile_section(&source, &section, &name)
+                .map_err(|error| anyhow!(error))?
+        })),
         Request::ValidateSectionEdit {
             original,
             source,
@@ -3529,6 +3539,23 @@ pub(super) fn request(source: &str) -> Result<Value> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn named_section_deletion_is_source_only_and_keeps_other_blocks() {
+        use serde_json::json;
+        for section in ["Ruleset", "WireGuard", "Tailscale"] {
+            let source = format!(
+                "#!name=Example\r\n[{section} Selected]\r\n#!include missing.conf #!MACOS-ONLY\r\n[{section} Other]\r\n# keep\r\n"
+            );
+            let input = json!({"command": "delete_named_section", "source": source, "section": section, "name": "Selected"});
+            assert_eq!(
+                super::request(&input.to_string()).unwrap()["source"],
+                format!("#!name=Example\r\n[{section} Other]\r\n# keep\r\n")
+            );
+            let missing = json!({"command": "delete_named_section", "source": source, "section": section, "name": "Missing"});
+            assert!(super::request(&missing.to_string()).is_err());
+        }
+    }
+
     #[test]
     fn ordered_keystore_draft_requests_plan_read_and_compose_without_writes() {
         use super::request;

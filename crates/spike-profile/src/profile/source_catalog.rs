@@ -53,6 +53,7 @@ pub struct ProfileSectionPhysicalSource {
     pub display_path: PathBuf,
     pub read_only: bool,
     pub local_declarations: usize,
+    pub has_section: bool,
 }
 
 pub fn profile_section_source_catalog(
@@ -354,6 +355,9 @@ impl Visitor<'_> {
                 path: path.clone(),
                 read_only,
                 local_declarations,
+                has_section: sections
+                    .iter()
+                    .any(|block| block.arg.as_deref() == self.arg),
             });
         }
         for (block, entry) in sections
@@ -379,6 +383,23 @@ impl Visitor<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn empty_named_sections_are_distinct_from_sources_without_the_target() {
+        let fixture = Fixture::new();
+        let root = fixture.write("Root.conf", "[Ruleset *]\n#!include Shared.dconf\n");
+        fixture.write("Shared.dconf", "[Ruleset Empty]\n");
+        let catalog = profile_section_source_catalog(&root, "Ruleset", Some("Empty")).unwrap();
+        assert_eq!(catalog.sources.len(), 2);
+        assert!(!catalog.sources[0].has_section);
+        assert!(catalog.sources[1].has_section);
+        assert!(
+            catalog
+                .sources
+                .iter()
+                .all(|source| source.local_declarations == 0)
+        );
+    }
 
     struct Fixture(PathBuf);
     impl Fixture {

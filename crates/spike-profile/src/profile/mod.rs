@@ -21,6 +21,7 @@ mod managed;
 mod mitm;
 mod mitm_editor;
 mod module;
+mod named_section_editor;
 mod parse;
 mod policy_file_rename;
 #[doc(hidden)]
@@ -148,6 +149,7 @@ pub use module::{
     update_module_declaration_argument, update_module_default_argument,
     validate_module_argument_overrides,
 };
+pub use named_section_editor::delete_named_profile_section;
 pub use parse::{ParseError, ParseOptions, parse_file, parse_str, profile_source_metadata};
 #[doc(hidden)]
 pub use parse::{
