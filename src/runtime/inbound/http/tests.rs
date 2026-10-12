@@ -2351,3 +2351,85 @@ async fn retired_engine_closes_idle_keep_alive_client_connections() {
         .unwrap();
     assert_eq!(client.read(&mut response).await.unwrap(), 0);
 }
+
+#[tokio::test]
+async fn inspected_http_dial_failure_returns_error_page() {
+    use crate::runtime::snapshot::{RuntimeStores, load_snapshot};
+    use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+
+    let fixture = ResponseRewriteFixture(std::env::temp_dir().join(format!(
+        "spike-inspect-dial-failure-{:032x}",
+        rand::random::<u128>()
+    )));
+    let directories = crate::runtime::RuntimeDirectories {
+        cache_dir: fixture.0.join("cache"),
+        state_dir: fixture.0.join("state"),
+        runtime_dir: fixture.0.join("run"),
+    };
+    directories.prepare().unwrap();
+    let profile = fixture.0.join("Profile.conf");
+    std::fs::write(
+        &profile,
+        "[General]\ndns-server=192.0.2.53\n[Rule]\nFINAL,DIRECT\n",
+    )
+    .unwrap();
+    let stores = RuntimeStores::open(&profile, &directories.state_dir).await;
+    let snapshot = load_snapshot(
+        &profile,
+        Vec::new(),
+        &stores,
+        &directories,
+        &Default::default(),
+        None,
+        &crate::runtime::listen::ListenerSecurityConfig::new(Default::default(), false),
+        None,
+        false,
+        None,
+        &crate::runtime::stats::RuntimeMetrics::new(),
+        false,
+    )
+    .await
+    .unwrap();
+    let ctx = InboundCtx {
+        router: Arc::clone(&snapshot.router),
+        general: Arc::clone(&snapshot.general),
+        dns: Arc::clone(&snapshot.dns),
+        geoip: Arc::clone(&snapshot.geoip),
+        proxy_auth: None,
+        in_port: 0,
+        activity: ConnectionActivity::channel().0,
+        udp_session_idle_timeout: std::time::Duration::from_secs(60),
+        http_inspect: Arc::clone(&snapshot.http_inspect),
+        http_capture: Arc::new(crate::runtime::http_capture::HttpCaptureStore::new(
+            fixture.0.join("capture"),
+        )),
+        process: Default::default(),
+    };
+    let closed = std::net::TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap();
+    let (mut client, server) = tokio::io::duplex(1 << 16);
+    client
+        .write_all(b"GET /online HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n")
+        .await
+        .unwrap();
+    let result = inspect_plaintext_http_session(
+        &ctx,
+        &snapshot.engine,
+        server,
+        &[],
+        "127.0.0.1:1000".parse().unwrap(),
+        "127.0.0.1",
+        closed.port(),
+    )
+    .await;
+    assert!(result.is_err(), "dial failure should still be reported");
+    let mut response = Vec::new();
+    client.read_to_end(&mut response).await.unwrap();
+    let response = String::from_utf8_lossy(&response);
+    assert!(
+        response.starts_with("HTTP/1.1 502 Bad Gateway\r\n"),
+        "{response}"
+    );
+}

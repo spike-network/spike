@@ -4514,6 +4514,32 @@ where
         let mut remote = match remote_result {
             Ok(remote) => remote,
             Err(error) => {
+                // Answer the waiting request like the HTTP proxy does, then
+                // report the failure for the connection log.
+                if let Some(policy) = crate::runtime::reject::policy_from_error(&error) {
+                    if let Some(response) =
+                        finish_http_reject(&mut client, ctx, &dest_host, &route.policy, policy)
+                            .await?
+                    {
+                        complete_generated_capture(capture_id, &ctx.http_capture, &response).await;
+                        return Err(error);
+                    }
+                } else {
+                    let detail = format_error_chain(&error);
+                    warn!(error = %detail, policy = %route.policy, "HTTP dial failed");
+                    let response = write_error_response(
+                        &mut client,
+                        502,
+                        "Bad Gateway",
+                        ctx.general.show_error_page,
+                        &dest_host,
+                        &route.policy,
+                        &detail,
+                    )
+                    .await?;
+                    complete_generated_capture(capture_id, &ctx.http_capture, &response).await;
+                    return Err(error);
+                }
                 if let Some(id) = capture_id {
                     ctx.http_capture.fail(id, format_error_chain(&error)).await;
                 }
