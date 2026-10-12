@@ -1188,7 +1188,7 @@ fn general_key_classification(name: &str) -> Classification {
         ),
         "geoip-maxmind-url" | "asn-maxmind-url" | "disable-geoip-db-auto-update" => classified(
             CapabilityStatus::Active,
-            "configures MaxMind database loading and weekly automatic refresh",
+            "configures MaxMind database loading, provider inventory, explicit updates and weekly automatic refresh",
         ),
         "allow-wifi-access"
         | "wifi-access-http-port"

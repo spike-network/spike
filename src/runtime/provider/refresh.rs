@@ -430,7 +430,7 @@ impl Drop for ProviderItemRefreshGuard<'_> {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct ExternalProvider {
     pub(crate) id: String,
-    /// `policy-group`, `ruleset`, `include`, or `script`
+    /// `policy-group`, `ruleset`, `include`, `script`, `geoip`, or `asn`
     pub(crate) type_name: String,
     pub(crate) source: String,
     /// `remote` or `local`
@@ -444,6 +444,14 @@ pub(crate) struct ExternalProvider {
 }
 
 impl ExternalProvider {
+    pub(crate) fn geodata_database(&self) -> Option<ControlGeodataDatabase> {
+        match self.type_name.as_str() {
+            "geoip" => Some(ControlGeodataDatabase::Country),
+            "asn" => Some(ControlGeodataDatabase::Asn),
+            _ => None,
+        }
+    }
+
     pub(crate) fn availability(&self) -> ControlProviderAvailability {
         if self.status == "missing" {
             ControlProviderAvailability::Missing
@@ -628,6 +636,55 @@ pub(crate) fn list_external_providers(
     providers
 }
 
+pub(crate) fn list_geodata_providers(
+    general: &crate::runtime::general::GeneralSettings,
+    database: &crate::runtime::geoip::GeoDb,
+    cache_root: &Path,
+) -> Vec<ExternalProvider> {
+    [
+        (
+            ControlGeodataDatabase::Country,
+            "geoip",
+            general.geoip_maxmind_url.as_deref(),
+            database.database_info().is_some(),
+            crate::runtime::geoip::db_path(cache_root),
+        ),
+        (
+            ControlGeodataDatabase::Asn,
+            "asn",
+            general.asn_maxmind_url.as_deref(),
+            database.asn_database_info().is_some(),
+            crate::runtime::geoip::asn_db_path(cache_root),
+        ),
+    ]
+    .into_iter()
+    .filter_map(|(kind, type_name, url, loaded, cache_path)| {
+        let remote = url.filter(|url| !url.is_empty());
+        let (source, path) = if let Some(url) = remote {
+            (url.to_owned(), cache_path.as_path())
+        } else {
+            let path = database.source_path(kind)?;
+            (path.to_string_lossy().into_owned(), path)
+        };
+        Some(ExternalProvider {
+            id: provider_id(type_name, "", &source),
+            type_name: type_name.into(),
+            source,
+            source_kind: if remote.is_some() { "remote" } else { "local" }.into(),
+            ruleset_types: Vec::new(),
+            group: None,
+            status: if loaded { "ready" } else { "missing" }.into(),
+            last_updated_unix: remote_cache::file_mtime_unix(path),
+            update_interval_seconds: if remote.is_some() && !general.disable_geoip_db_auto_update {
+                crate::runtime::geoip::GEOIP_REFRESH_INTERVAL.as_secs()
+            } else {
+                0
+            },
+        })
+    })
+    .collect()
+}
+
 fn script_resources(
     scripts: &[crate::runtime::script::ScriptDefinition],
 ) -> std::collections::BTreeMap<&str, Duration> {
@@ -681,6 +738,71 @@ pub(crate) fn provider_id(kind: &str, key: &str, source: &str) -> String {
 mod tests {
     use super::*;
     use crate::profile::{ParseOptions, parse_str};
+
+    #[tokio::test]
+    async fn geodata_inventory_uses_loaded_paths_and_keeps_disabled_remote_sources_visible() {
+        let root = std::env::temp_dir().join(format!(
+            "spike-geodata-inventory-{:032x}",
+            rand::random::<u128>()
+        ));
+        let fixtures = Path::new(env!("CARGO_MANIFEST_DIR")).join("testdata/fixtures");
+        let bundled = crate::runtime::geoip::BundledGeodata {
+            country: Some(fixtures.join("GeoLite2-Country-Test.mmdb")),
+            asn: Some(fixtures.join("GeoLite2-ASN-Test.mmdb")),
+        };
+        let general = crate::runtime::general::GeneralSettings::default();
+        assert!(
+            list_geodata_providers(&general, &crate::runtime::geoip::GeoDb::empty(), &root)
+                .is_empty()
+        );
+        let database = crate::runtime::geoip::load_geoip_with_bundled(
+            None,
+            None,
+            true,
+            &root,
+            false,
+            false,
+            &Default::default(),
+            &bundled,
+        )
+        .await
+        .unwrap();
+        let local = list_geodata_providers(&general, &database, &root);
+        assert_eq!(local.len(), 2);
+        for (row, path) in local.iter().zip([
+            bundled.country.as_ref().unwrap(),
+            bundled.asn.as_ref().unwrap(),
+        ]) {
+            assert_eq!(row.source_kind, "local");
+            assert_eq!(row.source, path.to_string_lossy());
+            assert_eq!(row.status, "ready");
+            assert_eq!(row.update_interval_seconds, 0);
+        }
+        let mut general = crate::runtime::general::GeneralSettings {
+            geoip_maxmind_url: Some("https://geo.example.test/country.mmdb".into()),
+            asn_maxmind_url: Some("https://geo.example.test/asn.mmdb".into()),
+            ..Default::default()
+        };
+        let remote = list_geodata_providers(&general, &database, &root);
+        for row in &remote {
+            assert_eq!(row.source_kind, "remote");
+            assert_eq!(row.status, "ready");
+            assert_eq!(row.last_updated_unix, None);
+            assert_eq!(
+                row.update_interval_seconds,
+                crate::runtime::geoip::GEOIP_REFRESH_INTERVAL.as_secs()
+            );
+        }
+        general.disable_geoip_db_auto_update = true;
+        let missing =
+            list_geodata_providers(&general, &crate::runtime::geoip::GeoDb::empty(), &root);
+        for (row, previous) in missing.iter().zip(&remote) {
+            assert_eq!(row.id, previous.id);
+            assert_eq!(row.status, "missing");
+            assert_eq!(row.update_interval_seconds, 0);
+        }
+        assert!(!root.exists());
+    }
 
     #[tokio::test]
     async fn script_inventory_and_schedule_share_loaded_source_metadata() {

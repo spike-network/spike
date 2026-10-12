@@ -629,7 +629,19 @@ one URL share a row and use the shortest declared `script-update-interval` (defa
 older responses may omit the status field. A failed download or UTF-8 decode
 preserves the published script cache, including across offline restart.
 
-Both full and single-provider refreshes stage remote resources before rebuilding
+Country and ASN databases appear as `type = geoip` and `type = asn`. A configured
+download URL creates a remote row even when automatic updates are disabled or the
+database is not loaded yet. Without a URL, an actually loaded database creates a
+local row using its captured load path (file override, cache, or bundled resource).
+Unused or absent local databases do not create rows. `ready` describes the loaded
+reader; the timestamp for a remote row describes its downloaded cache, not a
+bundled fallback. Single-row updates fetch only that database; local updates
+validate the file and reread it without rewriting it. Database bytes must decode
+and pass MMDB validation before atomic cache replacement. These binary caches
+remain outside remote text-cache generations: an activation failure retains the
+old runtime, but does not roll back an already validated database cache.
+
+Both full and single-provider refreshes stage remote text resources before rebuilding
 the candidate runtime. A failed download, UTF-8 decode, or provider parse keeps
 that resource's published disk cache. Ordinary reload and offline restart
 therefore retain the last successfully published provider data. A valid empty
@@ -644,9 +656,11 @@ failed, the request still reports failure after that partial result is active:
 the task becomes `failed`, and the synchronous endpoint returns `500` with
 `error`. Compare the status revision to detect a partial activation. When no
 resource succeeds, or dependent snapshot validation or listener activation
-fails, the previous runtime stays active. The synchronous full refresh also
-downloads the configured Country/ASN databases when automatic updates are
-enabled; the asynchronous task includes them only when no other resource exists.
+fails, the previous runtime stays active. Both synchronous and asynchronous full
+refreshes include configured Country/ASN databases in the same bounded queue
+(at most ten resources at once), with per-row progress and partial-failure results.
+Explicit database and full-resource updates work with automatic updates disabled;
+the setting continues to suppress background database refreshes.
 
 Policy lists, rule sets, includes, Map Local bodies, and scripts share a cache
 generation. Successful activation publishes one generation pointer, rather than

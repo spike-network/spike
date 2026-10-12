@@ -89,6 +89,8 @@ pub(crate) fn database_status(
 pub struct GeoDb {
     reader: Option<maxminddb::Reader<Vec<u8>>>,
     asn_reader: Option<maxminddb::Reader<Vec<u8>>>,
+    country_path: Option<PathBuf>,
+    asn_path: Option<PathBuf>,
     editor_source_binding: Option<blake3::Hash>,
     bundled: BundledGeodata,
 }
@@ -99,6 +101,8 @@ impl GeoDb {
         Arc::new(Self {
             reader: None,
             asn_reader: None,
+            country_path: None,
+            asn_path: None,
             editor_source_binding: None,
             bundled: BundledGeodata::default(),
         })
@@ -136,7 +140,8 @@ impl GeoDb {
     /// Load from path if present.
     pub fn open(path: &Path) -> Result<Arc<Self>> {
         let data = std::fs::read(path).with_context(|| format!("read geoip {}", path.display()))?;
-        let database = Self::from_bytes(data, &path.display().to_string())?;
+        let mut database = Self::from_bytes(data, &path.display().to_string())?;
+        Arc::get_mut(&mut database).unwrap().country_path = Some(path.to_path_buf());
         info!(path = %path.display(), "geoip database loaded");
         Ok(database)
     }
@@ -147,6 +152,8 @@ impl GeoDb {
         Ok(Arc::new(Self {
             reader: Some(reader),
             asn_reader: None,
+            country_path: None,
+            asn_path: None,
             editor_source_binding: None,
             bundled: BundledGeodata::default(),
         }))
@@ -158,6 +165,16 @@ impl GeoDb {
 
     pub(crate) fn bundled(&self) -> &BundledGeodata {
         &self.bundled
+    }
+
+    pub(crate) fn source_path(
+        &self,
+        database: crate::runtime::ControlGeodataDatabase,
+    ) -> Option<&Path> {
+        match database {
+            crate::runtime::ControlGeodataDatabase::Country => self.country_path.as_deref(),
+            crate::runtime::ControlGeodataDatabase::Asn => self.asn_path.as_deref(),
+        }
     }
 
     fn with_bundled(mut db: Arc<Self>, bundled: &BundledGeodata) -> Arc<Self> {
@@ -174,9 +191,9 @@ impl GeoDb {
                 .and_then(|data| maxminddb::Reader::from_source(data).context("parse ASN database"))
             {
                 Ok(reader) => {
-                    Arc::get_mut(&mut db)
-                        .expect("new GeoDB has one owner")
-                        .asn_reader = Some(reader);
+                    let database = Arc::get_mut(&mut db).expect("new GeoDB has one owner");
+                    database.asn_reader = Some(reader);
+                    database.asn_path = Some(path.to_path_buf());
                     info!(path = %path.display(), "ASN database loaded");
                 }
                 Err(error) => warn!(%error, "ASN database open failed"),
@@ -311,9 +328,13 @@ fn load_editor_geoip_paths(country: &Path, asn: &Path) -> Result<Arc<GeoDb>> {
         }
     }
     let mut readers = readers.into_iter();
+    let reader = readers.next().flatten();
+    let asn_reader = readers.next().flatten();
     Ok(Arc::new(GeoDb {
-        reader: readers.next().flatten(),
-        asn_reader: readers.next().flatten(),
+        country_path: reader.as_ref().map(|_| country.to_path_buf()),
+        asn_path: asn_reader.as_ref().map(|_| asn.to_path_buf()),
+        reader,
+        asn_reader,
         editor_source_binding: Some(hash.finalize()),
         bundled: BundledGeodata::default(),
     }))
@@ -513,8 +534,9 @@ fn cache_database_download(
     source: &str,
 ) -> Result<Arc<GeoDb>> {
     let bytes = decode_database_download(bytes, database_name, MAX_GEOIP_SIZE)?;
-    let database = GeoDb::from_bytes(bytes.clone(), source)?;
+    let mut database = GeoDb::from_bytes(bytes.clone(), source)?;
     crate::runtime::provider::remote_cache::write_cache_atomic(dest, &bytes)?;
+    Arc::get_mut(&mut database).unwrap().country_path = Some(dest.to_path_buf());
     Ok(database)
 }
 
@@ -652,6 +674,14 @@ mod tests {
         assert_eq!(loaded.database_info().unwrap().0, "GeoLite2-Country");
         assert_eq!(loaded.asn_database_info().unwrap().0, "GeoLite2-ASN");
         assert_eq!(loaded.bundled(), &bundled);
+        assert_eq!(
+            loaded.source_path(crate::runtime::ControlGeodataDatabase::Country),
+            Some(country.as_path())
+        );
+        assert_eq!(
+            loaded.source_path(crate::runtime::ControlGeodataDatabase::Asn),
+            Some(asn.as_path())
+        );
         assert!(!cache.exists());
         let first = read_editor_geoip_binding(&cache, &bundled).await.unwrap();
         let draft = load_editor_geoip(&cache, &bundled).await.unwrap();
@@ -683,6 +713,23 @@ mod tests {
         assert_eq!(draft.editor_source_binding(), Some(first));
         assert_eq!(std::fs::read(&country).unwrap(), country_bytes);
         assert_eq!(std::fs::read(&asn).unwrap(), asn_bytes);
+        let cached =
+            load_geoip_with_bundled(None, None, false, &cache, false, false, &policy, &bundled)
+                .await
+                .unwrap();
+        assert_eq!(
+            cached.source_path(crate::runtime::ControlGeodataDatabase::Country),
+            Some(db_path(&cache).as_path())
+        );
+        assert_eq!(
+            cached.source_path(crate::runtime::ControlGeodataDatabase::Asn),
+            Some(asn_db_path(&cache).as_path())
+        );
+        // The older snapshot retains its actual source, not the newly selected cache path.
+        assert_eq!(
+            loaded.source_path(crate::runtime::ControlGeodataDatabase::Country),
+            Some(country.as_path())
+        );
         let relative = BundledGeodata {
             country: Some("relative.mmdb".into()),
             asn: None,

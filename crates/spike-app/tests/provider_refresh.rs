@@ -24,6 +24,8 @@ struct ProviderResponse {
     policy_body: Vec<u8>,
     rules_body: Vec<u8>,
     script_body: Vec<u8>,
+    country_body: Vec<u8>,
+    asn_body: Vec<u8>,
 }
 
 struct ProviderServer {
@@ -32,6 +34,8 @@ struct ProviderServer {
     policy_requests: Arc<AtomicU64>,
     rules_requests: Arc<AtomicU64>,
     script_requests: Arc<AtomicU64>,
+    country_requests: Arc<AtomicU64>,
+    asn_requests: Arc<AtomicU64>,
     block_policy_fetches: Arc<AtomicBool>,
     block_rules_fetches: Arc<AtomicBool>,
     request_log: Arc<Mutex<Vec<String>>>,
@@ -48,10 +52,15 @@ impl ProviderServer {
             policy_body: policy_body(policy_name).into_bytes(),
             rules_body: b"DOMAIN,blocked.example\n".to_vec(),
             script_body: b"true\n".to_vec(),
+            country_body: include_bytes!("../../../testdata/fixtures/GeoLite2-Country-Test.mmdb")
+                .to_vec(),
+            asn_body: include_bytes!("../../../testdata/fixtures/GeoLite2-ASN-Test.mmdb").to_vec(),
         }));
         let policy_requests = Arc::new(AtomicU64::new(0));
         let rules_requests = Arc::new(AtomicU64::new(0));
         let script_requests = Arc::new(AtomicU64::new(0));
+        let country_requests = Arc::new(AtomicU64::new(0));
+        let asn_requests = Arc::new(AtomicU64::new(0));
         let block_policy_fetches = Arc::new(AtomicBool::new(false));
         let block_rules_fetches = Arc::new(AtomicBool::new(false));
         let request_log = Arc::new(Mutex::new(Vec::new()));
@@ -60,6 +69,8 @@ impl ProviderServer {
         let thread_requests = Arc::clone(&policy_requests);
         let thread_rules_requests = Arc::clone(&rules_requests);
         let thread_script_requests = Arc::clone(&script_requests);
+        let thread_country_requests = Arc::clone(&country_requests);
+        let thread_asn_requests = Arc::clone(&asn_requests);
         let thread_block_policy_fetches = Arc::clone(&block_policy_fetches);
         let thread_block_rules_fetches = Arc::clone(&block_rules_fetches);
         let thread_request_log = Arc::clone(&request_log);
@@ -115,6 +126,15 @@ impl ProviderServer {
                                 "200 OK",
                                 thread_response.lock().unwrap().script_body.clone(),
                             )
+                        } else if path == "/country.mmdb" {
+                            thread_country_requests.fetch_add(1, Ordering::Relaxed);
+                            (
+                                "200 OK",
+                                thread_response.lock().unwrap().country_body.clone(),
+                            )
+                        } else if path == "/asn.mmdb" {
+                            thread_asn_requests.fetch_add(1, Ordering::Relaxed);
+                            ("200 OK", thread_response.lock().unwrap().asn_body.clone())
                         } else {
                             ("404 Not Found", b"not found".to_vec())
                         };
@@ -138,6 +158,8 @@ impl ProviderServer {
             policy_requests,
             rules_requests,
             script_requests,
+            country_requests,
+            asn_requests,
             block_policy_fetches,
             block_rules_fetches,
             request_log,
@@ -259,7 +281,17 @@ impl ConcurrentProviderServer {
                             while blocked.load(Ordering::Relaxed) && !stop.load(Ordering::Relaxed) {
                                 std::thread::sleep(Duration::from_millis(5));
                             }
-                            let body = b"DOMAIN,parallel.example\n";
+                            let request = String::from_utf8_lossy(&bytes);
+                            let path = request.split_whitespace().nth(1).unwrap_or("/");
+                            let body: &[u8] = match path {
+                                "/country.mmdb" => include_bytes!(
+                                    "../../../testdata/fixtures/GeoLite2-Country-Test.mmdb"
+                                ),
+                                "/asn.mmdb" => include_bytes!(
+                                    "../../../testdata/fixtures/GeoLite2-ASN-Test.mmdb"
+                                ),
+                                _ => b"DOMAIN,parallel.example\n",
+                            };
                             let reply = format!(
                                 "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
                                 body.len()
@@ -358,6 +390,17 @@ impl RunningSpike {
     }
 
     fn start_with_profile_and_files(profile_contents: String, files: &[(&str, &str)]) -> Self {
+        let files = files
+            .iter()
+            .map(|(name, contents)| (*name, contents.as_bytes()))
+            .collect::<Vec<_>>();
+        Self::start_with_profile_and_binary_files(profile_contents, &files)
+    }
+
+    fn start_with_profile_and_binary_files(
+        profile_contents: String,
+        files: &[(&str, &[u8])],
+    ) -> Self {
         spike_core::runtime::ensure_rustls_provider();
         let root = std::env::temp_dir().join(format!(
             "spike-provider-refresh-{}-{}",
@@ -369,7 +412,9 @@ impl RunningSpike {
         ));
         std::fs::create_dir_all(&root).unwrap();
         for (name, content) in files {
-            std::fs::write(root.join(name), content).unwrap();
+            let path = root.join(name);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, content).unwrap();
         }
         let profile = root.join("profile.conf");
         std::fs::write(&profile, profile_contents).unwrap();
@@ -401,6 +446,8 @@ impl RunningSpike {
             .env("NO_PROXY", "127.0.0.1,localhost")
             .env("no_proxy", "127.0.0.1,localhost")
             .env_remove("RUST_LOG")
+            .env_remove("SPIKE_GEOIP_DB")
+            .env_remove("SPIKE_ASN_DB")
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
@@ -930,6 +977,154 @@ fn local_rule_resources_include_nested_and_host_only_sources_and_support_refresh
 }
 
 #[test]
+fn geodata_resources_support_targeted_and_all_refresh_with_auto_updates_disabled() {
+    let _test_guard = lock_provider_refresh_test();
+    let server = ProviderServer::start("Node-A");
+    let runtime = RunningSpike::start_with_profile(format!(
+        "[General]\nloglevel=error\nhttp-api={CONTROL_PASSWORD}@127.0.0.1:1\n\
+         geoip-maxmind-url={}\nasn-maxmind-url={}\ndisable-geoip-db-auto-update=true\n\
+         [Rule]\nDOMAIN,127.0.0.1,DIRECT\nRULE-SET,{},REJECT\nFINAL,DIRECT\n",
+        server.url("/country.mmdb"),
+        server.url("/asn.mmdb"),
+        server.url("/rules"),
+    ));
+    assert_eq!(server.country_requests.load(Ordering::Relaxed), 0);
+    assert_eq!(server.asn_requests.load(Ordering::Relaxed), 0);
+    for kind in ["geoip", "asn"] {
+        let row = runtime.provider(kind);
+        assert_eq!(row["source_kind"], "remote");
+        assert_eq!(row["status"], "missing");
+        assert_eq!(row["update_interval_seconds"], 0);
+    }
+    let country = runtime.provider("geoip");
+    let country_id = country["id"].as_str().unwrap();
+    let rules_requests = server.rules_requests.load(Ordering::Relaxed);
+    let updated = runtime.force_refresh_target(Some(country_id));
+    assert!(updated.status().is_success(), "{}", updated.text().unwrap());
+    assert_eq!(server.country_requests.load(Ordering::Relaxed), 1);
+    assert_eq!(server.asn_requests.load(Ordering::Relaxed), 0);
+    assert_eq!(
+        server.rules_requests.load(Ordering::Relaxed),
+        rules_requests
+    );
+    assert_eq!(runtime.provider("geoip")["id"], country["id"]);
+    assert_eq!(runtime.provider("geoip")["status"], "ready");
+    assert_eq!(runtime.provider("asn")["status"], "missing");
+    assert_eq!(runtime.status()["geodata"]["country"]["loaded"], true);
+
+    let cache = runtime.root.join("cache/spike/GeoLite2-Country.mmdb");
+    let saved_bytes = std::fs::read(&cache).unwrap();
+    let revision = runtime.status()["revision"].clone();
+    server.response.lock().unwrap().country_body = b"not a database".to_vec();
+    assert_eq!(
+        runtime.force_refresh_target(Some(country_id)).status(),
+        reqwest::StatusCode::INTERNAL_SERVER_ERROR
+    );
+    assert_eq!(runtime.status()["revision"], revision);
+    assert_eq!(std::fs::read(&cache).unwrap(), saved_bytes);
+    assert_eq!(runtime.status()["geodata"]["country"]["loaded"], true);
+
+    // A failed country update must not prevent the ASN and rules from becoming active.
+    let started = runtime.start_refresh_task();
+    assert_eq!(started.status(), reqwest::StatusCode::ACCEPTED);
+    let started: Value = serde_json::from_str(&started.text().unwrap()).unwrap();
+    assert_eq!(started["provider_results"].as_array().unwrap().len(), 3);
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let task = loop {
+        let task = runtime.refresh_task(started["id"].as_u64().unwrap());
+        if task["status"] != "running" {
+            break task;
+        }
+        assert!(Instant::now() < deadline, "refresh timed out");
+        std::thread::sleep(Duration::from_millis(20));
+    };
+    assert_eq!(task["status"], "failed", "{task}");
+    let results = task["provider_results"].as_array().unwrap();
+    assert_eq!(
+        results
+            .iter()
+            .find(|r| r["provider_id"] == country["id"])
+            .unwrap()["status"],
+        "failed"
+    );
+    assert_eq!(
+        results
+            .iter()
+            .find(|r| r["provider_id"] == runtime.provider("asn")["id"])
+            .unwrap()["status"],
+        "succeeded"
+    );
+    assert_eq!(runtime.provider("asn")["status"], "ready");
+    assert_ne!(runtime.status()["revision"], revision);
+    assert_eq!(std::fs::read(&cache).unwrap(), saved_bytes);
+    assert_eq!(server.asn_requests.load(Ordering::Relaxed), 1);
+    assert_eq!(
+        server.rules_requests.load(Ordering::Relaxed),
+        rules_requests + 1
+    );
+    server.response.lock().unwrap().country_body = saved_bytes;
+    let updated = runtime.force_refresh();
+    assert!(updated.status().is_success(), "{}", updated.text().unwrap());
+    assert_eq!(runtime.provider("geoip")["status"], "ready");
+    assert_eq!(runtime.provider("asn")["status"], "ready");
+    let country_requests = server.country_requests.load(Ordering::Relaxed);
+    let asn_requests = server.asn_requests.load(Ordering::Relaxed);
+    runtime.reload();
+    assert_eq!(
+        server.country_requests.load(Ordering::Relaxed),
+        country_requests
+    );
+    assert_eq!(server.asn_requests.load(Ordering::Relaxed), asn_requests);
+}
+
+#[test]
+fn local_geodata_resources_retain_loaded_paths_and_validate_before_refresh() {
+    let _test_guard = lock_provider_refresh_test();
+    let runtime = RunningSpike::start_with_profile_and_binary_files(
+        format!(
+            "[General]\nloglevel=error\nhttp-api={CONTROL_PASSWORD}@127.0.0.1:1\n[Rule]\nFINAL,DIRECT\n"
+        ),
+        &[
+            (
+                "cache/spike/GeoLite2-Country.mmdb",
+                include_bytes!("../../../testdata/fixtures/GeoLite2-Country-Test.mmdb"),
+            ),
+            (
+                "cache/spike/GeoLite2-ASN.mmdb",
+                include_bytes!("../../../testdata/fixtures/GeoLite2-ASN-Test.mmdb"),
+            ),
+        ],
+    );
+    assert_eq!(runtime.providers().len(), 2);
+    let country = runtime.provider("geoip");
+    assert_eq!(country["source_kind"], "local");
+    assert_eq!(country["status"], "ready");
+    assert_eq!(country["update_interval_seconds"], 0);
+    assert_eq!(runtime.status()["provider_refresh"]["enabled"], false);
+    let path = runtime.root.join("cache/spike/GeoLite2-Country.mmdb");
+    assert_eq!(country["source"], path.to_str().unwrap());
+    let saved = std::fs::read(&path).unwrap();
+    let id = country["id"].as_str().unwrap();
+    let revision = runtime.status()["revision"].clone();
+    std::fs::write(&path, b"invalid database").unwrap();
+    assert_eq!(
+        runtime.force_refresh_target(Some(id)).status(),
+        reqwest::StatusCode::INTERNAL_SERVER_ERROR
+    );
+    assert_eq!(runtime.status()["revision"], revision);
+    assert_eq!(runtime.status()["geodata"]["country"]["loaded"], true);
+    std::fs::write(&path, saved).unwrap();
+    assert!(runtime.force_refresh_target(Some(id)).status().is_success());
+    assert_eq!(runtime.provider("geoip")["id"], country["id"]);
+    std::fs::remove_file(&path).unwrap();
+    assert_eq!(runtime.provider("geoip")["source"], country["source"]);
+    assert_eq!(
+        runtime.force_refresh_target(Some(id)).status(),
+        reqwest::StatusCode::INTERNAL_SERVER_ERROR
+    );
+}
+
+#[test]
 fn remote_rule_resource_types_are_additive_without_changing_ids_or_download_counts() {
     let _test_guard = lock_provider_refresh_test();
     let server = ProviderServer::start("Node-A");
@@ -1417,9 +1612,13 @@ fn provider_refresh_swaps_atomically_backs_off_and_recovers() {
 fn operator_refresh_downloads_at_most_ten_resources_concurrently() {
     let _test_guard = lock_provider_refresh_test();
     let server = ConcurrentProviderServer::start();
-    let mut profile =
-        format!("[General]\nloglevel = error\nhttp-api = {CONTROL_PASSWORD}@127.0.0.1:1\n[Rule]\n");
-    for index in 0..11 {
+    let mut profile = format!(
+        "[General]\nloglevel=error\nhttp-api={CONTROL_PASSWORD}@127.0.0.1:1\n\
+         geoip-maxmind-url=http://{}/country.mmdb\nasn-maxmind-url=http://{}/asn.mmdb\n\
+         disable-geoip-db-auto-update=true\n[Rule]\n",
+        server.address, server.address,
+    );
+    for index in 0..9 {
         profile.push_str(&format!(
             "RULE-SET,{},DIRECT,update-interval=60\n",
             server.url(index)
@@ -1427,6 +1626,7 @@ fn operator_refresh_downloads_at_most_ten_resources_concurrently() {
     }
     profile.push_str("FINAL,DIRECT\n");
     let runtime = RunningSpike::start_with_profile(profile);
+    assert_eq!(runtime.providers().len(), 11);
 
     server.begin_measurement();
     let started = runtime.start_refresh_task();
@@ -1452,6 +1652,8 @@ fn operator_refresh_downloads_at_most_ten_resources_concurrently() {
     }
     assert_eq!(server.requests.load(Ordering::Relaxed), 11);
     assert_eq!(server.peak.load(Ordering::Relaxed), 10);
+    assert_eq!(runtime.provider("geoip")["status"], "ready");
+    assert_eq!(runtime.provider("asn")["status"], "ready");
 }
 
 #[test]
