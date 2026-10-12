@@ -513,6 +513,37 @@ async fn validate_cached_document_edit_with_guard(
     )
 }
 
+/// Fingerprint resource expansion errors without exposing source diagnostics.
+/// Uses the same bound, cache-only namespace as section editing.
+pub async fn rule_resource_error_ids(
+    path: &Path,
+    cache_root: &Path,
+    installed_dir: Option<&Path>,
+) -> Result<Value> {
+    let cached = load_cached_sources(path, cache_root, installed_dir, None).await?;
+    let options = resource_expand_options(&cached, installed_dir, &[]).await?;
+    let mut errors = BTreeSet::new();
+    for report in resource_expansions(&cached.loaded.profile, &cached.root, &options) {
+        ensure!(
+            report
+                .remote_refs
+                .iter()
+                .all(|reference| options.remote_texts.contains_key(reference)),
+            "Rule resource cache is unavailable"
+        );
+        for diagnostic in report.diagnostics {
+            if diagnostic.severity == crate::profile::Severity::Error {
+                let mut digest = Sha256::new();
+                digest.update(b"editor-rule-resource-error-v1");
+                digest.update(diagnostic.message.as_bytes());
+                errors.insert(hex::encode(digest.finalize()));
+            }
+        }
+    }
+    load_cached_sources(path, cache_root, installed_dir, Some(&cached.binding)).await?;
+    Ok(serde_json::json!({"error_ids": errors}))
+}
+
 /// Apply the same section-specific checks as local editor saves to a cached namespace.
 pub async fn validate_cached_section(
     path: &Path,
@@ -4053,11 +4084,17 @@ pub(super) fn resource_expansions<'a>(
         .sections_named("Host")
         .flat_map(|section| &section.entries)
         .filter_map(move |entry| {
-            let crate::profile::Entry::KeyValue {
-                key, line, file, ..
-            } = entry
-            else {
-                return None;
+            let (key, line, file) = match entry {
+                crate::profile::Entry::KeyValue {
+                    key, line, file, ..
+                }
+                | crate::profile::Entry::Named {
+                    name: key,
+                    line,
+                    file,
+                    ..
+                } => (key, line, file),
+                _ => return None,
             };
             crate::profile::host_set_reference(key).map(|(kind, reference)| {
                 crate::profile::expand_set_reference(
@@ -7913,6 +7950,80 @@ mod tests {
         std::fs::remove_dir_all(directory).unwrap();
     }
     use std::fs;
+
+    #[tokio::test]
+    async fn rule_resource_error_ids_detect_removed_named_targets_without_exposing_sources() {
+        let fixture = Fixture::new();
+        let root = fixture.0.join("Root.conf");
+        let cache = fixture.0.join("cache");
+        for reference in [
+            "[Rule]\nRULE-SET,Selected,DIRECT\nFINAL,DIRECT\n",
+            "[Ruleset Other]\nRULE-SET,Selected\n[Rule]\nFINAL,DIRECT\n",
+            "[Host]\nRULE-SET:Selected = server:system\n[Rule]\nFINAL,DIRECT\n",
+        ] {
+            let source = format!("[Ruleset Selected]\nDOMAIN,selected.example.test\n{reference}");
+            fs::write(&root, &source).unwrap();
+            let before = rule_resource_error_ids(&root, &cache, None).await.unwrap();
+            assert_eq!(before["error_ids"], serde_json::json!([]));
+            let deleted =
+                crate::profile::delete_named_profile_section(&source, "Ruleset", "Selected")
+                    .unwrap();
+            fs::write(&root, &deleted).unwrap();
+            let after = rule_resource_error_ids(&root, &cache, None).await.unwrap();
+            let ids = after["error_ids"].as_array().unwrap();
+            assert!(!ids.is_empty(), "{reference}");
+            assert!(ids.iter().all(|id| id.as_str().is_some_and(
+                |id| id.len() == 64 && id.bytes().all(|byte| byte.is_ascii_hexdigit())
+            )));
+            assert_eq!(fs::read_to_string(&root).unwrap(), deleted);
+        }
+        let source = "[Ruleset Selected]\nDOMAIN,selected.example.test\n[Rule]\nRULE-SET,Missing,DIRECT\nFINAL,DIRECT\n";
+        fs::write(&root, source).unwrap();
+        let before = rule_resource_error_ids(&root, &cache, None).await.unwrap();
+        assert!(!before["error_ids"].as_array().unwrap().is_empty());
+        fs::write(
+            &root,
+            crate::profile::delete_named_profile_section(source, "Ruleset", "Selected").unwrap(),
+        )
+        .unwrap();
+        assert_eq!(
+            before,
+            rule_resource_error_ids(&root, &cache, None).await.unwrap()
+        );
+    }
+
+    #[tokio::test]
+    async fn rule_resource_error_ids_use_cached_remote_named_sources_without_fetching() {
+        let fixture = Fixture::new();
+        let root = fixture.0.join("Root.conf");
+        let cache = fixture.0.join("cache");
+        let url = "https://source.example.test/named.conf";
+        fs::write(
+            &root,
+            format!(
+                "[Ruleset *]\n#!include {url}\n[Rule]\nRULE-SET,Selected,DIRECT\nFINAL,DIRECT\n"
+            ),
+        )
+        .unwrap();
+        let remote = fixture.cache(
+            &cache,
+            url,
+            "[Ruleset Selected]\nDOMAIN,selected.example.test\n",
+        );
+        assert_eq!(
+            rule_resource_error_ids(&root, &cache, None).await.unwrap()["error_ids"],
+            serde_json::json!([])
+        );
+        fs::write(&remote, "[Ruleset Other]\nDOMAIN,other.example.test\n").unwrap();
+        assert!(
+            !rule_resource_error_ids(&root, &cache, None).await.unwrap()["error_ids"]
+                .as_array()
+                .unwrap()
+                .is_empty()
+        );
+        fs::remove_file(remote).unwrap();
+        assert!(rule_resource_error_ids(&root, &cache, None).await.is_err());
+    }
 
     struct Fixture(PathBuf);
     impl Fixture {

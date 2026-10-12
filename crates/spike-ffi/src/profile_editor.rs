@@ -903,6 +903,11 @@ enum Request {
     FileErrors {
         path: std::path::PathBuf,
     },
+    RuleResourceErrorIds {
+        path: std::path::PathBuf,
+        cache_dir: std::path::PathBuf,
+        installed_dir: Option<std::path::PathBuf>,
+    },
     FileEditorNamespaceInfo {
         path: std::path::PathBuf,
         installed_dir: Option<std::path::PathBuf>,
@@ -3199,6 +3204,11 @@ pub(super) fn request(source: &str) -> Result<Value> {
             ))
             .await
         }),
+        Request::RuleResourceErrorIds { path, cache_dir, installed_dir } => cached_editor_request(move || async move {
+            spike_core::runtime::profile_section_preview::rule_resource_error_ids(
+                &path, &cache_dir, installed_dir.as_deref(),
+            ).await
+        }),
         Request::ValidateCachedDocument {
             path,
             cache_dir,
@@ -3539,6 +3549,38 @@ pub(super) fn request(source: &str) -> Result<Value> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn rule_resource_error_ids_request_returns_only_opaque_diagnostics() {
+        use serde_json::json;
+        struct Cleanup(std::path::PathBuf);
+        impl Drop for Cleanup {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+        let directory = std::env::temp_dir().join(format!(
+            "spike-rule-errors-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir(&directory).unwrap();
+        let fixture = Cleanup(directory);
+        let root = fixture.0.join("Root.conf");
+        std::fs::write(&root, "[Rule]\nRULE-SET,Missing,DIRECT\nFINAL,DIRECT\n").unwrap();
+        let input = json!({"command": "rule_resource_error_ids", "path": root, "cache_dir": fixture.0.join("cache")});
+        let response = super::request(&input.to_string()).unwrap();
+        assert_eq!(response.as_object().unwrap().len(), 1);
+        let ids = response["error_ids"].as_array().unwrap();
+        assert!(!ids.is_empty());
+        assert!(
+            ids.iter()
+                .all(|id| id.as_str().is_some_and(|id| id.len() == 64))
+        );
+    }
+
     #[test]
     fn named_section_deletion_is_source_only_and_keeps_other_blocks() {
         use serde_json::json;
