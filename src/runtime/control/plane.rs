@@ -927,6 +927,7 @@ impl ControlPlane {
                 sampled_at_unix_ms: traffic.sampled_at_unix_ms,
             },
             policy_traffic_totals: self.conn_log.policy_traffic_totals().await,
+            ip_rewrite: runtime_metrics.ip_rewrite_snapshot(),
             latency: crate::runtime::ControlLatencyMetrics {
                 outbound_connect: control_latency_histogram(latency.outbound_connect),
                 first_remote_byte: control_latency_histogram(latency.first_remote_byte),

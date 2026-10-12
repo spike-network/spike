@@ -908,6 +908,7 @@ async fn run_with_shutdown_source(
                 Arc::clone(&conn_sem),
                 Arc::clone(&state),
                 readiness.capture_guard(),
+                conn_log.runtime_metrics(),
             )?;
             (Some(runtime), Some(active_config))
         }
@@ -1678,6 +1679,7 @@ async fn start_dynamic_tun(
         Arc::clone(semaphore),
         Arc::clone(state),
         readiness.capture_guard(),
+        conn_log.runtime_metrics(),
     ) {
         Ok(tcp) => tcp,
         Err(error) => {

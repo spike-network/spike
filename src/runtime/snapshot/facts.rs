@@ -28,7 +28,7 @@ pub(super) fn reload_facts<'a>(
         &snapshot.profile_path,
         options,
     )?)?;
-    let mut categories = Vec::with_capacity(6);
+    let mut categories = Vec::with_capacity(7);
     for (field, key) in [
         ("snapshot.dns", "dns"),
         ("snapshot.outbounds", "outbounds"),
@@ -45,6 +45,19 @@ pub(super) fn reload_facts<'a>(
             summary: reload_value_summary(&value),
         });
     }
+    let mut ip_rewrite = blake3::Hasher::new();
+    for rule in snapshot.ip_rewrite.iter() {
+        ip_rewrite.update(rule.destination.trunc().to_string().as_bytes());
+        ip_rewrite.update(&[0]);
+        ip_rewrite.update(rule.action.as_str().as_bytes());
+        ip_rewrite.update(&[0xff]);
+    }
+    categories.push(ReloadCategoryFacts {
+        field: "snapshot.ip_rewrite",
+        semantic: ip_rewrite.finalize(),
+        raw: None,
+        summary: format!("{} rules", snapshot.ip_rewrite.iter().count()),
+    });
     let _ = snapshot.reload_facts.set(ReloadFacts { categories });
     Ok(snapshot
         .reload_facts

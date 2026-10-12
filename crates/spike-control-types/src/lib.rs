@@ -152,6 +152,7 @@ impl ControlApiInfo {
                 ("runtime_log_stream".into(), 1),
                 ("session_pool_metrics".into(), 1),
                 ("policy_traffic_metrics".into(), 1),
+                ("ip_rewrite_metrics".into(), 1),
             ]),
         }
     }
@@ -850,6 +851,14 @@ pub struct ControlSessionPoolMetrics {
     pub last_failure: Option<String>,
 }
 
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ControlIpRewriteMetrics {
+    pub reflect_packets_total: u64,
+    pub reject_packets_total: u64,
+    pub drop_packets_total: u64,
+    pub response_drops_total: u64,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ControlMetrics {
     pub schema_version: u32,
@@ -863,6 +872,8 @@ pub struct ControlMetrics {
     /// Process-local policy totals, including active connections, sorted by label.
     #[serde(default)]
     pub policy_traffic_totals: Vec<ControlTrafficRank>,
+    #[serde(default)]
+    pub ip_rewrite: ControlIpRewriteMetrics,
     #[serde(default)]
     pub latency: ControlLatencyMetrics,
     #[serde(default)]

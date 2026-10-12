@@ -172,7 +172,7 @@ URL 的本地、缓存或内置数据库归属为 null。重载重新计算来�
 | `[Ruleset Name]` | ✅ 生效 | 可由 `RULE-SET` / `DOMAIN-SET` 引用并展开，含嵌套深度与循环检查 |
 | `[Script]` | 🟡 部分生效 | QuickJS-NG 执行已声明脚本。`script-path` 可为本地或远程资源；`requires-body` 会缓冲请求/响应体并允许脚本改写（响应体与 Body Rewrite 相同：合并 chunked、解除 gzip / deflate / br 编码后交给脚本，无法解码时透传并跳过脚本；请求体同样处理 chunked、压缩体与 `Expect: 100-continue`，无法解码的请求体透传且脚本拿不到 body；超限请求 fail closed、超限响应跳过脚本）。`engine=jsc/webview/auto` 只解析，运行时是单一引擎。内置全局对象已提供，`$httpAPI` 调用 Surge 兼容控制面；`POST /v1/scripting/evaluate` 可求值临时 `script_text`；Spike 原生控制面在 `/spike/*`。FFI 配置编辑器可读取绑定本地声明的源码并生成带 SHA-256 冲突检查与配置源快照的编辑计划（8 MiB 上限）；仅编译校验语法，不执行脚本或写文件；包含托管源的配置上下文只读，远程源码尚不支持此文件编辑接口 |
 | `[URL Rewrite]` | ✅ 生效 | 支持 `header` / `302` / `307` / `reject`；按完整 URL、Host 头重建 URL 和连接主机名匹配；`header` 模式只应用首条命中；非法 `http`/`https`/`ws` 替换会被丢弃 |
-| `[IP Rewrite]` | 🟠 仅解析 | IPv4/IPv6 地址及 CIDR 的 `reflect` / `reject` / `drop` 声明按原顺序解析、校验并可编辑；模块按既有声明顺序前插。本地 include 保留物理来源，条件继续只保留不求值。Core 编辑接口包含保存时的 section 边界校验，Mac 使用同一组接口。TUN 包处理和计数尚未接入，不改变显式代理或增强模式的数据面行为 |
+| `[IP Rewrite]` | 🟢 TUN 路径生效 | IPv4/IPv6 地址及 CIDR 按原顺序首条命中，在传统 TUN / Packet Tunnel 共享入口、重组及 TCP/UDP 分流前执行 `reflect` / `reject` / `drop`；模块按声明顺序前插。reflect 只交换源/目标 IP 并更新 IPv4 头校验和，保留传输字段；TCP SYN reject 回 RST，其余回 ICMP/ICMPv6 administratively prohibited，遵守错误报文抑制规则。命中不产生请求记录，只记录当前引擎计数；重载保留、重启归零。只有实际路由进 TUN 的目标生效，显式代理和 TPROXY 不受影响。条件继续保留不求值；新增动作的成熟度仍为 Experimental，未完成特权耐久测试 |
 | `[Header Rewrite]` | ✅ 生效 | 支持 `http-request`/`http-response` 的 add/del/replace/replace-regex；改写 `Content-Length`/`Transfer-Encoding` 会显式失败 |
 | `[Body Rewrite]` | 🟡 部分生效 | UTF-8 regex 与 jq 改写请求/响应 body，1 MiB 上限；请求/响应体合并 chunked 并解除 gzip / deflate / br 编码后改写，以未编码体转发，其他编码、解码失败或超限时原样透传；`Expect: 100-continue` 请求由 Spike 先回 100 Continue。非法 JSON 或空 jq 输出保留原文 |
 | `[Map Local]` | 🟡 部分生效 | 命中后跳过出站并返回映射响应；支持 `text` / `tiny-gif` / `base64` / 本地 `file` / 远程 HTTP(S) `data=`，1 MiB 上限。HTTP/1 与 HTTP/2 的 HEAD 响应保留映射正文长度，但不发送或捕获正文。远程文件在启动与 reload 时按 policy 拉取并写入 remote cache，失败则拒绝该 snapshot |
@@ -225,7 +225,7 @@ WireGuard 的本地多来源表单可按命名 section 切换物理文件。`upd
 
 `rewrite_form_schema`、`new_rewrite_form`、`parse_rewrite_form` 和 `serialize_rewrite_form` 为这五类规则提供结构化字段、模式选项及语法往返校验。Body Rewrite 替换对和 Map Local 重复参数保留顺序，修改映射字段只更新该参数最后一次声明。jq 模式仅在编译启用对应 feature 时提供。这些接口不执行规则、不读取映射文件、不下载资源，也不替代保存时的完整配置校验。表单及序列化声明可能包含敏感请求头或响应数据，禁止记录日志。
 
-同一组行式编辑、结构化表单及本地/缓存来源查看接口也接受 `IP Rewrite`：表单包含目标地址/CIDR 与三种动作，复用 Core 地址解析器校验。原始行前置条件、托管来源只读、注释、平台条件与行尾保留规则不变；无效地址或动作在完整 Profile 校验中带物理文件和行号报告。接口不会处理 IP 包，此阶段仍只解析，不宣称 TUN 动作已经执行。
+同一组行式编辑、结构化表单及本地/缓存来源查看接口也接受 `IP Rewrite`：表单包含目标地址/CIDR 与三种动作，复用 Core 地址解析器校验。原始行前置条件、托管来源只读、注释、平台条件与行尾保留规则不变；无效地址或动作在完整 Profile 校验中带物理文件和行号报告。保存成功发布新快照后，共享 TUN 入口读取新规则；编辑接口本身不处理 IP 包。目标须先经现有路由设置进入 TUN，被排除的本地目标需要相应 `tun-included-routes`，不会自动新增或抢占路由。
 
 Keystore 本地编辑接口复用运行时的条目解析、参数名大小写优先级和省略类型推断，保留重复参数、未知参数、条件、注释及行尾。条目可新增、更新、复制和删除；已有名称固定，不自动改写引用。`file_errors` 额外检查展开配置中的 TLS `client-cert`、SSH `private-key` 和 MITM `ca-keystore-name` 引用及类型，仍不求值条件或导入私钥。客户端保存需完整展开校验并在失败时回滚。显式文件导入限制为 1 MiB 的本地普通文件，由 Core 读取、识别和校验证书链/私钥及密码，再返回 Base64 定义；不下载材料、不安装信任、不改变运行时数据面能力。所有返回值及声明属于敏感本地编辑数据，禁止日志或公开到控制 API。
 

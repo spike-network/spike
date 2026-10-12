@@ -1,10 +1,12 @@
 //! Dual-stack TCP/UDP flow adaptation around one Linux TUN queue.
 #![cfg_attr(not(target_os = "linux"), allow(dead_code))]
 
+use crate::profile::IpRewriteRules;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 use crate::runtime::capture::tun::TunPacketFraming;
 use crate::runtime::control::readiness::RuntimeComponentGuard;
 use crate::runtime::snapshot::RuntimeSnapshot;
+use crate::runtime::stats::RuntimeMetrics;
 use crate::runtime::{TunDevice, TunDeviceConfig};
 use anyhow::{Context, Result, bail, ensure};
 use arc_swap::ArcSwap;
@@ -867,6 +869,16 @@ struct DriverChannels {
     commands: mpsc::UnboundedReceiver<DriverCommand>,
 }
 
+struct TunIngressPolicy {
+    udp_priority: bool,
+    ip_rewrite: Arc<IpRewriteRules>,
+}
+
+struct TunDriverConfig {
+    mtu: usize,
+    metrics: Arc<RuntimeMetrics>,
+}
+
 /// Owns the TUN queue task. New handshakes can be stopped independently from
 /// the driver so established streams continue to drain during runtime shutdown.
 pub(crate) struct TunTcpRuntime {
@@ -884,6 +896,7 @@ impl TunTcpRuntime {
         semaphore: Arc<Semaphore>,
         state: Arc<ArcSwap<RuntimeSnapshot>>,
         readiness_guard: RuntimeComponentGuard,
+        metrics: Arc<RuntimeMetrics>,
     ) -> Result<Self> {
         #[cfg(any(target_os = "linux", target_os = "macos"))]
         {
@@ -910,7 +923,13 @@ impl TunTcpRuntime {
                     device,
                     shared,
                     semaphore,
-                    move || state.load().general.udp_priority,
+                    move || {
+                        let snapshot = state.load();
+                        TunIngressPolicy {
+                            udp_priority: snapshot.general.udp_priority,
+                            ip_rewrite: Arc::clone(&snapshot.ip_rewrite),
+                        }
+                    },
                     DriverChannels {
                         accepted: accepted_tx,
                         udp_incoming: udp_tx,
@@ -918,7 +937,10 @@ impl TunTcpRuntime {
                         icmp_incoming: icmp_tx,
                         commands: command_rx,
                     },
-                    config.mtu as usize,
+                    TunDriverConfig {
+                        mtu: config.mtu as usize,
+                        metrics,
+                    },
                 )
                 .await
             });
@@ -941,7 +963,7 @@ impl TunTcpRuntime {
         }
         #[cfg(not(any(target_os = "linux", target_os = "macos")))]
         {
-            let _ = (device, semaphore, state, readiness_guard);
+            let _ = (device, semaphore, state, readiness_guard, metrics);
             bail!("TUN forwarding is supported only on Linux and macOS")
         }
     }
@@ -2939,6 +2961,8 @@ pub mod bench {
     /// per-packet cost without a kernel device.
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     pub struct TunTcpLoopback {
+        ip_rewrite: IpRewriteRules,
+        metrics: Arc<RuntimeMetrics>,
         shared: Arc<SharedStack>,
         semaphore: Arc<Semaphore>,
         udp_tx: mpsc::Sender<TunUdpDatagram>,
@@ -3105,6 +3129,8 @@ pub mod bench {
             let client_handle = client_sockets.add(socket);
 
             let mut fixture = Self {
+                ip_rewrite: IpRewriteRules::default(),
+                metrics: RuntimeMetrics::new(),
                 shared,
                 semaphore: Arc::new(Semaphore::new(1)),
                 udp_tx,
@@ -3247,6 +3273,9 @@ pub mod bench {
                     ipv4_fragments: &mut self.ipv4_fragments,
                     ipv6_fragments: &mut self.ipv6_fragments,
                     accepting: true,
+                    ip_rewrite: &self.ip_rewrite,
+                    metrics: &self.metrics,
+                    mtu: self.read_buffer.len(),
                 }
                 .enqueue_frame(self.framing, &self.read_buffer[..len], buffer)
                 .expect("TUN ingress");
@@ -3280,6 +3309,9 @@ pub mod bench {
 }
 
 struct TunPacketIngress<'a> {
+    ip_rewrite: &'a IpRewriteRules,
+    metrics: &'a RuntimeMetrics,
+    mtu: usize,
     shared: &'a Arc<SharedStack>,
     semaphore: &'a Arc<Semaphore>,
     udp_tx: &'a mpsc::Sender<TunUdpDatagram>,
@@ -3303,7 +3335,7 @@ impl TunPacketIngress<'_> {
         self.enqueue(buffer)
     }
 
-    fn enqueue(self, packet: Vec<u8>) -> Result<()> {
+    fn enqueue(self, mut packet: Vec<u8>) -> Result<()> {
         let Self {
             shared,
             semaphore,
@@ -3312,7 +3344,31 @@ impl TunPacketIngress<'_> {
             ipv4_fragments,
             ipv6_fragments,
             accepting,
+            ip_rewrite,
+            metrics,
+            mtu,
         } = self;
+        match super::ip_rewrite::apply(&mut packet, ip_rewrite, mtu) {
+            Ok(Some(action)) => {
+                metrics.record_ip_rewrite(action);
+                let mut state = shared.lock()?;
+                if packet.is_empty() {
+                    state.device.recycle(packet);
+                } else if state.device.tx.len() < MAX_DEVICE_PACKET_QUEUE {
+                    state.device.tx.push_back(packet);
+                } else {
+                    metrics.record_ip_rewrite_response_drop();
+                    state.device.recycle(packet);
+                }
+                return Ok(());
+            }
+            Ok(None) => {}
+            Err(reason) => {
+                tracing::debug!(reason, "dropping malformed TUN IP rewrite packet");
+                shared.lock()?.device.recycle(packet);
+                return Ok(());
+            }
+        }
         let packet = if packet.first().is_some_and(|byte| byte >> 4 == 4) {
             match ipv4_fragments.push(packet, Instant::now()) {
                 Ok(Some(packet)) => packet,
@@ -3501,11 +3557,12 @@ async fn run_tun_driver(
     device: TunDevice,
     shared: Arc<SharedStack>,
     semaphore: Arc<Semaphore>,
-    load_udp_priority: impl Fn() -> bool,
+    load_policy: impl Fn() -> TunIngressPolicy,
     channels: DriverChannels,
-    mtu: usize,
+    config: TunDriverConfig,
 ) -> Result<()> {
     use tokio::io::unix::AsyncFd;
+    let TunDriverConfig { mtu, metrics } = config;
 
     let interface_name = device.name().to_string();
     let platform = device.platform_name();
@@ -3555,7 +3612,7 @@ async fn run_tun_driver(
                 drop(connection);
             }
         }
-        let udp_priority = load_udp_priority();
+        let udp_priority = load_policy().udp_priority;
         if udp_priority && pending_udp_outbound.is_none() && udp_outbound_open {
             match udp_outbound.try_recv() {
                 Ok(packet) => pending_udp_outbound = Some(packet),
@@ -3678,7 +3735,11 @@ async fn run_tun_driver(
                 match readiness.try_io(|inner| inner.get_ref().read_frame(&mut read_buffer)) {
                     Ok(Ok(0)) => bail!("{platform} TUN queue returned an empty read"),
                     Ok(Ok(read)) => {
+                        let policy = load_policy();
                         TunPacketIngress {
+                            ip_rewrite: &policy.ip_rewrite,
+                            metrics: &metrics,
+                            mtu,
                             shared: &shared,
                             semaphore: &semaphore,
                             udp_tx: &udp_tx,
@@ -3816,6 +3877,398 @@ mod tests {
             scheduler.select(true, false, false),
             Some(TunEgressClass::Udp)
         );
+    }
+
+    fn ip_rewrite_rules(declarations: &str) -> IpRewriteRules {
+        let profile = crate::profile::parse_str(
+            &format!("[IP Rewrite]\n{declarations}\n"),
+            &crate::profile::ParseOptions::default(),
+        )
+        .unwrap();
+        IpRewriteRules::from_profile(&profile).unwrap()
+    }
+
+    #[test]
+    fn ip_rewrite_reflect_swaps_only_addresses_and_preserves_transport_checksums() {
+        use smoltcp::wire::{Ipv4Packet, Ipv6Packet, UdpPacket};
+        for mut packet in [udp_packet(b"reflect"), ipv6_udp_packet(b"reflect")] {
+            let original = packet.clone();
+            let ipv4 = packet[0] >> 4 == 4;
+            if ipv4 {
+                let mut udp = UdpPacket::new_unchecked(&mut packet[20..]);
+                udp.fill_checksum(
+                    &IpAddress::from("192.0.2.10".parse::<Ipv4Addr>().unwrap()),
+                    &IpAddress::from("198.18.0.2".parse::<Ipv4Addr>().unwrap()),
+                );
+            }
+            let transport = packet[if ipv4 { 20 } else { 40 }..].to_vec();
+            let action = super::super::ip_rewrite::apply(
+                &mut packet,
+                &ip_rewrite_rules("0.0.0.0/0 = reflect\n::/0 = reflect"),
+                1500,
+            )
+            .unwrap();
+            assert_eq!(action, Some(crate::profile::IpRewriteAction::Reflect));
+            let (source, destination) = if ipv4 {
+                let ip = Ipv4Packet::new_checked(&packet).unwrap();
+                assert!(ip.verify_checksum());
+                assert_eq!(&packet[12..16], &original[16..20]);
+                assert_eq!(&packet[16..20], &original[12..16]);
+                (
+                    IpAddress::from(ip.src_addr()),
+                    IpAddress::from(ip.dst_addr()),
+                )
+            } else {
+                let ip = Ipv6Packet::new_checked(&packet).unwrap();
+                assert_eq!(&packet[8..24], &original[24..40]);
+                assert_eq!(&packet[24..40], &original[8..24]);
+                (
+                    IpAddress::from(ip.src_addr()),
+                    IpAddress::from(ip.dst_addr()),
+                )
+            };
+            let offset = if ipv4 { 20 } else { 40 };
+            assert_eq!(&packet[offset..], transport);
+            let udp = UdpPacket::new_checked(&packet[offset..]).unwrap();
+            assert!(udp.verify_checksum(&source, &destination));
+        }
+    }
+
+    #[test]
+    fn ip_rewrite_reject_emits_valid_tcp_resets_for_both_families() {
+        use smoltcp::wire::{Ipv4Packet, Ipv6Packet, TcpPacket};
+        let v4 = tcp_segment(
+            "192.0.2.10:41000".parse().unwrap(),
+            "203.0.113.1:443".parse().unwrap(),
+            TcpControl::Syn,
+            u32::MAX,
+            None,
+        );
+        let mut v6 = ipv6_tcp_packet(2);
+        v6[44..48].copy_from_slice(&u32::MAX.to_be_bytes());
+        for mut packet in [v4, v6] {
+            super::super::ip_rewrite::apply(
+                &mut packet,
+                &ip_rewrite_rules("0.0.0.0/0 = reject\n::/0 = reject"),
+                1500,
+            )
+            .unwrap();
+            let (source, destination, offset) = if packet[0] >> 4 == 4 {
+                let ip = Ipv4Packet::new_checked(&packet).unwrap();
+                assert!(ip.verify_checksum());
+                (
+                    IpAddress::from(ip.src_addr()),
+                    IpAddress::from(ip.dst_addr()),
+                    20,
+                )
+            } else {
+                let ip = Ipv6Packet::new_checked(&packet).unwrap();
+                (
+                    IpAddress::from(ip.src_addr()),
+                    IpAddress::from(ip.dst_addr()),
+                    40,
+                )
+            };
+            let tcp = TcpPacket::new_checked(&packet[offset..]).unwrap();
+            assert!(tcp.rst() && tcp.ack() && !tcp.syn());
+            assert_eq!(tcp.seq_number().0, 0);
+            assert_eq!(tcp.ack_number().0, 0);
+            assert_eq!(tcp.src_port(), 443);
+            assert_eq!(tcp.dst_port(), 41000);
+            assert!(tcp.verify_checksum(&source, &destination));
+        }
+        let mut syn_ack = ipv6_tcp_packet(0x12);
+        syn_ack[48..52].copy_from_slice(&42u32.to_be_bytes());
+        super::super::ip_rewrite::apply(&mut syn_ack, &ip_rewrite_rules("::/0 = reject"), 1500)
+            .unwrap();
+        let reset = TcpPacket::new_checked(&syn_ack[40..]).unwrap();
+        assert!(reset.rst() && !reset.ack());
+        assert_eq!(reset.seq_number().0, 42);
+    }
+
+    #[test]
+    fn ip_rewrite_reject_quotes_original_packet_with_valid_bounded_icmp_checksums() {
+        use smoltcp::wire::{Icmpv4Packet, Icmpv6Packet, Ipv4Packet, Ipv6Packet};
+        for mut packet in [
+            udp_packet(&vec![0x5a; 2000]),
+            ipv6_udp_packet(&vec![0x5a; 2000]),
+        ] {
+            let original = packet.clone();
+            super::super::ip_rewrite::apply(
+                &mut packet,
+                &ip_rewrite_rules("0.0.0.0/0 = reject\n::/0 = reject"),
+                1500,
+            )
+            .unwrap();
+            if packet[0] >> 4 == 4 {
+                assert_eq!(packet.len(), 576);
+                let ip = Ipv4Packet::new_checked(&packet).unwrap();
+                assert!(ip.verify_checksum());
+                let icmp = Icmpv4Packet::new_checked(&packet[20..]).unwrap();
+                assert_eq!(&packet[20..22], &[3, 13]);
+                assert!(icmp.verify_checksum());
+                assert_eq!(&packet[28..], &original[..548]);
+            } else {
+                assert_eq!(packet.len(), 1280);
+                let ip = Ipv6Packet::new_checked(&packet).unwrap();
+                let icmp = Icmpv6Packet::new_checked(&packet[40..]).unwrap();
+                assert_eq!(&packet[40..42], &[1, 1]);
+                assert!(icmp.verify_checksum(&ip.src_addr(), &ip.dst_addr()));
+                assert_eq!(&packet[48..], &original[..1232]);
+            }
+        }
+        let mut packet = ipv6_tcp_packet(0x10);
+        super::super::ip_rewrite::apply(&mut packet, &ip_rewrite_rules("::/0 = reject"), 1500)
+            .unwrap();
+        assert_eq!(&packet[40..42], &[1, 1], "non-SYN TCP uses ICMP");
+    }
+
+    #[test]
+    fn ip_rewrite_reject_does_not_reply_to_errors_resets_or_noninitial_fragments() {
+        let udp = ipv6_udp_packet(b"fragment payload");
+        let fragments = fragment_ipv6_packet(&udp, 8, 7, false);
+        let mut error_v4 = icmp_echo_packet(b"error");
+        error_v4[20] = 3;
+        let mut error_v6 = icmpv6_echo_packet(b"error");
+        error_v6[40] = 1;
+        let mut multicast = udp_packet(b"multicast");
+        multicast[16..20].copy_from_slice(&[224, 0, 0, 1]);
+        for mut packet in [
+            error_v4,
+            error_v6,
+            ipv6_tcp_packet(0x04),
+            fragments[1].clone(),
+            multicast,
+        ] {
+            assert_eq!(
+                super::super::ip_rewrite::apply(
+                    &mut packet,
+                    &ip_rewrite_rules("0.0.0.0/0 = reject\n::/0 = reject"),
+                    1500
+                )
+                .unwrap(),
+                Some(crate::profile::IpRewriteAction::Reject)
+            );
+            assert!(packet.is_empty());
+        }
+        let mut first = fragments[0].clone();
+        super::super::ip_rewrite::apply(&mut first, &ip_rewrite_rules("::/0 = reject"), 1500)
+            .unwrap();
+        assert_eq!(&first[40..42], &[1, 1]);
+    }
+
+    #[test]
+    fn ip_rewrite_unmatched_packets_are_unchanged_and_first_match_wins() {
+        let original = udp_packet(b"order");
+        let mut packet = original.clone();
+        let rules =
+            ip_rewrite_rules("203.0.113.0/24 = reject\n198.18.0.2 = drop\n0.0.0.0/0 = reflect");
+        assert_eq!(
+            super::super::ip_rewrite::apply(&mut packet, &rules, 1500).unwrap(),
+            Some(crate::profile::IpRewriteAction::Drop)
+        );
+        assert!(packet.is_empty());
+        let mut packet = original.clone();
+        assert_eq!(
+            super::super::ip_rewrite::apply(
+                &mut packet,
+                &ip_rewrite_rules("203.0.113.0/24 = reject"),
+                1500
+            )
+            .unwrap(),
+            None
+        );
+        assert_eq!(packet, original);
+    }
+
+    #[test]
+    fn ip_rewrite_handles_ipv4_fragments_and_ipv6_extensions_before_reassembly() {
+        use smoltcp::wire::Ipv4Packet;
+        let mut fragment = udp_packet(b"fragment");
+        fragment[6..8].copy_from_slice(&1u16.to_be_bytes());
+        let original = fragment.clone();
+        super::super::ip_rewrite::apply(
+            &mut fragment,
+            &ip_rewrite_rules("0.0.0.0/0 = reflect"),
+            1500,
+        )
+        .unwrap();
+        assert_eq!(&fragment[20..], &original[20..]);
+        assert_eq!(Ipv4Packet::new_checked(&fragment).unwrap().frag_offset(), 8);
+        assert!(
+            Ipv4Packet::new_checked(&fragment)
+                .unwrap()
+                .verify_checksum()
+        );
+        let mut rejected = original;
+        super::super::ip_rewrite::apply(
+            &mut rejected,
+            &ip_rewrite_rules("0.0.0.0/0 = reject"),
+            1500,
+        )
+        .unwrap();
+        assert!(rejected.is_empty());
+
+        let base = ipv6_udp_packet(b"extension");
+        let mut extended = vec![0; base.len() + 8];
+        extended[..40].copy_from_slice(&base[..40]);
+        extended[4..6].copy_from_slice(&((base.len() - 32) as u16).to_be_bytes());
+        extended[6] = 60;
+        extended[40] = 17;
+        extended[48..].copy_from_slice(&base[40..]);
+        let quote = extended.clone();
+        super::super::ip_rewrite::apply(&mut extended, &ip_rewrite_rules("::/0 = reject"), 1500)
+            .unwrap();
+        assert_eq!(&extended[40..42], &[1, 1]);
+        assert_eq!(&extended[48..], quote);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn ip_rewrite_utun_framing_returns_raw_ip_actions_without_flow_admission() {
+        use crate::runtime::capture::tun::TunPacketFraming;
+        let mut captured = CapturedTcp::new(1);
+        captured.ip_rewrite = ip_rewrite_rules("0.0.0.0/0 = reject\n::/0 = reject");
+        for packet in [udp_packet(b"utun"), ipv6_udp_packet(b"utun")] {
+            let frame = TunPacketFraming::Utun.encode(&packet).unwrap();
+            TunPacketIngress {
+                shared: &captured.shared,
+                semaphore: &captured.semaphore,
+                udp_tx: &captured.udp_tx,
+                icmp_tx: &captured.icmp_tx,
+                ipv4_fragments: &mut captured.ipv4_fragments,
+                ipv6_fragments: &mut captured.ipv6_fragments,
+                accepting: true,
+                ip_rewrite: &captured.ip_rewrite,
+                metrics: &captured.metrics,
+                mtu: 1500,
+            }
+            .enqueue_frame(TunPacketFraming::Utun, &frame, Vec::new())
+            .unwrap();
+        }
+        let state = captured.shared.lock().unwrap();
+        assert!(state.device.rx.is_empty());
+        assert_eq!(state.device.tx.len(), 2);
+        for response in &state.device.tx {
+            let frame = TunPacketFraming::Utun.encode(response).unwrap();
+            assert_eq!(TunPacketFraming::Utun.decode(&frame).unwrap(), response);
+        }
+        assert_eq!(captured.semaphore.available_permits(), 1);
+    }
+
+    #[test]
+    fn ip_rewrite_ingress_short_circuits_flows_and_reassembly_with_bounded_replies() {
+        let mut captured = CapturedTcp::new(1);
+        captured.ip_rewrite = ip_rewrite_rules("0.0.0.0/0 = reflect\n::/0 = reflect");
+        captured.enqueue(ipv6_tcp_packet(2));
+        for fragment in fragment_ipv6_packet(&ipv6_udp_packet(b"fragment payload"), 8, 7, false) {
+            captured.enqueue(fragment);
+        }
+        assert_eq!(captured.semaphore.available_permits(), 1);
+        let state = captured.shared.lock().unwrap();
+        assert!(state.device.rx.is_empty());
+        assert_eq!(state.device.tx.len(), 3);
+        drop(state);
+        for _ in 0..MAX_DEVICE_PACKET_QUEUE {
+            captured.enqueue(udp_packet(b"overflow"));
+        }
+        let state = captured.shared.lock().unwrap();
+        assert_eq!(state.device.tx.len(), MAX_DEVICE_PACKET_QUEUE);
+        assert!(state.device.rx.is_empty());
+        drop(state);
+        let counts = captured.metrics.ip_rewrite_snapshot();
+        assert_eq!(
+            counts.reflect_packets_total,
+            MAX_DEVICE_PACKET_QUEUE as u64 + 3
+        );
+        assert_eq!(counts.response_drops_total, 3);
+        assert_eq!(captured.metrics.traffic_snapshot().upload_bytes_total, 0);
+        assert_eq!(captured.metrics.traffic_snapshot().download_bytes_total, 0);
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[tokio::test]
+    async fn ip_rewrite_driver_writes_replies_and_loads_changed_rules_without_forwarding() {
+        let config = TunDeviceConfig::default();
+        let mtu = config.mtu as usize;
+        let (device, client) = TunDevice::datagram_pair(config.clone()).unwrap();
+        device.enable_nonblocking_io().unwrap();
+        client.set_nonblocking(true).unwrap();
+        let client = tokio::net::UnixDatagram::from_std(client).unwrap();
+        let shared = Arc::new(SharedStack::new(&config).unwrap());
+        let semaphore = Arc::new(Semaphore::new(1));
+        let (accepted, mut connections) = mpsc::unbounded_channel();
+        let (udp_incoming, mut datagrams) = mpsc::channel(UDP_PACKET_CHANNEL_SIZE);
+        let (_replies, udp_outbound) = mpsc::channel(UDP_PACKET_CHANNEL_SIZE);
+        let (icmp_incoming, mut icmp) = mpsc::channel(UDP_PACKET_CHANNEL_SIZE);
+        let (_commands, commands) = mpsc::unbounded_channel();
+        let metrics = RuntimeMetrics::new();
+        let rules = Arc::new(arc_swap::ArcSwap::from_pointee(ip_rewrite_rules(
+            "0.0.0.0/0 = reflect\n::/0 = reflect",
+        )));
+        let active = Arc::clone(&rules);
+        let driver = tokio::spawn(run_tun_driver(
+            device,
+            Arc::clone(&shared),
+            Arc::clone(&semaphore),
+            move || TunIngressPolicy {
+                udp_priority: true,
+                ip_rewrite: active.load_full(),
+            },
+            DriverChannels {
+                accepted,
+                udp_incoming,
+                udp_outbound,
+                icmp_incoming,
+                commands,
+            },
+            TunDriverConfig {
+                mtu,
+                metrics: Arc::clone(&metrics),
+            },
+        ));
+        let mut response = [0; 1500];
+        for packet in [udp_packet(b"driver"), ipv6_udp_packet(b"driver")] {
+            client.send(&packet).await.unwrap();
+            let len = tokio::time::timeout(Duration::from_secs(2), client.recv(&mut response))
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(len, packet.len());
+        }
+        rules.store(Arc::new(ip_rewrite_rules(
+            "0.0.0.0/0 = reject\n::/0 = reject",
+        )));
+        client.send(&ipv6_tcp_packet(2)).await.unwrap();
+        let len = tokio::time::timeout(Duration::from_secs(2), client.recv(&mut response))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(len, 60);
+        assert_eq!(response[53] & 0x14, 0x14);
+        rules.store(Arc::new(ip_rewrite_rules("0.0.0.0/0 = drop\n::/0 = drop")));
+        client.send(&udp_packet(b"drop")).await.unwrap();
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while metrics.ip_rewrite_snapshot().drop_packets_total != 1 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        assert!(
+            tokio::time::timeout(Duration::from_millis(30), client.recv(&mut response))
+                .await
+                .is_err()
+        );
+        assert_eq!(metrics.ip_rewrite_snapshot().reflect_packets_total, 2);
+        assert_eq!(metrics.ip_rewrite_snapshot().reject_packets_total, 1);
+        assert_eq!(semaphore.available_permits(), 1);
+        assert!(connections.try_recv().is_err());
+        assert!(datagrams.try_recv().is_err());
+        assert!(icmp.try_recv().is_err());
+        assert!(shared.lock().unwrap().device.rx.is_empty());
+        driver.abort();
+        assert!(driver.await.unwrap_err().is_cancelled());
     }
 
     fn udp_packet(payload: &[u8]) -> Vec<u8> {
@@ -4199,6 +4652,8 @@ mod tests {
 
     /// Captures TCP segments into a stack whose turns the test runs by hand.
     struct CapturedTcp {
+        ip_rewrite: IpRewriteRules,
+        metrics: Arc<RuntimeMetrics>,
         shared: Arc<SharedStack>,
         semaphore: Arc<Semaphore>,
         udp_tx: mpsc::Sender<TunUdpDatagram>,
@@ -4210,6 +4665,8 @@ mod tests {
     impl CapturedTcp {
         fn new(connections: usize) -> Self {
             Self {
+                ip_rewrite: IpRewriteRules::default(),
+                metrics: RuntimeMetrics::new(),
                 shared: Arc::new(SharedStack::new(&TunDeviceConfig::default()).unwrap()),
                 semaphore: Arc::new(Semaphore::new(connections)),
                 udp_tx: mpsc::channel(1).0,
@@ -4228,6 +4685,9 @@ mod tests {
                 ipv4_fragments: &mut self.ipv4_fragments,
                 ipv6_fragments: &mut self.ipv6_fragments,
                 accepting: true,
+                ip_rewrite: &self.ip_rewrite,
+                metrics: &self.metrics,
+                mtu: TunDeviceConfig::default().mtu as usize,
             }
             .enqueue(packet)
             .unwrap();
@@ -4943,7 +5403,10 @@ mod tests {
             device,
             Arc::new(SharedStack::new(&config).unwrap()),
             Arc::new(Semaphore::new(1)),
-            || true,
+            || TunIngressPolicy {
+                udp_priority: true,
+                ip_rewrite: Arc::default(),
+            },
             DriverChannels {
                 accepted,
                 udp_incoming,
@@ -4951,7 +5414,10 @@ mod tests {
                 icmp_incoming,
                 commands,
             },
-            mtu,
+            TunDriverConfig {
+                mtu,
+                metrics: RuntimeMetrics::new(),
+            },
         ));
 
         datagrams.recv().await.unwrap();

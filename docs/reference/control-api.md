@@ -127,6 +127,23 @@ or rankings. They are not derived from `/spike/traffic-overview`. Counter values
 saturate rather than wrap. The compatible metrics endpoint below uses the same
 policy values; per-interface accounting is not yet implemented.
 
+## IP rewrite counters
+
+`features.ip_rewrite_metrics = 1` advertises the additive `ip_rewrite` object in
+`GET /spike/metrics.json`: `reflect_packets_total`, `reject_packets_total`,
+`drop_packets_total`, and `response_drops_total`. The first three count matched
+TUN ingress packets, including fragments, before flow creation. Suppressed
+ICMP errors still count as reject; silent drop produces no reply.
+`response_drops_total` counts replies discarded when the existing bounded TUN
+egress queue is full. These values are independent of connection/traffic totals.
+
+Prometheus exports `spike_ip_rewrite_packets_total{action="reflect|reject|drop"}`
+and `spike_ip_rewrite_response_drops_total`. Both native and compatible metrics
+endpoints retain these names; there are no invented `surge_*` aliases. Reload,
+profile switching and TUN reattachment preserve counters within the same engine.
+A new engine starts at zero; persisted traffic history does not restore them.
+Older servers may omit `ip_rewrite`; typed clients default it to zero.
+
 ## Scraping compatible metrics
 
 **Partial compatibility:** interface traffic counters remain unimplemented.

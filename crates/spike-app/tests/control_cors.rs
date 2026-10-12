@@ -312,6 +312,96 @@ fn policy_metrics_count_live_bytes_survive_reload_and_reset_on_restart() {
 }
 
 #[test]
+fn ip_rewrite_does_not_intercept_explicit_proxy_and_metrics_decode_without_new_field() {
+    let runtime = RunningSpike::start();
+    let profile = runtime.root.join("profile.conf");
+    let mut source = std::fs::read_to_string(&profile).unwrap();
+    source.push_str("\n[IP Rewrite]\n0.0.0.0/0 = drop\n::/0 = drop\n");
+    std::fs::write(&profile, source).unwrap();
+    let reloaded: serde_json::Value = serde_json::from_str(
+        &runtime
+            .client()
+            .post(format!("{}/spike/reload", runtime.base_url))
+            .bearer_auth(CONTROL_PASSWORD)
+            .send()
+            .unwrap()
+            .error_for_status()
+            .unwrap()
+            .text()
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(reloaded["classification"], "hot_apply");
+    assert!(
+        reloaded["hot_applied"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|change| change["field"] == "snapshot.ip_rewrite")
+    );
+    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+    let address = listener.local_addr().unwrap();
+    let server = std::thread::spawn(move || {
+        listener.set_nonblocking(true).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let mut stream = loop {
+            if let Ok((stream, _)) = listener.accept() {
+                break stream;
+            }
+            assert!(Instant::now() < deadline);
+            std::thread::sleep(Duration::from_millis(10));
+        };
+        stream
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        let mut request = [0; 4096];
+        assert!(stream.read(&mut request).unwrap() > 0);
+        stream
+            .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok")
+            .unwrap();
+    });
+    let client = reqwest::blocking::Client::builder()
+        .proxy(reqwest::Proxy::all(format!("http://{}", runtime.mixed_address)).unwrap())
+        .timeout(Duration::from_secs(5))
+        .build()
+        .unwrap();
+    assert_eq!(
+        client
+            .get(format!("http://{address}/"))
+            .send()
+            .unwrap()
+            .error_for_status()
+            .unwrap()
+            .text()
+            .unwrap(),
+        "ok"
+    );
+    server.join().unwrap();
+    let response = runtime
+        .client()
+        .get(format!("{}/spike/metrics.json", runtime.base_url))
+        .bearer_auth(CONTROL_PASSWORD)
+        .send()
+        .unwrap()
+        .text()
+        .unwrap();
+    let mut value: serde_json::Value = serde_json::from_str(&response).unwrap();
+    assert_eq!(
+        value["ip_rewrite"],
+        serde_json::json!({
+            "reflect_packets_total": 0, "reject_packets_total": 0,
+            "drop_packets_total": 0, "response_drops_total": 0,
+        })
+    );
+    value.as_object_mut().unwrap().remove("ip_rewrite");
+    let old: spike_core::runtime::ControlMetrics = serde_json::from_value(value).unwrap();
+    assert_eq!(
+        old.ip_rewrite,
+        spike_core::runtime::ControlIpRewriteMetrics::default()
+    );
+}
+
+#[test]
 fn compatible_metrics_serve_text_and_limit_query_auth_to_scraping() {
     const PASSWORD: &str = "mock+secret/=";
     let runtime = RunningSpike::start_with_password(Some(PASSWORD));

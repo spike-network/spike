@@ -1,6 +1,7 @@
 //! Read-only compilation of Surge TUN settings into a capture plan.
 
 pub(crate) mod gateway;
+mod ip_rewrite;
 pub(crate) mod linux_route;
 pub(crate) mod linux_tproxy;
 #[cfg(target_os = "macos")]

@@ -565,6 +565,10 @@ fn traffic_total_shard() -> usize {
 /// transactional runtime snapshot reloads.
 #[derive(Debug, Default)]
 pub(crate) struct RuntimeMetrics {
+    ip_rewrite_reflect: AtomicU64,
+    ip_rewrite_reject: AtomicU64,
+    ip_rewrite_drop: AtomicU64,
+    ip_rewrite_response_drops: AtomicU64,
     upload_bytes_total: ShardedTotal,
     download_bytes_total: ShardedTotal,
     outbound_connect: LatencyHistogram,
@@ -584,6 +588,29 @@ pub(crate) struct RuntimeMetrics {
 }
 
 impl RuntimeMetrics {
+    pub(crate) fn record_ip_rewrite(&self, action: crate::profile::IpRewriteAction) {
+        use crate::profile::IpRewriteAction;
+        let counter = match action {
+            IpRewriteAction::Reflect => &self.ip_rewrite_reflect,
+            IpRewriteAction::Reject => &self.ip_rewrite_reject,
+            IpRewriteAction::Drop => &self.ip_rewrite_drop,
+        };
+        saturating_atomic_add(counter, 1);
+    }
+
+    pub(crate) fn record_ip_rewrite_response_drop(&self) {
+        saturating_atomic_add(&self.ip_rewrite_response_drops, 1);
+    }
+
+    pub(crate) fn ip_rewrite_snapshot(&self) -> crate::runtime::ControlIpRewriteMetrics {
+        crate::runtime::ControlIpRewriteMetrics {
+            reflect_packets_total: self.ip_rewrite_reflect.load(Ordering::Relaxed),
+            reject_packets_total: self.ip_rewrite_reject.load(Ordering::Relaxed),
+            drop_packets_total: self.ip_rewrite_drop.load(Ordering::Relaxed),
+            response_drops_total: self.ip_rewrite_response_drops.load(Ordering::Relaxed),
+        }
+    }
+
     pub(crate) fn new() -> Arc<Self> {
         Arc::new(Self::default())
     }
@@ -2221,6 +2248,54 @@ pub fn format_duration(d: Duration) -> String {
 #[cfg(test)]
 mod auth_tests {
     use super::*;
+
+    #[tokio::test]
+    async fn ip_rewrite_counts_are_process_local_not_traffic_history() {
+        use crate::profile::IpRewriteAction;
+        struct Fixture(PathBuf);
+        impl Drop for Fixture {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+        let fixture = Fixture(std::env::temp_dir().join(format!(
+            "spike-ip-rewrite-metrics-{:032x}",
+            rand::random::<u128>()
+        )));
+        std::fs::create_dir(&fixture.0).unwrap();
+        let path = fixture.0.join("traffic.json");
+        let metrics = RuntimeMetrics::new_persistent(path.clone()).await;
+        metrics.record_ip_rewrite(IpRewriteAction::Reflect);
+        metrics.record_ip_rewrite(IpRewriteAction::Reject);
+        metrics.record_ip_rewrite(IpRewriteAction::Drop);
+        metrics.record_ip_rewrite_response_drop();
+        let snapshot = metrics.ip_rewrite_snapshot();
+        assert_eq!(
+            snapshot,
+            crate::runtime::ControlIpRewriteMetrics {
+                reflect_packets_total: 1,
+                reject_packets_total: 1,
+                drop_packets_total: 1,
+                response_drops_total: 1,
+            }
+        );
+        assert_eq!(Arc::clone(&metrics).ip_rewrite_snapshot(), snapshot);
+        assert_eq!(metrics.traffic_snapshot().upload_bytes_total, 0);
+        assert_eq!(metrics.traffic_snapshot().download_bytes_total, 0);
+        let restarted = RuntimeMetrics::new_persistent(path).await;
+        assert_eq!(
+            restarted.ip_rewrite_snapshot(),
+            crate::runtime::ControlIpRewriteMetrics::default()
+        );
+    }
+
+    #[test]
+    fn ip_rewrite_counters_saturate() {
+        let metrics = RuntimeMetrics::default();
+        metrics.ip_rewrite_drop.store(u64::MAX, Ordering::Relaxed);
+        metrics.record_ip_rewrite(crate::profile::IpRewriteAction::Drop);
+        assert_eq!(metrics.ip_rewrite_snapshot().drop_packets_total, u64::MAX);
+    }
 
     #[test]
     fn bearer_auth() {

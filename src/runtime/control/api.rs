@@ -1696,7 +1696,36 @@ fn prometheus_metrics(metrics: &crate::runtime::ControlMetrics) -> String {
     );
     append_session_pool_metrics(&mut output, &metrics.session_pools);
     append_policy_traffic_metrics(&mut output, &metrics.policy_traffic_totals);
+    append_ip_rewrite_metrics(&mut output, &metrics.ip_rewrite);
     output
+}
+
+fn append_ip_rewrite_metrics(
+    output: &mut String,
+    metrics: &crate::runtime::ControlIpRewriteMetrics,
+) {
+    use std::fmt::Write as _;
+    output.push_str(
+        "# HELP spike_ip_rewrite_packets_total Matched TUN ingress packets since engine start.\n\
+         # TYPE spike_ip_rewrite_packets_total counter\n\
+         # HELP spike_ip_rewrite_response_drops_total IP rewrite replies dropped because the egress queue is full.\n\
+         # TYPE spike_ip_rewrite_response_drops_total counter\n",
+    );
+    for (action, count) in [
+        ("reflect", metrics.reflect_packets_total),
+        ("reject", metrics.reject_packets_total),
+        ("drop", metrics.drop_packets_total),
+    ] {
+        let _ = writeln!(
+            output,
+            "spike_ip_rewrite_packets_total{{action=\"{action}\"}} {count}"
+        );
+    }
+    let _ = writeln!(
+        output,
+        "spike_ip_rewrite_response_drops_total {}",
+        metrics.response_drops_total
+    );
 }
 
 fn append_policy_traffic_metrics(
@@ -3430,6 +3459,27 @@ mod stream_tests;
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn ip_rewrite_prometheus_exports_all_actions_and_response_drops() {
+        let mut output = String::new();
+        super::append_ip_rewrite_metrics(
+            &mut output,
+            &crate::runtime::ControlIpRewriteMetrics {
+                reflect_packets_total: 1,
+                reject_packets_total: 2,
+                drop_packets_total: 3,
+                response_drops_total: 4,
+            },
+        );
+        for (action, count) in [("reflect", 1), ("reject", 2), ("drop", 3)] {
+            assert!(output.contains(&format!(
+                "spike_ip_rewrite_packets_total{{action=\"{action}\"}} {count}\n"
+            )));
+        }
+        assert!(output.contains("spike_ip_rewrite_response_drops_total 4\n"));
+        assert!(output.contains("# TYPE spike_ip_rewrite_packets_total counter\n"));
+    }
+
     #[test]
     fn policy_traffic_prometheus_escapes_labels_and_preserves_counter_values() {
         let mut output = String::new();

@@ -145,11 +145,15 @@ pub fn run(scenario: Scenario, idle_flows: usize, duration: Duration) -> Report 
         .enable_all()
         .build()
         .expect("build TUN driver benchmark runtime");
+    let ip_rewrite = Arc::new(IpRewriteRules::default());
     let driver = runtime.spawn(run_tun_driver(
         device,
         shared,
         semaphore,
-        || true,
+        move || TunIngressPolicy {
+            udp_priority: true,
+            ip_rewrite: Arc::clone(&ip_rewrite),
+        },
         DriverChannels {
             accepted: accepted_tx,
             udp_incoming: udp_tx,
@@ -157,7 +161,10 @@ pub fn run(scenario: Scenario, idle_flows: usize, duration: Duration) -> Report 
             icmp_incoming: icmp_tx,
             commands: command_rx,
         },
-        mtu,
+        TunDriverConfig {
+            mtu,
+            metrics: RuntimeMetrics::new(),
+        },
     ));
     let control = Arc::new(Control::default());
     let client = {

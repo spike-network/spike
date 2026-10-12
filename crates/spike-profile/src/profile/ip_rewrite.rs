@@ -11,6 +11,16 @@ pub enum IpRewriteAction {
     Drop,
 }
 
+impl IpRewriteAction {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Reflect => "reflect",
+            Self::Reject => "reject",
+            Self::Drop => "drop",
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct IpRewriteRule {
     pub destination: IpNet,
@@ -42,6 +52,14 @@ pub fn parse_ip_rewrite_definition(body: &str) -> Result<IpRewriteRule, String> 
 pub struct IpRewriteRules(Vec<IpRewriteRule>);
 
 impl IpRewriteRules {
+    pub fn iter(&self) -> impl Iterator<Item = &IpRewriteRule> {
+        self.0.iter()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
     pub fn from_profile(profile: &Profile) -> Result<Self, String> {
         let rules = profile
             .sections_named("IP Rewrite")
