@@ -1297,6 +1297,22 @@ async fn record_captured_response_body(
     }
 }
 
+/// Whether the HTTP engine can serve a sniffed transparent request: the
+/// prefix holds a complete request head that parses and is not a tunnel.
+pub(crate) fn accepts_request_head(prefix: &[u8]) -> bool {
+    let Some(end) = prefix.windows(4).position(|window| window == b"\r\n\r\n") else {
+        return false;
+    };
+    let Ok(head) = std::str::from_utf8(&prefix[..end]) else {
+        return false;
+    };
+    let mut lines = head.split("\r\n");
+    parse_request_line(lines.next().unwrap_or("")).is_ok_and(|(method, _, _)| {
+        !method.eq_ignore_ascii_case("CONNECT")
+            && parse_request_headers(&lines.collect::<Vec<_>>()).is_ok()
+    })
+}
+
 fn parse_request_line(line: &str) -> Result<(String, String, String)> {
     let mut parts = line.split_whitespace();
     let method = parts.next().context("missing HTTP method")?;

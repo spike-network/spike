@@ -2451,12 +2451,15 @@ where
                         Some(&hint),
                     );
                 }
-                // Sniffed web-port HTTP goes through the HTTP engine.
+                // Sniffed web-port HTTP goes through the HTTP engine; anything
+                // it would reject, such as custom protocols on port 80, keeps
+                // the raw relay.
                 if sniff
                     && matches!(action, crate::runtime::http_inspect::InspectAction::None)
                     && let crate::runtime::http_inspect::InspectHint::Http {
                         host: http_host, ..
                     } = &hint
+                    && inbound::accepts_request_head(hint.prefix())
                 {
                     action = crate::runtime::http_inspect::InspectAction::InspectHttp {
                         host: http_host.clone().unwrap_or_else(|| host.clone()),

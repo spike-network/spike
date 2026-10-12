@@ -4,7 +4,7 @@ pub(crate) mod mtproto;
 pub(crate) mod port_forwarding;
 mod socks5;
 
-pub(crate) use http::{relay, run_inspect_session};
+pub(crate) use http::{accepts_request_head, relay, run_inspect_session};
 pub use mixed::handle_connection;
 
 use crate::runtime::ProxyAuth;

@@ -1270,6 +1270,22 @@ fn incomplete_upgrade_requests_are_ordinary_requests() {
 }
 
 #[test]
+fn sniffed_request_heads_reach_the_engine_only_when_they_parse() {
+    assert!(accepts_request_head(
+        b"POST /upload HTTP/1.1\r\nHost: web.example.test\r\nContent-Length: 4\r\n\r\nbody"
+    ));
+    for rejected in [
+        &b"POST /upload HTTP/1.1\r\nHost: web.example.test\r\n"[..],
+        b"CONNECT web.example.test:80 HTTP/1.1\r\nHost: web.example.test:80\r\n\r\n",
+        b"POST /upload HTTP/1.1\r\nHost: web.example.test\r\nExpect: custom\r\n\r\n",
+        b"POST /upload HTTP/1.1\r\nHost: web.example.test\r\nX-Bad\r\n\r\n",
+        b"POST /upload HTTP/1.1\r\nHost: \xff\r\n\r\n",
+    ] {
+        assert!(!accepts_request_head(rejected), "{rejected:?}");
+    }
+}
+
+#[test]
 fn upgrade_request_head_keeps_only_required_hop_headers() {
     let headers = parse_request_headers(&[
         "Host: origin.example.test",
