@@ -90,6 +90,8 @@ where
     info!(%peer, %local, "SOCKS5 UDP ASSOCIATE ready");
 
     let sock = Arc::new(sock);
+    let metrics = engine.runtime_metrics();
+    let ingress = metrics.meter_udp_socket(&sock);
     let mut control = control_tcp;
     let mut ctrl_buf = [0u8; 1];
     let mut buf = vec![0u8; 65535];
@@ -157,7 +159,7 @@ where
                     break;
                 }
             }
-            r = sock.recv_from(&mut buf) => {
+            r = ingress.recv_from(&mut buf) => {
                 let (n, from) = match r {
                     Ok(v) => v,
                     Err(e) => {
@@ -468,6 +470,7 @@ async fn handle_client_udp(
         UdpReplySink::Socks5 {
             socket: Arc::clone(sock),
             client: from,
+            metrics: engine.runtime_metrics(),
         },
         UdpSessionLog {
             peer: from.to_string(),

@@ -267,8 +267,18 @@ retirement. UDP carried over TCP counts socket bytes below TLS and protocol
 framing, including failed handshakes; it does not add logical datagram bytes.
 This context propagation does not instrument native QUIC or Snell QPM sockets.
 
-Coverage remains **partial**: other native proxy UDP sockets, SOCKS UDP accepted
-sockets, Quinn adapters, DNS/resource/bootstrap work outside the policy engine,
+SOCKS5 UDP associations also count their original inbound socket before source
+binding, framing validation or bounded-queue admission. Malformed, fragmented
+and foreign-source datagrams still contribute consumed physical bytes, without
+being forwarded or creating request records. Ingress metadata is enabled before
+the relay address is advertised, so the first queued packet can be attributed.
+Replies retain the existing nonblocking send/drop behavior and count successful
+address-framed socket writes, not a channel send or a second logical payload.
+The accepted socket and its policy outbound are distinct transports and each
+counts its actual bytes, including when both use the same interface.
+
+Coverage remains **partial**: other native proxy UDP sockets, Quinn adapters,
+DNS/resource/bootstrap work outside the policy engine,
 external daemon traffic and non-macOS interface accounting are not connected.
 These series are not the engine's complete physical network totals.
 

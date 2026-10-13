@@ -43,14 +43,7 @@ impl<'a> MeteredUdpSocket<'a> {
     ) -> io::Result<usize> {
         let bytes = self.socket.send_to(buffer, destination).await?;
         #[cfg(target_os = "macos")]
-        {
-            use std::os::fd::AsFd;
-            let interface = spike_transport::last_outbound_interface(self.socket.as_fd())
-                .ok()
-                .flatten()
-                .map(|interface| interface.name);
-            self.traffic.record_udp(interface, bytes, false);
-        }
+        self.traffic.observe_udp_sent(self.socket, bytes);
         Ok(bytes)
     }
 
@@ -92,6 +85,32 @@ impl<'a> MeteredUdpSocket<'a> {
         {
             self.socket.try_recv_from(buffer)
         }
+    }
+}
+
+#[cfg(target_os = "macos")]
+impl InterfaceTraffic {
+    fn observe_udp_sent(&self, socket: &UdpSocket, bytes: usize) {
+        use std::os::fd::AsFd;
+        let interface = spike_transport::last_outbound_interface(socket.as_fd())
+            .ok()
+            .flatten()
+            .map(|interface| interface.name);
+        self.record_udp(interface, bytes, false);
+    }
+}
+
+impl super::RuntimeMetrics {
+    pub(crate) fn try_send_udp_to(
+        &self,
+        socket: &UdpSocket,
+        buffer: &[u8],
+        destination: SocketAddr,
+    ) -> io::Result<usize> {
+        let bytes = socket.try_send_to(buffer, destination)?;
+        #[cfg(target_os = "macos")]
+        self.interface_traffic.observe_udp_sent(socket, bytes);
+        Ok(bytes)
     }
 }
 
@@ -153,6 +172,58 @@ mod tests {
             PhysicalTrafficSnapshot::default()
         );
         assert!(other.interface_traffic_snapshot().interfaces.is_empty());
+    }
+
+    #[tokio::test]
+    async fn udp_nonblocking_replies_count_only_successful_socket_bytes() {
+        let metrics = RuntimeMetrics::new();
+        for address in [
+            IpAddr::V4(Ipv4Addr::LOCALHOST),
+            IpAddr::V6(Ipv6Addr::LOCALHOST),
+        ] {
+            let socket = UdpSocket::bind(SocketAddr::new(address, 0)).await.unwrap();
+            let peer = UdpSocket::bind(SocketAddr::new(address, 0)).await.unwrap();
+            let destination = peer.local_addr().unwrap();
+            socket.writable().await.unwrap();
+            let before = metrics.interface_traffic_snapshot();
+            assert!(
+                metrics
+                    .try_send_udp_to(&socket, &vec![0; 65536], destination)
+                    .is_err()
+            );
+            assert_eq!(metrics.interface_traffic_snapshot(), before);
+            let mut buffer = [0; 32];
+            for payload in [b"".as_slice(), b"framed"] {
+                assert_eq!(
+                    metrics
+                        .try_send_udp_to(&socket, payload, destination)
+                        .unwrap(),
+                    payload.len()
+                );
+                let (bytes, source) =
+                    tokio::time::timeout(Duration::from_secs(3), peer.recv_from(&mut buffer))
+                        .await
+                        .unwrap()
+                        .unwrap();
+                assert_eq!(&buffer[..bytes], payload);
+                assert_eq!(source, socket.local_addr().unwrap());
+            }
+        }
+        let observed = metrics.interface_traffic_snapshot();
+        assert_eq!(
+            observed.interfaces,
+            vec![(
+                "lo0".into(),
+                PhysicalTrafficSnapshot {
+                    sent_bytes: 12,
+                    received_bytes: 0
+                },
+            )]
+        );
+        assert_eq!(
+            observed.udp_unattributed,
+            PhysicalTrafficSnapshot::default()
+        );
     }
 
     #[tokio::test]

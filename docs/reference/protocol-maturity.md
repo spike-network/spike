@@ -151,6 +151,8 @@ UDP-over-TCP dispatcher 显式传递引擎计量归属，HTTP/2、VMess、AnyTLS
 
 UDP 可由 SOCKS5 `UDP ASSOCIATE`、Linux TUN 或 TPROXY IPv4/IPv6 flow 进入。表中的成熟度只描述 UDP relay，不继承同协议 TCP 的等级。
 
+macOS SOCKS5 UDP association 在地址公布前开启逐包接口元数据，统计协议 / 来源校验前的物理收包及非阻塞回包成功字节。真实 CLI fixture 核对 accepted 与 DIRECT 两个 socket 的精确线量、畸形 / 分片 / 错误来源拒绝、无新增请求记录、重载保留和进程重启归零；发送基础另覆盖 IPv4/IPv6、空包和失败发送。只增加本机计量证据，不新增固定 reference interop、Linux 或耐久执行，也不提高 SOCKS5 成熟度。
+
 | Surge 类型 | UDP 成熟度 | 当前行为与限制 |
 |------------|------------|----------------|
 | `direct` | **Stable** | 直接 UDP session，支持域名和 IP 目标；TUN fake-IP 普通 datagram、DNS payload 和 idle 回收有特权 namespace E2E；独立 release qualification 在 600 秒 warm-up 后持续一小时重复 32 路并发、session churn 和域名目标 round-trip，最终 FD `15→14`、OS task `6→6`、RSS 增长 `7584 KiB` | release qualification 是 opt-in Linux gate，不在普通 CI 中运行；生产部署仍应按自身链路做长期验证 |

@@ -258,6 +258,9 @@ where
                 std::net::IpAddr::V6(std::net::Ipv6Addr::UNSPECIFIED)
             };
             let udp = tokio::net::UdpSocket::bind(SocketAddr::new(bind_ip, 0)).await?;
+            // Metadata must be enabled before a client can queue its first packet.
+            // Dropping this borrowed receiver leaves the socket options enabled.
+            let _ = engine.runtime_metrics().meter_udp_socket(&udp);
             let local = udp.local_addr()?;
             socks_reply_addr(&mut client, 0x00, local).await?;
             info!(%peer, %local, "SOCKS5 UDP ASSOCIATE");

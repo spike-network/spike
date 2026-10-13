@@ -438,6 +438,7 @@ pub(crate) enum UdpReplySink {
     Socks5 {
         socket: Arc<UdpSocket>,
         client: SocketAddr,
+        metrics: Arc<crate::runtime::stats::RuntimeMetrics>,
     },
     Channel(mpsc::Sender<UdpSessionPacket>),
     Transparent(Arc<TproxyUdpReplySocket>),
@@ -446,8 +447,13 @@ pub(crate) enum UdpReplySink {
 impl UdpReplySink {
     pub(super) async fn send(&self, host: &str, port: u16, payload: &[u8]) -> Result<()> {
         match self {
-            Self::Socks5 { socket, client } => send_socks5_reply(
+            Self::Socks5 {
                 socket,
+                client,
+                metrics,
+            } => send_socks5_reply(
+                socket,
+                metrics,
                 *client,
                 &encode_socks5_udp(host, port, payload),
                 &host,
@@ -473,8 +479,13 @@ impl UdpReplySink {
     /// source as text; the others never format it.
     pub(super) async fn send_from(&self, source: SocketAddr, payload: &[u8]) -> Result<()> {
         match self {
-            Self::Socks5 { socket, client } => send_socks5_reply(
+            Self::Socks5 {
                 socket,
+                client,
+                metrics,
+            } => send_socks5_reply(
+                socket,
+                metrics,
                 *client,
                 &encode_socks5_udp_from(source, payload),
                 &source.ip(),
@@ -493,12 +504,13 @@ impl UdpReplySink {
 
 fn send_socks5_reply(
     socket: &UdpSocket,
+    metrics: &crate::runtime::stats::RuntimeMetrics,
     client: SocketAddr,
     packet: &[u8],
     host: &dyn std::fmt::Display,
     port: u16,
 ) -> Result<()> {
-    match socket.try_send_to(packet, client) {
+    match metrics.try_send_udp_to(socket, packet, client) {
         Ok(written) if written == packet.len() => {}
         Ok(written) => bail!(
             "short SOCKS5 UDP reply: wrote {written} of {} bytes",

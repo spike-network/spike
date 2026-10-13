@@ -696,7 +696,7 @@ fn interface_metrics_include_rejected_socks_and_mtproto_handshakes_without_reque
 
 #[test]
 #[cfg(target_os = "macos")]
-fn direct_udp_interface_metrics_count_physical_payloads_survive_reload_and_reset_on_restart() {
+fn socks_udp_interface_metrics_count_both_transports_survive_reload_and_reset_on_restart() {
     use std::net::UdpSocket;
 
     let mut runtime = RunningSpike::start();
@@ -739,23 +739,29 @@ fn direct_udp_interface_metrics_count_physical_payloads_survive_reload_and_reset
     header.extend_from_slice(&destination.port().to_be_bytes());
     let mut sent = 0;
     let mut received = 0;
+    let mut ingress_bytes = 0;
+    let mut egress_bytes = 0;
     let mut buffer = [0; 4096];
     for payload in [b"one".as_slice(), b"second"] {
         let mut request = header.clone();
         request.extend_from_slice(payload);
         sender.send_to(&request, relay).unwrap();
+        ingress_bytes += request.len();
         let (bytes, source) = peer.recv_from(&mut buffer).unwrap();
         assert_eq!(&buffer[..bytes], payload);
         peer.send_to(b"reply", source).unwrap();
         let (bytes, _) = sender.recv_from(&mut buffer).unwrap();
         assert_eq!(&buffer[..10], &header);
         assert_eq!(&buffer[10..bytes], b"reply");
+        egress_bytes += bytes;
         sent += payload.len();
         received += 5;
         let text = get(&runtime);
-        // The TCP control handshake and physical DIRECT UDP payloads count.
-        // SOCKS UDP ingress/egress framing is not instrumented in this stage.
-        for (direction, bytes) in [("in", 13 + received), ("out", 12 + sent)] {
+        // Accepted SOCKS framing and DIRECT payloads are distinct sockets.
+        for (direction, bytes) in [
+            ("in", 13 + received + ingress_bytes),
+            ("out", 12 + sent + egress_bytes),
+        ] {
             assert!(
                 text.contains(&format!(
                     "surge_interface_{direction}_bytes_total{{interface=\"lo0\"}} {bytes}\n"
@@ -774,9 +780,66 @@ fn direct_udp_interface_metrics_count_physical_payloads_survive_reload_and_reset
             .unwrap();
         assert!(get(&runtime).contains(&format!(
             "surge_interface_out_bytes_total{{interface=\"lo0\"}} {}\n",
-            12 + sent
+            12 + sent + egress_bytes
         )));
     }
+    let get_connections = || {
+        let metrics: serde_json::Value = serde_json::from_str(
+            &client
+                .get(format!("{}/spike/metrics.json", runtime.base_url))
+                .bearer_auth(CONTROL_PASSWORD)
+                .send()
+                .unwrap()
+                .error_for_status()
+                .unwrap()
+                .text()
+                .unwrap(),
+        )
+        .unwrap();
+        metrics["connections"]["started_total"].as_u64().unwrap()
+    };
+    let connections_before = get_connections();
+    let mut fragmented = header.clone();
+    fragmented[2] = 1;
+    fragmented.extend_from_slice(b"discarded");
+    for rejected in [b"bad".as_slice(), fragmented.as_slice()] {
+        sender.send_to(rejected, relay).unwrap();
+        ingress_bytes += rejected.len();
+    }
+    let foreign = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+    let mut foreign_packet = header.clone();
+    foreign_packet.extend_from_slice(b"foreign");
+    foreign.send_to(&foreign_packet, relay).unwrap();
+    ingress_bytes += foreign_packet.len();
+    let expected = format!(
+        "surge_interface_in_bytes_total{{interface=\"lo0\"}} {}\n",
+        13 + received + ingress_bytes
+    );
+    let deadline = Instant::now() + Duration::from_secs(3);
+    loop {
+        let text = get(&runtime);
+        if text.contains(&expected) {
+            assert!(text.contains(&format!(
+                "surge_interface_out_bytes_total{{interface=\"lo0\"}} {}\n",
+                12 + sent + egress_bytes
+            )));
+            for (direction, bytes) in [("upload", sent), ("download", received)] {
+                assert!(text.contains(&format!(
+                    "spike_policy_{direction}_bytes_total{{policy=\"DIRECT\"}} {bytes}\n"
+                )));
+            }
+            break;
+        }
+        assert!(Instant::now() < deadline, "{text}");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert_eq!(get_connections(), connections_before);
+    peer.set_read_timeout(Some(Duration::from_millis(50)))
+        .unwrap();
+    assert!(matches!(
+        peer.recv_from(&mut buffer).unwrap_err().kind(),
+        std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+    ));
     drop(control);
     runtime.restart();
     let text = get(&runtime);
