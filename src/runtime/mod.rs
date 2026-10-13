@@ -39,6 +39,7 @@ pub mod named_tunnel_proxy_editor;
 pub mod named_tunnel_proxy_sources;
 mod network;
 mod network_change;
+mod ssid_setting;
 pub use editor_network::EditorNetworkRevision;
 mod outbound;
 mod panel;
@@ -163,9 +164,9 @@ pub use control::client::{
     ControlHttpProbe, ControlHttpProbeRequest, ControlIpRewriteMetrics, ControlLatencyBucket,
     ControlLatencyHistogram, ControlLatencyMetrics, ControlListener, ControlLogEntry, ControlLogs,
     ControlMatchedRule, ControlMetrics, ControlMitmState, ControlNetworkChange,
-    ControlNetworkSummary, ControlOutbound, ControlOutboundRequest, ControlPerformance,
-    ControlPolicies, ControlPolicy, ControlProcess, ControlProcessMetadata, ControlProcesses,
-    ControlProvider, ControlProviderAvailability, ControlProviderFreshness,
+    ControlNetworkSetting, ControlNetworkSummary, ControlOutbound, ControlOutboundRequest,
+    ControlPerformance, ControlPolicies, ControlPolicy, ControlProcess, ControlProcessMetadata,
+    ControlProcesses, ControlProvider, ControlProviderAvailability, ControlProviderFreshness,
     ControlProviderReference, ControlProviderRefresh, ControlProviderRefreshItem,
     ControlProviderRefreshItemStatus, ControlProviderRefreshRequest, ControlProviderRefreshResult,
     ControlProviderRefreshTask, ControlProviderRefreshTaskStatus, ControlProviders,

@@ -855,6 +855,7 @@ mod tests {
                     bundled_geodata: Some(bundled),
                     installed_modules_dir: None,
                     module_source_overrides: None,
+                    network: None,
                     runtime_metrics: metrics,
                 },
             )

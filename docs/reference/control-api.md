@@ -102,6 +102,31 @@ the expected active path while holding the reload lock, before selecting a
 source or downloading. A stale binding fails instead of updating the newly
 selected configuration. The Mac request model requires this path field.
 
+## Network-bound DNS snapshots
+
+When a `[SSID Setting]` declaration matches the network used to construct the
+active snapshot, `/status` includes the optional `network_setting` object.
+It reports the zero-based declaration `index`, `expression`,
+`dns_servers_overridden`, and `encrypted_dns_servers_overridden`. DNS endpoint
+URLs and credentials are not included. No match omits the object; older servers
+also omit it. A status read does not discover a network or apply any setting.
+
+DNS overrides currently apply at startup and explicit profile reload, with the
+normal immutable snapshot activation and failure retention. Declarations use
+first-match order; omitted fields inherit global DNS and an explicit encrypted
+DNS `off` clears that field. It does not disable a TCP DNS transport explicitly
+declared in the inherited global `dns-server`. Invalid selected encrypted
+endpoints fail candidate construction, rather than silently using global DNS.
+Changes are reported as `snapshot.network_settings` in reload previews/results;
+fingerprints do not expose configured endpoint URLs.
+
+`suspend_requested` and `tfo_behaviour` are requested configuration, not evidence
+of host suspension or an applied TFO override. Automatic network-change
+application, Mac live identity input, host suspend/resume, per-network TFO,
+metered-network mode, and iOS cellular fallback remain unimplemented. Network
+identity uses the existing Core capture, including launch-time `SPIKE_SSID` and
+`SPIKE_BSSID` inputs; missing Wi-Fi identity is not guessed.
+
 ## Process-local policy traffic
 
 `features.policy_traffic_metrics = 1` advertises the process-local policy counters.

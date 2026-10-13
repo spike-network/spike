@@ -179,6 +179,19 @@ pub struct ControlNetworkChange {
     pub last_source: Option<String>,
 }
 
+/// Settings selected at construction of the active runtime snapshot.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ControlNetworkSetting {
+    pub index: usize,
+    pub expression: String,
+    pub dns_servers_overridden: bool,
+    pub encrypted_dns_servers_overridden: bool,
+    /// Requested configuration only; this does not indicate host suspension.
+    pub suspend_requested: Option<bool>,
+    /// Requested configuration only; per-network TFO is not applied yet.
+    pub tfo_behaviour: Option<String>,
+}
+
 /// Process-wide rule evaluation mode exposed by `/outbound`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ControlOutbound {
@@ -241,6 +254,8 @@ pub struct ControlStatusPayload<G> {
     pub provider_refresh: Option<ControlProviderRefresh>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub network_change: Option<ControlNetworkChange>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub network_setting: Option<ControlNetworkSetting>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub outbound: Option<ControlOutbound>,
     /// Feature snapshot captured alongside the status response.

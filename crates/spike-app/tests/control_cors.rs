@@ -175,6 +175,207 @@ fn allow_origin(response: &reqwest::blocking::Response) -> Option<&HeaderValue> 
 }
 
 #[test]
+fn per_network_dns_is_applied_at_startup_reload_and_retained_after_failed_reload() {
+    use std::net::UdpSocket;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+    struct Peer {
+        stop: Arc<AtomicBool>,
+        worker: Option<std::thread::JoinHandle<()>>,
+    }
+    impl Peer {
+        fn spawn(run: impl FnOnce(Arc<AtomicBool>) + Send + 'static) -> Self {
+            let stop = Arc::new(AtomicBool::new(false));
+            let token = Arc::clone(&stop);
+            Self {
+                stop,
+                worker: Some(std::thread::spawn(move || run(token))),
+            }
+        }
+    }
+    impl Drop for Peer {
+        fn drop(&mut self) {
+            self.stop.store(true, Ordering::Relaxed);
+            let _ = self.worker.take().unwrap().join();
+        }
+    }
+    fn answer(query: &[u8], last_octet: u8) -> Vec<u8> {
+        let mut response = query.to_vec();
+        response[2..4].copy_from_slice(&0x8180_u16.to_be_bytes());
+        response[6..8].copy_from_slice(&1_u16.to_be_bytes());
+        response.extend_from_slice(&[
+            0xc0, 0x0c, 0, 1, 0, 1, 0, 0, 0, 60, 0, 4, 203, 0, 113, last_octet,
+        ]);
+        response
+    }
+    fn read_json(response: reqwest::blocking::Response) -> serde_json::Value {
+        serde_json::from_str(&response.error_for_status().unwrap().text().unwrap()).unwrap()
+    }
+    let udp = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+    udp.set_read_timeout(Some(Duration::from_millis(100)))
+        .unwrap();
+    let udp_address = udp.local_addr().unwrap();
+    let udp_requests = Arc::new(AtomicUsize::new(0));
+    let count = Arc::clone(&udp_requests);
+    let _udp_peer = Peer::spawn(move |stop| {
+        while !stop.load(Ordering::Relaxed) {
+            let mut bytes = [0; 512];
+            match udp.recv_from(&mut bytes) {
+                Ok((length, peer)) => {
+                    count.fetch_add(1, Ordering::Relaxed);
+                    udp.send_to(&answer(&bytes[..length], 22), peer).unwrap();
+                }
+                Err(error)
+                    if matches!(
+                        error.kind(),
+                        std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+                    ) => {}
+                Err(error) => panic!("DNS fixture receive: {error}"),
+            }
+        }
+    });
+    let tcp = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+    tcp.set_nonblocking(true).unwrap();
+    let tcp_address = tcp.local_addr().unwrap();
+    let tcp_requests = Arc::new(AtomicUsize::new(0));
+    let count = Arc::clone(&tcp_requests);
+    let _tcp_peer = Peer::spawn(move |stop| {
+        while !stop.load(Ordering::Relaxed) {
+            match tcp.accept() {
+                Ok((mut stream, _)) => {
+                    stream.set_nonblocking(false).unwrap();
+                    stream
+                        .set_read_timeout(Some(Duration::from_millis(100)))
+                        .unwrap();
+                    let mut length = [0; 2];
+                    stream.read_exact(&mut length).unwrap();
+                    let mut query = vec![0; usize::from(u16::from_be_bytes(length))];
+                    stream.read_exact(&mut query).unwrap();
+                    let response = answer(&query, 21);
+                    count.fetch_add(1, Ordering::Relaxed);
+                    stream
+                        .write_all(&(response.len() as u16).to_be_bytes())
+                        .unwrap();
+                    stream.write_all(&response).unwrap();
+                }
+                Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                    std::thread::sleep(Duration::from_millis(10))
+                }
+                Err(error) => panic!("DNS fixture accept: {error}"),
+            }
+        }
+    });
+    let mut runtime = RunningSpike::start();
+    let profile = runtime.root.join("profile.conf");
+    let original = std::fs::read_to_string(&profile).unwrap();
+    let base = original.replace("[General]\n", &format!("[General]\nread-etc-hosts=false\nipv6=false\ndns-server={udp_address}\nencrypted-dns-server=tcp://127.0.0.1:9\n"));
+    let selected = format!(
+        "{base}\n[SSID Setting]\n\"SSID:Mock Network\" encrypted-dns-server=tcp://{tcp_address},suspend=true,tfo-behaviour=force-disabled\n"
+    );
+    std::fs::write(&profile, &selected).unwrap();
+    runtime
+        .command
+        .env("SPIKE_SSID", "Mock Network")
+        .env("SPIKE_NETWORK_TYPE", "WIFI");
+    runtime.restart();
+    let client = runtime.client();
+    let status = || {
+        read_json(
+            client
+                .get(format!("{}/spike/status", runtime.base_url))
+                .bearer_auth(CONTROL_PASSWORD)
+                .send()
+                .unwrap(),
+        )
+    };
+    let query = |name: &str, expected: &str| {
+        let value = read_json(
+            client
+                .post(format!("{}/spike/dns/query", runtime.base_url))
+                .bearer_auth(CONTROL_PASSWORD)
+                .header("content-type", "application/json")
+                .body(serde_json::to_vec(&serde_json::json!({"name": name, "qtype": "A"})).unwrap())
+                .send()
+                .unwrap(),
+        );
+        assert_eq!(value["addresses"], serde_json::json!([expected]), "{value}");
+    };
+    let reload = || {
+        client
+            .post(format!("{}/spike/reload", runtime.base_url))
+            .bearer_auth(CONTROL_PASSWORD)
+            .send()
+            .unwrap()
+    };
+    let first = status();
+    assert_eq!(first["network_setting"]["index"], 0);
+    assert_eq!(first["network_setting"]["expression"], "SSID:Mock Network");
+    assert_eq!(
+        first["network_setting"]["encrypted_dns_servers_overridden"],
+        true
+    );
+    assert_eq!(first["network_setting"]["suspend_requested"], true);
+    query("network.example.test", "203.0.113.21");
+    query("network.example.test", "203.0.113.21");
+    assert_eq!(tcp_requests.load(Ordering::Relaxed), 1);
+    assert_eq!(udp_requests.load(Ordering::Relaxed), 0);
+    let off = selected.replace(
+        &format!("tcp://{tcp_address},suspend=true,tfo-behaviour=force-disabled"),
+        "off",
+    );
+    std::fs::write(&profile, &off).unwrap();
+    let changed = read_json(reload());
+    assert!(
+        changed["hot_applied"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|field| field["field"] == "snapshot.network_settings")
+    );
+    query("network.example.test", "203.0.113.22");
+    let before_failure = status();
+    std::fs::write(
+        &profile,
+        off.replace(
+            "encrypted-dns-server=off",
+            "encrypted-dns-server=tls://dns.example.test/private?key=mock-secret",
+        ),
+    )
+    .unwrap();
+    assert!(!reload().status().is_success());
+    assert_eq!(status()["revision"], before_failure["revision"]);
+    query("retained.example.test", "203.0.113.22");
+    assert_eq!(
+        status()["network_setting"],
+        before_failure["network_setting"]
+    );
+    std::fs::write(
+        &profile,
+        base.replace(
+            "encrypted-dns-server=tcp://127.0.0.1:9",
+            "encrypted-dns-server=off",
+        ),
+    )
+    .unwrap();
+    reload().error_for_status().unwrap();
+    assert!(status().get("network_setting").is_none());
+    query("network.example.test", "203.0.113.22");
+    runtime.restart();
+    let restarted = read_json(
+        client
+            .post(format!("{}/spike/dns/query", runtime.base_url))
+            .bearer_auth(CONTROL_PASSWORD)
+            .header("content-type", "application/json")
+            .body(r#"{"name":"network.example.test","qtype":"A"}"#)
+            .send()
+            .unwrap(),
+    );
+    assert_eq!(restarted["addresses"], serde_json::json!(["203.0.113.22"]));
+    assert_eq!(udp_requests.load(Ordering::Relaxed), 4);
+}
+
+#[test]
 #[cfg(feature = "scripting")]
 fn panels_api_checks_intervals_preserves_cache_and_requires_authentication() {
     let mut runtime = RunningSpike::start();

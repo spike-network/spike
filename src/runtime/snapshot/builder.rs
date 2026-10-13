@@ -71,6 +71,7 @@ pub(crate) async fn load_snapshot(
             bundled_geodata: Some(bundled_geodata),
             installed_modules_dir: None,
             module_source_overrides: None,
+            network: None,
             runtime_metrics,
         },
     )
@@ -112,6 +113,7 @@ pub(in crate::runtime) struct SnapshotLoadOptions<'a> {
     pub(in crate::runtime) module_source_overrides:
         Option<&'a crate::profile::ModuleSourceOverrides>,
     pub(in crate::runtime) runtime_metrics: &'a Arc<crate::runtime::stats::RuntimeMetrics>,
+    pub(in crate::runtime) network: Option<&'a crate::profile::SubnetNetwork>,
 }
 
 impl<'a> SnapshotLoadOptions<'a> {
@@ -147,6 +149,7 @@ impl<'a> SnapshotLoadOptions<'a> {
             bundled_geodata: None,
             installed_modules_dir: None,
             module_source_overrides: None,
+            network: None,
             runtime_metrics: metrics,
         }
     }
@@ -443,6 +446,10 @@ async fn load_snapshot_inner(
     .context("build effective device mappings")?;
 
     let mut general = GeneralSettings::from_profile(&profile);
+    let network_setting = crate::runtime::ssid_setting::ResolvedNetworkSetting::from_profile(
+        &profile,
+        options.network,
+    )?;
     general.skip_proxy_enabled = !options.disable_skip_proxy;
     // Keep this gate ahead of gateway activation and the DNS hijack spawn below:
     // an unsafe or invalid public listener must leave network/capture state untouched.
@@ -687,7 +694,13 @@ async fn load_snapshot_inner(
     .with_remote_includes(&loaded.remote_resources, cache_root);
     engine.attach_runtime_router(&router, &geoip);
 
-    let dns_cfg = DnsConfig::from_general(&profile, &general);
+    let dns_cfg = DnsConfig::from_general_with_network(
+        &profile,
+        &general,
+        network_setting
+            .as_ref()
+            .map(|setting| &setting.setting.overrides),
+    )?;
     let mut dns_cfg = if sealed_sources {
         dns_cfg.with_loaded_host_set_mappings(
             &profile,
@@ -884,6 +897,7 @@ async fn load_snapshot_inner(
             ruleset_texts,
         ),
         general: Arc::new(general),
+        network_setting,
         router,
         engine,
         dns,

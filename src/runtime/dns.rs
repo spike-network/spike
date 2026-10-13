@@ -21,6 +21,8 @@ mod connector_context;
 mod editor_tasks;
 mod endpoint_cache;
 mod hijack;
+#[cfg(test)]
+mod network_settings_tests;
 mod resolver;
 mod system_snapshot;
 mod transports;

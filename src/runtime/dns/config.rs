@@ -155,6 +155,34 @@ impl DnsConfig {
         }
     }
 
+    pub(crate) fn from_general_with_network(
+        profile: &Profile,
+        general: &GeneralSettings,
+        overrides: Option<&crate::profile::SsidSettingOverrides>,
+    ) -> Result<Self> {
+        let Some(overrides) = overrides else {
+            return Ok(Self::from_general(profile, general));
+        };
+        let mut effective = general.clone();
+        if let Some(servers) = &overrides.dns_servers {
+            effective.dns_server = Some(servers.join(","));
+        }
+        if overrides.encrypted_dns_servers.is_some() {
+            effective.encrypted_dns_server = None;
+        }
+        let mut config = Self::from_general(profile, &effective);
+        if let Some(servers) = &overrides.encrypted_dns_servers {
+            let upstreams = parse_encrypted_endpoints(servers.iter().map(String::as_str));
+            anyhow::ensure!(
+                upstreams.len() == servers.len(),
+                "Invalid per-network encrypted DNS endpoint"
+            );
+            config.encrypted.extend(upstreams);
+            config.encrypted_configured |= !servers.is_empty();
+        }
+        Ok(config)
+    }
+
     pub(crate) fn with_host_set_mappings(
         mut self,
         profile: &Profile,
@@ -432,11 +460,17 @@ pub(super) fn redact_dns_endpoint(endpoint: &str) -> String {
 /// - `quic://dns.example:853`
 /// - bare `https://…` comma-separated
 pub fn parse_encrypted_list(raw: Option<&str>) -> Vec<EncryptedUpstream> {
-    let mut out = Vec::new();
     let Some(raw) = raw else {
-        return out;
+        return Vec::new();
     };
-    for part in raw.split(',') {
+    parse_encrypted_endpoints(raw.split(','))
+}
+
+fn parse_encrypted_endpoints<'a>(
+    endpoints: impl IntoIterator<Item = &'a str>,
+) -> Vec<EncryptedUpstream> {
+    let mut out = Vec::new();
+    for part in endpoints {
         let t = part.trim();
         if t.is_empty() {
             continue;

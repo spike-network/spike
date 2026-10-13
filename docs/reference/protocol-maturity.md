@@ -187,6 +187,8 @@ SOCKS5、Shadowsocks 与 External 必须显式配置 `udp-relay=true`，h2-conne
 
 ## DNS 传输
 
+`[SSID Setting]` 的首条匹配 DNS 覆盖在启动/重载构造不可变快照时应用，复用既有 DNS transport、证书/接口保护、IPv6 和缓存边界。未声明字段继承，`encrypted-dns-server=off` 清空该字段，选中但无法解析的专用端点拒绝候选。真实隔离 CLI 使用 loopback TCP/UDP 验证启动、缓存命中、覆盖切换、失败保留、移除声明及重启；这不是自动网络切换、Mac suspend/TFO、固定 reference 或新的 Linux/soak 验收，不提升传输成熟度。
+
 Spike 管理的上游在 `ipv6=true` 时并发查询 A/AAAA；一族返回非空地址后最多再等待 500 ms 合并另一族，后者超时或失败时保留已有结果。两族均为空或失败仍按失败处理。该边界覆盖 plain UDP/TCP、DoH/DoH3/DoT/DoQ、interface-bound 查询和 failed-server。正响应共享 4096 项有界 LRU cache，并继续遵循最小 TTL、optimistic refresh、single-flight 与显式 flush。
 
 | 传输 | 成熟度 | 当前行为与限制 |

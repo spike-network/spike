@@ -64,6 +64,20 @@ pub(super) fn reload_facts<'a>(
         raw: Some(reload_category_fingerprint(&snapshot.profile, &["Panel"])),
         summary: "information panels".into(),
     });
+    categories.push(ReloadCategoryFacts {
+        field: "snapshot.network_settings",
+        semantic: snapshot
+            .network_setting
+            .as_ref()
+            .map(crate::runtime::ssid_setting::ResolvedNetworkSetting::fingerprint)
+            .transpose()?
+            .unwrap_or_else(|| blake3::hash(b"no matching network setting")),
+        raw: Some(reload_category_fingerprint(
+            &snapshot.profile,
+            &["SSID Setting"],
+        )),
+        summary: "per-network settings".into(),
+    });
     let _ = snapshot.reload_facts.set(ReloadFacts { categories });
     Ok(snapshot
         .reload_facts

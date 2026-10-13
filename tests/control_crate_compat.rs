@@ -29,6 +29,7 @@ fn legacy_status(gateway: Option<GatewayPlan>) -> ControlStatus {
         gateway,
         provider_refresh: None,
         network_change: None,
+        network_setting: None,
         outbound: None,
         features: Vec::new(),
     }
@@ -77,6 +78,7 @@ fn omitted_gateway_decodes_without_requiring_a_default_gateway_plan() {
         "listeners",
         "provider_refresh",
         "network_change",
+        "network_setting",
         "outbound",
         "features",
     ] {

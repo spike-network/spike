@@ -451,6 +451,10 @@ impl ControlPlane {
             gateway: snap.gateway.as_ref().map(|gateway| gateway.plan().clone()),
             provider_refresh: Some(self.provider_refresh_status()),
             network_change: Some(self.network_change_status()),
+            network_setting: snap
+                .network_setting
+                .as_ref()
+                .map(|setting| setting.status()),
             outbound: Some(self.outbound()),
             features: self.feature_states(),
         }
@@ -2133,6 +2137,7 @@ impl ControlPlane {
                 bundled_geodata: Some(&self.bundled_geodata),
                 installed_modules_dir: None,
                 module_source_overrides: None,
+                network: None,
                 runtime_metrics: &runtime_metrics,
             },
         )
@@ -3127,6 +3132,7 @@ impl ControlPlane {
                 bundled_geodata: Some(&self.bundled_geodata),
                 installed_modules_dir: None,
                 module_source_overrides: None,
+                network: None,
                 runtime_metrics: &runtime_metrics,
             },
         )
@@ -3502,6 +3508,7 @@ impl ControlPlane {
                 bundled_geodata: Some(&self.bundled_geodata),
                 installed_modules_dir,
                 module_source_overrides,
+                network: None,
                 runtime_metrics: &runtime_metrics,
             },
         )

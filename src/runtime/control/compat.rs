@@ -1079,8 +1079,8 @@ fn section_classification(name: &str, kind: SectionKind) -> Classification {
             "static content and on-demand generic script results are available through the native Control API and embedded commands; refresh intervals are checked on request, with cached content retained on failure; the macOS host supplies a Panels submenu, while headless clients render their own presentation",
         ),
         "ssid setting" => classified(
-            CapabilityStatus::ParseOnly,
-            "per-network declarations are validated and support ordered matching in the Profile library, but runtime DNS/TFO/suspend overrides are not applied",
+            CapabilityStatus::Partial,
+            "ordered per-network DNS overrides apply at snapshot startup and reload; status reports the matched declaration; automatic network changes, per-network TFO and host suspend/resume are not applied yet",
         ),
         "replica" => classified(
             CapabilityStatus::ParseOnly,
