@@ -50,7 +50,7 @@ use std::sync::Arc;
 #[cfg(test)]
 use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::net::{TcpStream, lookup_host};
+use tokio::net::lookup_host;
 
 pub(crate) use ecn_udp::EcnUdpSocket;
 
@@ -328,7 +328,7 @@ impl ResolvedAddresses {
 }
 
 /// Connect to `host:port`, optionally filtering out IPv6 results.
-pub(crate) type PhysicalTcpStream = spike_transport::MeteredStream<TcpStream>;
+pub(crate) type PhysicalTcpStream = spike_transport::MeteredStream<spike_transport::TcpConnection>;
 
 pub async fn tcp_connect(host: &str, port: u16, opts: DialOptions) -> Result<PhysicalTcpStream> {
     tcp_connect_with_addresses(host, port, opts, ResolvedAddresses::Unresolved).await
@@ -400,7 +400,7 @@ async fn tcp_connect_inner(
         }
     };
     let stream = connect_candidates(host, port, candidates, opts).await?;
-    Ok(spike_transport::TcpTrafficContext::capture().meter(stream))
+    Ok(spike_transport::TcpTrafficContext::capture().meter_connection(stream))
 }
 
 pub(crate) async fn resolve_addresses(

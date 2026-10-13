@@ -57,11 +57,35 @@ impl TcpTrafficContext {
         }
     }
 
+    pub fn meter_connection(
+        &self,
+        stream: crate::TcpConnection,
+    ) -> MeteredStream<crate::TcpConnection> {
+        MeteredStream {
+            inner: stream,
+            observer: self
+                .0
+                .clone()
+                .map(|observer| StreamObserver::Dynamic(Arc::new(ConnectionObserver(observer)))),
+        }
+    }
+
     pub(crate) fn enter(&self) -> TcpTrafficGuard {
         TcpTrafficGuard {
             previous: TCP_OBSERVER.with(|slot| slot.replace(self.0.clone())),
             _thread: PhantomData,
         }
+    }
+}
+
+struct ConnectionObserver(Arc<dyn StreamTrafficObserver<TcpStream>>);
+
+impl StreamTrafficObserver<crate::TcpConnection> for ConnectionObserver {
+    fn received(&self, stream: &crate::TcpConnection, bytes: usize) {
+        self.0.received(stream.get_ref(), bytes);
+    }
+    fn sent(&self, stream: &crate::TcpConnection, bytes: usize) {
+        self.0.sent(stream.get_ref(), bytes);
     }
 }
 
@@ -271,6 +295,56 @@ mod tests {
         })
         .await
         .unwrap();
+    }
+
+    #[tokio::test]
+    async fn tcp_connection_keeps_the_captured_observer_during_fast_open_io() {
+        let observer = Arc::new(Observer::default());
+        let context = TcpTrafficContext::new(observer.clone());
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut request = Vec::new();
+            socket.read_to_end(&mut request).await.unwrap();
+            assert_eq!(request, b"request");
+            socket.write_all(b"reply").await.unwrap();
+        });
+        let mut stream = context
+            .scope(async {
+                let options = crate::DialOptions::default();
+                #[cfg(target_os = "macos")]
+                let options = options.with_tcp_settings(true, None);
+                let socket = crate::connect_candidates(
+                    "loopback.example.test",
+                    address.port(),
+                    vec![address],
+                    options,
+                )
+                .await
+                .unwrap();
+                TcpTrafficContext::capture().meter_connection(socket)
+            })
+            .await;
+        drop(context);
+        assert!(!TcpTrafficContext::capture().is_scoped());
+        tokio::time::timeout(std::time::Duration::from_secs(2), async {
+            stream.write_all(b"request").await.unwrap();
+            stream.shutdown().await.unwrap();
+            let mut reply = Vec::new();
+            stream.read_to_end(&mut reply).await.unwrap();
+            assert_eq!(reply, b"reply");
+            server.await.unwrap();
+        })
+        .await
+        .unwrap();
+        assert_eq!(
+            observer.0.snapshot(),
+            PhysicalTrafficSnapshot {
+                sent_bytes: 7,
+                received_bytes: 5
+            }
+        );
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

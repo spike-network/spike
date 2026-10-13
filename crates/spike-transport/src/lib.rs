@@ -10,6 +10,7 @@ mod socket;
 mod socket_interface;
 mod stream;
 pub mod tasks;
+mod tcp_connection;
 mod tcp_retransmission;
 mod tls;
 mod traffic;
@@ -26,6 +27,7 @@ pub use socket::{
 #[cfg(unix)]
 pub use socket_interface::{SocketInterface, last_outbound_interface};
 pub use stream::{AnyStream, AsyncRw, OutboundRoute, finish_pending_write, format_route_chain};
+pub use tcp_connection::TcpConnection;
 pub use tcp_retransmission::{
     TcpRetransmissionObservation, TcpRetransmissionSample, TcpRetransmissionSource,
     TcpRetransmissionTelemetry, collect,

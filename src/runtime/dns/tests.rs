@@ -2195,6 +2195,41 @@ async fn dot_follow_outbound_preserves_same_policy_candidates() {
     drop(resolver);
 }
 
+#[cfg(target_os = "macos")]
+#[tokio::test]
+async fn dot_fast_open_reads_the_peer_after_tls_establishes_the_socket() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let acceptor = dot_test_acceptor();
+    let server = tokio::spawn(async move {
+        let (stream, _) = listener.accept().await.unwrap();
+        let mut stream = acceptor.accept(stream).await.unwrap();
+        let query = read_dot_query(&mut stream).await;
+        write_dot_response(&mut stream, &query).await;
+    });
+    tokio::time::timeout(Duration::from_secs(2), async {
+        let (peer, mut stream) = super::transports::dot_connect(
+            "127.0.0.1",
+            address.port(),
+            "dot.example.test",
+            true,
+            DialOptions::default().with_tcp_settings(true, None),
+            ResolvedAddresses::selected_endpoint(address.ip()),
+        )
+        .await
+        .unwrap();
+        assert_eq!(peer, address);
+        let query = build_query("answer.example.test", 1).unwrap();
+        let response = super::transports::dns_tcp_exchange(&mut stream, &query)
+            .await
+            .unwrap();
+        assert!(validate_dns_response_for_relay(&query, &response, false).is_ok());
+        server.await.unwrap();
+    })
+    .await
+    .unwrap();
+}
+
 #[test]
 fn outbound_dns_pool_entries_are_isolated_by_policy_and_generation() {
     fn pooled_conn() -> OutboundDnsConn {

@@ -293,6 +293,8 @@ Profile 库另提供 `SsidSettings` 的声明编译与首条匹配查询，使�
 
 ## `[Proxy]` 值级兼容边界
 
+物理 TCP leaf 的 `tfo=true` 支持 Linux 的 `TCP_FASTOPEN_CONNECT` 和 macOS 的 `connectx` 延迟握手。Mac 首次读取会先启动握手，不等待尚不存在的可读事件；写入处理未完成握手的返回值，半关闭等待 socket 建连完成。连接错误可在后续 I/O 返回，创建传输成功不保证对端可达，实际 SYN data 取决于系统开关、cookie 和对端支持。不修改宿主 sysctl，不关闭 cookie 校验；套链只在创建物理 socket 的 leaf 应用。已有流量计数与 socket 归属保留，DoT 在 TLS 握手成功后读取实际对端地址。Mac 双栈 loopback、背压、取消读取、半关闭和 TLS 回归不是固定 reference / wire-level / soak 验收；`[SSID Setting]` 的 TFO 三态覆盖仍未接线。
+
 快照构造器传入的网络身份还会绑定到 SUBNET/CELLULAR-RADIO/CELLULAR-CARRIER 规则及子网分组，包括逻辑规则、pre-matching、临时规则和测速选择。DNS 覆盖与这些匹配使用同一份快照输入；两个运行时/候选不会经全局环境变量互相覆盖。显式请求级网络身份仍优先，未提供快照身份的调用仍采用原有进程网络捕获。普通候选重载保留已绑定身份，编辑器物理视图冻结并复核身份，避免诊断草稿退回另一个网络。身份变化以不含原始网络名称的 `snapshot.network_context` 指纹参与重载预览/激活检查。原生 POST `/network/context` 和 FFI `set_network_context` 从已加载配置构造网络候选，不读取未重载源码或下载资源；失败保留旧快照，相同身份不递增 revision。成功更新触发 network-changed 而非 profile-reloaded，保留加载时间、选择、脚本开关和存储。Core 平台网络事件自动重新绑定捕获身份；主机提供的身份在 DELETE 接口/FFI null 重置前优先，不被缺少 Wi-Fi 名称的 Core 捕获覆盖。身份不持久化；Mac 观察器独立于窗口，在增强模式启动前提交初始身份，后续串行合并更新，重启绑定新实例，唤醒/重载可重试失败身份。仅读取系统允许提供的信息，不扫描网络、不请求外网 IP、不周期轮询。真实授予/撤销与跨网络验收、TFO、接管暂停/恢复和计费网络仍待完成，不表示第 14 项完成。
 
 WireGuard 本地表单接口使用 `wireguard_schema` 和 `wireguard_entries {source,name}` 读取精确命名段；`parse_wireguard_peers` / `serialize_wireguard_peers` 复用运行时 peer 解析并检查语义往返。`update_wireguard_source` 保留其他命名段、未修改 peer 声明、注释、条件和换行，平面字段使用旧值前置条件，重复或带条件字段使用原始行前置条件逐条编辑。保存前复用运行时检查密钥、隧道地址、peer 参数和 DNS 地址族及路由覆盖，不创建 socket、不下载资源、不求值条件。未展开 include 和重复同名段不能直接编辑；`document_info` 提供段参数，`file_section_source` 可用 `arg` 选择本地展开只读视图，`validate_section_edit` 用同一参数约束写入边界。完整展开配置校验和事务重载仍由调用方执行。返回数据含私钥与预共享密钥，仅供本地编辑器使用，禁止日志或公开到控制 API；此接口不改变 WireGuard 数据面能力。

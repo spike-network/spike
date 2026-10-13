@@ -1,6 +1,7 @@
 //! Physical socket settings and bounded address racing. No DNS or policy lookup.
 
 use super::tcp_retransmission;
+use crate::TcpConnection;
 use anyhow::{Context, Result, bail};
 use futures_util::stream::{FuturesUnordered, StreamExt};
 use std::collections::{HashSet, VecDeque};
@@ -12,7 +13,9 @@ use std::num::NonZeroU32;
 #[cfg(test)]
 use std::sync::Arc;
 use std::time::Duration;
-use tokio::net::{TcpSocket, TcpStream, UdpSocket};
+#[cfg(target_os = "macos")]
+use tokio::net::TcpStream;
+use tokio::net::{TcpSocket, UdpSocket};
 
 /// Maximum number of physical TCP dial candidates retained per attempt.
 pub const MAX_TCP_DIAL_CANDIDATES: usize = 32;
@@ -182,6 +185,8 @@ pub struct DialOptions {
     pub ip_version: IpVersion,
     /// Enable client-side TCP Fast Open for newly created TCP sockets.
     pub tfo: bool,
+    /// Optional policy override; true also bypasses macOS TFO heuristics.
+    pub tfo_override: Option<bool>,
     /// Optional IPv4 TOS / IPv6 traffic-class byte.
     pub tos: Option<u8>,
     pub ecn: EcnMode,
@@ -194,6 +199,7 @@ pub struct PhysicalDialIdentity {
     interface: Option<InterfaceBinding>,
     ip_version: IpVersion,
     tfo: bool,
+    tfo_override: Option<bool>,
     tos: Option<u8>,
     ecn: EcnMode,
 }
@@ -207,6 +213,7 @@ impl Default for DialOptions {
             interface: None,
             ip_version: IpVersion::Dual,
             tfo: false,
+            tfo_override: None,
             tos: None,
             ecn: EcnMode::Auto,
         }
@@ -221,6 +228,7 @@ impl DialOptions {
             interface: self.interface,
             ip_version: self.ip_version,
             tfo: self.tfo,
+            tfo_override: self.tfo_override,
             tos: self.tos,
             ecn: self.ecn,
         }
@@ -250,6 +258,15 @@ impl DialOptions {
         self.with_socket_settings(tfo, tos)
     }
 
+    pub fn with_tfo_override(mut self, value: Option<bool>) -> Self {
+        self.tfo_override = value;
+        self
+    }
+
+    pub fn effective_tfo(self) -> bool {
+        self.tfo_override.unwrap_or(self.tfo)
+    }
+
     /// Apply settings shared by physical sockets. TFO affects only TCP;
     /// traffic class applies to both TCP and UDP.
     pub fn with_socket_settings(mut self, tfo: bool, tos: Option<u8>) -> Self {
@@ -271,12 +288,14 @@ impl DialOptions {
 /// Connect one of the already-resolved candidates using bounded address
 /// racing. The caller owns the overall timeout, including resolution and any
 /// protocol handshake that follows this physical connect.
+/// With TFO, the kernel may defer the handshake until first I/O; initialization
+/// success is not a reachability probe, and connection errors can surface later.
 pub async fn connect_candidates(
     host: &str,
     port: u16,
     candidates: Vec<SocketAddr>,
     opts: DialOptions,
-) -> Result<TcpStream> {
+) -> Result<TcpConnection> {
     if candidates.is_empty() {
         bail!("no usable addresses for {host}:{port}");
     }
@@ -289,18 +308,30 @@ pub async fn connect_candidates(
     )
     .await?;
     let _ = stream.set_nodelay(true);
-    tcp_retransmission::record_stream(&stream);
+    tcp_retransmission::record_stream(stream.get_ref());
     Ok(stream)
 }
 
 async fn connect_tcp_candidate(
     candidate: SocketAddr,
     opts: DialOptions,
-) -> std::io::Result<TcpStream> {
+) -> std::io::Result<TcpConnection> {
     let socket = configured_tcp_socket(candidate, opts)?;
     socket.set_nonblocking(true)?;
-    let socket = TcpSocket::from_std_stream(socket.into());
-    let result = socket.connect(candidate).await;
+    #[cfg(target_os = "macos")]
+    let result = if opts.effective_tfo() {
+        connect_tcp_fast_open_macos(socket, candidate)
+    } else {
+        TcpSocket::from_std_stream(socket.into())
+            .connect(candidate)
+            .await
+            .map(TcpConnection::from)
+    };
+    #[cfg(not(target_os = "macos"))]
+    let result = TcpSocket::from_std_stream(socket.into())
+        .connect(candidate)
+        .await
+        .map(TcpConnection::from);
     #[cfg(target_os = "macos")]
     if let Err(error) = &result
         && should_retry_macos_blocking_connect(candidate, error)
@@ -312,6 +343,53 @@ async fn connect_tcp_candidate(
         return connect_tcp_candidate_blocking(candidate, opts).await;
     }
     result
+}
+
+#[cfg(target_os = "macos")]
+fn arm_tcp_fast_open_macos(socket: &socket2::Socket, candidate: SocketAddr) -> std::io::Result<()> {
+    use std::os::fd::AsRawFd;
+    let address = socket2::SockAddr::from(candidate);
+    let endpoints = libc::sa_endpoints_t {
+        sae_srcif: 0,
+        sae_srcaddr: std::ptr::null(),
+        sae_srcaddrlen: 0,
+        sae_dstaddr: address.as_ptr().cast(),
+        sae_dstaddrlen: address.len(),
+    };
+    // No authentication flag: the kernel must retain normal TFO cookie checks.
+    // The first read/write resumes the TCP handshake and can carry first-write data.
+    // SAFETY: the owned socket, sockaddr and endpoints remain live throughout the call.
+    let result = unsafe {
+        libc::connectx(
+            socket.as_raw_fd(),
+            &endpoints,
+            0,
+            libc::CONNECT_RESUME_ON_READ_WRITE | libc::CONNECT_DATA_IDEMPOTENT,
+            std::ptr::null(),
+            0,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+        )
+    };
+    if result == 0 {
+        Ok(())
+    } else {
+        let error = std::io::Error::last_os_error();
+        if error.raw_os_error() == Some(libc::EINPROGRESS) {
+            Ok(())
+        } else {
+            Err(error)
+        }
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn connect_tcp_fast_open_macos(
+    socket: socket2::Socket,
+    candidate: SocketAddr,
+) -> std::io::Result<TcpConnection> {
+    arm_tcp_fast_open_macos(&socket, candidate)?;
+    TcpStream::from_std(socket.into()).map(TcpConnection::deferred_fast_open)
 }
 
 fn configured_tcp_socket(
@@ -355,11 +433,15 @@ fn is_local_network_address(address: IpAddr) -> bool {
 async fn connect_tcp_candidate_blocking(
     candidate: SocketAddr,
     opts: DialOptions,
-) -> std::io::Result<TcpStream> {
+) -> std::io::Result<TcpConnection> {
     let stream = crate::tasks::spawn_blocking(move || {
         let socket = configured_tcp_socket(candidate, opts)?;
         socket.set_write_timeout(Some(opts.timeout.max(Duration::from_millis(1))))?;
-        socket.connect(&socket2::SockAddr::from(candidate))?;
+        if opts.effective_tfo() {
+            arm_tcp_fast_open_macos(&socket, candidate)?;
+        } else {
+            socket.connect(&socket2::SockAddr::from(candidate))?;
+        }
         socket.set_write_timeout(None)?;
         socket.set_nonblocking(true)?;
         Ok::<std::net::TcpStream, std::io::Error>(socket.into())
@@ -371,7 +453,13 @@ async fn connect_tcp_candidate_blocking(
     .map_err(|error| {
         std::io::Error::other(format!("blocking TCP connect task failed: {error}"))
     })??;
-    TcpStream::from_std(stream)
+    TcpStream::from_std(stream).map(|stream| {
+        if opts.effective_tfo() {
+            TcpConnection::deferred_fast_open(stream)
+        } else {
+            TcpConnection::from(stream)
+        }
+    })
 }
 
 fn apply_tcp_socket_settings(
@@ -390,13 +478,11 @@ fn apply_tcp_socket_settings(
             )
         })?;
     }
-    if opts.tfo {
-        enable_tcp_fast_open(socket).map_err(|error| {
+    if opts.effective_tfo() {
+        enable_tcp_fast_open(socket, opts.tfo_override == Some(true)).map_err(|error| {
             std::io::Error::new(
                 error.kind(),
-                format!(
-                    "enable client TCP Fast Open: {error}; verify kernel TCP_FASTOPEN_CONNECT support"
-                ),
+                format!("enable client TCP Fast Open: {error}"),
             )
         })?;
     }
@@ -443,7 +529,7 @@ fn set_socket_tos(_socket: &socket2::Socket, _ipv6: bool, _tos: u8) -> std::io::
 }
 
 #[cfg(any(target_os = "android", target_os = "linux"))]
-fn enable_tcp_fast_open(socket: &socket2::Socket) -> std::io::Result<()> {
+fn enable_tcp_fast_open(socket: &socket2::Socket, _force: bool) -> std::io::Result<()> {
     use std::os::fd::AsRawFd;
     let enabled: libc::c_int = 1;
     // SAFETY: the socket descriptor is live and `enabled` has the size passed
@@ -464,11 +550,40 @@ fn enable_tcp_fast_open(socket: &socket2::Socket) -> std::io::Result<()> {
     }
 }
 
-#[cfg(not(any(target_os = "android", target_os = "linux")))]
-fn enable_tcp_fast_open(_socket: &socket2::Socket) -> std::io::Result<()> {
+#[cfg(target_os = "macos")]
+const TCP_FASTOPEN_FORCE_ENABLE: libc::c_int = 0x218;
+
+#[cfg(target_os = "macos")]
+fn enable_tcp_fast_open(socket: &socket2::Socket, force: bool) -> std::io::Result<()> {
+    use std::os::fd::AsRawFd;
+    socket.set_nosigpipe(true)?;
+    if !force {
+        return Ok(());
+    }
+    let enabled: libc::c_int = 1;
+    // XNU's per-socket override bypasses TFO heuristics, not cookie authentication.
+    // SAFETY: the descriptor and integer value remain live and have the supplied size.
+    let result = unsafe {
+        libc::setsockopt(
+            socket.as_raw_fd(),
+            libc::IPPROTO_TCP,
+            TCP_FASTOPEN_FORCE_ENABLE,
+            (&enabled as *const libc::c_int).cast(),
+            std::mem::size_of_val(&enabled) as libc::socklen_t,
+        )
+    };
+    if result == 0 {
+        Ok(())
+    } else {
+        Err(std::io::Error::last_os_error())
+    }
+}
+
+#[cfg(not(any(target_os = "android", target_os = "linux", target_os = "macos")))]
+fn enable_tcp_fast_open(_socket: &socket2::Socket, _force: bool) -> std::io::Result<()> {
     Err(std::io::Error::new(
         std::io::ErrorKind::Unsupported,
-        "client TCP Fast Open is currently implemented only on Linux",
+        "client TCP Fast Open is currently implemented only on Linux and macOS",
     ))
 }
 
@@ -831,6 +946,207 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn tcp_fast_open_override_preserves_leaf_settings_and_pool_identity() {
+        for requested in [false, true] {
+            let original = DialOptions::default().with_tcp_settings(requested, Some(0xb8));
+            for forced in [false, true] {
+                let overridden = original.with_tfo_override(Some(forced));
+                assert_eq!(overridden.tfo, requested);
+                assert_eq!(overridden.effective_tfo(), forced);
+                assert_eq!(overridden.tos, Some(0xb8));
+                assert_ne!(overridden.physical_identity(), original.physical_identity());
+                assert_eq!(
+                    overridden.with_tfo_override(None).physical_identity(),
+                    original.physical_identity()
+                );
+            }
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn macos_forced_tcp_fast_open_uses_only_the_socket_override() {
+        use std::os::fd::AsRawFd;
+        for value in [None, Some(false), Some(true)] {
+            let opts = DialOptions::default()
+                .with_tcp_settings(true, None)
+                .with_tfo_override(value);
+            let socket = configured_tcp_socket("127.0.0.1:9".parse().unwrap(), opts).unwrap();
+            let mut enabled: libc::c_int = 0;
+            let mut length = std::mem::size_of_val(&enabled) as libc::socklen_t;
+            // SAFETY: the owned descriptor and correctly sized output buffer are live.
+            let result = unsafe {
+                libc::getsockopt(
+                    socket.as_raw_fd(),
+                    libc::IPPROTO_TCP,
+                    TCP_FASTOPEN_FORCE_ENABLE,
+                    (&mut enabled as *mut libc::c_int).cast(),
+                    &mut length,
+                )
+            };
+            assert_eq!(result, 0);
+            assert_eq!(enabled, i32::from(value == Some(true)));
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    async fn macos_tcp_fast_open_transfers_first_write_and_server_first_without_duplicates() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        for bind in ["127.0.0.1:0", "[::1]:0"] {
+            for (force, blocking) in [
+                (None, false),
+                (Some(true), false),
+                (None, true),
+                (Some(true), true),
+            ] {
+                for server_first in [false, true] {
+                    let listener = tokio::net::TcpListener::bind(bind).await.unwrap();
+                    let address = listener.local_addr().unwrap();
+                    let server = tokio::spawn(async move {
+                        let (mut stream, _) = listener.accept().await.unwrap();
+                        if server_first {
+                            stream.write_all(b"banner").await.unwrap();
+                        }
+                        let mut request = [0; 7];
+                        stream.read_exact(&mut request).await.unwrap();
+                        assert_eq!(&request, b"request");
+                        stream.write_all(b"reply").await.unwrap();
+                        let mut extra = [0; 1];
+                        assert_eq!(stream.read(&mut extra).await.unwrap(), 0);
+                    });
+                    let client = async {
+                        let options = DialOptions::default()
+                            .with_tcp_settings(true, None)
+                            .with_tfo_override(force);
+                        let mut stream = if blocking {
+                            connect_tcp_candidate_blocking(address, options).await
+                        } else {
+                            connect_tcp_candidate(address, options).await
+                        }
+                        .unwrap();
+                        if server_first {
+                            let mut banner = [0; 6];
+                            stream.read_exact(&mut banner).await.unwrap();
+                            assert_eq!(&banner, b"banner");
+                        }
+                        stream.write_all(b"request").await.unwrap();
+                        let mut reply = [0; 5];
+                        stream.read_exact(&mut reply).await.unwrap();
+                        assert_eq!(&reply, b"reply");
+                        assert_eq!(stream.peer_addr().unwrap(), address);
+                        stream.shutdown().await.unwrap();
+                        server.await.unwrap();
+                    };
+                    tokio::time::timeout(Duration::from_secs(2), client)
+                        .await
+                        .unwrap_or_else(|error| {
+                            panic!("{bind} force={force:?} server_first={server_first}: {error}")
+                        });
+                }
+            }
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    async fn macos_tcp_fast_open_refused_connections_report_errors_during_io() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        for bind in ["127.0.0.1:0", "[::1]:0"] {
+            for read_first in [false, true] {
+                let listener = tokio::net::TcpListener::bind(bind).await.unwrap();
+                let address = listener.local_addr().unwrap();
+                drop(listener);
+                let attempt = async {
+                    let mut stream = connect_tcp_candidate(
+                        address,
+                        DialOptions::default().with_tcp_settings(true, None),
+                    )
+                    .await?;
+                    if !read_first {
+                        stream.write_all(b"request").await?;
+                    }
+                    stream.read_u8().await.map(|_| ())
+                };
+                let error = tokio::time::timeout(Duration::from_secs(2), attempt)
+                    .await
+                    .unwrap()
+                    .unwrap_err();
+                assert_eq!(error.kind(), std::io::ErrorKind::ConnectionRefused);
+            }
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    async fn macos_tcp_fast_open_handles_backpressure_cancelled_read_and_metering() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let connection = connect_tcp_candidate(
+            address,
+            DialOptions::default().with_tcp_settings(true, None),
+        )
+        .await
+        .unwrap();
+        socket2::SockRef::from(connection.get_ref())
+            .set_send_buffer_size(4096)
+            .unwrap();
+        let counters = Arc::new(crate::PhysicalTrafficCounters::default());
+        let mut stream = crate::MeteredStream::new(connection, counters.clone());
+        assert_eq!(stream.write(&[]).await.unwrap(), 0);
+        assert_eq!(stream.read(&mut []).await.unwrap(), 0);
+        assert!(futures_util::poll!(Box::pin(listener.accept())).is_pending());
+        let mut byte = [0];
+        let mut read = Box::pin(stream.read(&mut byte));
+        assert!(futures_util::poll!(&mut read).is_pending());
+        drop(read);
+        assert_eq!(
+            counters.snapshot(),
+            crate::PhysicalTrafficSnapshot::default()
+        );
+        let (mut peer, _) = listener.accept().await.unwrap();
+        let payload = vec![0x5a; 1024 * 1024];
+        let exchange = async {
+            let client = async {
+                let first = stream
+                    .write_vectored(&[
+                        std::io::IoSlice::new(&[]),
+                        std::io::IoSlice::new(&payload[..2]),
+                        std::io::IoSlice::new(&payload[2..4]),
+                    ])
+                    .await
+                    .unwrap();
+                assert!((1..=4).contains(&first));
+                stream.write_all(&payload[first..]).await.unwrap();
+                stream.shutdown().await.unwrap();
+                let mut reply = Vec::new();
+                stream.read_to_end(&mut reply).await.unwrap();
+                assert_eq!(reply, b"reply");
+            };
+            let server = async {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+                let mut received = Vec::new();
+                peer.read_to_end(&mut received).await.unwrap();
+                assert_eq!(received, payload);
+                peer.write_all(b"reply").await.unwrap();
+                peer.shutdown().await.unwrap();
+            };
+            tokio::join!(client, server);
+        };
+        tokio::time::timeout(Duration::from_secs(3), exchange)
+            .await
+            .unwrap();
+        assert_eq!(
+            counters.snapshot(),
+            crate::PhysicalTrafficSnapshot {
+                sent_bytes: payload.len() as u64,
+                received_bytes: 5
+            }
+        );
+    }
     #[test]
     fn missing_interface_falls_back_only_when_allowed() {
         let missing = "spike-missing-interface";

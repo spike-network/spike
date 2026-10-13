@@ -344,6 +344,7 @@ fn dial_options(options: outbound::DialOptions) -> Value {
         interface,
         ip_version,
         tfo,
+        tfo_override,
         tos,
         ecn,
     } = options;
@@ -361,7 +362,7 @@ fn dial_options(options: outbound::DialOptions) -> Value {
         EcnMode::On => "on",
         EcnMode::Off => "off",
     };
-    json!([
+    let base = json!([
         ipv6,
         read_etc_hosts,
         timeout,
@@ -370,7 +371,11 @@ fn dial_options(options: outbound::DialOptions) -> Value {
         tfo,
         tos,
         ecn
-    ])
+    ]);
+    match tfo_override {
+        None => base,
+        Some(value) => json!([base, {"tfo_override": value}]),
+    }
 }
 
 /// A saved parent summary cannot stand in for a missing contextual leaf sample.
@@ -423,6 +428,34 @@ pub(super) fn invalidate_missing_probe_history(
                 }
             }
             queue.push_back(parent.clone());
+        }
+    }
+}
+
+#[cfg(test)]
+mod dial_identity_tests {
+    use super::*;
+
+    #[test]
+    fn default_tfo_override_keeps_the_existing_history_representation() {
+        assert_eq!(
+            dial_options(outbound::DialOptions::default()),
+            json!([
+                false, true, {"secs": 10, "nanos": 0}, null, "dual", false, null, "auto"
+            ])
+        );
+    }
+
+    #[test]
+    fn forced_tfo_changes_identity_and_auto_restores_the_original() {
+        for leaf_tfo in [true, false] {
+            let options = outbound::DialOptions::default().with_tcp_settings(leaf_tfo, None);
+            let original = dial_options(options);
+            for forced in [true, false] {
+                let overridden = options.with_tfo_override(Some(forced));
+                assert_ne!(dial_options(overridden), original);
+                assert_eq!(dial_options(overridden.with_tfo_override(None)), original);
+            }
         }
     }
 }

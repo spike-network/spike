@@ -1113,7 +1113,6 @@ pub(crate) async fn dot_connect(
     let tcp = tcp_connect_with_addresses(host, port, options, resolved_addresses)
         .await
         .with_context(|| format!("DoT connect {host}:{port}"))?;
-    let peer = tcp.get_ref().peer_addr().context("read DoT peer address")?;
     let config = build_tls_client(skip_cert)?;
     let connector = TlsConnector::from(config);
     let name =
@@ -1122,6 +1121,12 @@ pub(crate) async fn dot_connect(
         .connect(name, tcp)
         .await
         .context("DoT handshake")?;
+    let peer = tls
+        .get_ref()
+        .0
+        .get_ref()
+        .peer_addr()
+        .context("read DoT peer address")?;
     Ok((peer, tls))
 }
 

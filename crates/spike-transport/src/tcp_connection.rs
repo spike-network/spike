@@ -1,0 +1,235 @@
+//! Physical TCP stream, including macOS's deferred Fast Open handshake.
+
+use std::io;
+use std::net::SocketAddr;
+use std::pin::Pin;
+use std::task::{Context, Poll};
+use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
+use tokio::net::TcpStream;
+
+#[derive(Debug)]
+pub struct TcpConnection {
+    inner: TcpStream,
+    #[cfg(target_os = "macos")]
+    fast_open: bool,
+    #[cfg(target_os = "macos")]
+    resume_on_read: bool,
+}
+
+impl From<TcpStream> for TcpConnection {
+    fn from(inner: TcpStream) -> Self {
+        Self {
+            inner,
+            #[cfg(target_os = "macos")]
+            fast_open: false,
+            #[cfg(target_os = "macos")]
+            resume_on_read: false,
+        }
+    }
+}
+
+impl TcpConnection {
+    #[cfg(target_os = "macos")]
+    pub(crate) fn deferred_fast_open(inner: TcpStream) -> Self {
+        Self {
+            inner,
+            fast_open: true,
+            resume_on_read: true,
+        }
+    }
+
+    pub fn get_ref(&self) -> &TcpStream {
+        &self.inner
+    }
+    pub fn local_addr(&self) -> io::Result<SocketAddr> {
+        self.inner.local_addr()
+    }
+    pub fn peer_addr(&self) -> io::Result<SocketAddr> {
+        self.inner.peer_addr()
+    }
+    pub fn set_nodelay(&self, enabled: bool) -> io::Result<()> {
+        self.inner.set_nodelay(enabled)
+    }
+
+    #[cfg(target_os = "macos")]
+    fn resume_for_read(&mut self) -> io::Result<()> {
+        use std::os::fd::AsRawFd;
+        if !self.resume_on_read {
+            return Ok(());
+        }
+        let mut byte = 0_u8;
+        // A real recv must precede readiness polling: connectx has not sent SYN
+        // yet. Peek starts the handshake without consuming a server-first byte.
+        // SAFETY: the live nonblocking socket and one-byte output buffer are valid.
+        let result = unsafe {
+            libc::recv(
+                self.inner.as_raw_fd(),
+                (&mut byte as *mut u8).cast(),
+                1,
+                libc::MSG_PEEK | libc::MSG_DONTWAIT,
+            )
+        };
+        if result < 0 {
+            let error = io::Error::last_os_error();
+            if error.kind() != io::ErrorKind::WouldBlock
+                && error.raw_os_error() != Some(libc::EINPROGRESS)
+            {
+                return Err(error);
+            }
+        }
+        self.resume_on_read = false;
+        Ok(())
+    }
+
+    #[cfg(target_os = "macos")]
+    fn poll_connected(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        use tokio::io::Interest;
+        self.resume_for_read()?;
+        loop {
+            std::task::ready!(self.inner.poll_write_ready(cx))?;
+            let result = self.inner.try_io(Interest::WRITABLE, || {
+                if let Some(error) = self.inner.take_error()? {
+                    return Err(error);
+                }
+                match self.inner.peer_addr() {
+                    Ok(_) => Ok(()),
+                    Err(error) if error.kind() == io::ErrorKind::NotConnected => {
+                        Err(io::ErrorKind::WouldBlock.into())
+                    }
+                    Err(error) => Err(error),
+                }
+            });
+            match result {
+                Err(error) if error.kind() == io::ErrorKind::WouldBlock => continue,
+                result => return Poll::Ready(result),
+            }
+        }
+    }
+}
+
+impl AsyncRead for TcpConnection {
+    fn poll_read(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buffer: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        let this = self.get_mut();
+        if buffer.remaining() == 0 {
+            return Poll::Ready(Ok(()));
+        }
+        #[cfg(target_os = "macos")]
+        this.resume_for_read()?;
+        Pin::new(&mut this.inner).poll_read(cx, buffer)
+    }
+}
+
+impl AsyncWrite for TcpConnection {
+    fn poll_write(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buffer: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        let this = self.get_mut();
+        #[cfg(target_os = "macos")]
+        if this.fast_open {
+            use std::os::fd::AsRawFd;
+            use tokio::io::Interest;
+            if buffer.is_empty() {
+                return Poll::Ready(Ok(0));
+            }
+            loop {
+                std::task::ready!(this.inner.poll_write_ready(cx))?;
+                let result = this.inner.try_io(Interest::WRITABLE, || {
+                    if let Some(error) = this.inner.take_error()? {
+                        return Err(error);
+                    }
+                    // SAFETY: the live nonblocking socket borrows the input only for this call.
+                    let written = unsafe {
+                        libc::send(
+                            this.inner.as_raw_fd(),
+                            buffer.as_ptr().cast(),
+                            buffer.len(),
+                            0,
+                        )
+                    };
+                    this.resume_on_read = false;
+                    if written >= 0 {
+                        return Ok(written as usize);
+                    }
+                    let error = io::Error::last_os_error();
+                    // Without a cookie the first send starts a normal handshake.
+                    // XNU can also report ENOTCONN while that handshake is pending.
+                    if matches!(
+                        error.raw_os_error(),
+                        Some(libc::EINPROGRESS | libc::ENOTCONN)
+                    ) {
+                        Err(io::ErrorKind::WouldBlock.into())
+                    } else {
+                        Err(error)
+                    }
+                });
+                match result {
+                    Err(error)
+                        if matches!(
+                            error.kind(),
+                            io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted
+                        ) =>
+                    {
+                        continue;
+                    }
+                    result => return Poll::Ready(result),
+                }
+            }
+        }
+        Pin::new(&mut this.inner).poll_write(cx, buffer)
+    }
+
+    fn poll_write_vectored(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buffers: &[io::IoSlice<'_>],
+    ) -> Poll<io::Result<usize>> {
+        #[cfg(target_os = "macos")]
+        if self.fast_open {
+            return self.poll_write(
+                cx,
+                buffers
+                    .iter()
+                    .find(|buffer| !buffer.is_empty())
+                    .map_or(&[], |buffer| &**buffer),
+            );
+        }
+        Pin::new(&mut self.get_mut().inner).poll_write_vectored(cx, buffers)
+    }
+
+    fn is_write_vectored(&self) -> bool {
+        #[cfg(target_os = "macos")]
+        if self.fast_open {
+            return false;
+        }
+        self.inner.is_write_vectored()
+    }
+
+    fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.get_mut().inner).poll_flush(cx)
+    }
+
+    fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        let this = self.get_mut();
+        // XNU may accept SYN data before the socket is fully connected. An
+        // immediate SHUT_WR at that point can discard the pending handshake.
+        #[cfg(target_os = "macos")]
+        if this.fast_open {
+            std::task::ready!(this.poll_connected(cx))?;
+            this.fast_open = false;
+        }
+        Pin::new(&mut this.inner).poll_shutdown(cx)
+    }
+}
+
+#[cfg(unix)]
+impl std::os::fd::AsFd for TcpConnection {
+    fn as_fd(&self) -> std::os::fd::BorrowedFd<'_> {
+        self.inner.as_fd()
+    }
+}
