@@ -1076,7 +1076,7 @@ fn section_classification(name: &str, kind: SectionKind) -> Classification {
         ),
         "panel" => classified(
             CapabilityStatus::Partial,
-            "static content and on-demand generic script results are available through the native Control API; refresh intervals are checked on request, with cached content retained on failure; macOS menu presentation is not yet implemented",
+            "static content and on-demand generic script results are available through the native Control API and embedded commands; refresh intervals are checked on request, with cached content retained on failure; the macOS host supplies a Panels submenu, while headless clients render their own presentation",
         ),
         "ssid setting" => classified(
             CapabilityStatus::ParseOnly,
@@ -3429,7 +3429,7 @@ enabled = true
         assert!(
             panel
                 .reason
-                .contains("macOS menu presentation is not yet implemented")
+                .contains("macOS host supplies a Panels submenu")
         );
 
         for (name, reason_fragment) in [
