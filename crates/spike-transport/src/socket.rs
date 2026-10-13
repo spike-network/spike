@@ -288,8 +288,9 @@ impl DialOptions {
 /// Connect one of the already-resolved candidates using bounded address
 /// racing. The caller owns the overall timeout, including resolution and any
 /// protocol handshake that follows this physical connect.
-/// With TFO, the kernel may defer the handshake until first I/O; initialization
-/// success is not a reachability probe, and connection errors can surface later.
+/// Single-address TFO may defer the handshake until first I/O; initialization
+/// is not a reachability probe. On macOS, multiple candidates complete TCP
+/// before selection, without speculative or replayed application writes.
 pub async fn connect_candidates(
     host: &str,
     port: u16,
@@ -299,12 +300,31 @@ pub async fn connect_candidates(
     if candidates.is_empty() {
         bail!("no usable addresses for {host}:{port}");
     }
+    #[cfg(target_os = "macos")]
+    let confirm_fast_open = opts.effective_tfo() && candidates.len() > 1;
     let stream = race_candidates(
         candidates,
         opts.ip_version
             .preferred_ipv6()
             .map(|_| PREFERRED_FAMILY_FALLBACK_DELAY),
-        |candidate| async move { (candidate, connect_tcp_candidate(candidate, opts).await) },
+        |candidate| async move {
+            let result = async {
+                let stream = connect_tcp_candidate(candidate, opts).await?;
+                #[cfg(target_os = "macos")]
+                let stream = {
+                    let mut stream = stream;
+                    if confirm_fast_open {
+                        // A successful send may buffer data before connection refusal.
+                        // Confirm a multi-address winner without replaying application bytes.
+                        stream.confirm_connected().await?;
+                    }
+                    stream
+                };
+                Ok(stream)
+            }
+            .await;
+            (candidate, result)
+        },
     )
     .await?;
     let _ = stream.set_nodelay(true);
@@ -1048,6 +1068,160 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    async fn macos_tcp_fast_open_retries_a_refused_candidate_before_application_io() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        for (bind, force) in [
+            ("127.0.0.1:0", None),
+            ("[::1]:0", None),
+            ("127.0.0.1:0", Some(true)),
+            ("[::1]:0", Some(true)),
+            ("127.0.0.1:0", Some(false)),
+        ] {
+            for read_first in [false, true] {
+                let listener = tokio::net::TcpListener::bind(bind).await.unwrap();
+                let live = listener.local_addr().unwrap();
+                let dead = SocketAddr::new(
+                    if live.is_ipv4() {
+                        Ipv6Addr::LOCALHOST.into()
+                    } else {
+                        Ipv4Addr::LOCALHOST.into()
+                    },
+                    live.port(),
+                );
+                let reservation = tokio::net::TcpListener::bind(dead).await.unwrap();
+                drop(reservation);
+                let server = tokio::spawn(async move {
+                    let (mut stream, _) = listener.accept().await.unwrap();
+                    if read_first {
+                        stream.write_all(b"banner").await.unwrap();
+                    }
+                    let mut request = [0; 7];
+                    stream.read_exact(&mut request).await.unwrap();
+                    assert_eq!(&request, b"request");
+                    stream.write_all(b"reply").await.unwrap();
+                });
+                let attempt = async {
+                    let connection = connect_candidates(
+                        "proxy.example.test",
+                        live.port(),
+                        vec![dead, live],
+                        DialOptions {
+                            ipv6: true,
+                            ..Default::default()
+                        }
+                        .with_tcp_settings(true, None)
+                        .with_tfo_override(force),
+                    )
+                    .await?;
+                    assert_eq!(connection.peer_addr().unwrap(), live);
+                    let counters = Arc::new(crate::PhysicalTrafficCounters::default());
+                    let mut stream = crate::MeteredStream::new(connection, counters.clone());
+                    if read_first {
+                        let mut banner = [0; 6];
+                        stream.read_exact(&mut banner).await?;
+                        assert_eq!(&banner, b"banner");
+                    }
+                    stream
+                        .write_all(b"request")
+                        .await
+                        .context("first application write")?;
+                    let mut reply = [0; 5];
+                    stream
+                        .read_exact(&mut reply)
+                        .await
+                        .context("reply read after accepted write")?;
+                    assert_eq!(&reply, b"reply");
+                    assert_eq!(stream.get_ref().peer_addr().unwrap(), live);
+                    assert_eq!(
+                        counters.snapshot(),
+                        crate::PhysicalTrafficSnapshot {
+                            sent_bytes: 7,
+                            received_bytes: if read_first { 11 } else { 5 },
+                        }
+                    );
+                    Ok::<_, anyhow::Error>(())
+                };
+                let result = tokio::time::timeout(Duration::from_secs(2), attempt).await;
+                if !matches!(result, Ok(Ok(()))) {
+                    server.abort();
+                }
+                assert!(
+                    matches!(result, Ok(Ok(()))),
+                    "read_first={read_first}: {result:?}"
+                );
+                server.await.unwrap();
+            }
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    async fn macos_multi_address_fast_open_reports_all_refusals_before_writes() {
+        let first = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let v4 = first.local_addr().unwrap();
+        let v6 = SocketAddr::new(Ipv6Addr::LOCALHOST.into(), v4.port());
+        let second = tokio::net::TcpListener::bind(v6).await.unwrap();
+        drop((first, second));
+        let result = tokio::time::timeout(
+            Duration::from_secs(2),
+            connect_candidates(
+                "proxy.example.test",
+                v4.port(),
+                vec![v6, v4],
+                DialOptions {
+                    ipv6: true,
+                    ..Default::default()
+                }
+                .with_tfo_override(Some(true)),
+            ),
+        )
+        .await
+        .unwrap()
+        .unwrap_err();
+        assert_eq!(
+            result.downcast_ref::<std::io::Error>().unwrap().kind(),
+            std::io::ErrorKind::ConnectionRefused
+        );
+    }
+
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    async fn macos_multi_address_fast_open_does_not_retry_a_selected_peer_on_eof() {
+        use tokio::io::AsyncReadExt;
+        let first = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let v4 = first.local_addr().unwrap();
+        let second = tokio::net::TcpListener::bind((Ipv6Addr::LOCALHOST, v4.port()))
+            .await
+            .unwrap();
+        let v6 = second.local_addr().unwrap();
+        let mut client = connect_candidates(
+            "proxy.example.test",
+            v4.port(),
+            vec![v4, v6],
+            DialOptions {
+                ipv6: true,
+                ..Default::default()
+            }
+            .with_tfo_override(Some(true)),
+        )
+        .await
+        .unwrap();
+        let (peer, _) = first.accept().await.unwrap();
+        assert_eq!(client.peer_addr().unwrap(), v4);
+        drop(peer);
+        let mut output = [0];
+        assert_eq!(
+            tokio::time::timeout(Duration::from_secs(1), client.read(&mut output))
+                .await
+                .unwrap()
+                .unwrap(),
+            0
+        );
+        assert!(futures_util::poll!(Box::pin(second.accept())).is_pending());
     }
 
     #[cfg(target_os = "macos")]

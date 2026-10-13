@@ -52,6 +52,11 @@ impl TcpConnection {
     }
 
     #[cfg(target_os = "macos")]
+    pub(crate) async fn confirm_connected(&mut self) -> io::Result<()> {
+        std::future::poll_fn(|cx| self.poll_connected(cx)).await
+    }
+
+    #[cfg(target_os = "macos")]
     fn resume_for_read(&mut self) -> io::Result<()> {
         use std::os::fd::AsRawFd;
         if !self.resume_on_read {
