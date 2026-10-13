@@ -31,9 +31,27 @@ pub fn last_outbound_interface(socket: BorrowedFd<'_>) -> io::Result<Option<Sock
 }
 
 #[cfg(target_os = "macos")]
+pub(crate) fn interface_from_index(index: u32) -> io::Result<Option<SocketInterface>> {
+    use std::ffi::CStr;
+    let Some(index) = NonZeroU32::new(index) else {
+        return Ok(None);
+    };
+    let mut name = [0 as libc::c_char; libc::IF_NAMESIZE];
+    // SAFETY: `name` has IF_NAMESIZE bytes, as required by if_indextoname.
+    if unsafe { libc::if_indextoname(index.get(), name.as_mut_ptr()) }.is_null() {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: a successful if_indextoname writes a NUL-terminated string.
+    let name = unsafe { CStr::from_ptr(name.as_ptr()) }
+        .to_str()
+        .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?
+        .to_owned();
+    Ok(Some(SocketInterface { index, name }))
+}
+
+#[cfg(target_os = "macos")]
 mod macos {
     use super::*;
-    use std::ffi::CStr;
     use std::os::fd::AsRawFd;
 
     // XNU bsd/sys/socket_private.h: so_cinforeq; bsd/sys/sockio_private.h:
@@ -70,20 +88,7 @@ mod macos {
         if unsafe { libc::ioctl(socket.as_raw_fd(), SIOCGCONNINFO, &mut request) } != 0 {
             return Err(io::Error::last_os_error());
         }
-        let Some(index) = NonZeroU32::new(request.interface_index) else {
-            return Ok(None);
-        };
-        let mut name = [0 as libc::c_char; libc::IF_NAMESIZE];
-        // SAFETY: `name` has IF_NAMESIZE bytes, as required by if_indextoname.
-        if unsafe { libc::if_indextoname(index.get(), name.as_mut_ptr()) }.is_null() {
-            return Err(io::Error::last_os_error());
-        }
-        // SAFETY: a successful if_indextoname writes a NUL-terminated string.
-        let name = unsafe { CStr::from_ptr(name.as_ptr()) }
-            .to_str()
-            .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?
-            .to_owned();
-        Ok(Some(SocketInterface { index, name }))
+        interface_from_index(request.interface_index)
     }
 
     #[cfg(test)]

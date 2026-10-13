@@ -225,6 +225,19 @@ identify each received UDP datagram's ingress interface. UDP/QUIC metric adapter
 remain unimplemented. See Apple's [request ABI](https://github.com/apple-oss-distributions/xnu/blob/main/bsd/sys/socket_private.h)
 and [IPv4 implementation](https://github.com/apple-oss-distributions/xnu/blob/main/bsd/netinet/in.c).
 
+The shared transport crate additionally supplies a macOS per-packet UDP ingress
+receiver using IPv4 `IP_RECVIF` and IPv6 packet-info ancillary data. Unlike the
+last-outbound query, it observes each consumed datagram's ingress interface,
+including the first packet on an unconnected socket and mixed IPv4/IPv6 packets
+on a dual-stack socket. It preserves source addresses, zero-length messages and
+datagram boundaries. Payload and control truncation are reported separately;
+missing/truncated metadata or a failed interface-name lookup leaves the
+interface unknown without discarding the received payload. Construction enables
+receive metadata on the borrowed socket, and leaves it enabled after dropping
+the receiver; no descriptor is copied or retained. This transport primitive is
+**not yet connected** to runtime UDP counters or Quinn adapters. Its presence
+does not extend the TCP-only metric coverage described above.
+
 ## Runtime profile switching
 
 Named profile switching builds against an explicit candidate path. The selected

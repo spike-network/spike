@@ -13,6 +13,8 @@ pub mod tasks;
 mod tcp_retransmission;
 mod tls;
 mod traffic;
+#[cfg(unix)]
+mod udp_interface;
 
 pub use datagram::{DatagramFeedback, DatagramObserver, PolicyDatagram, UdpSessionPacket};
 pub use socket::{
@@ -36,3 +38,5 @@ pub use traffic::{
     MeteredStream, PhysicalTrafficCounters, PhysicalTrafficSnapshot, StreamTrafficObserver,
     TcpTrafficContext,
 };
+#[cfg(unix)]
+pub use udp_interface::{ReceivedUdpPacket, UdpInterfaceReceiver};
