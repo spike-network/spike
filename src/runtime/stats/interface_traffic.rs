@@ -1,0 +1,174 @@
+use spike_transport::{PhysicalTrafficCounters, PhysicalTrafficSnapshot, StreamTrafficObserver};
+use std::collections::BTreeMap;
+use std::sync::{Arc, Mutex};
+use tokio::net::TcpStream;
+
+#[cfg(any(target_os = "macos", test))]
+const MAX_INTERFACE_TRAFFIC_KEYS: usize = 128;
+
+/// Retained by RuntimeMetrics across reloads, never persisted. Labels are only
+/// taken from successful OS socket observations, not configured bindings.
+#[derive(Debug, Default)]
+pub(super) struct InterfaceTraffic {
+    interfaces: Mutex<BTreeMap<String, Arc<PhysicalTrafficCounters>>>,
+    unattributed: PhysicalTrafficCounters,
+}
+
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub(crate) struct InterfaceTrafficSnapshot {
+    pub interfaces: Vec<(String, PhysicalTrafficSnapshot)>,
+    pub unattributed: PhysicalTrafficSnapshot,
+}
+
+impl InterfaceTraffic {
+    pub(super) fn snapshot(&self) -> InterfaceTrafficSnapshot {
+        InterfaceTrafficSnapshot {
+            interfaces: self
+                .interfaces
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .iter()
+                .map(|(name, counters)| (name.clone(), counters.snapshot()))
+                .collect(),
+            unattributed: self.unattributed.snapshot(),
+        }
+    }
+
+    #[cfg(any(target_os = "macos", test))]
+    fn record(&self, interface: Option<String>, bytes: usize, received: bool) {
+        if bytes == 0 {
+            return;
+        }
+        let counters = interface.and_then(|name| {
+            let mut interfaces = self
+                .interfaces
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if let Some(counters) = interfaces.get(&name) {
+                return Some(Arc::clone(counters));
+            }
+            if interfaces.len() == MAX_INTERFACE_TRAFFIC_KEYS {
+                return None;
+            }
+            let counters = Arc::new(PhysicalTrafficCounters::default());
+            interfaces.insert(name, Arc::clone(&counters));
+            Some(counters)
+        });
+        let counters = counters.as_deref().unwrap_or(&self.unattributed);
+        if received {
+            counters.received(bytes);
+        } else {
+            counters.sent(bytes);
+        }
+    }
+
+    fn observe(&self, stream: &TcpStream, bytes: usize, received: bool) {
+        #[cfg(target_os = "macos")]
+        {
+            use std::os::fd::AsFd;
+            let interface = spike_transport::last_outbound_interface(stream.as_fd())
+                .ok()
+                .flatten()
+                .map(|interface| interface.name);
+            self.record(interface, bytes, received);
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            let _ = (stream, bytes, received);
+        }
+    }
+}
+
+impl StreamTrafficObserver<TcpStream> for InterfaceTraffic {
+    fn received(&self, stream: &TcpStream, bytes: usize) {
+        self.observe(stream, bytes, true);
+    }
+
+    fn sent(&self, stream: &TcpStream, bytes: usize) {
+        self.observe(stream, bytes, false);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn labels_are_bounded_without_discarding_existing_totals_or_faking_a_route() {
+        let traffic = InterfaceTraffic::default();
+        for index in 0..MAX_INTERFACE_TRAFFIC_KEYS {
+            traffic.record(Some(format!("mock{index}")), 2, false);
+        }
+        traffic.record(Some("overflow".into()), 3, true);
+        traffic.record(None, 4, false);
+        traffic.record(Some("mock0".into()), 5, true);
+        traffic.record(Some("zero".into()), 0, true);
+        let snapshot = traffic.snapshot();
+        assert_eq!(snapshot.interfaces.len(), MAX_INTERFACE_TRAFFIC_KEYS);
+        assert_eq!(snapshot.interfaces[0].0, "mock0");
+        assert_eq!(
+            snapshot.interfaces[0].1,
+            PhysicalTrafficSnapshot {
+                received_bytes: 5,
+                sent_bytes: 2
+            }
+        );
+        assert_eq!(
+            snapshot.unattributed,
+            PhysicalTrafficSnapshot {
+                received_bytes: 3,
+                sent_bytes: 4
+            }
+        );
+    }
+
+    #[test]
+    fn a_new_owner_does_not_restore_physical_traffic_from_another_owner() {
+        let traffic = InterfaceTraffic::default();
+        traffic.record(Some("mock0".into()), 8, false);
+        let second = InterfaceTraffic::default();
+        assert_eq!(second.snapshot(), InterfaceTrafficSnapshot::default());
+        assert_eq!(traffic.snapshot().interfaces[0].1.sent_bytes, 8);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    async fn half_close_and_buffered_response_at_eof_keep_physical_byte_accounting() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let traffic = Arc::new(InterfaceTraffic::default());
+        let context = spike_transport::TcpTrafficContext::new(traffic.clone());
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let mut stream = context
+            .scope(crate::runtime::outbound::tcp_connect(
+                "127.0.0.1",
+                port,
+                Default::default(),
+            ))
+            .await
+            .unwrap();
+        let (mut peer, _) = listener.accept().await.unwrap();
+        stream.write_all(b"request").await.unwrap();
+        stream.shutdown().await.unwrap();
+        let mut request = Vec::new();
+        peer.read_to_end(&mut request).await.unwrap();
+        assert_eq!(request, b"request");
+        peer.write_all(b"response").await.unwrap();
+        drop(peer);
+        let mut response = Vec::new();
+        stream.read_to_end(&mut response).await.unwrap();
+        assert_eq!(response, b"response");
+        let observed = traffic.snapshot();
+        assert_eq!(
+            observed.interfaces,
+            vec![(
+                "lo0".into(),
+                PhysicalTrafficSnapshot {
+                    received_bytes: 8,
+                    sent_bytes: 7
+                }
+            )]
+        );
+        assert_eq!(observed.unattributed, PhysicalTrafficSnapshot::default());
+    }
+}

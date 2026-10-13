@@ -146,7 +146,11 @@ Older servers may omit `ip_rewrite`; typed clients default it to zero.
 
 ## Scraping compatible metrics
 
-**Partial compatibility:** interface traffic counters remain unimplemented.
+**Partial compatibility:** interface counters currently cover only macOS
+policy-directed outbound TCP opened by the shared connector. UDP/QUIC, inbound
+sockets, unscoped DNS/bootstrap/resource connections, external daemon traffic
+and other platforms are not yet covered. These are not whole-engine network
+totals; the metric HELP text also marks partial transport coverage.
 `GET /v1/metrics` and its `/metrics` alias return Prometheus text, not JSON. They
 retain all native `spike_*` metrics and add these compatible names:
 
@@ -160,6 +164,10 @@ retain all native `spike_*` metrics and add these compatible names:
 | `surge_active_bans` | gauge | Active, unexpired unauthorized-access bans; no addresses exposed |
 | `surge_policy_in_bytes_total{policy}` | counter | Policy download bytes from process-local connection accounting |
 | `surge_policy_out_bytes_total{policy}` | counter | Policy upload bytes from process-local connection accounting |
+| `surge_interface_in_bytes_total{interface}` | counter | Covered physical outbound TCP bytes received, grouped by the kernel's last outbound interface |
+| `surge_interface_out_bytes_total{interface}` | counter | Covered physical outbound TCP bytes sent, grouped by the kernel's last outbound interface |
+| `spike_tcp_interface_unattributed_in_bytes_total` | counter | Covered TCP receive bytes whose interface could not be verified or admitted |
+| `spike_tcp_interface_unattributed_out_bytes_total` | counter | Covered TCP send bytes whose interface could not be verified or admitted |
 
 Existing header authentication remains valid. Only GET on these two compatible
 metrics paths also accepts one URL-encoded `x-key` query parameter. Wrong,
@@ -186,12 +194,17 @@ embedded host process; the existing native performance resident-memory field is
 unchanged. No host-wide network totals or guessed interface labels are exported
 as engine interface traffic.
 
-The shared transport crate provides physical-I/O counters and a metered stream
-wrapper as an internal implementation foundation. They observe successful
-socket byte reads/writes below TLS and proxy framing, not IP/TCP headers or
-retransmissions. These primitives are not yet connected to runtime interface
-attribution, UDP/QUIC adapters, or metric export; their presence does not add
-interface metrics to this API.
+Physical stream counters observe only successful socket byte reads/writes below
+TLS and proxy framing, not IP/TCP headers or retransmissions. A physical socket
+is wrapped once, including when tunneled through multiple proxy layers. A
+captured worker context preserves its engine owner after the dial returns;
+explicit private worker contexts do not inherit the active engine's observer.
+The engine retains cumulative interface counters after socket closure, across
+reloads and profile switching; a new engine starts with no interface series.
+Persisted traffic history never restores them. Interface labels are bounded at
+128 per engine; unavailable observations and excess new labels go to the native
+unattributed counters, not a guessed interface. Existing labels keep counting.
+The existing native JSON schema and logical traffic/rate totals are unchanged.
 
 On macOS, the transport foundation can also query a borrowed socket's last
 outbound interface through XNU's `SIOCGCONNINFO`, without retaining a duplicate
@@ -201,8 +214,8 @@ interface, not the configured binding, the source address's owner, or a guessed
 default route. Local TCP/UDP IPv4/IPv6 tests cover outbound and accepted sockets,
 strict binding, unavailable-interface fallback, and a connection to the host's
 own non-loopback address routed through loopback. This observation does not
-identify each received UDP datagram's ingress interface and is not yet consumed
-by engine metrics. See Apple's [request ABI](https://github.com/apple-oss-distributions/xnu/blob/main/bsd/sys/socket_private.h)
+identify each received UDP datagram's ingress interface. Inbound and UDP/QUIC
+metric adapters remain unimplemented. See Apple's [request ABI](https://github.com/apple-oss-distributions/xnu/blob/main/bsd/sys/socket_private.h)
 and [IPv4 implementation](https://github.com/apple-oss-distributions/xnu/blob/main/bsd/netinet/in.c).
 
 ## Runtime profile switching

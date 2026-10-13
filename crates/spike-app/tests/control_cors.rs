@@ -552,6 +552,15 @@ fn policy_metrics_count_live_bytes_survive_reload_and_reset_on_restart() {
     assert!(compatible.contains(&format!(
         "surge_policy_in_bytes_total{{policy=\"DIRECT\"}} {download}\n"
     )));
+    #[cfg(target_os = "macos")]
+    for direction in ["in", "out"] {
+        assert!(
+            compatible.contains(&format!(
+                "surge_interface_{direction}_bytes_total{{interface=\"lo0\"}} 4\n"
+            )),
+            "physical outbound I/O must exclude the inbound CONNECT handshake: {compatible}"
+        );
+    }
     client
         .post(format!("{}/spike/reload", runtime.base_url))
         .bearer_auth(CONTROL_PASSWORD)
@@ -563,6 +572,8 @@ fn policy_metrics_count_live_bytes_survive_reload_and_reset_on_restart() {
     assert!(get("/v1/metrics").contains(&format!(
         "surge_policy_out_bytes_total{{policy=\"DIRECT\"}} {upload}\n"
     )));
+    #[cfg(target_os = "macos")]
+    assert!(get("/v1/metrics").contains("surge_interface_out_bytes_total{interface=\"lo0\"} 4\n"));
     drop(tunnel);
     drop(remote);
     let deadline = Instant::now() + Duration::from_secs(5);
@@ -599,6 +610,12 @@ fn policy_metrics_count_live_bytes_survive_reload_and_reset_on_restart() {
             .lines()
             .any(|line| line.starts_with("surge_policy_in_bytes_total{")
                 || line.starts_with("surge_policy_out_bytes_total{"))
+    );
+    assert!(
+        !text
+            .lines()
+            .any(|line| line.starts_with("surge_interface_in_bytes_total{")
+                || line.starts_with("surge_interface_out_bytes_total{"))
     );
 }
 

@@ -802,9 +802,22 @@ mod tests {
             revision: u64,
             bundled: &crate::runtime::BundledGeodata,
         ) -> Arc<RuntimeSnapshot> {
+            self.snapshot_with_metrics(
+                revision,
+                bundled,
+                &crate::runtime::stats::RuntimeMetrics::new(),
+            )
+            .await
+        }
+
+        async fn snapshot_with_metrics(
+            &self,
+            revision: u64,
+            bundled: &crate::runtime::BundledGeodata,
+            metrics: &Arc<crate::runtime::stats::RuntimeMetrics>,
+        ) -> Arc<RuntimeSnapshot> {
             let stores =
                 RuntimeStores::open_for_reload(&self.active, &self.directories.state_dir).await;
-            let metrics = crate::runtime::stats::RuntimeMetrics::new();
             let security =
                 crate::runtime::listen::ListenerSecurityConfig::new(Default::default(), false);
             load_snapshot_at_revision(
@@ -842,7 +855,7 @@ mod tests {
                     bundled_geodata: Some(bundled),
                     installed_modules_dir: None,
                     module_source_overrides: None,
-                    runtime_metrics: &metrics,
+                    runtime_metrics: metrics,
                 },
             )
             .await
@@ -876,7 +889,8 @@ mod tests {
             bundled: &crate::runtime::BundledGeodata,
             effective: crate::runtime::EffectiveConfigOptions,
         ) -> ControlPlane {
-            let snapshot = self.snapshot_with_bundled(7, bundled).await;
+            let metrics = crate::runtime::stats::RuntimeMetrics::new();
+            let snapshot = self.snapshot_with_metrics(7, bundled, &metrics).await;
             let stores =
                 RuntimeStores::open_for_reload(&self.active, &self.directories.state_dir).await;
             let plan = crate::runtime::listen::ListenPlan::from_profile_and_startup(
@@ -905,7 +919,7 @@ mod tests {
             >::new(tracing_subscriber::EnvFilter::new("off"));
             ControlPlane::new(
                 Arc::new(ArcSwap::from(snapshot)),
-                crate::runtime::stats::ConnectionLog::new(16),
+                crate::runtime::stats::ConnectionLog::new_inner(16, None, metrics),
                 self.directories.clone(),
                 stores,
                 super::super::events::RuntimeEventLog::new(16),
@@ -1402,12 +1416,113 @@ mod tests {
             .await
             .unwrap();
         assert!(script.as_str().unwrap().contains("surge_active_bans 0\n"));
-        let without_memory =
-            crate::runtime::control::api::compatible_prometheus_metrics(&native, None, 0);
+        let without_memory = crate::runtime::control::api::compatible_prometheus_metrics(
+            &native,
+            None,
+            0,
+            &Default::default(),
+        );
         assert!(
             !without_memory
                 .lines()
                 .any(|line| line.starts_with("surge_memory_bytes "))
+        );
+    }
+
+    #[tokio::test]
+    #[cfg(target_os = "macos")]
+    async fn physical_tcp_interface_totals_survive_reload_and_profile_switch_not_restart() {
+        use spike_transport::PhysicalTrafficSnapshot;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let fixture = Fixture::new();
+        let plane = fixture.plane_with_default_listener(false).await;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let retained = plane.current();
+        let mut stream = retained
+            .engine
+            .dial("DIRECT", "127.0.0.1", port)
+            .await
+            .unwrap();
+        let (mut peer, _) = listener.accept().await.unwrap();
+        stream.write_all(b"first").await.unwrap();
+        let mut payload = [0; 5];
+        peer.read_exact(&mut payload).await.unwrap();
+        peer.write_all(&payload).await.unwrap();
+        stream.read_exact(&mut payload).await.unwrap();
+        let first = plane
+            .conn_log
+            .runtime_metrics()
+            .interface_traffic_snapshot();
+        assert_eq!(
+            first.interfaces,
+            vec![(
+                "lo0".into(),
+                PhysicalTrafficSnapshot {
+                    received_bytes: 5,
+                    sent_bytes: 5
+                }
+            )]
+        );
+        assert_eq!(first.unattributed, PhysicalTrafficSnapshot::default());
+        let text = plane.surge_metrics().await;
+        assert!(text.contains("surge_interface_in_bytes_total{interface=\"lo0\"} 5\n"));
+        assert!(text.contains("surge_interface_out_bytes_total{interface=\"lo0\"} 5\n"));
+        let script = plane
+            .call_surge_http_api("GET", "/v1/metrics", serde_json::json!({}))
+            .await
+            .unwrap();
+        assert!(
+            script
+                .as_str()
+                .unwrap()
+                .contains("surge_interface_out_bytes_total{interface=\"lo0\"} 5\n")
+        );
+
+        plane.reload().await.unwrap();
+        assert!(!Arc::ptr_eq(&retained, &plane.current()));
+        stream.write_all(b"second").await.unwrap();
+        let mut payload = [0; 6];
+        peer.read_exact(&mut payload).await.unwrap();
+        peer.write_all(&payload).await.unwrap();
+        stream.read_exact(&mut payload).await.unwrap();
+        let expected = plane
+            .conn_log
+            .runtime_metrics()
+            .interface_traffic_snapshot();
+        assert_eq!(
+            expected.interfaces[0].1,
+            PhysicalTrafficSnapshot {
+                received_bytes: 11,
+                sent_bytes: 11
+            }
+        );
+        drop(stream);
+        assert_eq!(peer.read(&mut payload).await.unwrap(), 0);
+        plane.switch_named_profile("Edited").await.unwrap();
+        assert_eq!(
+            plane
+                .conn_log
+                .runtime_metrics()
+                .interface_traffic_snapshot(),
+            expected
+        );
+        let restarted = fixture.plane_with_default_listener(false).await;
+        assert!(
+            restarted
+                .conn_log
+                .runtime_metrics()
+                .interface_traffic_snapshot()
+                .interfaces
+                .is_empty()
+        );
+        assert!(
+            !restarted
+                .surge_metrics()
+                .await
+                .lines()
+                .any(|line| line.starts_with("surge_interface_in_bytes_total{"))
         );
     }
 

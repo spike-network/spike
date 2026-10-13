@@ -351,7 +351,8 @@ pub(crate) fn format_http_host(host: &str, port: u16, scheme: &str) -> String {
     }
 }
 
-pub(crate) type DotStream = tokio_rustls::client::TlsStream<tokio::net::TcpStream>;
+pub(crate) type DotStream =
+    tokio_rustls::client::TlsStream<crate::runtime::outbound::PhysicalTcpStream>;
 pub(crate) type DotKey = (SocketAddr, String, bool);
 pub(crate) type Doh3Sender = h3::client::SendRequest<h3_quinn::OpenStreams, Bytes>;
 
@@ -404,7 +405,7 @@ pub(crate) struct QuicClientSession {
 }
 
 pub(crate) struct PlainTcpConn {
-    stream: TcpStream,
+    stream: crate::runtime::outbound::PhysicalTcpStream,
     last_used: Instant,
 }
 
@@ -426,7 +427,10 @@ impl PlainTcpPool {
             .clear();
     }
 
-    pub(in crate::runtime::dns) fn take(&self, key: &(String, u16)) -> Option<TcpStream> {
+    pub(in crate::runtime::dns) fn take(
+        &self,
+        key: &(String, u16),
+    ) -> Option<crate::runtime::outbound::PhysicalTcpStream> {
         let mut pool = self
             .connections
             .lock()
@@ -441,7 +445,11 @@ impl PlainTcpPool {
         None
     }
 
-    pub(in crate::runtime::dns) fn put(&self, key: (String, u16), stream: TcpStream) {
+    pub(in crate::runtime::dns) fn put(
+        &self,
+        key: (String, u16),
+        stream: crate::runtime::outbound::PhysicalTcpStream,
+    ) {
         let mut pool = self
             .connections
             .lock()
@@ -1105,7 +1113,7 @@ pub(crate) async fn dot_connect(
     let tcp = tcp_connect_with_addresses(host, port, options, resolved_addresses)
         .await
         .with_context(|| format!("DoT connect {host}:{port}"))?;
-    let peer = tcp.peer_addr().context("read DoT peer address")?;
+    let peer = tcp.get_ref().peer_addr().context("read DoT peer address")?;
     let config = build_tls_client(skip_cert)?;
     let connector = TlsConnector::from(config);
     let name =

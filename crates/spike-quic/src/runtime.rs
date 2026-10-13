@@ -45,9 +45,36 @@ impl quinn::Runtime for ScopedRuntime {
 pub fn default_runtime() -> Option<Arc<dyn quinn::Runtime>> {
     let inner = quinn::default_runtime()?;
     let context = WorkerContext::capture();
-    if context.is_scoped() {
+    if context.has_context() {
         Some(Arc::new(ScopedRuntime { inner, context }))
     } else {
         Some(inner)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use spike_transport::{StreamTrafficObserver, TcpTrafficContext};
+    use tokio::net::TcpStream;
+
+    struct Observer;
+    impl StreamTrafficObserver<TcpStream> for Observer {
+        fn received(&self, _: &TcpStream, _: usize) {}
+        fn sent(&self, _: &TcpStream, _: usize) {}
+    }
+
+    #[tokio::test]
+    async fn runtime_workers_inherit_telemetry_without_impersonating_editor_admission() {
+        let context = TcpTrafficContext::new(Arc::new(Observer));
+        let runtime = context.scope(async { default_runtime().unwrap() }).await;
+        assert!(!WorkerContext::capture().has_context());
+        let (send, receive) = tokio::sync::oneshot::channel();
+        runtime.spawn(Box::pin(async move {
+            assert!(!WorkerContext::capture().is_scoped());
+            send.send(TcpTrafficContext::capture().is_scoped()).unwrap();
+        }));
+        assert!(receive.await.unwrap());
+        assert!(!WorkerContext::capture().has_context());
     }
 }

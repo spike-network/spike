@@ -32,4 +32,7 @@ pub use tls::{
     wrap_tls_stream_negotiated, wrap_tls_stream_proxy_configured,
     wrap_tls_stream_proxy_configured_with_identity,
 };
-pub use traffic::{MeteredStream, PhysicalTrafficCounters, PhysicalTrafficSnapshot};
+pub use traffic::{
+    MeteredStream, PhysicalTrafficCounters, PhysicalTrafficSnapshot, StreamTrafficObserver,
+    TcpTrafficContext,
+};

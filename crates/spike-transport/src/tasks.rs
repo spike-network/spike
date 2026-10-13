@@ -42,40 +42,66 @@ impl Drop for Restore {
 }
 
 struct Entered {
-    _hook: Box<dyn ScopeGuard>,
-    _restore: Restore,
+    _worker: Option<(Box<dyn ScopeGuard>, Restore)>,
+    _traffic: crate::traffic::TcpTrafficGuard,
 }
 
 /// A captured context can be used by library executors after the parent exits.
 #[derive(Clone, Default)]
-pub struct WorkerContext(Option<Arc<dyn WorkerScope>>);
+pub struct WorkerContext {
+    scope: Option<Arc<dyn WorkerScope>>,
+    tcp_traffic: crate::TcpTrafficContext,
+}
 
 impl WorkerContext {
     pub fn capture() -> Self {
-        Self(CURRENT.with(|slot| slot.borrow().clone()))
+        Self {
+            scope: CURRENT.with(|slot| slot.borrow().clone()),
+            tcp_traffic: crate::TcpTrafficContext::capture(),
+        }
     }
 
     pub fn new(scope: Arc<dyn WorkerScope>) -> Self {
-        Self(Some(scope))
+        Self {
+            scope: Some(scope),
+            tcp_traffic: crate::TcpTrafficContext::default(),
+        }
     }
 
     pub fn is_scoped(&self) -> bool {
-        self.0.is_some()
+        self.scope.is_some()
     }
 
-    fn enter(&self) -> Option<Entered> {
-        self.0.as_ref().map(|scope| {
+    /// Independent telemetry also needs inheritance without worker admission.
+    pub fn has_context(&self) -> bool {
+        self.is_scoped() || self.tcp_traffic.is_scoped()
+    }
+
+    pub(crate) fn with_tcp_traffic(mut self, traffic: crate::TcpTrafficContext) -> Self {
+        self.tcp_traffic = traffic;
+        self
+    }
+
+    fn clear(&mut self) {
+        self.scope.take();
+        self.tcp_traffic = crate::TcpTrafficContext::default();
+    }
+
+    fn enter(&self) -> Entered {
+        let traffic = self.tcp_traffic.enter();
+        let worker = self.scope.as_ref().map(|scope| {
             let previous = CURRENT.with(|slot| slot.replace(Some(Arc::clone(scope))));
             let restore = Restore {
                 previous,
                 _thread: PhantomData,
             };
             let hook = Arc::clone(scope).enter();
-            Entered {
-                _hook: hook,
-                _restore: restore,
-            }
-        })
+            (hook, restore)
+        });
+        Entered {
+            _worker: worker,
+            _traffic: traffic,
+        }
     }
 
     /// Enter a context without reserving a new worker (for an owned operation).
@@ -96,7 +122,7 @@ impl WorkerContext {
 
     fn prepare<F: Future>(&self, future: F) -> (OwnedFuture<F>, Option<Arc<dyn WorkerReceipt>>) {
         let reservation = self
-            .0
+            .scope
             .as_ref()
             .map(|scope| Arc::clone(scope).reserve())
             .transpose();
@@ -130,7 +156,7 @@ impl WorkerContext {
         F: Future + Send + 'static,
         F::Output: Send + 'static,
     {
-        if self.0.is_none() {
+        if !self.has_context() {
             return tokio::spawn(future);
         }
         let (future, receipt) = self.prepare(future);
@@ -145,7 +171,7 @@ impl WorkerContext {
         F: Future + Send + 'static,
         F::Output: Send + 'static,
     {
-        if self.0.is_none() {
+        if !self.has_context() {
             return set.spawn(future);
         }
         let (future, receipt) = self.prepare(future);
@@ -160,11 +186,11 @@ impl WorkerContext {
         T: Send + 'static,
         F: FnOnce() -> T + Send + 'static,
     {
-        if self.0.is_none() {
+        if !self.has_context() {
             return Ok(tokio::task::spawn_blocking(action));
         }
         let reservation = self
-            .0
+            .scope
             .as_ref()
             .map(|scope| Arc::clone(scope).reserve())
             .transpose();
@@ -224,7 +250,7 @@ impl<F: Future> Future for OwnedFuture<F> {
             result
         };
         if result.is_ready() {
-            this.context.0.take();
+            this.context.clear();
             this.receipt.take();
         }
         result
@@ -237,7 +263,7 @@ impl<F> Drop for OwnedFuture<F> {
             let _entered = self.context.enter();
             self.future.take();
         }
-        self.context.0.take();
+        self.context.clear();
         self.receipt.take();
     }
 }
@@ -254,7 +280,7 @@ impl<F> Drop for BlockingWork<F> {
             let _entered = self.context.enter();
             self.action.take();
         }
-        self.context.0.take();
+        self.context.clear();
         self.receipt.take();
     }
 }

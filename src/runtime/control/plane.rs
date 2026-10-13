@@ -996,6 +996,7 @@ impl ControlPlane {
             &metrics,
             performance::physical_footprint_bytes(),
             active_bans,
+            &self.conn_log.runtime_metrics().interface_traffic_snapshot(),
         )
     }
 

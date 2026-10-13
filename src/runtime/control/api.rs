@@ -1446,6 +1446,7 @@ pub(super) fn compatible_prometheus_metrics(
     metrics: &crate::runtime::ControlMetrics,
     memory_bytes: Option<u64>,
     active_bans: usize,
+    interface_traffic: &crate::runtime::stats::InterfaceTrafficSnapshot,
 ) -> String {
     use std::fmt::Write as _;
     let mut output = prometheus_metrics(metrics);
@@ -1512,6 +1513,38 @@ pub(super) fn compatible_prometheus_metrics(
             output,
             "surge_policy_out_bytes_total{{policy=\"{label}\"}} {}",
             policy.upload_bytes
+        );
+    }
+    if cfg!(target_os = "macos") || !interface_traffic.interfaces.is_empty() {
+        output.push_str(
+            "# HELP surge_interface_in_bytes_total Observed physical outbound TCP bytes received per last outbound interface (partial transport coverage).\n\
+             # TYPE surge_interface_in_bytes_total counter\n\
+             # HELP surge_interface_out_bytes_total Observed physical outbound TCP bytes sent per last outbound interface (partial transport coverage).\n\
+             # TYPE surge_interface_out_bytes_total counter\n",
+        );
+        for (interface, traffic) in &interface_traffic.interfaces {
+            let label = prometheus_label(interface);
+            let _ = writeln!(
+                output,
+                "surge_interface_in_bytes_total{{interface=\"{label}\"}} {}",
+                traffic.received_bytes
+            );
+            let _ = writeln!(
+                output,
+                "surge_interface_out_bytes_total{{interface=\"{label}\"}} {}",
+                traffic.sent_bytes
+            );
+        }
+        let _ = writeln!(
+            output,
+            "# HELP spike_tcp_interface_unattributed_in_bytes_total Observed physical TCP receive bytes without a verified interface or admitted label.\n\
+             # TYPE spike_tcp_interface_unattributed_in_bytes_total counter\n\
+             spike_tcp_interface_unattributed_in_bytes_total {}\n\
+             # HELP spike_tcp_interface_unattributed_out_bytes_total Observed physical TCP send bytes without a verified interface or admitted label.\n\
+             # TYPE spike_tcp_interface_unattributed_out_bytes_total counter\n\
+             spike_tcp_interface_unattributed_out_bytes_total {}",
+            interface_traffic.unattributed.received_bytes,
+            interface_traffic.unattributed.sent_bytes,
         );
     }
     output

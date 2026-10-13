@@ -328,7 +328,9 @@ impl ResolvedAddresses {
 }
 
 /// Connect to `host:port`, optionally filtering out IPv6 results.
-pub async fn tcp_connect(host: &str, port: u16, opts: DialOptions) -> Result<TcpStream> {
+pub(crate) type PhysicalTcpStream = spike_transport::MeteredStream<TcpStream>;
+
+pub async fn tcp_connect(host: &str, port: u16, opts: DialOptions) -> Result<PhysicalTcpStream> {
     tcp_connect_with_addresses(host, port, opts, ResolvedAddresses::Unresolved).await
 }
 
@@ -339,7 +341,7 @@ pub(crate) async fn tcp_connect_with_addresses(
     port: u16,
     opts: DialOptions,
     resolved: ResolvedAddresses,
-) -> Result<TcpStream> {
+) -> Result<PhysicalTcpStream> {
     let result =
         tokio::time::timeout(opts.timeout, tcp_connect_inner(host, port, opts, resolved)).await;
     match result {
@@ -353,7 +355,7 @@ async fn tcp_connect_inner(
     port: u16,
     opts: DialOptions,
     resolved: ResolvedAddresses,
-) -> Result<TcpStream> {
+) -> Result<PhysicalTcpStream> {
     let (authoritative, allow_selected_ipv6) = match resolved {
         ResolvedAddresses::Unresolved => (None, false),
         ResolvedAddresses::Deferred(resolver) => {
@@ -397,7 +399,8 @@ async fn tcp_connect_inner(
             candidates
         }
     };
-    connect_candidates(host, port, candidates, opts).await
+    let stream = connect_candidates(host, port, candidates, opts).await?;
+    Ok(spike_transport::TcpTrafficContext::capture().meter(stream))
 }
 
 pub(crate) async fn resolve_addresses(
@@ -1847,7 +1850,7 @@ mod parse_tests {
         )
         .await
         .unwrap();
-        assert!(stream.peer_addr().unwrap().ip().is_ipv6());
+        assert!(stream.get_ref().peer_addr().unwrap().ip().is_ipv6());
         accept.await.unwrap();
 
         let error = tcp_connect_with_addresses(
@@ -1918,7 +1921,10 @@ mod parse_tests {
         .await
         .unwrap();
 
-        assert_eq!(stream.peer_addr().unwrap().ip().to_string(), "127.0.0.1");
+        assert_eq!(
+            stream.get_ref().peer_addr().unwrap().ip().to_string(),
+            "127.0.0.1"
+        );
         accept.await.unwrap();
     }
 

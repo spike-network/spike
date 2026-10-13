@@ -3347,6 +3347,28 @@ impl PolicyEngine {
         leaf: &LeafPolicy,
         target_host: &str,
         target_port: u16,
+        chain: Vec<String>,
+        dial_context: DialContext,
+    ) -> Result<HttpDial> {
+        self.metrics
+            .tcp_traffic_context()
+            .scope(self.dial_http_leaf_transport(
+                leaf_name,
+                leaf,
+                target_host,
+                target_port,
+                chain,
+                dial_context,
+            ))
+            .await
+    }
+
+    async fn dial_http_leaf_transport(
+        self: &Arc<Self>,
+        leaf_name: &str,
+        leaf: &LeafPolicy,
+        target_host: &str,
+        target_port: u16,
         mut chain: Vec<String>,
         dial_context: DialContext,
     ) -> Result<HttpDial> {
@@ -3462,6 +3484,28 @@ impl PolicyEngine {
     }
 
     pub(in crate::runtime::group) async fn dial_leaf_impl(
+        self: &Arc<Self>,
+        policy: &str,
+        leaf: &crate::runtime::policy::LeafPolicy,
+        target_host: &str,
+        target_port: u16,
+        chain: Vec<String>,
+        dial_context: DialContext,
+    ) -> Result<AnyStream> {
+        self.metrics
+            .tcp_traffic_context()
+            .scope(self.dial_leaf_transport(
+                policy,
+                leaf,
+                target_host,
+                target_port,
+                chain,
+                dial_context,
+            ))
+            .await
+    }
+
+    async fn dial_leaf_transport(
         self: &Arc<Self>,
         policy: &str,
         leaf: &crate::runtime::policy::LeafPolicy,

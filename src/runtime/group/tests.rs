@@ -2169,10 +2169,22 @@ Balance = load-balance, A, B
 }
 
 async fn start_http_connect_proxy() -> (u16, tokio::task::JoinHandle<()>) {
+    let (port, _, task) = start_counted_http_connect_proxy().await;
+    (port, task)
+}
+
+async fn start_counted_http_connect_proxy() -> (
+    u16,
+    Arc<spike_transport::PhysicalTrafficCounters>,
+    tokio::task::JoinHandle<()>,
+) {
     let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
     let port = listener.local_addr().unwrap().port();
+    let counters = Arc::new(spike_transport::PhysicalTrafficCounters::default());
+    let observed = Arc::clone(&counters);
     let task = tokio::spawn(async move {
-        let (mut client, _) = listener.accept().await.unwrap();
+        let (client, _) = listener.accept().await.unwrap();
+        let mut client = spike_transport::MeteredStream::new(client, observed);
         let mut request = Vec::new();
         loop {
             let mut chunk = [0u8; 1024];
@@ -2196,7 +2208,7 @@ async fn start_http_connect_proxy() -> (u16, tokio::task::JoinHandle<()>) {
             .unwrap();
         let _ = tokio::io::copy_bidirectional(&mut client, &mut upstream).await;
     });
-    (port, task)
+    (port, counters, task)
 }
 
 async fn start_repeating_http_connect_proxy() -> (
@@ -4278,7 +4290,7 @@ async fn five_http_proxy_layers_reach_the_target() {
         stream.read_exact(&mut payload).await.unwrap();
         stream.write_all(&payload).await.unwrap();
     });
-    let (bottom_port, bottom_task) = start_http_connect_proxy().await;
+    let (bottom_port, bottom_traffic, bottom_task) = start_counted_http_connect_proxy().await;
     let (fourth_port, fourth_task) = start_http_connect_proxy().await;
     let (third_port, third_task) = start_http_connect_proxy().await;
     let (second_port, second_task) = start_http_connect_proxy().await;
@@ -4300,6 +4312,26 @@ Top = http, 127.0.0.1, {top_port}, underlying-proxy=Second
     stream.read_exact(&mut echoed).await.unwrap();
     assert_eq!(&echoed, b"nested-chain");
 
+    #[cfg(target_os = "macos")]
+    {
+        let traffic = engine.metrics.interface_traffic_snapshot();
+        assert_eq!(traffic.interfaces.len(), 1);
+        assert_eq!(traffic.interfaces[0].0, "lo0");
+        let physical = bottom_traffic.snapshot();
+        assert!(
+            physical.received_bytes > 12,
+            "proxy framing must count below decoding"
+        );
+        assert_eq!(traffic.interfaces[0].1.sent_bytes, physical.received_bytes);
+        assert_eq!(traffic.interfaces[0].1.received_bytes, physical.sent_bytes);
+        assert_eq!(
+            traffic.unattributed,
+            spike_transport::PhysicalTrafficSnapshot::default()
+        );
+    }
+    #[cfg(not(target_os = "macos"))]
+    let _ = bottom_traffic;
+
     drop(stream);
     for task in [
         target_task,
@@ -4310,6 +4342,7 @@ Top = http, 127.0.0.1, {top_port}, underlying-proxy=Second
         top_task,
     ] {
         task.abort();
+        let _ = task.await;
     }
 }
 

@@ -35,8 +35,10 @@ fn push_connection_event(
         });
 }
 
+mod interface_traffic;
 #[cfg(test)]
 mod wake_tests;
+pub(crate) use interface_traffic::InterfaceTrafficSnapshot;
 
 pub(crate) const LATENCY_BUCKETS_MS: [u64; 12] = [
     5, 10, 25, 50, 100, 250, 500, 1_000, 2_500, 5_000, 10_000, 30_000,
@@ -565,6 +567,7 @@ fn traffic_total_shard() -> usize {
 /// transactional runtime snapshot reloads.
 #[derive(Debug, Default)]
 pub(crate) struct RuntimeMetrics {
+    interface_traffic: Arc<interface_traffic::InterfaceTraffic>,
     ip_rewrite_reflect: AtomicU64,
     ip_rewrite_reject: AtomicU64,
     ip_rewrite_drop: AtomicU64,
@@ -588,6 +591,21 @@ pub(crate) struct RuntimeMetrics {
 }
 
 impl RuntimeMetrics {
+    pub(crate) fn tcp_traffic_context(&self) -> spike_transport::TcpTrafficContext {
+        #[cfg(target_os = "macos")]
+        {
+            spike_transport::TcpTrafficContext::new(Arc::clone(&self.interface_traffic) as Arc<_>)
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            spike_transport::TcpTrafficContext::default()
+        }
+    }
+
+    pub(crate) fn interface_traffic_snapshot(&self) -> InterfaceTrafficSnapshot {
+        self.interface_traffic.snapshot()
+    }
+
     pub(crate) fn record_ip_rewrite(&self, action: crate::profile::IpRewriteAction) {
         use crate::profile::IpRewriteAction;
         let counter = match action {
@@ -1237,7 +1255,7 @@ impl ConnectionLog {
     }
 
     #[cfg(any(test, feature = "bench-internals"))]
-    fn new_inner(
+    pub(crate) fn new_inner(
         max_recent: usize,
         events: Option<Arc<RuntimeEventLog>>,
         runtime_metrics: Arc<RuntimeMetrics>,

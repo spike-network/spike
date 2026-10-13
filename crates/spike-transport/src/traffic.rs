@@ -1,11 +1,80 @@
 //! Byte observations at a physical transport boundary, before proxy decoding.
 
+use std::cell::RefCell;
+use std::future::Future;
 use std::io::{self, IoSlice};
+use std::marker::PhantomData;
 use std::pin::Pin;
+use std::rc::Rc;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::task::{Context, Poll};
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
+use tokio::net::TcpStream;
+
+/// The owning engine supplies attribution; the stream reports successful I/O
+/// while still borrowing the physical socket, below TLS and proxy framing.
+pub trait StreamTrafficObserver<T>: Send + Sync {
+    fn received(&self, stream: &T, bytes: usize);
+    fn sent(&self, stream: &T, bytes: usize);
+}
+
+thread_local! {
+    static TCP_OBSERVER: RefCell<Option<Arc<dyn StreamTrafficObserver<TcpStream>>>> =
+        const { RefCell::new(None) };
+}
+
+#[derive(Clone, Default)]
+pub struct TcpTrafficContext(Option<Arc<dyn StreamTrafficObserver<TcpStream>>>);
+
+impl TcpTrafficContext {
+    pub fn new(observer: Arc<dyn StreamTrafficObserver<TcpStream>>) -> Self {
+        Self(Some(observer))
+    }
+
+    pub fn capture() -> Self {
+        Self(TCP_OBSERVER.with(|slot| slot.borrow().clone()))
+    }
+
+    pub fn is_scoped(&self) -> bool {
+        self.0.is_some()
+    }
+
+    pub async fn scope<F: Future>(&self, future: F) -> F::Output {
+        if self.0.is_none() && !Self::capture().is_scoped() {
+            return future.await;
+        }
+        crate::tasks::WorkerContext::capture()
+            .with_tcp_traffic(self.clone())
+            .scope(future)
+            .await
+    }
+
+    pub fn meter(&self, stream: TcpStream) -> MeteredStream<TcpStream> {
+        MeteredStream {
+            inner: stream,
+            observer: self.0.clone().map(StreamObserver::Dynamic),
+        }
+    }
+
+    pub(crate) fn enter(&self) -> TcpTrafficGuard {
+        TcpTrafficGuard {
+            previous: TCP_OBSERVER.with(|slot| slot.replace(self.0.clone())),
+            _thread: PhantomData,
+        }
+    }
+}
+
+pub(crate) struct TcpTrafficGuard {
+    previous: Option<Arc<dyn StreamTrafficObserver<TcpStream>>>,
+    _thread: PhantomData<Rc<()>>,
+}
+
+impl Drop for TcpTrafficGuard {
+    fn drop(&mut self) {
+        TCP_OBSERVER.with(|slot| *slot.borrow_mut() = self.previous.take());
+    }
+}
 
 /// A runtime owns these counters and associates them with a verified interface.
 /// They are never global or persisted. Multiple sockets on that interface share
@@ -52,20 +121,57 @@ fn saturating_add(counter: &AtomicU64, bytes: u64) {
 
 /// Wrap the physical stream once, below TLS, framing and proxy chains. Counts
 /// are successful socket I/O bytes, not IP/TCP headers or retransmissions.
-/// This wrapper neither identifies interfaces nor selects routes.
-#[derive(Debug)]
+/// Attribution belongs to the owning observer; this wrapper never selects routes.
 pub struct MeteredStream<T> {
     inner: T,
-    counters: Arc<PhysicalTrafficCounters>,
+    observer: Option<StreamObserver<T>>,
+}
+
+enum StreamObserver<T> {
+    Counters(Arc<PhysicalTrafficCounters>),
+    Dynamic(Arc<dyn StreamTrafficObserver<T>>),
+}
+
+impl<T: std::fmt::Debug> std::fmt::Debug for MeteredStream<T> {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("MeteredStream")
+            .field("inner", &self.inner)
+            .field("metered", &self.observer.is_some())
+            .finish()
+    }
 }
 
 impl<T> MeteredStream<T> {
     pub fn new(inner: T, counters: Arc<PhysicalTrafficCounters>) -> Self {
-        Self { inner, counters }
+        Self {
+            inner,
+            observer: Some(StreamObserver::Counters(counters)),
+        }
     }
 
     pub fn get_ref(&self) -> &T {
         &self.inner
+    }
+
+    fn received(&self, bytes: usize) {
+        if bytes != 0 {
+            match &self.observer {
+                Some(StreamObserver::Counters(counters)) => counters.received(bytes),
+                Some(StreamObserver::Dynamic(observer)) => observer.received(&self.inner, bytes),
+                None => {}
+            }
+        }
+    }
+
+    fn sent(&self, bytes: usize) {
+        if bytes != 0 {
+            match &self.observer {
+                Some(StreamObserver::Counters(counters)) => counters.sent(bytes),
+                Some(StreamObserver::Dynamic(observer)) => observer.sent(&self.inner, bytes),
+                None => {}
+            }
+        }
     }
 }
 
@@ -79,7 +185,7 @@ impl<T: AsyncRead + Unpin> AsyncRead for MeteredStream<T> {
         let before = buffer.filled().len();
         let result = Pin::new(&mut this.inner).poll_read(cx, buffer);
         if matches!(result, Poll::Ready(Ok(()))) {
-            this.counters.received(buffer.filled().len() - before);
+            this.received(buffer.filled().len() - before);
         }
         result
     }
@@ -94,7 +200,7 @@ impl<T: AsyncWrite + Unpin> AsyncWrite for MeteredStream<T> {
         let this = self.get_mut();
         let result = Pin::new(&mut this.inner).poll_write(cx, buffer);
         if let Poll::Ready(Ok(bytes)) = result {
-            this.counters.sent(bytes);
+            this.sent(bytes);
         }
         result
     }
@@ -107,7 +213,7 @@ impl<T: AsyncWrite + Unpin> AsyncWrite for MeteredStream<T> {
         let this = self.get_mut();
         let result = Pin::new(&mut this.inner).poll_write_vectored(cx, buffers);
         if let Poll::Ready(Ok(bytes)) = result {
-            this.counters.sent(bytes);
+            this.sent(bytes);
         }
         result
     }
@@ -129,6 +235,198 @@ impl<T: AsyncWrite + Unpin> AsyncWrite for MeteredStream<T> {
 mod tests {
     use super::*;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    #[derive(Default)]
+    struct Observer(PhysicalTrafficCounters);
+
+    impl StreamTrafficObserver<TcpStream> for Observer {
+        fn received(&self, _: &TcpStream, bytes: usize) {
+            self.0.received(bytes);
+        }
+
+        fn sent(&self, _: &TcpStream, bytes: usize) {
+            self.0.sent(bytes);
+        }
+    }
+
+    async fn scoped_exchange(payload: &[u8]) {
+        tokio::time::timeout(std::time::Duration::from_secs(3), async {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let address = listener.local_addr().unwrap();
+            let peer = tokio::spawn(async move {
+                let (mut peer, _) = listener.accept().await.unwrap();
+                let mut bytes = Vec::new();
+                peer.read_to_end(&mut bytes).await.unwrap();
+                peer.write_all(&bytes).await.unwrap();
+            });
+            let socket = TcpStream::connect(address).await.unwrap();
+            let mut stream = TcpTrafficContext::capture().meter(socket);
+            stream.write_all(payload).await.unwrap();
+            stream.shutdown().await.unwrap();
+            let mut response = Vec::new();
+            stream.read_to_end(&mut response).await.unwrap();
+            assert_eq!(response, payload);
+            drop(stream);
+            peer.await.unwrap();
+        })
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn tcp_contexts_do_not_count_other_owners_or_unscoped_io() {
+        let first = Arc::new(Observer::default());
+        let second = Arc::new(Observer::default());
+        let first_context = TcpTrafficContext::new(first.clone());
+        let second_context = TcpTrafficContext::new(second.clone());
+        tokio::join!(
+            first_context.scope(scoped_exchange(b"first")),
+            second_context.scope(scoped_exchange(b"second")),
+            scoped_exchange(b"unscoped"),
+        );
+        assert_eq!(
+            first.0.snapshot(),
+            PhysicalTrafficSnapshot {
+                received_bytes: 5,
+                sent_bytes: 5
+            }
+        );
+        assert_eq!(
+            second.0.snapshot(),
+            PhysicalTrafficSnapshot {
+                received_bytes: 6,
+                sent_bytes: 6
+            }
+        );
+        assert!(!TcpTrafficContext::capture().is_scoped());
+    }
+
+    #[tokio::test]
+    async fn tcp_stream_keeps_its_observer_after_the_dial_scope_finishes() {
+        let observer = Arc::new(Observer::default());
+        let context = TcpTrafficContext::new(observer.clone());
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let mut stream = context
+            .scope(async {
+                TcpTrafficContext::capture().meter(TcpStream::connect(address).await.unwrap())
+            })
+            .await;
+        drop(context);
+        assert!(!TcpTrafficContext::capture().is_scoped());
+        let (mut peer, _) = listener.accept().await.unwrap();
+        stream.write_all(b"after").await.unwrap();
+        let mut payload = [0; 5];
+        peer.read_exact(&mut payload).await.unwrap();
+        peer.write_all(&payload).await.unwrap();
+        stream.read_exact(&mut payload).await.unwrap();
+        drop(stream);
+        assert_eq!(peer.read(&mut payload).await.unwrap(), 0);
+        assert_eq!(
+            observer.0.snapshot(),
+            PhysicalTrafficSnapshot {
+                received_bytes: 5,
+                sent_bytes: 5
+            }
+        );
+    }
+
+    #[tokio::test]
+    async fn captured_workers_keep_the_observer_after_the_parent_scope_finishes() {
+        let observer = Arc::new(Observer::default());
+        let context = TcpTrafficContext::new(observer.clone());
+        let worker = context
+            .scope(async { crate::tasks::WorkerContext::capture() })
+            .await;
+        assert!(
+            !worker.is_scoped(),
+            "traffic must not impersonate worker admission"
+        );
+        assert!(!TcpTrafficContext::capture().is_scoped());
+        worker.spawn(scoped_exchange(b"worker")).await.unwrap();
+        let mut tasks = tokio::task::JoinSet::new();
+        worker.spawn_in(&mut tasks, scoped_exchange(b"join"));
+        tasks.join_next().await.unwrap().unwrap();
+        assert!(
+            worker
+                .spawn_blocking(|| TcpTrafficContext::capture().is_scoped())
+                .unwrap()
+                .await
+                .unwrap()
+        );
+        assert!(!TcpTrafficContext::capture().is_scoped());
+        assert_eq!(
+            observer.0.snapshot(),
+            PhysicalTrafficSnapshot {
+                received_bytes: 10,
+                sent_bytes: 10
+            }
+        );
+    }
+
+    #[tokio::test]
+    async fn traffic_context_is_restored_after_pending_and_cancellation_including_destruction() {
+        use std::sync::atomic::AtomicBool;
+        struct DropProbe(Arc<AtomicBool>);
+        impl Drop for DropProbe {
+            fn drop(&mut self) {
+                self.0
+                    .store(TcpTrafficContext::capture().is_scoped(), Ordering::Relaxed);
+            }
+        }
+        let observer = Arc::new(Observer::default());
+        let context = TcpTrafficContext::new(observer);
+        let dropped_in_context = Arc::new(AtomicBool::new(false));
+        let probe = DropProbe(Arc::clone(&dropped_in_context));
+        let mut future = Box::pin(context.scope(async move {
+            let _probe = probe;
+            std::future::pending::<()>().await;
+        }));
+        assert!(futures_util::poll!(&mut future).is_pending());
+        assert!(!TcpTrafficContext::capture().is_scoped());
+        drop(future);
+        assert!(dropped_in_context.load(Ordering::Relaxed));
+        assert!(!TcpTrafficContext::capture().is_scoped());
+    }
+
+    struct PrivateScope;
+    struct Receipt;
+    impl crate::tasks::WorkerReceipt for Receipt {
+        fn attach(&self, _: tokio::task::AbortHandle) {}
+    }
+    impl crate::tasks::WorkerScope for PrivateScope {
+        fn reserve(self: Arc<Self>) -> anyhow::Result<Arc<dyn crate::tasks::WorkerReceipt>> {
+            Ok(Arc::new(Receipt))
+        }
+        fn enter(self: Arc<Self>) -> Box<dyn crate::tasks::ScopeGuard> {
+            Box::new(())
+        }
+    }
+
+    #[tokio::test]
+    async fn explicit_private_workers_and_empty_scopes_do_not_inherit_an_engine_observer() {
+        let observer = Arc::new(Observer::default());
+        let context = TcpTrafficContext::new(observer.clone());
+        context
+            .scope(async {
+                assert!(TcpTrafficContext::capture().is_scoped());
+                let private = crate::tasks::WorkerContext::new(Arc::new(PrivateScope));
+                private
+                    .scope(async {
+                        assert!(crate::tasks::WorkerContext::capture().is_scoped());
+                        assert!(!TcpTrafficContext::capture().is_scoped());
+                        scoped_exchange(b"private").await;
+                    })
+                    .await;
+                assert!(TcpTrafficContext::capture().is_scoped());
+                TcpTrafficContext::default()
+                    .scope(scoped_exchange(b"empty"))
+                    .await;
+                assert!(TcpTrafficContext::capture().is_scoped());
+            })
+            .await;
+        assert_eq!(observer.0.snapshot(), PhysicalTrafficSnapshot::default());
+    }
 
     #[tokio::test]
     async fn partial_io_pending_cancellation_and_half_close_count_once() {
