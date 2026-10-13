@@ -521,7 +521,7 @@ HTTP 与 SSH 节点的编辑字段元数据将 `test-timeout`、`test-udp`、`hy
 | `SRC-PORT` | ✅ 生效 | 使用 HTTP/SOCKS/mixed/MTProto 客户端 peer port，以及 TUN/TPROXY TCP/UDP flow source port；缺少该元数据时不命中 |
 | `IN-PORT` | ✅ 生效 | 匹配 HTTP、SOCKS5、mixed 与 Wi-Fi/LAN 显式入站的本地监听端口 |
 | `DEST-PORT` | ✅ 生效 | 匹配目标端口或端口集合；`SRC-PORT` / `IN-PORT` / `DEST-PORT` 均支持单端口、闭区间和 `>` / `<` / `>=` / `<=` |
-| `PROTOCOL` | ✅ 生效 | 当前上下文提供 TCP / UDP / HTTP / HTTPS / MTProto 等标签；UDP 首包以有界 header 校验识别 STUN 与 QUIC，未知流量保持 UDP，且 `PROTOCOL,UDP` 覆盖两者；follow-outbound 的内部 TCP DNS、DoH、DoH3、DoT、DoQ 请求分别提供 `DNS`、`DOH`、`DOH3`、`DOT`、`DOQ` |
+| `PROTOCOL` | ✅ 生效 | 当前上下文提供 TCP / UDP / HTTP / HTTPS / MTProto 等标签；UDP 首包以有界 header 校验识别 STUN 与 QUIC，未知流量保持 UDP，且 `PROTOCOL,UDP` 覆盖两者；透明与 SOCKS5 UDP 请求记录显示同一识别结果，普通 UDP 不附加标签。SOCKS5 多目标会话按识别协议分别复用，避免混合协议记录；follow-outbound 的内部 TCP DNS、DoH、DoH3、DoT、DoQ 请求分别提供 `DNS`、`DOH`、`DOH3`、`DOT`、`DOQ` |
 | `HOSTNAME-TYPE` | ✅ 生效 | 精确区分 `IPv4`、`IPv6`、`DOMAIN` 与 `SIMPLE`；transparent fake-IP 或 client-scoped real-IP mapping 恢复为域名后按恢复后的 hostname 分类 |
 | `CELLULAR-RADIO`, `CELLULAR-CARRIER` | 🟡 部分生效 | 分别对 `SPIKE_CELLULAR_RADIO` 与 `SPIKE_MCCMNC` 注入的 Linux 网络快照匹配；radio 值保持规范大小写，carrier 使用 MCC+MNC 数字。网络类型为 Wi-Fi 时不命中；Spike 不伪造宿主无法提供的蜂窝元数据 |
 | `SUBNET` | 🟡 部分生效 | 与 subnet group 共用 SSID/BSSID/router/type/MCCMNC/bare expression 引擎；Linux 自动读取默认路由与 interface 类型，SSID/BSSID/蜂窝类型和 carrier 可通过 `SPIKE_SSID`、`SPIKE_BSSID`、`SPIKE_NETWORK_TYPE`、`SPIKE_MCCMNC` 注入。部分状态只表示 Linux 无法像移动平台一样自行取得全部 Wi-Fi/蜂窝元数据 |

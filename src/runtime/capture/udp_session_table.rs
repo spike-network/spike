@@ -691,6 +691,7 @@ async fn establish_session(
             host: host.clone(),
             port: destination.port(),
             kind: capture.session_kind(),
+            protocol,
             process,
             client: route.client.clone(),
         },
@@ -1030,6 +1031,83 @@ mod tests {
                 self.stores.fake_ip.prepare_retirement().await.commit();
                 std::fs::remove_dir_all(self.root).unwrap();
             }
+        }
+
+        #[tokio::test]
+        async fn transparent_udp_records_first_packet_protocol_across_route_refresh() {
+            let runtime = ScriptedRuntime::new(
+                "[Rule]\nPROTOCOL,STUN,DIRECT\nPROTOCOL,QUIC,DIRECT\nFINAL,DIRECT\n",
+                immediate_scan,
+            )
+            .await;
+            let conn_log = ConnectionLog::new(16);
+            let semaphore = Arc::new(Semaphore::new(4));
+            let (sink, _written) = TunPacketSink::for_test(1500);
+            let mut table = TransparentUdpSessionTable::new(TransparentUdpCapture::Tun(sink));
+            let mut stun = vec![0; 20];
+            stun[1] = 1;
+            stun[4..8].copy_from_slice(&[0x21, 0x12, 0xa4, 0x42]);
+            let packets = [stun, vec![0xc0, 0, 0, 0, 1, 0, 0], b"ordinary".to_vec()];
+            let targets = (0..3)
+                .map(|_| std::net::UdpSocket::bind("127.0.0.1:0").unwrap())
+                .collect::<Vec<_>>();
+            for (index, payload) in packets.into_iter().enumerate() {
+                let flow = TransparentUdpFlow {
+                    source: "127.0.0.1:40000".parse().unwrap(),
+                    destination: targets[index].local_addr().unwrap(),
+                };
+                for payload in [payload, b"later ordinary packet".to_vec()] {
+                    table
+                        .handle_datagram(
+                            flow,
+                            payload,
+                            Arc::clone(&runtime.snapshot),
+                            &conn_log,
+                            &semaphore,
+                            Duration::from_secs(30),
+                            GatewayClientScope::Local,
+                        )
+                        .unwrap();
+                    let (completed, outcome) = tokio::time::timeout(
+                        Duration::from_secs(5),
+                        table.establishing.join_next(),
+                    )
+                    .await
+                    .unwrap()
+                    .unwrap()
+                    .unwrap();
+                    assert!(outcome.is_ok(), "{}", outcome.err().unwrap());
+                    table.apply_establish_outcome(completed, outcome);
+                    let (_, live) = conn_log.snapshot_live().await;
+                    let record = live
+                        .iter()
+                        .find(|row| row.port == flow.destination.port())
+                        .unwrap();
+                    assert_eq!(
+                        record.protocol.as_deref(),
+                        [Some("STUN"), Some("QUIC"), None][index]
+                    );
+                    assert_eq!(
+                        record.decision_trace.as_ref().unwrap().rule,
+                        ["PROTOCOL#0", "PROTOCOL#1", "FINAL#2"][index]
+                    );
+                    assert_eq!(
+                        record
+                            .decision_trace
+                            .as_ref()
+                            .unwrap()
+                            .rule_value
+                            .as_deref(),
+                        [Some("STUN"), Some("QUIC"), None][index]
+                    );
+                    table.sessions.get_mut(&flow).unwrap().route.resolved_at =
+                        Instant::now() - UDP_ROUTE_CACHE_TTL;
+                }
+            }
+            assert_eq!(conn_log.metrics().await.live, 3);
+            table.shutdown().await;
+            assert_eq!(conn_log.metrics().await.live, 0);
+            runtime.close().await;
         }
 
         #[tokio::test]

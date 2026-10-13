@@ -52,6 +52,149 @@ fn addr(a: u8, port: u16) -> SocketAddr {
 }
 
 #[tokio::test]
+async fn socks_udp_records_protocol_without_mixing_destinations() {
+    use crate::runtime::snapshot::{RuntimeStores, load_snapshot};
+
+    let root = std::env::temp_dir().join(format!("spike-udp-label-{:x}", rand::random::<u64>()));
+    let directories = crate::runtime::RuntimeDirectories {
+        cache_dir: root.join("cache"),
+        state_dir: root.join("state"),
+        runtime_dir: root.join("run"),
+    };
+    directories.prepare().unwrap();
+    let profile = root.join("profile.conf");
+    std::fs::write(
+        &profile,
+        "[Rule]\nPROTOCOL,STUN,DIRECT\nPROTOCOL,QUIC,DIRECT\nFINAL,DIRECT\n",
+    )
+    .unwrap();
+    let stores = RuntimeStores::open(&profile, &directories.state_dir).await;
+    let snapshot = load_snapshot(
+        &profile,
+        Vec::new(),
+        &stores,
+        &directories,
+        &Default::default(),
+        None,
+        &crate::runtime::listen::ListenerSecurityConfig::new(Default::default(), false),
+        None,
+        false,
+        None,
+        &crate::runtime::stats::RuntimeMetrics::new(),
+        false,
+    )
+    .await
+    .unwrap();
+    let conn_log = ConnectionLog::new(16);
+    let (activity, _idle) = crate::runtime::inbound::ConnectionActivity::channel();
+    let ctx = InboundCtx {
+        router: Arc::clone(&snapshot.router),
+        general: Arc::clone(&snapshot.general),
+        dns: Arc::clone(&snapshot.dns),
+        geoip: Arc::clone(&snapshot.geoip),
+        proxy_auth: None,
+        in_port: 0,
+        activity,
+        udp_session_idle_timeout: Duration::from_secs(30),
+        http_inspect: Arc::clone(&snapshot.http_inspect),
+        http_capture: conn_log.http_capture(),
+        process: Default::default(),
+    };
+    let socket = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
+    let client = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let source = client.local_addr().unwrap();
+    let mut sessions = HashMap::new();
+    let mut routes = HashMap::new();
+    let mut sweeps = HashSet::new();
+    let mut opening = OpeningUdpSessions::default();
+    let mut stun = vec![0; 20];
+    stun[1] = 1;
+    stun[4..8].copy_from_slice(&[0x21, 0x12, 0xa4, 0x42]);
+    let packets = [
+        stun.clone(),
+        stun,
+        vec![0xc0, 0, 0, 0, 1, 0, 0],
+        b"ordinary".to_vec(),
+    ];
+    let protocols = ["STUN", "STUN", "QUIC", "UDP"];
+    let mut buffer = [0; 2048];
+    for (index, first) in packets.into_iter().enumerate() {
+        let target = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let port = target.local_addr().unwrap().port();
+        for payload in [first, b"later ordinary packet".to_vec()] {
+            handle_client_udp(
+                &socket,
+                &encode_socks5_udp("127.0.0.1", port, &payload),
+                source,
+                &ctx,
+                &snapshot.engine,
+                &conn_log,
+                &mut sessions,
+                &mut routes,
+                &mut sweeps,
+                &mut opening,
+            )
+            .await
+            .unwrap();
+            if !opening.is_empty() {
+                let joined = tokio::time::timeout(Duration::from_secs(5), opening.join_next())
+                    .await
+                    .unwrap();
+                opening.complete(joined, &routes, &mut sessions);
+            }
+            let (size, peer) =
+                tokio::time::timeout(Duration::from_secs(5), target.recv_from(&mut buffer))
+                    .await
+                    .unwrap()
+                    .unwrap();
+            assert_eq!(&buffer[..size], payload);
+            target.send_to(&buffer[..size], peer).await.unwrap();
+            let size = tokio::time::timeout(Duration::from_secs(5), client.recv(&mut buffer))
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(parse_socks5_udp(&buffer[..size]).unwrap().2, payload);
+            let route = routes.get_mut(&("127.0.0.1".into(), port)).unwrap();
+            assert_eq!(route.protocol, protocols[index]);
+            assert_eq!(
+                route.rule,
+                ["PROTOCOL#0", "PROTOCOL#0", "PROTOCOL#1", "FINAL#2"][index]
+            );
+            assert_eq!(
+                route.rule_value.as_deref(),
+                if index < 3 {
+                    Some(protocols[index])
+                } else {
+                    None
+                }
+            );
+            route.resolved_at = Instant::now() - UDP_ROUTE_CACHE_TTL;
+        }
+        assert_eq!(sessions.len(), [1, 1, 2, 3][index]);
+    }
+    let (_, live) = conn_log.snapshot_live().await;
+    let mut labels = live
+        .iter()
+        .map(|row| row.protocol.as_deref())
+        .collect::<Vec<_>>();
+    labels.sort();
+    assert_eq!(labels, [None, Some("QUIC"), Some("STUN")]);
+    for (_, handle) in sessions {
+        handle.shutdown().await;
+    }
+    assert_eq!(conn_log.metrics().await.live, 0);
+    let (_, recent) = conn_log.snapshot_recent().await;
+    let mut labels = recent
+        .iter()
+        .map(|row| row.protocol.as_deref())
+        .collect::<Vec<_>>();
+    labels.sort();
+    assert_eq!(labels, [None, Some("QUIC"), Some("STUN")]);
+    stores.fake_ip.prepare_retirement().await.commit();
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[tokio::test]
 async fn system_wake_retires_udp_session_but_new_session_still_transfers() {
     let server = UdpSocket::bind(("127.0.0.1", 0)).await.unwrap();
     let port = server.local_addr().unwrap().port();
@@ -72,6 +215,7 @@ async fn system_wake_retires_udp_session_but_new_session_still_transfers() {
                 host: "example.test".into(),
                 port: 443,
                 kind: "socks5-udp",
+                protocol: "UDP",
                 process: Default::default(),
                 client: None,
             },
@@ -163,6 +307,7 @@ async fn udp_session_records_a_process_lookup_that_finishes_after_it_opens() {
             host: "example.test".into(),
             port: 443,
             kind: "socks5-udp-session",
+            protocol: "UDP",
             process,
             client: None,
         },
@@ -286,6 +431,7 @@ async fn spawn_dns_answer_sequence(answers: Vec<Option<[u8; 4]>>) -> (SocketAddr
 fn test_session_key(index: u64) -> SessionKey {
     SessionKey {
         client: addr(1, 40_000),
+        protocol: "UDP",
         transport: Arc::new(UdpTransportIdentity {
             policy_key: "g".into(),
             leaf_name: format!("leaf-{index}"),

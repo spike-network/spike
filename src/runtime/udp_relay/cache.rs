@@ -3,6 +3,7 @@ use super::*;
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub(super) struct SessionKey {
     pub(super) client: SocketAddr,
+    pub(super) protocol: &'static str,
     pub(super) transport: Arc<UdpTransportIdentity>,
 }
 

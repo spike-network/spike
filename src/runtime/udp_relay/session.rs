@@ -427,6 +427,7 @@ pub(crate) struct UdpSessionLog {
     pub host: String,
     pub port: u16,
     pub kind: &'static str,
+    pub protocol: &'static str,
     /// A lookup still pending when the session opens fills the record in later.
     pub process: crate::runtime::process::ProcessMetadata,
     pub client: Option<crate::runtime::ControlClientMetadata>,

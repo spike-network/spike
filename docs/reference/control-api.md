@@ -452,6 +452,13 @@ find every listed ID locally, for example after the memory filter widened,
 should request the full list again. The embedded runtime accepts the same
 cursor as `{"command":"connections","recent_after":"<cursor>"}`.
 
+The optional `protocol` field also carries first-datagram `STUN` or `QUIC`
+classification for transparent and SOCKS5 UDP sessions, matching the protocol
+used by routing. Ordinary UDP omits it; clients fall back to the transport kind.
+Route refreshes retain the flow's classification. SOCKS5 sessions share transports
+across destinations with the same policy and detected protocol, not across
+different protocol labels. Session capacity limits remain unchanged.
+
 ### Connection timelines
 
 Connection snapshots optionally include `timeline`, with at most 64 observations

@@ -119,7 +119,7 @@ impl OpeningUdpSessions {
         };
         if !route_cache
             .values()
-            .any(|route| route.transport_identity == key.transport)
+            .any(|route| udp_session_key(key.client, route) == key)
         {
             debug!(
                 dropped = opening.packets.len(),

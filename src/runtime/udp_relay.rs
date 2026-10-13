@@ -1,8 +1,8 @@
 //! SOCKS5 UDP ASSOCIATE inbound + multiplexed UDP outbound sessions.
 //!
 //! One TCP control channel owns a UDP socket. Client datagrams are demuxed by
-//! `(client_addr, policy)` into long-lived outbound sessions that carry many
-//! packets (and many destinations) until the control channel closes or idle.
+//! `(client_addr, policy, detected_protocol)` into long-lived outbound sessions
+//! that carry many packets (and destinations) until the control channel closes or idle.
 //!
 //! Outbounds: DIRECT, SS AEAD-2017 / SS2022, SOCKS5 / SOCKS5-TLS, Trojan
 //! (+ optional WS), Hysteria2, TUIC, VMess, AnyTLS UoT v2, and HTTP/2
@@ -474,6 +474,7 @@ async fn handle_client_udp(
             host: route.leaf_name.clone(),
             port: 0,
             kind: "socks5-udp-session",
+            protocol: route.protocol,
             process: ctx.process.clone(),
             client: None,
         },
@@ -666,6 +667,7 @@ fn cached_leaf_is_current(
 fn udp_session_key(from: SocketAddr, route: &CachedUdpRoute) -> SessionKey {
     SessionKey {
         client: from,
+        protocol: route.protocol,
         transport: Arc::clone(&route.transport_identity),
     }
 }
@@ -789,6 +791,9 @@ pub(crate) async fn open_udp_session(
         .start(log.peer, log.host, log.port, policy.clone(), log.kind)
         .await;
     let cid = connection.id();
+    if log.protocol != "UDP" {
+        conn_log.set_protocol(cid, log.protocol).await;
+    }
     // Register before checking the epoch: a wake after this check is covered
     // by the connection cutoff, and a wake during dial/admission is caught here.
     if wake_epoch != crate::runtime::network_change::transport_wake_epoch() {
