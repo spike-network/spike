@@ -165,8 +165,8 @@ retain all native `spike_*` metrics and add these compatible names:
 | `surge_active_bans` | gauge | Active, unexpired unauthorized-access bans; no addresses exposed |
 | `surge_policy_in_bytes_total{policy}` | counter | Policy download bytes from process-local connection accounting |
 | `surge_policy_out_bytes_total{policy}` | counter | Policy upload bytes from process-local connection accounting |
-| `surge_interface_in_bytes_total{interface}` | counter | Covered physical TCP and DIRECT/Shadowsocks UDP bytes received, grouped by verified interface; UDP uses per-packet ingress metadata |
-| `surge_interface_out_bytes_total{interface}` | counter | Covered physical TCP and DIRECT/Shadowsocks UDP bytes sent, grouped by the kernel's last outbound interface |
+| `surge_interface_in_bytes_total{interface}` | counter | Covered physical TCP and instrumented UDP bytes received, grouped by verified interface; UDP uses per-packet ingress metadata |
+| `surge_interface_out_bytes_total{interface}` | counter | Covered physical TCP and instrumented UDP bytes sent, grouped by the kernel's last outbound interface |
 | `spike_tcp_interface_unattributed_in_bytes_total` | counter | Covered TCP receive bytes whose interface could not be verified or admitted |
 | `spike_tcp_interface_unattributed_out_bytes_total` | counter | Covered TCP send bytes whose interface could not be verified or admitted |
 | `spike_udp_interface_unattributed_in_bytes_total` | counter | Covered UDP receive bytes whose interface could not be verified or admitted |
@@ -237,7 +237,7 @@ interface unknown without discarding the received payload. Construction enables
 receive metadata on the borrowed socket, and leaves it enabled after dropping
 the receiver; no descriptor is copied or retained.
 
-DIRECT and native Shadowsocks UDP sessions use this receiver below logical
+DIRECT, native Shadowsocks and SOCKS5 UDP sessions use this receiver below logical
 datagram framing, with the engine owner passed explicitly into the session
 worker. Successful sends use the socket's last outbound interface; sends within
 each session are serialized. Receives use per-packet ingress metadata, never
@@ -252,6 +252,13 @@ counters. Existing logical connection and policy totals are unchanged.
 Native Shadowsocks counts the encrypted/address-framed packets before decrypting
 or rejecting invalid replies, not only delivered plaintext. A Shadowsocks
 session over a policy datagram does not add another physical counter layer.
+
+SOCKS5 similarly counts address-framed UDP before parsing or discarding invalid
+replies. Its newly dialed TCP control connection uses the owning engine's TCP
+observer below TLS; a supplied underlying stream is not wrapped a second time.
+The same UDP path is used for Core's SOCKS relay to Tailscale/external helpers,
+but does not count the helper daemon's own remote I/O. Preopened external helper
+TCP control sockets are not yet instrumented.
 
 Coverage remains **partial**: other native proxy UDP sockets, SOCKS UDP accepted
 sockets, Quinn adapters, DNS/resource/bootstrap work outside the policy engine,

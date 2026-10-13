@@ -133,6 +133,7 @@ pub(super) async fn run_outbound_session(
                 opts,
                 rx,
                 idle_timeout,
+                metrics,
             )
             .await
         }
@@ -641,6 +642,7 @@ pub(super) async fn run_outbound_session(
                 opts,
                 rx,
                 idle_timeout,
+                metrics,
             )
             .await
         }
@@ -677,6 +679,7 @@ pub(super) async fn run_outbound_session(
                 opts,
                 rx,
                 idle_timeout,
+                metrics,
             )
             .await
         }
@@ -1655,11 +1658,14 @@ pub(crate) async fn session_socks5(
     opts: DialOptions,
     mut rx: mpsc::Receiver<UdpSessionPacket>,
     idle_timeout: Duration,
+    metrics: Arc<crate::runtime::stats::RuntimeMetrics>,
 ) -> Result<()> {
     let mut control = match control {
         Some(control) => control,
         None => AnyStream::new(
-            crate::runtime::outbound::tcp_connect(server, sport, opts)
+            metrics
+                .tcp_traffic_context()
+                .scope(crate::runtime::outbound::tcp_connect(server, sport, opts))
                 .await
                 .context("socks5 UDP control connect")?,
         ),
@@ -1744,8 +1750,9 @@ pub(crate) async fn session_socks5(
         .into_iter()
         .next()
         .with_context(|| format!("no usable SOCKS5 UDP relay address for {udp_host}:{bnd_port}"))?;
-    let sock =
+    let socket =
         crate::runtime::outbound::bind_udp_socket(udp_dst.is_ipv6(), opts.for_peer(udp_dst.ip()))?;
+    let sock = metrics.meter_udp_socket(&socket);
     let mut buf = vec![0u8; 65535];
     let mut ctrl_buf = [0u8; 1];
     let mut idle = IdleTimer::new(idle_timeout);

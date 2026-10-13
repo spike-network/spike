@@ -1971,12 +1971,32 @@ async fn socks5_and_shadowsocks_require_udp_relay_opt_in() {
 
 #[tokio::test]
 async fn socks5_udp_can_use_direct_as_datagram_underlying() {
-    let control_listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+    tokio::time::timeout(
+        Duration::from_secs(5),
+        assert_socks5_udp_wire_traffic(Ipv4Addr::LOCALHOST.into(), true),
+    )
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn native_socks5_udp_counts_its_control_and_datagram_transports_once() {
+    tokio::time::timeout(Duration::from_secs(5), async {
+        assert_socks5_udp_wire_traffic(Ipv4Addr::LOCALHOST.into(), false).await;
+        assert_socks5_udp_wire_traffic(std::net::Ipv6Addr::LOCALHOST.into(), false).await;
+    })
+    .await
+    .unwrap();
+}
+
+async fn assert_socks5_udp_wire_traffic(address: IpAddr, underlying: bool) {
+    let control_listener = tokio::net::TcpListener::bind(SocketAddr::new(address, 0))
         .await
         .unwrap();
     let control_port = control_listener.local_addr().unwrap().port();
-    let relay = UdpSocket::bind(("127.0.0.1", 0)).await.unwrap();
+    let relay = UdpSocket::bind(SocketAddr::new(address, 0)).await.unwrap();
     let relay_port = relay.local_addr().unwrap().port();
+    let (wire_tx, wire_rx) = oneshot::channel();
     let server_task = tokio::spawn(async move {
         let (mut control, _) = control_listener.accept().await.unwrap();
         let mut greeting = [0u8; 3];
@@ -1987,8 +2007,8 @@ async fn socks5_udp_can_use_direct_as_datagram_underlying() {
         let mut associate = [0u8; 10];
         control.read_exact(&mut associate).await.unwrap();
         assert_eq!(&associate[..4], &[0x05, 0x03, 0x00, 0x01]);
-        let mut response = vec![0x05, 0x00, 0x00, 0x01, 127, 0, 0, 1];
-        response.extend_from_slice(&relay_port.to_be_bytes());
+        let mut response = vec![0x05, 0x00, 0x00];
+        response.extend_from_slice(&encode_addr(&address.to_string(), relay_port).unwrap());
         control.write_all(&response).await.unwrap();
 
         let mut packet = [0u8; 2048];
@@ -1998,18 +2018,34 @@ async fn socks5_udp_can_use_direct_as_datagram_underlying() {
             (host.as_str(), port, payload),
             ("origin.test", 53, b"ping".as_slice())
         );
-        relay
-            .send_to(&encode_socks5_udp(&host, port, payload), peer)
-            .await
+        let reply = encode_socks5_udp(&host, port, payload);
+        relay.send_to(b"bad", peer).await.unwrap();
+        relay.send_to(&reply, peer).await.unwrap();
+        wire_tx
+            .send((13 + length, 2 + response.len() + 3 + reply.len()))
             .unwrap();
-        tokio::time::sleep(Duration::from_millis(50)).await;
+        let mut closed = [0; 1];
+        assert_eq!(control.read(&mut closed).await.unwrap(), 0);
     });
-    let engine = engine_from_profile(&format!(
-        r#"
-[Proxy]
-Outer = socks5, 127.0.0.1, {control_port}, udp-relay=true, underlying-proxy=DIRECT
-"#
-    ));
+    let underlying = if underlying {
+        ", underlying-proxy=DIRECT"
+    } else {
+        ""
+    };
+    let profile = parse_str(
+        &format!(
+            "[Proxy]\nOuter = socks5, {address}, {control_port}, udp-relay=true{underlying}\n"
+        ),
+        &ParseOptions::default(),
+    )
+    .unwrap();
+    let engine = PolicyEngine::with_dial_opts(
+        PolicyTable::from_profile(&profile).unwrap(),
+        DialOptions {
+            ipv6: address.is_ipv6(),
+            ..Default::default()
+        },
+    );
     let mut datagram = open_policy_datagram(
         &engine,
         "Outer",
@@ -2034,7 +2070,34 @@ Outer = socks5, 127.0.0.1, {control_port}, udp-relay=true, underlying-proxy=DIRE
         (reply.0.as_str(), reply.1, reply.2.as_slice()),
         ("origin.test", 53, b"ping".as_slice())
     );
+    let (sent, received) = wire_rx.await.unwrap();
+    let metrics = engine.runtime_metrics();
+    drop(datagram);
     server_task.await.unwrap();
+    #[cfg(target_os = "macos")]
+    {
+        let observed = metrics.interface_traffic_snapshot();
+        assert_eq!(
+            observed.interfaces,
+            vec![(
+                "lo0".into(),
+                spike_transport::PhysicalTrafficSnapshot {
+                    received_bytes: received as u64,
+                    sent_bytes: sent as u64
+                }
+            )]
+        );
+        assert_eq!(
+            observed.udp_unattributed,
+            spike_transport::PhysicalTrafficSnapshot::default()
+        );
+        assert_eq!(
+            observed.unattributed,
+            spike_transport::PhysicalTrafficSnapshot::default()
+        );
+    }
+    #[cfg(not(target_os = "macos"))]
+    let _ = (metrics, sent, received);
 }
 
 #[tokio::test]
