@@ -2,7 +2,9 @@
 
 use std::cell::RefCell;
 use std::future::Future;
+use std::io;
 use std::marker::PhantomData;
+use std::net::SocketAddr;
 use std::rc::Rc;
 use std::sync::Arc;
 use tokio::net::UdpSocket;
@@ -31,6 +33,25 @@ impl UdpTrafficContext {
 
     pub fn is_scoped(&self) -> bool {
         self.0.is_some()
+    }
+
+    pub fn meter<'a>(&self, socket: &'a UdpSocket) -> MeteredUdpSocket<'a> {
+        #[cfg(target_os = "macos")]
+        let receiver = if self.is_scoped() {
+            crate::UdpInterfaceReceiver::new(socket)
+                .map_err(
+                    |error| tracing::debug!(%error, "UDP ingress interface metadata unavailable"),
+                )
+                .ok()
+        } else {
+            None
+        };
+        MeteredUdpSocket {
+            socket,
+            traffic: self.clone(),
+            #[cfg(target_os = "macos")]
+            receiver,
+        }
     }
 
     pub async fn scope<F: Future>(&self, future: F) -> F::Output {
@@ -71,6 +92,69 @@ pub(crate) struct UdpTrafficGuard {
 impl Drop for UdpTrafficGuard {
     fn drop(&mut self) {
         OBSERVER.with(|slot| *slot.borrow_mut() = self.previous.take());
+    }
+}
+
+/// Borrows the original physical socket and retains only its owning observer.
+/// Counts successful socket I/O below any protocol framing or validation.
+pub struct MeteredUdpSocket<'a> {
+    socket: &'a UdpSocket,
+    traffic: UdpTrafficContext,
+    #[cfg(target_os = "macos")]
+    receiver: Option<crate::UdpInterfaceReceiver<'a>>,
+}
+
+impl MeteredUdpSocket<'_> {
+    pub fn physical_socket(&self) -> &UdpSocket {
+        self.socket
+    }
+
+    pub async fn send_to(&self, buffer: &[u8], destination: &SocketAddr) -> io::Result<usize> {
+        let bytes = self.socket.send_to(buffer, destination).await?;
+        self.traffic.sent(self.socket, bytes);
+        Ok(bytes)
+    }
+
+    pub async fn send(&self, buffer: &[u8]) -> io::Result<usize> {
+        let bytes = self.socket.send(buffer).await?;
+        self.traffic.sent(self.socket, bytes);
+        Ok(bytes)
+    }
+
+    pub async fn readable(&self) -> io::Result<()> {
+        self.socket.readable().await
+    }
+
+    pub async fn recv(&self, buffer: &mut [u8]) -> io::Result<usize> {
+        self.recv_from(buffer).await.map(|(bytes, _)| bytes)
+    }
+
+    pub async fn recv_from(&self, buffer: &mut [u8]) -> io::Result<(usize, SocketAddr)> {
+        loop {
+            self.readable().await?;
+            match self.try_recv_from(buffer) {
+                Err(error) if error.kind() == io::ErrorKind::WouldBlock => {}
+                result => return result,
+            }
+        }
+    }
+
+    pub fn try_recv_from(&self, buffer: &mut [u8]) -> io::Result<(usize, SocketAddr)> {
+        #[cfg(target_os = "macos")]
+        if let Some(receiver) = &self.receiver {
+            let packet = receiver.try_recv_from(buffer)?;
+            self.traffic.received(
+                packet
+                    .interface
+                    .as_ref()
+                    .map(|interface| interface.name.as_str()),
+                packet.bytes,
+            );
+            return Ok((packet.bytes, packet.source));
+        }
+        let (bytes, source) = self.socket.try_recv_from(buffer)?;
+        self.traffic.received(None, bytes);
+        Ok((bytes, source))
     }
 }
 

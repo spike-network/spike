@@ -150,9 +150,12 @@ Older servers may omit `ip_rewrite`; typed clients default it to zero.
 policy-directed outbound TCP opened by the shared connector and accepted proxy
 TCP sockets (HTTP/SOCKS, MTProto and TCP port forwarding), plus DIRECT,
 native Shadowsocks/SOCKS5 UDP, SOCKS5 UDP ingress/replies, native Snell v5
-QPM, WireGuard peer UDP and policy-scoped native Quinn UDP. Unscoped Quinn,
-unscoped DNS/bootstrap/resource connections, external daemon traffic
-and other platforms are not yet covered. These are not whole-engine network
+QPM, WireGuard peer UDP, policy-scoped native Quinn UDP, and resolver-owned
+plaintext/protected/interface-bound DNS upstreams, TCP/DoT/DoQ/DoH3 and DNS bootstrap.
+Direct reqwest DoH, accepted DNS hijack sockets, native system-resolver daemon I/O,
+work without an engine owner, other uninstrumented resource/bootstrap paths,
+external daemon traffic
+and other platforms remain uncovered. These are not whole-engine network
 totals; the metric HELP text also marks partial transport coverage.
 `GET /v1/metrics` and its `/metrics` alias return Prometheus text, not JSON. They
 retain all native `spike_*` metrics and add these compatible names:
@@ -295,10 +298,29 @@ and ingress metadata to the new socket without resetting totals. Handshake AF41
 marking and restoration remain unchanged; successful writes count before a
 possible traffic-class restoration error. Policy transports count at their
 existing underlying physical socket, not at an additional WireGuard layer or
-the in-memory tunnel netstack. Endpoint DNS I/O outside a policy remains excluded.
+the in-memory tunnel netstack. Endpoint DNS requires an explicit resolver or
+connector engine owner to contribute physical observations.
 
-Coverage remains **partial**: other native proxy UDP sockets, Quinn adapters,
-DNS/resource/bootstrap work outside the policy engine,
+The common macOS Quinn factory also retains physical UDP observations for
+policy-scoped native QUIC, below obfuscation and port hopping. It preserves the
+current Apple single-message backend's ECN, destination and fragmentation
+capabilities. Actual rejected sends do not contribute bytes even when Quinn
+treats the error as non-fatal; truncated receives count copied bytes but are
+not delivered to QUIC. Existing policy-datagram sockets are not wrapped again.
+
+DNS upstream sockets bind observations to their resolver's engine, independent of the
+caller's telemetry scope. Plain UDP, protected/interface-bound DNS and raw
+message relays use the same borrowed UDP meter as proxy transports. TCP retries
+and direct TCP/DoT count below DNS framing/TLS; DoQ/DoH3 retain the owner in the
+native Quinn socket and internal workers. Cache hits add no physical bytes.
+Graph-free DNS bootstrap shares its parent's counter owner, not its Host rules
+or policy engine; isolated editor DNS uses its own draft engine's counters.
+Resolvers constructed without an owner do not adopt an ambient engine.
+Reload retains the existing metrics object; restart creates fresh counters.
+
+Coverage remains **partial**: direct reqwest DoH, accepted DNS hijack sockets,
+native system-resolver daemon I/O, other uninstrumented resource/bootstrap paths,
+work without an engine owner,
 external daemon traffic and non-macOS interface accounting are not connected.
 These series are not the engine's complete physical network totals.
 

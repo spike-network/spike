@@ -853,6 +853,113 @@ fn socks_udp_interface_metrics_count_both_transports_survive_reload_and_reset_on
     assert!(text.contains("spike_udp_interface_unattributed_in_bytes_total 0\n"));
 }
 
+#[cfg(target_os = "macos")]
+#[test]
+fn dns_interface_metrics_survive_reload_skip_cache_hits_and_reset_on_restart() {
+    use std::net::UdpSocket;
+    let server = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+    server
+        .set_read_timeout(Some(Duration::from_secs(10)))
+        .unwrap();
+    let address = server.local_addr().unwrap();
+    let (wire_tx, wire_rx) = std::sync::mpsc::channel();
+    let peer = std::thread::spawn(move || {
+        for _ in 0..3 {
+            let mut buffer = [0; 512];
+            let (length, source) = server.recv_from(&mut buffer).unwrap();
+            let mut response = buffer[..length].to_vec();
+            response[2..4].copy_from_slice(&0x8180_u16.to_be_bytes());
+            response[6..8].copy_from_slice(&1_u16.to_be_bytes());
+            response
+                .extend_from_slice(&[0xc0, 0x0c, 0, 1, 0, 1, 0, 0, 0, 60, 0, 4, 203, 0, 113, 14]);
+            server.send_to(&response, source).unwrap();
+            wire_tx.send((length, response.len())).unwrap();
+        }
+    });
+    let mut runtime = RunningSpike::start();
+    let client = runtime.client();
+    let profile = runtime.root.join("profile.conf");
+    let source = std::fs::read_to_string(&profile).unwrap();
+    std::fs::write(
+        &profile,
+        source.replace(
+            "[General]\n",
+            &format!("[General]\ndns-server = {address}\nipv6 = false\nread-etc-hosts = false\n"),
+        ),
+    )
+    .unwrap();
+    let reload = |runtime: &RunningSpike| {
+        client
+            .post(format!("{}/spike/reload", runtime.base_url))
+            .bearer_auth(CONTROL_PASSWORD)
+            .send()
+            .unwrap()
+            .error_for_status()
+            .unwrap();
+    };
+    let metrics = |runtime: &RunningSpike| {
+        client
+            .get(format!("{}/v1/metrics", runtime.base_url))
+            .bearer_auth(CONTROL_PASSWORD)
+            .send()
+            .unwrap()
+            .error_for_status()
+            .unwrap()
+            .text()
+            .unwrap()
+    };
+    let query = |runtime: &RunningSpike| {
+        let response = client
+            .post(format!("{}/spike/dns/query", runtime.base_url))
+            .bearer_auth(CONTROL_PASSWORD)
+            .header("content-type", "application/json")
+            .body(
+                serde_json::to_vec(&serde_json::json!({"name":"wire.example.test", "qtype":"A"}))
+                    .unwrap(),
+            )
+            .send()
+            .unwrap()
+            .error_for_status()
+            .unwrap()
+            .text()
+            .unwrap();
+        let answer: serde_json::Value = serde_json::from_str(&response).unwrap();
+        assert_eq!(answer["addresses"], serde_json::json!(["203.0.113.14"]));
+    };
+    let assert_counters = |text: &str, sent: usize, received: usize| {
+        for (direction, bytes) in [("out", sent), ("in", received)] {
+            assert!(
+                text.contains(&format!(
+                    "surge_interface_{direction}_bytes_total{{interface=\"lo0\"}} {bytes}\n"
+                )),
+                "{text}"
+            );
+        }
+        assert!(text.contains("spike_udp_interface_unattributed_in_bytes_total 0\n"));
+    };
+    reload(&runtime);
+    query(&runtime);
+    let (first_sent, first_received) = wire_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+    assert_counters(&metrics(&runtime), first_sent, first_received);
+    query(&runtime);
+    assert_counters(&metrics(&runtime), first_sent, first_received);
+    reload(&runtime);
+    assert_counters(&metrics(&runtime), first_sent, first_received);
+    query(&runtime);
+    let (sent, received) = wire_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+    assert_counters(
+        &metrics(&runtime),
+        first_sent + sent,
+        first_received + received,
+    );
+    runtime.restart();
+    assert!(!metrics(&runtime).contains("surge_interface_in_bytes_total{interface=\"lo0\"}"));
+    query(&runtime);
+    let (sent, received) = wire_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+    assert_counters(&metrics(&runtime), sent, received);
+    peer.join().unwrap();
+}
+
 #[test]
 fn ip_rewrite_does_not_intercept_explicit_proxy_and_metrics_decode_without_new_field() {
     let runtime = RunningSpike::start();

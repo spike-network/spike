@@ -46,6 +46,71 @@ impl Drop for EditorDnsFixture {
     }
 }
 
+#[cfg(target_os = "macos")]
+#[tokio::test]
+async fn editor_dns_wire_traffic_never_uses_the_active_engines_counters() {
+    tokio::time::timeout(Duration::from_secs(4), async {
+        let profile = parse_str("[Rule]\nFINAL,DIRECT\n", &ParseOptions::default()).unwrap();
+        let fixture = EditorDnsFixture::new(&profile);
+        let server = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let source = DnsResolver::new_with_outbound(
+            DnsConfig {
+                servers: vec![server.local_addr().unwrap()],
+                ipv6: false,
+                use_system_resolvers: false,
+                read_etc_hosts: false,
+                ..Default::default()
+            },
+            Arc::new(Router::from_profile(&profile, fixture.root.clone())),
+            fixture.active.clone(),
+            GeoDb::empty(),
+        );
+        let (_, editor) = source
+            .fork_proxy_editor_context(fixture.editor.clone())
+            .unwrap();
+        let peer = tokio::spawn(async move {
+            let mut buffer = [0; 512];
+            let (length, source) = server.recv_from(&mut buffer).await.unwrap();
+            let response = super::a_response(&buffer[..length], Ipv4Addr::new(203, 0, 113, 12));
+            server.send_to(&response, source).await.unwrap();
+            (length, response.len())
+        });
+        let active_metrics = fixture.active.runtime_metrics();
+        let addresses = active_metrics
+            .outbound_traffic_context()
+            .scope(editor.scope_proxy_editor_connectors(editor.resolve("editor.example.test")))
+            .await
+            .unwrap();
+        assert_eq!(addresses, vec![IpAddr::V4(Ipv4Addr::new(203, 0, 113, 12))]);
+        let (sent, received) = peer.await.unwrap();
+        assert_eq!(
+            active_metrics.interface_traffic_snapshot(),
+            Default::default()
+        );
+        let observed = fixture
+            .editor
+            .runtime_metrics()
+            .interface_traffic_snapshot();
+        assert_eq!(
+            observed.interfaces,
+            vec![(
+                "lo0".into(),
+                spike_transport::PhysicalTrafficSnapshot {
+                    sent_bytes: sent as u64,
+                    received_bytes: received as u64,
+                }
+            )]
+        );
+        assert_eq!(observed.udp_unattributed, Default::default());
+        editor
+            .retire_proxy_editor_context(Duration::from_secs(1))
+            .await
+            .unwrap();
+    })
+    .await
+    .unwrap();
+}
+
 #[cfg(unix)]
 #[tokio::test]
 async fn editor_physical_network_freezes_helper_view_and_rejects_incoherent_inputs() {

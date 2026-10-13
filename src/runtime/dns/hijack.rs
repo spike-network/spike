@@ -1081,6 +1081,8 @@ pub(crate) async fn udp_exchange_on_interface(
             options.for_peer(server.ip()),
         )?;
         socket.connect(server).await?;
+        let traffic = spike_transport::UdpTrafficContext::capture();
+        let socket = traffic.meter(&socket);
         socket.send(query).await?;
         let mut response = vec![0_u8; MAX_DNS_MESSAGE_SIZE];
         let length = socket.recv(&mut response).await?;
@@ -1251,6 +1253,8 @@ pub(crate) async fn udp_exchange(
     tokio::time::timeout(QUERY_TIMEOUT, async {
         let sock = UdpSocket::bind(udp_bind_address(server)).await?;
         sock.connect(server).await?;
+        let traffic = spike_transport::UdpTrafficContext::capture();
+        let sock = traffic.meter(&sock);
         sock.send(query).await?;
         let mut buf = [0_u8; 1500];
         let length = sock.recv(&mut buf).await?;
@@ -1268,6 +1272,8 @@ pub(crate) async fn udp_exchange_message(server: SocketAddr, query: &[u8]) -> Re
     tokio::time::timeout(QUERY_TIMEOUT, async {
         let socket = UdpSocket::bind(udp_bind_address(server)).await?;
         socket.connect(server).await?;
+        let traffic = spike_transport::UdpTrafficContext::capture();
+        let socket = traffic.meter(&socket);
         socket.send(query).await?;
         let mut response = vec![0_u8; MAX_DNS_MESSAGE_SIZE];
         let length = socket.recv(&mut response).await?;
@@ -1318,9 +1324,10 @@ pub(crate) async fn tcp_exchange(
     if query.len() > MAX_DNS_MESSAGE_SIZE {
         bail!("DNS query exceeds the TCP framing limit");
     }
-    let mut stream = TcpStream::connect(server)
+    let socket = TcpStream::connect(server)
         .await
         .with_context(|| format!("connect DNS TCP upstream {server}"))?;
+    let mut stream = spike_transport::TcpTrafficContext::capture().meter(socket);
     stream.write_u16(query.len() as u16).await?;
     stream.write_all(query).await?;
     stream.flush().await?;
@@ -1336,9 +1343,10 @@ pub(crate) async fn tcp_exchange(
 }
 
 pub(crate) async fn tcp_exchange_message(server: SocketAddr, query: &[u8]) -> Result<Vec<u8>> {
-    let mut stream = TcpStream::connect(server)
+    let socket = TcpStream::connect(server)
         .await
         .with_context(|| format!("connect DNS TCP upstream {server}"))?;
+    let mut stream = spike_transport::TcpTrafficContext::capture().meter(socket);
     let response = dns_tcp_exchange(&mut stream, query).await?;
     validate_dns_response_for_relay(query, &response, false)?;
     Ok(response)

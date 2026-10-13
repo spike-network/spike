@@ -40,7 +40,7 @@ mod interface_udp;
 #[cfg(test)]
 mod wake_tests;
 pub(crate) use interface_traffic::InterfaceTrafficSnapshot;
-pub(crate) use interface_udp::MeteredUdpSocket;
+pub(crate) use spike_transport::MeteredUdpSocket;
 
 pub(crate) const LATENCY_BUCKETS_MS: [u64; 12] = [
     5, 10, 25, 50, 100, 250, 500, 1_000, 2_500, 5_000, 10_000, 30_000,
@@ -597,7 +597,7 @@ impl RuntimeMetrics {
         &'a self,
         socket: &'a tokio::net::UdpSocket,
     ) -> MeteredUdpSocket<'a> {
-        MeteredUdpSocket::new(socket, &self.interface_traffic)
+        self.udp_traffic_context().meter(socket)
     }
 
     pub(crate) fn tcp_traffic_context(&self) -> spike_transport::TcpTrafficContext {
@@ -612,14 +612,20 @@ impl RuntimeMetrics {
     }
 
     pub(crate) fn outbound_traffic_context(&self) -> spike_transport::tasks::WorkerContext {
-        #[cfg(target_os = "macos")]
-        let udp =
-            spike_transport::UdpTrafficContext::new(Arc::clone(&self.interface_traffic) as Arc<_>);
-        #[cfg(not(target_os = "macos"))]
-        let udp = spike_transport::UdpTrafficContext::default();
         spike_transport::tasks::WorkerContext::capture()
             .with_tcp_traffic(self.tcp_traffic_context())
-            .with_udp_traffic(udp)
+            .with_udp_traffic(self.udp_traffic_context())
+    }
+
+    fn udp_traffic_context(&self) -> spike_transport::UdpTrafficContext {
+        #[cfg(target_os = "macos")]
+        {
+            spike_transport::UdpTrafficContext::new(Arc::clone(&self.interface_traffic) as Arc<_>)
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            spike_transport::UdpTrafficContext::default()
+        }
     }
 
     pub(crate) fn interface_traffic_snapshot(&self) -> InterfaceTrafficSnapshot {

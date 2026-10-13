@@ -473,6 +473,8 @@ WireGuard Direct peer 的 TCP、UDP 和原生测速会话工厂现传入同一�
 
 macOS Hysteria2、TUIC 和 H3 的共同原生 Quinn socket 已在 UDP 物理层计量，并捕获实际引擎的观察者，内部任务继续继承现有私有 scope 准入/退役；混淆、端口跳跃和 TLS 以上不另计，policy datagram underlying 不重复计量。只计真实成功发送，保留 Quinn 的非致命发送错误语义；逐包接收保留 ECN/目的地址，无法确认接口时进入 UDP 诊断计数。当前 Apple 单消息后端的分片及 GSO/GRO 能力不变。DNS/资源/bootstrap 的未绑定作用域、外部 daemon、其他未接入路径和非 Mac 平台仍未覆盖，不代表整机或整个引擎的完整网卡总量。
 
+macOS DNS resolver 现绑定自己的引擎统计，不采用调用者的其他引擎 owner。明文 UDP、protected/指定接口 DNS、raw message relay、TCP 重试、direct TCP/DoT 及 DoQ/DoH3 共用物理观察者；缓存命中不加字节，无效回复已读入的字节不抹去。graph-free bootstrap 保留父计数器但不带 Host/策略图，私有编辑器用草稿引擎的独立计数，独立无 owner resolver 不收养 ambient 引擎。重载保留累计，重启归零；上游顺序、缓存、路由、超时和证书验证语义不变。direct reqwest DoH、系统 resolver daemon I/O、其他未接线资源/bootstrap、外部进程和非 Mac 平台仍不覆盖。
+
 ## `[Proxy Group]`
 
 ### Group 类型

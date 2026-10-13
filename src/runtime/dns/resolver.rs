@@ -85,6 +85,8 @@ pub struct DnsResolver {
     /// candidate.
     bootstrap_addresses: std::sync::Mutex<HashMap<(String, u16), ResolvedAddresses>>,
     outbound: Option<EncryptedDnsOutbound>,
+    /// Counter ownership is also retained by graph-free bootstrap views.
+    traffic: Option<Arc<crate::runtime::stats::RuntimeMetrics>>,
     capture_bootstrap: std::sync::OnceLock<Arc<DnsResolver>>,
     pub(super) editor_connector_dns: std::sync::OnceLock<Arc<ConnectorDnsContext>>,
 }
@@ -441,11 +443,23 @@ impl DnsResolver {
     }
 
     fn new_inner(cfg: DnsConfig, outbound: Option<EncryptedDnsOutbound>) -> Arc<Self> {
+        let traffic = outbound
+            .as_ref()
+            .map(|outbound| outbound.engine.runtime_metrics());
+        Self::new_inner_with_traffic(cfg, outbound, traffic)
+    }
+
+    fn new_inner_with_traffic(
+        cfg: DnsConfig,
+        outbound: Option<EncryptedDnsOutbound>,
+        traffic: Option<Arc<crate::runtime::stats::RuntimeMetrics>>,
+    ) -> Arc<Self> {
         Self::new_inner_with_fake_store(
             cfg,
             outbound,
             None,
             Arc::new(RwLock::new(FakeIpPool::new())),
+            traffic,
         )
     }
 
@@ -470,7 +484,10 @@ impl DnsResolver {
             pool.store = Some(Arc::clone(&fake_store));
             Arc::new(RwLock::new(pool))
         };
-        Self::new_inner_with_fake_store(cfg, outbound, Some(fake_store), fake)
+        let traffic = outbound
+            .as_ref()
+            .map(|outbound| outbound.engine.runtime_metrics());
+        Self::new_inner_with_fake_store(cfg, outbound, Some(fake_store), fake, traffic)
     }
 
     /// Keep allocation locked between preparing the durable projection and
@@ -503,6 +520,7 @@ impl DnsResolver {
         outbound: Option<EncryptedDnsOutbound>,
         fake_store: Option<Arc<FakeIpStore>>,
         fake: Arc<RwLock<FakeIpPool>>,
+        traffic: Option<Arc<crate::runtime::stats::RuntimeMetrics>>,
     ) -> Arc<Self> {
         crate::runtime::ensure_rustls_provider();
         if cfg.follow_outbound {
@@ -555,6 +573,7 @@ impl DnsResolver {
             outbound_dns_pool: OutboundDnsConnPool::default(),
             bootstrap_addresses: std::sync::Mutex::new(HashMap::new()),
             outbound,
+            traffic,
             capture_bootstrap: std::sync::OnceLock::new(),
             editor_connector_dns: std::sync::OnceLock::new(),
         })
@@ -562,6 +581,15 @@ impl DnsResolver {
 
     pub fn config(&self) -> &DnsConfig {
         &self.cfg
+    }
+
+    pub(super) fn physical_traffic_context(&self) -> spike_transport::tasks::WorkerContext {
+        match &self.traffic {
+            Some(metrics) => metrics.outbound_traffic_context(),
+            None => spike_transport::tasks::WorkerContext::capture()
+                .with_tcp_traffic(spike_transport::TcpTrafficContext::default())
+                .with_udp_traffic(spike_transport::UdpTrafficContext::default()),
+        }
     }
 
     pub(crate) fn cache_token(&self) -> DnsCacheToken {
@@ -1135,7 +1163,8 @@ impl DnsResolver {
         let mut cfg = self.cfg.clone();
         cfg.diagnostic_interface = Some(binding);
         cfg.follow_outbound = false;
-        let isolated = Self::new_inner(cfg, self.outbound.clone());
+        let isolated =
+            Self::new_inner_with_traffic(cfg, self.outbound.clone(), self.traffic.clone());
         isolated.query_diagnostic(name, qtype, false).await
     }
 
@@ -2407,6 +2436,12 @@ impl DnsResolver {
     }
 
     async fn exchange_encrypted(&self, up: &EncryptedUpstream, query: &[u8]) -> Result<Vec<u8>> {
+        self.physical_traffic_context()
+            .scope(self.exchange_encrypted_io(up, query))
+            .await
+    }
+
+    async fn exchange_encrypted_io(&self, up: &EncryptedUpstream, query: &[u8]) -> Result<Vec<u8>> {
         if self.cfg.diagnostic_interface.is_none()
             && (self.cfg.follow_outbound || self.cfg.capture_dns.is_some())
         {
@@ -3282,11 +3317,12 @@ impl DnsResolver {
 
     /// A bootstrap resolver cannot use encrypted DNS through the proxy whose
     /// address it is trying to discover. It has no Host rules or policy engine,
-    /// and shares only explicit plaintext servers and the pre-capture OS view.
+    /// and shares only explicit plaintext servers, the pre-capture OS view,
+    /// and its parent's counter owner.
     fn capture_bootstrap_resolver(&self) -> Option<Arc<DnsResolver>> {
         let context = self.cfg.capture_dns.as_ref()?;
         Some(Arc::clone(self.capture_bootstrap.get_or_init(|| {
-            let resolver = Self::new_inner(
+            let resolver = Self::new_inner_with_traffic(
                 DnsConfig {
                     servers: self.cfg.servers.clone(),
                     use_system_resolvers: true,
@@ -3296,6 +3332,7 @@ impl DnsResolver {
                     ..Default::default()
                 },
                 None,
+                self.traffic.clone(),
             );
             if let Some(context) = self.editor_connector_dns.get() {
                 let _ = resolver.editor_connector_dns.set(Arc::clone(context));
@@ -3356,6 +3393,84 @@ impl DnsResolver {
                 usable_endpoint_addresses(addresses.map(|address| address.ip()), self.cfg.ipv6)
             });
         addresses.unwrap_or_else(|| ResolvedAddresses::resolved(std::iter::empty()))
+    }
+}
+
+#[cfg(all(test, target_os = "macos"))]
+mod bootstrap_traffic_tests {
+    use super::*;
+    use crate::profile::{ParseOptions, parse_str};
+    use crate::runtime::policy::PolicyTable;
+
+    #[tokio::test]
+    async fn graph_free_bootstrap_keeps_its_owner_without_adopting_host_rules() {
+        tokio::time::timeout(Duration::from_secs(4), async {
+            let server = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+            let profile = parse_str("[Rule]\nFINAL,DIRECT\n", &ParseOptions::default()).unwrap();
+            let engine = PolicyEngine::new(PolicyTable::from_profile(&profile).unwrap());
+            let metrics = engine.runtime_metrics();
+            let resolver = DnsResolver::new_with_outbound(
+                DnsConfig {
+                    servers: vec![server.local_addr().unwrap()],
+                    ipv6: false,
+                    read_etc_hosts: false,
+                    capture_dns: Some(Arc::new(CaptureDnsContext::from_test_snapshot(
+                        "resolver #1\n nameserver[0] : 127.0.0.1\n",
+                    ))),
+                    static_hosts: [(
+                        "bootstrap.example.test".into(),
+                        vec![IpAddr::from([203, 0, 113, 99])],
+                    )]
+                    .into(),
+                    ..Default::default()
+                },
+                Arc::new(Router::from_profile(
+                    &profile,
+                    std::path::PathBuf::from("."),
+                )),
+                engine,
+                GeoDb::empty(),
+            );
+            let bootstrap = resolver.capture_bootstrap_resolver().unwrap();
+            assert!(bootstrap.outbound.is_none());
+            assert!(bootstrap.cfg.static_hosts.is_empty());
+            assert!(Arc::ptr_eq(bootstrap.traffic.as_ref().unwrap(), &metrics));
+            let peer = tokio::spawn(async move {
+                let mut query = [0; 512];
+                let (length, source) = server.recv_from(&mut query).await.unwrap();
+                let response = crate::runtime::dns::tests::a_response_with_ttl(
+                    &query[..length],
+                    Ipv4Addr::new(203, 0, 113, 13),
+                    60,
+                );
+                server.send_to(&response, source).await.unwrap();
+                (length, response.len())
+            });
+            let unrelated = crate::runtime::stats::RuntimeMetrics::new();
+            assert_eq!(
+                unrelated
+                    .outbound_traffic_context()
+                    .scope(bootstrap.resolve("bootstrap.example.test"))
+                    .await,
+                vec![IpAddr::from([203, 0, 113, 13])]
+            );
+            let (sent, received) = peer.await.unwrap();
+            let observed = metrics.interface_traffic_snapshot();
+            assert_eq!(
+                observed.interfaces,
+                vec![(
+                    "lo0".into(),
+                    spike_transport::PhysicalTrafficSnapshot {
+                        sent_bytes: sent as u64,
+                        received_bytes: received as u64,
+                    }
+                )]
+            );
+            assert_eq!(observed.udp_unattributed, Default::default());
+            assert_eq!(unrelated.interface_traffic_snapshot(), Default::default());
+        })
+        .await
+        .unwrap();
     }
 }
 

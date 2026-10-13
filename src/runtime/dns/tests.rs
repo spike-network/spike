@@ -16,6 +16,10 @@ mod fake_ip_tests;
 #[path = "editor_tests.rs"]
 mod editor_tests;
 
+#[cfg(target_os = "macos")]
+#[path = "traffic_tests.rs"]
+mod traffic_tests;
+
 fn empty_response(query: &[u8]) -> Vec<u8> {
     let mut response = query.to_vec();
     response[2..4].copy_from_slice(&0x8180u16.to_be_bytes());

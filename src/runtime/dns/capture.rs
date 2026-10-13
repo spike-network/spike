@@ -285,6 +285,8 @@ impl CaptureDnsContext {
                 options.for_peer(server.ip()),
             )?;
             socket.connect(server).await?;
+            let traffic = spike_transport::UdpTrafficContext::capture();
+            let socket = traffic.meter(&socket);
             socket.send(query).await?;
             let mut response = vec![0_u8; MAX_DNS_MESSAGE_SIZE];
             let length = socket.recv(&mut response).await?;
@@ -491,6 +493,17 @@ impl DnsResolver {
         ipv6: bool,
         binding: InterfaceBinding,
     ) -> Result<Vec<IpAddr>> {
+        self.physical_traffic_context()
+            .scope(self.resolve_system_bound_io(name, ipv6, binding))
+            .await
+    }
+
+    async fn resolve_system_bound_io(
+        &self,
+        name: &str,
+        ipv6: bool,
+        binding: InterfaceBinding,
+    ) -> Result<Vec<IpAddr>> {
         match &self.cfg.capture_dns {
             Some(context) => {
                 context
@@ -502,6 +515,17 @@ impl DnsResolver {
     }
 
     pub(super) async fn query_plain(
+        &self,
+        server: SocketAddr,
+        name: &str,
+        ipv6: bool,
+    ) -> Result<AddressAnswer> {
+        self.physical_traffic_context()
+            .scope(self.query_plain_io(server, name, ipv6))
+            .await
+    }
+
+    async fn query_plain_io(
         &self,
         server: SocketAddr,
         name: &str,
@@ -525,6 +549,12 @@ impl DnsResolver {
     }
 
     pub(super) async fn relay_plain(&self, server: SocketAddr, query: &[u8]) -> Result<Vec<u8>> {
+        self.physical_traffic_context()
+            .scope(self.relay_plain_io(server, query))
+            .await
+    }
+
+    async fn relay_plain_io(&self, server: SocketAddr, query: &[u8]) -> Result<Vec<u8>> {
         match &self.cfg.capture_dns {
             Some(context) => {
                 context
@@ -536,6 +566,12 @@ impl DnsResolver {
     }
 
     pub(super) async fn system_addresses(&self, name: &str, ipv6: bool) -> Result<AddressAnswer> {
+        self.physical_traffic_context()
+            .scope(self.system_addresses_io(name, ipv6))
+            .await
+    }
+
+    async fn system_addresses_io(&self, name: &str, ipv6: bool) -> Result<AddressAnswer> {
         if let Some(binding) = self.cfg.diagnostic_interface {
             let addresses = self.resolve_system_bound(name, ipv6, binding).await?;
             return Ok(AddressAnswer {
@@ -551,6 +587,12 @@ impl DnsResolver {
     }
 
     pub(super) async fn system_message(&self, query: &[u8]) -> Result<Vec<u8>> {
+        self.physical_traffic_context()
+            .scope(self.system_message_io(query))
+            .await
+    }
+
+    async fn system_message_io(&self, query: &[u8]) -> Result<Vec<u8>> {
         match &self.cfg.capture_dns {
             Some(context) => context.system_message(query).await,
             None => system_resolver_message(query).await,
@@ -584,6 +626,17 @@ impl DnsResolver {
     }
 
     pub(super) async fn bootstrap_address_tier(
+        &self,
+        servers: impl IntoIterator<Item = SocketAddr>,
+        host: &str,
+        ipv6: bool,
+    ) -> Option<ResolvedAddresses> {
+        self.physical_traffic_context()
+            .scope(self.bootstrap_address_tier_io(servers, host, ipv6))
+            .await
+    }
+
+    async fn bootstrap_address_tier_io(
         &self,
         servers: impl IntoIterator<Item = SocketAddr>,
         host: &str,

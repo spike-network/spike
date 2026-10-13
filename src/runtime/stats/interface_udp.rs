@@ -1,107 +1,8 @@
+#[cfg(target_os = "macos")]
 use super::interface_traffic::InterfaceTraffic;
 use std::io;
 use std::net::SocketAddr;
 use tokio::net::UdpSocket;
-
-/// A session borrows its original physical socket and its engine's counters.
-pub(crate) struct MeteredUdpSocket<'a> {
-    socket: &'a UdpSocket,
-    #[cfg(target_os = "macos")]
-    traffic: &'a InterfaceTraffic,
-    #[cfg(target_os = "macos")]
-    receiver: Option<spike_transport::UdpInterfaceReceiver<'a>>,
-}
-
-impl<'a> MeteredUdpSocket<'a> {
-    pub(crate) fn physical_socket(&self) -> &UdpSocket {
-        self.socket
-    }
-
-    pub(super) fn new(socket: &'a UdpSocket, traffic: &'a InterfaceTraffic) -> Self {
-        #[cfg(target_os = "macos")]
-        {
-            let receiver = spike_transport::UdpInterfaceReceiver::new(socket)
-                .map_err(
-                    |error| tracing::debug!(%error, "UDP ingress interface metadata unavailable"),
-                )
-                .ok();
-            Self {
-                socket,
-                traffic,
-                receiver,
-            }
-        }
-        #[cfg(not(target_os = "macos"))]
-        {
-            let _ = traffic;
-            Self { socket }
-        }
-    }
-
-    // Sessions serialize sends. Observe immediately after the successful
-    // syscall, before another destination can change the socket's stored route.
-    pub(crate) async fn send_to(
-        &self,
-        buffer: &[u8],
-        destination: &SocketAddr,
-    ) -> io::Result<usize> {
-        let bytes = self.socket.send_to(buffer, destination).await?;
-        #[cfg(target_os = "macos")]
-        self.traffic.observe_udp_sent(self.socket, bytes);
-        Ok(bytes)
-    }
-
-    pub(crate) async fn readable(&self) -> io::Result<()> {
-        self.socket.readable().await
-    }
-
-    pub(crate) async fn send(&self, buffer: &[u8]) -> io::Result<usize> {
-        let bytes = self.socket.send(buffer).await?;
-        #[cfg(target_os = "macos")]
-        self.traffic.observe_udp_sent(self.socket, bytes);
-        Ok(bytes)
-    }
-
-    pub(crate) async fn recv(&self, buffer: &mut [u8]) -> io::Result<usize> {
-        self.recv_from(buffer).await.map(|(bytes, _)| bytes)
-    }
-
-    pub(crate) async fn recv_from(&self, buffer: &mut [u8]) -> io::Result<(usize, SocketAddr)> {
-        loop {
-            self.readable().await?;
-            match self.try_recv_from(buffer) {
-                Err(error) if error.kind() == io::ErrorKind::WouldBlock => {}
-                result => return result,
-            }
-        }
-    }
-
-    pub(crate) fn try_recv_from(&self, buffer: &mut [u8]) -> io::Result<(usize, SocketAddr)> {
-        #[cfg(target_os = "macos")]
-        {
-            let (bytes, source, interface) = match &self.receiver {
-                Some(receiver) => {
-                    let packet = receiver.try_recv_from(buffer)?;
-                    (
-                        packet.bytes,
-                        packet.source,
-                        packet.interface.map(|interface| interface.name),
-                    )
-                }
-                None => {
-                    let (bytes, source) = self.socket.try_recv_from(buffer)?;
-                    (bytes, source, None)
-                }
-            };
-            self.traffic.record_udp(interface, bytes, true);
-            Ok((bytes, source))
-        }
-        #[cfg(not(target_os = "macos"))]
-        {
-            self.socket.try_recv_from(buffer)
-        }
-    }
-}
 
 #[cfg(target_os = "macos")]
 impl InterfaceTraffic {
@@ -144,6 +45,7 @@ impl super::RuntimeMetrics {
 mod tests {
     use super::*;
     use crate::runtime::stats::RuntimeMetrics;
+    use spike_transport::MeteredUdpSocket;
     use spike_transport::PhysicalTrafficSnapshot;
     use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
     use std::time::Duration;
@@ -308,14 +210,25 @@ mod tests {
 
     #[tokio::test]
     async fn unavailable_udp_metadata_does_not_use_the_sockets_last_outbound_interface() {
-        let traffic = InterfaceTraffic::default();
+        use std::os::fd::AsRawFd;
+        use std::sync::Arc;
+        let traffic = Arc::new(InterfaceTraffic::default());
         let raw = UdpSocket::bind("127.0.0.1:0").await.unwrap();
         let peer = UdpSocket::bind("127.0.0.1:0").await.unwrap();
-        let socket = MeteredUdpSocket {
-            socket: &raw,
-            traffic: &traffic,
-            receiver: None,
+        let context = spike_transport::UdpTrafficContext::new(traffic.clone());
+        let socket = context.meter(&raw);
+        let disabled: libc::c_int = 0;
+        // SAFETY: the live IPv4 socket takes one C int for IP_RECVIF.
+        let result = unsafe {
+            libc::setsockopt(
+                raw.as_raw_fd(),
+                libc::IPPROTO_IP,
+                libc::IP_RECVIF,
+                (&disabled as *const libc::c_int).cast(),
+                std::mem::size_of_val(&disabled) as libc::socklen_t,
+            )
         };
+        assert_eq!(result, 0, "{}", io::Error::last_os_error());
         socket
             .send_to(b"sent", &peer.local_addr().unwrap())
             .await

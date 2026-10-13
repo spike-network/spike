@@ -41,4 +41,4 @@ pub use traffic::{
 };
 #[cfg(unix)]
 pub use udp_interface::{ReceivedUdpPacket, UdpInterfaceReceiver};
-pub use udp_traffic::{UdpTrafficContext, UdpTrafficObserver};
+pub use udp_traffic::{MeteredUdpSocket, UdpTrafficContext, UdpTrafficObserver};
