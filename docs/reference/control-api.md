@@ -141,11 +141,14 @@ Native platform network events rebind the captured identity unless a host has
 provided one. A host-supplied identity remains authoritative until DELETE
 `/network/context` returns discovery to Core. Identity overrides are not persisted.
 FFI hosts use `set_network_context` with `context` set to the same object or null
-to reset. Mac live Wi-Fi identity production is not connected yet.
+to reset. The Mac host observes physical network and Wi-Fi events independently
+of open windows and sends available identity to this entry point. CoreWLAN
+SSID/BSSID access requires macOS Location Services authorization; denied or
+unavailable identifiers remain unknown. The host authorization-request flow and
+real Wi-Fi transition acceptance remain pending.
 
 `suspend_requested` and `tfo_behaviour` are requested configuration, not evidence
-of host suspension or an applied TFO override. Mac live identity input,
-host suspend/resume, per-network TFO,
+of host suspension or an applied TFO override. Host suspend/resume, per-network TFO,
 metered-network mode, and iOS cellular fallback remain unimplemented. Network
 identity uses the existing Core capture, including launch-time `SPIKE_SSID` and
 `SPIKE_BSSID` inputs; missing Wi-Fi identity is not guessed.
