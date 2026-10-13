@@ -1,3 +1,4 @@
+use super::direct_http::DirectDohClient;
 use super::*;
 
 /// Frozen runtime networking inputs, without the active graph or its policy
@@ -81,7 +82,7 @@ pub struct DnsResolver {
     pub(super) inflight_permits: Arc<tokio::sync::Semaphore>,
     /// Monotonic ids handed to singleflight flights for entry comparison.
     flight_ids: AtomicU64,
-    http: arc_swap::ArcSwap<reqwest::Client>,
+    http: arc_swap::ArcSwap<DirectDohClient>,
     tcp_pool: PlainTcpPool,
     dot_pool: DotPool,
     doq_pool: SessionCache<DoqSessionKey, DoqSession>,
@@ -549,12 +550,7 @@ impl DnsResolver {
                 "dns: dedicated DNS was explicitly configured but no supported upstream is usable; target queries will fail closed"
             );
         }
-        let http = dns_http_client(
-            cfg.skip_cert_verify,
-            cfg.diagnostic_interface
-                .as_ref()
-                .map(|binding| binding.name()),
-        );
+        let skip_cert_verify = cfg.skip_cert_verify;
         Arc::new_cyclic(|weak_self| Self {
             weak_self: weak_self.clone(),
             cfg,
@@ -571,7 +567,10 @@ impl DnsResolver {
             inflight: Arc::new(tokio::sync::Mutex::new(HashMap::new())),
             inflight_permits: Arc::new(tokio::sync::Semaphore::new(MAX_DISTINCT_UPSTREAM_FLIGHTS)),
             flight_ids: AtomicU64::new(0),
-            http: arc_swap::ArcSwap::from_pointee(http),
+            http: arc_swap::ArcSwap::from_pointee(DirectDohClient::new(
+                weak_self.clone(),
+                skip_cert_verify,
+            )),
             tcp_pool: PlainTcpPool::default(),
             dot_pool: DotPool::default(),
             doq_pool: SessionCache::new(
@@ -1392,12 +1391,9 @@ impl DnsResolver {
         self.doq_pool.retain(|_| false);
         self.doh3_pool.retain(|_| false);
         self.outbound_dns_pool.clear();
-        self.http.store(Arc::new(dns_http_client(
+        self.http.store(Arc::new(DirectDohClient::new(
+            self.weak_self.clone(),
             self.cfg.skip_cert_verify,
-            self.cfg
-                .diagnostic_interface
-                .as_ref()
-                .map(|binding| binding.name()),
         )));
         cache_entries_removed
     }
@@ -2485,50 +2481,11 @@ impl DnsResolver {
             }
             EncryptedUpstream::Doh { url } => {
                 let safe_url = redact_dns_endpoint(url);
-                let http = if let Some(binding) = self.cfg.diagnostic_interface {
-                    let endpoint = reqwest::Url::parse(url).context("parse DoH URL")?;
-                    let host = endpoint.host_str().context("DoH URL has no host")?;
-                    let port = endpoint
-                        .port_or_known_default()
-                        .context("DoH URL has no port")?;
-                    let resolved = self.bootstrap_endpoint_addresses(host, port).await;
-                    let addresses = resolved
-                        .addresses()
-                        .filter(|addresses| !addresses.is_empty())
-                        .context("DoH endpoint has no addresses on the requested interface")?
-                        .iter()
-                        .map(|address| SocketAddr::new(*address, port))
-                        .collect::<Vec<_>>();
-                    Arc::new(dns_http_client_with_resolution(
-                        self.cfg.skip_cert_verify,
-                        Some(binding.name()),
-                        Some((host, &addresses)),
-                    ))
-                } else {
-                    self.http.load_full()
-                };
-                let mut resp = http
-                    .post(url)
-                    .header("content-type", "application/dns-message")
-                    .header("accept", "application/dns-message")
-                    .body(query.to_vec())
-                    .send()
+                self.http
+                    .load_full()
+                    .exchange(url, query)
                     .await
-                    .with_context(|| format!("DoH POST {safe_url}"))?;
-                if !resp.status().is_success() {
-                    bail!("DoH status {}", resp.status());
-                }
-                if resp
-                    .content_length()
-                    .is_some_and(|length| length > MAX_DNS_MESSAGE_SIZE as u64)
-                {
-                    bail!("dns-over-https response exceeds wire message limit");
-                }
-                let mut body = Vec::new();
-                while let Some(chunk) = resp.chunk().await? {
-                    append_dns_response_chunk(&mut body, &chunk)?;
-                }
-                Ok(body)
+                    .with_context(|| format!("DoH POST {safe_url}"))
             }
             EncryptedUpstream::Doh3 { url } => {
                 tokio::time::timeout(QUERY_TIMEOUT, self.doh3_exchange_direct(url, query))
@@ -3375,7 +3332,11 @@ impl DnsResolver {
         })))
     }
 
-    async fn bootstrap_endpoint_addresses(&self, host: &str, port: u16) -> ResolvedAddresses {
+    pub(super) async fn bootstrap_endpoint_addresses(
+        &self,
+        host: &str,
+        port: u16,
+    ) -> ResolvedAddresses {
         let host = normalize_name(host);
         if let Ok(ip) = host.parse::<IpAddr>() {
             return ResolvedAddresses::resolved((self.cfg.ipv6 || ip.is_ipv4()).then_some(ip));

@@ -1080,7 +1080,7 @@ fn section_classification(name: &str, kind: SectionKind) -> Classification {
         ),
         "ssid setting" => classified(
             CapabilityStatus::Partial,
-            "ordered per-network DNS and TFO overrides apply at startup, reload, Core network events and identity updates; TFO covers policy TCP and owned DNS TCP/DoT, UDP truncation retries and bound bootstrap views, but not direct reqwest DoH or unowned bootstrap paths; status reports requested values, not negotiated TFO; Mac Wi-Fi identifiers require OS authorization; host suspend/resume is not applied yet",
+            "ordered per-network DNS and TFO overrides apply at startup, reload, Core network events and identity updates; TFO covers policy TCP and owned DNS TCP/DoT/direct DoH, UDP truncation retries and bound bootstrap views, but not unowned bootstrap paths; status reports requested values, not negotiated TFO; Mac Wi-Fi identifiers require OS authorization; host suspend/resume is not applied yet",
         ),
         "replica" => classified(
             CapabilityStatus::ParseOnly,

@@ -229,21 +229,31 @@ pub(crate) async fn send_doh_request(
     }
 }
 
-pub(crate) async fn parse_doh_body(
-    response: hyper::Response<hyper::body::Incoming>,
-) -> Result<Vec<u8>> {
+pub(crate) async fn parse_doh_body<B>(response: hyper::Response<B>) -> Result<Vec<u8>>
+where
+    B: hyper::body::Body<Data = Bytes>,
+    B::Error: Into<Box<dyn std::error::Error + Send + Sync>>,
+{
     if !response.status().is_success() {
         bail!("DoH status {}", response.status());
     }
-    let mut body = response.into_body();
+    if response
+        .headers()
+        .get(hyper::header::CONTENT_LENGTH)
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| value.parse::<u64>().ok())
+        .is_some_and(|length| length > MAX_DNS_MESSAGE_SIZE as u64)
+    {
+        bail!("dns-over-https response exceeds wire message limit");
+    }
+    let mut body = Box::pin(response.into_body());
     let mut bytes = Vec::new();
     while let Some(frame) = body.frame().await {
-        let frame = frame.context("read DoH response body")?;
+        let frame = frame
+            .map_err(|error| anyhow::Error::from_boxed(error.into()))
+            .context("read DoH response body")?;
         if let Some(data) = frame.data_ref() {
-            if bytes.len().saturating_add(data.len()) > MAX_DNS_MESSAGE_SIZE {
-                bail!("DoH response exceeds {MAX_DNS_MESSAGE_SIZE} bytes");
-            }
-            bytes.extend_from_slice(data);
+            append_dns_response_chunk(&mut bytes, data)?;
         }
     }
     Ok(bytes)

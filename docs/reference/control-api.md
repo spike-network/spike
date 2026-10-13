@@ -364,7 +364,13 @@ not delivered to QUIC. Existing policy-datagram sockets are not wrapped again.
 DNS upstream sockets bind observations to their resolver's engine, independent of the
 caller's telemetry scope. Plain UDP, protected/interface-bound DNS and raw
 message relays use the same borrowed UDP meter as proxy transports. TCP retries
-and direct TCP/DoT count below DNS framing/TLS; DoQ/DoH3 retain the owner in the
+and direct TCP/DoT count below DNS framing/TLS; direct DoH uses owned TCP below
+HTTP/TLS (compressed wire bytes, not decoded DNS body bytes), while preserving
+HTTP/1.1 and HTTP/2 pooling, TLS verification, gzip, URL auth and bounded redirects.
+Ordinary direct DoH retains OS endpoint resolution; interface diagnostics retain
+their explicit bootstrap and socket binding. Neither direct path enters policy
+rules. Private connector workers use request-time admission and retire with their
+scope. DoQ/DoH3 retain the owner in the
 native Quinn socket and internal workers. Cache hits add no physical bytes.
 Graph-free DNS bootstrap shares its parent's counter owner, not its Host rules
 or policy engine; isolated editor DNS uses its own draft engine's counters.
@@ -382,7 +388,7 @@ in-memory TUN/netstack DNS paths are not given an extra physical counter layer.
 Resolver ownership is explicit, independent of the caller's telemetry scope.
 Linux transparent destination/reply handling is unchanged.
 
-Coverage remains **partial**: direct reqwest DoH,
+Coverage remains **partial**:
 native system-resolver daemon I/O, other uninstrumented resource/bootstrap paths,
 work without an engine owner,
 external daemon traffic and non-macOS interface accounting are not connected.

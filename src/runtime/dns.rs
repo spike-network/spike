@@ -18,6 +18,7 @@ mod cache;
 mod capture;
 mod config;
 mod connector_context;
+mod direct_http;
 mod editor_tasks;
 mod endpoint_cache;
 mod hijack;

@@ -115,7 +115,9 @@ tokio = { version = "1", features = [
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter", "json"] }
 tower = { version = "0.5", features = ["util"] }
-tower-http = { version = "0.7", features = ["cors", "limit", "timeout"] }
+tower-http = { version = "0.7", features = [
+  "cors", "limit", "timeout", "follow-redirect", "decompression-gzip",
+] }
 sha1 = "0.11"
 rand = "0.10"
 # Control API encryption benchmark; the protocol crates use the same ring AEADs.
@@ -174,7 +176,9 @@ rcgen = { version = "0.14", default-features = false, features = [
 hmac = "0.13"
 h2 = "0.4"
 hyper = { version = "1", features = ["client", "http1", "http2", "server"] }
-hyper-util = { version = "0.1", features = ["service", "tokio"] }
+hyper-util = { version = "0.1", features = [
+  "client-legacy", "http1", "http2", "service", "tokio",
+] }
 http-body-util = "0.1"
 maxminddb = "0.30"
 p12-keystore = "0.3.1"
