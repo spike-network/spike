@@ -1080,7 +1080,7 @@ fn section_classification(name: &str, kind: SectionKind) -> Classification {
         ),
         "ssid setting" => classified(
             CapabilityStatus::ParseOnly,
-            "per-network setting overrides are preserved, but no runtime executor is scheduled in the current scope",
+            "per-network declarations are validated and support ordered matching in the Profile library, but runtime DNS/TFO/suspend overrides are not applied",
         ),
         "replica" => classified(
             CapabilityStatus::ParseOnly,

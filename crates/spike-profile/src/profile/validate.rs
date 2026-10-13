@@ -139,6 +139,7 @@ pub fn validate(profile: &Profile, options: &ValidateOptions) -> ValidationRepor
 
     diags.extend(super::ip_rewrite::validate_ip_rewrite(profile));
     diags.extend(super::panel::validate_panels(profile));
+    diags.extend(super::ssid_setting::validate_ssid_settings(profile));
 
     // Duplicate proxy / group names
     if options.unique_policy_names {

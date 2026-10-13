@@ -289,6 +289,8 @@ Core 的隐藏 Rust 编辑接口 `plan_cached_profile_unlink` 可准备解除单
 
 本地编辑器提供 `[SSID Setting]` 的有序声明与结构化表单接口：`ssid_setting_schema`、`ssid_setting_entries`、`parse_ssid_setting`、`serialize_ssid_setting`、`ssid_setting_form_values`、`update_ssid_setting_form` 和 `edit_ssid_setting_entry`。表单覆盖网络表达式、暂停、Mac 计费网络、iOS cellular fallback、TFO 行为及两类 DNS 列表；仅保存配置，不应用网络变化 override。字段保留重复参数及未知参数，逐参数更新以原始索引及值绑定；参数注入、陈旧索引和语义不一致的序列化会拒绝。新增、编辑、复制、删除及段内排序保留条件、注释和行尾，不能跨 include 或重复 section 排序；旧的无效声明可显示及删除，不能通过表单新增无效声明。源码保存拒绝新产生的无效声明，不读取网络身份、访问 DNS 服务器或求值条件；兼容能力仍为仅解析。表达式复用已有子网形状检查，并保留文档中的裸 IP / MAC 旧格式；这些编辑器检查不改变现有 SUBNET 规则或分组的数据面匹配行为。
 
+Profile 库另提供 `SsidSettings` 的声明编译与首条匹配查询，使用与 SUBNET 规则、分组相同的网络表达式实现。多个块及展开 include 按原声明顺序匹配，只取首条，不合并后续匹配条目；同一条内重复参数取末值。DNS 字段未声明表示继承，`encrypted-dns-server=off` 表示显式清空加密 DNS，不能与未声明混同。完整配置校验会为无效 SSID Setting 声明报告原始文件和行号。编译、匹配和校验不读取网络、不访问 DNS、不应用覆盖、不求值条件；网络变化执行、状态报告、Mac 暂停/恢复和 TFO 接线仍待实现，因此兼容能力保持仅解析，计费网络及 iOS cellular fallback 仍未执行。
+
 ## `[Proxy]` 值级兼容边界
 
 WireGuard 本地表单接口使用 `wireguard_schema` 和 `wireguard_entries {source,name}` 读取精确命名段；`parse_wireguard_peers` / `serialize_wireguard_peers` 复用运行时 peer 解析并检查语义往返。`update_wireguard_source` 保留其他命名段、未修改 peer 声明、注释、条件和换行，平面字段使用旧值前置条件，重复或带条件字段使用原始行前置条件逐条编辑。保存前复用运行时检查密钥、隧道地址、peer 参数和 DNS 地址族及路由覆盖，不创建 socket、不下载资源、不求值条件。未展开 include 和重复同名段不能直接编辑；`document_info` 提供段参数，`file_section_source` 可用 `arg` 选择本地展开只读视图，`validate_section_edit` 用同一参数约束写入边界。完整展开配置校验和事务重载仍由调用方执行。返回数据含私钥与预共享密钥，仅供本地编辑器使用，禁止日志或公开到控制 API；此接口不改变 WireGuard 数据面能力。

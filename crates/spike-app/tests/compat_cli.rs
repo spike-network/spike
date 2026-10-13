@@ -120,3 +120,61 @@ fn partial_capabilities_can_fail_the_check() {
     assert_eq!(output.status.code(), Some(1), "{}", stderr(&output));
     assert!(stderr(&output).contains("compat error: section `General`"));
 }
+
+#[test]
+fn subnet_settings_validate_values_but_remain_parse_only() {
+    struct Fixture(PathBuf);
+    impl Drop for Fixture {
+        fn drop(&mut self) {
+            std::fs::remove_dir_all(&self.0).unwrap();
+        }
+    }
+    let fixture = Fixture(std::env::temp_dir().join(format!(
+        "spike-subnet-check-{:032x}",
+        rand::random::<u128>()
+    )));
+    std::fs::create_dir(&fixture.0).unwrap();
+    let profile = fixture.0.join("Profile.conf");
+    let check = |args: &[&str]| {
+        Command::new(env!("CARGO_BIN_EXE_spike"))
+            .args(["check", "-f"])
+            .arg(&profile)
+            .args(args)
+            .output()
+            .unwrap()
+    };
+    std::fs::write(&profile, "[SSID Setting]\nTYPE:WIFI dns-server=system,encrypted-dns-server=off,suspend=false,tfo-behaviour=auto\n[Rule]\nFINAL,DIRECT\n").unwrap();
+    let output = check(&["--compat"]);
+    assert!(output.status.success(), "{}", stderr(&output));
+    let report: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert!(
+        report["capabilities"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|finding| {
+                finding["category"] == "section"
+                    && finding["name"] == "SSID Setting"
+                    && finding["status"] == "parse-only"
+            })
+    );
+    let output = check(&["--compat-strict"]);
+    assert_eq!(output.status.code(), Some(1));
+    for parameter in [
+        "dns-server=mock-secret",
+        "encrypted-dns-server=http://mock-secret.example.test/private",
+        "suspend=mock-secret",
+        "tfo-behaviour=mock-secret",
+    ] {
+        std::fs::write(
+            &profile,
+            format!("[SSID Setting]\nTYPE:WIFI {parameter}\n[Rule]\nFINAL,DIRECT\n"),
+        )
+        .unwrap();
+        let output = check(&[]);
+        assert_eq!(output.status.code(), Some(1));
+        assert!(stderr(&output).contains("Invalid subnet setting parameter"));
+        assert!(!stderr(&output).contains("mock-secret"));
+        assert!(!String::from_utf8_lossy(&output.stdout).contains("mock-secret"));
+    }
+}
