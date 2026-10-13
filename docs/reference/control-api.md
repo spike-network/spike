@@ -150,10 +150,15 @@ coordinate collection. Permission changes refresh identity. Real OS
 grant/revocation and Wi-Fi transition acceptance remain pending.
 
 `suspend_requested` and `tfo_behaviour` are requested configuration, not evidence
-of host suspension or an applied TFO override. Host suspend/resume, per-network TFO,
-metered-network mode, and iOS cellular fallback remain unimplemented. Network
-identity uses the existing Core capture, including launch-time `SPIKE_SSID` and
-`SPIKE_BSSID` inputs; missing Wi-Fi identity is not guessed.
+of completed host suspension or SYN-data negotiation. Core applies TFO overrides
+to new owned TCP connections in the documented transport scope. The Mac host
+consumes suspension requests to withdraw system proxy/capture while keeping Core
+and explicit listeners running, then restores the user's retained preferences.
+Host-feature flags still report actual state. Privileged takeover and real
+network-transition acceptance, unowned bootstrap coverage, metered-network mode,
+and iOS cellular fallback remain pending. Network identity uses the existing Core
+capture, including launch-time `SPIKE_SSID` and `SPIKE_BSSID` inputs; missing
+Wi-Fi identity is not guessed.
 
 ## Process-local policy traffic
 

@@ -189,7 +189,7 @@ pub struct ControlNetworkSetting {
     pub encrypted_dns_servers_overridden: bool,
     /// Requested configuration only; this does not indicate host suspension.
     pub suspend_requested: Option<bool>,
-    /// Requested configuration only; per-network TFO is not applied yet.
+    /// Requested configuration only; this does not indicate SYN-data negotiation.
     pub tfo_behaviour: Option<String>,
 }
 
