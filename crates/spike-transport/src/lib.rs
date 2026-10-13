@@ -10,6 +10,7 @@ mod stream;
 pub mod tasks;
 mod tcp_retransmission;
 mod tls;
+mod traffic;
 
 pub use datagram::{DatagramFeedback, DatagramObserver, PolicyDatagram, UdpSessionPacket};
 pub use socket::{
@@ -27,3 +28,4 @@ pub use tls::{
     wrap_tls_stream_negotiated, wrap_tls_stream_proxy_configured,
     wrap_tls_stream_proxy_configured_with_identity,
 };
+pub use traffic::{MeteredStream, PhysicalTrafficCounters, PhysicalTrafficSnapshot};

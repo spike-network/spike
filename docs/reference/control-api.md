@@ -186,6 +186,13 @@ embedded host process; the existing native performance resident-memory field is
 unchanged. No host-wide network totals or guessed interface labels are exported
 as engine interface traffic.
 
+The shared transport crate provides physical-I/O counters and a metered stream
+wrapper as an internal implementation foundation. They observe successful
+socket byte reads/writes below TLS and proxy framing, not IP/TCP headers or
+retransmissions. These primitives are not yet connected to runtime interface
+attribution, UDP/QUIC adapters, or metric export; their presence does not add
+interface metrics to this API.
+
 ## Runtime profile switching
 
 Named profile switching builds against an explicit candidate path. The selected
