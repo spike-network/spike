@@ -148,11 +148,11 @@ Older servers may omit `ip_rewrite`; typed clients default it to zero.
 
 **Partial compatibility:** interface counters currently cover macOS
 policy-directed outbound TCP opened by the shared connector and accepted proxy
-TCP sockets (HTTP/SOCKS, MTProto and TCP port forwarding), plus DIRECT,
-native Shadowsocks/SOCKS5 UDP, SOCKS5 UDP ingress/replies, native Snell v5
+TCP sockets (HTTP/SOCKS, MTProto, TCP port forwarding and DNS hijack), plus DIRECT,
+native Shadowsocks/SOCKS5 UDP, SOCKS5/DNS hijack UDP ingress/replies, native Snell v5
 QPM, WireGuard peer UDP, policy-scoped native Quinn UDP, and resolver-owned
 plaintext/protected/interface-bound DNS upstreams, TCP/DoT/DoQ/DoH3 and DNS bootstrap.
-Direct reqwest DoH, accepted DNS hijack sockets, native system-resolver daemon I/O,
+Direct reqwest DoH, native system-resolver daemon I/O,
 work without an engine owner, other uninstrumented resource/bootstrap paths,
 external daemon traffic
 and other platforms remain uncovered. These are not whole-engine network
@@ -318,7 +318,18 @@ or policy engine; isolated editor DNS uses its own draft engine's counters.
 Resolvers constructed without an owner do not adopt an ambient engine.
 Reload retains the existing metrics object; restart creates fresh counters.
 
-Coverage remains **partial**: direct reqwest DoH, accepted DNS hijack sockets,
+macOS DNS hijack listeners also count actual accepted UDP/TCP socket I/O.
+UDP ingress metadata is prepared before the bound socket is published, and
+receive bytes count before DNS validation or concurrency admission. Responses
+count successful writes; sends and last-outbound-interface observations are
+serialized on the shared UDP listener. Accepted TCP counts length prefixes,
+query bodies and replies, including bytes consumed before rejecting a bad frame.
+Listener and upstream are different physical sockets and each counts once;
+in-memory TUN/netstack DNS paths are not given an extra physical counter layer.
+Resolver ownership is explicit, independent of the caller's telemetry scope.
+Linux transparent destination/reply handling is unchanged.
+
+Coverage remains **partial**: direct reqwest DoH,
 native system-resolver daemon I/O, other uninstrumented resource/bootstrap paths,
 work without an engine owner,
 external daemon traffic and non-macOS interface accounting are not connected.

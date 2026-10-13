@@ -166,7 +166,13 @@ pub(crate) fn bind_hijack_udp(bind: SocketAddr, transparent: bool) -> Result<Udp
         .bind(&bind.into())
         .with_context(|| format!("bind reusable UDP hijack-dns {bind}"))?;
     let socket: std::net::UdpSocket = socket.into();
-    UdpSocket::from_std(socket).context("register reusable hijack-dns UDP socket with Tokio")
+    let socket = UdpSocket::from_std(socket)
+        .context("register reusable hijack-dns UDP socket with Tokio")?;
+    #[cfg(target_os = "macos")]
+    if let Err(error) = spike_transport::UdpInterfaceReceiver::new(&socket) {
+        debug!(%error, "DNS listener ingress interface metadata unavailable");
+    }
+    Ok(socket)
 }
 
 pub(crate) fn bind_hijack_tcp(bind: SocketAddr, transparent: bool) -> Result<TcpListener> {
@@ -209,18 +215,32 @@ pub(crate) async fn run_hijack_udp(
     permits: Arc<Semaphore>,
     transparent: bool,
 ) -> Result<()> {
+    #[cfg(target_os = "macos")]
+    let _ = transparent;
+    #[cfg(not(target_os = "macos"))]
     let listener_port = sock
         .local_addr()
         .context("read hijack-dns UDP listener address")?
         .port();
+    #[cfg(not(target_os = "macos"))]
     let transparent_reply_pool = Arc::new(TproxyUdpReplyPool::default());
     let sock = Arc::new(sock);
+    #[cfg(target_os = "macos")]
+    let traffic = resolver.udp_traffic_context();
+    #[cfg(target_os = "macos")]
+    let receiver = traffic.meter(&sock);
+    #[cfg(target_os = "macos")]
+    let send_lock = Arc::new(tokio::sync::Mutex::new(()));
     let mut buf = vec![0u8; MAX_DNS_MESSAGE_SIZE];
     let mut tasks = tokio::task::JoinSet::new();
     loop {
+        #[cfg(target_os = "macos")]
+        let receive = recv_hijack_udp_metered(&receiver, &mut buf);
+        #[cfg(not(target_os = "macos"))]
+        let receive = recv_hijack_udp(&sock, &mut buf, listener_port);
         tokio::select! {
-            received = recv_hijack_udp(&sock, &mut buf, listener_port) => {
-                let (req, peer, local_destination) = received?;
+            received = receive => {
+                let (req, peer, _local_destination) = received?;
                 let span = tracing::error_span!(
                     "data_plane",
                     connection = 0_u64,
@@ -235,7 +255,12 @@ pub(crate) async fn run_hijack_udp(
                 };
                 let resolver = Arc::clone(&resolver);
                 let sock = Arc::clone(&sock);
+                #[cfg(not(target_os = "macos"))]
                 let transparent_reply_pool = Arc::clone(&transparent_reply_pool);
+                #[cfg(target_os = "macos")]
+                let traffic = traffic.clone();
+                #[cfg(target_os = "macos")]
+                let send_lock = Arc::clone(&send_lock);
                 tasks.spawn(
                     async move {
                         let _permit = permit;
@@ -248,17 +273,27 @@ pub(crate) async fn run_hijack_udp(
                             .await
                         {
                             Ok(Some(resp)) => {
-                                if let Err(error) = send_hijack_udp_response(
+                                #[cfg(target_os = "macos")]
+                                let sent = async {
+                                    // Serialize the syscall and its route observation;
+                                    // this listener replies to peers on different interfaces.
+                                    let _send = send_lock.lock().await;
+                                    let bytes = sock.send_to(&resp, peer).await?;
+                                    traffic.sent(&sock, bytes);
+                                    Ok::<(), std::io::Error>(())
+                                }.await;
+                                #[cfg(not(target_os = "macos"))]
+                                let sent = send_hijack_udp_response(
                                     &sock,
                                     listener_port,
                                     &transparent_reply_pool,
-                                    local_destination,
+                                    _local_destination,
                                     peer,
                                     &resp,
                                     transparent,
                                 )
-                                .await
-                                {
+                                .await;
+                                if let Err(error) = sent {
                                     debug!(%error, "send hijack DNS UDP response failed");
                                 }
                             }
@@ -288,6 +323,16 @@ pub(crate) struct HijackUdpDestination {
 #[cfg(not(target_os = "linux"))]
 pub(crate) type HijackUdpDestination = ();
 
+#[cfg(target_os = "macos")]
+async fn recv_hijack_udp_metered(
+    socket: &spike_transport::MeteredUdpSocket<'_>,
+    scratch: &mut [u8],
+) -> Result<(Vec<u8>, SocketAddr, Option<HijackUdpDestination>)> {
+    let (length, peer) = socket.recv_from(scratch).await?;
+    Ok((scratch[..length].to_vec(), peer, None))
+}
+
+#[cfg(not(target_os = "macos"))]
 pub(crate) async fn recv_hijack_udp(
     socket: &UdpSocket,
     scratch: &mut [u8],
@@ -315,6 +360,7 @@ pub(crate) async fn recv_hijack_udp(
     }
 }
 
+#[cfg(not(target_os = "macos"))]
 pub(crate) async fn send_hijack_udp_response(
     socket: &UdpSocket,
     listener_port: u16,
@@ -401,6 +447,8 @@ pub(crate) async fn run_hijack_tcp(
         tokio::select! {
             accepted = listener.accept() => {
                 let (stream, peer) = accepted?;
+                #[cfg(target_os = "macos")]
+                let stream = resolver.meter_accepted_tcp(stream);
                 let span = tracing::error_span!(
                     "data_plane",
                     connection = 0_u64,

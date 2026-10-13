@@ -592,6 +592,26 @@ impl DnsResolver {
         }
     }
 
+    #[cfg(target_os = "macos")]
+    pub(super) fn udp_traffic_context(&self) -> spike_transport::UdpTrafficContext {
+        self.traffic
+            .as_ref()
+            .map(|metrics| metrics.udp_traffic_context())
+            .unwrap_or_default()
+    }
+
+    #[cfg(target_os = "macos")]
+    pub(super) fn meter_accepted_tcp(
+        &self,
+        stream: TcpStream,
+    ) -> spike_transport::MeteredStream<TcpStream> {
+        self.traffic
+            .as_ref()
+            .map(|metrics| metrics.tcp_traffic_context())
+            .unwrap_or_default()
+            .meter(stream)
+    }
+
     pub(crate) fn cache_token(&self) -> DnsCacheToken {
         DnsCacheToken {
             resolver_id: self.cache_resolver_id,

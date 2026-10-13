@@ -200,6 +200,8 @@ Spike 管理的上游在 `ipv6=true` 时并发查询 A/AAAA；一族返回非空
 
 macOS DNS resolver 的物理计量绑定到构造时的引擎，不采用调用者的其他引擎统计。明文 UDP、protected/interface-bound DNS、原始消息 relay 及 TCP 重试复用物理 socket 观察；direct TCP/DoT 在 DNS framing/TLS 下计量，DoQ/DoH3 的原生 Quinn socket 和后台任务保留同一 owner。graph-free bootstrap 只继承计数器，不带父 resolver 的 Host/策略图；私有编辑器使用草稿引擎计数，独立无 owner resolver 不收养 ambient 引擎。缓存命中不增加字节，UDP/TCP 无效回复已读入的字节仍保留；重载保留，新进程归零。本机回归覆盖双栈精确线量、TCP retry/复用、protected/指定接口、真实 DoQ/DoH3、bootstrap/编辑器隔离和取消；真实 CLI/API 核对 cache/reload/restart 累计。上游顺序、缓存、路由、超时和协议参数不变；direct reqwest DoH、系统 resolver daemon、未接线资源/其他 bootstrap 及外部进程仍未计量，不冒充全引擎/整机统计，也不新增固定 reference/Linux/soak 证据或提升成熟度。
 
+macOS hijack-dns 的物理 UDP/TCP 监听 socket 也已计量：UDP 在地址公布前准备逐包入站信息，在 DNS 校验/并发准入前计已收字节，回复只计真实成功发送，并串行化共享 socket 的发送和最近出站接口查询。TCP 在 framing/校验下面计实际读写，拒绝空帧时未读尾字节不计。监听与上游为不同 socket，各计一次；TUN/netstack 的内存 DNS 数据面不另加物理计量。新增本机回归覆盖 worker 启动前排队的首包、双栈、持久 TCP、多客户端并发、无效包及满额拒绝、双 socket 累计和异引擎隔离；真实 CLI 核对 UDP/TCP、重载保留与重启归零。Linux 透明原目标及回包逻辑不变，没有新增 Linux privileged / fixed-reference / soak 证据，不提升成熟度；direct reqwest DoH、系统 resolver daemon 和其它未接线传输仍不包含。
+
 ## 代理参数的有效范围
 
 Profile schema 接受的参数多于运行时消费的参数。以下规则适用于所有上表协议：

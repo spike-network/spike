@@ -961,6 +961,112 @@ fn dns_interface_metrics_survive_reload_skip_cache_hits_and_reset_on_restart() {
     peer.join().unwrap();
 }
 
+#[cfg(target_os = "macos")]
+#[test]
+fn dns_listener_interface_metrics_count_udp_tcp_and_survive_reload() {
+    use std::net::UdpSocket;
+    let reservation = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+    let address = reservation.local_addr().unwrap();
+    let udp_reservation = UdpSocket::bind(address).unwrap();
+    let mut runtime = RunningSpike::start();
+    let client = runtime.client();
+    let profile = runtime.root.join("profile.conf");
+    let source = std::fs::read_to_string(&profile)
+        .unwrap()
+        .replace(
+            "[General]\n",
+            &format!("[General]\nhijack-dns = {address}\nipv6 = false\n"),
+        )
+        .replace(
+            "[Proxy]\n",
+            "[Host]\nlistener.example.test = 203.0.113.15\n[Proxy]\n",
+        );
+    std::fs::write(&profile, source).unwrap();
+    drop(udp_reservation);
+    drop(reservation);
+    let reload = |runtime: &RunningSpike| {
+        client
+            .post(format!("{}/spike/reload", runtime.base_url))
+            .bearer_auth(CONTROL_PASSWORD)
+            .send()
+            .unwrap()
+            .error_for_status()
+            .unwrap();
+    };
+    let metrics = |runtime: &RunningSpike| {
+        client
+            .get(format!("{}/v1/metrics", runtime.base_url))
+            .bearer_auth(CONTROL_PASSWORD)
+            .send()
+            .unwrap()
+            .error_for_status()
+            .unwrap()
+            .text()
+            .unwrap()
+    };
+    let assert_counters = |runtime: &RunningSpike, sent: usize, received: usize| {
+        let text = metrics(runtime);
+        for (direction, bytes) in [("out", sent), ("in", received)] {
+            assert!(
+                text.contains(&format!(
+                    "surge_interface_{direction}_bytes_total{{interface=\"lo0\"}} {bytes}\n"
+                )),
+                "{text}"
+            );
+        }
+        assert!(text.contains("spike_udp_interface_unattributed_in_bytes_total 0\n"));
+    };
+    reload(&runtime);
+    let mut query = vec![0x12, 0x34, 1, 0, 0, 1, 0, 0, 0, 0, 0, 0];
+    query.extend_from_slice(b"\x08listener\x07example\x04test\0\0\x01\0\x01");
+    let valid_response = |response: &[u8]| {
+        assert_eq!(&response[..2], &query[..2]);
+        assert_eq!(&response[6..8], &[0, 1]);
+        assert_eq!(&response[response.len() - 4..], &[203, 0, 113, 15]);
+    };
+    let peer = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+    peer.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+    let mut buffer = [0; 512];
+    let mut sent = 0;
+    let mut received = 0;
+    for _ in 0..2 {
+        peer.send_to(&query, address).unwrap();
+        let (length, source) = peer.recv_from(&mut buffer).unwrap();
+        assert_eq!(source, address);
+        valid_response(&buffer[..length]);
+        sent += length;
+        received += query.len();
+        assert_counters(&runtime, sent, received);
+        reload(&runtime);
+        assert_counters(&runtime, sent, received);
+    }
+    let mut stream = TcpStream::connect(address).unwrap();
+    stream
+        .set_read_timeout(Some(Duration::from_secs(5)))
+        .unwrap();
+    for _ in 0..2 {
+        stream
+            .write_all(&(query.len() as u16).to_be_bytes())
+            .unwrap();
+        stream.write_all(&query).unwrap();
+        let mut header = [0; 2];
+        stream.read_exact(&mut header).unwrap();
+        let length = u16::from_be_bytes(header) as usize;
+        stream.read_exact(&mut buffer[..length]).unwrap();
+        valid_response(&buffer[..length]);
+        sent += length + 2;
+        received += query.len() + 2;
+        assert_counters(&runtime, sent, received);
+    }
+    drop(stream);
+    runtime.restart();
+    assert!(!metrics(&runtime).contains("surge_interface_in_bytes_total{interface=\"lo0\"}"));
+    peer.send_to(&query, address).unwrap();
+    let (length, _) = peer.recv_from(&mut buffer).unwrap();
+    valid_response(&buffer[..length]);
+    assert_counters(&runtime, length, query.len());
+}
+
 #[test]
 fn ip_rewrite_does_not_intercept_explicit_proxy_and_metrics_decode_without_new_field() {
     let runtime = RunningSpike::start();

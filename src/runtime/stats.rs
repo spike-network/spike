@@ -617,7 +617,7 @@ impl RuntimeMetrics {
             .with_udp_traffic(self.udp_traffic_context())
     }
 
-    fn udp_traffic_context(&self) -> spike_transport::UdpTrafficContext {
+    pub(crate) fn udp_traffic_context(&self) -> spike_transport::UdpTrafficContext {
         #[cfg(target_os = "macos")]
         {
             spike_transport::UdpTrafficContext::new(Arc::clone(&self.interface_traffic) as Arc<_>)

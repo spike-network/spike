@@ -64,6 +64,7 @@ use crate::profile::{
     Entry, ExpandOptions, Profile, Severity, expand_set_reference, host_set_reference,
 };
 use crate::runtime::DEFAULT_UDP_SESSION_IDLE_TIMEOUT;
+#[cfg(not(target_os = "macos"))]
 use crate::runtime::capture::tproxy::TproxyUdpReplyPool;
 #[cfg(target_os = "linux")]
 use crate::runtime::capture::tproxy::{

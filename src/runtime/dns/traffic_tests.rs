@@ -394,3 +394,229 @@ async fn cancelled_dns_query_keeps_private_worker_retirement_and_only_counts_its
     .await
     .unwrap();
 }
+
+#[tokio::test]
+async fn dns_listeners_count_queued_udp_and_persistent_tcp_on_both_families() {
+    tokio::time::timeout(Duration::from_secs(5), async {
+        for address in [
+            IpAddr::V4(Ipv4Addr::LOCALHOST),
+            IpAddr::V6(Ipv6Addr::LOCALHOST),
+        ] {
+            let (resolver, metrics) = owned_resolver(DnsConfig {
+                fake_ip_enabled: false,
+                use_system_resolvers: false,
+                read_etc_hosts: false,
+                static_hosts: [(
+                    "listener.example.test".into(),
+                    vec![IpAddr::from([203, 0, 113, 15])],
+                )]
+                .into(),
+                ..Default::default()
+            });
+            let (udp, tcp, local) = bind_hijack_pair(SocketAddr::new(address, 0), false).unwrap();
+            let peer = UdpSocket::bind(SocketAddr::new(address, 0)).await.unwrap();
+            let query = build_query("listener.example.test", 1).unwrap();
+            // The first packet is already queued before the listener job starts.
+            peer.send_to(&query, local).await.unwrap();
+            let unrelated = RuntimeMetrics::new();
+            let ambient = unrelated.clone();
+            let listener = tokio::spawn(async move {
+                ambient
+                    .outbound_traffic_context()
+                    .scope(run_hijack_pair(udp, tcp, resolver, false))
+                    .await
+            });
+            let mut buffer = [0; 512];
+            let (length, source) = peer.recv_from(&mut buffer).await.unwrap();
+            assert_eq!(source, local);
+            assert_eq!(
+                parse_answers(&buffer[..length], 1).unwrap().ips,
+                vec![IpAddr::from([203, 0, 113, 15])]
+            );
+            let mut sent = length;
+            let mut received = query.len();
+            let mut client = TcpStream::connect(local).await.unwrap();
+            for _ in 0..2 {
+                client.write_u16(query.len() as u16).await.unwrap();
+                client.write_all(&query).await.unwrap();
+                let length = client.read_u16().await.unwrap() as usize;
+                client.read_exact(&mut buffer[..length]).await.unwrap();
+                assert_eq!(
+                    parse_answers(&buffer[..length], 1).unwrap().ips,
+                    vec![IpAddr::from([203, 0, 113, 15])]
+                );
+                sent += length + 2;
+                received += query.len() + 2;
+            }
+            client.shutdown().await.unwrap();
+            assert_eq!(client.read(&mut buffer).await.unwrap(), 0);
+            assert_wire(&metrics, sent, received);
+            assert_eq!(unrelated.interface_traffic_snapshot(), Default::default());
+            listener.abort();
+            assert!(listener.await.unwrap_err().is_cancelled());
+        }
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn dns_udp_listener_counts_rejected_and_over_capacity_datagrams_without_replying() {
+    tokio::time::timeout(Duration::from_secs(3), async {
+        for capacity in [0, 1] {
+            let (resolver, metrics) = owned_resolver(DnsConfig::default());
+            let (udp, _tcp, local) =
+                bind_hijack_pair("127.0.0.1:0".parse().unwrap(), false).unwrap();
+            let listener = tokio::spawn(run_hijack_udp(
+                udp,
+                resolver,
+                Arc::new(Semaphore::new(capacity)),
+                false,
+            ));
+            let peer = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+            let query = build_query("dropped.example.test", 1).unwrap();
+            peer.send_to(b"bad", local).await.unwrap();
+            if capacity == 0 {
+                peer.send_to(&query, local).await.unwrap();
+            }
+            let expected = if capacity == 0 { query.len() + 3 } else { 3 };
+            loop {
+                let observed = metrics.interface_traffic_snapshot();
+                if observed
+                    .interfaces
+                    .first()
+                    .is_some_and(|(_, total)| total.received_bytes == expected as u64)
+                {
+                    break;
+                }
+                tokio::task::yield_now().await;
+            }
+            assert_wire(&metrics, 0, expected);
+            let mut buffer = [0; 512];
+            assert_eq!(
+                peer.try_recv_from(&mut buffer).unwrap_err().kind(),
+                std::io::ErrorKind::WouldBlock
+            );
+            listener.abort();
+            assert!(listener.await.unwrap_err().is_cancelled());
+        }
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn malformed_dns_tcp_frame_only_counts_bytes_actually_read() {
+    tokio::time::timeout(Duration::from_secs(3), async {
+        let (resolver, metrics) = owned_resolver(DnsConfig::default());
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = tokio::spawn(run_hijack_tcp(
+            listener,
+            resolver,
+            Arc::new(Semaphore::new(1)),
+        ));
+        let mut peer = TcpStream::connect(address).await.unwrap();
+        peer.write_all(&[0, 0, b'x']).await.unwrap();
+        let mut response = [0; 1];
+        // Closing with unread payload can be reported as either EOF or reset.
+        match peer.read(&mut response).await {
+            Ok(0) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::ConnectionReset => {}
+            other => panic!("DNS stream was not closed after invalid frame: {other:?}"),
+        }
+        assert_wire(&metrics, 0, 2);
+        server.abort();
+        assert!(server.await.unwrap_err().is_cancelled());
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn dns_listener_and_upstream_are_distinct_physical_sockets() {
+    tokio::time::timeout(Duration::from_secs(4), async {
+        let upstream = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let (resolver, metrics) = owned_resolver(DnsConfig {
+            servers: vec![upstream.local_addr().unwrap()],
+            ipv6: false,
+            fake_ip_enabled: false,
+            use_system_resolvers: false,
+            read_etc_hosts: false,
+            ..Default::default()
+        });
+        let upstream_worker = tokio::spawn(async move {
+            let mut buffer = [0; 512];
+            let (length, source) = upstream.recv_from(&mut buffer).await.unwrap();
+            let reply = a_response(&buffer[..length], Ipv4Addr::new(203, 0, 113, 16));
+            upstream.send_to(&reply, source).await.unwrap();
+            (length, reply.len())
+        });
+        let (udp, tcp, local) = bind_hijack_pair("127.0.0.1:0".parse().unwrap(), false).unwrap();
+        let listener = tokio::spawn(run_hijack_pair(udp, tcp, resolver, false));
+        let peer = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let query = build_query("forward.example.test", 1).unwrap();
+        peer.send_to(&query, local).await.unwrap();
+        let mut buffer = [0; 512];
+        let (length, _) = peer.recv_from(&mut buffer).await.unwrap();
+        assert_eq!(
+            parse_answers(&buffer[..length], 1).unwrap().ips,
+            vec![IpAddr::from([203, 0, 113, 16])]
+        );
+        let (up_sent, up_received) = upstream_worker.await.unwrap();
+        assert_wire(&metrics, up_sent + length, query.len() + up_received);
+        listener.abort();
+        assert!(listener.await.unwrap_err().is_cancelled());
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn concurrent_dns_udp_replies_keep_each_response_and_the_physical_total() {
+    tokio::time::timeout(Duration::from_secs(5), async {
+        let (resolver, metrics) = owned_resolver(DnsConfig {
+            fake_ip_enabled: false,
+            use_system_resolvers: false,
+            read_etc_hosts: false,
+            static_hosts: [(
+                "parallel.example.test".into(),
+                vec![IpAddr::from([203, 0, 113, 17])],
+            )]
+            .into(),
+            ..Default::default()
+        });
+        let (udp, tcp, local) = bind_hijack_pair("127.0.0.1:0".parse().unwrap(), false).unwrap();
+        let listener = tokio::spawn(run_hijack_pair(udp, tcp, resolver, false));
+        let mut queries = tokio::task::JoinSet::new();
+        for id in 0..16_u16 {
+            queries.spawn(async move {
+                let peer = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+                let mut query = build_query("parallel.example.test", 1).unwrap();
+                query[..2].copy_from_slice(&id.to_be_bytes());
+                peer.send_to(&query, local).await.unwrap();
+                let mut response = [0; 512];
+                let (length, source) = peer.recv_from(&mut response).await.unwrap();
+                assert_eq!(source, local);
+                assert_eq!(&response[..2], &id.to_be_bytes());
+                assert_eq!(
+                    parse_answers(&response[..length], 1).unwrap().ips,
+                    vec![IpAddr::from([203, 0, 113, 17])]
+                );
+                (query.len(), length)
+            });
+        }
+        let mut sent = 0;
+        let mut received = 0;
+        while let Some(result) = queries.join_next().await {
+            let (request, response) = result.unwrap();
+            received += request;
+            sent += response;
+        }
+        assert_wire(&metrics, sent, received);
+        listener.abort();
+        assert!(listener.await.unwrap_err().is_cancelled());
+    })
+    .await
+    .unwrap();
+}
