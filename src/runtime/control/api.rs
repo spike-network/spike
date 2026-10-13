@@ -1517,9 +1517,9 @@ pub(super) fn compatible_prometheus_metrics(
     }
     if cfg!(target_os = "macos") || !interface_traffic.interfaces.is_empty() {
         output.push_str(
-            "# HELP surge_interface_in_bytes_total Observed physical outbound TCP bytes received per last outbound interface (partial transport coverage).\n\
+            "# HELP surge_interface_in_bytes_total Observed physical TCP bytes received per last outbound interface (partial transport coverage).\n\
              # TYPE surge_interface_in_bytes_total counter\n\
-             # HELP surge_interface_out_bytes_total Observed physical outbound TCP bytes sent per last outbound interface (partial transport coverage).\n\
+             # HELP surge_interface_out_bytes_total Observed physical TCP bytes sent per last outbound interface (partial transport coverage).\n\
              # TYPE surge_interface_out_bytes_total counter\n",
         );
         for (interface, traffic) in &interface_traffic.interfaces {

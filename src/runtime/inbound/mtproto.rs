@@ -1307,7 +1307,7 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for ObfuscatedStream<S> {
 /// Handle one accepted MTProto client TCP connection.
 #[allow(clippy::too_many_arguments)]
 pub async fn handle_connection(
-    mut client: TcpStream,
+    client: TcpStream,
     peer: SocketAddr,
     runtime: Arc<MtprotoRuntime>,
     router: Arc<Router>,
@@ -1320,6 +1320,10 @@ pub async fn handle_connection(
     process: crate::runtime::process::ProcessMetadata,
 ) -> Result<()> {
     let _ = client.set_nodelay(true);
+    let mut client = conn_log
+        .runtime_metrics()
+        .tcp_traffic_context()
+        .meter(client);
 
     let mut hs_buf = [0u8; HANDSHAKE_LEN];
     tokio::time::timeout(Duration::from_secs(15), client.read_exact(&mut hs_buf))

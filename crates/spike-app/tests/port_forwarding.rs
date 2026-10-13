@@ -62,9 +62,10 @@ async fn assert_round_trip(port: u16, payload: &[u8]) {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn forwards_with_fixed_policy_and_rule_matching() {
+    spike_core::runtime::ensure_rustls_provider();
     let target = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
     let target_port = target.local_addr().unwrap().port();
-    let ports = reserve_ports(3);
+    let ports = reserve_ports(4);
     let target_task = tokio::spawn(async move {
         loop {
             let (mut stream, _) = target.accept().await.unwrap();
@@ -93,7 +94,7 @@ async fn forwards_with_fixed_policy_and_rule_matching() {
     std::fs::write(
         &profile,
         format!(
-            "[General]\nloglevel = error\n\
+            "[General]\nloglevel = error\nhttp-api=mock-secret@127.0.0.1:1\n\
              [Port Forwarding]\n\
              127.0.0.1:{} 127.0.0.1:{target_port} policy=DIRECT\n\
              127.0.0.1:{} 127.0.0.1:{target_port}\n\
@@ -111,6 +112,8 @@ async fn forwards_with_fixed_policy_and_rule_matching() {
             "127.0.0.1",
             "--http-port",
             &ports[2].to_string(),
+            "--api-port",
+            &ports[3].to_string(),
             "--no-profile-watch",
         ])
         .stdin(Stdio::null())
@@ -124,7 +127,35 @@ async fn forwards_with_fixed_policy_and_rule_matching() {
 
     assert_round_trip(ports[0], b"fixed policy").await;
     assert_round_trip(ports[1], b"rule selected").await;
+    #[cfg(target_os = "macos")]
+    {
+        let text = reqwest::Client::builder()
+            .no_proxy()
+            .timeout(Duration::from_secs(5))
+            .build()
+            .unwrap()
+            .get(format!("http://127.0.0.1:{}/v1/metrics", ports[3]))
+            .bearer_auth("mock-secret")
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap()
+            .text()
+            .await
+            .unwrap();
+        let expected = 2 * (b"fixed policy".len() + b"rule selected".len());
+        for direction in ["in", "out"] {
+            assert!(
+                text.contains(&format!(
+                    "surge_interface_{direction}_bytes_total{{interface=\"lo0\"}} {expected}\n"
+                )),
+                "each accepted and outbound socket must count once: {text}"
+            );
+        }
+    }
     target_task.abort();
+    let _ = target_task.await;
 }
 
 #[test]

@@ -36,6 +36,10 @@ pub(crate) async fn handle_connection(
     tcp_idle_timeout: Duration,
     process: ProcessMetadata,
 ) -> Result<()> {
+    let client = conn_log
+        .runtime_metrics()
+        .tcp_traffic_context()
+        .meter(client);
     let route = match config.policy.as_deref() {
         Some(policy) => ResolvedPolicy {
             evaluation_duration: None,

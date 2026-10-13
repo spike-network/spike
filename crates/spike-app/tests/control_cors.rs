@@ -553,12 +553,12 @@ fn policy_metrics_count_live_bytes_survive_reload_and_reset_on_restart() {
         "surge_policy_in_bytes_total{{policy=\"DIRECT\"}} {download}\n"
     )));
     #[cfg(target_os = "macos")]
-    for direction in ["in", "out"] {
+    for (direction, bytes) in [("in", upload + 4), ("out", download + 4)] {
         assert!(
             compatible.contains(&format!(
-                "surge_interface_{direction}_bytes_total{{interface=\"lo0\"}} 4\n"
+                "surge_interface_{direction}_bytes_total{{interface=\"lo0\"}} {bytes}\n"
             )),
-            "physical outbound I/O must exclude the inbound CONNECT handshake: {compatible}"
+            "physical I/O counts the inbound handshake and both distinct loopback sockets once: {compatible}"
         );
     }
     client
@@ -573,7 +573,10 @@ fn policy_metrics_count_live_bytes_survive_reload_and_reset_on_restart() {
         "surge_policy_out_bytes_total{{policy=\"DIRECT\"}} {upload}\n"
     )));
     #[cfg(target_os = "macos")]
-    assert!(get("/v1/metrics").contains("surge_interface_out_bytes_total{interface=\"lo0\"} 4\n"));
+    assert!(get("/v1/metrics").contains(&format!(
+        "surge_interface_out_bytes_total{{interface=\"lo0\"}} {}\n",
+        download + 4
+    )));
     drop(tunnel);
     drop(remote);
     let deadline = Instant::now() + Duration::from_secs(5);
@@ -617,6 +620,78 @@ fn policy_metrics_count_live_bytes_survive_reload_and_reset_on_restart() {
             .any(|line| line.starts_with("surge_interface_in_bytes_total{")
                 || line.starts_with("surge_interface_out_bytes_total{"))
     );
+}
+
+#[test]
+#[cfg(target_os = "macos")]
+fn interface_metrics_include_rejected_socks_and_mtproto_handshakes_without_request_records() {
+    let runtime = RunningSpike::start();
+    let reservation = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+    let address = reservation.local_addr().unwrap();
+    let profile = runtime.root.join("profile.conf");
+    let source = std::fs::read_to_string(&profile).unwrap();
+    std::fs::write(
+        &profile,
+        format!(
+            "{source}[MTProto]\ninterface=127.0.0.1\nport={}\n\
+             secret=000102030405060708090a0b0c0d0e0f\n\
+             dc-config-url=http://127.0.0.1:1/dc.json\n",
+            address.port()
+        ),
+    )
+    .unwrap();
+    drop(reservation);
+    let client = runtime.client();
+    client
+        .post(format!("{}/spike/reload", runtime.base_url))
+        .bearer_auth(CONTROL_PASSWORD)
+        .send()
+        .unwrap()
+        .error_for_status()
+        .unwrap();
+
+    let mut socks = TcpStream::connect(runtime.mixed_address).unwrap();
+    socks
+        .set_read_timeout(Some(Duration::from_secs(5)))
+        .unwrap();
+    socks.write_all(&[5, 1, 2]).unwrap();
+    let mut reply = Vec::new();
+    socks.read_to_end(&mut reply).unwrap();
+    assert_eq!(reply, [5, 255]);
+
+    let mut mtproto = TcpStream::connect(address).unwrap();
+    mtproto
+        .set_read_timeout(Some(Duration::from_secs(5)))
+        .unwrap();
+    mtproto.write_all(&[0; 64]).unwrap();
+    let mut reply = Vec::new();
+    mtproto.read_to_end(&mut reply).unwrap();
+    assert!(reply.is_empty());
+
+    let get = |path| {
+        client
+            .get(format!("{}{path}", runtime.base_url))
+            .bearer_auth(CONTROL_PASSWORD)
+            .send()
+            .unwrap()
+            .error_for_status()
+            .unwrap()
+            .text()
+            .unwrap()
+    };
+    let text = get("/v1/metrics");
+    assert!(
+        text.contains("surge_interface_in_bytes_total{interface=\"lo0\"} 67\n"),
+        "{text}"
+    );
+    assert!(
+        text.contains("surge_interface_out_bytes_total{interface=\"lo0\"} 2\n"),
+        "{text}"
+    );
+    assert!(text.contains("spike_tcp_interface_unattributed_in_bytes_total 0\n"));
+    let metrics: serde_json::Value = serde_json::from_str(&get("/spike/metrics.json")).unwrap();
+    assert_eq!(metrics["policy_traffic_totals"], serde_json::json!([]));
+    assert_eq!(metrics["connections"]["started_total"], 0);
 }
 
 #[test]

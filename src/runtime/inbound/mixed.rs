@@ -39,6 +39,10 @@ pub async fn handle_connection(
 ) -> Result<()> {
     let in_port = client.local_addr()?.port();
     let (activity, activity_receiver) = ConnectionActivity::channel();
+    let client = conn_log
+        .runtime_metrics()
+        .tcp_traffic_context()
+        .meter(client);
     let client = ActivityStream::new(client, activity.clone());
     let result = enforce_idle_timeout(
         handle_connection_inner(
@@ -80,7 +84,7 @@ pub async fn handle_connection(
 
 #[allow(clippy::too_many_arguments)]
 async fn handle_connection_inner(
-    mut client: ActivityStream<TcpStream>,
+    mut client: ActivityStream<spike_transport::MeteredStream<TcpStream>>,
     peer: SocketAddr,
     router: Arc<Router>,
     engine: Arc<PolicyEngine>,
