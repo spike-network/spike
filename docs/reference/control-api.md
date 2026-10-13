@@ -144,8 +144,10 @@ FFI hosts use `set_network_context` with `context` set to the same object or nul
 to reset. The Mac host observes physical network and Wi-Fi events independently
 of open windows and sends available identity to this entry point. CoreWLAN
 SSID/BSSID access requires macOS Location Services authorization; denied or
-unavailable identifiers remain unknown. The host authorization-request flow and
-real Wi-Fi transition acceptance remain pending.
+unavailable identifiers remain unknown. Mac General settings provide an explicit
+Wi-Fi authorization action and permission status, without a startup prompt or
+coordinate collection. Permission changes refresh identity. Real OS
+grant/revocation and Wi-Fi transition acceptance remain pending.
 
 `suspend_requested` and `tfo_behaviour` are requested configuration, not evidence
 of host suspension or an applied TFO override. Host suspend/resume, per-network TFO,
