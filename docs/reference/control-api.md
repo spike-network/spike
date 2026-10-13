@@ -165,8 +165,8 @@ retain all native `spike_*` metrics and add these compatible names:
 | `surge_active_bans` | gauge | Active, unexpired unauthorized-access bans; no addresses exposed |
 | `surge_policy_in_bytes_total{policy}` | counter | Policy download bytes from process-local connection accounting |
 | `surge_policy_out_bytes_total{policy}` | counter | Policy upload bytes from process-local connection accounting |
-| `surge_interface_in_bytes_total{interface}` | counter | Covered physical TCP and DIRECT UDP bytes received, grouped by verified interface; UDP uses per-packet ingress metadata |
-| `surge_interface_out_bytes_total{interface}` | counter | Covered physical TCP and DIRECT UDP bytes sent, grouped by the kernel's last outbound interface |
+| `surge_interface_in_bytes_total{interface}` | counter | Covered physical TCP and DIRECT/Shadowsocks UDP bytes received, grouped by verified interface; UDP uses per-packet ingress metadata |
+| `surge_interface_out_bytes_total{interface}` | counter | Covered physical TCP and DIRECT/Shadowsocks UDP bytes sent, grouped by the kernel's last outbound interface |
 | `spike_tcp_interface_unattributed_in_bytes_total` | counter | Covered TCP receive bytes whose interface could not be verified or admitted |
 | `spike_tcp_interface_unattributed_out_bytes_total` | counter | Covered TCP send bytes whose interface could not be verified or admitted |
 | `spike_udp_interface_unattributed_in_bytes_total` | counter | Covered UDP receive bytes whose interface could not be verified or admitted |
@@ -237,11 +237,11 @@ interface unknown without discarding the received payload. Construction enables
 receive metadata on the borrowed socket, and leaves it enabled after dropping
 the receiver; no descriptor is copied or retained.
 
-DIRECT UDP sessions now use this receiver below logical datagram framing, with
-the engine owner passed explicitly into the session worker. Successful sends
-use the socket's last outbound interface; sends within each DIRECT session are
-serialized. Receives use per-packet ingress metadata, never the last send's
-interface. Metadata setup failure preserves socket I/O and records received
+DIRECT and native Shadowsocks UDP sessions use this receiver below logical
+datagram framing, with the engine owner passed explicitly into the session
+worker. Successful sends use the socket's last outbound interface; sends within
+each session are serialized. Receives use per-packet ingress metadata, never
+the last send's interface. Metadata setup failure preserves socket I/O and records received
 bytes as unattributed. Empty datagrams, WouldBlock and failed sends add no bytes;
 truncated receives count only bytes copied into the buffer. DIRECT used as a
 datagram underlying counts the encrypted/framed physical payload once, not the
@@ -249,7 +249,11 @@ outer logical payload again. Verified TCP and UDP observations share the same
 128 interface labels; unattributed UDP and TCP bytes have separate diagnostic
 counters. Existing logical connection and policy totals are unchanged.
 
-Coverage remains **partial**: native non-DIRECT UDP sockets, SOCKS UDP accepted
+Native Shadowsocks counts the encrypted/address-framed packets before decrypting
+or rejecting invalid replies, not only delivered plaintext. A Shadowsocks
+session over a policy datagram does not add another physical counter layer.
+
+Coverage remains **partial**: other native proxy UDP sockets, SOCKS UDP accepted
 sockets, Quinn adapters, DNS/resource/bootstrap work outside the policy engine,
 external daemon traffic and non-macOS interface accounting are not connected.
 These series are not the engine's complete physical network totals.

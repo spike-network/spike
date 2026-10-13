@@ -34,7 +34,7 @@ impl<'a> MeteredUdpSocket<'a> {
         }
     }
 
-    // DIRECT sessions serialize sends. Observe immediately after the successful
+    // Sessions serialize sends. Observe immediately after the successful
     // syscall, before another destination can change the socket's stored route.
     pub(crate) async fn send_to(
         &self,
@@ -56,6 +56,16 @@ impl<'a> MeteredUdpSocket<'a> {
 
     pub(crate) async fn readable(&self) -> io::Result<()> {
         self.socket.readable().await
+    }
+
+    pub(crate) async fn recv_from(&self, buffer: &mut [u8]) -> io::Result<(usize, SocketAddr)> {
+        loop {
+            self.readable().await?;
+            match self.try_recv_from(buffer) {
+                Err(error) if error.kind() == io::ErrorKind::WouldBlock => {}
+                result => return result,
+            }
+        }
     }
 
     pub(crate) fn try_recv_from(&self, buffer: &mut [u8]) -> io::Result<(usize, SocketAddr)> {
@@ -94,18 +104,10 @@ mod tests {
     use std::time::Duration;
 
     async fn receive(socket: &MeteredUdpSocket<'_>, buffer: &mut [u8]) -> (usize, SocketAddr) {
-        tokio::time::timeout(Duration::from_secs(3), async {
-            loop {
-                socket.readable().await.unwrap();
-                match socket.try_recv_from(buffer) {
-                    Ok(packet) => return packet,
-                    Err(error) if error.kind() == io::ErrorKind::WouldBlock => {}
-                    Err(error) => panic!("UDP receive failed: {error}"),
-                }
-            }
-        })
-        .await
-        .unwrap()
+        tokio::time::timeout(Duration::from_secs(3), socket.recv_from(buffer))
+            .await
+            .unwrap()
+            .unwrap()
     }
 
     #[tokio::test]
@@ -196,6 +198,9 @@ mod tests {
         let socket = metrics.meter_udp_socket(&raw);
         let peer = UdpSocket::bind("127.0.0.1:0").await.unwrap();
         let mut buffer = [0; 2];
+        let mut pending = Box::pin(socket.recv_from(&mut buffer));
+        assert!(futures_util::poll!(&mut pending).is_pending());
+        drop(pending);
         assert_eq!(
             socket.try_recv_from(&mut buffer).unwrap_err().kind(),
             io::ErrorKind::WouldBlock

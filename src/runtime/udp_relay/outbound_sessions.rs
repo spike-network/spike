@@ -82,6 +82,7 @@ pub(super) async fn run_outbound_session(
                 opts,
                 rx,
                 idle_timeout,
+                metrics,
             )
             .await
         }
@@ -1539,6 +1540,7 @@ async fn session_ss(
     opts: DialOptions,
     mut rx: mpsc::Receiver<UdpSessionPacket>,
     idle_timeout: Duration,
+    metrics: Arc<crate::runtime::stats::RuntimeMetrics>,
 ) -> Result<()> {
     if let Some(underlying) = underlying {
         return session_ss_over_policy(
@@ -1559,10 +1561,11 @@ async fn session_ss(
         .into_iter()
         .next()
         .with_context(|| format!("no usable Shadowsocks UDP address for {server}:{sport}"))?;
-    let sock = crate::runtime::outbound::bind_udp_socket(
+    let socket = crate::runtime::outbound::bind_udp_socket(
         destination.is_ipv6(),
         opts.for_peer(destination.ip()),
     )?;
+    let sock = metrics.meter_udp_socket(&socket);
     let mut crypto = SsUdpCrypto::new(method, password)?;
     let mut buf = vec![0u8; 65535];
     let mut idle = IdleTimer::new(idle_timeout);
@@ -1571,7 +1574,7 @@ async fn session_ss(
             msg = rx.recv() => {
                 let Some((host, port, payload)) = msg else { break; };
                 let packet = crypto.seal(&host, port, &payload)?;
-                if let Err(e) = sock.send_to(&packet, destination).await {
+                if let Err(e) = sock.send_to(&packet, &destination).await {
                     debug!(error = %e, "ss udp send");
                 }
             }

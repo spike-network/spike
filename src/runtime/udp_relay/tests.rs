@@ -1723,6 +1723,43 @@ Outer = ss, 127.0.0.1, 1, encrypt-method=aes-128-gcm, password=test-password, ud
 
 #[tokio::test]
 #[cfg(target_os = "macos")]
+async fn native_shadowsocks_udp_counts_wire_bytes_before_decryption_and_invalid_reply_rejection() {
+    tokio::time::timeout(Duration::from_secs(5), async {
+        for (method_name, method) in [("none", SsMethod::None), ("aes-128-gcm", SsMethod::Aes128Gcm)] {
+            let server = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+            let server_port = server.local_addr().unwrap().port();
+            let server_task = tokio::spawn(async move {
+                let mut crypto = SsUdpCrypto::new(method, "mock-secret").unwrap();
+                let mut buffer = [0; 4096];
+                let (bytes, source) = server.recv_from(&mut buffer).await.unwrap();
+                let (host, port, payload) = crypto.open(&buffer[..bytes]).unwrap();
+                assert_eq!((host.as_str(), port, payload.as_slice()), ("origin.example.test", 53, b"ping".as_slice()));
+                let response = crypto.seal(&host, port, b"response").unwrap();
+                server.send_to(b"bad", source).await.unwrap();
+                server.send_to(&response, source).await.unwrap();
+                (bytes, 3 + response.len())
+            });
+            let engine = engine_from_profile(&format!(
+                "[Proxy]\nLeaf = ss, 127.0.0.1, {server_port}, encrypt-method={method_name}, password=mock-secret, udp-relay=true\n"
+            ));
+            let mut datagram = open_policy_datagram(&engine, "Leaf", "origin.example.test", Vec::new(), Duration::from_secs(2), engine.dial_options(), None).await.unwrap();
+            datagram.send("origin.example.test".into(), 53, b"ping".to_vec()).await.unwrap();
+            let reply = datagram.recv().await.unwrap();
+            assert_eq!((reply.0.as_str(), reply.1, reply.2.as_slice()), ("origin.example.test", 53, b"response".as_slice()));
+            let (sent, received) = server_task.await.unwrap();
+            let metrics = engine.runtime_metrics();
+            drop(datagram);
+            drop(engine);
+            let observed = metrics.interface_traffic_snapshot();
+            assert_eq!(observed.interfaces, vec![("lo0".into(), spike_transport::PhysicalTrafficSnapshot { received_bytes: received as u64, sent_bytes: sent as u64 })]);
+            assert_eq!(observed.udp_unattributed, spike_transport::PhysicalTrafficSnapshot::default());
+            assert_eq!(observed.unattributed, spike_transport::PhysicalTrafficSnapshot::default());
+        }
+    }).await.unwrap();
+}
+
+#[tokio::test]
+#[cfg(target_os = "macos")]
 async fn direct_datagrams_keep_their_engine_owner_across_workers_and_socket_closure() {
     tokio::time::timeout(Duration::from_secs(5), async {
         let profile = parse_str("[Rule]\nFINAL,DIRECT\n", &ParseOptions::default()).unwrap();
