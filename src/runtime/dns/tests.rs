@@ -2084,7 +2084,7 @@ async fn dot_bootstrap_queries_both_address_families() {
     });
 
     let started = Instant::now();
-    let addresses = query_endpoint_addresses(address, "dot.test", true)
+    let addresses = query_endpoint_addresses(address, "dot.test", true, None)
         .await
         .unwrap();
     let query_elapsed = started.elapsed();
@@ -2193,6 +2193,107 @@ async fn dot_follow_outbound_preserves_same_policy_candidates() {
         vec!["203.0.113.53".parse::<IpAddr>().unwrap()]
     );
     drop(resolver);
+}
+
+#[cfg(target_os = "macos")]
+#[tokio::test]
+async fn tfo_udp_retry_keeps_an_explicit_ipv6_upstream_with_ipv6_answers_disabled() {
+    let listener = TcpListener::bind("[::1]:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let udp = UdpSocket::bind(address).await.unwrap();
+    let server = tokio::spawn(async move {
+        let mut query = [0; 512];
+        let (length, peer) = udp.recv_from(&mut query).await.unwrap();
+        let mut response = empty_response(&query[..length]);
+        response[2] |= 2;
+        udp.send_to(&response, peer).await.unwrap();
+        let (mut stream, _) = listener.accept().await.unwrap();
+        let query = read_dot_query(&mut stream).await;
+        write_dot_response(&mut stream, &query).await;
+    });
+    let resolver = DnsResolver::new(DnsConfig {
+        servers: vec![address],
+        use_system_resolvers: false,
+        read_etc_hosts: false,
+        ipv6: false,
+        tfo_override: Some(true),
+        ..Default::default()
+    });
+    tokio::time::timeout(Duration::from_secs(2), async {
+        let result = resolver
+            .query_diagnostic_on_interface("answer.example.test", 1, "lo0")
+            .await
+            .unwrap();
+        assert_eq!(
+            result.addresses,
+            vec!["203.0.113.53".parse::<IpAddr>().unwrap()]
+        );
+        server.await.unwrap();
+    })
+    .await
+    .unwrap();
+}
+
+#[cfg(target_os = "macos")]
+#[tokio::test]
+async fn direct_tcp_dns_and_dot_use_the_bound_tfo_override() {
+    for use_tls in [false, true] {
+        for forced in [Some(true), Some(false), None] {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let address = listener.local_addr().unwrap();
+            let acceptor = dot_test_acceptor();
+            let server = tokio::spawn(async move {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                if use_tls {
+                    let mut stream = acceptor.accept(stream).await.unwrap();
+                    let query = read_dot_query(&mut stream).await;
+                    write_dot_response(&mut stream, &query).await;
+                } else {
+                    let query = read_dot_query(&mut stream).await;
+                    write_dot_response(&mut stream, &query).await;
+                }
+            });
+            let upstream = if use_tls {
+                EncryptedUpstream::Dot {
+                    addr: address,
+                    sni: "dot.example.test".into(),
+                }
+            } else {
+                EncryptedUpstream::Tcp {
+                    host: "127.0.0.1".into(),
+                    port: address.port(),
+                }
+            };
+            let resolver = DnsResolver::new(DnsConfig {
+                encrypted: vec![upstream],
+                encrypted_configured: true,
+                skip_cert_verify: true,
+                read_etc_hosts: false,
+                tfo_override: forced,
+                ..Default::default()
+            });
+            assert_eq!(
+                resolver
+                    .capture_direct_options("127.0.0.1")
+                    .unwrap()
+                    .tfo_override,
+                forced
+            );
+            tokio::time::timeout(Duration::from_secs(2), async {
+                let result = resolver
+                    .query_diagnostic("answer.example.test", 1, false)
+                    .await
+                    .unwrap();
+                assert_eq!(
+                    result.addresses,
+                    vec!["203.0.113.53".parse::<IpAddr>().unwrap()]
+                );
+                server.await.unwrap();
+            })
+            .await
+            .unwrap();
+        }
+    }
 }
 
 #[cfg(target_os = "macos")]
@@ -2761,7 +2862,10 @@ async fn plain_dns_retries_truncated_udp_response_over_tcp() {
     });
 
     assert_eq!(
-        query_udp(server, "fallback.test", false).await.unwrap().ips,
+        query_udp(server, "fallback.test", false, None)
+            .await
+            .unwrap()
+            .ips,
         vec![IpAddr::V4(Ipv4Addr::new(203, 0, 113, 64))]
     );
     upstream.await.unwrap();
@@ -2802,7 +2906,7 @@ async fn plain_dns_retries_truncated_non_address_response_over_tcp() {
     });
 
     let query = build_query("relay.test", 16).unwrap();
-    let response = udp_exchange_message(server, &query).await.unwrap();
+    let response = udp_exchange_message(server, &query, None).await.unwrap();
     assert_eq!(response, upstream.await.unwrap());
     assert_eq!(u16::from_be_bytes([response[6], response[7]]), 1);
     assert_eq!(&response[response.len() - 4..], &[3, b'o', b'k', b'!']);

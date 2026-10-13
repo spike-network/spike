@@ -49,6 +49,7 @@ impl EncryptedUpstream {
 #[derive(Debug, Clone)]
 pub struct DnsConfig {
     pub(crate) network_context: Option<Arc<crate::profile::SubnetNetwork>>,
+    pub(crate) tfo_override: Option<bool>,
     /// Set only on an isolated CLI diagnostic resolver.
     pub(crate) diagnostic_interface: Option<crate::runtime::outbound::InterfaceBinding>,
     /// Resolver state captured before the helper redirects the host's DNS.
@@ -92,6 +93,7 @@ impl Default for DnsConfig {
         Self {
             diagnostic_interface: None,
             network_context: None,
+            tfo_override: None,
             servers: Vec::new(),
             failed_servers: Vec::new(),
             encrypted: Vec::new(),
@@ -148,6 +150,7 @@ impl DnsConfig {
             encrypted_configured,
             use_system_resolvers,
             capture_dns: None,
+            tfo_override: None,
             static_hosts: host.static_hosts,
             domain_servers: host.domain_servers,
             host_mappings: host.mappings,
@@ -174,6 +177,7 @@ impl DnsConfig {
             effective.encrypted_dns_server = None;
         }
         let mut config = Self::from_general(profile, &effective);
+        config.tfo_override = crate::runtime::ssid_setting::tfo_override(overrides.tfo_behaviour);
         if let Some(servers) = &overrides.encrypted_dns_servers {
             let upstreams = parse_encrypted_endpoints(servers.iter().map(String::as_str));
             anyhow::ensure!(

@@ -525,13 +525,16 @@ impl DnsResolver {
     }
 
     fn new_inner_with_fake_store(
-        cfg: DnsConfig,
+        mut cfg: DnsConfig,
         outbound: Option<EncryptedDnsOutbound>,
         fake_store: Option<Arc<FakeIpStore>>,
         fake: Arc<RwLock<FakeIpPool>>,
         traffic: Option<Arc<crate::runtime::stats::RuntimeMetrics>>,
     ) -> Arc<Self> {
         crate::runtime::ensure_rustls_provider();
+        if let Some(context) = cfg.capture_dns.as_mut() {
+            *context = context.with_tfo_override(cfg.tfo_override);
+        }
         if cfg.follow_outbound {
             info!("dns: encrypted DNS follows outbound rules and policy selection");
         }
@@ -2548,6 +2551,7 @@ impl DnsResolver {
                     DialOptions {
                         ipv6: self.cfg.ipv6,
                         read_etc_hosts: self.cfg.read_etc_hosts,
+                        tfo_override: self.cfg.tfo_override,
                         timeout: QUERY_TIMEOUT,
                         interface: self.cfg.diagnostic_interface,
                         ..DialOptions::default()
@@ -3355,6 +3359,7 @@ impl DnsResolver {
                 DnsConfig {
                     servers: self.cfg.servers.clone(),
                     use_system_resolvers: true,
+                    tfo_override: self.cfg.tfo_override,
                     ipv6: self.cfg.ipv6,
                     read_etc_hosts: self.cfg.read_etc_hosts,
                     capture_dns: Some(Arc::clone(context)),
@@ -3443,6 +3448,7 @@ mod bootstrap_traffic_tests {
                     servers: vec![server.local_addr().unwrap()],
                     ipv6: false,
                     read_etc_hosts: false,
+                    tfo_override: Some(true),
                     capture_dns: Some(Arc::new(CaptureDnsContext::from_test_snapshot(
                         "resolver #1\n nameserver[0] : 127.0.0.1\n",
                     ))),
@@ -3463,6 +3469,7 @@ mod bootstrap_traffic_tests {
             let bootstrap = resolver.capture_bootstrap_resolver().unwrap();
             assert!(bootstrap.outbound.is_none());
             assert!(bootstrap.cfg.static_hosts.is_empty());
+            assert_eq!(bootstrap.cfg.tfo_override, Some(true));
             assert!(Arc::ptr_eq(bootstrap.traffic.as_ref().unwrap(), &metrics));
             let peer = tokio::spawn(async move {
                 let mut query = [0; 512];

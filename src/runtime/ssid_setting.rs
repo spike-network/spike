@@ -68,9 +68,25 @@ fn tfo_name(behaviour: TfoBehaviour) -> &'static str {
     }
 }
 
+pub(crate) fn tfo_override(behaviour: Option<TfoBehaviour>) -> Option<bool> {
+    match behaviour {
+        None | Some(TfoBehaviour::Auto) => None,
+        Some(TfoBehaviour::ForceEnabled) => Some(true),
+        Some(TfoBehaviour::ForceDisabled) => Some(false),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn tfo_override_distinguishes_forced_values_from_auto_and_absence() {
+        assert_eq!(tfo_override(None), None);
+        assert_eq!(tfo_override(Some(TfoBehaviour::Auto)), None);
+        assert_eq!(tfo_override(Some(TfoBehaviour::ForceEnabled)), Some(true));
+        assert_eq!(tfo_override(Some(TfoBehaviour::ForceDisabled)), Some(false));
+    }
 
     #[test]
     fn selected_status_and_fingerprint_are_bound_to_the_supplied_network() {

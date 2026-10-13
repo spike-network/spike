@@ -20,6 +20,7 @@ pub(crate) struct CaptureDnsContext {
     updated: Arc<arc_swap::ArcSwapOption<CaptureDnsPath>>,
     /// Shared by every scoped view; the key carries the interface scope.
     endpoints: Arc<EndpointCache>,
+    tfo_override: Option<bool>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -30,6 +31,15 @@ struct CaptureDnsPath {
 }
 
 impl CaptureDnsContext {
+    pub(super) fn with_tfo_override(self: &Arc<Self>, value: Option<bool>) -> Arc<Self> {
+        if self.tfo_override == value {
+            return Arc::clone(self);
+        }
+        let mut next = self.as_ref().clone();
+        next.tfo_override = value;
+        Arc::new(next)
+    }
+
     pub(super) fn clear_endpoints(&self) {
         self.endpoints.clear();
     }
@@ -42,6 +52,7 @@ impl CaptureDnsContext {
             scoped: path.scoped,
             updated: Arc::default(),
             endpoints: Arc::default(),
+            tfo_override: self.tfo_override,
         }
     }
 
@@ -131,6 +142,7 @@ impl CaptureDnsContext {
                     scoped: false,
                     updated: Arc::default(),
                     endpoints: Arc::default(),
+                    tfo_override: None,
                 })
             })
             .await;
@@ -156,6 +168,7 @@ impl CaptureDnsContext {
             scoped: false,
             updated: Arc::default(),
             endpoints: Arc::default(),
+            tfo_override: None,
         }
     }
 
@@ -188,6 +201,7 @@ impl CaptureDnsContext {
             scoped: true,
             updated: Arc::default(),
             endpoints: Arc::clone(&self.endpoints),
+            tfo_override: self.tfo_override,
         }
     }
 
@@ -276,6 +290,7 @@ impl CaptureDnsContext {
         tokio::time::timeout(QUERY_TIMEOUT, async {
             let options = DialOptions {
                 ipv6: server.is_ipv6(),
+                tfo_override: self.tfo_override,
                 timeout: QUERY_TIMEOUT,
                 interface: Some(binding),
                 ..Default::default()
@@ -510,7 +525,7 @@ impl DnsResolver {
                     .system_addresses_on_interface(name, ipv6, binding)
                     .await
             }
-            None => resolve_system_on_interface(name, ipv6, binding).await,
+            None => resolve_system_on_interface(name, ipv6, binding, self.cfg.tfo_override).await,
         }
     }
 
@@ -532,7 +547,8 @@ impl DnsResolver {
         ipv6: bool,
     ) -> Result<AddressAnswer> {
         if let Some(binding) = self.cfg.diagnostic_interface {
-            let mut answer = query_udp_on_interface(server, name, ipv6, binding).await?;
+            let mut answer =
+                query_udp_on_interface(server, name, ipv6, binding, self.cfg.tfo_override).await?;
             answer.server = Some(server.to_string());
             return Ok(answer);
         }
@@ -542,7 +558,7 @@ impl DnsResolver {
                     .addresses_at(&context.explicit_endpoint(server), name, ipv6)
                     .await
             }
-            None => query_udp(server, name, ipv6).await,
+            None => query_udp(server, name, ipv6, self.cfg.tfo_override).await,
         }?;
         answer.server = Some(server.to_string());
         Ok(answer)
@@ -561,7 +577,7 @@ impl DnsResolver {
                     .wire(&context.explicit_endpoint(server), query)
                     .await
             }
-            None => udp_exchange_message(server, query).await,
+            None => udp_exchange_message(server, query, self.cfg.tfo_override).await,
         }
     }
 
@@ -661,7 +677,7 @@ impl DnsResolver {
             return None;
         }
         if self.cfg.capture_dns.is_none() {
-            return query_endpoint_address_tier(servers, host, ipv6).await;
+            return query_endpoint_address_tier(servers, host, ipv6, self.cfg.tfo_override).await;
         }
         use futures_util::{StreamExt, stream::FuturesUnordered};
         let mut attempts = servers
@@ -702,6 +718,7 @@ impl DnsResolver {
         Ok(DialOptions {
             ipv6: self.cfg.ipv6,
             read_etc_hosts: self.cfg.read_etc_hosts,
+            tfo_override: self.cfg.tfo_override,
             timeout: QUERY_TIMEOUT,
             interface,
             ..Default::default()
@@ -755,6 +772,7 @@ pub mod bench {
                 scoped: false,
                 updated: Arc::default(),
                 endpoints: Arc::default(),
+                tfo_override: None,
             };
             let registration = CaptureDnsRegistration::register(Arc::new(context))
                 .expect("register benchmark DNS view");
@@ -799,6 +817,36 @@ fn a_record_answer(query: &[u8], ttl: u32) -> Vec<u8> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn tfo_views_share_the_physical_path_without_mutating_other_resolvers() {
+        let context = Arc::new(CaptureDnsContext::from_test_snapshot(
+            "resolver #1\n nameserver[0] : 192.0.2.53\n",
+        ));
+        assert!(Arc::ptr_eq(&context, &context.with_tfo_override(None)));
+        let forced = context.with_tfo_override(Some(true));
+        let disabled = forced.with_tfo_override(Some(false));
+        let automatic = disabled.with_tfo_override(None);
+        assert_eq!(context.tfo_override, None);
+        assert_eq!(forced.tfo_override, Some(true));
+        assert_eq!(disabled.tfo_override, Some(false));
+        assert_eq!(automatic.tfo_override, None);
+        assert!(Arc::ptr_eq(&context.updated, &forced.updated));
+        assert!(Arc::ptr_eq(&context.endpoints, &forced.endpoints));
+        assert!(context.same_physical_path(&forced));
+        assert_eq!(forced.scoped(context.physical).tfo_override, Some(true));
+        assert_eq!(forced.fork_for_editor().tfo_override, Some(true));
+        let resolver = DnsResolver::new(DnsConfig {
+            capture_dns: Some(Arc::clone(&context)),
+            tfo_override: Some(true),
+            ..Default::default()
+        });
+        assert_eq!(
+            resolver.cfg.capture_dns.as_ref().unwrap().tfo_override,
+            Some(true)
+        );
+        assert_eq!(context.tfo_override, None);
+    }
 
     #[tokio::test]
     async fn editor_connector_scope_overrides_helper_without_replacing_registration() {
@@ -1023,6 +1071,7 @@ mod tests {
             scoped: false,
             updated: Arc::default(),
             endpoints: Arc::default(),
+            tfo_override: None,
         };
         let shared = Arc::new(context);
         let reload = Arc::clone(&shared);
@@ -1098,6 +1147,7 @@ mod tests {
             scoped: false,
             updated: Arc::default(),
             endpoints: Arc::default(),
+            tfo_override: None,
         };
         let query = build_query("example.test", 1).unwrap();
         let error = context
@@ -1139,7 +1189,9 @@ mod tests {
             scoped: false,
             updated: Arc::default(),
             endpoints: Arc::default(),
+            tfo_override: None,
         };
+        let context = Arc::new(context).with_tfo_override(Some(true));
         let query = build_query("tcp-retry.test", 16).unwrap();
         let response = context
             .wire(&context.explicit_endpoint(address), &query)
@@ -1190,6 +1242,7 @@ mod tests {
             scoped: false,
             updated: Arc::default(),
             endpoints: Arc::default(),
+            tfo_override: None,
         });
         let resolver = DnsResolver::new(DnsConfig {
             capture_dns: Some(Arc::clone(&context)),

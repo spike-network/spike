@@ -586,6 +586,11 @@ async fn load_snapshot_inner(
         crate::runtime::outbound::DialOptions {
             ipv6: general.ipv6,
             read_etc_hosts: general.read_etc_hosts,
+            tfo_override: crate::runtime::ssid_setting::tfo_override(
+                network_setting
+                    .as_ref()
+                    .and_then(|setting| setting.setting.overrides.tfo_behaviour),
+            ),
             interface: editor_physical.map_or_else(
                 || {
                     options
@@ -1117,6 +1122,86 @@ mod tests {
         fn drop(&mut self) {
             std::fs::remove_dir_all(&self.0).unwrap();
         }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn snapshot_network_tfo_preserves_leaf_settings_and_reverts_to_auto() {
+        let fixture = EditorFixture::new();
+        let source = fixture.source();
+        let path = fixture.0.join("Owner.conf");
+        let text = "[General]\nread-etc-hosts=false\ndns-server=192.0.2.53\n[Proxy]\nEnabled=direct,tfo=true\nDisabled=direct,tfo=false\n[Proxy Group]\nChoice=select,Enabled,Disabled\n[SSID Setting]\nSSID:Mock-On tfo-behaviour=force-enabled\nSSID:Mock-Off tfo-behaviour=force-disabled\nSSID:Mock-Auto tfo-behaviour=auto\nSSID:Mock-Unset suspend=false\n[Rule]\nFINAL,Choice\n";
+        std::fs::write(&path, text).unwrap();
+        let security = ListenerSecurityConfig::new(Default::default(), false);
+        let metrics = crate::runtime::stats::RuntimeMetrics::new();
+        let stores = RuntimeStores::open_for_editor(&path, &source.state_dir).await;
+        let mut previous: Option<Arc<RuntimeSnapshot>> = None;
+        for (ssid, expected) in [
+            ("Mock-On", Some(true)),
+            ("Mock-Off", Some(false)),
+            ("Mock-Auto", None),
+            ("Mock-On", Some(true)),
+            ("Mock-Unset", None),
+            ("Mock-On", Some(true)),
+            ("Unmatched", None),
+        ] {
+            let network = crate::profile::SubnetNetwork {
+                ssid: Some(ssid.into()),
+                ..Default::default()
+            };
+            let mut options = editor_options(&source, &security, &metrics);
+            options.editor_source_directories = None;
+            options.network = Some(&network);
+            let snapshot = build_editor_fixture(&path, &stores, &source, options)
+                .await
+                .unwrap();
+            for candidate in std::iter::once(snapshot).chain(if let Some(previous) = &previous {
+                Some(
+                    previous
+                        .with_network_context(
+                            network.clone(),
+                            &stores,
+                            &source,
+                            Arc::clone(&metrics),
+                            None,
+                        )
+                        .await
+                        .unwrap(),
+                )
+            } else {
+                None
+            }) {
+                let base = candidate.engine.dial_options();
+                assert_eq!(base.tfo_override, expected);
+                assert_eq!(candidate.dns.config().tfo_override, expected);
+                for (name, leaf_tfo) in [("Enabled", true), ("Disabled", false)] {
+                    let leaf = candidate.engine.table().find_leaf(name).unwrap();
+                    assert_eq!(leaf.tfo, leaf_tfo);
+                    assert_eq!(
+                        leaf.physical_dial_options(base).effective_tfo(),
+                        expected.unwrap_or(leaf_tfo)
+                    );
+                }
+                let mut reloaded_options = editor_options(&source, &security, &metrics);
+                reloaded_options.editor_source_directories = None;
+                reloaded_options.remote_policy = Some(&candidate);
+                let reloaded = build_editor_fixture(&path, &stores, &source, reloaded_options)
+                    .await
+                    .unwrap();
+                assert_eq!(reloaded.engine.dial_options().tfo_override, expected);
+                assert_eq!(reloaded.dns.config().tfo_override, expected);
+                previous = Some(candidate);
+            }
+        }
+        let previous = previous.unwrap();
+        let mut options = editor_options(&source, &security, &metrics);
+        options.editor_source_directories = None;
+        options.remote_policy = Some(&previous);
+        let reloaded = build_editor_fixture(&path, &stores, &source, options)
+            .await
+            .unwrap();
+        assert_eq!(reloaded.engine.dial_options().tfo_override, None);
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), text);
     }
 
     #[cfg(unix)]

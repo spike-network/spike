@@ -271,7 +271,7 @@ fn per_network_dns_is_applied_at_startup_reload_and_retained_after_failed_reload
     let original = std::fs::read_to_string(&profile).unwrap();
     let base = original.replace("[General]\n", &format!("[General]\nread-etc-hosts=false\nipv6=false\ndns-server={udp_address}\nencrypted-dns-server=tcp://127.0.0.1:9\n"));
     let selected = format!(
-        "{base}\n[SSID Setting]\n\"SSID:Mock Network\" encrypted-dns-server=tcp://{tcp_address},suspend=true,tfo-behaviour=force-disabled\nSSID:Other encrypted-dns-server=off\nSSID:Invalid encrypted-dns-server=tls://dns.example.test/private?key=mock-secret\n"
+        "{base}\n[SSID Setting]\n\"SSID:Mock Network\" encrypted-dns-server=tcp://{tcp_address},suspend=true,tfo-behaviour=force-enabled\nSSID:Other encrypted-dns-server=off\nSSID:Invalid encrypted-dns-server=tls://dns.example.test/private?key=mock-secret\n"
     );
     std::fs::write(&profile, &selected).unwrap();
     runtime
@@ -316,6 +316,7 @@ fn per_network_dns_is_applied_at_startup_reload_and_retained_after_failed_reload
         true
     );
     assert_eq!(first["network_setting"]["suspend_requested"], true);
+    assert_eq!(first["network_setting"]["tfo_behaviour"], "force-enabled");
     query("network.example.test", "203.0.113.21");
     query("network.example.test", "203.0.113.21");
     assert_eq!(tcp_requests.load(Ordering::Relaxed), 1);
@@ -376,7 +377,7 @@ fn per_network_dns_is_applied_at_startup_reload_and_retained_after_failed_reload
         0
     );
     let off = selected.replace(
-        &format!("tcp://{tcp_address},suspend=true,tfo-behaviour=force-disabled"),
+        &format!("tcp://{tcp_address},suspend=true,tfo-behaviour=force-enabled"),
         "off",
     );
     std::fs::write(&profile, &off).unwrap();

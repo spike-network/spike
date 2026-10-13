@@ -33,6 +33,7 @@ impl RuntimeSnapshot {
         cfg.encrypted = upstreams.encrypted;
         cfg.encrypted_configured = upstreams.encrypted_configured;
         cfg.use_system_resolvers = upstreams.use_system_resolvers;
+        cfg.tfo_override = upstreams.tfo_override;
         cfg.validate_capture_dns_endpoints()?;
         let mut table = self.engine.table().clone();
         for group in table.groups.values_mut() {
@@ -40,7 +41,9 @@ impl RuntimeSnapshot {
         }
         let engine = PolicyEngine::with_runtime_context(
             table,
-            self.engine.dial_options(),
+            self.engine
+                .dial_options()
+                .with_tfo_override(upstreams.tfo_override),
             metrics,
             directories.clone(),
         );

@@ -460,6 +460,7 @@ pub(crate) async fn resolve_addresses(
                     host,
                     opts.ipv6_enabled(),
                     binding,
+                    opts.tfo_override,
                 )
                 .await?
                 .into_iter()

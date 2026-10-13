@@ -1017,14 +1017,19 @@ pub(crate) async fn query_udp(
     server: SocketAddr,
     name: &str,
     want_v6: bool,
+    tfo_override: Option<bool>,
 ) -> Result<AddressAnswer> {
     let q = build_query(name, 1)?;
     if !want_v6 {
-        return udp_exchange(server, &q, 1).await;
+        return udp_exchange(server, &q, 1, tfo_override).await;
     }
     let q6 = build_query(name, 28)?;
     // Two serial RTTs per lookup add up; query both families concurrently.
-    query_address_families(udp_exchange(server, &q, 1), udp_exchange(server, &q6, 28)).await
+    query_address_families(
+        udp_exchange(server, &q, 1, tfo_override),
+        udp_exchange(server, &q6, 28, tfo_override),
+    )
+    .await
 }
 
 /// Resolve one policy endpoint using the configured system DNS servers while
@@ -1036,13 +1041,15 @@ pub(crate) async fn resolve_system_on_interface(
     name: &str,
     want_v6: bool,
     binding: crate::runtime::outbound::InterfaceBinding,
+    tfo_override: Option<bool>,
 ) -> Result<Vec<IpAddr>> {
     if let Some(context) = active_capture_dns() {
         return context
+            .with_tfo_override(tfo_override)
             .system_addresses_on_interface(name, want_v6, binding)
             .await;
     }
-    query_system_servers_on_interface(name, want_v6, binding)
+    query_system_servers_on_interface(name, want_v6, binding, tfo_override)
         .await
         .map(|answer| answer.ips)
 }
@@ -1056,13 +1063,15 @@ pub(crate) async fn endpoint_addresses_on_interface(
     name: &str,
     want_v6: bool,
     binding: crate::runtime::outbound::InterfaceBinding,
+    tfo_override: Option<bool>,
 ) -> Result<Vec<IpAddr>> {
     if let Some(context) = active_capture_dns() {
         return context
+            .with_tfo_override(tfo_override)
             .endpoint_addresses(name, want_v6, Some(binding))
             .await;
     }
-    let query = query_system_servers_on_interface(name, want_v6, binding);
+    let query = query_system_servers_on_interface(name, want_v6, binding, tfo_override);
     if let Some(context) = ConnectorDnsContext::current() {
         return context
             .interfaces
@@ -1082,12 +1091,13 @@ async fn query_system_servers_on_interface(
     name: &str,
     want_v6: bool,
     binding: crate::runtime::outbound::InterfaceBinding,
+    tfo_override: Option<bool>,
 ) -> Result<AddressAnswer> {
     let servers = system_dns_servers()?;
     let (answer, _) = race_first_nonempty(
         servers
             .into_iter()
-            .map(|server| query_udp_on_interface(server, name, want_v6, binding)),
+            .map(|server| query_udp_on_interface(server, name, want_v6, binding, tfo_override)),
     )
     .await;
     answer.with_context(|| {
@@ -1103,15 +1113,16 @@ pub(crate) async fn query_udp_on_interface(
     name: &str,
     want_v6: bool,
     binding: crate::runtime::outbound::InterfaceBinding,
+    tfo_override: Option<bool>,
 ) -> Result<AddressAnswer> {
     let query_v4 = build_query(name, 1)?;
     if !want_v6 {
-        return udp_exchange_on_interface(server, &query_v4, 1, binding).await;
+        return udp_exchange_on_interface(server, &query_v4, 1, binding, tfo_override).await;
     }
     let query_v6 = build_query(name, 28)?;
     query_address_families(
-        udp_exchange_on_interface(server, &query_v4, 1, binding),
-        udp_exchange_on_interface(server, &query_v6, 28, binding),
+        udp_exchange_on_interface(server, &query_v4, 1, binding, tfo_override),
+        udp_exchange_on_interface(server, &query_v6, 28, binding, tfo_override),
     )
     .await
 }
@@ -1121,9 +1132,12 @@ pub(crate) async fn udp_exchange_on_interface(
     query: &[u8],
     qtype: u16,
     binding: crate::runtime::outbound::InterfaceBinding,
+    tfo_override: Option<bool>,
 ) -> Result<AddressAnswer> {
     tokio::time::timeout(QUERY_TIMEOUT, async {
-        let options = DialOptions::default().with_interface(Some(binding));
+        let options = DialOptions::default()
+            .with_interface(Some(binding))
+            .with_tfo_override(tfo_override);
         let socket = crate::runtime::outbound::bind_udp_socket(
             server.is_ipv6(),
             options.for_peer(server.ip()),
@@ -1136,13 +1150,14 @@ pub(crate) async fn udp_exchange_on_interface(
         let length = socket.recv(&mut response).await?;
         response.truncate(length);
         if validate_dns_response_message(query, &response, true)? {
-            let mut stream = tcp_connect_with_addresses(
+            let stream = spike_transport::connect_candidates(
                 &server.ip().to_string(),
                 server.port(),
+                vec![server],
                 options,
-                ResolvedAddresses::resolved([server.ip()]),
             )
             .await?;
+            let mut stream = spike_transport::TcpTrafficContext::capture().meter_connection(stream);
             stream.write_u16(query.len() as u16).await?;
             stream.write_all(query).await?;
             stream.flush().await?;
@@ -1297,6 +1312,7 @@ pub(crate) async fn udp_exchange(
     server: SocketAddr,
     query: &[u8],
     qtype: u16,
+    tfo_override: Option<bool>,
 ) -> Result<AddressAnswer> {
     tokio::time::timeout(QUERY_TIMEOUT, async {
         let sock = UdpSocket::bind(udp_bind_address(server)).await?;
@@ -1308,7 +1324,7 @@ pub(crate) async fn udp_exchange(
         let length = sock.recv(&mut buf).await?;
         let response = &buf[..length];
         if validate_dns_response_message(query, response, true)? {
-            return tcp_exchange(server, query, qtype).await;
+            return tcp_exchange(server, query, qtype, tfo_override).await;
         }
         parse_answers(response, qtype)
     })
@@ -1316,7 +1332,11 @@ pub(crate) async fn udp_exchange(
     .context("dns query timeout")?
 }
 
-pub(crate) async fn udp_exchange_message(server: SocketAddr, query: &[u8]) -> Result<Vec<u8>> {
+pub(crate) async fn udp_exchange_message(
+    server: SocketAddr,
+    query: &[u8],
+    tfo_override: Option<bool>,
+) -> Result<Vec<u8>> {
     tokio::time::timeout(QUERY_TIMEOUT, async {
         let socket = UdpSocket::bind(udp_bind_address(server)).await?;
         socket.connect(server).await?;
@@ -1327,7 +1347,7 @@ pub(crate) async fn udp_exchange_message(server: SocketAddr, query: &[u8]) -> Re
         let length = socket.recv(&mut response).await?;
         response.truncate(length);
         if validate_dns_response_for_relay(query, &response, true)? {
-            return tcp_exchange_message(server, query).await;
+            return tcp_exchange_message(server, query, tfo_override).await;
         }
         Ok(response)
     })
@@ -1368,14 +1388,20 @@ pub(crate) async fn tcp_exchange(
     server: SocketAddr,
     query: &[u8],
     qtype: u16,
+    tfo_override: Option<bool>,
 ) -> Result<AddressAnswer> {
     if query.len() > MAX_DNS_MESSAGE_SIZE {
         bail!("DNS query exceeds the TCP framing limit");
     }
-    let socket = TcpStream::connect(server)
-        .await
-        .with_context(|| format!("connect DNS TCP upstream {server}"))?;
-    let mut stream = spike_transport::TcpTrafficContext::capture().meter(socket);
+    let socket = spike_transport::connect_candidates(
+        &server.ip().to_string(),
+        server.port(),
+        vec![server],
+        DialOptions::default().with_tfo_override(tfo_override),
+    )
+    .await
+    .with_context(|| format!("connect DNS TCP upstream {server}"))?;
+    let mut stream = spike_transport::TcpTrafficContext::capture().meter_connection(socket);
     stream.write_u16(query.len() as u16).await?;
     stream.write_all(query).await?;
     stream.flush().await?;
@@ -1390,11 +1416,20 @@ pub(crate) async fn tcp_exchange(
     parse_answers(&response, qtype)
 }
 
-pub(crate) async fn tcp_exchange_message(server: SocketAddr, query: &[u8]) -> Result<Vec<u8>> {
-    let socket = TcpStream::connect(server)
-        .await
-        .with_context(|| format!("connect DNS TCP upstream {server}"))?;
-    let mut stream = spike_transport::TcpTrafficContext::capture().meter(socket);
+pub(crate) async fn tcp_exchange_message(
+    server: SocketAddr,
+    query: &[u8],
+    tfo_override: Option<bool>,
+) -> Result<Vec<u8>> {
+    let socket = spike_transport::connect_candidates(
+        &server.ip().to_string(),
+        server.port(),
+        vec![server],
+        DialOptions::default().with_tfo_override(tfo_override),
+    )
+    .await
+    .with_context(|| format!("connect DNS TCP upstream {server}"))?;
+    let mut stream = spike_transport::TcpTrafficContext::capture().meter_connection(socket);
     let response = dns_tcp_exchange(&mut stream, query).await?;
     validate_dns_response_for_relay(query, &response, false)?;
     Ok(response)

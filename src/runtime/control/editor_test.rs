@@ -945,6 +945,82 @@ mod tests {
     const MANAGED_URL: &str = "https://profiles.example.test/managed";
 
     #[tokio::test]
+    #[cfg(any(target_os = "macos", target_os = "linux", target_os = "android"))]
+    async fn network_tfo_changes_only_new_dials_and_rejects_failed_candidates() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let fixture = Fixture::new();
+        let source = "[General]\nread-etc-hosts=false\ndns-server=192.0.2.53\n[Proxy]\nEnabled=direct,tfo=true\nDisabled=direct,tfo=false\n[Proxy Group]\nChoice=select,Enabled,Disabled\n[SSID Setting]\nSSID:Mock-On tfo-behaviour=force-enabled\nSSID:Mock-Off tfo-behaviour=force-disabled\nSSID:Mock-Auto tfo-behaviour=auto\nSSID:Invalid tfo-behaviour=force-disabled,encrypted-dns-server=tls://dns.example.test/private?key=mock-secret\n[Rule]\nFINAL,Choice\n";
+        std::fs::write(&fixture.active, source).unwrap();
+        let plane = fixture.plane_with_default_listener(false).await;
+        plane
+            .select_group_with_options("Choice", "Disabled", false)
+            .await
+            .unwrap();
+        let network = |ssid: &str| {
+            Some(crate::profile::SubnetNetwork {
+                ssid: Some(ssid.into()),
+                ..Default::default()
+            })
+        };
+        plane.set_network_context(network("Mock-On")).await.unwrap();
+        let original = plane.state.load_full();
+        assert_eq!(original.engine.dial_options().tfo_override, Some(true));
+        assert_eq!(original.dns.config().tfo_override, Some(true));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        tokio::time::timeout(std::time::Duration::from_secs(3), async {
+            let server = tokio::spawn(async move {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                for _ in 0..2 {
+                    let mut request = [0; 4];
+                    stream.read_exact(&mut request).await.unwrap();
+                    stream.write_all(&request).await.unwrap();
+                }
+            });
+            let mut stream = original
+                .engine
+                .dial("Disabled", "127.0.0.1", address.port())
+                .await
+                .unwrap();
+            stream.write_all(b"one!").await.unwrap();
+            let mut reply = [0; 4];
+            stream.read_exact(&mut reply).await.unwrap();
+            assert_eq!(&reply, b"one!");
+            std::fs::write(&fixture.active, "not a valid profile").unwrap();
+            plane
+                .set_network_context(network("Mock-Off"))
+                .await
+                .unwrap();
+            let next = plane.state.load_full();
+            assert_eq!(next.engine.dial_options().tfo_override, Some(false));
+            assert_eq!(next.dns.config().tfo_override, Some(false));
+            assert_eq!(original.engine.dial_options().tfo_override, Some(true));
+            assert_eq!(original.dns.config().tfo_override, Some(true));
+            assert_eq!(
+                next.engine.current_selection("Choice").await.as_deref(),
+                Some("Disabled")
+            );
+            assert!(plane.set_network_context(network("Invalid")).await.is_err());
+            assert!(Arc::ptr_eq(&next, &plane.state.load_full()));
+            plane
+                .set_network_context(network("Mock-Auto"))
+                .await
+                .unwrap();
+            let automatic = plane.state.load_full();
+            assert_eq!(automatic.engine.dial_options().tfo_override, None);
+            assert_eq!(automatic.dns.config().tfo_override, None);
+            assert!(automatic.engine.table().find_leaf("Enabled").unwrap().tfo);
+            assert!(!automatic.engine.table().find_leaf("Disabled").unwrap().tfo);
+            stream.write_all(b"two!").await.unwrap();
+            stream.read_exact(&mut reply).await.unwrap();
+            assert_eq!(&reply, b"two!");
+            server.await.unwrap();
+        })
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test]
     async fn network_context_activation_uses_loaded_sources_and_retains_host_authority() {
         let fixture = Fixture::new();
         std::fs::write(fixture.root.join("event.js"), "$done({});").unwrap();

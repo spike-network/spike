@@ -64,8 +64,9 @@ pub(crate) async fn query_endpoint_addresses(
     server: SocketAddr,
     host: &str,
     ipv6_enabled: bool,
+    tfo_override: Option<bool>,
 ) -> Option<ResolvedAddresses> {
-    query_udp(server, host, ipv6_enabled)
+    query_udp(server, host, ipv6_enabled, tfo_override)
         .await
         .ok()
         .and_then(|answer| usable_endpoint_addresses(answer.ips, ipv6_enabled))
@@ -75,12 +76,13 @@ pub(crate) async fn query_endpoint_address_tier(
     servers: impl IntoIterator<Item = SocketAddr>,
     host: &str,
     ipv6_enabled: bool,
+    tfo_override: Option<bool>,
 ) -> Option<ResolvedAddresses> {
     use futures_util::{StreamExt, stream::FuturesUnordered};
 
     let mut attempts = servers
         .into_iter()
-        .map(|server| query_endpoint_addresses(server, host, ipv6_enabled))
+        .map(|server| query_endpoint_addresses(server, host, ipv6_enabled, tfo_override))
         .collect::<FuturesUnordered<_>>();
     while let Some(addresses) = attempts.next().await {
         if addresses.is_some() {
@@ -121,6 +123,7 @@ mod endpoint_bootstrap_race_tests {
                 [silent.local_addr().unwrap(), working_address],
                 "race.example",
                 false,
+                None,
             ),
         )
         .await
