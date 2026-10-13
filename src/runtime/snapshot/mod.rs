@@ -60,6 +60,7 @@ pub struct RuntimeSnapshot {
     pub(crate) http_inspect: Arc<crate::runtime::http_inspect::HttpInspectConfig>,
     pub(crate) ip_rewrite: Arc<crate::profile::IpRewriteRules>,
     pub(crate) scripts: Arc<crate::runtime::script::ScriptRuntime>,
+    pub(crate) panels: crate::runtime::panel::Panels,
     reload_facts: std::sync::OnceLock<facts::ReloadFacts>,
 }
 

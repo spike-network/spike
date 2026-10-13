@@ -959,6 +959,160 @@ mod tests {
     }
 
     #[tokio::test]
+    #[cfg(feature = "scripting")]
+    async fn panels_use_generic_context_and_keep_successful_content_on_failure_and_reload() {
+        use crate::runtime::panel::PanelTrigger::{AutoInterval, Button};
+        let fixture = Fixture::new();
+        let source = "[General]\ndns-server = 192.0.2.53\n[Rule]\nFINAL,DIRECT\n\
+            [Panel]\nStatic = title=Static,content=Text\n\
+            Dynamic = title=Initial,content=Fallback,script-name=report,update-interval=60\n\
+            Manual = script-name=report\n\
+            [Script]\nreport = type=generic,script-path=panel.js,argument=original\n";
+        std::fs::write(&fixture.active, source).unwrap();
+        std::fs::write(fixture.root.join("panel.js"), r#"
+            if ($persistentStore.read('fail') === 'invalid') { $done({content:'missing title'}); }
+            else if ($persistentStore.read('fail') === 'throw') { throw new Error('fixture failed'); }
+            else {
+                var count = Number($persistentStore.read('count') || '0') + 1;
+                $persistentStore.write(String(count), 'count');
+                $done({title:'Result',content:JSON.stringify({input:$input,trigger:$trigger,count,argument:$argument}),style:'good',icon:'bolt.fill','icon-color':'00AA11'});
+            }
+        "#).unwrap();
+        let plane = Arc::new(fixture.plane_with_default_listener(false).await);
+        plane.attach_current_runtime();
+        let initial = plane.panels();
+        assert_eq!(initial["panels"][0]["name"], "Static");
+        assert_eq!(initial["panels"][1]["title"], "Initial");
+        assert_eq!(initial["panels"][1]["refresh_due"], true);
+        assert_eq!(initial["panels"][2]["refresh_due"], false);
+        assert_eq!(
+            plane.refresh_panel("Static", Button).await.unwrap()["panel"]["content"],
+            "Text"
+        );
+        assert_eq!(
+            plane.refresh_panel("Manual", AutoInterval).await.unwrap()["panel"]["title"],
+            "Manual"
+        );
+        let first = plane.refresh_panel("Dynamic", AutoInterval).await.unwrap();
+        assert_eq!(first["ok"], true);
+        assert_eq!(first["panel"]["style"], "good");
+        assert_eq!(first["panel"]["icon_color"], "00AA11");
+        assert_eq!(first["panel"]["refresh_due"], false);
+        assert_eq!(first["panel"]["refreshing"], false);
+        assert!(first["panel"]["last_updated_at_unix"].as_u64().unwrap() > 0);
+        let context: serde_json::Value =
+            serde_json::from_str(first["panel"]["content"].as_str().unwrap()).unwrap();
+        assert_eq!(
+            context,
+            serde_json::json!({"input":{"purpose":"panel","position":"policy-selection","panelName":"Dynamic"},"trigger":"auto-interval","count":1,"argument":"original"})
+        );
+        assert_eq!(
+            plane.refresh_panel("Dynamic", AutoInterval).await.unwrap(),
+            first
+        );
+        let second = plane.refresh_panel("Dynamic", Button).await.unwrap();
+        let context: serde_json::Value =
+            serde_json::from_str(second["panel"]["content"].as_str().unwrap()).unwrap();
+        assert_eq!(context["count"], 2);
+        assert_eq!(context["trigger"], "button");
+        for failure in ["invalid", "throw"] {
+            plane
+                .current()
+                .scripts
+                .persistent_store()
+                .write("fail", Some(failure))
+                .unwrap();
+            let failed = plane.refresh_panel("Dynamic", Button).await.unwrap();
+            assert_eq!(failed["ok"], false);
+            assert_eq!(failed["panel"]["content"], second["panel"]["content"]);
+            assert_eq!(
+                failed["panel"]["last_updated_at_unix"],
+                second["panel"]["last_updated_at_unix"]
+            );
+            assert!(failed["panel"]["error"].as_str().is_some());
+        }
+        plane
+            .current()
+            .scripts
+            .persistent_store()
+            .write("fail", None)
+            .unwrap();
+        let recovered = plane.refresh_panel("Dynamic", Button).await.unwrap();
+        assert_eq!(recovered["ok"], true);
+        assert!(recovered["panel"]["error"].is_null());
+        let retained = plane.current();
+        plane.reload().await.unwrap();
+        assert_eq!(
+            plane.panels()["panels"][1]["content"],
+            recovered["panel"]["content"]
+        );
+        assert_eq!(plane.panels()["panels"][1]["refresh_due"], false);
+        std::fs::write(
+            &fixture.active,
+            source.replace("argument=original", "argument=changed"),
+        )
+        .unwrap();
+        plane.reload().await.unwrap();
+        assert_eq!(plane.panels()["panels"][1]["title"], "Initial");
+        assert_eq!(plane.panels()["panels"][1]["refresh_due"], true);
+        assert_eq!(retained.panels.views().len(), 3);
+        let updated = plane.refresh_panel("Dynamic", Button).await.unwrap();
+        let context: serde_json::Value =
+            serde_json::from_str(updated["panel"]["content"].as_str().unwrap()).unwrap();
+        assert_eq!(context["argument"], "changed");
+        assert!(plane.refresh_panel("Missing", Button).await.is_err());
+        let restarted = fixture.plane_with_default_listener(false).await;
+        assert_eq!(restarted.panels()["panels"][1]["title"], "Initial");
+        assert_eq!(restarted.panels()["panels"][1]["refresh_due"], true);
+    }
+
+    #[tokio::test]
+    #[cfg(feature = "scripting")]
+    async fn invalid_panel_reference_rejects_reload_without_replacing_cached_content() {
+        use crate::runtime::panel::PanelTrigger::Button;
+        let fixture = Fixture::new();
+        let source = "[Rule]\nFINAL,DIRECT\n[Panel]\nStatus = title=Initial,script-name=report\n[Script]\nreport = type=generic,script-path=panel.js\n";
+        std::fs::write(fixture.root.join("panel.js"), "$done({title:'Result'});").unwrap();
+        std::fs::write(&fixture.active, source).unwrap();
+        let plane = Arc::new(fixture.plane_with_default_listener(false).await);
+        plane.attach_current_runtime();
+        plane.refresh_panel("Status", Button).await.unwrap();
+        let revision = plane.current().revision;
+        for invalid in [
+            source.replace("script-name=report", "script-name=missing"),
+            source.replace("type=generic", "type=event,event-name=notification"),
+        ] {
+            std::fs::write(&fixture.active, invalid).unwrap();
+            assert!(plane.reload().await.is_err());
+            assert_eq!(plane.current().revision, revision);
+            assert_eq!(plane.panels()["panels"][0]["title"], "Result");
+        }
+        std::fs::write(
+            &fixture.active,
+            source.replace("title=Initial", "title=Changed"),
+        )
+        .unwrap();
+        let preview = plane.preview_reload().await;
+        assert!(preview.ok);
+        assert_eq!(
+            preview.classification,
+            crate::runtime::ControlReloadClassification::HotApply
+        );
+        assert!(
+            preview
+                .hot_applied
+                .iter()
+                .any(|change| change.field == "snapshot.panels")
+        );
+        let reload = plane.reload().await.unwrap();
+        assert_eq!(
+            reload.classification,
+            crate::runtime::ControlReloadClassification::HotApply
+        );
+        assert_eq!(plane.panels()["panels"][0]["title"], "Changed");
+    }
+
+    #[tokio::test]
     async fn rule_notifications_only_follow_used_rules_and_share_set_throttling() {
         let fixture = Fixture::new();
         std::fs::write(fixture.root.join("notify.js"), "$done();").unwrap();

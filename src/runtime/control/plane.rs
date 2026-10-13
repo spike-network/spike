@@ -1321,6 +1321,32 @@ impl ControlPlane {
         }
     }
 
+    pub fn panels(&self) -> Value {
+        let snapshot = self.current();
+        serde_json::json!({
+            "ok": true,
+            "revision": snapshot.revision,
+            "panels": snapshot.panels.views(),
+        })
+    }
+
+    pub(crate) async fn refresh_panel(
+        &self,
+        name: &str,
+        trigger: crate::runtime::panel::PanelTrigger,
+    ) -> Result<Value> {
+        let snapshot = self.current();
+        let panel = snapshot
+            .panels
+            .refresh(name, trigger, &snapshot.scripts)
+            .await?;
+        Ok(serde_json::json!({
+            "ok": panel.error.is_none(),
+            "revision": snapshot.revision,
+            "panel": panel,
+        }))
+    }
+
     pub async fn evaluate_script_editor(
         &self,
         request: crate::runtime::ScriptEditorEvaluationRequest,

@@ -153,6 +153,7 @@ impl ControlApiInfo {
                 ("session_pool_metrics".into(), 1),
                 ("policy_traffic_metrics".into(), 1),
                 ("ip_rewrite_metrics".into(), 1),
+                ("panels".into(), 1),
             ]),
         }
     }

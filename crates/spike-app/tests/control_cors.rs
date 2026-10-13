@@ -176,6 +176,228 @@ fn allow_origin(response: &reqwest::blocking::Response) -> Option<&HeaderValue> 
 
 #[test]
 #[cfg(feature = "scripting")]
+fn panels_api_checks_intervals_preserves_cache_and_requires_authentication() {
+    let mut runtime = RunningSpike::start();
+    let client = runtime.client();
+    std::fs::write(runtime.root.join("panel.js"),
+        "var count=Number($persistentStore.read('panel-count') || '0')+1; $persistentStore.write(String(count),'panel-count'); $done({title:'Updated',content:JSON.stringify({trigger:$trigger,input:$input,count}),style:'info'});"
+    ).unwrap();
+    let profile = runtime.root.join("profile.conf");
+    let source = std::fs::read_to_string(&profile).unwrap();
+    std::fs::write(&profile, format!("{source}\n[Panel]\nStatus = title=Initial,content=Fallback,script-name=panel,update-interval=60\nStatic = title=Static\n[Script]\npanel = type=generic,script-path=panel.js\n")).unwrap();
+    client
+        .post(format!("{}/spike/reload", runtime.base_url))
+        .bearer_auth(CONTROL_PASSWORD)
+        .send()
+        .unwrap()
+        .error_for_status()
+        .unwrap();
+    let list = || {
+        let response = client
+            .get(format!("{}/spike/panels", runtime.base_url))
+            .bearer_auth(CONTROL_PASSWORD)
+            .send()
+            .unwrap()
+            .error_for_status()
+            .unwrap();
+        serde_json::from_str::<serde_json::Value>(&response.text().unwrap()).unwrap()
+    };
+    let refresh = |body: &str| {
+        let response = client
+            .post(format!("{}/spike/panels/Status/refresh", runtime.base_url))
+            .bearer_auth(CONTROL_PASSWORD)
+            .header("content-type", "application/json")
+            .body(body.to_owned())
+            .send()
+            .unwrap()
+            .error_for_status()
+            .unwrap();
+        serde_json::from_str::<serde_json::Value>(&response.text().unwrap()).unwrap()
+    };
+    assert_eq!(list()["panels"][0]["title"], "Initial");
+    assert_eq!(list()["panels"][0]["refresh_due"], true);
+    for (method, path) in [
+        (reqwest::Method::GET, "/spike/panels"),
+        (reqwest::Method::POST, "/spike/panels/Status/refresh"),
+    ] {
+        assert_eq!(
+            client
+                .request(method, format!("{}{path}", runtime.base_url))
+                .send()
+                .unwrap()
+                .status(),
+            reqwest::StatusCode::UNAUTHORIZED
+        );
+    }
+    let first = refresh(r#"{"trigger":"auto-interval"}"#);
+    assert_eq!(first["ok"], true);
+    let value: serde_json::Value =
+        serde_json::from_str(first["panel"]["content"].as_str().unwrap()).unwrap();
+    assert_eq!(
+        value,
+        serde_json::json!({"trigger":"auto-interval","input":{"purpose":"panel","position":"policy-selection","panelName":"Status"},"count":1})
+    );
+    assert_eq!(refresh(r#"{"trigger":"auto-interval"}"#), first);
+    let second = refresh("");
+    let value: serde_json::Value =
+        serde_json::from_str(second["panel"]["content"].as_str().unwrap()).unwrap();
+    assert_eq!(value["trigger"], "button");
+    assert_eq!(value["count"], 2);
+    for body in [
+        "invalid",
+        r#"{"trigger":"http-api"}"#,
+        r#"{"trigger":null}"#,
+    ] {
+        assert_eq!(
+            client
+                .post(format!("{}/spike/panels/Status/refresh", runtime.base_url))
+                .bearer_auth(CONTROL_PASSWORD)
+                .body(body)
+                .send()
+                .unwrap()
+                .status(),
+            reqwest::StatusCode::BAD_REQUEST
+        );
+    }
+    assert_eq!(
+        client
+            .post(format!("{}/spike/panels/Missing/refresh", runtime.base_url))
+            .bearer_auth(CONTROL_PASSWORD)
+            .send()
+            .unwrap()
+            .status(),
+        reqwest::StatusCode::BAD_REQUEST
+    );
+    let info: serde_json::Value = serde_json::from_str(
+        &client
+            .get(format!("{}/spike/api", runtime.base_url))
+            .bearer_auth(CONTROL_PASSWORD)
+            .send()
+            .unwrap()
+            .text()
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(info["features"]["panels"], 1);
+    runtime.restart();
+    let restarted: serde_json::Value = serde_json::from_str(
+        &client
+            .get(format!("{}/spike/panels", runtime.base_url))
+            .bearer_auth(CONTROL_PASSWORD)
+            .send()
+            .unwrap()
+            .error_for_status()
+            .unwrap()
+            .text()
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(restarted["panels"][0]["title"], "Initial");
+    assert!(restarted["panels"][0]["last_updated_at_unix"].is_null());
+}
+
+#[test]
+#[cfg(feature = "scripting")]
+fn concurrent_panel_refreshes_do_not_duplicate_scripts_or_publish_into_a_new_revision() {
+    let runtime = RunningSpike::start();
+    let client = runtime.client();
+    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let address = listener.local_addr().unwrap();
+    std::fs::write(runtime.root.join("panel.js"), format!(
+        "$httpClient.get('http://{address}/panel',function(error,response,data){{if(error)throw new Error(error);$done({{title:'Updated',content:data}});}});"
+    )).unwrap();
+    let profile = runtime.root.join("profile.conf");
+    let source = format!(
+        "{}\n[Panel]\nStatus = title=Initial,script-name=panel,update-interval=60\n[Script]\npanel = type=generic,script-path=panel.js\n",
+        std::fs::read_to_string(&profile).unwrap()
+    );
+    std::fs::write(&profile, &source).unwrap();
+    let reload = || {
+        client
+            .post(format!("{}/spike/reload", runtime.base_url))
+            .bearer_auth(CONTROL_PASSWORD)
+            .send()
+            .unwrap()
+            .error_for_status()
+            .unwrap()
+    };
+    reload();
+    let (accepted_tx, accepted_rx) = std::sync::mpsc::channel();
+    let (release_tx, release_rx) = std::sync::mpsc::channel();
+    std::thread::scope(|scope| {
+        let server = scope.spawn(move || {
+            let deadline = Instant::now() + Duration::from_secs(5);
+            let mut stream = loop {
+                match listener.accept() {
+                    Ok((stream, _)) => break stream,
+                    Err(error)
+                        if error.kind() == std::io::ErrorKind::WouldBlock
+                            && Instant::now() < deadline =>
+                    {
+                        std::thread::sleep(Duration::from_millis(10))
+                    }
+                    Err(error) => panic!("panel fixture accept: {error}"),
+                }
+            };
+            stream
+                .set_read_timeout(Some(Duration::from_secs(5)))
+                .unwrap();
+            let mut request = Vec::new();
+            while !request.ends_with(b"\r\n\r\n") {
+                let mut byte = [0];
+                stream.read_exact(&mut byte).unwrap();
+                request.push(byte[0]);
+            }
+            accepted_tx.send(()).unwrap();
+            release_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+            stream
+                .write_all(
+                    b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\nConnection: close\r\n\r\nhello",
+                )
+                .unwrap();
+            assert!(listener.accept().is_err(), "duplicate panel execution");
+        });
+        let refresh = || {
+            let response = client
+                .post(format!("{}/spike/panels/Status/refresh", runtime.base_url))
+                .bearer_auth(CONTROL_PASSWORD)
+                .send()
+                .unwrap()
+                .error_for_status()
+                .unwrap();
+            serde_json::from_str::<serde_json::Value>(&response.text().unwrap()).unwrap()
+        };
+        let pending = scope.spawn(refresh);
+        accepted_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        let second = refresh();
+        assert_eq!(second["panel"]["title"], "Initial");
+        assert_eq!(second["panel"]["refreshing"], true);
+        std::fs::write(&profile, source.replace("title=Initial", "title=Changed")).unwrap();
+        reload();
+        release_tx.send(()).unwrap();
+        let old = pending.join().unwrap();
+        assert_eq!(old["panel"]["title"], "Updated");
+        assert_eq!(old["panel"]["content"], "hello");
+        let current: serde_json::Value = serde_json::from_str(
+            &client
+                .get(format!("{}/spike/panels", runtime.base_url))
+                .bearer_auth(CONTROL_PASSWORD)
+                .send()
+                .unwrap()
+                .text()
+                .unwrap(),
+        )
+        .unwrap();
+        assert!(current["revision"].as_u64().unwrap() > old["revision"].as_u64().unwrap());
+        assert_eq!(current["panels"][0]["title"], "Changed");
+        assert_eq!(current["panels"][0]["refreshing"], false);
+        server.join().unwrap();
+    });
+}
+
+#[test]
+#[cfg(feature = "scripting")]
 fn rule_notifications_follow_proxy_requests_and_reach_notification_scripts() {
     let runtime = RunningSpike::start();
     let client = runtime.client();

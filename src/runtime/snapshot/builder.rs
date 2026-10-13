@@ -847,6 +847,14 @@ async fn load_snapshot_inner(
     let ip_rewrite = Arc::new(
         crate::profile::IpRewriteRules::from_profile(&profile).map_err(anyhow::Error::msg)?,
     );
+    let panels = crate::runtime::panel::Panels::from_profile(
+        &profile,
+        &scripts,
+        options
+            .remote_policy
+            .filter(|previous| previous.profile_path == profile_path)
+            .map(|previous| &previous.panels),
+    )?;
     let loaded_at_unix = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_secs())
@@ -863,6 +871,7 @@ async fn load_snapshot_inner(
 
     let snapshot = Arc::new(RuntimeSnapshot {
         ip_rewrite,
+        panels,
         remote_include_resources: loaded.remote_resources,
         cache_generation,
         revision,

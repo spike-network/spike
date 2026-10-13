@@ -220,6 +220,53 @@ new invocations against retired dependencies fail rather than borrowing the
 current runtime's graph. This does not transfer prepared identity ownership or
 complete an editor publication transaction.
 
+## Information panels
+
+`features.panels = 1` advertises `GET /spike/panels` and
+`POST /spike/panels/{name}/refresh`. These native endpoints use the normal
+Control API authentication. Encode the panel name as one URL path segment.
+The list returns `{ok, revision, panels}` in Profile declaration order.
+Each panel contains `name`, `title`, `content`, nullable `style`, `icon`,
+`icon_color`, `script_name`, `update_interval`, `last_updated_at_unix` and
+`error`, plus `refresh_due` and `refreshing` booleans.
+
+Before the first successful execution, content comes from `[Panel]`. Omitted
+static titles use the panel name; quoted `\n` in content becomes a newline.
+Styles are `good`, `info`, `alert` or `error`. A dynamic panel must reference
+an existing generic script; a missing or non-generic reference rejects the
+candidate snapshot without replacing the active configuration.
+
+An empty refresh body or `{ "trigger": "button" }` requests a manual refresh.
+`{ "trigger": "auto-interval" }` runs only when the configured nonnegative
+whole-second interval is due. Without `update-interval`, only manual refreshes
+execute scripts; zero makes every automatic request due. The interval is
+measured monotonically from the last attempt, including failed attempts, so
+reopening a menu does not retry a failing panel continuously. No background
+timer evaluates panels. Concurrent refreshes of the same panel return its
+cached content with `refreshing: true` instead of starting duplicate scripts;
+other panels remain independent. Reads never execute scripts.
+
+Invocation uses `$input = {purpose: "panel", position: "policy-selection",
+panelName: name}` and the requested `$trigger`. The existing script runtime
+provides network policy routing, `$argument`, persistent store, timeout,
+session admission and output limits. `$done()` must return an object with a
+string `title`; optional fields are `content`, `style`, `icon`, and `icon-color`
+(also accepted as `icon_color`). Missing optional fields are empty/null, not
+inherited from an older result. An invalid result or script error preserves
+the last successful content and timestamp while reporting a panel-local
+`error`. Refresh responses are `{ok, revision, panel}`; an execution failure
+returns `ok: false` with cached content, while an invalid request or unknown
+panel returns HTTP 400. Static panel refresh is a no-op.
+
+Results are process-local, bounded by the configured panels and existing script
+limits. An unrelated reload copies cached content into the new snapshot when
+the panel and script declarations and loaded script contents are unchanged.
+Changes to a panel, any script declaration or loaded script content reset the
+affected panel cache to its static declaration. Profile switches and engine
+restart start fresh. In-flight executions retain their original snapshot and
+cannot overwrite a newer revision. Mac menu presentation is not implemented
+yet; these endpoints do not create GUI elements or system notifications.
+
 ## Rule notifications
 
 An actual routed request that uses a rule with `notification-text` publishes

@@ -321,6 +321,8 @@ fn native_control_routes() -> AxumRouter<ControlApiState> {
             put(control_temporary_rule_replace).delete(control_temporary_rule_remove),
         )
         .route("/scripts", get(control_scripts))
+        .route("/panels", get(control_panels))
+        .route("/panels/{name}/refresh", post(control_panel_refresh))
         .route("/scripts/evaluate", post(control_script_evaluate))
         .route("/scripts/cron/evaluate", post(control_script_cron_evaluate))
         .route(
@@ -1153,6 +1155,34 @@ async fn control_scripts(State(state): State<ControlApiState>) -> Response {
             "scripts": scripts,
         }),
     )
+}
+
+async fn control_panels(State(state): State<ControlApiState>) -> Response {
+    control_json(StatusCode::OK, state.plane.panels())
+}
+
+async fn control_panel_refresh(
+    AxumPath(name): AxumPath<String>,
+    State(state): State<ControlApiState>,
+    body: Bytes,
+) -> Response {
+    #[derive(Default, serde::Deserialize)]
+    struct Request {
+        #[serde(default)]
+        trigger: crate::runtime::panel::PanelTrigger,
+    }
+    let request = if body.is_empty() {
+        Request::default()
+    } else {
+        match serde_json::from_slice::<Request>(&body) {
+            Ok(request) => request,
+            Err(_) => return control_error(StatusCode::BAD_REQUEST, "invalid panel refresh JSON"),
+        }
+    };
+    match state.plane.refresh_panel(&name, request.trigger).await {
+        Ok(value) => control_json(StatusCode::OK, value),
+        Err(error) => control_error(StatusCode::BAD_REQUEST, error.to_string()),
+    }
 }
 
 async fn control_script_evaluate(State(state): State<ControlApiState>, body: Bytes) -> Response {

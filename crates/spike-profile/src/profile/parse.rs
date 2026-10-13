@@ -320,7 +320,14 @@ impl Context {
                 continue;
             }
 
-            let (code_part, inline_comment) = strip_inline_comment(trimmed);
+            let (code_part, inline_comment) = if current
+                .as_ref()
+                .is_some_and(|section| section.name.eq_ignore_ascii_case("Panel"))
+            {
+                super::panel::strip_panel_comment(trimmed)
+            } else {
+                strip_inline_comment(trimmed)
+            };
             let code_part = code_part.trim();
             if code_part.is_empty() {
                 continue;

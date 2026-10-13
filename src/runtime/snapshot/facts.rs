@@ -28,7 +28,7 @@ pub(super) fn reload_facts<'a>(
         &snapshot.profile_path,
         options,
     )?)?;
-    let mut categories = Vec::with_capacity(7);
+    let mut categories = Vec::with_capacity(8);
     for (field, key) in [
         ("snapshot.dns", "dns"),
         ("snapshot.outbounds", "outbounds"),
@@ -57,6 +57,12 @@ pub(super) fn reload_facts<'a>(
         semantic: ip_rewrite.finalize(),
         raw: None,
         summary: format!("{} rules", snapshot.ip_rewrite.iter().count()),
+    });
+    categories.push(ReloadCategoryFacts {
+        field: "snapshot.panels",
+        semantic: snapshot.panels.configuration_binding()?,
+        raw: Some(reload_category_fingerprint(&snapshot.profile, &["Panel"])),
+        summary: "information panels".into(),
     });
     let _ = snapshot.reload_facts.set(ReloadFacts { categories });
     Ok(snapshot

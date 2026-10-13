@@ -138,6 +138,7 @@ pub fn validate(profile: &Profile, options: &ValidateOptions) -> ValidationRepor
     }
 
     diags.extend(super::ip_rewrite::validate_ip_rewrite(profile));
+    diags.extend(super::panel::validate_panels(profile));
 
     // Duplicate proxy / group names
     if options.unique_policy_names {

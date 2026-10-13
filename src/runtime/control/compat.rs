@@ -1075,8 +1075,8 @@ fn section_classification(name: &str, kind: SectionKind) -> Classification {
             "returns text, tiny-gif, base64, local file, or cached remote file responses on the HTTP engine path",
         ),
         "panel" => classified(
-            CapabilityStatus::ParseOnly,
-            "client information panels are not part of the CLI/API product shape",
+            CapabilityStatus::Partial,
+            "static content and on-demand generic script results are available through the native Control API; refresh intervals are checked on request, with cached content retained on failure; macOS menu presentation is not yet implemented",
         ),
         "ssid setting" => classified(
             CapabilityStatus::ParseOnly,
@@ -3392,6 +3392,7 @@ enabled = true
         let profile = parse_str(
             "[Testing]\ndownload-concurrency = 4\n\
              [IP Rewrite]\n192.0.2.1 = reflect\n\
+             [Panel]\nStatus = title=Static,content=Text\n\
              [Snell Server]\nport = 6160\n\
              [Ponte]\nclient-proxy-name = DIRECT\n\
              [DHCP]\nmax-lease-time = 86400\n",
@@ -3416,6 +3417,20 @@ enabled = true
             .unwrap();
         assert_eq!(ip_rewrite.status, CapabilityStatus::Active);
         assert!(ip_rewrite.reason.contains("before flow creation"));
+
+        let panel = findings
+            .iter()
+            .find(|finding| {
+                finding.category == CapabilityCategory::Section && finding.name == "Panel"
+            })
+            .unwrap();
+        assert_eq!(panel.status, CapabilityStatus::Partial);
+        assert!(panel.reason.contains("on-demand generic script"));
+        assert!(
+            panel
+                .reason
+                .contains("macOS menu presentation is not yet implemented")
+        );
 
         for (name, reason_fragment) in [
             (
