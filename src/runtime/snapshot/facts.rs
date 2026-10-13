@@ -78,6 +78,12 @@ pub(super) fn reload_facts<'a>(
         )),
         summary: "per-network settings".into(),
     });
+    categories.push(ReloadCategoryFacts {
+        field: "snapshot.network_context",
+        semantic: blake3::hash(&serde_json::to_vec(&snapshot.network_context.as_deref())?),
+        raw: None,
+        summary: "network identity".into(),
+    });
     let _ = snapshot.reload_facts.set(ReloadFacts { categories });
     Ok(snapshot
         .reload_facts

@@ -446,9 +446,18 @@ async fn load_snapshot_inner(
     .context("build effective device mappings")?;
 
     let mut general = GeneralSettings::from_profile(&profile);
+    let network_context = options
+        .network
+        .map(|network| Arc::new(network.clone()))
+        .or_else(|| {
+            options
+                .remote_policy
+                .and_then(|previous| previous.network_context.clone())
+        })
+        .or_else(|| editor_physical.and_then(|physical| physical.network_context()));
     let network_setting = crate::runtime::ssid_setting::ResolvedNetworkSetting::from_profile(
         &profile,
-        options.network,
+        network_context.as_deref(),
     )?;
     general.skip_proxy_enabled = !options.disable_skip_proxy;
     // Keep this gate ahead of gateway activation and the DNS hijack spawn below:
@@ -569,6 +578,9 @@ async fn load_snapshot_inner(
     } else {
         None
     };
+    for group in table.groups.values_mut() {
+        group.subnet_network = network_context.clone();
+    }
     let engine = PolicyEngine::with_runtime_context(
         table,
         crate::runtime::outbound::DialOptions {
@@ -653,6 +665,8 @@ async fn load_snapshot_inner(
     let ruleset_texts = ruleset_sources.texts;
     let ruleset_resources = ruleset_sources.resources;
     let ruleset_source_references = ruleset_sources.source_references;
+    let mut router = router;
+    router.bind_network(network_context.clone());
     let router = Arc::new(router);
     info!(rulesets_loaded, "remote ruleset load finished");
     let testing = crate::profile::TestingConfig::from_profile(&profile)
@@ -712,6 +726,7 @@ async fn load_snapshot_inner(
         dns_cfg.with_host_set_mappings(&profile, base_dir, &ruleset_texts)
     }
     .context("load [Host] rule-set bindings")?;
+    dns_cfg.network_context = network_context.clone();
     if let Some(physical) = editor_physical {
         physical.configure_dns(&mut dns_cfg)?;
     }
@@ -898,6 +913,7 @@ async fn load_snapshot_inner(
         ),
         general: Arc::new(general),
         network_setting,
+        network_context,
         router,
         engine,
         dns,
@@ -1101,6 +1117,84 @@ mod tests {
         fn drop(&mut self) {
             std::fs::remove_dir_all(&self.0).unwrap();
         }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn snapshot_network_input_binds_dns_rules_groups_and_editor_physical_view() {
+        let fixture = EditorFixture::new();
+        let source = fixture.source();
+        let path = fixture.0.join("Owner.conf");
+        std::fs::write(&path, "[General]\nread-etc-hosts=false\ndns-server=192.0.2.53\nencrypted-dns-server=off\n[Proxy Group]\nNetwork = subnet,default=REJECT,SSID:Mock-A=DIRECT\n[SSID Setting]\nSSID:Mock-A dns-server=198.51.100.53,encrypted-dns-server=off\nSSID:Mock-B dns-server=203.0.113.53,encrypted-dns-server=off\n[Rule]\nSUBNET,SSID:Mock-A,DIRECT\nFINAL,Network\n").unwrap();
+        let security = ListenerSecurityConfig::new(Default::default(), false);
+        let metrics = crate::runtime::stats::RuntimeMetrics::new();
+        let stores = RuntimeStores::open_for_editor(&path, &source.state_dir).await;
+        let first_network = crate::profile::SubnetNetwork {
+            ssid: Some("Mock-A".into()),
+            ..Default::default()
+        };
+        let second_network = crate::profile::SubnetNetwork {
+            ssid: Some("Mock-B".into()),
+            ..Default::default()
+        };
+        let mut options = editor_options(&source, &security, &metrics);
+        options.editor_source_directories = None;
+        options.network = Some(&first_network);
+        let first = build_editor_fixture(&path, &stores, &source, options)
+            .await
+            .unwrap();
+        options.network = Some(&second_network);
+        let second = build_editor_fixture(&path, &stores, &source, options)
+            .await
+            .unwrap();
+        assert_eq!(
+            first.dns.config().servers,
+            vec!["198.51.100.53:53".parse().unwrap()]
+        );
+        assert_eq!(
+            second.dns.config().servers,
+            vec!["203.0.113.53:53".parse().unwrap()]
+        );
+        assert_eq!(
+            first.engine.current_selection("Network").await.as_deref(),
+            Some("DIRECT")
+        );
+        assert_eq!(
+            second.engine.current_selection("Network").await.as_deref(),
+            Some("REJECT")
+        );
+        let request = crate::runtime::router::RequestMeta {
+            host: "target.example.test".into(),
+            ..Default::default()
+        };
+        assert_eq!(first.router.match_policy(&request), "DIRECT");
+        assert_eq!(second.router.match_policy(&request), "Network");
+        assert_eq!(
+            first.dns.config().network_context.as_deref(),
+            Some(&first_network)
+        );
+        let physical = first
+            .dns
+            .capture_editor_physical_network(&first.engine)
+            .unwrap();
+        assert_eq!(physical.network_context().as_deref(), Some(&first_network));
+        assert!(physical.verify_source(&second.dns, &second.engine).is_err());
+        let mut retained = editor_options(&source, &security, &metrics);
+        retained.editor_source_directories = None;
+        retained.remote_policy = Some(&first);
+        let retained = build_editor_fixture(&path, &stores, &source, retained)
+            .await
+            .unwrap();
+        assert_eq!(retained.network_context.as_deref(), Some(&first_network));
+        assert_eq!(
+            retained
+                .engine
+                .current_selection("Network")
+                .await
+                .as_deref(),
+            Some("DIRECT")
+        );
+        assert_eq!(first.general.dns_server.as_deref(), Some("192.0.2.53"));
     }
 
     #[cfg(unix)]

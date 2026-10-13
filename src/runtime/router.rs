@@ -115,6 +115,7 @@ use std::time::Duration;
 /// Compiled matcher with mutable state kept separate from the rule table.
 #[derive(Debug, Clone)]
 pub struct Router {
+    network_context: Option<Arc<crate::profile::SubnetNetwork>>,
     compiled: CompiledRules,
     rule_hits: Arc<Vec<AtomicU64>>,
     script_runtime: Arc<RwLock<Option<Arc<crate::runtime::script::ScriptRuntime>>>>,
@@ -346,6 +347,7 @@ impl Router {
         );
         Self {
             compiled,
+            network_context: None,
             rule_hits,
             script_runtime: Arc::new(RwLock::new(None)),
             notification_plane: Arc::new(RwLock::new(None)),
@@ -372,6 +374,7 @@ impl Router {
         scripts: Arc<RwLock<Option<Arc<crate::runtime::script::ScriptRuntime>>>>,
     ) -> Self {
         let mut fork = Self::from_compiled(self.compiled.clone());
+        fork.network_context = self.network_context.clone();
         fork.script_runtime = Arc::clone(&scripts);
         *fork
             .outbound
@@ -585,6 +588,7 @@ impl Router {
                 "temporary rule could not be compiled into a matcher"
             );
             let mut router = Router::from_compiled(compiled);
+            router.network_context = self.network_context.clone();
             router.script_runtime = Arc::clone(&self.script_runtime);
             Some(Arc::new(router))
         };
@@ -711,6 +715,18 @@ impl Router {
             .script_runtime
             .write()
             .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(runtime);
+    }
+
+    pub(crate) fn bind_network(&mut self, network: Option<Arc<crate::profile::SubnetNetwork>>) {
+        self.network_context = network;
+    }
+
+    pub(crate) fn network_ssid(&self) -> Option<String> {
+        self.network_context
+            .as_ref()
+            .map_or_else(crate::runtime::network::launch_ssid, |network| {
+                network.ssid.clone()
+            })
     }
 
     pub(crate) fn current_script_runtime(

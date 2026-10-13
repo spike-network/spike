@@ -2298,7 +2298,7 @@ where
         ip: dns_target.ip,
         src_ip: Some(source.ip()),
         src_port: Some(source.port()),
-        network_ssid: crate::runtime::network::launch_ssid(),
+        network_ssid: router.network_ssid(),
         ..Default::default()
     };
     let http_request = apply_sniffed_request(&mut meta, sniffed.as_ref());

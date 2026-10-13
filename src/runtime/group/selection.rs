@@ -131,8 +131,10 @@ pub(super) fn group_accepts_probe_score(group: &GroupDef, rtt_ms: u64) -> bool {
 }
 
 pub(super) fn subnet_group_member(group: &GroupDef) -> Option<String> {
-    let network = crate::runtime::network::current();
-    subnet_group_member_for(group, &network)
+    match group.subnet_network.as_deref() {
+        Some(network) => subnet_group_member_for(group, network),
+        None => subnet_group_member_for(group, &crate::runtime::network::current()),
+    }
 }
 
 pub(super) fn subnet_group_member_for(

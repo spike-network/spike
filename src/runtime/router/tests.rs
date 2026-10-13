@@ -1,4 +1,85 @@
 use super::*;
+
+#[tokio::test]
+async fn snapshot_network_identity_is_used_by_sync_async_logical_and_early_rules() {
+    let profile = crate::profile::parse_str(
+        "[Rule]\nAND,((SUBNET,SSID:Mock-A),(PROTOCOL,TCP)),REJECT,pre-matching\nSUBNET,SSID:Mock-A,DIRECT\nFINAL,REJECT\n",
+        &Default::default(),
+    ).unwrap();
+    let mut first = Router::from_profile(&profile, Default::default());
+    first.bind_network(Some(Arc::new(crate::profile::SubnetNetwork {
+        ssid: Some("Mock-A".into()),
+        network_type: Some(crate::profile::SubnetNetworkType::Wifi),
+        ..Default::default()
+    })));
+    let mut second = Router::from_profile(&profile, Default::default());
+    second.bind_network(Some(Arc::new(crate::profile::SubnetNetwork {
+        ssid: Some("Mock-B".into()),
+        ..Default::default()
+    })));
+    let request = RequestMeta {
+        host: "target.example.test".into(),
+        protocol: Some("TCP".into()),
+        ..Default::default()
+    };
+    assert_eq!(first.match_policy(&request), "DIRECT");
+    assert_eq!(second.match_policy(&request), "REJECT");
+    assert!(first.match_pre_matching(&request, None).is_some());
+    assert!(second.match_pre_matching(&request, None).is_none());
+    let mut request = request.clone();
+    assert_eq!(
+        first
+            .match_detail_async(&mut request, None, None)
+            .await
+            .policy,
+        "DIRECT"
+    );
+    assert_eq!(
+        second
+            .match_detail_async(&mut request, None, None)
+            .await
+            .policy,
+        "REJECT"
+    );
+    request.network = Some(crate::profile::SubnetNetwork {
+        ssid: Some("Mock-B".into()),
+        ..Default::default()
+    });
+    assert_eq!(first.match_policy(&request), "REJECT");
+}
+
+#[test]
+fn temporary_rules_and_editor_forks_keep_the_bound_network_identity() {
+    let profile = crate::profile::parse_str("[Rule]\nFINAL,DIRECT\n", &Default::default()).unwrap();
+    let mut router = Router::from_profile(&profile, Default::default());
+    router.bind_network(Some(Arc::new(crate::profile::SubnetNetwork {
+        ssid: Some("Mock-A".into()),
+        ..Default::default()
+    })));
+    router
+        .replace_temporary_rules(
+            vec![TemporaryRuleEntry {
+                id: 1,
+                rule: "SUBNET,SSID:Mock-A,REJECT".into(),
+            }],
+            2,
+            &profile,
+        )
+        .unwrap();
+    let request = RequestMeta {
+        host: "target.example.test".into(),
+        ..Default::default()
+    };
+    assert_eq!(router.match_policy(&request), "REJECT");
+    assert_eq!(
+        router.fork_proxy_editor_context().match_policy(&request),
+        "REJECT"
+    );
+    assert_eq!(router.network_ssid().as_deref(), Some("Mock-A"));
+    let mut disconnected = Router::from_profile(&profile, Default::default());
+    disconnected.bind_network(Some(Arc::new(Default::default())));
+    assert_eq!(disconnected.network_ssid(), None);
+}
 use crate::profile::{ParseOptions, parse_str};
 use crate::runtime::dns::DnsResolver;
 use crate::runtime::geoip::GeoDb;
@@ -1835,6 +1916,7 @@ FINAL,DIRECT
         r.current_script_runtime(),
         meta.ip,
         &host,
+        None,
     );
     let plan = r.address_compatibility_plan(&ctx, 2);
 

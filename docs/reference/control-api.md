@@ -120,6 +120,14 @@ endpoints fail candidate construction, rather than silently using global DNS.
 Changes are reported as `snapshot.network_settings` in reload previews/results;
 fingerprints do not expose configured endpoint URLs.
 
+Candidates with an explicit network identity also bind SUBNET/cellular rules
+and subnet-group selection to that same immutable input. A changed identity is
+reported as `snapshot.network_context` even when no SSID Setting matches;
+the summary does not expose the input's raw network names. Request-level
+overrides retain precedence, and unbound callers retain existing host capture.
+This internal snapshot binding is not a new HTTP update endpoint or automatic
+network-change executor.
+
 `suspend_requested` and `tfo_behaviour` are requested configuration, not evidence
 of host suspension or an applied TFO override. Automatic network-change
 application, Mac live identity input, host suspend/resume, per-network TFO,

@@ -126,6 +126,7 @@ pub struct GroupDef {
     pub default_member: Option<String>,
     /// Ordered network-expression mappings for a subnet/ssid group.
     pub(crate) subnet_conditions: Vec<(NetworkExpression, String)>,
+    pub(crate) subnet_network: Option<Arc<crate::profile::SubnetNetwork>>,
     /// Underlying policy applied to concrete proxy members selected through this group.
     pub underlying: Option<String>,
     /// External policy list URL or local path.
@@ -1589,6 +1590,7 @@ pub(super) fn group_def_from_parsed(
         persistent,
         default_member,
         subnet_conditions,
+        subnet_network: None,
         underlying,
         policy_path,
         policy_path_update_interval,

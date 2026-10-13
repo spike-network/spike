@@ -293,6 +293,8 @@ Profile 库另提供 `SsidSettings` 的声明编译与首条匹配查询，使�
 
 ## `[Proxy]` 值级兼容边界
 
+快照构造器传入的网络身份还会绑定到 SUBNET/CELLULAR-RADIO/CELLULAR-CARRIER 规则及子网分组，包括逻辑规则、pre-matching、临时规则和测速选择。DNS 覆盖与这些匹配使用同一份快照输入；两个运行时/候选不会经全局环境变量互相覆盖。显式请求级网络身份仍优先，未提供快照身份的调用仍采用原有进程网络捕获。普通候选重载保留已绑定身份，编辑器物理视图冻结并复核身份，避免诊断草稿退回另一个网络。身份变化以不含原始网络名称的 `snapshot.network_context` 指纹参与重载预览/激活检查。这是快照内部的一致性接线，尚未增加运行中的身份更新接口、自动切换或 Mac 实时身份生产者，不表示第 14 项完成。
+
 WireGuard 本地表单接口使用 `wireguard_schema` 和 `wireguard_entries {source,name}` 读取精确命名段；`parse_wireguard_peers` / `serialize_wireguard_peers` 复用运行时 peer 解析并检查语义往返。`update_wireguard_source` 保留其他命名段、未修改 peer 声明、注释、条件和换行，平面字段使用旧值前置条件，重复或带条件字段使用原始行前置条件逐条编辑。保存前复用运行时检查密钥、隧道地址、peer 参数和 DNS 地址族及路由覆盖，不创建 socket、不下载资源、不求值条件。未展开 include 和重复同名段不能直接编辑；`document_info` 提供段参数，`file_section_source` 可用 `arg` 选择本地展开只读视图，`validate_section_edit` 用同一参数约束写入边界。完整展开配置校验和事务重载仍由调用方执行。返回数据含私钥与预共享密钥，仅供本地编辑器使用，禁止日志或公开到控制 API；此接口不改变 WireGuard 数据面能力。
 
 Profile 库的 `copy_wireguard_profile_fragment` 在内存中复制指定命名段，仅改写 section header 的身份，保留正文中的重复声明、多个 peer、条件、未知字段、显式空值、注释及原始行尾。重复同名块按源顺序保留；已有目标名（大小写不敏感）、同名复制、非法名称、缺失段和超过 8 MiB 的源、名称或输出草稿明确拒绝。含 detached include 的片段须先由绑定完整来源的调用方展开，不能直接生成仍共享 include 的“独立”副本。这是独立复制物化和 Mac 草稿保存使用的底层能力；它不访问文件、下载资源或启动隧道，完整命名空间避让、来源身份、可写目标及事务校验仍由上层负责，真实 GUI 对齐验收仍待完成。

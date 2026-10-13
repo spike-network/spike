@@ -3,16 +3,22 @@ use super::*;
 /// Frozen runtime networking inputs, without the active graph or its policy
 /// configuration. Absence of helper DNS is also part of this binding.
 pub(crate) struct EditorPhysicalNetwork {
+    network_context: Option<Arc<crate::profile::SubnetNetwork>>,
     interface: Option<crate::runtime::outbound::InterfaceBinding>,
     capture: Option<Arc<CaptureDnsContext>>,
 }
 
 impl EditorPhysicalNetwork {
+    pub(crate) fn network_context(&self) -> Option<Arc<crate::profile::SubnetNetwork>> {
+        self.network_context.clone()
+    }
+
     pub(crate) fn interface(&self) -> Option<crate::runtime::outbound::InterfaceBinding> {
         self.interface
     }
 
     pub(crate) fn configure_dns(&self, cfg: &mut DnsConfig) -> Result<()> {
+        cfg.network_context = self.network_context.clone();
         cfg.capture_dns = self.capture.clone();
         if let Some(capture) = &self.capture {
             cfg.validate_capture_dns_endpoints()?;
@@ -46,7 +52,9 @@ impl EditorPhysicalNetwork {
             _ => false,
         };
         anyhow::ensure!(
-            self.interface == engine.dial_options().interface && same_capture,
+            self.interface == engine.dial_options().interface
+                && same_capture
+                && self.network_context == dns.cfg.network_context,
             "Editor physical network changed; retry the test"
         );
         Ok(())
@@ -206,6 +214,7 @@ impl DnsResolver {
         engine: &Arc<PolicyEngine>,
     ) -> Result<EditorPhysicalNetwork> {
         let network = EditorPhysicalNetwork {
+            network_context: self.cfg.network_context.clone(),
             interface: engine.dial_options().interface,
             capture: self
                 .cfg

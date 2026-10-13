@@ -39,6 +39,7 @@ pub struct RuntimeSnapshot {
     pub(crate) remote_rule_documents: Option<std::collections::HashMap<String, String>>,
     pub general: Arc<GeneralSettings>,
     pub(crate) network_setting: Option<crate::runtime::ssid_setting::ResolvedNetworkSetting>,
+    pub(crate) network_context: Option<Arc<crate::profile::SubnetNetwork>>,
     pub router: Arc<Router>,
     pub engine: Arc<PolicyEngine>,
     pub dns: Arc<DnsResolver>,

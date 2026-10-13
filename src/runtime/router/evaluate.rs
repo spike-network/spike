@@ -202,10 +202,14 @@ fn is_quic_packet(payload: &[u8], destination_port: u16) -> bool {
     }
 }
 
-fn request_network(meta: &RequestMeta) -> crate::runtime::network::NetworkSnapshot {
+fn request_network(
+    meta: &RequestMeta,
+    fallback: Option<&crate::profile::SubnetNetwork>,
+) -> crate::runtime::network::NetworkSnapshot {
     let mut network = meta
         .network
         .clone()
+        .or_else(|| fallback.cloned())
         .unwrap_or_else(crate::runtime::network::current);
     if let Some(ssid) = meta.network_ssid.as_deref().filter(|ssid| !ssid.is_empty()) {
         network.ssid = Some(ssid.to_string());
@@ -214,22 +218,34 @@ fn request_network(meta: &RequestMeta) -> crate::runtime::network::NetworkSnapsh
     network
 }
 
-fn subnet_match(expr: &Option<NetworkExpression>, meta: &RequestMeta) -> bool {
+fn subnet_match(
+    expr: &Option<NetworkExpression>,
+    meta: &RequestMeta,
+    network: Option<&crate::profile::SubnetNetwork>,
+) -> bool {
     let Some(expr) = expr else {
         return false;
     };
-    let network = request_network(meta);
+    let network = request_network(meta, network);
     expr.matches(&network)
 }
 
-fn cellular_radio_match(expected: &str, meta: &RequestMeta) -> bool {
-    let network = request_network(meta);
+fn cellular_radio_match(
+    expected: &str,
+    meta: &RequestMeta,
+    network: Option<&crate::profile::SubnetNetwork>,
+) -> bool {
+    let network = request_network(meta, network);
     network.network_type != Some(crate::runtime::network::NetworkType::Wifi)
         && network.cellular_radio.as_deref() == Some(expected)
 }
 
-fn cellular_carrier_match(expected: &str, meta: &RequestMeta) -> bool {
-    let network = request_network(meta);
+fn cellular_carrier_match(
+    expected: &str,
+    meta: &RequestMeta,
+    network: Option<&crate::profile::SubnetNetwork>,
+) -> bool {
+    let network = request_network(meta, network);
     network.network_type != Some(crate::runtime::network::NetworkType::Wifi)
         && network.mccmnc.as_deref() == Some(expected)
 }
@@ -287,6 +303,7 @@ fn script_match(
 
 pub(super) struct MatchCtx<'a> {
     meta: &'a RequestMeta,
+    network: Option<&'a crate::profile::SubnetNetwork>,
     geoip: Option<&'a GeoDb>,
     scripts: &'a HashMap<String, String>,
     script_runtime: Option<Arc<crate::runtime::script::ScriptRuntime>>,
@@ -307,9 +324,11 @@ impl<'a> MatchCtx<'a> {
         script_runtime: Option<Arc<crate::runtime::script::ScriptRuntime>>,
         ip: Option<IpAddr>,
         host: &'a str,
+        network: Option<&'a crate::profile::SubnetNetwork>,
     ) -> Self {
         Self {
             meta,
+            network,
             geoip,
             scripts,
             script_runtime,
@@ -323,6 +342,7 @@ impl<'a> MatchCtx<'a> {
     pub(super) fn with_ip(&self, ip: IpAddr) -> MatchCtx<'_> {
         MatchCtx {
             meta: self.meta,
+            network: self.network,
             geoip: self.geoip,
             scripts: self.scripts,
             script_runtime: self.script_runtime.clone(),
@@ -462,12 +482,14 @@ impl<'a> MatchCtx<'a> {
             }
             MatchCond::HostnameType { kind } => MatchState::from_bool(kind.matches(host)),
             MatchCond::CellularRadio { radio } => {
-                MatchState::from_bool(cellular_radio_match(radio, self.meta))
+                MatchState::from_bool(cellular_radio_match(radio, self.meta, self.network))
             }
             MatchCond::CellularCarrier { carrier } => {
-                MatchState::from_bool(cellular_carrier_match(carrier, self.meta))
+                MatchState::from_bool(cellular_carrier_match(carrier, self.meta, self.network))
             }
-            MatchCond::Subnet { expr } => MatchState::from_bool(subnet_match(expr, self.meta)),
+            MatchCond::Subnet { expr } => {
+                MatchState::from_bool(subnet_match(expr, self.meta, self.network))
+            }
             MatchCond::Script {
                 name,
                 requires_resolve,
@@ -650,11 +672,13 @@ impl<'a> MatchCtx<'a> {
                 protocol_match(self.meta.protocol.as_deref(), proto)
             }
             MatchRule::HostnameType { kind, .. } => kind.matches(self.host),
-            MatchRule::CellularRadio { radio, .. } => cellular_radio_match(radio, self.meta),
-            MatchRule::CellularCarrier { carrier, .. } => {
-                cellular_carrier_match(carrier, self.meta)
+            MatchRule::CellularRadio { radio, .. } => {
+                cellular_radio_match(radio, self.meta, self.network)
             }
-            MatchRule::Subnet { expr, .. } => subnet_match(expr, self.meta),
+            MatchRule::CellularCarrier { carrier, .. } => {
+                cellular_carrier_match(carrier, self.meta, self.network)
+            }
+            MatchRule::Subnet { expr, .. } => subnet_match(expr, self.meta, self.network),
             MatchRule::Script { name, .. } => script_match(
                 self.script_runtime.as_deref(),
                 self.scripts,
@@ -744,6 +768,7 @@ impl Router {
             self.current_script_runtime(),
             ip,
             &host,
+            self.network_context.as_deref(),
         );
         for &idx in &self.compiled.pre_matching_rules {
             let compiled = &self.compiled.rules[idx];
@@ -811,6 +836,7 @@ impl Router {
             self.current_script_runtime(),
             meta.ip,
             &host_cmp,
+            self.network_context.as_deref(),
         );
         loop {
             let indexed_hit = self
@@ -862,6 +888,7 @@ impl Router {
                         self.current_script_runtime(),
                         meta.ip,
                         &host_cmp,
+                        self.network_context.as_deref(),
                     );
                     if let Some(detail) = Self::eval_rule(&ctx, idx, compiled, &resolved_addresses)
                     {
@@ -919,6 +946,7 @@ impl Router {
                     self.current_script_runtime(),
                     meta.ip,
                     &host_cmp,
+                    self.network_context.as_deref(),
                 );
                 continue;
             }
@@ -968,6 +996,7 @@ impl Router {
                         self.current_script_runtime(),
                         meta.ip,
                         &host_cmp,
+                        self.network_context.as_deref(),
                     );
                 }
                 if let Some(detail) = Self::eval_rule(&ctx, idx, compiled, &resolved_addresses) {
@@ -1023,6 +1052,7 @@ impl Router {
             self.current_script_runtime(),
             None,
             host,
+            self.network_context.as_deref(),
         );
         self.compiled
             .rules
@@ -1104,6 +1134,7 @@ impl Router {
             self.current_script_runtime(),
             ip,
             &host_cmp,
+            self.network_context.as_deref(),
         );
         let detail = self
             .match_indexed_candidates(&ctx, indexed_hit, &resolved_addresses)
@@ -1145,6 +1176,7 @@ impl Router {
             self.current_script_runtime(),
             ip,
             &host_cmp,
+            self.network_context.as_deref(),
         );
         self.match_indexed_candidates(&ctx, indexed_hit, &resolved_addresses)
             .unwrap_or_else(|| Self::default_detail(ip, resolved_addresses))
@@ -1266,6 +1298,7 @@ impl Router {
             self.current_script_runtime(),
             meta.ip,
             host,
+            self.network_context.as_deref(),
         );
         let plan = self.address_compatibility_plan(&ctx, resolution_start_idx);
 
