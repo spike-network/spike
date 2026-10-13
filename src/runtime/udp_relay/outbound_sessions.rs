@@ -453,6 +453,7 @@ async fn run_outbound_session_transport(
                 opts,
                 rx,
                 idle_timeout,
+                metrics,
             )
             .await
         }
@@ -1861,10 +1862,11 @@ async fn session_snell(
     opts: DialOptions,
     rx: mpsc::Receiver<UdpSessionPacket>,
     idle_timeout: Duration,
+    metrics: Arc<crate::runtime::stats::RuntimeMetrics>,
 ) -> Result<()> {
     if version == 5 {
         let quic_transport = match transport.as_ref() {
-            None => Some(SnellV5QuicTransport::Direct),
+            None => Some(SnellV5QuicTransport::Direct(metrics)),
             Some(transport) => match transport.datagram.as_ref() {
                 Some(datagram) if datagram.udp_capable().await? => {
                     Some(SnellV5QuicTransport::Policy(Box::new(datagram.clone())))
@@ -1909,7 +1911,7 @@ enum SnellV5DestinationMode {
 
 #[derive(Clone)]
 enum SnellV5QuicTransport {
-    Direct,
+    Direct(Arc<crate::runtime::stats::RuntimeMetrics>),
     Policy(Box<DatagramUnderlying>),
 }
 
@@ -2055,7 +2057,7 @@ async fn snell_v5_quic_proxy_flow(
     opts: DialOptions,
 ) -> Result<()> {
     match transport {
-        SnellV5QuicTransport::Direct => {
+        SnellV5QuicTransport::Direct(metrics) => {
             snell_v5_quic_proxy_flow_direct(
                 &server,
                 sport,
@@ -2066,6 +2068,7 @@ async fn snell_v5_quic_proxy_flow(
                 rx,
                 replies,
                 opts,
+                &metrics,
             )
             .await
         }
@@ -2123,13 +2126,15 @@ async fn snell_v5_quic_proxy_flow_direct(
     mut rx: mpsc::Receiver<Vec<u8>>,
     replies: mpsc::Sender<UdpSessionPacket>,
     opts: DialOptions,
+    metrics: &crate::runtime::stats::RuntimeMetrics,
 ) -> Result<()> {
     let destination = crate::runtime::outbound::resolve_addresses(server, sport, opts)
         .await?
         .into_iter()
         .next()
         .with_context(|| format!("no usable Snell QUIC proxy address for {server}:{sport}"))?;
-    let mut socket = connect_snell_v5_quic_proxy_socket(destination, opts).await?;
+    let mut raw_socket = connect_snell_v5_quic_proxy_socket(destination, opts).await?;
+    let mut socket = metrics.meter_udp_socket(&raw_socket);
     let envelope = snell_v5_quic_proxy_wire(psk, host, port, &first_payload, false)?;
     socket
         .send(&envelope)
@@ -2143,7 +2148,8 @@ async fn snell_v5_quic_proxy_flow_direct(
             message = rx.recv() => {
                 let Some(payload) = message else { break; };
                 if !established {
-                    socket = connect_snell_v5_quic_proxy_socket(destination, opts).await?;
+                    raw_socket = connect_snell_v5_quic_proxy_socket(destination, opts).await?;
+                    socket = metrics.meter_udp_socket(&raw_socket);
                 }
                 let payload = snell_v5_quic_proxy_wire(
                     psk,

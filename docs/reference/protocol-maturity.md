@@ -147,11 +147,13 @@ Shadowsocks 的证据按层级拆分如下：
 
 ## UDP 出站
 
-UDP-over-TCP dispatcher 显式传递引擎计量归属，HTTP/2、VMess、AnyTLS、Snell 子任务沿用 connector 的统计及私有测试所有权。新增本机回归精确核对失败 TLS 握手的物理字节，并验证保留 UDP handle 时私有 scope 退役仍关闭握手 socket；不改变 wire、路由、队列或复用作用域，也不增加固定参考互操作、Linux 执行或 soak 证据，不提升协议成熟度。原生 QUIC / QPM 的物理 UDP 计量仍未接入。
+UDP-over-TCP dispatcher 显式传递引擎计量归属，HTTP/2、VMess、AnyTLS、Snell 子任务沿用 connector 的统计及私有测试所有权。新增本机回归精确核对失败 TLS 握手的物理字节，并验证保留 UDP handle 时私有 scope 退役仍关闭握手 socket；不改变 wire、路由、队列或复用作用域，也不增加固定参考互操作、Linux 执行或 soak 证据，不提升协议成熟度。原生 Quinn 的物理 UDP 计量仍未接入。
 
 UDP 可由 SOCKS5 `UDP ASSOCIATE`、Linux TUN 或 TPROXY IPv4/IPv6 flow 进入。表中的成熟度只描述 UDP relay，不继承同协议 TCP 的等级。
 
 macOS SOCKS5 UDP association 在地址公布前开启逐包接口元数据，统计协议 / 来源校验前的物理收包及非阻塞回包成功字节。真实 CLI fixture 核对 accepted 与 DIRECT 两个 socket 的精确线量、畸形 / 分片 / 错误来源拒绝、无新增请求记录、重载保留和进程重启归零；发送基础另覆盖 IPv4/IPv6、空包和失败发送。只增加本机计量证据，不新增固定 reference interop、Linux 或耐久执行，也不提高 SOCKS5 成熟度。
+
+macOS Snell v5 原生 QPM socket 已计量加密首包、响应前重建后的封装和建立后的原始 QUIC 包，保留重建的新源端口及原有封装切换，不增加 policy datagram underlying 的重复计量。隔离 IPv4/IPv6 fixture 精确核对服务端实际收发与 socket 替换，另核对 DIRECT underlying；connected 计量基础覆盖取消、空包及失败发送。本机假上游只证明数据路径与计量，不是官方 QPM 协议认证或新增 reference interop / Linux / soak 验收，不提升成熟度。
 
 | Surge 类型 | UDP 成熟度 | 当前行为与限制 |
 |------------|------------|----------------|

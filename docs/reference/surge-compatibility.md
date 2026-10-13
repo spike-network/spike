@@ -465,7 +465,9 @@ SOCKS5 UDP 入站也已接入：端口公布之前准备逐包接口元数据，
 
 常规编辑的 IPv6 DNS 回归覆盖根文件及 General include：使用 `update_general_profile_values` 开启 / 关闭 `ipv6` 并正常重载，以合成双栈 Host / 别名实际查询 A / AAAA。新快照返回新族配置，首次查询不复用旧缓存，重复查询命中新缓存；保留的旧快照及其缓存继续遵循原值。含未知 FINAL 策略的重载失败时活动 revision 与 DNS 回答保持。该测试无监听和外部 DNS，不证明系统 DNS、上游查询、出站连接或 Mac 保存事务 / GUI 验收，也不改变兼容状态。
 
-UDP-over-TCP 会话现显式设置引擎统计归属；HTTP/2 CONNECT-UDP、VMess、AnyTLS 与 Snell 子任务通过已有 connector 上下文继承物理 TCP 计量及私有测试退役。TLS / 协议封装以下计一次，失败握手已读写字节也计入；不按逻辑 UDP payload 重复累加。本项不覆盖原生 QUIC / Snell QPM socket，不改变上述部分生效边界。
+UDP-over-TCP 会话现显式设置引擎统计归属；HTTP/2 CONNECT-UDP、VMess、AnyTLS 与 Snell 子任务通过已有 connector 上下文继承物理 TCP 计量及私有测试退役。TLS / 协议封装以下计一次，失败握手已读写字节也计入；不按逻辑 UDP payload 重复累加。本项不覆盖原生 Quinn socket，不改变上述部分生效边界。
+
+Snell v5 原生 QPM 的 connected UDP socket 现显式保留引擎所有者，实际发送的加密首包、响应前新 socket 的封装及建立后原始包均计量；每次重建在发包前启用逐包入站信息。底层为 policy datagram 时仍只计已有物理层一次。此项不是 Quinn 适配，不改变上述其他 QUIC / UDP、外部 daemon、DNS / 资源及非 Mac 的部分覆盖限制。
 
 ## `[Proxy Group]`
 

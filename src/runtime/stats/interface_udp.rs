@@ -51,6 +51,17 @@ impl<'a> MeteredUdpSocket<'a> {
         self.socket.readable().await
     }
 
+    pub(crate) async fn send(&self, buffer: &[u8]) -> io::Result<usize> {
+        let bytes = self.socket.send(buffer).await?;
+        #[cfg(target_os = "macos")]
+        self.traffic.observe_udp_sent(self.socket, bytes);
+        Ok(bytes)
+    }
+
+    pub(crate) async fn recv(&self, buffer: &mut [u8]) -> io::Result<usize> {
+        self.recv_from(buffer).await.map(|(bytes, _)| bytes)
+    }
+
     pub(crate) async fn recv_from(&self, buffer: &mut [u8]) -> io::Result<(usize, SocketAddr)> {
         loop {
             self.readable().await?;
@@ -172,6 +183,60 @@ mod tests {
             PhysicalTrafficSnapshot::default()
         );
         assert!(other.interface_traffic_snapshot().interfaces.is_empty());
+    }
+
+    #[tokio::test]
+    async fn connected_udp_keeps_receive_boundaries_cancellation_and_actual_byte_counts() {
+        let metrics = RuntimeMetrics::new();
+        for address in [
+            IpAddr::V4(Ipv4Addr::LOCALHOST),
+            IpAddr::V6(Ipv6Addr::LOCALHOST),
+        ] {
+            let raw = UdpSocket::bind(SocketAddr::new(address, 0)).await.unwrap();
+            let peer = UdpSocket::bind(SocketAddr::new(address, 0)).await.unwrap();
+            raw.connect(peer.local_addr().unwrap()).await.unwrap();
+            let socket = metrics.meter_udp_socket(&raw);
+            let mut buffer = [0; 32];
+            let mut pending = Box::pin(socket.recv(&mut buffer));
+            assert!(futures_util::poll!(&mut pending).is_pending());
+            drop(pending);
+            let before = metrics.interface_traffic_snapshot();
+            assert!(socket.send(&vec![0; 65536]).await.is_err());
+            assert_eq!(metrics.interface_traffic_snapshot(), before);
+            for payload in [b"".as_slice(), b"ping"] {
+                assert_eq!(socket.send(payload).await.unwrap(), payload.len());
+                let (bytes, source) =
+                    tokio::time::timeout(Duration::from_secs(3), peer.recv_from(&mut buffer))
+                        .await
+                        .unwrap()
+                        .unwrap();
+                assert_eq!(
+                    (&buffer[..bytes], source),
+                    (payload, raw.local_addr().unwrap())
+                );
+                peer.send_to(payload, source).await.unwrap();
+                let bytes = tokio::time::timeout(Duration::from_secs(3), socket.recv(&mut buffer))
+                    .await
+                    .unwrap()
+                    .unwrap();
+                assert_eq!(&buffer[..bytes], payload);
+            }
+        }
+        let observed = metrics.interface_traffic_snapshot();
+        assert_eq!(
+            observed.interfaces,
+            vec![(
+                "lo0".into(),
+                PhysicalTrafficSnapshot {
+                    sent_bytes: 8,
+                    received_bytes: 8
+                },
+            )]
+        );
+        assert_eq!(
+            observed.udp_unattributed,
+            PhysicalTrafficSnapshot::default()
+        );
     }
 
     #[tokio::test]

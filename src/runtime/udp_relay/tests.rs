@@ -1970,6 +1970,128 @@ async fn socks5_and_shadowsocks_require_udp_relay_opt_in() {
 }
 
 #[tokio::test]
+async fn native_snell_qpm_counts_wire_bytes_across_socket_replacement() {
+    tokio::time::timeout(Duration::from_secs(5), async {
+        assert_snell_qpm_wire_traffic(Ipv4Addr::LOCALHOST.into(), false).await;
+        assert_snell_qpm_wire_traffic(std::net::Ipv6Addr::LOCALHOST.into(), false).await;
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn snell_qpm_direct_underlying_counts_physical_bytes_once() {
+    tokio::time::timeout(
+        Duration::from_secs(5),
+        assert_snell_qpm_wire_traffic(Ipv4Addr::LOCALHOST.into(), true),
+    )
+    .await
+    .unwrap();
+}
+
+async fn assert_snell_qpm_wire_traffic(address: IpAddr, underlying: bool) {
+    let server = UdpSocket::bind(SocketAddr::new(address, 0)).await.unwrap();
+    let port = server.local_addr().unwrap().port();
+    let underlying_option = if underlying {
+        ", underlying-proxy=DIRECT"
+    } else {
+        ""
+    };
+    let source = format!(
+        "[Proxy]\nLeaf = snell, {address}, {port}, psk=mock-secret, version=5{underlying_option}\n"
+    );
+    let profile = parse_str(&source, &ParseOptions::default()).unwrap();
+    let engine = PolicyEngine::with_dial_opts(
+        PolicyTable::from_profile(&profile).unwrap(),
+        DialOptions {
+            ipv6: true,
+            ..Default::default()
+        },
+    );
+    let mut datagram = open_policy_datagram(
+        &engine,
+        "Leaf",
+        "origin.example.test",
+        Vec::new(),
+        Duration::from_secs(2),
+        engine.dial_options(),
+        None,
+    )
+    .await
+    .unwrap();
+    let mut initial = vec![0xc0, 0, 0, 0, 1];
+    initial.resize(1200, 0);
+    let envelope_length = crate::runtime::outbound::snell::encode_quic_proxy_envelope(
+        b"mock-secret",
+        "origin.example.test",
+        443,
+        &initial,
+    )
+    .unwrap()
+    .len();
+    let mut buffer = [0; 4096];
+    datagram
+        .send("origin.example.test".into(), 443, initial.clone())
+        .await
+        .unwrap();
+    let (length, mut peer) = server.recv_from(&mut buffer).await.unwrap();
+    assert_eq!(length, envelope_length);
+    let mut sent = length;
+    if !underlying {
+        datagram
+            .send("origin.example.test".into(), 443, initial)
+            .await
+            .unwrap();
+        let (length, next_peer) = server.recv_from(&mut buffer).await.unwrap();
+        assert_eq!(length, envelope_length);
+        assert_ne!(
+            peer, next_peer,
+            "a new QPM envelope needs a new source mapping"
+        );
+        sent += length;
+        peer = next_peer;
+    }
+    let first_reply = b"first-reply";
+    server.send_to(first_reply, peer).await.unwrap();
+    let reply = datagram.recv().await.unwrap();
+    assert_eq!(
+        (reply.0.as_str(), reply.1, reply.2.as_slice()),
+        ("origin.example.test", 443, first_reply.as_slice())
+    );
+    let following = b"\x40next-data";
+    datagram
+        .send("origin.example.test".into(), 443, following.to_vec())
+        .await
+        .unwrap();
+    let (length, source) = server.recv_from(&mut buffer).await.unwrap();
+    assert_eq!((&buffer[..length], source), (following.as_slice(), peer));
+    sent += length;
+    server.send_to(b"reply", peer).await.unwrap();
+    assert_eq!(datagram.recv().await.unwrap().2, b"reply");
+    let metrics = engine.runtime_metrics();
+    drop(datagram);
+    drop(engine);
+    #[cfg(target_os = "macos")]
+    {
+        let observed = metrics.interface_traffic_snapshot();
+        assert_eq!(
+            observed.interfaces,
+            vec![(
+                "lo0".into(),
+                spike_transport::PhysicalTrafficSnapshot {
+                    sent_bytes: sent as u64,
+                    received_bytes: (first_reply.len() + 5) as u64,
+                },
+            )]
+        );
+        assert_eq!(observed.udp_unattributed, Default::default());
+        assert_eq!(observed.unattributed, Default::default());
+    }
+    #[cfg(not(target_os = "macos"))]
+    let _ = (metrics, sent);
+}
+
+#[tokio::test]
 async fn socks5_udp_can_use_direct_as_datagram_underlying() {
     tokio::time::timeout(
         Duration::from_secs(5),

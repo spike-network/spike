@@ -265,7 +265,7 @@ HTTP/2 CONNECT-UDP, VMess, AnyTLS and Snell child workers inherit the existing
 connector context, including physical TCP telemetry and private editor task
 retirement. UDP carried over TCP counts socket bytes below TLS and protocol
 framing, including failed handshakes; it does not add logical datagram bytes.
-This context propagation does not instrument native QUIC or Snell QPM sockets.
+This context propagation does not instrument native QUIC sockets.
 
 SOCKS5 UDP associations also count their original inbound socket before source
 binding, framing validation or bounded-queue admission. Malformed, fragmented
@@ -276,6 +276,14 @@ Replies retain the existing nonblocking send/drop behavior and count successful
 address-framed socket writes, not a channel send or a second logical payload.
 The accepted socket and its policy outbound are distinct transports and each
 counts its actual bytes, including when both use the same interface.
+
+Native Snell v5 QUIC Proxy Mode sockets retain their explicit engine owner and
+count the initial/repeated encrypted envelopes and later raw QUIC packets.
+Each pre-response socket replacement reinitializes per-packet ingress metadata
+before sending, while retaining the existing source-mapping and establishment
+behavior. A policy-datagram underlying counts at its own physical socket and
+does not acquire another QPM counter layer. This is not a Quinn adapter and
+does not add coverage for other native QUIC protocols.
 
 Coverage remains **partial**: other native proxy UDP sockets, Quinn adapters,
 DNS/resource/bootstrap work outside the policy engine,
