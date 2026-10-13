@@ -1139,6 +1139,7 @@ async fn open_leaf_datagram(
                         crate::runtime::outbound::wireguard::prepare_direct_transports(
                             &config,
                             resolvers.probe.clone(),
+                            engine.runtime_metrics(),
                         )
                         .await
                     }

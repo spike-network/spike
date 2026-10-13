@@ -155,6 +155,8 @@ macOS SOCKS5 UDP association 在地址公布前开启逐包接口元数据，统
 
 macOS Snell v5 原生 QPM socket 已计量加密首包、响应前重建后的封装和建立后的原始 QUIC 包，保留重建的新源端口及原有封装切换，不增加 policy datagram underlying 的重复计量。隔离 IPv4/IPv6 fixture 精确核对服务端实际收发与 socket 替换，另核对 DIRECT underlying；connected 计量基础覆盖取消、空包及失败发送。本机假上游只证明数据路径与计量，不是官方 QPM 协议认证或新增 reference interop / Linux / soak 验收，不提升成熟度。
 
+macOS WireGuard peer worker 在物理 UDP 层计量握手、keepalive、加密数据和被 BoringTun 拒绝的收包；TCP/UDP/native probe 工厂明确传入引擎 owner，policy underlying 不另计，AF41 标记/恢复及池作用域不变。本机回归核对合法 BoringTun mock 握手与 keepalive 的实际线量、无效回复、不同引擎和 direct alias underlying、QoS 恢复；用虚拟时钟与 loopback DNS 验证刷新后 IPv4→IPv6 的真实 socket 收发及连续累计，保留代理端点绕过 Host 映射的约定。只新增隔离计量证据，不是新的官方 WireGuard reference/Linux/soak 验收，不提升成熟度。
+
 | Surge 类型 | UDP 成熟度 | 当前行为与限制 |
 |------------|------------|----------------|
 | `direct` | **Stable** | 直接 UDP session，支持域名和 IP 目标；TUN fake-IP 普通 datagram、DNS payload 和 idle 回收有特权 namespace E2E；独立 release qualification 在 600 秒 warm-up 后持续一小时重复 32 路并发、session churn 和域名目标 round-trip，最终 FD `15→14`、OS task `6→6`、RSS 增长 `7584 KiB` | release qualification 是 opt-in Linux gate，不在普通 CI 中运行；生产部署仍应按自身链路做长期验证 |

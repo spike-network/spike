@@ -285,6 +285,16 @@ behavior. A policy-datagram underlying counts at its own physical socket and
 does not acquire another QPM counter layer. This is not a Quinn adapter and
 does not add coverage for other native QUIC protocols.
 
+WireGuard Direct peer transports retain the explicit engine owner supplied by
+TCP, UDP and native-probe session factories. Handshakes, keepalives and encrypted
+data count at the original connected UDP socket; receives count before BoringTun
+validation, including rejected packets. Endpoint DNS refresh rebinds the observer
+and ingress metadata to the new socket without resetting totals. Handshake AF41
+marking and restoration remain unchanged; successful writes count before a
+possible traffic-class restoration error. Policy transports count at their
+existing underlying physical socket, not at an additional WireGuard layer or
+the in-memory tunnel netstack. Endpoint DNS I/O outside a policy remains excluded.
+
 Coverage remains **partial**: other native proxy UDP sockets, Quinn adapters,
 DNS/resource/bootstrap work outside the policy engine,
 external daemon traffic and non-macOS interface accounting are not connected.

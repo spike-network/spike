@@ -469,6 +469,8 @@ UDP-over-TCP 会话现显式设置引擎统计归属；HTTP/2 CONNECT-UDP、VMes
 
 Snell v5 原生 QPM 的 connected UDP socket 现显式保留引擎所有者，实际发送的加密首包、响应前新 socket 的封装及建立后原始包均计量；每次重建在发包前启用逐包入站信息。底层为 policy datagram 时仍只计已有物理层一次。此项不是 Quinn 适配，不改变上述其他 QUIC / UDP、外部 daemon、DNS / 资源及非 Mac 的部分覆盖限制。
 
+WireGuard Direct peer 的 TCP、UDP 和原生测速会话工厂现传入同一引擎计量 owner，握手、keepalive 与加密数据在原始 connected UDP socket 上计量；解密器拒绝收到的包不抹去物理字节。DNS 刷新替换端点时重新绑定计量器/逐包元数据，保留累计值、原来的 AF41 握手标记与恢复、session pool 作用域及准入。policy underlying 只计已有物理层，隧道内内存 netstack 不另计；未进入 policy 的端点 DNS/其他 bootstrap 仍不包含，不改变整体部分生效状态。
+
 ## `[Proxy Group]`
 
 ### Group 类型

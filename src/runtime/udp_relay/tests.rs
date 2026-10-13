@@ -1970,6 +1970,96 @@ async fn socks5_and_shadowsocks_require_udp_relay_opt_in() {
 }
 
 #[tokio::test]
+#[cfg(target_os = "macos")]
+async fn wireguard_native_and_policy_transports_keep_engine_wire_accounting() {
+    struct ScopeCleanup(String);
+    impl Drop for ScopeCleanup {
+        fn drop(&mut self) {
+            crate::runtime::outbound::wireguard::clear_session_scopes(&self.0);
+        }
+    }
+
+    tokio::time::timeout(Duration::from_secs(5), async {
+        let mut retained = Vec::new();
+        for underlying in [None, Some("Relay")] {
+            let server = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+            let endpoint = server.local_addr().unwrap();
+            let private = boringtun::x25519::StaticSecret::from([1; 32]);
+            let peer_private = boringtun::x25519::StaticSecret::from([2; 32]);
+            let peer_public = boringtun::x25519::PublicKey::from(&peer_private);
+            let encode = |bytes: &[u8]| {
+                base64::Engine::encode(&base64::engine::general_purpose::STANDARD, bytes)
+            };
+            let option =
+                underlying.map_or(String::new(), |name| format!(", underlying-proxy={name}"));
+            let engine = engine_from_profile(&format!(
+                "[WireGuard Mock]\nprivate-key = {}\nself-ip = 192.0.2.2\n\
+             peer = (public-key = {}, allowed-ips = 192.0.2.0/24, endpoint = {endpoint})\n\
+             [Proxy]\nRelay = direct\nLeaf = wireguard, section-name=Mock{option}\n",
+                encode(&private.to_bytes()),
+                encode(peer_public.as_bytes()),
+            ));
+            let _cleanup = ScopeCleanup(engine.reusable_transport_scope("Leaf", underlying));
+            let mut datagram = open_policy_datagram(
+                &engine,
+                "Leaf",
+                "192.0.2.9",
+                Vec::new(),
+                Duration::from_secs(2),
+                engine.dial_options(),
+                None,
+            )
+            .await
+            .unwrap();
+            datagram
+                .send("192.0.2.9".into(), 5353, b"query".to_vec())
+                .await
+                .unwrap();
+            let mut buffer = [0; 2048];
+            let (sent, peer) = server.recv_from(&mut buffer).await.unwrap();
+            assert_eq!(&buffer[..4], &[1, 0, 0, 0]);
+            assert_eq!(sent, 148);
+            server.send_to(b"bad", peer).await.unwrap();
+            let metrics = engine.runtime_metrics();
+            let observed = tokio::time::timeout(Duration::from_secs(1), async {
+                loop {
+                    let observed = metrics.interface_traffic_snapshot();
+                    if observed
+                        .interfaces
+                        .iter()
+                        .any(|(_, bytes)| bytes.received_bytes == 3)
+                    {
+                        break observed;
+                    }
+                    tokio::time::sleep(Duration::from_millis(1)).await;
+                }
+            })
+            .await;
+            drop(datagram);
+            let observed = observed.expect("the owning engine did not observe rejected peer bytes");
+            assert_eq!(
+                observed.interfaces,
+                vec![(
+                    "lo0".into(),
+                    spike_transport::PhysicalTrafficSnapshot {
+                        sent_bytes: sent as u64,
+                        received_bytes: 3
+                    },
+                )]
+            );
+            assert_eq!(observed.udp_unattributed, Default::default());
+            assert_eq!(observed.unattributed, Default::default());
+            retained.push((metrics, observed));
+        }
+        for (metrics, expected) in retained {
+            assert_eq!(metrics.interface_traffic_snapshot(), expected);
+        }
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
 async fn native_snell_qpm_counts_wire_bytes_across_socket_replacement() {
     tokio::time::timeout(Duration::from_secs(5), async {
         assert_snell_qpm_wire_traffic(Ipv4Addr::LOCALHOST.into(), false).await;

@@ -3679,6 +3679,7 @@ impl PolicyEngine {
                         crate::runtime::outbound::wireguard::prepare_direct_transports(
                             &config,
                             dial_context.probe_resolver.clone(),
+                            self.runtime_metrics(),
                         )
                         .await
                     }
@@ -5836,6 +5837,7 @@ impl PolicyEngine {
                     crate::runtime::outbound::wireguard::prepare_direct_transports(
                         &config,
                         probe_resolver,
+                        self.runtime_metrics(),
                     )
                     .await
                 }

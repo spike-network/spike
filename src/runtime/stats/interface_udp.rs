@@ -13,6 +13,10 @@ pub(crate) struct MeteredUdpSocket<'a> {
 }
 
 impl<'a> MeteredUdpSocket<'a> {
+    pub(crate) fn physical_socket(&self) -> &UdpSocket {
+        self.socket
+    }
+
     pub(super) fn new(socket: &'a UdpSocket, traffic: &'a InterfaceTraffic) -> Self {
         #[cfg(target_os = "macos")]
         {

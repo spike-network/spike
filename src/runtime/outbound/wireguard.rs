@@ -12,6 +12,7 @@ use crate::runtime::dns::{
     AddressAnswer, DnsResolver, parse_address_response, query_address_families,
 };
 use crate::runtime::outbound::EcnMode;
+use crate::runtime::stats::{MeteredUdpSocket, RuntimeMetrics};
 use crate::runtime::stream::AnyStream;
 use crate::runtime::udp_relay::{PolicyDatagram, UdpSessionPacket};
 use anyhow::{Context, Result, bail};
@@ -720,6 +721,7 @@ pub(crate) enum PeerTransport {
     Direct {
         socket: Arc<UdpSocket>,
         resolver: Option<Arc<DnsResolver>>,
+        metrics: Arc<RuntimeMetrics>,
     },
     Policy(PolicyDatagram),
 }
@@ -780,6 +782,7 @@ fn configured_peer_endpoint(peer: &WireGuardPeerConfig) -> String {
 pub(crate) async fn prepare_direct_transports(
     config: &WireGuardConfig,
     resolver: Option<Arc<DnsResolver>>,
+    metrics: Arc<RuntimeMetrics>,
 ) -> Result<Vec<PeerTransport>> {
     let mut transports = Vec::with_capacity(config.peers.len());
     for peer in &config.peers {
@@ -788,6 +791,7 @@ pub(crate) async fn prepare_direct_transports(
         transports.push(PeerTransport::Direct {
             socket,
             resolver: resolver.clone(),
+            metrics: Arc::clone(&metrics),
         });
     }
     Ok(transports)
@@ -893,6 +897,7 @@ struct PendingProbe {
     response: oneshot::Sender<std::result::Result<u64, String>>,
 }
 
+#[allow(clippy::too_many_arguments)] // Per-peer physical transport and worker ownership.
 async fn run_direct_peer(
     peer: usize,
     config: WireGuardPeerConfig,
@@ -901,7 +906,9 @@ async fn run_direct_peer(
     mut outgoing: mpsc::Receiver<Vec<u8>>,
     incoming: mpsc::Sender<PeerEvent>,
     runtime: Arc<Mutex<WireGuardSessionRuntime>>,
+    metrics: Arc<RuntimeMetrics>,
 ) {
+    let mut metered = metrics.meter_udp_socket(&socket);
     let mut buffer = vec![0; 65_535];
     let refresh_enabled = config.endpoint_host.parse::<IpAddr>().is_err();
     let refresh_interval = endpoint_refresh_interval();
@@ -916,7 +923,7 @@ async fn run_direct_peer(
                 let Some(packet) = packet else {
                     return;
                 };
-                if let Err(error) = send_direct_peer_packet(&socket, &packet).await {
+                if let Err(error) = send_direct_peer_packet(&metered, &packet).await {
                     record_peer_error(&runtime, peer, &error.to_string());
                     let _ = incoming.send(PeerEvent::Error {
                         peer,
@@ -925,7 +932,7 @@ async fn run_direct_peer(
                     return;
                 }
             }
-            received = socket.recv(&mut buffer) => {
+            received = metered.recv(&mut buffer) => {
                 match received {
                     Ok(length) => {
                         if incoming.send(PeerEvent::Packet {
@@ -955,6 +962,7 @@ async fn run_direct_peer(
                                     let updated = refreshed.peer_addr().ok();
                                     tracing::info!(peer, ?current, ?updated, "updated WireGuard endpoint transport");
                                     socket = refreshed;
+                                    metered = metrics.meter_udp_socket(&socket);
                                     let mut status = runtime
                                         .lock()
                                         .unwrap_or_else(|poisoned| poisoned.into_inner());
@@ -1009,26 +1017,30 @@ fn packet_diagnostics(packet: &[u8]) -> (Option<u32>, Option<u32>, Option<u64>) 
     target_os = "netbsd",
     target_os = "openbsd",
 ))]
-async fn send_direct_peer_packet(socket: &UdpSocket, packet: &[u8]) -> io::Result<usize> {
+async fn send_direct_peer_packet(
+    socket: &MeteredUdpSocket<'_>,
+    packet: &[u8],
+) -> io::Result<usize> {
     if !is_handshake_packet(packet) {
         return socket.send(packet).await;
     }
-    let ipv6 = socket.peer_addr()?.is_ipv6();
+    let physical = socket.physical_socket();
+    let ipv6 = physical.peer_addr()?.is_ipv6();
     let previous = if ipv6 {
-        socket.tclass_v6()?
+        physical.tclass_v6()?
     } else {
-        socket.tos_v4()?
+        physical.tos_v4()?
     };
     if ipv6 {
-        socket.set_tclass_v6(HANDSHAKE_TRAFFIC_CLASS)?;
+        physical.set_tclass_v6(HANDSHAKE_TRAFFIC_CLASS)?;
     } else {
-        socket.set_tos_v4(HANDSHAKE_TRAFFIC_CLASS)?;
+        physical.set_tos_v4(HANDSHAKE_TRAFFIC_CLASS)?;
     }
     let sent = socket.send(packet).await;
     let restored = if ipv6 {
-        socket.set_tclass_v6(previous)
+        physical.set_tclass_v6(previous)
     } else {
-        socket.set_tos_v4(previous)
+        physical.set_tos_v4(previous)
     };
     match (sent, restored) {
         (Err(error), _) => Err(error),
@@ -1049,7 +1061,10 @@ async fn send_direct_peer_packet(socket: &UdpSocket, packet: &[u8]) -> io::Resul
     target_os = "netbsd",
     target_os = "openbsd",
 )))]
-async fn send_direct_peer_packet(socket: &UdpSocket, packet: &[u8]) -> io::Result<usize> {
+async fn send_direct_peer_packet(
+    socket: &MeteredUdpSocket<'_>,
+    packet: &[u8],
+) -> io::Result<usize> {
     socket.send(packet).await
 }
 
@@ -1702,19 +1717,22 @@ impl WireGuardSession {
             let endpoint_host = config.peers[index].endpoint_host.clone();
             let endpoint_port = config.peers[index].endpoint_port;
             peer_tasks.push(match transport {
-                PeerTransport::Direct { socket, resolver } => {
-                    crate::runtime::dns::spawn_connector_task(
-                        crate::runtime::dns::inherit_connector_dns(run_direct_peer(
-                            index,
-                            config.peers[index].clone(),
-                            socket,
-                            resolver,
-                            receiver,
-                            events,
-                            Arc::clone(&runtime),
-                        )),
-                    )
-                }
+                PeerTransport::Direct {
+                    socket,
+                    resolver,
+                    metrics,
+                } => crate::runtime::dns::spawn_connector_task(
+                    crate::runtime::dns::inherit_connector_dns(run_direct_peer(
+                        index,
+                        config.peers[index].clone(),
+                        socket,
+                        resolver,
+                        receiver,
+                        events,
+                        Arc::clone(&runtime),
+                        metrics,
+                    )),
+                ),
                 PeerTransport::Policy(datagram) => crate::runtime::dns::spawn_connector_task(
                     crate::runtime::dns::inherit_connector_dns(run_policy_peer(
                         index,
@@ -2832,6 +2850,138 @@ mod tests {
     }
 
     #[tokio::test]
+    #[cfg(target_os = "macos")]
+    async fn direct_peer_endpoint_refresh_rebinds_its_metered_socket_across_families() {
+        let old_server = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+        let old_endpoint = old_server.local_addr().unwrap();
+        let new_server = UdpSocket::bind((Ipv6Addr::LOCALHOST, old_endpoint.port()))
+            .await
+            .unwrap();
+        let new_endpoint = new_server.local_addr().unwrap();
+        let config = parse_peer(&format!(
+            "public-key = {}, allowed-ips = 192.0.2.0/24, endpoint = peer.example.test:{}",
+            key(2),
+            old_endpoint.port(),
+        ))
+        .unwrap();
+        let socket = connect_direct_endpoint(&config, &[old_endpoint])
+            .await
+            .unwrap();
+        let responder = DnsResolver::new(crate::runtime::dns::DnsConfig {
+            static_hosts: HashMap::from([(
+                "peer.example.test".into(),
+                vec![Ipv6Addr::LOCALHOST.into()],
+            )]),
+            ipv6: true,
+            read_etc_hosts: false,
+            encrypted_configured: true,
+            ..Default::default()
+        });
+        let dns = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+        let dns_endpoint = dns.local_addr().unwrap();
+        let dns_worker = tokio::spawn(async move {
+            let mut request = [0; 2048];
+            loop {
+                let (length, source) = dns.recv_from(&mut request).await.unwrap();
+                let response = crate::runtime::dns::answer_query(&responder, &request[..length])
+                    .await
+                    .unwrap()
+                    .unwrap();
+                dns.send_to(&response, source).await.unwrap();
+            }
+        });
+        let resolver = DnsResolver::new(crate::runtime::dns::DnsConfig {
+            servers: vec![dns_endpoint],
+            ipv6: true,
+            read_etc_hosts: false,
+            ..Default::default()
+        });
+        let runtime = Arc::new(Mutex::new(WireGuardSessionRuntime {
+            peers: vec![WireGuardPeerRuntime {
+                transport: "direct".into(),
+                transport_endpoint: Some(old_endpoint.to_string()),
+                handshake_started: None,
+                last_handshake: None,
+                error: None,
+            }],
+            error: None,
+        }));
+        let metrics = RuntimeMetrics::new();
+        let (send, outgoing) = mpsc::channel(4);
+        let (incoming, mut received) = mpsc::channel(4);
+        let worker = tokio::spawn(run_direct_peer(
+            0,
+            config,
+            socket,
+            Some(resolver),
+            outgoing,
+            incoming,
+            Arc::clone(&runtime),
+            Arc::clone(&metrics),
+        ));
+        let first = b"\x04first";
+        send.send(first.to_vec()).await.unwrap();
+        let mut buffer = [0; 32];
+        let (bytes, peer) = old_server.recv_from(&mut buffer).await.unwrap();
+        assert_eq!(&buffer[..bytes], first);
+        old_server.send_to(b"one", peer).await.unwrap();
+        let Some(PeerEvent::Packet { peer: 0, packet }) = received.recv().await else {
+            panic!("missing first peer packet");
+        };
+        assert_eq!(packet, b"one");
+        tokio::time::pause();
+        tokio::time::advance(endpoint_refresh_interval()).await;
+        tokio::time::resume();
+        let expected_endpoint = new_endpoint.to_string();
+        tokio::time::timeout(Duration::from_secs(1), async {
+            loop {
+                if runtime.lock().unwrap().peers[0]
+                    .transport_endpoint
+                    .as_deref()
+                    == Some(expected_endpoint.as_str())
+                {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+        })
+        .await
+        .unwrap();
+        let second = b"\x04second";
+        send.send(second.to_vec()).await.unwrap();
+        let (bytes, peer) =
+            tokio::time::timeout(Duration::from_secs(1), new_server.recv_from(&mut buffer))
+                .await
+                .unwrap()
+                .unwrap();
+        assert_eq!(&buffer[..bytes], second);
+        new_server.send_to(b"two", peer).await.unwrap();
+        let Some(PeerEvent::Packet { peer: 0, packet }) = received.recv().await else {
+            panic!("missing refreshed peer packet");
+        };
+        assert_eq!(packet, b"two");
+        drop(send);
+        tokio::time::timeout(Duration::from_secs(1), worker)
+            .await
+            .unwrap()
+            .unwrap();
+        dns_worker.abort();
+        assert!(dns_worker.await.unwrap_err().is_cancelled());
+        let observed = metrics.interface_traffic_snapshot();
+        assert_eq!(
+            observed.interfaces,
+            vec![(
+                "lo0".into(),
+                spike_transport::PhysicalTrafficSnapshot {
+                    sent_bytes: (first.len() + second.len()) as u64,
+                    received_bytes: 6
+                },
+            )]
+        );
+        assert_eq!(observed.udp_unattributed, Default::default());
+    }
+
+    #[tokio::test]
     async fn native_probe_completes_on_first_valid_peer_handshake() {
         let server_socket = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
         let endpoint = server_socket.local_addr().unwrap();
@@ -2873,11 +3023,25 @@ mod tests {
             let TunnResult::WriteToNetwork(response) = response else {
                 panic!("expected a handshake response");
             };
+            let response_length = response.len();
             server_socket.send_to(response, client).await.unwrap();
-            tokio::time::sleep(Duration::from_millis(100)).await;
+            let (keepalive_length, source) = tokio::time::timeout(
+                Duration::from_secs(2),
+                server_socket.recv_from(&mut received),
+            )
+            .await
+            .unwrap()
+            .unwrap();
+            assert_eq!(source, client);
+            assert_eq!(&received[..4], &[4, 0, 0, 0]);
+            assert_eq!(keepalive_length, 32);
+            (length + keepalive_length, response_length)
         });
 
-        let transports = prepare_direct_transports(&config, None).await.unwrap();
+        let metrics = RuntimeMetrics::new();
+        let transports = prepare_direct_transports(&config, None, Arc::clone(&metrics))
+            .await
+            .unwrap();
         let session = WireGuardSession::start(config, transports, EcnMode::Off)
             .await
             .unwrap();
@@ -2902,7 +3066,24 @@ mod tests {
             Some(endpoint.to_string())
         );
         clear_session_scopes(scope);
-        server.await.unwrap();
+        let (sent, received) = server.await.unwrap();
+        #[cfg(target_os = "macos")]
+        {
+            let observed = metrics.interface_traffic_snapshot();
+            assert_eq!(
+                observed.interfaces,
+                vec![(
+                    "lo0".into(),
+                    spike_transport::PhysicalTrafficSnapshot {
+                        sent_bytes: sent as u64,
+                        received_bytes: received as u64,
+                    },
+                )]
+            );
+            assert_eq!(observed.udp_unattributed, Default::default());
+        }
+        #[cfg(not(target_os = "macos"))]
+        let _ = (sent, received);
     }
 
     #[test]
@@ -3167,17 +3348,30 @@ mod tests {
         let sender = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
         sender.connect(endpoint).await.unwrap();
         sender.set_tos_v4(0x20).unwrap();
-        send_direct_peer_packet(&sender, &[1, 0, 0, 0])
+        let metrics = RuntimeMetrics::new();
+        let metered = metrics.meter_udp_socket(&sender);
+        send_direct_peer_packet(&metered, &[1, 0, 0, 0])
             .await
             .unwrap();
         assert_eq!(sender.tos_v4().unwrap(), 0x20);
-        send_direct_peer_packet(&sender, &[4, 0, 0, 0])
+        send_direct_peer_packet(&metered, &[4, 0, 0, 0])
             .await
             .unwrap();
 
         assert_eq!(
             received.await.unwrap(),
             [HANDSHAKE_TRAFFIC_CLASS as u8, 0x20]
+        );
+        #[cfg(target_os = "macos")]
+        assert_eq!(
+            metrics.interface_traffic_snapshot().interfaces,
+            vec![(
+                "lo0".into(),
+                spike_transport::PhysicalTrafficSnapshot {
+                    sent_bytes: 8,
+                    received_bytes: 0
+                },
+            )]
         );
     }
 
