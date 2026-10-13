@@ -340,6 +340,7 @@ fn concurrent_panel_refreshes_do_not_duplicate_scripts_or_publish_into_a_new_rev
                     Err(error) => panic!("panel fixture accept: {error}"),
                 }
             };
+            stream.set_nonblocking(false).unwrap();
             stream
                 .set_read_timeout(Some(Duration::from_secs(5)))
                 .unwrap();
