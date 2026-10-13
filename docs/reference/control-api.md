@@ -148,7 +148,9 @@ Older servers may omit `ip_rewrite`; typed clients default it to zero.
 
 **Partial compatibility:** interface counters currently cover macOS
 policy-directed outbound TCP opened by the shared connector and accepted proxy
-TCP sockets (HTTP/SOCKS, MTProto and TCP port forwarding). UDP/QUIC,
+TCP sockets (HTTP/SOCKS, MTProto and TCP port forwarding), plus DIRECT,
+native Shadowsocks/SOCKS5 UDP, SOCKS5 UDP ingress/replies, native Snell v5
+QPM and WireGuard peer UDP. Native Quinn UDP,
 unscoped DNS/bootstrap/resource connections, external daemon traffic
 and other platforms are not yet covered. These are not whole-engine network
 totals; the metric HELP text also marks partial transport coverage.

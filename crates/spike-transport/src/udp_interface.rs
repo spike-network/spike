@@ -2,7 +2,7 @@
 
 use crate::SocketInterface;
 use std::io;
-use std::net::SocketAddr;
+use std::net::{IpAddr, SocketAddr};
 use tokio::net::UdpSocket;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -11,12 +11,18 @@ pub struct ReceivedUdpPacket {
     pub bytes: usize,
     pub source: SocketAddr,
     pub interface: Option<SocketInterface>,
+    /// The kernel-reported destination, when packet-info collection is enabled.
+    pub destination: Option<IpAddr>,
+    /// Full DSCP/ECN byte; observing it does not change socket traffic policy.
+    pub traffic_class: Option<u8>,
     pub payload_truncated: bool,
     pub metadata_truncated: bool,
 }
 
 /// Borrows a physical socket without retaining or duplicating its descriptor.
 /// Construction enables ingress metadata and leaves it enabled after drop.
+/// Destination and traffic-class observations use options enabled by the caller;
+/// construction does not add new destination/ECN socket requirements.
 /// Missing metadata or a retired interface produces `None`, not a route guess.
 /// This receiver does not select routes or maintain traffic counters.
 #[derive(Debug)]
@@ -142,61 +148,142 @@ mod macos {
             .as_socket()
             .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "UDP source is not IP"))?;
         let metadata_truncated = message.msg_flags & libc::MSG_CTRUNC != 0;
-        let interface = if metadata_truncated {
-            None
+        let metadata = if metadata_truncated {
+            PacketMetadata::default()
         } else {
             // SAFETY: the kernel populated complete ancillary messages in the
             // aligned control buffer, which remains live throughout traversal.
-            unsafe { interface_index(&message) }.and_then(|index| {
-                crate::socket_interface::interface_from_index(index)
-                    .ok()
-                    .flatten()
-            })
+            unsafe { packet_metadata(&message) }
         };
+        let interface = metadata.interface_index.and_then(|index| {
+            crate::socket_interface::interface_from_index(index)
+                .ok()
+                .flatten()
+        });
         Ok(ReceivedUdpPacket {
             bytes: bytes as usize,
             source,
             interface,
+            destination: metadata.destination,
+            traffic_class: metadata.traffic_class,
             payload_truncated: message.msg_flags & libc::MSG_TRUNC != 0,
             metadata_truncated,
         })
     }
 
-    unsafe fn interface_index(message: &libc::msghdr) -> Option<u32> {
+    #[derive(Default)]
+    struct PacketMetadata {
+        interface_index: Option<u32>,
+        destination: Option<IpAddr>,
+        traffic_class: Option<u8>,
+    }
+
+    unsafe fn packet_metadata(message: &libc::msghdr) -> PacketMetadata {
+        use std::net::{Ipv4Addr, Ipv6Addr};
+        let mut metadata = PacketMetadata::default();
         // SAFETY: caller supplies a live, kernel-populated control buffer.
         let mut control = unsafe { libc::CMSG_FIRSTHDR(message) };
         while !control.is_null() {
             // SAFETY: CMSG traversal returns a header within that buffer.
             let header = unsafe { &*control };
-            let offset = match (header.cmsg_level, header.cmsg_type) {
+            let interface_offset = match (header.cmsg_level, header.cmsg_type) {
                 (libc::IPPROTO_IP, libc::IP_RECVIF) => {
-                    (offset_of!(libc::sockaddr_dl, sdl_index), size_of::<u16>())
+                    Some((offset_of!(libc::sockaddr_dl, sdl_index), size_of::<u16>()))
                 }
-                (libc::IPPROTO_IPV6, libc::IPV6_PKTINFO) => (
+                (libc::IPPROTO_IPV6, libc::IPV6_PKTINFO) => Some((
                     offset_of!(libc::in6_pktinfo, ipi6_ifindex),
                     size_of::<u32>(),
-                ),
-                _ => {
-                    // SAFETY: same live control buffer and current header.
-                    control = unsafe { libc::CMSG_NXTHDR(message, control) };
-                    continue;
-                }
+                )),
+                _ => None,
             };
             // SAFETY: CMSG_LEN only computes the native header/payload size.
-            if header.cmsg_len >= unsafe { libc::CMSG_LEN((offset.0 + offset.1) as u32) } {
+            if let Some(offset) = interface_offset
+                && header.cmsg_len >= unsafe { libc::CMSG_LEN((offset.0 + offset.1) as u32) }
+            {
                 // SAFETY: the checked payload includes the entire index field;
                 // CMSG_DATA's payload alignment need not match a Rust struct.
                 let data = unsafe { libc::CMSG_DATA(control).add(offset.0) };
-                return Some(if offset.1 == size_of::<u16>() {
+                metadata.interface_index = Some(if offset.1 == size_of::<u16>() {
                     u32::from(unsafe { data.cast::<u16>().read_unaligned() })
                 } else {
                     unsafe { data.cast::<u32>().read_unaligned() }
                 });
             }
+            // SAFETY: the kernel owns these headers; each read checks the
+            // complete native payload size and does not require its alignment.
+            unsafe {
+                let data = libc::CMSG_DATA(control);
+                match (header.cmsg_level, header.cmsg_type) {
+                    (libc::IPPROTO_IP, libc::IP_RECVDSTADDR)
+                        if header.cmsg_len >= libc::CMSG_LEN(size_of::<libc::in_addr>() as u32) =>
+                    {
+                        let address = data.cast::<libc::in_addr>().read_unaligned();
+                        metadata.destination =
+                            Some(Ipv4Addr::from(address.s_addr.to_ne_bytes()).into());
+                    }
+                    (libc::IPPROTO_IPV6, libc::IPV6_PKTINFO)
+                        if header.cmsg_len
+                            >= libc::CMSG_LEN(size_of::<libc::in6_pktinfo>() as u32) =>
+                    {
+                        let packet = data.cast::<libc::in6_pktinfo>().read_unaligned();
+                        metadata.destination =
+                            Some(Ipv6Addr::from(packet.ipi6_addr.s6_addr).into());
+                    }
+                    (libc::IPPROTO_IP, libc::IP_TOS | libc::IP_RECVTOS)
+                        if header.cmsg_len >= libc::CMSG_LEN(size_of::<u8>() as u32) =>
+                    {
+                        metadata.traffic_class = Some(data.read());
+                    }
+                    (libc::IPPROTO_IPV6, libc::IPV6_TCLASS) => {
+                        // Apple may return a one-byte payload rather than c_int.
+                        if header.cmsg_len == libc::CMSG_LEN(size_of::<u8>() as u32) {
+                            metadata.traffic_class = Some(data.read());
+                        } else if header.cmsg_len >= libc::CMSG_LEN(size_of::<libc::c_int>() as u32)
+                        {
+                            metadata.traffic_class =
+                                Some(data.cast::<libc::c_int>().read_unaligned() as u8);
+                        }
+                    }
+                    _ => {}
+                }
+            }
             // SAFETY: same live control buffer and current header.
             control = unsafe { libc::CMSG_NXTHDR(message, control) };
         }
-        None
+        metadata
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        #[test]
+        fn ipv6_traffic_class_accepts_byte_and_native_int_payloads() {
+            let native_int = (0xab as libc::c_int).to_ne_bytes();
+            for payload in [&[0xab][..], &native_int[..]] {
+                let mut buffer = [0_usize; 8];
+                // SAFETY: the aligned buffer holds the entire native header
+                // and either ABI payload; both remain live during decoding.
+                let metadata = unsafe {
+                    let mut message: libc::msghdr = std::mem::zeroed();
+                    message.msg_control = buffer.as_mut_ptr().cast();
+                    message.msg_controllen = libc::CMSG_SPACE(payload.len() as u32);
+                    let header = libc::CMSG_FIRSTHDR(&message);
+                    (*header).cmsg_level = libc::IPPROTO_IPV6;
+                    (*header).cmsg_type = libc::IPV6_TCLASS;
+                    (*header).cmsg_len = libc::CMSG_LEN(payload.len() as u32);
+                    std::ptr::copy_nonoverlapping(
+                        payload.as_ptr(),
+                        libc::CMSG_DATA(header),
+                        payload.len(),
+                    );
+                    packet_metadata(&message)
+                };
+                assert_eq!(metadata.traffic_class, Some(0xab));
+                assert_eq!(metadata.destination, None);
+                assert_eq!(metadata.interface_index, None);
+            }
+        }
     }
 }
 
@@ -206,6 +293,70 @@ mod tests {
     use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
     use std::os::fd::AsFd;
     use std::time::Duration;
+
+    fn enable_option(socket: &UdpSocket, level: libc::c_int, option: libc::c_int) {
+        use std::os::fd::AsRawFd;
+        let enabled: libc::c_int = 1;
+        // SAFETY: this live socket accepts one C int for these metadata options.
+        let result = unsafe {
+            libc::setsockopt(
+                socket.as_raw_fd(),
+                level,
+                option,
+                (&enabled as *const libc::c_int).cast(),
+                std::mem::size_of_val(&enabled) as libc::socklen_t,
+            )
+        };
+        assert_eq!(result, 0, "{}", io::Error::last_os_error());
+    }
+
+    async fn destination_and_traffic_class(address: IpAddr) {
+        tokio::time::timeout(Duration::from_secs(3), async {
+            let wildcard = if address.is_ipv4() {
+                Ipv4Addr::UNSPECIFIED.into()
+            } else {
+                Ipv6Addr::UNSPECIFIED.into()
+            };
+            let socket = UdpSocket::bind(SocketAddr::new(wildcard, 0)).await.unwrap();
+            let receiver = UdpInterfaceReceiver::new(&socket).unwrap();
+            if address.is_ipv4() {
+                enable_option(&socket, libc::IPPROTO_IP, libc::IP_RECVTOS);
+                enable_option(&socket, libc::IPPROTO_IP, libc::IP_RECVDSTADDR);
+            } else {
+                enable_option(&socket, libc::IPPROTO_IPV6, libc::IPV6_RECVTCLASS);
+            }
+            let destination = SocketAddr::new(address, socket.local_addr().unwrap().port());
+            let peer = UdpSocket::bind(SocketAddr::new(address, 0)).await.unwrap();
+            for traffic_class in [0x02_u8, 0x01, 0x03, 0x28] {
+                if address.is_ipv4() {
+                    peer.set_tos_v4(u32::from(traffic_class)).unwrap();
+                } else {
+                    peer.set_tclass_v6(u32::from(traffic_class)).unwrap();
+                }
+                peer.send_to(b"marked", destination).await.unwrap();
+                let mut buffer = [0; 32];
+                let packet = receiver.recv_from(&mut buffer).await.unwrap();
+                assert_eq!(&buffer[..packet.bytes], b"marked");
+                assert_eq!(packet.source, peer.local_addr().unwrap());
+                assert_eq!(packet.destination, Some(address));
+                assert_eq!(packet.traffic_class, Some(traffic_class));
+                assert_loopback(&packet);
+                assert!(!packet.payload_truncated);
+            }
+        })
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn ipv4_keeps_destination_and_each_packets_dscp_and_ecn() {
+        destination_and_traffic_class(Ipv4Addr::LOCALHOST.into()).await;
+    }
+
+    #[tokio::test]
+    async fn ipv6_keeps_destination_and_each_packets_dscp_and_ecn() {
+        destination_and_traffic_class(Ipv6Addr::LOCALHOST.into()).await;
+    }
 
     fn assert_loopback(packet: &ReceivedUdpPacket) {
         assert_eq!(packet.interface.as_ref().unwrap().name, "lo0");
@@ -319,6 +470,8 @@ mod tests {
         assert_eq!(packet.source, peer.local_addr().unwrap());
         assert_eq!(packet.interface, None);
         assert!(!packet.metadata_truncated);
+        assert_eq!(packet.destination, None);
+        assert_eq!(packet.traffic_class, None);
     }
 
     #[tokio::test]
@@ -348,6 +501,8 @@ mod tests {
         assert_eq!(packet.interface, None);
         assert!(packet.metadata_truncated);
         assert!(!packet.payload_truncated);
+        assert_eq!(packet.destination, None);
+        assert_eq!(packet.traffic_class, None);
     }
 
     #[tokio::test]

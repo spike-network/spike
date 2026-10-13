@@ -149,6 +149,8 @@ Shadowsocks 的证据按层级拆分如下：
 
 UDP-over-TCP dispatcher 显式传递引擎计量归属，HTTP/2、VMess、AnyTLS、Snell 子任务沿用 connector 的统计及私有测试所有权。新增本机回归精确核对失败 TLS 握手的物理字节，并验证保留 UDP handle 时私有 scope 退役仍关闭握手 socket；不改变 wire、路由、队列或复用作用域，也不增加固定参考互操作、Linux 执行或 soak 证据，不提升协议成熟度。原生 Quinn 的物理 UDP 计量仍未接入。
 
+macOS 共享 UDP 接收观察器可同时返回逐包接口、目的地址和完整 DSCP/ECN 字节；目的地址及 traffic class 沿用调用者开启的 socket 选项，不新增必需选项、不复制 descriptor 或猜测缺失元数据。IPv4/IPv6 真实收包及 IPv6 一字节 / 原生整数 ancillary ABI 回归通过，截断控制信息仍不提供归属。此项只是 Quinn 接入的元数据基础，尚未改变原生 Quinn socket 或计数范围，不新增 reference interop / Linux / soak 证据，不提升成熟度。
+
 UDP 可由 SOCKS5 `UDP ASSOCIATE`、Linux TUN 或 TPROXY IPv4/IPv6 flow 进入。表中的成熟度只描述 UDP relay，不继承同协议 TCP 的等级。
 
 macOS SOCKS5 UDP association 在地址公布前开启逐包接口元数据，统计协议 / 来源校验前的物理收包及非阻塞回包成功字节。真实 CLI fixture 核对 accepted 与 DIRECT 两个 socket 的精确线量、畸形 / 分片 / 错误来源拒绝、无新增请求记录、重载保留和进程重启归零；发送基础另覆盖 IPv4/IPv6、空包和失败发送。只增加本机计量证据，不新增固定 reference interop、Linux 或耐久执行，也不提高 SOCKS5 成熟度。
