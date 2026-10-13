@@ -1,6 +1,7 @@
 use super::*;
 
 pub(super) struct PreparedOutboundSession {
+    pub(super) metrics: Arc<crate::runtime::stats::RuntimeMetrics>,
     pub(super) outbound: Outbound,
     pub(super) shadow_tls: Option<ShadowTlsConfig>,
     pub(super) underlying: PreparedUnderlying,
@@ -21,6 +22,7 @@ pub(super) async fn run_outbound_session(
     rx: mpsc::Receiver<UdpSessionPacket>,
 ) -> Result<()> {
     let PreparedOutboundSession {
+        metrics,
         outbound,
         shadow_tls,
         underlying,
@@ -35,7 +37,7 @@ pub(super) async fn run_outbound_session(
     match outbound {
         Outbound::Direct => match underlying {
             PreparedUnderlying::None => {
-                session_direct(reply_sink, rx, idle_timeout, opts, resolver).await
+                session_direct(reply_sink, rx, idle_timeout, opts, resolver, metrics).await
             }
             PreparedUnderlying::Datagram(_)
             | PreparedUnderlying::DatagramDial(_)
@@ -1376,13 +1378,18 @@ pub(super) async fn session_direct(
     idle_timeout: Duration,
     opts: DialOptions,
     resolver: Option<Arc<DnsResolver>>,
+    metrics: Arc<crate::runtime::stats::RuntimeMetrics>,
 ) -> Result<()> {
-    let ipv4 = crate::runtime::outbound::bind_udp_socket(false, opts)?;
-    let ipv6 = if opts.ipv6_enabled() {
+    let ipv4_socket = crate::runtime::outbound::bind_udp_socket(false, opts)?;
+    let ipv6_socket = if opts.ipv6_enabled() {
         Some(crate::runtime::outbound::bind_udp_socket(true, opts)?)
     } else {
         None
     };
+    let ipv4 = metrics.meter_udp_socket(&ipv4_socket);
+    let ipv6 = ipv6_socket
+        .as_ref()
+        .map(|socket| metrics.meter_udp_socket(socket));
     let mut receive_buf = vec![0u8; UDP_MAX_DATAGRAM_SIZE];
     let mut destinations = DirectAddressCache::default();
     let mut idle = IdleTimer::new(idle_timeout);
@@ -1426,8 +1433,8 @@ pub(super) async fn session_direct(
 }
 
 async fn recv_direct_udp(
-    ipv4: &UdpSocket,
-    ipv6: Option<&UdpSocket>,
+    ipv4: &crate::runtime::stats::MeteredUdpSocket<'_>,
+    ipv6: Option<&crate::runtime::stats::MeteredUdpSocket<'_>>,
     buffer: &mut [u8],
 ) -> Result<(usize, SocketAddr)> {
     loop {

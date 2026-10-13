@@ -1443,6 +1443,7 @@ async fn open_leaf_datagram(
     let (reply_tx, reply_rx) = mpsc::channel::<UdpSessionPacket>(256);
     let (done_tx, done) = oneshot::channel();
     let session = PreparedOutboundSession {
+        metrics: engine.runtime_metrics(),
         outbound: leaf.outbound,
         shadow_tls: leaf.shadow_tls,
         underlying: prepared,

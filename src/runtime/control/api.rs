@@ -1517,9 +1517,9 @@ pub(super) fn compatible_prometheus_metrics(
     }
     if cfg!(target_os = "macos") || !interface_traffic.interfaces.is_empty() {
         output.push_str(
-            "# HELP surge_interface_in_bytes_total Observed physical TCP bytes received per last outbound interface (partial transport coverage).\n\
+            "# HELP surge_interface_in_bytes_total Observed physical TCP/UDP bytes received per verified interface (partial transport coverage).\n\
              # TYPE surge_interface_in_bytes_total counter\n\
-             # HELP surge_interface_out_bytes_total Observed physical TCP bytes sent per last outbound interface (partial transport coverage).\n\
+             # HELP surge_interface_out_bytes_total Observed physical TCP/UDP bytes sent per last outbound interface (partial transport coverage).\n\
              # TYPE surge_interface_out_bytes_total counter\n",
         );
         for (interface, traffic) in &interface_traffic.interfaces {
@@ -1545,6 +1545,17 @@ pub(super) fn compatible_prometheus_metrics(
              spike_tcp_interface_unattributed_out_bytes_total {}",
             interface_traffic.unattributed.received_bytes,
             interface_traffic.unattributed.sent_bytes,
+        );
+        let _ = writeln!(
+            output,
+            "# HELP spike_udp_interface_unattributed_in_bytes_total Observed physical UDP receive bytes without a verified interface or admitted label.\n\
+             # TYPE spike_udp_interface_unattributed_in_bytes_total counter\n\
+             spike_udp_interface_unattributed_in_bytes_total {}\n\
+             # HELP spike_udp_interface_unattributed_out_bytes_total Observed physical UDP send bytes without a verified interface or admitted label.\n\
+             # TYPE spike_udp_interface_unattributed_out_bytes_total counter\n\
+             spike_udp_interface_unattributed_out_bytes_total {}",
+            interface_traffic.udp_unattributed.received_bytes,
+            interface_traffic.udp_unattributed.sent_bytes,
         );
     }
     output

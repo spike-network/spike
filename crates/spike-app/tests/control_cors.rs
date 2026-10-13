@@ -695,6 +695,102 @@ fn interface_metrics_include_rejected_socks_and_mtproto_handshakes_without_reque
 }
 
 #[test]
+#[cfg(target_os = "macos")]
+fn direct_udp_interface_metrics_count_physical_payloads_survive_reload_and_reset_on_restart() {
+    use std::net::UdpSocket;
+
+    let mut runtime = RunningSpike::start();
+    let client = runtime.client();
+    let get = |runtime: &RunningSpike| {
+        client
+            .get(format!("{}/v1/metrics", runtime.base_url))
+            .bearer_auth(CONTROL_PASSWORD)
+            .send()
+            .unwrap()
+            .error_for_status()
+            .unwrap()
+            .text()
+            .unwrap()
+    };
+    let mut control = TcpStream::connect(runtime.mixed_address).unwrap();
+    control
+        .set_read_timeout(Some(Duration::from_secs(5)))
+        .unwrap();
+    control.write_all(&[5, 1, 0]).unwrap();
+    let mut greeting = [0; 2];
+    control.read_exact(&mut greeting).unwrap();
+    assert_eq!(greeting, [5, 0]);
+    control.write_all(&[5, 3, 0, 1, 0, 0, 0, 0, 0, 0]).unwrap();
+    let mut associated = [0; 10];
+    control.read_exact(&mut associated).unwrap();
+    assert_eq!(&associated[..4], &[5, 0, 0, 1]);
+    let relay = SocketAddr::from((
+        Ipv4Addr::LOCALHOST,
+        u16::from_be_bytes([associated[8], associated[9]]),
+    ));
+    let peer = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+    peer.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+    let sender = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+    sender
+        .set_read_timeout(Some(Duration::from_secs(5)))
+        .unwrap();
+    let destination = peer.local_addr().unwrap();
+    let mut header = vec![0, 0, 0, 1, 127, 0, 0, 1];
+    header.extend_from_slice(&destination.port().to_be_bytes());
+    let mut sent = 0;
+    let mut received = 0;
+    let mut buffer = [0; 4096];
+    for payload in [b"one".as_slice(), b"second"] {
+        let mut request = header.clone();
+        request.extend_from_slice(payload);
+        sender.send_to(&request, relay).unwrap();
+        let (bytes, source) = peer.recv_from(&mut buffer).unwrap();
+        assert_eq!(&buffer[..bytes], payload);
+        peer.send_to(b"reply", source).unwrap();
+        let (bytes, _) = sender.recv_from(&mut buffer).unwrap();
+        assert_eq!(&buffer[..10], &header);
+        assert_eq!(&buffer[10..bytes], b"reply");
+        sent += payload.len();
+        received += 5;
+        let text = get(&runtime);
+        // The TCP control handshake and physical DIRECT UDP payloads count.
+        // SOCKS UDP ingress/egress framing is not instrumented in this stage.
+        for (direction, bytes) in [("in", 13 + received), ("out", 12 + sent)] {
+            assert!(
+                text.contains(&format!(
+                    "surge_interface_{direction}_bytes_total{{interface=\"lo0\"}} {bytes}\n"
+                )),
+                "{text}"
+            );
+        }
+        assert!(text.contains("spike_udp_interface_unattributed_in_bytes_total 0\n"));
+        assert!(text.contains("spike_udp_interface_unattributed_out_bytes_total 0\n"));
+        client
+            .post(format!("{}/spike/reload", runtime.base_url))
+            .bearer_auth(CONTROL_PASSWORD)
+            .send()
+            .unwrap()
+            .error_for_status()
+            .unwrap();
+        assert!(get(&runtime).contains(&format!(
+            "surge_interface_out_bytes_total{{interface=\"lo0\"}} {}\n",
+            12 + sent
+        )));
+    }
+    drop(control);
+    runtime.restart();
+    let text = get(&runtime);
+    assert!(
+        !text
+            .lines()
+            .any(|line| line.starts_with("surge_interface_in_bytes_total{")
+                || line.starts_with("surge_interface_out_bytes_total{")),
+        "{text}"
+    );
+    assert!(text.contains("spike_udp_interface_unattributed_in_bytes_total 0\n"));
+}
+
+#[test]
 fn ip_rewrite_does_not_intercept_explicit_proxy_and_metrics_decode_without_new_field() {
     let runtime = RunningSpike::start();
     let profile = runtime.root.join("profile.conf");

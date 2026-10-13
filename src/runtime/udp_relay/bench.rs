@@ -62,6 +62,7 @@ impl DirectSessionFixture {
                 Duration::from_secs(600),
                 DialOptions::default(),
                 Some(DnsResolver::new(config)),
+                crate::runtime::stats::RuntimeMetrics::new(),
             ));
             (packets, replies, port)
         });

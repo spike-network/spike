@@ -1701,6 +1701,108 @@ Outer = ss, 127.0.0.1, 1, encrypt-method=aes-128-gcm, password=test-password, ud
         ("origin.test", 53, b"ping".as_slice())
     );
     server_task.await.unwrap();
+    #[cfg(target_os = "macos")]
+    {
+        let observed = engine.runtime_metrics().interface_traffic_snapshot();
+        assert_eq!(observed.interfaces.len(), 1);
+        assert_eq!(observed.interfaces[0].0, "lo0");
+        assert_eq!(
+            observed.interfaces[0].1.sent_bytes,
+            observed.interfaces[0].1.received_bytes
+        );
+        assert!(
+            observed.interfaces[0].1.sent_bytes > 4,
+            "count encrypted physical bytes below the outer datagram framing"
+        );
+        assert_eq!(
+            observed.udp_unattributed,
+            spike_transport::PhysicalTrafficSnapshot::default()
+        );
+    }
+}
+
+#[tokio::test]
+#[cfg(target_os = "macos")]
+async fn direct_datagrams_keep_their_engine_owner_across_workers_and_socket_closure() {
+    tokio::time::timeout(Duration::from_secs(5), async {
+        let profile = parse_str("[Rule]\nFINAL,DIRECT\n", &ParseOptions::default()).unwrap();
+        let engine = PolicyEngine::with_dial_opts(
+            PolicyTable::from_profile(&profile).unwrap(),
+            DialOptions {
+                ipv6: true,
+                ..Default::default()
+            },
+        );
+        let other = engine_from_profile("[Rule]\nFINAL,DIRECT\n");
+        let metrics = engine.runtime_metrics();
+        let mut datagram = open_policy_datagram(
+            &engine,
+            "DIRECT",
+            "127.0.0.1",
+            Vec::new(),
+            Duration::from_secs(2),
+            engine.dial_options(),
+            None,
+        )
+        .await
+        .unwrap();
+        let payload = vec![0x42; 4096];
+        for address in ["127.0.0.1:0", "[::1]:0"] {
+            let peer = UdpSocket::bind(address).await.unwrap();
+            let target = peer.local_addr().unwrap();
+            datagram
+                .send(target.ip().to_string(), target.port(), payload.clone())
+                .await
+                .unwrap();
+            let mut buffer = vec![0; 65535];
+            let (bytes, source) =
+                tokio::time::timeout(Duration::from_secs(1), peer.recv_from(&mut buffer))
+                    .await
+                    .expect("DIRECT did not send to the selected address family")
+                    .unwrap();
+            assert_eq!(&buffer[..bytes], &payload);
+            peer.send_to(b"reply", source).await.unwrap();
+            let (_, port, response) = datagram.recv().await.unwrap();
+            assert_eq!(port, target.port());
+            assert_eq!(response, b"reply");
+        }
+        drop(datagram);
+        drop(engine);
+        let observed = metrics.interface_traffic_snapshot();
+        assert_eq!(
+            observed.interfaces,
+            vec![(
+                "lo0".into(),
+                spike_transport::PhysicalTrafficSnapshot {
+                    received_bytes: 10,
+                    sent_bytes: 8192
+                }
+            )]
+        );
+        assert!(
+            other
+                .runtime_metrics()
+                .interface_traffic_snapshot()
+                .interfaces
+                .is_empty()
+        );
+        assert_eq!(
+            observed.unattributed,
+            spike_transport::PhysicalTrafficSnapshot::default()
+        );
+        assert_eq!(
+            observed.udp_unattributed,
+            spike_transport::PhysicalTrafficSnapshot::default()
+        );
+        assert!(
+            crate::runtime::stats::RuntimeMetrics::new()
+                .interface_traffic_snapshot()
+                .interfaces
+                .is_empty()
+        );
+    })
+    .await
+    .unwrap();
 }
 
 #[tokio::test]
@@ -2456,6 +2558,7 @@ async fn direct_session_does_not_fall_back_after_configured_dns_failure() {
         Duration::from_secs(1),
         DialOptions::default(),
         Some(resolver),
+        crate::runtime::stats::RuntimeMetrics::new(),
     ));
 
     sender
@@ -2509,6 +2612,7 @@ async fn direct_session_uses_configured_idle_timeout() {
             Duration::from_millis(25),
             DialOptions::default(),
             None,
+            crate::runtime::stats::RuntimeMetrics::new(),
         ),
     )
     .await
@@ -2530,6 +2634,7 @@ async fn direct_session_idle_timeout_restarts_with_each_datagram() {
         Duration::from_secs(10),
         DialOptions::default(),
         None,
+        crate::runtime::stats::RuntimeMetrics::new(),
     ));
 
     // Three datagrams 6 s apart keep the session past one idle timeout.

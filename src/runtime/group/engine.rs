@@ -100,6 +100,10 @@ pub(crate) async fn with_dial_deadline<T>(
 }
 
 impl PolicyEngine {
+    pub(crate) fn runtime_metrics(&self) -> Arc<RuntimeMetrics> {
+        Arc::clone(&self.metrics)
+    }
+
     /// Retain directory ownership in addition to constructing the draft engine.
     #[cfg(unix)]
     #[doc(hidden)]

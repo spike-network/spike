@@ -12,12 +12,14 @@ const MAX_INTERFACE_TRAFFIC_KEYS: usize = 128;
 pub(super) struct InterfaceTraffic {
     interfaces: Mutex<BTreeMap<String, Arc<PhysicalTrafficCounters>>>,
     unattributed: PhysicalTrafficCounters,
+    udp_unattributed: PhysicalTrafficCounters,
 }
 
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub(crate) struct InterfaceTrafficSnapshot {
     pub interfaces: Vec<(String, PhysicalTrafficSnapshot)>,
     pub unattributed: PhysicalTrafficSnapshot,
+    pub udp_unattributed: PhysicalTrafficSnapshot,
 }
 
 impl InterfaceTraffic {
@@ -31,11 +33,28 @@ impl InterfaceTraffic {
                 .map(|(name, counters)| (name.clone(), counters.snapshot()))
                 .collect(),
             unattributed: self.unattributed.snapshot(),
+            udp_unattributed: self.udp_unattributed.snapshot(),
         }
     }
 
     #[cfg(any(target_os = "macos", test))]
     fn record(&self, interface: Option<String>, bytes: usize, received: bool) {
+        self.record_with_fallback(interface, bytes, received, &self.unattributed);
+    }
+
+    #[cfg(target_os = "macos")]
+    pub(super) fn record_udp(&self, interface: Option<String>, bytes: usize, received: bool) {
+        self.record_with_fallback(interface, bytes, received, &self.udp_unattributed);
+    }
+
+    #[cfg(any(target_os = "macos", test))]
+    fn record_with_fallback(
+        &self,
+        interface: Option<String>,
+        bytes: usize,
+        received: bool,
+        fallback: &PhysicalTrafficCounters,
+    ) {
         if bytes == 0 {
             return;
         }
@@ -54,7 +73,7 @@ impl InterfaceTraffic {
             interfaces.insert(name, Arc::clone(&counters));
             Some(counters)
         });
-        let counters = counters.as_deref().unwrap_or(&self.unattributed);
+        let counters = counters.as_deref().unwrap_or(fallback);
         if received {
             counters.received(bytes);
         } else {

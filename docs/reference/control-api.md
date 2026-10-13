@@ -165,10 +165,12 @@ retain all native `spike_*` metrics and add these compatible names:
 | `surge_active_bans` | gauge | Active, unexpired unauthorized-access bans; no addresses exposed |
 | `surge_policy_in_bytes_total{policy}` | counter | Policy download bytes from process-local connection accounting |
 | `surge_policy_out_bytes_total{policy}` | counter | Policy upload bytes from process-local connection accounting |
-| `surge_interface_in_bytes_total{interface}` | counter | Covered physical TCP bytes received, grouped by the kernel's last outbound interface |
-| `surge_interface_out_bytes_total{interface}` | counter | Covered physical TCP bytes sent, grouped by the kernel's last outbound interface |
+| `surge_interface_in_bytes_total{interface}` | counter | Covered physical TCP and DIRECT UDP bytes received, grouped by verified interface; UDP uses per-packet ingress metadata |
+| `surge_interface_out_bytes_total{interface}` | counter | Covered physical TCP and DIRECT UDP bytes sent, grouped by the kernel's last outbound interface |
 | `spike_tcp_interface_unattributed_in_bytes_total` | counter | Covered TCP receive bytes whose interface could not be verified or admitted |
 | `spike_tcp_interface_unattributed_out_bytes_total` | counter | Covered TCP send bytes whose interface could not be verified or admitted |
+| `spike_udp_interface_unattributed_in_bytes_total` | counter | Covered UDP receive bytes whose interface could not be verified or admitted |
+| `spike_udp_interface_unattributed_out_bytes_total` | counter | Covered UDP send bytes whose interface could not be verified or admitted |
 
 Existing header authentication remains valid. Only GET on these two compatible
 metrics paths also accepts one URL-encoded `x-key` query parameter. Wrong,
@@ -221,8 +223,7 @@ interface, not the configured binding, the source address's owner, or a guessed
 default route. Local TCP/UDP IPv4/IPv6 tests cover outbound and accepted sockets,
 strict binding, unavailable-interface fallback, and a connection to the host's
 own non-loopback address routed through loopback. This observation does not
-identify each received UDP datagram's ingress interface. UDP/QUIC metric adapters
-remain unimplemented. See Apple's [request ABI](https://github.com/apple-oss-distributions/xnu/blob/main/bsd/sys/socket_private.h)
+identify each received UDP datagram's ingress interface. See Apple's [request ABI](https://github.com/apple-oss-distributions/xnu/blob/main/bsd/sys/socket_private.h)
 and [IPv4 implementation](https://github.com/apple-oss-distributions/xnu/blob/main/bsd/netinet/in.c).
 
 The shared transport crate additionally supplies a macOS per-packet UDP ingress
@@ -234,9 +235,24 @@ datagram boundaries. Payload and control truncation are reported separately;
 missing/truncated metadata or a failed interface-name lookup leaves the
 interface unknown without discarding the received payload. Construction enables
 receive metadata on the borrowed socket, and leaves it enabled after dropping
-the receiver; no descriptor is copied or retained. This transport primitive is
-**not yet connected** to runtime UDP counters or Quinn adapters. Its presence
-does not extend the TCP-only metric coverage described above.
+the receiver; no descriptor is copied or retained.
+
+DIRECT UDP sessions now use this receiver below logical datagram framing, with
+the engine owner passed explicitly into the session worker. Successful sends
+use the socket's last outbound interface; sends within each DIRECT session are
+serialized. Receives use per-packet ingress metadata, never the last send's
+interface. Metadata setup failure preserves socket I/O and records received
+bytes as unattributed. Empty datagrams, WouldBlock and failed sends add no bytes;
+truncated receives count only bytes copied into the buffer. DIRECT used as a
+datagram underlying counts the encrypted/framed physical payload once, not the
+outer logical payload again. Verified TCP and UDP observations share the same
+128 interface labels; unattributed UDP and TCP bytes have separate diagnostic
+counters. Existing logical connection and policy totals are unchanged.
+
+Coverage remains **partial**: native non-DIRECT UDP sockets, SOCKS UDP accepted
+sockets, Quinn adapters, DNS/resource/bootstrap work outside the policy engine,
+external daemon traffic and non-macOS interface accounting are not connected.
+These series are not the engine's complete physical network totals.
 
 ## Runtime profile switching
 

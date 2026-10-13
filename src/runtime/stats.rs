@@ -36,9 +36,11 @@ fn push_connection_event(
 }
 
 mod interface_traffic;
+mod interface_udp;
 #[cfg(test)]
 mod wake_tests;
 pub(crate) use interface_traffic::InterfaceTrafficSnapshot;
+pub(crate) use interface_udp::MeteredUdpSocket;
 
 pub(crate) const LATENCY_BUCKETS_MS: [u64; 12] = [
     5, 10, 25, 50, 100, 250, 500, 1_000, 2_500, 5_000, 10_000, 30_000,
@@ -591,6 +593,13 @@ pub(crate) struct RuntimeMetrics {
 }
 
 impl RuntimeMetrics {
+    pub(crate) fn meter_udp_socket<'a>(
+        &'a self,
+        socket: &'a tokio::net::UdpSocket,
+    ) -> MeteredUdpSocket<'a> {
+        MeteredUdpSocket::new(socket, &self.interface_traffic)
+    }
+
     pub(crate) fn tcp_traffic_context(&self) -> spike_transport::TcpTrafficContext {
         #[cfg(target_os = "macos")]
         {
