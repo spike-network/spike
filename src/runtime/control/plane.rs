@@ -4851,7 +4851,9 @@ impl ControlPlane {
             || url.starts_with("http://localhost")
             || url.starts_with("http://[::1]")
         {
-            crate::runtime::provider::remote_cache::RemoteFetchPolicy::default()
+            crate::runtime::provider::remote_cache::RemoteFetchPolicy::bootstrap(
+                self.current().engine.runtime_metrics(),
+            )
         } else {
             let snap = self.current();
             crate::runtime::provider::remote_cache::RemoteFetchPolicy::active(

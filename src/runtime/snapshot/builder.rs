@@ -393,7 +393,11 @@ async fn load_snapshot_inner(
         .or_else(|| cache_read.as_ref().map(|read| read.root.as_path()))
         .context("missing snapshot cache view")?;
     let mut fetch_policy = options.remote_policy.map_or_else(
-        crate::runtime::provider::remote_cache::RemoteFetchPolicy::default,
+        || {
+            crate::runtime::provider::remote_cache::RemoteFetchPolicy::bootstrap(Arc::clone(
+                options.runtime_metrics,
+            ))
+        },
         |snapshot| {
             crate::runtime::provider::remote_cache::RemoteFetchPolicy::active(
                 Arc::clone(&snapshot.router),
@@ -1122,6 +1126,77 @@ mod tests {
         fn drop(&mut self) {
             std::fs::remove_dir_all(&self.0).unwrap();
         }
+    }
+
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    async fn cold_snapshot_resources_count_for_its_engine_and_cache_hits_add_nothing() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            let fixture = EditorFixture::new();
+            let source = fixture.source();
+            let path = fixture.0.join("Owner.conf");
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let url = format!("http://{}/hosts", listener.local_addr().unwrap());
+            let text = format!(
+                "[General]\nread-etc-hosts=false\n[Host]\n#!include {url}\n[Rule]\nFINAL,DIRECT\n"
+            );
+            std::fs::write(&path, &text).unwrap();
+            let peer = tokio::spawn(async move {
+                let (mut socket, _) = listener.accept().await.unwrap();
+                let mut request = Vec::new();
+                while !request.ends_with(b"\r\n\r\n") {
+                    request.push(socket.read_u8().await.unwrap());
+                    assert!(request.len() < 4096);
+                }
+                let body = "[Host]\nresource.example.test=203.0.113.7\n";
+                let response = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                socket.write_all(response.as_bytes()).await.unwrap();
+                (request.len(), response.len())
+            });
+            let metrics = crate::runtime::stats::RuntimeMetrics::new();
+            let ambient = crate::runtime::stats::RuntimeMetrics::new();
+            let stores = RuntimeStores::open_for_editor(&path, &source.state_dir).await;
+            let security = ListenerSecurityConfig::new(Default::default(), false);
+            let mut options = editor_options(&source, &security, &metrics);
+            options.editor_source_directories = None;
+            options.remote_cache_only = false;
+            options.remote_cache_writes = true;
+            let snapshot = ambient
+                .outbound_traffic_context()
+                .scope(build_editor_fixture(&path, &stores, &source, options))
+                .await
+                .unwrap();
+            let (sent, received) = peer.await.unwrap();
+            let actual = metrics.interface_traffic_snapshot();
+            assert_eq!(
+                actual.interfaces,
+                vec![(
+                    "lo0".into(),
+                    spike_transport::PhysicalTrafficSnapshot {
+                        sent_bytes: sent as u64,
+                        received_bytes: received as u64,
+                    }
+                )]
+            );
+            assert_eq!(actual.unattributed, Default::default());
+            assert_eq!(actual.udp_unattributed, Default::default());
+            assert_eq!(ambient.interface_traffic_snapshot(), Default::default());
+            snapshot.prepare_remote_cache().await.unwrap();
+            snapshot.commit_remote_cache().unwrap();
+            options.remote_policy = Some(&snapshot);
+            let reloaded = build_editor_fixture(&path, &stores, &source, options)
+                .await
+                .unwrap();
+            assert_eq!(metrics.interface_traffic_snapshot(), actual);
+            assert!(Arc::ptr_eq(&reloaded.engine.runtime_metrics(), &metrics));
+            assert_eq!(std::fs::read_to_string(path).unwrap(), text);
+        })
+        .await
+        .unwrap();
     }
 
     #[cfg(unix)]

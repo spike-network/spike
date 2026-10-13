@@ -479,7 +479,9 @@ WireGuard Direct peer 的 TCP、UDP 和原生测速会话工厂现传入同一�
 
 macOS Hysteria2、TUIC 和 H3 的共同原生 Quinn socket 已在 UDP 物理层计量，并捕获实际引擎的观察者，内部任务继续继承现有私有 scope 准入/退役；混淆、端口跳跃和 TLS 以上不另计，policy datagram underlying 不重复计量。只计真实成功发送，保留 Quinn 的非致命发送错误语义；逐包接收保留 ECN/目的地址，无法确认接口时进入 UDP 诊断计数。当前 Apple 单消息后端的分片及 GSO/GRO 能力不变。DNS/资源/bootstrap 的未绑定作用域、外部 daemon、其他未接入路径和非 Mac 平台仍未覆盖，不代表整机或整个引擎的完整网卡总量。
 
-macOS DNS resolver 现绑定自己的引擎统计，不采用调用者的其他引擎 owner。明文 UDP、protected/指定接口 DNS、raw message relay、TCP 重试、direct TCP/DoT 及 DoQ/DoH3 共用物理观察者；缓存命中不加字节，无效回复已读入的字节不抹去。graph-free bootstrap 保留父计数器但不带 Host/策略图，私有编辑器用草稿引擎的独立计数，独立无 owner resolver 不收养 ambient 引擎。重载保留累计，重启归零；上游顺序、缓存、路由、超时和证书验证语义不变。direct reqwest DoH、系统 resolver daemon I/O、其他未接线资源/bootstrap、外部进程和非 Mac 平台仍不覆盖。
+macOS DNS resolver 现绑定自己的引擎统计，不采用调用者的其他引擎 owner。明文 UDP、protected/指定接口 DNS、raw message relay、TCP 重试、direct TCP/DoT/direct DoH 及 DoQ/DoH3 共用物理观察者；缓存命中不加字节，无效回复已读入的字节不抹去。graph-free bootstrap 保留父计数器但不带 Host/策略图，私有编辑器用草稿引擎的独立计数，独立无 owner resolver 不收养 ambient 引擎。重载保留累计，重启归零；上游顺序、缓存、路由、超时和证书验证语义不变。系统 resolver daemon I/O、系统 curl 回退、其他未接线 bootstrap、外部进程和非 Mac 平台仍不覆盖。
+
+原生 HTTP 资源下载也绑定明确的引擎计数器，包括首次 snapshot 的 DIRECT bootstrap、空 provider 组的 DIRECT 回退及本机模块安装。计数发生在 HTTP/TLS 下面，gzip 按压缩线量计算，HTTP 错误不抹去已读字节；缓存命中不增加字节，重定向每跳仍按原规则重新选路。同一资源的并发下载不跨计数 owner 合并，独立无 owner 的解析不收养调用者的活动引擎；连接 worker 保留原有私有作用域。IPv6 URL 主机名在解析和 TLS 前移除方括号，HTTP authority 保留方括号。该覆盖不包含系统 curl 的 socket 或系统 DNS daemon，不代表完整引擎/整机网卡总量。
 
 macOS hijack-dns 的实际 UDP/TCP 监听 socket 现计入物理网卡统计，明确使用其 resolver 的引擎 owner。UDP 地址公布前准备元数据，DNS 校验或并发满额丢弃不抹去已收字节；共享 socket 的回复发送/归属查询串行化，只计成功写入。TCP 在校验前计已读 framing/body 和实际回复，未读数据不计。监听与上游为不同物理 socket，各计一次；TUN/netstack 内存路径不另计，DNS 语义、并发上限及 Linux 透明回包不变。完整覆盖仍受上述 direct DoH、系统/外部 daemon 和其他未接线传输限制。
 

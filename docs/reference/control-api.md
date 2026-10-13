@@ -209,9 +209,10 @@ policy-directed outbound TCP opened by the shared connector and accepted proxy
 TCP sockets (HTTP/SOCKS, MTProto, TCP port forwarding and DNS hijack), plus DIRECT,
 native Shadowsocks/SOCKS5 UDP, SOCKS5/DNS hijack UDP ingress/replies, native Snell v5
 QPM, WireGuard peer UDP, policy-scoped native Quinn UDP, and resolver-owned
-plaintext/protected/interface-bound DNS upstreams, TCP/DoT/DoQ/DoH3 and DNS bootstrap.
-Direct reqwest DoH, native system-resolver daemon I/O,
-work without an engine owner, other uninstrumented resource/bootstrap paths,
+plaintext/protected/interface-bound DNS upstreams, TCP/DoT/direct DoH/DoQ/DoH3,
+DNS bootstrap and native engine-owned HTTP resource downloads (including cold
+startup and empty-group DIRECT fallback). Native system-resolver daemon I/O,
+work without an engine owner, system curl fallback and other uninstrumented bootstrap paths,
 external daemon traffic
 and other platforms remain uncovered. These are not whole-engine network
 totals; the metric HELP text also marks partial transport coverage.
@@ -393,8 +394,22 @@ in-memory TUN/netstack DNS paths are not given an extra physical counter layer.
 Resolver ownership is explicit, independent of the caller's telemetry scope.
 Linux transparent destination/reply handling is unchanged.
 
+Native HTTP resource downloads retain an explicit engine counter owner even
+before the first policy graph exists or when an empty provider group uses DIRECT.
+Loopback module installs keep their direct routing and use the current engine's
+counters. Bytes are counted below HTTP/TLS, including gzip wire bytes and failed
+HTTP responses; redirects retain the same owner and still reroute each hop.
+Cache hits add no physical bytes. In-flight fetch sharing separates different
+counter owners. Standalone resource reads do not adopt an ambient engine, and
+connection workers retain the caller's existing private admission scope.
+IPv6 URL brackets are removed only for resolution and TLS hostname handling;
+the HTTP authority remains bracketed. Isolated dual-stack regressions verify
+exact plaintext wire counts, compressed redirects, failed responses, concurrent
+owners and cold snapshot/cache reuse. They do not prove TLS byte equality,
+external interoperability or long-running behavior.
+
 Coverage remains **partial**:
-native system-resolver daemon I/O, other uninstrumented resource/bootstrap paths,
+native system-resolver daemon I/O, system curl fallback and other uninstrumented bootstrap paths,
 work without an engine owner,
 external daemon traffic and non-macOS interface accounting are not connected.
 These series are not the engine's complete physical network totals.

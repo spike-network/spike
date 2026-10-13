@@ -204,6 +204,8 @@ macOS DNS resolver 的物理计量绑定到构造时的引擎，不采用调用�
 
 macOS hijack-dns 的物理 UDP/TCP 监听 socket 也已计量：UDP 在地址公布前准备逐包入站信息，在 DNS 校验/并发准入前计已收字节，回复只计真实成功发送，并串行化共享 socket 的发送和最近出站接口查询。TCP 在 framing/校验下面计实际读写，拒绝空帧时未读尾字节不计。监听与上游为不同 socket，各计一次；TUN/netstack 的内存 DNS 数据面不另加物理计量。新增本机回归覆盖 worker 启动前排队的首包、双栈、持久 TCP、多客户端并发、无效包及满额拒绝、双 socket 累计和异引擎隔离；真实 CLI 核对 UDP/TCP、重载保留与重启归零。Linux 透明原目标及回包逻辑不变，没有新增 Linux privileged / fixed-reference / soak 证据，不提升成熟度；系统 resolver daemon 和其它未接线传输仍不包含。
 
+macOS 原生资源 HTTP 下载现在携带显式引擎 owner，首次 snapshot 的 DIRECT bootstrap 和空 provider 组回退不再漏计；本机模块安装保持 DIRECT 并计入当前引擎。物理计量在 HTTP/TLS 下进行，缓存命中不计、错误响应保留已读字节，重定向保留同一计数 owner；下载合并按 owner 隔离，无 owner 解析不采用 ambient 引擎。连接 driver 继承已有 worker scope；IPv6 URL 解析/TLS 使用不带方括号的主机名，HTTP authority 不变。双栈 plaintext 精确线量、gzip/重定向、HTTP 500、不同 owner 并发及冷 snapshot/缓存复用由本机隔离回归验证；不将这些回归当作 TLS 精确线量、fixed-reference、Linux 执行或 soak 证据，不提升成熟度。系统 curl 回退、系统 resolver daemon、外部进程和其它未接线 bootstrap 仍不覆盖。
+
 ## 代理参数的有效范围
 
 Profile schema 接受的参数多于运行时消费的参数。以下规则适用于所有上表协议：

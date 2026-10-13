@@ -6,7 +6,7 @@ use bytes::Bytes;
 use flate2::read::GzDecoder;
 use http_body_util::{BodyExt, Full};
 use hyper::{Request, StatusCode};
-use hyper_util::rt::{TokioExecutor, TokioIo};
+use hyper_util::rt::TokioIo;
 use sha2::{Digest, Sha256};
 use std::collections::HashMap;
 use std::fs::{self, File, OpenOptions};
@@ -24,6 +24,10 @@ use std::cell::RefCell;
 const DEFAULT_MAX_BYTES: usize = 8 * 1024 * 1024;
 const MAX_REDIRECTS: usize = 5;
 
+#[cfg(all(test, target_os = "macos"))]
+#[path = "remote_traffic_tests.rs"]
+mod traffic_tests;
+
 #[derive(Clone, Debug, Hash, PartialEq, Eq)]
 struct RemoteFetchFlightKey {
     cache_path: PathBuf,
@@ -35,6 +39,7 @@ struct RemoteFetchFlightKey {
     redact_resource_urls: bool,
     require_cache_writes: bool,
     policy_engine: Option<usize>,
+    traffic_owner: Option<usize>,
 }
 
 enum SharedRemoteFetch {
@@ -94,6 +99,7 @@ fn remote_fetch_flight(key: &RemoteFetchFlightKey) -> Arc<RemoteFetchFlight> {
 #[derive(Clone, Default)]
 pub(crate) struct RemoteFetchPolicy {
     routing: Option<RemotePolicyRouting>,
+    metrics: Option<Arc<crate::runtime::stats::RuntimeMetrics>>,
     pub(crate) require_cache_writes: bool,
     pub(crate) pinned_cache: bool,
     pub(crate) cache_generation: Option<Arc<CacheGeneration>>,
@@ -116,12 +122,20 @@ impl std::fmt::Debug for RemoteFetchPolicy {
 }
 
 impl RemoteFetchPolicy {
+    pub(crate) fn bootstrap(metrics: Arc<crate::runtime::stats::RuntimeMetrics>) -> Self {
+        Self {
+            metrics: Some(metrics),
+            ..Self::default()
+        }
+    }
+
     pub(crate) fn active(
         router: Arc<crate::runtime::router::Router>,
         engine: Arc<crate::runtime::group::PolicyEngine>,
         geoip: Arc<crate::runtime::geoip::GeoDb>,
     ) -> Self {
         Self {
+            metrics: Some(engine.runtime_metrics()),
             require_cache_writes: false,
             pinned_cache: false,
             cache_generation: None,
@@ -130,6 +144,18 @@ impl RemoteFetchPolicy {
                 engine,
                 geoip,
             }),
+        }
+    }
+
+    fn traffic_context(&self) -> spike_transport::tasks::WorkerContext {
+        let context = spike_transport::tasks::WorkerContext::capture();
+        match &self.metrics {
+            Some(metrics) => context
+                .with_tcp_traffic(metrics.tcp_traffic_context())
+                .with_udp_traffic(metrics.udp_traffic_context()),
+            None => context
+                .with_tcp_traffic(spike_transport::TcpTrafficContext::default())
+                .with_udp_traffic(spike_transport::UdpTrafficContext::default()),
         }
     }
 
@@ -399,6 +425,10 @@ async fn fetch_url_cached(
             .routing
             .as_ref()
             .map(|routing| Arc::as_ptr(&routing.engine) as usize),
+        traffic_owner: fetch_policy
+            .metrics
+            .as_ref()
+            .map(|metrics| Arc::as_ptr(metrics) as usize),
     };
     let flight = remote_fetch_flight(&flight_key);
     let shared = flight
@@ -582,7 +612,14 @@ async fn fetch_remote_bytes(
 ) -> Result<Vec<u8>> {
     tokio::time::timeout(
         opts.timeout,
-        fetch_remote_bytes_inner(url, resource_kind, opts, fetch_policy),
+        fetch_policy
+            .traffic_context()
+            .scope(fetch_remote_bytes_inner(
+                url,
+                resource_kind,
+                opts,
+                fetch_policy,
+            )),
     )
     .await
     .with_context(|| {
@@ -706,7 +743,11 @@ async fn classify_remote_fetch(
     fetch_policy: &RemoteFetchPolicy,
 ) -> Result<ClassifiedRemoteFetch> {
     let scheme = url.scheme();
-    let host = url.host_str().context("remote URL has no host")?;
+    let host = url
+        .host_str()
+        .context("remote URL has no host")?
+        .trim_start_matches('[')
+        .trim_end_matches(']');
     let port = url
         .port_or_known_default()
         .context("remote URL has no port")?;
@@ -976,7 +1017,7 @@ async fn fetch_once_native(
                 hyper::client::conn::http1::handshake(TokioIo::new(stream))
                     .await
                     .context("remote resource HTTP/1.1 handshake")?;
-            tokio::spawn(async move {
+            spike_transport::tasks::spawn(async move {
                 if let Err(error) = connection.await {
                     debug!(%error, "remote resource HTTP/1.1 connection ended");
                 }
@@ -987,11 +1028,13 @@ async fn fetch_once_native(
                 .with_context(|| format!("send request to {safe_url}"))?
         }
         PolicyHttpProtocol::Http2 => {
-            let (mut sender, connection) =
-                hyper::client::conn::http2::handshake(TokioExecutor::new(), TokioIo::new(stream))
-                    .await
-                    .context("remote resource HTTP/2 handshake")?;
-            tokio::spawn(async move {
+            let (mut sender, connection) = hyper::client::conn::http2::handshake(
+                crate::runtime::dns::ConnectorExecutor::new(),
+                TokioIo::new(stream),
+            )
+            .await
+            .context("remote resource HTTP/2 handshake")?;
+            spike_transport::tasks::spawn(async move {
                 if let Err(error) = connection.await {
                     debug!(%error, "remote resource HTTP/2 connection ended");
                 }
@@ -2259,6 +2302,7 @@ mod tests {
             redact_resource_urls: false,
             require_cache_writes: false,
             policy_engine: None,
+            traffic_owner: None,
         };
         let first = remote_fetch_flight(&key);
         let second = remote_fetch_flight(&key);
@@ -2266,6 +2310,9 @@ mod tests {
 
         let mut different = key.clone();
         different.max_bytes += 1;
+        assert!(!Arc::ptr_eq(&first, &remote_fetch_flight(&different)));
+        different = key.clone();
+        different.traffic_owner = Some(1);
         assert!(!Arc::ptr_eq(&first, &remote_fetch_flight(&different)));
     }
 
