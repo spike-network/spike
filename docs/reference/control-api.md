@@ -193,6 +193,18 @@ retransmissions. These primitives are not yet connected to runtime interface
 attribution, UDP/QUIC adapters, or metric export; their presence does not add
 interface metrics to this API.
 
+On macOS, the transport foundation can also query a borrowed socket's last
+outbound interface through XNU's `SIOCGCONNINFO`, without retaining a duplicate
+descriptor. The private ioctl is isolated behind a fallible platform adapter;
+other platforms explicitly return unsupported. It reports the kernel's stored
+interface, not the configured binding, the source address's owner, or a guessed
+default route. Local TCP/UDP IPv4/IPv6 tests cover outbound and accepted sockets,
+strict binding, unavailable-interface fallback, and a connection to the host's
+own non-loopback address routed through loopback. This observation does not
+identify each received UDP datagram's ingress interface and is not yet consumed
+by engine metrics. See Apple's [request ABI](https://github.com/apple-oss-distributions/xnu/blob/main/bsd/sys/socket_private.h)
+and [IPv4 implementation](https://github.com/apple-oss-distributions/xnu/blob/main/bsd/netinet/in.c).
+
 ## Runtime profile switching
 
 Named profile switching builds against an explicit candidate path. The selected

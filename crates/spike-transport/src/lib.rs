@@ -6,6 +6,8 @@
 
 mod datagram;
 mod socket;
+#[cfg(unix)]
+mod socket_interface;
 mod stream;
 pub mod tasks;
 mod tcp_retransmission;
@@ -18,6 +20,8 @@ pub use socket::{
     PhysicalDialIdentity, bind_udp_socket, bind_udp_socket_std, connect_candidates,
     interleave_address_families, interleave_families_limited, order_dial_candidates,
 };
+#[cfg(unix)]
+pub use socket_interface::{SocketInterface, last_outbound_interface};
 pub use stream::{AnyStream, AsyncRw, OutboundRoute, finish_pending_write, format_route_chain};
 pub use tcp_retransmission::{
     TcpRetransmissionObservation, TcpRetransmissionSample, TcpRetransmissionSource,
