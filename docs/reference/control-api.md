@@ -260,6 +260,13 @@ The same UDP path is used for Core's SOCKS relay to Tailscale/external helpers,
 but does not count the helper daemon's own remote I/O. Preopened external helper
 TCP control sockets are not yet instrumented.
 
+UDP session dispatch also scopes TCP dials to its explicit engine owner.
+HTTP/2 CONNECT-UDP, VMess, AnyTLS and Snell child workers inherit the existing
+connector context, including physical TCP telemetry and private editor task
+retirement. UDP carried over TCP counts socket bytes below TLS and protocol
+framing, including failed handshakes; it does not add logical datagram bytes.
+This context propagation does not instrument native QUIC or Snell QPM sockets.
+
 Coverage remains **partial**: other native proxy UDP sockets, SOCKS UDP accepted
 sockets, Quinn adapters, DNS/resource/bootstrap work outside the policy engine,
 external daemon traffic and non-macOS interface accounting are not connected.

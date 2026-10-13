@@ -21,6 +21,18 @@ pub(super) async fn run_outbound_session(
     reply_sink: UdpReplySink,
     rx: mpsc::Receiver<UdpSessionPacket>,
 ) -> Result<()> {
+    session
+        .metrics
+        .tcp_traffic_context()
+        .scope(run_outbound_session_transport(session, reply_sink, rx))
+        .await
+}
+
+async fn run_outbound_session_transport(
+    session: PreparedOutboundSession,
+    reply_sink: UdpReplySink,
+    rx: mpsc::Receiver<UdpSessionPacket>,
+) -> Result<()> {
     let PreparedOutboundSession {
         metrics,
         outbound,
@@ -791,7 +803,7 @@ async fn session_anytls(
 
     let (mut reader, mut writer) = tokio::io::split(stream);
     let (packet_tx, mut packet_rx) = mpsc::channel::<Result<UdpSessionPacket>>(64);
-    let reader_task = tokio::spawn(async move {
+    let reader_task = crate::runtime::dns::spawn_connector_task(async move {
         loop {
             let packet = crate::runtime::outbound::anytls::read_uot_datagram(&mut reader).await;
             let failed = packet.is_err();
@@ -949,7 +961,7 @@ async fn session_vmess(
                         let flow_key = key.clone();
                         let flow_dial = dial.clone();
                         let replies = flow_reply_tx.clone();
-                        flows.spawn(async move {
+                        crate::runtime::dns::spawn_connector_task_in(&mut flows, async move {
                             let result = vmess_udp_flow(flow_dial, flow_key.clone(), flow_rx, replies).await;
                             (flow_key, result)
                         });
@@ -1141,7 +1153,7 @@ async fn session_h2_connect_udp(
                             opts,
                         };
                         let replies = flow_reply_tx.clone();
-                        flows.spawn(async move {
+                        crate::runtime::dns::spawn_connector_task_in(&mut flows, async move {
                             let result = h2_connect_udp_flow(
                                 &flow_config,
                                 flow_key.0.as_str(),
@@ -1300,7 +1312,7 @@ async fn session_masque_connect_udp(
                         let (sender, flow_rx) = mpsc::channel(64);
                         let flow_key = key.clone();
                         let replies = flow_reply_tx.clone();
-                        flows.spawn(async move {
+                        crate::runtime::dns::spawn_connector_task_in(&mut flows, async move {
                             let result = masque_connect_udp_flow(
                                 tunnel,
                                 flow_key.0.as_str(),
@@ -1663,9 +1675,7 @@ pub(crate) async fn session_socks5(
     let mut control = match control {
         Some(control) => control,
         None => AnyStream::new(
-            metrics
-                .tcp_traffic_context()
-                .scope(crate::runtime::outbound::tcp_connect(server, sport, opts))
+            crate::runtime::outbound::tcp_connect(server, sport, opts)
                 .await
                 .context("socks5 UDP control connect")?,
         ),
@@ -1955,7 +1965,7 @@ async fn session_snell_v5_auto_quic_proxy(
                             );
                         }
                         let (sender, flow_rx) = mpsc::channel(256);
-                        transports.spawn(snell_v5_quic_proxy_flow(
+                        crate::runtime::dns::spawn_connector_task_in(&mut transports, snell_v5_quic_proxy_flow(
                             server.to_string(),
                             sport,
                             psk.to_string(),
@@ -1982,7 +1992,7 @@ async fn session_snell_v5_auto_quic_proxy(
                             let shadow_tls = shadow_tls.clone();
                             let transport_replies = transport_reply_tx.clone();
                             let stream_underlying = stream_underlying.clone();
-                            transports.spawn(async move {
+                            crate::runtime::dns::spawn_connector_task_in(&mut transports, async move {
                                 session_snell_udp_over_tcp(
                                     UdpReplySink::Channel(transport_replies),
                                     &server,

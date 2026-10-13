@@ -1989,6 +1989,112 @@ async fn native_socks5_udp_counts_its_control_and_datagram_transports_once() {
     .unwrap();
 }
 
+#[tokio::test]
+#[cfg(target_os = "macos")]
+async fn h2_udp_failed_tls_counts_wire_bytes_for_its_engine() {
+    tokio::time::timeout(Duration::from_secs(5), async {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let peer = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut buffer = [0; 4096];
+            let first = socket.read(&mut buffer).await.unwrap();
+            assert!(first > 0);
+            let response = b"invalid tls";
+            socket.write_all(response).await.unwrap();
+            let mut remainder = Vec::new();
+            socket.read_to_end(&mut remainder).await.unwrap();
+            (first + remainder.len(), response.len())
+        });
+        let engine = engine_from_profile(&format!(
+            "[Proxy]\nLeaf = h2-connect, 127.0.0.1, {port}, sni=proxy.example.test, udp-relay=true\n"
+        ));
+        let unrelated = crate::runtime::stats::RuntimeMetrics::new();
+        let mut datagram = unrelated
+            .tcp_traffic_context()
+            .scope(open_policy_datagram(
+                &engine,
+                "Leaf",
+                "origin.example.test",
+                Vec::new(),
+                Duration::from_secs(2),
+                engine.dial_options(),
+                None,
+            ))
+            .await
+            .unwrap();
+        datagram
+            .send("origin.example.test".into(), 53, b"query".to_vec())
+            .await
+            .unwrap();
+        let (sent, received) = peer.await.unwrap();
+        drop(datagram);
+        let observed = engine.runtime_metrics().interface_traffic_snapshot();
+        assert_eq!(
+            observed.interfaces,
+            vec![(
+                "lo0".into(),
+                spike_transport::PhysicalTrafficSnapshot {
+                    sent_bytes: sent as u64,
+                    received_bytes: received as u64,
+                },
+            )]
+        );
+        assert_eq!(
+            observed.unattributed,
+            spike_transport::PhysicalTrafficSnapshot::default()
+        );
+        assert_eq!(
+            observed.udp_unattributed,
+            spike_transport::PhysicalTrafficSnapshot::default()
+        );
+        assert_eq!(unrelated.interface_traffic_snapshot(), Default::default());
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn h2_udp_flow_workers_retire_with_their_connector_scope() {
+    tokio::time::timeout(Duration::from_secs(5), async {
+        let context = crate::runtime::dns::ConnectorDnsContext::new(None);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let engine = engine_from_profile(&format!(
+            "[Proxy]\nLeaf = h2-connect, 127.0.0.1, {port}, sni=proxy.example.test, udp-relay=true\n"
+        ));
+        let datagram = context
+            .scope(async {
+                let mut datagram = open_policy_datagram(
+                    &engine,
+                    "Leaf",
+                    "origin.example.test",
+                    Vec::new(),
+                    Duration::from_secs(30),
+                    engine.dial_options(),
+                    None,
+                )
+                .await
+                .unwrap();
+                datagram
+                    .send("origin.example.test".into(), 53, b"query".to_vec())
+                    .await
+                    .unwrap();
+                datagram
+            })
+            .await;
+        let (mut peer, _) = listener.accept().await.unwrap();
+        let mut client_hello = [0; 4096];
+        assert!(peer.read(&mut client_hello).await.unwrap() > 0);
+        context.retire_tasks(Duration::from_secs(1)).await.unwrap();
+        let mut remaining = Vec::new();
+        peer.read_to_end(&mut remaining).await.unwrap();
+        drop(datagram);
+    })
+    .await
+    .unwrap();
+}
+
 async fn assert_socks5_udp_wire_traffic(address: IpAddr, underlying: bool) {
     let control_listener = tokio::net::TcpListener::bind(SocketAddr::new(address, 0))
         .await

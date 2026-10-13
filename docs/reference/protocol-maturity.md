@@ -147,6 +147,8 @@ Shadowsocks 的证据按层级拆分如下：
 
 ## UDP 出站
 
+UDP-over-TCP dispatcher 显式传递引擎计量归属，HTTP/2、VMess、AnyTLS、Snell 子任务沿用 connector 的统计及私有测试所有权。新增本机回归精确核对失败 TLS 握手的物理字节，并验证保留 UDP handle 时私有 scope 退役仍关闭握手 socket；不改变 wire、路由、队列或复用作用域，也不增加固定参考互操作、Linux 执行或 soak 证据，不提升协议成熟度。原生 QUIC / QPM 的物理 UDP 计量仍未接入。
+
 UDP 可由 SOCKS5 `UDP ASSOCIATE`、Linux TUN 或 TPROXY IPv4/IPv6 flow 进入。表中的成熟度只描述 UDP relay，不继承同协议 TCP 的等级。
 
 | Surge 类型 | UDP 成熟度 | 当前行为与限制 |

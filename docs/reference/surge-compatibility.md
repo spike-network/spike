@@ -463,6 +463,8 @@ HTTP 与 SSH 节点的编辑字段元数据将 `test-timeout`、`test-udp`、`hy
 
 常规编辑的 IPv6 DNS 回归覆盖根文件及 General include：使用 `update_general_profile_values` 开启 / 关闭 `ipv6` 并正常重载，以合成双栈 Host / 别名实际查询 A / AAAA。新快照返回新族配置，首次查询不复用旧缓存，重复查询命中新缓存；保留的旧快照及其缓存继续遵循原值。含未知 FINAL 策略的重载失败时活动 revision 与 DNS 回答保持。该测试无监听和外部 DNS，不证明系统 DNS、上游查询、出站连接或 Mac 保存事务 / GUI 验收，也不改变兼容状态。
 
+UDP-over-TCP 会话现显式设置引擎统计归属；HTTP/2 CONNECT-UDP、VMess、AnyTLS 与 Snell 子任务通过已有 connector 上下文继承物理 TCP 计量及私有测试退役。TLS / 协议封装以下计一次，失败握手已读写字节也计入；不按逻辑 UDP payload 重复累加。本项不覆盖原生 QUIC / Snell QPM socket，不改变上述部分生效边界。
+
 ## `[Proxy Group]`
 
 ### Group 类型
