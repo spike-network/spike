@@ -354,6 +354,7 @@ pub struct ControlPlane {
     >,
     profile_log_reload: bool,
     network_change_events: AtomicU64,
+    host_network_provided: AtomicBool,
     editor_network: crate::runtime::editor_network::EditorNetworkTracker,
     last_network_change: StdMutex<Option<(u64, String)>>,
     script_control_plane: StdMutex<Option<Weak<ControlPlane>>>,

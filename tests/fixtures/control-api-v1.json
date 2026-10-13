@@ -17,6 +17,7 @@
     "mitm_state": 1,
     "operational_event_metadata": 1,
     "panels": 1,
+    "network_context": 1,
     "policy_traffic_metrics": 1,
     "provider_refresh_tasks": 3,
     "reload_preview": 1,

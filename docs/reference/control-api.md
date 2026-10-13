@@ -111,7 +111,7 @@ It reports the zero-based declaration `index`, `expression`,
 URLs and credentials are not included. No match omits the object; older servers
 also omit it. A status read does not discover a network or apply any setting.
 
-DNS overrides currently apply at startup and explicit profile reload, with the
+DNS overrides apply at startup, explicit profile reload and network updates, with the
 normal immutable snapshot activation and failure retention. Declarations use
 first-match order; omitted fields inherit global DNS and an explicit encrypted
 DNS `off` clears that field. It does not disable a TCP DNS transport explicitly
@@ -123,14 +123,29 @@ fingerprints do not expose configured endpoint URLs.
 Candidates with an explicit network identity also bind SUBNET/cellular rules
 and subnet-group selection to that same immutable input. A changed identity is
 reported as `snapshot.network_context` even when no SSID Setting matches;
-the summary does not expose the input's raw network names. Request-level
+the reload change summary does not expose the input's raw network names. Request-level
 overrides retain precedence, and unbound callers retain existing host capture.
-This internal snapshot binding is not a new HTTP update endpoint or automatic
-network-change executor.
+POST `/network/context` (including native API prefixes) accepts a network identity
+object: optional `ssid`, `bssid`, `routers` (IP strings), `network_type`
+(`wifi`, `wired`, `cellular`), `mccmnc` and `cellular_radio`. Omitted fields are
+unknown; an empty object explicitly describes an unknown/disconnected network.
+`features.network_context=1` advertises this endpoint. Normal authentication,
+Host/Origin and runtime guards apply. The response is the current status.
+
+Updates rebuild from the loaded configuration, not source files, and do not
+download resources. DNS, rules and groups switch together; a failed candidate
+retains the old snapshot and identity. Identical identities do not advance the
+revision. Network updates emit `network-changed`, not `profile-reloaded`, and
+preserve loaded-at time, selections, script feature flags and persistent store.
+Native platform network events rebind the captured identity unless a host has
+provided one. A host-supplied identity remains authoritative until DELETE
+`/network/context` returns discovery to Core. Identity overrides are not persisted.
+FFI hosts use `set_network_context` with `context` set to the same object or null
+to reset. Mac live Wi-Fi identity production is not connected yet.
 
 `suspend_requested` and `tfo_behaviour` are requested configuration, not evidence
-of host suspension or an applied TFO override. Automatic network-change
-application, Mac live identity input, host suspend/resume, per-network TFO,
+of host suspension or an applied TFO override. Mac live identity input,
+host suspend/resume, per-network TFO,
 metered-network mode, and iOS cellular fallback remain unimplemented. Network
 identity uses the existing Core capture, including launch-time `SPIKE_SSID` and
 `SPIKE_BSSID` inputs; missing Wi-Fi identity is not guessed.

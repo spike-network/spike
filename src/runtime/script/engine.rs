@@ -267,6 +267,20 @@ impl ScriptRuntime {
         Arc::new(fork)
     }
 
+    pub(crate) fn fork_for_network(&self, generation: u64) -> Arc<Self> {
+        let mut fork = Self::new(
+            self.scripts.as_ref().clone(),
+            Arc::clone(&self.store),
+            generation,
+        );
+        fork.permits = Arc::clone(&self.permits);
+        fork.http_permits = Arc::clone(&self.http_permits);
+        fork.enabled = Arc::clone(&self.enabled);
+        fork.rewrite_enabled = Arc::clone(&self.rewrite_enabled);
+        fork.capture_enabled = Arc::clone(&self.capture_enabled);
+        Arc::new(fork)
+    }
+
     pub(crate) fn attach(
         &self,
         router: Arc<Router>,

@@ -271,7 +271,7 @@ fn per_network_dns_is_applied_at_startup_reload_and_retained_after_failed_reload
     let original = std::fs::read_to_string(&profile).unwrap();
     let base = original.replace("[General]\n", &format!("[General]\nread-etc-hosts=false\nipv6=false\ndns-server={udp_address}\nencrypted-dns-server=tcp://127.0.0.1:9\n"));
     let selected = format!(
-        "{base}\n[SSID Setting]\n\"SSID:Mock Network\" encrypted-dns-server=tcp://{tcp_address},suspend=true,tfo-behaviour=force-disabled\n"
+        "{base}\n[SSID Setting]\n\"SSID:Mock Network\" encrypted-dns-server=tcp://{tcp_address},suspend=true,tfo-behaviour=force-disabled\nSSID:Other encrypted-dns-server=off\nSSID:Invalid encrypted-dns-server=tls://dns.example.test/private?key=mock-secret\n"
     );
     std::fs::write(&profile, &selected).unwrap();
     runtime
@@ -320,6 +320,61 @@ fn per_network_dns_is_applied_at_startup_reload_and_retained_after_failed_reload
     query("network.example.test", "203.0.113.21");
     assert_eq!(tcp_requests.load(Ordering::Relaxed), 1);
     assert_eq!(udp_requests.load(Ordering::Relaxed), 0);
+    let context_url = format!("{}/spike/network/context", runtime.base_url);
+    assert_eq!(
+        client
+            .post(&context_url)
+            .body("{}")
+            .send()
+            .unwrap()
+            .status(),
+        401
+    );
+    assert_eq!(
+        client
+            .post(&context_url)
+            .bearer_auth(CONTROL_PASSWORD)
+            .body("{\"network_type\":\"invalid\"}")
+            .send()
+            .unwrap()
+            .status(),
+        400
+    );
+    let switch = |ssid: &str| {
+        client
+            .post(&context_url)
+            .bearer_auth(CONTROL_PASSWORD)
+            .header("content-type", "application/json")
+            .body(
+                serde_json::to_vec(&serde_json::json!({"ssid":ssid,"network_type":"wifi"}))
+                    .unwrap(),
+            )
+            .send()
+            .unwrap()
+    };
+    // An un-reloaded source edit must not be adopted by a network update.
+    std::fs::write(&profile, "invalid profile").unwrap();
+    let switched = read_json(switch("Other"));
+    assert_eq!(switched["network_setting"]["index"], 1);
+    query("network.example.test", "203.0.113.22");
+    assert_eq!(read_json(switch("Other"))["revision"], switched["revision"]);
+    let failed = switch("Invalid");
+    assert!(!failed.status().is_success());
+    assert!(!failed.text().unwrap().contains("mock-secret"));
+    assert_eq!(status()["revision"], switched["revision"]);
+    query("network.example.test", "203.0.113.22");
+    read_json(switch("Mock Network"));
+    query("network.example.test", "203.0.113.21");
+    assert_eq!(
+        read_json(
+            client
+                .delete(&context_url)
+                .bearer_auth(CONTROL_PASSWORD)
+                .send()
+                .unwrap()
+        )["network_setting"]["index"],
+        0
+    );
     let off = selected.replace(
         &format!("tcp://{tcp_address},suspend=true,tfo-behaviour=force-disabled"),
         "off",
@@ -372,7 +427,7 @@ fn per_network_dns_is_applied_at_startup_reload_and_retained_after_failed_reload
             .unwrap(),
     );
     assert_eq!(restarted["addresses"], serde_json::json!(["203.0.113.22"]));
-    assert_eq!(udp_requests.load(Ordering::Relaxed), 4);
+    assert_eq!(udp_requests.load(Ordering::Relaxed), 5);
 }
 
 #[test]
@@ -723,6 +778,16 @@ fn policy_metrics_count_live_bytes_survive_reload_and_reset_on_restart() {
         assert!(header.len() < 4096);
     }
     assert!(header.starts_with(b"HTTP/1.1 200"));
+    client
+        .post(format!("{}/spike/network/context", runtime.base_url))
+        .bearer_auth(CONTROL_PASSWORD)
+        .header("content-type", "application/json")
+        .body(r#"{"ssid":"Mock Network","network_type":"wifi"}"#)
+        .send()
+        .unwrap()
+        .error_for_status()
+        .unwrap();
+    // The replaced engine must not interrupt an established client stream.
     tunnel.write_all(b"ping").unwrap();
     let mut bytes = [0; 4];
     remote.read_exact(&mut bytes).unwrap();

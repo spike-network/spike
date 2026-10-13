@@ -501,6 +501,9 @@ enum RuntimeRequest {
         error: Option<String>,
     },
     NetworkSummary,
+    SetNetworkContext {
+        context: Option<spike_core::profile::SubnetNetwork>,
+    },
     ProfileDiff,
     ScriptLog {
         script: Option<String>,
@@ -1082,6 +1085,10 @@ impl SpikeRuntime {
                 }
                 RuntimeRequest::NetworkSummary => serde_json::to_value(plane.network_summary())
                     .context("serialize network summary"),
+                RuntimeRequest::SetNetworkContext { context } => {
+                    serde_json::to_value(plane.set_network_context(context).await?)
+                        .context("serialize network context update")
+                }
                 RuntimeRequest::ProfileDiff => plane.profile_diff().await,
                 RuntimeRequest::ScriptLog { script, limit } => {
                     serde_json::to_value(plane.script_records(script.as_deref(), limit))
@@ -3604,6 +3611,38 @@ mod tests {
         assert!(!system_proxy.enabled);
         assert!(!system_proxy.available);
 
+        runtime.control.shutdown();
+        runtime.join();
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn embedded_network_context_update_and_reset() {
+        let (runtime, root, _) = start_test_runtime();
+        let request: RuntimeRequest = serde_json::from_value(json!({
+            "command": "set_network_context",
+            "context": {"ssid": "Mock Network", "network_type": "wifi"}
+        }))
+        .unwrap();
+        let updated = runtime.request(request).unwrap();
+        let repeated = runtime
+            .request(RuntimeRequest::SetNetworkContext {
+                context: Some(spike_core::profile::SubnetNetwork {
+                    ssid: Some("Mock Network".into()),
+                    network_type: Some(spike_core::profile::SubnetNetworkType::Wifi),
+                    ..Default::default()
+                }),
+            })
+            .unwrap();
+        assert_eq!(updated["revision"], repeated["revision"]);
+        assert_eq!(
+            runtime.request(RuntimeRequest::NetworkSummary).unwrap()["ssid"],
+            "Mock Network"
+        );
+        let reset = runtime
+            .request(RuntimeRequest::SetNetworkContext { context: None })
+            .unwrap();
+        assert_eq!(reset["ok"], true);
         runtime.control.shutdown();
         runtime.join();
         std::fs::remove_dir_all(root).unwrap();

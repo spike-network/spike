@@ -271,6 +271,10 @@ fn native_control_routes() -> AxumRouter<ControlApiState> {
         .route("/geoip/update", post(control_geodata_update))
         .route("/http/probe", post(control_http_probe))
         .route("/reload", post(control_reload).put(control_reload))
+        .route(
+            "/network/context",
+            post(control_network_context).delete(control_network_context_reset),
+        )
         .route("/stop", post(control_stop))
         .route("/profiles", get(control_profiles))
         .route("/profiles/current", get(control_profiles_current))
@@ -2563,6 +2567,30 @@ async fn control_reload(State(state): State<ControlApiState>) -> Response {
     match state.plane.reload().await {
         Ok(reload) => control_json(StatusCode::OK, reload),
         Err(error) => control_error(StatusCode::INTERNAL_SERVER_ERROR, format!("{error:#}")),
+    }
+}
+
+async fn control_network_context(State(state): State<ControlApiState>, body: Bytes) -> Response {
+    let network = match serde_json::from_slice::<crate::profile::SubnetNetwork>(&body) {
+        Ok(network) => network,
+        Err(_) => return control_error(StatusCode::BAD_REQUEST, "invalid network context"),
+    };
+    match state.plane.set_network_context(Some(network)).await {
+        Ok(status) => control_json(StatusCode::OK, status),
+        Err(_) => control_error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "network context activation failed",
+        ),
+    }
+}
+
+async fn control_network_context_reset(State(state): State<ControlApiState>) -> Response {
+    match state.plane.set_network_context(None).await {
+        Ok(status) => control_json(StatusCode::OK, status),
+        Err(_) => control_error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "network context activation failed",
+        ),
     }
 }
 

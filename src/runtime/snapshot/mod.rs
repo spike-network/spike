@@ -2,6 +2,7 @@
 
 mod builder;
 mod facts;
+mod network;
 
 #[cfg(unix)]
 pub(super) use builder::load_publication_runtime_snapshot;

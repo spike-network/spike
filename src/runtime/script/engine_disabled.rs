@@ -84,6 +84,15 @@ impl ScriptRuntime {
         })
     }
 
+    pub(crate) fn fork_for_network(&self, generation: u64) -> Arc<Self> {
+        Arc::new(Self {
+            scripts: Arc::clone(&self.scripts),
+            store: Arc::clone(&self.store),
+            enabled: Arc::clone(&self.enabled),
+            generation,
+        })
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn attach(
         &self,

@@ -754,6 +754,7 @@ mod tests {
     use super::*;
     use crate::runtime::snapshot::{RuntimeStores, SnapshotLoadOptions, load_snapshot_at_revision};
     use std::path::PathBuf;
+    use std::sync::atomic::Ordering;
     use tokio_util::sync::CancellationToken;
 
     struct Fixture {
@@ -942,6 +943,157 @@ mod tests {
     }
 
     const MANAGED_URL: &str = "https://profiles.example.test/managed";
+
+    #[tokio::test]
+    async fn network_context_activation_uses_loaded_sources_and_retains_host_authority() {
+        let fixture = Fixture::new();
+        std::fs::write(fixture.root.join("event.js"), "$done({});").unwrap();
+        std::fs::write(&fixture.active, "[General]\nread-etc-hosts=false\ndns-server=192.0.2.53\n[Script]\nNetwork=type=event,event-name=network-changed,script-path=event.js\nReload=type=event,event-name=profile-reloaded,script-path=event.js\n[SSID Setting]\nSSID:Mock dns-server=192.0.2.54\n[Rule]\nSUBNET,SSID:Mock,REJECT\nFINAL,DIRECT\n").unwrap();
+        let plane = fixture.plane_with_default_listener(false).await;
+        let original = plane.state.load_full();
+        let original_ssid = original.router.network_ssid();
+        original.scripts.set_enabled(false);
+        std::fs::write(&fixture.active, "not a valid profile").unwrap();
+        let context = crate::profile::SubnetNetwork {
+            ssid: Some("Mock".into()),
+            ..Default::default()
+        };
+        let mut script_events = plane.script_event_receiver.lock().unwrap().take().unwrap();
+        let result = plane
+            .set_network_context(Some(context.clone()))
+            .await
+            .unwrap();
+        assert_eq!(result.revision, Some(8));
+        let next = plane.state.load_full();
+        assert!(Arc::ptr_eq(&next.profile, &original.profile));
+        assert!(Arc::ptr_eq(&next.general, &original.general));
+        assert!(!Arc::ptr_eq(&next.router, &original.router));
+        assert!(!Arc::ptr_eq(&next.scripts, &original.scripts));
+        assert!(!next.scripts.enabled());
+        next.scripts.set_enabled(true);
+        assert!(original.scripts.enabled());
+        assert_eq!(next.loaded_at_unix, original.loaded_at_unix);
+        assert_eq!(
+            next.dns.config().servers,
+            vec!["192.0.2.54:53".parse::<std::net::SocketAddr>().unwrap()]
+        );
+        assert_eq!(next.router.network_ssid().as_deref(), Some("Mock"));
+        assert_eq!(original.router.network_ssid(), original_ssid);
+        assert_eq!(script_events.try_recv().unwrap().name, "network-changed");
+        assert!(script_events.try_recv().is_err());
+        assert_eq!(
+            plane
+                .set_network_context(Some(context))
+                .await
+                .unwrap()
+                .revision,
+            Some(8)
+        );
+        assert_eq!(plane.network_change_status().events_total, 1);
+        plane.handle_network_change("test-native-observer").await;
+        assert_eq!(
+            plane
+                .state
+                .load()
+                .network_context
+                .as_ref()
+                .unwrap()
+                .ssid
+                .as_deref(),
+            Some("Mock")
+        );
+        assert_eq!(plane.status().revision, Some(8));
+        let reset = plane.set_network_context(None).await.unwrap();
+        assert!(reset.revision.unwrap() >= 8);
+        assert!(!plane.host_network_provided.load(Ordering::Acquire));
+    }
+
+    #[tokio::test]
+    async fn invalid_selected_network_keeps_snapshot_authority_and_editor_revision() {
+        let fixture = Fixture::new();
+        std::fs::write(&fixture.active, "[General]\ndns-server=192.0.2.53\n[SSID Setting]\nSSID:Invalid encrypted-dns-server=tls://dns.example.test/private?key=mock-secret\n[Rule]\nFINAL,DIRECT\n").unwrap();
+        let plane = fixture.plane_with_default_listener(false).await;
+        let original = plane.state.load_full();
+        let revision = plane.read_editor_network_revision().unwrap();
+        assert!(
+            plane
+                .set_network_context(Some(crate::profile::SubnetNetwork {
+                    ssid: Some("Invalid".into()),
+                    ..Default::default()
+                }))
+                .await
+                .is_err()
+        );
+        assert!(Arc::ptr_eq(&original, &plane.state.load_full()));
+        plane.verify_editor_network_revision(&revision).unwrap();
+        assert!(!plane.host_network_provided.load(Ordering::Acquire));
+        assert_eq!(plane.network_change_status().events_total, 0);
+    }
+
+    #[tokio::test]
+    async fn network_context_switch_rebinds_rules_groups_and_temporary_rules_together() {
+        let fixture = Fixture::new();
+        let source = "[General]\ndns-server=192.0.2.53\n[Proxy Group]\nNetwork=subnet,default=REJECT,SSID:Mock-A=DIRECT\nChoice=select,DIRECT,REJECT\n[SSID Setting]\nSSID:Mock-A dns-server=192.0.2.54\nSSID:Mock-B dns-server=192.0.2.55\n[Rule]\nSUBNET,SSID:Mock-A,DIRECT\nFINAL,Network\n";
+        std::fs::write(&fixture.active, source).unwrap();
+        let plane = fixture.plane_with_default_listener(false).await;
+        plane
+            .select_group_with_options("Choice", "REJECT", false)
+            .await
+            .unwrap();
+        plane
+            .change_temporary_rules(super::super::TemporaryRuleChange::Add(
+                "SUBNET,SSID:Mock-B,REJECT".into(),
+            ))
+            .await
+            .unwrap();
+        for name in ["Mock-A", "Mock-B"] {
+            plane
+                .set_network_context(Some(crate::profile::SubnetNetwork {
+                    ssid: Some(name.into()),
+                    ..Default::default()
+                }))
+                .await
+                .unwrap();
+            let snap = plane.state.load_full();
+            let expected = if name == "Mock-A" { "DIRECT" } else { "REJECT" };
+            let request = crate::runtime::router::RequestMeta {
+                host: "target.example.test".into(),
+                ..Default::default()
+            };
+            assert_eq!(snap.router.match_policy(&request), expected);
+            assert_eq!(
+                snap.engine.current_selection("Network").await.as_deref(),
+                Some(expected)
+            );
+            assert_eq!(
+                snap.engine.current_selection("Choice").await.as_deref(),
+                Some("REJECT")
+            );
+            assert_eq!(snap.router.temporary_rule_count(), 1);
+            let next_name = if name == "Mock-A" { "Mock-B" } else { "Mock-A" };
+            plane
+                .set_network_context(Some(crate::profile::SubnetNetwork {
+                    ssid: Some(next_name.into()),
+                    ..Default::default()
+                }))
+                .await
+                .unwrap();
+            assert_eq!(snap.router.match_policy(&request), expected);
+            assert_eq!(
+                snap.engine.current_selection("Network").await.as_deref(),
+                Some(expected)
+            );
+        }
+        plane.reload().await.unwrap();
+        assert_eq!(
+            plane.state.load().router.network_ssid().as_deref(),
+            Some("Mock-A")
+        );
+        assert_eq!(
+            plane.state.load().dns.config().servers,
+            vec!["192.0.2.54:53".parse().unwrap()]
+        );
+    }
 
     fn managed_text(policy: &str) -> String {
         format!(

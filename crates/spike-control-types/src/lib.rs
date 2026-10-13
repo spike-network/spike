@@ -154,6 +154,7 @@ impl ControlApiInfo {
                 ("policy_traffic_metrics".into(), 1),
                 ("ip_rewrite_metrics".into(), 1),
                 ("panels".into(), 1),
+                ("network_context".into(), 1),
             ]),
         }
     }

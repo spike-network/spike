@@ -721,6 +721,44 @@ impl Router {
         self.network_context = network;
     }
 
+    pub(crate) fn fork_for_network(
+        &self,
+        network: Arc<crate::profile::SubnetNetwork>,
+        scripts: Arc<crate::runtime::script::ScriptRuntime>,
+        profile: &Profile,
+    ) -> Result<Self> {
+        let mut fork = Self::from_compiled(self.compiled.clone());
+        fork.network_context = Some(network);
+        fork.rule_hits = Arc::clone(&self.rule_hits);
+        fork.attach_scripts(scripts);
+        *fork
+            .outbound
+            .write()
+            .unwrap_or_else(|error| error.into_inner()) = self
+            .outbound
+            .read()
+            .unwrap_or_else(|error| error.into_inner())
+            .clone();
+        *fork
+            .dynamic_routes
+            .write()
+            .unwrap_or_else(|error| error.into_inner()) = self
+            .dynamic_routes
+            .read()
+            .unwrap_or_else(|error| error.into_inner())
+            .clone();
+        let temporary = self.temporary_rules.load_full();
+        fork.temporary_rules.store(Arc::new(TemporaryRuleState {
+            entries: temporary.entries.clone(),
+            next_id: temporary.next_id,
+            generation: temporary.generation,
+            matcher: None,
+            hits: temporary.hits.clone(),
+        }));
+        fork.inherit_temporary_rules(self, profile)?;
+        Ok(fork)
+    }
+
     pub(crate) fn network_ssid(&self) -> Option<String> {
         self.network_context
             .as_ref()

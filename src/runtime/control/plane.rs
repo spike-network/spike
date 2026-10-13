@@ -5,6 +5,11 @@ struct ReloadCacheTarget {
     targeted_provider_refresh: bool,
 }
 
+enum SnapshotActivationReason {
+    Profile { scheduled_provider_refresh: bool },
+    Network,
+}
+
 /// Outcome of a background refresh of the resources that were due.
 pub(super) struct DueProviderRefresh {
     /// Present when at least one resource was refreshed and activated.
@@ -87,6 +92,7 @@ impl ControlPlane {
             log_filter,
             profile_log_reload,
             network_change_events: AtomicU64::new(0),
+            host_network_provided: AtomicBool::new(false),
             editor_network: Default::default(),
             last_network_change: StdMutex::new(None),
             script_control_plane: StdMutex::new(None),
@@ -191,6 +197,81 @@ impl ControlPlane {
         self.stores.load_full()
     }
 
+    /// Update this instance's network identity without reloading configuration sources.
+    /// `None` returns identity discovery to the Core platform observer.
+    pub async fn set_network_context(
+        &self,
+        network: Option<crate::profile::SubnetNetwork>,
+    ) -> Result<crate::runtime::ControlStatus> {
+        let _reload_guard = self.reload_lock.lock().await;
+        let host_provided = network.is_some();
+        let network = network.unwrap_or_else(crate::runtime::network::current);
+        let changed = self.rebind_network_locked(network).await?;
+        self.host_network_provided
+            .store(host_provided, Ordering::Release);
+        if changed {
+            self.record_network_change("host-context", 0);
+        }
+        let status = self.status();
+        let snapshot = self.state.load_full();
+        drop(_reload_guard);
+        if changed {
+            snapshot
+                .engine
+                .warm_dynamic_policy_routes(Arc::clone(&snapshot.dns))
+                .await;
+        }
+        Ok(status)
+    }
+
+    async fn rebind_network_locked(&self, network: crate::profile::SubnetNetwork) -> Result<bool> {
+        let current = self.state.load_full();
+        if current.network_context.as_deref() == Some(&network) {
+            return Ok(false);
+        }
+        let _device_guard = self.device_lock.lock().await;
+        let stores = self.current_stores();
+        let candidate = current
+            .with_network_context(
+                network,
+                &stores,
+                &self.directories,
+                self.conn_log.runtime_metrics(),
+                self.transparent.reload_config.transparent_hijack_port,
+            )
+            .await?;
+        let _editor_network_change = self.editor_network.begin_change();
+        self.activate_snapshot_locked(
+            current,
+            candidate,
+            stores,
+            true,
+            SnapshotActivationReason::Network,
+        )
+        .await?;
+        let snap = self.state.load_full();
+        snap.client_metadata.invalidate();
+        Ok(true)
+    }
+
+    fn record_network_change(&self, source: &str, dns_cache_entries_removed: usize) {
+        let events_total = self.network_change_events.fetch_add(1, Ordering::Relaxed) + 1;
+        *self
+            .last_network_change
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = Some((unix_time_millis(), source.to_owned()));
+        self.events.publish(
+            "network.changed",
+            serde_json::json!({
+                "revision": self.state.load().revision,
+                "source": source,
+                "events_total": events_total,
+                "dns_cache_entries_removed": dns_cache_entries_removed,
+            }),
+        );
+        self.queue_script_event("network-changed", serde_json::json!({}));
+    }
+
     #[cfg(any(target_os = "linux", target_os = "macos", test))]
     #[cfg_attr(not(any(target_os = "linux", target_os = "macos")), allow(dead_code))]
     pub(crate) async fn handle_network_change(&self, source: &str) {
@@ -221,6 +302,23 @@ impl ControlPlane {
                 None
             }
         };
+        let rebound = {
+            let _reload_guard = self.reload_lock.lock().await;
+            if self.host_network_provided.load(Ordering::Acquire) {
+                false
+            } else {
+                match self
+                    .rebind_network_locked(crate::runtime::network::current())
+                    .await
+                {
+                    Ok(changed) => changed,
+                    Err(error) => {
+                        warn!(%error, "network context update failed; retaining previous snapshot");
+                        false
+                    }
+                }
+            }
+        };
         let snap = self.state.load_full();
         let dns_cache_entries_removed = snap.dns.invalidate_network_state().await;
         if system_wake {
@@ -229,6 +327,11 @@ impl ControlPlane {
             snap.engine.invalidate_network_state().await;
         }
         snap.client_metadata.invalidate();
+        if rebound {
+            snap.engine
+                .warm_dynamic_policy_routes(Arc::clone(&snap.dns))
+                .await;
+        }
         let changed_at = unix_time_millis();
         let events_total = self.network_change_events.fetch_add(1, Ordering::Relaxed) + 1;
         *self
@@ -3154,10 +3257,30 @@ impl ControlPlane {
     pub(super) async fn activate_prepared_snapshot_locked(
         &self,
         current: Arc<RuntimeSnapshot>,
-        mut snap: Arc<RuntimeSnapshot>,
+        snap: Arc<RuntimeSnapshot>,
         candidate_stores: Arc<RuntimeStores>,
         same_profile: bool,
         scheduled_provider_refresh: bool,
+    ) -> Result<crate::runtime::ControlReload> {
+        self.activate_snapshot_locked(
+            current,
+            snap,
+            candidate_stores,
+            same_profile,
+            SnapshotActivationReason::Profile {
+                scheduled_provider_refresh,
+            },
+        )
+        .await
+    }
+
+    async fn activate_snapshot_locked(
+        &self,
+        current: Arc<RuntimeSnapshot>,
+        mut snap: Arc<RuntimeSnapshot>,
+        candidate_stores: Arc<RuntimeStores>,
+        same_profile: bool,
+        reason: SnapshotActivationReason,
     ) -> Result<crate::runtime::ControlReload> {
         ensure!(
             Arc::ptr_eq(&current, &self.state.load_full())
@@ -3178,23 +3301,25 @@ impl ControlPlane {
         let cache_view = prepared
             .staged_cache_dir()
             .unwrap_or(&self.directories.cache_dir);
-        prepared.provider_refresh = ProviderRefreshPlan::from_resources(
-            &prepared.ruleset_resources,
-            prepared.engine.table(),
-            cache_view,
-            &self.directories.cache_dir,
-            (
-                prepared.general.geoip_maxmind_url.as_deref(),
-                prepared.geoip.loaded(),
-            ),
-            (
-                prepared.general.asn_maxmind_url.as_deref(),
-                prepared.geoip.asn_database_info().is_some(),
-            ),
-            !prepared.general.disable_geoip_db_auto_update,
-        )
-        .with_remote_includes(&prepared.remote_include_resources, cache_view)
-        .with_scripts(prepared.scripts.definitions(), cache_view);
+        if matches!(reason, SnapshotActivationReason::Profile { .. }) {
+            prepared.provider_refresh = ProviderRefreshPlan::from_resources(
+                &prepared.ruleset_resources,
+                prepared.engine.table(),
+                cache_view,
+                &self.directories.cache_dir,
+                (
+                    prepared.general.geoip_maxmind_url.as_deref(),
+                    prepared.geoip.loaded(),
+                ),
+                (
+                    prepared.general.asn_maxmind_url.as_deref(),
+                    prepared.geoip.asn_database_info().is_some(),
+                ),
+                !prepared.general.disable_geoip_db_auto_update,
+            )
+            .with_remote_includes(&prepared.remote_include_resources, cache_view)
+            .with_scripts(prepared.scripts.definitions(), cache_view);
+        }
         let super::reload::SnapshotActivationPlan {
             reload,
             current_plan,
@@ -3382,8 +3507,17 @@ impl ControlPlane {
         // be free for the new engine, and streams keep their own sessions.
         prev.engine.retire();
         log_selection_warning_entries(&selection_warnings);
-        self.queue_script_event("profile-reloaded", serde_json::json!({}));
-        if scheduled_provider_refresh {
+        if matches!(reason, SnapshotActivationReason::Profile { .. }) {
+            self.queue_script_event("profile-reloaded", serde_json::json!({}));
+        }
+        if matches!(reason, SnapshotActivationReason::Network) {
+            info!(revision = reload.revision, "network context activated");
+        } else if matches!(
+            reason,
+            SnapshotActivationReason::Profile {
+                scheduled_provider_refresh: true
+            }
+        ) {
             info!(
                 revision = reload.revision,
                 groups = reload.groups,
@@ -4752,9 +4886,18 @@ impl ControlPlane {
     }
 
     pub fn network_summary(&self) -> crate::runtime::ControlNetworkSummary {
-        let network = crate::runtime::network::diagnostic_snapshot();
-        let dns_servers = self
-            .current()
+        let mut network = crate::runtime::network::diagnostic_snapshot();
+        let snap = self.current();
+        if let Some(context) = &snap.network_context {
+            network.ssid = context.ssid.clone();
+            network.routers = context.routers.clone();
+            network.network_type = context.network_type.map(|kind| match kind {
+                crate::profile::SubnetNetworkType::Wifi => "wifi".into(),
+                crate::profile::SubnetNetworkType::Wired => "wired".into(),
+                crate::profile::SubnetNetworkType::Cellular => "cellular".into(),
+            });
+        }
+        let dns_servers = snap
             .dns
             .config()
             .servers
