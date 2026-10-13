@@ -222,6 +222,11 @@ complete an editor publication transaction.
 
 ## Information panels
 
+Embedded hosts use `panels` and `refresh_panel` FFI commands with the same
+response shapes and cache. `refresh_panel` accepts `name` and an optional
+`trigger` (`button` by default, or `auto-interval`); no background execution
+is added by the bridge.
+
 `features.panels = 1` advertises `GET /spike/panels` and
 `POST /spike/panels/{name}/refresh`. These native endpoints use the normal
 Control API authentication. Encode the panel name as one URL path segment.

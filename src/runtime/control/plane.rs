@@ -1330,10 +1330,10 @@ impl ControlPlane {
         })
     }
 
-    pub(crate) async fn refresh_panel(
+    pub async fn refresh_panel(
         &self,
         name: &str,
-        trigger: crate::runtime::panel::PanelTrigger,
+        trigger: crate::runtime::PanelTrigger,
     ) -> Result<Value> {
         let snapshot = self.current();
         let panel = snapshot

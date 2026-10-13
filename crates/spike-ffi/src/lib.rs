@@ -286,6 +286,12 @@ enum RuntimeRequest {
     TrafficOverview,
     SystemProxyBypass,
     Groups,
+    Panels,
+    RefreshPanel {
+        name: String,
+        #[serde(default)]
+        trigger: spike_core::runtime::PanelTrigger,
+    },
     Profiles,
     Providers,
     Modules,
@@ -711,6 +717,10 @@ impl SpikeRuntime {
                 }
                 RuntimeRequest::Groups => serde_json::to_value(plane.list_groups().await)
                     .context("serialize policy groups"),
+                RuntimeRequest::Panels => Ok(plane.panels()),
+                RuntimeRequest::RefreshPanel { name, trigger } => {
+                    plane.refresh_panel(&name, trigger).await
+                }
                 RuntimeRequest::Profiles => Ok(json!({
                     "profiles": plane.list_profile_names().await,
                 })),
@@ -3923,6 +3933,62 @@ mod tests {
             .unwrap();
             assert!(matches!(request, RuntimeRequest::EditHttpCapture { .. }));
         }
+    }
+
+    #[test]
+    fn panel_requests_share_on_demand_cache_and_trigger_semantics() {
+        struct Fixture {
+            runtime: SpikeRuntime,
+            root: PathBuf,
+        }
+        impl Drop for Fixture {
+            fn drop(&mut self) {
+                self.runtime.control.shutdown();
+                self.runtime.join();
+                let _ = std::fs::remove_dir_all(&self.root);
+            }
+        }
+        let (runtime, root, _) = start_test_runtime_with_setup(
+            "[Script]\nPanelScript = type=generic,script-path=panel.js\n[Panel]\nStatic = title=Static,content=Ready\nDynamic = title=Waiting,script-name=PanelScript,update-interval=3600\n",
+            |root| {
+                std::fs::write(
+                    root.join("panel.js"),
+                    "$done({title: $input.panelName, content: $trigger, style: 'good'});",
+                )
+                .unwrap();
+            },
+        );
+        let fixture = Fixture { runtime, root };
+        let request = |value| {
+            fixture
+                .runtime
+                .request(serde_json::from_value(value).unwrap())
+        };
+        let listed = request(json!({"command":"panels"})).unwrap();
+        assert_eq!(listed["panels"][0]["content"], "Ready");
+        assert_eq!(listed["panels"][1]["title"], "Waiting");
+        let automatic = request(
+            json!({"command":"refresh_panel", "name":"Dynamic", "trigger":"auto-interval"}),
+        )
+        .unwrap();
+        assert_eq!(automatic["revision"], listed["revision"]);
+        assert_eq!(automatic["panel"]["content"], "auto-interval");
+        assert_eq!(automatic["panel"]["title"], "Dynamic");
+        let manual = request(json!({"command":"refresh_panel", "name":"Dynamic"})).unwrap();
+        assert_eq!(manual["panel"]["content"], "button");
+        let cached = request(
+            json!({"command":"refresh_panel", "name":"Dynamic", "trigger":"auto-interval"}),
+        )
+        .unwrap();
+        assert_eq!(cached["panel"]["content"], "button");
+        assert!(!cached["panel"]["refresh_due"].as_bool().unwrap());
+        assert!(request(json!({"command":"refresh_panel", "name":"Missing"})).is_err());
+        assert!(
+            serde_json::from_value::<RuntimeRequest>(
+                json!({"command":"refresh_panel", "name":"Dynamic", "trigger":"timer"})
+            )
+            .is_err()
+        );
     }
 
     #[test]

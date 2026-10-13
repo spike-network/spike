@@ -42,6 +42,7 @@ mod network_change;
 pub use editor_network::EditorNetworkRevision;
 mod outbound;
 mod panel;
+pub use panel::PanelTrigger;
 mod policy;
 mod process;
 pub use process::{SocketOwnerLookup, set_socket_owner_lookup};

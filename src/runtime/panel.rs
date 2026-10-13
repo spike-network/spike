@@ -8,7 +8,7 @@ use std::sync::Mutex;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 #[derive(Debug, Clone, Copy, Default, Deserialize)]
-pub(crate) enum PanelTrigger {
+pub enum PanelTrigger {
     #[default]
     #[serde(rename = "button")]
     Button,
