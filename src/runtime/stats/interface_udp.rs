@@ -115,6 +115,17 @@ impl InterfaceTraffic {
     }
 }
 
+#[cfg(target_os = "macos")]
+impl spike_transport::UdpTrafficObserver for InterfaceTraffic {
+    fn received(&self, interface: Option<&str>, bytes: usize) {
+        self.record_udp(interface.map(str::to_owned), bytes, true);
+    }
+
+    fn sent(&self, socket: &UdpSocket, bytes: usize) {
+        self.observe_udp_sent(socket, bytes);
+    }
+}
+
 impl super::RuntimeMetrics {
     pub(crate) fn try_send_udp_to(
         &self,

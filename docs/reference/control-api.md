@@ -150,7 +150,7 @@ Older servers may omit `ip_rewrite`; typed clients default it to zero.
 policy-directed outbound TCP opened by the shared connector and accepted proxy
 TCP sockets (HTTP/SOCKS, MTProto and TCP port forwarding), plus DIRECT,
 native Shadowsocks/SOCKS5 UDP, SOCKS5 UDP ingress/replies, native Snell v5
-QPM and WireGuard peer UDP. Native Quinn UDP,
+QPM, WireGuard peer UDP and policy-scoped native Quinn UDP. Unscoped Quinn,
 unscoped DNS/bootstrap/resource connections, external daemon traffic
 and other platforms are not yet covered. These are not whole-engine network
 totals; the metric HELP text also marks partial transport coverage.

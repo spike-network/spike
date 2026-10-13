@@ -44,6 +44,7 @@ impl Drop for Restore {
 struct Entered {
     _worker: Option<(Box<dyn ScopeGuard>, Restore)>,
     _traffic: crate::traffic::TcpTrafficGuard,
+    _udp_traffic: crate::udp_traffic::UdpTrafficGuard,
 }
 
 /// A captured context can be used by library executors after the parent exits.
@@ -51,6 +52,7 @@ struct Entered {
 pub struct WorkerContext {
     scope: Option<Arc<dyn WorkerScope>>,
     tcp_traffic: crate::TcpTrafficContext,
+    udp_traffic: crate::UdpTrafficContext,
 }
 
 impl WorkerContext {
@@ -58,6 +60,7 @@ impl WorkerContext {
         Self {
             scope: CURRENT.with(|slot| slot.borrow().clone()),
             tcp_traffic: crate::TcpTrafficContext::capture(),
+            udp_traffic: crate::UdpTrafficContext::capture(),
         }
     }
 
@@ -65,6 +68,7 @@ impl WorkerContext {
         Self {
             scope: Some(scope),
             tcp_traffic: crate::TcpTrafficContext::default(),
+            udp_traffic: crate::UdpTrafficContext::default(),
         }
     }
 
@@ -74,21 +78,28 @@ impl WorkerContext {
 
     /// Independent telemetry also needs inheritance without worker admission.
     pub fn has_context(&self) -> bool {
-        self.is_scoped() || self.tcp_traffic.is_scoped()
+        self.is_scoped() || self.tcp_traffic.is_scoped() || self.udp_traffic.is_scoped()
     }
 
-    pub(crate) fn with_tcp_traffic(mut self, traffic: crate::TcpTrafficContext) -> Self {
+    pub fn with_tcp_traffic(mut self, traffic: crate::TcpTrafficContext) -> Self {
         self.tcp_traffic = traffic;
+        self
+    }
+
+    pub fn with_udp_traffic(mut self, traffic: crate::UdpTrafficContext) -> Self {
+        self.udp_traffic = traffic;
         self
     }
 
     fn clear(&mut self) {
         self.scope.take();
         self.tcp_traffic = crate::TcpTrafficContext::default();
+        self.udp_traffic = crate::UdpTrafficContext::default();
     }
 
     fn enter(&self) -> Entered {
         let traffic = self.tcp_traffic.enter();
+        let udp_traffic = self.udp_traffic.enter();
         let worker = self.scope.as_ref().map(|scope| {
             let previous = CURRENT.with(|slot| slot.replace(Some(Arc::clone(scope))));
             let restore = Restore {
@@ -101,6 +112,7 @@ impl WorkerContext {
         Entered {
             _worker: worker,
             _traffic: traffic,
+            _udp_traffic: udp_traffic,
         }
     }
 

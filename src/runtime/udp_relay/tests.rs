@@ -2307,6 +2307,87 @@ async fn h2_udp_flow_workers_retire_with_their_connector_scope() {
     .unwrap();
 }
 
+#[cfg(target_os = "macos")]
+#[tokio::test]
+async fn native_quinn_udp_handshakes_keep_engine_ownership_and_retire_with_the_flow() {
+    tokio::time::timeout(Duration::from_secs(8), async {
+        for protocol in ["hysteria2", "tuic"] {
+            for address in [IpAddr::V4(Ipv4Addr::LOCALHOST), IpAddr::V6(std::net::Ipv6Addr::LOCALHOST)] {
+                let peer = UdpSocket::bind(SocketAddr::new(address, 0)).await.unwrap();
+                let port = peer.local_addr().unwrap().port();
+                let auth = if protocol == "hysteria2" { "password=mock-secret" } else { "token=mock-token" };
+                let profile = parse_str(&format!(
+                    "[Proxy]\nLeaf = {protocol}, {address}, {port}, {auth}, sni=proxy.example.test, skip-cert-verify=true, udp-relay=true\n"
+                ), &ParseOptions::default()).unwrap();
+                let engine = PolicyEngine::with_dial_opts(
+                    PolicyTable::from_profile(&profile).unwrap(),
+                    DialOptions { ipv6: true, ..Default::default() },
+                );
+                let (first_tx, first_rx) = oneshot::channel();
+                let (stop_tx, stop_rx) = oneshot::channel();
+                let peer_worker = tokio::spawn(async move {
+                    let mut first_tx = Some(first_tx);
+                    let mut stop_rx = stop_rx;
+                    let mut buffer = [0; 65536];
+                    let mut received = 0;
+                    loop {
+                        tokio::select! {
+                            _ = &mut stop_rx => break,
+                            packet = peer.recv_from(&mut buffer) => {
+                                let (bytes, source) = packet.unwrap();
+                                received += bytes;
+                                if let Some(first_tx) = first_tx.take() {
+                                    assert!(bytes >= 1200);
+                                    peer.send_to(b"bad", source).await.unwrap();
+                                    first_tx.send(()).unwrap();
+                                }
+                            }
+                        }
+                    }
+                    // The client scope is retired before stop. Drain already
+                    // queued packets without depending on Tokio readiness flags.
+                    let peer = peer.into_std().unwrap();
+                    while let Ok((bytes, _)) = peer.recv_from(&mut buffer) {
+                        received += bytes;
+                    }
+                    received
+                });
+                let context = crate::runtime::dns::ConnectorDnsContext::new(None);
+                let unrelated = crate::runtime::stats::RuntimeMetrics::new();
+                let datagram = unrelated.outbound_traffic_context().scope(context.scope(async {
+                    let mut datagram = open_policy_datagram(
+                        &engine, "Leaf", "origin.example.test", Vec::new(),
+                        Duration::from_secs(30), engine.dial_options(), None,
+                    ).await.unwrap();
+                    datagram.send("origin.example.test".into(), 53, b"query".to_vec()).await.unwrap();
+                    datagram
+                })).await;
+                tokio::time::timeout(Duration::from_secs(2), first_rx).await
+                    .unwrap_or_else(|_| panic!("{protocol} {address}: no initial datagram")).unwrap();
+                let metrics = engine.runtime_metrics();
+                tokio::time::timeout(Duration::from_secs(2), async { loop {
+                    let observed = metrics.interface_traffic_snapshot();
+                    if observed.interfaces.iter().any(|(_, counters)| counters.received_bytes == 3) { break; }
+                    tokio::task::yield_now().await;
+                }}).await.unwrap_or_else(|_| panic!("{protocol} {address}: raw reply not counted: {:?}", metrics.interface_traffic_snapshot()));
+                // Keep the public handle alive: retiring its worker scope must
+                // still release the handshake endpoint and all Quinn jobs.
+                context.retire_tasks(Duration::from_secs(1)).await.unwrap();
+                stop_tx.send(()).unwrap();
+                let wire_sent = peer_worker.await.unwrap();
+                let observed = metrics.interface_traffic_snapshot();
+                assert_eq!(observed.interfaces, vec![("lo0".into(), spike_transport::PhysicalTrafficSnapshot {
+                    sent_bytes: wire_sent as u64, received_bytes: 3,
+                })]);
+                assert_eq!(observed.udp_unattributed, Default::default());
+                assert_eq!(observed.unattributed, Default::default());
+                assert_eq!(unrelated.interface_traffic_snapshot(), Default::default());
+                drop(datagram);
+            }
+        }
+    }).await.unwrap();
+}
+
 async fn assert_socks5_udp_wire_traffic(address: IpAddr, underlying: bool) {
     let control_listener = tokio::net::TcpListener::bind(SocketAddr::new(address, 0))
         .await
@@ -2444,7 +2525,11 @@ async fn quinn_socket_preserves_datagrams_over_a_policy() {
     )
     .await
     .unwrap();
-    let socket = PolicyUdpSocket::new(datagram, "127.0.0.1".to_string(), peer);
+    let socket = engine
+        .runtime_metrics()
+        .outbound_traffic_context()
+        .scope(async { PolicyUdpSocket::new(datagram, "127.0.0.1".to_string(), peer) })
+        .await;
     socket
         .try_send(&quinn::udp::Transmit {
             destination: peer,
@@ -2472,6 +2557,22 @@ async fn quinn_socket_preserves_datagrams_over_a_policy() {
     assert_eq!(&received[..metadata[0].len], b"quic packet");
     assert_eq!(metadata[0].addr, peer);
     echo_task.await.unwrap();
+
+    #[cfg(target_os = "macos")]
+    {
+        let observed = engine.runtime_metrics().interface_traffic_snapshot();
+        assert_eq!(
+            observed.interfaces,
+            vec![(
+                "lo0".into(),
+                spike_transport::PhysicalTrafficSnapshot {
+                    sent_bytes: 11,
+                    received_bytes: 11,
+                }
+            )]
+        );
+        assert_eq!(observed.udp_unattributed, Default::default());
+    }
 }
 
 #[tokio::test]

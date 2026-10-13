@@ -147,9 +147,11 @@ Shadowsocks 的证据按层级拆分如下：
 
 ## UDP 出站
 
-UDP-over-TCP dispatcher 显式传递引擎计量归属，HTTP/2、VMess、AnyTLS、Snell 子任务沿用 connector 的统计及私有测试所有权。新增本机回归精确核对失败 TLS 握手的物理字节，并验证保留 UDP handle 时私有 scope 退役仍关闭握手 socket；不改变 wire、路由、队列或复用作用域，也不增加固定参考互操作、Linux 执行或 soak 证据，不提升协议成熟度。原生 Quinn 的物理 UDP 计量仍未接入。
+UDP-over-TCP dispatcher 显式传递引擎计量归属，HTTP/2、VMess、AnyTLS、Snell 子任务沿用 connector 的统计及私有测试所有权。新增本机回归精确核对失败 TLS 握手的物理字节，并验证保留 UDP handle 时私有 scope 退役仍关闭握手 socket；不改变 wire、路由、队列或复用作用域，也不增加固定参考互操作、Linux 执行或 soak 证据，不提升协议成熟度。
 
-macOS 共享 UDP 接收观察器可同时返回逐包接口、目的地址和完整 DSCP/ECN 字节；目的地址及 traffic class 沿用调用者开启的 socket 选项，不新增必需选项、不复制 descriptor 或猜测缺失元数据。IPv4/IPv6 真实收包及 IPv6 一字节 / 原生整数 ancillary ABI 回归通过，截断控制信息仍不提供归属。此项只是 Quinn 接入的元数据基础，尚未改变原生 Quinn socket 或计数范围，不新增 reference interop / Linux / soak 证据，不提升成熟度。
+macOS 共享 UDP 接收观察器可同时返回逐包接口、目的地址和完整 DSCP/ECN 字节；目的地址及 traffic class 沿用调用者开启的 socket 选项，不新增必需选项、不复制 descriptor 或猜测缺失元数据。IPv4/IPv6 真实收包及 IPv6 一字节 / 原生整数 ancillary ABI 回归通过，截断控制信息仍不提供归属。下述 Quinn 接收层复用此元数据基础，不新增 reference interop / Linux / soak 证据，不提升成熟度。
+
+macOS policy-scoped Quinn runtime 在创建原生 UDP socket 时保留引擎观察者，按物理发送成功及每次实际收包计量；混淆/端口跳跃以上不另计，已有 policy datagram 不增加计量层。仍由 Quinn 的 `UdpSocketState` 配置 socket、处理发送及 MTU 能力；当前 Apple 单消息后端的 GSO/GRO 能力不变，非致命发送错误/MTU probe 拒绝不计发送，截断 payload 计已复制字节但不交给 QUIC。接收缺少接口元数据时走原生接收并记无法归属，保留 ECN/目的地址，不猜网卡；独立 write poller 保留 Pending future。真实本机 QUIC 握手/datagram、IPv4/IPv6 精确线量/ECN、失败发送、截断和 fallback 回归通过；Core Hysteria2/TUIC 双栈 fixture 核对实际握手及无效回复字节、引擎隔离、保留 flow handle 时的私有 scope 退役，policy bridge 核对只计一次。不涵盖未进入策略作用域的 DNS/resource/bootstrap 或外部 daemon，不新增固定协议 reference / Linux / soak 验收，不提升成熟度。
 
 UDP 可由 SOCKS5 `UDP ASSOCIATE`、Linux TUN 或 TPROXY IPv4/IPv6 flow 进入。表中的成熟度只描述 UDP relay，不继承同协议 TCP 的等级。
 

@@ -9,6 +9,8 @@ use std::time::Instant;
 struct ScopedRuntime {
     inner: Arc<dyn quinn::Runtime>,
     context: WorkerContext,
+    #[cfg(target_os = "macos")]
+    udp_traffic: spike_transport::UdpTrafficContext,
 }
 
 impl std::fmt::Debug for ScopedRuntime {
@@ -32,6 +34,13 @@ impl quinn::Runtime for ScopedRuntime {
         &self,
         socket: std::net::UdpSocket,
     ) -> std::io::Result<Arc<dyn quinn::AsyncUdpSocket>> {
+        #[cfg(target_os = "macos")]
+        if self.udp_traffic.is_scoped() {
+            return Ok(Arc::new(super::physical_udp::PhysicalUdpSocket::new(
+                socket,
+                self.udp_traffic.clone(),
+            )?));
+        }
         self.inner.wrap_udp_socket(socket)
     }
 
@@ -46,7 +55,12 @@ pub fn default_runtime() -> Option<Arc<dyn quinn::Runtime>> {
     let inner = quinn::default_runtime()?;
     let context = WorkerContext::capture();
     if context.has_context() {
-        Some(Arc::new(ScopedRuntime { inner, context }))
+        Some(Arc::new(ScopedRuntime {
+            inner,
+            context,
+            #[cfg(target_os = "macos")]
+            udp_traffic: spike_transport::UdpTrafficContext::capture(),
+        }))
     } else {
         Some(inner)
     }

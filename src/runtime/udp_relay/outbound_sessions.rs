@@ -23,7 +23,7 @@ pub(super) async fn run_outbound_session(
 ) -> Result<()> {
     session
         .metrics
-        .tcp_traffic_context()
+        .outbound_traffic_context()
         .scope(run_outbound_session_transport(session, reply_sink, rx))
         .await
 }

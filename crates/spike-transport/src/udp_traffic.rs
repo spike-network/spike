@@ -1,0 +1,164 @@
+//! Optional observations owned by the runtime using a physical UDP socket.
+
+use std::cell::RefCell;
+use std::future::Future;
+use std::marker::PhantomData;
+use std::rc::Rc;
+use std::sync::Arc;
+use tokio::net::UdpSocket;
+
+pub trait UdpTrafficObserver: Send + Sync {
+    /// Interface comes from this packet's kernel metadata, never a route guess.
+    fn received(&self, interface: Option<&str>, bytes: usize);
+    fn sent(&self, socket: &UdpSocket, bytes: usize);
+}
+
+thread_local! {
+    static OBSERVER: RefCell<Option<Arc<dyn UdpTrafficObserver>>> = const { RefCell::new(None) };
+}
+
+#[derive(Clone, Default)]
+pub struct UdpTrafficContext(Option<Arc<dyn UdpTrafficObserver>>);
+
+impl UdpTrafficContext {
+    pub fn new(observer: Arc<dyn UdpTrafficObserver>) -> Self {
+        Self(Some(observer))
+    }
+
+    pub fn capture() -> Self {
+        Self(OBSERVER.with(|slot| slot.borrow().clone()))
+    }
+
+    pub fn is_scoped(&self) -> bool {
+        self.0.is_some()
+    }
+
+    pub async fn scope<F: Future>(&self, future: F) -> F::Output {
+        if self.0.is_none() && !Self::capture().is_scoped() {
+            return future.await;
+        }
+        crate::tasks::WorkerContext::capture()
+            .with_udp_traffic(self.clone())
+            .scope(future)
+            .await
+    }
+
+    pub fn received(&self, interface: Option<&str>, bytes: usize) {
+        if let Some(observer) = &self.0 {
+            observer.received(interface, bytes);
+        }
+    }
+
+    pub fn sent(&self, socket: &UdpSocket, bytes: usize) {
+        if let Some(observer) = &self.0 {
+            observer.sent(socket, bytes);
+        }
+    }
+
+    pub(crate) fn enter(&self) -> UdpTrafficGuard {
+        UdpTrafficGuard {
+            previous: OBSERVER.with(|slot| slot.replace(self.0.clone())),
+            _thread: PhantomData,
+        }
+    }
+}
+
+pub(crate) struct UdpTrafficGuard {
+    previous: Option<Arc<dyn UdpTrafficObserver>>,
+    _thread: PhantomData<Rc<()>>,
+}
+
+impl Drop for UdpTrafficGuard {
+    fn drop(&mut self) {
+        OBSERVER.with(|slot| *slot.borrow_mut() = self.previous.take());
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::tasks::{self, WorkerContext};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    #[derive(Default)]
+    struct Observer(AtomicUsize);
+
+    impl UdpTrafficObserver for Observer {
+        fn received(&self, _: Option<&str>, bytes: usize) {
+            self.0.fetch_add(bytes, Ordering::Relaxed);
+        }
+        fn sent(&self, _: &UdpSocket, _: usize) {}
+    }
+
+    fn received(bytes: usize) {
+        UdpTrafficContext::capture().received(None, bytes);
+    }
+
+    #[tokio::test]
+    async fn nested_owners_and_empty_scopes_restore_udp_telemetry() {
+        let first = Arc::new(Observer::default());
+        let second = Arc::new(Observer::default());
+        UdpTrafficContext::new(first.clone())
+            .scope(async {
+                received(1);
+                UdpTrafficContext::new(second.clone())
+                    .scope(async { received(2) })
+                    .await;
+                UdpTrafficContext::default()
+                    .scope(async { received(4) })
+                    .await;
+                WorkerContext::default().scope(async { received(8) }).await;
+                received(16);
+            })
+            .await;
+        received(32);
+        assert_eq!(first.0.load(Ordering::Relaxed), 17);
+        assert_eq!(second.0.load(Ordering::Relaxed), 2);
+        assert!(!WorkerContext::capture().has_context());
+    }
+
+    #[tokio::test]
+    async fn late_async_and_blocking_workers_keep_the_captured_udp_owner() {
+        let observer = Arc::new(Observer::default());
+        let context = UdpTrafficContext::new(observer.clone())
+            .scope(async { WorkerContext::capture() })
+            .await;
+        assert!(!context.is_scoped());
+        assert!(context.has_context());
+        context
+            .spawn(async {
+                received(3);
+                tasks::spawn(async { received(4) }).await.unwrap();
+            })
+            .await
+            .unwrap();
+        context
+            .spawn_blocking(|| received(5))
+            .unwrap()
+            .await
+            .unwrap();
+        assert_eq!(observer.0.load(Ordering::Relaxed), 12);
+        assert!(!WorkerContext::capture().has_context());
+    }
+
+    #[tokio::test]
+    async fn pending_and_cancelled_futures_restore_context_after_capture_destruction() {
+        struct DropProbe;
+        impl Drop for DropProbe {
+            fn drop(&mut self) {
+                received(9);
+            }
+        }
+        let observer = Arc::new(Observer::default());
+        let context = UdpTrafficContext::new(observer.clone());
+        let mut future = Box::pin(context.scope(async {
+            let _probe = DropProbe;
+            std::future::pending::<()>().await;
+        }));
+        assert!(futures_util::poll!(&mut future).is_pending());
+        assert!(!WorkerContext::capture().has_context());
+        drop(future);
+        assert_eq!(observer.0.load(Ordering::Relaxed), 9);
+        assert!(!WorkerContext::capture().has_context());
+    }
+}

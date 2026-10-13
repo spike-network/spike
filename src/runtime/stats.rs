@@ -611,6 +611,17 @@ impl RuntimeMetrics {
         }
     }
 
+    pub(crate) fn outbound_traffic_context(&self) -> spike_transport::tasks::WorkerContext {
+        #[cfg(target_os = "macos")]
+        let udp =
+            spike_transport::UdpTrafficContext::new(Arc::clone(&self.interface_traffic) as Arc<_>);
+        #[cfg(not(target_os = "macos"))]
+        let udp = spike_transport::UdpTrafficContext::default();
+        spike_transport::tasks::WorkerContext::capture()
+            .with_tcp_traffic(self.tcp_traffic_context())
+            .with_udp_traffic(udp)
+    }
+
     pub(crate) fn interface_traffic_snapshot(&self) -> InterfaceTrafficSnapshot {
         self.interface_traffic.snapshot()
     }

@@ -6,6 +6,8 @@ pub mod ecn_udp;
 pub mod gecko;
 pub mod h3_connect;
 pub mod hysteria2;
+#[cfg(target_os = "macos")]
+mod physical_udp;
 pub mod port_hopping;
 pub mod proxy_headers;
 pub mod quinn_datagram;

@@ -62,15 +62,24 @@ impl<'a> UdpInterfaceReceiver<'a> {
     }
 
     pub fn try_recv_from(&self, buffer: &mut [u8]) -> io::Result<ReceivedUdpPacket> {
+        Self::try_recv_from_prepared(self.socket, buffer)
+    }
+
+    /// Borrow a socket already prepared by `new`, without repeating setsockopt.
+    /// Socket options remain enabled when the preparing receiver is dropped.
+    pub fn try_recv_from_prepared(
+        socket: &UdpSocket,
+        buffer: &mut [u8],
+    ) -> io::Result<ReceivedUdpPacket> {
         #[cfg(target_os = "macos")]
         {
-            self.socket.try_io(tokio::io::Interest::READABLE, || {
-                macos::receive(self.socket, buffer)
+            socket.try_io(tokio::io::Interest::READABLE, || {
+                macos::receive(socket, buffer)
             })
         }
         #[cfg(not(target_os = "macos"))]
         {
-            let _ = (self.socket, buffer);
+            let _ = (socket, buffer);
             Err(unsupported())
         }
     }

@@ -3355,7 +3355,7 @@ impl PolicyEngine {
         dial_context: DialContext,
     ) -> Result<HttpDial> {
         self.metrics
-            .tcp_traffic_context()
+            .outbound_traffic_context()
             .scope(self.dial_http_leaf_transport(
                 leaf_name,
                 leaf,
@@ -3497,7 +3497,7 @@ impl PolicyEngine {
         dial_context: DialContext,
     ) -> Result<AnyStream> {
         self.metrics
-            .tcp_traffic_context()
+            .outbound_traffic_context()
             .scope(self.dial_leaf_transport(
                 policy,
                 leaf,

@@ -15,6 +15,7 @@ mod tls;
 mod traffic;
 #[cfg(unix)]
 mod udp_interface;
+mod udp_traffic;
 
 pub use datagram::{DatagramFeedback, DatagramObserver, PolicyDatagram, UdpSessionPacket};
 pub use socket::{
@@ -40,3 +41,4 @@ pub use traffic::{
 };
 #[cfg(unix)]
 pub use udp_interface::{ReceivedUdpPacket, UdpInterfaceReceiver};
+pub use udp_traffic::{UdpTrafficContext, UdpTrafficObserver};
