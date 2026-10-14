@@ -1,5 +1,5 @@
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -19,8 +19,28 @@ impl Drop for ChildGuard {
     fn drop(&mut self) {
         let _ = self.child.kill();
         let _ = self.child.wait();
+        let _ = std::fs::remove_dir_all(isolated_root(&self.profile));
         let _ = std::fs::remove_file(&self.profile);
     }
+}
+
+fn isolated_root(profile: &Path) -> PathBuf {
+    profile.with_extension("dirs")
+}
+
+/// Keeps host caches such as downloaded GeoIP databases out of the runtime's
+/// resource inventory and keeps test state out of the user's directories.
+fn isolated_spike(profile: &Path) -> Command {
+    let root = isolated_root(profile);
+    let mut command = Command::new(env!("CARGO_BIN_EXE_spike"));
+    command
+        .arg("--cache-dir")
+        .arg(root.join("cache"))
+        .arg("--state-dir")
+        .arg(root.join("state"))
+        .arg("--runtime-dir")
+        .arg(root.join("runtime"));
+    command
 }
 
 fn reserve_ports(count: usize) -> Vec<u16> {
@@ -247,7 +267,7 @@ async fn remote_policy_path_fetch_does_not_block_startup_and_substitutes_direct(
         ),
     )
     .unwrap();
-    let child = Command::new(env!("CARGO_BIN_EXE_spike"))
+    let child = isolated_spike(&profile)
         .args([
             "run",
             "--file",
@@ -351,7 +371,7 @@ async fn in_port_matches_every_explicit_listener_kind() {
         wifi_socks_port,
     ];
     let profile = in_port_profile(&listener_ports, wifi_http_port, wifi_socks_port);
-    let child = Command::new(env!("CARGO_BIN_EXE_spike"))
+    let child = isolated_spike(&profile)
         .args([
             "run",
             "--file",
@@ -520,7 +540,7 @@ async fn throughput_tasks_use_profile_limits_policy_progress_and_cancellation() 
         ),
     )
     .unwrap();
-    let child = Command::new(env!("CARGO_BIN_EXE_spike"))
+    let child = isolated_spike(&profile)
         .args([
             "run",
             "--file",
@@ -615,7 +635,7 @@ async fn runtime_enforces_inbound_and_control_boundaries() {
     };
     let (http_port, socks_port, api_port) = (*http_port, *socks_port, *api_port);
     let profile = temp_profile();
-    let child = Command::new(env!("CARGO_BIN_EXE_spike"))
+    let child = isolated_spike(&profile)
         .args([
             "run",
             "--file",
