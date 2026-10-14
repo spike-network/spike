@@ -535,14 +535,21 @@ the last successful content and timestamp while reporting a panel-local
 returns `ok: false` with cached content, while an invalid request or unknown
 panel returns HTTP 400. Static panel refresh is a no-op.
 
+Panel scripts' `$httpClient` accepts IPv6 literal URLs: routing, dialing and
+TLS use the unbracketed IP, while HTTP Host retains the URL's bracketed
+authority. This applies to ordinary routing, an explicit policy and a temporary
+`policy-descriptor`; it does not bypass the configured IPv6 or TLS settings.
+Loopback panel-refresh regressions verify HTTP authority and cached content,
+not HTTPS interoperability or installed menu interaction.
+
 Results are process-local, bounded by the configured panels and existing script
 limits. An unrelated reload copies cached content into the new snapshot when
 the panel and script declarations and loaded script contents are unchanged.
 Changes to a panel, any script declaration or loaded script content reset the
 affected panel cache to its static declaration. Profile switches and engine
 restart start fresh. In-flight executions retain their original snapshot and
-cannot overwrite a newer revision. Mac menu presentation is not implemented
-yet; these endpoints do not create GUI elements or system notifications.
+cannot overwrite a newer revision. Mac hosts render these results in the Panels
+submenu; the endpoints themselves do not create GUI elements or system notifications.
 
 ## Rule notifications
 

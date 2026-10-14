@@ -1,5 +1,7 @@
 # 协议实现与成熟度
 
+脚本 `$httpClient` 的 IPv6 literal URL 在选路 / 拨号 / TLS 前移除方括号，HTTP Host 保留原 URL authority；沿用策略、IPv6 开关和证书校验。真实隔离 ControlPlane 的 Panel 刷新回归覆盖 IPv4、IPv6、显式 policy 及 temporary policy-descriptor，核对 HTTP 请求路径 / Host 和缓存正文。此证据不覆盖 HTTPS 外部互操作、SYN-data 或安装版 Panels 菜单，不提升协议成熟度。
+
 HTTP/1 无正文响应在正文重写 / requires-body 脚本处理前保持原 framing，避免 HEAD / 304 的表示长度被改成零；响应头重写仍执行。真实 profile 构建及内存转发回归覆盖顺序响应头 / 正文重写、GET 更新长度、HEAD / 304 保留长度、捕获与客户端结果一致，以及下一条响应未被消费。这不是上游 TCP / TLS 转发、HTTP/2 响应重写或原生保存验收，不提升成熟度。
 
 HTTP/2 上游响应处理另有真实 profile、Hyper 内存上游及 h2 双工流回归：GET 顺序执行响应头重写、正文重写和 requires-body 脚本，更新最终长度；HEAD / 304 保留表示长度，以响应头结束流、不发送 DATA，跳过正文处理。捕获状态、头和正文与实际客户端一致，原配置保持。该证据覆盖生产响应处理函数及 HTTP/2 framing，不证明路由 TCP / TLS 上游、完整 MITM 网络往返、原生 GUI 保存或外部互操作，不提升成熟度。

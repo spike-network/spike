@@ -1203,6 +1203,72 @@ mod tests {
 
     #[tokio::test]
     #[cfg(feature = "scripting")]
+    async fn panels_fetch_loopback_urls_with_valid_ipv6_authority() {
+        use crate::runtime::panel::PanelTrigger::Button;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        for (bind, route_option) in [
+            ("127.0.0.1:0", ""),
+            ("[::1]:0", ""),
+            ("[::1]:0", ",policy:'DIRECT'"),
+            ("[::1]:0", ", 'policy-descriptor':'direct'"),
+        ] {
+            let fixture = Fixture::new();
+            let listener = tokio::net::TcpListener::bind(bind).await.unwrap();
+            let address = listener.local_addr().unwrap();
+            // Even a failed literal-host parse must not query an external resolver.
+            let dns = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+            let source = format!(
+                "[General]\nipv6=true\ndns-server={}\n[Rule]\nFINAL,DIRECT\n\
+                 [Panel]\nStatus=title=Waiting,script-name=report\n\
+                 [Script]\nreport=type=generic,script-path=panel.js\n",
+                dns.local_addr().unwrap(),
+            );
+            std::fs::write(&fixture.active, source).unwrap();
+            let url = serde_json::to_string(&format!("http://{address}/probe?fixture=1")).unwrap();
+            std::fs::write(
+                fixture.root.join("panel.js"),
+                format!(
+                "$httpClient.get({{url:{url},timeout:1{route_option}}},function(error,response,data){{\
+                 $done({{title:'Result',content:error||data,style:error?'error':'good'}});}});"
+                ),
+            )
+            .unwrap();
+            let plane = Arc::new(fixture.plane_with_default_listener(false).await);
+            plane.attach_current_runtime();
+            let exchange = async {
+                let (mut stream, _) =
+                    tokio::time::timeout(std::time::Duration::from_secs(3), listener.accept())
+                        .await
+                        .unwrap()
+                        .unwrap();
+                let mut request = Vec::new();
+                while !request.windows(4).any(|part| part == b"\r\n\r\n") {
+                    let mut buffer = [0; 1024];
+                    let read = stream.read(&mut buffer).await.unwrap();
+                    assert!(read > 0 && request.len() + read <= 16384);
+                    request.extend_from_slice(&buffer[..read]);
+                }
+                let request = String::from_utf8(request).unwrap();
+                assert!(request.starts_with("GET /probe?fixture=1 HTTP/1.1\r\n"));
+                assert!(
+                    request
+                        .to_ascii_lowercase()
+                        .contains(&format!("\r\nhost: {address}\r\n"))
+                );
+                stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 9\r\nConnection: close\r\n\r\nmock-body").await.unwrap();
+            };
+            let (result, ()) = tokio::join!(plane.refresh_panel("Status", Button), exchange);
+            let result = result.unwrap();
+            assert_eq!(result["panel"]["style"], "good", "{result}");
+            assert_eq!(result["panel"]["content"], "mock-body");
+            assert_eq!(result["panel"]["refreshing"], false);
+            assert_eq!(plane.panels()["panels"][0]["content"], "mock-body");
+        }
+    }
+
+    #[tokio::test]
+    #[cfg(feature = "scripting")]
     async fn panels_use_generic_context_and_keep_successful_content_on_failure_and_reload() {
         use crate::runtime::panel::PanelTrigger::{AutoInterval, Button};
         let fixture = Fixture::new();

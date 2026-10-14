@@ -122,17 +122,15 @@ async fn exchange(
     dns: Option<&Arc<DnsResolver>>,
     geoip: Option<&Arc<GeoDb>>,
 ) -> Result<ScriptHttpResponse> {
-    let host = url
-        .host_str()
-        .context("$httpClient URL has no host")?
-        .to_string();
+    let authority_host = url.host_str().context("$httpClient URL has no host")?;
+    let host = authority_host.trim_start_matches('[').trim_end_matches(']');
     let port = url
         .port_or_known_default()
         .context("$httpClient URL has no port")?;
     let https = url.scheme() == "https";
     let policy = resolve_policy(
         request.policy.as_deref(),
-        &host,
+        host,
         port,
         https,
         url.as_str(),
@@ -153,7 +151,7 @@ async fn exchange(
         engine
             .dial_temporary_leaf(
                 &leaf,
-                &host,
+                host,
                 port,
                 crate::runtime::outbound::ResolvedAddresses::Unresolved,
                 dns.cloned(),
@@ -164,7 +162,7 @@ async fn exchange(
         engine
             .dial_with_resolution(
                 &policy,
-                &host,
+                host,
                 port,
                 crate::runtime::outbound::ResolvedAddresses::Unresolved,
                 dns.cloned(),
@@ -176,8 +174,8 @@ async fn exchange(
     let stream = if https {
         crate::runtime::transport::tls::wrap_tls_stream_proxy_configured(
             stream,
-            &host,
-            Some(&host),
+            host,
+            Some(host),
             request.insecure,
             None,
             &["http/1.1".into()],
@@ -192,9 +190,9 @@ async fn exchange(
         None => url.path().to_string(),
     };
     let host_header = if (https && port == 443) || (!https && port == 80) {
-        host.clone()
+        authority_host.to_string()
     } else {
-        format!("{host}:{port}")
+        format!("{authority_host}:{port}")
     };
     let method = request
         .method
