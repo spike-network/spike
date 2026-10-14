@@ -237,6 +237,36 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn connector_worker_without_dns_context_keeps_its_traffic_owner() {
+        assert!(ConnectorDnsContext::current().is_none());
+        let first = Arc::new(Traffic::default());
+        let second = Arc::new(Traffic::default());
+        let (release, wait) = tokio::sync::oneshot::channel();
+        let mut worker = None;
+        with_traffic(&first)
+            .scope(async {
+                worker = Some(super::super::spawn_connector_task(inherit(async move {
+                    wait.await.unwrap();
+                    assert!(ConnectorDnsContext::current().is_none());
+                    exchange().await;
+                })));
+            })
+            .await;
+        assert!(!TcpTrafficContext::capture().is_scoped());
+        assert!(!UdpTrafficContext::capture().is_scoped());
+        with_traffic(&second)
+            .scope(async {
+                release.send(()).unwrap();
+                worker.unwrap().await.unwrap();
+                assert!(ConnectorDnsContext::current().is_none());
+                exchange().await;
+            })
+            .await;
+        assert_traffic(&first, 1);
+        assert_traffic(&second, 1);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn inherited_worker_keeps_traffic_after_parent_exits() {
         let context = ConnectorDnsContext::new(None);
         let traffic = Arc::new(Traffic::default());

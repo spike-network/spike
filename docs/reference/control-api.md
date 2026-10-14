@@ -224,6 +224,11 @@ work without an engine owner, system curl fallback and other uninstrumented boot
 external daemon traffic
 and other platforms remain uncovered. These are not whole-engine network
 totals; the metric HELP text also marks partial transport coverage.
+Connector workers spawned through the shared task entry point retain the
+captured TCP/UDP observers even without a private DNS connector context. Ending
+the parent's traffic scope or awaiting the worker under another engine's scope
+does not transfer its byte accounting to that engine. This is observer ownership,
+not additional transport coverage; unowned work remains outside these totals.
 `GET /v1/metrics` and its `/metrics` alias return Prometheus text, not JSON. They
 retain all native `spike_*` metrics and add these compatible names:
 
