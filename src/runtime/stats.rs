@@ -601,11 +601,11 @@ impl RuntimeMetrics {
     }
 
     pub(crate) fn tcp_traffic_context(&self) -> spike_transport::TcpTrafficContext {
-        #[cfg(target_os = "macos")]
+        #[cfg(any(target_os = "macos", target_os = "linux"))]
         {
             spike_transport::TcpTrafficContext::new(Arc::clone(&self.interface_traffic) as Arc<_>)
         }
-        #[cfg(not(target_os = "macos"))]
+        #[cfg(not(any(target_os = "macos", target_os = "linux")))]
         {
             spike_transport::TcpTrafficContext::default()
         }
@@ -618,11 +618,11 @@ impl RuntimeMetrics {
     }
 
     pub(crate) fn udp_traffic_context(&self) -> spike_transport::UdpTrafficContext {
-        #[cfg(target_os = "macos")]
+        #[cfg(any(target_os = "macos", target_os = "linux"))]
         {
             spike_transport::UdpTrafficContext::new(Arc::clone(&self.interface_traffic) as Arc<_>)
         }
-        #[cfg(not(target_os = "macos"))]
+        #[cfg(not(any(target_os = "macos", target_os = "linux")))]
         {
             spike_transport::UdpTrafficContext::default()
         }

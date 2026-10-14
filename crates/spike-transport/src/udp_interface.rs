@@ -33,12 +33,12 @@ pub struct UdpInterfaceReceiver<'a> {
 impl<'a> UdpInterfaceReceiver<'a> {
     /// Other Unix platforms explicitly return `Unsupported` without consuming I/O.
     pub fn new(socket: &'a UdpSocket) -> io::Result<Self> {
-        #[cfg(target_os = "macos")]
+        #[cfg(any(target_os = "macos", target_os = "linux"))]
         {
-            macos::enable(socket)?;
+            native::enable(socket)?;
             Ok(Self { socket })
         }
-        #[cfg(not(target_os = "macos"))]
+        #[cfg(not(any(target_os = "macos", target_os = "linux")))]
         {
             let _ = socket;
             Err(unsupported())
@@ -46,15 +46,15 @@ impl<'a> UdpInterfaceReceiver<'a> {
     }
 
     pub async fn recv_from(&self, buffer: &mut [u8]) -> io::Result<ReceivedUdpPacket> {
-        #[cfg(target_os = "macos")]
+        #[cfg(any(target_os = "macos", target_os = "linux"))]
         {
             self.socket
                 .async_io(tokio::io::Interest::READABLE, || {
-                    macos::receive(self.socket, buffer)
+                    native::receive(self.socket, buffer)
                 })
                 .await
         }
-        #[cfg(not(target_os = "macos"))]
+        #[cfg(not(any(target_os = "macos", target_os = "linux")))]
         {
             let _ = (self.socket, buffer);
             Err(unsupported())
@@ -71,13 +71,13 @@ impl<'a> UdpInterfaceReceiver<'a> {
         socket: &UdpSocket,
         buffer: &mut [u8],
     ) -> io::Result<ReceivedUdpPacket> {
-        #[cfg(target_os = "macos")]
+        #[cfg(any(target_os = "macos", target_os = "linux"))]
         {
             socket.try_io(tokio::io::Interest::READABLE, || {
-                macos::receive(socket, buffer)
+                native::receive(socket, buffer)
             })
         }
-        #[cfg(not(target_os = "macos"))]
+        #[cfg(not(any(target_os = "macos", target_os = "linux")))]
         {
             let _ = (socket, buffer);
             Err(unsupported())
@@ -85,7 +85,7 @@ impl<'a> UdpInterfaceReceiver<'a> {
     }
 }
 
-#[cfg(not(target_os = "macos"))]
+#[cfg(not(any(target_os = "macos", target_os = "linux")))]
 fn unsupported() -> io::Error {
     io::Error::new(
         io::ErrorKind::Unsupported,
@@ -93,18 +93,24 @@ fn unsupported() -> io::Error {
     )
 }
 
-#[cfg(target_os = "macos")]
-mod macos {
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+mod native {
     use super::*;
     use socket2::{SockAddr, SockAddrStorage};
     use std::mem::{offset_of, size_of, size_of_val};
     use std::os::fd::AsRawFd;
 
     pub(super) fn enable(socket: &UdpSocket) -> io::Result<()> {
+        // Linux IP_PKTINFO also reports the header destination; macOS needs
+        // IP_RECVDSTADDR, which callers enable separately.
+        #[cfg(target_os = "macos")]
+        const IPV4_INTERFACE: libc::c_int = libc::IP_RECVIF;
+        #[cfg(target_os = "linux")]
+        const IPV4_INTERFACE: libc::c_int = libc::IP_PKTINFO;
         let (level, option) = if socket.local_addr()?.is_ipv6() {
             (libc::IPPROTO_IPV6, libc::IPV6_RECVPKTINFO)
         } else {
-            (libc::IPPROTO_IP, libc::IP_RECVIF)
+            (libc::IPPROTO_IP, IPV4_INTERFACE)
         };
         let enabled: libc::c_int = 1;
         // SAFETY: the borrowed socket is live and the option takes one C int.
@@ -145,7 +151,7 @@ mod macos {
         message.msg_iov = &mut vector;
         message.msg_iovlen = 1;
         message.msg_control = control.as_mut_ptr().cast();
-        message.msg_controllen = size_of_val(control) as libc::socklen_t;
+        message.msg_controllen = size_of_val(control) as _;
         // SAFETY: all buffers have their declared sizes and remain exclusively
         // borrowed for the call. recvmsg consumes at most one datagram.
         let bytes = unsafe { libc::recvmsg(socket.as_raw_fd(), &mut message, 0) };
@@ -196,9 +202,15 @@ mod macos {
             // SAFETY: CMSG traversal returns a header within that buffer.
             let header = unsafe { &*control };
             let interface_offset = match (header.cmsg_level, header.cmsg_type) {
+                #[cfg(target_os = "macos")]
                 (libc::IPPROTO_IP, libc::IP_RECVIF) => {
                     Some((offset_of!(libc::sockaddr_dl, sdl_index), size_of::<u16>()))
                 }
+                #[cfg(target_os = "linux")]
+                (libc::IPPROTO_IP, libc::IP_PKTINFO) => Some((
+                    offset_of!(libc::in_pktinfo, ipi_ifindex),
+                    size_of::<libc::c_int>(),
+                )),
                 (libc::IPPROTO_IPV6, libc::IPV6_PKTINFO) => Some((
                     offset_of!(libc::in6_pktinfo, ipi6_ifindex),
                     size_of::<u32>(),
@@ -207,7 +219,8 @@ mod macos {
             };
             // SAFETY: CMSG_LEN only computes the native header/payload size.
             if let Some(offset) = interface_offset
-                && header.cmsg_len >= unsafe { libc::CMSG_LEN((offset.0 + offset.1) as u32) }
+                && header.cmsg_len as usize
+                    >= unsafe { libc::CMSG_LEN((offset.0 + offset.1) as u32) } as usize
             {
                 // SAFETY: the checked payload includes the entire index field;
                 // CMSG_DATA's payload alignment need not match a Rust struct.
@@ -222,33 +235,36 @@ mod macos {
             // complete native payload size and does not require its alignment.
             unsafe {
                 let data = libc::CMSG_DATA(control);
+                let length = header.cmsg_len as usize;
+                let fits = |payload: usize| length >= libc::CMSG_LEN(payload as u32) as usize;
                 match (header.cmsg_level, header.cmsg_type) {
-                    (libc::IPPROTO_IP, libc::IP_RECVDSTADDR)
-                        if header.cmsg_len >= libc::CMSG_LEN(size_of::<libc::in_addr>() as u32) =>
-                    {
+                    #[cfg(target_os = "macos")]
+                    (libc::IPPROTO_IP, libc::IP_RECVDSTADDR) if fits(size_of::<libc::in_addr>()) => {
                         let address = data.cast::<libc::in_addr>().read_unaligned();
                         metadata.destination =
                             Some(Ipv4Addr::from(address.s_addr.to_ne_bytes()).into());
                     }
+                    #[cfg(target_os = "linux")]
+                    (libc::IPPROTO_IP, libc::IP_PKTINFO) if fits(size_of::<libc::in_pktinfo>()) => {
+                        let packet = data.cast::<libc::in_pktinfo>().read_unaligned();
+                        metadata.destination =
+                            Some(Ipv4Addr::from(packet.ipi_addr.s_addr.to_ne_bytes()).into());
+                    }
                     (libc::IPPROTO_IPV6, libc::IPV6_PKTINFO)
-                        if header.cmsg_len
-                            >= libc::CMSG_LEN(size_of::<libc::in6_pktinfo>() as u32) =>
+                        if fits(size_of::<libc::in6_pktinfo>()) =>
                     {
                         let packet = data.cast::<libc::in6_pktinfo>().read_unaligned();
                         metadata.destination =
                             Some(Ipv6Addr::from(packet.ipi6_addr.s6_addr).into());
                     }
-                    (libc::IPPROTO_IP, libc::IP_TOS | libc::IP_RECVTOS)
-                        if header.cmsg_len >= libc::CMSG_LEN(size_of::<u8>() as u32) =>
-                    {
+                    (libc::IPPROTO_IP, libc::IP_TOS | libc::IP_RECVTOS) if fits(size_of::<u8>()) => {
                         metadata.traffic_class = Some(data.read());
                     }
                     (libc::IPPROTO_IPV6, libc::IPV6_TCLASS) => {
                         // Apple may return a one-byte payload rather than c_int.
-                        if header.cmsg_len == libc::CMSG_LEN(size_of::<u8>() as u32) {
+                        if length == libc::CMSG_LEN(size_of::<u8>() as u32) as usize {
                             metadata.traffic_class = Some(data.read());
-                        } else if header.cmsg_len >= libc::CMSG_LEN(size_of::<libc::c_int>() as u32)
-                        {
+                        } else if fits(size_of::<libc::c_int>()) {
                             metadata.traffic_class =
                                 Some(data.cast::<libc::c_int>().read_unaligned() as u8);
                         }
@@ -276,11 +292,11 @@ mod macos {
                 let metadata = unsafe {
                     let mut message: libc::msghdr = std::mem::zeroed();
                     message.msg_control = buffer.as_mut_ptr().cast();
-                    message.msg_controllen = libc::CMSG_SPACE(payload.len() as u32);
+                    message.msg_controllen = libc::CMSG_SPACE(payload.len() as u32) as _;
                     let header = libc::CMSG_FIRSTHDR(&message);
                     (*header).cmsg_level = libc::IPPROTO_IPV6;
                     (*header).cmsg_type = libc::IPV6_TCLASS;
-                    (*header).cmsg_len = libc::CMSG_LEN(payload.len() as u32);
+                    (*header).cmsg_len = libc::CMSG_LEN(payload.len() as u32) as _;
                     std::ptr::copy_nonoverlapping(
                         payload.as_ptr(),
                         libc::CMSG_DATA(header),
@@ -296,12 +312,18 @@ mod macos {
     }
 }
 
-#[cfg(all(test, target_os = "macos"))]
+#[cfg(all(test, any(target_os = "macos", target_os = "linux")))]
 mod tests {
     use super::*;
     use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+    #[cfg(target_os = "macos")]
     use std::os::fd::AsFd;
     use std::time::Duration;
+
+    #[cfg(target_os = "macos")]
+    const LOOPBACK: &str = "lo0";
+    #[cfg(target_os = "linux")]
+    const LOOPBACK: &str = "lo";
 
     fn enable_option(socket: &UdpSocket, level: libc::c_int, option: libc::c_int) {
         use std::os::fd::AsRawFd;
@@ -330,6 +352,7 @@ mod tests {
             let receiver = UdpInterfaceReceiver::new(&socket).unwrap();
             if address.is_ipv4() {
                 enable_option(&socket, libc::IPPROTO_IP, libc::IP_RECVTOS);
+                #[cfg(target_os = "macos")]
                 enable_option(&socket, libc::IPPROTO_IP, libc::IP_RECVDSTADDR);
             } else {
                 enable_option(&socket, libc::IPPROTO_IPV6, libc::IPV6_RECVTCLASS);
@@ -368,7 +391,7 @@ mod tests {
     }
 
     fn assert_loopback(packet: &ReceivedUdpPacket) {
-        assert_eq!(packet.interface.as_ref().unwrap().name, "lo0");
+        assert_eq!(packet.interface.as_ref().unwrap().name, LOOPBACK);
         assert!(!packet.metadata_truncated);
     }
 
@@ -383,6 +406,7 @@ mod tests {
                 .unwrap();
             let receiver = UdpInterfaceReceiver::new(&socket).unwrap();
             let peer = UdpSocket::bind(SocketAddr::new(address, 0)).await.unwrap();
+            #[cfg(target_os = "macos")]
             assert_eq!(
                 crate::last_outbound_interface(socket.as_fd()).unwrap(),
                 None
@@ -400,6 +424,7 @@ mod tests {
             assert_eq!(packet.source, peer.local_addr().unwrap());
             assert_loopback(&packet);
             assert!(!packet.payload_truncated);
+            #[cfg(target_os = "macos")]
             assert_eq!(
                 crate::last_outbound_interface(socket.as_fd()).unwrap(),
                 None
@@ -469,7 +494,7 @@ mod tests {
         let packet = tokio::time::timeout(
             Duration::from_secs(3),
             socket.async_io(tokio::io::Interest::READABLE, || {
-                macos::receive(&socket, &mut buffer)
+                native::receive(&socket, &mut buffer)
             }),
         )
         .await
@@ -499,7 +524,7 @@ mod tests {
         let packet = tokio::time::timeout(
             Duration::from_secs(3),
             socket.async_io(tokio::io::Interest::READABLE, || {
-                macos::receive_with_control(&socket, &mut buffer, &mut control)
+                native::receive_with_control(&socket, &mut buffer, &mut control)
             }),
         )
         .await
@@ -596,7 +621,7 @@ mod tests {
     }
 }
 
-#[cfg(all(test, not(target_os = "macos")))]
+#[cfg(all(test, not(any(target_os = "macos", target_os = "linux"))))]
 mod tests {
     use super::*;
 

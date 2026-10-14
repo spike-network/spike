@@ -1519,13 +1519,20 @@ pub(super) fn compatible_prometheus_metrics(
             policy.upload_bytes
         );
     }
-    if cfg!(target_os = "macos") || !interface_traffic.interfaces.is_empty() {
-        output.push_str(
+    if cfg!(any(target_os = "macos", target_os = "linux"))
+        || !interface_traffic.interfaces.is_empty()
+    {
+        output.push_str(if cfg!(target_os = "linux") {
+            "# HELP surge_interface_in_bytes_total Observed physical TCP/UDP bytes received per interface; UDP from packet metadata, TCP from the kernel route lookup (partial transport coverage).\n\
+             # TYPE surge_interface_in_bytes_total counter\n\
+             # HELP surge_interface_out_bytes_total Observed physical TCP/UDP bytes sent per kernel route lookup interface (partial transport coverage).\n\
+             # TYPE surge_interface_out_bytes_total counter\n"
+        } else {
             "# HELP surge_interface_in_bytes_total Observed physical TCP/UDP bytes received per verified interface (partial transport coverage).\n\
              # TYPE surge_interface_in_bytes_total counter\n\
              # HELP surge_interface_out_bytes_total Observed physical TCP/UDP bytes sent per last outbound interface (partial transport coverage).\n\
-             # TYPE surge_interface_out_bytes_total counter\n",
-        );
+             # TYPE surge_interface_out_bytes_total counter\n"
+        });
         for (interface, traffic) in &interface_traffic.interfaces {
             let label = prometheus_label(interface);
             let _ = writeln!(

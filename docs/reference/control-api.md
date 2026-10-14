@@ -208,7 +208,7 @@ Older servers may omit `ip_rewrite`; typed clients default it to zero.
 
 ## Scraping compatible metrics
 
-**Partial compatibility:** interface counters currently cover macOS
+**Partial compatibility:** interface counters currently cover macOS and Linux
 policy-directed outbound TCP opened by the shared connector and accepted proxy
 TCP sockets (HTTP/SOCKS, MTProto, TCP port forwarding and DNS hijack), plus DIRECT,
 native Shadowsocks/SOCKS5 UDP, SOCKS5/DNS hijack UDP ingress/replies, native Snell v5
@@ -221,7 +221,7 @@ Core's local SIP003 plugin stream and accepted underlying-bridge socket are
 also observed; an already-metered underlying stream is not wrapped again.
 Native system-resolver daemon I/O,
 work without an engine owner, system curl fallback and other uninstrumented bootstrap paths,
-external daemon traffic
+external daemon traffic, the Linux TPROXY DNS hijack UDP listener
 and other platforms remain uncovered. These are not whole-engine network
 totals; the metric HELP text also marks partial transport coverage.
 Connector workers spawned through the shared task entry point retain the
@@ -313,6 +313,18 @@ missing/truncated metadata or a failed interface-name lookup leaves the
 interface unknown without discarding the received payload. Construction enables
 receive metadata on the borrowed socket, and leaves it enabled after dropping
 the receiver; no descriptor is copied or retained.
+
+Linux uses the same receiver with IPv4 `IP_PKTINFO` and IPv6 packet-info
+ancillary data. Linux has no per-socket last-outbound record, so TCP bytes in
+both directions and UDP sends use a kernel route lookup (`RTM_GETROUTE`) built
+from the socket's own keys: destination, bound source, `SO_MARK`, effective UID,
+protocol and ports. A socket bound with `SO_BINDTODEVICE` reports that device
+without a lookup. Results are cached for one second per socket key. This is the
+kernel's routing decision, not an observation of the transmitting interface:
+netfilter reroutes after the lookup are not reflected. Failed lookups, and
+sends on an unconnected UDP socket without a destination, count as
+unattributed. Native QUIC sockets keep quinn-udp's batched GRO receive path on
+Linux, so their received bytes count as unattributed UDP.
 
 DIRECT, native Shadowsocks and SOCKS5 UDP sessions use this receiver below logical
 datagram framing, with the engine owner passed explicitly into the session
@@ -412,7 +424,7 @@ existing underlying physical socket, not at an additional WireGuard layer or
 the in-memory tunnel netstack. Endpoint DNS requires an explicit resolver or
 connector engine owner to contribute physical observations.
 
-The common macOS Quinn factory also retains physical UDP observations for
+The common Quinn factory also retains physical UDP observations for
 policy-scoped native QUIC, below obfuscation and port hopping. It preserves the
 current Apple single-message backend's ECN, destination and fragmentation
 capabilities. Actual rejected sends do not contribute bytes even when Quinn
@@ -444,7 +456,8 @@ The previous protected-DNS regression verified retry success but not its TCP
 counter contribution. This is socket accounting evidence, not TFO negotiation
 or real privileged capture acceptance.
 
-macOS DNS hijack listeners also count actual accepted UDP/TCP socket I/O.
+macOS DNS hijack listeners also count actual accepted UDP/TCP socket I/O; on
+Linux only accepted TCP is counted, because UDP uses the TPROXY reply path.
 UDP ingress metadata is prepared before the bound socket is published, and
 receive bytes count before DNS validation or concurrency admission. Responses
 count successful writes; sends and last-outbound-interface observations are

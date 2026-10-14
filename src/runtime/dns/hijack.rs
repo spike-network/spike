@@ -279,7 +279,7 @@ pub(crate) async fn run_hijack_udp(
                                     // this listener replies to peers on different interfaces.
                                     let _send = send_lock.lock().await;
                                     let bytes = sock.send_to(&resp, peer).await?;
-                                    traffic.sent(&sock, bytes);
+                                    traffic.sent(&sock, Some(peer), bytes);
                                     Ok::<(), std::io::Error>(())
                                 }.await;
                                 #[cfg(not(target_os = "macos"))]
@@ -447,7 +447,7 @@ pub(crate) async fn run_hijack_tcp(
         tokio::select! {
             accepted = listener.accept() => {
                 let (stream, peer) = accepted?;
-                #[cfg(target_os = "macos")]
+                #[cfg(any(target_os = "macos", target_os = "linux"))]
                 let stream = resolver.meter_accepted_tcp(stream);
                 let span = tracing::error_span!(
                     "data_plane",

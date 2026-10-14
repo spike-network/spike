@@ -12,7 +12,9 @@ use tokio::net::UdpSocket;
 pub trait UdpTrafficObserver: Send + Sync {
     /// Interface comes from this packet's kernel metadata, never a route guess.
     fn received(&self, interface: Option<&str>, bytes: usize);
-    fn sent(&self, socket: &UdpSocket, bytes: usize);
+    /// `destination` is the explicit send target; `None` means the socket's
+    /// connected peer.
+    fn sent(&self, socket: &UdpSocket, destination: Option<SocketAddr>, bytes: usize);
 }
 
 thread_local! {
@@ -36,7 +38,7 @@ impl UdpTrafficContext {
     }
 
     pub fn meter<'a>(&self, socket: &'a UdpSocket) -> MeteredUdpSocket<'a> {
-        #[cfg(target_os = "macos")]
+        #[cfg(any(target_os = "macos", target_os = "linux"))]
         let receiver = if self.is_scoped() {
             crate::UdpInterfaceReceiver::new(socket)
                 .map_err(
@@ -49,7 +51,7 @@ impl UdpTrafficContext {
         MeteredUdpSocket {
             socket,
             traffic: self.clone(),
-            #[cfg(target_os = "macos")]
+            #[cfg(any(target_os = "macos", target_os = "linux"))]
             receiver,
         }
     }
@@ -70,9 +72,9 @@ impl UdpTrafficContext {
         }
     }
 
-    pub fn sent(&self, socket: &UdpSocket, bytes: usize) {
+    pub fn sent(&self, socket: &UdpSocket, destination: Option<SocketAddr>, bytes: usize) {
         if let Some(observer) = &self.0 {
-            observer.sent(socket, bytes);
+            observer.sent(socket, destination, bytes);
         }
     }
 
@@ -100,7 +102,7 @@ impl Drop for UdpTrafficGuard {
 pub struct MeteredUdpSocket<'a> {
     socket: &'a UdpSocket,
     traffic: UdpTrafficContext,
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
     receiver: Option<crate::UdpInterfaceReceiver<'a>>,
 }
 
@@ -111,13 +113,13 @@ impl MeteredUdpSocket<'_> {
 
     pub async fn send_to(&self, buffer: &[u8], destination: &SocketAddr) -> io::Result<usize> {
         let bytes = self.socket.send_to(buffer, destination).await?;
-        self.traffic.sent(self.socket, bytes);
+        self.traffic.sent(self.socket, Some(*destination), bytes);
         Ok(bytes)
     }
 
     pub async fn send(&self, buffer: &[u8]) -> io::Result<usize> {
         let bytes = self.socket.send(buffer).await?;
-        self.traffic.sent(self.socket, bytes);
+        self.traffic.sent(self.socket, None, bytes);
         Ok(bytes)
     }
 
@@ -140,7 +142,7 @@ impl MeteredUdpSocket<'_> {
     }
 
     pub fn try_recv_from(&self, buffer: &mut [u8]) -> io::Result<(usize, SocketAddr)> {
-        #[cfg(target_os = "macos")]
+        #[cfg(any(target_os = "macos", target_os = "linux"))]
         if let Some(receiver) = &self.receiver {
             let packet = receiver.try_recv_from(buffer)?;
             self.traffic.received(
@@ -171,7 +173,7 @@ mod tests {
         fn received(&self, _: Option<&str>, bytes: usize) {
             self.0.fetch_add(bytes, Ordering::Relaxed);
         }
-        fn sent(&self, _: &UdpSocket, _: usize) {}
+        fn sent(&self, _: &UdpSocket, _: Option<SocketAddr>, _: usize) {}
     }
 
     fn received(bytes: usize) {

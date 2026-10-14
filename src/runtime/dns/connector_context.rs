@@ -173,7 +173,7 @@ mod tests {
             self.udp.received(bytes);
         }
 
-        fn sent(&self, _: &UdpSocket, bytes: usize) {
+        fn sent(&self, _: &UdpSocket, _: Option<std::net::SocketAddr>, bytes: usize) {
             self.udp.sent(bytes);
         }
     }

@@ -1,29 +1,42 @@
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 use super::interface_traffic::InterfaceTraffic;
 use std::io;
 use std::net::SocketAddr;
 use tokio::net::UdpSocket;
 
-#[cfg(target_os = "macos")]
+/// macOS reports the socket's last outbound interface after the send. Linux
+/// keeps no such record, so it uses the kernel route for the socket's own keys.
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+pub(super) fn socket_interface(
+    socket: std::os::fd::BorrowedFd<'_>,
+    destination: Option<SocketAddr>,
+) -> Option<String> {
+    #[cfg(target_os = "macos")]
+    let interface = {
+        let _ = destination;
+        spike_transport::last_outbound_interface(socket)
+    };
+    #[cfg(target_os = "linux")]
+    let interface = spike_transport::routed_interface(socket, destination);
+    interface.ok().flatten().map(|interface| interface.name)
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 impl InterfaceTraffic {
-    fn observe_udp_sent(&self, socket: &UdpSocket, bytes: usize) {
+    fn observe_udp_sent(&self, socket: &UdpSocket, destination: Option<SocketAddr>, bytes: usize) {
         use std::os::fd::AsFd;
-        let interface = spike_transport::last_outbound_interface(socket.as_fd())
-            .ok()
-            .flatten()
-            .map(|interface| interface.name);
-        self.record_udp(interface, bytes, false);
+        self.record_udp(socket_interface(socket.as_fd(), destination), bytes, false);
     }
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 impl spike_transport::UdpTrafficObserver for InterfaceTraffic {
     fn received(&self, interface: Option<&str>, bytes: usize) {
         self.record_udp(interface.map(str::to_owned), bytes, true);
     }
 
-    fn sent(&self, socket: &UdpSocket, bytes: usize) {
-        self.observe_udp_sent(socket, bytes);
+    fn sent(&self, socket: &UdpSocket, destination: Option<SocketAddr>, bytes: usize) {
+        self.observe_udp_sent(socket, destination, bytes);
     }
 }
 
@@ -35,16 +48,18 @@ impl super::RuntimeMetrics {
         destination: SocketAddr,
     ) -> io::Result<usize> {
         let bytes = socket.try_send_to(buffer, destination)?;
-        #[cfg(target_os = "macos")]
-        self.interface_traffic.observe_udp_sent(socket, bytes);
+        #[cfg(any(target_os = "macos", target_os = "linux"))]
+        self.interface_traffic
+            .observe_udp_sent(socket, Some(destination), bytes);
         Ok(bytes)
     }
 }
 
-#[cfg(all(test, target_os = "macos"))]
+#[cfg(all(test, any(target_os = "macos", target_os = "linux")))]
 mod tests {
     use super::*;
     use crate::runtime::stats::RuntimeMetrics;
+    use crate::runtime::stats::interface_traffic::LOOPBACK_INTERFACE;
     use spike_transport::MeteredUdpSocket;
     use spike_transport::PhysicalTrafficSnapshot;
     use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
@@ -87,7 +102,7 @@ mod tests {
         assert_eq!(
             observed.interfaces,
             vec![(
-                "lo0".into(),
+                LOOPBACK_INTERFACE.into(),
                 PhysicalTrafficSnapshot {
                     received_bytes: 10,
                     sent_bytes: 10
@@ -143,7 +158,7 @@ mod tests {
         assert_eq!(
             observed.interfaces,
             vec![(
-                "lo0".into(),
+                LOOPBACK_INTERFACE.into(),
                 PhysicalTrafficSnapshot {
                     sent_bytes: 8,
                     received_bytes: 8
@@ -195,7 +210,7 @@ mod tests {
         assert_eq!(
             observed.interfaces,
             vec![(
-                "lo0".into(),
+                LOOPBACK_INTERFACE.into(),
                 PhysicalTrafficSnapshot {
                     sent_bytes: 12,
                     received_bytes: 0
@@ -218,12 +233,16 @@ mod tests {
         let context = spike_transport::UdpTrafficContext::new(traffic.clone());
         let socket = context.meter(&raw);
         let disabled: libc::c_int = 0;
-        // SAFETY: the live IPv4 socket takes one C int for IP_RECVIF.
+        #[cfg(target_os = "macos")]
+        let option = libc::IP_RECVIF;
+        #[cfg(target_os = "linux")]
+        let option = libc::IP_PKTINFO;
+        // SAFETY: the live IPv4 socket takes one C int for the interface option.
         let result = unsafe {
             libc::setsockopt(
                 raw.as_raw_fd(),
                 libc::IPPROTO_IP,
-                libc::IP_RECVIF,
+                option,
                 (&disabled as *const libc::c_int).cast(),
                 std::mem::size_of_val(&disabled) as libc::socklen_t,
             )
@@ -244,7 +263,7 @@ mod tests {
         assert_eq!(
             observed.interfaces,
             vec![(
-                "lo0".into(),
+                LOOPBACK_INTERFACE.into(),
                 PhysicalTrafficSnapshot {
                     received_bytes: 0,
                     sent_bytes: 4
@@ -293,7 +312,7 @@ mod tests {
         assert_eq!(
             metrics.interface_traffic_snapshot().interfaces,
             vec![(
-                "lo0".into(),
+                LOOPBACK_INTERFACE.into(),
                 PhysicalTrafficSnapshot {
                     received_bytes: 4,
                     sent_bytes: 0

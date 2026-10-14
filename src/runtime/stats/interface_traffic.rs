@@ -3,7 +3,7 @@ use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
 use tokio::net::TcpStream;
 
-#[cfg(any(target_os = "macos", test))]
+#[cfg(any(target_os = "macos", target_os = "linux", test))]
 const MAX_INTERFACE_TRAFFIC_KEYS: usize = 128;
 
 /// Retained by RuntimeMetrics across reloads, never persisted. Labels are only
@@ -37,17 +37,17 @@ impl InterfaceTraffic {
         }
     }
 
-    #[cfg(any(target_os = "macos", test))]
+    #[cfg(any(target_os = "macos", target_os = "linux", test))]
     fn record(&self, interface: Option<String>, bytes: usize, received: bool) {
         self.record_with_fallback(interface, bytes, received, &self.unattributed);
     }
 
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
     pub(super) fn record_udp(&self, interface: Option<String>, bytes: usize, received: bool) {
         self.record_with_fallback(interface, bytes, received, &self.udp_unattributed);
     }
 
-    #[cfg(any(target_os = "macos", test))]
+    #[cfg(any(target_os = "macos", target_os = "linux", test))]
     fn record_with_fallback(
         &self,
         interface: Option<String>,
@@ -82,16 +82,13 @@ impl InterfaceTraffic {
     }
 
     fn observe(&self, stream: &TcpStream, bytes: usize, received: bool) {
-        #[cfg(target_os = "macos")]
+        #[cfg(any(target_os = "macos", target_os = "linux"))]
         {
             use std::os::fd::AsFd;
-            let interface = spike_transport::last_outbound_interface(stream.as_fd())
-                .ok()
-                .flatten()
-                .map(|interface| interface.name);
+            let interface = super::interface_udp::socket_interface(stream.as_fd(), None);
             self.record(interface, bytes, received);
         }
-        #[cfg(not(target_os = "macos"))]
+        #[cfg(not(any(target_os = "macos", target_os = "linux")))]
         {
             let _ = (stream, bytes, received);
         }
@@ -107,6 +104,13 @@ impl StreamTrafficObserver<TcpStream> for InterfaceTraffic {
         self.observe(stream, bytes, false);
     }
 }
+
+#[cfg(test)]
+pub(crate) const LOOPBACK_INTERFACE: &str = if cfg!(target_os = "linux") {
+    "lo"
+} else {
+    "lo0"
+};
 
 #[cfg(test)]
 mod tests {
@@ -150,7 +154,7 @@ mod tests {
         assert_eq!(traffic.snapshot().interfaces[0].1.sent_bytes, 8);
     }
 
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
     #[tokio::test]
     async fn half_close_and_buffered_response_at_eof_keep_physical_byte_accounting() {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -181,7 +185,7 @@ mod tests {
         assert_eq!(
             observed.interfaces,
             vec![(
-                "lo0".into(),
+                LOOPBACK_INTERFACE.into(),
                 PhysicalTrafficSnapshot {
                     received_bytes: 8,
                     sent_bytes: 7

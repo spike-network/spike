@@ -25,9 +25,14 @@ impl PhysicalUdpSocket {
     pub(crate) fn new(socket: std::net::UdpSocket, traffic: UdpTrafficContext) -> io::Result<Self> {
         let state = UdpSocketState::new((&socket).into())?;
         let io = UdpSocket::from_std(socket)?;
-        let ingress_metadata = UdpInterfaceReceiver::new(&io)
-            .map_err(|error| tracing::debug!(%error, "QUIC ingress interface metadata unavailable"))
-            .is_ok();
+        // Linux keeps quinn-udp's batched GRO receive; the single-message
+        // metadata path would trade throughput for ingress labels.
+        let ingress_metadata = cfg!(target_os = "macos")
+            && UdpInterfaceReceiver::new(&io)
+                .map_err(
+                    |error| tracing::debug!(%error, "QUIC ingress interface metadata unavailable"),
+                )
+                .is_ok();
         Ok(Self {
             io,
             state,
@@ -110,7 +115,11 @@ impl AsyncUdpSocket for PhysicalUdpSocket {
         self.io.try_io(Interest::WRITABLE, || {
             match self.state.try_send((&self.io).into(), transmit) {
                 Ok(()) => {
-                    self.traffic.sent(&self.io, transmit.contents.len());
+                    self.traffic.sent(
+                        &self.io,
+                        Some(transmit.destination),
+                        transmit.contents.len(),
+                    );
                     Ok(())
                 }
                 Err(error) if error.kind() == io::ErrorKind::WouldBlock => Err(error),
@@ -211,7 +220,7 @@ mod tests {
                 .unwrap()
                 .push(interface.map(str::to_owned));
         }
-        fn sent(&self, _: &UdpSocket, bytes: usize) {
+        fn sent(&self, _: &UdpSocket, _: Option<std::net::SocketAddr>, bytes: usize) {
             self.counters.sent(bytes);
         }
     }
@@ -248,6 +257,8 @@ mod tests {
         meta[0]
     }
 
+    // Linux keeps batched GRO receive without per-packet interface metadata.
+    #[cfg(target_os = "macos")]
     #[tokio::test]
     async fn native_runtime_keeps_ipv4_ipv6_ecn_destination_and_actual_wire_bytes() {
         tokio::time::timeout(Duration::from_secs(5), async {

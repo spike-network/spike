@@ -5,6 +5,8 @@
 //! protocol implementations may live in core or a dedicated protocol crate.
 
 mod datagram;
+#[cfg(target_os = "linux")]
+mod route_interface;
 mod socket;
 #[cfg(unix)]
 mod socket_interface;
@@ -19,6 +21,8 @@ mod udp_interface;
 mod udp_traffic;
 
 pub use datagram::{DatagramFeedback, DatagramObserver, PolicyDatagram, UdpSessionPacket};
+#[cfg(target_os = "linux")]
+pub use route_interface::routed_interface;
 pub use socket::{
     DialOptions, EcnMode, InterfaceBinding, IpVersion, MAX_TCP_DIAL_CANDIDATES,
     PhysicalDialIdentity, bind_udp_socket, bind_udp_socket_std, connect_candidates,

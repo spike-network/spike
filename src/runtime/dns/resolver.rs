@@ -611,7 +611,7 @@ impl DnsResolver {
             .unwrap_or_default()
     }
 
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
     pub(super) fn meter_accepted_tcp(
         &self,
         stream: TcpStream,

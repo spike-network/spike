@@ -30,7 +30,7 @@ pub fn last_outbound_interface(socket: BorrowedFd<'_>) -> io::Result<Option<Sock
     }
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 pub(crate) fn interface_from_index(index: u32) -> io::Result<Option<SocketInterface>> {
     use std::ffi::CStr;
     let Some(index) = NonZeroU32::new(index) else {
