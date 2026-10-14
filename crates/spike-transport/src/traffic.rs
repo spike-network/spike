@@ -137,7 +137,7 @@ impl PhysicalTrafficCounters {
 
 fn saturating_add(counter: &AtomicU64, bytes: u64) {
     if bytes != 0 {
-        let _ = counter.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |previous| {
+        let _ = counter.try_update(Ordering::Relaxed, Ordering::Relaxed, |previous| {
             Some(previous.saturating_add(bytes))
         });
     }
