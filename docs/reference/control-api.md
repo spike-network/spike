@@ -619,14 +619,19 @@ discard cached state on disconnect and reconcile revision/profile when reloading
 ## Private embedded section views
 
 The embedded FFI command `read_profile_section_view` accepts `profile_path`,
-optional `expected_revision`, `section`, and optional `arg` for named WireGuard
-sections. It reads one immutable loaded snapshot. A different active profile or
+optional `expected_revision`, `section`, and optional `arg` for named Ruleset,
+WireGuard and Tailscale sections. It reads one immutable loaded snapshot. A different active profile or
 revision is rejected; the command does not reread files, access caches, fetch
 includes, or execute scripts. The response carries the loaded revision, merged
 section projection, policy and DNS-script names, and read-only projections of
 remote origins contributing declarations to that section. Opaque origin IDs
 and numbered host labels distinguish remote sources without URL credentials or
 query strings in menu labels. Conditions are preserved and remain unevaluated.
+Loaded and cached views include `has_section`: whether the exact section and
+argument exist in the expanded namespace, including empty local, remote and
+module sections. A wildcard container is not a concrete named definition. The
+projection always emits a header, so an empty `source` body cannot establish
+absence. This flag does not grant write access or change source binding checks.
 
 Private loaded and cached section views also include `policy_choices`, an array
 of `{name, kind}` objects for editor menus. Kinds are `builtin`, `proxy`, `group`,

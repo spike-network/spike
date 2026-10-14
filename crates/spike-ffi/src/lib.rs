@@ -2980,6 +2980,7 @@ mod tests {
         };
         let original = runtime.request(request(path.clone(), revision)).unwrap();
         assert_eq!(original["source"], "[Rule]\nFINAL,PROXY\n");
+        assert_eq!(original["has_section"], true);
         std::fs::write(&path, "[Rule]\nFINAL,REJECT\n").unwrap();
         assert_eq!(
             runtime.request(request(path.clone(), revision)).unwrap(),
@@ -3023,6 +3024,17 @@ mod tests {
         assert_eq!(cached["kind"], "cached");
         assert!(cached["revision"].is_null());
         assert_eq!(cached["source"], "[Host]\nother.example.test = 192.0.2.4\n");
+        assert_eq!(cached["has_section"], true);
+        let absent = runtime
+            .request(RuntimeRequest::ReadCachedProfileSectionView {
+                profile_path: inactive.clone(),
+                section: "Ruleset".into(),
+                arg: Some("Created".into()),
+                expected_binding: None,
+            })
+            .unwrap();
+        assert_eq!(absent["has_section"], false);
+        assert_eq!(absent["source"], "[Ruleset Created]\n");
         assert_eq!(
             runtime.request(RuntimeRequest::Status).unwrap()["profile"],
             status["profile"]
@@ -3041,6 +3053,7 @@ mod tests {
             .unwrap()
         });
         assert_eq!(static_view["source"], cached["source"]);
+        assert_eq!(static_view["has_section"], true);
         assert!(!root.join("absent-editor-cache").exists());
         runtime.control.shutdown();
         runtime.join();

@@ -8104,6 +8104,23 @@ mod tests {
         assert!(result["revision"].is_null());
         assert!(!result.to_string().contains("mock-secret"));
         assert!(!result.to_string().contains("module.example.test"));
+        for (name, present) in [
+            ("ModuleSet", true),
+            ("EmptyModule", true),
+            ("Created", false),
+        ] {
+            let view = read_cached_section_view(
+                &root,
+                &cache,
+                Some(&modules),
+                "Ruleset",
+                Some(name),
+                None,
+            )
+            .await
+            .unwrap();
+            assert_eq!(view["has_section"], present, "{name}");
+        }
         let binding = result["binding"].as_str().unwrap();
         read_cached_named_section_names(&root, &cache, Some(&modules), "Ruleset", Some(binding))
             .await
@@ -10094,6 +10111,42 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn cached_named_view_distinguishes_missing_and_empty_imported_sections() {
+        let fixture = Fixture::new();
+        let root = fixture.0.join("Root.conf");
+        let cache = fixture.0.join("cache");
+        let mut source = String::new();
+        let mut local = String::new();
+        let mut remote = String::new();
+        let url = "https://config.example.test/sections";
+        for section in ["Ruleset", "WireGuard", "Tailscale"] {
+            source.push_str(&format!(
+                "[{section} Root]\n[{section} *]\n#!include Shared.dconf\n#!include {url}\n"
+            ));
+            local.push_str(&format!("[{section} Local]\n"));
+            remote.push_str(&format!("[{section} Remote]\n"));
+        }
+        fs::write(&root, source).unwrap();
+        fs::write(fixture.0.join("Shared.dconf"), local).unwrap();
+        fixture.cache(&cache, url, &remote);
+        for section in ["Ruleset", "WireGuard", "Tailscale"] {
+            for (name, present) in [
+                ("Root", true),
+                ("Local", true),
+                ("Remote", true),
+                ("Created", false),
+            ] {
+                let view = read_cached_section_view(&root, &cache, None, section, Some(name), None)
+                    .await
+                    .unwrap();
+                assert_eq!(view["kind"], "cached");
+                assert_eq!(view["has_section"], present, "{section} {name}");
+                assert_eq!(view["source"], format!("[{section} {name}]\n"));
+            }
+        }
+    }
+
+    #[tokio::test]
     async fn nested_cached_preview_never_connects_and_binding_rejects_changed_sources() {
         let fixture = Fixture::new();
         let server = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -10341,6 +10394,7 @@ mod tests {
         let view = read_cached_section_view(&path, &cache, Some(&modules), "General", None, None)
             .await
             .unwrap();
+        assert_eq!(view["has_section"], true);
         assert!(
             view["source"]
                 .as_str()

@@ -347,6 +347,9 @@ pub(crate) fn loaded_section_view(
 ) -> Result<Value> {
     let source =
         profile_section_view_source(profile, section, arg, None).map_err(|error| anyhow!(error))?;
+    let has_section = profile
+        .sections_named(section)
+        .any(|block| block.arg.as_deref() == arg && !block.is_named_wildcard());
     let mut origins = Vec::<PathBuf>::new();
     let mut seen = BTreeSet::new();
     for origin in &profile.expanded_includes {
@@ -408,7 +411,7 @@ pub(crate) fn loaded_section_view(
         );
     }
     let value = json!({"kind":"loaded","profile_path":path,"revision":revision,"section":section,"arg":arg,
-        "source":source,"policies":profile.all_policy_names(),"policy_choices":profile.policy_editor_choices(),"dns_script_names":crate::runtime::dns_script_names(profile),"remote_sources":remote_sources});
+        "has_section":has_section,"source":source,"policies":profile.all_policy_names(),"policy_choices":profile.policy_editor_choices(),"dns_script_names":crate::runtime::dns_script_names(profile),"remote_sources":remote_sources});
     ensure!(
         serde_json::to_vec(&value)?.len() <= 60 * 1024 * 1024,
         "Loaded section view exceeds the size limit"
@@ -479,6 +482,18 @@ mod tests {
                 json!([{"kind":"remote","display":"config.example.test"}])
             );
         }
+        for (name, present) in [("Empty", true), ("Imported", true), ("Created", false)] {
+            let view = loaded_section_view(
+                &profile,
+                &path,
+                7,
+                "Ruleset",
+                Some(name),
+                &Default::default(),
+            )
+            .unwrap();
+            assert_eq!(view["has_section"], present);
+        }
         let serialized = inventory.to_string();
         for sensitive in ["private/members", "mock-secret", "member.example.test"] {
             assert!(!serialized.contains(sensitive));
@@ -516,6 +531,23 @@ mod tests {
                 ])
             );
             assert!(!inventory.to_string().contains(root.to_str().unwrap()));
+            for (name, present) in [
+                ("Root", true),
+                ("Imported", true),
+                ("Empty", true),
+                ("Created", false),
+            ] {
+                let view = loaded_section_view(
+                    &profile,
+                    &path,
+                    7,
+                    section,
+                    Some(name),
+                    &Default::default(),
+                )
+                .unwrap();
+                assert_eq!(view["has_section"], present, "{section} {name}");
+            }
         }
         assert!(named_section_inventory(&profile, &path, "General").is_err());
     }
