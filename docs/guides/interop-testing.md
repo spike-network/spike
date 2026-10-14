@@ -277,6 +277,44 @@ processes. A focused 600-second TPROXY recovery run separately completed 480
 rounds. The complete all-case evidence archive SHA-256 is
 `c78d101f19204631302de757b4ad4f7e52b37c07a552e5f8fba0fd82e00247e9`.
 
+### IP Rewrite manual IPv6 gateway validation
+
+On 2026-10-14, Core `bb9d998e8fbd` was cross-built locally for
+`aarch64-unknown-linux-musl` and uploaded to an ARM64 Linux gateway. The uploaded
+binary's SHA-256 matched the local artifact. An independent x86_64 Linux client
+sent IPv6 traffic across the physical LAN into a private gateway TUN.
+
+Both hosts used private network namespaces and documentation-prefix addresses.
+Because the hosts lacked usable veth support, nonpersistent TAP pairs and a small
+frame relay connected each namespace to its existing LAN bridge. Forwarding and
+ping-socket permissions were enabled only inside the gateway namespace; no host
+sysctl, existing service, default route, or DNS setting was changed.
+
+| Check | Observed result |
+|---|---|
+| UDP reflect | Exact 31-byte payload returned to a connected UDP socket |
+| UDP reject | `EACCES`, matching ICMPv6 administratively prohibited |
+| Initial TCP reject | `ECONNREFUSED`, matching the generated TCP reset |
+| Explicit drop and CIDR fallback | Receive timed out; the drop counter incremented |
+| First-match order | Specific reflect/reject entries took precedence over the later drop CIDR |
+| Hot reload | Changed destinations acquired their new actions; the existing 2/2/2 counters were retained |
+| After reloaded probes | Reflect/reject/drop counters were 3/4/4; response drops and started connections remained zero |
+| Restart using the same state directory | All action counters reset to zero; another reflected request then incremented only reflect to one |
+| Cleanup | Test processes, TAP devices, namespaces and remote files retired; client default routes/DNS and gateway addresses/rules/host forwarding matched their baselines |
+
+The profile watcher was enabled and also loaded the changed file after the
+explicit reload; the final revision was 3. Recreating the gateway namespace
+changed its TAP MAC, causing one restart probe to time out against the client's
+old neighbor entry. Flushing only that private client namespace's neighbor cache
+made the retry pass. Initial namespace startup also required its own
+`ping_group_range` setting. These fixture failures are not counted as passing
+checks or hidden as runtime acceptance.
+
+This is manual functional evidence, not an external-protocol reference suite,
+privileged soak, macOS Enhanced Mode test, or Network Extension activation test.
+IP Rewrite remains Experimental; existing TUN endurance does not establish
+endurance for these new actions.
+
 ## macOS TUN qualification
 
 `scripts/privileged-macos-tun-endurance.sh` repeatedly exercises the real macOS
