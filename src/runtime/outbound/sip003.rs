@@ -27,6 +27,10 @@ use tracing::{debug, warn};
 const START_RETRY_INTERVAL: Duration = Duration::from_millis(10);
 const BRIDGE_QUEUE_CAPACITY: usize = 128;
 
+#[cfg(all(test, target_os = "macos"))]
+#[path = "sip003_traffic_tests.rs"]
+mod traffic_tests;
+
 #[derive(Clone, Debug, Hash, PartialEq, Eq)]
 struct PluginKey {
     scope: String,
@@ -74,7 +78,7 @@ impl Drop for PluginInstance {
 }
 
 struct PluginStream {
-    stream: TcpStream,
+    stream: spike_transport::MeteredStream<TcpStream>,
     _instance: Arc<PluginInstance>,
 }
 
@@ -153,7 +157,7 @@ pub(crate) async fn connect(
                     }
                 }
                 return Ok(AnyStream::new(PluginStream {
-                    stream,
+                    stream: spike_transport::TcpTrafficContext::capture().meter(stream),
                     _instance: instance,
                 }));
             }
@@ -263,7 +267,7 @@ async fn connect_local(instance: &PluginInstance, deadline: Instant) -> Result<T
 
 async fn run_bridge(listener: TcpListener, mut streams: mpsc::Receiver<AnyStream>) {
     loop {
-        let (mut plugin, _) = match listener.accept().await {
+        let (plugin, _) = match listener.accept().await {
             Ok(connection) => connection,
             Err(error) => {
                 warn!(%error, "SIP003 underlying bridge accept failed");
@@ -273,6 +277,7 @@ async fn run_bridge(listener: TcpListener, mut streams: mpsc::Receiver<AnyStream
         let Some(mut underlying) = streams.recv().await else {
             return;
         };
+        let mut plugin = spike_transport::TcpTrafficContext::capture().meter(plugin);
         crate::runtime::dns::spawn_connector_task(async move {
             if let Err(error) = tokio::io::copy_bidirectional(&mut plugin, &mut underlying).await {
                 debug!(%error, "SIP003 underlying bridge closed");

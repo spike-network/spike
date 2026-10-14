@@ -213,6 +213,8 @@ plaintext/protected/interface-bound DNS upstreams, TCP/DoT/direct DoH/DoQ/DoH3,
 DNS bootstrap and native engine-owned HTTP resource downloads (including cold
 startup and empty-group DIRECT fallback), plus Core's TCP sockets to local
 external/Tailscale proxy helpers and Tailscale custom-DNS UDP/retry sockets.
+Core's local SIP003 plugin stream and accepted underlying-bridge socket are
+also observed; an already-metered underlying stream is not wrapped again.
 Native system-resolver daemon I/O,
 work without an engine owner, system curl fallback and other uninstrumented bootstrap paths,
 external daemon traffic
@@ -339,6 +341,14 @@ later I/O and half-close; DNS cache hits add no bytes. Isolated regressions cove
 both UDP relay families, truncation retry and errors with synthetic SOCKS/DNS
 responders and an owned placeholder child. They do not establish new official
 daemon interoperability or remote-I/O accounting.
+
+SIP003 retains the dial-time counter owner in its returned local stream and
+the existing worker owner in accepted bridge streams. Both Core-side sockets
+are counted separately, not treated as the plugin's remote connection. Process
+reuse, queueing, half-close and private worker retirement are unchanged.
+Loopback tests use a cached placeholder instance and a synthetic byte-stream
+peer; they verify accounting and instance retention, not new plugin reference
+interoperability or remote-I/O coverage.
 
 UDP session dispatch also scopes TCP dials to its explicit engine owner.
 HTTP/2 CONNECT-UDP, VMess, AnyTLS and Snell child workers inherit the existing

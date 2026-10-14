@@ -149,6 +149,8 @@ macOS `external` 策略连接本地 SOCKS5 子进程的 TCP socket 在握手前�
 
 Tailscale 的 Core 侧独立 TCP 转发、自定义 DNS 控制及截断重试 socket 也在 SOCKS 握手前捕获当前引擎观察者；转发流后续 I/O 保留 owner 和原会话 lease。自定义 DNS 的 UDP 按 SOCKS 地址封装后的实际字节计量，在报文解析前统计已消费的无效回复；缓存命中不加字节。五项隔离回环回归以合成 SOCKS/DNS responder 和自有占位 child 验证 TCP 正文/半关闭/拒绝、双栈 UDP relay、同服务器 TCP retry、缓存和错误包；原顺序、解析、超时与会话生命周期保持。只证明 Core 到本地 relay 的 socket 计量，不计官方 daemon 自己的 control/WireGuard/DERP 远程 I/O，不新增官方 reference、Linux 或 soak 证据，不提升成熟度。
 
+macOS SIP003 的 Core 到插件本地 TCP 流及插件到 Core underlying bridge 的 accepted socket 也接入现有观察者，分别保留拨号/worker 的计数 owner；已有 underlying 不重新包裹。两个物理 socket 各计实际读写，不计插件自己打开的远程连接；进程复用、队列、半关闭及私有 scope 退役不变。两个新增隔离回环回归使用缓存占位 child 和合成字节流 peer，核对原 owner、instance 持有、两种 socket 计量和 underlying 不重复计算；既有 bridge 退役回归仍通过。这些计量测试不作为新的 SIP003 reference、Linux 或 soak 证据，不提升成熟度。
+
 ## UDP 出站
 
 UDP-over-TCP dispatcher 显式传递引擎计量归属，HTTP/2、VMess、AnyTLS、Snell 子任务沿用 connector 的统计及私有测试所有权。新增本机回归精确核对失败 TLS 握手的物理字节，并验证保留 UDP handle 时私有 scope 退役仍关闭握手 socket；不改变 wire、路由、队列或复用作用域，也不增加固定参考互操作、Linux 执行或 soak 证据，不提升协议成熟度。
