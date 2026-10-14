@@ -43,6 +43,10 @@ pub(crate) use registry::maintenance;
 pub(crate) mod staging;
 mod status;
 
+#[cfg(all(test, target_os = "macos"))]
+#[path = "tailscale/traffic_tests.rs"]
+mod traffic_tests;
+
 #[cfg(test)]
 pub(crate) use registry::tests::install_fixture as install_mock_registered_identity;
 
@@ -1050,12 +1054,13 @@ impl TailscaleSession {
             let mut failures = Vec::new();
             for candidate in candidates {
                 let result = async {
-                    let mut stream =
+                    let stream =
                         TcpStream::connect(self.socks_address)
                             .await
                             .with_context(|| {
                                 format!("connect Tailscale SOCKS5 at {}", self.socks_address)
                             })?;
+                    let mut stream = spike_transport::TcpTrafficContext::capture().meter(stream);
                     super::socks5_handshake(&mut stream, None, None).await?;
                     super::socks5_connect(&mut stream, &candidate, target_port).await?;
                     Ok::<_, anyhow::Error>(stream)
@@ -1225,9 +1230,10 @@ impl TailscaleSession {
     ) -> Result<Vec<IpAddr>> {
         let id = rand::random::<u16>();
         let query = build_dns_query(id, host, query_type)?;
-        let mut control = TcpStream::connect(self.socks_address)
+        let control = TcpStream::connect(self.socks_address)
             .await
             .context("connect Tailscale SOCKS5 for DNS")?;
+        let mut control = spike_transport::TcpTrafficContext::capture().meter(control);
         super::socks5_handshake(&mut control, None, None).await?;
         let relay = socks5_udp_associate(&mut control).await?;
         let relay = if relay.ip().is_unspecified() {
@@ -1242,13 +1248,14 @@ impl TailscaleSession {
         })
         .await
         .context("bind Tailscale custom DNS client")?;
+        let metered = spike_transport::UdpTrafficContext::capture().meter(&socket);
         let packet = encode_socks5_udp(server, &query);
-        socket
-            .send_to(&packet, relay)
+        metered
+            .send_to(&packet, &relay)
             .await
             .with_context(|| format!("send Tailscale DNS query to {server}"))?;
         let mut response = vec![0; 65535];
-        let (length, _) = tokio::time::timeout(DNS_QUERY_TIMEOUT, socket.recv_from(&mut response))
+        let (length, _) = tokio::time::timeout(DNS_QUERY_TIMEOUT, metered.recv_from(&mut response))
             .await
             .with_context(|| format!("Tailscale DNS query to {server} timed out"))??;
         let (source, payload) = parse_socks5_udp(&response[..length])?;
@@ -1261,9 +1268,10 @@ impl TailscaleSession {
             return Ok(parsed.addresses);
         }
 
-        let mut stream = TcpStream::connect(self.socks_address)
+        let stream = TcpStream::connect(self.socks_address)
             .await
             .context("connect Tailscale SOCKS5 for TCP DNS retry")?;
+        let mut stream = spike_transport::TcpTrafficContext::capture().meter(stream);
         super::socks5_handshake(&mut stream, None, None).await?;
         super::socks5_connect(&mut stream, &server.ip().to_string(), server.port()).await?;
         let length = u16::try_from(query.len()).context("Tailscale DNS query is too large")?;
@@ -1560,7 +1568,7 @@ mod parent_death_tests {
 }
 
 struct OwnedTailscaleStream {
-    stream: TcpStream,
+    stream: spike_transport::MeteredStream<TcpStream>,
     _session: Arc<TailscaleSession>,
     _lease: TailscaleSessionLease,
 }
@@ -2317,7 +2325,9 @@ async fn configure_automatic_exit_node(
     Ok(())
 }
 
-async fn socks5_udp_associate(stream: &mut TcpStream) -> Result<SocketAddr> {
+async fn socks5_udp_associate<S: AsyncRead + AsyncWrite + Unpin>(
+    stream: &mut S,
+) -> Result<SocketAddr> {
     stream
         .write_all(&[0x05, 0x03, 0x00, 0x01, 0, 0, 0, 0, 0, 0])
         .await?;

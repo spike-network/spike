@@ -145,7 +145,9 @@ Shadowsocks 的证据按层级拆分如下：
 - **reference CI（multi-user TCP/UDP）**：AES-128-GCM 2022 以 `serverKey:userKey` 生成 extensible identity header，对含 `users[]` 的 `shadowsocks-rust v1.24.0` server 做 round-trip。
 - **不支持**：`auto` 不受 Shadowsocks runtime 支持。
 
-macOS `external` 策略连接本地 SOCKS5 子进程的 TCP socket 在握手前捕获既有引擎观察者，后续 I/O 保留同一 owner；TCP 转发与预打开的 UDP control 共用此路径，UDP dispatcher 不重复包裹。握手拒绝保留已读写字节，原进程持有、重试、半关闭与停止逻辑不变。新增隔离回环回归使用合成 SOCKS responder 和自有占位子进程，精确核对握手/正文/拒绝/UDP control 及异作用域后续 I/O；不计子进程自己的远程 I/O，不新增固定 reference、Linux 执行或 soak 证据，不提升成熟度。Tailscale 的独立 TCP 连接另待接线。
+macOS `external` 策略连接本地 SOCKS5 子进程的 TCP socket 在握手前捕获既有引擎观察者，后续 I/O 保留同一 owner；TCP 转发与预打开的 UDP control 共用此路径，UDP dispatcher 不重复包裹。握手拒绝保留已读写字节，原进程持有、重试、半关闭与停止逻辑不变。新增隔离回环回归使用合成 SOCKS responder 和自有占位子进程，精确核对握手/正文/拒绝/UDP control 及异作用域后续 I/O；不计子进程自己的远程 I/O，不新增固定 reference、Linux 执行或 soak 证据，不提升成熟度。
+
+Tailscale 的 Core 侧独立 TCP 转发、自定义 DNS 控制及截断重试 socket 也在 SOCKS 握手前捕获当前引擎观察者；转发流后续 I/O 保留 owner 和原会话 lease。自定义 DNS 的 UDP 按 SOCKS 地址封装后的实际字节计量，在报文解析前统计已消费的无效回复；缓存命中不加字节。五项隔离回环回归以合成 SOCKS/DNS responder 和自有占位 child 验证 TCP 正文/半关闭/拒绝、双栈 UDP relay、同服务器 TCP retry、缓存和错误包；原顺序、解析、超时与会话生命周期保持。只证明 Core 到本地 relay 的 socket 计量，不计官方 daemon 自己的 control/WireGuard/DERP 远程 I/O，不新增官方 reference、Linux 或 soak 证据，不提升成熟度。
 
 ## UDP 出站
 

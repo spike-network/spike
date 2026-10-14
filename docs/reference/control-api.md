@@ -212,7 +212,8 @@ QPM, WireGuard peer UDP, policy-scoped native Quinn UDP, and resolver-owned
 plaintext/protected/interface-bound DNS upstreams, TCP/DoT/direct DoH/DoQ/DoH3,
 DNS bootstrap and native engine-owned HTTP resource downloads (including cold
 startup and empty-group DIRECT fallback), plus Core's TCP sockets to local
-external proxy helpers. Native system-resolver daemon I/O,
+external/Tailscale proxy helpers and Tailscale custom-DNS UDP/retry sockets.
+Native system-resolver daemon I/O,
 work without an engine owner, system curl fallback and other uninstrumented bootstrap paths,
 external daemon traffic
 and other platforms remain uncovered. These are not whole-engine network
@@ -330,7 +331,14 @@ second time by the UDP session. Consumed rejection bytes remain counted, while
 process ownership, retries and half-close behavior are unchanged. Loopback
 regressions use a synthetic SOCKS responder and an owned placeholder child;
 they do not establish new external-helper interoperability or soak evidence.
-Tailscale's separate preopened TCP sockets remain uninstrumented.
+Tailscale's separate TCP forwarding and custom-DNS control/retry sockets also
+capture the current engine observer before SOCKS handshakes. Its custom-DNS UDP
+socket counts the SOCKS address-framed packet before parsing, including invalid
+replies. Forwarding retains the original counter owner and session lease through
+later I/O and half-close; DNS cache hits add no bytes. Isolated regressions cover
+both UDP relay families, truncation retry and errors with synthetic SOCKS/DNS
+responders and an owned placeholder child. They do not establish new official
+daemon interoperability or remote-I/O accounting.
 
 UDP session dispatch also scopes TCP dials to its explicit engine owner.
 HTTP/2 CONNECT-UDP, VMess, AnyTLS and Snell child workers inherit the existing
