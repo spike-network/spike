@@ -592,7 +592,7 @@ retained as `external-stable-8c66549.tar.gz`, whose SHA-256 is
 `eb031e2d2df921da936a79ba4fe863fd844a88a068c5a5e394c6ee270c0a6829`.
 
 On a development host with Docker, build a self-contained Linux x86_64 bundle
-inside the pinned Node 26 and Rust 1.97.1 builder, then upload that directory
+inside the pinned Node 26 and Rust 1.99.0 builder, then upload that directory
 instead of compiling on a capacity-limited soak host:
 
 ```bash

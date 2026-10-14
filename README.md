@@ -35,7 +35,7 @@ Detailed claims live in [Profile compatibility](docs/reference/surge-compatibili
 
 ## Quick start
 
-Build requirements are Rust 1.97.1 and Node.js 26. The embedded dashboard is compiled by `build.rs`.
+Build requirements are Rust 1.99.0 and Node.js 26. The embedded dashboard is compiled by `build.rs`.
 
 ```bash
 cargo build --locked --release

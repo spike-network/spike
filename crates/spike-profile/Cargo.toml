@@ -4,7 +4,7 @@ version = "0.1.0"
 edition = "2024"
 description = "Internal profile parser and validator for Spike"
 license = "MIT"
-rust-version = "1.97.1"
+rust-version = "1.99.0"
 publish = false
 
 [dependencies]

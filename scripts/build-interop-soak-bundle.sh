@@ -6,7 +6,7 @@ readonly output="${1:-target/interop-soak-bundle/${target}}"
 readonly features="${SPIKE_SOAK_BUILD_FEATURES:-interop-trojan,interop-anytls}"
 readonly tests_csv="${SPIKE_SOAK_BUILD_TESTS:-interop_trojan,interop_anytls}"
 readonly manifest="${SPIKE_SOAK_MANIFEST:-Cargo.toml}"
-readonly builder_image="${SPIKE_SOAK_BUILDER_IMAGE:-spike-soak-builder:rust-1.97.1-node-26}"
+readonly builder_image="${SPIKE_SOAK_BUILDER_IMAGE:-spike-soak-builder:rust-1.99.0-node-26}"
 readonly go_builder_image="golang:1.26.5-bookworm@sha256:0d327c83532d3cdeeeebab56ce85962bf09cb89545355b10207c7771b0c3713f"
 readonly trust_tunnel_archive_sha256="48802662bc745aed60207c6ed6465d9fed428b1e53532045689d89bcad19bdd9"
 readonly telethon_url="https://files.pythonhosted.org/packages/e4/e4/8ce0ff55251381966a7c3f88bd5b34abda79b225a8e7fb51ddef3b849c94/telethon-1.42.0-py3-none-any.whl"
@@ -38,7 +38,7 @@ if ! docker image inspect "${builder_image}" >/dev/null 2>&1; then
     docker build --platform linux/amd64 --tag "${builder_image}" - <<'EOF'
 FROM node:26-bookworm
 RUN curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs \
-    | sh -s -- -y --profile minimal --default-toolchain 1.97.1
+    | sh -s -- -y --profile minimal --default-toolchain 1.99.0
 ENV PATH="/root/.cargo/bin:${PATH}"
 EOF
 fi

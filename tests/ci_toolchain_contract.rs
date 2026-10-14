@@ -11,6 +11,7 @@ const WORKFLOWS: [(&str, &str); 4] = [
     ("release", include_str!("../.github/workflows/release.yml")),
 ];
 const MANIFEST: &str = include_str!("../Cargo.toml");
+const TOOLCHAIN: &str = include_str!("../rust-toolchain.toml");
 const UI_PACKAGE: &str = include_str!("../ui/package.json");
 
 fn version(value: &str) -> Vec<u32> {
@@ -56,6 +57,10 @@ fn workflows_share_one_rust_toolchain_that_satisfies_the_msrv() {
         .and_then(|value| value.strip_suffix('"'))
         .expect("missing rust-version");
     let toolchain = toolchains.first().unwrap();
+    assert!(
+        TOOLCHAIN.contains(&format!("channel = \"{toolchain}\"")),
+        "local toolchain differs from CI {toolchain}"
+    );
     assert!(
         version(toolchain) >= version(msrv),
         "CI toolchain {toolchain} is older than rust-version {msrv}"

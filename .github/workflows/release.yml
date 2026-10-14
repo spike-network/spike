@@ -40,10 +40,10 @@ jobs:
       - name: Install Rust toolchain
         run: |
           . scripts/ci-ensure-rustup.sh
-          rustup toolchain install 1.98.1 --profile minimal --component rustfmt,clippy
+          rustup toolchain install 1.99.0 --profile minimal --component rustfmt,clippy
 
       - name: Select Rust toolchain
-        run: rustup default 1.98.1
+        run: rustup default 1.99.0
 
       - name: Set up Node.js for the embedded web dashboard
         uses: actions/setup-node@e51e5fe84fc33b4c73ebe40526b2694712b5b858 # v4
@@ -123,10 +123,10 @@ jobs:
       - name: Install Rust target
         run: |
           . scripts/ci-ensure-rustup.sh
-          rustup toolchain install 1.98.1 --profile minimal --target "${RUST_TARGET}"
+          rustup toolchain install 1.99.0 --profile minimal --target "${RUST_TARGET}"
 
       - name: Select Rust toolchain
-        run: rustup default 1.98.1
+        run: rustup default 1.99.0
 
       - name: Set up Node.js for the embedded web dashboard
         uses: actions/setup-node@e51e5fe84fc33b4c73ebe40526b2694712b5b858 # v4

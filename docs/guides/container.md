@@ -1,6 +1,6 @@
 # 容器部署
 
-Spike 提供一个可从仓库根目录构建的 multi-stage 镜像。builder 使用与 `Cargo.toml` 一致的 Rust 1.97.1，最终层基于 Debian bookworm slim；两个 Docker Official Image 都同时固定可读 tag 和多架构 manifest digest，BuildKit Dockerfile frontend 也固定 digest。
+Spike 提供一个可从仓库根目录构建的 multi-stage 镜像。builder 使用与 `Cargo.toml` 一致的 Rust 1.99.0，最终层基于 Debian bookworm slim；两个 Docker Official Image 都同时固定可读 tag 和多架构 manifest digest，BuildKit Dockerfile frontend 也固定 digest。
 
 最终镜像只复制 strip 后的 `spike` 二进制，不包含 Cargo、编译器或源码。默认以固定 UID/GID `65532:65532` 运行，PID 1 直接执行 Spike 并接收 `SIGTERM`，不经过 shell wrapper。
 

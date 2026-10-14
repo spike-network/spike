@@ -4,7 +4,7 @@ version.workspace = true
 edition = "2024"
 description = "Stable C ABI for embedding the Spike runtime"
 license = "MIT"
-rust-version = "1.97.1"
+rust-version = "1.99.0"
 
 [lib]
 crate-type = ["staticlib", "rlib"]
