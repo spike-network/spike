@@ -486,6 +486,14 @@ runtime. Expected-profile checks still reject stale callers. This guarantee
 does not establish cancellation-safe rollback of partially reconciled network
 or listener resources later in activation.
 
+Named switching retains structural/schema source preflight, but RULE-SET and
+DOMAIN-SET expansion runs after the candidate's remote include namespace loads.
+This permits cold-cache wildcard-imported named Rulesets to resolve before they
+are mistaken for local file paths. The asynchronous ruleset loader still rejects
+missing local files and invalid expanded rules before publication; duplicate
+proxy-name preflight also remains enforced. The standalone named-profile check
+command retains its existing local ruleset expansion behavior.
+
 Reload retains an internal activation plan covering the original revision and
 startup fingerprint, listener settings, and hot/restart-required classification.
 It rechecks that plan before and after fake-IP activation preparation, before

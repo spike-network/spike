@@ -2572,6 +2572,98 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn named_profile_switch_resolves_cold_remote_ruleset_before_expansion_validation() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            loop {
+                let (mut socket, _) = listener.accept().await.unwrap();
+                let mut request = Vec::new();
+                while !request.windows(4).any(|part| part == b"\r\n\r\n") {
+                    let mut buffer = [0; 1024];
+                    let length = socket.read(&mut buffer).await.unwrap();
+                    assert!(length > 0 && request.len() + length <= 8192);
+                    request.extend_from_slice(&buffer[..length]);
+                }
+                assert!(request.starts_with(b"GET /shared.conf HTTP/1.1\r\n"));
+                let key = "01".repeat(32);
+                let body = format!(
+                    "[Ruleset Remote]\nDOMAIN,remote.example.test\n[WireGuard Remote]\nprivate-key={key}\nself-ip=192.0.2.2\nmtu=1280\npeer=(public-key={key},endpoint=wg.example.test:51820,allowed-ips=192.0.2.0/24)\n[Tailscale Remote]\ninteractive-login=true\nmtu=1280\n"
+                );
+                socket.write_all(format!(
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()
+                ).as_bytes()).await.unwrap();
+            }
+        });
+        let fixture = Fixture::new();
+        let source = format!(
+            "[Ruleset *]\n#!include http://{address}/shared.conf\n[WireGuard *]\n#!include http://{address}/shared.conf\n[Tailscale *]\n#!include http://{address}/shared.conf\n[Rule]\nRULE-SET,Remote,REJECT\nFINAL,DIRECT\n"
+        );
+        std::fs::write(&fixture.edited, &source).unwrap();
+        let plane = fixture.plane_with_default_listener(false).await;
+        let previous = plane.current();
+        let result = plane.switch_named_profile("Edited").await.unwrap();
+        let published = plane.current();
+        assert_eq!(published.revision, previous.revision + 1);
+        assert_eq!(result["revision"], published.revision);
+        assert_eq!(plane.active_profile_path(), fixture.edited);
+        assert_eq!(
+            published
+                .router
+                .match_policy(&crate::runtime::router::RequestMeta {
+                    host: "remote.example.test".to_owned(),
+                    port: 443,
+                    ..Default::default()
+                }),
+            "REJECT"
+        );
+        let view = plane
+            .read_profile_section_view(
+                &fixture.edited,
+                Some(published.revision),
+                "Ruleset",
+                Some("Remote"),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            view["source"],
+            "[Ruleset Remote]\nDOMAIN,remote.example.test\n"
+        );
+        assert_eq!(std::fs::read_to_string(&fixture.edited).unwrap(), source);
+        for section in ["WireGuard", "Tailscale"] {
+            let view = plane
+                .read_profile_section_view(
+                    &fixture.edited,
+                    Some(published.revision),
+                    section,
+                    Some("Remote"),
+                )
+                .await
+                .unwrap();
+            assert!(view["source"].as_str().unwrap().contains("mtu=1280"));
+        }
+        std::fs::write(
+            fixture.root.join("Broken.conf"),
+            "[Rule]\nRULE-SET,missing.list,REJECT\nFINAL,DIRECT\n",
+        )
+        .unwrap();
+        assert!(plane.switch_named_profile("Broken").await.is_err());
+        assert!(Arc::ptr_eq(&plane.current(), &published));
+        assert_eq!(plane.active_profile_path(), fixture.edited);
+        std::fs::write(
+            fixture.root.join("Duplicate.conf"),
+            "[Proxy]\nLeaf=direct\nLeaf=reject\n[Rule]\nFINAL,Leaf\n",
+        )
+        .unwrap();
+        assert!(plane.switch_named_profile("Duplicate").await.is_err());
+        assert!(Arc::ptr_eq(&plane.current(), &published));
+        assert_eq!(plane.active_profile_path(), fixture.edited);
+        server.abort();
+    }
+
+    #[tokio::test]
     async fn refreshed_snapshot_plans_from_the_published_cache() {
         let (address, requests, server) = serve_rule_sets().await;
         let fixture = Fixture::new();

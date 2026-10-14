@@ -4349,6 +4349,10 @@ impl ControlPlane {
     }
 
     pub(crate) async fn check_named_profile(&self, name: &str) -> Result<()> {
+        self.check_named_profile_source(name, true).await
+    }
+
+    async fn check_named_profile_source(&self, name: &str, check_rulesets: bool) -> Result<()> {
         let path = self.resolve_named_profile(name)?;
         tokio::task::spawn_blocking(move || {
             let profile = crate::profile::parse_file(
@@ -4362,6 +4366,7 @@ impl ControlPlane {
             let report = crate::profile::validate(
                 &profile,
                 &crate::profile::ValidateOptions {
+                    check_rulesets,
                     ruleset_base_dir: path.parent().map(Path::to_path_buf),
                     ..Default::default()
                 },
@@ -4411,7 +4416,8 @@ impl ControlPlane {
             expected.is_none_or(|path| self.active_profile_path() == path),
             "Active configuration changed; retry the operation"
         );
-        self.check_named_profile(name).await?;
+        // Expand rulesets only after the candidate's remote include namespace is loaded.
+        self.check_named_profile_source(name, false).await?;
         let next = self.resolve_named_profile(name)?;
         match self
             .reload_snapshot_with_provider_and_progress_locked(
