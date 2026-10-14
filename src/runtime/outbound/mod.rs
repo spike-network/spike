@@ -440,6 +440,7 @@ pub(crate) async fn resolve_addresses(
         // the OS resolver's own cache.
         if let Some(context) = crate::runtime::dns::active_capture_dns() {
             let addresses = context
+                .with_tfo_override(opts.tfo_override)
                 .endpoint_addresses(host, opts.ipv6_enabled(), dns_follow)
                 .await?;
             let candidates = order_dial_candidates(

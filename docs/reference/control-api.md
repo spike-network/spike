@@ -151,7 +151,11 @@ grant/revocation and Wi-Fi transition acceptance remain pending.
 
 `suspend_requested` and `tfo_behaviour` are requested configuration, not evidence
 of completed host suspension or SYN-data negotiation. Core applies TFO overrides
-to new owned TCP connections in the documented transport scope. The Mac host
+to new owned TCP connections in the documented transport scope. Captured DNS
+bootstrap for proxy connectors takes the current dial's override for its UDP
+truncation TCP retry, including explicit auto restoration. It shares the existing
+physical DNS path and endpoint cache without changing other snapshot views.
+Loopback socket-option checks do not establish SYN-data negotiation. The Mac host
 consumes suspension requests to withdraw system proxy/capture while keeping Core
 and explicit listeners running, then restores the user's retained preferences.
 Host-feature flags still report actual state. Privileged takeover and real

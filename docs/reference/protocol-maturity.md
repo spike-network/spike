@@ -218,6 +218,8 @@ macOS 原生资源 HTTP 下载现在携带显式引擎 owner，首次 snapshot �
 
 受保护 capture DNS 的 UDP 截断重试现也在 TCP framing 前接入物理观察者；保留完整 IPv6 SocketAddr、显式接口、TFO override、原超时和校验逻辑。此前仅覆盖重试成功的回归不能证明 TCP 已计量；新增双栈、三态 TFO、地址/原始消息回归精确核对两种 socket 的字节与 resolver owner 隔离。本机 socket 回归不计 TFO SYN-data、真实特权 capture、固定参考实现或 Linux/soak 验收，不提升成熟度。
 
+共同代理 connector 的受保护 DNS bootstrap 现传入本次拨号的 TFO override；UDP 截断后的 TCP 重试遵守启用/关闭/auto，并保留原物理路径、接口及共享端点缓存。旧 snapshot 视图不被修改。新增 Mac 回环测试读取实际 TCP socket option，覆盖双栈上游与 dns-follow 选择；该证据不是 SYN-data 协商、固定 reference、Linux/soak 或特权 capture 验收，不提升成熟度。
+
 ## 代理参数的有效范围
 
 Profile schema 接受的参数多于运行时消费的参数。以下规则适用于所有上表协议：

@@ -487,6 +487,8 @@ macOS DNS resolver 现绑定自己的引擎统计，不采用调用者的其他�
 
 受保护 capture DNS 的 UDP 截断 TCP 重试也已在 framing 前包装物理观察者，保持原接口、完整 IPv6 SocketAddr 和 TFO override；resolver owner 不被调用者的其他引擎替换。新增双栈、三态 TFO、地址/原始消息回归精确核对 UDP 与 TCP 字节。此前重试成功的测试未验证 TCP 计量，不作为旧版本该部分已覆盖的证据；此次回环测试不计真实特权 capture 或 SYN-data 验收。
 
+共同代理 connector 的受保护 DNS bootstrap 也沿用本次 `DialOptions.tfo_override`，而非旧 DNS 视图保存的值；启用、关闭和 auto 均作用于截断后的 TCP socket。覆盖视图共享原物理路径和端点缓存，不修改原快照；缓存命中不重新解析。Mac 回环回归通过实际 socket option 核对双栈上游、dns-follow 接口与三态切换，不代表 SYN-data、真实网络切换或特权 capture 已验收。
+
 SIP003 的 Core 侧本地 TCP 流和 accepted underlying bridge 也分别计量，保留原计数 owner；已有 underlying 不重复包裹。进程持有/复用、队列与半关闭不变；不把本地连接的字节当成插件远程 I/O。隔离回环只验证此计量和私有 bridge 退役，不计新的外部插件互操作或 soak。
 
 Tailscale policy HTTP bridge 的 accepted socket 也在 CONNECT/HTTP 解析前计量，已有远程流不重复包裹。动态路由预热和原生测速创建 session 前显式绑定引擎 owner，bridge worker 保留 owner 与原私有 scope；请求改写、路由、半关闭及退役不变。隔离回环覆盖双栈上游、control/DERP 分流、提前正文及拒绝请求；不包含官方 daemon 自己的远程 socket，也不代表完整引擎/整机网卡总量。

@@ -31,7 +31,7 @@ struct CaptureDnsPath {
 }
 
 impl CaptureDnsContext {
-    pub(super) fn with_tfo_override(self: &Arc<Self>, value: Option<bool>) -> Arc<Self> {
+    pub(crate) fn with_tfo_override(self: &Arc<Self>, value: Option<bool>) -> Arc<Self> {
         if self.tfo_override == value {
             return Arc::clone(self);
         }
@@ -1159,6 +1159,95 @@ mod tests {
             .await
             .unwrap_err();
         assert!(error.to_string().contains("own virtual network"));
+    }
+
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    async fn connector_bootstrap_tcp_retry_uses_the_dial_tfo_override() {
+        use std::os::fd::AsRawFd;
+        const TCP_FASTOPEN_FORCE_ENABLE: libc::c_int = 0x218;
+
+        #[derive(Default)]
+        struct TfoObserver(std::sync::Mutex<Vec<libc::c_int>>);
+        impl TfoObserver {
+            fn record(&self, stream: &TcpStream) {
+                let mut value: libc::c_int = 0;
+                let mut size = std::mem::size_of_val(&value) as libc::socklen_t;
+                // SAFETY: the borrowed live socket and correctly sized output buffer remain valid.
+                let result = unsafe {
+                    libc::getsockopt(
+                        stream.as_raw_fd(),
+                        libc::IPPROTO_TCP,
+                        TCP_FASTOPEN_FORCE_ENABLE,
+                        (&mut value as *mut libc::c_int).cast(),
+                        &mut size,
+                    )
+                };
+                assert_eq!(result, 0);
+                self.0.lock().unwrap().push(value);
+            }
+        }
+        impl spike_transport::StreamTrafficObserver<TcpStream> for TfoObserver {
+            fn received(&self, stream: &TcpStream, _: usize) {
+                self.record(stream);
+            }
+            fn sent(&self, stream: &TcpStream, _: usize) {
+                self.record(stream);
+            }
+        }
+
+        tokio::time::timeout(Duration::from_secs(8), async {
+            for ip in [IpAddr::V4(std::net::Ipv4Addr::LOCALHOST), IpAddr::V6(std::net::Ipv6Addr::LOCALHOST)] {
+                for follow in [false, true] {
+                    for (original, requested) in [(None, Some(true)), (Some(true), Some(false)), (Some(true), None), (Some(false), Some(true)), (None, None)] {
+                        let tcp = TcpListener::bind(SocketAddr::new(ip, 0)).await.unwrap();
+                        let address = tcp.local_addr().unwrap();
+                        let udp = UdpSocket::bind(address).await.unwrap();
+                        let peer = tokio::spawn(async move {
+                            let mut query = [0; 512];
+                            let (length, from) = udp.recv_from(&mut query).await.unwrap();
+                            let mut truncated = query[..length].to_vec();
+                            truncated[2] |= 0x82;
+                            udp.send_to(&truncated, from).await.unwrap();
+                            let (mut stream, _) = tcp.accept().await.unwrap();
+                            let tcp_length = stream.read_u16().await.unwrap() as usize;
+                            let mut tcp_query = vec![0; tcp_length];
+                            stream.read_exact(&mut tcp_query).await.unwrap();
+                            assert_eq!(tcp_query, query[..length]);
+                            let response = a_record_answer(&tcp_query, 300);
+                            stream.write_u16(response.len() as u16).await.unwrap();
+                            stream.write_all(&response).await.unwrap();
+                        });
+                        let snapshot = format!("resolver #1\n nameserver[0] : {ip}\n port : {}\n\nDNS configuration (for scoped queries)\nresolver #1\n nameserver[0] : {ip}\n port : {}\n if_index : 1 (lo0)\n", address.port(), address.port());
+                        let context = Arc::new(CaptureDnsContext {
+                            system: Arc::new(SystemDnsSnapshot::parse(&snapshot).unwrap()),
+                            physical: InterfaceBinding::new("lo0", false, false).unwrap(),
+                            scoped: false,
+                            updated: Arc::default(), endpoints: Arc::default(), tfo_override: original,
+                        });
+                        let connector = super::super::ConnectorDnsContext::new(Some(Arc::clone(&context)));
+                        let observer = Arc::new(TfoObserver::default());
+                        let traffic = spike_transport::TcpTrafficContext::new(observer.clone());
+                        let options = DialOptions {
+                            read_etc_hosts: false, tfo_override: requested,
+                            interface: follow.then(|| InterfaceBinding::new("lo0", false, true).unwrap()),
+                            ..Default::default()
+                        };
+                        let resolve = |options| crate::runtime::outbound::resolve_addresses("proxy.example.test", 443, options);
+                        let answers = connector.scope(traffic.scope(resolve(options))).await.unwrap();
+                        assert_eq!(answers, ["192.0.2.10:443".parse::<SocketAddr>().unwrap()]);
+                        peer.await.unwrap();
+                        let observed = observer.0.lock().unwrap().clone();
+                        assert!(!observed.is_empty());
+                        assert!(observed.iter().all(|value| *value == i32::from(requested == Some(true))), "original={original:?}, requested={requested:?}, observed={observed:?}");
+                        assert_eq!(context.tfo_override, original);
+                        let cached = connector.scope(traffic.scope(resolve(options.with_tfo_override(None)))).await.unwrap();
+                        assert_eq!(cached, answers);
+                        assert_eq!(*observer.0.lock().unwrap(), observed);
+                    }
+                }
+            }
+        }).await.unwrap();
     }
 
     #[cfg(target_os = "macos")]
