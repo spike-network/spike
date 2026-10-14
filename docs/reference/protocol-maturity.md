@@ -151,6 +151,8 @@ Tailscale 的 Core 侧独立 TCP 转发、自定义 DNS 控制及截断重试 so
 
 macOS SIP003 的 Core 到插件本地 TCP 流及插件到 Core underlying bridge 的 accepted socket 也接入现有观察者，分别保留拨号/worker 的计数 owner；已有 underlying 不重新包裹。两个物理 socket 各计实际读写，不计插件自己打开的远程连接；进程复用、队列、半关闭及私有 scope 退役不变。两个新增隔离回环回归使用缓存占位 child 和合成字节流 peer，核对原 owner、instance 持有、两种 socket 计量和 underlying 不重复计算；既有 bridge 退役回归仍通过。这些计量测试不作为新的 SIP003 reference、Linux 或 soak 证据，不提升成熟度。
 
+Tailscale policy HTTP bridge 的 accepted socket 在请求解析前计量，已计量的远程流不重复包装。动态路由预热与原生测速在创建 pooled session 前显式绑定引擎 owner，worker 保留该 owner 与既有私有 connector scope。隔离回环覆盖 control/DERP 分流、CONNECT 提前正文、HTTP 目标改写、半关闭、拒绝请求保留字节及私有 worker 退役；不计官方 daemon 自己打开的远程 socket，不新增官方 reference、Linux 或 soak 证据，不提升成熟度。
+
 ## UDP 出站
 
 UDP-over-TCP dispatcher 显式传递引擎计量归属，HTTP/2、VMess、AnyTLS、Snell 子任务沿用 connector 的统计及私有测试所有权。新增本机回归精确核对失败 TLS 握手的物理字节，并验证保留 UDP handle 时私有 scope 退役仍关闭握手 socket；不改变 wire、路由、队列或复用作用域，也不增加固定参考互操作、Linux 执行或 soak 证据，不提升协议成熟度。

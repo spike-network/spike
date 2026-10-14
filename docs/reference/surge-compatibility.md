@@ -487,6 +487,8 @@ macOS DNS resolver 现绑定自己的引擎统计，不采用调用者的其他�
 
 SIP003 的 Core 侧本地 TCP 流和 accepted underlying bridge 也分别计量，保留原计数 owner；已有 underlying 不重复包裹。进程持有/复用、队列与半关闭不变；不把本地连接的字节当成插件远程 I/O。隔离回环只验证此计量和私有 bridge 退役，不计新的外部插件互操作或 soak。
 
+Tailscale policy HTTP bridge 的 accepted socket 也在 CONNECT/HTTP 解析前计量，已有远程流不重复包裹。动态路由预热和原生测速创建 session 前显式绑定引擎 owner，bridge worker 保留 owner 与原私有 scope；请求改写、路由、半关闭及退役不变。隔离回环覆盖双栈上游、control/DERP 分流、提前正文及拒绝请求；不包含官方 daemon 自己的远程 socket，也不代表完整引擎/整机网卡总量。
+
 macOS hijack-dns 的实际 UDP/TCP 监听 socket 现计入物理网卡统计，明确使用其 resolver 的引擎 owner。UDP 地址公布前准备元数据，DNS 校验或并发满额丢弃不抹去已收字节；共享 socket 的回复发送/归属查询串行化，只计成功写入。TCP 在校验前计已读 framing/body 和实际回复，未读数据不计。监听与上游为不同物理 socket，各计一次；TUN/netstack 内存路径不另计，DNS 语义、并发上限及 Linux 透明回包不变。完整覆盖仍受上述 direct DoH、系统/外部 daemon 和其他未接线传输限制。
 
 ## `[Proxy Group]`

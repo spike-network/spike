@@ -595,36 +595,32 @@ impl PolicyHttpProxy {
         let address = listener
             .local_addr()
             .context("read Tailscale policy proxy address")?;
-        let task = crate::runtime::dns::spawn_connector_task(
-            crate::runtime::dns::inherit_connector_dns(async move {
-                loop {
-                    let (stream, peer) = match listener.accept().await {
-                        Ok(accepted) => accepted,
-                        Err(error) => {
-                            debug!(%error, "Tailscale policy proxy accept stopped");
-                            return;
-                        }
-                    };
-                    let derp_dial = Arc::clone(&derp_dial);
-                    let control_dial = Arc::clone(&control_dial);
-                    let control_host = control_host.clone();
-                    crate::runtime::dns::spawn_connector_task(
-                        crate::runtime::dns::inherit_connector_dns(async move {
-                            if let Err(error) = serve_policy_proxy_connection(
-                                stream,
-                                derp_dial,
-                                control_dial,
-                                &control_host,
-                            )
-                            .await
-                            {
-                                debug!(%peer, %error, "Tailscale policy proxy connection failed");
-                            }
-                        }),
-                    );
-                }
-            }),
-        );
+        let task = crate::runtime::dns::spawn_connector_task(async move {
+            loop {
+                let (stream, peer) = match listener.accept().await {
+                    Ok(accepted) => accepted,
+                    Err(error) => {
+                        debug!(%error, "Tailscale policy proxy accept stopped");
+                        return;
+                    }
+                };
+                let derp_dial = Arc::clone(&derp_dial);
+                let control_dial = Arc::clone(&control_dial);
+                let control_host = control_host.clone();
+                crate::runtime::dns::spawn_connector_task(async move {
+                    if let Err(error) = serve_policy_proxy_connection(
+                        stream,
+                        derp_dial,
+                        control_dial,
+                        &control_host,
+                    )
+                    .await
+                    {
+                        debug!(%peer, %error, "Tailscale policy proxy connection failed");
+                    }
+                });
+            }
+        });
         Ok(Self { address, task })
     }
 }
@@ -636,11 +632,12 @@ impl Drop for PolicyHttpProxy {
 }
 
 async fn serve_policy_proxy_connection(
-    mut client: TcpStream,
+    client: TcpStream,
     derp_dial: UnderlyingDial,
     control_dial: UnderlyingDial,
     control_host: &str,
 ) -> Result<()> {
+    let mut client = spike_transport::TcpTrafficContext::capture().meter(client);
     let mut request = Vec::with_capacity(1024);
     let header_end = loop {
         if let Some(position) = find_bytes(&request, b"\r\n\r\n") {

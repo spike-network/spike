@@ -141,6 +141,142 @@ async fn rejected_tcp_handshake_retains_bytes_and_releases_session_lease() {
     .unwrap();
 }
 
+#[tokio::test]
+async fn policy_bridge_counts_each_socket_once_with_original_owner() {
+    tokio::time::timeout(Duration::from_secs(10), async {
+        for address in ["127.0.0.1:0", "[::1]:0"] {
+            for (host, connect) in [
+                ("control.example.test", true),
+                ("derp.example.test", true),
+                ("control.example.test", false),
+                ("derp.example.test", false),
+            ] {
+                let owner = RuntimeMetrics::new();
+                let other = RuntimeMetrics::new();
+                let context = crate::runtime::dns::ConnectorDnsContext::new(None);
+                let remote = TcpListener::bind(address).await.unwrap();
+                let remote_address = remote.local_addr().unwrap();
+                let control_calls = Arc::new(AtomicUsize::new(0));
+                let derp_calls = Arc::new(AtomicUsize::new(0));
+                let dial = |calls: Arc<AtomicUsize>| {
+                    let expected = Arc::clone(&context);
+                    Arc::new(move |_: String, _: u16| {
+                        assert!(Arc::ptr_eq(
+                            &crate::runtime::dns::ConnectorDnsContext::current().unwrap(),
+                            &expected,
+                        ));
+                        calls.fetch_add(1, Ordering::AcqRel);
+                        Box::pin(async move {
+                            let socket = TcpStream::connect(remote_address).await?;
+                            Ok(AnyStream::new(
+                                spike_transport::TcpTrafficContext::capture().meter(socket),
+                            ))
+                        }) as Pin<Box<dyn Future<Output = Result<AnyStream>> + Send>>
+                    }) as UnderlyingDial
+                };
+                let proxy = context
+                    .scope(owner.outbound_traffic_context().scope(PolicyHttpProxy::start(
+                        dial(Arc::clone(&derp_calls)),
+                        dial(Arc::clone(&control_calls)),
+                        "control.example.test".into(),
+                    )))
+                    .await
+                    .unwrap();
+                let request = if connect {
+                    format!("CONNECT {host}:443 HTTP/1.1\r\nHost: {host}\r\n\r\nrequest")
+                } else {
+                    format!("POST http://{host}/test HTTP/1.1\r\nHost: {host}\r\nContent-Length: 7\r\n\r\nrequest")
+                };
+                let forwarded = if connect {
+                    "request".into()
+                } else {
+                    format!("POST /test HTTP/1.1\r\nHost: {host}\r\nContent-Length: 7\r\n\r\nrequest")
+                };
+                let forwarded_len = forwarded.len();
+                let peer = tokio::spawn(async move {
+                    let (mut socket, _) = remote.accept().await.unwrap();
+                    let mut body = Vec::new();
+                    socket.read_to_end(&mut body).await.unwrap();
+                    assert_eq!(body, forwarded.as_bytes());
+                    socket.write_all(b"reply").await.unwrap();
+                });
+                other.outbound_traffic_context().scope(async {
+                    let mut client = TcpStream::connect(proxy.address).await.unwrap();
+                    client.write_all(request.as_bytes()).await.unwrap();
+                    client.shutdown().await.unwrap();
+                    let mut body = Vec::new();
+                    client.read_to_end(&mut body).await.unwrap();
+                    let expected: &[u8] = if connect {
+                        b"HTTP/1.1 200 Connection Established\r\n\r\nreply"
+                    } else {
+                        b"reply"
+                    };
+                    assert_eq!(body, expected);
+                }).await;
+                peer.await.unwrap();
+                let response_len = if connect {
+                    b"HTTP/1.1 200 Connection Established\r\n\r\nreply".len()
+                } else { 5 };
+                assert_wire(&owner, forwarded_len + response_len, request.len() + 5);
+                assert_eq!(other.interface_traffic_snapshot(), Default::default());
+                assert_eq!(control_calls.load(Ordering::Acquire), usize::from(host.starts_with("control")));
+                assert_eq!(derp_calls.load(Ordering::Acquire), usize::from(host.starts_with("derp")));
+                context.retire_tasks(Duration::from_secs(1)).await.unwrap();
+                assert!(proxy.task.is_finished());
+            }
+        }
+    }).await.unwrap();
+}
+
+#[tokio::test]
+async fn policy_bridge_retains_rejected_bytes_and_retires_live_connections() {
+    tokio::time::timeout(Duration::from_secs(5), async {
+        let owner = RuntimeMetrics::new();
+        let context = crate::runtime::dns::ConnectorDnsContext::new(None);
+        let fail_dial: UnderlyingDial =
+            Arc::new(|_, _| Box::pin(async { bail!("malformed fixture must not dial") }));
+        let proxy = context
+            .scope(
+                owner
+                    .outbound_traffic_context()
+                    .scope(PolicyHttpProxy::start(
+                        Arc::clone(&fail_dial),
+                        fail_dial,
+                        "control.example.test".into(),
+                    )),
+            )
+            .await
+            .unwrap();
+        let mut client = TcpStream::connect(proxy.address).await.unwrap();
+        let invalid = b"CONNECT [invalid HTTP/1.1\r\n\r\n";
+        client.write_all(invalid).await.unwrap();
+        let mut response = Vec::new();
+        client.read_to_end(&mut response).await.unwrap();
+        assert!(response.is_empty());
+        assert_wire(&owner, 0, invalid.len());
+
+        let mut client = TcpStream::connect(proxy.address).await.unwrap();
+        client.write_all(b"CONNECT ").await.unwrap();
+        // Wait until the accepted worker has consumed the incomplete header.
+        while owner.interface_traffic_snapshot().interfaces[0]
+            .1
+            .received_bytes
+            != (invalid.len() + b"CONNECT ".len()) as u64
+        {
+            tokio::task::yield_now().await;
+        }
+        context.retire_tasks(Duration::from_secs(1)).await.unwrap();
+        assert!(proxy.task.is_finished());
+        assert_eq!(
+            client.read_u8().await.unwrap_err().kind(),
+            io::ErrorKind::UnexpectedEof
+        );
+        assert_wire(&owner, 0, invalid.len() + b"CONNECT ".len());
+    })
+    .await
+    .unwrap();
+}
+
 #[derive(Clone, Copy)]
 enum Reply {
     Answer,

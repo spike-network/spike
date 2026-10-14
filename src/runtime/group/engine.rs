@@ -1068,16 +1068,19 @@ impl PolicyEngine {
                         >
                 }) as crate::runtime::outbound::tailscale::UnderlyingDial
             });
-            if let Err(error) = crate::runtime::outbound::tailscale::session_reused(
-                scope,
-                Arc::clone(config),
-                &self.directories,
-                leaf.physical_dial_options(self.dial_options()),
-                underlying_dial,
-                Some(route_sink),
-                self.tailscale_control_dial(policy),
-            )
-            .await
+            if let Err(error) = self
+                .metrics
+                .outbound_traffic_context()
+                .scope(crate::runtime::outbound::tailscale::session_reused(
+                    scope,
+                    Arc::clone(config),
+                    &self.directories,
+                    leaf.physical_dial_options(self.dial_options()),
+                    underlying_dial,
+                    Some(route_sink),
+                    self.tailscale_control_dial(policy),
+                ))
+                .await
             {
                 warn!(
                     policy,
@@ -5893,17 +5896,19 @@ impl PolicyEngine {
                     >
             }) as crate::runtime::outbound::tailscale::UnderlyingDial
         });
-        crate::runtime::outbound::tailscale::native_probe_reused(
-            scope,
-            Arc::clone(config),
-            &self.directories,
-            leaf.physical_dial_options(self.dial_options()),
-            underlying_dial,
-            self.tailscale_route_sink(policy, config),
-            self.tailscale_control_dial(policy),
-            probe_timeout,
-        )
-        .await
+        self.metrics
+            .outbound_traffic_context()
+            .scope(crate::runtime::outbound::tailscale::native_probe_reused(
+                scope,
+                Arc::clone(config),
+                &self.directories,
+                leaf.physical_dial_options(self.dial_options()),
+                underlying_dial,
+                self.tailscale_route_sink(policy, config),
+                self.tailscale_control_dial(policy),
+                probe_timeout,
+            ))
+            .await
     }
 
     pub(in crate::runtime::group) async fn record_target_probe_result(

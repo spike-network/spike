@@ -342,6 +342,15 @@ both UDP relay families, truncation retry and errors with synthetic SOCKS/DNS
 responders and an owned placeholder child. They do not establish new official
 daemon interoperability or remote-I/O accounting.
 
+The Tailscale policy HTTP bridge also meters its accepted Core-side socket
+before parsing CONNECT or absolute-form requests. Its existing remote stream
+is not wrapped again. Dynamic-route warm-up and native probes explicitly bind
+the engine's traffic owner before creating pooled sessions; bridge workers
+retain that owner and the existing private connector scope. Loopback tests
+cover control/DERP routing, early CONNECT data, HTTP target rewriting,
+half-close, rejected requests and private retirement. This does not count
+remote sockets opened by the official daemon itself.
+
 SIP003 retains the dial-time counter owner in its returned local stream and
 the existing worker owner in accepted bridge streams. Both Core-side sockets
 are counted separately, not treated as the plugin's remote connection. Process
