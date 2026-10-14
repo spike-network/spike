@@ -210,6 +210,8 @@ macOS hijack-dns 的物理 UDP/TCP 监听 socket 也已计量：UDP 在地址公
 
 macOS 原生资源 HTTP 下载现在携带显式引擎 owner，首次 snapshot 的 DIRECT bootstrap 和空 provider 组回退不再漏计；本机模块安装保持 DIRECT 并计入当前引擎。物理计量在 HTTP/TLS 下进行，缓存命中不计、错误响应保留已读字节，重定向保留同一计数 owner；下载合并按 owner 隔离，无 owner 解析不采用 ambient 引擎。连接 driver 继承已有 worker scope；IPv6 URL 解析/TLS 使用不带方括号的主机名，HTTP authority 不变。双栈 plaintext 精确线量、gzip/重定向、HTTP 500、不同 owner 并发及冷 snapshot/缓存复用由本机隔离回归验证；不将这些回归当作 TLS 精确线量、fixed-reference、Linux 执行或 soak 证据，不提升成熟度。系统 curl 回退、系统 resolver daemon、外部进程和其它未接线 bootstrap 仍不覆盖。
 
+受保护 capture DNS 的 UDP 截断重试现也在 TCP framing 前接入物理观察者；保留完整 IPv6 SocketAddr、显式接口、TFO override、原超时和校验逻辑。此前仅覆盖重试成功的回归不能证明 TCP 已计量；新增双栈、三态 TFO、地址/原始消息回归精确核对两种 socket 的字节与 resolver owner 隔离。本机 socket 回归不计 TFO SYN-data、真实特权 capture、固定参考实现或 Linux/soak 验收，不提升成熟度。
+
 ## 代理参数的有效范围
 
 Profile schema 接受的参数多于运行时消费的参数。以下规则适用于所有上表协议：

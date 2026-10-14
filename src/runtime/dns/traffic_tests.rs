@@ -295,6 +295,87 @@ async fn pooled_dns_tcp_keeps_its_owner_for_later_queries() {
 }
 
 #[tokio::test]
+async fn protected_dns_tcp_retry_counts_both_sockets_for_its_resolver_owner() {
+    tokio::time::timeout(Duration::from_secs(8), async {
+        for address in [
+            IpAddr::V4(Ipv4Addr::LOCALHOST),
+            IpAddr::V6(Ipv6Addr::LOCALHOST),
+        ] {
+            for tfo_override in [None, Some(false), Some(true)] {
+                for raw in [false, true] {
+                    let tcp = TcpListener::bind(SocketAddr::new(address, 0))
+                        .await
+                        .unwrap();
+                    let upstream = tcp.local_addr().unwrap();
+                    let udp = UdpSocket::bind(upstream).await.unwrap();
+                    let peer = tokio::spawn(async move {
+                        let mut buffer = [0; 512];
+                        let (length, source) = udp.recv_from(&mut buffer).await.unwrap();
+                        let query = buffer[..length].to_vec();
+                        let mut truncated = empty_response(&query);
+                        truncated[2] |= 2;
+                        udp.send_to(&truncated, source).await.unwrap();
+                        let (mut stream, _) = tcp.accept().await.unwrap();
+                        let tcp_length = stream.read_u16().await.unwrap() as usize;
+                        let mut tcp_query = vec![0; tcp_length];
+                        stream.read_exact(&mut tcp_query).await.unwrap();
+                        assert_eq!(tcp_query, query);
+                        let response = if raw {
+                            empty_response(&query)
+                        } else {
+                            a_response(&query, Ipv4Addr::new(203, 0, 113, 18))
+                        };
+                        stream.write_u16(response.len() as u16).await.unwrap();
+                        stream.write_all(&response).await.unwrap();
+                        (
+                            length + 2 + tcp_length,
+                            truncated.len() + 2 + response.len(),
+                        )
+                    });
+                    let (resolver, metrics) = owned_resolver(DnsConfig {
+                        servers: vec![upstream],
+                        use_system_resolvers: false,
+                        read_etc_hosts: false,
+                        tfo_override,
+                        capture_dns: Some(Arc::new(CaptureDnsContext::from_test_snapshot(
+                            "resolver #1\n nameserver[0] : 127.0.0.1\n",
+                        ))),
+                        ..Default::default()
+                    });
+                    let other = RuntimeMetrics::new();
+                    other
+                        .outbound_traffic_context()
+                        .scope(async {
+                            if raw {
+                                let query = build_query("protected.example.test", 16).unwrap();
+                                assert_eq!(
+                                    resolver.relay_plain(upstream, &query).await.unwrap(),
+                                    empty_response(&query)
+                                );
+                            } else {
+                                assert_eq!(
+                                    resolver
+                                        .query_plain(upstream, "protected.example.test", false)
+                                        .await
+                                        .unwrap()
+                                        .ips,
+                                    vec![IpAddr::V4(Ipv4Addr::new(203, 0, 113, 18))]
+                                );
+                            }
+                        })
+                        .await;
+                    let (sent, received) = peer.await.unwrap();
+                    assert_wire(&metrics, sent, received);
+                    assert_eq!(other.interface_traffic_snapshot(), Default::default());
+                }
+            }
+        }
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
 async fn direct_doq_and_doh3_queries_use_the_resolver_owner() {
     tokio::time::timeout(Duration::from_secs(8), async {
         for doq in [true, false] {

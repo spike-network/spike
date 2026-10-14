@@ -399,6 +399,15 @@ or policy engine; isolated editor DNS uses its own draft engine's counters.
 Resolvers constructed without an owner do not adopt an ambient engine.
 Reload retains the existing metrics object; restart creates fresh counters.
 
+Protected capture DNS also meters the physical TCP socket used after a truncated
+UDP response, before DNS length framing. It retains the original explicit
+interface, complete IPv6 SocketAddr and TFO override. A dual-stack regression
+checks exact UDP plus TCP counts for address queries and raw messages under all
+three TFO overrides, with the resolver owner distinct from the calling engine.
+The previous protected-DNS regression verified retry success but not its TCP
+counter contribution. This is socket accounting evidence, not TFO negotiation
+or real privileged capture acceptance.
+
 macOS DNS hijack listeners also count actual accepted UDP/TCP socket I/O.
 UDP ingress metadata is prepared before the bound socket is published, and
 receive bytes count before DNS validation or concurrency admission. Responses

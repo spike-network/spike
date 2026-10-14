@@ -309,13 +309,14 @@ impl CaptureDnsContext {
             if validate_dns_response_for_relay(query, &response, true)? {
                 // Unlike reconstructing a SocketAddr from server.ip(), this
                 // retains IPv6 link-local scope across the TCP retry.
-                let mut tcp = spike_transport::connect_candidates(
+                let tcp = spike_transport::connect_candidates(
                     &server.ip().to_string(),
                     server.port(),
                     vec![server],
                     options,
                 )
                 .await?;
+                let mut tcp = spike_transport::TcpTrafficContext::capture().meter_connection(tcp);
                 response = dns_tcp_exchange(&mut tcp, query).await?;
                 validate_dns_response_for_relay(query, &response, false)?;
             }
