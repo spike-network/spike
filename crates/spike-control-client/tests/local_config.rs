@@ -4,19 +4,24 @@ use spike_control_client::ControlApiClient;
 use spike_control_types::{CONTROL_LOCAL_CLIENT_FORMAT, ControlLocalClientConfig};
 use std::os::unix::fs::{PermissionsExt, symlink};
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+// macOS clocks are microsecond-granular, so parallel tests need a sequence too.
+static NEXT_ROOT: AtomicU64 = AtomicU64::new(0);
 
 struct Root(PathBuf);
 
 impl Root {
     fn new() -> Self {
         let path = std::env::temp_dir().join(format!(
-            "spike-client-read-{}-{}",
+            "spike-client-read-{}-{}-{}",
             std::process::id(),
             SystemTime::now()
                 .duration_since(UNIX_EPOCH)
                 .unwrap()
-                .as_nanos()
+                .as_nanos(),
+            NEXT_ROOT.fetch_add(1, Ordering::Relaxed)
         ));
         std::fs::create_dir(&path).unwrap();
         std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o700)).unwrap();
