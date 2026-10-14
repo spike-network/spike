@@ -475,6 +475,8 @@ SOCKS5 UDP 入站也已接入：端口公布之前准备逐包接口元数据，
 
 UDP-over-TCP 会话现显式设置引擎统计归属；HTTP/2 CONNECT-UDP、VMess、AnyTLS 与 Snell 子任务通过已有 connector 上下文继承物理 TCP 计量及私有测试退役。TLS / 协议封装以下计一次，失败握手已读写字节也计入；不按逻辑 UDP payload 重复累加。本项不覆盖原生 Quinn socket，不改变上述部分生效边界。
 
+DNS 上下文的继承适配器同时捕获当前 TCP/UDP 统计所有者，不再把继承操作当成新私有作用域而清空归属；父任务退出后仍保留，嵌套工作结束后恢复调用者的归属。新建编辑器私有作用域仍隔离活动引擎统计，worker 准入与退役不变。异步、阻塞捕获、不同所有者和私有隔离均由真实回环读写验证，不扩大未接线 socket 的计量范围。
+
 Snell v5 原生 QPM 的 connected UDP socket 现显式保留引擎所有者，实际发送的加密首包、响应前新 socket 的封装及建立后原始包均计量；每次重建在发包前启用逐包入站信息。底层为 policy datagram 时仍只计已有物理层一次。此项不是 Quinn 适配，不改变上述其他 QUIC / UDP、外部 daemon、DNS / 资源及非 Mac 的部分覆盖限制。
 
 WireGuard Direct peer 的 TCP、UDP 和原生测速会话工厂现传入同一引擎计量 owner，握手、keepalive 与加密数据在原始 connected UDP socket 上计量；解密器拒绝收到的包不抹去物理字节。DNS 刷新替换端点时重新绑定计量器/逐包元数据，保留累计值、原来的 AF41 握手标记与恢复、session pool 作用域及准入。policy underlying 只计已有物理层，隧道内内存 netstack 不另计；未进入 policy 的端点 DNS/其他 bootstrap 仍不包含，不改变整体部分生效状态。

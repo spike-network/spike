@@ -370,6 +370,14 @@ retirement. UDP carried over TCP counts socket bytes below TLS and protocol
 framing, including failed handshakes; it does not add logical datagram bytes.
 This context propagation does not instrument native QUIC sockets.
 
+The DNS-context inheritance adapter captures the current TCP and UDP telemetry
+owners along with its DNS scope, rather than clearing them on the child's first
+poll. It retains those owners after the parent exits and restores the caller's
+context when nested work completes. Entering a new private editor scope still
+clears ambient telemetry; worker admission and retirement remain unchanged.
+Loopback tests cover async and blocking capture, distinct owners and private
+isolation. This does not add instrumentation to previously uncovered sockets.
+
 SOCKS5 UDP associations also count their original inbound socket before source
 binding, framing validation or bounded-queue admission. Malformed, fragmented
 and foreign-source datagrams still contribute consumed physical bytes, without

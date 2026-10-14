@@ -128,10 +128,15 @@ impl ConnectorDnsContext {
 
 /// Capture while still in the parent task, before passing the future to spawn.
 pub(crate) fn inherit<F: Future>(future: F) -> impl Future<Output = F::Output> {
-    let context = ConnectorDnsContext::current();
+    let context = ConnectorDnsContext::current().map(|dns| {
+        let worker = spike_transport::tasks::WorkerContext::new(Arc::clone(&dns) as Arc<_>)
+            .with_tcp_traffic(spike_transport::TcpTrafficContext::capture())
+            .with_udp_traffic(spike_transport::UdpTrafficContext::capture());
+        (dns, worker)
+    });
     async move {
         match context {
-            Some(context) => context.scope(future).await,
+            Some((dns, worker)) => ACTIVE.scope(dns, worker.scope(future)).await,
             None => future.await,
         }
     }
@@ -140,6 +145,176 @@ pub(crate) fn inherit<F: Future>(future: F) -> impl Future<Output = F::Output> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use spike_transport::{
+        PhysicalTrafficCounters, PhysicalTrafficSnapshot, StreamTrafficObserver, TcpTrafficContext,
+        UdpTrafficContext, UdpTrafficObserver, tasks::WorkerContext,
+    };
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::{TcpListener, TcpStream, UdpSocket};
+
+    #[derive(Default)]
+    struct Traffic {
+        tcp: PhysicalTrafficCounters,
+        udp: PhysicalTrafficCounters,
+    }
+
+    impl StreamTrafficObserver<TcpStream> for Traffic {
+        fn received(&self, _: &TcpStream, bytes: usize) {
+            self.tcp.received(bytes);
+        }
+
+        fn sent(&self, _: &TcpStream, bytes: usize) {
+            self.tcp.sent(bytes);
+        }
+    }
+
+    impl UdpTrafficObserver for Traffic {
+        fn received(&self, _: Option<&str>, bytes: usize) {
+            self.udp.received(bytes);
+        }
+
+        fn sent(&self, _: &UdpSocket, bytes: usize) {
+            self.udp.sent(bytes);
+        }
+    }
+
+    fn with_traffic(traffic: &Arc<Traffic>) -> WorkerContext {
+        WorkerContext::capture()
+            .with_tcp_traffic(TcpTrafficContext::new(traffic.clone()))
+            .with_udp_traffic(UdpTrafficContext::new(traffic.clone()))
+    }
+
+    async fn exchange() {
+        tokio::time::timeout(Duration::from_secs(3), async {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let client = TcpStream::connect(listener.local_addr().unwrap());
+            let (client, peer) = tokio::join!(client, listener.accept());
+            let mut client = TcpTrafficContext::capture().meter(client.unwrap());
+            let (mut peer, _) = peer.unwrap();
+            client.write_all(b"tx").await.unwrap();
+            let mut request = [0; 2];
+            peer.read_exact(&mut request).await.unwrap();
+            assert_eq!(&request, b"tx");
+            peer.write_all(b"tcp").await.unwrap();
+            let mut response = [0; 3];
+            client.read_exact(&mut response).await.unwrap();
+            assert_eq!(&response, b"tcp");
+
+            let local = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+            let peer = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+            let traffic = UdpTrafficContext::capture();
+            let socket = traffic.meter(&local);
+            socket
+                .send_to(b"send", &peer.local_addr().unwrap())
+                .await
+                .unwrap();
+            let mut buffer = [0; 8];
+            let (count, source) = peer.recv_from(&mut buffer).await.unwrap();
+            assert_eq!(&buffer[..count], b"send");
+            peer.send_to(b"reply", source).await.unwrap();
+            let (count, _) = socket.recv_from(&mut buffer).await.unwrap();
+            assert_eq!(&buffer[..count], b"reply");
+        })
+        .await
+        .unwrap();
+    }
+
+    fn assert_traffic(traffic: &Traffic, exchanges: u64) {
+        assert_eq!(
+            traffic.tcp.snapshot(),
+            PhysicalTrafficSnapshot {
+                received_bytes: 3 * exchanges,
+                sent_bytes: 2 * exchanges,
+            }
+        );
+        assert_eq!(
+            traffic.udp.snapshot(),
+            PhysicalTrafficSnapshot {
+                received_bytes: 5 * exchanges,
+                sent_bytes: 4 * exchanges,
+            }
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn inherited_worker_keeps_traffic_after_parent_exits() {
+        let context = ConnectorDnsContext::new(None);
+        let traffic = Arc::new(Traffic::default());
+        let (release, wait) = tokio::sync::oneshot::channel();
+        let mut worker = None;
+        context
+            .scope(async {
+                with_traffic(&traffic)
+                    .scope(async {
+                        let expected = Arc::clone(&context);
+                        worker = Some(super::super::spawn_connector_task(inherit(async move {
+                            wait.await.unwrap();
+                            assert_current(&expected);
+                            exchange().await;
+                        })));
+                    })
+                    .await;
+            })
+            .await;
+        assert!(ConnectorDnsContext::current().is_none());
+        assert!(!TcpTrafficContext::capture().is_scoped());
+        assert!(!UdpTrafficContext::capture().is_scoped());
+        release.send(()).unwrap();
+        worker.unwrap().await.unwrap();
+        context.retire_tasks(Duration::from_secs(3)).await.unwrap();
+        assert_traffic(&traffic, 1);
+    }
+
+    #[tokio::test]
+    async fn inherited_traffic_restores_other_owners_and_private_isolation() {
+        let first = ConnectorDnsContext::new(None);
+        let second = ConnectorDnsContext::new(None);
+        let private = ConnectorDnsContext::new(None);
+        let first_traffic = Arc::new(Traffic::default());
+        let second_traffic = Arc::new(Traffic::default());
+        let mut inherited = None;
+        first
+            .scope(async {
+                with_traffic(&first_traffic)
+                    .scope(async { inherited = Some(inherit(exchange())) })
+                    .await
+            })
+            .await;
+        second
+            .scope(async {
+                with_traffic(&second_traffic)
+                    .scope(async {
+                        inherited.take().unwrap().await;
+                        assert_current(&second);
+                        private
+                            .scope(async {
+                                assert_current(&private);
+                                assert!(!TcpTrafficContext::capture().is_scoped());
+                                assert!(!UdpTrafficContext::capture().is_scoped());
+                                inherit(exchange()).await;
+                            })
+                            .await;
+                        assert_current(&second);
+                        exchange().await;
+                    })
+                    .await;
+            })
+            .await;
+        assert!(ConnectorDnsContext::current().is_none());
+        assert_traffic(&first_traffic, 1);
+        assert_traffic(&second_traffic, 1);
+    }
+
+    #[tokio::test]
+    async fn inherited_blocking_context_keeps_traffic() {
+        let context = ConnectorDnsContext::new(None);
+        let traffic = Arc::new(Traffic::default());
+        let inherited = context
+            .scope_blocking(|| with_traffic(&traffic).scope_blocking(|| inherit(exchange())));
+        assert!(ConnectorDnsContext::current().is_none());
+        tokio::spawn(inherited).await.unwrap();
+        assert_traffic(&traffic, 1);
+    }
 
     fn assert_current(expected: &Arc<ConnectorDnsContext>) {
         assert!(Arc::ptr_eq(
