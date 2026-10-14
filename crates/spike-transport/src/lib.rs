@@ -5,6 +5,8 @@
 //! protocol implementations may live in core or a dedicated protocol crate.
 
 mod datagram;
+#[cfg(any(target_os = "linux", test))]
+mod route_cache;
 #[cfg(target_os = "linux")]
 mod route_interface;
 mod socket;

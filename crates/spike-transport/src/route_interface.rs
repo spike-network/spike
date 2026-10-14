@@ -10,7 +10,7 @@
 //! cache entry expires.
 
 use crate::SocketInterface;
-use std::collections::HashMap;
+use crate::route_cache::RouteCache;
 use std::io;
 use std::mem::size_of;
 use std::net::{IpAddr, SocketAddr};
@@ -19,7 +19,8 @@ use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 const CACHE_TTL: Duration = Duration::from_secs(1);
-const CACHE_CAPACITY: usize = 1024;
+// Keys are per socket; the cap covers a busy gateway's live connections.
+const CACHE_CAPACITY: usize = 4096;
 
 const NLMSG_HEADER_LEN: usize = 16;
 const RTMSG_LEN: usize = 12;
@@ -46,14 +47,9 @@ struct RouteKey {
     mark: u32,
 }
 
-struct CachedRoute {
-    interface: Option<SocketInterface>,
-    resolved_at: Instant,
-}
-
-fn cache() -> &'static Mutex<HashMap<RouteKey, CachedRoute>> {
-    static CACHE: OnceLock<Mutex<HashMap<RouteKey, CachedRoute>>> = OnceLock::new();
-    CACHE.get_or_init(Default::default)
+fn cache() -> &'static Mutex<RouteCache<RouteKey, Option<SocketInterface>>> {
+    static CACHE: OnceLock<Mutex<RouteCache<RouteKey, Option<SocketInterface>>>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(RouteCache::new(CACHE_TTL, CACHE_CAPACITY)))
 }
 
 /// Resolve the interface for this socket's traffic to `destination`, or to its
@@ -85,10 +81,9 @@ pub fn routed_interface(
     if let Some(cached) = cache()
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .get(&key)
-        .filter(|cached| now.saturating_duration_since(cached.resolved_at) < CACHE_TTL)
+        .get(&key, now)
     {
-        return Ok(cached.interface.clone());
+        return Ok(cached);
     }
     let interface = match socket.device()? {
         Some(device) => bound_device(&device)?,
@@ -98,22 +93,10 @@ pub fn routed_interface(
             .and_then(|index| crate::socket_interface::interface_from_index(index).ok())
             .flatten(),
     };
-    let mut cache = cache()
+    cache()
         .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    if cache.len() >= CACHE_CAPACITY {
-        cache.retain(|_, cached| now.saturating_duration_since(cached.resolved_at) < CACHE_TTL);
-        if cache.len() >= CACHE_CAPACITY {
-            cache.clear();
-        }
-    }
-    cache.insert(
-        key,
-        CachedRoute {
-            interface: interface.clone(),
-            resolved_at: now,
-        },
-    );
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .insert(key, interface.clone(), now);
     Ok(interface)
 }
 
