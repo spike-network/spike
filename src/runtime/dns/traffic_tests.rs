@@ -99,9 +99,8 @@ async fn rejected_dns_response_still_counts_the_bytes_received() {
 }
 
 async fn truncated_dns_falls_back_to_tcp(raw_message: bool) {
-    let tcp = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let (tcp, udp) = super::bind_tcp_udp_pair(IpAddr::V4(Ipv4Addr::LOCALHOST)).await;
     let address = tcp.local_addr().unwrap();
-    let udp = UdpSocket::bind(address).await.unwrap();
     let (resolver, metrics) = owned_resolver(DnsConfig {
         servers: vec![address],
         ipv6: false,
@@ -303,11 +302,8 @@ async fn protected_dns_tcp_retry_counts_both_sockets_for_its_resolver_owner() {
         ] {
             for tfo_override in [None, Some(false), Some(true)] {
                 for raw in [false, true] {
-                    let tcp = TcpListener::bind(SocketAddr::new(address, 0))
-                        .await
-                        .unwrap();
+                    let (tcp, udp) = super::bind_tcp_udp_pair(address).await;
                     let upstream = tcp.local_addr().unwrap();
-                    let udp = UdpSocket::bind(upstream).await.unwrap();
                     let peer = tokio::spawn(async move {
                         let mut buffer = [0; 512];
                         let (length, source) = udp.recv_from(&mut buffer).await.unwrap();

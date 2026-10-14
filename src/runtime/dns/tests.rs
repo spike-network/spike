@@ -20,6 +20,21 @@ mod editor_tests;
 #[path = "traffic_tests.rs"]
 mod traffic_tests;
 
+/// Binds a TCP listener and a UDP socket to the same loopback port, retrying
+/// when another process already owns the UDP side of the ephemeral TCP port.
+#[cfg(target_os = "macos")]
+pub(super) async fn bind_tcp_udp_pair(ip: IpAddr) -> (TcpListener, UdpSocket) {
+    for _ in 0..32 {
+        let tcp = TcpListener::bind(SocketAddr::new(ip, 0)).await.unwrap();
+        match UdpSocket::bind(tcp.local_addr().unwrap()).await {
+            Ok(udp) => return (tcp, udp),
+            Err(error) if error.kind() == std::io::ErrorKind::AddrInUse => continue,
+            Err(error) => panic!("bind UDP beside TCP: {error}"),
+        }
+    }
+    panic!("no shared TCP/UDP loopback port was available");
+}
+
 fn empty_response(query: &[u8]) -> Vec<u8> {
     let mut response = query.to_vec();
     response[2..4].copy_from_slice(&0x8180u16.to_be_bytes());
@@ -2198,9 +2213,8 @@ async fn dot_follow_outbound_preserves_same_policy_candidates() {
 #[cfg(target_os = "macos")]
 #[tokio::test]
 async fn tfo_udp_retry_keeps_an_explicit_ipv6_upstream_with_ipv6_answers_disabled() {
-    let listener = TcpListener::bind("[::1]:0").await.unwrap();
+    let (listener, udp) = bind_tcp_udp_pair(IpAddr::V6(Ipv6Addr::LOCALHOST)).await;
     let address = listener.local_addr().unwrap();
-    let udp = UdpSocket::bind(address).await.unwrap();
     let server = tokio::spawn(async move {
         let mut query = [0; 512];
         let (length, peer) = udp.recv_from(&mut query).await.unwrap();

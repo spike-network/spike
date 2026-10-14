@@ -1200,9 +1200,8 @@ mod tests {
             for ip in [IpAddr::V4(std::net::Ipv4Addr::LOCALHOST), IpAddr::V6(std::net::Ipv6Addr::LOCALHOST)] {
                 for follow in [false, true] {
                     for (original, requested) in [(None, Some(true)), (Some(true), Some(false)), (Some(true), None), (Some(false), Some(true)), (None, None)] {
-                        let tcp = TcpListener::bind(SocketAddr::new(ip, 0)).await.unwrap();
+                        let (tcp, udp) = crate::runtime::dns::tests::bind_tcp_udp_pair(ip).await;
                         let address = tcp.local_addr().unwrap();
-                        let udp = UdpSocket::bind(address).await.unwrap();
                         let peer = tokio::spawn(async move {
                             let mut query = [0; 512];
                             let (length, from) = udp.recv_from(&mut query).await.unwrap();
@@ -1253,9 +1252,11 @@ mod tests {
     #[cfg(target_os = "macos")]
     #[tokio::test]
     async fn udp_truncation_retries_tcp_on_the_bound_loopback_interface() {
-        let tcp = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let (tcp, udp) = crate::runtime::dns::tests::bind_tcp_udp_pair(IpAddr::V4(
+            std::net::Ipv4Addr::LOCALHOST,
+        ))
+        .await;
         let address = tcp.local_addr().unwrap();
-        let udp = UdpSocket::bind(address).await.unwrap();
         let server = tokio::spawn(async move {
             let mut buf = [0u8; 512];
             let (len, from) = udp.recv_from(&mut buf).await.unwrap();
