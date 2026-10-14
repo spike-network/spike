@@ -2413,6 +2413,165 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn named_remote_refresh_publishes_one_generation_and_failed_conflict_keeps_views() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let key = "01".repeat(32);
+        let document = |host: &str, mtu: u16| {
+            format!(
+                "[Ruleset Remote]\nDOMAIN,{host}\n[WireGuard Remote]\n\
+             private-key={key}\nself-ip=192.0.2.2\nmtu={mtu}\n\
+             peer=(public-key={key},endpoint=wg.example.test:51820,allowed-ips=192.0.2.0/24)\n\
+             [Tailscale Remote]\ninteractive-login=true\nmtu={mtu}\n"
+            )
+        };
+        let old = document("old.example.test", 1280);
+        let new = document("new.example.test", 1420);
+        let response = Arc::new(std::sync::Mutex::new(new.clone()));
+        let server = tokio::spawn({
+            let response = Arc::clone(&response);
+            async move {
+                loop {
+                    let (mut socket, _) = listener.accept().await.unwrap();
+                    let mut request = Vec::new();
+                    while !request.windows(4).any(|part| part == b"\r\n\r\n") {
+                        let mut buffer = [0; 1024];
+                        let length = socket.read(&mut buffer).await.unwrap();
+                        assert!(length > 0 && request.len() + length <= 8192);
+                        request.extend_from_slice(&buffer[..length]);
+                    }
+                    assert!(request.starts_with(b"GET /shared.conf HTTP/1.1\r\n"));
+                    let body = response.lock().unwrap().clone();
+                    socket.write_all(format!(
+                        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()
+                    ).as_bytes()).await.unwrap();
+                }
+            }
+        });
+        let fixture = Fixture::new();
+        let url = format!("http://{address}/shared.conf");
+        let cache = crate::runtime::provider::remote_cache::cache_file(
+            &fixture.directories.cache_dir,
+            "include",
+            &url,
+        );
+        crate::runtime::directories::ensure_private_directory(cache.parent().unwrap()).unwrap();
+        crate::runtime::provider::remote_cache::write_cache_atomic(&cache, old.as_bytes()).unwrap();
+        let source = format!(
+            "[General]\ndns-server=192.0.2.53\n[Ruleset Local]\nDOMAIN,local.example.test\n\
+             [Ruleset *]\n#!include {url}\n[WireGuard *]\n#!include {url}\n\
+             [Tailscale *]\n#!include {url}\n[Rule]\nRULE-SET,Remote,REJECT\nFINAL,DIRECT\n"
+        );
+        std::fs::write(&fixture.active, &source).unwrap();
+        let plane = fixture.plane_with_default_listener(false).await;
+        let previous = plane.current();
+        let route = |snapshot: &RuntimeSnapshot, host: &str| {
+            snapshot
+                .router
+                .match_policy(&crate::runtime::router::RequestMeta {
+                    host: host.to_owned(),
+                    port: 443,
+                    ..Default::default()
+                })
+        };
+        assert_eq!(route(&previous, "old.example.test"), "REJECT");
+        assert_eq!(route(&previous, "new.example.test"), "DIRECT");
+        let old_cached = plane
+            .read_cached_profile_section_view(&fixture.active, "Ruleset", Some("Remote"), None)
+            .await
+            .unwrap();
+        let old_binding = old_cached["binding"].as_str().unwrap();
+        plane.force_refresh_providers_request(None).await.unwrap();
+        let published = plane.current();
+        assert_eq!(published.revision, previous.revision + 1);
+        assert_eq!(route(&published, "old.example.test"), "DIRECT");
+        assert_eq!(route(&published, "new.example.test"), "REJECT");
+        let mut views = Vec::new();
+        for section in ["Ruleset", "WireGuard", "Tailscale"] {
+            let view = plane
+                .read_profile_section_view(
+                    &fixture.active,
+                    Some(published.revision),
+                    section,
+                    Some("Remote"),
+                )
+                .await
+                .unwrap();
+            let cached = plane
+                .read_cached_profile_section_view(&fixture.active, section, Some("Remote"), None)
+                .await
+                .unwrap();
+            assert_eq!(view["source"], cached["source"]);
+            assert_eq!(view["revision"], published.revision);
+            assert_eq!(view["remote_sources"][0]["read_only"], true);
+            assert_eq!(view["remote_sources"][0]["source"], view["source"]);
+            let text = view["source"].as_str().unwrap();
+            if section == "Ruleset" {
+                assert_eq!(text, "[Ruleset Remote]\nDOMAIN,new.example.test\n");
+            } else {
+                assert!(text.contains("mtu=1420"));
+                assert!(!text.contains("mtu=1280"));
+            }
+            assert!(
+                plane
+                    .read_profile_section_view(
+                        &fixture.active,
+                        Some(previous.revision),
+                        section,
+                        Some("Remote"),
+                    )
+                    .await
+                    .is_err()
+            );
+            views.push((section, view, cached));
+        }
+        assert!(
+            plane
+                .read_cached_profile_section_view(
+                    &fixture.active,
+                    "Ruleset",
+                    Some("Remote"),
+                    Some(old_binding),
+                )
+                .await
+                .is_err()
+        );
+        *response.lock().unwrap() = format!("{new}[Ruleset Local]\nDOMAIN,conflict.example.test\n");
+        assert!(plane.force_refresh_providers_request(None).await.is_err());
+        assert!(Arc::ptr_eq(&plane.current(), &published));
+        for (section, view, cached) in views {
+            assert_eq!(
+                plane
+                    .read_profile_section_view(
+                        &fixture.active,
+                        Some(published.revision),
+                        section,
+                        Some("Remote"),
+                    )
+                    .await
+                    .unwrap(),
+                view
+            );
+            assert_eq!(
+                plane
+                    .read_cached_profile_section_view(
+                        &fixture.active,
+                        section,
+                        Some("Remote"),
+                        cached["binding"].as_str(),
+                    )
+                    .await
+                    .unwrap(),
+                cached
+            );
+        }
+        assert_eq!(std::fs::read_to_string(&fixture.active).unwrap(), source);
+        server.abort();
+    }
+
+    #[tokio::test]
     async fn refreshed_snapshot_plans_from_the_published_cache() {
         let (address, requests, server) = serve_rule_sets().await;
         let fixture = Fixture::new();

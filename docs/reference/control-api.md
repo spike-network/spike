@@ -495,6 +495,15 @@ authentication fingerprints are compared even when redacted display summaries
 are identical; neither the fingerprints nor an activation permit are returned
 to clients.
 
+The shared remote named-section refresh regression exercises the synchronous
+resource-update path with Ruleset, WireGuard and Tailscale in one include document.
+Successful refresh advances one snapshot revision, updates routing and gives
+matching loaded/cached section projections with read-only remote origins. Reads
+bound to the old revision or cache binding are rejected. A subsequent remote/local
+name conflict rejects publication and retains the successful snapshot, cache
+binding and editor projections. This is isolated control-plane evidence, not
+installed editor GUI acceptance or coverage of every module/generation race.
+
 Snapshot loading reads MTProto's cache or bundled DC table without starting a
 background refresh. Initial runtime attachment and successful reload publication
 bind the active routing graph and permit policy-aware refresh. A candidate that
