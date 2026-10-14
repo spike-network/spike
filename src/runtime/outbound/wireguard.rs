@@ -3399,11 +3399,17 @@ mod tests {
         message.msg_iov = &mut vector;
         message.msg_iovlen = 1;
         message.msg_control = control.as_mut_ptr().cast();
-        #[cfg(any(target_os = "android", target_os = "linux"))]
+        #[cfg(all(
+            any(target_os = "android", target_os = "linux"),
+            not(target_env = "musl")
+        ))]
         {
             message.msg_controllen = std::mem::size_of_val(&control);
         }
-        #[cfg(not(any(target_os = "android", target_os = "linux")))]
+        #[cfg(any(
+            target_env = "musl",
+            not(any(target_os = "android", target_os = "linux"))
+        ))]
         {
             message.msg_controllen = std::mem::size_of_val(&control).try_into().unwrap();
         }
