@@ -32,6 +32,10 @@ const START_RETRY_DELAY: Duration = Duration::from_millis(500);
 const START_RETRIES: usize = 6;
 const MAX_POOLED_PROCESSES: usize = 64;
 
+#[cfg(all(test, target_os = "macos"))]
+#[path = "external_traffic_tests.rs"]
+mod traffic_tests;
+
 #[derive(Clone, PartialEq, Eq)]
 pub struct ExternalConfig {
     executable: String,
@@ -281,7 +285,7 @@ impl ExternalProcess {
             {
                 Ok(Ok(stream)) => {
                     return Ok(AnyStream::new(OwnedExternalStream {
-                        stream,
+                        stream: spike_transport::TcpTrafficContext::capture().meter(stream),
                         _process: Arc::clone(self),
                     }));
                 }
@@ -341,7 +345,7 @@ impl Drop for ExternalProcess {
 }
 
 struct OwnedExternalStream {
-    stream: TcpStream,
+    stream: spike_transport::MeteredStream<TcpStream>,
     _process: Arc<ExternalProcess>,
 }
 

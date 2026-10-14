@@ -145,6 +145,8 @@ Shadowsocks 的证据按层级拆分如下：
 - **reference CI（multi-user TCP/UDP）**：AES-128-GCM 2022 以 `serverKey:userKey` 生成 extensible identity header，对含 `users[]` 的 `shadowsocks-rust v1.24.0` server 做 round-trip。
 - **不支持**：`auto` 不受 Shadowsocks runtime 支持。
 
+macOS `external` 策略连接本地 SOCKS5 子进程的 TCP socket 在握手前捕获既有引擎观察者，后续 I/O 保留同一 owner；TCP 转发与预打开的 UDP control 共用此路径，UDP dispatcher 不重复包裹。握手拒绝保留已读写字节，原进程持有、重试、半关闭与停止逻辑不变。新增隔离回环回归使用合成 SOCKS responder 和自有占位子进程，精确核对握手/正文/拒绝/UDP control 及异作用域后续 I/O；不计子进程自己的远程 I/O，不新增固定 reference、Linux 执行或 soak 证据，不提升成熟度。Tailscale 的独立 TCP 连接另待接线。
+
 ## UDP 出站
 
 UDP-over-TCP dispatcher 显式传递引擎计量归属，HTTP/2、VMess、AnyTLS、Snell 子任务沿用 connector 的统计及私有测试所有权。新增本机回归精确核对失败 TLS 握手的物理字节，并验证保留 UDP handle 时私有 scope 退役仍关闭握手 socket；不改变 wire、路由、队列或复用作用域，也不增加固定参考互操作、Linux 执行或 soak 证据，不提升协议成熟度。

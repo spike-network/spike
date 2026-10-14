@@ -211,7 +211,8 @@ native Shadowsocks/SOCKS5 UDP, SOCKS5/DNS hijack UDP ingress/replies, native Sne
 QPM, WireGuard peer UDP, policy-scoped native Quinn UDP, and resolver-owned
 plaintext/protected/interface-bound DNS upstreams, TCP/DoT/direct DoH/DoQ/DoH3,
 DNS bootstrap and native engine-owned HTTP resource downloads (including cold
-startup and empty-group DIRECT fallback). Native system-resolver daemon I/O,
+startup and empty-group DIRECT fallback), plus Core's TCP sockets to local
+external proxy helpers. Native system-resolver daemon I/O,
 work without an engine owner, system curl fallback and other uninstrumented bootstrap paths,
 external daemon traffic
 and other platforms remain uncovered. These are not whole-engine network
@@ -321,8 +322,15 @@ SOCKS5 similarly counts address-framed UDP before parsing or discarding invalid
 replies. Its newly dialed TCP control connection uses the owning engine's TCP
 observer below TLS; a supplied underlying stream is not wrapped a second time.
 The same UDP path is used for Core's SOCKS relay to Tailscale/external helpers,
-but does not count the helper daemon's own remote I/O. Preopened external helper
-TCP control sockets are not yet instrumented.
+but does not count the helper daemon's own remote I/O. Core's `external` connector
+also observes its local TCP stream before SOCKS handshakes, including preopened
+UDP control sockets. Each socket retains its dial-time counter owner, even when
+later I/O runs outside that scope. The supplied control stream is not wrapped a
+second time by the UDP session. Consumed rejection bytes remain counted, while
+process ownership, retries and half-close behavior are unchanged. Loopback
+regressions use a synthetic SOCKS responder and an owned placeholder child;
+they do not establish new external-helper interoperability or soak evidence.
+Tailscale's separate preopened TCP sockets remain uninstrumented.
 
 UDP session dispatch also scopes TCP dials to its explicit engine owner.
 HTTP/2 CONNECT-UDP, VMess, AnyTLS and Snell child workers inherit the existing
