@@ -4070,6 +4070,7 @@ pub(super) fn resource_expansions<'a>(
 ) -> impl Iterator<Item = crate::profile::ExpandReport> + 'a {
     let named = profile
         .sections_named("Ruleset")
+        .filter(|section| !section.is_named_wildcard())
         .filter_map(move |section| {
             section.arg.as_deref().map(|name| {
                 crate::profile::expand_set_reference(
@@ -4302,7 +4303,10 @@ fn input_fingerprints_with_scope(
                 .map(|resource| resource.url),
         );
     }
-    for section in profile.sections_named("Ruleset") {
+    for section in profile
+        .sections_named("Ruleset")
+        .filter(|section| !section.is_named_wildcard())
+    {
         let Some(name) = section.arg.as_deref() else {
             continue;
         };
@@ -7952,6 +7956,25 @@ mod tests {
         std::fs::remove_dir_all(directory).unwrap();
     }
     use std::fs;
+
+    #[tokio::test]
+    async fn rule_resource_error_ids_allow_empty_ruleset_wildcard_after_deletion() {
+        let fixture = Fixture::new();
+        let root = fixture.0.join("Root.conf");
+        let child = fixture.0.join("Child.dconf");
+        let cache = fixture.0.join("cache");
+        fs::write(&root, "[Ruleset *]\n#!include Child.dconf\n[WireGuard *]\n#!include Child.dconf\n[Rule]\nFINAL,DIRECT\n").unwrap();
+        fs::write(&child, "[WireGuard Retained]\nmtu=1280\n").unwrap();
+        let policy = remote_cache::RemoteFetchPolicy::default();
+        let loaded = load(&root, &ParseOptions::default(), &cache, None, &policy)
+            .await
+            .unwrap();
+        input_fingerprints(&loaded.profile, &root, &cache, None).unwrap();
+        assert_eq!(
+            rule_resource_error_ids(&root, &cache, None).await.unwrap()["error_ids"],
+            serde_json::json!([])
+        );
+    }
 
     #[tokio::test]
     async fn rule_resource_error_ids_detect_removed_named_targets_without_exposing_sources() {
