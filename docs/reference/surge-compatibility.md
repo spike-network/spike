@@ -131,7 +131,7 @@ CI 会逐项比较 schema、capability registry 与本文的 General key / group
 | 行尾注释 | ✅ 生效 | 分隔符前必须有空白，避免截断 `http://` 等值 |
 | section 内本地 `#!include` | ✅ 生效 | 展开同名 section；限制在主配置目录树内，检查缺失文件、循环和最大深度 |
 | section 内远程 `#!include http(s)://…` | ✅ 生效 | 安全下载并只遍历/合并同名 section；远程嵌套相对父 URL 解析，不读取本地文件；检查循环、深度、文档数和总大小 |
-| `[Ruleset *]` / `[WireGuard *]` / `[Tailscale *]` 分离引用 | ✅ 生效（Core） | include-only 通配段按引用顺序导入所有同类命名段，不导入无关段；保留定义文件、行号及 entry 来源。导入名称之间或与主配置已有声明冲突时加载失败；普通 include 的同名合并不变。远程嵌套、cache-only 和刷新沿用已有资源边界，本地物理来源目录可按具体名称遍历通配引用；Mac 编辑/删除写回及完整界面验收仍待验证 |
+| `[Ruleset *]` / `[WireGuard *]` / `[Tailscale *]` 分离引用 | ✅ 生效（Core） | include-only 通配段按引用顺序导入所有同类命名段，不导入无关段；保留定义文件、行号及 entry 来源。导入名称之间或与主配置已有声明冲突时加载失败；普通 include 的同名合并不变。远程嵌套、cache-only 和刷新沿用已有资源边界，本地物理来源目录可按具体名称遍历通配引用。共享远程文档三类段的强制刷新/仅缓存读取回归确认新值与本地独立段不互相覆盖；Mac 已有编辑/删除写回及本地共享嵌套依赖回归，完整多语言界面和远程关联更新验收仍待完成 |
 | 顶层 `#!name=`、`#!desc=`、`#!system=`、`#!arguments=` 等 Module 元数据 | 🟡 部分生效 | 本地 module overlay 保留元数据；`#!arguments=name:default,name2` 在 overlay 前替换 `{{{name}}}`，缺省默认值为空；legacy query-string 加 `%name%` 同样接受。新语法默认值不做 percent 解码，可含冒号；`#!arguments-desc` 通过模块列表返回。`#!system` / `#!requirement` 不求值 |
 | 行首/行尾 `#!REQUIREMENT …` | 🟠 仅解析 | **设计冻结**：条件文本随 entry 保留；运行时求值暂不执行 |
 | 行尾 `//!REQUIREMENT …` | 🟠 仅解析 | **设计冻结**：规范化为 requirement 并保留；不求值 |

@@ -16,6 +16,124 @@ impl Drop for Fixture {
 }
 
 #[tokio::test]
+async fn refreshing_shared_remote_named_sections_preserves_local_definitions() {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let updated = Arc::new(AtomicBool::new(false));
+    let requests = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let server = tokio::spawn({
+        let updated = updated.clone();
+        let requests = requests.clone();
+        async move {
+            loop {
+                let (mut socket, _) = listener.accept().await.unwrap();
+                let mut request = Vec::new();
+                while !request.windows(4).any(|part| part == b"\r\n\r\n") {
+                    let mut buffer = [0; 1024];
+                    let length = socket.read(&mut buffer).await.unwrap();
+                    assert!(length > 0 && request.len() + length <= 8192);
+                    request.extend_from_slice(&buffer[..length]);
+                }
+                assert!(request.starts_with(b"GET /shared.conf HTTP/1.1\r\n"));
+                requests.fetch_add(1, Ordering::SeqCst);
+                let (host, mtu) = if updated.load(Ordering::SeqCst) {
+                    ("new.example.test", 1420)
+                } else {
+                    ("old.example.test", 1280)
+                };
+                let body = format!(
+                    "[Ruleset Remote]\nDOMAIN,{host}\n\
+                     [WireGuard Remote]\nmtu={mtu}\n\
+                     [Tailscale Remote]\nmtu={mtu}\n\
+                     [Proxy]\nIgnored=direct\n"
+                );
+                socket.write_all(format!(
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()
+                ).as_bytes()).await.unwrap();
+            }
+        }
+    });
+    let root =
+        std::env::temp_dir().join(format!("spike-shared-remote-{:x}", rand::random::<u64>()));
+    std::fs::create_dir(&root).unwrap();
+    let fixture = Fixture { root, server };
+    let path = fixture.root.join("root.conf");
+    let cache = fixture.root.join("cache");
+    let url = format!("http://{address}/shared.conf");
+    let local = "[Ruleset Local]\nDOMAIN,local.example.test\n\
+                 [WireGuard Local]\nmtu=1200\n[Tailscale Local]\nmtu=1200\n";
+    let source = format!(
+        "{local}[Ruleset *]\n#!include {url}\n\
+        [WireGuard *]\n#!include {url}\n[Tailscale *]\n#!include {url}\n\
+        [Rule]\nRULE-SET,Remote,DIRECT\nFINAL,DIRECT\n"
+    );
+    std::fs::write(&path, &source).unwrap();
+    let policy = remote_cache::RemoteFetchPolicy::default();
+    let mut previous_requests = 0;
+    for (cache_only, force_refresh, expected_host, expected_mtu) in [
+        (false, false, "old.example.test", "1280"),
+        (true, false, "old.example.test", "1280"),
+        (false, true, "new.example.test", "1420"),
+    ] {
+        if force_refresh {
+            updated.store(true, Ordering::SeqCst);
+        }
+        let loaded = tokio::time::timeout(
+            Duration::from_secs(3),
+            load_profile_documents(
+                &path,
+                &ParseOptions::default(),
+                &cache,
+                cache_only,
+                true,
+                &policy,
+                None,
+                None,
+                true,
+                force_refresh,
+                false,
+            ),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        for section in ["Ruleset", "WireGuard", "Tailscale"] {
+            assert_eq!(
+                crate::profile::profile_named_section_names(&loaded.profile, section).unwrap(),
+                ["Local", "Remote"]
+            );
+        }
+        for section in ["Ruleset", "WireGuard", "Tailscale"] {
+            for name in ["Local", "Remote"] {
+                let projected = crate::profile::profile_section_view_source(
+                    &loaded.profile,
+                    section,
+                    Some(name),
+                    None,
+                )
+                .unwrap();
+                let expected = match (section, name) {
+                    ("Ruleset", "Local") => "DOMAIN,local.example.test".to_owned(),
+                    ("Ruleset", _) => format!("DOMAIN,{expected_host}"),
+                    (_, "Local") => "mtu=1200".to_owned(),
+                    _ => format!("mtu={expected_mtu}"),
+                };
+                assert_eq!(projected, format!("[{section} {name}]\n{expected}\n"));
+            }
+        }
+        assert!(loaded.profile.sections_named("Proxy").next().is_none());
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), source);
+        let current_requests = requests.load(Ordering::SeqCst);
+        if cache_only {
+            assert_eq!(current_requests, previous_requests);
+        } else {
+            assert!(current_requests > previous_requests);
+        }
+        previous_requests = current_requests;
+    }
+}
+
+#[tokio::test]
 async fn wildcard_remote_discovery_cache_refresh_and_conflicts() {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = listener.local_addr().unwrap();
