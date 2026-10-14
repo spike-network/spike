@@ -472,10 +472,13 @@ async fn handle_client_udp(
             client: from,
             metrics: engine.runtime_metrics(),
         },
+        // The session may later carry other destinations of the same
+        // transport; its record names the datagram that opened it, matching
+        // the rule, protocol and DNS decision recorded with it.
         UdpSessionLog {
             peer: from.to_string(),
-            host: route.leaf_name.clone(),
-            port: 0,
+            host: host.clone(),
+            port,
             kind: "socks5-udp-session",
             protocol: route.protocol,
             process: ctx.process.clone(),

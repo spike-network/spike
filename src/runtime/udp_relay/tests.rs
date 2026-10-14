@@ -118,9 +118,11 @@ async fn socks_udp_records_protocol_without_mixing_destinations() {
     ];
     let protocols = ["STUN", "STUN", "QUIC", "UDP"];
     let mut buffer = [0; 2048];
+    let mut ports = Vec::new();
     for (index, first) in packets.into_iter().enumerate() {
         let target = UdpSocket::bind("127.0.0.1:0").await.unwrap();
         let port = target.local_addr().unwrap().port();
+        ports.push(port);
         for payload in [first, b"later ordinary packet".to_vec()] {
             handle_client_udp(
                 &socket,
@@ -179,6 +181,15 @@ async fn socks_udp_records_protocol_without_mixing_destinations() {
         .collect::<Vec<_>>();
     labels.sort();
     assert_eq!(labels, [None, Some("QUIC"), Some("STUN")]);
+    // The second STUN destination shares the first one's session record.
+    let mut destinations = live
+        .iter()
+        .map(|row| (row.host.as_str(), row.port))
+        .collect::<Vec<_>>();
+    destinations.sort();
+    let mut expected = [ports[0], ports[2], ports[3]].map(|port| ("127.0.0.1", port));
+    expected.sort();
+    assert_eq!(destinations, expected);
     for (_, handle) in sessions {
         handle.shutdown().await;
     }
