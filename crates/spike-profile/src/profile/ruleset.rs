@@ -1144,8 +1144,11 @@ fn remote_rule_interval(rule: &ParsedRule, default_interval: Duration) -> Option
         .iter()
         .find(|(key, _)| key.eq_ignore_ascii_case("update-interval"))
         .and_then(|(_, value)| value.trim().parse::<i64>().ok())
-        .map_or(Some(default_interval), |seconds| {
-            (seconds >= 0).then(|| Duration::from_secs(seconds.max(1).unsigned_abs()))
+        .map_or(Some(default_interval), |seconds| match seconds {
+            // Zero means "not set" and uses the default; negative stops automatic refresh.
+            0 => Some(default_interval),
+            1.. => Some(Duration::from_secs(seconds.unsigned_abs())),
+            _ => None,
         })
 }
 
@@ -1560,7 +1563,7 @@ mod tests {
                 },
                 RemoteRuleset {
                     url: "https://sets.example.test/zero.list".into(),
-                    update_interval: Some(Duration::from_secs(1)),
+                    update_interval: Some(Duration::from_secs(300)),
                 },
                 RemoteRuleset {
                     url: "https://sets.example.test/hosts.list".into(),

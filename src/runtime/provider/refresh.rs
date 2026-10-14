@@ -81,9 +81,16 @@ impl ProviderRefreshPlan {
             else {
                 continue;
             };
-            let interval = normalize_interval(group.policy_path_update_interval);
-            let remaining = remote_cache::next_refresh_after(&policy_cache, "", url, interval);
             plan.policy_providers += 1;
+            let Some(interval) = group.policy_path_update_interval.map(normalize_interval) else {
+                // Automatic updates are off, but a missing cache is still fetched once.
+                if remote_cache::next_refresh_after(&policy_cache, "", url, Duration::MAX).is_zero()
+                {
+                    plan.consider(Duration::ZERO, Duration::MAX);
+                }
+                continue;
+            };
+            let remaining = remote_cache::next_refresh_after(&policy_cache, "", url, interval);
             plan.consider(remaining, interval);
         }
 
@@ -513,7 +520,7 @@ pub(crate) fn list_external_providers(
             continue;
         };
         let remote = remote_cache::looks_like_url(source);
-        let interval = normalize_interval(group.policy_path_update_interval);
+        let interval = group.policy_path_update_interval.map(normalize_interval);
         let last_updated_unix = if remote {
             remote_cache::cache_mtime_unix(&policy_cache, "", source)
         } else {
@@ -536,7 +543,7 @@ pub(crate) fn list_external_providers(
                 "missing".into()
             },
             last_updated_unix,
-            update_interval_seconds: interval.as_secs(),
+            update_interval_seconds: interval.map_or(0, |interval| interval.as_secs()),
         });
     }
 
@@ -1228,6 +1235,50 @@ mod tests {
         );
         assert_eq!(providers.len(), 1);
         assert_eq!(providers[0].update_interval_seconds, 0);
+    }
+
+    #[test]
+    fn disabled_policy_path_refresh_fetches_only_a_missing_cache() {
+        let profile = parse_str(
+            "[Proxy Group]\n\
+             Remote = select, policy-path=https://provider.invalid/list, update-interval=-1\n",
+            &ParseOptions {
+                expand_includes: false,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let table = PolicyTable::from_profile(&profile).unwrap();
+        let cache_root = std::env::temp_dir().join("spike-provider-disabled-policy-test");
+
+        let plan = ProviderRefreshPlan::from_profile(
+            &profile,
+            &table,
+            &cache_root,
+            (None, false),
+            (None, false),
+            false,
+        );
+        assert_eq!(plan.policy_providers, 1);
+        assert_eq!(plan.next_refresh_after, Some(Duration::ZERO));
+
+        let providers = list_external_providers(
+            &[],
+            &table,
+            &cache_root,
+            &std::env::temp_dir(),
+            &[],
+            &[],
+            &Default::default(),
+        );
+        assert_eq!(providers.len(), 1);
+        assert_eq!(providers[0].update_interval_seconds, 0);
+        assert!(providers[0].refresh_due_at(unix_now()));
+        let cached = ExternalProvider {
+            last_updated_unix: Some(0),
+            ..providers[0].clone()
+        };
+        assert!(!cached.refresh_due_at(unix_now()));
     }
 
     #[test]

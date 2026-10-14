@@ -131,7 +131,8 @@ pub struct GroupDef {
     pub underlying: Option<String>,
     /// External policy list URL or local path.
     pub policy_path: Option<String>,
-    pub policy_path_update_interval: Duration,
+    /// `None` when a negative `update-interval` disables automatic refresh.
+    pub policy_path_update_interval: Option<Duration>,
     pub policy_regex_filter: Option<String>,
     pub external_policy_name_prefix: Option<String>,
     pub external_policy_modifier: Option<String>,
@@ -911,7 +912,7 @@ impl PolicyTable {
                 };
                 let result = load_policy_path_text_with_policy(
                     &path,
-                    gdef.policy_path_update_interval,
+                    gdef.policy_path_update_interval.unwrap_or(Duration::MAX),
                     load_opts,
                     fetch_policy,
                 )
@@ -1555,13 +1556,16 @@ pub(super) fn group_def_from_parsed(
     let default_member = param(&g.params, "default").map(|s| s.to_string());
     let underlying = param(&g.params, "underlying-proxy").map(str::to_string);
     let policy_path = param(&g.params, "policy-path").map(|s| s.to_string());
-    // update-interval applies to policy-path refresh; default 24h
-    let policy_path_update_interval = param(&g.params, "update-interval")
-        .and_then(|s| s.parse::<u64>().ok())
-        .map(Duration::from_secs)
-        .unwrap_or(Duration::from_secs(
-            crate::profile::DEFAULT_POLICY_PATH_UPDATE_INTERVAL_SECONDS,
-        ));
+    // update-interval applies to policy-path refresh. Zero or an unreadable
+    // value means the 24h default; a negative value disables automatic refresh.
+    let default_interval =
+        Duration::from_secs(crate::profile::DEFAULT_POLICY_PATH_UPDATE_INTERVAL_SECONDS);
+    let policy_path_update_interval =
+        match param(&g.params, "update-interval").and_then(|s| s.trim().parse::<i64>().ok()) {
+            Some(seconds @ 1..) => Some(Duration::from_secs(seconds.unsigned_abs())),
+            Some(..=-1) => None,
+            _ => Some(default_interval),
+        };
     let policy_regex_filter = param(&g.params, "policy-regex-filter")
         .or_else(|| param(&g.params, "policy-path-regex-filter"))
         .map(|s| s.to_string());

@@ -680,7 +680,7 @@ fn effective_policy_providers(groups: &HashMap<String, GroupDef>) -> Vec<Effecti
                 }
                 .into(),
                 source: display_resource_if_url(source),
-                update_interval_ms: duration_ms(group.policy_path_update_interval),
+                update_interval_ms: group.policy_path_update_interval.map_or(0, duration_ms),
                 filter: group.policy_regex_filter.clone(),
                 name_prefix: group.external_policy_name_prefix.clone(),
                 modifier_configured: group.external_policy_modifier.is_some(),

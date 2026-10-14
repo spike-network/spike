@@ -9,7 +9,10 @@ fn policy_path_interval_uses_shared_default_and_keeps_explicit_values() {
             crate::profile::DEFAULT_POLICY_PATH_UPDATE_INTERVAL_SECONDS,
         ),
         (",update-interval=60", 60),
-        (",update-interval=0", 0),
+        (
+            ",update-interval=0",
+            crate::profile::DEFAULT_POLICY_PATH_UPDATE_INTERVAL_SECONDS,
+        ),
     ] {
         let source = format!(
             "[Proxy Group]\nExample = select,DIRECT,policy-path=https://resources.example.test/policies{parameter}\n"
@@ -18,9 +21,16 @@ fn policy_path_interval_uses_shared_default_and_keeps_explicit_values() {
         let table = PolicyTable::from_profile(&profile).unwrap();
         assert_eq!(
             table.groups["Example"].policy_path_update_interval,
-            Duration::from_secs(expected)
+            Some(Duration::from_secs(expected))
         );
     }
+    let profile = parse_str(
+        "[Proxy Group]\nExample = select,DIRECT,policy-path=https://resources.example.test/policies,update-interval=-1\n",
+        &ParseOptions::default(),
+    )
+    .unwrap();
+    let table = PolicyTable::from_profile(&profile).unwrap();
+    assert_eq!(table.groups["Example"].policy_path_update_interval, None);
 }
 
 #[tokio::test]

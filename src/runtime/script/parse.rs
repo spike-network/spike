@@ -891,10 +891,12 @@ pub(super) fn parse_update_interval(value: &str) -> Result<Duration> {
     let seconds: i64 = value
         .parse()
         .with_context(|| format!("invalid script-update-interval `{value}`"))?;
-    if seconds < 0 {
-        return Ok(Duration::from_secs(u64::MAX / 4));
-    }
-    Ok(Duration::from_secs(seconds.max(1) as u64))
+    Ok(match seconds {
+        // Zero means "not set" and uses the default; negative stops automatic refresh.
+        0 => DEFAULT_UPDATE_INTERVAL,
+        1.. => Duration::from_secs(seconds.unsigned_abs()),
+        _ => Duration::from_secs(u64::MAX / 4),
+    })
 }
 
 fn parse_max_size(value: Option<&str>) -> Result<usize> {
@@ -933,6 +935,20 @@ fn compile_regex(pattern: &str) -> Result<Regex> {
 mod tests {
     use super::*;
     use crate::profile::{ParseOptions, parse_str};
+
+    #[test]
+    fn zero_update_interval_uses_the_default_period() {
+        assert_eq!(parse_update_interval("0").unwrap(), DEFAULT_UPDATE_INTERVAL);
+        assert_eq!(
+            parse_update_interval("60").unwrap(),
+            Duration::from_secs(60)
+        );
+        assert_eq!(
+            parse_update_interval("-1").unwrap(),
+            Duration::from_secs(u64::MAX / 4)
+        );
+        assert!(parse_update_interval("daily").is_err());
+    }
 
     #[tokio::test]
     async fn parses_named_http_script_and_inline_rule_constant() {
