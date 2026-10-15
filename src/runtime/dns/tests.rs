@@ -2248,6 +2248,26 @@ async fn tfo_udp_retry_keeps_an_explicit_ipv6_upstream_with_ipv6_answers_disable
     .unwrap();
 }
 
+#[test]
+fn policy_routed_doq_and_doh3_dials_keep_the_bound_tfo_override() {
+    for forced in [Some(true), Some(false), None] {
+        let resolver = DnsResolver::new(DnsConfig {
+            ipv6: true,
+            read_etc_hosts: false,
+            tfo_override: forced,
+            ..Default::default()
+        });
+        let options = resolver.policy_datagram_dial_options();
+        assert_eq!(options.tfo_override, forced);
+        assert!(options.ipv6 && !options.read_etc_hosts);
+        // A UDP-over-TCP leaf keeps the override when it applies its own TFO.
+        let leaf =
+            crate::runtime::policy::LeafPolicy::from(crate::runtime::outbound::Outbound::Direct)
+                .physical_dial_options(options);
+        assert_eq!(leaf.tfo_override, forced);
+    }
+}
+
 #[cfg(target_os = "macos")]
 #[tokio::test]
 async fn direct_tcp_dns_and_dot_use_the_bound_tfo_override() {

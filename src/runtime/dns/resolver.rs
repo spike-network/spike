@@ -2962,12 +2962,7 @@ impl DnsResolver {
                 host,
                 Vec::new(),
                 DEFAULT_UDP_SESSION_IDLE_TIMEOUT,
-                DialOptions {
-                    ipv6: self.cfg.ipv6,
-                    read_etc_hosts: self.cfg.read_etc_hosts,
-                    timeout: QUERY_TIMEOUT,
-                    ..DialOptions::default()
-                },
+                self.policy_datagram_dial_options(),
                 self.capture_bootstrap_resolver(),
             )
             .await
@@ -3135,12 +3130,7 @@ impl DnsResolver {
                 host,
                 Vec::new(),
                 DEFAULT_UDP_SESSION_IDLE_TIMEOUT,
-                DialOptions {
-                    ipv6: self.cfg.ipv6,
-                    read_etc_hosts: self.cfg.read_etc_hosts,
-                    timeout: QUERY_TIMEOUT,
-                    ..DialOptions::default()
-                },
+                self.policy_datagram_dial_options(),
                 self.capture_bootstrap_resolver(),
             )
             .await
@@ -3309,6 +3299,18 @@ impl DnsResolver {
     /// address it is trying to discover. It has no Host rules or policy engine,
     /// and shares only explicit plaintext servers, the pre-capture OS view,
     /// and its parent's counter owner.
+    /// Base options for DoQ/DoH3 routed through a policy datagram. A leaf that
+    /// carries UDP over TCP dials with this resolver's TFO override.
+    pub(super) fn policy_datagram_dial_options(&self) -> DialOptions {
+        DialOptions {
+            ipv6: self.cfg.ipv6,
+            read_etc_hosts: self.cfg.read_etc_hosts,
+            tfo_override: self.cfg.tfo_override,
+            timeout: QUERY_TIMEOUT,
+            ..DialOptions::default()
+        }
+    }
+
     fn capture_bootstrap_resolver(&self) -> Option<Arc<DnsResolver>> {
         let context = self.cfg.capture_dns.as_ref()?;
         Some(Arc::clone(self.capture_bootstrap.get_or_init(|| {
