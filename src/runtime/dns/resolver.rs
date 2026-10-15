@@ -603,7 +603,6 @@ impl DnsResolver {
         }
     }
 
-    #[cfg(target_os = "macos")]
     pub(super) fn udp_traffic_context(&self) -> spike_transport::UdpTrafficContext {
         self.traffic
             .as_ref()

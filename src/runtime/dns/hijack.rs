@@ -225,7 +225,6 @@ pub(crate) async fn run_hijack_udp(
     #[cfg(not(target_os = "macos"))]
     let transparent_reply_pool = Arc::new(TproxyUdpReplyPool::default());
     let sock = Arc::new(sock);
-    #[cfg(target_os = "macos")]
     let traffic = resolver.udp_traffic_context();
     #[cfg(target_os = "macos")]
     let receiver = traffic.meter(&sock);
@@ -237,7 +236,7 @@ pub(crate) async fn run_hijack_udp(
         #[cfg(target_os = "macos")]
         let receive = recv_hijack_udp_metered(&receiver, &mut buf);
         #[cfg(not(target_os = "macos"))]
-        let receive = recv_hijack_udp(&sock, &mut buf, listener_port);
+        let receive = recv_hijack_udp(&sock, &mut buf, listener_port, &traffic);
         tokio::select! {
             received = receive => {
                 let (req, peer, _local_destination) = received?;
@@ -257,7 +256,7 @@ pub(crate) async fn run_hijack_udp(
                 let sock = Arc::clone(&sock);
                 #[cfg(not(target_os = "macos"))]
                 let transparent_reply_pool = Arc::clone(&transparent_reply_pool);
-                #[cfg(target_os = "macos")]
+                #[cfg(any(target_os = "macos", target_os = "linux"))]
                 let traffic = traffic.clone();
                 #[cfg(target_os = "macos")]
                 let send_lock = Arc::clone(&send_lock);
@@ -293,6 +292,16 @@ pub(crate) async fn run_hijack_udp(
                                     transparent,
                                 )
                                 .await;
+                                // A transparent reply source is not local, so the kernel
+                                // cannot route the sending socket's keys. Each reply is
+                                // counted on the interface its query arrived on, which
+                                // holds unless routing is asymmetric.
+                                #[cfg(target_os = "linux")]
+                                if sent.is_ok()
+                                    && let Some(destination) = _local_destination
+                                {
+                                    traffic.sent_on_index(destination.interface, resp.len());
+                                }
                                 if let Err(error) = sent {
                                     debug!(%error, "send hijack DNS UDP response failed");
                                 }
@@ -318,6 +327,8 @@ pub(crate) async fn run_hijack_udp(
 pub(crate) struct HijackUdpDestination {
     original: SocketAddr,
     local: SocketAddr,
+    /// Arrival interface index; the reply is counted on it as well.
+    interface: u32,
 }
 
 #[cfg(not(target_os = "linux"))]
@@ -337,10 +348,12 @@ pub(crate) async fn recv_hijack_udp(
     socket: &UdpSocket,
     scratch: &mut [u8],
     listener_port: u16,
+    traffic: &spike_transport::UdpTrafficContext,
 ) -> Result<(Vec<u8>, SocketAddr, Option<HijackUdpDestination>)> {
     #[cfg(target_os = "linux")]
     {
         let datagram = recv_tproxy_udp(socket, scratch, listener_port).await?;
+        traffic.received_on_index(datagram.ingress_interface, datagram.payload.len());
         Ok((
             datagram.payload,
             datagram.source,
@@ -349,12 +362,13 @@ pub(crate) async fn recv_hijack_udp(
                 local: datagram
                     .local_destination
                     .context("hijack DNS UDP datagram omitted local-destination metadata")?,
+                interface: datagram.ingress_interface,
             }),
         ))
     }
     #[cfg(not(target_os = "linux"))]
     {
-        let _ = listener_port;
+        let _ = (listener_port, traffic);
         let (length, peer) = socket.recv_from(scratch).await?;
         Ok((scratch[..length].to_vec(), peer, None))
     }
@@ -416,6 +430,7 @@ mod hijack_udp_reply_tests {
         let destination = HijackUdpDestination {
             original: SocketAddr::from(([127, 0, 0, 1], listener_port)),
             local: SocketAddr::from(([127, 0, 0, 1], listener_port)),
+            interface: 0,
         };
 
         send_hijack_udp_response(

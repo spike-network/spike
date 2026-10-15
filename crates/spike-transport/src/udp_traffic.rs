@@ -15,6 +15,9 @@ pub trait UdpTrafficObserver: Send + Sync {
     /// `destination` is the explicit send target; `None` means the socket's
     /// connected peer.
     fn sent(&self, socket: &UdpSocket, destination: Option<SocketAddr>, bytes: usize);
+    /// The caller names the interface itself, because the sending socket's
+    /// own keys cannot be routed (for example a transparent reply source).
+    fn sent_on(&self, interface: Option<&str>, bytes: usize);
 }
 
 thread_local! {
@@ -78,12 +81,37 @@ impl UdpTrafficContext {
         }
     }
 
+    /// Counts bytes received on the interface with this kernel index.
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    pub fn received_on_index(&self, index: u32, bytes: usize) {
+        if let Some(observer) = &self.0 {
+            observer.received(interface_name(index).as_deref(), bytes);
+        }
+    }
+
+    /// Counts bytes sent on the interface with this kernel index.
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    pub fn sent_on_index(&self, index: u32, bytes: usize) {
+        if let Some(observer) = &self.0 {
+            observer.sent_on(interface_name(index).as_deref(), bytes);
+        }
+    }
+
     pub(crate) fn enter(&self) -> UdpTrafficGuard {
         UdpTrafficGuard {
             previous: OBSERVER.with(|slot| slot.replace(self.0.clone())),
             _thread: PhantomData,
         }
     }
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+fn interface_name(index: u32) -> Option<String> {
+    crate::socket_interface::interface_from_index(index)
+        .map_err(|error| tracing::debug!(%error, index, "UDP interface name unavailable"))
+        .ok()
+        .flatten()
+        .map(|interface| interface.name)
 }
 
 pub(crate) struct UdpTrafficGuard {
@@ -174,6 +202,7 @@ mod tests {
             self.0.fetch_add(bytes, Ordering::Relaxed);
         }
         fn sent(&self, _: &UdpSocket, _: Option<SocketAddr>, _: usize) {}
+        fn sent_on(&self, _: Option<&str>, _: usize) {}
     }
 
     fn received(bytes: usize) {
@@ -201,6 +230,47 @@ mod tests {
         assert_eq!(first.0.load(Ordering::Relaxed), 17);
         assert_eq!(second.0.load(Ordering::Relaxed), 2);
         assert!(!WorkerContext::capture().has_context());
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[test]
+    fn index_observations_name_the_interface_and_skip_unscoped_contexts() {
+        #[derive(Default)]
+        struct Recorder(std::sync::Mutex<Vec<(bool, Option<String>, usize)>>);
+        impl UdpTrafficObserver for Recorder {
+            fn received(&self, interface: Option<&str>, bytes: usize) {
+                let interface = interface.map(str::to_owned);
+                self.0.lock().unwrap().push((true, interface, bytes));
+            }
+            fn sent(&self, _: &UdpSocket, _: Option<SocketAddr>, _: usize) {}
+            fn sent_on(&self, interface: Option<&str>, bytes: usize) {
+                let interface = interface.map(str::to_owned);
+                self.0.lock().unwrap().push((false, interface, bytes));
+            }
+        }
+        let loopback = if cfg!(target_os = "macos") {
+            "lo0"
+        } else {
+            "lo"
+        };
+        let name = std::ffi::CString::new(loopback).unwrap();
+        // SAFETY: `name` is a live NUL-terminated string for the call.
+        let index = unsafe { libc::if_nametoindex(name.as_ptr()) };
+        assert_ne!(index, 0);
+        let recorder = Arc::new(Recorder::default());
+        let context = UdpTrafficContext::new(recorder.clone());
+        context.received_on_index(index, 3);
+        context.sent_on_index(index, 5);
+        context.sent_on_index(0, 7);
+        UdpTrafficContext::default().received_on_index(index, 11);
+        assert_eq!(
+            *recorder.0.lock().unwrap(),
+            [
+                (true, Some(loopback.to_owned()), 3),
+                (false, Some(loopback.to_owned()), 5),
+                (false, None, 7),
+            ]
+        );
     }
 
     #[tokio::test]

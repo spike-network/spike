@@ -392,6 +392,9 @@ pub(crate) struct TproxyUdpDatagram {
     pub(crate) destination: SocketAddr,
     #[cfg(target_os = "linux")]
     pub(crate) local_destination: Option<SocketAddr>,
+    /// Kernel index of the arrival interface from packet info; 0 if absent.
+    #[cfg(target_os = "linux")]
+    pub(crate) ingress_interface: u32,
     pub(crate) payload: Vec<u8>,
 }
 
@@ -776,6 +779,7 @@ fn recv_tproxy_udp_now(
     let source = unsafe { sockaddr_storage(source.assume_init(), message.msg_namelen)? };
     let mut destination = None;
     let mut local_destination = None;
+    let mut ingress_interface = 0;
     // SAFETY: recvmsg populated the control buffer and its recorded length;
     // CMSG_* walks only headers within that buffer.
     unsafe {
@@ -817,6 +821,7 @@ fn recv_tproxy_udp_now(
                         IpAddr::V4(Ipv4Addr::from(u32::from_be(packet.ipi_addr.s_addr))),
                         local_port,
                     ));
+                    ingress_interface = u32::try_from(packet.ipi_ifindex).unwrap_or(0);
                 }
                 (libc::IPPROTO_IPV6, libc::IPV6_PKTINFO)
                     if (*header).cmsg_len as u64
@@ -833,6 +838,7 @@ fn recv_tproxy_udp_now(
                         0,
                         packet.ipi6_ifindex,
                     )));
+                    ingress_interface = packet.ipi6_ifindex;
                 }
                 _ => {}
             }
@@ -855,6 +861,7 @@ fn recv_tproxy_udp_now(
         source,
         destination,
         local_destination,
+        ingress_interface,
         payload: payload[..read].to_vec(),
     })
 }

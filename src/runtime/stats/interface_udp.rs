@@ -38,6 +38,10 @@ impl spike_transport::UdpTrafficObserver for InterfaceTraffic {
     fn sent(&self, socket: &UdpSocket, destination: Option<SocketAddr>, bytes: usize) {
         self.observe_udp_sent(socket, destination, bytes);
     }
+
+    fn sent_on(&self, interface: Option<&str>, bytes: usize) {
+        self.record_udp(interface.map(str::to_owned), bytes, false);
+    }
 }
 
 impl super::RuntimeMetrics {

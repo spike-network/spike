@@ -176,6 +176,10 @@ mod tests {
         fn sent(&self, _: &UdpSocket, _: Option<std::net::SocketAddr>, bytes: usize) {
             self.udp.sent(bytes);
         }
+
+        fn sent_on(&self, _: Option<&str>, bytes: usize) {
+            self.udp.sent(bytes);
+        }
     }
 
     fn with_traffic(traffic: &Arc<Traffic>) -> WorkerContext {

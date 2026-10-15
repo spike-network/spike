@@ -25,6 +25,8 @@ const READY_FILE_ENV: &str = "SPIKE_TPROXY_READY_FILE";
 const CLIENT_HELPER_ENV: &str = "SPIKE_TPROXY_CLIENT_HELPER";
 const GATEWAY_CLIENT_HELPER_ENV: &str = "SPIKE_TPROXY_GATEWAY_CLIENT_HELPER";
 const PHASE_ENV: &str = "SPIKE_TPROXY_PHASE";
+/// Client phases with this suffix send only UDP DNS queries.
+const DNS_UDP_PHASE_SUFFIX: &str = "-dns-udp";
 const SOCKS_TCP_PORT: u16 = 18_180;
 const SOCKS_UDP_PORT: u16 = 18_181;
 const TARGET_DNS_PORT: u16 = 53;
@@ -257,6 +259,35 @@ impl RuntimeChild {
             .args(["reload", "--url", &self.base_url])
             .output()
             .unwrap()
+    }
+
+    /// Received and sent bytes Spike counted on one interface.
+    fn interface_bytes(&self, interface: &str) -> (u64, u64) {
+        let address = self.base_url.trim_start_matches("http://");
+        let mut stream = TcpStream::connect(address).unwrap();
+        stream
+            .set_read_timeout(Some(Duration::from_secs(10)))
+            .unwrap();
+        stream
+            .write_all(b"GET /v1/metrics HTTP/1.0\r\nHost: localhost\r\n\r\n")
+            .unwrap();
+        let mut response = String::new();
+        stream.read_to_string(&mut response).unwrap();
+        assert!(
+            response.starts_with("HTTP/1.0 200") || response.starts_with("HTTP/1.1 200"),
+            "metrics request failed: {response}"
+        );
+        let counter = |name: &str| {
+            let prefix = format!("{name}{{interface=\"{interface}\"}} ");
+            response
+                .lines()
+                .find_map(|line| line.strip_prefix(&prefix))
+                .map_or(0, |value| value.trim().parse().unwrap())
+        };
+        (
+            counter("surge_interface_in_bytes_total"),
+            counter("surge_interface_out_bytes_total"),
+        )
     }
 
     fn assert_gateway_mac_metadata(&self, expected_mac: &str) {
@@ -932,6 +963,19 @@ fn privileged_tproxy_gateway_client() {
 }
 
 fn exercise_tproxy_targets(phase: &str) {
+    if phase.ends_with(DNS_UDP_PHASE_SUFFIX) {
+        exercise_tproxy_dns_udp(
+            &dns_query(false),
+            SocketAddr::V4(SocketAddrV4::new(TARGET_ADDRESS, TARGET_DNS_PORT)),
+            SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, 0)),
+        );
+        exercise_tproxy_dns_udp(
+            &dns_query(true),
+            SocketAddr::V6(SocketAddrV6::new(TARGET_ADDRESS_V6, TARGET_DNS_PORT, 0, 0)),
+            SocketAddr::V6(SocketAddrV6::new(Ipv6Addr::UNSPECIFIED, 0, 0, 0)),
+        );
+        return;
+    }
     exercise_tproxy_target(
         &format!("{phase}-v4"),
         SocketAddr::V4(SocketAddrV4::new(TARGET_ADDRESS, TARGET_TCP_PORT)),
@@ -984,26 +1028,30 @@ fn exercise_tproxy_target(phase: &str, tcp_target: SocketAddr, udp_bind: SocketA
     );
 }
 
-fn exercise_tproxy_dns(target: SocketAddr, bind: SocketAddr) {
+fn dns_query(ipv6: bool) -> Vec<u8> {
     let mut query = vec![0x12, 0x34, 0x01, 0x00, 0, 1, 0, 0, 0, 0, 0, 0];
     for label in ["gateway", "example", "test"] {
         query.push(label.len() as u8);
         query.extend_from_slice(label.as_bytes());
     }
     query.push(0);
-    query.extend_from_slice(if target.is_ipv6() {
-        &[0, 28, 0, 1]
-    } else {
-        &[0, 1, 0, 1]
-    });
+    query.extend_from_slice(if ipv6 { &[0, 28, 0, 1] } else { &[0, 1, 0, 1] });
+    query
+}
 
+fn exercise_tproxy_dns_udp(query: &[u8], target: SocketAddr, bind: SocketAddr) {
     let udp = UdpSocket::bind(bind).unwrap();
     udp.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
-    udp.send_to(&query, target).unwrap();
+    udp.send_to(query, target).unwrap();
     let mut response = [0_u8; 512];
     let (read, source) = udp.recv_from(&mut response).unwrap();
     assert_eq!(source, target, "TPROXY DNS reply lost its original source");
     assert_dns_answer(&response[..read]);
+}
+
+fn exercise_tproxy_dns(target: SocketAddr, bind: SocketAddr) {
+    let query = dns_query(target.is_ipv6());
+    exercise_tproxy_dns_udp(&query, target, bind);
 
     let mut tcp = TcpStream::connect_timeout(&target, Duration::from_secs(10)).unwrap();
     tcp.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
@@ -1023,6 +1071,38 @@ fn assert_dns_answer(response: &[u8]) {
     assert_eq!(&response[..2], &[0x12, 0x34]);
     assert_eq!(response[3] & 0x0f, 0, "DNS response returned an error");
     assert_eq!(&response[6..8], &[0, 1], "DNS response omitted the answer");
+}
+
+/// Hijacked UDP DNS counts each query on its arrival interface and the reply
+/// on the same one: local clients arrive on loopback, forwarded ones on the
+/// gateway link. TPROXY TCP/UDP capture itself is not metered, so a UDP-only
+/// exchange through the gateway changes its counters by exactly these bytes.
+fn assert_dns_udp_metered(runtime: &RuntimeChild, gateway_interface: &str) {
+    let queries = (dns_query(false).len() + dns_query(true).len()) as u64;
+    let (gateway_in, gateway_out) = runtime.interface_bytes(gateway_interface);
+    run_gateway_client("metered-gateway-dns-udp");
+    let (in_after, out_after) = runtime.interface_bytes(gateway_interface);
+    assert_eq!(
+        in_after - gateway_in,
+        queries,
+        "gateway DNS UDP receive bytes"
+    );
+    assert!(
+        out_after - gateway_out > queries,
+        "gateway DNS UDP replies were not counted: {gateway_out} -> {out_after}"
+    );
+
+    let (loopback_in, loopback_out) = runtime.interface_bytes("lo");
+    run_unprivileged_client("metered-local-dns-udp");
+    let (in_after, out_after) = runtime.interface_bytes("lo");
+    assert!(
+        in_after - loopback_in >= queries,
+        "local DNS UDP receive bytes: {loopback_in} -> {in_after}"
+    );
+    assert!(
+        out_after - loopback_out > queries,
+        "local DNS UDP replies were not counted: {loopback_out} -> {out_after}"
+    );
 }
 
 #[test]
@@ -1061,6 +1141,7 @@ fn privileged_tproxy_tcp_udp_managed_manual_and_recovery() {
     plan.assert_table_contains("iifname != \"lo\" ip6 saddr != 2001:db8:201::/64");
     run_unprivileged_client("managed");
     run_gateway_client("managed-gateway");
+    assert_dns_udp_metered(&managed, &gateway_interface);
     managed.assert_gateway_mac_metadata(
         &std::env::var(GATEWAY_CLIENT_MAC_ENV).expect("gateway client MAC"),
     );

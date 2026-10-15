@@ -223,6 +223,9 @@ mod tests {
         fn sent(&self, _: &UdpSocket, _: Option<std::net::SocketAddr>, bytes: usize) {
             self.counters.sent(bytes);
         }
+        fn sent_on(&self, _: Option<&str>, bytes: usize) {
+            self.counters.sent(bytes);
+        }
     }
 
     fn raw(address: IpAddr) -> std::net::UdpSocket {

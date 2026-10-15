@@ -221,8 +221,7 @@ Core's local SIP003 plugin stream and accepted underlying-bridge socket are
 also observed; an already-metered underlying stream is not wrapped again.
 Native system-resolver daemon I/O,
 work without an engine owner, system curl fallback and other uninstrumented bootstrap paths,
-external daemon traffic, the Linux TPROXY DNS hijack UDP listener
-and other platforms remain uncovered. These are not whole-engine network
+external daemon traffic and other platforms remain uncovered. These are not whole-engine network
 totals; the metric HELP text also marks partial transport coverage.
 Connector workers spawned through the shared task entry point retain the
 captured TCP/UDP observers even without a private DNS connector context. Ending
@@ -456,12 +455,16 @@ The previous protected-DNS regression verified retry success but not its TCP
 counter contribution. This is socket accounting evidence, not TFO negotiation
 or real privileged capture acceptance.
 
-macOS DNS hijack listeners also count actual accepted UDP/TCP socket I/O; on
-Linux only accepted TCP is counted, because UDP uses the TPROXY reply path.
-UDP ingress metadata is prepared before the bound socket is published, and
-receive bytes count before DNS validation or concurrency admission. Responses
-count successful writes; sends and last-outbound-interface observations are
-serialized on the shared UDP listener. Accepted TCP counts length prefixes,
+DNS hijack listeners also count actual accepted UDP/TCP socket I/O. On macOS,
+UDP ingress metadata is prepared before the bound socket is published; sends and
+last-outbound-interface observations are serialized on the shared UDP listener.
+On Linux, UDP queries count on the arrival interface from the same packet-info
+message that supplies their local destination. A transparent reply source is
+not a local address, so the kernel cannot route the reply socket's own keys;
+each reply counts on its query's arrival interface instead. That matches the
+egress interface unless routing to the client is asymmetric. On both platforms
+receive bytes count before DNS validation or concurrency admission, and
+responses count successful writes. Accepted TCP counts length prefixes,
 query bodies and replies, including bytes consumed before rejecting a bad frame.
 Listener and upstream are different physical sockets and each counts once;
 in-memory TUN/netstack DNS paths are not given an extra physical counter layer.
