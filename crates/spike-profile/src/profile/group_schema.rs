@@ -406,7 +406,27 @@ fn validate_one_group(
                 }
             }
             "underlying-proxy" => {
-                if val.trim().is_empty() {
+                if matches!(schema.name, "subnet" | "ssid") {
+                    diags.push(Diagnostic {
+                        severity: Severity::Error,
+                        message: format!(
+                            "subnet policy group `{name}` does not support underlying-proxy"
+                        ),
+                        line: Some(line),
+                        file: file.clone(),
+                        section: Some("Proxy Group".into()),
+                    });
+                } else if val.trim().eq_ignore_ascii_case(name) {
+                    diags.push(Diagnostic {
+                        severity: Severity::Error,
+                        message: format!(
+                            "proxy group `{name}` cannot use itself as underlying-proxy"
+                        ),
+                        line: Some(line),
+                        file: file.clone(),
+                        section: Some("Proxy Group".into()),
+                    });
+                } else if val.trim().is_empty() {
                     diags.push(Diagnostic {
                         severity: sev(schema_as_error),
                         message: format!(
@@ -585,7 +605,7 @@ fn validate_one_group(
 pub fn is_subnet_condition_parameter(key: &str) -> bool {
     !matches!(
         key.to_ascii_lowercase().as_str(),
-        "default" | "hidden" | "icon-url" | "cellular"
+        "default" | "hidden" | "icon-url" | "cellular" | "underlying-proxy"
     )
 }
 
@@ -654,6 +674,32 @@ mod tests {
         );
         let diagnostics = validate_groups(&profile, &policies_from(&profile), false, true, true);
         assert!(diagnostics.is_empty(), "{diagnostics:?}");
+    }
+
+    #[test]
+    fn group_underlying_proxy_rejects_subnet_groups_and_itself() {
+        let profile = parse_str(
+            "[Proxy]\nLeaf = http, proxy.example.test, 8080\nEntry = socks5, entry.example.test, 1080\n[Proxy Group]\nNet = subnet, default=Leaf, underlying-proxy=Entry\nSelf = select, Leaf, underlying-proxy=Self\n",
+            &ParseOptions {
+                expand_includes: false,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let diagnostics = validate_groups(&profile, &policies_from(&profile), false, true, true);
+        let messages: Vec<_> = diagnostics
+            .iter()
+            .filter(|diagnostic| diagnostic.severity == Severity::Error)
+            .map(|diagnostic| diagnostic.message.as_str())
+            .collect();
+        assert!(
+            messages.contains(&"subnet policy group `Net` does not support underlying-proxy"),
+            "{diagnostics:?}"
+        );
+        assert!(
+            messages.contains(&"proxy group `Self` cannot use itself as underlying-proxy"),
+            "{diagnostics:?}"
+        );
     }
 
     #[test]
