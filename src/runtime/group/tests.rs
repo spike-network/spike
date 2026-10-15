@@ -1521,7 +1521,7 @@ Inner = select, Exit
 }
 
 #[tokio::test]
-async fn group_underlying_reaches_nested_concrete_members() {
+async fn group_underlying_applies_to_direct_members_only() {
     let engine = engine_from_profile(
         r#"
 [Proxy]
@@ -1529,32 +1529,54 @@ Leaf = http, leaf.example.test, 8080, underlying-proxy=LeafEntry
 LeafEntry = socks5, leaf-entry.example.test, 1080
 GroupEntry = socks5, group-entry.example.test, 1080
 [Proxy Group]
-DirectGroup = select, Leaf, underlying-proxy=GroupEntry
+DirectGroup = select, Leaf, DIRECT, REJECT, underlying-proxy=GroupEntry
 Inner = select, Leaf
-Outer = select, Inner, underlying-proxy=GroupEntry
+Chained = select, Leaf, underlying-proxy=LeafEntry
+Outer = select, Inner, Chained, underlying-proxy=GroupEntry
 "#,
     );
 
+    let direct_group = engine.table().find_group("DirectGroup").unwrap();
+    assert_eq!(
+        direct_group.members,
+        ["Leaf (via GroupEntry)", "DIRECT", "REJECT"]
+    );
     let direct = engine
         .explain_policy("DirectGroup", "example.com", "TCP")
         .await;
-    assert_eq!(direct.policy_chain, ["DirectGroup", "Leaf", "GroupEntry"]);
+    assert_eq!(
+        direct.policy_chain,
+        ["DirectGroup", "Leaf (via GroupEntry)", "GroupEntry"]
+    );
     assert_eq!(direct.underlying_chain, ["GroupEntry"]);
 
     let leaf = engine.explain_policy("Leaf", "example.com", "TCP").await;
     assert_eq!(leaf.policy_chain, ["Leaf", "LeafEntry"]);
     assert_eq!(leaf.underlying_chain, ["LeafEntry"]);
 
+    // Nested groups keep their own configuration.
+    let outer = engine.table().find_group("Outer").unwrap();
+    assert_eq!(outer.members, ["Inner", "Chained"]);
     let nested = engine.explain_policy("Outer", "example.com", "TCP").await;
+    assert_eq!(nested.policy_chain, ["Outer", "Inner", "Leaf", "LeafEntry"]);
+    assert_eq!(nested.underlying_chain, ["LeafEntry"]);
+    engine.select_member("Outer", "Chained").await.unwrap();
+    let chained = engine.explain_policy("Outer", "example.com", "TCP").await;
     assert_eq!(
-        nested.policy_chain,
-        ["Outer", "Inner", "Leaf", "GroupEntry"]
+        chained.policy_chain,
+        ["Outer", "Chained", "Leaf (via LeafEntry)", "LeafEntry"]
     );
-    assert_eq!(nested.underlying_chain, ["GroupEntry"]);
+
+    // Selections saved with the declared name map to the derived member.
+    assert_eq!(
+        engine.select_member("DirectGroup", "leaf").await.unwrap(),
+        ("DirectGroup".into(), "Leaf (via GroupEntry)".into())
+    );
+    assert!(engine.select_member("Outer", "Leaf").await.is_err());
 }
 
 #[tokio::test]
-async fn udp_resolution_applies_group_underlying_to_direct_leaf() {
+async fn udp_resolution_uses_derived_member_for_group_underlying() {
     let engine = engine_from_profile(
         r#"
 [Proxy]
@@ -1569,7 +1591,7 @@ Outer = select, Inner, underlying-proxy=GroupEntry
     );
 
     let resolved = engine.resolve_udp_leaf("G", "example.com").await.unwrap();
-    assert_eq!(resolved.leaf_name, "Leaf");
+    assert_eq!(resolved.leaf_name, "Leaf (via GroupEntry)");
     assert_eq!(resolved.leaf.underlying.as_deref(), Some("GroupEntry"));
     let revalidated = engine
         .revalidate_udp_leaf("G", "example.com", &resolved.group_choices)
@@ -1582,14 +1604,14 @@ Outer = select, Inner, underlying-proxy=GroupEntry
         .await
         .unwrap();
     assert_eq!(nested.leaf_name, "Leaf");
-    assert_eq!(nested.leaf.underlying.as_deref(), Some("GroupEntry"));
+    assert_eq!(nested.leaf.underlying.as_deref(), Some("LeafEntry"));
     let nested_revalidated = engine
         .revalidate_udp_leaf("Outer", "example.com", &nested.group_choices)
         .await
         .unwrap();
     assert_eq!(
         nested_revalidated.leaf.underlying.as_deref(),
-        Some("GroupEntry")
+        Some("LeafEntry")
     );
 }
 
@@ -1609,7 +1631,10 @@ C = select, Leaf, underlying-proxy=EntryA
     );
 
     let group = engine.table().find_group("A").unwrap();
-    let target = engine.direct_probe_target(group, "Leaf").await.unwrap();
+    let target = engine
+        .direct_probe_target(group, "Leaf (via EntryA)")
+        .await
+        .unwrap();
     let snapshot = GroupProbeSnapshot {
         ok: true,
         latency_ms: Some(10),
@@ -1622,9 +1647,21 @@ C = select, Leaf, underlying-proxy=EntryA
     );
 
     let state = engine.state.read().await;
-    assert!(state.health.contains_key(&health_key("A", "Leaf")));
-    assert!(state.health.contains_key(&health_key("C", "Leaf")));
-    assert!(!state.health.contains_key(&health_key("B", "Leaf")));
+    assert!(
+        state
+            .health
+            .contains_key(&health_key("A", "Leaf (via EntryA)"))
+    );
+    assert!(
+        state
+            .health
+            .contains_key(&health_key("C", "Leaf (via EntryA)"))
+    );
+    assert!(
+        !state
+            .health
+            .contains_key(&health_key("B", "Leaf (via EntryB)"))
+    );
 }
 
 #[tokio::test]
@@ -1699,24 +1736,32 @@ async fn smart_feedback_uses_one_owned_worker() {
 
 #[test]
 fn group_underlying_cycle_rejects_the_member_selection() {
-    let profile = parse_str(
-        r#"
-[Proxy]
-Leaf = http, leaf.example.test, 8080
-[Proxy Group]
-G = select, Leaf, underlying-proxy=G
-"#,
-        &ParseOptions {
-            expand_includes: false,
-            ..Default::default()
-        },
-    )
-    .unwrap();
+    let parse = |source: &str| {
+        parse_str(
+            source,
+            &ParseOptions {
+                expand_includes: false,
+                ..Default::default()
+            },
+        )
+        .unwrap()
+    };
+    let error = PolicyTable::from_profile(&parse(
+        "[Proxy]\nLeaf = http, leaf.example.test, 8080\n[Proxy Group]\nG = select, Leaf, underlying-proxy=G\n",
+    ))
+    .unwrap_err();
+    assert!(
+        format!("{error:#}").contains("proxy group `G` cannot use itself as underlying-proxy"),
+        "unexpected error: {error:#}"
+    );
+
+    let profile = parse(
+        "[Proxy]\nLeaf = http, leaf.example.test, 8080\n[Proxy Group]\nG = select, Leaf, underlying-proxy=H\nH = select, G\n",
+    );
     let engine = PolicyEngine::new(PolicyTable::from_profile(&profile).unwrap());
     let error = engine.canonical_selection("G", "Leaf").unwrap_err();
-
     assert!(
-        format!("{error:#}").contains("G -> Leaf -> G"),
+        format!("{error:#}").contains("G -> Leaf (via H) -> H -> G"),
         "unexpected error: {error:#}"
     );
 }
@@ -4377,7 +4422,7 @@ G = select, Leaf, underlying-proxy=Entry
         stream
             .outbound_route()
             .map(|route| route.policy_chain().to_vec()),
-        Some(vec!["G".into(), "Leaf".into(), "Entry".into()])
+        Some(vec!["G".into(), "Leaf (via Entry)".into(), "Entry".into()])
     );
 
     drop(stream);

@@ -182,7 +182,7 @@ fn profile(proxies: &Proxies, change: &str) -> String {
          Other=http,127.0.0.1,{other_port},test-url=http://probe.example.test/other\n\
          RelayA=http,127.0.0.1,{relay_a}\nRelayB=http,127.0.0.1,{relay_b}\n\
          [Proxy Group]\nGroup=url-test,Leaf,evaluate-before-use=true,interval=3600,hidden={hidden}\n\
-         Via=url-test,Group,underlying-proxy={underlying},evaluate-before-use=true,interval=3600\n\
+         Via=url-test,Leaf,underlying-proxy={underlying},evaluate-before-use=true,interval=3600\n\
          Untouched=url-test,Other,evaluate-before-use=true,interval=3600\n\
          Chosen=select,Leaf,Other\n[Rule]\nFINAL,Via\n"
     )
@@ -429,7 +429,7 @@ fn changed_configuration_invalidates_history_on_real_restart() {
 }
 
 #[test]
-fn real_probe_apis_preserve_same_leaf_distinct_routes() {
+fn real_probe_apis_keep_derived_members_on_distinct_routes() {
     let proxies = Proxies::start();
     let mut runtime = RunningSpike::start();
     runtime.command.arg("--no-profile-watch");
@@ -441,7 +441,7 @@ fn real_probe_apis_preserve_same_leaf_distinct_routes() {
         .unwrap();
     let source = profile(&proxies, "unchanged").replace(
         "[Rule]",
-        "ViaB=url-test,Group,underlying-proxy=RelayB\nOuter=url-test,Via,ViaB\n[Rule]",
+        "ViaB=url-test,Leaf,underlying-proxy=RelayB\nOuter=url-test,Via,ViaB\n[Rule]",
     );
     std::fs::write(runtime.dir.join("profile.conf"), source).unwrap();
     assert_eq!(
@@ -474,16 +474,17 @@ fn real_probe_apis_preserve_same_leaf_distinct_routes() {
             assert_eq!(response["status"], "completed", "{response}");
             assert_eq!(response["total"], 2);
             assert_eq!(response["completed"], 2);
-            assert_eq!(response["targets"], serde_json::json!(["Leaf", "Leaf"]));
+            assert_eq!(
+                response["targets"],
+                serde_json::json!(["Leaf (via RelayA)", "Leaf (via RelayB)"])
+            );
         }
         let results = response["results"].as_array().unwrap();
         assert_eq!(results.len(), 2, "{response}");
         for (result, (via, relay)) in results.iter().zip([("Via", "RelayA"), ("ViaB", "RelayB")]) {
-            assert_eq!(result["member"], "Leaf");
-            assert_eq!(
-                result["paths"],
-                serde_json::json!([["Outer", via, "Group", "Leaf"]])
-            );
+            let member = format!("Leaf (via {relay})");
+            assert_eq!(result["member"], member);
+            assert_eq!(result["paths"], serde_json::json!([["Outer", via, member]]));
             assert_eq!(result["underlying"], relay);
             assert_eq!(result["ok"], true, "{result}");
         }

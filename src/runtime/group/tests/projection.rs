@@ -108,41 +108,34 @@ async fn cached_projection_retains_underlying_and_ancestor_identity() {
     assert!(
         contextual_member_probe_health(engine.table(), loop_group, "Shared", &mut cache).is_none()
     );
-    // Inherited transport dependencies matter even when they are not part of
-    // the nested group's own configured dependency graph.
+    // A member's own underlying-proxy is part of the nested dependency graph,
+    // so an ancestor reached through it changes the cache key.
+    let left_key = cache.key("Shared", &["Left".into()]);
+    assert!(left_key.is_some());
+    assert!(left_key != cache.key("Shared", &["Loop".into()]));
+    drop(state);
+    // Without that edge the ancestor is irrelevant to the nested result.
     let source = source.replace(",underlying-proxy=Loop", "");
     let plain = seeded_projection_engine(&source).await;
     let plain_state = plain.state.read().await;
     let plain_cache = ProbeProjection::new(&plain.probe_projection, &plain_state);
-    assert!(
-        plain_cache
-            .key("Shared", Some("Loop"), &["Left".into()])
-            .is_none()
-    );
-    // Loop is no longer a configured underlying entry, so an unprepared context
-    // safely falls back rather than constructing an incomplete cache key.
-    drop(state);
-    let source = source + "Via=select,Shared,underlying-proxy=Loop\n";
-    let inherited = seeded_projection_engine(&source).await;
-    let state = inherited.state.read().await;
-    let cache = ProbeProjection::new(&inherited.probe_projection, &state);
-    assert!(
-        cache.key("Shared", Some("Loop"), &["Left".into()])
-            != cache.key("Shared", Some("Loop"), &["Loop".into()])
-    );
+    let left_key = plain_cache.key("Shared", &["Left".into()]);
+    assert!(left_key.is_some());
+    assert!(left_key == plain_cache.key("Shared", &["Loop".into()]));
 }
 
 #[tokio::test]
-async fn cached_projection_keeps_distinct_inherited_tcp_udp_samples() {
+async fn derived_members_keep_distinct_tcp_udp_samples() {
     let engine = engine_from_profile(
         "[Proxy]\nLeaf=http,leaf.example.test,8080\nRelayA=http,a.example.test,8080\nRelayB=http,b.example.test,8080\n\
-        [Proxy Group]\nShared=select,Leaf\nLeft=select,Shared,underlying-proxy=RelayA\nRight=select,sHaReD,underlying-proxy=RelayB\nRoot=load-balance,Left,Right\n",
+        [Proxy Group]\nLeft=select,Leaf,underlying-proxy=RelayA\nRight=select,lEaF,underlying-proxy=RelayB\nRoot=load-balance,Left,Right\n",
     );
     let now = Instant::now();
     {
         let mut state = engine.state.write().await;
         for (entry, rtt) in [("RelayA", 17), ("RelayB", 37)] {
-            let route = probe::probe_route_identity(engine.table(), "Leaf", Some(entry)).unwrap();
+            let member = format!("Leaf (via {entry})");
+            let route = probe::probe_route_identity(engine.table(), &member).unwrap();
             state.probe_health.insert(
                 route,
                 MemberHealth {

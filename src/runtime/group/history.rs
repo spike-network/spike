@@ -78,7 +78,7 @@ impl HistoryIdentities {
                     .insert(policy_identity_key(&group.name), fingerprint);
             }
             for member in group.members.iter().chain(group.default_member.iter()) {
-                if let Some(fingerprint) = identity(member, group.underlying.as_deref()) {
+                if let Some(fingerprint) = identity(member, None) {
                     result.members.insert(
                         health_key(
                             &policy_identity_key(&group.name),
@@ -200,10 +200,9 @@ fn graph_fingerprint(
             return None;
         }
         if let Some(group) = table.find_group(&name) {
-            let underlying = inherited;
-            records.insert(key, json!(["group", settings.get(&name)?, underlying]));
+            records.insert(key, json!(["group", settings.get(&name)?, inherited]));
             for member in group.members.iter().chain(group.default_member.iter()) {
-                queue.push_back((policy_identity_key(member), underlying.clone()));
+                queue.push_back((policy_identity_key(member), None));
             }
         } else {
             let leaf = table.find_leaf(&name)?;
@@ -230,8 +229,9 @@ fn graph_fingerprint(
 }
 
 fn effective_context(table: &PolicyTable, (name, inherited): Context) -> Option<Context> {
-    let underlying = if let Some(group) = table.find_group(&name) {
-        inherited.or_else(|| group.underlying.as_deref().map(policy_identity_key))
+    let underlying = if table.find_group(&name).is_some() {
+        // Group-level underlying-proxy is carried by derived member leaves.
+        None
     } else {
         let leaf = table.find_leaf(&name)?;
         if matches!(leaf.outbound, Outbound::Direct | Outbound::Reject(_)) {

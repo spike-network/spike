@@ -48,10 +48,7 @@ pub(in crate::runtime::group) fn collect_group_probe_targets(
         path: vec![group.name.clone()],
         remaining: MAX_PROBE_PATHS,
     };
-    collector.visit_names(
-        names.iter().map(String::as_str),
-        group.underlying.as_deref(),
-    )?;
+    collector.visit_names(names.iter().map(String::as_str))?;
     Ok(collector.targets)
 }
 
@@ -65,24 +62,20 @@ struct TargetCollector<'a> {
 }
 
 impl TargetCollector<'_> {
-    fn visit_names<'a>(
-        &mut self,
-        names: impl Iterator<Item = &'a str>,
-        inherited_underlying: Option<&str>,
-    ) -> Result<()> {
+    fn visit_names<'a>(&mut self, names: impl Iterator<Item = &'a str>) -> Result<()> {
         // Canonical sibling deduplication makes every collected membership path
         // unique, including a default already present among the candidates.
         let mut seen = HashSet::new();
         for name in names {
             let canonical = canonical_policy_name(self.table, name).unwrap_or(name);
             if seen.insert(policy_identity_key(canonical)) {
-                self.visit(name, inherited_underlying)?;
+                self.visit(name)?;
             }
         }
         Ok(())
     }
 
-    fn visit(&mut self, name: &str, inherited_underlying: Option<&str>) -> Result<()> {
+    fn visit(&mut self, name: &str) -> Result<()> {
         ensure!(
             self.remaining > 0,
             "group probe expansion exceeds {MAX_PROBE_PATHS} path steps"
@@ -101,13 +94,12 @@ impl TargetCollector<'_> {
         );
         if let Some(group) = self.table.find_group(name) {
             self.path.push(group.name.clone());
-            let underlying = inherited_underlying.or(group.underlying.as_deref());
             if matches!(
                 group.kind,
                 GroupKind::Select | GroupKind::Subnet | GroupKind::Other
             ) {
                 if let Some(member) = current_probe_choice(group, self.state) {
-                    self.visit(&member, underlying)?;
+                    self.visit(&member)?;
                 }
             } else {
                 self.visit_names(
@@ -116,7 +108,6 @@ impl TargetCollector<'_> {
                         .iter()
                         .chain(group.default_member.iter())
                         .map(String::as_str),
-                    underlying,
                 )?;
             }
             self.path.pop();
@@ -131,8 +122,6 @@ impl TargetCollector<'_> {
             .with_context(|| format!("probe policy `{member}` is not a leaf"))?;
         if matches!(leaf.outbound, Outbound::Direct | Outbound::Reject(_)) {
             leaf.underlying = None;
-        } else if let Some(underlying) = inherited_underlying {
-            leaf.underlying = Some(underlying.to_string());
         }
         let route = ProbeRouteIdentity {
             leaf: policy_identity_key(member),
@@ -142,7 +131,7 @@ impl TargetCollector<'_> {
         path.push(member.to_string());
         let validation_error = self
             .table
-            .validate_probe_leaf_underlying(member, leaf.underlying.as_deref(), &path)
+            .validate_probe_leaf_underlying(member, &path)
             .err()
             .map(|error| probe_error_detail(&error));
         if validation_error.is_none()

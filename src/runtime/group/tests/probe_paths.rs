@@ -360,11 +360,11 @@ async fn direct_http_group_probe_uses_underlying_control() {
 }
 
 #[tokio::test]
-async fn nested_http_group_probe_uses_outer_underlying() {
+async fn nested_http_group_probe_ignores_outer_underlying() {
     check_tcp_path(
         "Inner=select,Leaf\nOuter=url-test,Inner,underlying-proxy=Relay",
         false,
-        1,
+        0,
     )
     .await;
 }
@@ -380,9 +380,9 @@ async fn nested_http_group_probe_preserves_inner_underlying() {
 }
 
 #[tokio::test]
-async fn nested_http_group_probe_outer_underlying_wins() {
+async fn nested_http_group_probe_inner_underlying_wins() {
     check_tcp_path(
-        "Inner=select,Leaf,underlying-proxy=REJECT\nOuter=url-test,Inner,underlying-proxy=Relay",
+        "Inner=select,Leaf,underlying-proxy=Relay\nOuter=url-test,Inner,underlying-proxy=REJECT",
         false,
         1,
     )
@@ -392,7 +392,7 @@ async fn nested_http_group_probe_outer_underlying_wins() {
 #[tokio::test]
 async fn nested_default_member_probe_preserves_underlying() {
     check_tcp_member_path(
-        "Inner=select,Leaf\nOuter=subnet,default=Inner,underlying-proxy=Relay",
+        "Inner=select,Leaf,underlying-proxy=Relay\nOuter=subnet,default=Inner",
         false,
         1,
         Some("Inner"),
@@ -408,7 +408,7 @@ async fn direct_https_group_probe_uses_underlying_and_checks_origin_certificate(
 #[tokio::test]
 async fn nested_https_group_probe_uses_underlying_and_checks_origin_certificate() {
     check_tcp_path(
-        "Inner=select,Leaf\nOuter=url-test,Inner,underlying-proxy=Relay",
+        "Inner=select,Leaf,underlying-proxy=Relay\nOuter=url-test,Inner",
         true,
         1,
     )
@@ -419,11 +419,15 @@ async fn check_udp_path(nested: bool) {
     let origin = ProbeServer::dns().await;
     let leaf = ProbeServer::socks().await;
     let relay = ProbeServer::socks().await;
-    let member = if nested { "Inner" } else { "Leaf" };
+    let (inner_via, member, outer_via) = if nested {
+        (",underlying-proxy=Relay", "Inner", "")
+    } else {
+        ("", "Leaf", ",underlying-proxy=Relay")
+    };
     let engine = engine_from_profile(&format!(
         "[Proxy]\nLeaf=socks5,127.0.0.1,{},udp-relay=true\n\
          Relay=socks5,127.0.0.1,{},udp-relay=true\n\
-         [Proxy Group]\nInner=select,Leaf\nOuter=url-test,{member},underlying-proxy=Relay\n",
+         [Proxy Group]\nInner=select,Leaf{inner_via}\nOuter=url-test,{member}{outer_via}\n",
         leaf.address.port(),
         relay.address.port(),
     ));
@@ -437,7 +441,7 @@ async fn check_udp_path(nested: bool) {
         probe_udp_policy_at_port(
             &engine,
             Some(group),
-            "Leaf",
+            "Leaf (via Relay)",
             &target,
             origin.address.port(),
             Duration::from_secs(2),
@@ -510,34 +514,44 @@ async fn nested_same_leaf_different_underlying_routes_are_not_deduplicated() {
 }
 
 #[tokio::test]
-async fn nested_probe_owner_index_preserves_inherited_underlying() {
+async fn nested_probe_owner_index_tracks_derived_members() {
     let engine = engine_from_profile(
         "[Proxy]\nLeaf=socks5,leaf.example.test,1080\nRelay=socks5,relay.example.test,1080\n\
          [Proxy Group]\nInner=select,Leaf,underlying-proxy=Relay\nOuter=url-test,Inner\n",
     );
     let inner = engine.table().find_group("Inner").unwrap();
-    let target = engine.direct_probe_target(inner, "Leaf").await.unwrap();
-    let owners = engine.probe_owner_names("Leaf", &target.route);
+    assert_eq!(inner.members, ["Leaf (via Relay)"]);
+    let target = engine
+        .direct_probe_target(inner, "Leaf (via Relay)")
+        .await
+        .unwrap();
+    let owners = engine.probe_owner_names("Leaf (via Relay)", &target.route);
     assert!(owners.iter().any(|owner| owner == "Inner"));
     assert!(owners.iter().any(|owner| owner == "Outer"), "{owners:?}");
 }
 
 #[test]
-fn shared_group_owner_index_retains_both_inherited_contexts() {
+fn shared_group_owner_index_separates_derived_and_nested_members() {
     let engine = engine_from_profile(
         "[Proxy]\nLeaf=socks5,leaf.example.test,1080\n\
          EntryA=socks5,a.example.test,1080\nEntryB=socks5,b.example.test,1080\n\
          [Proxy Group]\nShared=url-test,Leaf\n\
-         Left=url-test,Shared,underlying-proxy=EntryA\n\
-         Right=url-test,Shared,underlying-proxy=EntryB\nRoot=url-test,Left,Right\n",
+         Left=url-test,Shared,Leaf,underlying-proxy=EntryA\n\
+         Right=url-test,Shared,Leaf,underlying-proxy=EntryB\nRoot=url-test,Left,Right\n",
     );
     for (entry, intermediate) in [("EntryA", "Left"), ("EntryB", "Right")] {
-        let route = probe::probe_route_identity(engine.table(), "Leaf", Some(entry)).unwrap();
-        let owners = engine.probe_owner_names("Leaf", &route);
+        let member = format!("Leaf (via {entry})");
+        let route = probe::probe_route_identity(engine.table(), &member).unwrap();
+        let owners = engine.probe_owner_names(&member, &route);
         assert_eq!(owners.len(), 2, "{entry}: {owners:?}");
         assert!(owners.iter().any(|owner| owner == "Root"));
         assert!(owners.iter().any(|owner| owner == intermediate));
     }
+    // The nested group keeps its own path; outer groups do not rewrite it.
+    let route = probe::probe_route_identity(engine.table(), "Leaf").unwrap();
+    let mut owners = engine.probe_owner_names("Leaf", &route);
+    owners.sort();
+    assert_eq!(owners, ["Left", "Right", "Root", "Shared"]);
 }
 
 #[tokio::test]
@@ -555,7 +569,7 @@ async fn shared_dag_owner_index_and_probe_expansion_have_separate_bounds() {
     }
     source.push_str("Root=url-test,A17,B17\n");
     let engine = engine_from_profile(&source);
-    let route = probe::probe_route_identity(engine.table(), "Leaf", None).unwrap();
+    let route = probe::probe_route_identity(engine.table(), "Leaf").unwrap();
     assert_eq!(engine.probe_owner_names("Leaf", &route).len(), 37);
     let root = engine.table().find_group("Root").unwrap();
     let error = engine
@@ -1078,7 +1092,7 @@ async fn check_in_flight_probe_invalidation(mode: ProbeInvalidation) {
          proxy-test-udp=probe.example.test@127.0.0.1\ntest-timeout=5\n\
          [Proxy]\nLeaf=socks5,127.0.0.1,{},udp-relay=true\n\
          A=socks5,127.0.0.1,{},udp-relay=true\nB=socks5,127.0.0.1,{},udp-relay=true\n\
-         [Proxy Group]\nTransport={transport_kind},A,B,interval=3600\nInner=select,Leaf\nOuter=url-test,Inner{underlying}\n\
+         [Proxy Group]\nTransport={transport_kind},A,B,interval=3600\nInner=select,Leaf{underlying}\nOuter=url-test,Inner\n\
          Chosen=select,DIRECT,REJECT\n",
         origin.address,
         leaf.address.port(),
@@ -1140,7 +1154,12 @@ async fn check_in_flight_probe_invalidation(mode: ProbeInvalidation) {
             .unwrap();
         assert_eq!(results.len(), 1);
         let result = &results[0];
-        assert_eq!(result.paths, vec![vec!["Outer", "Inner", "Leaf"]]);
+        let leaf_name = if manual {
+            "Leaf (via Transport)"
+        } else {
+            "Leaf"
+        };
+        assert_eq!(result.paths, vec![vec!["Outer", "Inner", leaf_name]]);
         let udp = result.udp.as_ref().expect("UDP probe ran alongside TCP");
         if invalidate && (!automatic || flapping) {
             let reason = if automatic {
@@ -1446,15 +1465,21 @@ async fn network_invalidation_drops_parent_scoped_route_observations() {
     assert!(engine.state.read().await.probe_health.is_empty());
 }
 
-async fn check_child_probe_interval(shared_route: bool) {
+async fn check_child_probe_interval(inner_via: bool) {
     let origin = ProbeServer::origin(false).await;
     let leaf = ProbeServer::socks().await;
     let relay = ProbeServer::socks().await;
-    let child_entry = if shared_route { "Relay" } else { "DIRECT" };
+    let (child_entry, member) = if inner_via {
+        (",underlying-proxy=Relay", "Leaf (via Relay)")
+    } else {
+        ("", "Leaf")
+    };
+    // The outer underlying-proxy only applies to Outer's direct proxy members,
+    // so the parent always measures the child's own route.
     let engine = engine_from_profile(&format!(
         "[General]\nproxy-test-url=http://{}/probe\ntest-timeout=2\n\
          [Proxy]\nLeaf=socks5,127.0.0.1,{}\nRelay=socks5,127.0.0.1,{}\n\
-         [Proxy Group]\nInner=url-test,Leaf,underlying-proxy={child_entry}\n\
+         [Proxy Group]\nInner=url-test,Leaf{child_entry}\n\
          Outer=url-test,Inner,underlying-proxy=Relay\n",
         origin.address,
         leaf.address.port(),
@@ -1462,14 +1487,14 @@ async fn check_child_probe_interval(shared_route: bool) {
     ));
     let results = engine.test_group("Outer", None, None).await.unwrap();
     assert!(results.iter().all(|result| result.ok), "{results:?}");
-    assert_eq!(relay.connects.load(Ordering::SeqCst), 1);
+    assert_eq!(
+        relay.connects.load(Ordering::SeqCst),
+        usize::from(inner_via)
+    );
     let state = engine.state.read().await;
     assert!(state.last_eval.contains_key("Outer"));
-    assert_eq!(state.last_eval.contains_key("Inner"), shared_route);
-    assert_eq!(
-        state.health.contains_key(&health_key("Inner", "Leaf")),
-        shared_route
-    );
+    assert!(state.last_eval.contains_key("Inner"));
+    assert!(state.health.contains_key(&health_key("Inner", member)));
     assert!(
         state.health[&health_key("Outer", "Inner")]
             .last_probe
@@ -1486,12 +1511,11 @@ async fn check_child_probe_interval(shared_route: bool) {
             .await
             .contains_key("Inner")
     );
-    assert_eq!(
+    assert!(
         engine
             .group_probe_snapshots(inner)
             .await
-            .contains_key("Leaf"),
-        shared_route
+            .contains_key(member)
     );
     origin.stop().await;
     leaf.stop().await;
@@ -1499,12 +1523,12 @@ async fn check_child_probe_interval(shared_route: bool) {
 }
 
 #[tokio::test]
-async fn parent_probe_does_not_complete_the_unmeasured_child_route_interval() {
+async fn parent_probe_completes_the_child_interval_despite_outer_underlying() {
     check_child_probe_interval(false).await;
 }
 
 #[tokio::test]
-async fn parent_probe_completes_the_fully_measured_compatible_child_interval() {
+async fn parent_probe_completes_the_child_interval_on_its_own_underlying() {
     check_child_probe_interval(true).await;
 }
 
@@ -1514,15 +1538,17 @@ async fn parent_probe_does_not_complete_a_partially_measured_child_interval() {
         "[Proxy]\nLeafA=socks5,a.example.test,1080,underlying-proxy=Relay\n\
          LeafB=socks5,b.example.test,1080\nRelay=socks5,relay.example.test,1080\n\
          [Proxy Group]\nInner=url-test,LeafA,LeafB\n\
-         Outer=url-test,Inner,underlying-proxy=Relay\n",
+         Outer=url-test,Inner\n",
     );
     let outer = engine.table().find_group("Outer").unwrap();
     let inner = engine.table().find_group("Inner").unwrap();
-    let targets = engine
+    let mut targets = engine
         .expand_group_probe_targets(outer, outer.members.clone())
         .await
         .unwrap();
     assert_eq!(targets.len(), 2);
+    // Only LeafA finished before the batch was finalized.
+    targets.retain(|target| target.member == "LeafA");
     for target in &targets {
         engine
             .record_target_probe_result(
@@ -1543,7 +1569,7 @@ async fn parent_probe_does_not_complete_a_partially_measured_child_interval() {
     );
     engine.finalize_probe_batch(outer, &coverage).await;
     let state = engine.state.read().await;
-    assert!(state.last_eval.contains_key("Outer"));
+    assert!(!state.last_eval.contains_key("Outer"));
     assert!(
         !state.last_eval.contains_key("Inner"),
         "a partial child scope must still require its own evaluation"
@@ -1560,7 +1586,8 @@ async fn parent_probe_does_not_complete_a_partially_measured_child_interval() {
 async fn invalid_ancestry_does_not_poison_a_shared_valid_probe_transport() {
     let engine = engine_from_profile(
         "[Proxy]\nLeaf=socks5,leaf.example.test,1080\nEntry=socks5,entry.example.test,1080\n\
-         [Proxy Group]\nInner=url-test,Leaf,Entry\nOuter=url-test,Inner,Leaf,underlying-proxy=Inner\n",
+         [Proxy Group]\nInner=url-test,Mid,Entry\nMid=select,Leaf,underlying-proxy=Inner\n\
+         Outer=url-test,Inner,Leaf,underlying-proxy=Inner\n",
     );
     engine.select_member("Inner", "Entry").await.unwrap();
     let group = engine.table().find_group("Outer").unwrap();
@@ -1570,7 +1597,7 @@ async fn invalid_ancestry_does_not_poison_a_shared_valid_probe_transport() {
         .unwrap();
     let leaves = targets
         .iter()
-        .filter(|target| target.member == "Leaf")
+        .filter(|target| target.member == "Leaf (via Inner)")
         .collect::<Vec<_>>();
     assert_eq!(
         leaves.len(),
@@ -1606,8 +1633,12 @@ async fn invalid_ancestry_does_not_poison_a_shared_valid_probe_transport() {
     assert_eq!(health.rtt_ms, Some(17));
     assert!(health.last_probe.as_ref().unwrap().ok);
     drop(state);
-    engine.select_member("Inner", "Leaf").await.unwrap();
-    let state = engine.state.read().await;
+    let error = engine.select_member("Inner", "Mid").await.unwrap_err();
+    assert!(format!("{error:#}").contains("invalid effective underlying chain"));
+    // A selection restored from older state still cannot reuse the sample.
+    let mut state = engine.state.write().await;
+    state.selected.insert("Inner".into(), "Mid".into());
+    let state = state.downgrade();
     assert!(
         contextual_member_probe_health(
             engine.table(),
@@ -1667,7 +1698,7 @@ async fn separate_route_samples_project_to_the_correct_direct_member_slots() {
     for (group, member, expected) in [
         ("Outer", "Leaf", 20),
         ("Outer", "Inner", 90),
-        ("Inner", "Leaf", 90),
+        ("Inner", "Leaf (via Relay)", 90),
     ] {
         let health = &state.health[&health_key(group, member)];
         assert_eq!(
@@ -1734,7 +1765,10 @@ async fn queued_probe_task_retains_paths_for_same_leaf_distinct_routes() {
     assert_eq!(done.results.len(), 2);
     assert_eq!(done.results[0].paths, vec![vec!["Outer", "Leaf"]]);
     assert_eq!(done.results[0].underlying, None);
-    assert_eq!(done.results[1].paths, vec![vec!["Outer", "Inner", "Leaf"]]);
+    assert_eq!(
+        done.results[1].paths,
+        vec![vec!["Outer", "Inner", "Leaf (via Relay)"]]
+    );
     assert_eq!(done.results[1].underlying.as_deref(), Some("Relay"));
     let json = serde_json::to_value(&done).unwrap();
     assert_eq!(json["results"][1]["paths"][0][1], "Inner");

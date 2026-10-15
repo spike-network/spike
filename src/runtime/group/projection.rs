@@ -30,24 +30,20 @@ impl ProjectionPlan {
             .collect::<HashMap<_, _>>();
         let mut edges = vec![Vec::new(); names.len()];
         let mut incoming = vec![0usize; names.len()];
-        let mut underlying_roots = HashSet::new();
         for (id, name) in names.iter().enumerate() {
-            let underlying = if let Some(group) = table.find_group(name) {
+            if let Some(group) = table.find_group(name) {
                 for member in group.members.iter().chain(group.default_member.iter()) {
                     if let Some(&child) = ids.get(&policy_identity_key(member)) {
                         edges[id].push(child);
                         incoming[child] += 1;
                     }
                 }
-                group.underlying.as_deref()
-            } else {
-                table
-                    .find_leaf(name)
-                    .and_then(|leaf| leaf.underlying.as_deref())
-            };
-            if let Some(child) = underlying.and_then(|name| ids.get(&policy_identity_key(name))) {
+            } else if let Some(child) = table
+                .find_leaf(name)
+                .and_then(|leaf| leaf.underlying.as_deref())
+                .and_then(|name| ids.get(&policy_identity_key(name)))
+            {
                 edges[id].push(*child);
-                underlying_roots.insert(*child);
             }
         }
         let shared = incoming
@@ -63,7 +59,7 @@ impl ProjectionPlan {
                 dependencies: HashMap::new(),
             };
         }
-        let mut roots = shared.union(&underlying_roots).copied().collect::<Vec<_>>();
+        let mut roots = shared.iter().copied().collect::<Vec<_>>();
         roots.sort_unstable();
         let mut dependencies = HashMap::new();
         let mut remaining_entries = budget;
@@ -106,7 +102,6 @@ impl ProjectionPlan {
 #[derive(Hash, PartialEq, Eq)]
 pub(super) struct ProjectionKey {
     group: usize,
-    underlying: Option<usize>,
     depth: usize,
     ancestors: Vec<usize>,
 }
@@ -131,39 +126,23 @@ impl<'a> ProbeProjection<'a> {
         }
     }
 
-    pub(super) fn key(
-        &self,
-        group: &str,
-        underlying: Option<&str>,
-        visiting: &[String],
-    ) -> Option<ProjectionKey> {
+    pub(super) fn key(&self, group: &str, visiting: &[String]) -> Option<ProjectionKey> {
         let id = *self.plan.ids.get(&policy_identity_key(group))?;
         if !self.plan.shared.contains(&id) {
             return None;
         }
         let dependencies = self.plan.dependencies.get(&id)?;
-        let underlying = match underlying {
-            Some(name) => Some(*self.plan.ids.get(&policy_identity_key(name))?),
-            None => None,
-        };
-        let transport_dependencies = match underlying {
-            Some(id) => Some(self.plan.dependencies.get(&id)?),
-            None => None,
-        };
-        // Only ancestors reachable through membership or any possible underlying
+        // Only ancestors reachable through membership or a member's underlying
         // can affect cycle validation below this group. Keep those, in order.
         let ancestors = visiting
             .iter()
             .filter_map(|name| {
                 let id = *self.plan.ids.get(&policy_identity_key(name))?;
-                (dependencies.contains(&id)
-                    || transport_dependencies.is_some_and(|deps| deps.contains(&id)))
-                .then_some(id)
+                dependencies.contains(&id).then_some(id)
             })
             .collect();
         Some(ProjectionKey {
             group: id,
-            underlying,
             depth: visiting.len(),
             ancestors,
         })
@@ -195,7 +174,6 @@ mod tests {
         let mut cache = ProbeProjection::new(&plan, &state);
         let key = |group| ProjectionKey {
             group,
-            underlying: None,
             depth: 1,
             ancestors: Vec::new(),
         };

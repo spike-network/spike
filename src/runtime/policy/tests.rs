@@ -1075,7 +1075,7 @@ fn conditional_underlying_cycle_does_not_reject_safe_nested_group_route() {
 #[test]
 fn group_underlying_cycle_is_rejected_for_the_group_member_only() {
     let profile = parse_str(
-            "[Proxy]\nEntry = socks5, entry.example.test, 1080\n[Proxy Group]\nRelay = select, Entry, underlying-proxy=Relay\n",
+            "[Proxy]\nEntry = socks5, entry.example.test, 1080\n[Proxy Group]\nRelay = select, Entry, DIRECT, underlying-proxy=Hop\nHop = select, Relay\n",
             &ParseOptions {
                 expand_includes: false,
                 ..Default::default()
@@ -1085,12 +1085,15 @@ fn group_underlying_cycle_is_rejected_for_the_group_member_only() {
 
     let table = PolicyTable::from_profile(&profile).unwrap();
     let error = table
-        .validate_group_member_underlying("Relay", "Entry")
+        .validate_group_member_underlying("Relay", "Entry (via Hop)")
         .unwrap_err();
     assert!(
-        format!("{error:#}").contains("Relay -> Entry -> Relay"),
+        format!("{error:#}").contains("Relay -> Entry (via Hop) -> Hop -> Relay"),
         "unexpected error: {error:#}"
     );
+    table
+        .validate_group_member_underlying("Relay", "DIRECT")
+        .unwrap();
 }
 
 #[test]
@@ -1751,6 +1754,134 @@ fn smart_include_other_group_leaves_pending_provider_empty() {
 
     let table = PolicyTable::from_profile(&profile).unwrap();
     assert!(table.find_group("🇯🇵 FCLD").unwrap().members.is_empty());
+}
+
+#[tokio::test]
+async fn group_underlying_derives_every_direct_proxy_member() {
+    let profile = parse_str(
+        r#"
+[Proxy]
+Relay = socks5, relay.example.test, 1080
+Hop = socks5, hop.example.test, 1080
+Own = socks5, own.example.test, 1080, underlying-proxy=Hop
+[Proxy Group]
+Provider = select, policy-path=policy-path/nodes.list, external-policy-modifier="underlying-proxy=Hop"
+Nested = select, Own
+All = select, include-all-proxies=true, policy-regex-filter=^Own$, underlying-proxy=Relay
+Chained = select, Own, Nested, DIRECT, REJECT, include-other-group=Provider, underlying-proxy=Relay
+"#,
+        &ParseOptions {
+            expand_includes: false,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let mut table = PolicyTable::from_profile(&profile).unwrap();
+    assert_eq!(
+        table.find_group("All").unwrap().members,
+        ["Own (via Relay)"]
+    );
+    let fixture_dir =
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("testdata/fixtures/synthetic");
+    let report = table
+        .load_policy_paths(
+            &profile,
+            crate::runtime::provider::policy_path::PolicyPathLoadOptions {
+                base_dir: fixture_dir,
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    assert!(report.ok());
+    for round in 0..2 {
+        if round == 1 {
+            // Deriving again starts from the declared names.
+            let leaves = table.leaves.len();
+            table.derive_group_underlying_members().unwrap();
+            assert_eq!(table.leaves.len(), leaves);
+        }
+        assert_eq!(
+            table.find_group("Chained").unwrap().members,
+            [
+                "Own (via Relay)",
+                "Nested",
+                "DIRECT",
+                "REJECT",
+                "NodeA (via Relay)",
+                "NodeB (via Relay)",
+            ]
+        );
+    }
+    // The declared policies and nested groups keep their own settings.
+    assert_eq!(table.find_group("Nested").unwrap().members, ["Own"]);
+    assert_eq!(
+        table.find_group("Provider").unwrap().members,
+        ["NodeA", "NodeB"]
+    );
+    assert_eq!(
+        table.find_leaf("NodeA").unwrap().underlying.as_deref(),
+        Some("Hop")
+    );
+    assert_eq!(
+        table.find_leaf("Own").unwrap().underlying.as_deref(),
+        Some("Hop")
+    );
+    // The group value overrides the member's own, including provider modifiers.
+    for name in ["Own (via Relay)", "NodeA (via Relay)"] {
+        assert_eq!(
+            table.find_leaf(name).unwrap().underlying.as_deref(),
+            Some("Relay")
+        );
+    }
+    let origin = table.derived_leaf("nodea (VIA relay)").unwrap();
+    assert_eq!(
+        (origin.base.as_str(), origin.via.as_str()),
+        ("NodeA", "Relay")
+    );
+    assert!(table.derived_leaf("NodeA").is_none());
+}
+
+#[test]
+fn group_underlying_rejects_subnet_groups_and_name_collisions() {
+    let load = |source: &str| {
+        let profile = parse_str(
+            source,
+            &ParseOptions {
+                expand_includes: false,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        PolicyTable::from_profile(&profile).map(|_| ())
+    };
+    let error = load(
+        "[Proxy]\nLeaf = http, leaf.example.test, 8080\nRelay = http, relay.example.test, 8080\n\
+         [Proxy Group]\nNet = subnet, default=Leaf, underlying-proxy=Relay\n",
+    )
+    .unwrap_err();
+    assert!(
+        format!("{error:#}")
+            .contains("subnet policy group `Net` does not support underlying-proxy"),
+        "{error:#}"
+    );
+    let error = load(
+        "[Proxy]\nLeaf = http, leaf.example.test, 8080\nRelay = http, relay.example.test, 8080\n\
+         Leaf (via Relay) = http, taken.example.test, 8080\n\
+         [Proxy Group]\nG = select, Leaf, underlying-proxy=Relay\n",
+    )
+    .unwrap_err();
+    assert!(
+        format!("{error:#}")
+            .contains("derived policy `Leaf (via Relay)` conflicts with an existing policy"),
+        "{error:#}"
+    );
+    let error = load(
+        "[Proxy]\nLeaf = http, leaf.example.test, 8080\n\
+         [Proxy Group]\nG = select, Leaf, underlying-proxy=Missing\n",
+    )
+    .unwrap_err();
+    assert!(format!("{error:#}").contains("Missing"), "{error:#}");
 }
 
 #[tokio::test]

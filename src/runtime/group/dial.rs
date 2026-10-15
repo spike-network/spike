@@ -41,7 +41,6 @@ pub(super) fn spawn_smart_dial(
     target_host: &str,
     target_port: u16,
     chain: Vec<String>,
-    underlying: Option<String>,
     attempt_timeout: Duration,
     dial_context: DialContext,
 ) {
@@ -56,7 +55,6 @@ pub(super) fn spawn_smart_dial(
                     attempt_timeout,
                     engine.dial_group_member(
                         &member,
-                        underlying.as_deref(),
                         &target_host,
                         target_port,
                         chain,
@@ -81,7 +79,6 @@ pub(super) fn spawn_smart_http_dial(
     target_host: &str,
     target_port: u16,
     chain: Vec<String>,
-    underlying: Option<String>,
     attempt_timeout: Duration,
     dial_context: DialContext,
 ) {
@@ -97,7 +94,6 @@ pub(super) fn spawn_smart_http_dial(
                         attempt_timeout,
                         engine.dial_http_group_member(
                             &member,
-                            underlying.as_deref(),
                             &target_host,
                             target_port,
                             chain,

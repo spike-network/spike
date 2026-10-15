@@ -11,9 +11,10 @@ const ROUTED_PROFILE: &str = "[General]\nproxy-test-udp=probe.example.test@203.0
     RelayA=socks5,relay-a.example.test,1080,udp-relay=true\n\
     RelayB=socks5,relay-b.example.test,1080,udp-relay=true\n\
     [Proxy Group]\nInner=select,Leaf\n\
+    InnerA=select,Leaf,underlying-proxy=RelayA\nInnerB=select,Leaf,underlying-proxy=RelayB\n\
     Plain=url-test,Inner,evaluate-before-use=true,interval=600\n\
-    ViaA=url-test,Inner,underlying-proxy=RelayA,evaluate-before-use=true,interval=600\n\
-    ViaB=url-test,Inner,underlying-proxy=RelayB,evaluate-before-use=true,interval=600\n\
+    ViaA=url-test,InnerA,evaluate-before-use=true,interval=600\n\
+    ViaB=url-test,InnerB,evaluate-before-use=true,interval=600\n\
     Grand=url-test,ViaA,ViaB,evaluate-before-use=true,interval=600\n";
 
 #[tokio::test]
@@ -234,7 +235,7 @@ async fn automatic_underlying_health_change_preserves_unrelated_history() {
             );
             assert!(engine.group_probe_due(affected).await, "{kind}");
             assert!(!engine.group_probe_due(unrelated).await, "{kind}");
-            assert!(engine.group_probe_snapshots(unrelated).await["Inner"].ok);
+            assert!(engine.group_probe_snapshots(unrelated).await[&unrelated.members[0]].ok);
             assert!(
                 !engine
                     .record_target_probe_result(
@@ -317,9 +318,10 @@ async fn underlying_manual_switch_invalidates_only_dependent_probe_history() {
         assert!(engine.group_probe_due(affected).await);
         for name in ["Plain", "ViaB"] {
             let group = engine.table().find_group(name).unwrap();
-            assert_eq!(engine.group_probe_snapshots(group).await["Inner"], sample);
+            let member = &group.members[0];
+            assert_eq!(engine.group_probe_snapshots(group).await[member], sample);
             assert_eq!(
-                engine.group_udp_probe_snapshots(group).await["Inner"],
+                engine.group_udp_probe_snapshots(group).await[member],
                 udp_sample
             );
             assert!(!engine.group_probe_due(group).await);
@@ -383,21 +385,22 @@ async fn seeded_routes() -> Arc<PolicyEngine> {
 
 async fn assert_route_history(engine: &PolicyEngine, name: &str, latency: u64, displayed: bool) {
     let group = engine.table().find_group(name).unwrap();
+    let member = group.members[0].as_str();
     let state = engine.state.read().await;
     let mut projection = ProbeProjection::new(&engine.probe_projection, &state);
     let health =
-        contextual_member_probe_health(engine.table(), group, "Inner", &mut projection).unwrap();
+        contextual_member_probe_health(engine.table(), group, member, &mut projection).unwrap();
     assert_eq!(health.last_probe.unwrap().latency_ms, Some(latency));
     assert_eq!(health.last_udp_probe.unwrap().latency_ms, Some(latency + 1));
     drop(state);
     let tcp = engine.group_probe_snapshots(group).await;
     let udp = engine.group_udp_probe_snapshots(group).await;
     assert_eq!(
-        tcp.get("Inner").and_then(|result| result.latency_ms),
+        tcp.get(member).and_then(|result| result.latency_ms),
         displayed.then_some(latency)
     );
     assert_eq!(
-        udp.get("Inner").and_then(|result| result.latency_ms),
+        udp.get(member).and_then(|result| result.latency_ms),
         displayed.then_some(latency + 1)
     );
     assert!(
@@ -514,7 +517,7 @@ async fn missing_or_unproven_routes_do_not_restore_parent_freshness() {
                 .await
         );
         let state = next.state.read().await;
-        assert!(!state.health.contains_key(&health_key("ViaA", "Inner")));
+        assert!(!state.health.contains_key(&health_key("ViaA", "InnerA")));
         assert!(!state.health.contains_key(&health_key("Grand", "ViaA")));
         assert_eq!(state.health[&health_key("Grand", "ViaB")].rtt_ms, Some(30));
         assert!(!state.url_test_winner.contains_key("ViaA"));
@@ -525,12 +528,16 @@ async fn missing_or_unproven_routes_do_not_restore_parent_freshness() {
 #[tokio::test]
 async fn missing_in_memory_route_invalidates_dependent_evaluations_only() {
     let previous = seeded_routes().await;
-    previous
-        .state
-        .write()
-        .await
-        .probe_health
-        .retain(|route, _| route.underlying_entry.as_deref() != Some("relaya"));
+    {
+        let mut state = previous.state.write().await;
+        state
+            .probe_health
+            .retain(|route, _| route.underlying_entry.as_deref() != Some("relaya"));
+        // The nested group owns the derived route directly; drop its copy too.
+        state
+            .health
+            .remove(&health_key("InnerA", "Leaf (via RelayA)"));
+    }
     let next = engine_from_profile(ROUTED_PROFILE);
     next.inherit_compatible_group_state(&previous).await;
     assert_route_history(&next, "Plain", 10, true).await;
@@ -542,7 +549,7 @@ async fn missing_in_memory_route_invalidates_dependent_evaluations_only() {
         );
     }
     let state = next.state.read().await;
-    assert!(!state.health.contains_key(&health_key("ViaA", "Inner")));
+    assert!(!state.health.contains_key(&health_key("ViaA", "InnerA")));
     assert!(!state.health.contains_key(&health_key("Grand", "ViaA")));
     assert_eq!(state.health[&health_key("Grand", "ViaB")].rtt_ms, Some(30));
 }

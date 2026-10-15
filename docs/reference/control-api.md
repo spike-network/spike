@@ -1288,11 +1288,12 @@ Each result can include these additive fields:
 | Field | Meaning |
 | --- | --- |
 | `paths` | Membership paths from the tested group to the concrete leaf; the last name equals `member`. Multiple valid paths sharing a transport can share one result. |
-| `underlying` | Effective underlying policy entry, when present; includes inherited group overrides. |
+| `underlying` | Effective underlying policy entry of the measured leaf, when present. |
 
-For example, `paths: [["Outer", "Inner", "Leaf"]]` with `underlying: "Relay"`
-describes the leaf measured in Outer's context. It is not necessarily a sample
-for Inner's own `Leaf` row, or for a separate direct `Outer -> Leaf` member.
+A group's `underlying-proxy` replaces each of its direct proxy members with a
+derived member named `Name (via Relay)`. For example, `paths: [["Outer",
+"Inner", "Leaf (via Relay)"]]` with `underlying: "Relay"` measures Inner's
+derived member. It is not a sample for a separate `Outer -> Leaf` member.
 Clients must not merge such results solely by leaf name. A direct member row may
 consume a result whose paths include exactly `[tested_group, member]`. Read
 `GET /spike/groups` and its group-scoped `member_info` for nested member summaries;
@@ -1308,15 +1309,16 @@ group facts as task progress arrives and retain the last successful snapshot whe
 a query fails. Task samples are a legacy fallback only when the server supplies
 no matching member metadata, and must still respect the path constraints above.
 
-The outermost group underlying override takes precedence over nested group and
-leaf settings; DIRECT and REJECT ignore proxy underlying overrides. HTTP, HTTPS
+A group's `underlying-proxy` does not reach members of nested groups; each
+nested group uses its own configuration. DIRECT and REJECT are never derived.
+`POST /spike/select` also accepts the declared member name and stores the
+derived member it stands for. HTTP, HTTPS
 and UDP probes use the same resolved target. UDP outcomes remain observational
 and do not alter TCP health or group selection. A failed or invalidated UDP probe
 can omit `udp_latency_ms` but includes `udp_error`; a successful UDP probe includes
 its latency and no error. A full parent test advances a
 nested automatic group's evaluation interval only when that child's own complete
-candidate scope was measured. Probing a different parent override does not mark
-the child's unmeasured route fresh.
+candidate scope was measured.
 
 Probe admission is shared engine-wide. A target's TCP/UDP branches and Smart
 connector attempts share a slot; a target waiting for synchronous underlying

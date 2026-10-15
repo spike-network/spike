@@ -21,16 +21,16 @@ pub(super) fn build_probe_owner_index(
             .members
             .iter()
             .chain(group.default_member.iter())
-            .map(|name| (name.as_str(), group.underlying.as_deref(), 0u8))
+            .map(|name| (name.as_str(), 0u8))
             .collect::<VecDeque<_>>();
         // This is a conservative owner index, not a validated membership path.
-        // Breadth-first traversal visits each context at its shortest depth;
+        // Breadth-first traversal visits each group at its shortest depth;
         // target expansion and direct-owner projection still validate ancestry.
-        while let Some((name, underlying, depth)) = pending.pop_front() {
+        while let Some((name, depth)) = pending.pop_front() {
             if depth >= MAX_POLICY_CHAIN_HOPS {
                 continue;
             }
-            if let Some(route) = probe_route_identity(table, name, underlying) {
+            if let Some(route) = probe_route_identity(table, name) {
                 if seen.insert(route.clone()) {
                     owners
                         .entry((route.leaf.clone(), route))
@@ -42,12 +42,7 @@ pub(super) fn build_probe_owner_index(
             let Some(nested) = table.find_group(name) else {
                 continue;
             };
-            let underlying = underlying.or(nested.underlying.as_deref());
-            let context = (
-                policy_identity_key(&nested.name),
-                underlying.map(policy_identity_key),
-            );
-            if !expanded.insert(context) {
+            if !expanded.insert(policy_identity_key(&nested.name)) {
                 continue;
             }
             pending.extend(
@@ -55,7 +50,7 @@ pub(super) fn build_probe_owner_index(
                     .members
                     .iter()
                     .chain(nested.default_member.iter())
-                    .map(|member| (member.as_str(), underlying, depth + 1)),
+                    .map(|member| (member.as_str(), depth + 1)),
             );
         }
     }
@@ -82,16 +77,13 @@ pub(super) struct EffectiveGroupProbeHealth {
 pub(super) fn probe_route_identity(
     table: &PolicyTable,
     member: &str,
-    underlying: Option<&str>,
 ) -> Option<ProbeRouteIdentity> {
     let member = canonical_policy_name(table, member)?;
     let leaf = table.find_leaf(member)?;
     let underlying_entry = if matches!(leaf.outbound, Outbound::Direct | Outbound::Reject(_)) {
         None
     } else {
-        underlying
-            .or(leaf.underlying.as_deref())
-            .map(policy_identity_key)
+        leaf.underlying.as_deref().map(policy_identity_key)
     };
     Some(ProbeRouteIdentity {
         leaf: policy_identity_key(member),
@@ -106,23 +98,16 @@ pub(super) fn contextual_member_probe_health(
     cache: &mut ProbeProjection<'_>,
 ) -> Option<EffectiveGroupProbeHealth> {
     let mut visiting = vec![group.name.clone()];
-    contextual_member_health(
-        table,
-        cache.state,
-        group,
-        member,
-        group.underlying.as_deref(),
-        &mut visiting,
-        cache,
+    contextual_member_health(table, cache.state, group, member, &mut visiting, cache).map(
+        |health| EffectiveGroupProbeHealth {
+            alive: health.alive,
+            rtt_ms: health.rtt_ms,
+            checked_at: health.checked_at,
+            last_probe: health.last_probe.clone(),
+            last_udp_probe: health.last_udp_probe.clone(),
+            displayed_test: health.displayed_test,
+        },
     )
-    .map(|health| EffectiveGroupProbeHealth {
-        alive: health.alive,
-        rtt_ms: health.rtt_ms,
-        checked_at: health.checked_at,
-        last_probe: health.last_probe.clone(),
-        last_udp_probe: health.last_udp_probe.clone(),
-        displayed_test: health.displayed_test,
-    })
 }
 
 fn contextual_member_health(
@@ -130,20 +115,16 @@ fn contextual_member_health(
     state: &GroupRuntimeState,
     owner: &GroupDef,
     member: &str,
-    underlying: Option<&str>,
     visiting: &mut Vec<String>,
     cache: &mut ProbeProjection<'_>,
 ) -> Option<MemberHealth> {
-    if let Some(route) = probe_route_identity(table, member, underlying) {
+    if let Some(route) = probe_route_identity(table, member) {
         let mut path = visiting.clone();
         path.push(member.to_string());
-        table
-            .validate_probe_leaf_underlying(member, route.underlying_entry.as_deref(), &path)
-            .ok()?;
-        let own_route = probe_route_identity(table, member, owner.underlying.as_deref())?;
-        return (route == own_route)
-            .then(|| state.health.get(&health_key(&owner.name, member)))
-            .flatten()
+        table.validate_probe_leaf_underlying(member, &path).ok()?;
+        return state
+            .health
+            .get(&health_key(&owner.name, member))
             .or_else(|| state.probe_health.get(&route))
             .cloned();
     }
@@ -155,8 +136,7 @@ fn contextual_member_health(
     {
         return None;
     }
-    let effective = underlying.or(nested.underlying.as_deref());
-    let key = cache.key(&nested.name, effective, visiting);
+    let key = cache.key(&nested.name, visiting);
     if let Some(health) = key.as_ref().and_then(|key| cache.get(key)) {
         return health;
     }
@@ -166,8 +146,7 @@ fn contextual_member_health(
     }
     visiting.push(nested.name.clone());
     let mut projection = GroupRuntimeState::default();
-    // Keep the nested group's actual choice. Probing an outer override must not
-    // invent a different selector for that context or alter the child's state.
+    // Keep the nested group's actual choice without altering the child's state.
     let chosen = current_probe_choice(nested, state);
     if let Some(chosen) = &chosen {
         projection
@@ -182,7 +161,7 @@ fn contextual_member_health(
             continue;
         }
         if let Some(health) =
-            contextual_member_health(table, state, nested, candidate, effective, visiting, cache)
+            contextual_member_health(table, state, nested, candidate, visiting, cache)
         {
             projection
                 .health
@@ -1006,7 +985,6 @@ pub(super) async fn probe_policy(
         target_addresses: resolved_addresses,
         probe_resolver: resolver,
         proxy_target: None,
-        group_underlying: None,
     };
     // Connector setup (TCP/TLS/proxy handshake) — outside measured RTT.
     let started = Instant::now();
@@ -1221,7 +1199,7 @@ pub(super) async fn probe_udp_policy_at_port(
             .find_leaf(&member)
             .context("UDP probe policy is not a leaf")?
             .clone();
-        let route = probe_route_identity(engine.table(), &member, None)
+        let route = probe_route_identity(engine.table(), &member)
             .context("UDP probe policy is not a leaf")?;
         let state = engine.state.read().await;
         ProbeTarget {

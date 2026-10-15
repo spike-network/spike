@@ -107,7 +107,6 @@ struct DialContext {
     target_addresses: ResolvedAddresses,
     probe_resolver: Option<Arc<DnsResolver>>,
     proxy_target: Option<IpAddr>,
-    group_underlying: Option<String>,
 }
 
 impl DialContext {
@@ -116,7 +115,6 @@ impl DialContext {
             target_addresses: ResolvedAddresses::Unresolved,
             probe_resolver,
             proxy_target: None,
-            group_underlying: None,
         }
     }
 }
@@ -237,14 +235,6 @@ fn policy_generation_index(table: &PolicyTable) -> PolicyGenerationIndex {
                     .or_default()
                     .push(policy_identity_key(&group.name));
             }
-        }
-        if let Some(underlying) = group.underlying.as_deref()
-            && let Some(underlying) = canonical_policy_name(table, underlying)
-        {
-            underlying_dependents
-                .entry(policy_identity_key(underlying))
-                .or_default()
-                .push(policy_identity_key(&group.name));
         }
     }
     for (leaf_name, leaf) in &table.leaves {

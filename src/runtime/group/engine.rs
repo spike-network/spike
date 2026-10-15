@@ -982,7 +982,6 @@ impl PolicyEngine {
                             target_addresses: detail.resolved_addresses,
                             probe_resolver: None,
                             proxy_target: None,
-                            group_underlying: None,
                         },
                     )
                     .await
@@ -1018,6 +1017,11 @@ impl PolicyEngine {
             let Outbound::Tailscale(config) = &leaf.outbound else {
                 continue;
             };
+            // Derived group members share the declared policy's tailnet; they
+            // start on demand instead of adding another warm session.
+            if self.table.derived_leaf(policy).is_some() {
+                continue;
+            }
             let Some(route_sink) = self.tailscale_route_sink(policy, config) else {
                 continue;
             };
@@ -1448,12 +1452,15 @@ impl PolicyEngine {
                 group.kind.as_str()
             );
         }
+        // A selection saved before the group declared underlying-proxy names
+        // the declared member; it now stands for the derived member.
         let member = group
             .members
             .iter()
             .chain(group.default_member.iter())
             .find(|configured| configured.eq_ignore_ascii_case(member))
             .cloned()
+            .or_else(|| self.table.derived_group_member(group, member))
             .with_context(|| format!("`{member}` is not a member of group `{}`", group.name))?;
         self.table
             .validate_group_member_underlying(&group.name, &member)?;
@@ -1704,7 +1711,6 @@ impl PolicyEngine {
             },
             &mut Vec::new(),
             &mut resolution,
-            None,
         ) {
             resolution.error = Some(error.to_string());
         }
@@ -1718,7 +1724,6 @@ impl PolicyEngine {
         context: &PolicyExplainContext<'_>,
         visited: &mut Vec<String>,
         resolution: &mut ControlRouteResolution,
-        underlying_override: Option<&str>,
     ) -> Result<()> {
         if visited.len() >= usize::from(MAX_POLICY_CHAIN_HOPS) {
             bail!("policy group nesting too deep at `{policy}`");
@@ -1781,15 +1786,7 @@ impl PolicyEngine {
                 stage: stage.into(),
                 basis: basis.into(),
             });
-            let group_underlying = underlying_override.or(group.underlying.as_deref());
-            self.explain_policy_inner(
-                &selected,
-                stage,
-                context,
-                visited,
-                resolution,
-                group_underlying,
-            )?;
+            self.explain_policy_inner(&selected, stage, context, visited, resolution)?;
             visited.pop();
             return Ok(());
         }
@@ -1824,17 +1821,11 @@ impl PolicyEngine {
         }
 
         if !matches!(leaf.outbound, Outbound::Direct | Outbound::Reject(_))
-            && let Some(underlying) = underlying_override.or(leaf.underlying.as_deref())
+            && let Some(underlying) = leaf.underlying.as_deref()
         {
             let underlying_start = resolution.policy_chain.len();
-            let underlying_result = self.explain_policy_inner(
-                underlying,
-                "underlying",
-                context,
-                visited,
-                resolution,
-                None,
-            );
+            let underlying_result =
+                self.explain_policy_inner(underlying, "underlying", context, visited, resolution);
             if stage == "policy" {
                 resolution
                     .underlying_chain
@@ -2988,7 +2979,6 @@ impl PolicyEngine {
                     target_addresses: resolved_addresses,
                     probe_resolver,
                     proxy_target: None,
-                    group_underlying: None,
                 },
             ),
         )
@@ -3021,7 +3011,6 @@ impl PolicyEngine {
                     target_addresses: resolved_addresses,
                     probe_resolver,
                     proxy_target,
-                    group_underlying: None,
                 },
             ),
         )
@@ -3075,7 +3064,6 @@ impl PolicyEngine {
                     target_addresses: resolved_addresses,
                     probe_resolver,
                     proxy_target,
-                    group_underlying: None,
                 },
             ),
         )
@@ -3096,21 +3084,6 @@ impl PolicyEngine {
             self.dial_http_inner_impl(policy, target_host, target_port, chain, dial_context)
                 .await
         })
-    }
-
-    pub(in crate::runtime::group) fn concrete_member_with_underlying(
-        &self,
-        member: &str,
-        underlying: Option<&str>,
-    ) -> Option<(String, LeafPolicy)> {
-        let underlying = underlying?;
-        let canonical = canonical_policy_name(&self.table, member)?.to_string();
-        let mut leaf = self.table.find_leaf(member)?.clone();
-        if matches!(leaf.outbound, Outbound::Direct | Outbound::Reject(_)) {
-            return None;
-        }
-        leaf.underlying = Some(underlying.to_string());
-        Some((canonical, leaf))
     }
 
     pub(in crate::runtime::group) fn warn_empty_group_substitute(&self, group: &GroupDef) {
@@ -3156,31 +3129,11 @@ impl PolicyEngine {
     pub(in crate::runtime::group) async fn dial_http_group_member(
         self: &Arc<Self>,
         member: &str,
-        underlying: Option<&str>,
         target_host: &str,
         target_port: u16,
         chain: Vec<String>,
-        mut dial_context: DialContext,
+        dial_context: DialContext,
     ) -> Result<HttpDial> {
-        let effective_underlying = dial_context
-            .group_underlying
-            .clone()
-            .or_else(|| underlying.map(str::to_string));
-        if let Some((leaf_name, leaf)) =
-            self.concrete_member_with_underlying(member, effective_underlying.as_deref())
-        {
-            return self
-                .dial_http_leaf(
-                    &leaf_name,
-                    &leaf,
-                    target_host,
-                    target_port,
-                    chain,
-                    dial_context,
-                )
-                .await;
-        }
-        dial_context.group_underlying = effective_underlying;
         self.dial_http_inner(member, target_host, target_port, chain, dial_context)
             .await
     }
@@ -3252,14 +3205,7 @@ impl PolicyEngine {
         if let Some(member) = self.manual_override(group).await {
             debug!(group = %group.name, %member, "automatic group manual override");
             return self
-                .dial_http_group_member(
-                    &member,
-                    group.underlying.as_deref(),
-                    target_host,
-                    target_port,
-                    chain,
-                    dial_context,
-                )
+                .dial_http_group_member(&member, target_host, target_port, chain, dial_context)
                 .await
                 .with_context(|| {
                     format!("policy group `{}` manual override `{member}`", group.name)
@@ -3268,21 +3214,14 @@ impl PolicyEngine {
         match group.kind {
             GroupKind::Select | GroupKind::Other | GroupKind::Subnet => {
                 let member = self.pick_select_or_heuristic(group).await?;
-                self.dial_http_group_member(
-                    &member,
-                    group.underlying.as_deref(),
-                    target_host,
-                    target_port,
-                    chain,
-                    dial_context,
-                )
-                .await
-                .with_context(|| {
-                    format!(
-                        "selection group `{}` selected member `{member}`",
-                        group.name
-                    )
-                })
+                self.dial_http_group_member(&member, target_host, target_port, chain, dial_context)
+                    .await
+                    .with_context(|| {
+                        format!(
+                            "selection group `{}` selected member `{member}`",
+                            group.name
+                        )
+                    })
             }
             GroupKind::Smart => {
                 self.prepare_group_probes(group, dial_context.probe_resolver.clone())
@@ -4080,39 +4019,11 @@ impl PolicyEngine {
     pub(in crate::runtime::group) async fn dial_group_member(
         self: &Arc<Self>,
         member: &str,
-        underlying: Option<&str>,
         target_host: &str,
         target_port: u16,
-        mut chain: Vec<String>,
-        mut dial_context: DialContext,
+        chain: Vec<String>,
+        dial_context: DialContext,
     ) -> Result<AnyStream> {
-        let effective_underlying = dial_context
-            .group_underlying
-            .clone()
-            .or_else(|| underlying.map(str::to_string));
-        if let Some((leaf_name, leaf)) =
-            self.concrete_member_with_underlying(member, effective_underlying.as_deref())
-        {
-            if chain
-                .iter()
-                .any(|policy| policy.eq_ignore_ascii_case(&leaf_name))
-            {
-                chain.push(leaf_name);
-                bail!("policy chain cycle: {}", chain.join(" -> "));
-            }
-            chain.push(leaf_name.clone());
-            return self
-                .dial_leaf(
-                    &leaf_name,
-                    &leaf,
-                    target_host,
-                    target_port,
-                    chain,
-                    dial_context,
-                )
-                .await;
-        }
-        dial_context.group_underlying = effective_underlying;
         self.dial_inner(member, target_host, target_port, chain, dial_context)
             .await
     }
@@ -4176,14 +4087,7 @@ impl PolicyEngine {
         if let Some(member) = self.manual_override(group).await {
             debug!(group = %group.name, %member, "automatic group manual override");
             return self
-                .dial_group_member(
-                    &member,
-                    group.underlying.as_deref(),
-                    target_host,
-                    target_port,
-                    chain,
-                    dial_context,
-                )
+                .dial_group_member(&member, target_host, target_port, chain, dial_context)
                 .await
                 .with_context(|| {
                     format!("policy group `{}` manual override `{member}`", group.name)
@@ -4199,21 +4103,14 @@ impl PolicyEngine {
                     .await
                     .with_context(|| format!("selection group `{}`", group.name))?;
                 debug!(group = %group.name, %member, "selection group member");
-                self.dial_group_member(
-                    &member,
-                    group.underlying.as_deref(),
-                    target_host,
-                    target_port,
-                    chain,
-                    dial_context,
-                )
-                .await
-                .with_context(|| {
-                    format!(
-                        "selection group `{}` selected member `{member}`",
-                        group.name
-                    )
-                })
+                self.dial_group_member(&member, target_host, target_port, chain, dial_context)
+                    .await
+                    .with_context(|| {
+                        format!(
+                            "selection group `{}` selected member `{member}`",
+                            group.name
+                        )
+                    })
             }
             GroupKind::Fallback => {
                 let order = self
@@ -4224,7 +4121,6 @@ impl PolicyEngine {
                     match self
                         .dial_group_member(
                             &member,
-                            group.underlying.as_deref(),
                             target_host,
                             target_port,
                             chain.clone(),
@@ -4257,7 +4153,6 @@ impl PolicyEngine {
                     match self
                         .dial_group_member(
                             &member,
-                            group.underlying.as_deref(),
                             target_host,
                             target_port,
                             chain.clone(),
@@ -4292,7 +4187,6 @@ impl PolicyEngine {
                 match self
                     .dial_group_member(
                         &member,
-                        group.underlying.as_deref(),
                         target_host,
                         target_port,
                         chain.clone(),
@@ -4311,7 +4205,6 @@ impl PolicyEngine {
                             if let Ok(s) = self
                                 .dial_group_member(
                                     &alt,
-                                    group.underlying.as_deref(),
                                     target_host,
                                     target_port,
                                     chain.clone(),
@@ -4428,7 +4321,6 @@ impl PolicyEngine {
             target_host,
             target_port,
             chain.clone(),
-            group.underlying.clone(),
             self.dial_opts.timeout,
             dial_context.clone(),
         );
@@ -4490,7 +4382,6 @@ impl PolicyEngine {
                                     target_host,
                                     target_port,
                                     chain.clone(),
-                                    group.underlying.clone(),
                                     self.dial_opts.timeout,
                                     dial_context.clone(),
                                 );
@@ -4509,7 +4400,6 @@ impl PolicyEngine {
                             target_host,
                             target_port,
                             chain.clone(),
-                            group.underlying.clone(),
                             self.dial_opts.timeout,
                             dial_context.clone(),
                         );
@@ -4526,7 +4416,6 @@ impl PolicyEngine {
                         target_host,
                         target_port,
                         chain.clone(),
-                        group.underlying.clone(),
                         self.dial_opts.timeout,
                         dial_context.clone(),
                     );
@@ -4563,7 +4452,6 @@ impl PolicyEngine {
             target_host,
             target_port,
             chain.clone(),
-            group.underlying.clone(),
             self.dial_opts.timeout,
             dial_context.clone(),
         );
@@ -4619,7 +4507,6 @@ impl PolicyEngine {
                                     target_host,
                                     target_port,
                                     chain.clone(),
-                                    group.underlying.clone(),
                                     self.dial_opts.timeout,
                                     dial_context.clone(),
                                 );
@@ -4637,7 +4524,6 @@ impl PolicyEngine {
                             target_host,
                             target_port,
                             chain.clone(),
-                            group.underlying.clone(),
                             self.dial_opts.timeout,
                             dial_context.clone(),
                         );
@@ -4654,7 +4540,6 @@ impl PolicyEngine {
                         target_host,
                         target_port,
                         chain.clone(),
-                        group.underlying.clone(),
                         self.dial_opts.timeout,
                         dial_context.clone(),
                     );
@@ -5988,18 +5873,11 @@ impl PolicyEngine {
                         .iter()
                         .chain(group.default_member.iter())
                         .any(|configured| configured.eq_ignore_ascii_case(member))
-                        && probe::probe_route_identity(
-                            self.table(),
-                            member,
-                            group.underlying.as_deref(),
-                        )
-                        .as_ref()
-                            == Some(route)
+                        && probe::probe_route_identity(self.table(), member).as_ref() == Some(route)
                         && self
                             .table
                             .validate_probe_leaf_underlying(
                                 member,
-                                route.underlying_entry.as_deref(),
                                 &[group.name.clone(), member.to_string()],
                             )
                             .is_ok()

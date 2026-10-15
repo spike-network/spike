@@ -30,7 +30,7 @@ impl PolicyEngine {
         target_host: &str,
         resolver: Option<Arc<DnsResolver>>,
     ) -> Result<ResolvedUdpLeaf> {
-        self.resolve_udp_leaf_inner(policy, target_host, Vec::new(), resolver, None)
+        self.resolve_udp_leaf_inner(policy, target_host, Vec::new(), resolver)
             .await
     }
 
@@ -61,7 +61,6 @@ impl PolicyEngine {
         let mut visited = Vec::new();
         let mut group_choices = Vec::new();
         let mut smart_group = None;
-        let mut underlying_override = None;
 
         loop {
             if visited.len() >= usize::from(MAX_POLICY_CHAIN_HOPS) {
@@ -92,15 +91,9 @@ impl PolicyEngine {
                 let leaf_name = canonical_policy_name(&self.table, &current)
                     .unwrap_or(&current)
                     .to_string();
-                let mut leaf = leaf.clone();
-                if !matches!(leaf.outbound, Outbound::Direct | Outbound::Reject(_))
-                    && let Some(underlying) = underlying_override
-                {
-                    leaf.underlying = Some(underlying);
-                }
                 return Ok(ResolvedUdpLeaf {
                     leaf_name,
-                    leaf,
+                    leaf: leaf.clone(),
                     smart_group,
                     group_choices,
                 });
@@ -140,9 +133,6 @@ impl PolicyEngine {
                 member: member.clone(),
                 manual,
             });
-            if underlying_override.is_none() {
-                underlying_override.clone_from(&group.underlying);
-            }
             current = member;
         }
     }
@@ -262,7 +252,6 @@ impl PolicyEngine {
         target_host: &'a str,
         mut visited: Vec<String>,
         resolver: Option<Arc<DnsResolver>>,
-        underlying_override: Option<String>,
     ) -> UdpLeafFuture<'a> {
         Box::pin(async move {
             if visited.len() >= usize::from(MAX_POLICY_CHAIN_HOPS) {
@@ -286,15 +275,9 @@ impl PolicyEngine {
                 let leaf_name = canonical_policy_name(&self.table, policy)
                     .unwrap_or(policy)
                     .to_string();
-                let mut leaf = leaf.clone();
-                if !matches!(leaf.outbound, Outbound::Direct | Outbound::Reject(_))
-                    && let Some(underlying) = underlying_override
-                {
-                    leaf.underlying = Some(underlying);
-                }
                 return Ok(ResolvedUdpLeaf {
                     leaf_name,
-                    leaf,
+                    leaf: leaf.clone(),
                     smart_group: None,
                     group_choices: Vec::new(),
                 });
@@ -366,15 +349,8 @@ impl PolicyEngine {
                 }
             };
 
-            let underlying_override = underlying_override.or_else(|| group.underlying.clone());
             let mut resolved = self
-                .resolve_udp_leaf_inner(
-                    &member,
-                    target_host,
-                    visited,
-                    resolver,
-                    underlying_override,
-                )
+                .resolve_udp_leaf_inner(&member, target_host, visited, resolver)
                 .await
                 .with_context(|| format!("udp group `{}` member `{member}`", group.name))?;
             resolved.group_choices.insert(

@@ -15,7 +15,7 @@ use crate::runtime::provider::refresh::{
 use crate::runtime::provider::remote_cache;
 use crate::runtime::transport::tls::TlsClientIdentity;
 use crate::runtime::{ControlProviderRefreshItem, ControlProviderRefreshItemStatus};
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result, bail, ensure};
 use base64::Engine as _;
 use futures_util::stream::{self, StreamExt};
 use p12_keystore::{KeyStore, KeyStoreEntry, Pkcs12ImportPolicy};
@@ -127,7 +127,8 @@ pub struct GroupDef {
     /// Ordered network-expression mappings for a subnet/ssid group.
     pub(crate) subnet_conditions: Vec<(NetworkExpression, String)>,
     pub(crate) subnet_network: Option<Arc<crate::profile::SubnetNetwork>>,
-    /// Underlying policy applied to concrete proxy members selected through this group.
+    /// Declared group-level `underlying-proxy`. The table applies it by
+    /// replacing direct proxy members with derived leaves.
     pub underlying: Option<String>,
     /// External policy list URL or local path.
     pub policy_path: Option<String>,
@@ -314,6 +315,15 @@ impl LeafPolicy {
     }
 }
 
+/// Origin of a leaf derived from a group-level `underlying-proxy`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct DerivedLeaf {
+    /// Canonical name of the member policy.
+    pub base: String,
+    /// Canonical name of the group's underlying policy.
+    pub via: String,
+}
+
 /// Compiled policy universe for the data plane.
 #[derive(Debug, Clone)]
 pub struct PolicyTable {
@@ -331,6 +341,8 @@ pub struct PolicyTable {
         crate::runtime::general::UdpPolicyNotSupportedBehaviour,
     keystore: KeystoreStore,
     policy_path_binding: blake3::Hash,
+    /// Leaves named `Name (via Relay)`, keyed by their canonical name.
+    derived_leaves: HashMap<String, DerivedLeaf>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -697,10 +709,12 @@ impl PolicyTable {
             udp_policy_not_supported_behaviour,
             keystore,
             policy_path_binding: policy_path_content_binding(&BTreeMap::new()),
+            derived_leaves: HashMap::new(),
         };
         table.validate_compiled_policy_names()?;
         table.reexpand_include_other_groups()?;
         table.validate_smart_group_constraints()?;
+        table.derive_group_underlying_members()?;
         table.validate_underlying_chains()?;
         Ok(table)
     }
@@ -798,7 +812,7 @@ impl PolicyTable {
             .leaf_names_folded
             .insert(name.to_ascii_lowercase(), name.clone());
         table.leaves.insert(name.clone(), leaf);
-        table.validate_underlying_path(&name, None, false, false, false, &mut Vec::new())?;
+        table.validate_underlying_path(&name, false, false, false, &mut Vec::new())?;
         Ok((table, name))
     }
 
@@ -1072,6 +1086,7 @@ impl PolicyTable {
         // Re-expand include-other-group now that remote members exist
         self.reexpand_include_other_groups()?;
         self.validate_smart_group_constraints()?;
+        self.derive_group_underlying_members()?;
         self.validate_underlying_chains()?;
 
         Ok(report)
@@ -1079,6 +1094,130 @@ impl PolicyTable {
 
     fn reexpand_include_other_groups(&mut self) -> Result<()> {
         expand_group_definitions(&mut self.groups)
+    }
+
+    /// Replace each proxy member of a group that declares `underlying-proxy`
+    /// with a derived `Name (via Relay)` leaf carrying the group's value,
+    /// which overrides the member's own one. Nested groups, DIRECT and REJECT
+    /// keep their names and paths. Members must already be expanded from the
+    /// groups' own declarations.
+    fn derive_group_underlying_members(&mut self) -> Result<()> {
+        // Reloading policy-path content derives again from declared names.
+        let previous = std::mem::take(&mut self.derived_leaves);
+        for group in self.groups.values_mut() {
+            for member in group
+                .members
+                .iter_mut()
+                .chain(group.default_member.iter_mut())
+            {
+                if let Some(origin) = previous.get(member.as_str()) {
+                    member.clone_from(&origin.base);
+                }
+            }
+        }
+        for name in previous.into_keys() {
+            self.leaves.remove(&name);
+        }
+        self.rebuild_name_indexes();
+
+        let mut group_names = self
+            .groups
+            .values()
+            .filter(|group| group.underlying.is_some())
+            .map(|group| group.name.clone())
+            .collect::<Vec<_>>();
+        group_names.sort_by_key(|name| name.to_ascii_lowercase());
+        let mut derived = HashMap::new();
+        for group_name in group_names {
+            let group = &self.groups[&group_name];
+            let underlying = group.underlying.as_deref().unwrap_or_default();
+            ensure!(
+                group.kind != GroupKind::Subnet,
+                "subnet policy group `{group_name}` does not support underlying-proxy"
+            );
+            let via = self.canonical_policy_name(underlying).with_context(|| {
+                format!(
+                    "proxy group `{group_name}` references unknown underlying policy `{underlying}`"
+                )
+            })?;
+            ensure!(
+                !via.eq_ignore_ascii_case(&group_name),
+                "proxy group `{group_name}` cannot use itself as underlying-proxy"
+            );
+            let mut renamed = HashMap::new();
+            for member in group.members.iter().chain(group.default_member.iter()) {
+                let Some(leaf) = self.find_leaf(member) else {
+                    continue;
+                };
+                if matches!(leaf.outbound, Outbound::Direct | Outbound::Reject(_)) {
+                    continue;
+                }
+                let base = self
+                    .canonical_policy_name(member)
+                    .unwrap_or_else(|| member.clone());
+                let name = format!("{base} (via {via})");
+                let mut leaf = leaf.clone();
+                leaf.underlying = Some(via.clone());
+                renamed.insert(member.to_ascii_lowercase(), name.clone());
+                derived.entry(name).or_insert_with(|| {
+                    (
+                        leaf,
+                        DerivedLeaf {
+                            base,
+                            via: via.clone(),
+                        },
+                    )
+                });
+            }
+            let group = self
+                .groups
+                .get_mut(&group_name)
+                .expect("derived group name comes from the table");
+            for member in group
+                .members
+                .iter_mut()
+                .chain(group.default_member.iter_mut())
+            {
+                if let Some(name) = renamed.get(&member.to_ascii_lowercase()) {
+                    member.clone_from(name);
+                }
+            }
+        }
+
+        let mut names = derived.keys().cloned().collect::<Vec<_>>();
+        names.sort_by_key(|name| name.to_ascii_lowercase());
+        for name in names {
+            ensure!(
+                !self.has_policy(&name),
+                "derived policy `{name}` conflicts with an existing policy"
+            );
+            let (leaf, origin) = derived.remove(&name).expect("name comes from the map");
+            self.leaf_names_folded
+                .insert(name.to_ascii_lowercase(), name.clone());
+            self.leaves.insert(name.clone(), leaf);
+            self.derived_leaves.insert(name, origin);
+        }
+        Ok(())
+    }
+
+    /// Origin of a leaf derived from a group-level `underlying-proxy`.
+    pub(crate) fn derived_leaf(&self, name: &str) -> Option<&DerivedLeaf> {
+        let canonical = self.canonical_policy_name(name)?;
+        self.derived_leaves.get(&canonical)
+    }
+
+    /// The derived member of `group` standing for the declared policy `base`.
+    pub(crate) fn derived_group_member(&self, group: &GroupDef, base: &str) -> Option<String> {
+        group.underlying.as_ref()?;
+        group
+            .members
+            .iter()
+            .chain(group.default_member.iter())
+            .find(|member| {
+                self.derived_leaf(member)
+                    .is_some_and(|origin| origin.base.eq_ignore_ascii_case(base))
+            })
+            .cloned()
     }
 
     fn rebuild_name_indexes(&mut self) {
@@ -1140,7 +1279,7 @@ impl PolicyTable {
         roots.sort_by_key(|name| name.to_ascii_lowercase());
 
         for root in roots {
-            self.validate_underlying_path(&root, None, false, false, false, &mut Vec::new())?;
+            self.validate_underlying_path(&root, false, false, false, &mut Vec::new())?;
         }
         Ok(())
     }
@@ -1154,26 +1293,18 @@ impl PolicyTable {
             .find_group(group_name)
             .with_context(|| format!("unknown group `{group_name}`"))?;
         let mut path = vec![(group.name.clone(), false, false)];
-        self.validate_underlying_path(
-            member,
-            group.underlying.as_deref(),
-            false,
-            true,
-            true,
-            &mut path,
-        )
-        .with_context(|| {
-            format!(
-                "member `{member}` of group `{}` has an invalid effective underlying chain",
-                group.name
-            )
-        })
+        self.validate_underlying_path(member, false, true, true, &mut path)
+            .with_context(|| {
+                format!(
+                    "member `{member}` of group `{}` has an invalid effective underlying chain",
+                    group.name
+                )
+            })
     }
 
     pub(crate) fn validate_probe_leaf_underlying(
         &self,
         member: &str,
-        underlying: Option<&str>,
         membership_path: &[String],
     ) -> Result<()> {
         let mut path = membership_path
@@ -1181,13 +1312,12 @@ impl PolicyTable {
             .take(membership_path.len().saturating_sub(1))
             .map(|name| (name.clone(), false, false))
             .collect();
-        self.validate_underlying_path(member, underlying, false, true, true, &mut path)
+        self.validate_underlying_path(member, false, true, true, &mut path)
     }
 
     fn validate_underlying_path(
         &self,
         policy: &str,
-        inherited_underlying: Option<&str>,
         via_underlying: bool,
         via_group_member: bool,
         reject_member_cycles: bool,
@@ -1226,20 +1356,12 @@ impl PolicyTable {
         let result = if let Some(leaf) = self.find_leaf(&canonical) {
             if matches!(leaf.outbound, Outbound::Direct | Outbound::Reject(_)) {
                 Ok(())
-            } else if let Some(underlying) = inherited_underlying.or(leaf.underlying.as_deref()) {
-                self.validate_underlying_path(
-                    underlying,
-                    None,
-                    true,
-                    false,
-                    reject_member_cycles,
-                    path,
-                )
+            } else if let Some(underlying) = leaf.underlying.as_deref() {
+                self.validate_underlying_path(underlying, true, false, reject_member_cycles, path)
             } else {
                 Ok(())
             }
         } else if let Some(group) = self.find_group(&canonical) {
-            let effective_underlying = inherited_underlying.or(group.underlying.as_deref());
             let mut members = HashSet::new();
             let members = group
                 .members
@@ -1250,14 +1372,8 @@ impl PolicyTable {
             let mut first_error = None;
             let mut has_valid_member = members.is_empty();
             for member in members {
-                match self.validate_underlying_path(
-                    member,
-                    effective_underlying,
-                    false,
-                    true,
-                    reject_member_cycles,
-                    path,
-                ) {
+                match self.validate_underlying_path(member, false, true, reject_member_cycles, path)
+                {
                     Ok(()) => {
                         has_valid_member = true;
                         break;
