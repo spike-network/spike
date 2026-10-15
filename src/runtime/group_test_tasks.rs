@@ -5,7 +5,7 @@ use crate::runtime::dns::DnsResolver;
 use crate::runtime::group::{
     GROUP_PROBE_CONCURRENCY, PolicyEngine, ProbeBatchCoverage, ProbeTarget,
 };
-use crate::runtime::policy::GroupDef;
+use crate::runtime::policy::{GroupDef, PolicyTable};
 use crate::runtime::{
     CONTROL_GROUP_TEST_TASK_SCHEMA_VERSION, ControlGroupTestResult, ControlGroupTestTask,
     ControlGroupTestTaskStatus, ControlGroupTestTasks,
@@ -112,7 +112,8 @@ impl GroupTestTaskManager {
             .find_group(group)
             .cloned()
             .with_context(|| format!("unknown group `{group}`"))?;
-        let (requested, configured, testing_all) = group_members(&definition, member)?;
+        let (requested, configured, testing_all) =
+            group_members(engine.table(), &definition, member)?;
         // Nested groups expand to a flat leaf list; de-duped for a global pool.
         let leaves = engine
             .expand_group_probe_targets(&definition, configured)
@@ -577,22 +578,17 @@ mod progress_event_tests {
 }
 
 fn group_members(
+    table: &PolicyTable,
     definition: &GroupDef,
     requested: Option<&str>,
 ) -> Result<(Option<String>, Vec<String>, bool)> {
     if let Some(requested) = requested {
-        let member = definition
-            .members
-            .iter()
-            .chain(definition.default_member.iter())
-            .find(|member| member.eq_ignore_ascii_case(requested))
-            .cloned()
-            .with_context(|| {
-                format!(
-                    "`{requested}` is not a member of group `{}`",
-                    definition.name
-                )
-            })?;
+        let member = table.group_member(definition, requested).with_context(|| {
+            format!(
+                "`{requested}` is not a member of group `{}`",
+                definition.name
+            )
+        })?;
         return Ok((Some(member.clone()), vec![member], false));
     }
     let mut members = definition.members.clone();

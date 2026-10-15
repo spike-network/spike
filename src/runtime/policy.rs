@@ -1206,16 +1206,22 @@ impl PolicyTable {
         self.derived_leaves.get(&canonical)
     }
 
-    /// The derived member of `group` standing for the declared policy `base`.
-    pub(crate) fn derived_group_member(&self, group: &GroupDef, base: &str) -> Option<String> {
+    /// The member of `group` named `requested`. A declared policy name also
+    /// finds the member derived from it, so selections and tests written
+    /// before the group declared underlying-proxy keep working.
+    pub(crate) fn group_member(&self, group: &GroupDef, requested: &str) -> Option<String> {
+        let mut members = group.members.iter().chain(group.default_member.iter());
+        if let Some(member) = members
+            .clone()
+            .find(|member| member.eq_ignore_ascii_case(requested))
+        {
+            return Some(member.clone());
+        }
         group.underlying.as_ref()?;
-        group
-            .members
-            .iter()
-            .chain(group.default_member.iter())
+        members
             .find(|member| {
                 self.derived_leaf(member)
-                    .is_some_and(|origin| origin.base.eq_ignore_ascii_case(base))
+                    .is_some_and(|origin| origin.base.eq_ignore_ascii_case(requested))
             })
             .cloned()
     }

@@ -1573,6 +1573,20 @@ Outer = select, Inner, Chained, underlying-proxy=GroupEntry
         ("DirectGroup".into(), "Leaf (via GroupEntry)".into())
     );
     assert!(engine.select_member("Outer", "Leaf").await.is_err());
+    // Group tests resolve member names the same way.
+    let table = engine.table();
+    let direct_group = table.find_group("DirectGroup").unwrap();
+    for requested in ["leaf", "leaf (via groupentry)"] {
+        assert_eq!(
+            table.group_member(direct_group, requested).as_deref(),
+            Some("Leaf (via GroupEntry)")
+        );
+    }
+    assert_eq!(table.group_member(direct_group, "Chained"), None);
+    assert_eq!(
+        table.group_member(table.find_group("Outer").unwrap(), "Leaf"),
+        None
+    );
 }
 
 #[tokio::test]

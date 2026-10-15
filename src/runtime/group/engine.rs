@@ -1452,15 +1452,9 @@ impl PolicyEngine {
                 group.kind.as_str()
             );
         }
-        // A selection saved before the group declared underlying-proxy names
-        // the declared member; it now stands for the derived member.
-        let member = group
-            .members
-            .iter()
-            .chain(group.default_member.iter())
-            .find(|configured| configured.eq_ignore_ascii_case(member))
-            .cloned()
-            .or_else(|| self.table.derived_group_member(group, member))
+        let member = self
+            .table
+            .group_member(group, member)
             .with_context(|| format!("`{member}` is not a member of group `{}`", group.name))?;
         self.table
             .validate_group_member_underlying(&group.name, &member)?;
@@ -2094,29 +2088,22 @@ impl PolicyEngine {
                 .with_context(|| format!("unknown group `{group}`"))?,
         );
         let testing_all = member.is_none();
-        let configured = if let Some(member) = member {
-            vec![
-                group
-                    .members
-                    .iter()
-                    .chain(group.default_member.iter())
-                    .find(|configured| configured.eq_ignore_ascii_case(member))
-                    .cloned()
-                    .with_context(|| {
-                        format!("`{member}` is not a member of group `{}`", group.name)
-                    })?,
-            ]
-        } else {
-            let mut members = group.members.clone();
-            if let Some(default) = &group.default_member
-                && !members
-                    .iter()
-                    .any(|member| member.eq_ignore_ascii_case(default))
-            {
-                members.push(default.clone());
-            }
-            members
-        };
+        let configured =
+            if let Some(member) = member {
+                vec![self.table.group_member(&group, member).with_context(|| {
+                    format!("`{member}` is not a member of group `{}`", group.name)
+                })?]
+            } else {
+                let mut members = group.members.clone();
+                if let Some(default) = &group.default_member
+                    && !members
+                        .iter()
+                        .any(|member| member.eq_ignore_ascii_case(default))
+                {
+                    members.push(default.clone());
+                }
+                members
+            };
         let leaves = self.expand_group_probe_targets(&group, configured).await?;
         if leaves.is_empty() {
             bail!("group `{}` has no members", group.name);
