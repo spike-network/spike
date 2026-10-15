@@ -425,6 +425,8 @@ pub(crate) struct TproxyUdpReplySocket {
     socket: Arc<TproxyUdpSourceSocket>,
     #[cfg(target_os = "linux")]
     client: SocketAddr,
+    #[cfg(target_os = "linux")]
+    traffic: spike_transport::UdpTrafficContext,
     #[cfg(not(target_os = "linux"))]
     _private: (),
 }
@@ -436,10 +438,15 @@ struct TproxyUdpSourceSocket {
 }
 
 impl TproxyUdpReplySocket {
-    pub(crate) fn bind(source: SocketAddr, client: SocketAddr) -> Result<Self> {
+    /// Successful replies are counted on the kernel route back to `client`.
+    pub(crate) fn bind(
+        source: SocketAddr,
+        client: SocketAddr,
+        traffic: spike_transport::UdpTrafficContext,
+    ) -> Result<Self> {
         #[cfg(not(target_os = "linux"))]
         {
-            let _ = (source, client);
+            let _ = (source, client, traffic);
             bail!("TPROXY UDP is supported only on Linux");
         }
         #[cfg(target_os = "linux")]
@@ -451,6 +458,7 @@ impl TproxyUdpReplySocket {
             Ok(Self {
                 socket: Arc::new(TproxyUdpSourceSocket::bind(source)?),
                 client,
+                traffic,
             })
         }
     }
@@ -463,7 +471,12 @@ impl TproxyUdpReplySocket {
         }
         #[cfg(target_os = "linux")]
         {
-            match self.socket.socket.try_send_to(payload, self.client) {
+            let sent = self.socket.socket.try_send_to(payload, self.client);
+            if let Ok(written) = sent {
+                self.traffic
+                    .sent(&self.socket.socket, Some(self.client), written);
+            }
+            match sent {
                 Ok(written) if written == payload.len() => Ok(true),
                 Ok(written) => bail!(
                     "short transparent UDP reply from {} to {}: wrote {written} of {} bytes",
@@ -651,21 +664,28 @@ fn bind_transparent_udp(address: SocketAddr) -> Result<UdpSocket> {
         Domain::IPV6
     };
     let socket = transparent_socket(domain, Type::DGRAM, Protocol::UDP)?;
-    let (level, option, label) = if address.is_ipv4() {
+    // Packet info names each datagram's ingress interface for metering.
+    let (level, options) = if address.is_ipv4() {
         (
             libc::IPPROTO_IP,
-            libc::IP_RECVORIGDSTADDR,
-            "IP_RECVORIGDSTADDR",
+            [
+                (libc::IP_RECVORIGDSTADDR, "IP_RECVORIGDSTADDR"),
+                (libc::IP_PKTINFO, "IP_PKTINFO"),
+            ],
         )
     } else {
         (
             libc::IPPROTO_IPV6,
-            libc::IPV6_RECVORIGDSTADDR,
-            "IPV6_RECVORIGDSTADDR",
+            [
+                (libc::IPV6_RECVORIGDSTADDR, "IPV6_RECVORIGDSTADDR"),
+                (libc::IPV6_RECVPKTINFO, "IPV6_RECVPKTINFO"),
+            ],
         )
     };
-    set_bool_socket_option(socket.as_raw_fd(), level, option, true)
-        .with_context(|| format!("enable {label} on transparent UDP listener"))?;
+    for (option, label) in options {
+        set_bool_socket_option(socket.as_raw_fd(), level, option, true)
+            .with_context(|| format!("enable {label} on transparent UDP listener"))?;
+    }
     socket
         .bind(&SockAddr::from(address))
         .with_context(|| format!("bind transparent UDP listener at {address}"))?;

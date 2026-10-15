@@ -2159,6 +2159,10 @@ fn track_tproxy_connection(
                 error!(%peer, target = %destination, "TPROXY flow has no gateway policy");
                 return;
             };
+            let socket = conn_log
+                .runtime_metrics()
+                .tcp_traffic_context()
+                .meter(socket);
             if let Err(error) = handle_transparent_tcp(
                 socket,
                 peer,

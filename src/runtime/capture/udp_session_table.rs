@@ -99,6 +99,7 @@ impl TransparentUdpCapture {
     fn reply_sink(
         &self,
         flow: TransparentUdpFlow,
+        traffic: spike_transport::UdpTrafficContext,
     ) -> Result<(UdpReplySink, Option<JoinHandle<()>>)> {
         match self {
             Self::Tun(packet_sink) => {
@@ -127,6 +128,7 @@ impl TransparentUdpCapture {
                 UdpReplySink::Transparent(Arc::new(TproxyUdpReplySocket::bind(
                     flow.destination,
                     flow.source,
+                    traffic,
                 )?)),
                 None,
             )),
@@ -683,7 +685,8 @@ async fn establish_session(
     let permit = semaphore.try_acquire_owned().map_err(|_| {
         anyhow::anyhow!("connection limit reached for {} UDP flow", capture.label())
     })?;
-    let (reply_sink, replies) = capture.reply_sink(flow)?;
+    let (reply_sink, replies) =
+        capture.reply_sink(flow, conn_log.runtime_metrics().udp_traffic_context())?;
     let outbound = match open_udp_session(
         reply_sink,
         UdpSessionLog {

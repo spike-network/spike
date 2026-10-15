@@ -210,8 +210,9 @@ Older servers may omit `ip_rewrite`; typed clients default it to zero.
 
 **Partial compatibility:** interface counters currently cover macOS and Linux
 policy-directed outbound TCP opened by the shared connector and accepted proxy
-TCP sockets (HTTP/SOCKS, MTProto, TCP port forwarding and DNS hijack), plus DIRECT,
-native Shadowsocks/SOCKS5 UDP, SOCKS5/DNS hijack UDP ingress/replies, native Snell v5
+TCP sockets (HTTP/SOCKS, MTProto, TCP port forwarding, DNS hijack and Linux
+TPROXY capture), plus DIRECT, native Shadowsocks/SOCKS5 UDP, SOCKS5/DNS
+hijack/Linux TPROXY UDP ingress/replies, native Snell v5
 QPM, WireGuard peer UDP, policy-scoped native Quinn UDP, and resolver-owned
 plaintext/protected/interface-bound DNS upstreams, TCP/DoT/direct DoH/DoQ/DoH3,
 DNS bootstrap and native engine-owned HTTP resource downloads (including cold
@@ -473,6 +474,16 @@ query bodies and replies, including bytes consumed before rejecting a bad frame.
 Listener and upstream are different physical sockets and each counts once;
 in-memory TUN/netstack DNS paths are not given an extra physical counter layer.
 Resolver ownership is explicit, independent of the caller's telemetry scope.
+
+Linux TPROXY capture counts its client-side sockets the same way. Accepted TCP
+counts both directions on the route back to the client, found by the
+transparent-socket fallback above. The UDP listener enables packet info, so
+each captured datagram counts on its arrival interface before gateway
+authorization or session admission. Session replies count successful writes on
+the route from the transparent reply socket to the client; DNS queries the
+capture listener answers itself count their replies on the query's arrival
+interface, as the hijack listener does. The proxy or DIRECT leg of each flow is
+a separate physical socket and counts once on its own interface.
 Linux transparent destination/reply handling is unchanged.
 
 Native HTTP resource downloads retain an explicit engine counter owner even

@@ -28,6 +28,8 @@ const PHASE_ENV: &str = "SPIKE_TPROXY_PHASE";
 /// Client phases with these suffixes send only UDP or only TCP DNS queries.
 const DNS_UDP_PHASE_SUFFIX: &str = "-dns-udp";
 const DNS_TCP_PHASE_SUFFIX: &str = "-dns-tcp";
+/// Client phases with this suffix exchange only captured TCP and UDP echoes.
+const CAPTURE_PHASE_SUFFIX: &str = "-capture";
 const SOCKS_TCP_PORT: u16 = 18_180;
 const SOCKS_UDP_PORT: u16 = 18_181;
 const TARGET_DNS_PORT: u16 = 53;
@@ -853,9 +855,9 @@ fn handle_socks_connection(mut stream: TcpStream, peer: Ipv4Addr) -> SocksEvent 
     }
 }
 
-fn socks_udp_server(socket: UdpSocket) -> Vec<String> {
+fn socks_udp_server(socket: UdpSocket, packets: usize) -> Vec<String> {
     let mut phases = Vec::new();
-    for _ in 0..10 {
+    for _ in 0..packets {
         let mut packet = [0_u8; 2048];
         let (read, source) = socket.recv_from(&mut packet).unwrap();
         let (host, port, payload_offset) = parse_socks_udp_target(&packet[..read]);
@@ -902,14 +904,30 @@ fn privileged_tproxy_peer_service() {
     let peer = required_peer();
     let ready = required_path(READY_FILE_ENV);
     let _remove_ready = RemoveFile(ready.clone());
+    // Each phase opens one SOCKS5 TCP relay, one UDP association, and sends
+    // one UDP packet.
+    let expected = [
+        "managed-gateway-v4",
+        "managed-gateway-v6",
+        "managed-v4",
+        "managed-v6",
+        "manual-v4",
+        "manual-v6",
+        "metered-gateway-capture-v4",
+        "metered-gateway-capture-v6",
+        "recovered-gateway-v4",
+        "recovered-gateway-v6",
+        "recovered-v4",
+        "recovered-v6",
+    ];
     let listener = TcpListener::bind((peer, SOCKS_TCP_PORT)).unwrap();
     let udp = UdpSocket::bind((peer, SOCKS_UDP_PORT)).unwrap();
     udp.set_read_timeout(Some(Duration::from_secs(60))).unwrap();
-    let udp_thread = std::thread::spawn(move || socks_udp_server(udp));
+    let udp_thread = std::thread::spawn(move || socks_udp_server(udp, expected.len()));
     std::fs::write(&ready, b"ready\n").unwrap();
 
     let mut handlers = Vec::new();
-    for _ in 0..20 {
+    for _ in 0..2 * expected.len() {
         let (stream, _) = listener.accept().unwrap();
         handlers.push(std::thread::spawn(move || {
             handle_socks_connection(stream, peer)
@@ -926,21 +944,9 @@ fn privileged_tproxy_peer_service() {
     let mut udp_phases = udp_thread.join().unwrap();
     tcp_phases.sort();
     udp_phases.sort();
-    let expected = [
-        "managed-gateway-v4",
-        "managed-gateway-v6",
-        "managed-v4",
-        "managed-v6",
-        "manual-v4",
-        "manual-v6",
-        "recovered-gateway-v4",
-        "recovered-gateway-v6",
-        "recovered-v4",
-        "recovered-v6",
-    ];
     assert_eq!(tcp_phases, expected);
     assert_eq!(udp_phases, expected);
-    assert_eq!(udp_controls, 10);
+    assert_eq!(udp_controls, expected.len());
 }
 
 #[test]
@@ -996,6 +1002,9 @@ fn exercise_tproxy_targets(phase: &str) {
         SocketAddr::V6(SocketAddrV6::new(TARGET_ADDRESS_V6, TARGET_TCP_PORT, 0, 0)),
         SocketAddr::V6(SocketAddrV6::new(Ipv6Addr::UNSPECIFIED, 0, 0, 0)),
     );
+    if phase.ends_with(CAPTURE_PHASE_SUFFIX) {
+        return;
+    }
     exercise_tproxy_dns(
         SocketAddr::V4(SocketAddrV4::new(TARGET_ADDRESS, TARGET_DNS_PORT)),
         SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, 0)),
@@ -1088,8 +1097,8 @@ fn assert_dns_answer(response: &[u8]) {
 
 /// Hijacked UDP DNS counts each query on its arrival interface and the reply
 /// on the same one: local clients arrive on loopback, forwarded ones on the
-/// gateway link. TPROXY TCP/UDP capture itself is not metered, so a UDP-only
-/// exchange through the gateway changes its counters by exactly these bytes.
+/// gateway link. A UDP-only DNS exchange through the gateway changes its
+/// counters by exactly these bytes.
 fn assert_dns_udp_metered(runtime: &RuntimeChild, gateway_interface: &str) {
     let queries = (dns_query(false).len() + dns_query(true).len()) as u64;
     let (gateway_in, gateway_out) = runtime.interface_bytes(gateway_interface);
@@ -1137,6 +1146,29 @@ fn assert_dns_tcp_metered(runtime: &RuntimeChild, gateway_interface: &str) {
     );
 }
 
+/// Captured TCP and UDP count on the gateway link both ways: transparent
+/// sockets are routed without their non-local source. The proxy leg uses the
+/// other link, so the deltas are exactly the client's echo exchanges.
+fn assert_capture_metered(runtime: &RuntimeChild, gateway_interface: &str) {
+    let phase = format!("metered-gateway{CAPTURE_PHASE_SUFFIX}");
+    let (mut received, mut sent) = (0, 0);
+    for family in ["-v4", "-v6"] {
+        let payload = (phase.len() + family.len()) as u64;
+        // TCP: length prefix and payload in, echo out; UDP: payload in, echo out.
+        received += 4 + payload + payload;
+        sent += 2 * (b"echo:".len() as u64 + payload);
+    }
+    let (gateway_in, gateway_out) = runtime.interface_bytes(gateway_interface);
+    run_gateway_client(&phase);
+    let (in_after, out_after) = runtime.interface_bytes(gateway_interface);
+    assert_eq!(
+        in_after - gateway_in,
+        received,
+        "gateway capture receive bytes"
+    );
+    assert_eq!(out_after - gateway_out, sent, "gateway capture send bytes");
+}
+
 #[test]
 #[ignore = "requires CAP_NET_ADMIN, CAP_NET_RAW, nftables, and disposable peer namespaces"]
 fn privileged_tproxy_tcp_udp_managed_manual_and_recovery() {
@@ -1175,6 +1207,7 @@ fn privileged_tproxy_tcp_udp_managed_manual_and_recovery() {
     run_gateway_client("managed-gateway");
     assert_dns_udp_metered(&managed, &gateway_interface);
     assert_dns_tcp_metered(&managed, &gateway_interface);
+    assert_capture_metered(&managed, &gateway_interface);
     managed.assert_gateway_mac_metadata(
         &std::env::var(GATEWAY_CLIENT_MAC_ENV).expect("gateway client MAC"),
     );

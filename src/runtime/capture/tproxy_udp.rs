@@ -88,6 +88,8 @@ async fn run_manager(
     maintenance.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let mut accepting = true;
     let mut recv_buf = vec![0_u8; u16::MAX as usize];
+    #[cfg(target_os = "linux")]
+    let traffic = conn_log.runtime_metrics().udp_traffic_context();
     let listener_port = socket
         .local_addr()
         .context("read transparent UDP listener address")?
@@ -116,6 +118,8 @@ async fn run_manager(
                         continue;
                     }
                 };
+                #[cfg(target_os = "linux")]
+                traffic.received_on_index(datagram.ingress_interface, datagram.payload.len());
                 let snapshot = state.load_full();
                 let Some(gateway) = snapshot.gateway.as_ref() else {
                     tracing::error!(
@@ -147,6 +151,8 @@ async fn run_manager(
                     };
                     let resolver = Arc::clone(&snapshot.dns);
                     let reply_pool = Arc::clone(&dns_reply_pool);
+                    #[cfg(target_os = "linux")]
+                    let traffic = traffic.clone();
                     sessions.spawn_auxiliary(async move {
                         let _permit = permit;
                         match crate::runtime::dns::answer_udp_query_for_client(
@@ -156,12 +162,21 @@ async fn run_manager(
                             datagram.source,
                         ).await {
                             Ok(Some(response)) => {
-                                if let Err(error) = reply_pool.send(
+                                match reply_pool.send(
                                     datagram.destination,
                                     datagram.source,
                                     &response,
                                 ).await {
-                                    tracing::debug!(error = %error, "dropping TPROXY DNS reply");
+                                    // Like the DNS hijack listener, the reply counts
+                                    // on the query's ingress interface.
+                                    #[cfg(target_os = "linux")]
+                                    Ok(()) => traffic
+                                        .sent_on_index(datagram.ingress_interface, response.len()),
+                                    #[cfg(not(target_os = "linux"))]
+                                    Ok(()) => {}
+                                    Err(error) => {
+                                        tracing::debug!(error = %error, "dropping TPROXY DNS reply");
+                                    }
                                 }
                             }
                             Ok(None) => {}
