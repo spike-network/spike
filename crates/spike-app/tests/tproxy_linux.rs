@@ -431,6 +431,15 @@ impl KernelPlan {
         );
     }
 
+    /// nft may print set elements sorted, so callers list each ordering.
+    fn assert_table_contains_any(&self, expected: &[&str]) {
+        let table = self.table_text().expect("owned nftables table is absent");
+        assert!(
+            expected.iter().any(|expected| table.contains(expected)),
+            "nftables table omitted all of {expected:?}: {table}"
+        );
+    }
+
     fn apply_external(&self) {
         for family in ["-4", "-6"] {
             command_ok_owned("ip", &self.route_arguments(family, "add"));
@@ -1044,7 +1053,10 @@ fn privileged_tproxy_tcp_udp_managed_manual_and_recovery() {
 
     let managed = RuntimeChild::spawn(&root, api_port, tproxy_port, "managed", &gateway_interface);
     plan.assert_present();
-    plan.assert_table_contains(&format!("iifname != {{ \"lo\", \"{gateway_interface}\" }}"));
+    plan.assert_table_contains_any(&[
+        &format!("iifname != {{ \"lo\", \"{gateway_interface}\" }}"),
+        &format!("iifname != {{ \"{gateway_interface}\", \"lo\" }}"),
+    ]);
     plan.assert_table_contains("iifname != \"lo\" ip saddr != 10.201.0.0/30");
     plan.assert_table_contains("iifname != \"lo\" ip6 saddr != 2001:db8:201::/64");
     run_unprivileged_client("managed");
