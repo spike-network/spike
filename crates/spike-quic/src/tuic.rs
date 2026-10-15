@@ -9,6 +9,7 @@ use crate::port_hopping::{PortHoppingConfig, PortHoppingSchedule, PortHoppingUdp
 use crate::quinn_datagram::PolicyUdpSocket;
 use crate::resolver::Resolver;
 use crate::session::{PoolTelemetry, SessionCache, SessionCell};
+use crate::udp_fragment::{self, Defragmenter, Fragment};
 use anyhow::{Context, Result, bail};
 use quinn::crypto::rustls::QuicClientConfig;
 use quinn::{ClientConfig, Connection, Endpoint};
@@ -36,6 +37,10 @@ const CMD_DISSOCIATE: u8 = 0x03;
 const ADDR_IPV4: u8 = 0x01;
 const ADDR_IPV6: u8 = 0x02;
 const ADDR_DOMAIN: u8 = 0x00; // tuic-core: Domain=0, IPv4=1, IPv6=2
+/// v5 fragments after the first carry no address.
+const ADDR_NONE: u8 = 0xff;
+/// `VER + CMD + ASSOC_ID(2) + PKT_ID(2) + FRAG_TOTAL + FRAG_ID + SIZE(2)`.
+const V5_PACKET_HEADER_LEN: usize = 10;
 const MAX_CACHED_SESSIONS: usize = 128;
 const POLICY_QUIC_MTU: u16 = 1200;
 const UDP_REPLY_QUEUE_CAPACITY: usize = 64;
@@ -468,30 +473,29 @@ impl TuicUdpConn {
         };
         let pkt_id = self.next_pkt;
         self.next_pkt = self.next_pkt.wrapping_add(1);
-        let mut msg = Vec::with_capacity(32 + payload.len());
-        msg.push(self.session.ver);
-        if self.session.ver == VER5 {
-            // tuic-core datagram: `VER + 0x02 + ASSOC_ID(2) + PKT_ID(2)
-            // + FRAG_TOTAL(1) + FRAG_ID(1) + SIZE(2) + ADDR + PAYLOAD`
-            msg.push(CMD_PACKET);
-            msg.extend_from_slice(&(assoc_id as u16).to_be_bytes());
-            msg.extend_from_slice(&pkt_id.to_be_bytes());
-            msg.push(1);
-            msg.push(0);
-            msg.extend_from_slice(&(payload.len() as u16).to_be_bytes());
-            append_addr(&mut msg, host, port)?;
-            msg.extend_from_slice(payload);
+        let datagrams = if self.session.ver == VER5 {
+            let max = self
+                .session
+                .conn
+                .max_datagram_size()
+                .context("tuic-udp peer does not accept datagrams")?;
+            v5_packet_datagrams(assoc_id as u16, pkt_id, host, port, payload, max)?
         } else {
+            let mut msg = Vec::with_capacity(32 + payload.len());
+            msg.push(VER4);
             msg.push(CMD_PACKET);
             msg.extend_from_slice(&assoc_id.to_be_bytes());
             msg.extend_from_slice(&(payload.len() as u16).to_be_bytes());
             append_addr(&mut msg, host, port)?;
             msg.extend_from_slice(payload);
+            vec![msg]
+        };
+        for datagram in datagrams {
+            self.session
+                .conn
+                .send_datagram(bytes::Bytes::from(datagram))
+                .map_err(|e| anyhow::anyhow!("tuic-udp send_datagram: {e}"))?;
         }
-        self.session
-            .conn
-            .send_datagram(bytes::Bytes::from(msg))
-            .map_err(|e| anyhow::anyhow!("tuic-udp send_datagram: {e}"))?;
         Ok(())
     }
 
@@ -575,9 +579,10 @@ impl TuicUdpSession {
         let reader_conn = conn.clone();
         let reader_router = Arc::clone(&router);
         let reader = spike_transport::tasks::spawn(async move {
+            let mut defragmenter = Defragmenter::default();
             loop {
                 match reader_conn.read_datagram().await {
-                    Ok(packet) => reader_router.route(&packet, ver),
+                    Ok(packet) => reader_router.route(&packet, ver, &mut defragmenter),
                     Err(error) => {
                         debug!(%error, "tuic UDP session reader stopped");
                         reader_router.close();
@@ -643,9 +648,12 @@ impl TuicUdpRouter {
         self.routes.lock().unwrap().remove(&assoc_id);
     }
 
-    fn route(&self, packet: &[u8], ver: u8) {
-        let (assoc_id, host, port, payload) = match parse_tuic_packet(packet, ver) {
-            Ok(packet) => packet,
+    fn route(&self, packet: &[u8], ver: u8, defragmenter: &mut Defragmenter<(String, u16)>) {
+        let fragment = parse_tuic_packet(packet, ver);
+        let assoc_id = fragment.as_ref().map_or(0, |fragment| fragment.session);
+        let ((host, port), payload) = match fragment.and_then(|f| defragmenter.push(f)) {
+            Ok(Some(packet)) => packet,
+            Ok(None) => return,
             Err(error) => {
                 debug!(%error, "discarding malformed TUIC UDP packet");
                 return;
@@ -717,40 +725,101 @@ fn make_endpoint(
         .context("create TUIC quinn endpoint")
 }
 
-fn parse_tuic_packet(buf: &[u8], ver: u8) -> Result<(u32, String, u16, Vec<u8>)> {
+/// Encodes one v5 UDP packet, splitting the payload when it does not fit in a
+/// single datagram of `max` bytes. Only the first fragment carries the address.
+fn v5_packet_datagrams(
+    assoc_id: u16,
+    pkt_id: u16,
+    host: &str,
+    port: u16,
+    payload: &[u8],
+    max: usize,
+) -> Result<Vec<Vec<u8>>> {
+    let mut addr = Vec::new();
+    append_addr(&mut addr, host, port)?;
+    let chunks = udp_fragment::split(
+        payload,
+        max.saturating_sub(V5_PACKET_HEADER_LEN + addr.len()),
+        max.saturating_sub(V5_PACKET_HEADER_LEN + 1),
+    )
+    .with_context(|| {
+        format!(
+            "tuic-udp payload of {} bytes does not fit {max}-byte datagrams",
+            payload.len()
+        )
+    })?;
+    let total = chunks.len() as u8;
+    Ok(chunks
+        .into_iter()
+        .enumerate()
+        .map(|(id, chunk)| {
+            let mut msg = Vec::with_capacity(V5_PACKET_HEADER_LEN + addr.len() + chunk.len());
+            msg.extend_from_slice(&[VER5, CMD_PACKET]);
+            msg.extend_from_slice(&assoc_id.to_be_bytes());
+            msg.extend_from_slice(&pkt_id.to_be_bytes());
+            msg.extend_from_slice(&[total, id as u8]);
+            msg.extend_from_slice(&(chunk.len() as u16).to_be_bytes());
+            if id == 0 {
+                msg.extend_from_slice(&addr);
+            } else {
+                msg.push(ADDR_NONE);
+            }
+            msg.extend_from_slice(chunk);
+            msg
+        })
+        .collect())
+}
+
+fn parse_tuic_packet(buf: &[u8], ver: u8) -> Result<Fragment<'_, (String, u16)>> {
     if buf.len() < 4 {
         bail!("tuic-udp reply short");
     }
     if buf[0] != ver || buf[1] != CMD_PACKET {
         bail!("tuic-udp unexpected reply header");
     }
-    let mut off = 2;
     if ver == VER5 {
         if buf.len() < 10 {
             bail!("tuic-udp v5 reply short");
         }
-        let assoc_id = u16::from_be_bytes([buf[off], buf[off + 1]]) as u32;
-        off += 2 + 2 + 1 + 1;
-        let size = u16::from_be_bytes([buf[off], buf[off + 1]]) as usize;
-        off += 2;
-        let (host, port, rest) = parse_addr_at(&buf[off..])?;
+        let assoc_id = u16::from_be_bytes([buf[2], buf[3]]) as u32;
+        let packet = u16::from_be_bytes([buf[4], buf[5]]);
+        let (total, id) = (buf[6], buf[7]);
+        let size = u16::from_be_bytes([buf[8], buf[9]]) as usize;
+        let (address, rest) = if buf.get(V5_PACKET_HEADER_LEN) == Some(&ADDR_NONE) {
+            (None, &buf[V5_PACKET_HEADER_LEN + 1..])
+        } else {
+            let (host, port, rest) = parse_addr_at(&buf[V5_PACKET_HEADER_LEN..])?;
+            (Some((host, port)), rest)
+        };
         if rest.len() < size {
             bail!("tuic-udp payload short");
         }
-        Ok((assoc_id, host, port, rest[..size].to_vec()))
+        Ok(Fragment {
+            session: assoc_id,
+            packet,
+            id,
+            total,
+            address,
+            payload: &rest[..size],
+        })
     } else {
         if buf.len() < 8 {
             bail!("tuic-udp v4 reply short");
         }
-        let assoc_id = u32::from_be_bytes([buf[off], buf[off + 1], buf[off + 2], buf[off + 3]]);
-        off += 4;
-        let size = u16::from_be_bytes([buf[off], buf[off + 1]]) as usize;
-        off += 2;
-        let (host, port, rest) = parse_addr_at(&buf[off..])?;
+        let assoc_id = u32::from_be_bytes([buf[2], buf[3], buf[4], buf[5]]);
+        let size = u16::from_be_bytes([buf[6], buf[7]]) as usize;
+        let (host, port, rest) = parse_addr_at(&buf[8..])?;
         if rest.len() < size {
             bail!("tuic-udp v4 payload short");
         }
-        Ok((assoc_id, host, port, rest[..size].to_vec()))
+        Ok(Fragment {
+            session: assoc_id,
+            packet: 0,
+            id: 0,
+            total: 1,
+            address: Some((host, port)),
+            payload: &rest[..size],
+        })
     }
 }
 
@@ -1000,13 +1069,42 @@ mod tests {
         packet.extend_from_slice(&4_u16.to_be_bytes());
         append_addr(&mut packet, "127.0.0.1", 53).unwrap();
         packet.extend_from_slice(b"pong");
-        router.route(&packet, VER5);
+        router.route(&packet, VER5, &mut Defragmenter::default());
 
         assert!(first_rx.try_recv().is_err());
         assert_eq!(
             second_rx.recv().await.unwrap(),
             ("127.0.0.1".into(), 53, b"pong".to_vec())
         );
+    }
+
+    #[tokio::test]
+    async fn v5_packets_fragment_to_datagram_limit_and_reassemble() {
+        let payload: Vec<u8> = (0..1300_u16).map(|i| i as u8).collect();
+        let datagrams = v5_packet_datagrams(7, 9, "quic.example.test", 443, &payload, 600).unwrap();
+        assert_eq!(datagrams.len(), 3);
+        assert!(datagrams.iter().all(|datagram| datagram.len() <= 600));
+        assert_eq!(datagrams[0][V5_PACKET_HEADER_LEN], ADDR_DOMAIN);
+        assert_eq!(datagrams[1][V5_PACKET_HEADER_LEN], ADDR_NONE);
+        assert_eq!(&datagrams[2][6..8], &[3, 2]);
+        assert_eq!(
+            v5_packet_datagrams(7, 9, "quic.example.test", 443, b"ok", 600)
+                .unwrap()
+                .len(),
+            1
+        );
+        assert!(v5_packet_datagrams(7, 9, "quic.example.test", 443, &payload, 20).is_err());
+
+        let router = TuicUdpRouter::default();
+        let (tx, mut rx) = mpsc::channel(1);
+        let assoc_id = router.register(VER5, tx).unwrap();
+        let datagrams =
+            v5_packet_datagrams(assoc_id as u16, 9, "192.0.2.1", 443, &payload, 600).unwrap();
+        let mut defragmenter = Defragmenter::default();
+        for datagram in datagrams.iter().rev() {
+            router.route(datagram, VER5, &mut defragmenter);
+        }
+        assert_eq!(rx.recv().await.unwrap(), ("192.0.2.1".into(), 443, payload));
     }
 
     #[test]

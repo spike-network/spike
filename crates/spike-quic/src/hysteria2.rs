@@ -18,6 +18,7 @@ use crate::port_hopping::{PortHoppingConfig, PortHoppingSchedule, PortHoppingUdp
 use crate::quinn_datagram::PolicyUdpSocket;
 use crate::resolver::Resolver;
 use crate::session::{PoolTelemetry, SessionCache, SessionCell};
+use crate::udp_fragment::{self, Defragmenter, Fragment};
 use anyhow::{Context, Result, bail};
 use bytes::BufMut;
 use h3_quinn;
@@ -489,19 +490,17 @@ impl Hy2UdpConn {
         };
         let pkt_id = self.next_pkt;
         self.next_pkt = self.next_pkt.wrapping_add(1);
-        let addr_str = format!("{host}:{port}");
-        let mut msg = Vec::with_capacity(16 + addr_str.len() + payload.len());
-        msg.extend_from_slice(&sid.to_be_bytes());
-        msg.extend_from_slice(&pkt_id.to_be_bytes());
-        msg.push(0);
-        msg.push(1);
-        put_varint(&mut msg, addr_str.len() as u64);
-        msg.extend_from_slice(addr_str.as_bytes());
-        msg.extend_from_slice(payload);
-        self.session
+        let max = self
+            .session
             .conn
-            .send_datagram(bytes::Bytes::from(msg))
-            .map_err(|e| anyhow::anyhow!("hysteria2-udp send_datagram: {e}"))?;
+            .max_datagram_size()
+            .context("hysteria2-udp peer does not accept datagrams")?;
+        for datagram in hy2_udp_datagrams(sid, pkt_id, host, port, payload, max)? {
+            self.session
+                .conn
+                .send_datagram(bytes::Bytes::from(datagram))
+                .map_err(|e| anyhow::anyhow!("hysteria2-udp send_datagram: {e}"))?;
+        }
         Ok(())
     }
 
@@ -571,6 +570,7 @@ impl Hy2UdpSession {
         let reader_conn = conn.clone();
         let reader_router = Arc::clone(&router);
         let reader = spike_transport::tasks::spawn(async move {
+            let mut defragmenter = Defragmenter::default();
             loop {
                 let reply = match reader_conn.read_datagram().await {
                     Ok(reply) => reply,
@@ -579,8 +579,11 @@ impl Hy2UdpSession {
                         break;
                     }
                 };
-                match parse_hy2_udp_message_with_session(&reply) {
-                    Ok((session_id, host, port, payload)) => {
+                let fragment = parse_hy2_udp_message(&reply);
+                let session_id = fragment.as_ref().map_or(0, |fragment| fragment.session);
+                match fragment.and_then(|fragment| defragmenter.push(fragment)) {
+                    Ok(None) => {}
+                    Ok(Some(((host, port), payload))) => {
                         if !reader_router.dispatch(session_id, (host, port, payload)) {
                             debug!(
                                 session_id,
@@ -668,13 +671,80 @@ mod hy2_udp_router_tests {
         router.unregister(first);
         assert!(!router.dispatch(first, ("stale.example.test".to_string(), 53, vec![3])));
     }
+
+    #[test]
+    fn udp_packets_fragment_to_datagram_limit_and_reassemble() {
+        let payload: Vec<u8> = (0..1300_u16).map(|i| i as u8).collect();
+        let datagrams = hy2_udp_datagrams(7, 9, "2001:db8::1", 443, &payload, 600).unwrap();
+        assert_eq!(datagrams.len(), 3);
+        assert!(datagrams.iter().all(|datagram| datagram.len() <= 600));
+        assert_eq!(&datagrams[1][6..8], &[1, 3]);
+        assert_eq!(
+            hy2_udp_datagrams(7, 9, "192.0.2.1", 443, b"ok", 600)
+                .unwrap()
+                .len(),
+            1
+        );
+        assert!(hy2_udp_datagrams(7, 9, "192.0.2.1", 443, &payload, 20).is_err());
+
+        let mut defragmenter = Defragmenter::default();
+        let mut joined = None;
+        for datagram in datagrams.iter().rev() {
+            joined = defragmenter
+                .push(parse_hy2_udp_message(datagram).unwrap())
+                .unwrap();
+        }
+        assert_eq!(joined, Some((("2001:db8::1".to_string(), 443), payload)));
+    }
 }
 
-fn parse_hy2_udp_message_with_session(reply: &[u8]) -> Result<(u32, String, u16, Vec<u8>)> {
+/// Encodes one UDP packet, splitting the payload when it does not fit in a
+/// single datagram of `max` bytes. Every fragment repeats the full header.
+fn hy2_udp_datagrams(
+    session_id: u32,
+    pkt_id: u16,
+    host: &str,
+    port: u16,
+    payload: &[u8],
+    max: usize,
+) -> Result<Vec<Vec<u8>>> {
+    let addr = format!("{host}:{port}");
+    let mut header = Vec::with_capacity(16 + addr.len());
+    header.extend_from_slice(&session_id.to_be_bytes());
+    header.extend_from_slice(&pkt_id.to_be_bytes());
+    header.extend_from_slice(&[0, 1]);
+    put_varint(&mut header, addr.len() as u64);
+    header.extend_from_slice(addr.as_bytes());
+    let room = max.saturating_sub(header.len());
+    let chunks = udp_fragment::split(payload, room, room).with_context(|| {
+        format!(
+            "hysteria2-udp payload of {} bytes does not fit {max}-byte datagrams",
+            payload.len()
+        )
+    })?;
+    let total = chunks.len() as u8;
+    Ok(chunks
+        .into_iter()
+        .enumerate()
+        .map(|(id, chunk)| {
+            let mut msg = Vec::with_capacity(header.len() + chunk.len());
+            msg.extend_from_slice(&header);
+            msg[6] = id as u8;
+            msg[7] = total;
+            msg.extend_from_slice(chunk);
+            msg
+        })
+        .collect())
+}
+
+/// Wire layout: `SESSION_ID(4) + PKT_ID(2) + FRAG_ID + FRAG_COUNT + ADDR + PAYLOAD`.
+fn parse_hy2_udp_message(reply: &[u8]) -> Result<Fragment<'_, (String, u16)>> {
     if reply.len() < 8 {
         bail!("hysteria2-udp reply too short");
     }
     let session_id = u32::from_be_bytes(reply[..4].try_into().unwrap());
+    let packet = u16::from_be_bytes([reply[4], reply[5]]);
+    let (id, total) = (reply[6], reply[7]);
     let mut off = 8;
     let (addr_len, n) = decode_varint_at(reply, off)?;
     off += n;
@@ -685,7 +755,14 @@ fn parse_hy2_udp_message_with_session(reply: &[u8]) -> Result<(u32, String, u16,
         .context("hysteria2-udp addr utf8")?;
     off += addr_len as usize;
     let (host, port) = parse_host_port(addr)?;
-    Ok((session_id, host, port, reply[off..].to_vec()))
+    Ok(Fragment {
+        session: session_id,
+        packet,
+        id,
+        total,
+        address: Some((host, port)),
+        payload: &reply[off..],
+    })
 }
 
 fn parse_host_port(s: &str) -> Result<(String, u16)> {
