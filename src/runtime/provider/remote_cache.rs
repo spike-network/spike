@@ -103,6 +103,9 @@ pub(crate) struct RemoteFetchPolicy {
     pub(crate) require_cache_writes: bool,
     pub(crate) pinned_cache: bool,
     pub(crate) cache_generation: Option<Arc<CacheGeneration>>,
+    /// Network-setting TFO override for bootstrap DIRECT dials. A live runtime
+    /// dials through its engine, which already carries the override.
+    pub(crate) bootstrap_tfo_override: Option<bool>,
 }
 
 #[derive(Clone)]
@@ -139,6 +142,7 @@ impl RemoteFetchPolicy {
             require_cache_writes: false,
             pinned_cache: false,
             cache_generation: None,
+            bootstrap_tfo_override: None,
             routing: Some(RemotePolicyRouting {
                 router,
                 engine,
@@ -156,6 +160,16 @@ impl RemoteFetchPolicy {
             None => context
                 .with_tcp_traffic(spike_transport::TcpTrafficContext::default())
                 .with_udp_traffic(spike_transport::UdpTrafficContext::default()),
+        }
+    }
+
+    fn bootstrap_dial_options(&self, timeout: Duration) -> crate::runtime::outbound::DialOptions {
+        crate::runtime::outbound::DialOptions {
+            ipv6: true,
+            read_etc_hosts: true,
+            tfo_override: self.bootstrap_tfo_override,
+            timeout,
+            ..crate::runtime::outbound::DialOptions::default()
         }
     }
 
@@ -936,12 +950,7 @@ async fn fetch_once_native(
         let stream = dial_bootstrap_direct(
             host,
             port,
-            crate::runtime::outbound::DialOptions {
-                ipv6: true,
-                read_etc_hosts: true,
-                timeout: opts.timeout,
-                ..crate::runtime::outbound::DialOptions::default()
-            },
+            fetch_policy.bootstrap_dial_options(opts.timeout),
             classified.resolved_addresses.clone(),
             resource_kind,
         )
@@ -2068,6 +2077,54 @@ mod tests {
 
         assert_eq!(text, "bootstrap");
         server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn cold_start_bootstrap_dials_with_the_network_tfo_override() {
+        for forced in [None, Some(true), Some(false)] {
+            let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+                .await
+                .unwrap();
+            let port = listener.local_addr().unwrap().port();
+            let server = tokio::spawn(async move {
+                let (mut socket, _) = listener.accept().await.unwrap();
+                let mut request = [0_u8; 1024];
+                let _ = socket.read(&mut request).await;
+                socket
+                    .write_all(
+                        b"HTTP/1.1 200 OK\r\nContent-Length: 9\r\nConnection: close\r\n\r\nbootstrap",
+                    )
+                    .await
+                    .unwrap();
+            });
+            let mut fetch_policy =
+                RemoteFetchPolicy::bootstrap(crate::runtime::stats::RuntimeMetrics::new());
+            fetch_policy.bootstrap_tfo_override = forced;
+            let options = fetch_policy.bootstrap_dial_options(Duration::from_secs(3));
+            assert_eq!(options.tfo_override, forced);
+            assert!(options.ipv6 && options.read_etc_hosts);
+            let opts = RemoteCacheOptions {
+                cache_dir: temp_dir("bootstrap-tfo"),
+                cache_writes: false,
+                allow_stale_on_error: false,
+                ..Default::default()
+            };
+
+            let (text, _) = load_text_with_policy(
+                &format!("http://127.0.0.1:{port}/provider"),
+                Path::new("."),
+                "test",
+                "test",
+                Duration::ZERO,
+                &opts,
+                &fetch_policy,
+            )
+            .await
+            .unwrap();
+
+            assert_eq!(text, "bootstrap", "override {forced:?}");
+            server.await.unwrap();
+        }
     }
 
     #[tokio::test]

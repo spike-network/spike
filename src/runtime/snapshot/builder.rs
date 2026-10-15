@@ -463,6 +463,14 @@ async fn load_snapshot_inner(
         &profile,
         network_context.as_deref(),
     )?;
+    let tfo_override = crate::runtime::ssid_setting::tfo_override(
+        network_setting
+            .as_ref()
+            .and_then(|setting| setting.setting.overrides.tfo_behaviour),
+    );
+    // Includes were fetched before the network setting was known; resources
+    // fetched from here on follow it.
+    fetch_policy.bootstrap_tfo_override = tfo_override;
     general.skip_proxy_enabled = !options.disable_skip_proxy;
     // Keep this gate ahead of gateway activation and the DNS hijack spawn below:
     // an unsafe or invalid public listener must leave network/capture state untouched.
@@ -590,11 +598,7 @@ async fn load_snapshot_inner(
         crate::runtime::outbound::DialOptions {
             ipv6: general.ipv6,
             read_etc_hosts: general.read_etc_hosts,
-            tfo_override: crate::runtime::ssid_setting::tfo_override(
-                network_setting
-                    .as_ref()
-                    .and_then(|setting| setting.setting.overrides.tfo_behaviour),
-            ),
+            tfo_override,
             interface: editor_physical.map_or_else(
                 || {
                     options
