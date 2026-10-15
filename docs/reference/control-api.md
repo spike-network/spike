@@ -318,7 +318,11 @@ ancillary data. Linux has no per-socket last-outbound record, so TCP bytes in
 both directions and UDP sends use a kernel route lookup (`RTM_GETROUTE`) built
 from the socket's own keys: destination, bound source, `SO_MARK`, effective UID,
 protocol and ports. A socket bound with `SO_BINDTODEVICE` reports that device
-without a lookup. Results are cached for one second per socket key. This is the
+without a lookup. A transparent socket (TPROXY-accepted TCP, transparent UDP)
+has the client's original, non-local destination as its local address, which
+the kernel rejects as a route source; when that lookup fails, the socket is
+routed again without its source, so source-based policy rules do not apply to
+it. Results are cached for one second per socket key. This is the
 kernel's routing decision, not an observation of the transmitting interface:
 netfilter reroutes after the lookup are not reflected. Failed lookups, and
 sends on an unconnected UDP socket without a destination, count as

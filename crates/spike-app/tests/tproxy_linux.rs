@@ -25,8 +25,9 @@ const READY_FILE_ENV: &str = "SPIKE_TPROXY_READY_FILE";
 const CLIENT_HELPER_ENV: &str = "SPIKE_TPROXY_CLIENT_HELPER";
 const GATEWAY_CLIENT_HELPER_ENV: &str = "SPIKE_TPROXY_GATEWAY_CLIENT_HELPER";
 const PHASE_ENV: &str = "SPIKE_TPROXY_PHASE";
-/// Client phases with this suffix send only UDP DNS queries.
+/// Client phases with these suffixes send only UDP or only TCP DNS queries.
 const DNS_UDP_PHASE_SUFFIX: &str = "-dns-udp";
+const DNS_TCP_PHASE_SUFFIX: &str = "-dns-tcp";
 const SOCKS_TCP_PORT: u16 = 18_180;
 const SOCKS_UDP_PORT: u16 = 18_181;
 const TARGET_DNS_PORT: u16 = 53;
@@ -963,17 +964,26 @@ fn privileged_tproxy_gateway_client() {
 }
 
 fn exercise_tproxy_targets(phase: &str) {
-    if phase.ends_with(DNS_UDP_PHASE_SUFFIX) {
-        exercise_tproxy_dns_udp(
-            &dns_query(false),
+    let dns_targets = [
+        (
             SocketAddr::V4(SocketAddrV4::new(TARGET_ADDRESS, TARGET_DNS_PORT)),
             SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, 0)),
-        );
-        exercise_tproxy_dns_udp(
-            &dns_query(true),
+        ),
+        (
             SocketAddr::V6(SocketAddrV6::new(TARGET_ADDRESS_V6, TARGET_DNS_PORT, 0, 0)),
             SocketAddr::V6(SocketAddrV6::new(Ipv6Addr::UNSPECIFIED, 0, 0, 0)),
-        );
+        ),
+    ];
+    if phase.ends_with(DNS_UDP_PHASE_SUFFIX) {
+        for (target, bind) in dns_targets {
+            exercise_tproxy_dns_udp(&dns_query(target.is_ipv6()), target, bind);
+        }
+        return;
+    }
+    if phase.ends_with(DNS_TCP_PHASE_SUFFIX) {
+        for (target, _) in dns_targets {
+            exercise_tproxy_dns_tcp(&dns_query(target.is_ipv6()), target);
+        }
         return;
     }
     exercise_tproxy_target(
@@ -1052,13 +1062,16 @@ fn exercise_tproxy_dns_udp(query: &[u8], target: SocketAddr, bind: SocketAddr) {
 fn exercise_tproxy_dns(target: SocketAddr, bind: SocketAddr) {
     let query = dns_query(target.is_ipv6());
     exercise_tproxy_dns_udp(&query, target, bind);
+    exercise_tproxy_dns_tcp(&query, target);
+}
 
+fn exercise_tproxy_dns_tcp(query: &[u8], target: SocketAddr) {
     let mut tcp = TcpStream::connect_timeout(&target, Duration::from_secs(10)).unwrap();
     tcp.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
     tcp.set_write_timeout(Some(Duration::from_secs(10)))
         .unwrap();
     tcp.write_all(&(query.len() as u16).to_be_bytes()).unwrap();
-    tcp.write_all(&query).unwrap();
+    tcp.write_all(query).unwrap();
     let mut response_length = [0_u8; 2];
     tcp.read_exact(&mut response_length).unwrap();
     let mut response = vec![0_u8; usize::from(u16::from_be_bytes(response_length))];
@@ -1105,6 +1118,25 @@ fn assert_dns_udp_metered(runtime: &RuntimeChild, gateway_interface: &str) {
     );
 }
 
+/// An accepted hijack TCP socket is transparent: its local address is the
+/// client's original destination, so it is routed without that source and
+/// counts on the gateway link, including both length prefixes.
+fn assert_dns_tcp_metered(runtime: &RuntimeChild, gateway_interface: &str) {
+    let queries = (dns_query(false).len() + dns_query(true).len() + 4) as u64;
+    let (gateway_in, gateway_out) = runtime.interface_bytes(gateway_interface);
+    run_gateway_client("metered-gateway-dns-tcp");
+    let (in_after, out_after) = runtime.interface_bytes(gateway_interface);
+    assert_eq!(
+        in_after - gateway_in,
+        queries,
+        "gateway DNS TCP receive bytes"
+    );
+    assert!(
+        out_after - gateway_out > queries,
+        "gateway DNS TCP replies were not counted: {gateway_out} -> {out_after}"
+    );
+}
+
 #[test]
 #[ignore = "requires CAP_NET_ADMIN, CAP_NET_RAW, nftables, and disposable peer namespaces"]
 fn privileged_tproxy_tcp_udp_managed_manual_and_recovery() {
@@ -1142,6 +1174,7 @@ fn privileged_tproxy_tcp_udp_managed_manual_and_recovery() {
     run_unprivileged_client("managed");
     run_gateway_client("managed-gateway");
     assert_dns_udp_metered(&managed, &gateway_interface);
+    assert_dns_tcp_metered(&managed, &gateway_interface);
     managed.assert_gateway_mac_metadata(
         &std::env::var(GATEWAY_CLIENT_MAC_ENV).expect("gateway client MAC"),
     );

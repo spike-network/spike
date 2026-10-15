@@ -7,7 +7,10 @@
 //! route. Lookups are cached briefly per key, including the fwmark. This is a
 //! route decision, not an observation of a transmitted packet: netfilter
 //! rerouting is not reflected, and a route change shows up only after the short
-//! cache entry expires.
+//! cache entry expires. A transparent socket's local address is its client's
+//! original destination, which the kernel rejects as a route source; such a
+//! socket is routed by its remaining keys, so source-based policy rules are not
+//! applied to it.
 
 use crate::SocketInterface;
 use crate::route_cache::RouteCache;
@@ -88,6 +91,10 @@ pub fn routed_interface(
     let interface = match socket.device()? {
         Some(device) => bound_device(&device)?,
         None => query_route(key)
+            .or_else(|error| match transparent_source(&socket, key)? {
+                Some(key) => query_route(key),
+                None => Err(error),
+            })
             .ok()
             .flatten()
             .and_then(|index| crate::socket_interface::interface_from_index(index).ok())
@@ -135,6 +142,44 @@ fn peer_name(socket: &socket2::SockRef<'_>, ipv4: bool) -> io::Result<Option<Soc
         Err(error) if error.raw_os_error() == Some(libc::ENOTCONN) => Ok(None),
         Err(error) => Err(error),
     }
+}
+
+/// The key without its source address when the socket is transparent.
+fn transparent_source(
+    socket: &socket2::SockRef<'_>,
+    key: RouteKey,
+) -> io::Result<Option<RouteKey>> {
+    if key.source.ip().is_unspecified() {
+        return Ok(None);
+    }
+    let (level, option) = if socket.domain()? == socket2::Domain::IPV6 {
+        (libc::SOL_IPV6, libc::IPV6_TRANSPARENT)
+    } else {
+        (libc::SOL_IP, libc::IP_TRANSPARENT)
+    };
+    let mut enabled: libc::c_int = 0;
+    let mut length = size_of::<libc::c_int>() as libc::socklen_t;
+    // SAFETY: the descriptor is live and both outputs have the declared size.
+    if unsafe {
+        libc::getsockopt(
+            socket.as_raw_fd(),
+            level,
+            option,
+            (&raw mut enabled).cast(),
+            &raw mut length,
+        )
+    } < 0
+    {
+        return Err(io::Error::last_os_error());
+    }
+    let unspecified = match key.source.ip() {
+        IpAddr::V4(_) => IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED),
+        IpAddr::V6(_) => IpAddr::V6(std::net::Ipv6Addr::UNSPECIFIED),
+    };
+    Ok((enabled != 0).then(|| RouteKey {
+        source: SocketAddr::new(unspecified, key.source.port()),
+        ..key
+    }))
 }
 
 fn unmapped(address: SocketAddr) -> SocketAddr {
@@ -479,5 +524,40 @@ mod tests {
             .unwrap()
             .unwrap();
         assert_eq!(routed.name, "lo");
+    }
+
+    #[tokio::test]
+    async fn a_transparent_non_local_source_routes_without_its_source() {
+        for (domain, source, destination) in [
+            (
+                socket2::Domain::IPV4,
+                SocketAddr::from(([198, 51, 100, 77], 53)),
+                SocketAddr::from((Ipv4Addr::LOCALHOST, 9)),
+            ),
+            (
+                socket2::Domain::IPV6,
+                SocketAddr::from(([0x2001, 0xdb8, 0x198, 0, 0, 0, 0, 0x77], 53)),
+                SocketAddr::from((Ipv6Addr::LOCALHOST, 9)),
+            ),
+        ] {
+            let socket =
+                socket2::Socket::new(domain, socket2::Type::DGRAM, Some(socket2::Protocol::UDP))
+                    .unwrap();
+            let transparent = if domain == socket2::Domain::IPV6 {
+                socket.set_ip_transparent_v6(true)
+            } else {
+                socket.set_ip_transparent_v4(true)
+            };
+            if let Err(error) = transparent {
+                // IP_TRANSPARENT needs CAP_NET_ADMIN.
+                assert_eq!(error.raw_os_error(), Some(libc::EPERM));
+                return;
+            }
+            socket.bind(&source.into()).unwrap();
+            let routed = routed_interface(socket.as_fd(), Some(destination))
+                .unwrap()
+                .unwrap();
+            assert_eq!(routed.name, "lo");
+        }
     }
 }
