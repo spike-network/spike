@@ -1184,6 +1184,7 @@ fn is_supported_module_section(section: &Section) -> bool {
         || section.name.eq_ignore_ascii_case("IP Rewrite")
         || section.name.eq_ignore_ascii_case("Header Rewrite")
         || section.name.eq_ignore_ascii_case("Host")
+        || section.name.eq_ignore_ascii_case("Panel")
         || is_whole_section_replacement(section)
     {
         return true;
@@ -2228,6 +2229,34 @@ mod tests {
             rules.action_for("203.0.113.2".parse().unwrap()),
             Some(crate::profile::IpRewriteAction::Drop)
         );
+    }
+
+    #[test]
+    fn panel_modules_prepend_with_their_scripts() {
+        let options = ParseOptions::default();
+        let mut profile = parse_str(
+            "[Panel]\nprofile-panel = title=Profile, content=Static\n[Rule]\nFINAL,DIRECT\n",
+            &options,
+        )
+        .unwrap();
+        let mut module = parse_str(
+            "[Panel]\nmodule-panel = script-name=module-script, update-interval=60\n\
+             [Script]\nmodule-script = type=generic,script-path=module.js\n",
+            &options,
+        )
+        .unwrap();
+        for entry in module.sections.iter_mut().flat_map(|s| &mut s.entries) {
+            entry.set_module("Panels");
+        }
+        validate_module_sections(&module, false).unwrap();
+        merge_module_with_offsets(&mut profile, module, &mut BTreeMap::new()).unwrap();
+        let panels = crate::profile::PanelDefinition::from_profile(&profile).unwrap();
+        let names: Vec<_> = panels.iter().map(|panel| panel.name.as_str()).collect();
+        assert_eq!(names, ["module-panel", "profile-panel"]);
+        assert_eq!(panels[0].script_name.as_deref(), Some("module-script"));
+        let entries = &profile.first_section("Panel").unwrap().entries;
+        assert_eq!(entries[0].module(), Some("Panels"));
+        assert!(profile.first_section("Script").is_some());
     }
 
     #[test]
