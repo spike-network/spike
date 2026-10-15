@@ -3295,10 +3295,6 @@ impl DnsResolver {
             })
     }
 
-    /// A bootstrap resolver cannot use encrypted DNS through the proxy whose
-    /// address it is trying to discover. It has no Host rules or policy engine,
-    /// and shares only explicit plaintext servers, the pre-capture OS view,
-    /// and its parent's counter owner.
     /// Base options for DoQ/DoH3 routed through a policy datagram. A leaf that
     /// carries UDP over TCP dials with this resolver's TFO override.
     pub(super) fn policy_datagram_dial_options(&self) -> DialOptions {
@@ -3311,6 +3307,10 @@ impl DnsResolver {
         }
     }
 
+    /// A bootstrap resolver cannot use encrypted DNS through the proxy whose
+    /// address it is trying to discover. It has no Host rules or policy engine,
+    /// and shares only explicit plaintext servers, the pre-capture OS view,
+    /// and its parent's counter owner.
     fn capture_bootstrap_resolver(&self) -> Option<Arc<DnsResolver>> {
         let context = self.cfg.capture_dns.as_ref()?;
         Some(Arc::clone(self.capture_bootstrap.get_or_init(|| {
