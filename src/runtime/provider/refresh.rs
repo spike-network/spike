@@ -84,9 +84,15 @@ impl ProviderRefreshPlan {
             plan.policy_providers += 1;
             let Some(interval) = group.policy_path_update_interval.map(normalize_interval) else {
                 // Automatic updates are off, but a missing cache is still fetched once.
+                // The default period only paces that fetch and its retries.
                 if remote_cache::next_refresh_after(&policy_cache, "", url, Duration::MAX).is_zero()
                 {
-                    plan.consider(Duration::ZERO, Duration::MAX);
+                    plan.consider(
+                        Duration::ZERO,
+                        Duration::from_secs(
+                            crate::profile::DEFAULT_POLICY_PATH_UPDATE_INTERVAL_SECONDS,
+                        ),
+                    );
                 }
                 continue;
             };
@@ -1261,6 +1267,12 @@ mod tests {
         );
         assert_eq!(plan.policy_providers, 1);
         assert_eq!(plan.next_refresh_after, Some(Duration::ZERO));
+        assert_eq!(
+            plan.interval,
+            Some(Duration::from_secs(
+                crate::profile::DEFAULT_POLICY_PATH_UPDATE_INTERVAL_SECONDS
+            ))
+        );
 
         let providers = list_external_providers(
             &[],
