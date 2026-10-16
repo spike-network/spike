@@ -13,6 +13,20 @@ use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use tokio::process::Command;
 
+/// Temporary editor drafts are never resumed, so their orphans are abandoned.
+/// Draft storage exists only on Unix.
+fn is_temporary_editor_state(directory: &Path) -> bool {
+    #[cfg(unix)]
+    {
+        crate::runtime::ProxyEditorStorage::is_temporary_path(directory)
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = directory;
+        false
+    }
+}
+
 // The child retains deferred socket cleanup. Keeping the complete owner alive
 // also keeps the control/DERP policy bridge alive while login is pending.
 pub(super) struct StartedDaemon {
@@ -33,10 +47,8 @@ impl StartedDaemon {
         transport_dials: PolicyTransportDials,
     ) -> Result<Self> {
         let state_directory = config.state_directory(directories)?;
-        // Temporary editor drafts are never resumed, so their orphans are abandoned.
         super::orphan::reclaim(&binaries.tailscaled, |directory| {
-            directory == state_directory
-                || crate::runtime::ProxyEditorStorage::is_temporary_path(directory)
+            directory == state_directory || is_temporary_editor_state(directory)
         })
         .await;
         let writer = config

@@ -31,15 +31,23 @@ use tokio::process::{Child, Command};
 use tokio::task::JoinHandle;
 use tracing::{debug, warn};
 
+#[cfg(unix)]
 pub(crate) mod authorization;
 mod daemon;
 mod daemon_output;
+#[cfg(unix)]
 pub(crate) mod identity;
 mod orphan;
+#[cfg(unix)]
 pub(crate) mod publication;
 mod registration;
+#[cfg(unix)]
+mod registry;
+#[cfg(not(unix))]
+#[path = "tailscale/registry_unsupported.rs"]
 mod registry;
 pub(crate) use registry::maintenance;
+#[cfg(unix)]
 pub(crate) mod staging;
 mod status;
 
@@ -250,7 +258,6 @@ impl TailscaleConfig {
         Ok(Arc::new(config))
     }
 
-    #[cfg(unix)]
     fn attach_registered_identity(
         &mut self,
         identity: Arc<registry::RegisteredIdentity>,
@@ -2795,6 +2802,7 @@ fn allocate_socket_path(runtime_directory: &Path, socket_id: &str) -> Result<Run
         std::process::id(),
         rand::random::<u64>()
     ));
+    #[cfg_attr(not(unix), allow(unused_mut))]
     let mut builder = std::fs::DirBuilder::new();
     #[cfg(unix)]
     {
@@ -2816,6 +2824,12 @@ fn allocate_socket_path(runtime_directory: &Path, socket_id: &str) -> Result<Run
 }
 
 fn validate_socket_path(path: &Path) -> Result<()> {
+    // The daemon's local API is a Unix socket; Windows needs a named pipe.
+    #[cfg(not(unix))]
+    anyhow::bail!(
+        "Tailscale outbounds are not supported on this platform yet: {}",
+        path.display()
+    );
     #[cfg(unix)]
     {
         use std::os::unix::ffi::OsStrExt;
@@ -2824,8 +2838,8 @@ fn validate_socket_path(path: &Path) -> Result<()> {
             "Tailscale runtime socket path is too long: {}",
             path.display()
         );
+        Ok(())
     }
-    Ok(())
 }
 
 fn remove_runtime_socket(path: &Path) -> io::Result<()> {

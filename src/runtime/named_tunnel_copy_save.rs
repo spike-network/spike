@@ -48,6 +48,7 @@ pub(crate) struct CopyReplacementFilePlan<'a> {
     source_targets: &'a [ProfileSourceTarget],
 }
 
+#[cfg(unix)]
 impl crate::runtime::outbound::tailscale::publication::files::FilePlan
     for CopyReplacementFilePlan<'_>
 {
