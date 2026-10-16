@@ -27,7 +27,23 @@ pub(crate) enum BodyRewriteKind {
     #[cfg(feature = "jq-rewrite")]
     Jq {
         expression: String,
+        filter: CompiledJq,
     },
+}
+
+/// A jq program compiled once when the profile loads, so syntax errors fail
+/// validation and requests skip the standard library compile.
+#[cfg(feature = "jq-rewrite")]
+#[derive(Clone)]
+pub(crate) struct CompiledJq(
+    std::sync::Arc<jaq_core::Filter<jaq_core::data::JustLut<jaq_json::Val>>>,
+);
+
+#[cfg(feature = "jq-rewrite")]
+impl std::fmt::Debug for CompiledJq {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("CompiledJq")
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -92,7 +108,7 @@ impl BodyRewriteRules {
                     }
                 }
                 #[cfg(feature = "jq-rewrite")]
-                BodyRewriteKind::Jq { expression } => match apply_jq(expression, &current) {
+                BodyRewriteKind::Jq { filter, .. } => match apply_jq(filter, &current) {
                     Ok(Some(next)) if next != current => {
                         current = next;
                         changed = true;
@@ -116,15 +132,10 @@ impl BodyRewriteRules {
 }
 
 #[cfg(feature = "jq-rewrite")]
-fn apply_jq(expression: &str, body: &str) -> Result<Option<String>> {
+fn compile_jq(expression: &str) -> Result<CompiledJq> {
+    use jaq_core::Compiler;
     use jaq_core::load::{Arena, File, Loader};
-    use jaq_core::{Compiler, Ctx, Vars, data, unwrap_valr};
-    use jaq_json::Val;
-    use jaq_json::read;
 
-    let Ok(input) = read::parse_single(body.as_bytes()) else {
-        return Ok(None);
-    };
     let program = File {
         code: expression,
         path: (),
@@ -146,7 +157,19 @@ fn apply_jq(expression: &str, body: &str) -> Result<Option<String>> {
         )
         .compile(modules)
         .map_err(|error| anyhow::anyhow!("invalid jq expression: {error:?}"))?;
-    let ctx = Ctx::<data::JustLut<Val>>::new(&filter.lut, Vars::new([]));
+    Ok(CompiledJq(std::sync::Arc::new(filter)))
+}
+
+#[cfg(feature = "jq-rewrite")]
+fn apply_jq(filter: &CompiledJq, body: &str) -> Result<Option<String>> {
+    use jaq_core::{Ctx, Vars, data, unwrap_valr};
+    use jaq_json::read;
+
+    let Ok(input) = read::parse_single(body.as_bytes()) else {
+        return Ok(None);
+    };
+    let filter = &filter.0;
+    let ctx = Ctx::<data::JustLut<jaq_json::Val>>::new(&filter.lut, Vars::new([]));
     let mut outputs = Vec::new();
     for result in filter.id.run((ctx, input)).map(unwrap_valr) {
         let value = result.map_err(|error| anyhow::anyhow!("jq evaluation failed: {error}"))?;
@@ -159,6 +182,27 @@ fn apply_jq(expression: &str, body: &str) -> Result<Option<String>> {
         return Ok(Some(outputs.remove(0)));
     }
     Ok(Some(format!("[{}]", outputs.join(","))))
+}
+
+/// The text after the first `count` whitespace-separated tokens.
+#[cfg(feature = "jq-rewrite")]
+fn text_after_tokens(line: &str, count: usize) -> &str {
+    let mut rest = line.trim_start();
+    for _ in 0..count {
+        let end = rest.find(char::is_whitespace).unwrap_or(rest.len());
+        rest = rest[end..].trim_start();
+    }
+    rest.trim_end()
+}
+
+/// Profiles may wrap a jq program in single quotes; jq itself has no
+/// single-quoted strings, so the quotes are never part of the program.
+#[cfg(feature = "jq-rewrite")]
+fn jq_program(expression: &str) -> &str {
+    expression
+        .strip_prefix('\'')
+        .and_then(|inner| inner.strip_suffix('\''))
+        .unwrap_or(expression)
 }
 
 fn compile_body_regex(pattern: &str) -> Result<Regex> {
@@ -196,9 +240,10 @@ pub(super) fn parse_body_rewrite(line: &str) -> Result<BodyRewriteRule> {
             if rest.len() < 2 {
                 bail!("jq body rewrite requires an expression: `{line}`");
             }
-            BodyRewriteKind::Jq {
-                expression: rest[1..].join(" "),
-            }
+            // Keep the expression as written, spacing included, for the editor.
+            let expression = text_after_tokens(line, 2).to_string();
+            let filter = compile_jq(jq_program(&expression))?;
+            BodyRewriteKind::Jq { expression, filter }
         }
     } else {
         if rest.len() < 3 || (rest.len() - 1) % 2 != 0 {
@@ -293,6 +338,33 @@ mod tests {
             &mut body
         ));
         assert_eq!(body, br#"{"foo":1}"#);
+    }
+
+    #[cfg(feature = "jq-rewrite")]
+    #[test]
+    fn quoted_jq_keeps_its_spacing_and_runs_without_the_quotes() {
+        let line = r#"http-response-jq ^https://app.example.test/ '.note = "a  b"'"#;
+        let rule = parse_body_rewrite(line).unwrap();
+        let BodyRewriteKind::Jq { expression, .. } = &rule.kind else {
+            panic!("expected a jq rule");
+        };
+        assert_eq!(expression, r#"'.note = "a  b"'"#);
+        let rules = BodyRewriteRules { rules: vec![rule] };
+        let mut body = br#"{"note":"x"}"#.to_vec();
+        assert!(rules.apply(
+            BodyDirection::Response,
+            "https://app.example.test/",
+            &mut body
+        ));
+        assert_eq!(body, br#"{"note":"a  b"}"#);
+    }
+
+    #[cfg(feature = "jq-rewrite")]
+    #[test]
+    fn invalid_jq_fails_when_the_rule_loads() {
+        let error =
+            parse_body_rewrite(r"http-response-jq ^https://app.example.test/ .foo |").unwrap_err();
+        assert!(error.to_string().contains("invalid jq expression"));
     }
 
     #[cfg(not(feature = "jq-rewrite"))]

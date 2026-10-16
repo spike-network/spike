@@ -249,7 +249,7 @@ pub fn parse_rewrite_form_definition(section: &str, body: &str) -> Result<Rewrit
                         .collect();
                 }
                 #[cfg(feature = "jq-rewrite")]
-                BodyRewriteKind::Jq { expression } => {
+                BodyRewriteKind::Jq { expression, .. } => {
                     set("mode", "jq".into());
                     set("expression", expression);
                 }
