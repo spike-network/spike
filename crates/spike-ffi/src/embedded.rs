@@ -88,7 +88,8 @@ pub fn profile_editor_request_json(request_json: &str) -> String {
 mod tests {
     use super::*;
     use serde_json::{Value, json};
-    use std::net::{Ipv4Addr, TcpListener};
+    use std::net::{Ipv4Addr, TcpListener, UdpSocket};
+    use std::time::Instant;
 
     fn reserve_port() -> u16 {
         TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
@@ -169,6 +170,60 @@ mod tests {
             .find(|event| event["ok"] == false)
             .expect("event stream closes after shutdown");
         assert!(closed["error"].as_str().unwrap().contains("closed"));
+
+        drop(runtime);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn shutdown_releases_requests_still_in_flight() {
+        let root = std::env::temp_dir().join(format!(
+            "spike-ffi-embedded-stop-{}-{}",
+            std::process::id(),
+            reserve_port()
+        ));
+        std::fs::create_dir(&root).unwrap();
+        // A resolver that reads queries and never answers them.
+        let resolver = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        resolver
+            .set_read_timeout(Some(Duration::from_secs(10)))
+            .unwrap();
+        let profile = root.join("profile.conf");
+        std::fs::write(
+            &profile,
+            format!(
+                "[General]\nloglevel = error\ndns-server = {}\n[Rule]\nFINAL,DIRECT\n",
+                resolver.local_addr().unwrap()
+            ),
+        )
+        .unwrap();
+        let config = json!({
+            "profile_path": profile,
+            "mixed_port": reserve_port(),
+            "cache_dir": root.join("cache"),
+            "state_dir": root.join("state"),
+            "runtime_dir": root.join("runtime"),
+        });
+        let runtime = std::sync::Arc::new(EmbeddedRuntime::create(&config.to_string()).unwrap());
+        assert_eq!(
+            parse(&runtime.wait_ready(Some(Duration::from_secs(10))))["ok"],
+            true
+        );
+
+        let caller = runtime.clone();
+        let pending = std::thread::spawn(move || {
+            let started = Instant::now();
+            let envelope = caller
+                .request_json(r#"{"command":"query_dns","name":"slow.example.test","qtype":"A"}"#);
+            (parse(&envelope), started.elapsed())
+        });
+        resolver.recv_from(&mut [0; 512]).unwrap();
+        runtime.shutdown();
+        let (envelope, elapsed) = pending.join().unwrap();
+        assert_eq!(envelope["ok"], false, "{envelope}");
+        assert!(envelope["error"].as_str().unwrap().contains("stopping"));
+        assert!(elapsed < Duration::from_secs(2), "{elapsed:?}");
+        assert!(runtime.wait_stopped(Duration::from_secs(10)));
 
         drop(runtime);
         std::fs::remove_dir_all(root).unwrap();

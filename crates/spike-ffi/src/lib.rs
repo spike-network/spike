@@ -1,5 +1,8 @@
 //! Stable C ABI for hosting the runtime in a native application process.
 
+// Request tasks are spawned, so their deep futures must be proven `Send`.
+#![recursion_limit = "256"]
+
 #[cfg(unix)]
 mod editor_publication;
 pub mod embedded;
@@ -711,550 +714,561 @@ impl SpikeRuntime {
             .context("embedded runtime is not ready")
     }
 
+    /// Runs one request as its own task. A shutdown releases the caller with
+    /// an error at once, rather than after the request's own timeouts; the
+    /// task itself finishes or is dropped with the runtime.
     fn request(&self, request: RuntimeRequest) -> Result<Value> {
         let plane = self.plane()?;
-        self.executor.block_on(async move {
-            match request {
-                RuntimeRequest::Status => {
-                    serde_json::to_value(plane.status()).context("serialize runtime status")
-                }
-                RuntimeRequest::Readiness => {
-                    serde_json::to_value(plane.readiness()).context("serialize runtime readiness")
-                }
-                RuntimeRequest::Metrics => {
-                    serde_json::to_value(plane.metrics().await).context("serialize runtime metrics")
-                }
-                RuntimeRequest::TrafficOverview => serde_json::to_value(plane.traffic_overview())
-                    .context("serialize traffic overview"),
-                RuntimeRequest::SystemProxyBypass => {
-                    let (domains, set_system_socks_proxy, exclude_simple_hostnames) =
-                        plane.system_proxy_settings();
-                    Ok(json!({
-                        "domains": domains,
-                        "set_system_socks_proxy": set_system_socks_proxy,
-                        "exclude_simple_hostnames": exclude_simple_hostnames,
-                    }))
-                }
-                RuntimeRequest::Groups => serde_json::to_value(plane.list_groups().await)
-                    .context("serialize policy groups"),
-                RuntimeRequest::Panels => Ok(plane.panels()),
-                RuntimeRequest::RefreshPanel { name, trigger } => {
-                    plane.refresh_panel(&name, trigger).await
-                }
-                RuntimeRequest::Profiles => Ok(json!({
-                    "profiles": plane.list_profile_names().await,
-                })),
-                RuntimeRequest::Providers => serde_json::to_value(plane.list_providers())
-                    .context("serialize external resources"),
-                RuntimeRequest::Modules => plane.list_modules(),
-                RuntimeRequest::ModuleSource { file, profile_path } => {
-                    plane
-                        .read_module_source(&json!({"file":file,"profile_path":profile_path}))
-                        .await
-                }
-                RuntimeRequest::InstalledModuleSource { name, profile_path } => {
-                    plane
-                        .read_module_source(
-                            &json!({"source":"installed","name":name,"profile_path":profile_path}),
-                        )
-                        .await
-                }
-                RuntimeRequest::ModuleUpdateTasks => {
-                    serde_json::to_value(plane.module_update_tasks())
-                        .context("serialize module tasks")
-                }
-                RuntimeRequest::StartModuleUpdate { request } => {
-                    serde_json::to_value(plane.start_embedded_module_update(request)?)
-                        .context("serialize module update")
-                }
-                RuntimeRequest::ModuleUpdate { id } => serde_json::to_value(
-                    plane
-                        .module_update_tasks()
-                        .tasks
-                        .into_iter()
-                        .find(|task| task.id == id)
-                        .context("module update task not found")?,
-                )
-                .context("serialize module update"),
-                RuntimeRequest::Connections { recent_after } => {
-                    serde_json::to_value(plane.connections_after(recent_after.as_deref()).await)
-                        .context("serialize runtime connections")
-                }
-                RuntimeRequest::HttpCaptureStatus => {
-                    serde_json::to_value(plane.http_capture_status().await)
-                        .context("serialize HTTP capture status")
-                }
-                RuntimeRequest::HttpCaptureRecords => {
-                    serde_json::to_value(plane.http_capture_records().await)
-                        .context("serialize HTTP capture records")
-                }
-                RuntimeRequest::HttpCaptureRecord { id } => {
-                    let record = plane
-                        .http_capture_record(id)
-                        .await
-                        .context("HTTP capture record not found")?;
-                    serde_json::to_value(record).context("serialize HTTP capture record")
-                }
-                RuntimeRequest::ConfigureHttpCapture { settings } => {
-                    serde_json::to_value(plane.configure_http_capture(settings).await?)
-                        .context("serialize HTTP capture status")
-                }
-                RuntimeRequest::EditHttpCapture { edit } => {
-                    serde_json::to_value(plane.edit_http_capture(edit).await?)
-                        .context("serialize edited HTTP capture status")
-                }
-                RuntimeRequest::ClearHttpCapture => {
-                    serde_json::to_value(plane.clear_http_capture().await)
-                        .context("serialize cleared HTTP capture status")
-                }
-                RuntimeRequest::Devices => {
-                    serde_json::to_value(plane.devices()).context("serialize runtime devices")
-                }
-                RuntimeRequest::Processes => serde_json::to_value(plane.processes().await)
-                    .context("serialize runtime processes"),
-                RuntimeRequest::Rules => serde_json::to_value(plane.rule_declarations())
-                    .context("serialize active rules"),
-                RuntimeRequest::ResetRuleHits => {
-                    serde_json::to_value(plane.reset_rule_hits()).context("serialize active rules")
-                }
-                RuntimeRequest::RecentEvents { after, limit } => {
-                    serde_json::to_value(plane.recent_events(after, limit))
-                        .context("serialize runtime events")
-                }
-                RuntimeRequest::RecentLogs { after, limit } => {
-                    serde_json::to_value(plane.recent_logs(after, limit))
-                        .context("serialize runtime logs")
-                }
-                RuntimeRequest::Snapshot {
-                    after_event,
-                    after_log,
-                    event_limit,
-                    log_limit,
-                } => Ok(json!({
-                    "status": plane.status(),
-                    "readiness": plane.readiness(),
-                    "metrics": plane.metrics().await,
-                    "groups": plane.list_groups().await,
-                    "profiles": plane.list_profile_names().await,
-                    "connections": plane.connections().await,
-                    "events": plane.recent_events(after_event, event_limit),
-                    "logs": plane.recent_logs(after_log, log_limit),
-                })),
-                RuntimeRequest::SetOutbound { mode, policy } => serde_json::to_value(
-                    plane
-                        .set_outbound(ControlOutboundRequest { mode, policy })
-                        .await?,
-                )
-                .context("serialize outbound state"),
-                RuntimeRequest::SelectGroup {
-                    group,
-                    member,
-                    retest_active,
-                } => serde_json::to_value(
-                    plane
-                        .select_group_with_options(&group, &member, retest_active)
-                        .await?,
-                )
-                .context("serialize group selection"),
-                RuntimeRequest::ClearGroupSelection {
-                    group,
-                    retest_active,
-                } => serde_json::to_value(
-                    plane
-                        .clear_group_selection_with_options(&group, retest_active)
-                        .await?,
-                )
-                .context("serialize cleared group selection"),
-                RuntimeRequest::StartGroupTest { group, member } => {
-                    serde_json::to_value(plane.start_group_test(&group, member.as_deref()).await?)
-                        .context("serialize group test")
-                }
-                RuntimeRequest::GroupTest { id } => serde_json::to_value(
-                    plane
-                        .group_test_task(id)
-                        .with_context(|| format!("unknown group test task {id}"))?,
-                )
-                .context("serialize group test"),
-                RuntimeRequest::StartEditorProtocolTest { request } => serde_json::to_value(
-                    plane.start_editor_protocol_test_in_temporary_storage(request.into_core()?)?,
-                )
-                .context("serialize editor protocol test"),
-                RuntimeRequest::EditorProtocolTest { id } => serde_json::to_value(
-                    plane
-                        .editor_protocol_test(&id)
-                        .context("Editor test not found")?,
-                )
-                .context("serialize editor protocol test"),
-                RuntimeRequest::CancelEditorProtocolTest { id } => serde_json::to_value(
-                    plane
-                        .cancel_editor_protocol_test(&id)
-                        .context("Editor test not found")?,
-                )
-                .context("serialize cancelled editor protocol test"),
-                RuntimeRequest::RetryEditorTestCleanup { id } => {
-                    serde_json::to_value(plane.retry_editor_test_cleanup(&id).await?)
-                        .context("serialize editor test cleanup")
-                }
-                #[cfg(unix)]
-                RuntimeRequest::CreateEditorAuthorizationOwner => Ok(json!({
-                    "owner": plane.create_editor_tailscale_authorization_owner()?,
-                })),
-                #[cfg(unix)]
-                RuntimeRequest::CloseEditorAuthorizationOwner { owner } => {
-                    serde_json::to_value(plane.close_editor_tailscale_authorization_owner(&owner))
-                        .context("serialize closed authorization owner")
-                }
-                #[cfg(unix)]
-                RuntimeRequest::StartEditorTailscaleAuthorization { request } => {
-                    serde_json::to_value(
-                        plane.start_editor_tailscale_authorization(request.into_core()?)?,
-                    )
-                    .context("serialize editor authorization task")
-                }
-                #[cfg(unix)]
-                RuntimeRequest::EditorTailscaleAuthorization { owner, id } => {
-                    Ok(editor_authorization_view(
-                        plane
-                            .editor_tailscale_authorization(&owner, &id)
-                            .context("Editor authorization not found")?,
-                    ))
-                }
-                #[cfg(unix)]
-                RuntimeRequest::CancelEditorTailscaleAuthorization { owner, id } => {
-                    serde_json::to_value(
-                        plane
-                            .cancel_editor_tailscale_authorization(&owner, &id)
-                            .context("Editor authorization not found")?,
-                    )
-                    .context("serialize cancelled editor authorization")
-                }
-                #[cfg(unix)]
-                RuntimeRequest::RetryEditorAuthorizationCleanup { owner, id } => {
-                    serde_json::to_value(
-                        plane
-                            .retry_editor_tailscale_authorization_cleanup(&owner, &id)
-                            .await?,
-                    )
-                    .context("serialize editor authorization cleanup")
-                }
-                #[cfg(unix)]
-                RuntimeRequest::EditorTailscaleSave { request } => request.execute(&plane).await,
-                #[cfg(unix)]
-                RuntimeRequest::InspectEditorTailscalePublications => {
-                    let inspections = plane
-                        .inspect_editor_tailscale_publications()
-                        .await
-                        .map_err(|_| anyhow!("Editor publication inspection failed"))?;
-                    serde_json::to_value(inspections)
-                        .context("serialize editor publication inspections")
-                }
-                #[cfg(unix)]
-                RuntimeRequest::DiscardUnpublishedEditorTailscalePublication { id } => {
-                    let discarded = plane
-                        .discard_unpublished_editor_tailscale_publication(id)
-                        .await
-                        .map_err(|_| anyhow!("Editor unpublished publication cleanup failed"))?;
-                    Ok(serde_json::json!({"discarded": discarded}))
-                }
-                #[cfg(unix)]
-                RuntimeRequest::InspectEditorTailscalePendingCount => {
-                    let count = plane
-                        .inspect_editor_tailscale_pending_count()
-                        .await
-                        .map_err(|_| anyhow!("Editor identity staging inspection failed"))?;
-                    Ok(serde_json::json!({"count": count}))
-                }
-                RuntimeRequest::StartProviderRefresh { id } => {
-                    serde_json::to_value(plane.start_embedded_provider_refresh_task(id)?)
-                        .context("serialize external resource refresh task")
-                }
-                RuntimeRequest::ProviderRefresh { id } => serde_json::to_value(
-                    plane
-                        .provider_refresh_task(id)
-                        .with_context(|| format!("unknown external resource refresh task {id}"))?,
-                )
-                .context("serialize external resource refresh task"),
-                RuntimeRequest::ResumeResourceSchedulers => {
-                    plane.resume_resource_schedulers();
-                    Ok(serde_json::json!({}))
-                }
-                RuntimeRequest::CancelGroupTest { id } => serde_json::to_value(
-                    plane
-                        .cancel_group_test(id)
-                        .with_context(|| format!("unknown group test task {id}"))?,
-                )
-                .context("serialize cancelled group test"),
-                RuntimeRequest::Reload { expected_profile } => serde_json::to_value(
-                    plane
-                        .reload_if_profile_matches(expected_profile.as_deref())
-                        .await?,
-                )
-                .context("serialize reload result"),
-                RuntimeRequest::UpdateGeodata {
-                    database,
-                    expected_profile,
-                } => serde_json::to_value(
-                    plane
-                        .update_geodata_if_profile_matches(database, expected_profile.as_deref())
-                        .await?,
-                )
-                .context("serialize geodata update result"),
-                RuntimeRequest::UpdateManagedProfile { expected_profile } => {
-                    let revision = plane
-                        .update_managed_profile_if_profile_matches(expected_profile.as_deref())
-                        .await?;
-                    Ok(json!({ "updated": true, "revision": revision }))
-                }
-                RuntimeRequest::PlanProfileUrlInstall { url, directory } => {
-                    serde_json::to_value(plane.plan_profile_url_install(&url, &directory).await?)
-                        .context("serialize profile URL install plan")
-                }
-                RuntimeRequest::SwitchProfile {
-                    name,
-                    expected_profile,
-                } => {
-                    plane
-                        .switch_named_profile_if_matches(&name, expected_profile.as_deref())
-                        .await
-                }
-                RuntimeRequest::TerminateConnection { id } => {
-                    serde_json::to_value(plane.terminate_connection(id).await?)
-                        .context("serialize connection termination")
-                }
-                RuntimeRequest::SetDevice { mac_address, name } => {
-                    serde_json::to_value(plane.set_device(&mac_address, &name).await?)
-                        .context("serialize runtime devices")
-                }
-                RuntimeRequest::ClearDevice { mac_address } => {
-                    serde_json::to_value(plane.clear_device(&mac_address).await?)
-                        .context("serialize runtime devices")
-                }
-                RuntimeRequest::QueryDns {
-                    name,
-                    qtype,
-                    client_mode,
-                } => {
-                    let qtype = match qtype.to_ascii_uppercase().as_str() {
-                        "A" => 1,
-                        "AAAA" => 28,
-                        _ => anyhow::bail!("DNS query type must be A or AAAA"),
-                    };
-                    serde_json::to_value(plane.query_dns(&name, qtype, client_mode, None).await?)
-                        .context("serialize DNS query")
-                }
-                RuntimeRequest::FlushDns => {
-                    serde_json::to_value(plane.flush_dns().await?).context("serialize DNS flush")
-                }
-                RuntimeRequest::DnsCache => Ok(plane.dns_cache().await),
-                RuntimeRequest::ExplainRoute { request } => {
-                    serde_json::to_value(plane.explain_route(request).await?)
-                        .context("serialize route explanation")
-                }
-                RuntimeRequest::StartThroughputTest { request } => {
-                    serde_json::to_value(plane.start_throughput_test(request)?)
-                        .context("serialize throughput test")
-                }
-                RuntimeRequest::ThroughputTest { id } => serde_json::to_value(
-                    plane
-                        .throughput_test(id)
-                        .with_context(|| format!("unknown throughput test task {id}"))?,
-                )
-                .context("serialize throughput test"),
-                RuntimeRequest::CancelThroughputTest { id } => serde_json::to_value(
-                    plane
-                        .cancel_throughput_test(id)
-                        .with_context(|| format!("unknown throughput test task {id}"))?,
-                )
-                .context("serialize cancelled throughput test"),
-                RuntimeRequest::MitmState => {
-                    serde_json::to_value(plane.mitm_state()).context("serialize runtime MITM state")
-                }
-                RuntimeRequest::Features => serde_json::to_value(json!({
-                    "ok": true,
-                    "features": plane.feature_states(),
-                }))
-                .context("serialize runtime features"),
-                RuntimeRequest::SetFeature { name, enabled } => serde_json::to_value(json!({
-                    "ok": true,
-                    "name": name,
-                    "enabled": plane.set_feature_enabled(&name, enabled).await?,
-                }))
-                .context("serialize feature update"),
-                RuntimeRequest::SetHostFeatures {
-                    system_proxy,
-                    enhanced_mode,
-                    helper_ready,
-                } => {
-                    plane.set_host_feature_states(system_proxy, enhanced_mode, helper_ready);
-                    Ok(json!({}))
-                }
-                RuntimeRequest::SetMeteredModeAllowedProcesses { paths } => {
-                    plane.set_metered_mode_allowed_process_paths(paths)?;
-                    Ok(json!({}))
-                }
-                RuntimeRequest::CompleteHostFeatureRequest { id, enabled, error } => {
-                    let result = match (enabled, error) {
-                        (Some(enabled), None) => Ok(enabled),
-                        (None, Some(error)) => Err(error),
-                        _ => anyhow::bail!("host feature response must have enabled or error"),
-                    };
-                    plane.complete_host_feature_request(id, result)?;
-                    Ok(json!({}))
-                }
-                RuntimeRequest::NetworkSummary => serde_json::to_value(plane.network_summary())
-                    .context("serialize network summary"),
-                RuntimeRequest::SetNetworkContext { context } => {
-                    serde_json::to_value(plane.set_network_context(context).await?)
-                        .context("serialize network context update")
-                }
-                RuntimeRequest::ProfileDiff => plane.profile_diff().await,
-                RuntimeRequest::ScriptLog { script, limit } => {
-                    serde_json::to_value(plane.script_records(script.as_deref(), limit))
-                        .context("serialize script records")
-                }
-                RuntimeRequest::ScriptEditorEvaluate { request } => {
-                    serde_json::to_value(plane.evaluate_script_editor(request).await?)
-                        .context("serialize script editor evaluation")
-                }
-                RuntimeRequest::ReadRemoteScriptSource { request } => {
-                    serde_json::to_value(plane.read_remote_script_source(request).await?)
-                        .context("serialize remote script source")
-                }
-                RuntimeRequest::ReadProfileSectionView {
-                    profile_path,
-                    expected_revision,
-                    section,
-                    arg,
-                } => {
-                    plane
-                        .read_profile_section_view(
-                            &profile_path,
-                            expected_revision,
-                            &section,
-                            arg.as_deref(),
-                        )
-                        .await
-                }
-                RuntimeRequest::ReadProfileNamedSectionNames {
-                    profile_path,
-                    expected_revision,
-                    section,
-                } => {
-                    plane
-                        .read_profile_named_section_names(
-                            &profile_path,
-                            expected_revision,
-                            &section,
-                        )
-                        .await
-                }
-                RuntimeRequest::ReadCachedProfileNamedSectionNames {
-                    profile_path,
-                    section,
-                    expected_binding,
-                } => {
-                    plane
-                        .read_cached_profile_named_section_names(
-                            &profile_path,
-                            &section,
-                            expected_binding.as_deref(),
-                        )
-                        .await
-                }
-                RuntimeRequest::ReadCachedProfileSectionView {
-                    profile_path,
-                    section,
-                    arg,
-                    expected_binding,
-                } => {
-                    plane
-                        .read_cached_profile_section_view(
-                            &profile_path,
-                            &section,
-                            arg.as_deref(),
-                            expected_binding.as_deref(),
-                        )
-                        .await
-                }
-                RuntimeRequest::EncryptionBenchmark { data_size_mib } => {
-                    plane.encryption_benchmark(data_size_mib).await
-                }
-                RuntimeRequest::ReadProfileSourceDocument {
-                    profile_path,
-                    expected_revision,
-                    section,
-                    arg,
-                    source_id,
-                } => {
-                    plane
-                        .read_profile_source_document(
-                            &profile_path,
-                            expected_revision,
-                            &section,
-                            arg.as_deref(),
-                            &source_id,
-                        )
-                        .await
-                }
-                RuntimeRequest::ReadProfileRuleResource {
-                    profile_path,
-                    expected_revision,
-                    declaration,
-                } => serde_json::to_value(
-                    plane
-                        .read_profile_rule_resource(&profile_path, expected_revision, &declaration)
-                        .await?,
-                )
-                .context("serialize rule resource"),
-                RuntimeRequest::ReadProfileLocalRuleResource {
-                    profile_path,
-                    expected_revision,
-                    expected_binding,
-                    resource,
-                } => serde_json::to_value(
-                    plane
-                        .read_profile_local_rule_resource(
-                            &profile_path,
-                            expected_revision,
-                            expected_binding.as_deref(),
-                            &resource,
-                        )
-                        .await?,
-                )
-                .context("serialize rule resource"),
-                RuntimeRequest::ReadCachedProfileRuleResource {
-                    profile_path,
-                    expected_binding,
-                    declaration,
-                } => serde_json::to_value(
-                    plane
-                        .read_cached_profile_rule_resource(
-                            &profile_path,
-                            &expected_binding,
-                            &declaration,
-                        )
-                        .await?,
-                )
-                .context("serialize rule resource"),
-                RuntimeRequest::ReadCachedProfileSourceDocument {
-                    profile_path,
-                    section,
-                    arg,
-                    source_id,
-                    expected_binding,
-                } => {
-                    plane
-                        .read_cached_profile_source_document(
-                            &profile_path,
-                            &section,
-                            arg.as_deref(),
-                            &source_id,
-                            &expected_binding,
-                        )
-                        .await
+        let task = self.executor.spawn(Self::serve(plane, request));
+        self.executor.block_on(async {
+            tokio::select! {
+                biased;
+                result = task => result.context("runtime request task failed")?,
+                () = self.control.shutdown_requested() => {
+                    anyhow::bail!("embedded runtime is stopping")
                 }
             }
         })
+    }
+
+    async fn serve(plane: Arc<ControlPlane>, request: RuntimeRequest) -> Result<Value> {
+        match request {
+            RuntimeRequest::Status => {
+                serde_json::to_value(plane.status()).context("serialize runtime status")
+            }
+            RuntimeRequest::Readiness => {
+                serde_json::to_value(plane.readiness()).context("serialize runtime readiness")
+            }
+            RuntimeRequest::Metrics => {
+                serde_json::to_value(plane.metrics().await).context("serialize runtime metrics")
+            }
+            RuntimeRequest::TrafficOverview => {
+                serde_json::to_value(plane.traffic_overview()).context("serialize traffic overview")
+            }
+            RuntimeRequest::SystemProxyBypass => {
+                let (domains, set_system_socks_proxy, exclude_simple_hostnames) =
+                    plane.system_proxy_settings();
+                Ok(json!({
+                    "domains": domains,
+                    "set_system_socks_proxy": set_system_socks_proxy,
+                    "exclude_simple_hostnames": exclude_simple_hostnames,
+                }))
+            }
+            RuntimeRequest::Groups => {
+                serde_json::to_value(plane.list_groups().await).context("serialize policy groups")
+            }
+            RuntimeRequest::Panels => Ok(plane.panels()),
+            RuntimeRequest::RefreshPanel { name, trigger } => {
+                plane.refresh_panel(&name, trigger).await
+            }
+            RuntimeRequest::Profiles => Ok(json!({
+                "profiles": plane.list_profile_names().await,
+            })),
+            RuntimeRequest::Providers => {
+                serde_json::to_value(plane.list_providers()).context("serialize external resources")
+            }
+            RuntimeRequest::Modules => plane.list_modules(),
+            RuntimeRequest::ModuleSource { file, profile_path } => {
+                plane
+                    .read_module_source(&json!({"file":file,"profile_path":profile_path}))
+                    .await
+            }
+            RuntimeRequest::InstalledModuleSource { name, profile_path } => {
+                plane
+                    .read_module_source(
+                        &json!({"source":"installed","name":name,"profile_path":profile_path}),
+                    )
+                    .await
+            }
+            RuntimeRequest::ModuleUpdateTasks => {
+                serde_json::to_value(plane.module_update_tasks()).context("serialize module tasks")
+            }
+            RuntimeRequest::StartModuleUpdate { request } => {
+                serde_json::to_value(plane.start_embedded_module_update(request)?)
+                    .context("serialize module update")
+            }
+            RuntimeRequest::ModuleUpdate { id } => serde_json::to_value(
+                plane
+                    .module_update_tasks()
+                    .tasks
+                    .into_iter()
+                    .find(|task| task.id == id)
+                    .context("module update task not found")?,
+            )
+            .context("serialize module update"),
+            RuntimeRequest::Connections { recent_after } => {
+                serde_json::to_value(plane.connections_after(recent_after.as_deref()).await)
+                    .context("serialize runtime connections")
+            }
+            RuntimeRequest::HttpCaptureStatus => {
+                serde_json::to_value(plane.http_capture_status().await)
+                    .context("serialize HTTP capture status")
+            }
+            RuntimeRequest::HttpCaptureRecords => {
+                serde_json::to_value(plane.http_capture_records().await)
+                    .context("serialize HTTP capture records")
+            }
+            RuntimeRequest::HttpCaptureRecord { id } => {
+                let record = plane
+                    .http_capture_record(id)
+                    .await
+                    .context("HTTP capture record not found")?;
+                serde_json::to_value(record).context("serialize HTTP capture record")
+            }
+            RuntimeRequest::ConfigureHttpCapture { settings } => {
+                serde_json::to_value(plane.configure_http_capture(settings).await?)
+                    .context("serialize HTTP capture status")
+            }
+            RuntimeRequest::EditHttpCapture { edit } => {
+                serde_json::to_value(plane.edit_http_capture(edit).await?)
+                    .context("serialize edited HTTP capture status")
+            }
+            RuntimeRequest::ClearHttpCapture => {
+                serde_json::to_value(plane.clear_http_capture().await)
+                    .context("serialize cleared HTTP capture status")
+            }
+            RuntimeRequest::Devices => {
+                serde_json::to_value(plane.devices()).context("serialize runtime devices")
+            }
+            RuntimeRequest::Processes => {
+                serde_json::to_value(plane.processes().await).context("serialize runtime processes")
+            }
+            RuntimeRequest::Rules => {
+                serde_json::to_value(plane.rule_declarations()).context("serialize active rules")
+            }
+            RuntimeRequest::ResetRuleHits => {
+                serde_json::to_value(plane.reset_rule_hits()).context("serialize active rules")
+            }
+            RuntimeRequest::RecentEvents { after, limit } => {
+                serde_json::to_value(plane.recent_events(after, limit))
+                    .context("serialize runtime events")
+            }
+            RuntimeRequest::RecentLogs { after, limit } => {
+                serde_json::to_value(plane.recent_logs(after, limit))
+                    .context("serialize runtime logs")
+            }
+            RuntimeRequest::Snapshot {
+                after_event,
+                after_log,
+                event_limit,
+                log_limit,
+            } => Ok(json!({
+                "status": plane.status(),
+                "readiness": plane.readiness(),
+                "metrics": plane.metrics().await,
+                "groups": plane.list_groups().await,
+                "profiles": plane.list_profile_names().await,
+                "connections": plane.connections().await,
+                "events": plane.recent_events(after_event, event_limit),
+                "logs": plane.recent_logs(after_log, log_limit),
+            })),
+            RuntimeRequest::SetOutbound { mode, policy } => serde_json::to_value(
+                plane
+                    .set_outbound(ControlOutboundRequest { mode, policy })
+                    .await?,
+            )
+            .context("serialize outbound state"),
+            RuntimeRequest::SelectGroup {
+                group,
+                member,
+                retest_active,
+            } => serde_json::to_value(
+                plane
+                    .select_group_with_options(&group, &member, retest_active)
+                    .await?,
+            )
+            .context("serialize group selection"),
+            RuntimeRequest::ClearGroupSelection {
+                group,
+                retest_active,
+            } => serde_json::to_value(
+                plane
+                    .clear_group_selection_with_options(&group, retest_active)
+                    .await?,
+            )
+            .context("serialize cleared group selection"),
+            RuntimeRequest::StartGroupTest { group, member } => {
+                serde_json::to_value(plane.start_group_test(&group, member.as_deref()).await?)
+                    .context("serialize group test")
+            }
+            RuntimeRequest::GroupTest { id } => serde_json::to_value(
+                plane
+                    .group_test_task(id)
+                    .with_context(|| format!("unknown group test task {id}"))?,
+            )
+            .context("serialize group test"),
+            RuntimeRequest::StartEditorProtocolTest { request } => serde_json::to_value(
+                plane.start_editor_protocol_test_in_temporary_storage(request.into_core()?)?,
+            )
+            .context("serialize editor protocol test"),
+            RuntimeRequest::EditorProtocolTest { id } => serde_json::to_value(
+                plane
+                    .editor_protocol_test(&id)
+                    .context("Editor test not found")?,
+            )
+            .context("serialize editor protocol test"),
+            RuntimeRequest::CancelEditorProtocolTest { id } => serde_json::to_value(
+                plane
+                    .cancel_editor_protocol_test(&id)
+                    .context("Editor test not found")?,
+            )
+            .context("serialize cancelled editor protocol test"),
+            RuntimeRequest::RetryEditorTestCleanup { id } => {
+                serde_json::to_value(plane.retry_editor_test_cleanup(&id).await?)
+                    .context("serialize editor test cleanup")
+            }
+            #[cfg(unix)]
+            RuntimeRequest::CreateEditorAuthorizationOwner => Ok(json!({
+                "owner": plane.create_editor_tailscale_authorization_owner()?,
+            })),
+            #[cfg(unix)]
+            RuntimeRequest::CloseEditorAuthorizationOwner { owner } => {
+                serde_json::to_value(plane.close_editor_tailscale_authorization_owner(&owner))
+                    .context("serialize closed authorization owner")
+            }
+            #[cfg(unix)]
+            RuntimeRequest::StartEditorTailscaleAuthorization { request } => serde_json::to_value(
+                plane.start_editor_tailscale_authorization(request.into_core()?)?,
+            )
+            .context("serialize editor authorization task"),
+            #[cfg(unix)]
+            RuntimeRequest::EditorTailscaleAuthorization { owner, id } => {
+                Ok(editor_authorization_view(
+                    plane
+                        .editor_tailscale_authorization(&owner, &id)
+                        .context("Editor authorization not found")?,
+                ))
+            }
+            #[cfg(unix)]
+            RuntimeRequest::CancelEditorTailscaleAuthorization { owner, id } => {
+                serde_json::to_value(
+                    plane
+                        .cancel_editor_tailscale_authorization(&owner, &id)
+                        .context("Editor authorization not found")?,
+                )
+                .context("serialize cancelled editor authorization")
+            }
+            #[cfg(unix)]
+            RuntimeRequest::RetryEditorAuthorizationCleanup { owner, id } => serde_json::to_value(
+                plane
+                    .retry_editor_tailscale_authorization_cleanup(&owner, &id)
+                    .await?,
+            )
+            .context("serialize editor authorization cleanup"),
+            #[cfg(unix)]
+            RuntimeRequest::EditorTailscaleSave { request } => request.execute(&plane).await,
+            #[cfg(unix)]
+            RuntimeRequest::InspectEditorTailscalePublications => {
+                let inspections = plane
+                    .inspect_editor_tailscale_publications()
+                    .await
+                    .map_err(|_| anyhow!("Editor publication inspection failed"))?;
+                serde_json::to_value(inspections)
+                    .context("serialize editor publication inspections")
+            }
+            #[cfg(unix)]
+            RuntimeRequest::DiscardUnpublishedEditorTailscalePublication { id } => {
+                let discarded = plane
+                    .discard_unpublished_editor_tailscale_publication(id)
+                    .await
+                    .map_err(|_| anyhow!("Editor unpublished publication cleanup failed"))?;
+                Ok(serde_json::json!({"discarded": discarded}))
+            }
+            #[cfg(unix)]
+            RuntimeRequest::InspectEditorTailscalePendingCount => {
+                let count = plane
+                    .inspect_editor_tailscale_pending_count()
+                    .await
+                    .map_err(|_| anyhow!("Editor identity staging inspection failed"))?;
+                Ok(serde_json::json!({"count": count}))
+            }
+            RuntimeRequest::StartProviderRefresh { id } => {
+                serde_json::to_value(plane.start_embedded_provider_refresh_task(id)?)
+                    .context("serialize external resource refresh task")
+            }
+            RuntimeRequest::ProviderRefresh { id } => serde_json::to_value(
+                plane
+                    .provider_refresh_task(id)
+                    .with_context(|| format!("unknown external resource refresh task {id}"))?,
+            )
+            .context("serialize external resource refresh task"),
+            RuntimeRequest::ResumeResourceSchedulers => {
+                plane.resume_resource_schedulers();
+                Ok(serde_json::json!({}))
+            }
+            RuntimeRequest::CancelGroupTest { id } => serde_json::to_value(
+                plane
+                    .cancel_group_test(id)
+                    .with_context(|| format!("unknown group test task {id}"))?,
+            )
+            .context("serialize cancelled group test"),
+            RuntimeRequest::Reload { expected_profile } => serde_json::to_value(
+                plane
+                    .reload_if_profile_matches(expected_profile.as_deref())
+                    .await?,
+            )
+            .context("serialize reload result"),
+            RuntimeRequest::UpdateGeodata {
+                database,
+                expected_profile,
+            } => serde_json::to_value(
+                plane
+                    .update_geodata_if_profile_matches(database, expected_profile.as_deref())
+                    .await?,
+            )
+            .context("serialize geodata update result"),
+            RuntimeRequest::UpdateManagedProfile { expected_profile } => {
+                let revision = plane
+                    .update_managed_profile_if_profile_matches(expected_profile.as_deref())
+                    .await?;
+                Ok(json!({ "updated": true, "revision": revision }))
+            }
+            RuntimeRequest::PlanProfileUrlInstall { url, directory } => {
+                serde_json::to_value(plane.plan_profile_url_install(&url, &directory).await?)
+                    .context("serialize profile URL install plan")
+            }
+            RuntimeRequest::SwitchProfile {
+                name,
+                expected_profile,
+            } => {
+                plane
+                    .switch_named_profile_if_matches(&name, expected_profile.as_deref())
+                    .await
+            }
+            RuntimeRequest::TerminateConnection { id } => {
+                serde_json::to_value(plane.terminate_connection(id).await?)
+                    .context("serialize connection termination")
+            }
+            RuntimeRequest::SetDevice { mac_address, name } => {
+                serde_json::to_value(plane.set_device(&mac_address, &name).await?)
+                    .context("serialize runtime devices")
+            }
+            RuntimeRequest::ClearDevice { mac_address } => {
+                serde_json::to_value(plane.clear_device(&mac_address).await?)
+                    .context("serialize runtime devices")
+            }
+            RuntimeRequest::QueryDns {
+                name,
+                qtype,
+                client_mode,
+            } => {
+                let qtype = match qtype.to_ascii_uppercase().as_str() {
+                    "A" => 1,
+                    "AAAA" => 28,
+                    _ => anyhow::bail!("DNS query type must be A or AAAA"),
+                };
+                serde_json::to_value(plane.query_dns(&name, qtype, client_mode, None).await?)
+                    .context("serialize DNS query")
+            }
+            RuntimeRequest::FlushDns => {
+                serde_json::to_value(plane.flush_dns().await?).context("serialize DNS flush")
+            }
+            RuntimeRequest::DnsCache => Ok(plane.dns_cache().await),
+            RuntimeRequest::ExplainRoute { request } => {
+                serde_json::to_value(plane.explain_route(request).await?)
+                    .context("serialize route explanation")
+            }
+            RuntimeRequest::StartThroughputTest { request } => {
+                serde_json::to_value(plane.start_throughput_test(request)?)
+                    .context("serialize throughput test")
+            }
+            RuntimeRequest::ThroughputTest { id } => serde_json::to_value(
+                plane
+                    .throughput_test(id)
+                    .with_context(|| format!("unknown throughput test task {id}"))?,
+            )
+            .context("serialize throughput test"),
+            RuntimeRequest::CancelThroughputTest { id } => serde_json::to_value(
+                plane
+                    .cancel_throughput_test(id)
+                    .with_context(|| format!("unknown throughput test task {id}"))?,
+            )
+            .context("serialize cancelled throughput test"),
+            RuntimeRequest::MitmState => {
+                serde_json::to_value(plane.mitm_state()).context("serialize runtime MITM state")
+            }
+            RuntimeRequest::Features => serde_json::to_value(json!({
+                "ok": true,
+                "features": plane.feature_states(),
+            }))
+            .context("serialize runtime features"),
+            RuntimeRequest::SetFeature { name, enabled } => serde_json::to_value(json!({
+                "ok": true,
+                "name": name,
+                "enabled": plane.set_feature_enabled(&name, enabled).await?,
+            }))
+            .context("serialize feature update"),
+            RuntimeRequest::SetHostFeatures {
+                system_proxy,
+                enhanced_mode,
+                helper_ready,
+            } => {
+                plane.set_host_feature_states(system_proxy, enhanced_mode, helper_ready);
+                Ok(json!({}))
+            }
+            RuntimeRequest::SetMeteredModeAllowedProcesses { paths } => {
+                plane.set_metered_mode_allowed_process_paths(paths)?;
+                Ok(json!({}))
+            }
+            RuntimeRequest::CompleteHostFeatureRequest { id, enabled, error } => {
+                let result = match (enabled, error) {
+                    (Some(enabled), None) => Ok(enabled),
+                    (None, Some(error)) => Err(error),
+                    _ => anyhow::bail!("host feature response must have enabled or error"),
+                };
+                plane.complete_host_feature_request(id, result)?;
+                Ok(json!({}))
+            }
+            RuntimeRequest::NetworkSummary => {
+                serde_json::to_value(plane.network_summary()).context("serialize network summary")
+            }
+            RuntimeRequest::SetNetworkContext { context } => {
+                serde_json::to_value(plane.set_network_context(context).await?)
+                    .context("serialize network context update")
+            }
+            RuntimeRequest::ProfileDiff => plane.profile_diff().await,
+            RuntimeRequest::ScriptLog { script, limit } => {
+                serde_json::to_value(plane.script_records(script.as_deref(), limit))
+                    .context("serialize script records")
+            }
+            RuntimeRequest::ScriptEditorEvaluate { request } => {
+                serde_json::to_value(plane.evaluate_script_editor(request).await?)
+                    .context("serialize script editor evaluation")
+            }
+            RuntimeRequest::ReadRemoteScriptSource { request } => {
+                serde_json::to_value(plane.read_remote_script_source(request).await?)
+                    .context("serialize remote script source")
+            }
+            RuntimeRequest::ReadProfileSectionView {
+                profile_path,
+                expected_revision,
+                section,
+                arg,
+            } => {
+                plane
+                    .read_profile_section_view(
+                        &profile_path,
+                        expected_revision,
+                        &section,
+                        arg.as_deref(),
+                    )
+                    .await
+            }
+            RuntimeRequest::ReadProfileNamedSectionNames {
+                profile_path,
+                expected_revision,
+                section,
+            } => {
+                plane
+                    .read_profile_named_section_names(&profile_path, expected_revision, &section)
+                    .await
+            }
+            RuntimeRequest::ReadCachedProfileNamedSectionNames {
+                profile_path,
+                section,
+                expected_binding,
+            } => {
+                plane
+                    .read_cached_profile_named_section_names(
+                        &profile_path,
+                        &section,
+                        expected_binding.as_deref(),
+                    )
+                    .await
+            }
+            RuntimeRequest::ReadCachedProfileSectionView {
+                profile_path,
+                section,
+                arg,
+                expected_binding,
+            } => {
+                plane
+                    .read_cached_profile_section_view(
+                        &profile_path,
+                        &section,
+                        arg.as_deref(),
+                        expected_binding.as_deref(),
+                    )
+                    .await
+            }
+            RuntimeRequest::EncryptionBenchmark { data_size_mib } => {
+                plane.encryption_benchmark(data_size_mib).await
+            }
+            RuntimeRequest::ReadProfileSourceDocument {
+                profile_path,
+                expected_revision,
+                section,
+                arg,
+                source_id,
+            } => {
+                plane
+                    .read_profile_source_document(
+                        &profile_path,
+                        expected_revision,
+                        &section,
+                        arg.as_deref(),
+                        &source_id,
+                    )
+                    .await
+            }
+            RuntimeRequest::ReadProfileRuleResource {
+                profile_path,
+                expected_revision,
+                declaration,
+            } => serde_json::to_value(
+                plane
+                    .read_profile_rule_resource(&profile_path, expected_revision, &declaration)
+                    .await?,
+            )
+            .context("serialize rule resource"),
+            RuntimeRequest::ReadProfileLocalRuleResource {
+                profile_path,
+                expected_revision,
+                expected_binding,
+                resource,
+            } => serde_json::to_value(
+                plane
+                    .read_profile_local_rule_resource(
+                        &profile_path,
+                        expected_revision,
+                        expected_binding.as_deref(),
+                        &resource,
+                    )
+                    .await?,
+            )
+            .context("serialize rule resource"),
+            RuntimeRequest::ReadCachedProfileRuleResource {
+                profile_path,
+                expected_binding,
+                declaration,
+            } => serde_json::to_value(
+                plane
+                    .read_cached_profile_rule_resource(
+                        &profile_path,
+                        &expected_binding,
+                        &declaration,
+                    )
+                    .await?,
+            )
+            .context("serialize rule resource"),
+            RuntimeRequest::ReadCachedProfileSourceDocument {
+                profile_path,
+                section,
+                arg,
+                source_id,
+                expected_binding,
+            } => {
+                plane
+                    .read_cached_profile_source_document(
+                        &profile_path,
+                        &section,
+                        arg.as_deref(),
+                        &source_id,
+                        &expected_binding,
+                    )
+                    .await
+            }
+        }
     }
 
     fn next_event(&self, timeout: Duration) -> Result<Value> {

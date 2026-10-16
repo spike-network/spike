@@ -369,6 +369,11 @@ impl RuntimeControl {
         self.force_shutdown.cancel();
     }
 
+    /// Resolves once a graceful or forced shutdown has been requested.
+    pub async fn shutdown_requested(&self) {
+        self.shutdown.cancelled().await;
+    }
+
     /// Return the live control plane after the runtime has finished startup.
     pub fn control_plane(&self) -> Option<Arc<ControlPlane>> {
         let state = self
