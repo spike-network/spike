@@ -1,16 +1,20 @@
 //! Best-effort process metadata for locally originated flows.
 //!
 //! Linux reads `/proc/net/tcp{,6}` and `/proc/<pid>/fd`. macOS walks
-//! `proc_listallpids` / `PROC_PIDLISTFDS` / `PROC_PIDFDSOCKETINFO`. Same-host
+//! `proc_listallpids` / `PROC_PIDLISTFDS` / `PROC_PIDFDSOCKETINFO`. Windows
+//! reads the IP Helper owner-PID socket tables. Same-host
 //! explicit inbounds reuse the accepted peer and listener address. Forwarded
 //! and remote clients stay unknown.
 //!
 //! One scan answers every lookup queued when it starts, so a burst of new
 //! connections costs a few scans rather than one each.
 #![cfg_attr(
-    not(any(target_os = "linux", target_os = "macos", test)),
+    not(any(target_os = "linux", target_os = "macos", windows, test)),
     allow(dead_code)
 )]
+
+#[cfg(any(windows, test))]
+mod windows;
 
 use crate::runtime::capture::gateway::GatewayClientScope;
 use crate::runtime::router::RequestMeta;
@@ -20,18 +24,18 @@ use std::net::{IpAddr, SocketAddr};
 #[cfg(any(target_os = "linux", target_os = "macos", test))]
 use std::path::Path;
 use std::sync::Arc;
-#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[cfg(any(target_os = "linux", target_os = "macos", windows))]
 use std::time::Duration;
-#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[cfg(any(target_os = "linux", target_os = "macos", windows))]
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, oneshot};
 
 /// How long a lookup waits for a scan to take it, then for that scan.
-#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[cfg(any(target_os = "linux", target_os = "macos", windows))]
 const PROCESS_LOOKUP_TIMEOUT: Duration = Duration::from_millis(100);
-#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[cfg(any(target_os = "linux", target_os = "macos", windows))]
 const PROCESS_LOOKUP_CONCURRENCY: usize = 4;
 /// Lookups beyond this many waiting for a scan report `busy` at once.
-#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[cfg(any(target_os = "linux", target_os = "macos", windows))]
 const MAX_WAITING_LOOKUPS: usize = 4_096;
 const MAX_METADATA_TEXT_BYTES: usize = 4_096;
 
@@ -222,7 +226,7 @@ impl ProcessMetadata {
 
 #[derive(Debug, Clone)]
 pub(crate) struct ProcessMetadataResolver {
-    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[cfg(any(target_os = "linux", target_os = "macos", windows))]
     queue: Arc<LookupQueue>,
 }
 
@@ -230,7 +234,7 @@ pub(crate) struct ProcessMetadataResolver {
 impl Default for ProcessMetadataResolver {
     fn default() -> Self {
         Self {
-            #[cfg(any(target_os = "linux", target_os = "macos"))]
+            #[cfg(any(target_os = "linux", target_os = "macos", windows))]
             queue: Arc::new(LookupQueue::new(scan_local_sockets)),
         }
     }
@@ -254,7 +258,7 @@ impl ProcessMetadataResolver {
 /// Lookups waiting for a scan. A scan only answers lookups queued before it
 /// started, which a scan of its own would have seen too, so sharing one
 /// changes no result.
-#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[cfg(any(target_os = "linux", target_os = "macos", windows))]
 #[derive(Debug)]
 struct LookupQueue {
     waiting: std::sync::Mutex<Vec<WaitingLookup>>,
@@ -263,7 +267,7 @@ struct LookupQueue {
     timeout: Duration,
 }
 
-#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[cfg(any(target_os = "linux", target_os = "macos", windows))]
 #[derive(Debug)]
 struct WaitingLookup {
     flow: LookupFlow,
@@ -271,7 +275,7 @@ struct WaitingLookup {
     reply: oneshot::Sender<ProcessMetadata>,
 }
 
-#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[cfg(any(target_os = "linux", target_os = "macos", windows))]
 impl LookupQueue {
     fn new(scan: fn(&[LookupFlow]) -> Vec<ProcessMetadata>) -> Self {
         Self {
@@ -441,7 +445,7 @@ impl ProcessMetadataResolver {
     ) -> ProcessMetadata {
         if observed_by_rules
             || scope == GatewayClientScope::Forwarded
-            || cfg!(not(any(target_os = "linux", target_os = "macos")))
+            || cfg!(not(any(target_os = "linux", target_os = "macos", windows)))
         {
             return self.resolve(protocol, source, destination, scope).await;
         }
@@ -470,12 +474,12 @@ impl ProcessMetadataResolver {
         if scope == GatewayClientScope::Forwarded {
             return ProcessMetadata::unknown("forwarded");
         }
-        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+        #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
         {
             let _ = (protocol, source, destination);
             ProcessMetadata::unknown("unsupported_platform")
         }
-        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        #[cfg(any(target_os = "linux", target_os = "macos", windows))]
         {
             self.queue
                 .lookup(LookupFlow {
@@ -490,7 +494,7 @@ impl ProcessMetadataResolver {
 
 /// Attribute every flow from one pass over the system's sockets; results
 /// follow the order of `flows`.
-#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[cfg(any(target_os = "linux", target_os = "macos", windows))]
 fn scan_local_sockets(flows: &[LookupFlow]) -> Vec<ProcessMetadata> {
     #[cfg(target_os = "linux")]
     {
@@ -499,6 +503,10 @@ fn scan_local_sockets(flows: &[LookupFlow]) -> Vec<ProcessMetadata> {
     #[cfg(target_os = "macos")]
     {
         scan_libproc(flows)
+    }
+    #[cfg(windows)]
+    {
+        windows::scan(flows)
     }
 }
 

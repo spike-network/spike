@@ -1,0 +1,479 @@
+//! Windows socket owners from the IP Helper owner-PID tables, then the image
+//! path of each owning process.
+//!
+//! Tables are parsed from raw bytes so the layout code is tested everywhere.
+//! Addresses and ports are stored in network byte order.
+
+#[cfg(windows)]
+use super::ProcessMetadata;
+use super::{FlowPorts, LookupFlow, TransportProtocol};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
+
+const TCP4_ROW: usize = 24;
+const TCP6_ROW: usize = 56;
+const UDP4_ROW: usize = 12;
+const UDP6_ROW: usize = 28;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Family {
+    V4,
+    V6,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct OwnedSocket {
+    pub(super) local: SocketAddr,
+    pub(super) remote: SocketAddr,
+    pub(super) pid: u32,
+}
+
+/// Parse a `MIB_{TCP,UDP}{,6}TABLE_OWNER_PID`; `None` when the row count does
+/// not fit in `table`.
+pub(super) fn parse_table(
+    protocol: TransportProtocol,
+    family: Family,
+    table: &[u8],
+) -> Option<Vec<OwnedSocket>> {
+    let row_size = match (protocol, family) {
+        (TransportProtocol::Tcp, Family::V4) => TCP4_ROW,
+        (TransportProtocol::Tcp, Family::V6) => TCP6_ROW,
+        (TransportProtocol::Udp, Family::V4) => UDP4_ROW,
+        (TransportProtocol::Udp, Family::V6) => UDP6_ROW,
+    };
+    let count = usize::try_from(u32_at(table, 0)?).ok()?;
+    let rows = table.get(4..count.checked_mul(row_size)?.checked_add(4)?)?;
+    let unspecified = match family {
+        Family::V4 => SocketAddr::new(Ipv4Addr::UNSPECIFIED.into(), 0),
+        Family::V6 => SocketAddr::new(Ipv6Addr::UNSPECIFIED.into(), 0),
+    };
+    rows.chunks_exact(row_size)
+        .map(|row| {
+            Some(match (protocol, family) {
+                (TransportProtocol::Tcp, Family::V4) => OwnedSocket {
+                    local: SocketAddr::new(ipv4_at(row, 4)?, port_at(row, 8)?),
+                    remote: SocketAddr::new(ipv4_at(row, 12)?, port_at(row, 16)?),
+                    pid: u32_at(row, 20)?,
+                },
+                (TransportProtocol::Tcp, Family::V6) => OwnedSocket {
+                    local: SocketAddr::new(ipv6_at(row, 0)?, port_at(row, 20)?),
+                    remote: SocketAddr::new(ipv6_at(row, 24)?, port_at(row, 44)?),
+                    pid: u32_at(row, 52)?,
+                },
+                (TransportProtocol::Udp, Family::V4) => OwnedSocket {
+                    local: SocketAddr::new(ipv4_at(row, 0)?, port_at(row, 4)?),
+                    remote: unspecified,
+                    pid: u32_at(row, 8)?,
+                },
+                (TransportProtocol::Udp, Family::V6) => OwnedSocket {
+                    local: SocketAddr::new(ipv6_at(row, 0)?, port_at(row, 20)?),
+                    remote: unspecified,
+                    pid: u32_at(row, 24)?,
+                },
+            })
+        })
+        .collect()
+}
+
+fn u32_at(buf: &[u8], offset: usize) -> Option<u32> {
+    Some(u32::from_ne_bytes(
+        buf.get(offset..offset + 4)?.try_into().ok()?,
+    ))
+}
+
+fn port_at(buf: &[u8], offset: usize) -> Option<u16> {
+    Some(u16::from_be_bytes(
+        buf.get(offset..offset + 2)?.try_into().ok()?,
+    ))
+}
+
+fn ipv4_at(buf: &[u8], offset: usize) -> Option<IpAddr> {
+    let octets: [u8; 4] = buf.get(offset..offset + 4)?.try_into().ok()?;
+    Some(Ipv4Addr::from(octets).into())
+}
+
+fn ipv6_at(buf: &[u8], offset: usize) -> Option<IpAddr> {
+    let octets: [u8; 16] = buf.get(offset..offset + 16)?.try_into().ok()?;
+    Some(Ipv6Addr::from(octets).into())
+}
+
+/// Score each socket against the flows on its local port. PID 0 holds
+/// sockets in TIME_WAIT that no process owns any more.
+pub(super) fn add_scores(
+    protocol: TransportProtocol,
+    sockets: &[OwnedSocket],
+    flows: &[LookupFlow],
+    ports: &FlowPorts,
+    matches: &mut [Vec<(u32, u8)>],
+) {
+    for socket in sockets.iter().filter(|socket| socket.pid != 0) {
+        for index in ports.matching(socket.local.port()) {
+            let flow = flows[index];
+            if flow.protocol != protocol {
+                continue;
+            }
+            if let Some(score) = super::flow_match_score(
+                protocol,
+                socket.local,
+                socket.remote,
+                flow.source,
+                flow.destination,
+            ) {
+                matches[index].push((socket.pid, score));
+            }
+        }
+    }
+}
+
+/// The single best-scoring owner, or the reason there is none.
+pub(super) fn select_owner(mut matches: Vec<(u32, u8)>) -> Result<u32, &'static str> {
+    let best = matches
+        .iter()
+        .map(|(_, score)| *score)
+        .max()
+        .ok_or("not_found")?;
+    matches.retain(|(_, score)| *score == best);
+    matches.sort_unstable();
+    matches.dedup_by_key(|(pid, _)| *pid);
+    match matches.as_slice() {
+        [(pid, _)] => Ok(*pid),
+        _ => Err("ambiguous_process"),
+    }
+}
+
+/// The file name of a Win32 image path such as `C:\Tools\app.exe`.
+pub(super) fn image_name(path: &str) -> Option<&str> {
+    path.rsplit(['\\', '/'])
+        .next()
+        .filter(|name| !name.is_empty())
+}
+
+#[cfg(windows)]
+pub(super) fn scan(flows: &[LookupFlow]) -> Vec<ProcessMetadata> {
+    let ports = FlowPorts::new(flows);
+    let mut matches = vec![Vec::new(); flows.len()];
+    let mut unavailable = false;
+    for protocol in [TransportProtocol::Tcp, TransportProtocol::Udp] {
+        if !flows.iter().any(|flow| flow.protocol == protocol) {
+            continue;
+        }
+        for family in [Family::V4, Family::V6] {
+            match system::owner_table(protocol, family)
+                .ok()
+                .and_then(|table| parse_table(protocol, family, &table))
+            {
+                Some(sockets) => add_scores(protocol, &sockets, flows, &ports, &mut matches),
+                None => unavailable = true,
+            }
+        }
+    }
+    let mut processes = std::collections::HashMap::new();
+    matches
+        .into_iter()
+        .map(|matches| match select_owner(matches) {
+            Ok(pid) => processes
+                .entry(pid)
+                .or_insert_with(|| process_metadata(pid))
+                .clone(),
+            Err("not_found") if unavailable => ProcessMetadata::unknown("proc_unavailable"),
+            Err(reason) => ProcessMetadata::unknown(reason),
+        })
+        .collect()
+}
+
+#[cfg(windows)]
+fn process_metadata(pid: u32) -> ProcessMetadata {
+    let path = system::image_path(pid)
+        .map(|path| super::bounded_text(&path))
+        .filter(|path| !path.is_empty());
+    let name = path
+        .as_deref()
+        .and_then(image_name)
+        .map(super::bounded_text)
+        // The kernel's System process has no image path.
+        .or_else(|| (pid == 4).then(|| "System".to_owned()));
+    ProcessMetadata {
+        pid: Some(pid),
+        uid: None,
+        name,
+        path,
+        cgroup: None,
+        container: None,
+        lookup: "matched".into(),
+        deferred: None,
+    }
+}
+
+#[cfg(windows)]
+mod system {
+    use super::{Family, TransportProtocol};
+    use std::os::windows::io::{FromRawHandle, OwnedHandle};
+    use windows_sys::Win32::Foundation::{ERROR_INSUFFICIENT_BUFFER, NO_ERROR};
+    use windows_sys::Win32::NetworkManagement::IpHelper::{
+        GetExtendedTcpTable, GetExtendedUdpTable, TCP_TABLE_OWNER_PID_CONNECTIONS,
+        UDP_TABLE_OWNER_PID,
+    };
+    use windows_sys::Win32::System::Threading::{
+        OpenProcess, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION,
+        QueryFullProcessImageNameW,
+    };
+
+    const AF_INET: u32 = 2;
+    const AF_INET6: u32 = 23;
+    const TABLE_ATTEMPTS: usize = 4;
+    /// Rows of headroom for sockets opened between sizing and reading.
+    const TABLE_SLACK: u32 = 64 * 56;
+
+    /// Read one owner-PID table, retrying while it grows between calls.
+    pub(super) fn owner_table(protocol: TransportProtocol, family: Family) -> Result<Vec<u8>, u32> {
+        let family = match family {
+            Family::V4 => AF_INET,
+            Family::V6 => AF_INET6,
+        };
+        let mut size = 0_u32;
+        for _ in 0..TABLE_ATTEMPTS {
+            // u32 storage keeps the table's DWORD fields aligned.
+            let mut buffer = vec![0_u32; size.div_ceil(4) as usize];
+            let mut capacity = u32::try_from(buffer.len() * 4).unwrap_or(u32::MAX);
+            let table = if buffer.is_empty() {
+                std::ptr::null_mut()
+            } else {
+                buffer.as_mut_ptr().cast()
+            };
+            // SAFETY: `table` is null or points to `capacity` writable bytes.
+            let result = unsafe {
+                match protocol {
+                    TransportProtocol::Tcp => GetExtendedTcpTable(
+                        table,
+                        &mut capacity,
+                        0,
+                        family,
+                        TCP_TABLE_OWNER_PID_CONNECTIONS,
+                        0,
+                    ),
+                    TransportProtocol::Udp => {
+                        GetExtendedUdpTable(table, &mut capacity, 0, family, UDP_TABLE_OWNER_PID, 0)
+                    }
+                }
+            };
+            match result {
+                NO_ERROR if !buffer.is_empty() => {
+                    return Ok(buffer.into_iter().flat_map(u32::to_ne_bytes).collect());
+                }
+                NO_ERROR | ERROR_INSUFFICIENT_BUFFER => {
+                    size = capacity.saturating_add(TABLE_SLACK);
+                }
+                error => return Err(error),
+            }
+        }
+        Err(ERROR_INSUFFICIENT_BUFFER)
+    }
+
+    pub(super) fn image_path(pid: u32) -> Option<String> {
+        // SAFETY: plain call; a null handle reports failure.
+        let raw = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };
+        if raw.is_null() {
+            return None;
+        }
+        // SAFETY: `raw` is a fresh process handle that nothing else owns.
+        let process = unsafe { OwnedHandle::from_raw_handle(raw) };
+        for capacity in [260_u32, 32_768] {
+            let mut buffer = vec![0_u16; capacity as usize];
+            let mut written = capacity;
+            // SAFETY: `buffer` has room for `written` UTF-16 units.
+            let ok = unsafe {
+                QueryFullProcessImageNameW(
+                    std::os::windows::io::AsRawHandle::as_raw_handle(&process),
+                    PROCESS_NAME_WIN32,
+                    buffer.as_mut_ptr(),
+                    &mut written,
+                )
+            };
+            if ok != 0 {
+                return Some(String::from_utf16_lossy(&buffer[..written as usize]));
+            }
+        }
+        None
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn table(rows: &[Vec<u8>]) -> Vec<u8> {
+        let mut table = u32::try_from(rows.len()).unwrap().to_ne_bytes().to_vec();
+        for row in rows {
+            table.extend_from_slice(row);
+        }
+        table
+    }
+
+    fn port(value: u16) -> [u8; 4] {
+        let [high, low] = value.to_be_bytes();
+        [high, low, 0, 0]
+    }
+
+    fn tcp4_row(local: [u8; 4], lport: u16, remote: [u8; 4], rport: u16, pid: u32) -> Vec<u8> {
+        let mut row = 5_u32.to_ne_bytes().to_vec();
+        row.extend_from_slice(&local);
+        row.extend_from_slice(&port(lport));
+        row.extend_from_slice(&remote);
+        row.extend_from_slice(&port(rport));
+        row.extend_from_slice(&pid.to_ne_bytes());
+        assert_eq!(row.len(), TCP4_ROW);
+        row
+    }
+
+    fn tcp6_row(local: Ipv6Addr, lport: u16, remote: Ipv6Addr, rport: u16, pid: u32) -> Vec<u8> {
+        let mut row = local.octets().to_vec();
+        row.extend_from_slice(&0_u32.to_ne_bytes());
+        row.extend_from_slice(&port(lport));
+        row.extend_from_slice(&remote.octets());
+        row.extend_from_slice(&0_u32.to_ne_bytes());
+        row.extend_from_slice(&port(rport));
+        row.extend_from_slice(&5_u32.to_ne_bytes());
+        row.extend_from_slice(&pid.to_ne_bytes());
+        assert_eq!(row.len(), TCP6_ROW);
+        row
+    }
+
+    fn udp4_row(local: [u8; 4], lport: u16, pid: u32) -> Vec<u8> {
+        let mut row = local.to_vec();
+        row.extend_from_slice(&port(lport));
+        row.extend_from_slice(&pid.to_ne_bytes());
+        assert_eq!(row.len(), UDP4_ROW);
+        row
+    }
+
+    fn udp6_row(local: Ipv6Addr, lport: u16, pid: u32) -> Vec<u8> {
+        let mut row = local.octets().to_vec();
+        row.extend_from_slice(&0_u32.to_ne_bytes());
+        row.extend_from_slice(&port(lport));
+        row.extend_from_slice(&pid.to_ne_bytes());
+        assert_eq!(row.len(), UDP6_ROW);
+        row
+    }
+
+    fn flow(protocol: TransportProtocol, source: &str, destination: &str) -> LookupFlow {
+        LookupFlow {
+            protocol,
+            source: source.parse().unwrap(),
+            destination: destination.parse().unwrap(),
+        }
+    }
+
+    #[test]
+    fn parses_every_owner_table_layout_in_network_byte_order() {
+        let v6 = "2001:db8::1".parse::<Ipv6Addr>().unwrap();
+        let tcp4 = table(&[tcp4_row([192, 0, 2, 1], 50_000, [198, 51, 100, 7], 443, 42)]);
+        assert_eq!(
+            parse_table(TransportProtocol::Tcp, Family::V4, &tcp4).unwrap(),
+            [OwnedSocket {
+                local: "192.0.2.1:50000".parse().unwrap(),
+                remote: "198.51.100.7:443".parse().unwrap(),
+                pid: 42,
+            }]
+        );
+        let tcp6 = table(&[tcp6_row(v6, 50_001, Ipv6Addr::LOCALHOST, 8443, 43)]);
+        assert_eq!(
+            parse_table(TransportProtocol::Tcp, Family::V6, &tcp6).unwrap(),
+            [OwnedSocket {
+                local: "[2001:db8::1]:50001".parse().unwrap(),
+                remote: "[::1]:8443".parse().unwrap(),
+                pid: 43,
+            }]
+        );
+        let udp4 = table(&[udp4_row([0, 0, 0, 0], 50_002, 44)]);
+        assert_eq!(
+            parse_table(TransportProtocol::Udp, Family::V4, &udp4).unwrap(),
+            [OwnedSocket {
+                local: "0.0.0.0:50002".parse().unwrap(),
+                remote: "0.0.0.0:0".parse().unwrap(),
+                pid: 44,
+            }]
+        );
+        let udp6 = table(&[udp6_row(v6, 50_003, 45)]);
+        assert_eq!(
+            parse_table(TransportProtocol::Udp, Family::V6, &udp6).unwrap(),
+            [OwnedSocket {
+                local: "[2001:db8::1]:50003".parse().unwrap(),
+                remote: "[::]:0".parse().unwrap(),
+                pid: 45,
+            }]
+        );
+    }
+
+    #[test]
+    fn rejects_tables_shorter_than_their_row_count() {
+        let mut short = table(&[udp4_row([192, 0, 2, 1], 50_000, 7)]);
+        short.pop();
+        assert!(parse_table(TransportProtocol::Udp, Family::V4, &short).is_none());
+        assert!(parse_table(TransportProtocol::Udp, Family::V4, &[1, 0]).is_none());
+        let huge = u32::MAX.to_ne_bytes();
+        assert!(parse_table(TransportProtocol::Tcp, Family::V6, &huge).is_none());
+        assert_eq!(
+            parse_table(TransportProtocol::Tcp, Family::V4, &table(&[])).unwrap(),
+            []
+        );
+    }
+
+    #[test]
+    fn exact_connection_beats_wildcard_and_orphaned_rows_are_ignored() {
+        let flows = [
+            flow(
+                TransportProtocol::Tcp,
+                "192.0.2.1:50000",
+                "198.51.100.7:443",
+            ),
+            flow(TransportProtocol::Udp, "192.0.2.1:50001", "203.0.113.9:53"),
+            flow(
+                TransportProtocol::Tcp,
+                "192.0.2.1:50002",
+                "198.51.100.7:443",
+            ),
+        ];
+        let ports = FlowPorts::new(&flows);
+        let mut matches = vec![Vec::new(); flows.len()];
+        let tcp = parse_table(
+            TransportProtocol::Tcp,
+            Family::V4,
+            &table(&[
+                tcp4_row([192, 0, 2, 1], 50_000, [198, 51, 100, 7], 443, 10),
+                tcp4_row([192, 0, 2, 1], 50_002, [198, 51, 100, 7], 443, 0),
+                // The runtime's accepted side shares no client port.
+                tcp4_row([127, 0, 0, 1], 19_000, [192, 0, 2, 1], 50_000, 99),
+            ]),
+        )
+        .unwrap();
+        let udp = parse_table(
+            TransportProtocol::Udp,
+            Family::V4,
+            &table(&[
+                udp4_row([0, 0, 0, 0], 50_001, 20),
+                udp4_row([192, 0, 2, 1], 50_001, 21),
+            ]),
+        )
+        .unwrap();
+        add_scores(TransportProtocol::Tcp, &tcp, &flows, &ports, &mut matches);
+        add_scores(TransportProtocol::Udp, &udp, &flows, &ports, &mut matches);
+        let owners = matches.into_iter().map(select_owner).collect::<Vec<_>>();
+        assert_eq!(owners, [Ok(10), Ok(21), Err("not_found")]);
+    }
+
+    #[test]
+    fn equal_scores_from_different_processes_are_ambiguous() {
+        assert_eq!(select_owner(vec![(7, 4), (7, 4), (3, 1)]), Ok(7));
+        assert_eq!(select_owner(vec![(7, 4), (8, 4)]), Err("ambiguous_process"));
+        assert_eq!(select_owner(Vec::new()), Err("not_found"));
+    }
+
+    #[test]
+    fn image_names_follow_win32_separators() {
+        assert_eq!(
+            image_name(r"C:\Program Files\Example\example.exe"),
+            Some("example.exe")
+        );
+        assert_eq!(image_name("example.exe"), Some("example.exe"));
+        assert_eq!(image_name(r"C:\Example\"), None);
+    }
+}
