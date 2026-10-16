@@ -20,12 +20,12 @@ pub struct CachedManagedProfileGraphPreparation {
 }
 
 impl CachedManagedProfileGraphPreparation {
-    #[cfg(unix)]
+    #[cfg(any(unix, windows))]
     pub(super) fn cache_directory(&self) -> &Path {
         &self.seed.cache_dir
     }
 
-    #[cfg(unix)]
+    #[cfg(any(unix, windows))]
     pub(super) fn original_cache_generation(&self) -> &Path {
         &self.seed.cache_generation
     }
@@ -287,7 +287,7 @@ pub async fn commit_cached_managed_profile_graph(
 
 /// Persist the expected cache handoff before the commit point. The record must
 /// be resolved against the live generation, not treated as proof of success.
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 #[doc(hidden)]
 pub async fn commit_cached_managed_profile_graph_with_checkpoint(
     plan: &CachedManagedProfileGraphPreparation,
@@ -389,7 +389,7 @@ impl PreparedManagedProfileGraphSeed<'_> {
         self.commit_inner(receipts, |_, _| Ok(())).await
     }
 
-    #[cfg(unix)]
+    #[cfg(any(unix, windows))]
     async fn commit_with_checkpoint(
         self,
         receipts: &[super::super::profile_source_edit::PublishedProfileSource],
@@ -731,7 +731,7 @@ async fn verify_handoff_original(
 
 /// Revalidate a rollback's recorded identities. Removed files stay absent;
 /// remaining files must still match, and unrecorded destinations are not adopted.
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 #[doc(hidden)]
 pub async fn verify_cached_managed_profile_graph_rollback(
     plan: &CachedManagedProfileGraphPreparation,
@@ -747,7 +747,7 @@ pub async fn verify_cached_managed_profile_graph_rollback(
     verify_rollback_files(plan, recorded)
 }
 
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 pub(super) fn verify_rollback_files(
     plan: &CachedManagedProfileGraphPreparation,
     recorded: &[super::super::profile_source_edit::PublishedProfileSource],
@@ -783,7 +783,7 @@ pub(super) fn verify_rollback_files(
 }
 
 /// Physical cleanup only: absence does not certify the original namespace or cache binding.
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 #[doc(hidden)]
 pub fn verify_cached_managed_profile_graph_rollback_complete(
     plan: &CachedManagedProfileGraphPreparation,

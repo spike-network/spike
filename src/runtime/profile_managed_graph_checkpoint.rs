@@ -8,13 +8,18 @@ use super::{
     verify_cached_managed_profile_graph_rollback,
 };
 use anyhow::{Result, anyhow, ensure};
+#[cfg(unix)]
 use cap_std::fs::{Dir, OpenOptionsExt as _};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
+#[cfg(unix)]
 use std::ffi::CString;
 use std::fs::OpenOptions;
 use std::io::{Read, Write};
+#[cfg(unix)]
 use std::os::fd::{AsRawFd, FromRawFd};
+#[cfg(unix)]
 use std::os::unix::ffi::OsStrExt;
+#[cfg(unix)]
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::Path;
 use std::path::PathBuf;
@@ -536,6 +541,7 @@ pub async fn load_published_managed_graph_checkpoint(
     Ok(record)
 }
 
+#[cfg(unix)]
 fn private_directory(path: &Path) -> Result<Dir> {
     ensure!(path.is_absolute(), "Checkpoint path must be absolute");
     let parent = path
@@ -572,6 +578,7 @@ pub async fn save_prepared_managed_graph_checkpoint(
     )
 }
 
+#[cfg(unix)]
 fn write_record(path: &Path, record: &impl Serialize) -> Result<()> {
     let directory = private_directory(path)?;
     let bytes = serde_json::to_vec(record)?;
@@ -632,6 +639,126 @@ fn write_record(path: &Path, record: &impl Serialize) -> Result<()> {
     result
 }
 
+/// Windows storage keeps the Unix contract with handle checks: the parent is a
+/// plain private directory, records are never replaced, and a record is linked
+/// into place only after its body is flushed. NTFS journals the link itself;
+/// there is no separate directory sync.
+#[cfg(windows)]
+mod windows_storage {
+    use super::super::super::editor_storage::windows::{
+        is_private, open_directory, same_directory,
+    };
+    use anyhow::{Result, anyhow, ensure};
+    use std::fs::File;
+    use std::os::windows::fs::{MetadataExt as _, OpenOptionsExt as _};
+    use std::path::{Path, PathBuf};
+    use windows_sys::Win32::Storage::FileSystem::{
+        FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_OPEN_REPARSE_POINT,
+    };
+
+    pub(super) struct PrivateDirectory {
+        pub(super) path: PathBuf,
+        handle: File,
+    }
+
+    impl PrivateDirectory {
+        pub(super) fn open(path: &Path) -> Result<Self> {
+            ensure!(path.is_absolute(), "Checkpoint path must be absolute");
+            let parent = path
+                .parent()
+                .ok_or_else(|| anyhow!("Checkpoint directory is missing"))?;
+            let handle = open_directory(parent)
+                .map_err(|_| anyhow!("Checkpoint directory is unavailable"))?;
+            ensure!(
+                is_private(&handle).unwrap_or(false),
+                "Checkpoint directory must be private"
+            );
+            Ok(Self {
+                path: parent.to_path_buf(),
+                handle,
+            })
+        }
+
+        /// Path operations stay inside the verified directory only while its
+        /// name still resolves to the held handle.
+        pub(super) fn verify(&self) -> Result<()> {
+            let current =
+                open_directory(&self.path).map_err(|_| anyhow!("Checkpoint directory changed"))?;
+            ensure!(
+                same_directory(&self.handle, &current).unwrap_or(false),
+                "Checkpoint directory changed"
+            );
+            Ok(())
+        }
+    }
+
+    /// Open a regular private file itself, never the target of a reparse point.
+    pub(super) fn open_record(directory: &PrivateDirectory, path: &Path) -> Result<File> {
+        let file = std::fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+            .open(path)
+            .map_err(|_| anyhow!("Checkpoint is unavailable"))?;
+        directory.verify()?;
+        let metadata = file.metadata()?;
+        ensure!(
+            metadata.is_file()
+                && metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT == 0
+                && is_private(&file).unwrap_or(false),
+            "Checkpoint file must be private"
+        );
+        Ok(file)
+    }
+}
+
+#[cfg(windows)]
+fn write_record(path: &Path, record: &impl Serialize) -> Result<()> {
+    let directory = windows_storage::PrivateDirectory::open(path)?;
+    let bytes = serde_json::to_vec(record)?;
+    ensure!(
+        bytes.len() as u64 <= MAX_BYTES,
+        "Checkpoint exceeds the size limit"
+    );
+    ensure!(path.file_name().is_some(), "Checkpoint name is missing");
+    let temporary = directory
+        .path
+        .join(format!(".checkpoint-{:032x}.tmp", rand::random::<u128>()));
+    let mut file = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&temporary)
+        .map_err(|_| anyhow!("Checkpoint cannot be created"))?;
+    let result = (|| {
+        #[cfg(test)]
+        checkpoint_write_boundary(path, "partial", &mut file, &bytes);
+        file.write_all(&bytes)
+            .map_err(|_| anyhow!("Checkpoint write failed"))?;
+        file.sync_all()
+            .map_err(|_| anyhow!("Checkpoint file sync failed"))?;
+        #[cfg(test)]
+        checkpoint_write_boundary(path, "synced", &mut file, &bytes);
+        directory.verify()?;
+        // A hard link never replaces an existing record.
+        std::fs::hard_link(&temporary, path)
+            .map_err(|_| anyhow!("Checkpoint cannot be published"))?;
+        directory.verify()?;
+        #[cfg(test)]
+        checkpoint_write_boundary(path, "published", &mut file, &bytes);
+        Ok(())
+    })();
+    drop(file);
+    // The final record is already durable; leftover scratch files do not revoke it.
+    let _ = std::fs::remove_file(&temporary);
+    result
+}
+
+#[cfg(windows)]
+fn read_record<T: DeserializeOwned>(path: &Path) -> Result<T> {
+    let directory = windows_storage::PrivateDirectory::open(path)?;
+    let file = windows_storage::open_record(&directory, path)?;
+    read_bounded(file)
+}
+
 #[cfg(test)]
 fn checkpoint_write_boundary(path: &Path, boundary: &str, file: &mut std::fs::File, bytes: &[u8]) {
     if std::env::var_os("SPIKE_TEST_CHECKPOINT_PATH").as_deref() != Some(path.as_os_str())
@@ -661,6 +788,7 @@ pub async fn load_prepared_managed_graph_checkpoint(
     Ok(record.plan)
 }
 
+#[cfg(unix)]
 fn read_record<T: DeserializeOwned>(path: &Path) -> Result<T> {
     let directory = private_directory(path)?;
     let name = path
@@ -684,6 +812,10 @@ fn read_record<T: DeserializeOwned>(path: &Path) -> Result<T> {
             && metadata.mode() & 0o077 == 0,
         "Checkpoint file must be private"
     );
+    read_bounded(file)
+}
+
+fn read_bounded<T: DeserializeOwned>(file: std::fs::File) -> Result<T> {
     let mut bytes = Vec::new();
     file.take(MAX_BYTES + 1)
         .read_to_end(&mut bytes)
@@ -699,6 +831,7 @@ fn read_record<T: DeserializeOwned>(path: &Path) -> Result<T> {
 mod tests {
     use super::*;
     use serde_json::json;
+    #[cfg(unix)]
     use std::os::unix::fs::PermissionsExt;
 
     struct Fixture(PathBuf);
@@ -717,8 +850,13 @@ mod tests {
         for boundary in ["partial", "synced", "published"] {
             let root = std::env::temp_dir()
                 .join(format!("spike-checkpoint-{:032x}", rand::random::<u128>()));
-            std::fs::create_dir(&root).unwrap();
-            std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o700)).unwrap();
+            #[cfg(unix)]
+            {
+                std::fs::create_dir(&root).unwrap();
+                std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o700)).unwrap();
+            }
+            #[cfg(windows)]
+            super::super::super::editor_storage::windows::create_private_directory(&root).unwrap();
             let fixture = Fixture(root.canonicalize().unwrap());
             let old = fixture.0.join("previous.json");
             write_record(&old, &json!({"version":1,"previous":true})).unwrap();
@@ -754,6 +892,7 @@ mod tests {
                 .collect();
             assert_eq!(scratch.len(), 1);
             let staged = scratch[0].metadata().unwrap();
+            #[cfg(unix)]
             assert_eq!(staged.permissions().mode() & 0o777, 0o600);
             if boundary == "partial" {
                 assert!(staged.len() < serde_json::to_vec(&record()).unwrap().len() as u64);

@@ -54,10 +54,10 @@ fn retain_preparation(preparation: Preparation) -> Result<Value> {
     Ok(result)
 }
 
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 pub(super) use graph::ManagedGraphCheckpointKind as CheckpointKind;
 
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 pub(super) async fn restore(path: &Path, kind: CheckpointKind) -> Result<Value> {
     let (plan, files, receipt, outcome, checkpoint) = match kind {
         CheckpointKind::Publishing => {
@@ -158,17 +158,17 @@ impl Preparation {
             // Retain the receipt before any further await: committed cache
             // state must remain available for later cleanup verification.
             let receipt = if let Some(path) = checkpoint {
-                #[cfg(unix)]
+                #[cfg(any(unix, windows))]
                 {
                     Box::pin(graph::commit_cached_managed_profile_graph_with_checkpoint(
                         &self.plan, published, path,
                     ))
                     .await?
                 }
-                #[cfg(not(unix))]
+                #[cfg(not(any(unix, windows)))]
                 {
                     let _ = path;
-                    return Err(anyhow!("Managed graph checkpoints require Unix"));
+                    return Err(anyhow!("Managed graph checkpoints are unsupported"));
                 }
             } else {
                 Box::pin(graph::commit_cached_managed_profile_graph(
@@ -194,7 +194,7 @@ impl Preparation {
         )
     }
 
-    #[cfg(unix)]
+    #[cfg(any(unix, windows))]
     pub(super) async fn save_checkpoint(
         &mut self,
         path: &Path,
@@ -287,7 +287,7 @@ impl Preparation {
         }
     }
 
-    #[cfg(unix)]
+    #[cfg(any(unix, windows))]
     pub(super) fn verify_rollback_complete(&self) -> Result<Value> {
         ensure!(
             self.rollback_checkpoint.is_some(),

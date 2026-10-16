@@ -9,10 +9,10 @@ use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
 
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 #[path = "profile_managed_graph_checkpoint.rs"]
 mod managed_graph_checkpoint;
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 pub use managed_graph_checkpoint::{
     ManagedGraphCacheCommitCheckpoint, ManagedGraphCacheCommitOutcome, ManagedGraphCheckpointKind,
     ManagedGraphCreationCheckpoint, ManagedGraphPublicationCheckpoint,
@@ -26,11 +26,11 @@ pub use managed_graph_checkpoint::{
     save_published_managed_graph_checkpoint,
 };
 
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 pub use managed_graph_copy::commit_cached_managed_profile_graph_with_checkpoint;
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 pub use managed_graph_copy::verify_cached_managed_profile_graph_rollback;
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 pub use managed_graph_copy::verify_cached_managed_profile_graph_rollback_complete;
 
 #[path = "profile_managed_copy_cache.rs"]

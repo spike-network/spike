@@ -248,7 +248,7 @@ enum Request {
         published: Vec<spike_core::runtime::profile_source_edit::PublishedProfileSource>,
         checkpoint: Option<std::path::PathBuf>,
     },
-    #[cfg(unix)]
+    #[cfg(any(unix, windows))]
     SaveCachedManagedProfileGraphCheckpoint {
         id: u64,
         path: std::path::PathBuf,
@@ -260,12 +260,12 @@ enum Request {
         #[serde(default)]
         restoring: bool,
     },
-    #[cfg(unix)]
+    #[cfg(any(unix, windows))]
     RestoreCachedManagedProfileGraphCheckpoint {
         path: std::path::PathBuf,
         kind: managed_graph::CheckpointKind,
     },
-    #[cfg(unix)]
+    #[cfg(any(unix, windows))]
     BeginCachedManagedProfileGraphCheckpointRollback {
         path: std::path::PathBuf,
         kind: managed_graph::CheckpointKind,
@@ -276,7 +276,7 @@ enum Request {
         published: Option<Vec<spike_core::runtime::profile_source_edit::PublishedProfileSource>>,
         restored: Option<Vec<spike_core::runtime::profile_source_edit::PublishedProfileSource>>,
     },
-    #[cfg(unix)]
+    #[cfg(any(unix, windows))]
     VerifyCachedManagedProfileGraphRollback {
         id: u64,
     },
@@ -2831,21 +2831,21 @@ pub(super) fn request(source: &str) -> Result<Value> {
             let prepared = managed_graph::get(id)?;
             cached_editor_request(move || async move { prepared.lock().await.commit(&published, checkpoint.as_deref()).await })
         },
-        #[cfg(unix)]
+        #[cfg(any(unix, windows))]
         Request::SaveCachedManagedProfileGraphCheckpoint {id, path, published, creating, publishing, restoring} => {
             let prepared = managed_graph::get(id)?;
             cached_editor_request(move || async move { prepared.lock().await.save_checkpoint(&path, published.as_deref(), creating, publishing, restoring).await })
         },
-        #[cfg(unix)]
+        #[cfg(any(unix, windows))]
         Request::RestoreCachedManagedProfileGraphCheckpoint {path, kind} =>
             cached_editor_request(move || async move { managed_graph::restore(&path, kind).await }),
-        #[cfg(unix)]
+        #[cfg(any(unix, windows))]
         Request::BeginCachedManagedProfileGraphCheckpointRollback {path, kind, restoring} =>
             cached_editor_request(move || async move {
                 spike_core::runtime::profile_unlink_transaction::begin_managed_graph_checkpoint_rollback(&path, kind, &restoring)?;
                 managed_graph::restore(&restoring, managed_graph::CheckpointKind::Restoring).await
             }),
-        #[cfg(unix)]
+        #[cfg(any(unix, windows))]
         Request::VerifyCachedManagedProfileGraphRollback { id } => {
             let prepared = managed_graph::get(id)?;
             cached_editor_request(move || async move { prepared.lock().await.verify_rollback_complete() })

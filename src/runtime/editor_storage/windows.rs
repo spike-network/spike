@@ -37,7 +37,7 @@ const ACCESS_ALLOWED_ACE_TYPE: u8 = 0;
 const ACCESS_DENIED_ACE_TYPE: u8 = 1;
 
 /// Open a plain directory itself, never the target of a reparse point.
-pub(super) fn open_directory(path: &Path) -> io::Result<std::fs::File> {
+pub(in crate::runtime) fn open_directory(path: &Path) -> io::Result<std::fs::File> {
     let file = std::fs::OpenOptions::new()
         .read(true)
         .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
@@ -50,7 +50,7 @@ pub(super) fn open_directory(path: &Path) -> io::Result<std::fs::File> {
     Ok(file)
 }
 
-pub(super) fn same_directory(
+pub(in crate::runtime) fn same_directory(
     first: &impl AsRawHandle,
     second: &impl AsRawHandle,
 ) -> io::Result<bool> {
@@ -62,7 +62,7 @@ pub(super) fn same_directory(
 
 /// Create `path` with a protected DACL, so it never inherits broader access
 /// from its parent.
-pub(super) fn create_private_directory(path: &Path) -> io::Result<()> {
+pub(in crate::runtime) fn create_private_directory(path: &Path) -> io::Result<()> {
     let user = token_information(TokenUser)?;
     // SAFETY: a successful `TokenUser` query starts with a `TOKEN_USER`
     // whose SID points into the same buffer.
@@ -117,7 +117,7 @@ pub(super) fn create_private_directory(path: &Path) -> io::Result<()> {
 /// Owned by this process's user (or its default owner, Administrators when
 /// elevated), and every allow entry is for that user, SYSTEM or
 /// Administrators. Entry kinds this does not interpret are rejected.
-pub(super) fn is_private(directory: &impl AsRawHandle) -> io::Result<bool> {
+pub(in crate::runtime) fn is_private(directory: &impl AsRawHandle) -> io::Result<bool> {
     let mut owner: PSID = std::ptr::null_mut();
     let mut dacl: *mut ACL = std::ptr::null_mut();
     let mut descriptor = std::ptr::null_mut();
