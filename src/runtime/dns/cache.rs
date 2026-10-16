@@ -415,7 +415,19 @@ impl FakeIpPool {
         }
     }
 
-    #[allow(dead_code)] // reverse lookup used by fake_ip_domain below
+    /// The live domain for `ip` and whether a stale lease needs removal.
+    pub(super) fn peek_domain(&self, ip: IpAddr, now: Instant) -> (Option<&str>, bool) {
+        let Some(name) = self.by_ip.get(&ip) else {
+            return (None, false);
+        };
+        let key = (name.clone(), FakeIpFamily::from_address(ip));
+        if self.expires.get(&key).is_some_and(|expires| *expires > now) {
+            (Some(name), false)
+        } else {
+            (None, true)
+        }
+    }
+
     pub(super) fn lookup_domain(&mut self, ip: IpAddr, now: Instant) -> Option<&str> {
         let name = self.by_ip.get(&ip)?.clone();
         let key = (name.clone(), FakeIpFamily::from_address(ip));
@@ -494,18 +506,16 @@ impl RealIpDomainMap {
         }
     }
 
-    pub(super) fn lookup(
-        &mut self,
-        client: IpAddr,
-        address: IpAddr,
-        now: Instant,
-    ) -> Option<String> {
-        self.expire(now);
+    /// Read-only, so connection setup shares the lock; `remember` prunes.
+    pub(super) fn lookup(&self, client: IpAddr, address: IpAddr, now: Instant) -> Option<String> {
         let key = RealIpMappingKey {
             client: normalize_mapping_client(client),
             address,
         };
-        self.by_key.get(&key).map(|entry| entry.name.clone())
+        self.by_key
+            .get(&key)
+            .filter(|entry| entry.expires > now)
+            .map(|entry| entry.name.clone())
     }
 
     pub(super) fn len(&mut self, now: Instant) -> usize {

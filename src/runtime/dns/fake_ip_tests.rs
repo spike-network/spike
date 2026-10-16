@@ -427,3 +427,24 @@ fn mixed_case_names_share_one_persisted_lease() {
         Some(FakeIpAllocation::Existing(address))
     );
 }
+
+#[test]
+fn fake_ip_peek_reports_live_unknown_and_stale_addresses() {
+    let now = Instant::now();
+    let mut pool = FakeIpPool::with_limits(4, Duration::from_secs(60));
+    let Some(FakeIpAllocation::New(address)) =
+        pool.alloc_at("peek.example.test", FakeIpFamily::Ipv4, now)
+    else {
+        panic!("expected a new fake address");
+    };
+    assert_eq!(
+        pool.peek_domain(address, now),
+        (Some("peek.example.test"), false)
+    );
+    let unknown = IpAddr::V4(Ipv4Addr::new(192, 0, 2, 1));
+    assert_eq!(pool.peek_domain(unknown, now), (None, false));
+    assert_eq!(
+        pool.peek_domain(address, now + Duration::from_secs(60)),
+        (None, true)
+    );
+}

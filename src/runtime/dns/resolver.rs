@@ -905,11 +905,22 @@ impl DnsResolver {
     }
 
     /// Reverse fake-IP → domain for transparent data-plane routing.
+    /// Every transparent connection asks this, so only a stale lease takes
+    /// the write lock.
     pub async fn fake_ip_domain(&self, ip: IpAddr) -> Option<String> {
+        let now = Instant::now();
+        {
+            let pool = self.fake.read().await;
+            match pool.peek_domain(ip, now) {
+                (Some(name), _) => return Some(name.to_string()),
+                (None, false) => return None,
+                (None, true) => {}
+            }
+        }
         self.fake
             .write()
             .await
-            .lookup_domain(ip, Instant::now())
+            .lookup_domain(ip, now)
             .map(|s| s.to_string())
     }
 
@@ -971,7 +982,7 @@ impl DnsResolver {
         }
         let host = self
             .real
-            .write()
+            .read()
             .await
             .lookup(client, destination, Instant::now())
             .unwrap_or_else(|| destination.to_string());
