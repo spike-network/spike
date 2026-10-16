@@ -2427,6 +2427,33 @@ fn hostname_type_works_in_logical_rules() {
 }
 
 #[test]
+fn windows_process_names_and_paths_ignore_case_and_separator_style() {
+    use crate::runtime::process_path::PathStyle;
+    let matches = |pattern: &str| {
+        super::evaluate::process_name_match_in(
+            PathStyle::Windows,
+            pattern,
+            &RequestMeta {
+                host: "example.test".into(),
+                port: 443,
+                process_name: Some("Mock.exe".into()),
+                process_path: Some(r"C:\Program Files\Mock\Mock.exe".into()),
+                ..Default::default()
+            },
+        )
+    };
+    assert!(matches("mock.EXE"));
+    assert!(matches("m?ck.*"));
+    assert!(matches(r"c:\program files\"));
+    assert!(matches("C:/Program Files/Mock/"));
+    assert!(matches(r"C:\Program Files\*\mock.exe"));
+    assert!(!matches(r"C:\Program Files\Mock Other\"));
+    assert!(!matches(r"D:\"));
+    assert!(!matches("mock"));
+}
+
+#[cfg(unix)]
+#[test]
 fn process_name_supports_filename_path_and_bundle_modes() {
     let meta = RequestMeta {
         host: "x.com".into(),

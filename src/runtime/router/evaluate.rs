@@ -9,6 +9,7 @@ use crate::runtime::dns::DnsResolver;
 use crate::runtime::geoip::GeoDb;
 use crate::runtime::network::NetworkExpression;
 use crate::runtime::outbound::ResolvedAddresses;
+use crate::runtime::process_path::{HOST_PATHS, PathStyle};
 use regex::Regex;
 use std::collections::HashMap;
 use std::net::IpAddr;
@@ -94,18 +95,37 @@ fn case_sensitive_glob_match(pattern: &str, text: &str) -> bool {
 }
 
 fn process_name_match(pattern: &str, meta: &RequestMeta) -> bool {
-    if pattern.starts_with('/') {
+    process_name_match_in(HOST_PATHS, pattern, meta)
+}
+
+/// An absolute pattern matches the executable path, as a prefix when it ends
+/// with a separator; any other pattern matches the executable name.
+pub(super) fn process_name_match_in(style: PathStyle, pattern: &str, meta: &RequestMeta) -> bool {
+    if style.is_absolute(pattern) {
         return meta.process_path.as_deref().is_some_and(|path| {
-            if pattern.ends_with('/') {
-                path.starts_with(pattern)
+            if pattern.ends_with(|character| style.is_separator(character)) {
+                style.starts_with(path, pattern)
             } else {
-                case_sensitive_glob_match(pattern, path)
+                process_glob_match(style, pattern, path)
             }
         });
     }
     meta.process_name
         .as_deref()
-        .is_some_and(|name| case_sensitive_glob_match(pattern, name))
+        .is_some_and(|name| process_glob_match(style, pattern, name))
+}
+
+fn process_glob_match(style: PathStyle, pattern: &str, text: &str) -> bool {
+    match style {
+        PathStyle::Posix => case_sensitive_glob_match(pattern, text),
+        PathStyle::Windows => {
+            let pattern: Vec<char> = pattern.chars().collect();
+            let text: Vec<char> = text.chars().collect();
+            glob_match_units(&pattern, &text, '*', '?', |first, second| {
+                style.same(first, second)
+            })
+        }
+    }
 }
 
 fn domain_match(host: &str, rule: &str) -> bool {
@@ -448,8 +468,7 @@ impl<'a> MatchCtx<'a> {
                 self.meta
                     .process_path
                     .as_ref()
-                    .map(|n| case_sensitive_glob_match(pattern, n))
-                    .unwrap_or(false),
+                    .is_some_and(|path| process_glob_match(HOST_PATHS, pattern, path)),
             ),
             MatchCond::ProcessCgroup { pattern } => MatchState::from_bool(
                 self.meta
@@ -640,8 +659,7 @@ impl<'a> MatchCtx<'a> {
                 .meta
                 .process_path
                 .as_ref()
-                .map(|n| case_sensitive_glob_match(pattern, n))
-                .unwrap_or(false),
+                .is_some_and(|path| process_glob_match(HOST_PATHS, pattern, path)),
             MatchRule::ProcessCgroup { pattern, .. } => self
                 .meta
                 .process_cgroup
