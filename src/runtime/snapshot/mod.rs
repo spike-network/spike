@@ -147,6 +147,13 @@ impl RuntimeStores {
 }
 
 impl RuntimeSnapshot {
+    /// This profile captures differently from the attached host-managed TUN.
+    pub(crate) fn capture_restart_required(&self) -> bool {
+        self.gateway
+            .as_ref()
+            .is_some_and(|gateway| gateway.capture_restart_required())
+    }
+
     pub(crate) async fn prepare_remote_cache(&self) -> anyhow::Result<()> {
         if let Some(generation) = &self.cache_generation {
             let generation = Arc::clone(generation);

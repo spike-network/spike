@@ -558,6 +558,7 @@ impl ControlPlane {
                 .network_setting
                 .as_ref()
                 .map(|setting| setting.status()),
+            capture_restart_required: snap.capture_restart_required(),
             outbound: Some(self.outbound()),
             features: self.feature_states(),
         }
@@ -2188,6 +2189,19 @@ impl ControlPlane {
         if let Err(error) = self.reload_snapshot_locked(false, false, true).await {
             self.transparent.gateway_config.store(previous);
             return Err(error.context("apply embedded TUN gateway configuration"));
+        }
+        // A freshly attached plan must describe the active profile; otherwise
+        // the host would restart Enhanced Mode with the same stale plan forever.
+        if self.state.load().capture_restart_required() {
+            self.transparent.gateway_config.store(previous);
+            let restored = self.reload_snapshot_locked(false, false, true).await;
+            let error = anyhow::anyhow!(
+                "TUN capture plan does not match the active profile; prepare it again"
+            );
+            return Err(match restored {
+                Ok(_) => error,
+                Err(restore) => error.context(format!("restore previous capture: {restore:#}")),
+            });
         }
         Ok(())
     }

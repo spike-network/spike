@@ -102,6 +102,16 @@ the expected active path while holding the reload lock, before selecting a
 source or downloading. A stale binding fails instead of updating the newly
 selected configuration. The Mac request model requires this path field.
 
+## Host-managed TUN capture changes
+
+While the App or Packet Tunnel owns the TUN routes, its capture plan is fixed
+when capture starts. A reload whose profile captures differently still
+activates; the result lists `capture.tun_plan` under `restart_required`, and
+`/status` sets `capture_restart_required: true` until the host restarts
+Enhanced Mode with a plan prepared from the active profile. The field is
+omitted when false. An invalid capture plan still rejects the reload, and
+attaching a plan that does not match the active profile fails.
+
 ## Network-bound DNS snapshots
 
 When a `[SSID Setting]` declaration matches the network used to construct the

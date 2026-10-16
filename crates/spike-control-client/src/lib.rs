@@ -1693,6 +1693,7 @@ mod tests {
             provider_refresh: None,
             network_change: None,
             network_setting: None,
+            capture_restart_required: false,
             outbound: None,
             features: Vec::new(),
         })

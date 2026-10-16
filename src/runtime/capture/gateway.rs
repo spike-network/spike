@@ -292,13 +292,15 @@ pub(crate) struct GatewayRuntimePolicy {
     plan: GatewayPlan,
     local_ips: BTreeSet<IpAddr>,
     rejection_window: AtomicU64,
+    capture_restart_required: bool,
 }
 
 impl GatewayRuntimePolicy {
     pub(crate) fn activate(profile: &Profile, config: &GatewayRuntimeConfig) -> Result<Self> {
-        if let Some(plan) = config.helper_tun_plan() {
-            plan.validate_profile(profile)?;
-        }
+        let capture_restart_required = match config.helper_tun_plan() {
+            Some(plan) => plan.capture_changed(profile)?,
+            None => false,
+        };
         let plan = GatewayPlan::compile(profile, &config.policy)?;
         let addresses = if_addrs::get_if_addrs().context("enumerate local gateway interfaces")?;
         let available = addresses
@@ -347,11 +349,18 @@ impl GatewayRuntimePolicy {
             plan,
             local_ips,
             rejection_window: AtomicU64::new(0),
+            capture_restart_required,
         })
     }
 
     pub(crate) fn plan(&self) -> &GatewayPlan {
         &self.plan
+    }
+
+    /// The profile captures differently from the host-managed TUN, which
+    /// applies the change only after the host restarts Enhanced Mode.
+    pub(crate) fn capture_restart_required(&self) -> bool {
+        self.capture_restart_required
     }
 
     pub(crate) fn authorize(
@@ -405,6 +414,7 @@ impl GatewayRuntimePolicy {
             plan,
             local_ips: local_ips.into_iter().collect(),
             rejection_window: AtomicU64::new(0),
+            capture_restart_required: false,
         }
     }
 }
@@ -823,6 +833,43 @@ mod tests {
             error
                 .to_string()
                 .contains(&format!("gateway interface `{interface}` does not exist"))
+        );
+    }
+
+    #[test]
+    fn runtime_activation_flags_profiles_that_outgrow_the_attached_tun_plan() {
+        let attached = profile("tun-excluded-routes=192.0.2.0/24");
+        let config = GatewayRuntimeConfig::new(GatewayConfig::default(), []).with_helper_tun_plan(
+            Some(crate::runtime::EmbeddedTunPlan {
+                schema_version: 1,
+                mtu: 1500,
+                ipv4_address: "198.18.0.1/15".into(),
+                ipv6_address: None,
+                physical_interface: "en0".into(),
+                dns_server: "198.18.0.2".into(),
+                capture_plan: serde_json::to_value(
+                    crate::runtime::capture::CapturePlanReport::compile(&attached).plan,
+                )
+                .unwrap(),
+            }),
+        );
+        let activate = |general: &str| GatewayRuntimePolicy::activate(&profile(general), &config);
+        assert!(
+            !activate("tun-excluded-routes=192.0.2.0/24")
+                .unwrap()
+                .capture_restart_required()
+        );
+        assert!(
+            activate("tun-excluded-routes=192.0.2.0/24,198.51.100.0/24")
+                .unwrap()
+                .capture_restart_required()
+        );
+        assert!(activate("tun-included-routes=not-a-route").is_err());
+        let plain = GatewayRuntimeConfig::new(GatewayConfig::default(), []);
+        assert!(
+            !GatewayRuntimePolicy::activate(&profile("bypass-tun=198.51.100.0/24"), &plain)
+                .unwrap()
+                .capture_restart_required()
         );
     }
 

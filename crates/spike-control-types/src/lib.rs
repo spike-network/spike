@@ -257,6 +257,10 @@ pub struct ControlStatusPayload<G> {
     pub network_change: Option<ControlNetworkChange>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub network_setting: Option<ControlNetworkSetting>,
+    /// The active profile captures differently from the host-managed TUN;
+    /// the host applies it by restarting Enhanced Mode.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub capture_restart_required: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub outbound: Option<ControlOutbound>,
     /// Feature snapshot captured alongside the status response.

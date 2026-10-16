@@ -270,6 +270,15 @@ fn reload_changes_with_startup(
         },
     );
 
+    if candidate.capture_restart_required() {
+        // The host restarts Enhanced Mode to rebuild routes from this profile.
+        restart_required.push(crate::runtime::ControlReloadChange {
+            field: "capture.tun_plan".into(),
+            before: "attached".into(),
+            after: "changed".into(),
+        });
+    }
+
     Ok(ReloadChanges {
         hot_applied,
         restart_required,
