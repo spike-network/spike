@@ -184,25 +184,87 @@ fn apply_jq(filter: &CompiledJq, body: &str) -> Result<Option<String>> {
     Ok(Some(format!("[{}]", outputs.join(","))))
 }
 
-/// The text after the first `count` whitespace-separated tokens.
-#[cfg(feature = "jq-rewrite")]
-fn text_after_tokens(line: &str, count: usize) -> &str {
-    let mut rest = line.trim_start();
-    for _ in 0..count {
-        let end = rest.find(char::is_whitespace).unwrap_or(rest.len());
-        rest = rest[end..].trim_start();
+/// Splits a rule into whitespace-separated tokens. A token starting with `"`
+/// or `'`, or a `"` inside a token, quotes up to the matching character, and
+/// within `"` the pairs `\\` and `\"` do not end the quote.
+fn split_body_tokens(line: &str) -> Vec<String> {
+    enum State {
+        Between,
+        Bare,
+        Quoted(char),
+        AfterQuote,
     }
-    rest.trim_end()
+    let mut tokens = Vec::new();
+    let mut state = State::Between;
+    let mut start = 0;
+    let mut chars = line.char_indices().peekable();
+    while let Some((index, ch)) = chars.next() {
+        state = match state {
+            State::Between if ch.is_whitespace() => State::Between,
+            State::Between => {
+                start = index;
+                if matches!(ch, '"' | '\'') {
+                    State::Quoted(ch)
+                } else {
+                    State::Bare
+                }
+            }
+            State::Bare | State::AfterQuote if ch.is_whitespace() => {
+                tokens.push(unquote_body_token(&line[start..index]));
+                State::Between
+            }
+            State::Bare if ch == '"' => State::Quoted('"'),
+            State::Bare | State::AfterQuote => State::Bare,
+            State::Quoted('"') if ch == '\\' && matches!(chars.peek(), Some((_, '\\' | '"'))) => {
+                chars.next();
+                State::Quoted('"')
+            }
+            State::Quoted(quote) if ch == quote => State::AfterQuote,
+            quoted @ State::Quoted(_) => quoted,
+        };
+    }
+    if !matches!(state, State::Between) {
+        tokens.push(unquote_body_token(&line[start..]));
+    }
+    tokens
 }
 
-/// Profiles may wrap a jq program in single quotes; jq itself has no
-/// single-quoted strings, so the quotes are never part of the program.
-#[cfg(feature = "jq-rewrite")]
-fn jq_program(expression: &str) -> &str {
-    expression
+/// Strips one pair of surrounding quotes. Inside `"` only `\\` and `\"` are
+/// escapes, so regex escapes such as `\d` stay as written; `'` has none.
+fn unquote_body_token(token: &str) -> String {
+    let token = token.trim();
+    if let Some(inner) = token
+        .strip_prefix('"')
+        .and_then(|rest| rest.strip_suffix('"'))
+    {
+        let mut unescaped = String::with_capacity(inner.len());
+        let mut chars = inner.chars().peekable();
+        while let Some(ch) = chars.next() {
+            match (ch, chars.peek()) {
+                ('\\', Some(&next @ ('\\' | '"'))) => {
+                    unescaped.push(next);
+                    chars.next();
+                }
+                _ => unescaped.push(ch),
+            }
+        }
+        return unescaped;
+    }
+    token
         .strip_prefix('\'')
-        .and_then(|inner| inner.strip_suffix('\''))
-        .unwrap_or(expression)
+        .and_then(|rest| rest.strip_suffix('\''))
+        .unwrap_or(token)
+        .to_string()
+}
+
+/// Quotes a value so `split_body_tokens` reads it back as one token.
+pub(super) fn quote_body_token(value: &str) -> String {
+    if value.is_empty() || value.contains(|ch: char| ch.is_whitespace() || matches!(ch, '"' | '\''))
+    {
+        format!("\"{}\"", value.replace('\\', "\\\\").replace('"', "\\\""))
+    } else {
+        value.to_string()
+    }
 }
 
 fn compile_body_regex(pattern: &str) -> Result<Regex> {
@@ -215,11 +277,11 @@ fn compile_body_regex(pattern: &str) -> Result<Regex> {
 }
 
 pub(super) fn parse_body_rewrite(line: &str) -> Result<BodyRewriteRule> {
-    let tokens: Vec<&str> = line.split_whitespace().collect();
+    let tokens = split_body_tokens(line);
     if tokens.len() < 2 {
         bail!("body rewrite requires a direction and URL pattern: `{line}`");
     }
-    let (direction, kind_jq, rest) = match tokens[0] {
+    let (direction, kind_jq, rest) = match tokens[0].as_str() {
         "http-request" => (BodyDirection::Request, false, &tokens[1..]),
         "http-response" => (BodyDirection::Response, false, &tokens[1..]),
         "http-request-jq" => (BodyDirection::Request, true, &tokens[1..]),
@@ -229,7 +291,7 @@ pub(super) fn parse_body_rewrite(line: &str) -> Result<BodyRewriteRule> {
     if rest.is_empty() {
         bail!("body rewrite is missing a URL pattern: `{line}`");
     }
-    let url_pattern = compile_body_regex(rest[0])?;
+    let url_pattern = compile_body_regex(&rest[0])?;
     let kind = if kind_jq {
         #[cfg(not(feature = "jq-rewrite"))]
         {
@@ -240,9 +302,13 @@ pub(super) fn parse_body_rewrite(line: &str) -> Result<BodyRewriteRule> {
             if rest.len() < 2 {
                 bail!("jq body rewrite requires an expression: `{line}`");
             }
-            // Keep the expression as written, spacing included, for the editor.
-            let expression = text_after_tokens(line, 2).to_string();
-            let filter = compile_jq(jq_program(&expression))?;
+            // The expression is a single token; anything after it would be
+            // dropped, so an unquoted expression with spaces is an error.
+            if rest.len() > 2 {
+                bail!("jq body rewrite expression must be quoted as one token: `{line}`");
+            }
+            let expression = rest[1].clone();
+            let filter = compile_jq(&expression)?;
             BodyRewriteKind::Jq { expression, filter }
         }
     } else {
@@ -252,8 +318,8 @@ pub(super) fn parse_body_rewrite(line: &str) -> Result<BodyRewriteRule> {
         let mut replacements = Vec::new();
         for pair in rest[1..].as_chunks::<2>().0 {
             replacements.push(BodyReplace {
-                pattern: compile_body_regex(pair[0])?,
-                replacement: pair[1].to_string(),
+                pattern: compile_body_regex(&pair[0])?,
+                replacement: pair[1].clone(),
             });
         }
         BodyRewriteKind::Regex { replacements }
@@ -348,7 +414,7 @@ mod tests {
         let BodyRewriteKind::Jq { expression, .. } = &rule.kind else {
             panic!("expected a jq rule");
         };
-        assert_eq!(expression, r#"'.note = "a  b"'"#);
+        assert_eq!(expression, r#".note = "a  b""#);
         let rules = BodyRewriteRules { rules: vec![rule] };
         let mut body = br#"{"note":"x"}"#.to_vec();
         assert!(rules.apply(
@@ -362,9 +428,76 @@ mod tests {
     #[cfg(feature = "jq-rewrite")]
     #[test]
     fn invalid_jq_fails_when_the_rule_loads() {
-        let error =
-            parse_body_rewrite(r"http-response-jq ^https://app.example.test/ .foo |").unwrap_err();
+        let error = parse_body_rewrite(r#"http-response-jq ^https://app.example.test/ ".foo |""#)
+            .unwrap_err();
         assert!(error.to_string().contains("invalid jq expression"));
+    }
+
+    #[cfg(feature = "jq-rewrite")]
+    #[test]
+    fn unquoted_jq_with_spaces_is_rejected_instead_of_truncated() {
+        let error =
+            parse_body_rewrite(r"http-response-jq ^https://app.example.test/ .a = 1").unwrap_err();
+        assert!(error.to_string().contains("must be quoted"));
+    }
+
+    #[cfg(feature = "jq-rewrite")]
+    #[test]
+    fn double_quoted_jq_unescapes_only_backslash_and_quote() {
+        let line = r#"http-response-jq ^https://app.example.test/ ".note = \"a\\\\b\" | .n = 1""#;
+        let rule = parse_body_rewrite(line).unwrap();
+        let BodyRewriteKind::Jq { expression, .. } = &rule.kind else {
+            panic!("expected a jq rule");
+        };
+        assert_eq!(expression, r#".note = "a\\b" | .n = 1"#);
+        let rules = BodyRewriteRules { rules: vec![rule] };
+        let mut body = br#"{"note":"x"}"#.to_vec();
+        assert!(rules.apply(
+            BodyDirection::Response,
+            "https://app.example.test/",
+            &mut body
+        ));
+        assert_eq!(body, br#"{"note":"a\\b","n":1}"#);
+    }
+
+    #[test]
+    fn tokens_follow_profile_quoting() {
+        assert_eq!(
+            split_body_tokens(r#"  a  "b c"  'd "e'  "\d+"  'x\'  "q\"q"  "s\\"  "#),
+            ["a", "b c", r#"d "e"#, r"\d+", r"x\", r#"q"q"#, r"s\"]
+        );
+        assert_eq!(split_body_tokens(r#"k="v w" it's"#), [r#"k="v w""#, "it's"]);
+        assert_eq!(split_body_tokens(r#""open end"#), [r#""open end"#]);
+        for value in [
+            "",
+            "plain",
+            "two words",
+            r#"say "hi""#,
+            "it's",
+            r"\d+",
+            r"end\",
+        ] {
+            assert_eq!(split_body_tokens(&quote_body_token(value)), [value]);
+        }
+    }
+
+    #[test]
+    fn quoted_regex_pairs_keep_spaces_and_regex_escapes() {
+        let rules = BodyRewriteRules {
+            rules: vec![
+                parse_body_rewrite(
+                    r#"http-response ^https://app.example.test/ "id: \d+" "id: 0" 'a b' "c d""#,
+                )
+                .unwrap(),
+            ],
+        };
+        let mut body = b"id: 42, a b".to_vec();
+        assert!(rules.apply(
+            BodyDirection::Response,
+            "https://app.example.test/",
+            &mut body
+        ));
+        assert_eq!(body, b"id: 0, c d");
     }
 
     #[cfg(not(feature = "jq-rewrite"))]

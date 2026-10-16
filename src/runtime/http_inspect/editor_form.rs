@@ -356,21 +356,27 @@ pub fn serialize_rewrite_form_definition(
             parts.join(" ")
         }
         "Body Rewrite" => {
+            let quote = super::body::quote_body_token;
             if value("mode") == "jq" {
                 format!(
                     "{}-jq {} {}",
                     value("direction"),
-                    value("url_pattern"),
-                    value("expression")
+                    quote(value("url_pattern")),
+                    quote(value("expression"))
                 )
             } else {
                 let pairs = definition
                     .pairs
                     .iter()
-                    .flat_map(|pair| pair.iter().map(String::as_str))
+                    .flat_map(|pair| pair.iter().map(|token| quote(token)))
                     .collect::<Vec<_>>()
                     .join(" ");
-                format!("{} {} {}", value("direction"), value("url_pattern"), pairs)
+                format!(
+                    "{} {} {}",
+                    value("direction"),
+                    quote(value("url_pattern")),
+                    pairs
+                )
             }
         }
         "Map Local" => {
@@ -457,7 +463,7 @@ pub fn serialize_rewrite_form_definition(
     if section == "Body Rewrite" && value("mode") == "regex" {
         ensure!(
             parsed.pairs == definition.pairs,
-            "replacement pairs must be single tokens"
+            "replacement pairs cannot be represented without changing their meaning"
         );
     }
     Ok(body)
@@ -533,7 +539,17 @@ mod tests {
         )
         .unwrap();
         definition.pairs[0][1] = "two words".into();
-        assert!(serialize_rewrite_form_definition("Body Rewrite", &definition).is_err());
+        let encoded = serialize_rewrite_form_definition("Body Rewrite", &definition).unwrap();
+        assert_eq!(
+            encoded,
+            r#"http-response ^https://example.test a "two words""#
+        );
+        assert_eq!(
+            parse_rewrite_form_definition("Body Rewrite", &encoded)
+                .unwrap()
+                .pairs,
+            definition.pairs
+        );
         let mut definition = parse_rewrite_form_definition(
             "Map Local",
             "^https://example.test data-type=text data=old data=last",
@@ -549,12 +565,22 @@ mod tests {
     #[cfg(feature = "jq-rewrite")]
     #[test]
     fn jq_forms_preserve_expression_without_evaluating_it() {
-        let body = "http-response-jq ^https://example.test .items |= map(. + {mock: true})";
+        let body = r#"http-response-jq ^https://example.test ".items |= map(. + {mock: \"a b\"})""#;
         let definition = parse_rewrite_form_definition("Body Rewrite", body).unwrap();
         assert_eq!(definition.values["mode"], "jq");
         assert_eq!(
+            definition.values["expression"],
+            r#".items |= map(. + {mock: "a b"})"#
+        );
+        assert_eq!(
             serialize_rewrite_form_definition("Body Rewrite", &definition).unwrap(),
             body
+        );
+        let quoted = "http-response-jq ^https://example.test '.items |= map(. + {mock: true})'";
+        let definition = parse_rewrite_form_definition("Body Rewrite", quoted).unwrap();
+        assert_eq!(
+            definition.values["expression"],
+            ".items |= map(. + {mock: true})"
         );
     }
 }
