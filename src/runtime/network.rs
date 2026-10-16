@@ -11,8 +11,16 @@ pub(crate) use crate::profile::{
     SubnetNetworkType as NetworkType,
 };
 
-type NetworkCache = OnceLock<Mutex<Option<(Instant, NetworkSnapshot)>>>;
-static NETWORK_CACHE: NetworkCache = OnceLock::new();
+#[derive(Default)]
+struct NetworkCache {
+    entry: Option<(Instant, NetworkSnapshot)>,
+    refreshing: bool,
+    /// Bumped by `invalidate`, so a capture that started before a network
+    /// change is never stored as current.
+    generation: u64,
+}
+
+static NETWORK_CACHE: OnceLock<Mutex<NetworkCache>> = OnceLock::new();
 
 pub(crate) struct NetworkDiagnosticSnapshot {
     pub(crate) interfaces: Vec<String>,
@@ -118,27 +126,77 @@ fn parse_ping_milliseconds(output: &str) -> Option<u64> {
 }
 
 pub(crate) fn current() -> NetworkSnapshot {
-    let cache = NETWORK_CACHE.get_or_init(|| Mutex::new(None));
-    let mut cache = cache
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner());
-    if let Some((captured_at, snapshot)) = cache.as_ref()
-        && captured_at.elapsed() < CACHE_TTL
-    {
-        return snapshot.clone();
-    }
+    current_with(NETWORK_CACHE.get_or_init(Mutex::default), capture)
+}
+
+/// Captures run subprocesses, so they happen outside the lock. While one
+/// caller refreshes an expired entry, the others keep the previous view
+/// instead of blocking; with no entry at all, every caller captures.
+fn current_with(
+    cache: &Mutex<NetworkCache>,
+    capture: impl FnOnce() -> NetworkSnapshot,
+) -> NetworkSnapshot {
+    let generation = {
+        let mut state = lock_cache(cache);
+        match &state.entry {
+            Some((captured_at, snapshot)) if captured_at.elapsed() < CACHE_TTL => {
+                return snapshot.clone();
+            }
+            Some((_, snapshot)) if state.refreshing => return snapshot.clone(),
+            Some(_) => state.refreshing = true,
+            None => {}
+        }
+        state.generation
+    };
+    let mut refresh = Refresh {
+        cache,
+        generation,
+        snapshot: None,
+    };
     let snapshot = capture();
-    *cache = Some((Instant::now(), snapshot.clone()));
+    refresh.snapshot = Some(snapshot.clone());
     snapshot
+}
+
+/// Publishes the capture, or just clears `refreshing` if it panicked.
+struct Refresh<'a> {
+    cache: &'a Mutex<NetworkCache>,
+    generation: u64,
+    snapshot: Option<NetworkSnapshot>,
+}
+
+impl Drop for Refresh<'_> {
+    fn drop(&mut self) {
+        let mut state = lock_cache(self.cache);
+        if state.generation != self.generation {
+            return;
+        }
+        state.refreshing = false;
+        if let Some(snapshot) = self.snapshot.take() {
+            state.entry = Some((Instant::now(), snapshot));
+        }
+    }
+}
+
+fn lock_cache(cache: &Mutex<NetworkCache>) -> std::sync::MutexGuard<'_, NetworkCache> {
+    cache
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 pub(crate) fn invalidate() {
     if let Some(cache) = NETWORK_CACHE.get() {
-        *cache
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner()) = None;
+        invalidate_cache(cache);
     }
+}
+
+#[cfg(any(test, target_os = "linux", target_os = "macos"))]
+fn invalidate_cache(cache: &Mutex<NetworkCache>) {
+    let mut state = lock_cache(cache);
+    state.entry = None;
+    state.refreshing = false;
+    state.generation = state.generation.wrapping_add(1);
 }
 
 fn capture() -> NetworkSnapshot {
@@ -476,6 +534,64 @@ fn decode_ipv6_hex(value: &str) -> Result<[u8; 16], ()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn snapshot(ssid: &str) -> NetworkSnapshot {
+        NetworkSnapshot {
+            ssid: Some(ssid.into()),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn expired_entry_is_served_while_another_caller_refreshes() {
+        let cache = Mutex::new(NetworkCache::default());
+        assert_eq!(
+            current_with(&cache, || snapshot("first")),
+            snapshot("first")
+        );
+        assert_eq!(current_with(&cache, || unreachable!()), snapshot("first"));
+
+        let expired = Instant::now() - CACHE_TTL - Duration::from_secs(1);
+        lock_cache(&cache).entry.as_mut().unwrap().0 = expired;
+        let refreshed = current_with(&cache, || {
+            // A concurrent caller neither waits nor captures again.
+            assert_eq!(current_with(&cache, || unreachable!()), snapshot("first"));
+            snapshot("second")
+        });
+        assert_eq!(refreshed, snapshot("second"));
+        assert_eq!(current_with(&cache, || unreachable!()), snapshot("second"));
+    }
+
+    #[test]
+    fn capture_started_before_invalidation_is_not_stored() {
+        let cache = Mutex::new(NetworkCache::default());
+        let stale = current_with(&cache, || {
+            invalidate_cache(&cache);
+            snapshot("old network")
+        });
+        assert_eq!(stale, snapshot("old network"));
+        assert_eq!(
+            current_with(&cache, || snapshot("new network")),
+            snapshot("new network")
+        );
+    }
+
+    #[test]
+    fn panicking_refresh_does_not_leave_the_entry_stuck() {
+        let cache = Mutex::new(NetworkCache::default());
+        current_with(&cache, || snapshot("first"));
+        let expired = Instant::now() - CACHE_TTL - Duration::from_secs(1);
+        lock_cache(&cache).entry.as_mut().unwrap().0 = expired;
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            current_with(&cache, || panic!("capture failed"))
+        }));
+        assert!(result.is_err());
+        assert!(!lock_cache(&cache).refreshing);
+        assert_eq!(
+            current_with(&cache, || snapshot("retry")),
+            snapshot("retry")
+        );
+    }
 
     #[test]
     fn macos_hardware_ports_identify_wifi_by_device_name() {
