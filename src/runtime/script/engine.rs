@@ -10,7 +10,11 @@ use crate::runtime::group::PolicyEngine;
 use crate::runtime::network;
 use crate::runtime::router::{OutboundMode, RequestMeta, Router};
 use anyhow::{Context, Result, bail};
-use rquickjs::{CatchResultExt, Context as JsContext, Ctx, Function, Runtime as JsRuntime};
+use base64::Engine as _;
+use rquickjs::{
+    CatchResultExt, Context as JsContext, Ctx, Exception, Function, Runtime as JsRuntime,
+    TypedArray,
+};
 use serde_json::{Map, Value};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, Weak};
@@ -19,6 +23,9 @@ use tokio::sync::Semaphore;
 use tracing::{info, warn};
 
 const MAX_HEAP: usize = 16 * 1024 * 1024;
+/// Heap allowed per byte of `max-size` on top of `MAX_HEAP`, so a body at the
+/// limit fits with its encoded copy, a decoded copy, and the returned result.
+const BODY_HEAP_FACTOR: usize = 4;
 const MAX_STACK: usize = 256 * 1024;
 const MAX_CONCURRENT: usize = 4;
 const MAX_HTTP_IN_FLIGHT: usize = 20;
@@ -30,28 +37,16 @@ const PRELUDE: &str = r#"
 var __spike = { done: null, jobs: [], callbacks: Object.create(null), nextId: 1, timerCount: 0 };
 function __spike_bytes(value) {
   if (!value) return value;
-  if (value instanceof Uint8Array) return Array.from(value);
-  if (value.buffer && typeof value.byteLength === 'number') {
-    return Array.from(new Uint8Array(value.buffer, value.byteOffset, value.byteLength));
+  if (value instanceof ArrayBuffer) value = new Uint8Array(value);
+  else if (!(value instanceof Uint8Array) && value.buffer instanceof ArrayBuffer
+      && typeof value.byteLength === 'number') {
+    value = new Uint8Array(value.buffer, value.byteOffset, value.byteLength);
   }
+  if (value instanceof Uint8Array) return {__spike_binary_base64: __spike_base64_encode(value)};
   return value;
 }
 function __spike_decode_base64(value) {
-  var chars = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/';
-  var padding = value.endsWith('==') ? 2 : (value.endsWith('=') ? 1 : 0);
-  var out = new Uint8Array((value.length * 3 >> 2) - padding);
-  var offset = 0;
-  for (var index = 0; index < value.length; index += 4) {
-    var a = chars.indexOf(value[index]);
-    var b = chars.indexOf(value[index + 1]);
-    var c = value[index + 2] === '=' ? 0 : chars.indexOf(value[index + 2]);
-    var d = value[index + 3] === '=' ? 0 : chars.indexOf(value[index + 3]);
-    var bits = (a << 18) | (b << 12) | (c << 6) | d;
-    if (offset < out.length) out[offset++] = bits >> 16;
-    if (offset < out.length) out[offset++] = bits >> 8;
-    if (offset < out.length) out[offset++] = bits;
-  }
-  return out;
+  return __spike_base64_decode(value);
 }
 function __spike_restore_binary(value) {
   if (!value || typeof value !== 'object') return value;
@@ -99,14 +94,23 @@ function __spike_invoke(id, argsJson) {
 function __spike_result() {
   return __spike.done === null ? null : JSON.stringify(__spike.done);
 }
+function __spike_http(method, opts, cb) {
+  if (opts && typeof opts === 'object' && opts.body && typeof opts.body === 'object') {
+    var copy = {};
+    Object.keys(opts).forEach(function(key) { copy[key] = opts[key]; });
+    copy.body = __spike_bytes(opts.body);
+    opts = copy;
+  }
+  return __spike_push({kind:'http', method: method, opts: opts}, cb);
+}
 var $httpClient = {
-  get: function(opts, cb) { return __spike_push({kind:'http', method:'GET', opts: opts}, cb); },
-  post: function(opts, cb) { return __spike_push({kind:'http', method:'POST', opts: opts}, cb); },
-  put: function(opts, cb) { return __spike_push({kind:'http', method:'PUT', opts: opts}, cb); },
-  delete: function(opts, cb) { return __spike_push({kind:'http', method:'DELETE', opts: opts}, cb); },
-  head: function(opts, cb) { return __spike_push({kind:'http', method:'HEAD', opts: opts}, cb); },
-  options: function(opts, cb) { return __spike_push({kind:'http', method:'OPTIONS', opts: opts}, cb); },
-  patch: function(opts, cb) { return __spike_push({kind:'http', method:'PATCH', opts: opts}, cb); }
+  get: function(opts, cb) { return __spike_http('GET', opts, cb); },
+  post: function(opts, cb) { return __spike_http('POST', opts, cb); },
+  put: function(opts, cb) { return __spike_http('PUT', opts, cb); },
+  delete: function(opts, cb) { return __spike_http('DELETE', opts, cb); },
+  head: function(opts, cb) { return __spike_http('HEAD', opts, cb); },
+  options: function(opts, cb) { return __spike_http('OPTIONS', opts, cb); },
+  patch: function(opts, cb) { return __spike_http('PATCH', opts, cb); }
 };
 function $httpAPI(method, path, body, callback) {
   if (typeof body === 'function' && callback === undefined) {
@@ -572,7 +576,7 @@ fn run_session(
     }
     let _scope = SessionScope::enter(deadline);
     let rt = JsRuntime::new().context("create JavaScript runtime")?;
-    rt.set_memory_limit(MAX_HEAP);
+    rt.set_memory_limit(session_heap_limit(&script));
     rt.set_max_stack_size(MAX_STACK);
     let interrupt = Arc::new(AtomicBool::new(false));
     let flag = Arc::clone(&interrupt);
@@ -591,6 +595,7 @@ fn run_session(
     let capture_enabled = Arc::clone(&runtime.capture_enabled);
 
     ctx.with(|ctx| -> Result<()> {
+        bind_binary(&ctx)?;
         ctx.eval::<(), _>(PRELUDE)
             .catch(&ctx)
             .map_err(|error| anyhow::anyhow!("script prelude: {error}"))?;
@@ -857,6 +862,52 @@ fn inject_globals(ctx: &Ctx<'_>, script: &ScriptDefinition, input: &ScriptInput)
     Ok(())
 }
 
+fn session_heap_limit(script: &ScriptDefinition) -> usize {
+    if script.requires_body {
+        MAX_HEAP.saturating_add(script.max_size.saturating_mul(BODY_HEAP_FACTOR))
+    } else {
+        MAX_HEAP
+    }
+}
+
+/// Binary bodies cross the host boundary as base64; converting natively keeps
+/// a body from turning into one JavaScript number per byte.
+fn bind_binary(ctx: &Ctx<'_>) -> Result<()> {
+    let globals = ctx.globals();
+    globals
+        .set(
+            "__spike_base64_encode",
+            Function::new(ctx.clone(), base64_encode)
+                .map_err(|error| anyhow::anyhow!("create base64 encoder: {error}"))?,
+        )
+        .map_err(|error| anyhow::anyhow!("bind base64 encoder: {error}"))?;
+    globals
+        .set(
+            "__spike_base64_decode",
+            Function::new(ctx.clone(), base64_decode)
+                .map_err(|error| anyhow::anyhow!("create base64 decoder: {error}"))?,
+        )
+        .map_err(|error| anyhow::anyhow!("bind base64 decoder: {error}"))?;
+    Ok(())
+}
+
+fn base64_encode<'js>(ctx: Ctx<'js>, bytes: TypedArray<'js, u8>) -> rquickjs::Result<String> {
+    let Some(bytes) = bytes.as_bytes() else {
+        return Err(Exception::throw_type(
+            &ctx,
+            "binary body buffer is detached",
+        ));
+    };
+    Ok(base64::engine::general_purpose::STANDARD.encode(bytes))
+}
+
+fn base64_decode<'js>(ctx: Ctx<'js>, encoded: String) -> rquickjs::Result<TypedArray<'js, u8>> {
+    let bytes = base64::engine::general_purpose::STANDARD
+        .decode(encoded)
+        .map_err(|error| Exception::throw_type(&ctx, &format!("invalid base64 body: {error}")))?;
+    TypedArray::new_copy(ctx, bytes)
+}
+
 fn eval_json(ctx: &Ctx<'_>, name: &str, value: &Value) -> Result<()> {
     let json = serde_json::to_string(value)?;
     ctx.eval::<(), _>(format!("globalThis[{:?}] = {json};", name).as_str())
@@ -976,9 +1027,8 @@ fn bind_host(
           ipasn: function(ip) { return __spike_call('ipasn', {ip: String(ip)}); },
           ipaso: function(ip) { return __spike_call('ipaso', {ip: String(ip)}); },
           ungzip: function(bytes) {
-            var arr = __spike_bytes(bytes);
-            var result = __spike_call('ungzip', {bytes: arr});
-            return result ? Uint8Array.from(result) : null;
+            var result = __spike_call('ungzip', {bytes: __spike_bytes(bytes)});
+            return result ? __spike_restore_binary(result) : null;
           }
         };
         var $surge = {
@@ -1070,16 +1120,18 @@ fn dispatch_host_cmd(
             "null".into()
         }
         "ungzip" => {
-            let Some(bytes) = value.get("bytes").and_then(Value::as_array) else {
+            let Some(bytes) = value
+                .get("bytes")
+                .filter(|bytes| bytes.is_array() || super::binary_envelope(bytes).is_some())
+            else {
                 return "null".into();
             };
-            let raw: Vec<u8> = bytes
-                .iter()
-                .filter_map(Value::as_u64)
-                .map(|byte| byte as u8)
-                .collect();
+            let Ok(raw) = super::decode_body(bytes) else {
+                return "null".into();
+            };
             match ungzip_bytes(&raw) {
-                Some(decoded) => serde_json::to_string(&decoded).unwrap_or_else(|_| "null".into()),
+                Some(decoded) => serde_json::to_string(&super::encode_body(&decoded, true))
+                    .unwrap_or_else(|_| "null".into()),
                 None => "null".into(),
             }
         }
@@ -1477,11 +1529,17 @@ fn parse_http_job(job: &Value, default_timeout: Duration) -> Result<ScriptHttpRe
                     .collect(),
                 _ => Vec::new(),
             };
-            let body = map.get("body").map(|value| match value {
-                Value::String(text) => text.as_bytes().to_vec(),
-                Value::Object(_) | Value::Array(_) => serde_json::to_vec(value).unwrap_or_default(),
-                other => other.to_string().into_bytes(),
-            });
+            let body = map
+                .get("body")
+                .map(|value| match value {
+                    Value::String(text) => Ok(text.as_bytes().to_vec()),
+                    value if super::binary_envelope(value).is_some() => super::decode_body(value),
+                    Value::Object(_) | Value::Array(_) => {
+                        Ok(serde_json::to_vec(value).unwrap_or_default())
+                    }
+                    other => Ok(other.to_string().into_bytes()),
+                })
+                .transpose()?;
             let timeout = map
                 .get("timeout")
                 .and_then(Value::as_f64)
@@ -1679,6 +1737,19 @@ pub(crate) fn next_request_id() -> String {
 #[cfg(test)]
 mod permit_tests {
     use super::*;
+
+    #[test]
+    fn http_client_binary_bodies_are_sent_as_bytes() {
+        let job = serde_json::json!({
+            "method": "POST",
+            "opts": {
+                "url": "https://upload.example.test/",
+                "body": { "__spike_binary_base64": "AAEC/w==" }
+            }
+        });
+        let request = parse_http_job(&job, Duration::from_secs(5)).unwrap();
+        assert_eq!(request.body.as_deref(), Some([0, 1, 2, 255].as_slice()));
+    }
 
     #[cfg(unix)]
     #[tokio::test(flavor = "multi_thread")]

@@ -464,6 +464,7 @@ fn parse_http_request_result(
         value
             .get("body")
             .map(decode_body)
+            .transpose()?
             .or_else(|| body.map(ToOwned::to_owned))
     } else {
         body.map(ToOwned::to_owned)
@@ -492,7 +493,7 @@ fn parse_http_response_result(
             .map(|status| status as u16),
         headers: value.get("headers").map(decode_headers).transpose()?,
         body: if script.requires_body {
-            value.get("body").map(decode_body)
+            value.get("body").map(decode_body).transpose()?
         } else {
             None
         },
@@ -508,7 +509,11 @@ fn parse_mock_response(value: &Value) -> Result<MockHttpResponse> {
             .map(decode_headers)
             .transpose()?
             .unwrap_or_default(),
-        body: value.get("body").map(decode_body).unwrap_or_default(),
+        body: value
+            .get("body")
+            .map(decode_body)
+            .transpose()?
+            .unwrap_or_default(),
     })
 }
 
@@ -591,8 +596,15 @@ fn decode_headers(value: &Value) -> Result<Vec<(String, String)>> {
     }
 }
 
-fn decode_body(value: &Value) -> Vec<u8> {
-    match value {
+/// Inverse of `encode_body`: binary bodies come back from `$done` in the same
+/// base64 envelope they went in with.
+pub(super) fn decode_body(value: &Value) -> Result<Vec<u8>> {
+    if let Some(encoded) = binary_envelope(value) {
+        return base64::engine::general_purpose::STANDARD
+            .decode(encoded)
+            .context("script returned an invalid binary body");
+    }
+    Ok(match value {
         Value::String(text) => text.as_bytes().to_vec(),
         Value::Array(items) => items
             .iter()
@@ -600,7 +612,15 @@ fn decode_body(value: &Value) -> Vec<u8> {
             .map(|byte| byte as u8)
             .collect(),
         other => other.to_string().into_bytes(),
+    })
+}
+
+pub(super) fn binary_envelope(value: &Value) -> Option<&str> {
+    let object = value.as_object()?;
+    if object.len() != 1 {
+        return None;
     }
+    object.get("__spike_binary_base64")?.as_str()
 }
 
 #[cfg(test)]
@@ -722,6 +742,69 @@ mod tests {
             .unwrap()
             .unwrap();
         assert_eq!(result.body.as_deref(), Some(b"got:hello".as_slice()));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn binary_response_body_at_the_default_limit_round_trips() {
+        let dir = std::env::temp_dir().join(format!(
+            "spike-script-binary-{}",
+            SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join("binary.js"),
+            "var body = $response.body;\n\
+             if (!(body instanceof Uint8Array)) { $done({abort:true}); }\n\
+             body[0] ^= 0xff;\n\
+             $done({body: $request.url.endsWith('/view') ? body.subarray(1, 4) : body.buffer});\n",
+        )
+        .unwrap();
+        let profile = parse_str(
+            &format!(
+                "[Script]\n\
+                 binary = type=http-response,pattern=^https://media\\.example\\.test/,script-path={}/binary.js,requires-body=true,binary-body-mode=true\n",
+                dir.display()
+            ),
+            &ParseOptions::default(),
+        )
+        .unwrap();
+        let store = ScriptStore::open(&dir).unwrap();
+        let runtime = ScriptRuntime::load(
+            &profile,
+            &dir,
+            store,
+            &RemoteCacheOptions {
+                cache_writes: false,
+                allow_stale_on_error: false,
+                ..RemoteCacheOptions::default()
+            },
+            &RemoteFetchPolicy::default(),
+            1,
+        )
+        .await
+        .unwrap();
+        let body: Vec<u8> = (0..SCRIPT_DEFAULT_MAX_BODY)
+            .map(|index| (index % 251) as u8)
+            .collect();
+        let result = runtime
+            .run_http_response("https://media.example.test/full", 200, &[], Some(&body))
+            .await
+            .unwrap()
+            .unwrap();
+        let mut expected = body.clone();
+        expected[0] ^= 0xff;
+        assert!(result.body.as_deref() == Some(expected.as_slice()));
+
+        let result = runtime
+            .run_http_response("https://media.example.test/view", 200, &[], Some(&body))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(result.body.as_deref(), Some(&body[1..4]));
         let _ = std::fs::remove_dir_all(dir);
     }
 
