@@ -2,14 +2,19 @@
 
 use crate::profile::Profile;
 use crate::runtime::capture::{CaptureIpv6Mode, CapturePlanReport};
+#[cfg(any(target_os = "linux", target_os = "macos", windows, all(test, unix)))]
+use anyhow::Context;
 use anyhow::Result;
 #[cfg(any(target_os = "linux", target_os = "macos", all(test, unix)))]
-use anyhow::{Context, ensure};
-#[cfg(all(test, unix))]
+use anyhow::ensure;
+#[cfg(test)]
 use std::borrow::Cow;
 use std::fmt;
 use std::net::{Ipv4Addr, Ipv6Addr};
 use std::str::FromStr;
+
+#[cfg(any(windows, test))]
+pub(crate) mod packet_pipe;
 
 pub const DEFAULT_TUN_NAME: &str = "spike0";
 pub const DEFAULT_TUN_MTU: u32 = 1500;
@@ -428,14 +433,14 @@ impl fmt::Display for TunIpv6Address {
 /// keeping that translation here lets the userspace TCP/UDP driver remain
 /// platform independent.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-#[cfg(any(target_os = "linux", target_os = "macos", all(test, unix)))]
+#[cfg(any(target_os = "linux", target_os = "macos", windows, all(test, unix)))]
 pub(crate) enum TunPacketFraming {
     RawIp,
     #[cfg(any(target_os = "macos", all(test, unix)))]
     Utun,
 }
 
-#[cfg(any(target_os = "linux", target_os = "macos", all(test, unix)))]
+#[cfg(any(target_os = "linux", target_os = "macos", windows, all(test, unix)))]
 impl TunPacketFraming {
     pub(crate) fn read_buffer_len(self, mtu: usize) -> usize {
         match self {
@@ -476,7 +481,11 @@ impl TunPacketFraming {
     /// and the number of its leading bytes in use.
     pub(crate) fn header(
         self,
-        #[cfg_attr(not(any(target_os = "macos", test)), expect(unused_variables))] packet: &[u8],
+        #[cfg_attr(
+            not(any(target_os = "macos", all(test, unix))),
+            expect(unused_variables)
+        )]
+        packet: &[u8],
     ) -> std::io::Result<([u8; 4], usize)> {
         match self {
             Self::RawIp => Ok(([0; 4], 0)),
@@ -524,9 +533,11 @@ pub struct TunDevice {
     file: std::fs::File,
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     created: bool,
-    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[cfg(windows)]
+    pipe: packet_pipe::PacketPipe,
+    #[cfg(any(target_os = "linux", target_os = "macos", windows))]
     framing: TunPacketFraming,
-    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[cfg(any(target_os = "linux", target_os = "macos", windows))]
     platform: &'static str,
 }
 
@@ -684,6 +695,25 @@ impl TunDevice {
         })
     }
 
+    /// Adopts the application end of a privileged adapter owner's packet
+    /// pipe. The owner created the adapter, its addresses and routes; this
+    /// queue only exchanges raw IP packets.
+    #[cfg(windows)]
+    pub fn adopt_packet_pipe(
+        mut config: TunDeviceConfig,
+        handle: std::os::windows::io::OwnedHandle,
+    ) -> Result<Self> {
+        config.validate().map_err(anyhow::Error::msg)?;
+        let pipe = packet_pipe::PacketPipe::adopt(handle).context("adopt Windows packet pipe")?;
+        config.name = "packet-pipe".into();
+        Ok(Self {
+            config,
+            pipe,
+            framing: TunPacketFraming::RawIp,
+            platform: "Windows",
+        })
+    }
+
     pub fn open_packet_tunnel(_config: TunDeviceConfig, _path: &std::path::Path) -> Result<Self> {
         anyhow::bail!(
             "path-based packet tunnel sockets have been removed; attach a connected packet socket descriptor"
@@ -750,12 +780,12 @@ impl TunDevice {
         }
     }
 
-    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[cfg(any(target_os = "linux", target_os = "macos", windows))]
     pub(crate) fn packet_framing(&self) -> TunPacketFraming {
         self.framing
     }
 
-    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[cfg(any(target_os = "linux", target_os = "macos", windows))]
     pub(crate) fn platform_name(&self) -> &'static str {
         self.platform
     }
@@ -835,6 +865,26 @@ impl TunDevice {
             ));
         }
         Ok(())
+    }
+
+    #[cfg(windows)]
+    pub(crate) fn packet_pipe(&self) -> &packet_pipe::PacketPipe {
+        &self.pipe
+    }
+
+    #[cfg(windows)]
+    pub(crate) fn read_frame(&self, buffer: &mut [u8]) -> std::io::Result<usize> {
+        self.pipe.read_frame(buffer)
+    }
+
+    #[cfg(windows)]
+    pub(crate) fn write_packet(
+        &self,
+        framing: TunPacketFraming,
+        packet: &[u8],
+    ) -> std::io::Result<()> {
+        let TunPacketFraming::RawIp = framing;
+        self.pipe.write_packet(packet)
     }
 }
 

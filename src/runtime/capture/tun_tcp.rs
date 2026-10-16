@@ -2,7 +2,7 @@
 #![cfg_attr(not(target_os = "linux"), allow(dead_code))]
 
 use crate::profile::IpRewriteRules;
-#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[cfg(any(target_os = "linux", target_os = "macos", windows))]
 use crate::runtime::capture::tun::TunPacketFraming;
 use crate::runtime::control::readiness::RuntimeComponentGuard;
 use crate::runtime::snapshot::RuntimeSnapshot;
@@ -36,10 +36,10 @@ const MAX_DEVICE_PACKET_QUEUE: usize = 256;
 const MAX_STACK_POLLS_PER_TURN: usize = 256;
 const MAX_DRIVER_SLEEP: Duration = Duration::from_secs(1);
 /// Frames read per readiness before the driver runs the stack again.
-#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[cfg(any(target_os = "linux", target_os = "macos", windows))]
 const TUN_READ_BATCH: usize = 32;
 /// Packets written per readiness before the driver runs the stack again.
-#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[cfg(any(target_os = "linux", target_os = "macos", windows))]
 const TUN_WRITE_BATCH: usize = 32;
 const UDP_PACKET_CHANNEL_SIZE: usize = 256;
 /// Maximum consecutive UDP packets while TCP egress is also ready.
@@ -904,8 +904,9 @@ impl TunTcpRuntime {
         readiness_guard: RuntimeComponentGuard,
         metrics: Arc<RuntimeMetrics>,
     ) -> Result<Self> {
-        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        #[cfg(any(target_os = "linux", target_os = "macos", windows))]
         {
+            #[cfg(unix)]
             device
                 .enable_nonblocking_io()
                 .context("put TUN queue in nonblocking mode")?;
@@ -967,10 +968,10 @@ impl TunTcpRuntime {
                 accepting: true,
             })
         }
-        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+        #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
         {
             let _ = (device, semaphore, state, readiness_guard, metrics);
-            bail!("TUN forwarding is supported only on Linux and macOS")
+            bail!("TUN forwarding is supported only on Linux, macOS and Windows")
         }
     }
 
@@ -1046,7 +1047,31 @@ impl TunIcmpRuntime {
         })
     }
 
-    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    /// Echo requests are not forwarded yet; dropping them makes a ping
+    /// time out instead of reporting a reachable destination.
+    #[cfg(windows)]
+    fn start(
+        mut incoming: mpsc::Receiver<TunIcmpPacket>,
+        _outbound: mpsc::Sender<Vec<u8>>,
+        _state: Arc<ArcSwap<RuntimeSnapshot>>,
+        _mtu: usize,
+        _ipv6_enabled: bool,
+    ) -> Result<Self> {
+        Ok(Self {
+            task: tokio::spawn(async move {
+                let mut logged = false;
+                while incoming.recv().await.is_some() {
+                    if !logged {
+                        tracing::info!("TUN ICMP forwarding is unavailable on Windows");
+                        logged = true;
+                    }
+                }
+                Ok(())
+            }),
+        })
+    }
+
+    #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
     fn start(
         _incoming: mpsc::Receiver<TunIcmpPacket>,
         _outbound: mpsc::Sender<Vec<u8>>,
@@ -1054,7 +1079,7 @@ impl TunIcmpRuntime {
         _mtu: usize,
         _ipv6_enabled: bool,
     ) -> Result<Self> {
-        bail!("TUN ICMP forwarding is supported only on Linux and macOS")
+        bail!("TUN ICMP forwarding is supported only on Linux, macOS and Windows")
     }
 
     async fn shutdown(self) -> Result<()> {
@@ -3331,7 +3356,7 @@ struct TunPacketIngress<'a> {
 }
 
 impl TunPacketIngress<'_> {
-    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[cfg(any(target_os = "linux", target_os = "macos", windows))]
     fn enqueue_frame(
         self,
         framing: crate::runtime::capture::tun::TunPacketFraming,
@@ -3503,19 +3528,19 @@ impl TunPacketIngress<'_> {
     }
 }
 
-#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[cfg(any(target_os = "linux", target_os = "macos", windows))]
 const TUN_IO_MAX_RETRIES: u32 = 16;
-#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[cfg(any(target_os = "linux", target_os = "macos", windows))]
 const TUN_IO_RETRY_MAX_DELAY: Duration = Duration::from_millis(250);
 
-#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[cfg(any(target_os = "linux", target_os = "macos", windows))]
 #[derive(Default)]
 struct TunIoRetry {
     consecutive_failures: u32,
     retry_at: Option<tokio::time::Instant>,
 }
 
-#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[cfg(any(target_os = "linux", target_os = "macos", windows))]
 impl TunIoRetry {
     fn ready(&mut self, now: tokio::time::Instant) -> bool {
         if self.retry_at.is_some_and(|retry_at| retry_at <= now) {
@@ -3554,6 +3579,11 @@ fn is_transient_tun_io_error(error: &io::Error) -> bool {
         )
 }
 
+#[cfg(windows)]
+fn is_transient_tun_io_error(error: &io::Error) -> bool {
+    error.kind() == io::ErrorKind::Interrupted
+}
+
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 fn packet_bridge_backpressure(framing: TunPacketFraming, error: &io::Error) -> bool {
     cfg!(target_os = "macos")
@@ -3561,7 +3591,58 @@ fn packet_bridge_backpressure(framing: TunPacketFraming, error: &io::Error) -> b
         && error.raw_os_error() == Some(libc::ENOBUFS)
 }
 
-#[cfg(any(target_os = "linux", target_os = "macos"))]
+/// A full pipe reports `WouldBlock` and waits for writability instead.
+#[cfg(windows)]
+fn packet_bridge_backpressure(_framing: TunPacketFraming, _error: &io::Error) -> bool {
+    false
+}
+
+/// The Windows packet pipe exposes the readiness-guard shape of `AsyncFd`, so
+/// one driver loop serves every platform.
+#[cfg(windows)]
+mod pipe_queue {
+    use crate::runtime::TunDevice;
+    use std::io;
+
+    pub(super) struct PipeQueue(pub(super) TunDevice);
+
+    pub(super) struct PipeReady<'a>(&'a TunDevice);
+
+    pub(super) struct PipeInner<'a>(&'a TunDevice);
+
+    impl PipeInner<'_> {
+        pub(super) fn get_ref(&self) -> &TunDevice {
+            self.0
+        }
+    }
+
+    impl PipeQueue {
+        pub(super) async fn readable(&self) -> io::Result<PipeReady<'_>> {
+            self.0.packet_pipe().readable().await?;
+            Ok(PipeReady(&self.0))
+        }
+
+        pub(super) async fn writable(&self) -> io::Result<PipeReady<'_>> {
+            self.0.packet_pipe().writable().await?;
+            Ok(PipeReady(&self.0))
+        }
+    }
+
+    impl PipeReady<'_> {
+        /// `Err` means the pipe would block; Tokio already cleared readiness.
+        pub(super) fn try_io<R>(
+            &mut self,
+            operation: impl FnOnce(&PipeInner<'_>) -> io::Result<R>,
+        ) -> Result<io::Result<R>, ()> {
+            match operation(&PipeInner(self.0)) {
+                Err(error) if error.kind() == io::ErrorKind::WouldBlock => Err(()),
+                result => Ok(result),
+            }
+        }
+    }
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos", windows))]
 async fn run_tun_driver(
     device: TunDevice,
     shared: Arc<SharedStack>,
@@ -3570,7 +3651,6 @@ async fn run_tun_driver(
     channels: DriverChannels,
     config: TunDriverConfig,
 ) -> Result<()> {
-    use tokio::io::unix::AsyncFd;
     let TunDriverConfig { mtu, metrics } = config;
 
     let interface_name = device.name().to_string();
@@ -3578,8 +3658,11 @@ async fn run_tun_driver(
     let framing = device.packet_framing();
     // SAFETY: the device owns its file, which is never replaced, so its
     // descriptor stays open and unchanged while the `AsyncFd` holds it.
-    let device = unsafe { AsyncFd::register(device) }
+    #[cfg(unix)]
+    let device = unsafe { tokio::io::unix::AsyncFd::register(device) }
         .with_context(|| format!("register {platform} TUN queue with Tokio"))?;
+    #[cfg(windows)]
+    let device = pipe_queue::PipeQueue(device);
     let DriverChannels {
         accepted: accepted_tx,
         udp_incoming: udp_tx,
