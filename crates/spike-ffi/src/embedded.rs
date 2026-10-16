@@ -16,8 +16,10 @@
 //! error. [`EmbeddedRuntime::wait_stopped`] bounds how long a host waits for
 //! a graceful stop before forcing one.
 
-use super::{EmbeddedConfig, SpikeRuntime, envelope, profile_editor};
+use super::{EmbeddedConfig, SpikeRuntime, envelope, prepare_tun, profile_editor};
 use anyhow::{Context, Result};
+#[cfg(any(target_os = "macos", windows))]
+use serde_json::json;
 use std::time::Duration;
 
 /// A runtime hosted in this process. Dropping it forces shutdown and waits
@@ -76,6 +78,54 @@ impl EmbeddedRuntime {
     pub fn wait_stopped(&self, timeout: Duration) -> bool {
         self.runtime.wait_stopped(timeout)
     }
+
+    /// Hands the application end of the adapter owner's packet pipe to the
+    /// runtime, which takes ownership of the handle on success and failure.
+    /// `plan_json` is the plan [`prepare_tun_json`] returned and the adapter
+    /// owner applied. The runtime must have started without a TUN.
+    #[cfg(windows)]
+    pub fn attach_packet_pipe(
+        &self,
+        plan_json: &str,
+        pipe: std::os::windows::io::OwnedHandle,
+    ) -> String {
+        envelope((|| {
+            let plan = serde_json::from_str(plan_json).context("parse managed TUN plan")?;
+            self.runtime.executor.block_on(async {
+                tokio::time::timeout(
+                    Duration::from_secs(60),
+                    self.runtime.control.attach_packet_pipe(pipe, plan),
+                )
+                .await
+                .context("attaching managed TUN timed out")?
+            })?;
+            Ok(json!({ "attached": true }))
+        })())
+    }
+
+    /// Detaches a managed TUN without stopping the explicit proxy listeners,
+    /// as `spike_runtime_detach_helper_tun`. Detaching nothing succeeds.
+    #[cfg(any(target_os = "macos", windows))]
+    pub fn detach_tun(&self) -> String {
+        envelope((|| {
+            self.runtime.executor.block_on(async {
+                tokio::time::timeout(
+                    Duration::from_secs(60),
+                    self.runtime.control.detach_helper_tun(),
+                )
+                .await
+                .context("detaching managed TUN timed out")?
+            })?;
+            Ok(json!({ "attached": false }))
+        })())
+    }
+}
+
+/// Compiles the TUN plan for an embedded configuration without changing
+/// interfaces, DNS or routes, as `spike_tun_prepare`. The host's privileged
+/// adapter owner applies the plan before the runtime attaches its packets.
+pub fn prepare_tun_json(config_json: &str) -> String {
+    envelope(prepare_tun(config_json))
 }
 
 /// Offline profile editing codec, as `spike_profile_editor_request`. Reads
@@ -138,6 +188,11 @@ mod tests {
 
         let cache = parse(&runtime.request_json(r#"{"command":"dns_cache"}"#));
         assert_eq!(cache["ok"], true);
+
+        // Without an attached TUN, detaching is a successful no-op.
+        #[cfg(any(target_os = "macos", windows))]
+        assert_eq!(parse(&runtime.detach_tun())["result"]["attached"], false);
+        assert_eq!(parse(&prepare_tun_json("{"))["ok"], false);
         assert!(cache["result"]["records"].is_array());
         assert!(cache["result"]["dnsCache"].is_array());
 

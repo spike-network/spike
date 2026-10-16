@@ -1406,23 +1406,23 @@ pub unsafe extern "C" fn spike_profile_editor_request(request_json: *const c_cha
 /// `config_json` points to a live NUL-terminated UTF-8 configuration string.
 pub unsafe extern "C" fn spike_tun_prepare(config_json: *const c_char) -> *mut c_char {
     response((|| {
-        let json = unsafe { parse_c_string(config_json, "config_json") }?;
-        let config: EmbeddedConfig = serde_json::from_str(json)?;
-        let options = config.into_options()?;
-        let executor = Builder::new_current_thread().enable_all().build()?;
-        let plan = executor.block_on(async {
-            tokio::time::timeout(
-                Duration::from_secs(15),
-                spike_core::runtime::prepare_embedded_tun_plan(
-                    &options.profile,
-                    &options.directories,
-                ),
-            )
-            .await
-            .context("prepare managed TUN timed out")?
-        })?;
-        Ok(serde_json::to_value(plan)?)
+        prepare_tun(unsafe { parse_c_string(config_json, "config_json") }?)
     })())
+}
+
+fn prepare_tun(config_json: &str) -> Result<Value> {
+    let config: EmbeddedConfig = serde_json::from_str(config_json)?;
+    let options = config.into_options()?;
+    let executor = Builder::new_current_thread().enable_all().build()?;
+    let plan = executor.block_on(async {
+        tokio::time::timeout(
+            Duration::from_secs(15),
+            spike_core::runtime::prepare_embedded_tun_plan(&options.profile, &options.directories),
+        )
+        .await
+        .context("prepare managed TUN timed out")?
+    })?;
+    Ok(serde_json::to_value(plan)?)
 }
 
 #[cfg(unix)]
