@@ -12,7 +12,6 @@ use std::sync::{Arc, Weak};
 
 #[cfg(unix)]
 mod authorization;
-#[cfg(unix)]
 mod session;
 #[cfg(unix)]
 pub use crate::runtime::outbound::tailscale::authorization::{
@@ -52,17 +51,13 @@ pub use authorization_tasks::{
     EditorTailscaleAuthorizationTask, EditorTailscaleAuthorizationTaskStatus,
     EditorTailscaleAuthorizationTaskView,
 };
-#[cfg(unix)]
 pub(super) mod tasks;
-#[cfg(unix)]
 pub use session::{
     EditorDraftTestSession, EditorDraftTestSource, EditorHttpProbeResult,
     EditorProtocolProbeResult, EditorUdpProbeResult,
 };
-#[cfg(unix)]
 pub use tasks::{EditorDraftTestRequest, EditorDraftTestTask, EditorDraftTestTaskStatus};
 
-#[cfg(unix)]
 #[derive(Default)]
 pub struct EditorDraftDependencies {
     pub named_tunnel: Option<crate::runtime::named_tunnel_proxy_sources::EditorNamedTunnelDraft>,
@@ -84,7 +79,6 @@ pub struct EditorTestInputs {
 /// Owned, unactivated draft configuration. This cannot start a probe or expose
 /// runtime graph references. A test session must still own root cancellation,
 /// retirement, result publication and release of the complete dependency graph.
-#[cfg(unix)]
 #[doc(hidden)]
 pub struct EditorDraftConfiguration {
     inputs: EditorTestInputs,
@@ -101,10 +95,8 @@ pub struct EditorDraftConfiguration {
     map_local_binding: blake3::Hash,
 }
 
-#[cfg(unix)]
 struct EditorDraftBuildGraph(Option<Arc<RuntimeSnapshot>>);
 
-#[cfg(unix)]
 impl std::ops::Deref for EditorDraftBuildGraph {
     type Target = RuntimeSnapshot;
 
@@ -113,7 +105,6 @@ impl std::ops::Deref for EditorDraftBuildGraph {
     }
 }
 
-#[cfg(unix)]
 impl Drop for EditorDraftBuildGraph {
     fn drop(&mut self) {
         if let Some(snapshot) = &self.0 {
@@ -122,8 +113,8 @@ impl Drop for EditorDraftBuildGraph {
     }
 }
 
-#[cfg(unix)]
 impl EditorDraftConfiguration {
+    #[cfg(unix)]
     pub fn into_tailscale_authorization_session(
         self,
         storage: crate::runtime::ProxyEditorStorage,
@@ -272,7 +263,6 @@ impl ControlPlane {
         .map_err(|_| anyhow::anyhow!("Publication inspection worker interrupted"))?
     }
 
-    #[cfg(unix)]
     #[doc(hidden)]
     pub async fn build_editor_draft_configuration(
         &self,
@@ -284,7 +274,6 @@ impl ControlPlane {
             .await
     }
 
-    #[cfg(unix)]
     #[doc(hidden)]
     pub async fn build_editor_draft_configuration_with_dependencies(
         &self,
@@ -307,7 +296,6 @@ impl ControlPlane {
         .await
     }
 
-    #[cfg(unix)]
     #[doc(hidden)]
     pub async fn build_editor_draft_configuration_with_dependency_drafts(
         &self,
@@ -533,7 +521,6 @@ impl ControlPlane {
         })
     }
 
-    #[cfg(unix)]
     async fn copy_editor_source_decisions(
         &self,
         inputs: &EditorTestInputs,
@@ -575,7 +562,6 @@ impl ControlPlane {
         Ok(())
     }
 
-    #[cfg(unix)]
     #[doc(hidden)]
     pub async fn verify_editor_draft_configuration(
         &self,
@@ -591,7 +577,6 @@ impl ControlPlane {
         .await
     }
 
-    #[cfg(unix)]
     async fn verify_editor_draft_configuration_with_source_guard<F, Fut>(
         &self,
         draft: &EditorDraftConfiguration,

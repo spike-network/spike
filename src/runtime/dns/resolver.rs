@@ -235,7 +235,6 @@ impl DnsResolver {
 
     /// Configure the source-built resolver in place, preserving its router,
     /// Host mappings and weak script bindings. No operation is started here.
-    #[cfg(unix)]
     pub(crate) fn configure_source_editor_connectors(&self) -> Result<()> {
         let storage = self
             .outbound
@@ -253,7 +252,6 @@ impl DnsResolver {
 
     /// Stop admission synchronously when a root owner is abandoned. This does
     /// not acknowledge worker exit or authorize storage cleanup.
-    #[cfg(unix)]
     pub(crate) fn close_proxy_editor_admission(&self) -> Result<()> {
         let context = self
             .editor_connector_dns

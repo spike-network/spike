@@ -92,20 +92,17 @@ struct ExitSignal {
 #[derive(Default)]
 pub(crate) struct ChildExitTracker {
     exit: Arc<ExitSignal>,
-    #[cfg(unix)]
     storage: Option<crate::runtime::ProxyEditorStorageLease>,
 }
 
 impl ChildExitTracker {
     fn verify_storage(&self) -> std::io::Result<()> {
-        #[cfg(unix)]
         if let Some(storage) = &self.storage {
             storage.verify_paths().map_err(std::io::Error::other)?;
         }
         Ok(())
     }
 
-    #[cfg(unix)]
     pub(crate) fn with_storage(storage: Option<crate::runtime::ProxyEditorStorageLease>) -> Self {
         Self {
             storage,
@@ -119,7 +116,6 @@ impl ChildExitTracker {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .failed = true;
-        #[cfg(unix)]
         if let Some(storage) = &self.storage {
             storage.mark_failed();
         }
@@ -127,7 +123,6 @@ impl ChildExitTracker {
     }
 
     fn register(self: &Arc<Self>) -> Result<ChildLease> {
-        #[cfg(unix)]
         if let Some(storage) = &self.storage {
             storage.verify()?;
         }

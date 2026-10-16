@@ -5,9 +5,10 @@ mod facts;
 mod network;
 
 #[cfg(unix)]
-pub(super) use builder::load_publication_runtime_snapshot;
+pub(super) use builder::load_editor_publication_snapshot;
+pub(super) use builder::load_editor_snapshot_with_draft;
 #[cfg(unix)]
-pub(super) use builder::{load_editor_publication_snapshot, load_editor_snapshot_with_draft};
+pub(super) use builder::load_publication_runtime_snapshot;
 
 pub(super) use builder::{
     SnapshotLoadOptions, apply_group_selections, load_snapshot, load_snapshot_at_revision,
@@ -100,7 +101,6 @@ impl RuntimeStores {
         Self::open_with_activity(profile, state_root, false).await
     }
 
-    #[cfg(unix)]
     pub(crate) async fn open_for_editor(profile: &Path, state_root: &Path) -> Self {
         let identity = tokio::fs::canonicalize(profile)
             .await

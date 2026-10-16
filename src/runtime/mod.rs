@@ -205,20 +205,22 @@ pub use control::socket::{
     ControlSocketConfig, DEFAULT_CONTROL_SOCKET_MODE, DEFAULT_CONTROL_SOCKET_NAME,
 };
 pub use control::{ControlPlane, DashboardAssets, EditorTestInputs};
-#[cfg(unix)]
 pub use control::{
     EditorDraftConfiguration, EditorDraftDependencies, EditorDraftTestRequest,
     EditorDraftTestSession, EditorDraftTestSource, EditorDraftTestTask, EditorDraftTestTaskStatus,
-    EditorHttpProbeResult, EditorPreparedTailscalePublication, EditorProtocolProbeResult,
-    EditorStagedTailscaleIdentity, EditorTailscaleAuthorizationProgress,
-    EditorTailscaleAuthorizationRequest, EditorTailscaleAuthorizationSession,
-    EditorTailscaleAuthorizationStage, EditorTailscaleAuthorizationTask,
-    EditorTailscaleAuthorizationTaskStatus, EditorTailscaleAuthorizationTaskView,
-    EditorTailscaleCandidateFile, EditorTailscaleCopyCreationCheckpoint,
-    EditorTailscaleCopyCreationReceipt, EditorTailscaleCopyFileReceipt,
-    EditorTailscaleCopySavePreview, EditorTailscaleFileReceipt, EditorTailscaleJournalInspection,
-    EditorTailscaleJournalState, EditorTailscaleRestoreReceipt, EditorTailscaleSavePreview,
-    EditorTailscaleSaveRejection, EditorUdpProbeResult,
+    EditorHttpProbeResult, EditorProtocolProbeResult, EditorUdpProbeResult,
+};
+#[cfg(unix)]
+pub use control::{
+    EditorPreparedTailscalePublication, EditorStagedTailscaleIdentity,
+    EditorTailscaleAuthorizationProgress, EditorTailscaleAuthorizationRequest,
+    EditorTailscaleAuthorizationSession, EditorTailscaleAuthorizationStage,
+    EditorTailscaleAuthorizationTask, EditorTailscaleAuthorizationTaskStatus,
+    EditorTailscaleAuthorizationTaskView, EditorTailscaleCandidateFile,
+    EditorTailscaleCopyCreationCheckpoint, EditorTailscaleCopyCreationReceipt,
+    EditorTailscaleCopyFileReceipt, EditorTailscaleCopySavePreview, EditorTailscaleFileReceipt,
+    EditorTailscaleJournalInspection, EditorTailscaleJournalState, EditorTailscaleRestoreReceipt,
+    EditorTailscaleSavePreview, EditorTailscaleSaveRejection,
 };
 pub use directories::{DirectoryOverrides, RuntimeDirectories};
 pub use dns::{dns_script_names, inspect_host_mapping};

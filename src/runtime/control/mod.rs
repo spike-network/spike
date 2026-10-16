@@ -11,20 +11,22 @@ pub(crate) mod editor;
 mod editor_test;
 pub(crate) mod effective;
 pub use editor_test::EditorTestInputs;
-#[cfg(unix)]
 pub use editor_test::{
     EditorDraftConfiguration, EditorDraftDependencies, EditorDraftTestRequest,
     EditorDraftTestSession, EditorDraftTestSource, EditorDraftTestTask, EditorDraftTestTaskStatus,
-    EditorHttpProbeResult, EditorPreparedTailscalePublication, EditorProtocolProbeResult,
-    EditorStagedTailscaleIdentity, EditorTailscaleAuthorizationProgress,
-    EditorTailscaleAuthorizationRequest, EditorTailscaleAuthorizationSession,
-    EditorTailscaleAuthorizationStage, EditorTailscaleAuthorizationTask,
-    EditorTailscaleAuthorizationTaskStatus, EditorTailscaleAuthorizationTaskView,
-    EditorTailscaleCandidateFile, EditorTailscaleCopyCreationCheckpoint,
-    EditorTailscaleCopyCreationReceipt, EditorTailscaleCopyFileReceipt,
-    EditorTailscaleCopySavePreview, EditorTailscaleFileReceipt, EditorTailscaleJournalInspection,
-    EditorTailscaleJournalState, EditorTailscaleRestoreReceipt, EditorTailscaleSavePreview,
-    EditorTailscaleSaveRejection, EditorUdpProbeResult,
+    EditorHttpProbeResult, EditorProtocolProbeResult, EditorUdpProbeResult,
+};
+#[cfg(unix)]
+pub use editor_test::{
+    EditorPreparedTailscalePublication, EditorStagedTailscaleIdentity,
+    EditorTailscaleAuthorizationProgress, EditorTailscaleAuthorizationRequest,
+    EditorTailscaleAuthorizationSession, EditorTailscaleAuthorizationStage,
+    EditorTailscaleAuthorizationTask, EditorTailscaleAuthorizationTaskStatus,
+    EditorTailscaleAuthorizationTaskView, EditorTailscaleCandidateFile,
+    EditorTailscaleCopyCreationCheckpoint, EditorTailscaleCopyCreationReceipt,
+    EditorTailscaleCopyFileReceipt, EditorTailscaleCopySavePreview, EditorTailscaleFileReceipt,
+    EditorTailscaleJournalInspection, EditorTailscaleJournalState, EditorTailscaleRestoreReceipt,
+    EditorTailscaleSavePreview, EditorTailscaleSaveRejection,
 };
 mod encryption_benchmark;
 pub(crate) mod events;
@@ -327,7 +329,6 @@ pub struct ControlPlane {
     stores: ArcSwap<RuntimeStores>,
     events: Arc<RuntimeEventLog>,
     group_tests: Arc<GroupTestTaskManager>,
-    #[cfg(unix)]
     editor_tests: editor_test::tasks::EditorDraftTestTasks,
     #[cfg(unix)]
     editor_authorizations: editor_test::authorization_tasks::EditorTailscaleAuthorizationTasks,

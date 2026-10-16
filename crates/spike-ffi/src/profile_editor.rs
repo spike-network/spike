@@ -24,7 +24,6 @@ use spike_core::profile::{
     update_proxy_profile_entry, validate_profile_source_edit,
 };
 
-#[cfg(unix)]
 pub(super) fn named_tunnel_copy_sources(
     id: u64,
 ) -> Result<

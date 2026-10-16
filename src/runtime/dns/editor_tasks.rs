@@ -24,12 +24,10 @@ struct State {
 pub(super) struct EditorTasks {
     state: Mutex<State>,
     changed: Notify,
-    #[cfg(unix)]
     storage: Option<crate::runtime::ProxyEditorStorageLease>,
 }
 
 impl EditorTasks {
-    #[cfg(unix)]
     pub(super) fn with_storage(storage: Option<crate::runtime::ProxyEditorStorageLease>) -> Self {
         Self {
             storage,
@@ -42,7 +40,6 @@ impl EditorTasks {
         ensure!(!state.closed, "Editor task scope is closed");
         if state.active.len() >= MAX_EDITOR_TASKS || state.next == u64::MAX {
             state.failed = true;
-            #[cfg(unix)]
             if let Some(storage) = &self.storage {
                 storage.mark_failed();
             }

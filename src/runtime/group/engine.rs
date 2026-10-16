@@ -73,7 +73,6 @@ pub struct PolicyEngine {
     pub(in crate::runtime::group) udp_policy_not_supported_behaviour:
         UdpPolicyNotSupportedBehaviour,
     pub(in crate::runtime::group) directories: crate::runtime::RuntimeDirectories,
-    #[cfg(unix)]
     editor_storage: std::sync::OnceLock<crate::runtime::ProxyEditorStorageLease>,
     pub(in crate::runtime::group) metrics: Arc<RuntimeMetrics>,
     /// Optional live connection table used by explicit active-route retests.
@@ -124,7 +123,6 @@ impl PolicyEngine {
 
     /// Bind ownership before a source-built private graph can admit workers.
     /// A lease for another private graph must never authorize this engine.
-    #[cfg(unix)]
     pub(crate) fn bind_editor_storage(
         &self,
         storage: crate::runtime::ProxyEditorStorageLease,
@@ -139,7 +137,6 @@ impl PolicyEngine {
             .map_err(|_| anyhow::anyhow!("Editor storage already configured"))
     }
 
-    #[cfg(unix)]
     pub(crate) fn editor_storage_lease(&self) -> Option<&crate::runtime::ProxyEditorStorageLease> {
         self.editor_storage.get()
     }
@@ -270,7 +267,6 @@ impl PolicyEngine {
             capture_interface: ArcSwapOption::from(capture_interface),
             udp_policy_not_supported_behaviour,
             directories,
-            #[cfg(unix)]
             editor_storage: std::sync::OnceLock::new(),
             metrics,
             connection_log: StdMutex::new(None),
@@ -2179,7 +2175,6 @@ impl PolicyEngine {
     }
 
     /// Use the ordinary protocol probe for one private editor leaf.
-    #[cfg(unix)]
     pub(crate) async fn test_editor_leaf(
         self: &Arc<Self>,
         name: &str,

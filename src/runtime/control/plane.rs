@@ -73,7 +73,6 @@ impl ControlPlane {
             stores: ArcSwap::from_pointee(stores),
             events,
             group_tests,
-            #[cfg(unix)]
             editor_tests: Default::default(),
             #[cfg(unix)]
             editor_authorizations: Default::default(),

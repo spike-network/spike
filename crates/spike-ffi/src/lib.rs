@@ -214,7 +214,6 @@ impl EmbeddedConfig {
     }
 }
 
-#[cfg(unix)]
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct EditorDraftProbeRequest {
@@ -234,7 +233,6 @@ struct EditorDraftProbeRequest {
     timeout_ms: u64,
 }
 
-#[cfg(unix)]
 impl std::fmt::Debug for EditorDraftProbeRequest {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         formatter
@@ -245,7 +243,6 @@ impl std::fmt::Debug for EditorDraftProbeRequest {
     }
 }
 
-#[cfg(unix)]
 impl EditorDraftProbeRequest {
     fn into_core(self) -> Result<spike_core::runtime::EditorDraftTestRequest> {
         anyhow::ensure!(
@@ -376,19 +373,15 @@ enum RuntimeRequest {
     GroupTest {
         id: u64,
     },
-    #[cfg(unix)]
     StartEditorProtocolTest {
         request: Box<EditorDraftProbeRequest>,
     },
-    #[cfg(unix)]
     EditorProtocolTest {
         id: String,
     },
-    #[cfg(unix)]
     CancelEditorProtocolTest {
         id: String,
     },
-    #[cfg(unix)]
     RetryEditorTestCleanup {
         id: String,
     },
@@ -877,26 +870,22 @@ impl SpikeRuntime {
                         .with_context(|| format!("unknown group test task {id}"))?,
                 )
                 .context("serialize group test"),
-                #[cfg(unix)]
                 RuntimeRequest::StartEditorProtocolTest { request } => serde_json::to_value(
                     plane.start_editor_protocol_test_in_temporary_storage(request.into_core()?)?,
                 )
                 .context("serialize editor protocol test"),
-                #[cfg(unix)]
                 RuntimeRequest::EditorProtocolTest { id } => serde_json::to_value(
                     plane
                         .editor_protocol_test(&id)
                         .context("Editor test not found")?,
                 )
                 .context("serialize editor protocol test"),
-                #[cfg(unix)]
                 RuntimeRequest::CancelEditorProtocolTest { id } => serde_json::to_value(
                     plane
                         .cancel_editor_protocol_test(&id)
                         .context("Editor test not found")?,
                 )
                 .context("serialize cancelled editor protocol test"),
-                #[cfg(unix)]
                 RuntimeRequest::RetryEditorTestCleanup { id } => {
                     serde_json::to_value(plane.retry_editor_test_cleanup(&id).await?)
                         .context("serialize editor test cleanup")

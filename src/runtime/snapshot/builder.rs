@@ -117,7 +117,6 @@ pub(in crate::runtime) struct SnapshotLoadOptions<'a> {
 }
 
 impl<'a> SnapshotLoadOptions<'a> {
-    #[cfg(unix)]
     pub(in crate::runtime) fn for_editor(
         source: &'a crate::runtime::RuntimeDirectories,
         security: &'a ListenerSecurityConfig,
@@ -188,7 +187,6 @@ pub(in crate::runtime) async fn load_snapshot_at_revision(
     .0)
 }
 
-#[cfg(unix)]
 #[allow(clippy::too_many_arguments)]
 pub(in crate::runtime) async fn load_editor_snapshot_with_draft(
     profile_path: &Path,
@@ -218,6 +216,7 @@ pub(in crate::runtime) async fn load_editor_snapshot_with_draft(
         Some(definition),
         Some(physical),
         Some(namespace),
+        #[cfg(unix)]
         None,
     )
     .await?;

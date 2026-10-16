@@ -3090,7 +3090,6 @@ impl EditorTestSources {
         Ok(candidate)
     }
 
-    #[cfg(unix)]
     pub(crate) async fn named_tunnel_draft_namespace(
         &self,
         definition: &crate::profile::ProxyDefinition,
@@ -3221,12 +3220,10 @@ impl EditorTestSources {
         Ok(namespace)
     }
 
-    #[cfg(unix)]
     pub(crate) fn namespace(&self) -> &remote_include::ProfileWithDocuments {
         &self.loaded
     }
 
-    #[cfg(unix)]
     pub(crate) fn path(&self) -> &Path {
         &self.path
     }
