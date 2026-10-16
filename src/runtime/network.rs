@@ -4,6 +4,9 @@ use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
+#[cfg(any(windows, test))]
+mod windows;
+
 const CACHE_TTL: Duration = Duration::from_secs(5);
 
 pub(crate) use crate::profile::{
@@ -62,6 +65,16 @@ pub(crate) fn diagnostic_snapshot() -> NetworkDiagnosticSnapshot {
     }
 }
 
+#[cfg(windows)]
+pub(crate) async fn ping_v4_router(router: Ipv4Addr) -> Result<u64, String> {
+    let ping = tokio::task::spawn_blocking(move || windows::ping_v4(router, 1000));
+    tokio::time::timeout(Duration::from_secs(3), ping)
+        .await
+        .map_err(|_| "router ping timed out".to_owned())?
+        .map_err(|error| format!("run router ping: {error}"))?
+}
+
+#[cfg(not(windows))]
 pub(crate) async fn ping_v4_router(router: Ipv4Addr) -> Result<u64, String> {
     #[cfg(target_os = "macos")]
     let (ping, wait) = ("/sbin/ping", "1000");
@@ -116,6 +129,7 @@ pub(crate) fn v4_default_router() -> anyhow::Result<Ipv4Addr> {
     }
 }
 
+#[cfg(any(not(windows), test))]
 fn parse_ping_milliseconds(output: &str) -> Option<u64> {
     output
         .split_whitespace()
@@ -267,6 +281,10 @@ fn infer_network_type(interface: &str) -> NetworkType {
     if macos_wifi_interface(interface) {
         return NetworkType::Wifi;
     }
+    #[cfg(windows)]
+    if let Some(network_type) = windows::network_type(interface) {
+        return network_type;
+    }
     if std::path::Path::new("/sys/class/net")
         .join(interface)
         .join("wireless")
@@ -358,6 +376,8 @@ fn default_routes() -> (Vec<IpAddr>, Option<String>) {
             candidates.push((metric, fields[9].to_string(), IpAddr::V6(gateway)));
         }
     }
+    #[cfg(windows)]
+    candidates.extend(windows::default_routes());
     #[cfg(target_os = "macos")]
     for (metric, family) in [(0, "-inet"), (1, "-inet6")] {
         if let Some((gateway, interface)) = macos_default_route(family)
