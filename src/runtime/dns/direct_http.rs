@@ -29,7 +29,7 @@ impl DirectDohClient {
             .pool_idle_timeout(Duration::from_secs(90))
             .build(DirectConnector(resolver));
         Self {
-            request_factory: dns_http_client(skip_cert_verify, None),
+            request_factory: dns_http_client(skip_cert_verify),
             transport,
         }
     }

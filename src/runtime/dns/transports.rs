@@ -259,30 +259,16 @@ where
     Ok(bytes)
 }
 
-pub(crate) fn dns_http_client(skip_cert_verify: bool, interface: Option<&str>) -> reqwest::Client {
-    dns_http_client_with_resolution(skip_cert_verify, interface, None)
-}
-
-pub(crate) fn dns_http_client_with_resolution(
-    skip_cert_verify: bool,
-    interface: Option<&str>,
-    resolution: Option<(&str, &[SocketAddr])>,
-) -> reqwest::Client {
+pub(crate) fn dns_http_client(skip_cert_verify: bool) -> reqwest::Client {
     // Proxy variables inherited from a shell must not reroute DNS.
-    let mut builder = reqwest::Client::builder()
+    let builder = reqwest::Client::builder()
         .timeout(QUERY_TIMEOUT)
         .pool_max_idle_per_host(4)
         .no_proxy();
-    if let Some(interface) = interface {
-        builder = builder.interface(interface);
-    }
-    if let Some((host, addresses)) = resolution {
-        builder = builder.resolve_to_addrs(host, addresses);
-    }
     // Preconfigure rustls with bundled webpki roots: reqwest's default
     // rustls path loads the system CA store and fails where it does not
     // exist (slim container images).
-    builder = match cached_tls_config(skip_cert_verify, true) {
+    let builder = match cached_tls_config(skip_cert_verify, true) {
         Ok(tls) => builder.use_preconfigured_tls((*tls).clone()),
         Err(_) => builder.use_rustls_tls(),
     };
@@ -1101,7 +1087,7 @@ mod doh_http_client_tests {
                 .await
                 .unwrap();
         });
-        let response = super::dns_http_client(false, None)
+        let response = super::dns_http_client(false)
             .post(url)
             .body(vec![0u8; 12])
             .send()
