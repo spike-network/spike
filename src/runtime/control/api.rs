@@ -18,17 +18,17 @@ struct ControlApiState {
     scheme: &'static str,
 }
 
+/// Takes a bound listener, so a busy or forbidden address fails engine
+/// startup instead of leaving a running engine without its control API.
 pub async fn serve_control_api(
     plane: Arc<ControlPlane>,
-    addr: std::net::SocketAddr,
+    listener: tokio::net::TcpListener,
     password: Option<String>,
     connection_permits: Arc<Semaphore>,
     tls: Option<Arc<rustls::ServerConfig>>,
     dashboard_assets: Option<DashboardAssets>,
 ) -> Result<()> {
-    use tokio::net::TcpListener;
-
-    let listener = TcpListener::bind(addr).await?;
+    let addr = listener.local_addr()?;
     let require_local_host = password.is_none();
     let web_dashboard = dashboard_assets.is_some();
     let state = ControlApiState {
@@ -49,7 +49,13 @@ pub async fn serve_control_api(
         "spike control API listening"
     );
     loop {
-        let (socket, peer) = listener.accept().await?;
+        let (socket, peer) = match listener.accept().await {
+            Ok(accepted) => accepted,
+            Err(error) => {
+                accept_failed(&error).await;
+                continue;
+            }
+        };
         if let Some(tls) = tls.as_ref() {
             let acceptor = tokio_rustls::TlsAcceptor::from(Arc::clone(tls));
             let app = app.clone();
@@ -114,9 +120,22 @@ pub async fn serve_control_api_unix(
         "spike control API listening on Unix socket"
     );
     loop {
-        let (socket, _) = listener.accept().await?;
+        let (socket, _) = match listener.accept().await {
+            Ok(accepted) => accepted,
+            Err(error) => {
+                accept_failed(&error).await;
+                continue;
+            }
+        };
         serve_control_connection(socket, &app, &connection_permits, None).await;
     }
+}
+
+/// Accept errors such as descriptor exhaustion are transient; ending the loop
+/// would silently remove the control API from a running engine.
+async fn accept_failed(error: &std::io::Error) {
+    tracing::warn!(%error, "control API accept failed");
+    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
 }
 
 async fn serve_control_connection<Socket>(

@@ -1002,6 +1002,27 @@ async fn run_with_shutdown_source(
         None => None,
     };
     let mut linux_tproxy_cleanup = LinuxTproxyCleanup::new(linux_tproxy.clone());
+    // Bind control listeners before any background task starts, so a busy or
+    // forbidden address fails startup cleanly instead of leaving an engine
+    // that runs without its control API.
+    let mut control_listener = match plan.api_port {
+        Some(_) => {
+            let addr = plan.api_addr().context("api listen addr")?;
+            Some(
+                tokio::net::TcpListener::bind(addr)
+                    .await
+                    .with_context(|| format!("bind control API on {addr}"))?,
+            )
+        }
+        None => None,
+    };
+    #[cfg(unix)]
+    let mut control_unix_listener = match opts.api_socket.as_ref() {
+        Some(config) => {
+            Some(crate::runtime::control::socket::ControlUnixListener::bind(config).await?)
+        }
+        None => None,
+    };
     let (live_listeners, accepted_rx, port_forward_accepted_rx) =
         LiveListenerSet::new(Arc::clone(&conn_sem), Arc::clone(&readiness));
     let stop_token = CancellationToken::new();
@@ -1089,7 +1110,9 @@ async fn run_with_shutdown_source(
         opts.limits.max_control_connections,
     ));
     if plan.api_port.is_some() {
-        let addr = plan.api_addr().context("api listen addr")?;
+        let listener = control_listener
+            .take()
+            .context("control API listener was not bound")?;
         let tls = state.load().control_tls.clone();
         let plane_api = Arc::clone(&plane);
         let password = plan.api_password.clone();
@@ -1097,7 +1120,7 @@ async fn run_with_shutdown_source(
         control_tasks.spawn(async move {
             if let Err(e) = control::serve_control_api(
                 plane_api,
-                addr,
+                listener,
                 password,
                 connection_permits,
                 tls,
@@ -1111,8 +1134,9 @@ async fn run_with_shutdown_source(
     }
     #[cfg(unix)]
     if let Some(config) = opts.api_socket.as_ref() {
-        let mut listener =
-            crate::runtime::control::socket::ControlUnixListener::bind(config).await?;
+        let mut listener = control_unix_listener
+            .take()
+            .context("Unix control API listener was not bound")?;
         if let Some(generation) = config.client_config_generation.as_deref() {
             listener.publish_client_config(
                 generation,
