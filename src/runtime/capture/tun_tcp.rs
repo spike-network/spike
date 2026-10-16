@@ -1090,7 +1090,10 @@ fn open_icmp_socket(
         return Err(io::Error::last_os_error())
             .with_context(|| format!("configure {description} ping socket"));
     }
-    AsyncFd::new(socket).with_context(|| format!("register {description} ping socket"))
+    // SAFETY: the socket is owned by `socket`, which the `AsyncFd` keeps
+    // open and unchanged until it drops.
+    unsafe { AsyncFd::register(socket) }
+        .with_context(|| format!("register {description} ping socket"))
 }
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
@@ -3573,7 +3576,9 @@ async fn run_tun_driver(
     let interface_name = device.name().to_string();
     let platform = device.platform_name();
     let framing = device.packet_framing();
-    let device = AsyncFd::new(device)
+    // SAFETY: the device owns its file, which is never replaced, so its
+    // descriptor stays open and unchanged while the `AsyncFd` holds it.
+    let device = unsafe { AsyncFd::register(device) }
         .with_context(|| format!("register {platform} TUN queue with Tokio"))?;
     let DriverChannels {
         accepted: accepted_tx,

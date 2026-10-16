@@ -277,7 +277,9 @@ pub(crate) async fn run(plane: Arc<ControlPlane>) -> anyhow::Result<()> {
             "failed to enlarge route netlink receive buffer"
         );
     }
-    let fd = AsyncFd::new(fd).context("register route netlink socket")?;
+    // SAFETY: the socket is owned by `fd`, which the `AsyncFd` keeps open
+    // and unchanged until it drops.
+    let fd = unsafe { AsyncFd::register(fd) }.context("register route netlink socket")?;
     let mut buffer = vec![0_u8; 64 * 1024];
     let mut path_fingerprint = initial_path_fingerprint("netlink");
 
@@ -575,7 +577,9 @@ async fn run_macos_routes(plane: Arc<ControlPlane>) -> anyhow::Result<()> {
     {
         return Err(io::Error::last_os_error()).context("configure macOS route socket");
     }
-    let fd = AsyncFd::new(fd).context("register macOS route socket")?;
+    // SAFETY: the socket is owned by `fd`, which the `AsyncFd` keeps open
+    // and unchanged until it drops.
+    let fd = unsafe { AsyncFd::register(fd) }.context("register macOS route socket")?;
     let mut buffer = [0_u8; 16 * 1024];
     let mut path_fingerprint = initial_path_fingerprint("route-socket");
 
