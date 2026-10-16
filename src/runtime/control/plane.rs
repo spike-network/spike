@@ -304,11 +304,11 @@ impl ControlPlane {
     #[cfg(any(target_os = "linux", target_os = "macos", windows, test))]
     async fn handle_network_change_inner(&self, source: &str, system_wake: bool) {
         let _editor_network_change = self.editor_network.begin_change();
-        #[cfg(target_os = "macos")]
+        #[cfg(any(target_os = "macos", windows))]
         let capture_refresh = match self.refresh_capture_network().await {
             Ok(refresh) => refresh,
             Err(error) => {
-                warn!(error = %error, "macOS capture path refresh failed; retaining previous physical binding");
+                warn!(error = %error, "TUN capture path refresh failed; retaining previous physical binding");
                 None
             }
         };
@@ -355,7 +355,7 @@ impl ControlPlane {
             "events_total": events_total,
             "dns_cache_entries_removed": dns_cache_entries_removed,
         });
-        #[cfg(target_os = "macos")]
+        #[cfg(any(target_os = "macos", windows))]
         let event = {
             let mut event = event;
             if let Some(object) = event.as_object_mut() {
@@ -385,7 +385,7 @@ impl ControlPlane {
         );
     }
 
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", windows))]
     pub(super) async fn refresh_capture_network(&self) -> Result<Option<(String, String, bool)>> {
         if self.transparent.routes.is_none()
             && !self
@@ -396,29 +396,29 @@ impl ControlPlane {
             return Ok(None);
         }
         let next_name = crate::runtime::network::default_route_interface()
-            .context("detect physical interface after macOS network change")?;
+            .context("detect physical interface after network change")?;
         let next_binding = crate::runtime::outbound::InterfaceBinding::new(
             &next_name,
             false,
             self.transparent.routes.is_some(),
         )
-        .context("configure macOS TUN outbound interface binding")?;
+        .context("configure TUN outbound interface binding")?;
 
         let _reload_guard = self.reload_lock.lock().await;
         let _device_guard = self.device_lock.lock().await;
         let current_config = self
             .transparent
             .gateway_config()
-            .context("macOS TUN network refresh lost its gateway config")?;
+            .context("TUN network refresh lost its gateway config")?;
         let previous_binding = current_config
             .outbound_interface()
-            .context("macOS TUN network refresh lost its physical binding")?;
+            .context("TUN network refresh lost its physical binding")?;
         let previous_name = previous_binding.name().to_string();
         let current = self.state.load_full();
         let gateway = current
             .gateway
             .as_ref()
-            .context("macOS TUN network refresh lost its gateway policy")?;
+            .context("TUN network refresh lost its gateway policy")?;
         let next_dns = if let Some(context) = current_config.capture_dns() {
             Some((
                 context,
@@ -427,6 +427,7 @@ impl ControlPlane {
         } else {
             None
         };
+        #[cfg(target_os = "macos")]
         if let Some(routes) = &self.transparent.routes {
             routes
                 .lock()
@@ -434,11 +435,13 @@ impl ControlPlane {
                 .rebind(&current.profile, gateway.plan(), &next_name)
                 .context("rebind macOS TUN route plan")?;
         }
+        #[cfg(windows)]
+        let _ = gateway;
 
         // DHCP/network changes can replace DNS without changing the interface.
         let dns_changed = next_dns.is_some_and(|(context, next)| context.rebind(next));
         if dns_changed {
-            info!(interface = %next_name, "macOS TUN system DNS snapshot refreshed");
+            info!(interface = %next_name, "TUN system DNS snapshot refreshed");
         }
         if self.transparent.routes.is_none() && previous_binding == next_binding {
             return Ok(Some((previous_name, next_name, false)));
@@ -461,7 +464,7 @@ impl ControlPlane {
             info!(
                 previous_interface = %previous_name,
                 interface = %next_name,
-                "macOS TUN physical path rebound"
+                "TUN physical path rebound"
             );
         }
         Ok(Some((previous_name, next_name, changed)))
@@ -2226,7 +2229,7 @@ impl ControlPlane {
         }
     }
 
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", windows))]
     pub(crate) async fn set_embedded_tun_gateway(
         &self,
         config: Option<GatewayRuntimeConfig>,

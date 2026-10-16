@@ -277,6 +277,8 @@ impl CaptureDnsContext {
         }
         let loopback = if cfg!(target_os = "macos") {
             "lo0"
+        } else if cfg!(windows) {
+            "Loopback Pseudo-Interface 1"
         } else {
             "lo"
         };

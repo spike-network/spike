@@ -1,5 +1,5 @@
 //! Immutable host-owned TUN contract, prepared before changing system routes.
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", windows))]
 use crate::profile::ParseOptions;
 use crate::profile::Profile;
 use crate::runtime::RuntimeDirectories;
@@ -10,6 +10,10 @@ use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::path::Path;
+
+/// Alias of the adapter the Windows service creates. It is never a physical
+/// outlet, even when a stale route still points at it.
+pub const WINDOWS_TUN_ADAPTER: &str = "Spike";
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -24,7 +28,7 @@ pub struct EmbeddedTunPlan {
 }
 
 impl EmbeddedTunPlan {
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", windows))]
     pub(crate) fn compile(profile: &Profile, physical_interface: String) -> Result<Self> {
         let capture = CapturePlanReport::compile(profile)
             .plan
@@ -70,16 +74,8 @@ impl EmbeddedTunPlan {
                 .is_none_or(|v| v == "fd00:6152::1/64"),
             "unexpected TUN IPv6 address"
         );
-        let name = &self.physical_interface;
         ensure!(
-            !name.is_empty()
-                && name.len() < 16
-                && !name.starts_with("utun")
-                && !name.starts_with('-')
-                && name != "lo0"
-                && name
-                    .bytes()
-                    .all(|v| v.is_ascii_alphanumeric() || matches!(v, b'_' | b'-' | b'.')),
+            valid_outlet(&self.physical_interface, cfg!(windows)),
             "invalid physical TUN outlet"
         );
         Ok(TunDeviceConfig {
@@ -140,16 +136,36 @@ impl EmbeddedTunPlan {
     }
 }
 
+/// Unix outlets are kernel interface names. Windows outlets are adapter
+/// aliases, friendly names such as `Wi-Fi` or `Ethernet 2` that bind by alias.
+fn valid_outlet(name: &str, windows: bool) -> bool {
+    if windows {
+        return !name.is_empty()
+            && name.len() <= 63
+            && name.trim() == name
+            && !name.chars().any(char::is_control)
+            && !name.eq_ignore_ascii_case(WINDOWS_TUN_ADAPTER);
+    }
+    !name.is_empty()
+        && name.len() < 16
+        && !name.starts_with("utun")
+        && !name.starts_with('-')
+        && name != "lo0"
+        && name
+            .bytes()
+            .all(|v| v.is_ascii_alphanumeric() || matches!(v, b'_' | b'-' | b'.'))
+}
+
 pub async fn prepare_embedded_tun_plan(
     profile_path: &Path,
     directories: &RuntimeDirectories,
 ) -> Result<EmbeddedTunPlan> {
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(not(any(target_os = "macos", windows)))]
     {
         let _ = (profile_path, directories);
-        anyhow::bail!("helper TUN is supported only on macOS")
+        anyhow::bail!("helper TUN is supported only on macOS and Windows")
     }
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", windows))]
     {
         directories.validate_for_profile(profile_path)?;
         directories.prepare()?;
@@ -180,11 +196,26 @@ mod tests {
             mtu: 1500,
             ipv4_address: "198.18.0.1/15".into(),
             ipv6_address: None,
-            physical_interface: "utun0".into(),
+            physical_interface: if cfg!(windows) {
+                WINDOWS_TUN_ADAPTER
+            } else {
+                "utun0"
+            }
+            .into(),
             dns_server: "198.18.0.2".into(),
             capture_plan: Value::Null,
         };
         assert!(plan.device_config().is_err());
+        for name in ["utun0", "lo0", "-en0", "Ethernet 2", ""] {
+            assert!(!valid_outlet(name, false), "{name}");
+        }
+        assert!(valid_outlet("en0", false));
+        for name in ["spike", " Wi-Fi", "Wi\nFi", "", &"x".repeat(64)] {
+            assert!(!valid_outlet(name, true), "{name:?}");
+        }
+        for name in ["Wi-Fi", "Ethernet 2", "以太网", "utun0"] {
+            assert!(valid_outlet(name, true), "{name}");
+        }
     }
     #[test]
     fn system_dns_is_accepted_without_replacing_user_upstreams() {

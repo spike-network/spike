@@ -31,7 +31,7 @@ use std::time::Duration;
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::net::TcpStream;
 use tokio::sync::OwnedSemaphorePermit;
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", windows))]
 use tokio::sync::{mpsc, oneshot};
 use tokio::task::JoinSet;
 use tokio_util::sync::CancellationToken;
@@ -229,14 +229,21 @@ struct RuntimeLifecycle {
     // Clones share one slot; startup takes the descriptor exactly once.
     tun_descriptor: StdMutex<Option<TunDescriptor>>,
     helper_tun_plan: StdMutex<Option<crate::runtime::EmbeddedTunPlan>>,
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", windows))]
     dynamic_tun: StdMutex<Option<mpsc::UnboundedSender<DynamicTunRequest>>>,
 }
 
+/// What the host hands over for a managed TUN: a utun or packet socket on
+/// macOS, the application end of the adapter owner's packet pipe on Windows.
 #[cfg(target_os = "macos")]
+type ManagedTunHandle = std::os::fd::OwnedFd;
+#[cfg(windows)]
+type ManagedTunHandle = std::os::windows::io::OwnedHandle;
+
+#[cfg(any(target_os = "macos", windows))]
 enum DynamicTunRequest {
     Attach {
-        descriptor: std::os::fd::OwnedFd,
+        descriptor: ManagedTunHandle,
         plan: crate::runtime::EmbeddedTunPlan,
         raw_ip: bool,
         reply: oneshot::Sender<Result<()>>,
@@ -312,10 +319,21 @@ impl RuntimeControl {
         self.attach_managed_tun(descriptor, plan, true).await
     }
 
-    #[cfg(target_os = "macos")]
+    /// Attach the packet pipe of the Windows adapter owner. The handle must
+    /// be an overlapped byte-mode pipe client carrying length-prefixed packets.
+    #[cfg(windows)]
+    pub async fn attach_packet_pipe(
+        &self,
+        pipe: std::os::windows::io::OwnedHandle,
+        plan: crate::runtime::EmbeddedTunPlan,
+    ) -> Result<()> {
+        self.attach_managed_tun(pipe, plan, true).await
+    }
+
+    #[cfg(any(target_os = "macos", windows))]
     async fn attach_managed_tun(
         &self,
-        descriptor: std::os::fd::OwnedFd,
+        descriptor: ManagedTunHandle,
         plan: crate::runtime::EmbeddedTunPlan,
         raw_ip: bool,
     ) -> Result<()> {
@@ -341,7 +359,7 @@ impl RuntimeControl {
             .context("embedded TUN manager closed without a reply")?
     }
 
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", windows))]
     pub async fn detach_helper_tun(&self) -> Result<()> {
         self.wait_until_ready().await?;
         let sender = self
@@ -1052,7 +1070,7 @@ async fn run_with_shutdown_source(
         stop_token.clone(),
         embedded_host,
     ));
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", windows))]
     let (dynamic_tun_stop, dynamic_tun_task) =
         if let ShutdownSource::Embedded(control) = &shutdown_source {
             if opts.tun.is_none() && opts.tproxy.is_none() && opts.packet_tunnel_socket.is_none() {
@@ -1406,7 +1424,7 @@ async fn run_with_shutdown_source(
         };
         (started.elapsed(), forced)
     };
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", windows))]
     {
         if let Some(stop) = dynamic_tun_stop {
             stop.cancel();
@@ -1586,7 +1604,7 @@ fn dashboard_assets_for_plan(
     Ok(web_dashboard.then_some(dashboard_assets).flatten())
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", windows))]
 #[allow(clippy::too_many_arguments)]
 async fn run_dynamic_tun_manager(
     mut requests: mpsc::UnboundedReceiver<DynamicTunRequest>,
@@ -1671,10 +1689,10 @@ async fn run_dynamic_tun_manager(
     shutdown
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", windows))]
 #[allow(clippy::too_many_arguments)]
 async fn start_dynamic_tun(
-    descriptor: std::os::fd::OwnedFd,
+    descriptor: ManagedTunHandle,
     plan: crate::runtime::EmbeddedTunPlan,
     raw_ip: bool,
     plane: &Arc<ControlPlane>,
@@ -1704,10 +1722,16 @@ async fn start_dynamic_tun(
     .with_outbound_interface(Some(binding))
     .with_helper_tun_plan(Some(plan))
     .with_capture_dns(Some(capture_dns));
+    #[cfg(target_os = "macos")]
     let device = if raw_ip {
         TunDevice::adopt_packet_socket(config, descriptor)?
     } else {
         TunDevice::adopt_utun(config, descriptor)?
+    };
+    #[cfg(windows)]
+    let device = {
+        anyhow::ensure!(raw_ip, "a Windows packet pipe carries raw IP packets");
+        TunDevice::adopt_packet_pipe(config, descriptor)?
     };
     readiness.set_expected_capture(2);
     let mut tcp = match TunTcpRuntime::start(
@@ -1750,7 +1774,7 @@ async fn start_dynamic_tun(
     Ok((tcp, udp, registration))
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", windows))]
 async fn stop_dynamic_tun(
     tcp: &mut Option<TunTcpRuntime>,
     udp: &mut Option<TunUdpRuntime>,

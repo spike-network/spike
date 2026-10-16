@@ -17,7 +17,7 @@ mod dns;
 mod domain_pattern;
 mod embedded_tun;
 mod engine;
-pub use embedded_tun::{EmbeddedTunPlan, prepare_embedded_tun_plan};
+pub use embedded_tun::{EmbeddedTunPlan, WINDOWS_TUN_ADAPTER, prepare_embedded_tun_plan};
 mod domain_set_editor;
 mod editor_network;
 mod etc_hosts;

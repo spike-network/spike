@@ -397,6 +397,24 @@ fn default_routes() -> (Vec<IpAddr>, Option<String>) {
     (routers, interface)
 }
 
+/// The physical outlet for an adapter-owned TUN. One outlet carries both
+/// families, so IPv4 wins: IPv6 dials fall back to IPv4, not the reverse.
+#[cfg(windows)]
+pub(crate) fn default_route_interface() -> anyhow::Result<String> {
+    use anyhow::Context as _;
+    let mut routes = windows::default_routes();
+    routes.retain(|(_, alias, _)| {
+        !alias.eq_ignore_ascii_case(crate::runtime::WINDOWS_TUN_ADAPTER)
+            && !windows::is_tunnel(alias)
+    });
+    routes.sort_by_key(|(metric, alias, gateway)| (gateway.is_ipv6(), *metric, alias.clone()));
+    routes
+        .into_iter()
+        .next()
+        .map(|(_, alias, _)| alias)
+        .context("Windows has no physical default-route interface")
+}
+
 #[cfg(target_os = "macos")]
 pub(crate) fn default_route_interface() -> anyhow::Result<String> {
     let ipv4 = macos_default_route("-inet").map(|(_, interface)| interface);

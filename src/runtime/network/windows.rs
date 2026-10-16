@@ -8,6 +8,13 @@ use super::NetworkType;
 const IF_TYPE_IEEE80211: u32 = 71;
 const IF_TYPE_WWANPP: u32 = 243;
 const IF_TYPE_WWANPP2: u32 = 244;
+const IF_TYPE_PROP_VIRTUAL: u32 = 53;
+const IF_TYPE_TUNNEL: u32 = 131;
+
+/// Wintun, WireGuard and other VPN adapters; never a physical outlet.
+fn is_tunnel_type(if_type: u32) -> bool {
+    matches!(if_type, IF_TYPE_PROP_VIRTUAL | IF_TYPE_TUNNEL)
+}
 
 fn network_type_for(if_type: u32) -> NetworkType {
     match if_type {
@@ -18,7 +25,7 @@ fn network_type_for(if_type: u32) -> NetworkType {
 }
 
 #[cfg(windows)]
-pub(crate) use system::default_routes;
+pub(crate) use system::{default_routes, is_tunnel};
 #[cfg(windows)]
 pub(super) use system::{network_type, ping_v4};
 
@@ -75,6 +82,14 @@ mod system {
     }
 
     pub(in super::super) fn network_type(alias: &str) -> Option<NetworkType> {
+        interface_type(alias).map(super::network_type_for)
+    }
+
+    pub(crate) fn is_tunnel(alias: &str) -> bool {
+        interface_type(alias).is_some_and(super::is_tunnel_type)
+    }
+
+    fn interface_type(alias: &str) -> Option<u32> {
         let alias = alias.encode_utf16().chain(Some(0)).collect::<Vec<_>>();
         // SAFETY: zeroed rows are the documented input; `alias` is a
         // terminated UTF-16 string that outlives the call.
@@ -85,7 +100,7 @@ mod system {
             }
             let mut row: MIB_IF_ROW2 = std::mem::zeroed();
             row.InterfaceLuid = luid;
-            (GetIfEntry2(&mut row) == NO_ERROR).then(|| super::network_type_for(row.Type))
+            (GetIfEntry2(&mut row) == NO_ERROR).then_some(row.Type)
         }
     }
 
@@ -180,5 +195,9 @@ mod tests {
         // Ethernet, and anything unknown, is treated as wired.
         assert_eq!(network_type_for(6), NetworkType::Wired);
         assert_eq!(network_type_for(0), NetworkType::Wired);
+        assert!(is_tunnel_type(IF_TYPE_PROP_VIRTUAL));
+        assert!(is_tunnel_type(IF_TYPE_TUNNEL));
+        assert!(!is_tunnel_type(IF_TYPE_IEEE80211));
+        assert!(!is_tunnel_type(6));
     }
 }
