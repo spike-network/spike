@@ -216,4 +216,43 @@ mod tests {
         );
         assert!(!dns.follow_outbound);
     }
+
+    #[test]
+    fn attached_plan_rejects_profiles_that_change_capture_routes_or_ipv6() {
+        let profile = |general: &str| {
+            crate::profile::parse_str(
+                &format!("[General]\n{general}\n[Rule]\nFINAL,DIRECT\n"),
+                &crate::profile::ParseOptions {
+                    expand_includes: false,
+                    ..Default::default()
+                },
+            )
+            .unwrap()
+        };
+        let active = profile("tun-excluded-routes=192.0.2.0/24");
+        let plan = EmbeddedTunPlan {
+            schema_version: 1,
+            mtu: 1500,
+            ipv4_address: "198.18.0.1/15".into(),
+            ipv6_address: None,
+            physical_interface: "en0".into(),
+            dns_server: "198.18.0.2".into(),
+            capture_plan: serde_json::to_value(CapturePlanReport::compile(&active).plan).unwrap(),
+        };
+        plan.validate_profile(&active).unwrap();
+        plan.validate_profile(&profile("tun-excluded-routes=192.0.2.0/24\nloglevel=debug"))
+            .unwrap();
+        for changed in [
+            "tun-excluded-routes=192.0.2.0/24,198.51.100.0/24",
+            "tun-excluded-routes=192.0.2.0/24\ntun-included-routes=203.0.113.0/24",
+            "bypass-tun=198.51.100.0/24",
+            "tun-excluded-routes=192.0.2.0/24\nipv6-vif=auto",
+        ] {
+            let error = plan.validate_profile(&profile(changed)).unwrap_err();
+            assert!(
+                error.to_string().contains("restart Enhanced Mode"),
+                "{changed}: {error}"
+            );
+        }
+    }
 }
