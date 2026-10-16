@@ -472,7 +472,7 @@ impl ControlPlane {
     #[doc(hidden)]
     pub fn read_editor_network_revision(&self) -> Result<crate::runtime::EditorNetworkRevision> {
         anyhow::ensure!(
-            cfg!(any(target_os = "linux", target_os = "macos")),
+            cfg!(any(target_os = "linux", target_os = "macos", windows)),
             "Editor network revisions are unsupported on this platform"
         );
         self.editor_network.capture()
@@ -493,7 +493,7 @@ impl ControlPlane {
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .clone();
         crate::runtime::ControlNetworkChange {
-            supported: cfg!(any(target_os = "linux", target_os = "macos")),
+            supported: cfg!(any(target_os = "linux", target_os = "macos", windows)),
             events_total: self.network_change_events.load(Ordering::Relaxed),
             last_changed_unix_ms: last.as_ref().map(|(changed_at, _)| *changed_at),
             last_source: last.map(|(_, source)| source),

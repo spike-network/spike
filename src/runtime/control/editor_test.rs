@@ -728,7 +728,7 @@ impl ControlPlane {
             "Configuration runtime is stopping; retry after restart"
         );
         ensure!(
-            cfg!(any(target_os = "linux", target_os = "macos")),
+            cfg!(any(target_os = "linux", target_os = "macos", windows)),
             "Editor network revisions are unsupported on this platform"
         );
         Ok(())
