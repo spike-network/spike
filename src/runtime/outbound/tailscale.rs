@@ -2790,6 +2790,7 @@ fn remove_file_if_exists(path: &Path) -> io::Result<()> {
     }
 }
 
+#[cfg(unix)]
 fn allocate_socket_path(runtime_directory: &Path, socket_id: &str) -> Result<RuntimeSocket> {
     let filename = format!("ts-{socket_id}-{:08x}.sock", rand::random::<u32>());
     let preferred = runtime_directory.join(&filename);
@@ -2802,19 +2803,16 @@ fn allocate_socket_path(runtime_directory: &Path, socket_id: &str) -> Result<Run
         std::process::id(),
         rand::random::<u64>()
     ));
-    #[cfg_attr(not(unix), allow(unused_mut))]
-    let mut builder = std::fs::DirBuilder::new();
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::DirBuilderExt;
-        builder.mode(0o700);
-    }
-    builder.create(&fallback_directory).with_context(|| {
-        format!(
-            "create short Tailscale socket directory {}",
-            fallback_directory.display()
-        )
-    })?;
+    use std::os::unix::fs::DirBuilderExt;
+    std::fs::DirBuilder::new()
+        .mode(0o700)
+        .create(&fallback_directory)
+        .with_context(|| {
+            format!(
+                "create short Tailscale socket directory {}",
+                fallback_directory.display()
+            )
+        })?;
     let fallback = fallback_directory.join("daemon.sock");
     if let Err(error) = validate_socket_path(&fallback) {
         let _ = std::fs::remove_dir(&fallback_directory);
@@ -2823,50 +2821,49 @@ fn allocate_socket_path(runtime_directory: &Path, socket_id: &str) -> Result<Run
     Ok(RuntimeSocket::new(fallback, Some(fallback_directory)))
 }
 
-fn validate_socket_path(path: &Path) -> Result<()> {
-    // The daemon's local API is a Unix socket; Windows needs a named pipe.
-    #[cfg(not(unix))]
-    anyhow::bail!(
-        "Tailscale outbounds are not supported on this platform yet: {}",
-        path.display()
-    );
-    #[cfg(unix)]
-    {
-        use std::os::unix::ffi::OsStrExt;
-        ensure!(
-            path.as_os_str().as_bytes().len() < 104,
-            "Tailscale runtime socket path is too long: {}",
-            path.display()
-        );
-        Ok(())
-    }
+/// The daemon's local API on Windows is a named pipe. Its random name is only
+/// a rendezvous: the daemon creates the pipe as its first instance and sets
+/// the access itself.
+#[cfg(not(unix))]
+fn allocate_socket_path(_runtime_directory: &Path, socket_id: &str) -> Result<RuntimeSocket> {
+    Ok(RuntimeSocket::new(
+        PathBuf::from(format!(
+            r"\\.\pipe\spike-ts-{}-{socket_id}-{:016x}",
+            std::process::id(),
+            rand::random::<u64>()
+        )),
+        None,
+    ))
 }
 
+#[cfg(unix)]
+fn validate_socket_path(path: &Path) -> Result<()> {
+    use std::os::unix::ffi::OsStrExt;
+    ensure!(
+        path.as_os_str().as_bytes().len() < 104,
+        "Tailscale runtime socket path is too long: {}",
+        path.display()
+    );
+    Ok(())
+}
+
+#[cfg(unix)]
 fn remove_runtime_socket(path: &Path) -> io::Result<()> {
+    use std::os::unix::fs::FileTypeExt;
     match std::fs::symlink_metadata(path) {
-        Ok(metadata) => {
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::FileTypeExt;
-                if metadata.file_type().is_socket() {
-                    remove_file_if_exists(path)
-                } else {
-                    Err(io::Error::other(
-                        "Refusing to remove non-socket Tailscale runtime path",
-                    ))
-                }
-            }
-            #[cfg(not(unix))]
-            {
-                let _ = metadata;
-                Err(io::Error::other(
-                    "Cannot verify Tailscale runtime socket file type",
-                ))
-            }
-        }
+        Ok(metadata) if metadata.file_type().is_socket() => remove_file_if_exists(path),
+        Ok(_) => Err(io::Error::other(
+            "Refusing to remove non-socket Tailscale runtime path",
+        )),
         Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
         Err(error) => Err(error),
     }
+}
+
+/// A named pipe disappears with its last server handle.
+#[cfg(not(unix))]
+fn remove_runtime_socket(_path: &Path) -> io::Result<()> {
+    Ok(())
 }
 
 fn hex_prefix(bytes: &[u8], characters: usize) -> String {
@@ -3172,6 +3169,7 @@ mod tests {
         assert_eq!(address, "127.0.0.1:43123".parse().unwrap());
     }
 
+    #[cfg(unix)]
     #[test]
     fn falls_back_to_a_private_short_runtime_socket_path() {
         let long_directory = std::env::temp_dir().join("x".repeat(120));
@@ -3184,17 +3182,28 @@ mod tests {
 
         assert_eq!(socket.path, fallback_directory.join("daemon.sock"));
         assert!(socket.path.as_os_str().as_encoded_bytes().len() < 104);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let permissions = std::fs::metadata(&fallback_directory)
-                .unwrap()
-                .permissions();
-            assert_eq!(permissions.mode() & 0o777, 0o700);
-        }
+        use std::os::unix::fs::PermissionsExt;
+        let permissions = std::fs::metadata(&fallback_directory)
+            .unwrap()
+            .permissions();
+        assert_eq!(permissions.mode() & 0o777, 0o700);
 
         drop(socket);
         assert!(!fallback_directory.exists());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_daemons_listen_on_unique_named_pipes() {
+        let directory = std::env::temp_dir().join("x".repeat(240));
+        let first = allocate_socket_path(&directory, "0123456789ab").unwrap();
+        let second = allocate_socket_path(&directory, "0123456789ab").unwrap();
+        let name = first.path.to_str().unwrap();
+        assert!(name.starts_with(r"\\.\pipe\spike-ts-"));
+        assert!(name.contains("-0123456789ab-"));
+        assert!(name.len() < 256);
+        assert_ne!(first.path, second.path);
+        assert!(!directory.exists());
     }
 
     #[test]
