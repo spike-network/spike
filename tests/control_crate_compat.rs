@@ -31,6 +31,7 @@ fn legacy_status(gateway: Option<GatewayPlan>) -> ControlStatus {
         network_change: None,
         network_setting: None,
         capture_restart_required: false,
+        metered_mode: None,
         outbound: None,
         features: Vec::new(),
     }
@@ -81,6 +82,7 @@ fn omitted_gateway_decodes_without_requiring_a_default_gateway_plan() {
         "network_change",
         "network_setting",
         "capture_restart_required",
+        "metered_mode",
         "outbound",
         "features",
     ] {

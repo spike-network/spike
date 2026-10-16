@@ -123,6 +123,7 @@ pub struct Router {
     outbound: Arc<RwLock<OutboundState>>,
     dynamic_routes: Arc<RwLock<BTreeMap<String, OwnedDynamicPolicyRoutes>>>,
     temporary_rules: Arc<ArcSwap<TemporaryRuleState>>,
+    metered: Arc<arc_swap::ArcSwapOption<crate::runtime::metered::MeteredMode>>,
 }
 
 #[derive(Debug, Clone, serde::Serialize)]
@@ -354,6 +355,7 @@ impl Router {
             outbound: Arc::new(RwLock::new(OutboundState::default())),
             dynamic_routes: Arc::new(RwLock::new(BTreeMap::new())),
             temporary_rules: Arc::new(ArcSwap::from_pointee(TemporaryRuleState::default())),
+            metered: Arc::new(arc_swap::ArcSwapOption::empty()),
         }
     }
 
@@ -422,6 +424,11 @@ impl Router {
     pub(crate) fn observes_process(&self) -> bool {
         self.compiled.observes_process
             || self
+                .metered
+                .load()
+                .as_ref()
+                .is_some_and(|mode| mode.enabled())
+            || self
                 .temporary_rules
                 .load()
                 .matcher
@@ -474,6 +481,17 @@ impl Router {
         {
             plane.post_rule_notification(&notification.text, &notification.rule);
         }
+    }
+
+    pub(crate) fn attach_metered_mode(
+        &self,
+        mode: Option<Arc<crate::runtime::metered::MeteredMode>>,
+    ) {
+        self.metered.store(mode);
+    }
+
+    pub(crate) fn metered_mode(&self) -> Option<Arc<crate::runtime::metered::MeteredMode>> {
+        self.metered.load_full()
     }
 
     pub(crate) fn attach_notification_plane(
@@ -730,6 +748,7 @@ impl Router {
         let mut fork = Self::from_compiled(self.compiled.clone());
         fork.network_context = Some(network);
         fork.rule_hits = Arc::clone(&self.rule_hits);
+        fork.metered = Arc::clone(&self.metered);
         fork.attach_scripts(scripts);
         *fork
             .outbound

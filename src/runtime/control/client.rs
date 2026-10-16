@@ -36,7 +36,7 @@ pub use spike_control_types::{
     ControlHttpCaptureRecords, ControlHttpCaptureSettings, ControlHttpCaptureStatus,
     ControlHttpProbe, ControlHttpProbeRequest, ControlIpRewriteMetrics, ControlLatencyBucket,
     ControlLatencyHistogram, ControlLatencyMetrics, ControlListener, ControlLogEntry, ControlLogs,
-    ControlMatchedRule, ControlMetrics, ControlMitmState, ControlNetworkChange,
+    ControlMatchedRule, ControlMeteredMode, ControlMetrics, ControlMitmState, ControlNetworkChange,
     ControlNetworkSetting, ControlNetworkSummary, ControlOutbound, ControlOutboundRequest,
     ControlPerformance, ControlPolicies, ControlPolicy, ControlProcess, ControlProcessMetadata,
     ControlProcesses, ControlProvider, ControlProviderAvailability, ControlProviderFreshness,

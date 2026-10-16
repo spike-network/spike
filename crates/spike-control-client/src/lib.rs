@@ -1694,6 +1694,7 @@ mod tests {
             network_change: None,
             network_setting: None,
             capture_restart_required: false,
+            metered_mode: None,
             outbound: None,
             features: Vec::new(),
         })

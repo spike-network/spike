@@ -495,6 +495,9 @@ enum RuntimeRequest {
         enhanced_mode: bool,
         helper_ready: bool,
     },
+    SetMeteredModeAllowedProcesses {
+        paths: Vec<String>,
+    },
     CompleteHostFeatureRequest {
         id: u64,
         enabled: Option<bool>,
@@ -1072,6 +1075,10 @@ impl SpikeRuntime {
                     helper_ready,
                 } => {
                     plane.set_host_feature_states(system_proxy, enhanced_mode, helper_ready);
+                    Ok(json!({}))
+                }
+                RuntimeRequest::SetMeteredModeAllowedProcesses { paths } => {
+                    plane.set_metered_mode_allowed_process_paths(paths)?;
                     Ok(json!({}))
                 }
                 RuntimeRequest::CompleteHostFeatureRequest { id, enabled, error } => {
@@ -3690,6 +3697,45 @@ mod tests {
     }
 
     #[test]
+    fn embedded_metered_mode_is_operator_controlled() {
+        let (runtime, root, _) = start_test_runtime();
+        let request: RuntimeRequest = serde_json::from_str(
+            r#"{"command":"set_metered_mode_allowed_processes","paths":["/Applications/Mock.app"]}"#,
+        )
+        .unwrap();
+        runtime.request(request).unwrap();
+        assert!(
+            runtime
+                .request(RuntimeRequest::SetMeteredModeAllowedProcesses {
+                    paths: vec!["Mock.app".into()],
+                })
+                .is_err()
+        );
+        let updated = runtime
+            .request(RuntimeRequest::SetFeature {
+                name: "cellular_mode".into(),
+                enabled: true,
+            })
+            .unwrap();
+        assert_eq!(updated["enabled"], true);
+        let status = runtime.plane().unwrap().status();
+        let metered = status.metered_mode.unwrap();
+        assert!(metered.enabled);
+        assert!(!metered.automatic);
+        assert_eq!(metered.allowed_process_paths, ["/Applications/Mock.app"]);
+        assert!(
+            status
+                .features
+                .iter()
+                .any(|feature| feature.name == "cellular_mode" && feature.enabled)
+        );
+
+        runtime.control.shutdown();
+        runtime.join();
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
     fn embedded_network_context_update_and_reset() {
         let (runtime, root, _) = start_test_runtime();
         let request: RuntimeRequest = serde_json::from_value(json!({
@@ -3716,6 +3762,53 @@ mod tests {
             .request(RuntimeRequest::SetNetworkContext { context: None })
             .unwrap();
         assert_eq!(reset["ok"], true);
+        runtime.control.shutdown();
+        runtime.join();
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn embedded_metered_mode_follows_cellular_network_setting() {
+        let (runtime, root, _) = start_test_runtime_with_mitm(
+            "[SSID Setting]\n\"SSID:Mock Hotspot\" cellular-mode=true\n",
+        );
+        let plane = runtime.plane().unwrap();
+        let join = |ssid: Option<&str>| {
+            runtime
+                .request(RuntimeRequest::SetNetworkContext {
+                    context: ssid.map(|ssid| spike_core::profile::SubnetNetwork {
+                        ssid: Some(ssid.into()),
+                        network_type: Some(spike_core::profile::SubnetNetworkType::Wifi),
+                        ..Default::default()
+                    }),
+                })
+                .unwrap();
+            plane.status().metered_mode.unwrap()
+        };
+
+        let metered = join(Some("Mock Hotspot"));
+        assert!(metered.enabled && metered.automatic);
+        assert_eq!(
+            plane
+                .status()
+                .network_setting
+                .and_then(|setting| setting.cellular_mode_requested),
+            Some(true)
+        );
+        let metered = join(Some("Mock Network"));
+        assert!(!metered.enabled && !metered.automatic);
+
+        // An operator choice made on the metered network outlives leaving it.
+        join(Some("Mock Hotspot"));
+        runtime
+            .request(RuntimeRequest::SetFeature {
+                name: "cellular_mode".into(),
+                enabled: true,
+            })
+            .unwrap();
+        let metered = join(Some("Mock Network"));
+        assert!(metered.enabled && !metered.automatic);
+
         runtime.control.shutdown();
         runtime.join();
         std::fs::remove_dir_all(root).unwrap();

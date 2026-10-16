@@ -16,6 +16,8 @@ pub struct SsidSettingOverrides {
     /// None inherits global settings; an empty list explicitly disables them.
     pub encrypted_dns_servers: Option<Vec<String>>,
     pub tfo_behaviour: Option<TfoBehaviour>,
+    /// Metered network mode requested while this network is current.
+    pub cellular_mode: Option<bool>,
 }
 
 impl std::fmt::Debug for SsidSettingOverrides {
@@ -28,6 +30,7 @@ impl std::fmt::Debug for SsidSettingOverrides {
                 &self.encrypted_dns_servers.as_ref().map(Vec::len),
             )
             .field("tfo_behaviour", &self.tfo_behaviour)
+            .field("cellular_mode", &self.cellular_mode)
             .finish()
     }
 }
@@ -66,6 +69,7 @@ impl SsidSetting {
             let decoded = super::rule_schema::unquote_token(&value);
             match key.to_ascii_lowercase().as_str() {
                 "suspend" => overrides.suspend = Some(decoded == "true"),
+                "cellular-mode" => overrides.cellular_mode = Some(decoded == "true"),
                 "dns-server" => overrides.dns_servers = Some(server_list(&value)?),
                 "encrypted-dns-server" => {
                     overrides.encrypted_dns_servers = Some(if decoded == "off" {
@@ -207,8 +211,13 @@ mod tests {
         );
         assert_eq!(setting.overrides.encrypted_dns_servers, Some(vec![]));
         assert_eq!(setting.overrides.tfo_behaviour, Some(TfoBehaviour::Auto));
+        assert_eq!(setting.overrides.cellular_mode, Some(true));
         let setting = SsidSetting::parse("TYPE:WIFI dns-server=system").unwrap();
         assert_eq!(setting.overrides.encrypted_dns_servers, None);
+        assert_eq!(setting.overrides.cellular_mode, None);
+        let setting =
+            SsidSetting::parse("TYPE:WIFI cellular-mode=true,CELLULAR-MODE=false").unwrap();
+        assert_eq!(setting.overrides.cellular_mode, Some(false));
         let setting = SsidSetting::parse(
             "TYPE:WIFI encrypted-dns-server=https://dns.example.test/query,tls://dns.example.test,tfo-behaviour=force-disabled",
         ).unwrap();

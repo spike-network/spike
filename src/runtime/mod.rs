@@ -31,6 +31,7 @@ mod inbound;
 mod limits;
 mod listen;
 pub(crate) mod live_listeners;
+mod metered;
 pub(crate) mod modules;
 mod mtproto_editor;
 #[doc(hidden)]
@@ -163,7 +164,7 @@ pub use control::client::{
     ControlHttpCaptureRecords, ControlHttpCaptureSettings, ControlHttpCaptureStatus,
     ControlHttpProbe, ControlHttpProbeRequest, ControlIpRewriteMetrics, ControlLatencyBucket,
     ControlLatencyHistogram, ControlLatencyMetrics, ControlListener, ControlLogEntry, ControlLogs,
-    ControlMatchedRule, ControlMetrics, ControlMitmState, ControlNetworkChange,
+    ControlMatchedRule, ControlMeteredMode, ControlMetrics, ControlMitmState, ControlNetworkChange,
     ControlNetworkSetting, ControlNetworkSummary, ControlOutbound, ControlOutboundRequest,
     ControlPerformance, ControlPolicies, ControlPolicy, ControlProcess, ControlProcessMetadata,
     ControlProcesses, ControlProvider, ControlProviderAvailability, ControlProviderFreshness,

@@ -191,6 +191,20 @@ pub struct ControlNetworkSetting {
     pub suspend_requested: Option<bool>,
     /// Requested configuration only; this does not indicate SYN-data negotiation.
     pub tfo_behaviour: Option<String>,
+    /// Requested configuration only; see `metered_mode` for the applied state.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cellular_mode_requested: Option<bool>,
+}
+
+/// Metered network mode: only allowed local processes may open connections.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ControlMeteredMode {
+    pub enabled: bool,
+    /// Enabled by the current network's `cellular-mode`, not by the operator.
+    pub automatic: bool,
+    pub allowed_process_paths: Vec<String>,
+    /// Connections refused since the runtime started.
+    pub rejected_connections: u64,
 }
 
 /// Process-wide rule evaluation mode exposed by `/outbound`.
@@ -261,6 +275,8 @@ pub struct ControlStatusPayload<G> {
     /// the host applies it by restarting Enhanced Mode.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub capture_restart_required: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub metered_mode: Option<ControlMeteredMode>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub outbound: Option<ControlOutbound>,
     /// Feature snapshot captured alongside the status response.

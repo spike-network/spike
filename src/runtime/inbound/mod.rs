@@ -92,9 +92,11 @@ pub(crate) async fn resolve_policy_meta(
     geoip: &GeoDb,
     meta: RequestMeta,
 ) -> ResolvedPolicy {
-    resolve_policy_meta_with_metadata(general, router, dns, geoip, meta, None, None).await
+    resolve_policy_meta_inner(general, router, dns, geoip, meta, None, None).await
 }
 
+/// Client inbounds route through here so metered network mode applies before
+/// any profile semantics, including skip-proxy and pre-matching rules.
 pub(crate) async fn resolve_policy_meta_with_metadata(
     general: &GeneralSettings,
     router: &Router,
@@ -105,6 +107,22 @@ pub(crate) async fn resolve_policy_meta_with_metadata(
     client: Option<crate::runtime::ControlClientMetadata>,
 ) -> ResolvedPolicy {
     let started = Instant::now();
+    if let Some(mode) = router.metered_mode()
+        && !mode.allows(meta.process_path.as_deref())
+    {
+        return ResolvedPolicy {
+            evaluation_duration: Some(started.elapsed()),
+            policy: "REJECT".into(),
+            always_capture: None,
+            rule: "CELLULAR-MODE".into(),
+            rule_value: None,
+            pre_matching_reject: false,
+            resolved_addresses: ResolvedAddresses::deferred(Arc::clone(dns)),
+            proxy_target: None,
+            process,
+            client,
+        };
+    }
     let mut route =
         resolve_policy_meta_inner(general, router, dns, geoip, meta, process, client).await;
     route.evaluation_duration = Some(started.elapsed());
@@ -751,6 +769,54 @@ mod tests {
         )
         .await;
         assert_eq!(enabled.proxy_target, Some("192.0.2.70".parse().unwrap()));
+    }
+
+    #[tokio::test]
+    async fn metered_mode_rejects_client_flows_before_skip_proxy_and_rules() {
+        let profile = parse_str(
+            "[General]\nskip-proxy = *.example.test\n[Rule]\nFINAL,DIRECT\n",
+            &ParseOptions {
+                expand_includes: false,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let general = GeneralSettings::from_profile(&profile);
+        let dns = DnsResolver::new(DnsConfig::from_general(&profile, &general));
+        let router = Router::from_profile(&profile, PathBuf::from("."));
+        let mode = Arc::new(crate::runtime::metered::MeteredMode::default());
+        mode.set_allowed_process_paths(vec!["/Applications/Mock.app".into()])
+            .unwrap();
+        router.attach_metered_mode(Some(Arc::clone(&mode)));
+        let meta = |process_path: Option<&str>| RequestMeta {
+            host: "www.example.test".into(),
+            port: 443,
+            process_path: process_path.map(Into::into),
+            ..Default::default()
+        };
+        let geoip = GeoDb::empty();
+        let resolve = |meta| {
+            resolve_policy_meta_with_metadata(&general, &router, &dns, &geoip, meta, None, None)
+        };
+
+        assert!(!router.observes_process());
+        assert_eq!(resolve(meta(None)).await.rule, "SKIP-PROXY");
+
+        mode.set_enabled(true);
+        assert!(router.observes_process());
+        for path in [None, Some("/usr/bin/mock-tool")] {
+            let route = resolve(meta(path)).await;
+            assert_eq!(
+                (route.policy.as_str(), route.rule.as_str()),
+                ("REJECT", "CELLULAR-MODE")
+            );
+        }
+        let allowed = resolve(meta(Some("/Applications/Mock.app/Contents/MacOS/Mock"))).await;
+        assert_eq!(allowed.rule, "SKIP-PROXY");
+        // Runtime-owned requests such as script HTTP clients are not gated.
+        let owned = resolve_policy_meta(&general, &router, &dns, &geoip, meta(None)).await;
+        assert_eq!(owned.rule, "SKIP-PROXY");
+        assert_eq!(mode.status().rejected_connections, 2);
     }
 
     #[test]

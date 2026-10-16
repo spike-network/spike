@@ -43,7 +43,12 @@ impl ResolvedNetworkSetting {
             encrypted_dns_servers_overridden: overrides.encrypted_dns_servers.is_some(),
             suspend_requested: overrides.suspend,
             tfo_behaviour: overrides.tfo_behaviour.map(tfo_name).map(str::to_owned),
+            cellular_mode_requested: overrides.cellular_mode,
         }
+    }
+
+    pub(crate) fn requests_metered_mode(&self) -> bool {
+        self.setting.overrides.cellular_mode == Some(true)
     }
 
     pub(crate) fn fingerprint(&self) -> Result<blake3::Hash> {
@@ -55,6 +60,7 @@ impl ResolvedNetworkSetting {
             "dns": overrides.dns_servers,
             "encrypted_dns": overrides.encrypted_dns_servers,
             "tfo": overrides.tfo_behaviour.map(tfo_name),
+            "cellular": overrides.cellular_mode,
         });
         Ok(blake3::hash(&serde_json::to_vec(&value)?))
     }

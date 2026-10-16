@@ -369,6 +369,7 @@ pub struct ControlPlane {
     host_feature_requests:
         StdMutex<BTreeMap<u64, tokio::sync::oneshot::Sender<Result<bool, String>>>>,
     host_feature_request_ids: AtomicU64,
+    metered: Arc<crate::runtime::metered::MeteredMode>,
 }
 
 #[derive(Clone, Copy)]

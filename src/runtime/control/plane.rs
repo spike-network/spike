@@ -112,6 +112,7 @@ impl ControlPlane {
             host_features: StdMutex::new(None),
             host_feature_requests: StdMutex::new(BTreeMap::new()),
             host_feature_request_ids: AtomicU64::new(0),
+            metered: Arc::default(),
         }
     }
 
@@ -566,6 +567,7 @@ impl ControlPlane {
                 .as_ref()
                 .map(|setting| setting.status()),
             capture_restart_required: snap.capture_restart_required(),
+            metered_mode: Some(self.metered.status()),
             outbound: Some(self.outbound()),
             features: self.feature_states(),
         }
@@ -1323,7 +1325,34 @@ impl ControlPlane {
             .unwrap_or_else(|error| error.into_inner()) = Some(weak.clone());
         let snap = self.current();
         bind_script_runtime(&snap, &self.events, Some(weak));
+        snap.router
+            .attach_metered_mode(Some(Arc::clone(&self.metered)));
         activate_mtproto_runtime(&snap);
+        self.follow_network_metered_request(&snap);
+    }
+
+    /// Apply the current network's `cellular-mode` request on network edges.
+    fn follow_network_metered_request(&self, snap: &RuntimeSnapshot) {
+        let requested = snap
+            .network_setting
+            .as_ref()
+            .is_some_and(|setting| setting.requests_metered_mode());
+        let Some(transition) = self.metered.observe_network(requested) else {
+            return;
+        };
+        let enabled = transition == crate::runtime::metered::MeteredTransition::Enabled;
+        info!(
+            enabled,
+            "metered network mode changed automatically for the current network"
+        );
+        self.events.publish(
+            "feature.changed",
+            serde_json::json!({ "name": "cellular_mode", "enabled": enabled, "automatic": true }),
+        );
+    }
+
+    pub fn set_metered_mode_allowed_process_paths(&self, paths: Vec<String>) -> Result<()> {
+        self.metered.set_allowed_process_paths(paths)
     }
 
     pub(crate) fn queue_script_event(&self, name: &'static str, data: Value) {
@@ -1904,7 +1933,13 @@ impl ControlPlane {
                 false,
                 host_features.is_some_and(|state| state.helper_ready),
             ),
-            feature_state("cellular_mode", "Cellular Mode", false, false, false),
+            feature_state(
+                "cellular_mode",
+                "Metered Network Mode",
+                self.metered.enabled(),
+                true,
+                true,
+            ),
         ]
     }
 
@@ -1940,7 +1975,11 @@ impl ControlPlane {
                 enabled
             }
             "system_proxy" => self.request_host_feature(name, enabled).await?,
-            "enhanced_mode" | "packet_capture" | "cellular_mode" => {
+            "cellular_mode" => {
+                self.metered.set_enabled(enabled);
+                enabled
+            }
+            "enhanced_mode" | "packet_capture" => {
                 bail!(
                     "feature `{name}` is controlled by the macOS application, not the embedded runtime"
                 )
@@ -3476,6 +3515,8 @@ impl ControlPlane {
             snap.engine
                 .attach_connection_log(Arc::clone(&self.conn_log));
             bind_script_runtime(&snap, &self.events, self.script_control_plane());
+            snap.router
+                .attach_metered_mode(Some(Arc::clone(&self.metered)));
             let dns = Arc::clone(&snap.dns);
             let fake_activation = match async {
                 activation_plan
@@ -3546,7 +3587,9 @@ impl ControlPlane {
                 warn!(%error, "discarding temporary rules incompatible with reloaded profile");
             }
             let previous = self.state.swap(snap);
-            activate_mtproto_runtime(&self.state.load_full());
+            let active = self.state.load_full();
+            activate_mtproto_runtime(&active);
+            self.follow_network_metered_request(&active);
             self.group_tests.activate_revision(reload.revision);
             self.stores.store(Arc::clone(&candidate_stores));
             // No await separates activation from publishing its selected path.
