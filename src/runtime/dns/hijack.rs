@@ -1292,7 +1292,14 @@ unsafe extern "C" {
     ) -> std::ffi::c_int;
 }
 
-#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+#[cfg(windows)]
+pub(crate) fn system_resolver_message_blocking(query: &[u8]) -> Result<Vec<u8>> {
+    let response = super::system_wire::query(query)?;
+    validate_dns_response_for_relay(query, &response, false)?;
+    Ok(response)
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
 pub(crate) fn system_resolver_message_blocking(_query: &[u8]) -> Result<Vec<u8>> {
     bail!("system resolver wire queries are unsupported on this platform")
 }

@@ -26,6 +26,8 @@ mod hijack;
 mod network_settings_tests;
 mod resolver;
 mod system_snapshot;
+#[cfg(any(windows, test))]
+mod system_wire;
 mod transports;
 
 pub(crate) use capture::{CaptureDnsContext, CaptureDnsRegistration, active_capture_dns};
