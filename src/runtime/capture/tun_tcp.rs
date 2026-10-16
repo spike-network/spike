@@ -35,6 +35,12 @@ const TCP_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(30);
 const MAX_DEVICE_PACKET_QUEUE: usize = 256;
 const MAX_STACK_POLLS_PER_TURN: usize = 256;
 const MAX_DRIVER_SLEEP: Duration = Duration::from_secs(1);
+/// Frames read per readiness before the driver runs the stack again.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+const TUN_READ_BATCH: usize = 32;
+/// Packets written per readiness before the driver runs the stack again.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+const TUN_WRITE_BATCH: usize = 32;
 const UDP_PACKET_CHANNEL_SIZE: usize = 256;
 /// Maximum consecutive UDP packets while TCP egress is also ready.
 const UDP_PRIORITY_BURST: usize = 8;
@@ -3681,46 +3687,77 @@ async fn run_tun_driver(
                 }
             }
             readiness = device.writable(), if outbound.is_some() && write_ready => {
-                let packet = outbound.expect("writable branch requires an outbound packet");
                 let mut readiness = readiness.with_context(|| format!("wait to write {platform} TUN packet"))?;
-                match readiness.try_io(|inner| inner.get_ref().write_packet(framing, packet)) {
-                    Ok(Ok(())) => {
-                        let class = egress_class.expect("writable branch requires a packet class");
-                        written_buffer = match class {
-                            TunEgressClass::Tcp => pending_fifo_outbound.take(),
-                            TunEgressClass::Udp => pending_udp_outbound.take(),
-                        };
-                        egress_scheduler.record_sent(class);
-                        write_retry.reset();
-                    }
-                    Ok(Err(error)) if packet_bridge_backpressure(framing, &error) => {
-                        let class = egress_class.expect("writable branch requires a packet class");
-                        written_buffer = match class {
-                            TunEgressClass::Tcp => pending_fifo_outbound.take(),
-                            TunEgressClass::Udp => pending_udp_outbound.take(),
-                        };
-                        egress_scheduler.record_sent(class);
-                        write_retry.reset();
-                        bridge_dropped = bridge_dropped.saturating_add(1);
-                        if bridge_dropped == 1 || last_drop_log.elapsed() >= Duration::from_secs(1) {
-                            tracing::warn!(dropped = bridge_dropped, "packet bridge egress dropped under backpressure");
-                            last_drop_log = Instant::now();
+                let mut class = egress_class.expect("writable branch requires a packet class");
+                // Like reads, queued packets are written as a batch; the stack
+                // runs again once the batch ends.
+                for index in 0..TUN_WRITE_BATCH {
+                    if index > 0 {
+                        tokio::task::consume_budget().await;
+                        {
+                            let mut state = shared.lock()?;
+                            if let Some(buffer) = written_buffer.take() {
+                                state.device.recycle(buffer);
+                            }
+                            if pending_fifo_outbound.is_none() {
+                                pending_fifo_outbound = state.device.tx.pop_front();
+                            }
+                        }
+                        if udp_priority && pending_udp_outbound.is_none() && udp_outbound_open {
+                            pending_udp_outbound = udp_outbound.try_recv().ok();
+                        }
+                        match egress_scheduler.select(
+                            pending_udp_outbound.is_some(),
+                            pending_fifo_outbound.is_some(),
+                            udp_priority,
+                        ) {
+                            Some(next) => class = next,
+                            None => break,
                         }
                     }
-                    Ok(Err(error)) => {
-                        let Some((attempt, retry_delay)) = write_retry.defer(&error) else {
-                            return Err(error).with_context(|| format!("write {platform} TUN packet"));
-                        };
-                        tracing::warn!(
-                            interface = %interface_name,
-                            platform,
-                            %error,
-                            attempt,
-                            retry_delay_ms = retry_delay.as_millis(),
-                            "transient TUN write error; retrying"
-                        );
+                    let packet = match class {
+                        TunEgressClass::Tcp => pending_fifo_outbound.as_ref(),
+                        TunEgressClass::Udp => pending_udp_outbound.as_ref(),
                     }
-                    Err(_) => {}
+                    .expect("selected egress class has a packet");
+                    match readiness.try_io(|inner| inner.get_ref().write_packet(framing, packet)) {
+                        Ok(Ok(())) => {
+                            written_buffer = match class {
+                                TunEgressClass::Tcp => pending_fifo_outbound.take(),
+                                TunEgressClass::Udp => pending_udp_outbound.take(),
+                            };
+                            egress_scheduler.record_sent(class);
+                            write_retry.reset();
+                        }
+                        Ok(Err(error)) if packet_bridge_backpressure(framing, &error) => {
+                            written_buffer = match class {
+                                TunEgressClass::Tcp => pending_fifo_outbound.take(),
+                                TunEgressClass::Udp => pending_udp_outbound.take(),
+                            };
+                            egress_scheduler.record_sent(class);
+                            write_retry.reset();
+                            bridge_dropped = bridge_dropped.saturating_add(1);
+                            if bridge_dropped == 1 || last_drop_log.elapsed() >= Duration::from_secs(1) {
+                                tracing::warn!(dropped = bridge_dropped, "packet bridge egress dropped under backpressure");
+                                last_drop_log = Instant::now();
+                            }
+                        }
+                        Ok(Err(error)) => {
+                            let Some((attempt, retry_delay)) = write_retry.defer(&error) else {
+                                return Err(error).with_context(|| format!("write {platform} TUN packet"));
+                            };
+                            tracing::warn!(
+                                interface = %interface_name,
+                                platform,
+                                %error,
+                                attempt,
+                                retry_delay_ms = retry_delay.as_millis(),
+                                "transient TUN write error; retrying"
+                            );
+                            break;
+                        }
+                        Err(_) => break,
+                    }
                 }
             }
             packet = udp_outbound.recv(), if udp_outbound_open && pending_udp_outbound.is_none() && (udp_priority || can_enqueue_udp_reply) => {
@@ -3732,39 +3769,52 @@ async fn run_tun_driver(
             }
             readiness = device.readable(), if can_read && read_ready => {
                 let mut readiness = readiness.with_context(|| format!("wait for {platform} TUN packet"))?;
-                match readiness.try_io(|inner| inner.get_ref().read_frame(&mut read_buffer)) {
-                    Ok(Ok(0)) => bail!("{platform} TUN queue returned an empty read"),
-                    Ok(Ok(read)) => {
-                        let policy = load_policy();
-                        TunPacketIngress {
-                            ip_rewrite: &policy.ip_rewrite,
-                            metrics: &metrics,
-                            mtu,
-                            shared: &shared,
-                            semaphore: &semaphore,
-                            udp_tx: &udp_tx,
-                            icmp_tx: &icmp_tx,
-                            ipv4_fragments: &mut ipv4_fragments,
-                            ipv6_fragments: &mut ipv6_fragments,
-                            accepting,
+                let policy = load_policy();
+                // One stack turn per batch instead of per packet. Each extra
+                // frame still draws on the coop budget.
+                for frame in 0..TUN_READ_BATCH {
+                    if frame > 0 {
+                        tokio::task::consume_budget().await;
+                        let state = shared.lock()?;
+                        if state.ingress.len() >= MAX_DEVICE_PACKET_QUEUE {
+                            break;
                         }
-                        .enqueue_frame(framing, &read_buffer[..read], std::mem::take(&mut ingress_buffer))?;
-                        read_retry.reset();
+                        ingress_buffer = state.device.take_buffer();
                     }
-                    Ok(Err(error)) => {
-                        let Some((attempt, retry_delay)) = read_retry.defer(&error) else {
-                            return Err(error).with_context(|| format!("read {platform} TUN packet"));
-                        };
-                        tracing::warn!(
-                            interface = %interface_name,
-                            platform,
-                            %error,
-                            attempt,
-                            retry_delay_ms = retry_delay.as_millis(),
-                            "transient TUN read error; retrying"
-                        );
+                    match readiness.try_io(|inner| inner.get_ref().read_frame(&mut read_buffer)) {
+                        Ok(Ok(0)) => bail!("{platform} TUN queue returned an empty read"),
+                        Ok(Ok(read)) => {
+                            TunPacketIngress {
+                                ip_rewrite: &policy.ip_rewrite,
+                                metrics: &metrics,
+                                mtu,
+                                shared: &shared,
+                                semaphore: &semaphore,
+                                udp_tx: &udp_tx,
+                                icmp_tx: &icmp_tx,
+                                ipv4_fragments: &mut ipv4_fragments,
+                                ipv6_fragments: &mut ipv6_fragments,
+                                accepting,
+                            }
+                            .enqueue_frame(framing, &read_buffer[..read], std::mem::take(&mut ingress_buffer))?;
+                            read_retry.reset();
+                        }
+                        Ok(Err(error)) => {
+                            let Some((attempt, retry_delay)) = read_retry.defer(&error) else {
+                                return Err(error).with_context(|| format!("read {platform} TUN packet"));
+                            };
+                            tracing::warn!(
+                                interface = %interface_name,
+                                platform,
+                                %error,
+                                attempt,
+                                retry_delay_ms = retry_delay.as_millis(),
+                                "transient TUN read error; retrying"
+                            );
+                            break;
+                        }
+                        Err(_) => break,
                     }
-                    Err(_) => {}
                 }
             }
             _ = shared.notify.notified() => {}
