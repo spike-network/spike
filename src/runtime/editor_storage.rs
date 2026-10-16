@@ -2,13 +2,17 @@
 
 use super::RuntimeDirectories;
 use anyhow::{Context, Result, ensure};
-use cap_std::fs::{Dir, DirBuilder, DirBuilderExt, MetadataExt};
-use std::fs::OpenOptions;
-use std::os::unix::ffi::OsStrExt;
-use std::os::unix::fs::OpenOptionsExt;
+use cap_std::fs::Dir;
+#[cfg(unix)]
+use cap_std::fs::{DirBuilder, DirBuilderExt, MetadataExt};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+
+#[cfg(windows)]
+mod windows;
+#[cfg(windows)]
+use windows::open_directory;
 
 const ROOT_PREFIX: &str = "spike-editor-";
 
@@ -24,11 +28,7 @@ impl PinnedDirectory {
     }
 
     fn open_with_privacy(path: PathBuf, require_private: bool) -> Result<Self> {
-        let handle = OpenOptions::new()
-            .read(true)
-            .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC)
-            .open(&path)
-            .context("Open editor storage directory")?;
+        let handle = open_directory(&path).context("Open editor storage directory")?;
         let pinned = Self {
             path,
             handle: Dir::from_std_file(handle),
@@ -38,6 +38,7 @@ impl PinnedDirectory {
         Ok(pinned)
     }
 
+    #[cfg(unix)]
     fn verify(&self, missing_allowed: bool) -> Result<()> {
         use std::os::unix::fs::MetadataExt as _;
         let actual = match std::fs::symlink_metadata(&self.path) {
@@ -63,6 +64,61 @@ impl PinnedDirectory {
         }
         Ok(())
     }
+
+    #[cfg(windows)]
+    fn verify(&self, missing_allowed: bool) -> Result<()> {
+        let actual = match open_directory(&self.path) {
+            Ok(actual) => actual,
+            Err(error) if missing_allowed && error.kind() == std::io::ErrorKind::NotFound => {
+                return Ok(());
+            }
+            Err(error) => return Err(error).context("Inspect editor storage directory"),
+        };
+        ensure!(
+            windows::same_directory(&actual, &self.handle)
+                .context("Inspect pinned editor storage directory")?,
+            "Editor storage directory identity changed"
+        );
+        if self.require_private {
+            ensure!(
+                windows::is_private(&self.handle)
+                    .context("Inspect editor storage directory access")?,
+                "Editor storage directories must be private and owned by the current user"
+            );
+        }
+        Ok(())
+    }
+
+    /// Create a private directory named `name` below this one and pin it.
+    fn create_private_child(&self, name: &str) -> std::io::Result<Self> {
+        let path = self.path.join(name);
+        #[cfg(unix)]
+        let handle = {
+            let mut builder = DirBuilder::new();
+            builder.mode(0o700);
+            self.handle.create_dir_with(name, &builder)?;
+            self.handle.open_dir(name)?
+        };
+        #[cfg(windows)]
+        let handle = {
+            windows::create_private_directory(&path)?;
+            Dir::from_std_file(open_directory(&path)?)
+        };
+        Ok(Self {
+            path,
+            handle,
+            require_private: true,
+        })
+    }
+}
+
+#[cfg(unix)]
+fn open_directory(path: &Path) -> std::io::Result<std::fs::File> {
+    use std::os::unix::fs::OpenOptionsExt as _;
+    std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC)
+        .open(path)
 }
 
 struct Storage {
@@ -127,7 +183,7 @@ impl ProxyEditorStorage {
             .and_then(|base| path.strip_prefix(base).ok()?.components().next())
             .is_some_and(|root| {
                 root.as_os_str()
-                    .as_bytes()
+                    .as_encoded_bytes()
                     .starts_with(ROOT_PREFIX.as_bytes())
             })
     }
@@ -159,22 +215,10 @@ impl ProxyEditorStorage {
         parent_lease: Option<ProxyEditorStorageLease>,
     ) -> Result<Self> {
         let name = format!("{ROOT_PREFIX}{:032x}", rand::random::<u128>());
-        let mut builder = DirBuilder::new();
-        builder.mode(0o700);
-        parent
-            .handle
-            .create_dir_with(&name, &builder)
+        let root = parent
+            .create_private_child(&name)
             .context("Create private editor storage root")?;
-        let root_path = parent.path.join(&name);
-        let root_handle = parent
-            .handle
-            .open_dir(&name)
-            .context("Pin private editor storage root")?;
-        let root = PinnedDirectory {
-            path: root_path.clone(),
-            handle: root_handle,
-            require_private: true,
-        };
+        let root_path = root.path.clone();
         parent.verify(false)?;
         root.verify(false)?;
         let initialize = || -> Result<(RuntimeDirectories, Vec<PinnedDirectory>)> {
@@ -182,14 +226,10 @@ impl ProxyEditorStorage {
             root.verify(false)?;
             let mut children = Vec::new();
             for name in ["cache", "state", "runtime"] {
-                root.handle
-                    .create_dir_with(name, &builder)
-                    .context("Create private editor storage child")?;
-                children.push(PinnedDirectory {
-                    path: root_path.join(name),
-                    handle: root.handle.open_dir(name)?,
-                    require_private: true,
-                });
+                children.push(
+                    root.create_private_child(name)
+                        .context("Create private editor storage child")?,
+                );
             }
             let directories = RuntimeDirectories {
                 cache_dir: root_path.join("cache"),
@@ -262,6 +302,10 @@ impl ProxyEditorStorage {
         );
         storage.verify(self.cleaning)?;
         self.cleaning = true;
+        // Without POSIX delete semantics, Windows keeps a removed directory
+        // until its last handle closes, which would leave the root non-empty.
+        #[cfg(windows)]
+        storage.children.clear();
         storage
             .root
             .handle
@@ -274,6 +318,7 @@ impl ProxyEditorStorage {
 }
 
 impl ProxyEditorStorageLease {
+    #[cfg(unix)]
     pub(crate) fn open_tailscale_identity(&self, identity: &str) -> Result<Dir> {
         use cap_std::fs::OpenOptionsExt as _;
         self.verify()?;
@@ -332,7 +377,7 @@ impl ProxyEditorStorageLease {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 pub(super) mod tests {
     use super::*;
     use std::os::unix::fs::{DirBuilderExt as _, PermissionsExt as _, symlink};
@@ -657,5 +702,52 @@ pub(super) mod tests {
         assert!(owner.cleanup().is_err());
         assert!(owner.lease().is_err());
         assert!(root.exists());
+    }
+}
+
+#[cfg(all(test, windows))]
+mod windows_tests {
+    use super::*;
+
+    #[test]
+    fn editor_storage_creates_private_trees_and_removes_only_its_own() {
+        let base = std::env::temp_dir().join(format!("se-test-{:016x}", rand::random::<u64>()));
+        std::fs::create_dir(&base).unwrap();
+        let base = base.canonicalize().unwrap();
+        let active = RuntimeDirectories {
+            cache_dir: base.join("active-cache"),
+            state_dir: base.join("active-state"),
+            runtime_dir: base.join("active-runtime"),
+        };
+        active.prepare().unwrap();
+        let foreign = base.join("unrelated.txt");
+        std::fs::write(&foreign, "mock unrelated content").unwrap();
+        let mut namespace = ProxyEditorStorage::create_in_temporary_parent(&base, &active).unwrap();
+        let parent = namespace.lease().unwrap();
+        let root = parent
+            .directories()
+            .runtime_dir
+            .parent()
+            .unwrap()
+            .to_path_buf();
+        assert!(windows::is_private(&parent.0.root.handle).unwrap());
+        let mut child = ProxyEditorStorage::create_child(parent, &active).unwrap();
+        let held = child.lease().unwrap();
+        for directory in &held.0.children {
+            assert!(windows::is_private(&directory.handle).unwrap());
+        }
+        std::fs::write(held.directories().state_dir.join("mock-state"), b"mock").unwrap();
+        assert!(namespace.cleanup().is_err());
+        assert!(child.cleanup().is_err());
+        drop(held);
+        child.cleanup().unwrap();
+        namespace.cleanup().unwrap();
+        assert!(!root.exists());
+        assert_eq!(
+            std::fs::read_to_string(&foreign).unwrap(),
+            "mock unrelated content"
+        );
+        assert!(open_directory(&foreign).is_err());
+        std::fs::remove_dir_all(&base).unwrap();
     }
 }

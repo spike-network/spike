@@ -10,9 +10,7 @@ pub(crate) mod client_metadata;
 mod control;
 mod device;
 mod directories;
-#[cfg(unix)]
 mod editor_storage;
-#[cfg(unix)]
 #[doc(hidden)]
 pub use editor_storage::{ProxyEditorStorage, ProxyEditorStorageLease};
 mod dns;
