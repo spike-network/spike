@@ -2,6 +2,7 @@
 
 #[cfg(unix)]
 mod editor_publication;
+pub mod embedded;
 mod profile_editor;
 
 use anyhow::{Context, Result, anyhow};
@@ -1305,15 +1306,6 @@ unsafe fn parse_c_string<'a>(value: *const c_char, name: &str) -> Result<&'a str
         .with_context(|| format!("{name} is not UTF-8"))
 }
 
-fn owned_string(value: impl Serialize) -> *mut c_char {
-    let serialized = serde_json::to_string(&value).unwrap_or_else(|error| {
-        format!(r#"{{"ok":false,"error":"response serialization failed: {error}"}}"#)
-    });
-    CString::new(serialized)
-        .map(CString::into_raw)
-        .unwrap_or(ptr::null_mut())
-}
-
 /// The app cannot act on listener addresses or command-line advice.
 fn error_message(error: &anyhow::Error) -> String {
     if error
@@ -1327,14 +1319,25 @@ fn error_message(error: &anyhow::Error) -> String {
 }
 
 fn response(result: Result<Value>) -> *mut c_char {
-    match result {
-        Ok(result) => owned_string(Response::success(result)),
-        Err(error) => owned_string(Response::<Value> {
+    CString::new(envelope(result))
+        .map(CString::into_raw)
+        .unwrap_or(ptr::null_mut())
+}
+
+/// Serializes the `{ok, result, error}` envelope shared by the C ABI and the
+/// Rust embedding API.
+fn envelope(result: Result<Value>) -> String {
+    let response = match result {
+        Ok(result) => Response::success(result),
+        Err(error) => Response::<Value> {
             ok: false,
             result: None,
             error: Some(error_message(&error)),
-        }),
-    }
+        },
+    };
+    serde_json::to_string(&response).unwrap_or_else(|error| {
+        format!(r#"{{"ok":false,"error":"response serialization failed: {error}"}}"#)
+    })
 }
 
 fn set_error(error_out: *mut *mut c_char, error: anyhow::Error) {

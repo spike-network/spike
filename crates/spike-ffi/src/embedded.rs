@@ -1,0 +1,152 @@
+//! Safe Rust embedding API for hosts written in Rust.
+//!
+//! Requests, responses and events use exactly the same JSON as the C ABI:
+//! every call returns the `{ok, result, error}` envelope as a string, so a
+//! host can share its decoding with hosts that use the C functions.
+//!
+//! All methods block the calling thread. Call them from a dedicated thread,
+//! never from a UI thread or from inside another async runtime.
+
+use super::{EmbeddedConfig, SpikeRuntime, envelope, profile_editor};
+use anyhow::{Context, Result};
+use std::time::Duration;
+
+/// A runtime hosted in this process. Dropping it forces shutdown and waits
+/// for the runtime thread to exit.
+pub struct EmbeddedRuntime {
+    runtime: SpikeRuntime,
+}
+
+impl EmbeddedRuntime {
+    /// Starts a runtime from the embedded configuration JSON accepted by
+    /// `spike_runtime_create`. Startup continues in the background; call
+    /// [`EmbeddedRuntime::wait_ready`] before sending requests.
+    pub fn create(config_json: &str) -> Result<Self> {
+        let config: EmbeddedConfig =
+            serde_json::from_str(config_json).context("parse embedded runtime configuration")?;
+        Ok(Self {
+            runtime: SpikeRuntime::start(config)?,
+        })
+    }
+
+    /// Waits for startup and returns the readiness envelope. With a timeout,
+    /// an error envelope is returned once it elapses.
+    pub fn wait_ready(&self, timeout: Option<Duration>) -> String {
+        envelope(self.runtime.wait_ready(timeout))
+    }
+
+    /// Runs one runtime request, as `spike_runtime_request`.
+    pub fn request_json(&self, request_json: &str) -> String {
+        envelope(
+            serde_json::from_str(request_json)
+                .context("parse runtime request")
+                .and_then(|request| self.runtime.request(request)),
+        )
+    }
+
+    /// Waits up to `timeout` for the next event, as `spike_runtime_next_event`.
+    /// A timeout yields a successful envelope with a `null` result. Only one
+    /// thread may read events at a time.
+    pub fn next_event_json(&self, timeout: Duration) -> String {
+        envelope(self.runtime.next_event(timeout))
+    }
+
+    /// Requests a graceful shutdown without waiting for it.
+    pub fn shutdown(&self) {
+        self.runtime.control.shutdown();
+    }
+
+    /// Stops the runtime immediately without waiting for it.
+    pub fn force_shutdown(&self) {
+        self.runtime.control.force_shutdown();
+    }
+}
+
+impl Drop for EmbeddedRuntime {
+    fn drop(&mut self) {
+        self.runtime.control.force_shutdown();
+        self.runtime.join();
+    }
+}
+
+/// Offline profile editing codec, as `spike_profile_editor_request`. Reads
+/// local sources only; never writes files or starts a runtime.
+pub fn profile_editor_request_json(request_json: &str) -> String {
+    envelope(profile_editor::request(request_json))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::{Value, json};
+    use std::net::{Ipv4Addr, TcpListener};
+
+    fn reserve_port() -> u16 {
+        TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
+            .unwrap()
+            .local_addr()
+            .unwrap()
+            .port()
+    }
+
+    fn parse(envelope: &str) -> Value {
+        serde_json::from_str(envelope).unwrap()
+    }
+
+    #[test]
+    fn rust_host_uses_the_c_abi_envelopes() {
+        let root = std::env::temp_dir().join(format!(
+            "spike-ffi-embedded-{}-{}",
+            std::process::id(),
+            reserve_port()
+        ));
+        std::fs::create_dir(&root).unwrap();
+        let profile = root.join("profile.conf");
+        std::fs::write(
+            &profile,
+            "[General]\nloglevel = error\n[Rule]\nFINAL,DIRECT\n",
+        )
+        .unwrap();
+        let config = json!({
+            "profile_path": profile,
+            "mixed_port": reserve_port(),
+            "dashboard_api_port": reserve_port(),
+            "dashboard_api_token": "mock-secret",
+            "cache_dir": root.join("cache"),
+            "state_dir": root.join("state"),
+            "runtime_dir": root.join("runtime"),
+        });
+        let runtime = EmbeddedRuntime::create(&config.to_string()).unwrap();
+        assert_eq!(
+            parse(&runtime.wait_ready(Some(Duration::from_secs(10))))["ok"],
+            true
+        );
+
+        let status = parse(&runtime.request_json(r#"{"command":"status"}"#));
+        assert_eq!(status["ok"], true);
+        assert_eq!(status["result"]["rules"], 1);
+
+        let invalid = parse(&runtime.request_json(r#"{"command":"no_such_command"}"#));
+        assert_eq!(invalid["ok"], false);
+        assert!(
+            invalid["error"]
+                .as_str()
+                .unwrap()
+                .contains("parse runtime request")
+        );
+
+        let idle = parse(&runtime.next_event_json(Duration::from_millis(1)));
+        assert_eq!(idle["ok"], true);
+
+        drop(runtime);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn rust_host_reports_invalid_configuration_and_editor_errors() {
+        assert!(EmbeddedRuntime::create("{").is_err());
+        let editor = parse(&profile_editor_request_json("{"));
+        assert_eq!(editor["ok"], false);
+        assert!(editor["error"].is_string());
+    }
+}
