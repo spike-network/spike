@@ -418,7 +418,7 @@ pub(crate) struct PlainTcpPool {
 }
 
 impl PlainTcpPool {
-    #[cfg(any(target_os = "linux", target_os = "macos", test))]
+    #[cfg(any(target_os = "linux", target_os = "macos", windows, test))]
     pub(in crate::runtime::dns) fn clear(&self) {
         self.connections
             .lock()
@@ -772,7 +772,7 @@ pub(crate) struct DotPool {
 }
 
 impl DotPool {
-    #[cfg(any(target_os = "linux", target_os = "macos", test))]
+    #[cfg(any(target_os = "linux", target_os = "macos", windows, test))]
     pub(in crate::runtime::dns) fn clear(&self) {
         self.connections
             .lock()
@@ -854,7 +854,7 @@ impl OutboundDnsConnPool {
         lock
     }
 
-    #[cfg(any(target_os = "linux", target_os = "macos", test))]
+    #[cfg(any(target_os = "linux", target_os = "macos", windows, test))]
     pub(in crate::runtime::dns) fn clear(&self) {
         self.connections
             .lock()

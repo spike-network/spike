@@ -18,7 +18,9 @@ fn network_type_for(if_type: u32) -> NetworkType {
 }
 
 #[cfg(windows)]
-pub(super) use system::{default_routes, network_type, ping_v4};
+pub(crate) use system::default_routes;
+#[cfg(windows)]
+pub(super) use system::{network_type, ping_v4};
 
 #[cfg(windows)]
 mod system {
@@ -40,7 +42,7 @@ mod system {
     /// Default routes with a gateway as `(metric, alias, gateway)`. The
     /// metric is the route metric plus the interface metric, which is how
     /// Windows itself orders them.
-    pub(in super::super) fn default_routes() -> Vec<(u32, String, IpAddr)> {
+    pub(crate) fn default_routes() -> Vec<(u32, String, IpAddr)> {
         let mut table: *mut MIB_IPFORWARD_TABLE2 = std::ptr::null_mut();
         // SAFETY: on success the table is allocated by IP Helper and released
         // with `FreeMibTable` below; `NumEntries` bounds the trailing rows.

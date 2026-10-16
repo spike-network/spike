@@ -1379,7 +1379,7 @@ impl DnsResolver {
         })
     }
 
-    #[cfg(any(target_os = "linux", target_os = "macos", test))]
+    #[cfg(any(target_os = "linux", target_os = "macos", windows, test))]
     pub(crate) async fn invalidate_network_state(&self) -> usize {
         let cache_entries_removed = {
             let mut cache = self.cache.write().await;

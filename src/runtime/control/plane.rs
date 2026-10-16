@@ -280,8 +280,11 @@ impl ControlPlane {
         self.queue_script_event("network-changed", serde_json::json!({}));
     }
 
-    #[cfg(any(target_os = "linux", target_os = "macos", test))]
-    #[cfg_attr(not(any(target_os = "linux", target_os = "macos")), allow(dead_code))]
+    #[cfg(any(target_os = "linux", target_os = "macos", windows, test))]
+    #[cfg_attr(
+        not(any(target_os = "linux", target_os = "macos", windows)),
+        allow(dead_code)
+    )]
     pub(crate) async fn handle_network_change(&self, source: &str) {
         self.handle_network_change_inner(source, false).await;
     }
@@ -299,7 +302,7 @@ impl ControlPlane {
         self.handle_network_change_inner("system-wake", true).await;
     }
 
-    #[cfg(any(target_os = "linux", target_os = "macos", test))]
+    #[cfg(any(target_os = "linux", target_os = "macos", windows, test))]
     async fn handle_network_change_inner(&self, source: &str, system_wake: bool) {
         let _editor_network_change = self.editor_network.begin_change();
         #[cfg(target_os = "macos")]

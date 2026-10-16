@@ -1160,17 +1160,17 @@ impl PolicyEngine {
 
     /// Invalidate decisions and long-lived transports tied to the previous
     /// network path while preserving explicit operator selections.
-    #[cfg(any(target_os = "linux", target_os = "macos", test))]
+    #[cfg(any(target_os = "linux", target_os = "macos", windows, test))]
     pub(crate) async fn invalidate_network_state(&self) {
         self.invalidate_network_state_inner(true).await;
     }
 
-    #[cfg(any(target_os = "linux", target_os = "macos", test))]
+    #[cfg(any(target_os = "linux", target_os = "macos", windows, test))]
     pub(crate) async fn invalidate_after_system_wake(&self) {
         self.invalidate_network_state_inner(false).await;
     }
 
-    #[cfg(any(target_os = "linux", target_os = "macos", test))]
+    #[cfg(any(target_os = "linux", target_os = "macos", windows, test))]
     async fn invalidate_network_state_inner(&self, clear_transports: bool) {
         let _finalization = self.probe_finalization_gate.write().await;
         let automatic_groups = self

@@ -5,6 +5,10 @@ use std::sync::Arc;
 
 #[cfg(target_os = "macos")]
 mod power;
+#[cfg(windows)]
+mod windows;
+#[cfg(windows)]
+use windows::current_path_fingerprint;
 
 #[cfg(target_os = "macos")]
 static TRANSPORT_WAKE_EPOCH: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
@@ -20,10 +24,10 @@ pub(crate) fn transport_wake_epoch() -> u64 {
     }
 }
 
-#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[cfg(any(target_os = "linux", target_os = "macos", windows))]
 use std::collections::HashSet;
 
-#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[cfg(any(target_os = "linux", target_os = "macos", windows))]
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct NetworkPathFingerprint {
     digest: blake3::Hash,
@@ -32,7 +36,7 @@ struct NetworkPathFingerprint {
     interfaces: usize,
 }
 
-#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[cfg(any(target_os = "linux", target_os = "macos", windows))]
 impl NetworkPathFingerprint {
     fn from_records(
         mut routes: Vec<Vec<u8>>,
@@ -62,7 +66,7 @@ impl NetworkPathFingerprint {
     }
 }
 
-#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[cfg(any(target_os = "linux", target_os = "macos", windows))]
 fn hash_path_records(hasher: &mut blake3::Hasher, kind: &[u8], records: &[Vec<u8>]) {
     hasher.update(&(kind.len() as u64).to_ne_bytes());
     hasher.update(kind);
@@ -73,7 +77,7 @@ fn hash_path_records(hasher: &mut blake3::Hasher, kind: &[u8], records: &[Vec<u8
     }
 }
 
-#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[cfg(any(target_os = "linux", target_os = "macos", windows))]
 fn initial_path_fingerprint(source: &str) -> Option<NetworkPathFingerprint> {
     match current_path_fingerprint() {
         Ok(fingerprint) => {
@@ -98,7 +102,7 @@ fn initial_path_fingerprint(source: &str) -> Option<NetworkPathFingerprint> {
     }
 }
 
-#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[cfg(any(target_os = "linux", target_os = "macos", windows))]
 fn confirm_path_fingerprint_change(
     previous: &mut Option<NetworkPathFingerprint>,
     source: &str,
@@ -975,7 +979,12 @@ fn macos_route_dump() -> std::io::Result<Vec<u8>> {
     ))
 }
 
-#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+#[cfg(windows)]
+pub(crate) async fn run(plane: Arc<ControlPlane>) -> anyhow::Result<()> {
+    windows::run(plane).await
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
 #[allow(dead_code)]
 pub(crate) async fn run(_plane: Arc<ControlPlane>) -> anyhow::Result<()> {
     std::future::pending().await

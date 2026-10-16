@@ -5,7 +5,7 @@ use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 #[cfg(any(windows, test))]
-mod windows;
+pub(crate) mod windows;
 
 const CACHE_TTL: Duration = Duration::from_secs(5);
 
@@ -198,14 +198,14 @@ fn lock_cache(cache: &Mutex<NetworkCache>) -> std::sync::MutexGuard<'_, NetworkC
         .unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
-#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[cfg(any(target_os = "linux", target_os = "macos", windows))]
 pub(crate) fn invalidate() {
     if let Some(cache) = NETWORK_CACHE.get() {
         invalidate_cache(cache);
     }
 }
 
-#[cfg(any(test, target_os = "linux", target_os = "macos"))]
+#[cfg(any(test, target_os = "linux", target_os = "macos", windows))]
 fn invalidate_cache(cache: &Mutex<NetworkCache>) {
     let mut state = lock_cache(cache);
     state.entry = None;
