@@ -8,6 +8,9 @@ use tokio::io::AsyncReadExt;
 use tokio::process::{Child, Command};
 use tokio::sync::Notify;
 
+#[cfg(windows)]
+mod windows;
+
 const MAX_EDITOR_CHILDREN: usize = 64;
 
 pub(crate) struct ChildExitCleanup {
@@ -217,6 +220,8 @@ pub(crate) struct ManagedChild {
     process_group_id: Option<i32>,
     lease: Option<ChildLease>,
     cleanups: Vec<ChildExitCleanup>,
+    #[cfg(windows)]
+    job: Option<windows::ChildJob>,
 }
 
 impl ManagedChild {
@@ -245,6 +250,8 @@ impl ManagedChild {
                 return Err(error);
             }
         };
+        #[cfg(windows)]
+        command.creation_flags(windows::CREATION_FLAGS);
         match command.spawn() {
             Ok(child) => {
                 for cleanup in &mut cleanups {
@@ -253,12 +260,26 @@ impl ManagedChild {
                 let process_group_id = process_group
                     .then(|| child.id().and_then(|id| i32::try_from(id).ok()))
                     .flatten();
-                Ok(Self {
+                #[cfg_attr(not(windows), allow(unused_mut))]
+                let mut managed = Self {
                     child: Some(child),
                     process_group_id,
                     lease,
                     cleanups,
-                })
+                    #[cfg(windows)]
+                    job: None,
+                };
+                // A child that cannot be contained is still suspended; dropping
+                // it terminates and reaps it like any other owned child.
+                #[cfg(windows)]
+                {
+                    managed.job = Some(
+                        windows::ChildJob::contain(&managed)
+                            .map_err(anyhow::Error::from)
+                            .map_err(|error| error.context("contain child process in a job"))?,
+                    );
+                }
+                Ok(managed)
             }
             Err(error) => {
                 let complete = finish_child_cleanups(cleanups);
@@ -286,6 +307,9 @@ impl DerefMut for ManagedChild {
 
 impl Drop for ManagedChild {
     fn drop(&mut self) {
+        // Closing the job terminates the child and everything it started.
+        #[cfg(windows)]
+        drop(self.job.take());
         if let Some(child) = self.child.take() {
             super::terminate_owned_child(
                 child,
@@ -508,6 +532,35 @@ mod tests {
                 .await
                 .is_err()
         );
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn contained_children_run_and_report_their_exit() {
+        let context = ConnectorDnsContext::new(None);
+        context
+            .scope(async {
+                let output = Command::new("cmd")
+                    .args(["/d", "/c", "echo mock-stdout& exit 7"])
+                    .managed_output()
+                    .await
+                    .unwrap();
+                assert_eq!(output.status.code(), Some(7));
+                assert_eq!(output.stdout, b"mock-stdout\r\n");
+                let mut command = Command::new("cmd");
+                command
+                    .args(["/d", "/c", "ping -n 30 127.0.0.1 >NUL"])
+                    .stdin(std::process::Stdio::null());
+                let mut child = ManagedChild::spawn(&mut command, true).unwrap();
+                assert!(child.try_wait().unwrap().is_none());
+                drop(child);
+            })
+            .await;
+        context
+            .children
+            .close_and_wait(Duration::from_secs(5))
+            .await
+            .unwrap();
     }
 
     #[cfg(unix)]
