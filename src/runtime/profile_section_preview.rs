@@ -3399,8 +3399,7 @@ pub async fn plan_cached_profile_rename(
     request: &CachedProfileRenameRequest,
 ) -> Result<CachedProfileRenamePlan> {
     let directory = request.directory.canonicalize()?;
-    let directory_identity =
-        super::profile_file_management::file_identity(&std::fs::metadata(&directory)?);
+    let directory_identity = super::profile_file_management::path_identity(&directory)?;
     ensure!(
         request.protected_paths.len() <= 128,
         "Too many protected configuration paths"
@@ -3465,8 +3464,7 @@ pub async fn plan_cached_profile_rename(
     }
     ensure!(
         super::profile_file_management::roots(&directory)? == plan.profiles
-            && super::profile_file_management::file_identity(&std::fs::metadata(&directory)?)
-                == directory_identity,
+            && super::profile_file_management::path_identity(&directory)? == directory_identity,
         "Cached rename roots changed; reopen the file action"
     );
     let result = CachedProfileRenamePlan {
@@ -3617,7 +3615,7 @@ pub async fn validate_cached_profile_rename_result(
             ensure!(
                 metadata.is_dir()
                     && plan.directory.canonicalize()? == plan.directory
-                    && super::profile_file_management::file_identity(&metadata)
+                    && super::profile_file_management::path_identity(&plan.directory)?
                         == envelope.directory_identity,
                 "Configuration directory changed"
             );
@@ -4543,17 +4541,12 @@ pub async fn read_cached_resolved_local_rule_resource(
 
 pub(super) fn fingerprint_bytes(path: &Path, bytes: &[u8]) -> Result<String> {
     let canonical = path.canonicalize()?;
-    let metadata = std::fs::metadata(path)?;
+    let identity = super::profile_file_management::path_identity(path)?;
     let mut digest = Sha256::new();
     digest.update(canonical.as_os_str().as_encoded_bytes());
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::MetadataExt;
-        digest.update(metadata.dev().to_le_bytes());
-        digest.update(metadata.ino().to_le_bytes());
+    for part in identity.into_iter().flatten() {
+        digest.update(part.to_le_bytes());
     }
-    #[cfg(not(unix))]
-    let _ = metadata;
     digest.update(bytes);
     Ok(hex::encode(digest.finalize()))
 }
@@ -8364,10 +8357,9 @@ mod tests {
                     fs::rename(&staging, &doc.path).unwrap();
                     PublishedNamedTunnelSource {
                         path: doc.path.clone(),
-                        identity: super::super::profile_file_management::file_identity(
-                            &fs::metadata(&doc.path).unwrap(),
-                        )
-                        .unwrap(),
+                        identity: super::super::profile_file_management::path_identity(&doc.path)
+                            .unwrap()
+                            .unwrap(),
                     }
                 })
                 .collect::<Vec<_>>()
