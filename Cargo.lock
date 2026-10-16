@@ -4009,7 +4009,7 @@ dependencies = [
 
 [[package]]
 name = "spike-anytls"
-version = "0.1.0-beta.3"
+version = "0.1.0-beta"
 dependencies = [
  "anyhow",
  "rand",
@@ -4021,7 +4021,7 @@ dependencies = [
 
 [[package]]
 name = "spike-app"
-version = "0.1.0-beta.3"
+version = "0.1.0-beta"
 dependencies = [
  "anyhow",
  "axum",
@@ -4058,7 +4058,7 @@ dependencies = [
 
 [[package]]
 name = "spike-control-client"
-version = "0.1.0-beta.3"
+version = "0.1.0-beta"
 dependencies = [
  "libc",
  "rcgen",
@@ -4073,7 +4073,7 @@ dependencies = [
 
 [[package]]
 name = "spike-control-types"
-version = "0.1.0-beta.3"
+version = "0.1.0-beta"
 dependencies = [
  "serde",
  "serde_json",
@@ -4081,7 +4081,7 @@ dependencies = [
 
 [[package]]
 name = "spike-core"
-version = "0.1.0-beta.3"
+version = "0.1.0-beta"
 dependencies = [
  "aes",
  "anyhow",
@@ -4166,7 +4166,7 @@ dependencies = [
 
 [[package]]
 name = "spike-ffi"
-version = "0.1.0-beta.3"
+version = "0.1.0-beta"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
@@ -4180,7 +4180,7 @@ dependencies = [
 
 [[package]]
 name = "spike-profile"
-version = "0.1.0"
+version = "0.1.0-beta"
 dependencies = [
  "anyhow",
  "fancy-regex",
@@ -4196,7 +4196,7 @@ dependencies = [
 
 [[package]]
 name = "spike-quic"
-version = "0.1.0-beta.3"
+version = "0.1.0-beta"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
@@ -4223,7 +4223,7 @@ dependencies = [
 
 [[package]]
 name = "spike-shadowsocks"
-version = "0.1.0-beta.3"
+version = "0.1.0-beta"
 dependencies = [
  "aes",
  "aes-gcm",
@@ -4247,7 +4247,7 @@ dependencies = [
 
 [[package]]
 name = "spike-snell"
-version = "0.1.0-beta.3"
+version = "0.1.0-beta"
 dependencies = [
  "aes-gcm",
  "anyhow",
@@ -4264,7 +4264,7 @@ dependencies = [
 
 [[package]]
 name = "spike-state"
-version = "0.1.0-beta.3"
+version = "0.1.0-beta"
 dependencies = [
  "anyhow",
  "blake3",
@@ -4278,7 +4278,7 @@ dependencies = [
 
 [[package]]
 name = "spike-transport"
-version = "0.1.0-beta.3"
+version = "0.1.0-beta"
 dependencies = [
  "anyhow",
  "futures-util",
@@ -4296,7 +4296,7 @@ dependencies = [
 
 [[package]]
 name = "spike-trojan"
-version = "0.1.0-beta.3"
+version = "0.1.0-beta"
 dependencies = [
  "anyhow",
  "hex",
@@ -4307,7 +4307,7 @@ dependencies = [
 
 [[package]]
 name = "spike-vmess"
-version = "0.1.0-beta.3"
+version = "0.1.0-beta"
 dependencies = [
  "aes",
  "aes-gcm",

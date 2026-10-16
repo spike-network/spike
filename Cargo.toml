@@ -47,7 +47,7 @@ default-members = [
 resolver = "3"
 
 [workspace.package]
-version = "0.1.0-beta.3"
+version = "0.1.0-beta"
 
 [features]
 default = ["jq-rewrite", "scripting"]
