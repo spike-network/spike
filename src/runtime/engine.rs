@@ -849,8 +849,7 @@ async fn run_with_shutdown_source(
         },
         opts.disable_skip_proxy,
         transparent_hijack_port,
-    )?
-    .with_host_managed_capture(opts.tun.is_some() && opts.routes.is_none());
+    )?;
     let addrs = plan.data_addrs();
     let mtproto_listener_count = snap.mtproto.is_some() as usize;
     let port_forwarding_listener_count = snap.port_forwarding.len();

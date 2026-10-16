@@ -3306,60 +3306,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn host_managed_capture_reports_route_plan_changes_as_restart_required() {
-        let fixture = Fixture::new();
-        let plane = fixture.plane().await;
-        let current = plane.state.load_full();
-        std::fs::write(
-            &fixture.active,
-            "[General]\ntun-excluded-routes=192.0.2.0/24\nipv6-vif=auto\n[Rule]\nFINAL,REJECT\n",
-        )
-        .unwrap();
-        let candidate = fixture.snapshot(8).await;
-        let capture_change = |config: &super::super::ReloadRuntimeConfig| {
-            super::super::reload::reload_changes(&current, &candidate, config)
-                .unwrap()
-                .restart_required
-                .into_iter()
-                .find(|change| change.field == "capture.plan")
-        };
-        assert!(capture_change(&plane.transparent.reload_config).is_none());
-
-        let plan = crate::runtime::listen::ListenPlan::from_profile_and_startup(
-            &current.profile,
-            &Default::default(),
-        );
-        let host_managed = super::super::ReloadRuntimeConfig::new(
-            &plan,
-            &current.profile,
-            Default::default(),
-            false,
-            None,
-        )
-        .unwrap()
-        .with_host_managed_capture(true);
-        let change = capture_change(&host_managed).unwrap();
-        assert!(
-            change
-                .before
-                .starts_with("ipv6 off, 0 included, 0 excluded routes")
-        );
-        assert!(
-            change
-                .after
-                .starts_with("ipv6 auto, 0 included, 1 excluded routes")
-        );
-
-        assert!(
-            super::super::reload::reload_changes(&candidate, &candidate, &host_managed)
-                .unwrap()
-                .restart_required
-                .iter()
-                .all(|change| change.field != "capture.plan")
-        );
-    }
-
-    #[tokio::test]
     async fn snapshot_activation_plan_rejects_revision_and_startup_baseline_changes() {
         let fixture = Fixture::new();
         let plane = fixture.plane().await;

@@ -230,8 +230,6 @@ pub(crate) struct ReloadRuntimeConfig {
     startup: StdMutex<StartupSettings>,
     candidate_listener_security: ListenerSecurityConfig,
     active_listener_security: ListenerSecurityConfig,
-    /// TUN routes belong to the host, so a reload cannot change what is captured.
-    host_managed_capture: bool,
 }
 
 impl ReloadRuntimeConfig {
@@ -274,13 +272,7 @@ impl ReloadRuntimeConfig {
             transparent_hijack_port,
             candidate_listener_security,
             active_listener_security,
-            host_managed_capture: false,
         })
-    }
-
-    pub(crate) fn with_host_managed_capture(mut self, host_managed: bool) -> Self {
-        self.host_managed_capture = host_managed;
-        self
     }
 
     fn candidate_startup(&self, profile: &crate::profile::Profile) -> Result<StartupSettings> {

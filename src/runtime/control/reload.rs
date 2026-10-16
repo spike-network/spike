@@ -269,39 +269,11 @@ fn reload_changes_with_startup(
             }
         },
     );
-    if config.host_managed_capture {
-        // Included or excluded routes and the IPv6 mode only reach the host
-        // when capture starts; until then new routes bypass the tunnel.
-        push_startup_change(
-            &mut restart_required,
-            "capture.plan",
-            &crate::runtime::capture::CapturePlanReport::compile(&current.profile).plan,
-            &crate::runtime::capture::CapturePlanReport::compile(&candidate.profile).plan,
-            capture_plan_summary,
-        );
-    }
 
     Ok(ReloadChanges {
         hot_applied,
         restart_required,
     })
-}
-
-fn capture_plan_summary(plan: &Option<crate::runtime::capture::CapturePlan>) -> String {
-    let Some(plan) = plan else {
-        return "invalid".into();
-    };
-    let routes = |family: &[String], other: &[String]| family.len() + other.len();
-    // Same-sized route lists can still differ, so the digest tells them apart.
-    let digest = serde_json::to_vec(plan)
-        .map(|encoded| blake3::hash(&encoded).to_hex()[..8].to_string())
-        .unwrap_or_default();
-    format!(
-        "ipv6 {}, {} included, {} excluded routes ({digest})",
-        plan.ipv6.mode.as_str(),
-        routes(&plan.ipv4.included_routes, &plan.ipv6.included_routes),
-        routes(&plan.ipv4.excluded_routes, &plan.ipv6.excluded_routes),
-    )
 }
 
 fn push_startup_change<T: PartialEq, F: Fn(&T) -> String>(
