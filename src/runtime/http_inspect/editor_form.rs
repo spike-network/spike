@@ -365,6 +365,11 @@ pub fn serialize_rewrite_form_definition(
                     quote(value("expression"))
                 )
             } else {
+                // An empty pattern would match at every position of the body.
+                ensure!(
+                    definition.pairs.iter().all(|pair| !pair[0].is_empty()),
+                    "replacement pattern cannot be empty"
+                );
                 let pairs = definition
                     .pairs
                     .iter()
@@ -550,6 +555,16 @@ mod tests {
                 .pairs,
             definition.pairs
         );
+        definition.pairs.push(["".into(), "".into()]);
+        let error = serialize_rewrite_form_definition("Body Rewrite", &definition).unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("replacement pattern cannot be empty")
+        );
+        definition.pairs[1] = ["b".into(), "".into()];
+        let encoded = serialize_rewrite_form_definition("Body Rewrite", &definition).unwrap();
+        assert!(encoded.ends_with(r#" b """#));
         let mut definition = parse_rewrite_form_definition(
             "Map Local",
             "^https://example.test data-type=text data=old data=last",
