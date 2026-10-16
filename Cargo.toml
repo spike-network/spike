@@ -25,6 +25,7 @@ members = [
   "crates/spike-quic",
   "crates/spike-app",
   "crates/spike-ffi",
+  "crates/spike-win-service",
   "vendor/russh-util",
 ]
 # spike-ffi is omitted: nothing in the CLI depends on it, and its staticlib
@@ -43,6 +44,7 @@ default-members = [
   "crates/spike-anytls",
   "crates/spike-quic",
   "crates/spike-app",
+  "crates/spike-win-service",
 ]
 resolver = "3"
 

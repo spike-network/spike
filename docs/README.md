@@ -31,6 +31,7 @@ Guide 面向具体任务，按前置条件、执行、验证和恢复顺序组�
 | 部署容器 | [Container](guides/container.md) |
 | 部署 systemd 服务 | [systemd](guides/systemd.md) |
 | 配置 Linux TUN、TPROXY 和网关 | [Linux capture](guides/linux-capture.md) |
+| 安装 Windows TUN 服务 | [Windows TUN service](guides/windows-tun-service.md) |
 | 构建与发布 | [Release](guides/release.md) |
 | 运行互操作、特权和耐久测试 | [Interoperability testing](guides/interop-testing.md) |
 | 运行故障注入 | [Fault injection](guides/fault-injection.md) |
