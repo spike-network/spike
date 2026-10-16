@@ -9,6 +9,7 @@
 
 use anyhow::{Result, ensure};
 use arc_swap::ArcSwap;
+use std::borrow::Cow;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -21,6 +22,8 @@ struct MeteredState {
     automatic: bool,
     network_requested: bool,
     allowed: Arc<[String]>,
+    /// `allowed` in the form `PathStyle::key` compares.
+    keys: Arc<[String]>,
 }
 
 /// A change caused by the current network rather than the operator.
@@ -50,10 +53,11 @@ impl MeteredMode {
             return true;
         }
         let allowed = process_path.is_some_and(|path| {
+            let path = HOST_PATHS.key(path);
             state
-                .allowed
+                .keys
                 .iter()
-                .any(|entry| path_is_allowed(entry, path))
+                .any(|entry| HOST_PATHS.contains(entry, &path))
         });
         if !allowed {
             self.rejected.fetch_add(1, Ordering::Relaxed);
@@ -69,26 +73,11 @@ impl MeteredMode {
     }
 
     pub(crate) fn set_allowed_process_paths(&self, paths: Vec<String>) -> Result<()> {
-        ensure!(
-            paths.len() <= MAX_ALLOWED_PROCESS_PATHS,
-            "at most {MAX_ALLOWED_PROCESS_PATHS} allowed process paths are supported"
-        );
-        let mut normalized = Vec::with_capacity(paths.len());
-        for path in paths {
-            ensure!(
-                path.starts_with('/') && path.len() <= MAX_PROCESS_PATH_BYTES,
-                "allowed process paths must be absolute and at most {MAX_PROCESS_PATH_BYTES} bytes"
-            );
-            ensure!(
-                !path.contains('\0'),
-                "allowed process paths must not contain NUL"
-            );
-            let path = trim_trailing_separators(&path).to_string();
-            if !normalized.contains(&path) {
-                normalized.push(path);
-            }
-        }
-        self.modify(|state| state.allowed = normalized.into());
+        let (allowed, keys) = HOST_PATHS.normalize_all(paths)?;
+        self.modify(|state| {
+            state.allowed = allowed.into();
+            state.keys = keys.into();
+        });
         Ok(())
     }
 
@@ -135,19 +124,98 @@ impl MeteredMode {
     }
 }
 
-fn trim_trailing_separators(path: &str) -> &str {
-    let trimmed = path.trim_end_matches('/');
-    if trimmed.is_empty() { "/" } else { trimmed }
+/// Process paths follow the host's conventions. Windows paths take either
+/// separator, compare case-insensitively, and are rooted at a drive or a UNC
+/// share.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PathStyle {
+    Posix,
+    Windows,
 }
 
-/// An entry allows its exact executable or anything inside it, so an
-/// application bundle also covers its embedded helpers.
-fn path_is_allowed(entry: &str, path: &str) -> bool {
-    if entry == "/" {
-        return true;
+const HOST_PATHS: PathStyle = if cfg!(windows) {
+    PathStyle::Windows
+} else {
+    PathStyle::Posix
+};
+
+impl PathStyle {
+    fn separator(self) -> char {
+        match self {
+            Self::Posix => '/',
+            Self::Windows => '\\',
+        }
     }
-    path.strip_prefix(entry)
-        .is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
+
+    /// Validated, de-duplicated entries for display, and their match keys.
+    fn normalize_all(self, paths: Vec<String>) -> Result<(Vec<String>, Vec<String>)> {
+        ensure!(
+            paths.len() <= MAX_ALLOWED_PROCESS_PATHS,
+            "at most {MAX_ALLOWED_PROCESS_PATHS} allowed process paths are supported"
+        );
+        let mut allowed = Vec::with_capacity(paths.len());
+        let mut keys = Vec::with_capacity(paths.len());
+        for path in paths {
+            ensure!(
+                self.is_absolute(&path) && path.len() <= MAX_PROCESS_PATH_BYTES,
+                "allowed process paths must be absolute and at most {MAX_PROCESS_PATH_BYTES} bytes"
+            );
+            ensure!(
+                !path.contains('\0'),
+                "allowed process paths must not contain NUL"
+            );
+            let path = self.trim(&path);
+            let key = self.key(&path).into_owned();
+            if !keys.contains(&key) {
+                allowed.push(path);
+                keys.push(key);
+            }
+        }
+        Ok((allowed, keys))
+    }
+
+    fn is_absolute(self, path: &str) -> bool {
+        match self {
+            Self::Posix => path.starts_with('/'),
+            Self::Windows => match path.as_bytes() {
+                [drive, b':', b'\\' | b'/', ..] => drive.is_ascii_alphabetic(),
+                [b'\\' | b'/', b'\\' | b'/', host, ..] => !matches!(host, b'\\' | b'/'),
+                _ => false,
+            },
+        }
+    }
+
+    /// Native separators without trailing ones, except at a root.
+    fn trim(self, path: &str) -> String {
+        let path = match self {
+            Self::Posix => Cow::Borrowed(path),
+            Self::Windows => Cow::Owned(path.replace('/', "\\")),
+        };
+        let trimmed = path.trim_end_matches(self.separator());
+        match self {
+            Self::Posix if trimmed.is_empty() => "/".into(),
+            Self::Windows if trimmed.len() == 2 && trimmed.ends_with(':') => format!("{trimmed}\\"),
+            _ => trimmed.into(),
+        }
+    }
+
+    fn key(self, path: &str) -> Cow<'_, str> {
+        match self {
+            Self::Posix => Cow::Borrowed(path),
+            Self::Windows => Cow::Owned(path.replace('/', "\\").to_lowercase()),
+        }
+    }
+
+    /// An entry allows its exact executable or anything inside it, so an
+    /// application bundle or directory also covers its helpers. Both sides
+    /// are keys.
+    fn contains(self, entry: &str, path: &str) -> bool {
+        if entry.ends_with(self.separator()) {
+            return path.starts_with(entry);
+        }
+        path.strip_prefix(entry)
+            .is_some_and(|rest| rest.is_empty() || rest.starts_with(self.separator()))
+    }
 }
 
 #[cfg(test)]
@@ -162,6 +230,7 @@ mod tests {
         assert_eq!(mode.status().rejected_connections, 0);
     }
 
+    #[cfg(unix)]
     #[test]
     fn enabled_mode_allows_listed_executables_and_bundle_contents_only() {
         let mode = MeteredMode::default();
@@ -208,6 +277,58 @@ mod tests {
                 .is_err()
         );
         assert!(mode.status().allowed_process_paths.is_empty());
+    }
+
+    #[test]
+    fn windows_paths_match_case_insensitively_under_drive_and_share_roots() {
+        let windows = PathStyle::Windows;
+        let (allowed, keys) = windows
+            .normalize_all(vec![
+                r"C:\Program Files\Mock\".into(),
+                "c:/program files/mock".into(),
+                r"D:\".into(),
+                r"\\fileserver.example.test\tools\mock-tool.exe".into(),
+            ])
+            .unwrap();
+        assert_eq!(
+            allowed,
+            vec![
+                r"C:\Program Files\Mock",
+                r"D:\",
+                r"\\fileserver.example.test\tools\mock-tool.exe"
+            ]
+        );
+        let allows = |path: &str| {
+            let path = windows.key(path);
+            keys.iter().any(|entry| windows.contains(entry, &path))
+        };
+        assert!(allows(r"C:\PROGRAM FILES\Mock\bin\mock.exe"));
+        assert!(allows(r"C:\Program Files\Mock"));
+        assert!(allows(r"d:\games\mock.exe"));
+        assert!(allows(r"\\FileServer.example.test\tools\mock-tool.exe"));
+        assert!(!allows(r"C:\Program Files\Mock Other\mock.exe"));
+        assert!(!allows(r"E:\mock.exe"));
+        assert!(!allows(
+            r"\\fileserver.example.test\tools\mock-tool.exe.bak"
+        ));
+
+        for relative in [
+            r"mock.exe",
+            r"C:mock.exe",
+            r"\mock.exe",
+            r"\\\mock",
+            "/usr/bin/mock",
+        ] {
+            assert!(
+                windows.normalize_all(vec![relative.into()]).is_err(),
+                "{relative}"
+            );
+        }
+        assert!(
+            PathStyle::Posix
+                .normalize_all(vec![r"C:\Program Files\Mock".into()])
+                .is_err()
+        );
     }
 
     #[test]

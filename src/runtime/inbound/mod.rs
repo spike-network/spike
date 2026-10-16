@@ -784,8 +784,21 @@ mod tests {
         let general = GeneralSettings::from_profile(&profile);
         let dns = DnsResolver::new(DnsConfig::from_general(&profile, &general));
         let router = Router::from_profile(&profile, PathBuf::from("."));
+        let (application, executable, other) = if cfg!(windows) {
+            (
+                r"C:\Program Files\Mock",
+                r"C:\Program Files\Mock\mock.exe",
+                r"C:\Tools\mock-tool.exe",
+            )
+        } else {
+            (
+                "/Applications/Mock.app",
+                "/Applications/Mock.app/Contents/MacOS/Mock",
+                "/usr/bin/mock-tool",
+            )
+        };
         let mode = Arc::new(crate::runtime::metered::MeteredMode::default());
-        mode.set_allowed_process_paths(vec!["/Applications/Mock.app".into()])
+        mode.set_allowed_process_paths(vec![application.into()])
             .unwrap();
         router.attach_metered_mode(Some(Arc::clone(&mode)));
         let meta = |process_path: Option<&str>| RequestMeta {
@@ -804,14 +817,14 @@ mod tests {
 
         mode.set_enabled(true);
         assert!(router.observes_process());
-        for path in [None, Some("/usr/bin/mock-tool")] {
+        for path in [None, Some(other)] {
             let route = resolve(meta(path)).await;
             assert_eq!(
                 (route.policy.as_str(), route.rule.as_str()),
                 ("REJECT", "CELLULAR-MODE")
             );
         }
-        let allowed = resolve(meta(Some("/Applications/Mock.app/Contents/MacOS/Mock"))).await;
+        let allowed = resolve(meta(Some(executable))).await;
         assert_eq!(allowed.rule, "SKIP-PROXY");
         // Runtime-owned requests such as script HTTP clients are not gated.
         let owned = resolve_policy_meta(&general, &router, &dns, &geoip, meta(None)).await;
