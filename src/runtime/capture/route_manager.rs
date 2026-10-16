@@ -49,17 +49,27 @@ impl TunRouteManager {
         }
         #[cfg(not(any(target_os = "linux", target_os = "macos")))]
         {
-            let _ = (profile_path, state_root, profile, tun, config, gateway);
+            let _ = (
+                profile_path,
+                state_root,
+                profile,
+                tun,
+                config,
+                gateway,
+                physical_interface,
+            );
             anyhow::bail!("TUN auto-route is supported only on Linux and macOS");
         }
     }
 
     pub(crate) fn reconcile(&mut self, profile: &Profile, gateway: &GatewayPlan) -> Result<()> {
-        match self {
+        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+        let _ = (profile, gateway);
+        match *self {
             #[cfg(target_os = "linux")]
-            Self::Linux(manager) => manager.reconcile(profile, gateway),
+            Self::Linux(ref mut manager) => manager.reconcile(profile, gateway),
             #[cfg(target_os = "macos")]
-            Self::Macos(manager) => manager.reconcile(profile, gateway),
+            Self::Macos(ref mut manager) => manager.reconcile(profile, gateway),
         }
     }
 
@@ -76,11 +86,11 @@ impl TunRouteManager {
     }
 
     pub(crate) fn rollback(&mut self) -> Result<()> {
-        match self {
+        match *self {
             #[cfg(target_os = "linux")]
-            Self::Linux(manager) => manager.rollback(),
+            Self::Linux(ref mut manager) => manager.rollback(),
             #[cfg(target_os = "macos")]
-            Self::Macos(manager) => manager.rollback(),
+            Self::Macos(ref mut manager) => manager.rollback(),
         }
     }
 }

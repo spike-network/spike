@@ -268,6 +268,7 @@ impl CacheGeneration {
             );
         }
         let directory = generations.join(format!("g-{:032x}", rand::random::<u128>()));
+        #[cfg_attr(not(unix), allow(unused_mut))]
         let mut builder = fs::DirBuilder::new();
         #[cfg(unix)]
         {

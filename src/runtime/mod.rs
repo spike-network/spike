@@ -1,5 +1,9 @@
 //! Minimal data-plane: mixed inbound + rule match + basic outbounds.
 
+// Editor test sessions, Tailscale login storage and signal handling are
+// POSIX-only for now, which leaves their shared helpers unused elsewhere.
+#![cfg_attr(not(unix), allow(dead_code))]
+
 mod auth;
 mod capture;
 pub(crate) mod client_metadata;
@@ -231,7 +235,8 @@ pub use domain_set_editor::{
     read_nested_rule_resource, read_rule_resource, read_rule_resource_sources,
 };
 pub use engine::{
-    LogFormat, RunOptions, RuntimeControl, run, run_embedded, run_with_dashboard_assets,
+    LogFormat, RunOptions, RuntimeControl, TunDescriptor, run, run_embedded,
+    run_with_dashboard_assets,
 };
 pub use general::{
     ControllerAccess, GeneralSettings, LogLevel, SkipPattern, UdpPolicyNotSupportedBehaviour,

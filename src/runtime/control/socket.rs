@@ -1,6 +1,8 @@
 //! Safe lifecycle for the local control API Unix socket.
 
-use anyhow::{Context, Result, bail};
+#[cfg(unix)]
+use anyhow::Context;
+use anyhow::{Result, bail};
 use std::path::{Path, PathBuf};
 
 pub const DEFAULT_CONTROL_SOCKET_MODE: u32 = 0o600;

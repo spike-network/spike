@@ -20,6 +20,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 pub(crate) use body::{BodyDirection, BodyRewriteRules};
 pub(crate) use map_local::MapLocalRules;
+#[cfg(unix)]
 pub(crate) use map_local::read_editor_map_local_binding;
 pub(crate) use mitm::MitmRuntime;
 pub(crate) use peek::{InspectHint, PrefixedStream, http_request_url, peek_inspect_hint};

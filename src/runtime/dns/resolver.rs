@@ -1191,22 +1191,25 @@ impl DnsResolver {
         interface: &str,
     ) -> Result<DnsQueryDiagnostic> {
         let binding = crate::runtime::outbound::InterfaceBinding::new(interface, false, false)?;
+        #[cfg(not(unix))]
+        {
+            let _ = (name, qtype, binding);
+            bail!("interface-bound DNS lookup is unsupported on this platform");
+        }
         #[cfg(unix)]
         {
-            let name = std::ffi::CString::new(binding.name())?;
-            // SAFETY: `name` remains valid for the synchronous OS lookup.
-            if unsafe { libc::if_nametoindex(name.as_ptr()) } == 0 {
+            let index_name = std::ffi::CString::new(binding.name())?;
+            // SAFETY: `index_name` remains valid for the synchronous OS lookup.
+            if unsafe { libc::if_nametoindex(index_name.as_ptr()) } == 0 {
                 bail!("DNS interface `{interface}` is unavailable");
             }
+            let mut cfg = self.cfg.clone();
+            cfg.diagnostic_interface = Some(binding);
+            cfg.follow_outbound = false;
+            let isolated =
+                Self::new_inner_with_traffic(cfg, self.outbound.clone(), self.traffic.clone());
+            isolated.query_diagnostic(name, qtype, false).await
         }
-        #[cfg(not(unix))]
-        bail!("interface-bound DNS lookup is unsupported on this platform");
-        let mut cfg = self.cfg.clone();
-        cfg.diagnostic_interface = Some(binding);
-        cfg.follow_outbound = false;
-        let isolated =
-            Self::new_inner_with_traffic(cfg, self.outbound.clone(), self.traffic.clone());
-        isolated.query_diagnostic(name, qtype, false).await
     }
 
     async fn query_diagnostic_inner(

@@ -304,6 +304,7 @@ fn check_directories(
     }
 
     let mut failures = Vec::new();
+    #[cfg_attr(not(unix), allow(unused_mut))]
     let mut unsafe_modes = Vec::new();
     for (kind, path) in [
         ("cache", &directories.cache_dir),
@@ -498,9 +499,13 @@ fn profile_load_skipped(checks: &mut Vec<DoctorCheck>) {
 fn check_profile_modes(path: &Path, profile: &Profile, checks: &mut Vec<DoctorCheck>) {
     let mut paths = BTreeSet::from([path.to_path_buf()]);
     paths.extend(profile.expanded_includes.iter().cloned());
+    #[cfg_attr(not(unix), allow(unused_mut))]
     let mut unsafe_modes = Vec::new();
+    #[cfg_attr(not(unix), allow(unused_mut))]
     let mut remediation = Vec::new();
     for path in paths {
+        #[cfg(not(unix))]
+        let _ = path;
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;

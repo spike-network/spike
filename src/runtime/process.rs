@@ -17,6 +17,7 @@ use crate::runtime::router::RequestMeta;
 use futures_util::FutureExt;
 use futures_util::future::{BoxFuture, Shared};
 use std::net::{IpAddr, SocketAddr};
+#[cfg(any(target_os = "linux", target_os = "macos", test))]
 use std::path::Path;
 use std::sync::Arc;
 #[cfg(any(target_os = "linux", target_os = "macos"))]

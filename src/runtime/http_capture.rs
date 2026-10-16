@@ -643,6 +643,8 @@ impl HttpCaptureStore {
 }
 
 async fn set_private_file_permissions(path: &std::path::Path) -> Result<()> {
+    #[cfg(not(unix))]
+    let _ = path;
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt as _;

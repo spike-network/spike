@@ -12,6 +12,7 @@ mod http_client;
 mod parse;
 mod source_binding;
 mod source_editor;
+#[cfg(unix)]
 pub(crate) use source_binding::read_editor_script_binding;
 #[cfg_attr(not(feature = "scripting"), allow(dead_code))]
 mod store;

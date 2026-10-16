@@ -48,13 +48,15 @@ use reload::{invalid_reload_preview, reload_changes};
 #[cfg(test)]
 use scheduler::{GROUP_RUNTIME_PERSIST_INTERVAL, group_runtime_persist_due};
 
+pub use api::serve_control_api;
+#[cfg(unix)]
+pub use api::serve_control_api_unix;
 use api::{
     DEFAULT_CONTROL_EVENT_LIMIT, MAX_CONTROL_BODY_BYTES, MAX_CONTROL_EVENT_LIMIT,
     control_error_value, http_api_param, normalize_surge_http_api_route, parse_http_api_query,
     parse_spike_outbound_mode, reload_activation_failure, spike_outbound_mode, split_http_api_path,
     surge_unsupported_value,
 };
-pub use api::{serve_control_api, serve_control_api_unix};
 pub use dashboard::DashboardAssets;
 pub(crate) use scheduler::{
     run_group_runtime_scheduler, run_managed_profile_scheduler, run_provider_refresh_scheduler,

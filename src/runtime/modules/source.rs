@@ -134,6 +134,8 @@ impl Drop for LocalModuleSourceStage {
 }
 
 fn sync_parent(path: &Path) -> Result<()> {
+    #[cfg(not(unix))]
+    let _ = path;
     #[cfg(unix)]
     std::fs::File::open(path.parent().context("module directory is unavailable")?)?.sync_all()?;
     Ok(())

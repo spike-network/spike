@@ -64,7 +64,6 @@ impl EditorNetworkTracker {
         Ok(())
     }
 
-    #[cfg(any(target_os = "linux", target_os = "macos", test))]
     pub(crate) fn begin_change(&self) -> ChangeGuard<'_> {
         let mut state = self.state.lock().unwrap_or_else(|error| error.into_inner());
         match state.generation.checked_add(1) {
@@ -88,13 +87,11 @@ impl EditorNetworkTracker {
     }
 }
 
-#[cfg(any(target_os = "linux", target_os = "macos", test))]
 pub(crate) struct ChangeGuard<'a> {
     tracker: &'a EditorNetworkTracker,
     registered: bool,
 }
 
-#[cfg(any(target_os = "linux", target_os = "macos", test))]
 impl Drop for ChangeGuard<'_> {
     fn drop(&mut self) {
         if self.registered {

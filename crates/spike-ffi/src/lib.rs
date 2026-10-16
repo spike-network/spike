@@ -15,6 +15,7 @@ use spike_core::runtime::{
     UnsafeListenerConfiguration, run_embedded,
 };
 use std::ffi::{CStr, CString, c_char};
+#[cfg(unix)]
 use std::os::fd::BorrowedFd;
 use std::path::PathBuf;
 use std::ptr;
@@ -131,7 +132,7 @@ struct EmbeddedConfig {
     #[serde(default)]
     helper_managed_tun: bool,
     #[serde(skip)]
-    tun_descriptor: Option<std::os::fd::OwnedFd>,
+    tun_descriptor: Option<spike_core::runtime::TunDescriptor>,
     helper_tun_plan: Option<spike_core::runtime::EmbeddedTunPlan>,
     cache_dir: Option<PathBuf>,
     state_dir: Option<PathBuf>,
@@ -1404,6 +1405,7 @@ pub unsafe extern "C" fn spike_tun_prepare(config_json: *const c_char) -> *mut c
     })())
 }
 
+#[cfg(unix)]
 #[unsafe(no_mangle)]
 /// # Safety
 ///
@@ -1445,6 +1447,7 @@ pub unsafe extern "C" fn spike_runtime_create_with_tun(
     }
 }
 
+#[cfg(unix)]
 #[unsafe(no_mangle)]
 /// Attach a helper-owned TUN to an already running embedded runtime.
 /// # Safety
@@ -1459,6 +1462,7 @@ pub unsafe extern "C" fn spike_runtime_attach_helper_tun(
     unsafe { attach_managed_tun(runtime, plan_json, tun_descriptor, false) }
 }
 
+#[cfg(unix)]
 #[unsafe(no_mangle)]
 /// Attach a connected raw-IP packet socket to an embedded runtime.
 /// # Safety
@@ -1471,6 +1475,7 @@ pub unsafe extern "C" fn spike_runtime_attach_packet_tunnel(
     unsafe { attach_managed_tun(runtime, plan_json, packet_descriptor, true) }
 }
 
+#[cfg(unix)]
 unsafe fn attach_managed_tun(
     runtime: *mut SpikeRuntime,
     plan_json: *const c_char,

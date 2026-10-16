@@ -534,10 +534,16 @@ fn take_rejection_log_slot(window: &AtomicU64, second: u64) -> Option<u64> {
     }
 }
 
+#[cfg(unix)]
+const MAX_INTERFACE_NAME: usize = libc::IFNAMSIZ;
+/// `IF_MAX_STRING_SIZE + 1` from the Windows IP Helper headers.
+#[cfg(not(unix))]
+const MAX_INTERFACE_NAME: usize = 257;
+
 fn validate_interface(interface: &str) -> Result<()> {
     ensure!(!interface.is_empty(), "gateway interface name is empty");
     ensure!(
-        interface.len() < libc::IFNAMSIZ,
+        interface.len() < MAX_INTERFACE_NAME,
         "gateway interface `{interface}` is too long"
     );
     ensure!(

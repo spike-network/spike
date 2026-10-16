@@ -215,12 +215,19 @@ pub struct RuntimeControl {
     force_shutdown: CancellationToken,
 }
 
+/// An owned TUN device handle supplied by a privileged host.
+#[cfg(unix)]
+pub type TunDescriptor = std::os::fd::OwnedFd;
+/// An owned TUN device handle supplied by a privileged host.
+#[cfg(windows)]
+pub type TunDescriptor = std::os::windows::io::OwnedHandle;
+
 #[derive(Default)]
 struct RuntimeLifecycle {
     state: StdMutex<RuntimeLifecycleState>,
     changed: tokio::sync::Notify,
     // Clones share one slot; startup takes the descriptor exactly once.
-    tun_descriptor: StdMutex<Option<std::os::fd::OwnedFd>>,
+    tun_descriptor: StdMutex<Option<TunDescriptor>>,
     helper_tun_plan: StdMutex<Option<crate::runtime::EmbeddedTunPlan>>,
     #[cfg(target_os = "macos")]
     dynamic_tun: StdMutex<Option<mpsc::UnboundedSender<DynamicTunRequest>>>,
@@ -264,7 +271,7 @@ impl RuntimeControl {
 
     /// Supply an owned descriptor before starting an embedded runtime.
     /// The caller must not use the same control to start multiple runtimes.
-    pub fn with_tun_descriptor(descriptor: std::os::fd::OwnedFd) -> Self {
+    pub fn with_tun_descriptor(descriptor: TunDescriptor) -> Self {
         let control = Self::default();
         *control
             .lifecycle
@@ -275,7 +282,7 @@ impl RuntimeControl {
     }
 
     pub fn with_helper_tun(
-        descriptor: std::os::fd::OwnedFd,
+        descriptor: TunDescriptor,
         plan: crate::runtime::EmbeddedTunPlan,
     ) -> Self {
         let control = Self::with_tun_descriptor(descriptor);

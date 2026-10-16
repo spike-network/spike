@@ -5,6 +5,7 @@ use crate::TcpConnection;
 use anyhow::{Context, Result, bail};
 use futures_util::stream::{FuturesUnordered, StreamExt};
 use std::collections::{HashSet, VecDeque};
+#[cfg(unix)]
 use std::ffi::CString;
 use std::future::Future;
 use std::hash::Hash;
