@@ -675,45 +675,81 @@ fn bind_socket_interface(
 }
 
 fn interface_index(binding: InterfaceBinding) -> std::io::Result<Option<NonZeroU32>> {
-    #[cfg(unix)]
-    {
-        let name = CString::new(binding.name()).expect("validated interface name has no NUL");
-        // SAFETY: `name` is a live, NUL-terminated C string for the duration
-        // of the libc call.
-        let index = unsafe { libc::if_nametoindex(name.as_ptr()) };
-        if let Some(index) = NonZeroU32::new(index) {
-            return Ok(Some(index));
-        }
-        let error = std::io::Error::last_os_error();
-        if binding.allow_other() {
-            tracing::debug!(
-                interface = binding.name(),
-                %error,
-                "configured interface is unavailable; using the default route"
-            );
-            return Ok(None);
-        }
-        Err(std::io::Error::new(
-            std::io::ErrorKind::NotFound,
-            format!(
-                "configured interface `{}` is unavailable: {error}",
-                binding.name()
-            ),
-        ))
-    }
-    #[cfg(not(unix))]
-    {
+    let error = match interface_index_by_name(binding.name()) {
+        Ok(index) => return Ok(Some(index)),
+        Err(error) => error,
+    };
+    if error.kind() == std::io::ErrorKind::Unsupported {
         if binding.allow_other() {
             return Ok(None);
         }
-        Err(std::io::Error::new(
+        return Err(std::io::Error::new(
             std::io::ErrorKind::Unsupported,
             format!(
                 "interface binding for `{}` is unsupported on this platform",
                 binding.name()
             ),
-        ))
+        ));
     }
+    if binding.allow_other() {
+        tracing::debug!(
+            interface = binding.name(),
+            %error,
+            "configured interface is unavailable; using the default route"
+        );
+        return Ok(None);
+    }
+    Err(std::io::Error::new(
+        std::io::ErrorKind::NotFound,
+        format!(
+            "configured interface `{}` is unavailable: {error}",
+            binding.name()
+        ),
+    ))
+}
+
+/// Resolves an interface name to its OS index. Unix uses the kernel name;
+/// Windows uses the interface alias.
+#[cfg(unix)]
+pub fn interface_index_by_name(name: &str) -> std::io::Result<NonZeroU32> {
+    let name =
+        CString::new(name).map_err(|_| std::io::Error::from(std::io::ErrorKind::InvalidInput))?;
+    // SAFETY: `name` is a live, NUL-terminated C string for the duration
+    // of the libc call.
+    let index = unsafe { libc::if_nametoindex(name.as_ptr()) };
+    NonZeroU32::new(index).ok_or_else(std::io::Error::last_os_error)
+}
+
+/// Windows interfaces are named by alias, the friendly name shown in network
+/// settings (for example `Wi-Fi` or `Ethernet`).
+#[cfg(windows)]
+pub fn interface_index_by_name(name: &str) -> std::io::Result<NonZeroU32> {
+    use windows_sys::Win32::Foundation::NO_ERROR;
+    use windows_sys::Win32::NetworkManagement::IpHelper::{
+        ConvertInterfaceAliasToLuid, ConvertInterfaceLuidToIndex,
+    };
+
+    let alias = name.encode_utf16().chain(Some(0)).collect::<Vec<_>>();
+    // SAFETY: `alias` is a terminated UTF-16 string and both out-pointers are
+    // live locals for the duration of the calls.
+    unsafe {
+        let mut luid = std::mem::zeroed();
+        let status = ConvertInterfaceAliasToLuid(alias.as_ptr(), &mut luid);
+        if status != NO_ERROR {
+            return Err(std::io::Error::from_raw_os_error(status as i32));
+        }
+        let mut index = 0;
+        let status = ConvertInterfaceLuidToIndex(&luid, &mut index);
+        if status != NO_ERROR {
+            return Err(std::io::Error::from_raw_os_error(status as i32));
+        }
+        NonZeroU32::new(index).ok_or_else(|| std::io::Error::from(std::io::ErrorKind::NotFound))
+    }
+}
+
+#[cfg(not(any(unix, windows)))]
+pub fn interface_index_by_name(_name: &str) -> std::io::Result<NonZeroU32> {
+    Err(std::io::Error::from(std::io::ErrorKind::Unsupported))
 }
 
 #[cfg(any(
@@ -739,6 +775,45 @@ fn bind_socket_interface_index(
     }
 }
 
+/// `IP_UNICAST_IF` takes the IPv4 index in network byte order and the IPv6
+/// index in host byte order.
+#[cfg(windows)]
+fn bind_socket_interface_index(
+    socket: &socket2::Socket,
+    ipv6: bool,
+    index: NonZeroU32,
+) -> std::io::Result<()> {
+    use std::os::windows::io::AsRawSocket;
+    use windows_sys::Win32::Networking::WinSock::{
+        IP_UNICAST_IF, IPPROTO_IP, IPPROTO_IPV6, IPV6_UNICAST_IF, SOCKET_ERROR, WSAGetLastError,
+        setsockopt,
+    };
+
+    let (level, option, value) = if ipv6 {
+        (IPPROTO_IPV6, IPV6_UNICAST_IF, index.get())
+    } else {
+        (IPPROTO_IP, IP_UNICAST_IF, index.get().to_be())
+    };
+    // SAFETY: the socket is open for the duration of the call and the option
+    // value is a live `u32` of the length passed.
+    let status = unsafe {
+        setsockopt(
+            socket.as_raw_socket() as usize,
+            level,
+            option,
+            (&raw const value).cast(),
+            std::mem::size_of::<u32>() as i32,
+        )
+    };
+    if status == SOCKET_ERROR {
+        // SAFETY: reads the calling thread's last Winsock error.
+        return Err(std::io::Error::from_raw_os_error(unsafe {
+            WSAGetLastError()
+        }));
+    }
+    Ok(())
+}
+
 #[cfg(not(any(
     target_os = "android",
     target_os = "illumos",
@@ -748,7 +823,8 @@ fn bind_socket_interface_index(
     target_os = "solaris",
     target_os = "tvos",
     target_os = "visionos",
-    target_os = "watchos"
+    target_os = "watchos",
+    windows
 )))]
 fn bind_socket_interface_index(
     _socket: &socket2::Socket,

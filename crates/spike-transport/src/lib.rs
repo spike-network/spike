@@ -28,7 +28,8 @@ pub use route_interface::routed_interface;
 pub use socket::{
     DialOptions, EcnMode, InterfaceBinding, IpVersion, MAX_TCP_DIAL_CANDIDATES,
     PhysicalDialIdentity, bind_udp_socket, bind_udp_socket_std, connect_candidates,
-    interleave_address_families, interleave_families_limited, order_dial_candidates,
+    interface_index_by_name, interleave_address_families, interleave_families_limited,
+    order_dial_candidates,
 };
 #[cfg(unix)]
 pub use socket_interface::{SocketInterface, last_outbound_interface};

@@ -18,7 +18,7 @@ pub(crate) mod socket {
     pub use spike_transport::{DialOptions, EcnMode, InterfaceBinding, IpVersion};
     pub(crate) use spike_transport::{
         MAX_TCP_DIAL_CANDIDATES, PhysicalDialIdentity, bind_udp_socket, connect_candidates,
-        interleave_families_limited, order_dial_candidates,
+        interface_index_by_name, interleave_families_limited, order_dial_candidates,
     };
 }
 

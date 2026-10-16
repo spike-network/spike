@@ -9,8 +9,6 @@ use super::endpoint_cache::EndpointCache;
 use super::system_snapshot::{ResolverEndpoint, SystemDnsSnapshot, safe_upstream, search_names};
 use super::*;
 use crate::runtime::outbound::InterfaceBinding;
-#[cfg(unix)]
-use std::ffi::CString;
 use std::net::SocketAddrV6;
 
 #[derive(Debug, Clone)]
@@ -479,20 +477,10 @@ pub(crate) fn active_capture_dns() -> Option<Arc<CaptureDnsContext>> {
         .upgrade()
 }
 
-#[cfg(unix)]
 fn interface_index(name: &str) -> Result<u32> {
-    let name = CString::new(name).context("invalid resolver interface")?;
-    // SAFETY: the NUL-terminated name is live for the synchronous OS lookup.
-    let index = unsafe { libc::if_nametoindex(name.as_ptr()) };
-    if index == 0 {
-        bail!("resolver interface is no longer available");
-    }
-    Ok(index)
-}
-
-#[cfg(not(unix))]
-fn interface_index(_name: &str) -> Result<u32> {
-    bail!("interface-scoped resolvers are not supported on this platform")
+    crate::runtime::transport::socket::interface_index_by_name(name)
+        .map(std::num::NonZeroU32::get)
+        .map_err(|error| anyhow::anyhow!("resolver interface is no longer available: {error}"))
 }
 
 impl DnsResolver {
