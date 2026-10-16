@@ -6,7 +6,7 @@ use crate::runtime::general::HostListEntry;
 use anyhow::{Context, Result, ensure};
 use base64::Engine as _;
 use p12_keystore::{KeyStore, KeyStoreEntry, Pkcs12ImportPolicy};
-use rcgen::{CertificateParams, DistinguishedName, DnType, Issuer, KeyPair, SanType};
+use rcgen::{CertificateParams, DistinguishedName, DnType, Issuer, KeyPair};
 use rustls::ServerConfig;
 use rustls_pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
 use std::collections::HashMap;
@@ -66,7 +66,41 @@ pub(crate) struct MitmRuntime {
     auto_quic_block: bool,
     issuer: Issuer<'static, KeyPair>,
     ca_certificate: CertificateDer<'static>,
-    leaves: Mutex<HashMap<String, Arc<ServerConfig>>>,
+    leaves: Mutex<LeafCache>,
+}
+
+/// Minted leaves by host. A full cache evicts its least recently used entry,
+/// so busy hosts keep their certificates.
+#[derive(Default)]
+struct LeafCache {
+    entries: HashMap<String, (Arc<ServerConfig>, u64)>,
+    clock: u64,
+}
+
+impl LeafCache {
+    fn get(&mut self, host: &str) -> Option<Arc<ServerConfig>> {
+        self.clock += 1;
+        let clock = self.clock;
+        self.entries.get_mut(host).map(|(config, used)| {
+            *used = clock;
+            Arc::clone(config)
+        })
+    }
+
+    fn insert(&mut self, host: String, config: Arc<ServerConfig>) {
+        if !self.entries.contains_key(&host)
+            && self.entries.len() >= MAX_LEAF_CERTS
+            && let Some(oldest) = self
+                .entries
+                .iter()
+                .min_by_key(|(_, (_, used))| *used)
+                .map(|(host, _)| host.clone())
+        {
+            self.entries.remove(&oldest);
+        }
+        self.clock += 1;
+        self.entries.insert(host, (config, self.clock));
+    }
 }
 
 impl MitmHostList {
@@ -339,7 +373,7 @@ impl MitmRuntime {
             auto_quic_block: settings.auto_quic_block,
             issuer,
             ca_certificate,
-            leaves: Mutex::new(HashMap::new()),
+            leaves: Mutex::new(LeafCache::default()),
         })))
     }
 
@@ -394,38 +428,18 @@ impl MitmRuntime {
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .get(&key)
         {
-            return Ok(Arc::clone(existing));
+            return Ok(existing);
         }
         let minted = Arc::new(self.mint_server_config(&key)?);
-        let mut leaves = self
-            .leaves
+        self.leaves
             .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        if leaves.len() >= MAX_LEAF_CERTS {
-            leaves.clear();
-        }
-        leaves.insert(key, Arc::clone(&minted));
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .insert(key, Arc::clone(&minted));
         Ok(minted)
     }
 
     fn mint_server_config(&self, host: &str) -> Result<ServerConfig> {
-        let mut params = CertificateParams::new(vec![host.to_string()])?;
-        params.distinguished_name = DistinguishedName::new();
-        params.distinguished_name.push(DnType::CommonName, host);
-        if let Ok(ip) = host.parse::<IpAddr>() {
-            params.subject_alt_names.push(SanType::IpAddress(ip));
-        } else {
-            params
-                .subject_alt_names
-                .push(SanType::DnsName(host.try_into()?));
-        }
-        let key = KeyPair::generate()?;
-        let certificate = params.signed_by(&key, &self.issuer)?;
-        let chain = vec![
-            CertificateDer::from(certificate.der().to_vec()),
-            self.ca_certificate.clone(),
-        ];
-        let private_key = PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(key.serialize_der()));
+        let (chain, private_key) = self.mint_leaf(host)?;
         let mut config =
             ServerConfig::builder_with_provider(Arc::new(rustls::crypto::ring::default_provider()))
                 .with_protocol_versions(&[&rustls::version::TLS13, &rustls::version::TLS12])?
@@ -437,6 +451,24 @@ impl MitmRuntime {
             vec![b"http/1.1".to_vec()]
         };
         Ok(config)
+    }
+
+    /// `CertificateParams::new` already turns the host into one DNS or IP SAN.
+    fn mint_leaf(
+        &self,
+        host: &str,
+    ) -> Result<(Vec<CertificateDer<'static>>, PrivateKeyDer<'static>)> {
+        let mut params = CertificateParams::new(vec![host.to_string()])?;
+        params.distinguished_name = DistinguishedName::new();
+        params.distinguished_name.push(DnType::CommonName, host);
+        let key = KeyPair::generate()?;
+        let certificate = params.signed_by(&key, &self.issuer)?;
+        let chain = vec![
+            CertificateDer::from(certificate.der().to_vec()),
+            self.ca_certificate.clone(),
+        ];
+        let private_key = PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(key.serialize_der()));
+        Ok((chain, private_key))
     }
 }
 
@@ -605,6 +637,50 @@ mod tests {
         assert!(!enabled.should_block_quic(loopback, "blocked.example.test", 8443));
         let disabled = sample_runtime("blocked.example.test", false);
         assert!(!disabled.should_block_quic(loopback, "blocked.example.test", 443));
+    }
+
+    #[test]
+    fn minted_leaf_carries_exactly_one_subject_alt_name() {
+        // A SAN GeneralName is a context tag, 0x82 for DNS or 0x87 for IP,
+        // followed by its length and raw bytes; the CN uses another tag.
+        fn occurrences(der: &[u8], tag: u8, value: &[u8]) -> usize {
+            let mut needle = vec![tag, u8::try_from(value.len()).unwrap()];
+            needle.extend_from_slice(value);
+            der.windows(needle.len())
+                .filter(|window| *window == needle)
+                .count()
+        }
+        let runtime = sample_runtime("*", false);
+        let v4: IpAddr = "192.0.2.10".parse().unwrap();
+        let v6: IpAddr = "2001:db8::10".parse().unwrap();
+        let ip_bytes = |ip: IpAddr| match ip {
+            IpAddr::V4(ip) => ip.octets().to_vec(),
+            IpAddr::V6(ip) => ip.octets().to_vec(),
+        };
+        for (host, tag, value) in [
+            ("app.example.test", 0x82, b"app.example.test".to_vec()),
+            ("192.0.2.10", 0x87, ip_bytes(v4)),
+            ("2001:db8::10", 0x87, ip_bytes(v6)),
+        ] {
+            let (chain, _) = runtime.mint_leaf(host).unwrap();
+            assert_eq!(occurrences(&chain[0], tag, &value), 1, "{host}");
+        }
+    }
+
+    #[test]
+    fn full_leaf_cache_evicts_only_the_least_recently_used_host() {
+        let runtime = sample_runtime("*", false);
+        let config = runtime.server_config("seed.example.test").unwrap();
+        let mut cache = LeafCache::default();
+        for index in 0..MAX_LEAF_CERTS {
+            cache.insert(format!("host-{index}.example.test"), Arc::clone(&config));
+        }
+        assert!(cache.get("host-0.example.test").is_some());
+        cache.insert("new.example.test".into(), Arc::clone(&config));
+        assert_eq!(cache.entries.len(), MAX_LEAF_CERTS);
+        assert!(cache.get("host-0.example.test").is_some());
+        assert!(cache.get("host-1.example.test").is_none());
+        assert!(cache.get("new.example.test").is_some());
     }
 
     #[test]
