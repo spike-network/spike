@@ -1636,9 +1636,21 @@ pub unsafe extern "C" fn spike_runtime_destroy(runtime: *mut SpikeRuntime) {
     runtime.join();
 }
 
-/// Host callback that finds a client socket's owner; see
+/// One client socket for `SpikeSocketOwnerLookup`: the source address takes
+/// the first `address_length` bytes (4 or 16) of `address` in network order.
+#[repr(C)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SpikeSocketOwnerQuery {
+    pub udp: u8,
+    pub address_length: u8,
+    pub port: u16,
+    pub address: [u8; 16],
+}
+
+/// Host callback that finds the owners of a batch of client sockets; see
 /// `spike_set_socket_owner_lookup`.
-pub type SpikeSocketOwnerLookup = unsafe extern "C" fn(u8, *const u8, u32, u16) -> i32;
+pub type SpikeSocketOwnerLookup =
+    unsafe extern "C" fn(*const SpikeSocketOwnerQuery, u32, *mut i32) -> i32;
 
 #[unsafe(no_mangle)]
 /// Install or clear (`None`) the lookup macOS process matching uses for
@@ -1648,35 +1660,53 @@ pub type SpikeSocketOwnerLookup = unsafe extern "C" fn(u8, *const u8, u32, u16) 
 /// `lookup` must stay callable from any thread until it is replaced or cleared.
 pub unsafe extern "C" fn spike_set_socket_owner_lookup(lookup: Option<SpikeSocketOwnerLookup>) {
     spike_core::runtime::set_socket_owner_lookup(lookup.map(|lookup| {
-        Box::new(move |udp, source| socket_owner(lookup, udp, source))
-            as spike_core::runtime::SocketOwnerLookup
+        Box::new(move |queries: &[spike_core::runtime::SocketOwnerQuery]| {
+            socket_owners(lookup, queries)
+        }) as spike_core::runtime::SocketOwnerLookup
     }));
 }
 
-fn socket_owner(
+fn socket_owners(
     lookup: SpikeSocketOwnerLookup,
-    udp: bool,
-    source: std::net::SocketAddr,
-) -> Result<Option<u32>, ()> {
-    let address = match source.ip().to_canonical() {
-        std::net::IpAddr::V4(address) => address.octets().to_vec(),
-        std::net::IpAddr::V6(address) => address.octets().to_vec(),
-    };
-    // SAFETY: the installer guarantees `lookup` is callable; the address
-    // outlives the call.
-    let pid = unsafe {
-        lookup(
-            u8::from(udp),
-            address.as_ptr(),
-            address.len() as u32,
-            source.port(),
-        )
-    };
-    match pid {
-        ..0 => Err(()),
-        0 => Ok(None),
-        pid => Ok(Some(pid.unsigned_abs())),
+    queries: &[spike_core::runtime::SocketOwnerQuery],
+) -> spike_core::runtime::SocketOwners {
+    let count = u32::try_from(queries.len()).map_err(|_| ())?;
+    let queries: Vec<_> = queries
+        .iter()
+        .map(|query| {
+            let mut address = [0; 16];
+            let address_length = match query.source.ip().to_canonical() {
+                std::net::IpAddr::V4(ip) => {
+                    address[..4].copy_from_slice(&ip.octets());
+                    4
+                }
+                std::net::IpAddr::V6(ip) => {
+                    address = ip.octets();
+                    16
+                }
+            };
+            SpikeSocketOwnerQuery {
+                udp: u8::from(query.udp),
+                address_length,
+                port: query.source.port(),
+                address,
+            }
+        })
+        .collect();
+    let mut pids = vec![-1_i32; queries.len()];
+    // SAFETY: the installer guarantees `lookup` is callable; both arrays hold
+    // `count` entries and outlive the call.
+    let status = unsafe { lookup(queries.as_ptr(), count, pids.as_mut_ptr()) };
+    if status < 0 {
+        return Err(());
     }
+    pids.into_iter()
+        .map(|pid| match pid {
+            ..0 => Err(()),
+            0 => Ok(None),
+            pid => Ok(Some(pid.unsigned_abs())),
+        })
+        .collect()
 }
 
 #[unsafe(no_mangle)]
@@ -1702,29 +1732,59 @@ mod tests {
     use std::io::{Read, Write};
     use std::path::Path;
 
-    unsafe extern "C" fn scripted_socket_owner(
-        udp: u8,
-        address: *const u8,
-        length: u32,
-        port: u16,
+    unsafe extern "C" fn scripted_socket_owners(
+        queries: *const SpikeSocketOwnerQuery,
+        count: u32,
+        pids: *mut i32,
     ) -> i32 {
-        let address = unsafe { std::slice::from_raw_parts(address, length as usize) };
-        match (udp, address, port) {
-            (0, [198, 18, 0, 1], 63099) => 581,
-            (1, [198, 18, 0, 1], 63099) => 0,
-            _ => -1,
+        let queries = unsafe { std::slice::from_raw_parts(queries, count as usize) };
+        let pids = unsafe { std::slice::from_raw_parts_mut(pids, count as usize) };
+        for (query, pid) in queries.iter().zip(pids) {
+            let address = &query.address[..usize::from(query.address_length)];
+            *pid = match (query.udp, address, query.port) {
+                (0, [198, 18, 0, 1], 63099) => 581,
+                (1, [198, 18, 0, 1], 63099) => 0,
+                (_, [0xfd, 0, .., 2], 63099) => 582,
+                (_, _, 1) => return -1,
+                _ => -1,
+            };
         }
+        0
     }
 
     #[test]
-    fn socket_owner_lookup_passes_canonical_source_addresses() {
-        let lookup = scripted_socket_owner;
-        let mapped = "[::ffff:198.18.0.1]:63099".parse().unwrap();
-        assert_eq!(socket_owner(lookup, false, mapped), Ok(Some(581)));
-        let source = "198.18.0.1:63099".parse().unwrap();
-        assert_eq!(socket_owner(lookup, true, source), Ok(None));
-        let other = "198.18.0.1:63100".parse().unwrap();
-        assert_eq!(socket_owner(lookup, false, other), Err(()));
+    fn socket_owner_lookup_passes_canonical_source_addresses_in_one_batch() {
+        let query = |udp, source: &str| spike_core::runtime::SocketOwnerQuery {
+            udp,
+            source: source.parse().unwrap(),
+        };
+        let lookup = scripted_socket_owners;
+        assert_eq!(
+            socket_owners(
+                lookup,
+                &[
+                    query(false, "[::ffff:198.18.0.1]:63099"),
+                    query(true, "198.18.0.1:63099"),
+                    query(false, "[fd00::2]:63099"),
+                ]
+            ),
+            Ok(vec![Some(581), None, Some(582)])
+        );
+        // An entry the host could not answer fails the batch.
+        assert_eq!(
+            socket_owners(
+                lookup,
+                &[
+                    query(false, "198.18.0.1:63099"),
+                    query(false, "198.18.0.1:63100")
+                ]
+            ),
+            Err(())
+        );
+        assert_eq!(
+            socket_owners(lookup, &[query(false, "198.18.0.1:1")]),
+            Err(())
+        );
     }
     use std::net::{Ipv4Addr, TcpListener, TcpStream};
     use std::sync::atomic::{AtomicU64, Ordering};

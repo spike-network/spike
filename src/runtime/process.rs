@@ -81,10 +81,21 @@ impl FlowPorts {
     }
 }
 
-/// Finds the process owning a client socket through a host helper that sees
-/// every process: the flow is UDP when the flag is set, and the address is its
-/// source. `Ok(None)` when no socket matches, `Err(())` when it cannot answer.
-pub type SocketOwnerLookup = Box<dyn Fn(bool, SocketAddr) -> Result<Option<u32>, ()> + Send + Sync>;
+/// A client socket for [`SocketOwnerLookup`], identified by its transport and
+/// source address.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SocketOwnerQuery {
+    pub udp: bool,
+    pub source: SocketAddr,
+}
+
+/// Finds the processes owning client sockets through a host helper that sees
+/// every process, answering a whole lookup batch at once: one entry per query,
+/// `None` when no socket matches, or `Err(())` when it cannot answer.
+pub type SocketOwnerLookup = Box<dyn Fn(&[SocketOwnerQuery]) -> SocketOwners + Send + Sync>;
+
+/// One owning pid per [`SocketOwnerQuery`], or `Err(())` without an answer.
+pub type SocketOwners = Result<Vec<Option<u32>>, ()>;
 
 static SOCKET_OWNER_LOOKUP: std::sync::RwLock<Option<SocketOwnerLookup>> =
     std::sync::RwLock::new(None);
@@ -1064,16 +1075,31 @@ fn prioritize_pid(pids: &mut Vec<i32>, preferred: i32) {
 fn add_socket_owners(
     flows: &[LookupFlow],
     matches: &mut [Vec<(u32, u8)>],
-    lookup: &dyn Fn(bool, SocketAddr) -> Result<Option<u32>, ()>,
+    lookup: &dyn Fn(&[SocketOwnerQuery]) -> SocketOwners,
 ) -> bool {
-    for (flow, found) in flows.iter().zip(matches.iter_mut()) {
-        if !found.is_empty() {
-            continue;
-        }
-        match lookup(flow.protocol == TransportProtocol::Udp, flow.source) {
-            Ok(Some(pid)) => found.push((pid, 4)),
-            Ok(None) => {}
-            Err(()) => return false,
+    let (unmatched, queries): (Vec<_>, Vec<_>) = flows
+        .iter()
+        .zip(matches.iter())
+        .enumerate()
+        .filter(|(_, (_, found))| found.is_empty())
+        .map(|(index, (flow, _))| {
+            let query = SocketOwnerQuery {
+                udp: flow.protocol == TransportProtocol::Udp,
+                source: flow.source,
+            };
+            (index, query)
+        })
+        .unzip();
+    if queries.is_empty() {
+        return true;
+    }
+    let owners = match lookup(&queries) {
+        Ok(owners) if owners.len() == queries.len() => owners,
+        _ => return false,
+    };
+    for (index, owner) in unmatched.into_iter().zip(owners) {
+        if let Some(pid) = owner {
+            matches[index].push((pid, 4));
         }
     }
     true
@@ -1629,17 +1655,37 @@ mod tests {
         ];
         let mut matches = vec![Vec::new(), vec![(7, 4)], Vec::new()];
         let asked = std::sync::Mutex::new(Vec::new());
-        let lookup = |udp: bool, source: SocketAddr| {
-            asked.lock().unwrap().push((udp, source.port()));
-            Ok((!udp).then_some(581))
+        let lookup = |queries: &[SocketOwnerQuery]| {
+            asked.lock().unwrap().push(
+                queries
+                    .iter()
+                    .map(|query| (query.udp, query.source.port()))
+                    .collect::<Vec<_>>(),
+            );
+            Ok(queries
+                .iter()
+                .map(|query| (!query.udp).then_some(581))
+                .collect())
         };
         assert!(add_socket_owners(&flows, &mut matches, &lookup));
         assert_eq!(matches, vec![vec![(581, 4)], vec![(7, 4)], Vec::new()]);
-        assert_eq!(*asked.lock().unwrap(), vec![(false, 63099), (true, 63101)]);
+        // Every unmatched flow goes to the helper in one call.
+        assert_eq!(
+            *asked.lock().unwrap(),
+            vec![vec![(false, 63099), (true, 63101)]]
+        );
 
         let mut matches = vec![Vec::new(); 3];
-        assert!(!add_socket_owners(&flows, &mut matches, &|_, _| Err(())));
+        assert!(!add_socket_owners(&flows, &mut matches, &|_| Err(())));
         assert!(matches.iter().all(Vec::is_empty));
+        // A short answer cannot be matched to its queries.
+        assert!(!add_socket_owners(&flows, &mut matches, &|_| Ok(vec![
+            Some(581)
+        ])));
+        assert!(matches.iter().all(Vec::is_empty));
+
+        let mut matches = vec![vec![(7, 4)]; 3];
+        assert!(add_socket_owners(&flows, &mut matches, &|_| unreachable!()));
     }
 
     #[cfg(target_os = "macos")]
