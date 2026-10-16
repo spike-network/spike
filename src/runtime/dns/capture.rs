@@ -87,7 +87,8 @@ impl CaptureDnsContext {
             .scoped_resolver(".", path.physical.name())
             .is_ok_and(|resolver| !resolver.multicast && !resolver.endpoints.is_empty())
         {
-            warn!(
+            // Expected after every activation: the helper's stub now hides the upstream.
+            debug!(
                 interface = %path.physical.name(),
                 "macOS TUN DNS snapshot has no usable physical upstream; retaining previous snapshot"
             );
