@@ -3379,7 +3379,7 @@ where
         .mitm
         .as_ref()
         .context("MITM session started without a CA")?;
-    let acceptor = tokio_rustls::TlsAcceptor::from(mitm.server_config(host)?);
+    let acceptor = tokio_rustls::TlsAcceptor::from(mitm.server_config(host).await?);
     let tls = acceptor
         .accept(BufferedStream::new(client, prefix))
         .await

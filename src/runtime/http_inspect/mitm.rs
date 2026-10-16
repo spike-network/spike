@@ -12,6 +12,7 @@ use rustls_pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
 use std::collections::HashMap;
 use std::net::IpAddr;
 use std::sync::{Arc, Mutex};
+use tokio::sync::OnceCell;
 
 const MAX_LEAF_CERTS: usize = 256;
 
@@ -69,25 +70,31 @@ pub(crate) struct MitmRuntime {
     leaves: Mutex<LeafCache>,
 }
 
+/// One host's leaf. Connections that race to a new host share the mint.
+type LeafSlot = Arc<OnceCell<Arc<ServerConfig>>>;
+
 /// Minted leaves by host. A full cache evicts its least recently used entry,
 /// so busy hosts keep their certificates.
 #[derive(Default)]
 struct LeafCache {
-    entries: HashMap<String, (Arc<ServerConfig>, u64)>,
+    entries: HashMap<String, (LeafSlot, u64)>,
     clock: u64,
 }
 
 impl LeafCache {
-    fn get(&mut self, host: &str) -> Option<Arc<ServerConfig>> {
+    fn slot(&mut self, host: &str) -> LeafSlot {
         self.clock += 1;
         let clock = self.clock;
-        self.entries.get_mut(host).map(|(config, used)| {
+        if let Some((slot, used)) = self.entries.get_mut(host) {
             *used = clock;
-            Arc::clone(config)
-        })
+            return Arc::clone(slot);
+        }
+        let slot = LeafSlot::default();
+        self.insert(host.to_string(), Arc::clone(&slot));
+        slot
     }
 
-    fn insert(&mut self, host: String, config: Arc<ServerConfig>) {
+    fn insert(&mut self, host: String, slot: LeafSlot) {
         if !self.entries.contains_key(&host)
             && self.entries.len() >= MAX_LEAF_CERTS
             && let Some(oldest) = self
@@ -99,7 +106,7 @@ impl LeafCache {
             self.entries.remove(&oldest);
         }
         self.clock += 1;
-        self.entries.insert(host, (config, self.clock));
+        self.entries.insert(host, (slot, self.clock));
     }
 }
 
@@ -420,22 +427,28 @@ impl MitmRuntime {
         self.auto_quic_block && self.should_intercept_sni(client, host, dest_port)
     }
 
-    pub(crate) fn server_config(&self, host: &str) -> Result<Arc<ServerConfig>> {
+    /// Key generation and signing run on the blocking pool. A failed mint
+    /// leaves the slot empty, so the next connection tries again.
+    pub(crate) async fn server_config(self: &Arc<Self>, host: &str) -> Result<Arc<ServerConfig>> {
         let key = host.trim().trim_end_matches('.').to_ascii_lowercase();
-        if let Some(existing) = self
+        let slot = self
             .leaves
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .get(&key)
-        {
-            return Ok(existing);
-        }
-        let minted = Arc::new(self.mint_server_config(&key)?);
-        self.leaves
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .insert(key, Arc::clone(&minted));
-        Ok(minted)
+            .slot(&key);
+        let config = slot
+            .get_or_try_init(|| {
+                let runtime = Arc::clone(self);
+                async move {
+                    tokio::task::spawn_blocking(move || {
+                        runtime.mint_server_config(&key).map(Arc::new)
+                    })
+                    .await
+                    .context("MITM leaf certificate task")?
+                }
+            })
+            .await?;
+        Ok(Arc::clone(config))
     }
 
     fn mint_server_config(&self, host: &str) -> Result<ServerConfig> {
@@ -669,18 +682,34 @@ mod tests {
 
     #[test]
     fn full_leaf_cache_evicts_only_the_least_recently_used_host() {
-        let runtime = sample_runtime("*", false);
-        let config = runtime.server_config("seed.example.test").unwrap();
         let mut cache = LeafCache::default();
-        for index in 0..MAX_LEAF_CERTS {
-            cache.insert(format!("host-{index}.example.test"), Arc::clone(&config));
-        }
-        assert!(cache.get("host-0.example.test").is_some());
-        cache.insert("new.example.test".into(), Arc::clone(&config));
+        let slots: Vec<_> = (0..MAX_LEAF_CERTS)
+            .map(|index| cache.slot(&format!("host-{index}.example.test")))
+            .collect();
+        assert!(Arc::ptr_eq(&cache.slot("host-0.example.test"), &slots[0]));
+        cache.slot("new.example.test");
         assert_eq!(cache.entries.len(), MAX_LEAF_CERTS);
-        assert!(cache.get("host-0.example.test").is_some());
-        assert!(cache.get("host-1.example.test").is_none());
-        assert!(cache.get("new.example.test").is_some());
+        assert!(cache.entries.contains_key("host-0.example.test"));
+        assert!(!cache.entries.contains_key("host-1.example.test"));
+        assert!(cache.entries.contains_key("new.example.test"));
+    }
+
+    #[tokio::test]
+    async fn concurrent_connections_to_a_new_host_share_one_leaf() {
+        let runtime = sample_runtime("*", false);
+        let configs = futures_util::future::try_join_all(
+            ["App.example.test", "app.example.test.", "app.example.test"]
+                .map(|host| runtime.server_config(host)),
+        )
+        .await
+        .unwrap();
+        assert!(
+            configs
+                .iter()
+                .all(|config| Arc::ptr_eq(config, &configs[0]))
+        );
+        let other = runtime.server_config("other.example.test").await.unwrap();
+        assert!(!Arc::ptr_eq(&other, &configs[0]));
     }
 
     #[test]
