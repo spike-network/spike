@@ -55,6 +55,16 @@ impl RuntimeDirectories {
                     "Editor runtime directories must be private and owned by the current user"
                 );
             }
+            #[cfg(windows)]
+            {
+                use crate::runtime::editor_storage::windows::{is_private, open_directory};
+                let directory =
+                    open_directory(path).context("Editor runtime directory is unavailable")?;
+                anyhow::ensure!(
+                    is_private(&directory).unwrap_or(false),
+                    "Editor runtime directories must be private and owned by the current user"
+                );
+            }
             for other in active.iter().chain(isolated[..index].iter()) {
                 anyhow::ensure!(
                     !path.starts_with(other) && !other.starts_with(path),
