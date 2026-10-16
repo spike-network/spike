@@ -399,3 +399,31 @@ fn fake_ip_successful_reuse_renews_the_lease_before_returning_an_answer() {
         );
     }
 }
+
+#[test]
+fn mixed_case_names_share_one_persisted_lease() {
+    let now = Instant::now();
+    let family = FakeIpFamily::Ipv4;
+    let mut pool = FakeIpPool::with_limits(4, Duration::from_secs(60));
+    let Some(FakeIpAllocation::New(address)) = pool.alloc_at("Mixed.Example.TEST", family, now)
+    else {
+        panic!("expected a new fake address");
+    };
+    assert!(pool.contains_name("mixed.example.test", family));
+    assert_eq!(
+        pool.alloc_at("mixed.example.test", family, now),
+        Some(FakeIpAllocation::Existing(address))
+    );
+    let leases = pool.persisted_snapshot(now, 100, false);
+    assert_eq!(leases.len(), 1);
+    assert_eq!(leases[0].name, "mixed.example.test");
+
+    let mut restored = FakeIpPool::with_limits(4, Duration::from_secs(60));
+    let mut lease = leases[0].clone();
+    lease.name = "MIXED.example.test".into();
+    restored.restore(vec![lease], now, 100);
+    assert_eq!(
+        restored.alloc_at("mixed.example.test", family, now),
+        Some(FakeIpAllocation::Existing(address))
+    );
+}

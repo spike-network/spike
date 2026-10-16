@@ -219,7 +219,8 @@ impl FakeIpPool {
     }
 
     pub(super) fn contains_name(&self, name: &str, family: FakeIpFamily) -> bool {
-        self.by_name.contains_key(&(name.to_string(), family))
+        self.by_name
+            .contains_key(&(name.to_ascii_lowercase(), family))
     }
 
     pub(super) fn retire_all(&mut self, now: Instant) -> usize {
@@ -244,7 +245,10 @@ impl FakeIpPool {
         family: FakeIpFamily,
         now: Instant,
     ) -> Option<FakeIpAllocation> {
-        let key = (name.to_string(), family);
+        // Every map shares one lowercase key, so leases persist whatever case
+        // a caller passes.
+        let name = name.to_ascii_lowercase();
+        let key = (name.clone(), family);
         if let Some(ip) = self.by_name.get(&key).copied() {
             if self.expires.get(&key).is_some_and(|expires| *expires > now) {
                 self.expires.insert(key, now + self.lease);
@@ -289,7 +293,7 @@ impl FakeIpPool {
             if self.by_ip.contains_key(&addr) || self.retired.contains_key(&addr) {
                 continue;
             }
-            self.by_ip.insert(addr, name.to_string());
+            self.by_ip.insert(addr, name);
             self.by_name.insert(key.clone(), addr);
             self.expires.insert(key.clone(), now + self.lease);
             return Some(FakeIpAllocation::New(addr));
@@ -303,7 +307,8 @@ impl FakeIpPool {
         now: Instant,
         now_unix: u64,
     ) {
-        for lease in leases.into_iter().take(self.capacity) {
+        for mut lease in leases.into_iter().take(self.capacity) {
+            lease.name.make_ascii_lowercase();
             if lease.expires_at_unix <= now_unix
                 || (!lease.retired && lease.name.is_empty())
                 || lease.name.chars().any(char::is_control)
@@ -355,12 +360,13 @@ impl FakeIpPool {
         now: Instant,
         now_unix: u64,
     ) -> Option<PersistedFakeIpLease> {
+        let name = name.to_ascii_lowercase();
         let remaining = self
             .expires
-            .get(&(name.to_ascii_lowercase(), family))?
+            .get(&(name.clone(), family))?
             .checked_duration_since(now)?;
         Some(PersistedFakeIpLease {
-            name: name.to_string(),
+            name,
             address,
             expires_at_unix: persisted_expiration(now_unix, remaining),
             retired: false,
