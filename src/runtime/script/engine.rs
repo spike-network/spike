@@ -1514,7 +1514,8 @@ const MAX_UNGZIP: usize = 16 * 1024 * 1024;
 fn ungzip_bytes(data: &[u8]) -> Option<Vec<u8>> {
     use flate2::read::GzDecoder;
     use std::io::Read;
-    let mut decoder = GzDecoder::new(data);
+    // Stop one byte past the limit, so a small bomb cannot inflate unbounded.
+    let mut decoder = GzDecoder::new(data).take(MAX_UNGZIP as u64 + 1);
     let mut decoded = Vec::new();
     decoder.read_to_end(&mut decoded).ok()?;
     if decoded.len() > MAX_UNGZIP {
@@ -2949,5 +2950,21 @@ mod permit_tests {
         })
         .await
         .unwrap();
+    }
+
+    #[test]
+    fn ungzip_stops_at_the_size_limit() {
+        use flate2::{Compression, write::GzEncoder};
+        use std::io::Write;
+        let gzip = |len: usize| {
+            let mut encoder = GzEncoder::new(Vec::new(), Compression::best());
+            encoder.write_all(&vec![0_u8; len]).unwrap();
+            encoder.finish().unwrap()
+        };
+        assert_eq!(
+            ungzip_bytes(&gzip(MAX_UNGZIP)).map(|v| v.len()),
+            Some(MAX_UNGZIP)
+        );
+        assert!(ungzip_bytes(&gzip(MAX_UNGZIP * 4)).is_none());
     }
 }
