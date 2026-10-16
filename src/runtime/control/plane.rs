@@ -10,6 +10,13 @@ enum SnapshotActivationReason {
     Network,
 }
 
+/// A resource downloaded outside the reload lock, waiting to be staged into
+/// the next cache generation. `text` is absent when there is nothing to stage.
+struct FetchedProvider {
+    provider: ExternalProvider,
+    text: Option<String>,
+}
+
 /// Outcome of a background refresh of the resources that were due.
 pub(super) struct DueProviderRefresh {
     /// Present when at least one resource was refreshed and activated.
@@ -2660,15 +2667,14 @@ impl ControlPlane {
         );
     }
 
-    pub(super) async fn prefetch_external_provider(
-        &self,
-        provider: &ExternalProvider,
-        cache_generation: &Arc<crate::runtime::provider::cache_generation::CacheGeneration>,
-    ) -> Result<()> {
+    /// Download one resource without holding the reload lock or a cache
+    /// generation. Databases are replaced in place; other remote resources are
+    /// returned so the caller can stage them into the next generation.
+    async fn fetch_external_provider(&self, provider: &ExternalProvider) -> Result<Option<String>> {
         if let Some(database) = provider.geodata_database() {
             if provider.source_kind != "remote" {
                 super::super::geoip::GeoDb::open(Path::new(&provider.source))?;
-                return Ok(());
+                return Ok(None);
             }
             let snap = self.current();
             let policy = crate::runtime::provider::remote_cache::RemoteFetchPolicy::active(
@@ -2676,17 +2682,18 @@ impl ControlPlane {
                 Arc::clone(&snap.engine),
                 Arc::clone(&snap.geoip),
             );
-            return super::super::geoip::update_database(
+            super::super::geoip::update_database(
                 database,
                 &provider.source,
                 &self.directories.cache_dir,
                 &policy,
             )
-            .await;
+            .await?;
+            return Ok(None);
         }
         if provider.source_kind != "remote" {
             // Local files are re-read during the subsequent reload.
-            return Ok(());
+            return Ok(None);
         }
         let snap = self.current();
         let base_dir = self
@@ -2700,16 +2707,12 @@ impl ControlPlane {
             Arc::clone(&snap.geoip),
         );
         fetch_policy.pinned_cache = true;
-        let cache_root = cache_generation.directory();
         let interval = Duration::from_secs(provider.update_interval_seconds.max(1));
-        let (cache_dir, namespace, resource_kind) = match provider.type_name.as_str() {
-            "policy-group" => (cache_root.join("policy-path"), "", "policy-path"),
-            "include" => (cache_root.to_path_buf(), "include", "include"),
-            "script" => (cache_root.to_path_buf(), "scripts", "script"),
-            _ => (cache_root.to_path_buf(), "ruleset", "ruleset"),
-        };
+        let (cache_dir, namespace, resource_kind) =
+            Self::provider_cache_location(provider, &self.directories.cache_dir);
         let opts = crate::runtime::provider::remote_cache::RemoteCacheOptions {
-            cache_dir: cache_dir.clone(),
+            // Nothing is written here; the path only keys concurrent fetches.
+            cache_dir,
             force_refresh: true,
             cache_only: false,
             allow_stale_on_error: false,
@@ -2743,47 +2746,67 @@ impl ControlPlane {
                 crate::runtime::provider::remote_cache::display_remote_resource(&provider.source)
             );
         }
-        crate::runtime::provider::remote_cache::write_staged_cache_entry(
-            cache_generation,
-            &cache_dir,
-            namespace,
-            &provider.source,
-            text.as_bytes(),
-        )
-        .await?;
+        Ok(Some(text))
+    }
+
+    fn provider_cache_location(
+        provider: &ExternalProvider,
+        cache_root: &Path,
+    ) -> (PathBuf, &'static str, &'static str) {
+        match provider.type_name.as_str() {
+            "policy-group" => (cache_root.join("policy-path"), "", "policy-path"),
+            "include" => (cache_root.to_path_buf(), "include", "include"),
+            "script" => (cache_root.to_path_buf(), "scripts", "script"),
+            _ => (cache_root.to_path_buf(), "ruleset", "ruleset"),
+        }
+    }
+
+    async fn stage_fetched_providers(
+        fetched: &[FetchedProvider],
+        cache_generation: &Arc<crate::runtime::provider::cache_generation::CacheGeneration>,
+    ) -> Result<()> {
+        for fetched in fetched {
+            let Some(text) = fetched.text.as_deref() else {
+                continue;
+            };
+            let (cache_dir, namespace, _) =
+                Self::provider_cache_location(&fetched.provider, cache_generation.directory());
+            crate::runtime::provider::remote_cache::write_staged_cache_entry(
+                cache_generation,
+                &cache_dir,
+                namespace,
+                &fetched.provider.source,
+                text.as_bytes(),
+            )
+            .await?;
+        }
         Ok(())
     }
 
-    async fn stage_external_providers(
+    async fn fetch_external_providers(
         &self,
         providers: &[ExternalProvider],
-        cache_generation: &Arc<crate::runtime::provider::cache_generation::CacheGeneration>,
         progress: Option<&crate::runtime::provider::refresh::ProviderRefreshProgress>,
-    ) -> (Vec<ExternalProvider>, Vec<(String, String)>) {
+    ) -> (Vec<FetchedProvider>, Vec<(String, String)>) {
         let outcomes = stream::iter(providers.iter().cloned())
-            .map(|provider| {
-                let cache_generation = Arc::clone(cache_generation);
-                async move {
-                    let result = self
-                        .prefetch_external_provider(&provider, &cache_generation)
-                        .await;
-                    if let Some(progress) = progress {
-                        progress(crate::runtime::ControlProviderRefreshItem {
-                            provider_id: provider.id.clone(),
-                            status: if result.is_ok() {
-                                crate::runtime::ControlProviderRefreshItemStatus::Succeeded
-                            } else {
-                                crate::runtime::ControlProviderRefreshItemStatus::Failed
-                            },
-                            error: result.as_ref().err().map(|error| {
-                                crate::runtime::provider::refresh::bounded_provider_refresh_item_error(
-                                    format!("{error:#}"),
-                                )
-                            }),
-                        });
-                    }
-                    (provider, result)
+            .map(|provider| async move {
+                let result = self.fetch_external_provider(&provider).await;
+                if let Some(progress) = progress {
+                    progress(crate::runtime::ControlProviderRefreshItem {
+                        provider_id: provider.id.clone(),
+                        status: if result.is_ok() {
+                            crate::runtime::ControlProviderRefreshItemStatus::Succeeded
+                        } else {
+                            crate::runtime::ControlProviderRefreshItemStatus::Failed
+                        },
+                        error: result.as_ref().err().map(|error| {
+                            crate::runtime::provider::refresh::bounded_provider_refresh_item_error(
+                                format!("{error:#}"),
+                            )
+                        }),
+                    });
                 }
+                (provider, result)
             })
             .buffer_unordered(PROVIDER_REFRESH_CONCURRENCY)
             .collect::<Vec<_>>()
@@ -2793,7 +2816,7 @@ impl ControlPlane {
         let mut failures = Vec::new();
         for (provider, result) in outcomes {
             match result {
-                Ok(()) => succeeded.push(provider),
+                Ok(text) => succeeded.push(FetchedProvider { provider, text }),
                 Err(error) => failures.push((provider.id, format!("{error:#}"))),
             }
         }
@@ -2808,10 +2831,7 @@ impl ControlPlane {
         providers: &[ExternalProvider],
         progress: Option<&crate::runtime::provider::refresh::ProviderRefreshProgress>,
     ) -> Result<crate::runtime::ControlReload> {
-        let _reload_guard = self.reload_lock.lock().await;
-        let refresh = self
-            .refresh_external_resources_locked(providers, progress)
-            .await?;
+        let refresh = self.refresh_external_resources(providers, progress).await?;
         if !refresh.failures.is_empty() {
             anyhow::bail!(
                 "failed to refresh {} external resource(s): {}",
@@ -2828,7 +2848,6 @@ impl ControlPlane {
     /// its interval, activate whatever succeeded, and report the rest so the
     /// scheduler can retry them without re-fetching fresh resources.
     pub(super) async fn refresh_due_providers(&self) -> Result<DueProviderRefresh> {
-        let _reload_guard = self.reload_lock.lock().await;
         let snap = self.current();
         let inventory = self.external_provider_inventory(&snap);
         let mut providers = crate::runtime::provider::refresh::due_external_providers(
@@ -2853,8 +2872,7 @@ impl ControlPlane {
                 failures: Vec::new(),
             });
         }
-        self.refresh_external_resources_locked(&providers, None)
-            .await
+        self.refresh_external_resources(&providers, None).await
     }
 
     fn geodata_sources<'a>(
@@ -2878,7 +2896,11 @@ impl ControlPlane {
     /// Download the given resources independently and rebuild once from
     /// caches. Fails only when nothing succeeded; otherwise returns the reload
     /// together with the resources that kept their previous contents.
-    async fn refresh_external_resources_locked(
+    ///
+    /// Callers hold `provider_refresh_lock`. Downloads run before the reload
+    /// lock is taken so profile reloads and capture changes never wait on the
+    /// network.
+    async fn refresh_external_resources(
         &self,
         providers: &[ExternalProvider],
         progress: Option<&crate::runtime::provider::refresh::ProviderRefreshProgress>,
@@ -2891,15 +2913,8 @@ impl ControlPlane {
                 .collect(),
         );
         let mut failures = Vec::new();
-        let cache_generation = Arc::new(
-            crate::runtime::provider::cache_generation::CacheGeneration::begin(
-                &self.directories.cache_dir,
-            )
-            .await?,
-        );
-        let (succeeded, provider_failures) = self
-            .stage_external_providers(providers, &cache_generation, progress)
-            .await;
+        let (succeeded, provider_failures) =
+            self.fetch_external_providers(providers, progress).await;
         for (id, error) in provider_failures {
             self.provider_items.finish(&id, Some(error.clone()));
             failures.push(format!("{id}: {error}"));
@@ -2914,8 +2929,16 @@ impl ControlPlane {
 
         // Rebuild from caches only: resources that failed keep their previous
         // entry and are not fetched a second time during the rebuild.
-        let reload = match self
-            .reload_snapshot_with_cache_generation_locked(
+        let activation = async {
+            let _reload_guard = self.reload_lock.lock().await;
+            let cache_generation = Arc::new(
+                crate::runtime::provider::cache_generation::CacheGeneration::begin(
+                    &self.directories.cache_dir,
+                )
+                .await?,
+            );
+            Self::stage_fetched_providers(&succeeded, &cache_generation).await?;
+            self.reload_snapshot_with_cache_generation_locked(
                 true,
                 false,
                 true,
@@ -2927,20 +2950,24 @@ impl ControlPlane {
                 cache_generation,
             )
             .await
-        {
+        };
+        let reload = match activation.await {
             Ok(reload) => reload,
             Err(error) => {
                 let detail = crate::runtime::provider::refresh::bounded_provider_refresh_item_error(
                     format!("activation failed: {error:#}"),
                 );
-                for provider in succeeded.iter().filter(|p| p.source_kind == "remote") {
+                for fetched in succeeded
+                    .iter()
+                    .filter(|fetched| fetched.provider.source_kind == "remote")
+                {
                     self.provider_items
-                        .finish(&provider.id, Some(detail.clone()));
+                        .finish(&fetched.provider.id, Some(detail.clone()));
                 }
                 if let Some(progress) = progress {
-                    for provider in &succeeded {
+                    for fetched in &succeeded {
                         progress(crate::runtime::ControlProviderRefreshItem {
-                            provider_id: provider.id.clone(),
+                            provider_id: fetched.provider.id.clone(),
                             status: crate::runtime::ControlProviderRefreshItemStatus::Failed,
                             error: Some(detail.clone()),
                         });
@@ -2949,8 +2976,11 @@ impl ControlPlane {
                 return Err(error);
             }
         };
-        for provider in succeeded.iter().filter(|p| p.source_kind == "remote") {
-            self.provider_items.finish(&provider.id, None);
+        for fetched in succeeded
+            .iter()
+            .filter(|fetched| fetched.provider.source_kind == "remote")
+        {
+            self.provider_items.finish(&fetched.provider.id, None);
         }
         Ok(DueProviderRefresh {
             reload: Some(reload),
@@ -2975,7 +3005,6 @@ impl ControlPlane {
             .provider_refresh_lock
             .try_lock()
             .context("resource refresh is already running")?;
-        let _reload_guard = self.reload_lock.lock().await;
         ensure!(
             expected.is_none_or(|path| self.active_profile_path() == path),
             "Active configuration changed; retry the operation"
@@ -3008,7 +3037,10 @@ impl ControlPlane {
                 &policy,
             )
             .await?;
-            // Rebuild from caches: do not force-fetch subscriptions or invoke background GeoIP retries.
+            // The download above replaces the file atomically without the
+            // reload lock. Rebuild from caches: do not force-fetch
+            // subscriptions or invoke background GeoIP retries.
+            let _reload_guard = self.reload_lock.lock().await;
             self.reload_snapshot_locked(false, false, true).await
         }
         .await;
@@ -3039,10 +3071,14 @@ impl ControlPlane {
         &self,
         provider: &ExternalProvider,
     ) -> Result<crate::runtime::ControlReload> {
-        let _reload_guard = self.reload_lock.lock().await;
         if provider.source_kind != "remote" && provider.geodata_database().is_none() {
+            let _reload_guard = self.reload_lock.lock().await;
+            let fetched = FetchedProvider {
+                provider: provider.clone(),
+                text: None,
+            };
             return self
-                .reload_snapshot_with_provider_locked(true, false, true, Some(provider))
+                .reload_snapshot_with_provider_locked(true, false, true, Some(&fetched))
                 .await;
         }
         let _refreshing = self.provider_items.begin(
@@ -3051,9 +3087,17 @@ impl ControlPlane {
                 .into_iter()
                 .collect(),
         );
-        let result = self
-            .reload_snapshot_with_provider_locked(true, false, true, Some(provider))
-            .await;
+        let result = async {
+            // Download before taking the reload lock, as the full refresh does.
+            let fetched = FetchedProvider {
+                provider: provider.clone(),
+                text: self.fetch_external_provider(provider).await?,
+            };
+            let _reload_guard = self.reload_lock.lock().await;
+            self.reload_snapshot_with_provider_locked(true, false, true, Some(&fetched))
+                .await
+        }
+        .await;
         self.provider_items.finish(
             &provider.id,
             result.as_ref().err().map(|error| format!("{error:#}")),
@@ -3096,12 +3140,12 @@ impl ControlPlane {
         .await
     }
 
-    pub(super) async fn reload_snapshot_with_provider_locked(
+    async fn reload_snapshot_with_provider_locked(
         &self,
         scheduled_provider_refresh: bool,
         force_provider_refresh: bool,
         provider_cache_only: bool,
-        provider: Option<&ExternalProvider>,
+        provider: Option<&FetchedProvider>,
     ) -> Result<crate::runtime::ControlReload> {
         self.reload_snapshot_with_provider_and_progress_locked(
             &self.active_profile_path(),
@@ -3120,7 +3164,7 @@ impl ControlPlane {
         scheduled_provider_refresh: bool,
         force_provider_refresh: bool,
         provider_cache_only: bool,
-        provider: Option<&ExternalProvider>,
+        provider: Option<&FetchedProvider>,
         progress: Option<&crate::runtime::provider::refresh::ProviderRefreshProgress>,
     ) -> Result<crate::runtime::ControlReload> {
         let cache_generation = Arc::new(
@@ -3130,7 +3174,7 @@ impl ControlPlane {
             .await?,
         );
         if let Some(provider) = provider {
-            self.prefetch_external_provider(provider, &cache_generation)
+            Self::stage_fetched_providers(std::slice::from_ref(provider), &cache_generation)
                 .await?;
         }
         self.reload_snapshot_with_cache_generation_locked(

@@ -2802,6 +2802,73 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn reload_does_not_wait_for_an_in_flight_due_refresh() {
+        use crate::runtime::router::RequestMeta;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        // The server answers only after the reload below has finished.
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let received = Arc::new(tokio::sync::Notify::new());
+        let release = Arc::new(tokio::sync::Notify::new());
+        let server = tokio::spawn({
+            let received = Arc::clone(&received);
+            let release = Arc::clone(&release);
+            async move {
+                let (mut socket, _) = listener.accept().await.unwrap();
+                let mut request = [0_u8; 1024];
+                let _ = socket.read(&mut request).await.unwrap();
+                received.notify_one();
+                release.notified().await;
+                let body = "DOMAIN,new.example.test\n";
+                let response = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = socket.write_all(response.as_bytes()).await;
+            }
+        });
+        let fixture = Fixture::new();
+        let url = format!("http://{address}/slow");
+        let interval = std::time::Duration::from_secs(3_600);
+        seed_rule_set_cache(&fixture, &url, "DOMAIN,old.example.test\n", 2 * interval);
+        std::fs::write(
+            &fixture.active,
+            format!(
+                "[General]\ndns-server = 192.0.2.53\n[Rule]\n\
+                 RULE-SET,{url},REJECT,update-interval=3600\nFINAL,DIRECT\n"
+            ),
+        )
+        .unwrap();
+        let plane = fixture.plane_with_default_listener(false).await;
+        let policy = |host: &str| {
+            plane.current().router.match_policy(&RequestMeta {
+                host: host.to_owned(),
+                port: 443,
+                ..Default::default()
+            })
+        };
+
+        let (outcome, reloaded) = tokio::join!(plane.refresh_due_providers(), async {
+            received.notified().await;
+            let reloaded =
+                tokio::time::timeout(std::time::Duration::from_secs(5), plane.reload()).await;
+            release.notify_one();
+            reloaded
+        });
+        let reloaded = reloaded
+            .expect("reload must not wait for the download")
+            .unwrap();
+        let outcome = outcome.unwrap();
+        let activated = outcome.reload.expect("the download is activated");
+        assert!(activated.revision > reloaded.revision);
+        assert!(outcome.failures.is_empty());
+        assert_eq!(policy("new.example.test"), "REJECT");
+        assert_eq!(policy("old.example.test"), "DIRECT");
+        server.abort();
+    }
+
+    #[tokio::test]
     async fn synchronous_full_refresh_activates_successes_and_reports_failures() {
         use crate::runtime::router::RequestMeta;
 
