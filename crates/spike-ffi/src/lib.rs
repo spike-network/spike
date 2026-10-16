@@ -3150,6 +3150,7 @@ mod tests {
         std::fs::remove_dir_all(root).unwrap();
     }
 
+    #[cfg(unix)]
     #[test]
     fn unsafe_listener_switch_reports_a_fixed_reason_across_c_abi() {
         let (mut runtime, root, _) = start_test_runtime();
@@ -4101,6 +4102,7 @@ mod tests {
         assert!(config.disable_control_tls);
     }
 
+    #[cfg(unix)]
     #[test]
     fn invalid_tun_configuration_preserves_the_callers_descriptor() {
         use std::io::{Read, Write};

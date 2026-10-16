@@ -1,6 +1,6 @@
 //! Owned userspace daemon before registration or transfer to a policy session.
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 use super::hex_prefix;
 use super::{
     Binaries, ManagedChild, PolicyHttpProxy, PolicyTransportDials, RuntimeDirectories,

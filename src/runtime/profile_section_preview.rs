@@ -5298,6 +5298,7 @@ mod tests {
         assert_eq!(fs::read_to_string(&root).unwrap(), eof);
     }
 
+    #[cfg(unix)]
     #[tokio::test]
     async fn tailscale_graph_authorization_checks_virtual_source_ownership() {
         use super::super::named_tunnel_proxy_editor::ProxyDraftMutation;

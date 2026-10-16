@@ -756,6 +756,7 @@ mod tests {
     use crate::runtime::snapshot::{RuntimeStores, SnapshotLoadOptions, load_snapshot_at_revision};
     use std::path::PathBuf;
     use std::sync::atomic::Ordering;
+    #[cfg(unix)]
     use tokio_util::sync::CancellationToken;
 
     struct Fixture {
@@ -1576,6 +1577,7 @@ mod tests {
         drop(plane);
     }
 
+    #[cfg(unix)]
     #[tokio::test]
     async fn bundled_geodata_survives_reload_and_guards_draft_source_changes() {
         let fixture = Fixture::new();
@@ -3172,6 +3174,7 @@ mod tests {
         assert!(error.to_string().contains("Script router is retired"));
     }
 
+    #[cfg(unix)]
     #[tokio::test]
     async fn production_save_plan_distinguishes_reload_from_inactive_save() {
         use authorization::ProductionSavePlan;
@@ -3196,6 +3199,7 @@ mod tests {
         assert_eq!(plane.active_profile_path(), fixture.active);
     }
 
+    #[cfg(unix)]
     #[tokio::test]
     async fn production_save_plan_rejects_changed_baseline_target_and_revision() {
         use authorization::ProductionSavePlan;

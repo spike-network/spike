@@ -3825,7 +3825,7 @@ async fn run_tun_driver(
     Ok(())
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod tests {
     use super::*;
     use smoltcp::wire::TcpControl;

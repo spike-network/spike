@@ -273,7 +273,7 @@ struct RefreshCleanup {
 
 #[cfg(test)]
 mod tests;
-#[cfg(all(test, feature = "scripting"))]
+#[cfg(all(test, unix, feature = "scripting"))]
 pub(crate) use tests::a_response_with_ttl;
 
 #[cfg(test)]

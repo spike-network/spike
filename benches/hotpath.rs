@@ -256,6 +256,7 @@ fn tun_flow_transitions(c: &mut Criterion) {
     group.finish();
 }
 
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 fn tun_tcp_transfer(c: &mut Criterion) {
     const BYTES: usize = 1024 * 1024;
     let mut group = c.benchmark_group("tun_tcp_transfer");
@@ -267,6 +268,10 @@ fn tun_tcp_transfer(c: &mut Criterion) {
     });
     group.finish();
 }
+
+/// The loopback fixture needs a Unix socket pair.
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+fn tun_tcp_transfer(_: &mut Criterion) {}
 
 fn tun_udp_reply(c: &mut Criterion) {
     let mut group = c.benchmark_group("tun_udp_reply");

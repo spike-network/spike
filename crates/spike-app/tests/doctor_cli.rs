@@ -315,7 +315,7 @@ fn doctor_reports_both_dns_protocols_when_the_pair_is_occupied() {
     let root = TempRoot::new("dns-pair-occupied");
     let occupied_tcp = TcpListener::bind("127.0.0.1:0").unwrap();
     let port = occupied_tcp.local_addr().unwrap().port();
-    let _occupied_udp = std::net::UdpSocket::bind(("127.0.0.1", port)).unwrap();
+    let _occupied_udp = UdpSocket::bind(("127.0.0.1", port)).unwrap();
     let profile = root.path().join("config/Profile.conf");
     fs::write(
         &profile,

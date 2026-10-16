@@ -55,7 +55,7 @@ mod status;
 #[path = "tailscale/traffic_tests.rs"]
 mod traffic_tests;
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 pub(crate) use registry::tests::install_fixture as install_mock_registered_identity;
 
 const DEFAULT_CONTROL_URL: &str = "https://controlplane.tailscale.com";
@@ -3184,12 +3184,12 @@ mod tests {
 
         assert_eq!(socket.path, fallback_directory.join("daemon.sock"));
         assert!(socket.path.as_os_str().as_encoded_bytes().len() < 104);
-        let permissions = std::fs::metadata(&fallback_directory)
-            .unwrap()
-            .permissions();
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
+            let permissions = std::fs::metadata(&fallback_directory)
+                .unwrap()
+                .permissions();
             assert_eq!(permissions.mode() & 0o777, 0o700);
         }
 

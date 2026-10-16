@@ -136,7 +136,7 @@ pub async fn unlink_renamed_tailscale_identities(
     maintenance::unlink(state_dir, &pairs)
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod tests {
     use super::*;
     use crate::runtime::editor_storage::tests::Fixture;

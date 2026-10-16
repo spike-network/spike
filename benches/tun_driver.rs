@@ -3,9 +3,17 @@
 //! Run with `cargo bench --features bench-internals --bench tun_driver`,
 //! optionally followed by `-- <scenario>...` to select scenarios by name.
 
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 use spike_core::runtime::bench::tun::driver;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 use std::time::Duration;
 
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+fn main() {
+    eprintln!("the TUN driver benchmark needs Linux or macOS");
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 fn main() {
     let arguments: Vec<String> = std::env::args().skip(1).collect();
     // Only `cargo bench` passes `--bench`; under `cargo test`, each scenario

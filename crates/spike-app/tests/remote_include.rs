@@ -232,6 +232,7 @@ fn expire_include_cache(root: &Path) {
     }
 }
 
+#[cfg(unix)]
 fn active_remote_cache(root: &Path) -> PathBuf {
     match std::fs::read(root.join("remote-cache.json")) {
         Ok(bytes) => {

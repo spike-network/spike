@@ -2507,6 +2507,7 @@ mod tests {
         );
     }
 
+    #[cfg(unix)]
     #[test]
     fn missing_module_in_a_linked_profile_directory_is_not_an_escape() {
         let dir = temp_dir("linked");

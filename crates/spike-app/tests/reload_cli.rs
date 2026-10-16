@@ -75,6 +75,7 @@ impl RunningSpike {
         let candidate_wifi_port = ports[2];
         #[cfg(unix)]
         let socket = profile.with_extension("sock");
+        #[cfg_attr(not(unix), allow(unused_mut))]
         let mut args = vec![
             "run".to_string(),
             "--file".to_string(),

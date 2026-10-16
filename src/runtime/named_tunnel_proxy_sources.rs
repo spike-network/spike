@@ -1773,12 +1773,17 @@ mod tests {
         let snapshot = read_named_tunnel_proxy_sources(&root, &nodes, &definition(), None).unwrap();
         fixture.write("rules.conf", "[Rule]\nFINAL,REJECT\n");
         assert!(plan_bound_named_tunnel_proxy_edit(draft(&snapshot, &tunnel, true)).is_err());
-        let snapshot = read_named_tunnel_proxy_sources(&root, &nodes, &definition(), None).unwrap();
-        let contents = std::fs::read_to_string(&tunnel).unwrap();
-        let replacement = fixture.write("replacement.conf", &contents);
-        std::fs::rename(replacement, &tunnel).unwrap();
+        // Same-content replacement is detected through the file identity,
+        // which only POSIX sources record.
         #[cfg(unix)]
-        assert!(plan_bound_named_tunnel_proxy_edit(draft(&snapshot, &tunnel, true)).is_err());
+        {
+            let snapshot =
+                read_named_tunnel_proxy_sources(&root, &nodes, &definition(), None).unwrap();
+            let contents = std::fs::read_to_string(&tunnel).unwrap();
+            let replacement = fixture.write("replacement.conf", &contents);
+            std::fs::rename(replacement, &tunnel).unwrap();
+            assert!(plan_bound_named_tunnel_proxy_edit(draft(&snapshot, &tunnel, true)).is_err());
+        }
     }
 
     #[test]

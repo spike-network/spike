@@ -889,52 +889,52 @@ fn bounded_text(value: &str) -> String {
     }
 }
 
-#[cfg(any(target_os = "macos", test))]
+#[cfg(any(target_os = "macos", all(test, unix)))]
 const SOCKET_FDINFO_SIZE: usize = 792;
 #[cfg(target_os = "macos")]
 const PROC_PIDFDSOCKETINFO: i32 = 3;
-#[cfg(any(target_os = "macos", test))]
+#[cfg(any(target_os = "macos", all(test, unix)))]
 const SOCKINFO_IN: i32 = 1;
-#[cfg(any(target_os = "macos", test))]
+#[cfg(any(target_os = "macos", all(test, unix)))]
 const SOCKINFO_TCP: i32 = 2;
-#[cfg(any(target_os = "macos", test))]
+#[cfg(any(target_os = "macos", all(test, unix)))]
 const INI_IPV4: u8 = 1;
-#[cfg(any(target_os = "macos", test))]
+#[cfg(any(target_os = "macos", all(test, unix)))]
 const INI_IPV6: u8 = 2;
-#[cfg(any(target_os = "macos", test))]
+#[cfg(any(target_os = "macos", all(test, unix)))]
 const SOI_TYPE: usize = 176;
-#[cfg(any(target_os = "macos", test))]
+#[cfg(any(target_os = "macos", all(test, unix)))]
 const SOI_PROTOCOL: usize = 180;
-#[cfg(any(target_os = "macos", test))]
+#[cfg(any(target_os = "macos", all(test, unix)))]
 const SOI_FAMILY: usize = 184;
-#[cfg(any(target_os = "macos", test))]
+#[cfg(any(target_os = "macos", all(test, unix)))]
 const SOI_KIND: usize = 256;
-#[cfg(any(target_os = "macos", test))]
+#[cfg(any(target_os = "macos", all(test, unix)))]
 const SOI_PROTO: usize = 264;
-#[cfg(any(target_os = "macos", test))]
+#[cfg(any(target_os = "macos", all(test, unix)))]
 const INSI_FPORT: usize = 0;
-#[cfg(any(target_os = "macos", test))]
+#[cfg(any(target_os = "macos", all(test, unix)))]
 const INSI_LPORT: usize = 4;
-#[cfg(any(target_os = "macos", test))]
+#[cfg(any(target_os = "macos", all(test, unix)))]
 const INSI_VFLAG: usize = 24;
-#[cfg(any(target_os = "macos", test))]
+#[cfg(any(target_os = "macos", all(test, unix)))]
 const INSI_FADDR: usize = 32;
-#[cfg(any(target_os = "macos", test))]
+#[cfg(any(target_os = "macos", all(test, unix)))]
 const INSI_LADDR: usize = 48;
 
-#[cfg(any(target_os = "macos", test))]
+#[cfg(any(target_os = "macos", all(test, unix)))]
 fn read_i32(buf: &[u8], offset: usize) -> Option<i32> {
     Some(i32::from_ne_bytes(
         buf.get(offset..offset + 4)?.try_into().ok()?,
     ))
 }
 
-#[cfg(any(target_os = "macos", test))]
+#[cfg(any(target_os = "macos", all(test, unix)))]
 fn read_net_port(buf: &[u8], offset: usize) -> Option<u16> {
     Some(u16::from_be(read_i32(buf, offset)? as u16))
 }
 
-#[cfg(any(target_os = "macos", test))]
+#[cfg(any(target_os = "macos", all(test, unix)))]
 fn parse_in4in6(vflag: u8, family: i32, raw: &[u8]) -> Option<IpAddr> {
     if raw.len() < 16 {
         return None;
@@ -952,7 +952,7 @@ fn parse_in4in6(vflag: u8, family: i32, raw: &[u8]) -> Option<IpAddr> {
     }
 }
 
-#[cfg(any(target_os = "macos", test))]
+#[cfg(any(target_os = "macos", all(test, unix)))]
 fn parse_socket_fdinfo(buf: &[u8]) -> Option<(TransportProtocol, SocketAddr, SocketAddr)> {
     if buf.len() < SOCKET_FDINFO_SIZE {
         return None;
@@ -1069,7 +1069,7 @@ pub(super) fn list_pids() -> Result<Vec<i32>, ()> {
     Ok(pids)
 }
 
-#[cfg(any(target_os = "macos", test))]
+#[cfg(any(target_os = "macos", all(test, unix)))]
 fn prioritize_pid(pids: &mut Vec<i32>, preferred: i32) {
     let Some(index) = pids.iter().position(|pid| *pid == preferred) else {
         return;
@@ -1080,7 +1080,7 @@ fn prioritize_pid(pids: &mut Vec<i32>, preferred: i32) {
 
 /// Ask `lookup` for the owners of flows local sockets left unmatched; false
 /// when it could not answer, so those flows may belong to hidden processes.
-#[cfg(any(target_os = "macos", test))]
+#[cfg(any(target_os = "macos", all(test, unix)))]
 fn add_socket_owners(
     flows: &[LookupFlow],
     matches: &mut [Vec<(u32, u8)>],

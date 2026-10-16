@@ -1,4 +1,7 @@
 //! UDP/TCP DNS hijack listener framing, fake/real answers, and truncation.
+//!
+//! The runtime is stopped and reloaded with POSIX signals.
+#![cfg(unix)]
 
 use std::io::{Read, Write};
 use std::net::{Ipv4Addr, Shutdown, SocketAddr, TcpListener, TcpStream, UdpSocket};

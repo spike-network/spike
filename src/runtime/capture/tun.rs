@@ -3,9 +3,9 @@
 use crate::profile::Profile;
 use crate::runtime::capture::{CaptureIpv6Mode, CapturePlanReport};
 use anyhow::Result;
-#[cfg(any(target_os = "linux", target_os = "macos", test))]
+#[cfg(any(target_os = "linux", target_os = "macos", all(test, unix)))]
 use anyhow::{Context, ensure};
-#[cfg(test)]
+#[cfg(all(test, unix))]
 use std::borrow::Cow;
 use std::fmt;
 use std::net::{Ipv4Addr, Ipv6Addr};
@@ -26,7 +26,7 @@ pub struct TunDeviceConfig {
     pub ipv6_address: Option<TunIpv6Address>,
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod packet_framing_tests {
     use super::*;
 
@@ -428,19 +428,19 @@ impl fmt::Display for TunIpv6Address {
 /// keeping that translation here lets the userspace TCP/UDP driver remain
 /// platform independent.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-#[cfg(any(target_os = "linux", target_os = "macos", test))]
+#[cfg(any(target_os = "linux", target_os = "macos", all(test, unix)))]
 pub(crate) enum TunPacketFraming {
     RawIp,
-    #[cfg(any(target_os = "macos", test))]
+    #[cfg(any(target_os = "macos", all(test, unix)))]
     Utun,
 }
 
-#[cfg(any(target_os = "linux", target_os = "macos", test))]
+#[cfg(any(target_os = "linux", target_os = "macos", all(test, unix)))]
 impl TunPacketFraming {
     pub(crate) fn read_buffer_len(self, mtu: usize) -> usize {
         match self {
             Self::RawIp => mtu.saturating_add(64),
-            #[cfg(any(target_os = "macos", test))]
+            #[cfg(any(target_os = "macos", all(test, unix)))]
             Self::Utun => mtu.saturating_add(68),
         }
     }
@@ -448,7 +448,7 @@ impl TunPacketFraming {
     pub(crate) fn decode(self, frame: &[u8]) -> std::io::Result<&[u8]> {
         match self {
             Self::RawIp => Ok(frame),
-            #[cfg(any(target_os = "macos", test))]
+            #[cfg(any(target_os = "macos", all(test, unix)))]
             Self::Utun => {
                 let family = frame.get(..4).ok_or_else(|| {
                     std::io::Error::new(
@@ -480,7 +480,7 @@ impl TunPacketFraming {
     ) -> std::io::Result<([u8; 4], usize)> {
         match self {
             Self::RawIp => Ok(([0; 4], 0)),
-            #[cfg(any(target_os = "macos", test))]
+            #[cfg(any(target_os = "macos", all(test, unix)))]
             Self::Utun => Ok((packet_family(packet)?.to_be_bytes(), 4)),
         }
     }
@@ -498,7 +498,7 @@ impl TunPacketFraming {
     }
 }
 
-#[cfg(any(target_os = "macos", test))]
+#[cfg(any(target_os = "macos", all(test, unix)))]
 fn packet_family(packet: &[u8]) -> std::io::Result<u32> {
     match packet.first().map(|byte| byte >> 4) {
         Some(4) => Ok(libc::AF_INET as u32),
@@ -857,7 +857,7 @@ impl std::os::fd::AsRawFd for TunDevice {
     }
 }
 
-#[cfg(any(target_os = "linux", target_os = "macos", test))]
+#[cfg(any(target_os = "linux", target_os = "macos", all(test, unix)))]
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct LinkSnapshot {
     mtu: u32,
@@ -866,7 +866,7 @@ struct LinkSnapshot {
     ipv6_addresses: Vec<TunIpv6Address>,
 }
 
-#[cfg(any(target_os = "linux", target_os = "macos", test))]
+#[cfg(any(target_os = "linux", target_os = "macos", all(test, unix)))]
 trait LinkOps {
     fn snapshot(&self, name: &str) -> Result<LinkSnapshot>;
     fn set_mtu(&self, name: &str, mtu: u32) -> Result<()>;
@@ -875,7 +875,7 @@ trait LinkOps {
     fn set_up(&self, name: &str) -> Result<()>;
 }
 
-#[cfg(any(target_os = "linux", target_os = "macos", test))]
+#[cfg(any(target_os = "linux", target_os = "macos", all(test, unix)))]
 fn prepare_link(ops: &impl LinkOps, config: &TunDeviceConfig, created: bool) -> Result<()> {
     if created {
         ops.set_mtu(&config.name, config.mtu)
@@ -1588,7 +1588,7 @@ mod linux {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod tests {
     use super::*;
     use crate::profile::{ParseOptions, parse_str};
