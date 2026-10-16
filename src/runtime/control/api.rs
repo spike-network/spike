@@ -2468,7 +2468,7 @@ fn managed_profile_update_response(result: Result<bool>, revision: u64) -> Respo
 }
 
 async fn control_dns_cache(State(state): State<ControlApiState>) -> Response {
-    control_json(StatusCode::OK, state.plane.surge_dns_cache().await)
+    control_json(StatusCode::OK, state.plane.dns_cache().await)
 }
 
 async fn control_dns_delay(State(state): State<ControlApiState>) -> Response {

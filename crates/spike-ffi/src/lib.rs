@@ -473,6 +473,7 @@ enum RuntimeRequest {
         client_mode: bool,
     },
     FlushDns,
+    DnsCache,
     ExplainRoute {
         request: ControlRouteExplainRequest,
     },
@@ -1049,6 +1050,7 @@ impl SpikeRuntime {
                 RuntimeRequest::FlushDns => {
                     serde_json::to_value(plane.flush_dns().await?).context("serialize DNS flush")
                 }
+                RuntimeRequest::DnsCache => Ok(plane.dns_cache().await),
                 RuntimeRequest::ExplainRoute { request } => {
                     serde_json::to_value(plane.explain_route(request).await?)
                         .context("serialize route explanation")
@@ -4339,6 +4341,9 @@ mod tests {
         let bypass: RuntimeRequest = serde_json::from_str(r#"{"command":"system_proxy_bypass"}"#)
             .expect("system proxy bypass parses");
         assert!(matches!(bypass, RuntimeRequest::SystemProxyBypass));
+        let dns_cache: RuntimeRequest =
+            serde_json::from_str(r#"{"command":"dns_cache"}"#).expect("DNS cache parses");
+        assert!(matches!(dns_cache, RuntimeRequest::DnsCache));
 
         let query: RuntimeRequest = serde_json::from_str(
             r#"{"command":"query_dns","name":"example.com","qtype":"AAAA","client_mode":true}"#,

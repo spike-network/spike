@@ -1753,7 +1753,7 @@ impl ControlPlane {
                 })),
                 Err(error) => Ok(control_error_value(format!("{error:#}"))),
             },
-            ("GET", "/dns") => Ok(self.surge_dns_cache().await),
+            ("GET", "/dns") => Ok(self.dns_cache().await),
             ("GET", "/metrics") => Ok(Value::String(self.surge_metrics().await)),
             ("GET", "/external_resources") => Ok(self.surge_external_resources()),
             ("POST", "/external_resources/update") => {
@@ -4325,7 +4325,8 @@ impl ControlPlane {
         Ok(flushed)
     }
 
-    pub(crate) async fn surge_dns_cache(&self) -> Value {
+    /// Bounded DNS cache and record dump served by `GET /dns/cache`.
+    pub async fn dns_cache(&self) -> Value {
         let snapshot = self.current();
         super::context::dns_cache_value(&snapshot.dns).await
     }

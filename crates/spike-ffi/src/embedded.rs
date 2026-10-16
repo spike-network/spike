@@ -127,6 +127,11 @@ mod tests {
         assert_eq!(status["ok"], true);
         assert_eq!(status["result"]["rules"], 1);
 
+        let cache = parse(&runtime.request_json(r#"{"command":"dns_cache"}"#));
+        assert_eq!(cache["ok"], true);
+        assert!(cache["result"]["records"].is_array());
+        assert!(cache["result"]["dnsCache"].is_array());
+
         let invalid = parse(&runtime.request_json(r#"{"command":"no_such_command"}"#));
         assert_eq!(invalid["ok"], false);
         assert!(
