@@ -618,6 +618,8 @@ pub struct SpikeRuntime {
     control: RuntimeControl,
     executor: Handle,
     state: Mutex<RuntimeState>,
+    /// Disconnects once the runtime thread exits, even by panicking.
+    exited: Mutex<std::sync::mpsc::Receiver<()>>,
     /// Owned here rather than by the runtime thread, so host calls racing
     /// with shutdown get error envelopes instead of a dropped reactor. It is
     /// dropped only after the runtime thread has been joined.
@@ -661,9 +663,11 @@ impl SpikeRuntime {
         };
         let runtime_control = control.clone();
         let host_executor = executor.clone();
+        let (exit, exited) = std::sync::mpsc::channel();
         let thread = std::thread::Builder::new()
             .name("spike-runtime-host".into())
             .spawn(move || {
+                let _exit: std::sync::mpsc::Sender<()> = exit;
                 let _ = host_executor.block_on(run_embedded(options, None, runtime_control));
             })
             .context("start embedded runtime thread")?;
@@ -674,6 +678,7 @@ impl SpikeRuntime {
                 event_receiver: None,
                 thread: Some(thread),
             }),
+            exited: Mutex::new(exited),
             _engine: runtime,
         })
     }
@@ -1276,6 +1281,18 @@ impl SpikeRuntime {
         });
         lock(&self.state).event_receiver = Some(receiver);
         result
+    }
+
+    /// Whether the runtime thread exited within `timeout`; joins it if so.
+    fn wait_stopped(&self, timeout: Duration) -> bool {
+        let stopped = matches!(
+            lock(&self.exited).recv_timeout(timeout),
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected)
+        );
+        if stopped {
+            self.join();
+        }
+        stopped
     }
 
     fn join(&self) {

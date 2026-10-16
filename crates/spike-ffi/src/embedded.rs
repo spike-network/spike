@@ -13,7 +13,8 @@
 //! snapshot before reading further events. Shutdown calls are idempotent.
 //! Once the runtime stops, requests and readiness return error envelopes;
 //! the event reader drains buffered events and then gets a closed-stream
-//! error.
+//! error. [`EmbeddedRuntime::wait_stopped`] bounds how long a host waits for
+//! a graceful stop before forcing one.
 
 use super::{EmbeddedConfig, SpikeRuntime, envelope, profile_editor};
 use anyhow::{Context, Result};
@@ -67,6 +68,13 @@ impl EmbeddedRuntime {
     /// Stops the runtime immediately without waiting for it.
     pub fn force_shutdown(&self) {
         self.runtime.control.force_shutdown();
+    }
+
+    /// Waits up to `timeout` for the runtime thread to exit and returns
+    /// whether it has. Does not request a shutdown itself; once it returns
+    /// `true`, dropping the runtime no longer blocks.
+    pub fn wait_stopped(&self, timeout: Duration) -> bool {
+        self.runtime.wait_stopped(timeout)
     }
 }
 
@@ -143,15 +151,12 @@ mod tests {
 
         let idle = parse(&runtime.next_event_json(Duration::from_millis(1)));
         assert_eq!(idle["ok"], true);
+        assert!(!runtime.wait_stopped(Duration::from_millis(1)));
 
         runtime.shutdown();
         runtime.shutdown();
-        let deadline = std::time::Instant::now() + Duration::from_secs(10);
-        while parse(&runtime.request_json(r#"{"command":"status"}"#))["ok"] == true {
-            assert!(std::time::Instant::now() < deadline, "runtime kept serving");
-            std::thread::sleep(Duration::from_millis(20));
-        }
-        std::thread::sleep(Duration::from_millis(200));
+        assert!(runtime.wait_stopped(Duration::from_secs(10)));
+        assert!(runtime.wait_stopped(Duration::ZERO));
         for envelope in [
             runtime.request_json(r#"{"command":"status"}"#),
             runtime.wait_ready(Some(Duration::from_millis(10))),
