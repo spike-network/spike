@@ -1,6 +1,6 @@
 //! A resolver view captured before the host redirects DNS to Spike.
 //! Never reconstruct this view from the managed stub during a profile reload.
-#![cfg_attr(not(any(target_os = "macos", test)), allow(dead_code))]
+#![cfg_attr(not(any(target_os = "macos", windows, test)), allow(dead_code))]
 
 use anyhow::{Context, Result, ensure};
 use std::net::{IpAddr, SocketAddr};
@@ -9,6 +9,22 @@ const MAX_RESOLVERS: usize = 256;
 const MAX_SERVERS: usize = 16;
 const MAX_SEARCH_DOMAINS: usize = 32;
 pub(super) const MAX_SNAPSHOT_BYTES: usize = 1024 * 1024;
+
+#[cfg(windows)]
+mod windows;
+#[cfg(windows)]
+pub(super) use windows::adapters;
+
+/// One adapter's DNS settings as Windows reports them.
+#[cfg(any(windows, test))]
+#[derive(Debug, Clone)]
+pub(super) struct AdapterDns {
+    pub alias: String,
+    /// `ip` or `ip%scope`, in the adapter's order.
+    pub servers: Vec<String>,
+    pub suffix: Option<String>,
+    pub order: u32,
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct ResolverEndpoint {
@@ -268,6 +284,40 @@ impl SystemDnsSnapshot {
             .context("no pre-capture resolver for the selected interface")
     }
 
+    /// Windows keeps DNS per adapter. The physical outlet supplies the default
+    /// resolver; every other adapter serves only lookups scoped to it, so a
+    /// policy bound elsewhere never borrows the outlet's servers.
+    #[cfg(any(windows, test))]
+    pub(super) fn from_adapters(adapters: Vec<AdapterDns>, physical: &str) -> Result<Self> {
+        ensure!(
+            adapters.len() <= MAX_RESOLVERS,
+            "too many system DNS resolvers"
+        );
+        let resolvers = adapters
+            .into_iter()
+            .map(|adapter| {
+                let mut servers = adapter.servers;
+                servers.truncate(MAX_SERVERS);
+                PendingResolver {
+                    // Suffixes are free-form; an unusable one only loses
+                    // search expansion.
+                    search: adapter
+                        .suffix
+                        .and_then(|suffix| domain(&suffix).ok())
+                        .into_iter()
+                        .collect(),
+                    servers,
+                    scoped: adapter.alias != physical,
+                    interface: Some(adapter.alias),
+                    order: Some(adapter.order),
+                    ..Default::default()
+                }
+                .finish()
+            })
+            .collect::<Result<_>>()?;
+        Ok(Self { resolvers })
+    }
+
     #[cfg(test)]
     pub(super) fn is_multicast(&self, name: &str, physical: &str) -> bool {
         self.resolver(name, physical).is_ok_and(|r| r.multicast)
@@ -385,6 +435,47 @@ DNS configuration (for scoped queries)\nresolver #1\n nameserver[0] : 203.0.113.
         let view = SystemDnsSnapshot::parse(CONFIG).unwrap();
         assert!(view.is_multicast("printer.local", "en0"));
         assert!(!view.is_multicast("printer.local.example", "en0"));
+    }
+
+    #[test]
+    fn windows_adapters_scope_every_resolver_but_the_outlet() {
+        let adapter = |alias: &str, servers: &[&str], suffix: Option<&str>| AdapterDns {
+            alias: alias.into(),
+            servers: servers.iter().map(|server| server.to_string()).collect(),
+            suffix: suffix.map(Into::into),
+            order: 25,
+        };
+        let view = SystemDnsSnapshot::from_adapters(
+            vec![
+                adapter("Wi-Fi", &["192.0.2.53", "fe80::1%12"], Some("home.example")),
+                adapter("Ethernet 2", &["198.51.100.53"], Some("not a domain")),
+                adapter("Spike", &["198.18.0.2"], None),
+            ],
+            "Wi-Fi",
+        )
+        .unwrap();
+        let outlet = view.resolver("host.example.test", "Wi-Fi").unwrap();
+        assert_eq!(outlet.interface.as_deref(), Some("Wi-Fi"));
+        assert_eq!(outlet.search, ["home.example"]);
+        assert_eq!(outlet.endpoints[1].zone.as_deref(), Some("12"));
+        assert!(view.has_unicast_default("Wi-Fi"));
+        let other = view
+            .scoped_resolver("host.example.test", "Ethernet 2")
+            .unwrap();
+        assert_eq!(other.endpoints[0].address.ip().to_string(), "198.51.100.53");
+        assert!(other.search.is_empty());
+        assert!(
+            view.scoped_resolver("host.example.test", "Spike")
+                .unwrap()
+                .endpoints
+                .is_empty()
+        );
+        let unplugged = SystemDnsSnapshot::from_adapters(
+            vec![adapter("Ethernet 2", &["198.51.100.53"], None)],
+            "Wi-Fi",
+        )
+        .unwrap();
+        assert!(!unplugged.has_unicast_default("Wi-Fi"));
     }
 
     #[test]

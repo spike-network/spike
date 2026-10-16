@@ -100,12 +100,48 @@ impl CaptureDnsContext {
         self.endpoints.clear();
         true
     }
+
+    /// The adapter owner sets DNS only on its own adapter, so the outlet's
+    /// servers stay readable; an outlet without them keeps the last view.
+    #[cfg(windows)]
+    pub(crate) fn rebind(&self, next: Self) -> bool {
+        let path = next.path();
+        if !path.system.has_unicast_default(path.physical.name()) {
+            debug!(
+                interface = %path.physical.name(),
+                "Windows TUN DNS snapshot has no usable physical upstream; retaining previous snapshot"
+            );
+            return false;
+        }
+        if self.path() == path {
+            return false;
+        }
+        self.updated.store(Some(Arc::new(path)));
+        self.endpoints.clear();
+        true
+    }
+
     /// Must run before readiness permits the helper to redirect system DNS.
     pub(crate) async fn capture(physical: InterfaceBinding) -> Result<Self> {
-        #[cfg(not(target_os = "macos"))]
+        #[cfg(not(any(target_os = "macos", windows)))]
         {
             let _ = physical;
-            bail!("capturing the macOS system resolver is supported only on macOS")
+            bail!("capturing the system resolver is supported only on macOS and Windows")
+        }
+        #[cfg(windows)]
+        {
+            let adapters = tokio::task::spawn_blocking(super::system_snapshot::adapters)
+                .await
+                .context("join adapter DNS snapshot")??;
+            let system = SystemDnsSnapshot::from_adapters(adapters, physical.name())?;
+            Ok(Self {
+                system: Arc::new(system),
+                physical,
+                scoped: false,
+                updated: Arc::default(),
+                endpoints: Arc::default(),
+                tfo_override: None,
+            })
         }
         #[cfg(target_os = "macos")]
         {
