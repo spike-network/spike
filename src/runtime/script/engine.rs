@@ -25,6 +25,7 @@ const MAX_HTTP_IN_FLIGHT: usize = 20;
 const MAX_HTTP_API_BODY: usize = 1024 * 1024;
 const MAX_TIMERS: usize = 64;
 const MAX_LOG_LINE: usize = 512 * 1024;
+const MAX_NESTED_SESSIONS: u32 = 3;
 const PRELUDE: &str = r#"
 var __spike = { done: null, jobs: [], callbacks: Object.create(null), nextId: 1, timerCount: 0 };
 function __spike_bytes(value) {
@@ -501,11 +502,50 @@ where
     })
 }
 
+thread_local! {
+    /// Depth and deadline of the script sessions running on this thread.
+    static ACTIVE_SESSION: std::cell::Cell<Option<(u32, Instant)>> =
+        const { std::cell::Cell::new(None) };
+}
+
+struct SessionScope {
+    previous: Option<(u32, Instant)>,
+}
+
+impl SessionScope {
+    fn enter(deadline: Instant) -> Self {
+        let previous = ACTIVE_SESSION.get();
+        let depth = previous.map_or(1, |(depth, _)| depth + 1);
+        ACTIVE_SESSION.set(Some((depth, deadline)));
+        Self { previous }
+    }
+}
+
+impl Drop for SessionScope {
+    fn drop(&mut self) {
+        ACTIVE_SESSION.set(self.previous);
+    }
+}
+
 fn block_on_script(
     runtime: ScriptRuntime,
     script: ScriptDefinition,
-    input: ScriptInput,
+    mut input: ScriptInput,
 ) -> Result<ScriptOutput> {
+    // A SCRIPT rule reached while a session routes its own `$httpClient`
+    // request runs inline on that session's thread and permit. Waiting for
+    // another permit would stall once every session does the same.
+    if let Some((depth, outer_deadline)) = ACTIVE_SESSION.get() {
+        if depth >= MAX_NESTED_SESSIONS {
+            bail!("script `{}` is nested too deeply", script.name);
+        }
+        let own = input
+            .deadline
+            .unwrap_or_else(|| Instant::now() + script.timeout);
+        input.deadline = Some(own.min(outer_deadline));
+        let deps = runtime.deps()?;
+        return run_session(runtime, script, input, deps);
+    }
     match tokio::runtime::Handle::try_current() {
         Ok(handle) if handle.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread => {
             tokio::task::block_in_place(|| handle.block_on(runtime.evaluate(&script, input)))
@@ -530,6 +570,7 @@ fn run_session(
     if Instant::now() >= deadline {
         bail!("script timed out");
     }
+    let _scope = SessionScope::enter(deadline);
     let rt = JsRuntime::new().context("create JavaScript runtime")?;
     rt.set_memory_limit(MAX_HEAP);
     rt.set_max_stack_size(MAX_STACK);
@@ -1678,6 +1719,60 @@ mod permit_tests {
             .await
             .unwrap_err();
         assert!(error.to_string().contains("Script router is retired"));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn nested_rule_script_runs_inline_without_another_permit() {
+        let mut rule = ScriptDefinition::temporary(
+            "$done({matched: $request.hostname === 'hit.example.test'});".into(),
+            ScriptKind::Rule,
+            Duration::from_secs(5),
+        )
+        .unwrap();
+        rule.name = "check".into();
+        let harness = EditorHarness::with_scripts(vec![rule]).await;
+        let scripts = Arc::clone(&harness.source_scripts);
+        scripts.attach(
+            Arc::clone(&harness.source_router),
+            Arc::clone(&harness.source),
+            Arc::clone(&harness.source_dns),
+            GeoDb::empty(),
+            Arc::clone(&harness.source_events),
+            None,
+        );
+        // Every session is busy, as when each one routes its own request.
+        let held = Arc::clone(&scripts.permits)
+            .acquire_many_owned(MAX_CONCURRENT as u32)
+            .await
+            .unwrap();
+        let meta = RequestMeta {
+            host: "hit.example.test".into(),
+            port: 443,
+            ..Default::default()
+        };
+        let nested = Arc::clone(&scripts);
+        let (matched, elapsed, too_deep) = tokio::task::spawn_blocking(move || {
+            let started = Instant::now();
+            let _outer = SessionScope::enter(Instant::now() + Duration::from_secs(5));
+            let matched = nested.evaluate_rule_blocking("check", &meta);
+            let elapsed = started.elapsed();
+            let _deeper: Vec<_> = (1..MAX_NESTED_SESSIONS)
+                .map(|_| SessionScope::enter(Instant::now() + Duration::from_secs(5)))
+                .collect();
+            (
+                matched,
+                elapsed,
+                nested.evaluate_rule_blocking("check", &meta),
+            )
+        })
+        .await
+        .unwrap();
+        drop(held);
+        assert_eq!(matched, Some(true));
+        assert!(elapsed < Duration::from_secs(2), "{elapsed:?}");
+        assert_eq!(too_deep, Some(false));
+        assert_eq!(ACTIVE_SESSION.get(), None);
     }
 
     #[cfg(unix)]
