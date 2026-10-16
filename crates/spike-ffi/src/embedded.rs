@@ -6,6 +6,14 @@
 //!
 //! All methods block the calling thread. Call them from a dedicated thread,
 //! never from a UI thread or from inside another async runtime.
+//!
+//! [`EmbeddedRuntime`] is `Send + Sync`: requests may run concurrently from
+//! several threads. Events have a single cursor, so keep one reader thread.
+//! A lagged reader receives an error envelope and should reload a full
+//! snapshot before reading further events. Shutdown calls are idempotent.
+//! Once the runtime stops, requests and readiness return error envelopes;
+//! the event reader drains buffered events and then gets a closed-stream
+//! error.
 
 use super::{EmbeddedConfig, SpikeRuntime, envelope, profile_editor};
 use anyhow::{Context, Result};
@@ -59,13 +67,6 @@ impl EmbeddedRuntime {
     /// Stops the runtime immediately without waiting for it.
     pub fn force_shutdown(&self) {
         self.runtime.control.force_shutdown();
-    }
-}
-
-impl Drop for EmbeddedRuntime {
-    fn drop(&mut self) {
-        self.runtime.control.force_shutdown();
-        self.runtime.join();
     }
 }
 
@@ -138,8 +139,35 @@ mod tests {
         let idle = parse(&runtime.next_event_json(Duration::from_millis(1)));
         assert_eq!(idle["ok"], true);
 
+        runtime.shutdown();
+        runtime.shutdown();
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        while parse(&runtime.request_json(r#"{"command":"status"}"#))["ok"] == true {
+            assert!(std::time::Instant::now() < deadline, "runtime kept serving");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        std::thread::sleep(Duration::from_millis(200));
+        for envelope in [
+            runtime.request_json(r#"{"command":"status"}"#),
+            runtime.wait_ready(Some(Duration::from_millis(10))),
+            runtime.wait_ready(None),
+        ] {
+            assert_eq!(parse(&envelope)["ok"], false, "{envelope}");
+        }
+        let closed = (0..1024)
+            .map(|_| parse(&runtime.next_event_json(Duration::from_millis(10))))
+            .find(|event| event["ok"] == false)
+            .expect("event stream closes after shutdown");
+        assert!(closed["error"].as_str().unwrap().contains("closed"));
+
         drop(runtime);
         std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn runtime_can_be_shared_with_worker_threads() {
+        fn assert_send_sync<T: Send + Sync>() {}
+        assert_send_sync::<EmbeddedRuntime>();
     }
 
     #[test]

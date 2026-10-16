@@ -21,7 +21,7 @@ use std::ptr;
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 use std::time::Duration;
-use tokio::runtime::{Builder, Handle};
+use tokio::runtime::{Builder, Handle, Runtime};
 use tokio::sync::broadcast;
 
 const DEFAULT_EVENT_LIMIT: usize = 512;
@@ -623,6 +623,17 @@ pub struct SpikeRuntime {
     control: RuntimeControl,
     executor: Handle,
     state: Mutex<RuntimeState>,
+    /// Owned here rather than by the runtime thread, so host calls racing
+    /// with shutdown get error envelopes instead of a dropped reactor. It is
+    /// dropped only after the runtime thread has been joined.
+    _engine: Runtime,
+}
+
+impl Drop for SpikeRuntime {
+    fn drop(&mut self) {
+        self.control.force_shutdown();
+        self.join();
+    }
 }
 
 impl SpikeRuntime {
@@ -654,10 +665,11 @@ impl SpikeRuntime {
             _ => anyhow::bail!("incomplete helper TUN startup resources"),
         };
         let runtime_control = control.clone();
+        let host_executor = executor.clone();
         let thread = std::thread::Builder::new()
             .name("spike-runtime-host".into())
             .spawn(move || {
-                let _ = runtime.block_on(run_embedded(options, None, runtime_control));
+                let _ = host_executor.block_on(run_embedded(options, None, runtime_control));
             })
             .context("start embedded runtime thread")?;
         Ok(Self {
@@ -667,6 +679,7 @@ impl SpikeRuntime {
                 event_receiver: None,
                 thread: Some(thread),
             }),
+            _engine: runtime,
         })
     }
 
