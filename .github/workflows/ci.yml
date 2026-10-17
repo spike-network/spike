@@ -92,6 +92,51 @@ jobs:
           test "$("${extracted}/spike-v${version}-${target}/spike" --version)" = "spike ${version} (${commit:0:8})"
           grep -Fx "commit=${commit}" "${extracted}/spike-v${version}-${target}/VERSION"
 
+  windows:
+    name: Windows cross-check
+    runs-on: [self-hosted, Linux, X64, groot]
+    timeout-minutes: 30
+
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Set up Node.js for the embedded web dashboard
+        uses: actions/setup-node@e51e5fe84fc33b4c73ebe40526b2694712b5b858 # v4
+        with:
+          node-version: 26
+
+      - name: Install Rust toolchain
+        run: |
+          . scripts/ci-ensure-rustup.sh
+          rustup toolchain install 1.99.0 --profile minimal --component clippy \
+            --target x86_64-pc-windows-msvc
+
+      - name: Select Rust toolchain
+        run: rustup default 1.99.0
+
+      - name: Restore Rust build cache
+        uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
+        with:
+          cache-bin: "false"
+          shared-key: windows-msvc
+
+      - name: Install MSVC cross toolchain
+        run: |
+          sudo apt-get update
+          sudo env DEBIAN_FRONTEND=noninteractive NEEDRESTART_MODE=a \
+            apt-get install --yes clang lld llvm
+          if [ "$(cargo xwin --version 2>/dev/null)" != "cargo-xwin-xwin 0.23.1" ]; then
+            cargo install --locked cargo-xwin --version 0.23.1
+          fi
+
+      # Compiles every Windows-only path (TUN service, IP Helper, WLAN, ICMP)
+      # against the Windows SDK; it does not run them.
+      - name: Run Clippy for x86_64-pc-windows-msvc
+        run: >-
+          cargo xwin clippy --locked --target x86_64-pc-windows-msvc
+          --workspace --all-targets --all-features -- -D warnings
+
   capture:
     name: Privileged Linux capture (${{ matrix.capture }})
     runs-on: [self-hosted, Linux, X64, groot]

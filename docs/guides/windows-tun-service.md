@@ -82,6 +82,6 @@ Get-WinEvent -FilterHashtable @{LogName='Application'; ProviderName='SpikeTun'} 
 - 会话事务、回滚、日志与路由规划的单元测试在任意平台运行：
   `cargo test -p spike-win-service`。
 - Windows 代码路径以 `cargo xwin clippy --target x86_64-pc-windows-msvc`
-  编译检查。
+  编译检查；CI 的 `Windows cross-check` 任务在 Linux runner 上执行同一检查。
 - 真实 Windows 主机上的网卡创建、路由、NRPT 生效与清理、崩溃恢复和
   吞吐仍需单独验收，结论不能由编译检查替代。
