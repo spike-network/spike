@@ -43,6 +43,10 @@ JSON 值。除 `version` 外，调用方进程映像必须与服务目录中的 
 5. `stop`，或控制连接因任何原因关闭：删除日志中记录的路由和 NRPT 规则，
    然后关闭网卡；网卡上的地址和路由随之消失。
 
+TUN 内的 ICMP/ICMPv6 echo 由应用进程内的 Core 用 ICMP helper API
+（`IcmpSendEcho2Ex` / `Icmp6SendEcho2`）以物理出口的首选地址为源发送，
+因此不会回到 Spike 网卡；不经过代理策略。
+
 已有接口（局域网或其他 VPN）上已存在的同前缀排除路由会被保留，既不重复
 添加也不记入日志。存在组策略下发的 NRPT 规则时，本地规则会被系统忽略，
 服务改为只依赖网卡 DNS 与 metric，`activate` 返回 `adapter_only`。

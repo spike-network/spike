@@ -1047,27 +1047,22 @@ impl TunIcmpRuntime {
         })
     }
 
-    /// Echo requests are not forwarded yet; dropping them makes a ping
-    /// time out instead of reporting a reachable destination.
     #[cfg(windows)]
     fn start(
-        mut incoming: mpsc::Receiver<TunIcmpPacket>,
-        _outbound: mpsc::Sender<Vec<u8>>,
-        _state: Arc<ArcSwap<RuntimeSnapshot>>,
-        _mtu: usize,
-        _ipv6_enabled: bool,
+        incoming: mpsc::Receiver<TunIcmpPacket>,
+        outbound: mpsc::Sender<Vec<u8>>,
+        state: Arc<ArcSwap<RuntimeSnapshot>>,
+        mtu: usize,
+        ipv6_enabled: bool,
     ) -> Result<Self> {
         Ok(Self {
-            task: tokio::spawn(async move {
-                let mut logged = false;
-                while incoming.recv().await.is_some() {
-                    if !logged {
-                        tracing::info!("TUN ICMP forwarding is unavailable on Windows");
-                        logged = true;
-                    }
-                }
-                Ok(())
-            }),
+            task: tokio::spawn(icmp_windows::run(
+                incoming,
+                outbound,
+                state,
+                mtu,
+                ipv6_enabled,
+            )),
         })
     }
 
@@ -1086,6 +1081,9 @@ impl TunIcmpRuntime {
         self.task.await.context("join TUN ICMP forwarder task")?
     }
 }
+
+#[cfg(windows)]
+mod icmp_windows;
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 fn open_icmp_socket(
@@ -1514,8 +1512,20 @@ async fn emit_icmp_reply(
     tracing::debug!(%source, client = %echo.client, sequence = forwarded_sequence, "returning TUN ICMP echo reply");
     payload[4..6].copy_from_slice(&echo.identifier);
     payload[6..8].copy_from_slice(&echo.sequence);
+    send_icmp_echo_reply(source, echo.client, payload, outbound, mtu).await
+}
+
+/// Writes an echo reply whose identifier and sequence already match the
+/// client's request.
+async fn send_icmp_echo_reply(
+    source: IpAddr,
+    client: IpAddr,
+    mut payload: Vec<u8>,
+    outbound: &mpsc::Sender<Vec<u8>>,
+    mtu: usize,
+) -> Result<()> {
     payload[2..4].fill(0);
-    let packet = match (source, echo.client) {
+    let packet = match (source, client) {
         (IpAddr::V4(source), IpAddr::V4(client)) => {
             let checksum = internet_checksum(&[&payload]);
             payload[2..4].copy_from_slice(&checksum.to_be_bytes());

@@ -461,7 +461,7 @@ HTTP 与 SSH 节点的编辑字段元数据将 `test-timeout`、`test-udp`、`hy
 | 🟠 仅解析 | `replica` | **历史兼容**：保留旧 HTTP capture 配置，没有流量复制阶段 |
 | ✅ 生效 | `http-api-tls` | TCP Control API 使用 TLS 1.2/1.3；由 `[MITM] ca-p12` 或 `ca-keystore-name` 中的 CA 为实际监听 IP 签发服务证书。启用但 CA 缺失/无效时启动 fail closed；Unix socket 不套 TLS；CA 变化属于 restart-required |
 | ✅ 生效 | `udp-priority` | 默认开启；Linux TUN 的共享 packet writer 在 TCP/UDP 同时积压时按最多连续 8 个 UDP、随后至少 1 个 TCP 的有界调度发送，降低 UDP 排队延迟且不饿死 TCP；`false` 保留单 FIFO 行为，TPROXY 与显式 UDP 因 socket/task 独立而无需额外调度 |
-| ✅ 生效 | `icmp-forwarding` | 默认开启；Linux 与 macOS TUN 对 IPv4/IPv6 echo request 使用分族 ping socket 直连转发，关闭时确定性丢弃；不经过代理 policy。拒绝 UDP flow 所需的 ICMP/ICMPv6 unreachable 会返回原客户端 |
+| ✅ 生效 | `icmp-forwarding` | 默认开启；Linux 与 macOS TUN 对 IPv4/IPv6 echo request 使用分族 ping socket 直连转发，Windows TUN 经 ICMP helper API 从物理出口地址转发（单次 4 秒超时，最多 64 个在途），关闭时确定性丢弃；不经过代理 policy。拒绝 UDP flow 所需的 ICMP/ICMPv6 unreachable 会返回原客户端 |
 | ✅ 生效 | Outbound Mode | Control API/CLI 可在进程内原子切换 `rule`、`direct`、`global`；所有显式/透明入站、端口转发、follow-outbound DNS 与 provider fetch 共享同一 Router 决策；兼容 reload 保留状态，global policy 消失时安全回退 `rule` |
 | 🟡 部分生效 | `ipv6-vif` | `disabled`/legacy `off`、`auto`、`always` 控制 Linux TUN IPv6 address/route，并控制 TPROXY 是否启用 IPv6 listener、`inet` capture rule 与 IPv6 local route/rule；TUN `auto` 要求 namespace 已有 global IPv6 address/default route，CLI 可显式 override。IPv6 TCP/UDP/DNS/fragment/echo 与 forwarded gateway admission 已进入数据面 |
 | 🟠 仅解析 | `bypass-system`, `proxy-settings-interface`, `show-primary-interface-changed-notification`, `network-framework`, `use-default-policy-if-wifi-not-primary` | **历史兼容**：旧 Apple 平台键可通过解析，但不属于当前 Linux runtime 目标 |
