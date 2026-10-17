@@ -287,7 +287,7 @@ impl ControlPlane {
         self.handle_network_change_inner(source, false).await;
     }
 
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", windows))]
     pub(crate) async fn handle_system_wake(&self, cancelled: usize, cutoff: u64, epoch: u64) {
         self.events.publish(
             "network.system-wake",

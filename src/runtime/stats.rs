@@ -1759,12 +1759,12 @@ impl ConnectionLog {
             .await
     }
 
-    #[cfg(any(target_os = "macos", test))]
+    #[cfg(any(target_os = "macos", windows, test))]
     pub(crate) fn sleep_connection_cutoff(&self) -> u64 {
         self.next_id.load(Ordering::Acquire)
     }
 
-    #[cfg(any(target_os = "macos", test))]
+    #[cfg(any(target_os = "macos", windows, test))]
     pub(crate) async fn cancel_before_system_wake(&self, cutoff: u64) -> usize {
         let mut state = self.state.write().await;
         state.wake_cutoff = state.wake_cutoff.max(cutoff);

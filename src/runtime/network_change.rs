@@ -3,22 +3,22 @@
 use crate::runtime::control::ControlPlane;
 use std::sync::Arc;
 
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", windows))]
 mod power;
 #[cfg(windows)]
 mod windows;
 #[cfg(windows)]
 use windows::current_path_fingerprint;
 
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", windows))]
 static TRANSPORT_WAKE_EPOCH: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 pub(crate) fn transport_wake_epoch() -> u64 {
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", windows))]
     {
         TRANSPORT_WAKE_EPOCH.load(std::sync::atomic::Ordering::Acquire)
     }
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(not(any(target_os = "macos", windows)))]
     {
         0
     }
@@ -985,7 +985,18 @@ fn macos_route_dump() -> std::io::Result<Vec<u8>> {
 
 #[cfg(windows)]
 pub(crate) async fn run(plane: Arc<ControlPlane>) -> anyhow::Result<()> {
-    windows::run(plane).await
+    let routes = async {
+        if let Err(error) = windows::run(Arc::clone(&plane)).await {
+            tracing::error!(%error, "Windows network listener exited");
+        }
+    };
+    let power = async {
+        if let Err(error) = power::run(Arc::clone(&plane)).await {
+            tracing::error!(%error, "Windows power listener exited; wake recovery unavailable");
+        }
+    };
+    tokio::join!(routes, power);
+    Ok(())
 }
 
 #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]

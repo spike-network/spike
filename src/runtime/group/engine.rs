@@ -1117,7 +1117,7 @@ impl PolicyEngine {
         self.clear_transport_scope_prefix(&prefix, clear_wireguard);
     }
 
-    #[cfg(any(target_os = "macos", test))]
+    #[cfg(any(target_os = "macos", windows, test))]
     pub(crate) fn clear_retired_wake_transports(&self, epoch: u64) {
         self.clear_transport_scope_prefix(&format!("{:p}:wake={epoch}:", self), true);
     }
