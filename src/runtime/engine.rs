@@ -1404,7 +1404,6 @@ async fn run_with_shutdown_source(
     };
 
     readiness.begin_shutdown();
-    #[cfg(unix)]
     let (editor_shutdown_elapsed, editor_forced_shutdown) = {
         plane.close_editor_tests();
         let started = std::time::Instant::now();
@@ -1440,7 +1439,6 @@ async fn run_with_shutdown_source(
     }
     let signal_name = signal.as_str();
     let shutdown_grace = signal.grace_period(opts.limits.shutdown_deadline);
-    #[cfg(unix)]
     let shutdown_grace = if editor_forced_shutdown.is_some() {
         Duration::ZERO
     } else {
@@ -1546,7 +1544,6 @@ async fn run_with_shutdown_source(
         "shutdown connection classes"
     );
     let stats = drain_connection_tasks(&mut connection_tasks, shutdown_grace, async {
-        #[cfg(unix)]
         if let Some(forced) = editor_forced_shutdown {
             return Ok(forced);
         }
