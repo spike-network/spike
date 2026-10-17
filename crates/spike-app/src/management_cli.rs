@@ -327,6 +327,12 @@ pub(super) fn run_dump(command: DumpCmd, runtime_dir: &Path) -> Result<ExitCode>
                         .resident_bytes
                         .map_or_else(|| "unavailable".into(), |bytes| bytes.to_string())
                 );
+                println!(
+                    "process_footprint_bytes: {}",
+                    performance
+                        .physical_footprint_bytes
+                        .map_or_else(|| "unavailable".into(), |bytes| bytes.to_string())
+                );
                 println!("active_connections: {}", performance.active_connections);
                 println!("dns_cache_entries: {}", performance.dns_cache_entries);
                 println!("virtual_ip_entries: {}", performance.virtual_ip_entries);

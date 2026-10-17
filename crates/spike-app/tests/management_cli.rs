@@ -1687,6 +1687,7 @@ fn dump_performance_reports_runtime_counters_without_guessing_missing_memory() {
     assert_eq!(performance["active_connections"], 2);
     assert_eq!(performance["temporary_rule_entries"], 1);
     assert!(performance.get("resident_bytes").is_none());
+    assert!(performance.get("physical_footprint_bytes").is_none());
     let request = api.finish().remove(0);
     assert!(request.starts_with("GET /spike/performance HTTP/1.1"));
 }

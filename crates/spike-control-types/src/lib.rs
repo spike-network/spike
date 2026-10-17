@@ -935,6 +935,10 @@ pub struct ControlPerformance {
     pub uptime_seconds: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub resident_bytes: Option<u64>,
+    /// Memory charged to the process: the physical footprint on macOS, the
+    /// private working set on Windows and the resident set elsewhere.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub physical_footprint_bytes: Option<u64>,
     pub active_connections: usize,
     pub dns_cache_entries: usize,
     pub virtual_ip_entries: usize,

@@ -280,6 +280,7 @@ enum RuntimeRequest {
     Status,
     Readiness,
     Metrics,
+    Performance,
     TrafficOverview,
     SystemProxyBypass,
     Groups,
@@ -727,6 +728,8 @@ impl SpikeRuntime {
             RuntimeRequest::Metrics => {
                 serde_json::to_value(plane.metrics().await).context("serialize runtime metrics")
             }
+            RuntimeRequest::Performance => serde_json::to_value(plane.performance().await)
+                .context("serialize runtime performance"),
             RuntimeRequest::TrafficOverview => {
                 serde_json::to_value(plane.traffic_overview()).context("serialize traffic overview")
             }
@@ -4340,6 +4343,9 @@ mod tests {
         let overview: RuntimeRequest = serde_json::from_str(r#"{"command":"traffic_overview"}"#)
             .expect("traffic overview parses");
         assert!(matches!(overview, RuntimeRequest::TrafficOverview));
+        let performance: RuntimeRequest =
+            serde_json::from_str(r#"{"command":"performance"}"#).expect("performance parses");
+        assert!(matches!(performance, RuntimeRequest::Performance));
         let bypass: RuntimeRequest = serde_json::from_str(r#"{"command":"system_proxy_bypass"}"#)
             .expect("system proxy bypass parses");
         assert!(matches!(bypass, RuntimeRequest::SystemProxyBypass));

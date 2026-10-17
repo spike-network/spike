@@ -559,6 +559,11 @@ fn temporary_rule_cli_changes_live_route_and_survives_reload() {
             .as_u64()
             .is_some_and(|bytes| bytes > 0)
     );
+    assert!(
+        performance["physical_footprint_bytes"]
+            .as_u64()
+            .is_some_and(|bytes| bytes > 0)
+    );
 
     let matched = runtime.rule(&["match", "rejected.test", "--json"], true);
     assert!(matched.status.success(), "{}", stderr(&matched));

@@ -1135,6 +1135,7 @@ impl ControlPlane {
             revision: snap.revision,
             uptime_seconds: self.started_at.elapsed().as_secs(),
             resident_bytes: performance::resident_bytes(),
+            physical_footprint_bytes: performance::physical_footprint_bytes(),
             active_connections: connections.live,
             dns_cache_entries: dns.cache_entries,
             virtual_ip_entries: dns.fake_ip_entries,
