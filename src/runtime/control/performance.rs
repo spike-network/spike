@@ -25,7 +25,12 @@ pub(super) fn resident_bytes() -> Option<u64> {
     (page_size > 0).then(|| pages.saturating_mul(page_size as u64))
 }
 
-#[cfg(not(any(target_os = "macos", target_os = "linux")))]
+#[cfg(windows)]
+pub(super) fn resident_bytes() -> Option<u64> {
+    windows_memory_counters().map(|counters| counters.WorkingSetSize as u64)
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "linux", windows)))]
 pub(super) fn resident_bytes() -> Option<u64> {
     None
 }
@@ -47,7 +52,52 @@ pub(super) fn physical_footprint_bytes() -> Option<u64> {
     Some(unsafe { info.assume_init().ri_phys_footprint })
 }
 
-#[cfg(not(target_os = "macos"))]
+/// Matches the Task Manager memory column: the private working set, which
+/// excludes shared image pages that `WorkingSetSize` counts.
+#[cfg(windows)]
+pub(super) fn physical_footprint_bytes() -> Option<u64> {
+    windows_memory_counters()
+        .map(|counters| counters.PrivateWorkingSetSize as u64)
+        .filter(|bytes| *bytes > 0)
+        .or_else(resident_bytes)
+}
+
+#[cfg(windows)]
+fn windows_memory_counters()
+-> Option<windows_sys::Win32::System::ProcessStatus::PROCESS_MEMORY_COUNTERS_EX2> {
+    use windows_sys::Win32::System::{
+        ProcessStatus::{
+            K32GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS, PROCESS_MEMORY_COUNTERS_EX2,
+        },
+        Threading::GetCurrentProcess,
+    };
+    let mut counters = PROCESS_MEMORY_COUNTERS_EX2 {
+        cb: std::mem::size_of::<PROCESS_MEMORY_COUNTERS_EX2>() as u32,
+        ..Default::default()
+    };
+    // Older builds reject the EX2 size; the basic layout is its prefix, so
+    // the working set stays valid and the private working set stays zero.
+    for size in [
+        counters.cb,
+        std::mem::size_of::<PROCESS_MEMORY_COUNTERS>() as u32,
+    ] {
+        counters.cb = size;
+        // The pseudo handle needs no close, and the buffer is at least `size` bytes.
+        let ok = unsafe {
+            K32GetProcessMemoryInfo(
+                GetCurrentProcess(),
+                (&mut counters as *mut PROCESS_MEMORY_COUNTERS_EX2).cast(),
+                size,
+            )
+        };
+        if ok != 0 {
+            return Some(counters);
+        }
+    }
+    None
+}
+
+#[cfg(not(any(target_os = "macos", windows)))]
 pub(super) fn physical_footprint_bytes() -> Option<u64> {
     resident_bytes()
 }
@@ -55,13 +105,13 @@ pub(super) fn physical_footprint_bytes() -> Option<u64> {
 #[cfg(test)]
 mod tests {
     #[test]
-    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[cfg(any(target_os = "macos", target_os = "linux", windows))]
     fn reports_positive_current_physical_footprint() {
         assert!(super::physical_footprint_bytes().is_some_and(|bytes| bytes > 0));
     }
 
     #[test]
-    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[cfg(any(target_os = "macos", target_os = "linux", windows))]
     fn reports_positive_current_resident_memory() {
         assert!(super::resident_bytes().is_some_and(|bytes| bytes > 0));
     }

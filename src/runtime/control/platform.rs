@@ -49,7 +49,105 @@ fn load_details() -> PlatformDetails {
     }
 }
 
-#[cfg(not(any(target_os = "macos", target_os = "linux")))]
+/// Reads the servicing build from the registry: version APIs are shimmed
+/// for unmanifested hosts, and `ProductName` still says Windows 10 on 11.
+#[cfg(windows)]
+fn load_details() -> PlatformDetails {
+    const CURRENT_VERSION: &str = r"SOFTWARE\Microsoft\Windows NT\CurrentVersion";
+    let major = registry_dword(CURRENT_VERSION, "CurrentMajorVersionNumber");
+    let minor = registry_dword(CURRENT_VERSION, "CurrentMinorVersionNumber");
+    let build = registry_string(CURRENT_VERSION, "CurrentBuildNumber");
+    let os_version = match (major, minor, build) {
+        (Some(major), Some(minor), Some(build)) => {
+            let mut version = format!("{major}.{minor}.{build}");
+            if let Some(revision) = registry_dword(CURRENT_VERSION, "UBR") {
+                version.push_str(&format!(".{revision}"));
+            }
+            Some(match registry_string(CURRENT_VERSION, "DisplayVersion") {
+                Some(release) => format!("{version} ({release})"),
+                None => version,
+            })
+        }
+        _ => None,
+    };
+    PlatformDetails {
+        os_version,
+        device_model: registry_string(r"HARDWARE\DESCRIPTION\System\BIOS", "SystemProductName"),
+    }
+}
+
+#[cfg(windows)]
+fn registry_dword(key: &str, value: &str) -> Option<u32> {
+    use windows_sys::Win32::System::Registry::RRF_RT_REG_DWORD;
+    let mut data = 0u32;
+    let mut size = std::mem::size_of::<u32>() as u32;
+    registry_value(
+        key,
+        value,
+        RRF_RT_REG_DWORD,
+        (&mut data as *mut u32).cast(),
+        &mut size,
+    )
+    .then_some(data)
+}
+
+#[cfg(windows)]
+fn registry_string(key: &str, value: &str) -> Option<String> {
+    use windows_sys::Win32::System::Registry::RRF_RT_REG_SZ;
+    let mut data = [0u16; 256];
+    let mut size = std::mem::size_of_val(&data) as u32;
+    if !registry_value(
+        key,
+        value,
+        RRF_RT_REG_SZ,
+        data.as_mut_ptr().cast(),
+        &mut size,
+    ) {
+        return None;
+    }
+    let units = &data[..size as usize / 2];
+    let end = units
+        .iter()
+        .position(|unit| *unit == 0)
+        .unwrap_or(units.len());
+    nonempty_value(&String::from_utf16_lossy(&units[..end]))
+}
+
+#[cfg(windows)]
+fn registry_value(
+    key: &str,
+    value: &str,
+    kind: windows_sys::Win32::System::Registry::REG_ROUTINE_FLAGS,
+    data: *mut core::ffi::c_void,
+    size: &mut u32,
+) -> bool {
+    use windows_sys::Win32::{
+        Foundation::ERROR_SUCCESS,
+        System::Registry::{HKEY_LOCAL_MACHINE, RegGetValueW},
+    };
+    let key = wide(key);
+    let value = wide(value);
+    // Both names are NUL-terminated, and `size` describes the caller's buffer;
+    // RegGetValueW NUL-terminates strings it returns within that size.
+    unsafe {
+        RegGetValueW(
+            HKEY_LOCAL_MACHINE,
+            key.as_ptr(),
+            value.as_ptr(),
+            kind,
+            std::ptr::null_mut(),
+            data,
+            size,
+        ) == ERROR_SUCCESS
+    }
+}
+
+#[cfg(windows)]
+fn wide(value: &str) -> Vec<u16> {
+    value.encode_utf16().chain(std::iter::once(0)).collect()
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "linux", windows)))]
 fn load_details() -> PlatformDetails {
     PlatformDetails {
         os_version: None,
@@ -57,7 +155,7 @@ fn load_details() -> PlatformDetails {
     }
 }
 
-#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[cfg(any(target_os = "macos", target_os = "linux", windows))]
 fn nonempty_value(value: &str) -> Option<String> {
     let value = value.trim();
     (!value.is_empty()).then(|| value.to_owned())
