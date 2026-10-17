@@ -5,7 +5,7 @@
 
 use super::bridge::Bridge;
 use super::wintun::Adapter;
-use super::{Security, last_error, net, owned, registry, wide};
+use super::{Security, last_error, log, net, owned, registry, wide};
 use crate::plan::{ADAPTER_NAME, TunPlan};
 use crate::protocol::{
     ErrorKind, PIPE_NAME, PROTOCOL_VERSION, Request, Response, ServiceError, read_message,
@@ -125,7 +125,9 @@ impl Server {
     pub(super) fn start() -> Result<Self> {
         if let Err(error) = restore(&mut WindowsPlatform) {
             // Sessions are refused until a later restore succeeds.
-            eprintln!("spike-service: previous TUN session is not restored: {error:#}");
+            log::error(format_args!(
+                "previous TUN session is not restored: {error:#}"
+            ));
         }
         let first = instance(true).context("another process owns the control pipe")?;
         let shared = Arc::new(Shared::default());
@@ -198,7 +200,7 @@ fn accept(mut listening: OwnedHandle, shared: &Arc<Shared>) {
             match instance(false) {
                 Ok(next) => break next,
                 Err(error) => {
-                    eprintln!("spike-service: {error:#}");
+                    log::error(format_args!("{error:#}"));
                     std::thread::sleep(Duration::from_secs(1));
                     if shared.stopping.load(Ordering::Acquire) {
                         return;
@@ -250,8 +252,11 @@ fn serve(pipe: OwnedHandle, shared: &Shared) {
     let mut state = shared.lock();
     if state.owner.as_ref().is_some_and(|(owner, _)| *owner == id) {
         let (_, session) = state.owner.take().expect("owned session");
-        if let Err(error) = session.stop(&mut WindowsPlatform) {
-            eprintln!("spike-service: TUN restore after disconnect failed: {error:#}");
+        match session.stop(&mut WindowsPlatform) {
+            Ok(()) => log::info("TUN session ended because the application disconnected"),
+            Err(error) => log::error(format_args!(
+                "TUN restore after disconnect failed: {error:#}"
+            )),
         }
     }
 }
@@ -271,6 +276,7 @@ fn handle(
     let process = match caller {
         Ok(process) => process,
         Err(error) => {
+            log::warning(format_args!("refused a control request: {}", error.message));
             return ServiceError::new(error.kind, error.message.clone()).into();
         }
     };
@@ -285,6 +291,13 @@ fn handle(
         }
         Some(_) => true,
         None => false,
+    };
+    let action = match &request {
+        Request::Version => unreachable!("answered above"),
+        Request::Prepare { .. } => "prepare",
+        Request::Activate => "activate",
+        Request::Validate => "validate",
+        Request::Stop => "stop",
     };
     let result = match request {
         Request::Version => unreachable!("answered above"),
@@ -327,6 +340,17 @@ fn handle(
             }
         }
     };
+    match &result {
+        Ok(Response::Prepared { interface, .. }) => {
+            log::info(format_args!("TUN session prepared on {interface}"));
+        }
+        Ok(Response::Activated { dns }) => {
+            log::info(format_args!("TUN session active; name resolution {dns:?}"));
+        }
+        Ok(Response::Stopped) if owned => log::info("TUN session stopped"),
+        Ok(_) => {}
+        Err(error) => log::warning(format_args!("TUN {action} failed: {error:#}")),
+    }
     result.unwrap_or_else(|error| ServiceError::from(error).into())
 }
 

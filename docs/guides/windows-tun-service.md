@@ -58,6 +58,19 @@ SUBNET 规则与分组所需的 SSID/BSSID 由 Core 通过 WLAN API 读取默认
 添加也不记入日志。存在组策略下发的 NRPT 规则时，本地规则会被系统忽略，
 服务改为只依赖网卡 DNS 与 metric，`activate` 返回 `adapter_only`。
 
+## 日志
+
+服务把启动、停止、会话准备/激活/结束、拒绝的请求及失败原因写入“Windows
+日志 › 应用程序”，来源为 `SpikeTun`（`install` 注册，`uninstall` 删除；消息
+文件借用系统自带 .NET Framework 4.8 的 `EventLogMessages.dll`）。周期性
+`validate` 只在失败时记录。日志不含配置内容，但路由失败的原因会带出该路由
+前缀（例如代理服务器的排除路由），分享日志前需留意。`debug` 模式同时输出
+到控制台。
+
+```powershell
+Get-WinEvent -FilterHashtable @{LogName='Application'; ProviderName='SpikeTun'} -MaxEvents 50
+```
+
 ## 崩溃恢复
 
 服务启动时先按恢复日志清理残留路由和 NRPT 规则；日志未能清理时拒绝新会话，

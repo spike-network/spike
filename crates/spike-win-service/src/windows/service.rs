@@ -1,7 +1,7 @@
 //! Service Control Manager integration, installation and removal.
 
 use super::server::Server;
-use super::{event, last_error, wide};
+use super::{event, last_error, log, registry, wide};
 use crate::protocol::SERVICE_NAME;
 use anyhow::{Result, bail};
 use std::ffi::c_void;
@@ -80,16 +80,29 @@ unsafe extern "system" fn service_main(_: u32, _: *mut PWSTR) {
     let server = match Server::start() {
         Ok(server) => server,
         Err(error) => {
-            eprintln!("spike-service: {error:#}");
+            log::error(format_args!("service did not start: {error:#}"));
             report(SERVICE_STOPPED, 1, 0);
             return;
         }
     };
     report(SERVICE_RUNNING, 0, 0);
+    log::info(format_args!(
+        "service {} started",
+        env!("CARGO_PKG_VERSION")
+    ));
     // SAFETY: `stop` is a live event.
     unsafe { WaitForSingleObject(stop.as_raw_handle(), INFINITE) };
     report(SERVICE_STOP_PENDING, 0, STOP_TIMEOUT.as_millis() as u32);
-    let failed = server.shutdown().is_err();
+    let failed = match server.shutdown() {
+        Ok(()) => false,
+        Err(error) => {
+            log::error(format_args!(
+                "network restore at service stop failed: {error:#}"
+            ));
+            true
+        }
+    };
+    log::info("service stopped");
     report(SERVICE_STOPPED, u32::from(failed), 0);
 }
 
@@ -203,6 +216,7 @@ pub(super) fn query() -> Result<Option<(SERVICE_STATUS_CURRENT_STATE, u32)>> {
 /// Installs, or repoints an existing installation at, this executable and
 /// starts it. Upgrades stop the service, replace the files, then install.
 pub fn install() -> Result<()> {
+    registry::register_event_source(SERVICE_NAME, log::MESSAGE_FILE)?;
     let manager = Sc::manager(SC_MANAGER_CONNECT | SC_MANAGER_CREATE_SERVICE)?;
     let path = wide(&format!("\"{}\"", std::env::current_exe()?.display()));
     let name = wide(SERVICE_NAME);
@@ -327,12 +341,12 @@ fn stop_service(service: &Sc) -> Result<()> {
 pub fn uninstall() -> Result<()> {
     let manager = Sc::manager(SC_MANAGER_CONNECT)?;
     let Some(service) = manager.service(SERVICE_STOP | SERVICE_QUERY_STATUS | DELETE)? else {
-        return Ok(());
+        return registry::unregister_event_source(SERVICE_NAME);
     };
     stop_service(&service)?;
     // SAFETY: the handle was opened with delete access.
     if unsafe { DeleteService(service.0) } == 0 {
         bail!(last_error("remove the Spike service"));
     }
-    Ok(())
+    registry::unregister_event_source(SERVICE_NAME)
 }

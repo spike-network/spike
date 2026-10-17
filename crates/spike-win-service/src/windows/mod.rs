@@ -4,6 +4,7 @@
 
 mod bridge;
 pub mod client;
+mod log;
 mod net;
 mod registry;
 mod server;
@@ -40,6 +41,7 @@ pub fn main() -> ExitCode {
     match result {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => {
+            // Interactive commands report to their console only.
             eprintln!("spike-service: {error:#}");
             ExitCode::FAILURE
         }

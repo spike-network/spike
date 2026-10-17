@@ -11,9 +11,9 @@ use windows_sys::Win32::System::LibraryLoader::{
 };
 use windows_sys::Win32::System::Registry::{
     HKEY, HKEY_LOCAL_MACHINE, KEY_QUERY_VALUE, KEY_READ, KEY_SET_VALUE, KEY_WRITE, REG_BINARY,
-    REG_DWORD, REG_MULTI_SZ, REG_OPTION_NON_VOLATILE, REG_SAM_FLAGS, REG_SZ, REG_VALUE_TYPE,
-    RRF_RT_REG_BINARY, RRF_RT_REG_SZ, RegCloseKey, RegCreateKeyExW, RegDeleteKeyW, RegDeleteValueW,
-    RegFlushKey, RegGetValueW, RegOpenKeyExW, RegQueryInfoKeyW, RegSetValueExW,
+    REG_DWORD, REG_EXPAND_SZ, REG_MULTI_SZ, REG_OPTION_NON_VOLATILE, REG_SAM_FLAGS, REG_SZ,
+    REG_VALUE_TYPE, RRF_RT_REG_BINARY, RRF_RT_REG_SZ, RegCloseKey, RegCreateKeyExW, RegDeleteKeyW,
+    RegDeleteValueW, RegFlushKey, RegGetValueW, RegOpenKeyExW, RegQueryInfoKeyW, RegSetValueExW,
 };
 
 const SERVICE_KEY: &str = r"SOFTWARE\Spike\Service";
@@ -25,6 +25,7 @@ const GROUP_POLICY_RULES: &str =
     r"SOFTWARE\Policies\Microsoft\Windows NT\DNSClient\DnsPolicyConfig";
 /// The rule's servers override every other DNS configuration.
 const OVERRIDE_DNS: u32 = 8;
+const EVENT_SOURCE_KEY: &str = r"SYSTEM\CurrentControlSet\Services\EventLog\Application\";
 
 fn check(status: WIN32_ERROR, what: &str) -> Result<()> {
     ensure!(
@@ -148,6 +149,28 @@ impl Key {
 
 fn utf16_bytes(value: &[u16]) -> Vec<u8> {
     value.iter().flat_map(|unit| unit.to_le_bytes()).collect()
+}
+
+/// Registers the service name as an Application event log source.
+pub fn register_event_source(name: &str, message_file: &str) -> Result<()> {
+    let key = Key::create(&format!("{EVENT_SOURCE_KEY}{name}"))?;
+    key.set(
+        "EventMessageFile",
+        REG_EXPAND_SZ,
+        &utf16_bytes(&wide(message_file)),
+    )?;
+    // Error, warning and information.
+    key.set_dword("TypesSupported", 7)
+}
+
+pub fn unregister_event_source(name: &str) -> Result<()> {
+    let path = wide(&format!("{EVENT_SOURCE_KEY}{name}"));
+    // SAFETY: `path` is terminated; the source key has no subkeys.
+    let status = unsafe { RegDeleteKeyW(HKEY_LOCAL_MACHINE, path.as_ptr()) };
+    if status != ERROR_FILE_NOT_FOUND {
+        check(status, "remove the event log source")?;
+    }
+    Ok(())
 }
 
 pub fn load_journal() -> Result<Option<Journal>> {
