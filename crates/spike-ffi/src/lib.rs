@@ -313,7 +313,14 @@ enum RuntimeRequest {
         recent_after: Option<String>,
     },
     HttpCaptureStatus,
-    HttpCaptureRecords,
+    /// Without `after`, the newest summaries the memory limit keeps; with
+    /// it, a page of every retained record whose id follows `after`.
+    HttpCaptureRecords {
+        #[serde(default)]
+        after: Option<u64>,
+        #[serde(default = "default_capture_page")]
+        limit: usize,
+    },
     HttpCaptureRecord {
         id: u64,
     },
@@ -566,6 +573,11 @@ fn default_event_limit() -> usize {
     DEFAULT_EVENT_LIMIT
 }
 
+/// Matches the control API page; Core clamps it to 1..=500.
+fn default_capture_page() -> usize {
+    200
+}
+
 fn default_log_limit() -> usize {
     DEFAULT_LOG_LIMIT
 }
@@ -792,9 +804,12 @@ impl SpikeRuntime {
                 serde_json::to_value(plane.http_capture_status().await)
                     .context("serialize HTTP capture status")
             }
-            RuntimeRequest::HttpCaptureRecords => {
-                serde_json::to_value(plane.http_capture_records().await)
-                    .context("serialize HTTP capture records")
+            RuntimeRequest::HttpCaptureRecords { after, limit } => {
+                let records = match after {
+                    Some(after) => plane.http_capture_records_after(after, limit).await,
+                    None => plane.http_capture_records().await,
+                };
+                serde_json::to_value(records).context("serialize HTTP capture records")
             }
             RuntimeRequest::HttpCaptureRecord { id } => {
                 let record = plane
@@ -4306,6 +4321,30 @@ mod tests {
         assert!(matches!(
             records,
             RuntimeRequest::ScriptLog { script: Some(script), limit: 20 } if script == "Refresh"
+        ));
+    }
+
+    #[test]
+    fn capture_records_page_only_when_asked() {
+        let summaries: RuntimeRequest =
+            serde_json::from_str(r#"{"command":"http_capture_records"}"#)
+                .expect("capture records parse");
+        assert!(matches!(
+            summaries,
+            RuntimeRequest::HttpCaptureRecords {
+                after: None,
+                limit: 200
+            }
+        ));
+        let page: RuntimeRequest =
+            serde_json::from_str(r#"{"command":"http_capture_records","after":0,"limit":50}"#)
+                .expect("capture page parses");
+        assert!(matches!(
+            page,
+            RuntimeRequest::HttpCaptureRecords {
+                after: Some(0),
+                limit: 50
+            }
         ));
     }
 
