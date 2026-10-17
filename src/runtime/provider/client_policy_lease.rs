@@ -11,6 +11,7 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use super::file_lease::FileLease;
+use crate::runtime::profile_file_management::{file_identity, path_identity};
 
 const STORE: &str = ".spike-client-policies-v1";
 const LOCK: &str = "readers.lock";
@@ -96,20 +97,13 @@ impl ClientPolicyRead {
         if !fs::symlink_metadata(&self.directory)?.is_dir() {
             bail!("client-policy lease store changed while loading the profile");
         }
-        let metadata = fs::symlink_metadata(self.directory.join(LOCK))?;
-        if !metadata.is_file() {
+        let path = self.directory.join(LOCK);
+        if !fs::symlink_metadata(&path)?.is_file() {
             bail!("client-policy read lease changed while loading the profile");
         }
-        let pinned = lock.file().metadata()?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::MetadataExt;
-            if metadata.dev() != pinned.dev() || metadata.ino() != pinned.ino() {
-                bail!("client-policy read lease was replaced while loading the profile");
-            }
+        if path_identity(&path)? != file_identity(lock.file())? {
+            bail!("client-policy read lease was replaced while loading the profile");
         }
-        #[cfg(not(unix))]
-        let _ = pinned;
         Ok(())
     }
 }
