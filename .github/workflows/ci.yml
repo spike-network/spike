@@ -137,6 +137,13 @@ jobs:
           cargo xwin clippy --locked --target x86_64-pc-windows-msvc
           --workspace --all-targets --all-features -- -D warnings
 
+      # Clippy stops before linking; this resolves every Windows import
+      # against the SDK libraries without running the tests.
+      - name: Link Windows test binaries
+        run: >-
+          cargo xwin test --no-run --locked --target x86_64-pc-windows-msvc
+          --workspace --all-features
+
   capture:
     name: Privileged Linux capture (${{ matrix.capture }})
     runs-on: [self-hosted, Linux, X64, groot]
