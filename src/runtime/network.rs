@@ -214,11 +214,20 @@ fn invalidate_cache(cache: &Mutex<NetworkCache>) {
 }
 
 fn capture() -> NetworkSnapshot {
-    let ssid = env_value("SPIKE_SSID");
-    let bssid = env_value("SPIKE_BSSID");
+    #[cfg_attr(not(windows), allow(unused_mut))]
+    let mut ssid = env_value("SPIKE_SSID");
+    #[cfg_attr(not(windows), allow(unused_mut))]
+    let mut bssid = env_value("SPIKE_BSSID");
     let mccmnc = env_value("SPIKE_MCCMNC");
     let cellular_radio = env_value("SPIKE_CELLULAR_RADIO");
     let (routers, default_interface) = default_routes();
+    #[cfg(windows)]
+    if ssid.is_none()
+        && bssid.is_none()
+        && let Some(alias) = default_interface.as_deref()
+    {
+        (ssid, bssid) = windows::wifi_identity(alias);
+    }
     let mut network_type = env_value("SPIKE_NETWORK_TYPE")
         .as_deref()
         .and_then(parse_network_type);

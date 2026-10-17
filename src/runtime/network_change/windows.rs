@@ -1,8 +1,8 @@
 //! Windows network path notifications from IP Helper.
 //!
-//! Route, unicast address and interface notifications only wake the
-//! listener; the default path fingerprint decides whether anything the
-//! runtime depends on actually changed.
+//! Route, unicast address, interface and WLAN association notifications only
+//! wake the listener; the default path fingerprint decides whether anything
+//! the runtime depends on actually changed.
 
 use super::{NetworkPathFingerprint, confirm_path_fingerprint_change, initial_path_fingerprint};
 use crate::runtime::control::ControlPlane;
@@ -16,6 +16,13 @@ use windows_sys::Win32::NetworkManagement::IpHelper::{
     CancelMibChangeNotify2, MIB_IPFORWARD_ROW2, MIB_IPINTERFACE_ROW, MIB_NOTIFICATION_TYPE,
     MIB_UNICASTIPADDRESS_ROW, NotifyIpInterfaceChange, NotifyRouteChange2,
     NotifyUnicastIpAddressChange,
+};
+use windows_sys::Win32::NetworkManagement::WiFi::{
+    L2_NOTIFICATION_DATA, WLAN_API_VERSION_2_0, WLAN_NOTIFICATION_SOURCE_ACM,
+    WLAN_NOTIFICATION_SOURCE_MSM, WlanCloseHandle, WlanOpenHandle, WlanRegisterNotification,
+    wlan_notification_acm_connection_complete, wlan_notification_acm_disconnected,
+    wlan_notification_msm_connected, wlan_notification_msm_disconnected,
+    wlan_notification_msm_roaming_end,
 };
 use windows_sys::Win32::Networking::WinSock::AF_UNSPEC;
 
@@ -44,10 +51,20 @@ pub(super) fn current_path_fingerprint() -> std::io::Result<NetworkPathFingerpri
         .iter()
         .map(|(_, alias, _)| alias.as_str())
         .collect::<BTreeSet<_>>();
-    let route_records = routes
+    let mut route_records = routes
         .iter()
         .map(|(metric, alias, gateway)| format!("{metric}\0{alias}\0{gateway}").into_bytes())
-        .collect();
+        .collect::<Vec<_>>();
+    // Joining another network or roaming to another access point keeps the
+    // routes but can change which subnet rules apply.
+    for alias in &aliases {
+        let (ssid, bssid) = crate::runtime::network::windows::wifi_identity(alias);
+        if ssid.is_some() || bssid.is_some() {
+            let ssid = ssid.unwrap_or_default();
+            let bssid = bssid.unwrap_or_default();
+            route_records.push(format!("wifi\0{alias}\0{ssid}\0{bssid}").into_bytes());
+        }
+    }
     let mut interfaces = HashSet::new();
     let mut address_records = Vec::new();
     for interface in if_addrs::get_if_addrs()? {
@@ -69,9 +86,12 @@ pub(super) fn current_path_fingerprint() -> std::io::Result<NetworkPathFingerpri
     ))
 }
 
-/// IP Helper registrations sharing one boxed sender as their context.
+/// IP Helper and WLAN registrations sharing one boxed sender as their
+/// context.
 struct Subscriptions {
     handles: Vec<HANDLE>,
+    /// WLAN client handle; null when the machine has no WLAN service.
+    wlan: HANDLE,
     context: *mut mpsc::Sender<()>,
 }
 
@@ -83,6 +103,7 @@ impl Subscriptions {
     fn register(sender: mpsc::Sender<()>) -> anyhow::Result<Self> {
         let mut subscriptions = Self {
             handles: Vec::new(),
+            wlan: std::ptr::null_mut(),
             context: Box::into_raw(Box::new(sender)),
         };
         let context = subscriptions.context.cast_const().cast();
@@ -118,6 +139,7 @@ impl Subscriptions {
                 "interface",
             )?;
             subscriptions.handles.push(handle);
+            subscriptions.wlan = register_wlan(context);
         }
         Ok(subscriptions)
     }
@@ -125,6 +147,11 @@ impl Subscriptions {
 
 impl Drop for Subscriptions {
     fn drop(&mut self) {
+        if !self.wlan.is_null() {
+            // SAFETY: opened by `register_wlan`. Closing waits for a callback
+            // already running and ends the registration.
+            unsafe { WlanCloseHandle(self.wlan, std::ptr::null()) };
+        }
         for handle in self.handles.drain(..) {
             // SAFETY: each handle came from a successful registration.
             // Cancelling waits for callbacks already running, so none can
@@ -135,6 +162,48 @@ impl Drop for Subscriptions {
         // reachable from any registration.
         drop(unsafe { Box::from_raw(self.context) });
     }
+}
+
+/// Registers for association changes; machines without Wi-Fi hardware or
+/// with the WLAN service stopped simply get none.
+///
+/// # Safety
+///
+/// `context` must stay valid until the returned handle is closed.
+unsafe fn register_wlan(context: *const core::ffi::c_void) -> HANDLE {
+    let mut version = 0;
+    let mut client = std::ptr::null_mut();
+    // SAFETY: out-parameters are locals; the handle is closed on failure.
+    unsafe {
+        if WlanOpenHandle(
+            WLAN_API_VERSION_2_0,
+            std::ptr::null(),
+            &mut version,
+            &mut client,
+        ) != NO_ERROR
+        {
+            tracing::debug!("WLAN service unavailable; Wi-Fi changes follow IP notifications only");
+            return std::ptr::null_mut();
+        }
+        let status = WlanRegisterNotification(
+            client,
+            WLAN_NOTIFICATION_SOURCE_ACM | WLAN_NOTIFICATION_SOURCE_MSM,
+            1,
+            Some(wlan_changed),
+            context,
+            std::ptr::null(),
+            std::ptr::null_mut(),
+        );
+        if status != NO_ERROR {
+            tracing::debug!(
+                error = %std::io::Error::from_raw_os_error(status as i32),
+                "register WLAN notifications"
+            );
+            WlanCloseHandle(client, std::ptr::null());
+            return std::ptr::null_mut();
+        }
+    }
+    client
 }
 
 fn check(status: WIN32_ERROR, kind: &str) -> anyhow::Result<()> {
@@ -164,6 +233,36 @@ unsafe extern "system" fn route_changed(
     }
     // SAFETY: see `wake`.
     unsafe { wake(context) };
+}
+
+unsafe extern "system" fn wlan_changed(
+    data: *mut L2_NOTIFICATION_DATA,
+    context: *mut core::ffi::c_void,
+) {
+    // SAFETY: the WLAN service passes a notification valid for this call.
+    let Some(data) = (unsafe { data.as_ref() }) else {
+        return;
+    };
+    let code = data.NotificationCode as i32;
+    let relevant = match data.NotificationSource {
+        WLAN_NOTIFICATION_SOURCE_ACM => [
+            wlan_notification_acm_connection_complete,
+            wlan_notification_acm_disconnected,
+        ]
+        .contains(&code),
+        // Roaming keeps the SSID but changes the BSSID.
+        WLAN_NOTIFICATION_SOURCE_MSM => [
+            wlan_notification_msm_connected,
+            wlan_notification_msm_disconnected,
+            wlan_notification_msm_roaming_end,
+        ]
+        .contains(&code),
+        _ => false,
+    };
+    if relevant {
+        // SAFETY: see `wake`.
+        unsafe { wake(context.cast_const()) };
+    }
 }
 
 unsafe extern "system" fn address_changed(

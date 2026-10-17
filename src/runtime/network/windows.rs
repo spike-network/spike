@@ -24,8 +24,61 @@ fn network_type_for(if_type: u32) -> NetworkType {
     }
 }
 
+/// Whether Windows let Spike read the Wi-Fi network identity. Windows 11
+/// hides SSID and BSSID from desktop apps that location privacy blocks.
 #[cfg(windows)]
-pub(crate) use system::{default_routes, is_tunnel};
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum WifiAccess {
+    Allowed,
+    Denied,
+}
+
+/// The last answer from the WLAN service; `None` until a Wi-Fi outlet was
+/// queried.
+#[cfg(windows)]
+static WIFI_ACCESS: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+
+#[cfg(windows)]
+pub(crate) fn wifi_access() -> Option<WifiAccess> {
+    match WIFI_ACCESS.load(std::sync::atomic::Ordering::Relaxed) {
+        1 => Some(WifiAccess::Allowed),
+        2 => Some(WifiAccess::Denied),
+        _ => None,
+    }
+}
+
+#[cfg(windows)]
+fn record_wifi_access(access: WifiAccess) {
+    let value = match access {
+        WifiAccess::Allowed => 1,
+        WifiAccess::Denied => 2,
+    };
+    WIFI_ACCESS.store(value, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// SSIDs are up to 32 octets with no declared encoding; nearly all are
+/// UTF-8, and the rest are shown lossily rather than dropped.
+#[cfg_attr(not(windows), allow(dead_code))]
+fn decode_ssid(octets: &[u8], length: u32) -> Option<String> {
+    let length = usize::try_from(length).ok()?.min(octets.len());
+    let ssid = String::from_utf8_lossy(&octets[..length]).into_owned();
+    (!ssid.is_empty()).then_some(ssid)
+}
+
+/// The colon-separated lowercase form CoreWLAN reports on macOS.
+#[cfg_attr(not(windows), allow(dead_code))]
+fn format_bssid(octets: [u8; 6]) -> Option<String> {
+    (octets != [0; 6]).then(|| {
+        octets
+            .iter()
+            .map(|octet| format!("{octet:02x}"))
+            .collect::<Vec<_>>()
+            .join(":")
+    })
+}
+
+#[cfg(windows)]
+pub(crate) use system::{default_routes, is_tunnel, wifi_identity};
 #[cfg(windows)]
 pub(super) use system::{network_type, ping_v4};
 
@@ -33,14 +86,21 @@ pub(super) use system::{network_type, ping_v4};
 mod system {
     use super::super::NetworkType;
     use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
-    use windows_sys::Win32::Foundation::{INVALID_HANDLE_VALUE, NO_ERROR};
+    use windows_sys::Win32::Foundation::{ERROR_ACCESS_DENIED, INVALID_HANDLE_VALUE, NO_ERROR};
     use windows_sys::Win32::NetworkManagement::IpHelper::{
-        ConvertInterfaceAliasToLuid, ConvertInterfaceLuidToAlias, FreeMibTable, GetIfEntry2,
-        GetIpForwardTable2, GetIpInterfaceEntry, ICMP_ECHO_REPLY, IP_SUCCESS, IcmpCloseHandle,
-        IcmpCreateFile, IcmpSendEcho, MIB_IF_ROW2, MIB_IPFORWARD_TABLE2, MIB_IPINTERFACE_ROW,
+        ConvertInterfaceAliasToLuid, ConvertInterfaceLuidToAlias, ConvertInterfaceLuidToGuid,
+        FreeMibTable, GetIfEntry2, GetIpForwardTable2, GetIpInterfaceEntry, ICMP_ECHO_REPLY,
+        IP_SUCCESS, IcmpCloseHandle, IcmpCreateFile, IcmpSendEcho, MIB_IF_ROW2,
+        MIB_IPFORWARD_TABLE2, MIB_IPINTERFACE_ROW,
     };
     use windows_sys::Win32::NetworkManagement::Ndis::NET_LUID_LH;
+    use windows_sys::Win32::NetworkManagement::WiFi::{
+        WLAN_API_VERSION_2_0, WLAN_CONNECTION_ATTRIBUTES, WlanCloseHandle, WlanFreeMemory,
+        WlanOpenHandle, WlanQueryInterface, wlan_interface_state_connected,
+        wlan_intf_opcode_current_connection,
+    };
     use windows_sys::Win32::Networking::WinSock::{AF_INET, AF_INET6, AF_UNSPEC, SOCKADDR_INET};
+    use windows_sys::core::GUID;
 
     /// `NDIS_IFALIAS_MAXLEN` plus the terminator.
     const ALIAS_CAPACITY: usize = 257;
@@ -159,6 +219,89 @@ mod system {
         }
     }
 
+    /// SSID and BSSID of the Wi-Fi network `alias` is associated with.
+    /// Records whether location privacy hid them. Other media are never
+    /// asked, so a wired machine does not meet the location prompt.
+    pub(crate) fn wifi_identity(alias: &str) -> (Option<String>, Option<String>) {
+        if interface_type(alias) != Some(super::IF_TYPE_IEEE80211) {
+            return (None, None);
+        }
+        let Some(guid) = interface_guid(alias) else {
+            return (None, None);
+        };
+        // SAFETY: the client handle is closed and the returned attributes
+        // freed before leaving the block; the attributes are read only when
+        // the service returned at least a whole structure.
+        unsafe {
+            let mut version = 0;
+            let mut client = std::ptr::null_mut();
+            if WlanOpenHandle(
+                WLAN_API_VERSION_2_0,
+                std::ptr::null(),
+                &mut version,
+                &mut client,
+            ) != NO_ERROR
+            {
+                return (None, None);
+            }
+            let mut size = 0;
+            let mut data = std::ptr::null_mut();
+            let status = WlanQueryInterface(
+                client,
+                &guid,
+                wlan_intf_opcode_current_connection,
+                std::ptr::null(),
+                &mut size,
+                &mut data,
+                std::ptr::null_mut(),
+            );
+            let identity = match status {
+                NO_ERROR => {
+                    super::record_wifi_access(super::WifiAccess::Allowed);
+                    let attributes = data.cast::<WLAN_CONNECTION_ATTRIBUTES>();
+                    if size as usize >= size_of::<WLAN_CONNECTION_ATTRIBUTES>()
+                        && (*attributes).isState == wlan_interface_state_connected
+                    {
+                        let association = &(*attributes).wlanAssociationAttributes;
+                        (
+                            super::decode_ssid(
+                                &association.dot11Ssid.ucSSID,
+                                association.dot11Ssid.uSSIDLength,
+                            ),
+                            super::format_bssid(association.dot11Bssid),
+                        )
+                    } else {
+                        (None, None)
+                    }
+                }
+                ERROR_ACCESS_DENIED => {
+                    super::record_wifi_access(super::WifiAccess::Denied);
+                    (None, None)
+                }
+                // Not associated, or the radio is off.
+                _ => (None, None),
+            };
+            if !data.is_null() {
+                WlanFreeMemory(data);
+            }
+            WlanCloseHandle(client, std::ptr::null());
+            identity
+        }
+    }
+
+    fn interface_guid(alias: &str) -> Option<GUID> {
+        let alias = alias.encode_utf16().chain(Some(0)).collect::<Vec<_>>();
+        // SAFETY: `alias` is terminated and both out-parameters are locals.
+        unsafe {
+            let mut luid: NET_LUID_LH = std::mem::zeroed();
+            if ConvertInterfaceAliasToLuid(alias.as_ptr(), &mut luid) != NO_ERROR {
+                return None;
+            }
+            let mut guid: GUID = std::mem::zeroed();
+            (ConvertInterfaceLuidToGuid(&luid, &mut guid) == NO_ERROR).then_some(guid)
+        }
+    }
+
     fn alias(luid: &NET_LUID_LH) -> Option<String> {
         let mut buffer = [0u16; ALIAS_CAPACITY];
         // SAFETY: the length passed is the buffer's capacity in characters.
@@ -199,5 +342,19 @@ mod tests {
         assert!(is_tunnel_type(IF_TYPE_TUNNEL));
         assert!(!is_tunnel_type(IF_TYPE_IEEE80211));
         assert!(!is_tunnel_type(6));
+    }
+
+    #[test]
+    fn formats_wifi_identity_like_corewlan() {
+        let mut octets = [0u8; 32];
+        octets[..9].copy_from_slice(b"Mock-WLAN");
+        assert_eq!(decode_ssid(&octets, 9).as_deref(), Some("Mock-WLAN"));
+        assert_eq!(decode_ssid(&octets, 64).map(|ssid| ssid.len()), Some(32));
+        assert_eq!(decode_ssid(&octets, 0), None);
+        assert_eq!(
+            format_bssid([0x02, 0x00, 0x5e, 0x10, 0x0a, 0xff]).as_deref(),
+            Some("02:00:5e:10:0a:ff")
+        );
+        assert_eq!(format_bssid([0; 6]), None);
     }
 }

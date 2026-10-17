@@ -47,6 +47,13 @@ TUN 内的 ICMP/ICMPv6 echo 由应用进程内的 Core 用 ICMP helper API
 （`IcmpSendEcho2Ex` / `Icmp6SendEcho2`）以物理出口的首选地址为源发送，
 因此不会回到 Spike 网卡；不经过代理策略。
 
+SUBNET 规则与分组所需的 SSID/BSSID 由 Core 通过 WLAN API 读取默认出口
+（仅 Wi-Fi 网卡）的当前关联；WLAN 关联、断开和漫游通知与 IP Helper 通知一起
+触发网络变化。Windows 11 的定位隐私关闭时 WLAN API 返回拒绝，SSID/BSSID
+保持未知，`network_summary` 报告 `wifi_access: denied` 并给出警告，应用可据此
+引导用户打开“设置 › 隐私和安全性 › 位置”。环境变量 `SPIKE_SSID` /
+`SPIKE_BSSID` 仍优先。
+
 已有接口（局域网或其他 VPN）上已存在的同前缀排除路由会被保留，既不重复
 添加也不记入日志。存在组策略下发的 NRPT 规则时，本地规则会被系统忽略，
 服务改为只依赖网卡 DNS 与 metric，`activate` 返回 `adapter_only`。

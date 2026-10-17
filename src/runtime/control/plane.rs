@@ -5032,6 +5032,22 @@ impl ControlPlane {
         if dns_servers.is_empty() {
             warnings.push("the active profile has no explicit DNS server".into());
         }
+        #[cfg(windows)]
+        let wifi_access = crate::runtime::network::windows::wifi_access().map(|access| {
+            use crate::runtime::network::windows::WifiAccess;
+            match access {
+                WifiAccess::Allowed => "allowed".to_owned(),
+                WifiAccess::Denied => {
+                    warnings.push(
+                        "Windows location access is off for Spike, so SSID and BSSID are unavailable to subnet rules"
+                            .into(),
+                    );
+                    "denied".to_owned()
+                }
+            }
+        });
+        #[cfg(not(windows))]
+        let wifi_access = None;
         crate::runtime::ControlNetworkSummary {
             schema_version: 1,
             ok: true,
@@ -5040,6 +5056,7 @@ impl ControlPlane {
             routers: network.routers.iter().map(ToString::to_string).collect(),
             network_type: network.network_type,
             ssid: network.ssid,
+            wifi_access,
             dns_servers,
             warnings,
         }

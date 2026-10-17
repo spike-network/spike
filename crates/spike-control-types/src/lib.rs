@@ -381,6 +381,10 @@ pub struct ControlNetworkSummary {
     pub network_type: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ssid: Option<String>,
+    /// `allowed` or `denied` where the OS gates Wi-Fi identity behind
+    /// location privacy (Windows); absent where it does not apply.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wifi_access: Option<String>,
     pub dns_servers: Vec<String>,
     pub warnings: Vec<String>,
 }
