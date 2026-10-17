@@ -292,6 +292,12 @@ char *spike_tun_prepare(const char *config_json);
  * when no CA is declared. Resolves local includes and Keystore references using
  * runtime precedence, without module overlays, downloads or condition evaluation.
  * Invalid references return an error. Private local editor use only; never log it.
+ * generate_mitm_ca {} returns {material:{encoded,password},certificate} for a new
+ * self-signed ECDSA P-256 CA valid ten years; inspect_mitm_ca {material} validates
+ * material as the data plane loads it and returns {certificate}. certificate is
+ * {common_name,certificate (DER base64),sha1,sha256 (uppercase hex),not_before,
+ * not_after (unix seconds)}. Neither writes files or touches a trust store; the
+ * material is private and must never be logged.
  * keystore_entries {source} returns {entries} including private definitions,
  * inferred kinds, physical lines and conditions. parse_keystore_definition {body}
  * returns {parameters:[[key,value]]}; serialize_keystore_definition {definition}

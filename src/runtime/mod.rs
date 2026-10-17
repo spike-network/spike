@@ -261,7 +261,9 @@ pub use http_inspect::editor_form::{
     RewriteFormDefinition, RewriteFormField, new_rewrite_form_definition,
     parse_rewrite_form_definition, rewrite_form_schema, serialize_rewrite_form_definition,
 };
-pub use http_inspect::mitm::{MitmCaMaterial, load_mitm_ca_material};
+pub use http_inspect::mitm::{
+    MitmCaCertificate, MitmCaMaterial, generate_mitm_ca, inspect_mitm_ca, load_mitm_ca_material,
+};
 pub use limits::{
     DEFAULT_MAX_CONNECTIONS, DEFAULT_MAX_CONTROL_CONNECTIONS, DEFAULT_SHUTDOWN_DEADLINE,
     DEFAULT_TCP_IDLE_TIMEOUT, DEFAULT_UDP_SESSION_IDLE_TIMEOUT, MAX_CONFIGURED_CONNECTIONS,

@@ -662,6 +662,10 @@ enum Request {
     FileMitmCaMaterial {
         path: std::path::PathBuf,
     },
+    GenerateMitmCa {},
+    InspectMitmCa {
+        material: spike_core::runtime::MitmCaMaterial,
+    },
     MitmSchema {},
     MitmEntries {
         source: String,
@@ -1587,6 +1591,14 @@ pub(super) fn request(source: &str) -> Result<Value> {
             };
             Ok(json!({"material": material}))
         }
+        Request::GenerateMitmCa {} => {
+            let material = spike_core::runtime::generate_mitm_ca()?;
+            let certificate = spike_core::runtime::inspect_mitm_ca(&material)?;
+            Ok(json!({"material": material, "certificate": certificate}))
+        }
+        Request::InspectMitmCa { material } => Ok(json!({
+            "certificate": spike_core::runtime::inspect_mitm_ca(&material)?
+        })),
         Request::TailscaleSchema {} => {
             Ok(json!({ "fields": spike_core::profile::TAILSCALE_EDITOR_KEYS }))
         }
@@ -5937,6 +5949,24 @@ mod tests {
         let debug = format!("{material:?}");
         assert!(!debug.contains("mock-encoded"));
         assert!(!debug.contains("mock-secret"));
+    }
+
+    #[test]
+    fn generated_mitm_ca_round_trips_through_inspection() {
+        let generated = request(r#"{"command":"generate_mitm_ca"}"#).unwrap();
+        let inspected = request(
+            &json!({"command":"inspect_mitm_ca", "material":generated["material"]}).to_string(),
+        )
+        .unwrap();
+        assert_eq!(inspected["certificate"], generated["certificate"]);
+        assert!(
+            request(
+                &json!({"command":"inspect_mitm_ca", "material":{
+                    "encoded":generated["material"]["encoded"], "password":"mock-pass"}})
+                .to_string(),
+            )
+            .is_err()
+        );
     }
 
     #[test]

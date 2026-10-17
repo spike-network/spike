@@ -9,6 +9,7 @@ use p12_keystore::{KeyStore, KeyStoreEntry, Pkcs12ImportPolicy};
 use rcgen::{CertificateParams, DistinguishedName, DnType, Issuer, KeyPair};
 use rustls::ServerConfig;
 use rustls_pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
+use sha2::Digest as _;
 use std::collections::HashMap;
 use std::net::IpAddr;
 use std::sync::{Arc, Mutex};
@@ -318,7 +319,7 @@ fn cidr_contains(host: IpAddr, network: IpAddr, prefix: u8) -> bool {
     }
 }
 
-#[derive(serde::Serialize)]
+#[derive(serde::Serialize, serde::Deserialize)]
 pub struct MitmCaMaterial {
     pub encoded: String,
     pub password: String,
@@ -504,6 +505,96 @@ pub fn load_mitm_ca_material(profile: &Profile) -> Result<MitmCaMaterial> {
     Ok(MitmCaMaterial { encoded, password })
 }
 
+/// Lifetime of a generated CA; leaves are minted per connection, so only the
+/// root needs to last.
+const GENERATED_CA_DAYS: i64 = 3650;
+
+/// A new self-signed CA in the `ca-p12` / `ca-passphrase` form, for hosts
+/// without a system tool to create one.
+pub fn generate_mitm_ca() -> Result<MitmCaMaterial> {
+    let name = format!("Spike Generated CA {:08X}", rand::random::<u32>());
+    let mut params = CertificateParams::new(Vec::new())?;
+    params.distinguished_name = DistinguishedName::new();
+    params
+        .distinguished_name
+        .push(DnType::CommonName, name.as_str());
+    params.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
+    params.key_usages = vec![
+        rcgen::KeyUsagePurpose::DigitalSignature,
+        rcgen::KeyUsagePurpose::KeyCertSign,
+        rcgen::KeyUsagePurpose::CrlSign,
+    ];
+    // Start a day early so a client with a slow clock accepts it at once.
+    let date = |offset: chrono::TimeDelta| {
+        let day = (chrono::Utc::now() + offset).date_naive();
+        rcgen::date_time_ymd(
+            chrono::Datelike::year(&day),
+            chrono::Datelike::month(&day) as u8,
+            chrono::Datelike::day(&day) as u8,
+        )
+    };
+    params.not_before = date(chrono::TimeDelta::days(-1));
+    params.not_after = date(chrono::TimeDelta::days(GENERATED_CA_DAYS));
+    let key = KeyPair::generate()?;
+    let certificate = params.self_signed(&key)?;
+    let chain = p12_keystore::PrivateKeyChain::new(
+        name.as_str(),
+        p12_keystore::PrivateKey::from_der(&key.serialize_der())
+            .context("encode the generated CA key")?,
+        [p12_keystore::Certificate::from_der(certificate.der())
+            .context("encode the generated CA certificate")?],
+    );
+    let mut store = KeyStore::new();
+    store.add_entry(&name, KeyStoreEntry::PrivateKeyChain(chain));
+    let password = hex::encode(rand::random::<[u8; 16]>());
+    let archive = store
+        .writer(&password)
+        .write()
+        .context("encode the generated CA PKCS#12")?;
+    Ok(MitmCaMaterial {
+        encoded: base64::engine::general_purpose::STANDARD.encode(archive),
+        password,
+    })
+}
+
+/// The public half of a CA, as a host needs it to install or look up trust.
+#[derive(Debug, serde::Serialize)]
+pub struct MitmCaCertificate {
+    pub common_name: String,
+    /// DER, base64.
+    pub certificate: String,
+    /// Uppercase hex SHA-1, the thumbprint Windows certificate stores use.
+    pub sha1: String,
+    pub sha256: String,
+    /// Unix seconds.
+    pub not_before: i64,
+    pub not_after: i64,
+}
+
+/// Validates CA material exactly as the data plane loads it and describes
+/// its certificate.
+pub fn inspect_mitm_ca(material: &MitmCaMaterial) -> Result<MitmCaCertificate> {
+    let (_, der) = issuer_from_material(material)?;
+    let (_, certificate) = x509_parser::parse_x509_certificate(der.as_ref())
+        .map_err(|error| anyhow::anyhow!("[MITM] CA certificate is invalid: {error}"))?;
+    let common_name = certificate
+        .subject()
+        .iter_common_name()
+        .next()
+        .and_then(|name| name.as_str().ok())
+        .unwrap_or_default()
+        .to_owned();
+    let validity = certificate.validity();
+    Ok(MitmCaCertificate {
+        common_name,
+        certificate: base64::engine::general_purpose::STANDARD.encode(der.as_ref()),
+        sha1: hex::encode_upper(sha1::Sha1::digest(der.as_ref())),
+        sha256: hex::encode_upper(sha2::Sha256::digest(der.as_ref())),
+        not_before: validity.not_before.timestamp(),
+        not_after: validity.not_after.timestamp(),
+    })
+}
+
 fn keystore_source(profile: &Profile, name: &str) -> Result<MitmCaMaterial> {
     let (encoded, password) = crate::profile::resolve_mitm_keystore_material(profile, name)
         .map_err(anyhow::Error::msg)?;
@@ -544,6 +635,31 @@ fn issuer_from_material(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn generated_ca_loads_like_profile_material_and_signs_leaves() {
+        let material = generate_mitm_ca().unwrap();
+        let certificate = inspect_mitm_ca(&material).unwrap();
+        assert!(certificate.common_name.starts_with("Spike Generated CA "));
+        assert_eq!(certificate.sha1.len(), 40);
+        assert_eq!(certificate.sha256.len(), 64);
+        let lifetime = certificate.not_after - certificate.not_before;
+        assert!(
+            (GENERATED_CA_DAYS * 86_400..=(GENERATED_CA_DAYS + 2) * 86_400).contains(&lifetime)
+        );
+        let (issuer, _) = issuer_from_material(&material).unwrap();
+        let mut leaf = CertificateParams::new(vec!["example.test".into()]).unwrap();
+        leaf.distinguished_name = DistinguishedName::new();
+        leaf.signed_by(&KeyPair::generate().unwrap(), &issuer)
+            .unwrap();
+
+        let wrong = MitmCaMaterial {
+            encoded: material.encoded.clone(),
+            password: "mock-pass".into(),
+        };
+        assert!(inspect_mitm_ca(&wrong).is_err());
+        assert_ne!(generate_mitm_ca().unwrap().password, material.password);
+    }
 
     #[test]
     fn hostname_list_supports_exclusions_and_wildcards() {
