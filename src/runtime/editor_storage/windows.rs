@@ -117,16 +117,45 @@ pub(in crate::runtime) fn create_private_directory(path: &Path) -> io::Result<()
 /// Owned by this process's user (or its default owner, Administrators when
 /// elevated), and every allow entry is for that user, SYSTEM or
 /// Administrators. Entry kinds this does not interpret are rejected.
-pub(in crate::runtime) fn is_private(directory: &impl AsRawHandle) -> io::Result<bool> {
+pub(in crate::runtime) fn is_private(object: &impl AsRawHandle) -> io::Result<bool> {
+    let access = access(object)?;
+    Ok(access.owned && !access.foreign_read && !access.foreign_write)
+}
+
+/// What an object's owner and DACL grant beyond this process's user.
+pub(in crate::runtime) struct Access {
+    /// Owned by this process's user or its default owner.
+    pub(in crate::runtime) owned: bool,
+    /// Another principal may read it.
+    pub(in crate::runtime) foreign_read: bool,
+    /// Another principal may modify, delete or re-permission it; also set for
+    /// entry kinds this does not interpret.
+    pub(in crate::runtime) foreign_write: bool,
+}
+
+/// Rights that change an object, its children, its security or its owner.
+const WRITE_RIGHTS: u32 = 0x0002 // FILE_WRITE_DATA / FILE_ADD_FILE
+    | 0x0004 // FILE_APPEND_DATA / FILE_ADD_SUBDIRECTORY
+    | 0x0010 // FILE_WRITE_EA
+    | 0x0040 // FILE_DELETE_CHILD
+    | 0x0100 // FILE_WRITE_ATTRIBUTES
+    | 0x0001_0000 // DELETE
+    | 0x0004_0000 // WRITE_DAC
+    | 0x0008_0000 // WRITE_OWNER
+    | 0x1000_0000 // GENERIC_ALL
+    | 0x4000_0000; // GENERIC_WRITE
+
+/// Reads the owner and DACL of a handle opened with `READ_CONTROL`. Deny
+/// entries are ignored, so the result never understates foreign access.
+pub(in crate::runtime) fn access(object: &impl AsRawHandle) -> io::Result<Access> {
     let mut owner: PSID = std::ptr::null_mut();
     let mut dacl: *mut ACL = std::ptr::null_mut();
     let mut descriptor = std::ptr::null_mut();
-    // SAFETY: the handle was opened with read access, which includes
-    // `READ_CONTROL`; the owner and DACL point into the descriptor freed
-    // when `_descriptor` drops.
+    // SAFETY: the handle was opened with `READ_CONTROL`; the owner and DACL
+    // point into the descriptor freed when `_descriptor` drops.
     let status = unsafe {
         GetSecurityInfo(
-            directory.as_raw_handle(),
+            object.as_raw_handle(),
             SE_FILE_OBJECT,
             OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION,
             &mut owner,
@@ -142,18 +171,24 @@ pub(in crate::runtime) fn is_private(directory: &impl AsRawHandle) -> io::Result
     let _descriptor = LocalAllocation(descriptor);
     let user = token_information(TokenUser)?;
     let default_owner = token_information(TokenOwner)?;
+    let mut access = Access {
+        owned: false,
+        foreign_read: false,
+        foreign_write: false,
+    };
     // SAFETY: successful token queries start with the requested structure,
     // whose SIDs point into the same buffers; `owner` and the ACE SIDs live
     // in the descriptor. `GetAce` indices are bounded by `AceCount`.
     unsafe {
         let user = (*user.as_ptr().cast::<TOKEN_USER>()).User.Sid;
         let default_owner = (*default_owner.as_ptr().cast::<TOKEN_OWNER>()).Owner;
-        if owner.is_null() || (EqualSid(owner, user) == 0 && EqualSid(owner, default_owner) == 0) {
-            return Ok(false);
-        }
+        access.owned =
+            !owner.is_null() && (EqualSid(owner, user) != 0 || EqualSid(owner, default_owner) != 0);
         // A null DACL grants everyone full access.
         if dacl.is_null() {
-            return Ok(false);
+            access.foreign_read = true;
+            access.foreign_write = true;
+            return Ok(access);
         }
         let mut size = ACL_SIZE_INFORMATION::default();
         if GetAclInformation(
@@ -173,22 +208,29 @@ pub(in crate::runtime) fn is_private(directory: &impl AsRawHandle) -> io::Result
             match (*ace.cast::<ACE_HEADER>()).AceType {
                 ACCESS_DENIED_ACE_TYPE => {}
                 ACCESS_ALLOWED_ACE_TYPE => {
-                    let sid: PSID = (&raw mut (*ace.cast::<ACCESS_ALLOWED_ACE>()).SidStart).cast();
+                    let entry = ace.cast::<ACCESS_ALLOWED_ACE>();
+                    let sid: PSID = (&raw mut (*entry).SidStart).cast();
                     if EqualSid(sid, user) == 0
                         && IsWellKnownSid(sid, WinLocalSystemSid) == 0
                         && IsWellKnownSid(sid, WinBuiltinAdministratorsSid) == 0
                     {
-                        return Ok(false);
+                        if (*entry).Mask & WRITE_RIGHTS != 0 {
+                            access.foreign_write = true;
+                        } else {
+                            access.foreign_read = true;
+                        }
                     }
                 }
-                _ => return Ok(false),
+                _ => access.foreign_write = true,
             }
         }
     }
-    Ok(true)
+    Ok(access)
 }
 
-fn information(file: &impl AsRawHandle) -> io::Result<BY_HANDLE_FILE_INFORMATION> {
+pub(in crate::runtime) fn information(
+    file: &impl AsRawHandle,
+) -> io::Result<BY_HANDLE_FILE_INFORMATION> {
     let mut information = BY_HANDLE_FILE_INFORMATION::default();
     // SAFETY: the handle is open for the duration of the call.
     if unsafe { GetFileInformationByHandle(file.as_raw_handle(), &mut information) } == 0 {

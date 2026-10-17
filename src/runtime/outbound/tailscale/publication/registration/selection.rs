@@ -2,7 +2,9 @@
 
 use super::*;
 
+#[cfg(unix)]
 fn rename_selection(directory: &Anchor, source: &str, target: &str, exchange: bool) -> Result<()> {
+    use std::os::fd::AsRawFd as _;
     directory.verify()?;
     let source = std::ffi::CString::new(source)?;
     let target = std::ffi::CString::new(target)?;
@@ -46,6 +48,50 @@ fn rename_selection(directory: &Anchor, source: &str, target: &str, exchange: bo
         ensure!(result == 0, "Atomic identity selection exchange failed");
         Ok(())
     }
+}
+
+/// Windows has no atomic exchange of two names. The target stays reachable
+/// under the scope's transient exchange name until the source has moved over
+/// it; readers refuse the scope while that name exists, and an interrupted
+/// exchange is settled before the next one and by recovery.
+#[cfg(windows)]
+fn rename_selection(directory: &Anchor, source: &str, target: &str, exchange: bool) -> Result<()> {
+    use super::super::super::registry::{exchange_name, settle_exchange};
+    use crate::runtime::private_fs::rename_no_replace;
+    let scope_of = |name: &str| {
+        name.strip_suffix(".json")
+            .or_else(|| name.strip_prefix('.')?.split('.').next())
+            .filter(|scope| hex(scope, 64))
+            .map(str::to_owned)
+            .ok_or_else(|| anyhow!("Identity selection name is invalid"))
+    };
+    let scope = scope_of(target)?;
+    ensure!(
+        scope_of(source)? == scope,
+        "Identity selection names differ in scope"
+    );
+    directory.verify()?;
+    settle_exchange(directory, &scope)?;
+    let dir = &directory.dir;
+    if !exchange {
+        rename_no_replace(dir, source, target)
+            .map_err(|_| anyhow!("Identity selection rename failed"))?;
+        return Ok(());
+    }
+    let temporary = exchange_name(&scope);
+    dir.hard_link(target, dir, &temporary)
+        .map_err(|_| anyhow!("Identity selection exchange failed"))?;
+    if dir.rename(source, dir, target).is_err() {
+        let _ = dir.remove_file(&temporary);
+        return Err(anyhow!("Identity selection exchange failed"));
+    }
+    if rename_no_replace(dir, &temporary, source).is_err() {
+        // Undo the move; whatever remains is settled to one complete layout.
+        let _ = rename_no_replace(dir, target, source)
+            .and_then(|()| rename_no_replace(dir, &temporary, target));
+        return Err(anyhow!("Identity selection exchange failed"));
+    }
+    Ok(())
 }
 
 impl Registration {
@@ -104,7 +150,7 @@ impl Registration {
         ensure!(
             self.anchors[2]
                 .dir
-                .symlink_metadata(&pending)
+                .stat_at(&pending)
                 .is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound),
             "Saved selection still has a pending entry"
         );
@@ -131,7 +177,7 @@ impl Registration {
         ensure!(
             self.anchors[4]
                 .dir
-                .symlink_metadata("spike-pending-publication")
+                .stat_at("spike-pending-publication")
                 .is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound),
             "Saved identity marker reappeared"
         );

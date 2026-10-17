@@ -216,7 +216,7 @@ impl DraftAuthorization {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod save_tests {
     use super::*;
     use crate::runtime::{ProxyEditorStorage, editor_storage::tests::Fixture};

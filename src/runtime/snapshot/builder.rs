@@ -180,7 +180,6 @@ pub(in crate::runtime) async fn load_snapshot_at_revision(
         None,
         None,
         None,
-        #[cfg(unix)]
         None,
     )
     .await?
@@ -216,14 +215,12 @@ pub(in crate::runtime) async fn load_editor_snapshot_with_draft(
         Some(definition),
         Some(physical),
         Some(namespace),
-        #[cfg(unix)]
         None,
     )
     .await?;
     Ok((snapshot, target.context("Editor draft target is missing")?))
 }
 
-#[cfg(unix)]
 #[allow(clippy::too_many_arguments)]
 pub(in crate::runtime) async fn load_editor_publication_snapshot(
     profile_path: &Path,
@@ -259,7 +256,6 @@ pub(in crate::runtime) async fn load_editor_publication_snapshot(
     .0)
 }
 
-#[cfg(unix)]
 #[allow(clippy::too_many_arguments)]
 pub(in crate::runtime) async fn load_publication_runtime_snapshot(
     profile_path: &Path,
@@ -309,14 +305,11 @@ async fn load_snapshot_inner(
     draft: Option<&crate::profile::ProxyDefinition>,
     editor_physical: Option<&crate::runtime::dns::EditorPhysicalNetwork>,
     editor_namespace: Option<&crate::runtime::provider::remote_include::ProfileWithDocuments>,
-    #[cfg(unix)] prepared_identity: Option<
+    prepared_identity: Option<
         &crate::runtime::outbound::tailscale::publication::registration::PreparedIdentityBinding,
     >,
 ) -> Result<(Arc<RuntimeSnapshot>, Option<String>)> {
-    #[cfg(unix)]
     let publication = prepared_identity.is_some();
-    #[cfg(not(unix))]
-    let publication = false;
     let sealed_sources = options.editor_source_directories.is_some() || runtime_publication;
     anyhow::ensure!(
         !runtime_publication
@@ -364,7 +357,6 @@ async fn load_snapshot_inner(
         );
     }
     let source_directories = options.editor_source_directories.unwrap_or(directories);
-    #[cfg(unix)]
     if let Some(identity) = prepared_identity {
         anyhow::ensure!(
             sealed_sources && editor_namespace.is_some() && draft.is_none(),
@@ -562,7 +554,6 @@ async fn load_snapshot_inner(
         .validate_group_policy_references()
         .context("validate group policy references")?;
 
-    #[cfg(unix)]
     if options.editor_source_directories.is_none() || prepared_identity.is_some() {
         let owner = profile_path.to_path_buf();
         let state_root = source_directories.state_dir.clone();
@@ -953,7 +944,6 @@ async fn load_snapshot_inner(
         scripts,
         reload_facts: std::sync::OnceLock::new(),
     });
-    #[cfg(unix)]
     if let Some(identity) = prepared_identity {
         identity.verify(&source_directories.state_dir)?;
     }

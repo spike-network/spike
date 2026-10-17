@@ -518,21 +518,16 @@ impl ControlPlane {
 
     pub(crate) async fn shutdown_editor_tests(&self, timeout: Duration) -> Result<()> {
         let deadline = tokio::time::Instant::now() + timeout;
-        #[cfg(unix)]
         self.editor_authorizations.close();
         self.editor_tests.shutdown(timeout).await?;
-        #[cfg(unix)]
         self.editor_authorizations
             .shutdown(deadline.saturating_duration_since(tokio::time::Instant::now()))
             .await?;
-        #[cfg(not(unix))]
-        let _ = deadline;
         Ok(())
     }
 
     pub(crate) fn close_editor_tests(&self) {
         self.editor_tests.close();
-        #[cfg(unix)]
         self.editor_authorizations.close();
     }
 }

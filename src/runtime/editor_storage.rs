@@ -318,9 +318,8 @@ impl ProxyEditorStorage {
 }
 
 impl ProxyEditorStorageLease {
-    #[cfg(unix)]
     pub(crate) fn open_tailscale_identity(&self, identity: &str) -> Result<Dir> {
-        use cap_std::fs::OpenOptionsExt as _;
+        use super::private_fs::{self, Inspect as _, PrivateOpen as _};
         self.verify()?;
         ensure!(
             identity.len() == 32 && identity.bytes().all(|byte| byte.is_ascii_hexdigit()),
@@ -334,17 +333,15 @@ impl ProxyEditorStorageLease {
             .context("Private state directory is unavailable")?;
         let open_child = |parent: &Dir, name: &str| -> Result<Dir> {
             let mut options = cap_std::fs::OpenOptions::new();
-            options
-                .read(true)
-                .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC);
+            options.read(true).directory();
             let file = parent
                 .open_with(name, &options)
                 .context("Open private identity directory")?;
-            let metadata = file.metadata()?;
+            let metadata = file.stat()?;
             ensure!(
                 metadata.is_dir()
                     && metadata.mode() & 0o077 == 0
-                    && metadata.uid() == unsafe { libc::geteuid() },
+                    && metadata.uid() == private_fs::current_owner(),
                 "Identity directory is not private"
             );
             Ok(Dir::from_std_file(file.into_std()))

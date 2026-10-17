@@ -2850,7 +2850,7 @@ mod rejection_tests {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod publication_tests {
     use super::*;
     use crate::runtime::editor_storage::tests::Fixture;

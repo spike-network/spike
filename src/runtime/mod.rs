@@ -48,6 +48,7 @@ mod outbound;
 mod panel;
 pub use panel::PanelTrigger;
 mod policy;
+mod private_fs;
 mod process;
 mod process_path;
 pub use process::{SocketOwnerLookup, SocketOwnerQuery, SocketOwners, set_socket_owner_lookup};
@@ -211,7 +212,6 @@ pub use control::{
     EditorDraftTestSession, EditorDraftTestSource, EditorDraftTestTask, EditorDraftTestTaskStatus,
     EditorHttpProbeResult, EditorProtocolProbeResult, EditorUdpProbeResult,
 };
-#[cfg(unix)]
 pub use control::{
     EditorPreparedTailscalePublication, EditorStagedTailscaleIdentity,
     EditorTailscaleAuthorizationProgress, EditorTailscaleAuthorizationRequest,

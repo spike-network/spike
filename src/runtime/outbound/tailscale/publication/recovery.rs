@@ -6,13 +6,11 @@ use super::{
     SelectionExchangeRecord,
 };
 use crate::runtime::outbound::tailscale::registry::Anchor;
+use crate::runtime::private_fs::{self, Inspect as _, InspectAt as _, PrivateOpen as _, Stat};
 use anyhow::{Result, anyhow, ensure};
-use cap_std::fs::{MetadataExt, OpenOptionsExt};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::{Read, Seek};
-use std::os::fd::AsRawFd;
-use std::os::unix::fs::OpenOptionsExt as _;
 use std::path::Path;
 use tokio_util::sync::CancellationToken;
 
@@ -638,7 +636,7 @@ fn read(
     budget: &mut Budget<'_>,
     collect: bool,
 ) -> Result<(Observation, Vec<u8>)> {
-    let before = file.metadata()?;
+    let before = file.stat()?;
     ensure!(
         before.is_file() && before.len() <= limit,
         "Publication file is invalid or oversized"
@@ -667,7 +665,7 @@ fn read(
             bytes.extend_from_slice(&buffer[..count]);
         }
     }
-    let after = file.metadata()?;
+    let after = file.stat()?;
     ensure!(
         length == before.len()
             && before.len() == after.len()
@@ -691,20 +689,18 @@ fn read(
 fn private_file(anchor: &Anchor, name: &str, limit: u64) -> Result<cap_std::fs::File> {
     anchor.verify()?;
     let mut options = cap_std::fs::OpenOptions::new();
-    options
-        .read(true)
-        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC);
+    options.read(true).no_follow();
     let file = anchor.dir.open_with(name, &options)?;
-    let metadata = file.metadata()?;
+    let metadata = file.stat()?;
     ensure!(
         metadata.is_file()
-            && metadata.uid() == unsafe { libc::geteuid() }
+            && metadata.uid() == private_fs::current_owner()
             && metadata.mode() & 0o077 == 0
             && metadata.nlink() == 1
             && metadata.len() <= limit,
         "Publication artifact is unsafe"
     );
-    let named = anchor.dir.symlink_metadata(name)?;
+    let named = anchor.dir.stat_at(name)?;
     ensure!(
         named.is_file() && named.dev() == metadata.dev() && named.ino() == metadata.ino(),
         "Publication artifact changed"
@@ -720,7 +716,7 @@ fn registration_artifacts(
     allow_saved: bool,
 ) -> Result<()> {
     let guard = &checkpoint.registration;
-    let root = anchors[0].dir.dir_metadata()?;
+    let root = anchors[0].dir.stat()?;
     ensure!(
         [root.dev(), root.ino()] == guard.storage_inode,
         "Registration storage changed"
@@ -728,6 +724,13 @@ fn registration_artifacts(
     let registry = anchors[1]
         .child("registry-v1")?
         .ok_or_else(|| anyhow!("Registration registry missing"))?;
+    // The journal lock is held, so an unfinished exchange belongs to a
+    // transaction that is gone.
+    #[cfg(windows)]
+    if !super::super::registry::exchange_settled(&registry, &guard.scope) {
+        let _writer = super::super::registry::lock_writer(&registry)?;
+        super::super::registry::settle_exchange(&registry, &guard.scope)?;
+    }
     let identities = anchors[1]
         .child("registered-v1")?
         .ok_or_else(|| anyhow!("Registered identities missing"))?;
@@ -735,7 +738,7 @@ fn registration_artifacts(
         .child(&guard.identity)?
         .ok_or_else(|| anyhow!("Registered identity missing"))?;
     let verify_directory = || -> Result<()> {
-        let metadata = identity.dir.dir_metadata()?;
+        let metadata = identity.dir.stat()?;
         ensure!(
             [metadata.dev(), metadata.ino()] == guard.directory_inode
                 && metadata.mode() == guard.directory_mode,
@@ -766,12 +769,12 @@ fn registration_artifacts(
      -> Result<()> {
         let mut file = private_file(anchor, name, limit)?;
         ensure!(
-            file.metadata()?.len() == expected.length,
+            file.stat()?.len() == expected.length,
             "Registration artifact length changed"
         );
         let (observed, _) = read(&mut file, limit, budget, false)?;
-        let held = file.metadata()?;
-        let named = anchor.dir.symlink_metadata(name)?;
+        let held = file.stat()?;
+        let named = anchor.dir.stat_at(name)?;
         ensure!(
             observed.inode == expected.inode
                 && observed.sha256 == expected.sha256
@@ -788,7 +791,7 @@ fn registration_artifacts(
     let admitted = allow_saved
         && identity
             .dir
-            .symlink_metadata("spike-pending-publication")
+            .stat_at("spike-pending-publication")
             .is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound);
     if admitted {
         // Committed official state is mutable; a changed content hash is not
@@ -808,12 +811,12 @@ fn registration_artifacts(
     let exchanged = allow_exchange
         && registry
             .dir
-            .symlink_metadata(&public)
+            .stat_at(&public)
             .is_ok_and(|metadata| [metadata.dev(), metadata.ino()] == guard.candidate.inode);
     ensure!(!allow_saved || exchanged, "Saved public selection changed");
     // Version-1 journals also exist from the earlier public-record preparation.
     // Recognize that layout only through exact sealed artifact fingerprints.
-    let private = match registry.dir.symlink_metadata(&pending) {
+    let private = match registry.dir.stat_at(&pending) {
         Ok(_) => true,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => false,
         Err(error) => return Err(error.into()),
@@ -853,7 +856,7 @@ fn registration_artifacts(
         ensure!(
             registry
                 .dir
-                .symlink_metadata(&public)
+                .stat_at(&public)
                 .is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound),
             "Public registration appeared"
         );
@@ -861,7 +864,7 @@ fn registration_artifacts(
         ensure!(
             registry
                 .dir
-                .symlink_metadata(&pending)
+                .stat_at(&pending)
                 .is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound),
             "Unexpected pending registration after exchange"
         );
@@ -884,12 +887,11 @@ fn sources(record: &PreparedRecord, budget: &mut Budget<'_>) -> Result<Vec<Obser
             );
             let file = std::fs::OpenOptions::new()
                 .read(true)
-                .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC)
+                .no_follow()
                 .open(&source.target)?;
             let mut file = cap_std::fs::File::from_std(file);
             let (observed, _) = read(&mut file, 64 * 1024 * 1024, budget, false)?;
-            use std::os::unix::fs::MetadataExt as _;
-            let named = std::fs::symlink_metadata(&source.target)?;
+            let named = private_fs::stat_path(&source.target)?;
             ensure!(
                 named.is_file()
                     && observed.inode == [named.dev(), named.ino()]
@@ -909,7 +911,7 @@ fn creation_sources(
 ) -> Result<Vec<Option<Observation>>> {
     for path in &record.absent_dependencies {
         ensure!(
-            std::fs::symlink_metadata(path)
+            private_fs::stat_path(path)
                 .is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound),
             "Absent copy dependency appeared"
         );
@@ -938,22 +940,22 @@ fn guarded_artifact(
     );
     let directory = std::fs::OpenOptions::new()
         .read(true)
-        .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC)
+        .directory()
         .open(parent)?;
     let directory = cap_std::fs::Dir::from_std_file(directory);
     let verify_directory = || -> Result<()> {
-        let observed = directory.dir_metadata()?;
+        let observed = directory.stat()?;
         let reopened = std::fs::OpenOptions::new()
             .read(true)
-            .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC)
+            .directory()
             .open(parent)?;
-        let reopened = cap_std::fs::Dir::from_std_file(reopened).dir_metadata()?;
+        let reopened = cap_std::fs::Dir::from_std_file(reopened).stat()?;
         ensure!(
             [observed.dev(), observed.ino()] == guard.directory_inode
                 && [reopened.dev(), reopened.ino()] == guard.directory_inode
                 && observed.mode() == guard.directory_mode
                 && reopened.mode() == guard.directory_mode
-                && observed.uid() == unsafe { libc::geteuid() }
+                && observed.uid() == private_fs::current_owner()
                 && reopened.uid() == observed.uid(),
             "Creation directory changed"
         );
@@ -965,7 +967,7 @@ fn guarded_artifact(
         .file_name()
         .ok_or_else(|| anyhow!("Creation target missing"))?;
     let published = !staging_only
-        && match directory.symlink_metadata(target) {
+        && match directory.stat_at(target) {
             Ok(_) => true,
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => false,
             Err(error) => return Err(error.into()),
@@ -980,53 +982,51 @@ fn guarded_artifact(
             .ok_or_else(|| anyhow!("Creation candidate missing"))?
     };
     let mut options = cap_std::fs::OpenOptions::new();
-    options
-        .read(true)
-        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC);
+    options.read(true).no_follow();
     let mut file = match directory.open_with(name, &options) {
         Ok(file) => file,
         Err(error) if discarding && !published && error.kind() == std::io::ErrorKind::NotFound => {
             if !staging_only {
                 ensure!(
                     directory
-                        .symlink_metadata(target)
+                        .stat_at(target)
                         .is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound),
                     "Creation target appeared during inspection"
                 );
             }
             verify_directory()?;
             if remove {
-                directory.try_clone()?.into_std_file().sync_all()?;
+                private_fs::sync_directory(&directory)?;
             }
             return Ok(None);
         }
         Err(error) => return Err(error.into()),
     };
-    let verify_file = |metadata: cap_std::fs::Metadata| -> Result<()> {
+    let verify_file = |metadata: Stat| -> Result<()> {
         ensure!(
             metadata.is_file()
                 && [metadata.dev(), metadata.ino()] == guard.inode
                 && metadata.mode() == guard.mode
-                && metadata.uid() == unsafe { libc::geteuid() }
+                && metadata.uid() == private_fs::current_owner()
                 && metadata.nlink() == 1
                 && metadata.len() == guard.length
-                && metadata.modified()?.into_std() == guard.modified,
+                && metadata.modified()? == guard.modified,
             "Creation candidate changed"
         );
         Ok(())
     };
-    verify_file(file.metadata()?)?;
+    verify_file(file.stat()?)?;
     let observed = read(&mut file, 64 * 1024 * 1024, budget, false)?.0;
     ensure!(
         observed.inode == guard.inode && observed.sha256 == guard.sha256,
         "Creation contents changed"
     );
-    verify_file(file.metadata()?)?;
-    verify_file(directory.symlink_metadata(name)?)?;
+    verify_file(file.stat()?)?;
+    verify_file(directory.stat_at(name)?)?;
     if !published && !staging_only {
         ensure!(
             directory
-                .symlink_metadata(target)
+                .stat_at(target)
                 .is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound),
             "Creation target appeared during inspection"
         );
@@ -1035,7 +1035,7 @@ fn guarded_artifact(
     if remove {
         budget.consume(0)?;
         directory.remove_file(name)?;
-        directory.try_clone()?.into_std_file().sync_all()?;
+        private_fs::sync_directory(&directory)?;
         verify_directory()?;
     }
     Ok((published || staging_only).then_some(observed))
@@ -1078,7 +1078,7 @@ fn inspect(
     let Ok(mut file) = private_file(journal, &name, MAX_JOURNAL_BYTES as u64) else {
         return Ok((InvalidJournal, false));
     };
-    if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
+    if !private_fs::try_lock(&file) {
         let error = std::io::Error::last_os_error();
         return Ok((
             if error.kind() == std::io::ErrorKind::WouldBlock {
@@ -1112,7 +1112,7 @@ fn classify(
     let name = format!("{id}.json");
     // The creator populates its journal under this lock, so an empty one it no
     // longer holds was abandoned before recording any preparation.
-    if file.metadata().is_ok_and(|metadata| metadata.len() == 0) {
+    if file.stat().is_ok_and(|metadata| metadata.len() == 0) {
         return Ok(OriginalSources);
     }
     let (fingerprint, bytes) = match read(file, MAX_JOURNAL_BYTES as u64, budget, true) {
@@ -1142,7 +1142,7 @@ fn classify(
         if discarding
             && pending
                 .dir
-                .symlink_metadata(format!("{}.state", record.staged.id))
+                .stat_at(format!("{}.state", record.staged.id))
                 .is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound)
         {
             pending.verify()?;
@@ -1154,7 +1154,7 @@ fn classify(
             16 * 1024 * 1024,
         )?;
         ensure!(
-            state.metadata()?.len() == record.staged.length,
+            state.stat()?.len() == record.staged.length,
             "Pending identity changed"
         );
         let (observed, _) = read(&mut state, 16 * 1024 * 1024, budget, false)?;
@@ -1162,9 +1162,7 @@ fn classify(
             observed.inode == record.staged.inode && observed.sha256 == record.staged.sha256,
             "Pending identity changed"
         );
-        let named = pending
-            .dir
-            .symlink_metadata(format!("{}.state", record.staged.id))?;
+        let named = pending.dir.stat_at(format!("{}.state", record.staged.id))?;
         ensure!(
             named.is_file() && [named.dev(), named.ino()] == observed.inode,
             "Pending identity name changed"
@@ -1289,7 +1287,7 @@ fn classify(
 fn open_anchors(state_root: &Path) -> Result<Option<Vec<Anchor>>> {
     let file = match std::fs::OpenOptions::new()
         .read(true)
-        .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC)
+        .directory()
         .open(state_root)
     {
         Ok(file) => file,
@@ -1355,7 +1353,7 @@ fn discard_unpublished_in(
     let name = format!("{id}.json");
     if journal
         .dir
-        .symlink_metadata(&name)
+        .stat_at(&name)
         .is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound)
     {
         return Ok(false);
@@ -1364,10 +1362,7 @@ fn discard_unpublished_in(
         Some(file) => file,
         None => {
             let file = private_file(journal, &name, MAX_JOURNAL_BYTES as u64)?;
-            ensure!(
-                unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } == 0,
-                "Publication journal is in use"
-            );
+            ensure!(private_fs::try_lock(&file), "Publication journal is in use");
             file
         }
     };
@@ -1462,7 +1457,7 @@ fn discard_unpublished_in(
         if allow_absent
             && pending
                 .dir
-                .symlink_metadata(&state_name)
+                .stat_at(&state_name)
                 .is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound)
         {
             pending.verify()?;
@@ -1470,7 +1465,7 @@ fn discard_unpublished_in(
         }
         let mut state = private_file(&pending, &state_name, 16 * 1024 * 1024)?;
         ensure!(
-            state.metadata()?.len() == record.staged.length,
+            state.stat()?.len() == record.staged.length,
             "Pending identity changed"
         );
         let (observed, _) = read(&mut state, 16 * 1024 * 1024, budget, false)?;
@@ -1478,7 +1473,7 @@ fn discard_unpublished_in(
             observed.inode == record.staged.inode && observed.sha256 == record.staged.sha256,
             "Pending identity changed"
         );
-        let named = pending.dir.symlink_metadata(&state_name)?;
+        let named = pending.dir.stat_at(&state_name)?;
         ensure!(
             named.is_file() && [named.dev(), named.ino()] == observed.inode,
             "Pending identity name changed"
@@ -1517,11 +1512,9 @@ fn discard_unpublished_in(
             "Discard decision exceeds journal limit"
         );
         let mut options = cap_std::fs::OpenOptions::new();
-        options
-            .append(true)
-            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC);
+        options.append(true).no_follow();
         let mut writer = journal.dir.open_with(&name, &options)?;
-        let metadata = writer.metadata()?;
+        let metadata = writer.stat()?;
         ensure!(
             [metadata.dev(), metadata.ino()] == observed.inode,
             "Publication journal changed"
@@ -1611,7 +1604,7 @@ pub(crate) fn inspect_all(
     Ok(inspections)
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod tests {
     use super::super::{
         PreparedPublication,
@@ -1619,6 +1612,7 @@ mod tests {
     };
     use super::*;
     use crate::runtime::editor_storage::tests::Fixture;
+    use std::os::fd::AsRawFd;
     use std::os::unix::fs::{MetadataExt as _, OpenOptionsExt, PermissionsExt, symlink};
 
     #[tokio::test]

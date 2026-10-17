@@ -6,13 +6,11 @@
 
 use super::super::{TailscaleConfig, hex_prefix, identity::IdentityScope};
 use super::{Anchor, Record, handoff, lock_writer, read_record, valid_hex};
+use crate::runtime::private_fs::{self, Inspect as _, InspectAt as _, PrivateOpen as _};
 use anyhow::{Result, anyhow, ensure};
-use cap_std::fs::{MetadataExt, OpenOptionsExt};
 use sha2::{Digest, Sha256};
 use std::collections::BTreeSet;
 use std::io::{self, Write};
-use std::os::fd::AsRawFd;
-use std::os::unix::fs::OpenOptionsExt as _;
 use std::path::Path;
 
 /// Registry scope name of `owner`, which need not exist yet.
@@ -212,7 +210,7 @@ pub(crate) fn unlink(state_root: &Path, pairs: &[(String, String)]) -> Result<us
 fn open(state_root: &Path) -> Result<Option<(Anchor, Anchor, Anchor)>> {
     let root = match std::fs::OpenOptions::new()
         .read(true)
-        .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC)
+        .directory()
         .open(state_root)
     {
         Ok(file) => file,
@@ -322,8 +320,8 @@ impl Maintenance {
                 cap_std::fs::OpenOptions::new()
                     .write(true)
                     .create_new(true)
-                    .mode(0o600)
-                    .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC),
+                    .owner_only()
+                    .no_follow(),
             )
             .map_err(|_| anyhow!("Identity registry unavailable"))?;
         file.write_all(&serde_json::to_vec(record)?)?;
@@ -388,7 +386,7 @@ impl Maintenance {
                 ensure!(
                     identity
                         .dir
-                        .symlink_metadata("spike-pending-publication")
+                        .stat_at("spike-pending-publication")
                         .is_err_and(|error| error.kind() == io::ErrorKind::NotFound),
                     "Tailscale login publication needs recovery first"
                 );
@@ -414,20 +412,18 @@ enum Writer {
 fn writer(identity: &Anchor) -> Result<Writer> {
     let file = match identity.dir.open_with(
         "spike-writer.lock",
-        cap_std::fs::OpenOptions::new()
-            .read(true)
-            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC),
+        cap_std::fs::OpenOptions::new().read(true).no_follow(),
     ) {
         Ok(file) => file,
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(Writer::Free(None)),
         Err(_) => return Err(anyhow!("Identity writer lock unavailable")),
     };
-    ensure!(file.metadata()?.is_file(), "Identity writer lock is unsafe");
-    if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
+    ensure!(file.stat()?.is_file(), "Identity writer lock is unsafe");
+    if !private_fs::try_lock(&file) {
         return Ok(Writer::Held);
     }
-    let held = file.metadata()?;
-    let named = identity.dir.symlink_metadata("spike-writer.lock")?;
+    let held = file.stat()?;
+    let named = identity.dir.stat_at("spike-writer.lock")?;
     ensure!(
         named.dev() == held.dev() && named.ino() == held.ino(),
         "Identity writer lock changed"
@@ -435,11 +431,12 @@ fn writer(identity: &Anchor) -> Result<Writer> {
     Ok(Writer::Free(Some(file)))
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod tests {
     use super::super::tests::install_fixture;
     use super::*;
     use crate::runtime::editor_storage::tests::Fixture;
+    use std::os::fd::AsRawFd;
     use std::os::unix::fs::PermissionsExt;
     use std::path::PathBuf;
     use std::sync::Arc;

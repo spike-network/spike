@@ -734,7 +734,6 @@ impl PolicyTable {
         Ok(())
     }
 
-    #[cfg(unix)]
     pub(crate) fn bind_registered_tailscale_identities(
         &mut self,
         owner: &std::path::Path,
@@ -743,7 +742,6 @@ impl PolicyTable {
         self.bind_registered_tailscale_identities_for_candidate(owner, state_root, None)
     }
 
-    #[cfg(unix)]
     pub(crate) fn bind_registered_tailscale_identities_for_candidate(
         &mut self,
         owner: &std::path::Path,

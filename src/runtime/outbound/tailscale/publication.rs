@@ -1,15 +1,13 @@
 //! Owner-bound publication journal. Runtime activation remains a separate handoff.
 
 use super::{registry::Anchor, staging::StagedIdentity};
+use crate::runtime::private_fs::{self, Inspect as _, InspectAt as _, PrivateOpen as _, Stat};
 use crate::runtime::profile_section_preview::EditorProxyKeystoreEditPlan;
 use anyhow::{Result, anyhow, ensure};
-use cap_std::fs::{DirBuilder, DirBuilderExt, MetadataExt, OpenOptionsExt};
 use serde::Serialize;
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 use std::io::{Read, Write};
-use std::os::fd::AsRawFd;
-use std::os::unix::fs::OpenOptionsExt as _;
 use std::path::{Path, PathBuf};
 
 const MAX_JOURNAL_BYTES: usize = 1024 * 1024;
@@ -448,7 +446,7 @@ impl PreparedPublication {
         );
         let root_file = std::fs::OpenOptions::new()
             .read(true)
-            .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC)
+            .directory()
             .open(state_root)
             .map_err(|_| anyhow!("Identity publication storage unavailable"))?;
         let root = Anchor::from_file(
@@ -461,9 +459,7 @@ impl PreparedPublication {
         let mut anchors = vec![root];
         for name in ["tailscale", "transactions-v1"] {
             let parent = anchors.last().expect("journal parent");
-            let mut builder = DirBuilder::new();
-            builder.mode(0o700);
-            match parent.dir.create_dir_with(name, &builder) {
+            match private_fs::create_private_dir(&parent.dir, name) {
                 Ok(()) => {}
                 Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
                 Err(_) => return Err(anyhow!("Identity publication directory unavailable")),
@@ -480,8 +476,8 @@ impl PreparedPublication {
             .read(true)
             .write(true)
             .create_new(true)
-            .mode(0o600)
-            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC);
+            .owner_only()
+            .no_follow();
         let file = anchors
             .last()
             .expect("journal directory")
@@ -489,7 +485,7 @@ impl PreparedPublication {
             .open_with(&name, &options)
             .map_err(|_| anyhow!("Create identity publication journal failed"))?;
         let metadata = file
-            .metadata()
+            .stat()
             .map_err(|_| anyhow!("Inspect identity publication journal failed"))?;
         let mut journal = Self {
             anchors,
@@ -519,7 +515,7 @@ impl PreparedPublication {
             runtime_activated_ready: false,
             lifetime: std::sync::Arc::new(()),
         };
-        if unsafe { libc::flock(journal.file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
+        if !private_fs::try_lock(&journal.file) {
             journal.discard()?;
             return Err(anyhow!("Identity publication journal cannot be locked"));
         }
@@ -532,7 +528,7 @@ impl PreparedPublication {
             "Identity publication journal already used"
         );
         ensure!(
-            unsafe { libc::flock(self.file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } == 0,
+            private_fs::try_lock(&self.file),
             "Identity publication journal is already in use"
         );
         self.verify()?;
@@ -748,7 +744,7 @@ impl PreparedPublication {
                 .next()
                 .ok_or_else(|| anyhow!("Prepared journal missing"))??;
             let guard = registration.checkpoint()?;
-            let root = self.anchors[0].dir.dir_metadata()?;
+            let root = self.anchors[0].dir.stat()?;
             ensure!(
                 prepared.version == version
                     && prepared.plan_sha256 == plan_sha256
@@ -1023,16 +1019,14 @@ impl PreparedPublication {
         }
         let directory = &anchors.last().expect("journal directory").dir;
         let mut options = cap_std::fs::OpenOptions::new();
-        options
-            .read(true)
-            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC);
+        options.read(true).no_follow();
         let mut file = directory
             .open_with(name, &options)
             .map_err(|_| anyhow!("Identity publication journal changed"))?;
-        let before = file.metadata()?;
-        let safe = |metadata: &cap_std::fs::Metadata| {
+        let before = file.stat()?;
+        let safe = |metadata: &Stat| {
             metadata.is_file()
-                && metadata.uid() == unsafe { libc::geteuid() }
+                && metadata.uid() == private_fs::current_owner()
                 && metadata.mode() & 0o077 == 0
                 && metadata.nlink() == 1
                 && metadata.len() as usize == written
@@ -1047,8 +1041,8 @@ impl PreparedPublication {
             .take((MAX_JOURNAL_BYTES + 1) as u64)
             .read_to_end(&mut bytes)
             .map_err(|_| anyhow!("Read identity publication journal failed"))?;
-        let after = file.metadata()?;
-        let named = directory.symlink_metadata(name)?;
+        let after = file.stat()?;
+        let named = directory.stat_at(name)?;
         ensure!(
             safe(&after)
                 && safe(&named)
@@ -1096,7 +1090,7 @@ impl PreparedPublication {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 pub(crate) mod tests {
     use super::super::identity::AuthorizedIdentity;
     pub(crate) use super::files::tests::stage_contents;

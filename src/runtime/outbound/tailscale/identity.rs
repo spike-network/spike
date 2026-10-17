@@ -2,8 +2,8 @@
 
 use super::TailscaleConfig;
 use crate::runtime::ProxyEditorStorageLease;
+use crate::runtime::private_fs::{self, Inspect as _, InspectAt as _, PrivateOpen as _};
 use anyhow::{Context, Result, ensure};
-use cap_std::fs::{MetadataExt, OpenOptionsExt};
 use sha2::{Digest, Sha256};
 use std::io::{Read, Write};
 use std::path::Path;
@@ -124,18 +124,16 @@ fn inspect_into(
     mut output: Option<&mut dyn Write>,
 ) -> Result<IdentityFingerprint> {
     let directory = storage.open_tailscale_identity(identity)?;
-    let directory_metadata = directory.dir_metadata()?;
+    let directory_metadata = directory.stat()?;
     let mut options = cap_std::fs::OpenOptions::new();
-    options
-        .read(true)
-        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC);
+    options.read(true).no_follow();
     let mut file = directory
         .open_with("tailscaled.state", &options)
         .context("Open retired draft identity")?;
-    let before = file.metadata()?;
+    let before = file.stat()?;
     ensure!(
         before.is_file()
-            && before.uid() == unsafe { libc::geteuid() }
+            && before.uid() == private_fs::current_owner()
             && before.mode() & 0o077 == 0
             && before.nlink() == 1
             && before.len() > 0
@@ -165,8 +163,8 @@ fn inspect_into(
                 .context("Retain verified draft identity")?;
         }
     }
-    let after = file.metadata()?;
-    let named = directory.symlink_metadata("tailscaled.state")?;
+    let after = file.stat()?;
+    let named = directory.stat_at("tailscaled.state")?;
     ensure!(
         length == before.len()
             && before.dev() == after.dev()
@@ -189,7 +187,7 @@ fn inspect_into(
     })
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod tests {
     use super::*;
     use crate::runtime::{ProxyEditorStorage, editor_storage::tests::Fixture};

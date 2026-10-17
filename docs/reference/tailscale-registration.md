@@ -242,7 +242,7 @@ holds the session. An interrupted worker still leaves explicit cleanup ownership
 This prepares access for a future publication transaction; it does not add a
 publication API, transfer an identity or suspend the authorization lifetime.
 
-The private Unix FFI supports creating/closing window owners, starting a task,
+The private FFI supports creating/closing window owners, starting a task,
 querying it, cancelling it and retrying cleanup. Requests carry the complete
 dependency drafts and selected physical node source; clients cannot choose a
 storage directory, supply an authorization URL or extend the deadline. Start,
@@ -999,6 +999,23 @@ selection without overwriting a raced-in target. Unsupported platforms fail
 explicitly rather than falling back to overwriting rename. The physical layout
 is retained before any fallible post-operation verification or synchronization.
 Repeated requests verify the same exchanged layout without exchanging it back.
+
+Windows has no atomic exchange, so it is emulated with a hard-linked temporary
+`.{scope}.exchange` entry: link the public record to the temporary name, replace
+the public record with the pending one, then move the temporary entry to the
+pending name without replacement. A failed middle step removes the temporary
+entry; a failed last step tries to restore both names. While the temporary
+entry exists, binding resolution, handoff and new publications refuse the
+scope, and maintenance reports an unfinished publication. Journal recovery,
+holding the registry writer lock, settles it without choosing a direction:
+when both records exist the temporary entry must share an inode with one of
+them and is removed, otherwise it fills the single missing name. Private
+directories and records rely on the protected owner/SYSTEM DACL set at
+directory creation; ownership, permission bits, device and inode checks are
+derived from the owner SID, the DACL, the volume serial and the file index,
+reparse points are treated as symbolic links, and the writer lock is a
+non-blocking whole-file `LockFileEx`. The identity daemon is not handed the
+writer lock; it runs inside the host's kill-on-close job instead.
 
 The new identity's pending marker remains present, and its compiled binding is
 still candidate-only: state access and daemon writer admission remain rejected.

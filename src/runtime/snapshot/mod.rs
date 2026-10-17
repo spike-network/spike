@@ -4,10 +4,8 @@ mod builder;
 mod facts;
 mod network;
 
-#[cfg(unix)]
 pub(super) use builder::load_editor_publication_snapshot;
 pub(super) use builder::load_editor_snapshot_with_draft;
-#[cfg(unix)]
 pub(super) use builder::load_publication_runtime_snapshot;
 
 pub(super) use builder::{

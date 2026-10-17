@@ -1,11 +1,10 @@
 //! Unpublished official state. Only the authorization owner may retire it.
 
 use super::{identity::AuthorizedIdentity, registry::Anchor};
+use crate::runtime::private_fs::{self, Inspect as _, InspectAt as _, PrivateOpen as _, Stat};
 use anyhow::{Result, anyhow, ensure};
-use cap_std::fs::{DirBuilder, DirBuilderExt, MetadataExt, OpenOptionsExt};
 use sha2::{Digest, Sha256};
 use std::io::{Read, Write};
-use std::os::unix::fs::OpenOptionsExt as _;
 use std::path::Path;
 
 const MAX_STATE_BYTES: u64 = 16 * 1024 * 1024;
@@ -20,7 +19,7 @@ pub(crate) fn inspect_pending_count(
     );
     let file = match std::fs::OpenOptions::new()
         .read(true)
-        .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC)
+        .directory()
         .open(state_root)
     {
         Ok(file) => file,
@@ -58,10 +57,10 @@ pub(crate) fn inspect_pending_count(
                         .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
             });
         ensure!(valid_name, "Unexpected identity staging entry");
-        let metadata = pending.dir.symlink_metadata(&name)?;
+        let metadata = pending.dir.stat_at(&name)?;
         ensure!(
             metadata.is_file()
-                && metadata.uid() == unsafe { libc::geteuid() }
+                && metadata.uid() == private_fs::current_owner()
                 && metadata.mode() & 0o777 == 0o600
                 && metadata.nlink() == 1
                 && metadata.len() <= MAX_STATE_BYTES,
@@ -125,7 +124,7 @@ impl StagedIdentity {
     pub(crate) fn create(state_root: &Path) -> Result<Self> {
         let file = std::fs::OpenOptions::new()
             .read(true)
-            .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC)
+            .directory()
             .open(state_root)
             .map_err(|_| anyhow!("Identity staging storage unavailable"))?;
         let root = Anchor::from_file(
@@ -138,9 +137,7 @@ impl StagedIdentity {
         let mut anchors = vec![root];
         for name in ["tailscale", "pending-v1"] {
             let parent = anchors.last().expect("staging parent");
-            let mut builder = DirBuilder::new();
-            builder.mode(0o700);
-            match parent.dir.create_dir_with(name, &builder) {
+            match private_fs::create_private_dir(&parent.dir, name) {
                 Ok(()) => {}
                 Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
                 Err(_) => return Err(anyhow!("Identity staging directory unavailable")),
@@ -161,8 +158,8 @@ impl StagedIdentity {
             .read(true)
             .write(true)
             .create_new(true)
-            .mode(0o600)
-            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC);
+            .owner_only()
+            .no_follow();
         let file = anchors
             .last()
             .expect("staging directory")
@@ -170,7 +167,7 @@ impl StagedIdentity {
             .open_with(&name, &options)
             .map_err(|_| anyhow!("Create private staged identity failed"))?;
         let metadata = file
-            .metadata()
+            .stat()
             .map_err(|_| anyhow!("Inspect staged identity failed"))?;
         Ok(Self {
             anchors,
@@ -238,11 +235,9 @@ impl StagedIdentity {
             .dir
             .open_with(
                 &self.name,
-                cap_std::fs::OpenOptions::new()
-                    .read(true)
-                    .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC),
+                cap_std::fs::OpenOptions::new().read(true).no_follow(),
             )?;
-        let metadata = file.metadata()?;
+        let metadata = file.stat()?;
         ensure!(
             (metadata.dev(), metadata.ino()) == self.inode,
             "Staged identity changed"
@@ -265,18 +260,16 @@ impl StagedIdentity {
         }
         let directory = &self.anchors.last().expect("staging directory").dir;
         let mut options = cap_std::fs::OpenOptions::new();
-        options
-            .read(true)
-            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC);
+        options.read(true).no_follow();
         let mut file = directory
             .open_with(&self.name, &options)
             .map_err(|_| anyhow!("Staged identity unavailable or changed"))?;
         let before = file
-            .metadata()
+            .stat()
             .map_err(|_| anyhow!("Inspect staged identity failed"))?;
-        let safe = |metadata: &cap_std::fs::Metadata| {
+        let safe = |metadata: &Stat| {
             metadata.is_file()
-                && metadata.uid() == unsafe { libc::geteuid() }
+                && metadata.uid() == private_fs::current_owner()
                 && metadata.mode() & 0o077 == 0
                 && metadata.nlink() == 1
                 && metadata.len() == self.length
@@ -303,10 +296,10 @@ impl StagedIdentity {
             digest.update(&buffer[..count]);
         }
         let after = file
-            .metadata()
+            .stat()
             .map_err(|_| anyhow!("Inspect staged identity failed"))?;
         let named = directory
-            .symlink_metadata(&self.name)
+            .stat_at(&self.name)
             .map_err(|_| anyhow!("Staged identity name changed"))?;
         ensure!(
             safe(&after)
@@ -339,7 +332,7 @@ impl StagedIdentity {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod tests {
     use super::*;
     use crate::runtime::{ProxyEditorStorage, editor_storage::tests::Fixture};

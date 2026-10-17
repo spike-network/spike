@@ -1,19 +1,19 @@
 //! Pin native-publisher candidate and restore inodes before source changes.
 //! Receipts validate files only; they do not authorize identity publication.
 
+use crate::runtime::private_fs::{self, Inspect as _, InspectAt as _, PrivateOpen as _, Stat};
 use crate::runtime::profile_section_preview::EditorProxyKeystoreEditPlan;
 use crate::runtime::profile_source_edit::{
     ProfileSourceEditPhase, PublishedProfileSource, verify_profile_source_edit,
 };
 use anyhow::{Result, anyhow, ensure};
-use cap_std::fs::{Dir, MetadataExt, OpenOptionsExt};
-use cap_std::time::SystemTime;
+use cap_std::fs::Dir;
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsString;
 use std::io::Read;
-use std::os::unix::fs::OpenOptionsExt as _;
 use std::path::{Path, PathBuf};
+use std::time::SystemTime;
 
 pub(crate) trait FilePlan: serde::Serialize {
     fn documents(&self) -> &[crate::profile::PolicyFileEdit];
@@ -58,13 +58,13 @@ impl Directory {
         );
         let file = std::fs::OpenOptions::new()
             .read(true)
-            .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC)
+            .directory()
             .open(path)?;
         let dir = Dir::from_std_file(file);
-        let metadata = dir.dir_metadata()?;
+        let metadata = dir.stat()?;
         ensure!(
             metadata.is_dir()
-                && metadata.uid() == unsafe { libc::geteuid() }
+                && metadata.uid() == private_fs::current_owner()
                 && metadata.mode() & 0o022 == 0,
             "Candidate directory is not safely owned"
         );
@@ -101,9 +101,7 @@ pub(super) struct Candidate {
 
 fn file_options() -> cap_std::fs::OpenOptions {
     let mut options = cap_std::fs::OpenOptions::new();
-    options
-        .read(true)
-        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC);
+    options.read(true).no_follow();
     options
 }
 
@@ -113,11 +111,7 @@ impl Candidate {
             .sync_all()
             .map_err(|_| anyhow!("Sync sealed file failed"))?;
         self.directory.verify()?;
-        self.directory
-            .dir
-            .try_clone()?
-            .into_std_file()
-            .sync_all()
+        private_fs::sync_directory(&self.directory.dir)
             .map_err(|_| anyhow!("Sync candidate directory failed"))?;
         self.directory.verify()
     }
@@ -137,7 +131,7 @@ impl Candidate {
             directory_mode: self.directory.mode,
             inode: self.inode,
             length: self.length,
-            modified: self.modified.into_std(),
+            modified: self.modified,
             mode: self.mode,
             sha256: hex::encode(self.digest),
         }
@@ -170,7 +164,7 @@ impl Candidate {
             .ok_or_else(|| anyhow!("Creation candidate name is invalid"))?
             .to_owned();
         let file = directory.dir.open_with(&name, &file_options())?;
-        let metadata = file.metadata()?;
+        let metadata = file.stat()?;
         let candidate = Self {
             target: target.into(),
             name,
@@ -197,7 +191,7 @@ impl Candidate {
         ensure!(
             self.directory
                 .dir
-                .symlink_metadata(self.target.file_name().expect("physical target"))
+                .stat_at(self.target.file_name().expect("physical target"))
                 .is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound),
             "Creation target exists or is unavailable"
         );
@@ -221,7 +215,7 @@ impl Candidate {
     pub(super) fn creation_is_published(&self) -> Result<bool> {
         self.directory.verify()?;
         let name = self.target.file_name().expect("physical target");
-        match self.directory.dir.symlink_metadata(name) {
+        match self.directory.dir.stat_at(name) {
             Ok(metadata) => {
                 ensure!(
                     self.safe(&metadata, false),
@@ -231,8 +225,8 @@ impl Candidate {
             }
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
                 ensure!(
-                    self.safe(&self.file.metadata()?, false)
-                        && self.safe(&self.directory.dir.symlink_metadata(&self.name)?, false),
+                    self.safe(&self.file.stat()?, false)
+                        && self.safe(&self.directory.dir.stat_at(&self.name)?, false),
                     "Creation staging identity changed"
                 );
                 Ok(false)
@@ -241,10 +235,10 @@ impl Candidate {
         }
     }
 
-    fn safe(&self, metadata: &cap_std::fs::Metadata, published: bool) -> bool {
+    fn safe(&self, metadata: &Stat, published: bool) -> bool {
         metadata.is_file()
             && [metadata.dev(), metadata.ino()] == self.inode
-            && metadata.uid() == unsafe { libc::geteuid() }
+            && metadata.uid() == private_fs::current_owner()
             && metadata.nlink() == 1
             && (metadata.mode() == self.mode || published && metadata.mode() == self.original_mode)
             && (published || metadata.mode() & 0o077 == 0)
@@ -259,7 +253,7 @@ impl Candidate {
             .file_name()
             .ok_or_else(|| anyhow!("Candidate target is invalid"))?;
         ensure!(
-            self.directory.dir.symlink_metadata(name)?.mode() == self.original_mode,
+            self.directory.dir.stat_at(name)?.mode() == self.original_mode,
             "Original source permissions changed"
         );
         Ok(())
@@ -268,12 +262,12 @@ impl Candidate {
     fn verify_at(&self, name: &std::ffi::OsStr, published: bool) -> Result<()> {
         self.directory.verify()?;
         ensure!(
-            self.safe(&self.file.metadata()?, published),
+            self.safe(&self.file.stat()?, published),
             "Candidate handle changed"
         );
         let mut observed = self.directory.dir.open_with(name, &file_options())?;
         ensure!(
-            self.safe(&observed.metadata()?, published),
+            self.safe(&observed.stat()?, published),
             "Candidate file identity changed"
         );
         let mut digest = Sha256::new();
@@ -292,9 +286,9 @@ impl Candidate {
         ensure!(
             remaining == 0
                 && <[u8; 32]>::from(digest.finalize()) == self.digest
-                && self.safe(&observed.metadata()?, published)
-                && self.safe(&self.file.metadata()?, published)
-                && self.safe(&self.directory.dir.symlink_metadata(name)?, published),
+                && self.safe(&observed.stat()?, published)
+                && self.safe(&self.file.stat()?, published)
+                && self.safe(&self.directory.dir.stat_at(name)?, published),
             "Candidate file contents or ownership changed"
         );
         self.directory.verify()
@@ -358,7 +352,7 @@ impl SealedFiles {
             let metadata = file
                 .directory
                 .dir
-                .symlink_metadata(file.target.file_name().expect("physical target"))?;
+                .stat_at(file.target.file_name().expect("physical target"))?;
             let inode = [metadata.dev(), metadata.ino()];
             if inode == file.inode {
                 ensure!(file.safe(&metadata, true), "Published metadata changed");
@@ -392,7 +386,7 @@ impl SealedFiles {
                 .target
                 .file_name()
                 .ok_or_else(|| anyhow!("Publication target is invalid"))?;
-            let observed = file.directory.dir.symlink_metadata(name)?;
+            let observed = file.directory.dir.stat_at(name)?;
             if [observed.dev(), observed.ino()] == file.inode {
                 file.verify_at(name, true)?;
                 published.push(PublishedProfileSource {
@@ -459,7 +453,7 @@ impl SealedFiles {
                 directory_mode: file.directory.mode,
                 inode: file.inode,
                 length: file.length,
-                modified: file.modified.into_std(),
+                modified: file.modified,
                 mode: file.mode,
                 original_mode: file.original_mode,
                 sha256: hex::encode(file.digest),
@@ -556,14 +550,14 @@ impl SealedFiles {
                 .ok_or_else(|| anyhow!("Candidate file name is invalid"))?
                 .to_owned();
             let file = directory.dir.open_with(&name, &file_options())?;
-            let metadata = file.metadata()?;
+            let metadata = file.stat()?;
             let inode = [metadata.dev(), metadata.ino()];
             ensure!(
                 !original_inodes.contains(&inode) && inodes.insert(inode),
                 "Candidate file aliases an original or another candidate"
             );
             let document = changed[target];
-            let original = directory.dir.symlink_metadata(
+            let original = directory.dir.stat_at(
                 target
                     .file_name()
                     .ok_or_else(|| anyhow!("Candidate target is invalid"))?,
@@ -714,7 +708,7 @@ impl SealedFiles {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 pub(super) mod tests {
     use super::super::tests::prepared_fixture;
     use super::*;
@@ -722,7 +716,7 @@ pub(super) mod tests {
     use crate::runtime::profile_file_management::fingerprint;
     use crate::runtime::profile_source_edit::ProfileSourceTarget;
     use std::io::Write;
-    use std::os::unix::fs::{PermissionsExt, symlink};
+    use std::os::unix::fs::{OpenOptionsExt as _, PermissionsExt, symlink};
 
     async fn plan(fixture: &Fixture) -> EditorProxyKeystoreEditPlan {
         let (mut storage, identity, mut staged, plan, _, _) = prepared_fixture(fixture).await;

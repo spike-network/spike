@@ -10,42 +10,26 @@ use arc_swap::ArcSwap;
 use std::path::Path;
 use std::sync::{Arc, Weak};
 
-#[cfg(unix)]
 mod authorization;
 mod session;
-#[cfg(unix)]
 pub use crate::runtime::outbound::tailscale::authorization::{
     EditorTailscaleAuthorizationProgress, EditorTailscaleAuthorizationStage,
 };
-#[cfg(unix)]
 pub use crate::runtime::outbound::tailscale::publication::files::EditorTailscaleCandidateFile;
-#[cfg(unix)]
 pub use crate::runtime::outbound::tailscale::publication::recovery::{
     EditorTailscaleJournalInspection, EditorTailscaleJournalState,
 };
-#[cfg(unix)]
 pub use authorization::EditorTailscaleAuthorizationRequest;
-#[cfg(unix)]
 pub use authorization::EditorTailscaleAuthorizationSession;
-#[cfg(unix)]
 pub use authorization::EditorTailscaleCopyCreationCheckpoint;
-#[cfg(unix)]
 pub use authorization::EditorTailscaleCopyCreationReceipt;
-#[cfg(unix)]
 pub use authorization::EditorTailscaleCopyFileReceipt;
-#[cfg(unix)]
 pub use authorization::EditorTailscaleCopySavePreview;
-#[cfg(unix)]
 pub use authorization::EditorTailscaleFileReceipt;
-#[cfg(unix)]
 pub use authorization::EditorTailscaleRestoreReceipt;
-#[cfg(unix)]
 pub use authorization::EditorTailscaleSavePreview;
-#[cfg(unix)]
 pub use authorization::EditorTailscaleSaveRejection;
-#[cfg(unix)]
 pub(super) mod authorization_tasks;
-#[cfg(unix)]
 pub use authorization_tasks::{
     EditorPreparedTailscalePublication, EditorStagedTailscaleIdentity,
     EditorTailscaleAuthorizationTask, EditorTailscaleAuthorizationTaskStatus,
@@ -114,7 +98,6 @@ impl Drop for EditorDraftBuildGraph {
 }
 
 impl EditorDraftConfiguration {
-    #[cfg(unix)]
     pub fn into_tailscale_authorization_session(
         self,
         storage: crate::runtime::ProxyEditorStorage,
@@ -218,7 +201,6 @@ impl EditorTestInputs {
 }
 
 impl ControlPlane {
-    #[cfg(unix)]
     #[doc(hidden)]
     pub async fn discard_unpublished_editor_tailscale_publication(
         self: &Arc<Self>,
@@ -237,7 +219,6 @@ impl ControlPlane {
         .map_err(|_| anyhow::anyhow!("Publication recovery worker interrupted"))?
     }
 
-    #[cfg(unix)]
     #[doc(hidden)]
     pub async fn inspect_editor_tailscale_pending_count(self: &Arc<Self>) -> Result<usize> {
         let root = self.directories.state_dir.clone();
@@ -249,7 +230,6 @@ impl ControlPlane {
         .map_err(|_| anyhow::anyhow!("Identity staging inspection worker interrupted"))?
     }
 
-    #[cfg(unix)]
     #[doc(hidden)]
     pub async fn inspect_editor_tailscale_publications(
         self: &Arc<Self>,

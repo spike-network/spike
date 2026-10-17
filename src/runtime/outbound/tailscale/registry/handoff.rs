@@ -2,8 +2,8 @@
 
 use super::{RecordFingerprint, RegisteredIdentity, read_record};
 use crate::runtime::outbound::tailscale::publication::registration::RegistrationGuard;
+use crate::runtime::private_fs::{Inspect as _, InspectAt as _};
 use anyhow::{Result, anyhow, ensure};
-use cap_std::fs::MetadataExt as _;
 use std::sync::{Arc, Mutex, Weak};
 
 static COMPILED: Mutex<Vec<Weak<RegisteredIdentity>>> = Mutex::new(Vec::new());
@@ -45,11 +45,15 @@ pub(super) fn track(identity: &Arc<RegisteredIdentity>) -> Result<()> {
     ensure!(
         identity.anchors[2]
             .dir
-            .symlink_metadata(format!(
+            .stat_at(format!(
                 ".{}.pending",
                 identity.selected_record_name().trim_end_matches(".json")
             ))
-            .is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound),
+            .is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound)
+            && super::exchange_settled(
+                &identity.anchors[2],
+                identity.public_record_name.trim_end_matches(".json")
+            ),
         "Identity publication began before compilation completed"
     );
     identity.state_directory(&identity.anchors[0].path)?;
@@ -86,8 +90,8 @@ pub(super) fn admit_committed(
     let mut compiled = COMPILED.lock().unwrap_or_else(|error| error.into_inner());
     permit.verify_journal()?;
     let guard = permit.registration();
-    let root = identity.anchors[0].dir.dir_metadata()?;
-    let directory = identity.anchors[4].dir.dir_metadata()?;
+    let root = identity.anchors[0].dir.stat()?;
+    let directory = identity.anchors[4].dir.stat()?;
     ensure!(
         identity.candidate_only
             && identity.record_name == format!(".{}.pending", guard.scope)
@@ -167,7 +171,7 @@ impl PreviousSelectionHandoff {
                     .map_err(|_| anyhow!("Invalid previous digest"))?,
             };
             for binding in observed {
-                let root = binding.anchors[0].dir.dir_metadata()?;
+                let root = binding.anchors[0].dir.stat()?;
                 if [root.dev(), root.ino()] == guard.storage_inode
                     && binding.selected_record_name() == format!("{}.json", guard.scope)
                     && binding.record == fingerprint

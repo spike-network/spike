@@ -31,23 +31,15 @@ use tokio::process::{Child, Command};
 use tokio::task::JoinHandle;
 use tracing::{debug, warn};
 
-#[cfg(unix)]
 pub(crate) mod authorization;
 mod daemon;
 mod daemon_output;
-#[cfg(unix)]
 pub(crate) mod identity;
 mod orphan;
-#[cfg(unix)]
 pub(crate) mod publication;
 mod registration;
-#[cfg(unix)]
-mod registry;
-#[cfg(not(unix))]
-#[path = "tailscale/registry_unsupported.rs"]
 mod registry;
 pub(crate) use registry::maintenance;
-#[cfg(unix)]
 pub(crate) mod staging;
 mod status;
 

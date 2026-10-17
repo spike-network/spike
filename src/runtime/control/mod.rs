@@ -16,7 +16,6 @@ pub use editor_test::{
     EditorDraftTestSession, EditorDraftTestSource, EditorDraftTestTask, EditorDraftTestTaskStatus,
     EditorHttpProbeResult, EditorProtocolProbeResult, EditorUdpProbeResult,
 };
-#[cfg(unix)]
 pub use editor_test::{
     EditorPreparedTailscalePublication, EditorStagedTailscaleIdentity,
     EditorTailscaleAuthorizationProgress, EditorTailscaleAuthorizationRequest,
@@ -330,7 +329,6 @@ pub struct ControlPlane {
     events: Arc<RuntimeEventLog>,
     group_tests: Arc<GroupTestTaskManager>,
     editor_tests: editor_test::tasks::EditorDraftTestTasks,
-    #[cfg(unix)]
     editor_authorizations: editor_test::authorization_tasks::EditorTailscaleAuthorizationTasks,
     throughput_tests: Arc<ThroughputTaskManager>,
     started_at: Instant,

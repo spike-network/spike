@@ -3,7 +3,6 @@
 // Request tasks are spawned, so their deep futures must be proven `Send`.
 #![recursion_limit = "256"]
 
-#[cfg(unix)]
 mod editor_publication;
 pub mod embedded;
 mod profile_editor;
@@ -31,7 +30,6 @@ use tokio::sync::broadcast;
 const DEFAULT_EVENT_LIMIT: usize = 512;
 const DEFAULT_LOG_LIMIT: usize = 512;
 
-#[cfg(unix)]
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct EditorAuthorizationRequest {
@@ -52,7 +50,6 @@ struct EditorAuthorizationRequest {
     keystore_draft: Option<spike_core::runtime::profile_section_preview::EditorKeystoreDraft>,
 }
 
-#[cfg(unix)]
 impl std::fmt::Debug for EditorAuthorizationRequest {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         formatter
@@ -62,7 +59,6 @@ impl std::fmt::Debug for EditorAuthorizationRequest {
     }
 }
 
-#[cfg(unix)]
 impl EditorAuthorizationRequest {
     fn into_core(self) -> Result<spike_core::runtime::EditorTailscaleAuthorizationRequest> {
         anyhow::ensure!(
@@ -97,7 +93,6 @@ impl EditorAuthorizationRequest {
     }
 }
 
-#[cfg(unix)]
 fn editor_authorization_view(
     view: spike_core::runtime::EditorTailscaleAuthorizationTaskView,
 ) -> Value {
@@ -388,42 +383,32 @@ enum RuntimeRequest {
     RetryEditorTestCleanup {
         id: String,
     },
-    #[cfg(unix)]
     CreateEditorAuthorizationOwner,
-    #[cfg(unix)]
     CloseEditorAuthorizationOwner {
         owner: String,
     },
-    #[cfg(unix)]
     StartEditorTailscaleAuthorization {
         request: Box<EditorAuthorizationRequest>,
     },
-    #[cfg(unix)]
     EditorTailscaleAuthorization {
         owner: String,
         id: String,
     },
-    #[cfg(unix)]
     CancelEditorTailscaleAuthorization {
         owner: String,
         id: String,
     },
-    #[cfg(unix)]
     RetryEditorAuthorizationCleanup {
         owner: String,
         id: String,
     },
-    #[cfg(unix)]
     EditorTailscaleSave {
         request: Box<editor_publication::Request>,
     },
-    #[cfg(unix)]
     InspectEditorTailscalePublications,
-    #[cfg(unix)]
     DiscardUnpublishedEditorTailscalePublication {
         id: String,
     },
-    #[cfg(unix)]
     InspectEditorTailscalePendingCount,
     StartProviderRefresh {
         id: Option<String>,
@@ -917,21 +902,17 @@ impl SpikeRuntime {
                 serde_json::to_value(plane.retry_editor_test_cleanup(&id).await?)
                     .context("serialize editor test cleanup")
             }
-            #[cfg(unix)]
             RuntimeRequest::CreateEditorAuthorizationOwner => Ok(json!({
                 "owner": plane.create_editor_tailscale_authorization_owner()?,
             })),
-            #[cfg(unix)]
             RuntimeRequest::CloseEditorAuthorizationOwner { owner } => {
                 serde_json::to_value(plane.close_editor_tailscale_authorization_owner(&owner))
                     .context("serialize closed authorization owner")
             }
-            #[cfg(unix)]
             RuntimeRequest::StartEditorTailscaleAuthorization { request } => serde_json::to_value(
                 plane.start_editor_tailscale_authorization(request.into_core()?)?,
             )
             .context("serialize editor authorization task"),
-            #[cfg(unix)]
             RuntimeRequest::EditorTailscaleAuthorization { owner, id } => {
                 Ok(editor_authorization_view(
                     plane
@@ -939,7 +920,6 @@ impl SpikeRuntime {
                         .context("Editor authorization not found")?,
                 ))
             }
-            #[cfg(unix)]
             RuntimeRequest::CancelEditorTailscaleAuthorization { owner, id } => {
                 serde_json::to_value(
                     plane
@@ -948,16 +928,13 @@ impl SpikeRuntime {
                 )
                 .context("serialize cancelled editor authorization")
             }
-            #[cfg(unix)]
             RuntimeRequest::RetryEditorAuthorizationCleanup { owner, id } => serde_json::to_value(
                 plane
                     .retry_editor_tailscale_authorization_cleanup(&owner, &id)
                     .await?,
             )
             .context("serialize editor authorization cleanup"),
-            #[cfg(unix)]
             RuntimeRequest::EditorTailscaleSave { request } => request.execute(&plane).await,
-            #[cfg(unix)]
             RuntimeRequest::InspectEditorTailscalePublications => {
                 let inspections = plane
                     .inspect_editor_tailscale_publications()
@@ -966,7 +943,6 @@ impl SpikeRuntime {
                 serde_json::to_value(inspections)
                     .context("serialize editor publication inspections")
             }
-            #[cfg(unix)]
             RuntimeRequest::DiscardUnpublishedEditorTailscalePublication { id } => {
                 let discarded = plane
                     .discard_unpublished_editor_tailscale_publication(id)
@@ -974,7 +950,6 @@ impl SpikeRuntime {
                     .map_err(|_| anyhow!("Editor unpublished publication cleanup failed"))?;
                 Ok(serde_json::json!({"discarded": discarded}))
             }
-            #[cfg(unix)]
             RuntimeRequest::InspectEditorTailscalePendingCount => {
                 let count = plane
                     .inspect_editor_tailscale_pending_count()

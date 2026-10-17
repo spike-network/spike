@@ -5,13 +5,12 @@ use super::super::{
     registry::{Anchor, Record},
     staging::StagedIdentity,
 };
+use crate::runtime::private_fs::{self, Inspect as _, InspectAt as _, PrivateOpen as _, Stat};
 use anyhow::{Result, anyhow, ensure};
-use cap_std::fs::{DirBuilder, DirBuilderExt, MetadataExt, OpenOptionsExt};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{
     io::{Read, Write},
-    os::{fd::AsRawFd, unix::fs::OpenOptionsExt as _},
     path::Path,
     sync::{Arc, Weak},
 };
@@ -83,7 +82,7 @@ pub(in crate::runtime::outbound::tailscale) struct FileGuard {
     pub(in crate::runtime::outbound::tailscale) sha256: String,
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 pub(crate) mod tests {
     use super::*;
     use crate::runtime::editor_storage::tests::Fixture;
@@ -782,10 +781,10 @@ impl File {
                 .read(true)
                 .write(true)
                 .create_new(true)
-                .mode(0o600)
-                .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC),
+                .owner_only()
+                .no_follow(),
         )?;
-        let info = handle.metadata()?;
+        let info = handle.stat()?;
         Ok(Self {
             name,
             handle,
@@ -800,15 +799,13 @@ impl File {
         anchor.verify()?;
         let mut handle = match anchor.dir.open_with(
             &name,
-            cap_std::fs::OpenOptions::new()
-                .read(true)
-                .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC),
+            cap_std::fs::OpenOptions::new().read(true).no_follow(),
         ) {
             Ok(file) => file,
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
             Err(_) => return Err(anyhow!("Previous identity registry unavailable")),
         };
-        let info = handle.metadata()?;
+        let info = handle.stat()?;
         ensure!(
             info.is_file() && info.mode() & 0o077 == 0 && info.len() > 0 && info.len() <= 1024,
             "Previous identity registry is invalid"
@@ -861,9 +858,9 @@ impl File {
     fn verify(&self, anchor: &Anchor) -> Result<()> {
         ensure!(!self.removed, "Registration file was retired");
         anchor.verify()?;
-        let safe = |info: &cap_std::fs::Metadata| {
+        let safe = |info: &Stat| {
             info.is_file()
-                && info.uid() == unsafe { libc::geteuid() }
+                && info.uid() == private_fs::current_owner()
                 && info.mode() & 0o7777 == self.mode
                 && info.mode() & 0o077 == 0
                 && info.nlink() == 1
@@ -872,13 +869,11 @@ impl File {
         };
         let mut observed = anchor.dir.open_with(
             &self.name,
-            cap_std::fs::OpenOptions::new()
-                .read(true)
-                .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC),
+            cap_std::fs::OpenOptions::new().read(true).no_follow(),
         )?;
-        let before = observed.metadata()?;
+        let before = observed.stat()?;
         ensure!(
-            safe(&before) && safe(&self.handle.metadata()?),
+            safe(&before) && safe(&self.handle.stat()?),
             "Registration file changed"
         );
         let mut digest = Sha256::new();
@@ -893,14 +888,14 @@ impl File {
             length += count;
             digest.update(&buffer[..count]);
         }
-        let after = observed.metadata()?;
+        let after = observed.stat()?;
         ensure!(
             length == self.bytes.len()
                 && <[u8; 32]>::from(digest.finalize())
                     == <[u8; 32]>::from(Sha256::digest(&self.bytes))
                 && safe(&after)
-                && safe(&self.handle.metadata()?)
-                && safe(&anchor.dir.symlink_metadata(&self.name)?)
+                && safe(&self.handle.stat()?)
+                && safe(&anchor.dir.stat_at(&self.name)?)
                 && before.modified()? == after.modified()?,
             "Registration contents changed"
         );
@@ -926,9 +921,7 @@ pub(super) fn hex(value: &str, length: usize) -> bool {
 
 fn child(parent: &Anchor, name: &str, exclusive: bool) -> Result<Anchor> {
     parent.verify()?;
-    let mut builder = DirBuilder::new();
-    builder.mode(0o700);
-    match parent.dir.create_dir_with(name, &builder) {
+    match private_fs::create_private_dir(&parent.dir, name) {
         Ok(()) => {}
         Err(error) if !exclusive && error.kind() == std::io::ErrorKind::AlreadyExists => {}
         Err(_) => return Err(anyhow!("Registration directory unavailable")),
@@ -1041,7 +1034,7 @@ impl Registration {
             cap_std::fs::File::from_std(
                 std::fs::OpenOptions::new()
                     .read(true)
-                    .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC)
+                    .directory()
                     .open(state_root)?,
             ),
         )?;
@@ -1054,8 +1047,9 @@ impl Registration {
         ensure!(
             registry
                 .dir
-                .symlink_metadata(format!(".{scope}.pending"))
-                .is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound),
+                .stat_at(format!(".{scope}.pending"))
+                .is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound)
+                && super::super::registry::exchange_settled(&registry, scope),
             "Previous identity preparation needs recovery"
         );
         let identities = child(&tail, "registered-v1", false)?;
@@ -1069,7 +1063,7 @@ impl Registration {
             ensure!(
                 identity
                     .dir
-                    .symlink_metadata("spike-pending-publication")
+                    .stat_at("spike-pending-publication")
                     .is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound),
                 "Previous identity publication needs recovery"
             );
@@ -1139,13 +1133,11 @@ impl Registration {
         for anchor in &self.anchors {
             anchor.verify()?;
         }
-        let held = self.lock.metadata()?;
-        let named = self.anchors[2]
-            .dir
-            .symlink_metadata("spike-publication.lock")?;
+        let held = self.lock.stat()?;
+        let named = self.anchors[2].dir.stat_at("spike-publication.lock")?;
         ensure!(
             held.is_file()
-                && held.uid() == unsafe { libc::geteuid() }
+                && held.uid() == private_fs::current_owner()
                 && held.mode() & 0o7777 == 0o600
                 && held.nlink() == 1
                 && held.len() == 0
@@ -1171,7 +1163,7 @@ impl Registration {
             ensure!(
                 self.anchors[2]
                     .dir
-                    .symlink_metadata(&absent)
+                    .stat_at(&absent)
                     .is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound),
                 "Registry target appeared"
             );
@@ -1192,8 +1184,8 @@ impl Registration {
         for anchor in self.anchors.iter().rev() {
             anchor.sync()?;
         }
-        let directory = self.anchors[4].dir.dir_metadata()?;
-        let root = self.anchors[0].dir.dir_metadata()?;
+        let directory = self.anchors[4].dir.stat()?;
+        let root = self.anchors[0].dir.stat()?;
         Ok(RegistrationGuard {
             transaction: self.transaction.clone(),
             storage_inode: [root.dev(), root.ino()],
@@ -1226,7 +1218,7 @@ impl Registration {
             ensure!(
                 self.anchors[2]
                     .dir
-                    .symlink_metadata(&self.record_name)
+                    .stat_at(&self.record_name)
                     .is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound),
                 "Previous registry target changed"
             );

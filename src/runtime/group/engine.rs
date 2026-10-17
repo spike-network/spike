@@ -2115,7 +2115,6 @@ impl PolicyEngine {
         Ok(results)
     }
 
-    #[cfg(unix)]
     pub(crate) fn prepare_editor_tailscale_authorization(
         self: &Arc<Self>,
         name: &str,

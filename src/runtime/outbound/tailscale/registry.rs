@@ -1,13 +1,14 @@
 //! Read-only, owner-bound selection of published official identities.
 
 use super::{TailscaleConfig, hex_prefix, identity::IdentityScope};
+use crate::runtime::private_fs::{self, Inspect as _, InspectAt as _, PrivateOpen as _, Stat};
 use anyhow::{Result, anyhow, ensure};
-use cap_std::fs::{Dir, MetadataExt, OpenOptionsExt};
+use cap_std::fs::Dir;
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
 use std::io::{self, Read};
+#[cfg(unix)]
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
-use std::os::unix::fs::OpenOptionsExt as _;
 use std::path::{Path, PathBuf};
 
 const MAX_RECORD_BYTES: u64 = 1024;
@@ -34,7 +35,7 @@ pub(super) struct Anchor {
 impl Anchor {
     pub(super) fn from_file(path: PathBuf, file: cap_std::fs::File) -> Result<Self> {
         let metadata = file
-            .metadata()
+            .stat()
             .map_err(|_| anyhow!("Identity directory unavailable"))?;
         ensure!(metadata.is_dir(), "Identity directory is unsafe");
         Ok(Self {
@@ -55,12 +56,12 @@ impl Anchor {
     pub(super) fn verify(&self) -> Result<()> {
         let file = std::fs::OpenOptions::new()
             .read(true)
-            .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC)
+            .directory()
             .open(&self.path)
             .map_err(|_| anyhow!("Identity directory changed"))?;
         let reopened = Self::from_file(self.path.clone(), cap_std::fs::File::from_std(file))?;
         ensure!(
-            private(&reopened.dir.dir_metadata()?),
+            private(&reopened.dir.stat()?),
             "Identity directory is not private"
         );
         ensure!(reopened.inode == self.inode, "Identity directory changed");
@@ -69,10 +70,7 @@ impl Anchor {
 
     pub(super) fn sync(&self) -> Result<()> {
         self.verify()?;
-        self.dir
-            .try_clone()?
-            .into_std_file()
-            .sync_all()
+        private_fs::sync_directory(&self.dir)
             .map_err(|_| anyhow!("Sync identity directory failed"))?;
         self.verify()
     }
@@ -105,14 +103,14 @@ pub(super) fn lock_writer(registry: &Anchor) -> Result<cap_std::fs::File> {
             .read(true)
             .write(true)
             .create(true)
-            .mode(0o600)
-            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC),
+            .owner_only()
+            .no_follow(),
     )?;
-    let info = lock.metadata()?;
-    let named = registry.dir.symlink_metadata("spike-publication.lock")?;
+    let info = lock.stat()?;
+    let named = registry.dir.stat_at("spike-publication.lock")?;
     ensure!(
         info.is_file()
-            && info.uid() == unsafe { libc::geteuid() }
+            && info.uid() == private_fs::current_owner()
             && info.mode() & 0o7777 == 0o600
             && info.nlink() == 1
             && info.len() == 0
@@ -121,36 +119,88 @@ pub(super) fn lock_writer(registry: &Anchor) -> Result<cap_std::fs::File> {
         "Registry writer lock is unsafe"
     );
     ensure!(
-        unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } == 0,
+        private_fs::try_lock(&lock),
         "Registry writer is already in use"
     );
     Ok(lock)
 }
 
+/// The transient name a non-atomic selection exchange gives the displaced
+/// record. Its presence means the exchange of `scope` has not finished, so
+/// readers refuse the scope as they do a pending selection.
+pub(super) fn exchange_name(scope: &str) -> String {
+    format!(".{scope}.exchange")
+}
+
+pub(super) fn exchange_settled(registry: &Anchor, scope: &str) -> bool {
+    registry
+        .dir
+        .stat_at(exchange_name(scope))
+        .is_err_and(|error| error.kind() == io::ErrorKind::NotFound)
+}
+
+/// Finishes an interrupted selection exchange of `scope` under the registry
+/// writer lock. Windows exchanges the pending and public records by linking
+/// the target to the transient name, renaming the source over the target and
+/// renaming the transient name to the source. While both records still exist
+/// the transient name is a second link and is removed, restoring the original
+/// layout; once one is missing the transient name takes its place, completing
+/// the exchange (or its rollback).
+#[cfg(windows)]
+pub(super) fn settle_exchange(registry: &Anchor, scope: &str) -> Result<()> {
+    let entry = |name: &str| match registry.dir.stat_at(name) {
+        Ok(metadata) => Ok(Some(metadata)),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(_) => Err(anyhow!("Identity registry unavailable")),
+    };
+    let temporary = exchange_name(scope);
+    let Some(held) = entry(&temporary)? else {
+        return Ok(());
+    };
+    ensure!(
+        held.is_file() && private(&held),
+        "Identity selection exchange is unsafe"
+    );
+    let pending = format!(".{scope}.pending");
+    let public = format!("{scope}.json");
+    registry.verify()?;
+    match (entry(&pending)?, entry(&public)?) {
+        (Some(first), Some(second)) => {
+            ensure!(
+                [first, second]
+                    .iter()
+                    .any(|named| (named.dev(), named.ino()) == (held.dev(), held.ino())),
+                "Identity selection exchange is inconsistent"
+            );
+            registry.dir.remove_file(&temporary)?;
+        }
+        (None, Some(_)) => private_fs::rename_no_replace(&registry.dir, &temporary, &pending)?,
+        (Some(_), None) => private_fs::rename_no_replace(&registry.dir, &temporary, &public)?,
+        (None, None) => return Err(anyhow!("Identity selection exchange is inconsistent")),
+    }
+    registry.sync()
+}
+
 fn directory_options() -> cap_std::fs::OpenOptions {
     let mut options = cap_std::fs::OpenOptions::new();
-    options
-        .read(true)
-        .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC);
+    options.read(true).directory();
     options
 }
 
-fn private(metadata: &cap_std::fs::Metadata) -> bool {
-    metadata.uid() == unsafe { libc::geteuid() } && metadata.mode() & 0o077 == 0
+fn private(metadata: &Stat) -> bool {
+    metadata.uid() == private_fs::current_owner() && metadata.mode() & 0o077 == 0
 }
 
 fn open_private_file(dir: &Dir, name: &str, limit: u64) -> Result<Option<cap_std::fs::File>> {
     let mut options = cap_std::fs::OpenOptions::new();
-    options
-        .read(true)
-        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC);
+    options.read(true).no_follow();
     let file = match dir.open_with(name, &options) {
         Ok(file) => file,
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
         Err(_) => return Err(anyhow!("Identity file unavailable or unsafe")),
     };
     let metadata = file
-        .metadata()
+        .stat()
         .map_err(|_| anyhow!("Identity file unavailable"))?;
     ensure!(
         metadata.is_file()
@@ -161,7 +211,7 @@ fn open_private_file(dir: &Dir, name: &str, limit: u64) -> Result<Option<cap_std
         "Identity file is unsafe or oversized"
     );
     let named = dir
-        .symlink_metadata(name)
+        .stat_at(name)
         .map_err(|_| anyhow!("Identity file changed"))?;
     ensure!(
         named.is_file() && named.dev() == metadata.dev() && named.ino() == metadata.ino(),
@@ -181,7 +231,7 @@ fn read_record(dir: &Dir, name: &str) -> Result<Option<(Record, RecordFingerprin
         return Ok(None);
     };
     let before = file
-        .metadata()
+        .stat()
         .map_err(|_| anyhow!("Identity registry unavailable"))?;
     let mut bytes = Vec::new();
     (&mut file)
@@ -189,10 +239,10 @@ fn read_record(dir: &Dir, name: &str) -> Result<Option<(Record, RecordFingerprin
         .read_to_end(&mut bytes)
         .map_err(|_| anyhow!("Identity registry unavailable"))?;
     let after = file
-        .metadata()
+        .stat()
         .map_err(|_| anyhow!("Identity registry changed"))?;
     let named = dir
-        .symlink_metadata(name)
+        .stat_at(name)
         .map_err(|_| anyhow!("Identity registry changed"))?;
     ensure!(
         bytes.len() as u64 == before.len()
@@ -245,6 +295,7 @@ pub(super) struct IdentityWriter {
 }
 
 impl IdentityWriter {
+    #[cfg(unix)]
     pub(super) fn inherit_in(&self, command: &mut tokio::process::Command) {
         let file = std::sync::Arc::clone(&self.file);
         // Only the forked daemon clears CLOEXEC. Other concurrently spawned
@@ -260,6 +311,11 @@ impl IdentityWriter {
             });
         }
     }
+
+    /// The daemon runs in the host's kill-on-close job, so it never outlives
+    /// the handle holding the lock and needs no copy of it.
+    #[cfg(windows)]
+    pub(super) fn inherit_in(&self, _command: &mut tokio::process::Command) {}
 
     pub(super) fn into_cleanup(self) -> super::ChildExitCleanup {
         super::ChildExitCleanup::new(move || {
@@ -307,14 +363,14 @@ impl RegisteredIdentity {
             .read(true)
             .write(true)
             .create(true)
-            .mode(0o600)
-            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC);
+            .owner_only()
+            .no_follow();
         let file = identity
             .dir
             .open_with("spike-writer.lock", &options)
             .map_err(|_| anyhow!("Identity writer lock unavailable"))?;
         let metadata = file
-            .metadata()
+            .stat()
             .map_err(|_| anyhow!("Identity writer lock unavailable"))?;
         ensure!(
             metadata.is_file()
@@ -324,22 +380,25 @@ impl RegisteredIdentity {
             "Identity writer lock is unsafe"
         );
         // Keep the inherited lock outside descriptors remapped for child stdio.
-        let duplicate = unsafe { libc::fcntl(file.as_raw_fd(), libc::F_DUPFD_CLOEXEC, 3) };
+        #[cfg(unix)]
+        let file = {
+            let duplicate = unsafe { libc::fcntl(file.as_raw_fd(), libc::F_DUPFD_CLOEXEC, 3) };
+            ensure!(
+                duplicate >= 3,
+                "Identity writer lock descriptor unavailable"
+            );
+            let descriptor = unsafe { OwnedFd::from_raw_fd(duplicate) };
+            cap_std::fs::File::from_std(std::fs::File::from(descriptor))
+        };
+        // flock is shared across fork; the daemon keeps the lease if its host
+        // dies. A Windows lock ends with its handle, as does the daemon's job.
         ensure!(
-            duplicate >= 3,
-            "Identity writer lock descriptor unavailable"
-        );
-        let descriptor = unsafe { OwnedFd::from_raw_fd(duplicate) };
-        let file = cap_std::fs::File::from_std(std::fs::File::from(descriptor));
-        // flock is shared across fork; the daemon keeps the lease if its host dies.
-        let locked = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
-        ensure!(
-            locked == 0,
+            private_fs::try_lock(&file),
             "Registered identity is already in use or cannot be locked"
         );
         let named = identity
             .dir
-            .symlink_metadata("spike-writer.lock")
+            .stat_at("spike-writer.lock")
             .map_err(|_| anyhow!("Identity writer lock changed"))?;
         ensure!(
             named.is_file() && named.dev() == metadata.dev() && named.ino() == metadata.ino(),
@@ -390,7 +449,7 @@ impl RegisteredIdentity {
                 !self.is_candidate_only(),
                 "Candidate identity requires a runtime commit handoff"
             );
-            match identity.dir.symlink_metadata("spike-pending-publication") {
+            match identity.dir.stat_at("spike-pending-publication") {
                 Err(error) if error.kind() == io::ErrorKind::NotFound => {}
                 _ => return Err(anyhow!("Registered identity publication is not committed")),
             }
@@ -427,9 +486,9 @@ impl RegisteredIdentity {
         let public = format!("{}.json", guard.scope);
         self.checked_state_directory_at(state_root, true, exchanged.then_some(public.as_str()))?;
         self.verify_previous_selection_at(guard, exchanged)?;
-        let root = self.anchors[0].dir.dir_metadata()?;
+        let root = self.anchors[0].dir.stat()?;
         let identity = &self.anchors[4];
-        let directory = identity.dir.dir_metadata()?;
+        let directory = identity.dir.stat()?;
         ensure!(
             [root.dev(), root.ino()] == guard.storage_inode
                 && [directory.dev(), directory.ino()] == guard.directory_inode
@@ -450,7 +509,7 @@ impl RegisteredIdentity {
         ] {
             let mut file = open_private_file(&identity.dir, name, limit)?
                 .ok_or_else(|| anyhow!("Prepared identity artifact missing"))?;
-            let before = file.metadata()?;
+            let before = file.stat()?;
             let mut digest = Sha256::new();
             let mut bytes = 0u64;
             let mut buffer = [0u8; 8192];
@@ -463,8 +522,8 @@ impl RegisteredIdentity {
                 bytes += count as u64;
                 digest.update(&buffer[..count]);
             }
-            let after = file.metadata()?;
-            let named = identity.dir.symlink_metadata(name)?;
+            let after = file.stat()?;
+            let named = identity.dir.stat_at(name)?;
             ensure!(
                 [before.dev(), before.ino()] == expected.inode
                     && [after.dev(), after.ino()] == expected.inode
@@ -541,7 +600,7 @@ fn resolve_binding(
 ) -> Result<Option<RegisteredIdentity>> {
     let root = match std::fs::OpenOptions::new()
         .read(true)
-        .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC)
+        .directory()
         .open(state_root)
     {
         Ok(file) => file,
@@ -564,11 +623,15 @@ fn resolve_binding(
         ensure!(
             registry
                 .dir
-                .symlink_metadata(format!(".{scope_name}.pending"))
+                .stat_at(format!(".{scope_name}.pending"))
                 .is_err_and(|error| error.kind() == io::ErrorKind::NotFound),
             "Identity preparation requires a commit or recovery handoff"
         );
     }
+    ensure!(
+        exchange_settled(&registry, &scope_name),
+        "Identity selection exchange requires recovery"
+    );
     let record_name = if let Some(guard) = candidate {
         ensure!(
             guard.scope == scope_name,
@@ -612,7 +675,7 @@ fn resolve_binding(
     Ok(Some(result))
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 pub(crate) mod tests {
     use super::*;
     use crate::runtime::directories::ensure_private_directory;

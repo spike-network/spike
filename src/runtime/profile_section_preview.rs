@@ -2030,7 +2030,6 @@ pub struct EditorProxyKeystoreEditPlan {
 /// Guard immutable dependencies while an owned batch is only partly written.
 /// Expected temporary reference gaps do not authorize activation: the complete
 /// published candidate must still pass verify_editor_proxy_keystore_edit.
-#[cfg(unix)]
 pub(crate) async fn verify_editor_proxy_keystore_publication_dependencies(
     plan: &EditorProxyKeystoreEditPlan,
 ) -> Result<()> {
