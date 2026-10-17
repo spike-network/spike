@@ -1,6 +1,6 @@
 //! Reads install file security for [`crate::layout`].
 
-use crate::layout::{Entry, INSTALLED_FILES, unprivileged_write};
+use crate::layout::{Entry, unprivileged_write};
 use anyhow::{Context, Result, bail};
 use std::ffi::c_void;
 use std::os::windows::ffi::OsStrExt as _;
@@ -14,16 +14,21 @@ use windows_sys::Win32::Security::{
     DACL_SECURITY_INFORMATION, GetAce, GetAclInformation, OWNER_SECURITY_INFORMATION, PSID,
 };
 
-/// Fails unless `directory` and the installed files in it can only be
-/// changed by SYSTEM, Administrators or TrustedInstaller. The installer
-/// checks before registering the service; the application may check first
-/// to explain the requirement without asking for elevation.
+/// Fails unless `directory` and every entry in it can only be changed by
+/// SYSTEM, Administrators or TrustedInstaller. Every entry counts, not only
+/// the installed files: Windows searches the application directory for DLLs
+/// before System32, so a file planted before the directory was protected
+/// would load into the service. The installer checks before registering the
+/// service; the application may check first to explain the requirement
+/// without asking for elevation.
 pub fn check(directory: &Path) -> Result<()> {
-    let installed = INSTALLED_FILES
-        .iter()
-        .map(|name| directory.join(name))
-        .filter(|path| path.exists());
-    for path in std::iter::once(directory.to_path_buf()).chain(installed) {
+    let mut paths = vec![directory.to_path_buf()];
+    for entry in
+        std::fs::read_dir(directory).with_context(|| format!("list {}", directory.display()))?
+    {
+        paths.push(entry?.path());
+    }
+    for path in paths {
         let (owner, dacl) =
             security(&path).with_context(|| format!("read the security of {}", path.display()))?;
         if let Some(reason) = unprivileged_write(&owner, dacl.as_deref()) {

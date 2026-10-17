@@ -1,10 +1,7 @@
 //! The install layout rule: a LocalSystem service must never load files that
-//! an unprivileged principal can replace, so the install directory and every
-//! installed file may only be changed by SYSTEM, Administrators or
+//! an unprivileged principal can replace or plant, so the install directory
+//! and every entry in it may only be changed by SYSTEM, Administrators or
 //! TrustedInstaller.
-
-/// Files installed next to the service; missing ones are not checked.
-pub const INSTALLED_FILES: [&str; 3] = ["Spike.exe", "spike-service.exe", "wintun.dll"];
 
 /// SYSTEM, Administrators and TrustedInstaller.
 const PRIVILEGED: [&str; 3] = [
