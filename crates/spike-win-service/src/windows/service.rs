@@ -3,7 +3,7 @@
 use super::server::Server;
 use super::{event, last_error, log, registry, wide};
 use crate::protocol::SERVICE_NAME;
-use anyhow::{Result, bail};
+use anyhow::{Context, Result, bail};
 use std::ffi::c_void;
 use std::os::windows::io::{AsRawHandle, OwnedHandle};
 use std::sync::OnceLock;
@@ -216,9 +216,15 @@ pub(super) fn query() -> Result<Option<(SERVICE_STATUS_CURRENT_STATE, u32)>> {
 /// Installs, or repoints an existing installation at, this executable and
 /// starts it. Upgrades stop the service, replace the files, then install.
 pub fn install() -> Result<()> {
+    let executable = std::env::current_exe()?;
+    super::layout::check(
+        executable
+            .parent()
+            .context("the service executable has no directory")?,
+    )?;
     registry::register_event_source(SERVICE_NAME, log::MESSAGE_FILE)?;
     let manager = Sc::manager(SC_MANAGER_CONNECT | SC_MANAGER_CREATE_SERVICE)?;
-    let path = wide(&format!("\"{}\"", std::env::current_exe()?.display()));
+    let path = wide(&format!("\"{}\"", executable.display()));
     let name = wide(SERVICE_NAME);
     let display = wide(DISPLAY_NAME);
     // SAFETY: every string is terminated; LocalSystem, no dependencies.

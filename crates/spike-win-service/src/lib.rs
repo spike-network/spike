@@ -6,6 +6,7 @@
 //! service only changes its own adapter, routes it journals, and one name
 //! resolution policy rule; closing the control connection restores them.
 
+pub mod layout;
 pub mod plan;
 pub mod protocol;
 pub mod session;

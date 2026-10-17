@@ -24,6 +24,11 @@ spike-service.exe debug       # 开发用：前台运行，回车停止
 
 升级顺序为 `stop` → 替换文件 → `install`。
 
+`install` 会先检查服务目录和其中已存在的上述文件：所有者必须是 SYSTEM、
+Administrators 或 TrustedInstaller，且 DACL 不向其他主体授予写入、删除或改权限
+（仅继承项不计）；否则拒绝注册服务。应用可在请求提权前调用
+`spike_win_service::windows::layout::check` 提前给出说明。
+
 ## 会话合同
 
 控制管道为 `\\.\pipe\spike-tun-service`，每条消息是 4 字节大端长度加一个

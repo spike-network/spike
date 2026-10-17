@@ -4,6 +4,7 @@
 
 mod bridge;
 pub mod client;
+pub mod layout;
 mod log;
 mod net;
 mod registry;
