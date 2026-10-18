@@ -3,7 +3,7 @@
 use serde_json::Value;
 use std::io::{Read, Write};
 use std::net::{Ipv4Addr, SocketAddr, TcpListener, TcpStream};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Output, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -988,7 +988,7 @@ fn local_rule_resources_include_nested_and_host_only_sources_and_support_refresh
     let path = runtime.root.join("nested.list");
     let id = providers
         .iter()
-        .find(|row| row["source"].as_str().unwrap().ends_with("/nested.list"))
+        .find(|row| Path::new(row["source"].as_str().unwrap()).ends_with("nested.list"))
         .unwrap()["id"]
         .as_str()
         .unwrap()
@@ -1467,7 +1467,11 @@ fn local_geodata_resources_retain_loaded_paths_and_validate_before_refresh() {
         );
     }
     assert_eq!(runtime.status()["provider_refresh"]["enabled"], false);
-    let path = runtime.root.join("cache/spike/GeoLite2-Country.mmdb");
+    let path = runtime
+        .root
+        .join("cache")
+        .join("spike")
+        .join("GeoLite2-Country.mmdb");
     assert_eq!(country["source"], path.to_str().unwrap());
     let saved = std::fs::read(&path).unwrap();
     let id = country["id"].as_str().unwrap();

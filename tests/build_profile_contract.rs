@@ -62,7 +62,7 @@ fn linked_local_crates(root: &Path, start: &Path) -> BTreeSet<String> {
             .unwrap()
             .to_str()
             .unwrap()
-            .to_owned();
+            .replace(std::path::MAIN_SEPARATOR, "/");
         if !seen.insert(relative) {
             continue;
         }

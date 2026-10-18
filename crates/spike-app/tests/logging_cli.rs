@@ -257,7 +257,9 @@ impl LoggedRuntime {
                 std::thread::sleep(Duration::from_millis(25));
             }
             let logs = runtime.stop();
-            let bind_conflict = logs.contains("bind ") && logs.contains("Address already in use");
+            // Windows reports the localized WSAEADDRINUSE text.
+            let bind_conflict = logs.contains("bind ")
+                && (logs.contains("Address already in use") || logs.contains("os error 10048"));
             assert!(
                 bind_conflict && attempt < 3,
                 "Spike startup failed on attempt {attempt}: {logs}"
