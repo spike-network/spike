@@ -16,7 +16,12 @@ enum MapLocalData {
     Text(String),
     TinyGif,
     Base64(Vec<u8>),
-    File(PathBuf),
+    /// `root` confines a path declared by a module or remote include to the
+    /// profile directory, including through symbolic links.
+    File {
+        path: PathBuf,
+        root: Option<PathBuf>,
+    },
     EditorFile {
         source: PathBuf,
         canonical: PathBuf,
@@ -116,7 +121,7 @@ impl MapLocalRules {
             .rules
             .into_iter()
             .filter_map(|rule| {
-                if let MapLocalData::File(path) = rule.data {
+                if let MapLocalData::File { path, .. } = rule.data {
                     Some(path)
                 } else {
                     None
@@ -133,7 +138,13 @@ impl MapLocalRules {
         let mut rules = Vec::new();
         for section in profile.sections_named("Map Local") {
             for entry in &section.entries {
-                let Entry::List { value, .. } = entry else {
+                let Entry::List {
+                    value,
+                    module,
+                    file,
+                    ..
+                } = entry
+                else {
                     continue;
                 };
                 if value.trim().is_empty() {
@@ -142,7 +153,15 @@ impl MapLocalRules {
                 if editor && rules.len() >= 512 {
                     bail!("Editor mappings exceed the count limit");
                 }
-                rules.push(parse_map_local(value, base_dir)?);
+                // Modules and remote includes are not authored with the
+                // profile, so they cannot map arbitrary local files.
+                let confined = module.is_some()
+                    || file.as_deref().is_some_and(|file| {
+                        crate::runtime::provider::remote_cache::looks_like_url(
+                            &file.to_string_lossy(),
+                        )
+                    });
+                rules.push(parse_map_local(value, base_dir, confined)?);
             }
         }
         Ok(Self { rules })
@@ -217,11 +236,14 @@ impl MapLocalRules {
                 };
             }
             if editor {
-                if let MapLocalData::File(source) = &rule.data {
+                if let MapLocalData::File { path: source, root } = &rule.data {
                     let source = source.clone();
                     let path = source.clone();
-                    let (canonical, body) =
-                        tokio::task::spawn_blocking(move || read_editor_file(&path)).await??;
+                    let root = root.clone();
+                    let (canonical, body) = tokio::task::spawn_blocking(move || {
+                        read_bounded_file(&path, root.as_deref())
+                    })
+                    .await??;
                     let mime = source
                         .extension()
                         .and_then(|ext| ext.to_str())
@@ -314,9 +336,15 @@ impl MapLocalRules {
     }
 }
 
-fn read_editor_file(path: &Path) -> Result<(PathBuf, Vec<u8>)> {
+fn read_bounded_file(path: &Path, root: Option<&Path>) -> Result<(PathBuf, Vec<u8>)> {
     use std::io::Read;
     let canonical = path.canonicalize()?;
+    if let Some(root) = root {
+        anyhow::ensure!(
+            canonical.starts_with(root.canonicalize()?),
+            "Map Local file resolves outside the profile directory"
+        );
+    }
     let mut options = std::fs::OpenOptions::new();
     options.read(true);
     #[cfg(unix)]
@@ -328,14 +356,14 @@ fn read_editor_file(path: &Path) -> Result<(PathBuf, Vec<u8>)> {
     let metadata = file.metadata()?;
     anyhow::ensure!(
         metadata.is_file() && metadata.len() <= MAX_MAP_LOCAL_BYTES as u64,
-        "Editor mapping file is invalid or exceeds the size limit"
+        "Map Local file is not a regular file or exceeds the size limit"
     );
     let mut body = Vec::with_capacity(64 * 1024);
     file.take(MAX_MAP_LOCAL_BYTES as u64 + 1)
         .read_to_end(&mut body)?;
     anyhow::ensure!(
         body.len() <= MAX_MAP_LOCAL_BYTES && path.canonicalize()? == canonical,
-        "Editor mapping file changed or exceeds the size limit"
+        "Map Local file changed or exceeds the size limit"
     );
     Ok((canonical, body))
 }
@@ -381,17 +409,14 @@ impl MapLocalRule {
             MapLocalData::Text(text) => (text.as_bytes().to_vec(), "text/plain"),
             MapLocalData::TinyGif => (TINY_GIF.to_vec(), "image/gif"),
             MapLocalData::Base64(bytes) => (bytes.clone(), "application/octet-stream"),
-            MapLocalData::File(path) => {
-                let bytes = tokio::fs::read(path).await.with_context(|| {
-                    format!("Map Local file `{}` is unreadable", path.display())
-                })?;
-                if bytes.len() > MAX_MAP_LOCAL_BYTES {
-                    bail!(
-                        "Map Local file `{}` exceeds the {} byte limit",
-                        path.display(),
-                        MAX_MAP_LOCAL_BYTES
-                    );
-                }
+            MapLocalData::File { path, root } => {
+                let (file, root) = (path.clone(), root.clone());
+                let (_, bytes) =
+                    tokio::task::spawn_blocking(move || read_bounded_file(&file, root.as_deref()))
+                        .await?
+                        .with_context(|| {
+                            format!("Map Local file `{}` is unreadable", path.display())
+                        })?;
                 let mime = path
                     .extension()
                     .and_then(|ext| ext.to_str())
@@ -423,7 +448,7 @@ impl MapLocalRule {
     }
 }
 
-fn parse_map_local(line: &str, base_dir: &Path) -> Result<MapLocalRule> {
+fn parse_map_local(line: &str, base_dir: &Path, confined: bool) -> Result<MapLocalRule> {
     let tokens = tokenize_map_local(line);
     if tokens.is_empty() {
         bail!("empty Map Local rule");
@@ -475,12 +500,24 @@ fn parse_map_local(line: &str, base_dir: &Path) -> Result<MapLocalRule> {
                 bail!("Map Local file data is missing a path");
             } else {
                 let path = Path::new(payload);
+                if confined
+                    && !path
+                        .components()
+                        .all(|part| matches!(part, std::path::Component::Normal(_)))
+                {
+                    bail!(
+                        "Map Local file paths from modules and remote includes must stay inside the profile directory"
+                    );
+                }
                 let path = if path.is_absolute() {
                     path.to_path_buf()
                 } else {
                     base_dir.join(path)
                 };
-                MapLocalData::File(path)
+                MapLocalData::File {
+                    path,
+                    root: confined.then(|| base_dir.to_path_buf()),
+                }
             }
         }
         other => bail!("unknown Map Local data-type `{other}`"),
@@ -739,17 +776,17 @@ mod tests {
                 .await
                 .is_err()
         );
-        assert!(read_editor_file(&fixture.0).is_err());
+        assert!(read_bounded_file(&fixture.0, None).is_err());
         let fifo = fixture.0.join("Pipe.bin");
         let c_path = std::ffi::CString::new(fifo.as_os_str().as_encoded_bytes()).unwrap();
         assert_eq!(unsafe { libc::mkfifo(c_path.as_ptr(), 0o600) }, 0);
-        assert!(read_editor_file(&fifo).is_err());
+        assert!(read_bounded_file(&fifo, None).is_err());
         let large = fixture.0.join("Large.bin");
         std::fs::File::create(&large)
             .unwrap()
             .set_len(MAX_MAP_LOCAL_BYTES as u64 + 1)
             .unwrap();
-        assert!(read_editor_file(&large).is_err());
+        assert!(read_bounded_file(&large, None).is_err());
         assert!(!fixture.0.join("cache").exists());
     }
 
@@ -777,6 +814,7 @@ mod tests {
                 rules: vec![parse_map_local(
                 r#"^http://mock.example.test/json data-type=text data="{}" status-code=500"#,
                 Path::new("."),
+                false,
             )
             .unwrap()],
             };
@@ -797,6 +835,7 @@ mod tests {
         let rule = parse_map_local(
             r#"^http://mock.example.test/ data-type=file data="https://example.test/a.json""#,
             Path::new("."),
+            false,
         )
         .unwrap();
         assert!(
@@ -832,6 +871,7 @@ mod tests {
                     address.port()
                 ),
                 Path::new("."),
+                false,
             )
             .unwrap()],
         };
@@ -890,6 +930,7 @@ mod tests {
                         path.display()
                     ),
                     Path::new("."),
+                    false,
                 )
                 .unwrap(),
             ],
@@ -901,5 +942,63 @@ mod tests {
             .unwrap();
         assert_eq!(mapped.body, b"mapped");
         let _ = tokio::fs::remove_file(path).await;
+    }
+
+    #[tokio::test]
+    async fn module_and_remote_mappings_stay_inside_the_profile_directory() {
+        let fixture = EditorFixture::new();
+        let root = fixture.0.join("profile");
+        std::fs::create_dir(&root).unwrap();
+        std::fs::write(root.join("inside.json"), b"inside").unwrap();
+        std::fs::write(fixture.0.join("outside.json"), b"outside").unwrap();
+        let outside = fixture.0.join("outside.json");
+        for data in [outside.display().to_string(), "../outside.json".into()] {
+            let line = format!(r#"^http://mock.example.test/ data-type=file data="{data}""#);
+            let error = parse_map_local(&line, &root, true).unwrap_err().to_string();
+            assert!(error.contains("inside the profile directory"), "{error}");
+            assert!(parse_map_local(&line, &root, false).is_ok());
+        }
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(&outside, root.join("link.json")).unwrap();
+            let rule = parse_map_local(
+                r#"^http://mock.example.test/ data-type=file data="link.json""#,
+                &root,
+                true,
+            )
+            .unwrap();
+            let error = format!("{:#}", rule.render().await.unwrap_err());
+            assert!(error.contains("outside the profile directory"), "{error}");
+        }
+        let rule = parse_map_local(
+            r#"^http://mock.example.test/ data-type=file data="inside.json""#,
+            &root,
+            true,
+        )
+        .unwrap();
+        assert_eq!(rule.render().await.unwrap().body, b"inside");
+
+        let profile = crate::profile::parse_str(
+            "[Map Local]\n^http://mock.example.test/ data-type=file data=\"inside.json\"\n",
+            &crate::profile::ParseOptions::default(),
+        )
+        .unwrap();
+        let mut remote = profile.clone();
+        let Entry::List { file, .. } = &mut remote.sections[0].entries[0] else {
+            unreachable!();
+        };
+        *file = Some("https://example.test/remote.conf".into());
+        let mut module = profile;
+        let Entry::List { module: owner, .. } = &mut module.sections[0].entries[0] else {
+            unreachable!();
+        };
+        *owner = Some("Mock".into());
+        for profile in [remote, module] {
+            let rules = MapLocalRules::from_profile(&profile, &root).unwrap();
+            assert!(matches!(
+                rules.rules[0].data,
+                MapLocalData::File { root: Some(_), .. }
+            ));
+        }
     }
 }
