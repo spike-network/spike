@@ -32,6 +32,12 @@ use tokio::task::JoinHandle;
 
 const TCP_BUFFER_SIZE: usize = 16 * 1024;
 const TCP_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(30);
+/// How long a flow closed for writing may wait for the peer to finish after
+/// its owner is gone.
+const TCP_LINGER_TIMEOUT: Duration = Duration::from_secs(30);
+/// Ownerless half-closed flows hold no connection permit; past this count a
+/// dropped stream resets at once instead of lingering.
+const MAX_LINGERING_FLOWS: usize = 1024;
 const MAX_DEVICE_PACKET_QUEUE: usize = 256;
 const MAX_STACK_POLLS_PER_TURN: usize = 256;
 const MAX_DRIVER_SLEEP: Duration = Duration::from_secs(1);
@@ -1582,6 +1588,8 @@ struct FlowRecord {
     accepted: bool,
     owner_dropped: bool,
     abort_after_egress: bool,
+    /// When an ownerless half-closed flow is reset if still open.
+    linger_deadline: Option<SmolInstant>,
     /// The deadline this flow holds in the stack's timer set.
     timer: Option<SmolInstant>,
     /// Whether the flow waits in the stack's ready queue.
@@ -1623,6 +1631,8 @@ struct StackState {
     ready: VecDeque<FlowKey>,
     /// Each flow's next socket timer or handshake deadline.
     timers: BTreeSet<(SmolInstant, FlowKey)>,
+    /// Flows holding a linger deadline.
+    lingering: usize,
     started: Instant,
 }
 
@@ -1666,6 +1676,7 @@ impl StackState {
             unmatched: SocketSet::new(Vec::new()),
             ready: VecDeque::new(),
             timers: BTreeSet::new(),
+            lingering: 0,
             started: Instant::now(),
         })
     }
@@ -1701,6 +1712,7 @@ impl StackState {
                 accepted: false,
                 owner_dropped: false,
                 abort_after_egress: false,
+                linger_deadline: None,
                 timer: Some(handshake_deadline),
                 queued: false,
             },
@@ -1783,6 +1795,7 @@ impl StackState {
                 flows,
                 ready,
                 timers,
+                lingering,
                 ..
             } = self;
             if device.tx.len() >= MAX_DEVICE_PACKET_QUEUE {
@@ -1798,6 +1811,14 @@ impl StackState {
             if record.handshake_pending() && now >= record.handshake_deadline {
                 record.socket_mut().abort();
                 record.owner_dropped = true;
+                record.abort_after_egress = true;
+            }
+            // A peer that never finishes a half-closed flow is reset.
+            if record
+                .linger_deadline
+                .is_some_and(|deadline| now >= deadline)
+            {
+                record.socket_mut().abort();
                 record.abort_after_egress = true;
             }
             let drained = loop {
@@ -1840,6 +1861,9 @@ impl StackState {
                 if let Some(deadline) = record.timer {
                     timers.remove(&(deadline, flow));
                 }
+                if record.linger_deadline.is_some() {
+                    *lingering -= 1;
+                }
                 flows.remove(&flow);
                 continue;
             }
@@ -1848,6 +1872,9 @@ impl StackState {
                 next = Some(next.map_or(record.handshake_deadline, |deadline| {
                     deadline.min(record.handshake_deadline)
                 }));
+            }
+            if let Some(linger) = record.linger_deadline {
+                next = Some(next.map_or(linger, |deadline| deadline.min(linger)));
             }
             if record.timer != next {
                 if let Some(deadline) = record.timer {
@@ -2037,15 +2064,25 @@ impl Drop for TunTcpStream {
         let Ok(mut state) = self.shared.lock() else {
             return;
         };
-        let StackState { flows, ready, .. } = &mut *state;
+        let now = state.now();
+        let StackState {
+            flows,
+            ready,
+            lingering,
+            ..
+        } = &mut *state;
         let Some(record) = flows.get_mut(&self.flow) else {
             return;
         };
-        if !self.write_shutdown {
+        let linger = self.write_shutdown && *lingering < MAX_LINGERING_FLOWS;
+        if linger {
+            *lingering += 1;
+            record.linger_deadline = Some(now + smoltcp::time::Duration::from(TCP_LINGER_TIMEOUT));
+        } else {
             record.socket_mut().abort();
         }
         record.owner_dropped = true;
-        record.abort_after_egress = !self.write_shutdown;
+        record.abort_after_egress = !linger;
         record.schedule(self.flow, ready);
         drop(state);
         self.shared.notify.notify_one();
@@ -4963,6 +5000,52 @@ mod tests {
         assert!(state.timers.is_empty());
         drop(state);
         assert_eq!(stack.semaphore.available_permits(), 1);
+    }
+
+    #[tokio::test]
+    async fn half_closed_flow_is_reset_when_the_peer_never_finishes() {
+        let mut stack = CapturedTcp::new(1);
+        let destination: SocketAddrV4 = "198.18.0.2:443".parse().unwrap();
+        let client: SocketAddrV4 = "192.0.2.20:40000".parse().unwrap();
+        let (connection, _) = stack.connect(client, destination);
+        let mut stream = connection.stream;
+        tokio::io::AsyncWriteExt::shutdown(&mut stream)
+            .await
+            .unwrap();
+        drop(stream);
+        drop(connection.permit);
+        let (_, sent) = stack.turn();
+        assert!(resets(&sent).is_empty());
+        assert_eq!(stack.shared.lock().unwrap().flows.len(), 1);
+
+        stack.advance(TCP_LINGER_TIMEOUT);
+        let (_, sent) = stack.turn();
+
+        assert_eq!(resets(&sent), [client]);
+        let state = stack.shared.lock().unwrap();
+        assert!(state.flows.is_empty());
+        assert!(state.timers.is_empty());
+        assert_eq!(state.lingering, 0);
+    }
+
+    #[tokio::test]
+    async fn half_closed_flow_resets_at_once_past_the_lingering_limit() {
+        let mut stack = CapturedTcp::new(1);
+        let destination: SocketAddrV4 = "198.18.0.2:443".parse().unwrap();
+        let client: SocketAddrV4 = "192.0.2.20:40000".parse().unwrap();
+        let (connection, _) = stack.connect(client, destination);
+        let mut stream = connection.stream;
+        tokio::io::AsyncWriteExt::shutdown(&mut stream)
+            .await
+            .unwrap();
+        stack.shared.lock().unwrap().lingering = MAX_LINGERING_FLOWS;
+        drop(stream);
+        let (_, sent) = stack.turn();
+
+        assert_eq!(resets(&sent), [client]);
+        let state = stack.shared.lock().unwrap();
+        assert!(state.flows.is_empty());
+        assert_eq!(state.lingering, MAX_LINGERING_FLOWS);
     }
 
     #[test]
