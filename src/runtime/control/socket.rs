@@ -320,9 +320,10 @@ mod tests {
 
     #[test]
     fn socket_config_requires_absolute_path_and_owner_access() {
+        let absolute = std::env::temp_dir().join("control.sock");
         assert!(ControlSocketConfig::new(PathBuf::from("control.sock"), 0o600).is_err());
-        assert!(ControlSocketConfig::new(PathBuf::from("/run/spike/control.sock"), 0o060).is_err());
-        assert!(ControlSocketConfig::new(PathBuf::from("/run/spike/control.sock"), 0o600).is_ok());
-        assert!(ControlSocketConfig::new(PathBuf::from("/run/spike/control.sock"), 0o660).is_ok());
+        assert!(ControlSocketConfig::new(absolute.clone(), 0o060).is_err());
+        assert!(ControlSocketConfig::new(absolute.clone(), 0o600).is_ok());
+        assert!(ControlSocketConfig::new(absolute, 0o660).is_ok());
     }
 }

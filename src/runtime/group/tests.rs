@@ -1046,7 +1046,7 @@ async fn background_probe_kicks_are_single_flight_and_respect_interval() {
 #[tokio::test]
 async fn smart_scheduler_starts_due_group_once_without_business_traffic() {
     let engine = engine_from_profile(
-        "[Proxy]\nLeaf = http, 127.0.0.1, 1\n[Proxy Group]\nSmart = smart, Leaf\n",
+        "[Proxy]\nLeaf = http, 127.0.0.1, 1, test-timeout=0.05\n[Proxy Group]\nSmart = smart, Leaf\n",
     );
     let hook = install_probe_batch_hook(&engine);
 
@@ -1343,7 +1343,8 @@ async fn large_probe_batch_shares_one_group_snapshot() {
     let mut names = Vec::with_capacity(MEMBERS);
     for index in 0..MEMBERS {
         let name = format!("Node{index:02}");
-        source.push_str(&format!("{name} = http, 127.0.0.1, 1\n"));
+        // Windows retries a refused loopback SYN for about a second.
+        source.push_str(&format!("{name} = http, 127.0.0.1, 1, test-timeout=0.05\n"));
         names.push(name);
     }
     source.push_str("[Proxy Group]\nAuto = url-test");
@@ -3596,7 +3597,8 @@ async fn udp_probe_round_trip_is_reported_without_changing_tcp_health() {
         ),
     )
     .await;
-    assert!(failed_udp.is_err());
+    // Windows rejects port 0 at send time; other platforms wait for the reply.
+    assert!(!matches!(failed_udp, Ok(Ok(_))), "{failed_udp:?}");
     let health = engine.state.read().await;
     let direct = health.health.get(&health_key("G", "DIRECT")).unwrap();
     assert!(direct.alive);

@@ -2508,6 +2508,8 @@ done
         assert!(headers.get(hyper::header::LOCATION).is_none());
     }
 
+    // The fake curl is a shell script.
+    #[cfg(unix)]
     #[tokio::test(flavor = "current_thread")]
     async fn macos_lan_direct_fetch_retries_with_system_curl() {
         let dir = temp_dir("macos-curl-ok");

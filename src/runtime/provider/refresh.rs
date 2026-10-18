@@ -979,7 +979,10 @@ mod tests {
         );
         assert!(due_external_providers(list.clone()).is_empty());
 
-        std::fs::File::open(&cache)
+        // Windows needs write access to change file times.
+        std::fs::File::options()
+            .write(true)
+            .open(&cache)
             .unwrap()
             .set_modified(SystemTime::now() - Duration::from_secs(120))
             .unwrap();

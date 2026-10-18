@@ -607,14 +607,21 @@ mod tests {
     use super::*;
     use crate::profile::parse_proxy_body;
 
+    // Windows paths need a drive to be absolute.
+    const HELPER: &str = if cfg!(windows) {
+        "C:/mock-helper"
+    } else {
+        "/opt/mock-helper"
+    };
+
     #[test]
     fn parses_ordered_external_process_configuration() {
-        let parsed = parse_proxy_body(
-            "external, exec=/opt/mock-helper, args=first, args=second, local-port=1080, addresses=203.0.113.10, udp-relay=true",
-        )
+        let parsed = parse_proxy_body(&format!(
+            "external, exec={HELPER}, args=first, args=second, local-port=1080, addresses=203.0.113.10, udp-relay=true",
+        ))
         .unwrap();
         let config = ExternalConfig::from_parsed(&parsed).unwrap();
-        assert_eq!(config.executable, "/opt/mock-helper");
+        assert_eq!(config.executable, HELPER);
         assert_eq!(config.arguments, ["first", "second"]);
         assert_eq!(config.local_port, 1080);
         assert_eq!(
@@ -628,23 +635,23 @@ mod tests {
     fn rejects_ambiguous_or_unsafe_external_configuration() {
         for (body, expected) in [
             (
-                "external, exec=relative-helper, local-port=1080",
+                "external, exec=relative-helper, local-port=1080".to_owned(),
                 "absolute path",
             ),
             (
-                "external, exec=/opt/mock-helper, local-port=0",
+                format!("external, exec={HELPER}, local-port=0"),
                 "must not be zero",
             ),
             (
-                "external, exec=/opt/mock-helper, local-port=1080, local-port=1081",
+                format!("external, exec={HELPER}, local-port=1080, local-port=1081"),
                 "cannot be repeated",
             ),
             (
-                "external, exec=/opt/mock-helper, local-port=1080, addresses=example.test",
+                format!("external, exec={HELPER}, local-port=1080, addresses=example.test"),
                 "not an IP address",
             ),
         ] {
-            let error = ExternalConfig::from_parsed(&parse_proxy_body(body).unwrap())
+            let error = ExternalConfig::from_parsed(&parse_proxy_body(&body).unwrap())
                 .unwrap_err()
                 .to_string();
             assert!(error.contains(expected), "{error}");

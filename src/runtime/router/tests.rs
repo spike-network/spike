@@ -2934,7 +2934,7 @@ async fn local_named_and_host_lists_discover_nested_remote_dependencies() {
     );
     assert_eq!(inventory.len(), 3);
     let local = inventory.iter().find(|p| p.source_kind == "local").unwrap();
-    assert!(local.source.ends_with("/local.list"));
+    assert!(Path::new(&local.source).ends_with("local.list"));
     assert_eq!(local.ruleset_types, ["RULE-SET"]);
     assert!(inventory.iter().any(|p| p.source == child
         && p.update_interval_seconds == 20

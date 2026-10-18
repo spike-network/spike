@@ -1085,17 +1085,21 @@ async fn referenced_transport_configuration_and_choice_gate_history() {
 
 #[test]
 fn native_and_external_outbound_identity_includes_hidden_configuration_material() {
+    // Windows paths need a drive to be absolute.
+    let helper = if cfg!(windows) {
+        "C:/mock-helper"
+    } else {
+        "/usr/bin/mock-helper"
+    };
+    let external =
+        format!("[Proxy]\nLeaf=external,exec={helper},local-port=1080,args=mock-secret\n");
     let cases = [
         (
             "[Proxy]\nLeaf=tailscale,section-name=mock-tailnet\n[Tailscale mock-tailnet]\nauth-key=mock-secret\n",
             "mock-secret",
             "mock-next-secret",
         ),
-        (
-            "[Proxy]\nLeaf=external,exec=/usr/bin/mock-helper,local-port=1080,args=mock-secret\n",
-            "mock-secret",
-            "mock-next-secret",
-        ),
+        (external.as_str(), "mock-secret", "mock-next-secret"),
         (
             "[Proxy]\nLeaf=wireguard,section-name=mock-tunnel\n[WireGuard mock-tunnel]\n\
             private-key=AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE=\nself-ip=192.0.2.2\n\

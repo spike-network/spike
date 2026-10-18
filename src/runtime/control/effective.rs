@@ -1148,7 +1148,10 @@ mod tests {
     #[test]
     fn effective_configuration_preserves_resources_and_redacts_credentials() {
         let fixture = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-            .join("testdata/fixtures/synthetic/effective-config.conf");
+            .join("testdata")
+            .join("fixtures")
+            .join("synthetic")
+            .join("effective-config.conf");
         let profile = parse_file(&fixture, &ParseOptions::default()).unwrap();
         let config = effective_config(
             &profile,
@@ -1194,7 +1197,17 @@ mod tests {
         }
         assert!(actual.contains(REDACTED));
 
-        let normalized = actual.replace(env!("CARGO_MANIFEST_DIR"), "<workspace>");
+        // JSON escapes Windows separators, so match the encoded fixture folder.
+        let folder = format!(
+            "{}{}",
+            fixture.parent().unwrap().display(),
+            std::path::MAIN_SEPARATOR
+        );
+        let folder = serde_json::to_string(&folder).unwrap();
+        let normalized = actual.replace(
+            folder.trim_matches('"'),
+            "<workspace>/testdata/fixtures/synthetic/",
+        );
         let expected = include_str!("../../../testdata/snapshots/effective-config.json").trim();
         assert_eq!(normalized, expected);
     }

@@ -927,7 +927,7 @@ mod tests {
                 parse_map_local(
                     &format!(
                         r#"^http://mock.example.test/file data-type=file data="{}""#,
-                        path.display()
+                        path.display().to_string().replace('\\', "\\\\")
                     ),
                     Path::new("."),
                     false,

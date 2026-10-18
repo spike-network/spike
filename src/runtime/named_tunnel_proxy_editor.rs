@@ -377,9 +377,14 @@ fn plan_named_tunnel_proxy_edit_with_creation(
 mod tests {
     use super::*;
 
-    fn document(path: &str, original: &str) -> PolicyFileEdit {
+    // Absolute on every platform; Windows paths need a drive.
+    fn mock(name: &str) -> PathBuf {
+        std::env::temp_dir().join("mock").join(name)
+    }
+
+    fn document(path: PathBuf, original: &str) -> PolicyFileEdit {
         PolicyFileEdit {
-            path: path.into(),
+            path,
             original: original.into(),
             source: original.into(),
         }
@@ -410,8 +415,8 @@ mod tests {
             );
             let child_source = format!("[{protocol} Original]\nmtu = 1280 #!IOS-ONLY\n");
             let documents = vec![
-                document(root.to_str().unwrap(), &original),
-                document(child.to_str().unwrap(), &child_source),
+                document(root.clone(), &original),
+                document(child.clone(), &child_source),
             ];
             let graph = || {
                 super::super::profile_unlink::plan_copied_named_tunnel_graph(
@@ -545,8 +550,8 @@ mod tests {
             .parameters
             .push(("test-timeout".into(), "3".into()));
         let plan = plan_named_tunnel_proxy_edit(NamedTunnelProxyDraft {
-            documents: vec![document("/mock/Example.conf", original)],
-            proxy_path: "/mock/Example.conf".into(),
+            documents: vec![document(mock("Example.conf"), original)],
+            proxy_path: mock("Example.conf"),
             mutation: ProxyDraftMutation::Update {
                 line: entry.line,
                 expected_raw_line: entry.raw_line,
@@ -554,7 +559,7 @@ mod tests {
             },
             tunnel_sources: vec![NamedTunnelSourceDraft {
                 blocks: vec![],
-                path: "/mock/Example.conf".into(),
+                path: mock("Example.conf"),
                 section: "Tailscale".into(),
                 name: "test".into(),
                 changes: vec![change("mtu", "", "1300")],
@@ -576,11 +581,11 @@ mod tests {
         let entry = profile::proxy_profile_entries(original).unwrap().remove(0);
         let plan = plan_named_tunnel_proxy_edit(NamedTunnelProxyDraft {
             documents: vec![
-                document("/mock/root.conf", "[Proxy]\n#!include proxy.conf\n"),
-                document("/mock/proxy.conf", original),
-                document("/mock/tunnel.conf", "[WireGuard test]\nmtu = 1280\n"),
+                document(mock("root.conf"), "[Proxy]\n#!include proxy.conf\n"),
+                document(mock("proxy.conf"), original),
+                document(mock("tunnel.conf"), "[WireGuard test]\nmtu = 1280\n"),
             ],
-            proxy_path: "/mock/proxy.conf".into(),
+            proxy_path: mock("proxy.conf"),
             mutation: ProxyDraftMutation::Duplicate {
                 line: entry.line,
                 expected_raw_line: entry.raw_line,
@@ -589,7 +594,7 @@ mod tests {
             },
             tunnel_sources: vec![NamedTunnelSourceDraft {
                 blocks: vec![],
-                path: "/mock/tunnel.conf".into(),
+                path: mock("tunnel.conf"),
                 section: "WireGuard".into(),
                 name: "test".into(),
                 changes: vec![change("mtu", "1280", "1300")],
@@ -613,17 +618,17 @@ mod tests {
                 .unwrap();
         let build = || NamedTunnelProxyDraft {
             documents: vec![document(
-                "/mock/root.conf",
+                mock("root.conf"),
                 "[Tailscale test]\nauth-key = mock-secret\n",
             )],
-            proxy_path: "/mock/root.conf".into(),
+            proxy_path: mock("root.conf"),
             mutation: ProxyDraftMutation::Add {
                 name: "Example".into(),
                 definition: definition.clone(),
             },
             tunnel_sources: vec![NamedTunnelSourceDraft {
                 blocks: vec![],
-                path: "/mock/root.conf".into(),
+                path: mock("root.conf"),
                 section: "Tailscale".into(),
                 name: "test".into(),
                 changes: vec![change("mtu", "", "1300")],
@@ -644,7 +649,7 @@ mod tests {
         draft.tunnel_sources[0].changes[0].expected_value = "stale".into();
         assert!(plan_named_tunnel_proxy_edit(draft).is_err());
         let mut draft = build();
-        draft.documents.push(document("/mock/root.conf", ""));
+        draft.documents.push(document(mock("root.conf"), ""));
         assert!(plan_named_tunnel_proxy_edit(draft).is_err());
     }
 
@@ -658,8 +663,8 @@ mod tests {
             .find(|entry| entry.value == "1280")
             .unwrap();
         let plan = plan_named_tunnel_proxy_edit(NamedTunnelProxyDraft {
-            documents: vec![document("/mock/root.conf", original)],
-            proxy_path: "/mock/root.conf".into(),
+            documents: vec![document(mock("root.conf"), original)],
+            proxy_path: mock("root.conf"),
             mutation: ProxyDraftMutation::Update {
                 line: entry.line,
                 expected_raw_line: entry.raw_line.clone(),
@@ -667,7 +672,7 @@ mod tests {
             },
             tunnel_sources: vec![NamedTunnelSourceDraft {
                 blocks: vec![],
-                path: "/mock/root.conf".into(),
+                path: mock("root.conf"),
                 section: "Tailscale".into(),
                 name: "test".into(),
                 changes: vec![],

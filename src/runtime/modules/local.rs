@@ -284,7 +284,12 @@ mod tests {
         for file in [
             "'Feature.sgmodule",
             "Feature,One.sgmodule",
-            "Feature\"Two.sgmodule",
+            // Windows file names cannot contain `"`.
+            if cfg!(windows) {
+                "Feature;Two.sgmodule"
+            } else {
+                "Feature\"Two.sgmodule"
+            },
         ] {
             let path = root.join(file);
             std::fs::write(&path, "[Rule]\nDOMAIN,example.test,REJECT\n").unwrap();
