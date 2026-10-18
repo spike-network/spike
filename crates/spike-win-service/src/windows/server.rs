@@ -389,7 +389,13 @@ fn authorize(pipe: &OwnedHandle) -> Result<OwnedHandle, ServiceError> {
     let check = || -> Result<()> {
         let image = image_path(&process)?;
         let expected = std::env::current_exe()?.with_file_name(APP_EXECUTABLE);
-        if file_id(&image)? != file_id(&expected)? {
+        let expected_id = file_id(&expected).with_context(|| {
+            format!(
+                "Spike is not installed beside this service at {}",
+                expected.display()
+            )
+        })?;
+        if file_id(&image)? != expected_id {
             bail!("the caller is not the Spike application installed with this service");
         }
         Ok(())
