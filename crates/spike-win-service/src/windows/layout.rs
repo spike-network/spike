@@ -1,9 +1,10 @@
 //! Reads install file security for [`crate::layout`].
 
-use crate::layout::{Entry, unprivileged_write};
+use crate::layout::{Entry, REPLACE_RIGHTS, WRITE_RIGHTS, unprivileged_access};
 use anyhow::{Context, Result, bail};
 use std::ffi::c_void;
 use std::os::windows::ffi::OsStrExt as _;
+use std::os::windows::fs::MetadataExt as _;
 use std::path::Path;
 use windows_sys::Win32::Foundation::{ERROR_SUCCESS, LocalFree};
 use windows_sys::Win32::Security::Authorization::{
@@ -13,15 +14,45 @@ use windows_sys::Win32::Security::{
     ACCESS_ALLOWED_ACE, ACE_HEADER, ACL, ACL_SIZE_INFORMATION, AclSizeInformation,
     DACL_SECURITY_INFORMATION, GetAce, GetAclInformation, OWNER_SECURITY_INFORMATION, PSID,
 };
+use windows_sys::Win32::Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT;
 
 /// Fails unless `directory` and every entry in it can only be changed by
 /// SYSTEM, Administrators or TrustedInstaller. Every entry counts, not only
 /// the installed files: Windows searches the application directory for DLLs
 /// before System32, so a file planted before the directory was protected
-/// would load into the service. The installer checks before registering the
-/// service; the application may check first to explain the requirement
-/// without asking for elevation.
+/// would load into the service. Every directory above it must also keep
+/// others from moving or replacing it, and none of them may be a junction or
+/// link, whose target could be redirected. The installer checks before
+/// registering the service; the application may check first to explain the
+/// requirement without asking for elevation.
 pub fn check(directory: &Path) -> Result<()> {
+    anyhow::ensure!(
+        directory.is_absolute(),
+        "{} is not an absolute path",
+        directory.display()
+    );
+    for path in directory.ancestors() {
+        let metadata =
+            std::fs::symlink_metadata(path).with_context(|| format!("read {}", path.display()))?;
+        if metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+            bail!(
+                "{} is a link or junction; install Spike in a directory reached without one, \
+                 such as Program Files",
+                path.display()
+            );
+        }
+    }
+    for path in directory.ancestors().skip(1) {
+        let (owner, dacl) =
+            security(path).with_context(|| format!("read the security of {}", path.display()))?;
+        if let Some(reason) = unprivileged_access(&owner, dacl.as_deref(), REPLACE_RIGHTS) {
+            bail!(
+                "{} lets other users replace its contents ({reason}); install Spike in a \
+                 directory only administrators can change, such as Program Files",
+                path.display()
+            );
+        }
+    }
     let mut paths = vec![directory.to_path_buf()];
     for entry in
         std::fs::read_dir(directory).with_context(|| format!("list {}", directory.display()))?
@@ -31,7 +62,7 @@ pub fn check(directory: &Path) -> Result<()> {
     for path in paths {
         let (owner, dacl) =
             security(&path).with_context(|| format!("read the security of {}", path.display()))?;
-        if let Some(reason) = unprivileged_write(&owner, dacl.as_deref()) {
+        if let Some(reason) = unprivileged_access(&owner, dacl.as_deref(), WRITE_RIGHTS) {
             bail!(
                 "{} is not protected from other users ({reason}); install Spike in a directory \
                  only administrators can change, such as Program Files",
@@ -43,7 +74,8 @@ pub fn check(directory: &Path) -> Result<()> {
 }
 
 /// The owner and DACL of a file or directory, following reparse points to
-/// the object the service would actually load.
+/// the object the service would actually load. Entries inside the install
+/// directory may still be links; their targets are what gets checked.
 fn security(path: &Path) -> Result<(String, Option<Vec<Entry>>)> {
     let name: Vec<u16> = path.as_os_str().encode_wide().chain(Some(0)).collect();
     let mut owner: PSID = std::ptr::null_mut();

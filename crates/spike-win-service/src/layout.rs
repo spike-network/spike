@@ -1,7 +1,8 @@
 //! The install layout rule: a LocalSystem service must never load files that
 //! an unprivileged principal can replace or plant, so the install directory
 //! and every entry in it may only be changed by SYSTEM, Administrators or
-//! TrustedInstaller.
+//! TrustedInstaller, and no directory above it may let anyone else move or
+//! replace it.
 
 /// SYSTEM, Administrators and TrustedInstaller.
 const PRIVILEGED: [&str; 3] = [
@@ -27,6 +28,16 @@ pub const WRITE_RIGHTS: u32 = 0x0002 // FILE_WRITE_DATA / FILE_ADD_FILE
     | 0x1000_0000 // GENERIC_ALL
     | 0x4000_0000; // GENERIC_WRITE
 
+/// Rights on a directory above the install directory that let a principal
+/// delete, rename or re-secure what is under it. Creating new entries, as
+/// Authenticated Users may in the system drive's root, does not reach an
+/// existing install directory.
+pub const REPLACE_RIGHTS: u32 = 0x0040 // FILE_DELETE_CHILD
+    | 0x0001_0000 // DELETE
+    | 0x0004_0000 // WRITE_DAC
+    | 0x0008_0000 // WRITE_OWNER
+    | 0x1000_0000; // GENERIC_ALL
+
 /// One DACL entry, with its trustee as a string SID.
 #[derive(Debug, Clone)]
 pub struct Entry {
@@ -36,11 +47,12 @@ pub struct Entry {
     pub mask: u32,
 }
 
-/// Why an unprivileged principal could change an object with this owner and
-/// DACL, or `None` when only privileged principals can. A missing DACL grants
-/// everyone full access. Deny entries are ignored and entry kinds this does
-/// not interpret are rejected, so the answer never understates access.
-pub fn unprivileged_write(owner: &str, dacl: Option<&[Entry]>) -> Option<String> {
+/// Why an unprivileged principal could use any of `rights` on an object with
+/// this owner and DACL, or `None` when only privileged principals can. A
+/// missing DACL grants everyone full access. Deny entries are ignored and
+/// entry kinds this does not interpret are rejected, so the answer never
+/// understates access.
+pub fn unprivileged_access(owner: &str, dacl: Option<&[Entry]>, rights: u32) -> Option<String> {
     // The owner may always rewrite the DACL.
     if !PRIVILEGED.contains(&owner) {
         return Some(format!("it is owned by {owner}"));
@@ -55,7 +67,7 @@ pub fn unprivileged_write(owner: &str, dacl: Option<&[Entry]>) -> Option<String>
         match entry.kind {
             ACCESS_DENIED_ACE_TYPE => None,
             ACCESS_ALLOWED_ACE_TYPE
-                if entry.mask & WRITE_RIGHTS == 0 || PRIVILEGED.contains(&entry.sid.as_str()) =>
+                if entry.mask & rights == 0 || PRIVILEGED.contains(&entry.sid.as_str()) =>
             {
                 None
             }
@@ -75,6 +87,10 @@ mod tests {
     const CREATOR_OWNER: &str = "S-1-3-0";
     const READ_EXECUTE: u32 = 0x0012_00a9;
     const FULL: u32 = 0x001f_01ff;
+
+    fn unprivileged_write(owner: &str, dacl: Option<&[Entry]>) -> Option<String> {
+        unprivileged_access(owner, dacl, WRITE_RIGHTS)
+    }
 
     fn allow(sid: &str, mask: u32) -> Entry {
         Entry {
@@ -119,6 +135,32 @@ mod tests {
                 "mask {mask:#x}"
             );
         }
+    }
+
+    #[test]
+    fn ancestors_may_let_users_add_entries_but_not_replace_them() {
+        // The system drive's root: users create folders, nothing more.
+        let root = [
+            allow(AUTHENTICATED, 0x0004),
+            Entry {
+                flags: INHERIT_ONLY_ACE,
+                ..allow(AUTHENTICATED, 0xe001_0000)
+            },
+            allow(SYSTEM, FULL),
+            allow(USERS, READ_EXECUTE),
+        ];
+        assert_eq!(
+            unprivileged_access(PRIVILEGED[2], Some(&root), REPLACE_RIGHTS),
+            None
+        );
+        for mask in [0x0040, 0x0001_0000, 0x0004_0000, 0x0008_0000, 0x1000_0000] {
+            let dacl = [allow(SYSTEM, FULL), allow(USERS, mask)];
+            assert!(
+                unprivileged_access(SYSTEM, Some(&dacl), REPLACE_RIGHTS).is_some(),
+                "mask {mask:#x}"
+            );
+        }
+        assert!(unprivileged_access("S-1-5-21-1-2-3-1001", Some(&root), REPLACE_RIGHTS).is_some());
     }
 
     #[test]
