@@ -49,7 +49,13 @@ pub(crate) fn control_tls_config(
     let issuer = rcgen::Issuer::from_ca_cert_der(&ca_certificate.as_der().into(), ca_key)
         .context("[MITM] CA certificate is invalid")?;
 
-    let params = rcgen::CertificateParams::new(control_certificate_names(address))?;
+    let mut params = rcgen::CertificateParams::new(control_certificate_names(address))?;
+    // Windows reads a leaf named like its issuer as self-signed and rejects
+    // it, so the leaf never keeps the generator's default name.
+    params.distinguished_name = rcgen::DistinguishedName::new();
+    params
+        .distinguished_name
+        .push(rcgen::DnType::CommonName, address.ip().to_string());
     let key = rcgen::KeyPair::generate()?;
     let certificate = params.signed_by(&key, &issuer)?;
     let certificate_chain = vec![

@@ -86,6 +86,7 @@ async fn serves_authenticated_https_with_mitm_ca() {
         .build()
         .unwrap();
     let url = format!("https://127.0.0.1:{port}/health");
+    let mut last_error = None;
     for _ in 0..120 {
         match client.get(&url).bearer_auth(PASSWORD).send().await {
             Ok(response) => {
@@ -97,7 +98,8 @@ async fn serves_authenticated_https_with_mitm_ca() {
                 );
                 return;
             }
-            Err(_) => {
+            Err(error) => {
+                last_error = Some(format!("{error:?}"));
                 if let Some(status) = runtime.child.try_wait().unwrap() {
                     panic!("Spike exited before HTTPS startup: {status}");
                 }
@@ -105,5 +107,5 @@ async fn serves_authenticated_https_with_mitm_ca() {
             }
         }
     }
-    panic!("HTTPS control API did not become ready");
+    panic!("HTTPS control API did not become ready: {last_error:?}");
 }
