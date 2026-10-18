@@ -346,6 +346,13 @@ fn relocate_reference(
     let path = relocated
         .to_str()
         .ok_or_else(|| anyhow!("Rule resource path cannot be represented in configuration text"))?;
+    // Profiles move between hosts; every platform reads `/` separators.
+    let path = if relocated.is_relative() {
+        path.replace(std::path::MAIN_SEPARATOR, "/")
+    } else {
+        path.to_owned()
+    };
+    let path = path.as_str();
     ensure!(
         !profile.sections_named("Ruleset").any(|block| block
             .arg
