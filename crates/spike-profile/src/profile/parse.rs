@@ -760,8 +760,9 @@ pub(super) fn looks_like_url(s: &str) -> bool {
 
 pub fn resolve_include_path(base_dir: &Path, parent_file: &Path, path_str: &str) -> PathBuf {
     let p = Path::new(path_str);
-    if p.is_absolute() {
-        // Confine absolute paths to base_dir
+    if p.has_root() {
+        // Confine rooted paths to base_dir; on Windows `/name` has a root but
+        // no drive, and a drive path stays outside and fails confinement.
         return base_dir.join(p.strip_prefix("/").unwrap_or(p));
     }
     // Prefer relative to parent file's directory

@@ -624,7 +624,9 @@ fn resolve_module_path(
             ),
         });
     }
-    let relative = if path.is_absolute() {
+    // `/name` is relative to the profile folder; on Windows it has a root but
+    // no drive, so it is not absolute.
+    let relative = if path.has_root() {
         path.strip_prefix("/").unwrap_or(path)
     } else {
         path
