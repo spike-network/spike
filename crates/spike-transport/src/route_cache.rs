@@ -1,15 +1,18 @@
 //! Short-lived, bounded memo for per-socket route lookups.
 //!
 //! Keys are per socket, so a busy host can hold more live keys than the cap.
-//! When full, expired entries go first and then only the single oldest entry;
-//! dropping everything at once would make every busy socket miss together.
+//! Inserts drop expired entries from the oldest end and, when full, only the
+//! single oldest entry; dropping everything at once would make every busy
+//! socket miss together. Insertion order keeps both steps amortized O(1).
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::hash::Hash;
 use std::time::{Duration, Instant};
 
 pub(crate) struct RouteCache<K, V> {
     entries: HashMap<K, (Instant, V)>,
+    /// Insertion order; an item whose time no longer matches its entry is stale.
+    order: VecDeque<(K, Instant)>,
     ttl: Duration,
     capacity: usize,
 }
@@ -18,6 +21,7 @@ impl<K: Copy + Eq + Hash, V: Clone> RouteCache<K, V> {
     pub(crate) fn new(ttl: Duration, capacity: usize) -> Self {
         Self {
             entries: HashMap::new(),
+            order: VecDeque::new(),
             ttl,
             capacity,
         }
@@ -31,21 +35,33 @@ impl<K: Copy + Eq + Hash, V: Clone> RouteCache<K, V> {
     }
 
     pub(crate) fn insert(&mut self, key: K, value: V, now: Instant) {
-        if !self.entries.contains_key(&key) && self.entries.len() >= self.capacity {
-            let ttl = self.ttl;
-            self.entries
-                .retain(|_, (resolved_at, _)| now.saturating_duration_since(*resolved_at) < ttl);
-            if self.entries.len() >= self.capacity
-                && let Some(oldest) = self
-                    .entries
-                    .iter()
-                    .min_by_key(|(_, (resolved_at, _))| *resolved_at)
-                    .map(|(key, _)| *key)
+        while let Some(&(oldest, inserted_at)) = self.order.front() {
+            let expired = now.saturating_duration_since(inserted_at) >= self.ttl;
+            let full = !self.entries.contains_key(&key) && self.entries.len() >= self.capacity;
+            if !expired && !full {
+                break;
+            }
+            self.order.pop_front();
+            if self
+                .entries
+                .get(&oldest)
+                .is_some_and(|(resolved_at, _)| *resolved_at == inserted_at)
             {
                 self.entries.remove(&oldest);
             }
         }
         self.entries.insert(key, (now, value));
+        self.order.push_back((key, now));
+        // Refreshed keys leave stale items behind; compacting at twice the cap
+        // keeps the queue bounded at amortized constant cost.
+        if self.order.len() > self.capacity.saturating_mul(2) {
+            let entries = &self.entries;
+            self.order.retain(|(key, inserted_at)| {
+                entries
+                    .get(key)
+                    .is_some_and(|(resolved_at, _)| resolved_at == inserted_at)
+            });
+        }
     }
 
     #[cfg(test)]
@@ -101,6 +117,19 @@ mod tests {
         let now = at(start, 3);
         assert_eq!(cache.get(&'a', now), Some(5));
         assert_eq!(cache.get(&'b', now), Some(2));
+    }
+
+    #[test]
+    fn refreshing_one_key_keeps_the_order_queue_bounded() {
+        let start = Instant::now();
+        let mut cache = RouteCache::new(TTL, 2);
+        cache.insert('b', 2, start);
+        for millis in 1..100 {
+            cache.insert('a', millis, at(start, millis));
+            assert!(cache.order.len() <= 5);
+        }
+        assert_eq!(cache.get(&'a', at(start, 100)), Some(99));
+        assert_eq!(cache.get(&'b', at(start, 100)), Some(2));
     }
 
     #[test]

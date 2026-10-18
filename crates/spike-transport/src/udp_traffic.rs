@@ -7,7 +7,22 @@ use std::marker::PhantomData;
 use std::net::SocketAddr;
 use std::rc::Rc;
 use std::sync::Arc;
+#[cfg(target_os = "linux")]
+use std::time::{Duration, Instant};
 use tokio::net::UdpSocket;
+
+/// Linux has no per-socket record of the egress interface, so a sent datagram
+/// is attributed by a kernel route lookup. One lookup per socket and
+/// destination per interval keeps steady flows off the per-datagram path.
+#[cfg(target_os = "linux")]
+const SENT_ROUTE_INTERVAL: Duration = Duration::from_secs(1);
+
+#[cfg(target_os = "linux")]
+struct SentRoute {
+    destination: Option<SocketAddr>,
+    resolved_at: Instant,
+    interface: Option<String>,
+}
 
 pub trait UdpTrafficObserver: Send + Sync {
     /// Interface comes from this packet's kernel metadata, never a route guess.
@@ -56,6 +71,8 @@ impl UdpTrafficContext {
             traffic: self.clone(),
             #[cfg(any(target_os = "macos", target_os = "linux"))]
             receiver,
+            #[cfg(target_os = "linux")]
+            sent_route: std::sync::Mutex::new(None),
         }
     }
 
@@ -132,6 +149,8 @@ pub struct MeteredUdpSocket<'a> {
     traffic: UdpTrafficContext,
     #[cfg(any(target_os = "macos", target_os = "linux"))]
     receiver: Option<crate::UdpInterfaceReceiver<'a>>,
+    #[cfg(target_os = "linux")]
+    sent_route: std::sync::Mutex<Option<SentRoute>>,
 }
 
 impl MeteredUdpSocket<'_> {
@@ -141,14 +160,49 @@ impl MeteredUdpSocket<'_> {
 
     pub async fn send_to(&self, buffer: &[u8], destination: &SocketAddr) -> io::Result<usize> {
         let bytes = self.socket.send_to(buffer, destination).await?;
-        self.traffic.sent(self.socket, Some(*destination), bytes);
+        self.sent(Some(*destination), bytes);
         Ok(bytes)
     }
 
     pub async fn send(&self, buffer: &[u8]) -> io::Result<usize> {
         let bytes = self.socket.send(buffer).await?;
-        self.traffic.sent(self.socket, None, bytes);
+        self.sent(None, bytes);
         Ok(bytes)
+    }
+
+    fn sent(&self, destination: Option<SocketAddr>, bytes: usize) {
+        #[cfg(target_os = "linux")]
+        if let Some(observer) = &self.traffic.0 {
+            observer.sent_on(self.sent_interface(destination).as_deref(), bytes);
+            return;
+        }
+        self.traffic.sent(self.socket, destination, bytes);
+    }
+
+    #[cfg(target_os = "linux")]
+    fn sent_interface(&self, destination: Option<SocketAddr>) -> Option<String> {
+        use std::os::fd::AsFd;
+        let now = Instant::now();
+        let mut route = self
+            .sent_route
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(route) = route.as_ref()
+            && route.destination == destination
+            && now.saturating_duration_since(route.resolved_at) < SENT_ROUTE_INTERVAL
+        {
+            return route.interface.clone();
+        }
+        let interface = crate::routed_interface(self.socket.as_fd(), destination)
+            .ok()
+            .flatten()
+            .map(|interface| interface.name);
+        *route = Some(SentRoute {
+            destination,
+            resolved_at: now,
+            interface: interface.clone(),
+        });
+        interface
     }
 
     pub async fn readable(&self) -> io::Result<()> {
