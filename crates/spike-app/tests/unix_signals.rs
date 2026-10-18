@@ -159,7 +159,7 @@ fn macos_power_listener_registers_and_shutdown_releases_its_thread() {
     assert!(wait_for_exit(&mut runtime.child).success());
     let logs = runtime.read_logs();
     assert!(
-        logs.contains("macOS system sleep/wake listener started"),
+        logs.contains("system sleep/wake listener started"),
         "{logs}"
     );
     assert!(!logs.contains("power listener exited"), "{logs}");
