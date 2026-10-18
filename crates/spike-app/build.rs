@@ -74,6 +74,19 @@ const DIRTY_BINARY_INPUTS: &[&str] = &[
     "crates/spike-profile",
 ];
 
+/// Windows gives the main thread 1 MiB, which the CLI's large command
+/// dispatch frame overflows in debug builds; match the 8 MiB Unix default.
+fn emit_windows_stack() {
+    if std::env::var("CARGO_CFG_TARGET_OS").as_deref() != Ok("windows") {
+        return;
+    }
+    match std::env::var("CARGO_CFG_TARGET_ENV").as_deref() {
+        Ok("msvc") => println!("cargo:rustc-link-arg-bins=/STACK:8388608"),
+        Ok("gnu") => println!("cargo:rustc-link-arg-bins=-Wl,--stack,8388608"),
+        _ => {}
+    }
+}
+
 fn main() {
     let manifest_dir = PathBuf::from(std::env::var("CARGO_MANIFEST_DIR").expect("manifest dir"));
     let root = manifest_dir
@@ -82,6 +95,7 @@ fn main() {
         .expect("spike-app must live under crates/")
         .to_path_buf();
     emit_git_version(&root);
+    emit_windows_stack();
 
     let ui_dir = root.join("ui");
     let out_dir = PathBuf::from(std::env::var("OUT_DIR").expect("OUT_DIR")).join("ui");
