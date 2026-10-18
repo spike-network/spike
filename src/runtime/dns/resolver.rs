@@ -1350,12 +1350,25 @@ impl DnsResolver {
             removed
         };
         self.clear_endpoint_answers();
+        // Persist first without the pool lock so lookups and allocations are
+        // not stalled behind disk I/O; a failed write leaves leases live.
+        let (store, snapshot) = {
+            let pool = self.fake.read().await;
+            let snapshot = pool.persisted_snapshot(Instant::now(), unix_time_seconds(), true);
+            (pool.store.clone(), snapshot)
+        };
+        if let Some(store) = store {
+            store
+                .persist(&snapshot)
+                .await
+                .context("clear persisted fake-IP state")?;
+        }
         let fake_ip_entries_removed = {
             let mut pool = self.fake.write().await;
             let now = Instant::now();
             if let Some(store) = &pool.store {
                 store
-                    .replace(&pool.persisted_snapshot(now, unix_time_seconds(), true))
+                    .replace_deferred(&pool.persisted_snapshot(now, unix_time_seconds(), true))
                     .await
                     .context("clear persisted fake-IP state")?;
             }

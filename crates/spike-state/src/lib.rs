@@ -424,6 +424,34 @@ impl FakeIpStore {
         Ok(())
     }
 
+    /// Writes `leases` without changing the in-memory projection, so a caller
+    /// can persist before it commits the matching in-memory change.
+    pub async fn persist(&self, leases: &[PersistedFakeIpLease]) -> Result<()> {
+        let _write = self.write_lock.lock().await;
+        if !self.active.load(Ordering::Acquire) {
+            bail!("fake-IP projection is retired");
+        }
+        persist_fake_ip_snapshot(&self.path, leases).await
+    }
+
+    /// Replaces the in-memory projection without disk I/O; `flush` or the
+    /// background writer persists it.
+    pub async fn replace_deferred(&self, leases: &[PersistedFakeIpLease]) -> Result<()> {
+        let mut state = self.leases.lock().await;
+        if !self.active.load(Ordering::Acquire) {
+            bail!("fake-IP projection is retired");
+        }
+        *state = leases
+            .iter()
+            .cloned()
+            .map(|lease| (lease.address, lease))
+            .collect();
+        self.revision.fetch_add(1, Ordering::Release);
+        drop(state);
+        self.notify.notify_one();
+        Ok(())
+    }
+
     pub async fn upsert_deferred(&self, lease: PersistedFakeIpLease) -> Result<()> {
         let mut state = self.leases.lock().await;
         if !self.active.load(Ordering::Acquire) {

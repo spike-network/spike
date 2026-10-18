@@ -448,3 +448,40 @@ fn fake_ip_peek_reports_live_unknown_and_stale_addresses() {
         (None, true)
     );
 }
+
+#[tokio::test]
+async fn dns_flush_persists_without_blocking_fake_ip_lookups() {
+    let fixture = Fixture::new();
+    let store = fixture.store("profile.conf").await;
+    let dns = resolver(Arc::clone(&store), None).await;
+    let old = allocate(&dns, "old.example.test").await;
+
+    // Holding the store's write lock stalls only the flush's disk write.
+    let write = store.prepare_retirement().await;
+    let flush = tokio::spawn({
+        let dns = Arc::clone(&dns);
+        async move { dns.flush().await }
+    });
+    tokio::task::yield_now().await;
+    let during = tokio::time::timeout(Duration::from_secs(5), async {
+        assert_eq!(
+            dns.fake_ip_domain(old[0]).await.as_deref(),
+            Some("old.example.test")
+        );
+        allocate(&dns, "during.example.test").await
+    })
+    .await
+    .expect("fake-IP lookups proceed while the flush waits on disk");
+    assert!(!flush.is_finished());
+    drop(write);
+    assert_eq!(flush.await.unwrap().unwrap().fake_ip_entries_removed, 4);
+    for address in old.into_iter().chain(during) {
+        assert!(dns.fake_ip_domain(address).await.is_none());
+    }
+    finish_store(&store).await;
+
+    let restarted = resolver(fixture.store("profile.conf").await, None).await;
+    let again = allocate(&restarted, "old.example.test").await;
+    assert!(again.iter().all(|address| !old.contains(address)));
+    finish_resolver(&restarted).await;
+}
