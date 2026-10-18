@@ -345,9 +345,22 @@ pub fn update_file_profile_reference(
         .value
         .pointer_mut(&selected.field)
         .ok_or_else(|| anyhow!("Invalid file reference field"))? = json!(replacement);
-    for (start, _) in expected_raw_line.match_indices(&selected.value) {
-        let mut candidate = expected_raw_line.to_string();
-        candidate.replace_range(start..start + selected.value.len(), replacement);
+    // Quoted values store `\` and `"` escaped, as Windows paths usually are.
+    let escape = |value: &str| value.replace('\\', "\\\\").replace('"', "\\\"");
+    let mut spellings = vec![(selected.value.clone(), replacement.to_owned())];
+    if escape(&selected.value) != selected.value || escape(replacement) != replacement {
+        spellings.push((escape(&selected.value), escape(replacement)));
+    }
+    let candidates = spellings.iter().flat_map(|(old, new)| {
+        expected_raw_line
+            .match_indices(old.as_str())
+            .map(move |(start, _)| {
+                let mut candidate = expected_raw_line.to_string();
+                candidate.replace_range(start..start + old.len(), new);
+                candidate
+            })
+    });
+    for candidate in candidates {
         let single = format!("[{}]\n{candidate}", section.raw_name);
         let Ok(parsed) = profile::parse_str(&single, &options()) else {
             continue;
@@ -361,7 +374,7 @@ pub fn update_file_profile_reference(
             && shape(&section.name, entries[0]).is_ok_and(|actual| actual.value == expected.value)
         {
             ensure!(
-                source.len() - selected.value.len() + replacement.len() <= MAX_DOCUMENT_BYTES,
+                source.len() - expected_raw_line.len() + candidate.len() <= MAX_DOCUMENT_BYTES,
                 "Edited configuration exceeds the size limit"
             );
             lines[index] = &candidate;
@@ -486,6 +499,20 @@ mod tests {
                 "New.conf"
             ),
             source.replacen("data=\"Old.conf\"", "data=\"New.conf\"", 1)
+        );
+    }
+
+    #[test]
+    fn quoted_references_keep_their_escapes() {
+        let source = "[Map Local]\n^https://example.test/file data=\"C:\\\\Data\\\\Old.conf\"\n";
+        assert_eq!(
+            edit(
+                source,
+                FileReferenceKind::MapLocalData,
+                "C:\\Data\\Old.conf",
+                "C:\\Data\\New.conf"
+            ),
+            source.replace("Old.conf", "New.conf")
         );
     }
 
