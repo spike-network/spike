@@ -510,6 +510,15 @@ mod tests {
     use super::*;
     use std::collections::HashMap;
 
+    // Windows paths need a drive to be absolute.
+    fn abs(path: &str) -> PathBuf {
+        PathBuf::from(if cfg!(windows) {
+            format!("C:{path}")
+        } else {
+            path.to_owned()
+        })
+    }
+
     fn target() -> LinkedProfileSection {
         LinkedProfileSection {
             name: "Proxy".into(),
@@ -770,8 +779,8 @@ mod tests {
 
     #[test]
     fn graph_composition_keeps_conditions_and_separates_shared_section_copies() {
-        let root = PathBuf::from("/profiles/Root.conf");
-        let child = PathBuf::from("/profiles/Child.dconf");
+        let root = abs("/profiles/Root.conf");
+        let child = abs("/profiles/Child.dconf");
         let original = "# root\r\n[General]\r\nloglevel = info\r\n[Proxy]\r\n#!include Child.dconf #!MACOS-ONLY\r\n[Rule]\r\n#!include Child.dconf //!REQUIREMENT CORE_VERSION<0\r\n";
         let documents = [
             document(&root, original),
@@ -785,11 +794,11 @@ mod tests {
             edge(&root, 7, &["Child.dconf"], std::slice::from_ref(&child)),
         ];
         for conflict in [false, true] {
-            let proxy_path = PathBuf::from("/profiles/Proxy.dconf");
+            let proxy_path = abs("/profiles/Proxy.dconf");
             let rule_path = if conflict {
                 proxy_path.clone()
             } else {
-                PathBuf::from("/profiles/Rule.dconf")
+                abs("/profiles/Rule.dconf")
             };
             let proxy = plan_linked_section_graph(
                 &root,
@@ -953,7 +962,7 @@ mod tests {
 
     #[test]
     fn graph_uses_bound_remote_targets_and_retains_empty_named_sections() {
-        let root = PathBuf::from("/mock/Root.conf");
+        let root = abs("/mock/Root.conf");
         let remote = PathBuf::from("https://config.example.test/parent.conf");
         let leaf = PathBuf::from("https://config.example.test/leaf.conf");
         let target = LinkedProfileSection {
@@ -981,8 +990,8 @@ mod tests {
             edge(&remote, 4, &["leaf.conf"], std::slice::from_ref(&leaf)),
         ];
         let destinations = BTreeMap::from([
-            (remote.clone(), "/mock/Copy-1.conf".into()),
-            (leaf.clone(), "/mock/Copy-2.conf".into()),
+            (remote.clone(), abs("/mock/Copy-1.conf")),
+            (leaf.clone(), abs("/mock/Copy-2.conf")),
         ]);
         let plan = plan_linked_section_graph(&root, &target, &docs, &edges, &destinations).unwrap();
         assert_eq!(
@@ -1009,17 +1018,17 @@ mod tests {
 
     #[test]
     fn graph_rejects_stale_missing_cyclic_and_colliding_inputs() {
-        let root = PathBuf::from("/mock/Root.conf");
-        let child = PathBuf::from("/mock/Child.conf");
-        let leaf = PathBuf::from("/mock/Leaf.conf");
+        let root = abs("/mock/Root.conf");
+        let child = abs("/mock/Child.conf");
+        let leaf = abs("/mock/Leaf.conf");
         let docs = [
             document(&root, "[Proxy]\n#!include Child.conf,Leaf.conf\n"),
             document(&child, "[Proxy]\n"),
             document(&leaf, "[Proxy]\n"),
         ];
         let destinations = BTreeMap::from([
-            (child.clone(), "/mock/Copy.conf".into()),
-            (leaf.clone(), "/mock/Copy.conf".into()),
+            (child.clone(), abs("/mock/Copy.conf")),
+            (leaf.clone(), abs("/mock/Copy.conf")),
         ]);
         let edges = [edge(
             &root,
@@ -1056,11 +1065,11 @@ mod tests {
 
     #[test]
     fn shared_graph_still_checks_the_longest_include_path() {
-        let root = PathBuf::from("/mock/Root.conf");
-        let shared = PathBuf::from("/mock/Shared.conf");
-        let leaf = PathBuf::from("/mock/Leaf.conf");
+        let root = abs("/mock/Root.conf");
+        let shared = abs("/mock/Shared.conf");
+        let leaf = abs("/mock/Leaf.conf");
         let chain: Vec<_> = (0..31)
-            .map(|index| PathBuf::from(format!("/mock/Chain{index}.conf")))
+            .map(|index| abs(&format!("/mock/Chain{index}.conf")))
             .collect();
         let mut docs = vec![
             document(&root, "[Proxy]\n#!include Shared.conf,Chain0.conf\n"),
@@ -1086,12 +1095,7 @@ mod tests {
             .iter()
             .filter(|doc| doc.path != root)
             .enumerate()
-            .map(|(index, doc)| {
-                (
-                    doc.path.clone(),
-                    PathBuf::from(format!("/mock/Copy{index}.conf")),
-                )
-            })
+            .map(|(index, doc)| (doc.path.clone(), abs(&format!("/mock/Copy{index}.conf"))))
             .collect();
         let error = plan_linked_section_graph(&root, &target(), &docs, &edges, &destinations)
             .err()
