@@ -892,6 +892,13 @@ impl ControlClientArgs {
         } else if remote.is_some() && self.bearer.is_none() && self.basic.is_none() {
             match std::env::var("SPIKE_CLI_PASSWORD") {
                 Ok(password) if !password.is_empty() => Some(password),
+                // A Windows process with a console prompts there even when
+                // its input is redirected, so a scripted run would wait.
+                _ if !std::io::stdin().is_terminal() => {
+                    return Err(ControlClientError::Configuration(
+                        "standard input is not a terminal; use --password-stdin or SPIKE_CLI_PASSWORD in non-interactive sessions".into(),
+                    ));
+                }
                 _ => {
                     let password = rpassword::prompt_password("Remote control password: ")
                         .map_err(|error| {
