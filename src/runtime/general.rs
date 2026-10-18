@@ -351,9 +351,9 @@ impl ControllerAccess {
         if raw.is_empty() {
             return None;
         }
-        // password@rest
+        // password@rest; an empty password leaves the controller unauthenticated.
         let (password, rest) = if let Some((pw, rest)) = raw.split_once('@') {
-            (Some(pw.to_string()), rest)
+            (Some(pw.to_string()).filter(|pw| !pw.is_empty()), rest)
         } else {
             (None, raw)
         };
@@ -1556,6 +1556,9 @@ FINAL,DIRECT
         assert_eq!(b.password, None);
         assert_eq!(b.port, 8080);
         assert_eq!(b.host, "127.0.0.1");
+        let c = ControllerAccess::parse("@127.0.0.1:6170").unwrap();
+        assert_eq!(c.password, None);
+        assert_eq!(c.port, 6170);
     }
 
     #[test]

@@ -10,6 +10,13 @@ legacy clients. A malformed value returns `400`; a valid but unsupported version
 returns `426 Upgrade Required`. Every response includes the server's current
 version in the same header, including authentication and negotiation failures.
 
+An empty controller password (`@127.0.0.1:6170`) leaves the API
+unauthenticated, so the passwordless guards apply: the Host must be local and
+browser requests must be same-origin. With a password, five failed attempts in
+a minute ban the source for ten minutes. Loopback requests carrying a foreign
+`Origin` are banned the same way, since any web page can reach a loopback
+controller; native local clients send no `Origin` and are never banned.
+
 The version header expresses wire compatibility. Feature versions describe the
 minimum payload contract for optional capabilities and let thin clients fail
 visibly instead of guessing support from missing fields.

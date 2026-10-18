@@ -29,6 +29,8 @@ pub async fn serve_control_api(
     dashboard_assets: Option<DashboardAssets>,
 ) -> Result<()> {
     let addr = listener.local_addr()?;
+    // An empty password authenticates nothing; keep the local-only guard.
+    let password = password.filter(|password| !password.is_empty());
     let require_local_host = password.is_none();
     let web_dashboard = dashboard_assets.is_some();
     let state = ControlApiState {
@@ -104,7 +106,9 @@ pub async fn serve_control_api_unix(
     let web_dashboard = dashboard_assets.is_some();
     let state = ControlApiState {
         plane,
-        password: password.map(Arc::from),
+        password: password
+            .filter(|password| !password.is_empty())
+            .map(Arc::from),
         dashboard_assets,
         require_local_host: false,
         scheme: "http",
@@ -612,7 +616,7 @@ async fn control_guard(
         );
     }
     if let Some(password) = state.password.as_deref() {
-        let remote_peer = remote_control_peer(&request);
+        let remote_peer = ban_source(&request, state.scheme);
         if let Some(address) = remote_peer
             && state
                 .plane
@@ -680,12 +684,18 @@ async fn control_guard(
     control_response(next.run(request).await)
 }
 
-fn remote_control_peer(request: &Request) -> Option<std::net::IpAddr> {
+/// Remote peers, and loopback requests from a foreign browser origin: any web
+/// page can reach a loopback controller, so its password guesses are limited
+/// like a remote source's. Native loopback clients send no Origin and are
+/// never banned.
+fn ban_source(request: &Request, scheme: &str) -> Option<std::net::IpAddr> {
     request
         .extensions()
         .get::<security_ban::ControlPeer>()
         .map(|peer| peer.0)
-        .filter(|address| !address.is_loopback())
+        .filter(|address| {
+            !address.is_loopback() || !is_same_origin_control_request(request, scheme)
+        })
 }
 
 fn is_same_origin_control_request(request: &Request, scheme: &str) -> bool {
@@ -3636,21 +3646,36 @@ mod tests {
     }
 
     #[test]
-    fn ban_source_uses_only_tcp_peer_and_exempts_loopback() {
+    fn ban_source_uses_only_tcp_peer_and_exempts_native_loopback() {
         let mut request = axum::http::Request::builder()
             .uri("/spike/status")
+            .header(axum::http::header::HOST, "127.0.0.1:6170")
             .body(Body::empty())
             .unwrap();
-        assert_eq!(remote_control_peer(&request), None);
+        assert_eq!(ban_source(&request, "http"), None);
         request
             .extensions_mut()
             .insert(security_ban::ControlPeer("127.0.0.1".parse().unwrap()));
-        assert_eq!(remote_control_peer(&request), None);
+        assert_eq!(ban_source(&request, "http"), None);
+        request.headers_mut().insert(
+            axum::http::header::ORIGIN,
+            HeaderValue::from_static("http://127.0.0.1:6170"),
+        );
+        assert_eq!(ban_source(&request, "http"), None);
+        request.headers_mut().insert(
+            axum::http::header::ORIGIN,
+            HeaderValue::from_static("https://untrusted.example.test"),
+        );
+        assert_eq!(
+            ban_source(&request, "http"),
+            Some("127.0.0.1".parse().unwrap())
+        );
+        request.headers_mut().remove(axum::http::header::ORIGIN);
         request
             .extensions_mut()
             .insert(security_ban::ControlPeer("192.0.2.10".parse().unwrap()));
         assert_eq!(
-            remote_control_peer(&request),
+            ban_source(&request, "http"),
             Some("192.0.2.10".parse().unwrap())
         );
     }

@@ -1751,6 +1751,56 @@ fn passwordless_tcp_rejects_cross_origin_reads_and_mutations() {
 }
 
 #[test]
+fn empty_password_keeps_the_passwordless_origin_guard() {
+    let runtime = RunningSpike::start_with_password(Some(""));
+    let endpoint = format!("{}/v1/outbound", runtime.base_url);
+    let response = runtime
+        .client()
+        .post(&endpoint)
+        .header("Origin", "https://untrusted.example.test")
+        .basic_auth("", Some(""))
+        .header("Content-Type", "application/json")
+        .body(r#"{"mode":"direct"}"#)
+        .send()
+        .unwrap();
+    assert_eq!(response.status(), 403);
+    let response = runtime
+        .client()
+        .get(&endpoint)
+        .header("Host", "attacker.example.test")
+        .send()
+        .unwrap();
+    assert_eq!(response.status(), 421);
+}
+
+#[test]
+fn loopback_cross_origin_password_guesses_are_banned_without_banning_native_clients() {
+    let runtime = RunningSpike::start();
+    let client = runtime.client();
+    let endpoint = format!("{}/spike/status", runtime.base_url);
+    let guess = |password: &str| {
+        client
+            .get(&endpoint)
+            .header("Origin", "https://untrusted.example.test")
+            .bearer_auth(password)
+            .send()
+            .unwrap()
+            .status()
+    };
+    for _ in 0..4 {
+        assert_eq!(guess("wrong-secret"), 401);
+    }
+    assert_eq!(guess("wrong-secret"), 429);
+    assert_eq!(guess(CONTROL_PASSWORD), 429);
+    let native = client
+        .get(&endpoint)
+        .bearer_auth(CONTROL_PASSWORD)
+        .send()
+        .unwrap();
+    assert_eq!(native.status(), 200);
+}
+
+#[test]
 fn authenticated_cross_origin_mutations_still_require_the_password() {
     let runtime = RunningSpike::start();
     let endpoint = format!("{}/v1/outbound", runtime.base_url);
