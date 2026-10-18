@@ -12,8 +12,9 @@ use windows_sys::Win32::System::LibraryLoader::{
 use windows_sys::Win32::System::Registry::{
     HKEY, HKEY_LOCAL_MACHINE, KEY_QUERY_VALUE, KEY_READ, KEY_SET_VALUE, KEY_WRITE, REG_BINARY,
     REG_DWORD, REG_EXPAND_SZ, REG_MULTI_SZ, REG_OPTION_NON_VOLATILE, REG_SAM_FLAGS, REG_SZ,
-    REG_VALUE_TYPE, RRF_RT_REG_BINARY, RRF_RT_REG_SZ, RegCloseKey, RegCreateKeyExW, RegDeleteKeyW,
-    RegDeleteValueW, RegFlushKey, RegGetValueW, RegOpenKeyExW, RegQueryInfoKeyW, RegSetValueExW,
+    REG_VALUE_TYPE, RRF_RT_REG_BINARY, RRF_RT_REG_DWORD, RRF_RT_REG_MULTI_SZ, RRF_RT_REG_SZ,
+    RegCloseKey, RegCreateKeyExW, RegDeleteKeyW, RegDeleteValueW, RegFlushKey, RegGetValueW,
+    RegOpenKeyExW, RegQueryInfoKeyW, RegSetValueExW,
 };
 
 const SERVICE_KEY: &str = r"SOFTWARE\Spike\Service";
@@ -25,6 +26,9 @@ const GROUP_POLICY_RULES: &str =
     r"SOFTWARE\Policies\Microsoft\Windows NT\DNSClient\DnsPolicyConfig";
 /// The rule's servers override every other DNS configuration.
 const OVERRIDE_DNS: u32 = 8;
+const RULE_VERSION: u32 = 2;
+/// The namespace `.`, as a REG_MULTI_SZ.
+const RULE_NAME: [u16; 3] = [b'.' as u16, 0, 0];
 const EVENT_SOURCE_KEY: &str = r"SYSTEM\CurrentControlSet\Services\EventLog\Application\";
 
 fn check(status: WIN32_ERROR, what: &str) -> Result<()> {
@@ -244,8 +248,8 @@ pub fn set_resolver_policy() -> Result<bool> {
         return Ok(false);
     }
     let key = Key::create(RULE_KEY)?;
-    key.set_dword("Version", 2)?;
-    key.set("Name", REG_MULTI_SZ, &utf16_bytes(&[u16::from(b'.'), 0, 0]))?;
+    key.set_dword("Version", RULE_VERSION)?;
+    key.set("Name", REG_MULTI_SZ, &utf16_bytes(&RULE_NAME))?;
     key.set_string("GenericDNSServers", DNS_SERVER)?;
     key.set_dword("ConfigOptions", OVERRIDE_DNS)?;
     key.set_string("IPSECCARestriction", "")?;
@@ -258,10 +262,15 @@ pub fn resolver_policy_present() -> Result<bool> {
     let Some(key) = Key::open(RULE_KEY, KEY_QUERY_VALUE)? else {
         return Ok(false);
     };
-    let Some(data) = key.get("GenericDNSServers", RRF_RT_REG_SZ, 1024)? else {
-        return Ok(false);
-    };
-    Ok(utf16_bytes(&wide(DNS_SERVER)) == data)
+    // Each value decides what the rule matches or overrides.
+    let dword = |value: u32| Some(value.to_le_bytes().to_vec());
+    Ok(
+        key.get("Version", RRF_RT_REG_DWORD, 4)? == dword(RULE_VERSION)
+            && key.get("Name", RRF_RT_REG_MULTI_SZ, 1024)? == Some(utf16_bytes(&RULE_NAME))
+            && key.get("ConfigOptions", RRF_RT_REG_DWORD, 4)? == dword(OVERRIDE_DNS)
+            && key.get("GenericDNSServers", RRF_RT_REG_SZ, 1024)?
+                == Some(utf16_bytes(&wide(DNS_SERVER))),
+    )
 }
 
 pub fn clear_resolver_policy() -> Result<()> {

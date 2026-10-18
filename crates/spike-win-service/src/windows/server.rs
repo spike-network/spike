@@ -67,6 +67,9 @@ impl Platform for WindowsPlatform {
     fn bridge_alive(&self, adapter: &Adapter) -> bool {
         adapter.bridge.as_ref().is_some_and(Bridge::alive)
     }
+    fn adapter_configured(&mut self, adapter: &Adapter, plan: &TunPlan) -> Result<bool> {
+        net::adapter_configured(adapter.luid(), plan)
+    }
     fn routes(&mut self) -> Result<Vec<Route>> {
         net::routes()
     }

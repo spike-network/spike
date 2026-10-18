@@ -14,11 +14,12 @@ use windows_sys::Win32::Foundation::{
 use windows_sys::Win32::NetworkManagement::IpHelper::{
     ConvertInterfaceAliasToLuid, ConvertInterfaceLuidToGuid, CreateIpForwardEntry2,
     CreateUnicastIpAddressEntry, DNS_INTERFACE_SETTINGS, DNS_INTERFACE_SETTINGS_VERSION1,
-    DNS_SETTING_NAMESERVER, DeleteIpForwardEntry2, FreeMibTable, GetIfEntry2, GetIpForwardTable2,
-    GetIpInterfaceEntry, GetUnicastIpAddressTable, InitializeIpForwardEntry,
-    InitializeIpInterfaceEntry, InitializeUnicastIpAddressEntry, MIB_IF_ROW2, MIB_IPFORWARD_ROW2,
-    MIB_IPFORWARD_TABLE2, MIB_IPINTERFACE_ROW, MIB_UNICASTIPADDRESS_ROW,
-    MIB_UNICASTIPADDRESS_TABLE, SetInterfaceDnsSettings, SetIpInterfaceEntry,
+    DNS_SETTING_NAMESERVER, DeleteIpForwardEntry2, FreeInterfaceDnsSettings, FreeMibTable,
+    GetIfEntry2, GetInterfaceDnsSettings, GetIpForwardTable2, GetIpInterfaceEntry,
+    GetUnicastIpAddressTable, InitializeIpForwardEntry, InitializeIpInterfaceEntry,
+    InitializeUnicastIpAddressEntry, MIB_IF_ROW2, MIB_IPFORWARD_ROW2, MIB_IPFORWARD_TABLE2,
+    MIB_IPINTERFACE_ROW, MIB_UNICASTIPADDRESS_ROW, MIB_UNICASTIPADDRESS_TABLE,
+    SetInterfaceDnsSettings, SetIpInterfaceEntry,
 };
 use windows_sys::Win32::NetworkManagement::Ndis::{IfOperStatusUp, NET_LUID_LH};
 use windows_sys::Win32::Networking::WinSock::{
@@ -275,12 +276,16 @@ fn stable_addresses(luid: u64) -> Result<BTreeSet<IpAddr>> {
 
 /// Configures a freshly created adapter. Its IP interfaces can appear a
 /// moment after the adapter, so the first lookup is retried briefly.
-pub fn configure_adapter(luid: u64, plan: &TunPlan) -> Result<()> {
+fn adapter_families(plan: &TunPlan) -> Vec<ADDRESS_FAMILY> {
     let mut families = vec![AF_INET];
     if plan.ipv6_address.is_some() {
         families.push(AF_INET6);
     }
-    for family in families {
+    families
+}
+
+pub fn configure_adapter(luid: u64, plan: &TunPlan) -> Result<()> {
+    for family in adapter_families(plan) {
         let deadline = Instant::now() + Duration::from_secs(5);
         // SAFETY: the row is initialized by IP Helper, read back for this
         // LUID and family, then written with only documented fields changed.
@@ -354,4 +359,51 @@ pub fn configure_adapter(luid: u64, plan: &TunPlan) -> Result<()> {
         )?;
     }
     Ok(())
+}
+
+/// Reads back what [`configure_adapter`] set that another program can
+/// change: the fixed metric of each family and the DNS server.
+pub fn adapter_configured(luid: u64, plan: &TunPlan) -> Result<bool> {
+    for family in adapter_families(plan) {
+        // SAFETY: an initialized row with the family and LUID set is the
+        // documented lookup input.
+        let row = unsafe {
+            let mut row: MIB_IPINTERFACE_ROW = std::mem::zeroed();
+            InitializeIpInterfaceEntry(&mut row);
+            row.Family = family;
+            row.InterfaceLuid = net_luid(luid);
+            check(GetIpInterfaceEntry(&mut row), "read adapter interface")?;
+            row
+        };
+        if row.UseAutomaticMetric || row.Metric != ADAPTER_METRIC {
+            return Ok(false);
+        }
+    }
+    // SAFETY: the GUID lookup writes one GUID; on success the settings hold
+    // a terminated server list owned by IP Helper until they are freed.
+    unsafe {
+        let mut guid = std::mem::zeroed();
+        check(
+            ConvertInterfaceLuidToGuid(&net_luid(luid), &mut guid),
+            "read adapter GUID",
+        )?;
+        let mut settings: DNS_INTERFACE_SETTINGS = std::mem::zeroed();
+        settings.Version = DNS_INTERFACE_SETTINGS_VERSION1;
+        check(
+            GetInterfaceDnsSettings(guid, &mut settings),
+            "read adapter DNS server",
+        )?;
+        let servers = if settings.NameServer.is_null() {
+            String::new()
+        } else {
+            String::from_utf16_lossy(std::slice::from_raw_parts(
+                settings.NameServer,
+                (0..)
+                    .take_while(|&i| *settings.NameServer.add(i) != 0)
+                    .count(),
+            ))
+        };
+        FreeInterfaceDnsSettings(&mut settings);
+        Ok(servers.trim() == DNS_SERVER)
+    }
 }

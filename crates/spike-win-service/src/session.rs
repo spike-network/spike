@@ -71,6 +71,9 @@ pub trait Platform {
     /// handle value in the process `client` refers to.
     fn bridge(&mut self, adapter: &mut Self::Adapter, client: u64) -> Result<u64>;
     fn bridge_alive(&self, adapter: &Self::Adapter) -> bool;
+    /// Whether the adapter still has the metric and DNS server it was
+    /// created with.
+    fn adapter_configured(&mut self, adapter: &Self::Adapter, plan: &TunPlan) -> Result<bool>;
     fn routes(&mut self) -> Result<Vec<Route>>;
     fn add_route(&mut self, route: &Route) -> Result<()>;
     /// Removes the exact route; an already missing route is not an error.
@@ -90,6 +93,9 @@ pub struct Session<P: Platform> {
     physical: Physical,
     adapter: P::Adapter,
     active: Option<DnsMode>,
+    /// Every route through the adapter, including those it already had;
+    /// they vanish with the adapter, so they are checked but not journaled.
+    tunnel_routes: Vec<Route>,
 }
 
 impl<P: Platform> Session<P> {
@@ -114,6 +120,7 @@ impl<P: Platform> Session<P> {
                 physical,
                 adapter,
                 active: None,
+                tunnel_routes: Vec::new(),
             },
             pipe,
         ))
@@ -134,6 +141,11 @@ impl<P: Platform> Session<P> {
         let tunnel = platform.adapter_luid(&self.adapter);
         let planned = planned_routes(&self.plan, &self.physical, tunnel)?;
         let table = platform.routes()?;
+        self.tunnel_routes = planned
+            .iter()
+            .filter(|route| route.luid == tunnel)
+            .cloned()
+            .collect();
         let routes: Vec<Route> = planned
             .into_iter()
             .filter(|route| !already_satisfied(route, &table, tunnel))
@@ -189,8 +201,17 @@ impl<P: Platform> Session<P> {
         };
         let table = platform.routes()?;
         ensure!(
-            journal.routes.iter().all(|route| table.contains(route)),
+            journal
+                .routes
+                .iter()
+                .chain(&self.tunnel_routes)
+                .all(|route| table.contains(route)),
             ownership_changed("TUN route ownership changed; restart Enhanced Mode")
+        );
+        // In adapter-only mode the adapter's server is the only DNS path.
+        ensure!(
+            platform.adapter_configured(&self.adapter, &self.plan)?,
+            ownership_changed("the TUN adapter's DNS or metric changed; restart Enhanced Mode")
         );
         if mode == DnsMode::Policy {
             ensure!(

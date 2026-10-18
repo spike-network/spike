@@ -14,6 +14,7 @@ struct Fake {
     fail_add: Option<Prefix>,
     fail_delete: bool,
     bridge_dead: bool,
+    adapter_changed: bool,
     log: Vec<String>,
 }
 
@@ -56,6 +57,9 @@ impl Platform for Fake {
     }
     fn bridge_alive(&self, _: &Adapter) -> bool {
         !self.bridge_dead
+    }
+    fn adapter_configured(&mut self, _: &Adapter, _: &TunPlan) -> Result<bool> {
+        Ok(!self.adapter_changed)
     }
     fn routes(&mut self) -> Result<Vec<Route>> {
         Ok(self.table.clone())
@@ -250,6 +254,36 @@ fn network_and_ownership_changes_end_the_session() {
         ErrorKind::OwnershipChanged
     );
     session.stop(&mut fake).unwrap();
+}
+
+#[test]
+fn removed_tunnel_routes_or_changed_adapter_dns_end_the_session() {
+    for group_policy in [false, true] {
+        let mut fake = Fake::new();
+        fake.group_policy = group_policy;
+        let (mut session, _) = Session::prepare(&mut fake, plan(), 5).unwrap();
+        session.activate(&mut fake).unwrap();
+        session.validate(&mut fake).unwrap();
+        let half: Prefix = "128.0.0.0/1".parse().unwrap();
+        let row = fake
+            .table
+            .iter()
+            .position(|route| route.destination == half && route.luid == TUNNEL)
+            .unwrap();
+        let removed = fake.table.remove(row);
+        assert_eq!(
+            kind(session.validate(&mut fake).unwrap_err()),
+            ErrorKind::OwnershipChanged
+        );
+        fake.table.push(removed);
+        session.validate(&mut fake).unwrap();
+        fake.adapter_changed = true;
+        assert_eq!(
+            kind(session.validate(&mut fake).unwrap_err()),
+            ErrorKind::OwnershipChanged
+        );
+        session.stop(&mut fake).unwrap();
+    }
 }
 
 #[test]
