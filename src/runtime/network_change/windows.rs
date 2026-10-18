@@ -4,13 +4,15 @@
 //! wake the listener; the default path fingerprint decides whether anything
 //! the runtime depends on actually changed.
 
-use super::{NetworkPathFingerprint, confirm_path_fingerprint_change, initial_path_fingerprint};
+use super::{
+    ChangeBurst, NetworkPathFingerprint, confirm_path_fingerprint_change, initial_path_fingerprint,
+};
 use crate::runtime::control::ControlPlane;
 use anyhow::Context as _;
 use std::collections::{BTreeSet, HashSet};
 use std::sync::Arc;
 use tokio::sync::mpsc;
-use tokio::time::{Duration, Instant, timeout_at};
+use tokio::time::{Instant, timeout_at};
 use windows_sys::Win32::Foundation::{HANDLE, NO_ERROR, WIN32_ERROR};
 use windows_sys::Win32::NetworkManagement::IpHelper::{
     CancelMibChangeNotify2, MIB_IPFORWARD_ROW2, MIB_IPINTERFACE_ROW, MIB_NOTIFICATION_TYPE,
@@ -26,7 +28,6 @@ use windows_sys::Win32::NetworkManagement::WiFi::{
 };
 use windows_sys::Win32::Networking::WinSock::AF_UNSPEC;
 
-const DEBOUNCE: Duration = Duration::from_secs(3);
 const SOURCE: &str = "ip-helper";
 
 pub(super) async fn run(plane: Arc<ControlPlane>) -> anyhow::Result<()> {
@@ -34,8 +35,10 @@ pub(super) async fn run(plane: Arc<ControlPlane>) -> anyhow::Result<()> {
     let _subscriptions = Subscriptions::register(sender)?;
     let mut fingerprint = initial_path_fingerprint(SOURCE);
     while receiver.recv().await.is_some() {
-        let deadline = Instant::now() + DEBOUNCE;
-        while let Ok(Some(())) = timeout_at(deadline, receiver.recv()).await {}
+        let mut burst = ChangeBurst::new(Instant::now());
+        while let Ok(Some(())) = timeout_at(burst.deadline(), receiver.recv()).await {
+            burst.record(Instant::now());
+        }
         if !confirm_path_fingerprint_change(&mut fingerprint, SOURCE) {
             continue;
         }

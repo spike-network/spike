@@ -147,6 +147,38 @@ fn confirm_path_fingerprint_change(
     true
 }
 
+/// One burst of path notifications. A lone change settles after a short quiet
+/// period, so a lost path invalidates state promptly; notifications that keep
+/// arriving are cut off at the cap, so a chatty source cannot postpone the
+/// reaction indefinitely.
+#[cfg(any(target_os = "linux", target_os = "macos", windows))]
+#[derive(Clone, Copy, Debug)]
+struct ChangeBurst {
+    started: tokio::time::Instant,
+    last: tokio::time::Instant,
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos", windows))]
+impl ChangeBurst {
+    const QUIET: std::time::Duration = std::time::Duration::from_millis(500);
+    const CAP: std::time::Duration = std::time::Duration::from_secs(3);
+
+    fn new(now: tokio::time::Instant) -> Self {
+        Self {
+            started: now,
+            last: now,
+        }
+    }
+
+    fn record(&mut self, now: tokio::time::Instant) {
+        self.last = now;
+    }
+
+    fn deadline(&self) -> tokio::time::Instant {
+        (self.last + Self::QUIET).min(self.started + Self::CAP)
+    }
+}
+
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 fn interface_address_records(interfaces: &HashSet<u32>) -> std::io::Result<Vec<Vec<u8>>> {
     use std::ffi::CStr;
@@ -233,9 +265,8 @@ pub(crate) async fn run(plane: Arc<ControlPlane>) -> anyhow::Result<()> {
     use std::mem::size_of;
     use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
     use tokio::io::unix::AsyncFd;
-    use tokio::time::{Duration, Instant, timeout_at};
+    use tokio::time::{Instant, timeout_at};
 
-    const DEBOUNCE: Duration = Duration::from_secs(3);
     let raw = unsafe {
         libc::socket(
             libc::AF_NETLINK,
@@ -285,10 +316,10 @@ pub(crate) async fn run(plane: Arc<ControlPlane>) -> anyhow::Result<()> {
 
     loop {
         wait_for_path_change(&fd, &mut buffer).await?;
-        let deadline = Instant::now() + DEBOUNCE;
+        let mut burst = ChangeBurst::new(Instant::now());
         loop {
-            match timeout_at(deadline, wait_for_path_change(&fd, &mut buffer)).await {
-                Ok(Ok(())) => {}
+            match timeout_at(burst.deadline(), wait_for_path_change(&fd, &mut buffer)).await {
+                Ok(Ok(())) => burst.record(Instant::now()),
                 Ok(Err(error)) => return Err(error).context("receive netlink route change"),
                 Err(_) => break,
             }
@@ -548,9 +579,8 @@ async fn run_macos_routes(plane: Arc<ControlPlane>) -> anyhow::Result<()> {
     use std::io;
     use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
     use tokio::io::unix::AsyncFd;
-    use tokio::time::{Duration, Instant, timeout_at};
+    use tokio::time::{Instant, timeout_at};
 
-    const DEBOUNCE: Duration = Duration::from_secs(3);
     let raw = unsafe { libc::socket(libc::PF_ROUTE, libc::SOCK_RAW, 0) };
     if raw < 0 {
         return Err(io::Error::last_os_error()).context("open macOS route socket");
@@ -585,10 +615,18 @@ async fn run_macos_routes(plane: Arc<ControlPlane>) -> anyhow::Result<()> {
 
     loop {
         let mut batch = wait_for_macos_path_change(&fd, &mut buffer).await?;
-        let deadline = Instant::now() + DEBOUNCE;
+        let mut burst = ChangeBurst::new(Instant::now());
         loop {
-            match timeout_at(deadline, wait_for_macos_path_change(&fd, &mut buffer)).await {
-                Ok(Ok(next)) => batch.merge(next),
+            match timeout_at(
+                burst.deadline(),
+                wait_for_macos_path_change(&fd, &mut buffer),
+            )
+            .await
+            {
+                Ok(Ok(next)) => {
+                    batch.merge(next);
+                    burst.record(Instant::now());
+                }
                 Ok(Err(error)) => return Err(error).context("receive macOS route change"),
                 Err(_) => break,
             }
@@ -604,7 +642,7 @@ async fn run_macos_routes(plane: Arc<ControlPlane>) -> anyhow::Result<()> {
             other_messages = batch.other_messages,
             malformed_messages = batch.malformed_messages,
             overflowed = batch.overflowed,
-            debounce_ms = DEBOUNCE.as_millis(),
+            burst_ms = burst.last.duration_since(burst.started).as_millis(),
             "coalesced macOS network path candidate notifications"
         );
         if !confirm_path_fingerprint_change(&mut path_fingerprint, "route-socket") {
@@ -1099,8 +1137,33 @@ mod macos_tests {
 
 #[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
 mod fingerprint_tests {
-    use super::NetworkPathFingerprint;
+    use super::{ChangeBurst, NetworkPathFingerprint};
     use std::collections::HashSet;
+    use std::time::Duration;
+    use tokio::time::Instant;
+
+    #[test]
+    fn a_lone_change_settles_after_the_quiet_period() {
+        let start = Instant::now();
+        let burst = ChangeBurst::new(start);
+        assert_eq!(burst.deadline(), start + ChangeBurst::QUIET);
+        assert!(ChangeBurst::QUIET < Duration::from_secs(1));
+    }
+
+    #[test]
+    fn continued_changes_extend_the_burst_only_up_to_the_cap() {
+        let start = Instant::now();
+        let mut burst = ChangeBurst::new(start);
+        burst.record(start + Duration::from_millis(400));
+        assert_eq!(
+            burst.deadline(),
+            start + Duration::from_millis(400) + ChangeBurst::QUIET
+        );
+        burst.record(start + ChangeBurst::CAP - Duration::from_millis(100));
+        assert_eq!(burst.deadline(), start + ChangeBurst::CAP);
+        burst.record(start + ChangeBurst::CAP + Duration::from_secs(5));
+        assert_eq!(burst.deadline(), start + ChangeBurst::CAP);
+    }
 
     #[test]
     fn path_fingerprint_is_order_independent_and_deduplicated() {
