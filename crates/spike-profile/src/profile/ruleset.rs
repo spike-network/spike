@@ -1879,14 +1879,17 @@ mod tests {
     }
 
     fn tempfile_dir() -> PathBuf {
+        // Parallel tests can read the same clock value.
+        static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
         let mut d = std::env::temp_dir();
         d.push(format!(
-            "spike-ruleset-{}-{}",
+            "spike-ruleset-{}-{}-{}",
             std::process::id(),
             std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
                 .unwrap()
-                .as_nanos()
+                .as_nanos(),
+            NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
         ));
         fs::create_dir_all(&d).unwrap();
         d
