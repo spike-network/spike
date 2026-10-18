@@ -98,9 +98,13 @@ impl<P: Platform> Session<P> {
     pub fn prepare(platform: &mut P, plan: TunPlan, client: u64) -> Result<(Self, u64)> {
         plan.validate()
             .map_err(|error| ServiceError::new(ErrorKind::InvalidRequest, format!("{error:#}")))?;
-        if platform.load_journal()?.is_some() {
-            return Err(recovery_pending());
-        }
+        // No session owns a journal here, so it is left over: retry it.
+        restore(platform).map_err(|error| {
+            ServiceError::new(
+                ErrorKind::RecoveryFailed,
+                format!("a previous TUN session is not fully restored: {error:#}"),
+            )
+        })?;
         let physical = platform.physical(&plan)?;
         let mut adapter = platform.open_adapter(&plan)?;
         let pipe = platform.bridge(&mut adapter, client)?;
@@ -198,12 +202,18 @@ impl<P: Platform> Session<P> {
     }
 
     /// Restores the system network, then drops the adapter.
-    pub fn stop(self, platform: &mut P) -> Result<()> {
-        let restored = restore(platform);
-        drop(self.adapter);
-        restored.map_err(|error| {
-            ServiceError::new(ErrorKind::RecoveryFailed, format!("{error:#}")).into()
-        })
+    /// Undoes the journaled changes. On failure the journal stays and the
+    /// session is still active, so its owner keeps the duty to retry; the
+    /// adapter closes only when the session is dropped.
+    pub fn stop(&mut self, platform: &mut P) -> Result<()> {
+        restore(platform).map_err(|error| {
+            anyhow::Error::from(ServiceError::new(
+                ErrorKind::RecoveryFailed,
+                format!("{error:#}"),
+            ))
+        })?;
+        self.active = None;
+        Ok(())
     }
 
     fn check_network(&self, platform: &mut P) -> Result<()> {

@@ -153,8 +153,8 @@ impl Server {
         }
         let owner = self.shared.lock().owner.take();
         match owner {
-            Some((_, session)) => session.stop(&mut WindowsPlatform),
-            None => Ok(()),
+            Some((_, mut session)) => session.stop(&mut WindowsPlatform),
+            None => restore(&mut WindowsPlatform),
         }
     }
 }
@@ -251,7 +251,9 @@ fn serve(pipe: OwnedHandle, shared: &Shared) {
     }
     let mut state = shared.lock();
     if state.owner.as_ref().is_some_and(|(owner, _)| *owner == id) {
-        let (_, session) = state.owner.take().expect("owned session");
+        // The adapter closes with the session even when restore fails; the
+        // journal stays and the next Prepare, Stop or service start retries.
+        let (_, mut session) = state.owner.take().expect("owned session");
         match session.stop(&mut WindowsPlatform) {
             Ok(()) => log::info("TUN session ended because the application disconnected"),
             Err(error) => log::error(format_args!(
@@ -318,11 +320,19 @@ fn handle(
                 }
             })
         }
-        Request::Stop => match state.owner.take() {
-            Some((_, session)) => session
-                .stop(&mut WindowsPlatform)
+        // A failed stop keeps the session owned, so the caller can retry and
+        // its disconnect still cleans up; without a session, Stop retries a
+        // leftover restore.
+        Request::Stop => match state.owner.as_mut() {
+            Some((_, session)) => session.stop(&mut WindowsPlatform).map(|()| {
+                state.owner = None;
+                Response::Stopped
+            }),
+            None => restore(&mut WindowsPlatform)
+                .map_err(|error| {
+                    ServiceError::new(ErrorKind::RecoveryFailed, format!("{error:#}")).into()
+                })
                 .map(|()| Response::Stopped),
-            None => Ok(Response::Stopped),
         },
         Request::Activate | Request::Validate => {
             let Some((_, session)) = state.owner.as_mut() else {

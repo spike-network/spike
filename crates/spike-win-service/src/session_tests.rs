@@ -174,8 +174,29 @@ fn failed_activation_rolls_back_and_failed_rollback_keeps_the_journal() {
         ErrorKind::RecoveryFailed
     );
     fake.fail_delete = false;
-    restore(&mut fake).unwrap();
+    Session::prepare(&mut fake, plan(), 6).unwrap();
     assert!(fake.journal.is_none() && physical_routes(&fake).is_empty());
+}
+
+#[test]
+fn failed_stop_keeps_the_session_and_the_journal_for_a_retry() {
+    let mut fake = Fake::new();
+    let (mut session, _) = Session::prepare(&mut fake, plan(), 5).unwrap();
+    session.activate(&mut fake).unwrap();
+    fake.fail_delete = true;
+    assert_eq!(
+        kind(session.stop(&mut fake).unwrap_err()),
+        ErrorKind::RecoveryFailed
+    );
+    assert!(fake.journal.is_some());
+    assert_eq!(
+        kind(session.activate(&mut fake).unwrap_err()),
+        ErrorKind::AlreadyActive
+    );
+    fake.fail_delete = false;
+    session.stop(&mut fake).unwrap();
+    assert!(fake.journal.is_none() && !fake.policy);
+    assert!(physical_routes(&fake).is_empty());
 }
 
 #[test]
