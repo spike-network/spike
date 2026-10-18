@@ -332,40 +332,47 @@ async fn fake_ip_flush_reservations_survive_restart_and_old_generation_queries()
     finish_resolver(&restarted).await;
 }
 
+fn new_lease(pool: &mut FakeIpPool, name: &str, family: FakeIpFamily, at: Instant) -> IpAddr {
+    match pool.alloc_at(name, family, at) {
+        Some(FakeIpAllocation::New(address)) => address,
+        other => panic!("new lease expected, got {other:?}"),
+    }
+}
+
 #[test]
-fn fake_ip_retirement_is_bounded_and_expired_reservations_are_reusable() {
+fn fake_ip_retired_reservations_give_way_to_new_names_oldest_first() {
+    let families = [FakeIpFamily::Ipv4, FakeIpFamily::Ipv6];
     let now = Instant::now();
+    let later = now + Duration::from_secs(10);
     let mut pool = FakeIpPool::with_limits(4, Duration::from_secs(60));
-    for family in [FakeIpFamily::Ipv4, FakeIpFamily::Ipv6] {
-        assert!(pool.alloc_at("one.example.test", family, now).is_some());
-    }
+    let one = families.map(|family| new_lease(&mut pool, "one.example.test", family, now));
     assert_eq!(pool.retire_all(now), 2);
-    for family in [FakeIpFamily::Ipv4, FakeIpFamily::Ipv6] {
-        assert!(pool.alloc_at("two.example.test", family, now).is_some());
-    }
-    assert_eq!(pool.retire_all(now), 2);
-    assert_eq!(pool.retire_all(now), 0);
-    for family in [FakeIpFamily::Ipv4, FakeIpFamily::Ipv6] {
-        assert!(pool.alloc_at("three.example.test", family, now).is_none());
-    }
-    let snapshot = pool.persisted_snapshot(now, 100, false);
+    let two = families.map(|family| new_lease(&mut pool, "two.example.test", family, later));
+    assert_eq!(pool.retire_all(later), 2);
+    assert_eq!(pool.retire_all(later), 0);
+    // Four reservations fill the pool; new names take the earliest-expiring.
+    let three = families.map(|family| new_lease(&mut pool, "three.example.test", family, later));
+    assert_eq!(three, one);
+    let snapshot = pool.persisted_snapshot(later, 100, false);
     assert_eq!(snapshot.len(), 4);
-    let mut restored = FakeIpPool::with_limits(4, Duration::from_secs(60));
-    restored.restore(snapshot, now, 100);
+    // Live names are never evicted for a new one.
+    for name in ["four.example.test", "five.example.test"] {
+        new_lease(&mut pool, name, FakeIpFamily::Ipv4, later);
+    }
     assert!(
-        restored
-            .alloc_at("three.example.test", FakeIpFamily::Ipv4, now)
+        pool.alloc_at("six.example.test", FakeIpFamily::Ipv4, later)
             .is_none()
     );
-    assert!(
-        restored
-            .alloc_at(
-                "three.example.test",
-                FakeIpFamily::Ipv4,
-                now + Duration::from_secs(63)
-            )
-            .is_some()
+    // A restored reservation still keeps its address from a new name.
+    let mut restored = FakeIpPool::with_limits(8, Duration::from_secs(60));
+    restored.restore(snapshot, later, 100);
+    let fresh = new_lease(
+        &mut restored,
+        "seven.example.test",
+        FakeIpFamily::Ipv4,
+        later,
     );
+    assert!(![two[0], three[0]].contains(&fresh));
 }
 
 #[test]
@@ -484,4 +491,24 @@ async fn dns_flush_persists_without_blocking_fake_ip_lookups() {
     let again = allocate(&restarted, "old.example.test").await;
     assert!(again.iter().all(|address| !old.contains(address)));
     finish_resolver(&restarted).await;
+}
+
+#[tokio::test]
+async fn repeated_flushes_keep_new_names_on_fake_addresses() {
+    let fixture = Fixture::new();
+    let store = fixture.store("profile.conf").await;
+    let dns = resolver(Arc::clone(&store), None).await;
+    {
+        let mut pool = dns.fake.write().await;
+        let mut small = FakeIpPool::with_limits(4, Duration::from_secs(60));
+        small.store = pool.store.take();
+        *pool = small;
+    }
+    for round in 0..4 {
+        // `allocate` fails if a name falls back to its real address.
+        allocate(&dns, &format!("round-{round}.example.test")).await;
+        assert!(store.snapshot().await.len() <= 4);
+        dns.flush().await.unwrap();
+    }
+    finish_resolver(&dns).await;
 }

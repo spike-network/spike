@@ -260,7 +260,10 @@ impl FakeIpPool {
         }
         if self.by_name.len() + self.retired.len() >= self.capacity {
             self.expire_all(now);
-            if self.by_name.len() + self.retired.len() >= self.capacity {
+            // Retired reservations only keep flushed addresses from being
+            // reused at once; a live name outranks them, else repeated
+            // flushes would push new names onto real addresses for a lease.
+            if self.by_name.len() + self.retired.len() >= self.capacity && !self.evict_retired() {
                 return None;
             }
         }
@@ -397,6 +400,23 @@ impl FakeIpPool {
             })
         });
         active.chain(retired).collect()
+    }
+
+    pub(super) fn retired_reservations(&self) -> usize {
+        self.retired.len()
+    }
+
+    /// Drops the earliest-expiring quarter of the retired reservations, so
+    /// the scan for the oldest is paid once per many allocations.
+    fn evict_retired(&mut self) -> bool {
+        let mut expiries: Vec<Instant> = self.retired.values().copied().collect();
+        if expiries.is_empty() {
+            return false;
+        }
+        let count = expiries.len().div_ceil(4);
+        let cutoff = *expiries.select_nth_unstable(count - 1).1;
+        self.retired.retain(|_, expires| *expires > cutoff);
+        true
     }
 
     pub(super) fn expire_all(&mut self, now: Instant) {

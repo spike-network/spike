@@ -1329,13 +1329,25 @@ impl DnsResolver {
         let mut pool = self.fake.write().await;
         let now = Instant::now();
         let now_unix = unix_time_seconds();
+        let retired = pool.retired_reservations();
         let address = match pool.alloc_at(name, family, now)? {
             FakeIpAllocation::Existing(address) | FakeIpAllocation::New(address) => address,
         };
-        let lease = pool.persisted_lease(name, family, address, now, now_unix);
-        if let (Some(store), Some(lease)) = (&pool.store, lease)
-            && let Err(error) = store.upsert_deferred(lease).await
-        {
+        let Some(store) = &pool.store else {
+            return Some(address);
+        };
+        // Dropped reservations must leave the projection too, or they would
+        // keep counting against its size limit.
+        let result = if pool.retired_reservations() < retired {
+            store
+                .replace_deferred(&pool.persisted_snapshot(now, now_unix, false))
+                .await
+        } else if let Some(lease) = pool.persisted_lease(name, family, address, now, now_unix) {
+            store.upsert_deferred(lease).await
+        } else {
+            Ok(())
+        };
+        if let Err(error) = result {
             warn!(error = %error, "persist fake-IP state failed; keeping in-memory mapping");
         }
         Some(address)
