@@ -188,6 +188,7 @@ x509-parser = { version = "0.18", default-features = false }
 arc-swap = "1"
 notify = "8"
 regex = "1"
+regex-syntax = "0.8"
 fancy-regex = "0.19"
 rquickjs = { version = "0.9", default-features = false, optional = true }
 croner = "2"

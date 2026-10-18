@@ -5,6 +5,8 @@ use anyhow::{Context, Result, bail};
 use regex::Regex;
 
 const MAX_REGEX_SIZE: usize = 64 * 1024;
+const MAX_REPLACEMENT: usize = 64 * 1024;
+/// Bounds both the body a rewrite reads and the body it may produce.
 pub(crate) const MAX_REWRITE_BODY: usize = 1024 * 1024;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -98,12 +100,17 @@ impl BodyRewriteRules {
             match &rule.kind {
                 BodyRewriteKind::Regex { replacements } => {
                     for pair in replacements {
-                        let next = pair
-                            .pattern
-                            .replace_all(&current, pair.replacement.as_str());
-                        if next.as_ref() != current {
-                            current = next.into_owned();
-                            changed = true;
+                        match bounded_replace(pair, &current) {
+                            Some(next) if next != current => {
+                                current = next;
+                                changed = true;
+                            }
+                            Some(_) => {}
+                            None => tracing::warn!(
+                                url,
+                                limit = MAX_REWRITE_BODY,
+                                "body rewrite skipped: the result exceeds the size limit"
+                            ),
                         }
                     }
                 }
@@ -129,6 +136,24 @@ impl BodyRewriteRules {
         }
         changed
     }
+}
+
+/// `replace_all` with the result capped at `MAX_REWRITE_BODY`; `None` once
+/// the output would grow past it.
+fn bounded_replace(pair: &BodyReplace, text: &str) -> Option<String> {
+    let mut output = String::with_capacity(text.len());
+    let mut last = 0;
+    for captures in pair.pattern.captures_iter(text) {
+        let matched = captures.get(0).expect("group 0 always participates");
+        output.push_str(&text[last..matched.start()]);
+        captures.expand(&pair.replacement, &mut output);
+        last = matched.end();
+        if output.len() > MAX_REWRITE_BODY {
+            return None;
+        }
+    }
+    output.push_str(&text[last..]);
+    (output.len() <= MAX_REWRITE_BODY).then_some(output)
 }
 
 #[cfg(feature = "jq-rewrite")]
@@ -171,9 +196,15 @@ fn apply_jq(filter: &CompiledJq, body: &str) -> Result<Option<String>> {
     let filter = &filter.0;
     let ctx = Ctx::<data::JustLut<jaq_json::Val>>::new(&filter.lut, Vars::new([]));
     let mut outputs = Vec::new();
+    let mut size = 0;
     for result in filter.id.run((ctx, input)).map(unwrap_valr) {
         let value = result.map_err(|error| anyhow::anyhow!("jq evaluation failed: {error}"))?;
-        outputs.push(value.to_string());
+        let value = value.to_string();
+        size += value.len() + 1;
+        if size > MAX_REWRITE_BODY {
+            bail!("jq output exceeds {MAX_REWRITE_BODY} bytes");
+        }
+        outputs.push(value);
     }
     if outputs.is_empty() {
         return Ok(None);
@@ -276,6 +307,21 @@ fn compile_body_regex(pattern: &str) -> Result<Regex> {
         .with_context(|| format!("invalid body rewrite regular expression `{pattern}`"))
 }
 
+/// A pattern that can match nothing would insert its replacement between
+/// every character, so it is refused.
+fn compile_replacement_regex(pattern: &str) -> Result<Regex> {
+    let regex = compile_body_regex(pattern)?;
+    let hir = regex_syntax::ParserBuilder::new()
+        .multi_line(true)
+        .build()
+        .parse(pattern)
+        .with_context(|| format!("invalid body rewrite regular expression `{pattern}`"))?;
+    if hir.properties().minimum_len() == Some(0) {
+        bail!("body rewrite regular expression `{pattern}` can match empty text");
+    }
+    Ok(regex)
+}
+
 pub(super) fn parse_body_rewrite(line: &str) -> Result<BodyRewriteRule> {
     let tokens = split_body_tokens(line);
     if tokens.len() < 2 {
@@ -318,9 +364,12 @@ pub(super) fn parse_body_rewrite(line: &str) -> Result<BodyRewriteRule> {
         let mut replacements = Vec::new();
         for pair in rest[1..].as_chunks::<2>().0 {
             replacements.push(BodyReplace {
-                pattern: compile_body_regex(&pair[0])?,
+                pattern: compile_replacement_regex(&pair[0])?,
                 replacement: pair[1].clone(),
             });
+            if pair[1].len() > MAX_REPLACEMENT {
+                bail!("body rewrite replacement exceeds {MAX_REPLACEMENT} bytes");
+            }
         }
         BodyRewriteKind::Regex { replacements }
     };
@@ -334,6 +383,41 @@ pub(super) fn parse_body_rewrite(line: &str) -> Result<BodyRewriteRule> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn rewrites_refuse_empty_matches_large_replacements_and_oversized_results() {
+        for pattern in ["x*", "^", r"\b", "(?:)", "a|"] {
+            let error = parse_body_rewrite(&format!(
+                "http-response ^https://app.example.test/ {pattern} y"
+            ))
+            .unwrap_err();
+            assert!(format!("{error:#}").contains("empty text"), "{pattern}");
+        }
+        let large = "y".repeat(MAX_REPLACEMENT + 1);
+        let error = parse_body_rewrite(&format!(
+            "http-response ^https://app.example.test/ a {large}"
+        ))
+        .unwrap_err();
+        assert!(format!("{error:#}").contains("replacement exceeds"));
+
+        let replacement = "y".repeat(MAX_REPLACEMENT);
+        let rules = BodyRewriteRules {
+            rules: vec![
+                parse_body_rewrite(&format!(
+                    "http-response ^https://app.example.test/ a {replacement} b c"
+                ))
+                .unwrap(),
+            ],
+        };
+        // 64 copies would reach 4 MiB, so only the second pair applies.
+        let mut body = format!("{}b", "a".repeat(64)).into_bytes();
+        assert!(rules.apply(
+            BodyDirection::Response,
+            "https://app.example.test/",
+            &mut body
+        ));
+        assert_eq!(body, format!("{}c", "a".repeat(64)).into_bytes());
+    }
 
     #[test]
     fn regex_pairs_rewrite_multiline_utf8() {
