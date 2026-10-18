@@ -600,11 +600,24 @@ fn enable_tcp_fast_open(socket: &socket2::Socket, force: bool) -> std::io::Resul
     }
 }
 
-#[cfg(not(any(target_os = "android", target_os = "linux", target_os = "macos")))]
+// Windows sends SYN data only through ConnectEx, which the async connect does
+// not use, so the connection completes a regular handshake, as Linux does
+// without a cookie.
+#[cfg(windows)]
+fn enable_tcp_fast_open(_socket: &socket2::Socket, _force: bool) -> std::io::Result<()> {
+    Ok(())
+}
+
+#[cfg(not(any(
+    target_os = "android",
+    target_os = "linux",
+    target_os = "macos",
+    windows
+)))]
 fn enable_tcp_fast_open(_socket: &socket2::Socket, _force: bool) -> std::io::Result<()> {
     Err(std::io::Error::new(
         std::io::ErrorKind::Unsupported,
-        "client TCP Fast Open is currently implemented only on Linux and macOS",
+        "client TCP Fast Open is currently implemented only on Linux, macOS and Windows",
     ))
 }
 

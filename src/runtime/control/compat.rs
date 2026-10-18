@@ -1578,7 +1578,7 @@ fn proxy_parameter_classification(
         ),
         "tfo" => classified(
             CapabilityStatus::Active,
-            "enables client TCP Fast Open on physical TCP sockets created by this policy on Linux and macOS; the handshake can be deferred until I/O and still depends on OS and peer support",
+            "enables client TCP Fast Open on physical TCP sockets created by this policy on Linux and macOS, while Windows connects with a regular handshake; the handshake can be deferred until I/O and still depends on OS and peer support",
         ),
         "tos" => classified(
             CapabilityStatus::Active,
