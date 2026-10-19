@@ -12,7 +12,7 @@ Runtime matcher: `src/runtime/router.rs`.
 | IP-ASN | MaxMind ASN MMDB (`GeoDb::asn`) |
 | USER-AGENT | glob `*` / `?` |
 | URL-REGEX | Rust `regex` on an observed request URL; `extended-matching` also tests URL variants with the host replaced by available TLS SNI and HTTP Host/`:authority` |
-| PROCESS-NAME / PROCESS-PATH | glob；Linux/macOS 本机 TUN/TPROXY 与同机显式代理 TCP/UDP 有界采集，远程/转发客户端无 originating process |
+| PROCESS-NAME / PROCESS-PATH | glob；Linux/macOS/Windows 本机 TUN/TPROXY 与同机显式代理 TCP/UDP 有界采集，远程/转发客户端无 originating process |
 | PROCESS-CGROUP | Spike Linux 扩展；glob 匹配 `/proc/<pid>/cgroup` 路径 |
 | MAC-ADDRESS | Linux TUN/TPROXY gateway forwarded client；精确匹配规范化同 L2 neighbor MAC |
 | DEVICE-NAME | Linux TUN/TPROXY gateway forwarded client；对 MAC 资产映射后的稳定名称做大小写敏感 glob |
