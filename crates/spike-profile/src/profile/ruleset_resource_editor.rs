@@ -120,6 +120,14 @@ pub fn edit_ruleset_resource_entry(
             .position(|entry| entry.line == line && entry.raw_line == raw)
             .ok_or_else(|| "ruleset source changed; reload before editing".to_owned())
     };
+    // Disabled members can anchor an insertion and be deleted like active ones.
+    let disabled = ruleset_resource_disabled_entries(source)?;
+    let listed = |line: usize, raw: &str| {
+        disabled
+            .iter()
+            .any(|entry| entry.line == line && entry.raw_line == raw)
+            || checked(line, raw).is_ok()
+    };
     let newline = if source.contains("\r\n") {
         "\r\n"
     } else {
@@ -143,7 +151,9 @@ pub fn edit_ruleset_resource_entry(
             let body = serialize_ruleset_definition(&definition)?;
             let index = match (before_line, expected_raw_line) {
                 (Some(line), Some(raw)) => {
-                    checked(line, &raw)?;
+                    if !listed(line, &raw) {
+                        return Err("ruleset source changed; reload before editing".into());
+                    }
                     line - 1
                 }
                 (None, None) => lines.len(),
@@ -182,13 +192,8 @@ pub fn edit_ruleset_resource_entry(
             line,
             expected_raw_line,
         } => {
-            // Disabled members can be deleted like active ones.
-            let disabled = ruleset_resource_disabled_entries(source)?;
-            if !disabled
-                .iter()
-                .any(|entry| entry.line == line && entry.raw_line == expected_raw_line)
-            {
-                checked(line, &expected_raw_line)?;
+            if !listed(line, &expected_raw_line) {
+                return Err("ruleset source changed; reload before editing".into());
             }
             lines.remove(line - 1);
         }
@@ -353,6 +358,22 @@ mod tests {
         assert_eq!(
             deleted,
             source.replace("#  DOMAIN-SUFFIX,b.example.test\r\n", "")
+        );
+        let inserted = edit_ruleset_resource_entry(
+            source,
+            RulesetProfileMutation::Add {
+                definition: parse_ruleset_definition("DOMAIN,c.example.test").unwrap(),
+                before_line: Some(3),
+                expected_raw_line: Some(disabled[0].raw_line.clone()),
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            inserted,
+            source.replace(
+                "#  DOMAIN-SUFFIX",
+                "DOMAIN,c.example.test\r\n#  DOMAIN-SUFFIX"
+            )
         );
         assert!(
             edit_ruleset_resource_entry(
