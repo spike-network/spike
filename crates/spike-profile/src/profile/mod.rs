@@ -57,7 +57,9 @@ pub use ast::{
     SectionKind, classify_section, is_builtin_reject_policy, normalize_section_name,
     split_section_header,
 };
-pub use comment::{is_full_line_comment, strip_inline_comment};
+pub use comment::{
+    is_full_line_comment, requirement_excludes_current_platform, strip_inline_comment,
+};
 pub use device::{
     DeviceMapping, MAX_DEVICE_NAME_BYTES, MAX_DEVICES, normalize_mac_address, parse_devices,
     validate_device_name,

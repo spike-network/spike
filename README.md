@@ -172,7 +172,7 @@ spike capture-plan -f profile.conf --json
 spike tproxy-plan -f profile.conf --json
 ```
 
-`#!REQUIREMENT`, `//!REQUIREMENT`, and platform-only markers are currently preserved but not evaluated. Do not rely on them to isolate entries that would be unsafe on Linux.
+`#!REQUIREMENT` and `//!REQUIREMENT` are currently preserved but not evaluated. Do not rely on them to isolate entries that would be unsafe on Linux. `#!MACOS-ONLY`, `#!IOS-ONLY`, and `#!TVOS-ONLY` are evaluated for the current platform: Linux and Windows skip lines with any of them, and macOS keeps only `#!MACOS-ONLY` lines.
 
 ## Run and operate
 

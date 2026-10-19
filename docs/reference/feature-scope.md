@@ -92,7 +92,7 @@ MITM、URL/Header/Body Rewrite、Map Local、完整 JavaScript、Managed Profile
 
 ## 已冻结的设计问题
 
-`#!REQUIREMENT`、`//!REQUIREMENT`、`#!MACOS-ONLY`、`#!IOS-ONLY` 和 `#!TVOS-ONLY` 当前只解析/保留，不做运行时求值。该设计在明确版本模型、变量来源、未知条件和安全回退语义前保持冻结；v1 其他工作不得顺带改变它。完整约束见 [Decision 002](../decisions/002-requirement-evaluation.md)。
+`#!REQUIREMENT` 和 `//!REQUIREMENT` 当前只解析/保留，不做运行时求值。该设计在明确版本模型、变量来源、未知条件和安全回退语义前保持冻结；v1 其他工作不得顺带改变它。完整约束见 [Decision 002](../decisions/002-requirement-evaluation.md)。`#!MACOS-ONLY`、`#!IOS-ONLY` 和 `#!TVOS-ONLY` 按当前平台求值，见 [Decision 006](../decisions/006-platform-only-markers.md)。
 
 ## 需求变更规则
 

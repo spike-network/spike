@@ -1,6 +1,7 @@
 # 002: Preserve requirement directives without evaluation
 
-Status: Accepted
+Status: Accepted; the platform-only part is superseded by
+[Decision 006](006-platform-only-markers.md)
 
 ## Context
 

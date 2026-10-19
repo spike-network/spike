@@ -174,6 +174,7 @@ pub async fn prepare_embedded_tun_plan(
             profile_path,
             &ParseOptions {
                 expand_includes: true,
+                current_platform_only: true,
                 ..Default::default()
             },
             &directories.cache_dir,

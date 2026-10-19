@@ -143,6 +143,19 @@ pub fn split_requirement(line: &str) -> (String, Option<String>) {
     (trimmed.to_string(), None)
 }
 
+/// Whether a platform-only marker keeps its line off the running platform.
+///
+/// macOS keeps `#!MACOS-ONLY` lines; no supported platform keeps `#!IOS-ONLY`
+/// or `#!TVOS-ONLY` lines. `#!REQUIREMENT` expressions are not evaluated and
+/// never exclude a line.
+pub fn requirement_excludes_current_platform(requirement: &str) -> bool {
+    match requirement {
+        "#!MACOS-ONLY" => !cfg!(target_os = "macos"),
+        "#!IOS-ONLY" | "#!TVOS-ONLY" => true,
+        _ => false,
+    }
+}
+
 fn find_trailing_marker(s: &str, marker: &str) -> Option<usize> {
     let bytes = s.as_bytes();
     let m = marker.as_bytes();
@@ -279,5 +292,18 @@ mod tests {
             split_requirement("#!REQUIREMENT CORE_VERSION>=22 Group = smart, policyA, policyB");
         assert_eq!(code, "Group = smart, policyA, policyB");
         assert_eq!(req.as_deref(), Some("#!REQUIREMENT CORE_VERSION>=22"));
+    }
+
+    #[test]
+    fn platform_only_requirements_follow_the_build_target() {
+        assert_eq!(
+            requirement_excludes_current_platform("#!MACOS-ONLY"),
+            !cfg!(target_os = "macos")
+        );
+        assert!(requirement_excludes_current_platform("#!IOS-ONLY"));
+        assert!(requirement_excludes_current_platform("#!TVOS-ONLY"));
+        assert!(!requirement_excludes_current_platform(
+            "#!REQUIREMENT CORE_VERSION>=22"
+        ));
     }
 }

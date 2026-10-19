@@ -4,9 +4,9 @@
   "parsed": true,
   "summary": {
     "total": 26,
-    "active": 12,
+    "active": 13,
     "partial": 8,
-    "parse_only": 3,
+    "parse_only": 2,
     "unsupported": 3
   },
   "capabilities": [
@@ -211,8 +211,8 @@
     {
       "category": "directive",
       "name": "#!MACOS-ONLY",
-      "status": "parse-only",
-      "reason": "condition is preserved but runtime evaluation is intentionally frozen",
+      "status": "active",
+      "reason": "platform-only marker is evaluated; runtime parsing skips lines for other platforms",
       "source": "<string>",
       "line": 20
     },

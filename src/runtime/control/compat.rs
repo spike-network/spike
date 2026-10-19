@@ -623,19 +623,27 @@ fn push_requirement_finding(
     source: Option<String>,
     line: usize,
 ) {
-    let name = if requirement
+    let platform_only = !requirement
         .to_ascii_lowercase()
-        .starts_with("#!requirement")
-    {
-        "#!REQUIREMENT".to_string()
+        .starts_with("#!requirement");
+    let (name, status, reason) = if platform_only {
+        (
+            requirement.to_ascii_uppercase(),
+            CapabilityStatus::Active,
+            "platform-only marker is evaluated; runtime parsing skips lines for other platforms",
+        )
     } else {
-        requirement.to_ascii_uppercase()
+        (
+            "#!REQUIREMENT".to_string(),
+            CapabilityStatus::ParseOnly,
+            "condition is preserved but runtime evaluation is intentionally frozen",
+        )
     };
     findings.push(CapabilityFinding {
         category: CapabilityCategory::Directive,
         name,
-        status: CapabilityStatus::ParseOnly,
-        reason: "condition is preserved but runtime evaluation is intentionally frozen".into(),
+        status,
+        reason: reason.into(),
         subject: None,
         source,
         line: Some(line),

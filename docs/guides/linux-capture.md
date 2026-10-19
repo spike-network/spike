@@ -15,7 +15,7 @@ spike capture-plan -f /config/profile.conf --json
 spike doctor -f /config/profile.conf --gateway --json
 ```
 
-命令按正常 Profile 加载路径展开本地和远程 `#!include`，因此同样遵守 XDG cache、HTTPS、SSRF、大小和 stale-cache 边界。`#!REQUIREMENT`、`//!REQUIREMENT` 与 platform-only marker 仍只被保留、不求值；capture compiler 不引入新的条件执行语义。
+命令按正常 Profile 加载路径展开本地和远程 `#!include`，因此同样遵守 XDG cache、HTTPS、SSRF、大小和 stale-cache 边界。`#!REQUIREMENT` 与 `//!REQUIREMENT` 仍只被保留、不求值；platform-only marker 与运行时一致，Linux 上三种标记的行都会被跳过。capture compiler 不引入新的条件执行语义。
 
 ## 开放 gateway client
 

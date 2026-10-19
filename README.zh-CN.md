@@ -126,7 +126,7 @@ spike capture-plan -f profile.conf --json
 spike tproxy-plan -f profile.conf --json
 ```
 
-`#!REQUIREMENT`、`//!REQUIREMENT` 和 platform-only 标记目前只保留、不求值。不要依赖这些标记隔离在 Linux 上不安全的条目。
+`#!REQUIREMENT` 和 `//!REQUIREMENT` 目前只保留、不求值，不要依赖它们隔离在 Linux 上不安全的条目。`#!MACOS-ONLY`、`#!IOS-ONLY` 和 `#!TVOS-ONLY` 按当前平台求值：Linux 和 Windows 跳过这三种标记的行，macOS 只保留 `#!MACOS-ONLY`。
 
 ## 运行与运维
 

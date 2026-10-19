@@ -448,6 +448,7 @@ async fn load_and_check_profile(
         path,
         &ParseOptions {
             expand_includes: true,
+            current_platform_only: true,
             ..Default::default()
         },
         &options.directories.cache_dir,

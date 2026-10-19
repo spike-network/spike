@@ -4,7 +4,10 @@ use crate::profile::ast::{
     Entry, IncludeRequirement, Meta, Profile, Section, SectionKind, classify_section,
     split_section_header,
 };
-use crate::profile::comment::{is_full_line_comment, split_requirement, strip_inline_comment};
+use crate::profile::comment::{
+    is_full_line_comment, requirement_excludes_current_platform, split_requirement,
+    strip_inline_comment,
+};
 use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::io::Read;
@@ -25,6 +28,9 @@ pub struct ParseOptions {
     pub keep_comments: bool,
     /// Maximum include depth to prevent cycles.
     pub max_include_depth: usize,
+    /// Skip lines and includes whose platform-only marker excludes the running
+    /// platform, as the runtime does. Editors keep the default and see every line.
+    pub current_platform_only: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -47,6 +53,7 @@ impl Default for ParseOptions {
             base_dir: None,
             keep_comments: false,
             max_include_depth: 32,
+            current_platform_only: false,
         }
     }
 }
@@ -343,7 +350,12 @@ impl Context {
 
             let (code, requirement) = split_requirement(code_part);
             let code = code.trim();
-            if code.is_empty() {
+            if code.is_empty()
+                || (self.options.current_platform_only
+                    && requirement
+                        .as_deref()
+                        .is_some_and(requirement_excludes_current_platform))
+            {
                 continue;
             }
 
@@ -1184,6 +1196,64 @@ mod tests {
         }
         assert_eq!(profile.sections[0].entries.len(), 2);
         for path in [root, child, middle, leaf] {
+            fs::remove_file(path).unwrap();
+        }
+    }
+
+    #[test]
+    fn current_platform_only_skips_entries_and_includes_for_other_platforms() {
+        let leaf = temp_profile("[Rule]\nDOMAIN,leaf.example.test,REJECT\n");
+        let leaf_name = leaf.file_name().unwrap().to_str().unwrap();
+        let root = temp_profile(&format!(
+            "[Rule]\n#!include {leaf_name} #!IOS-ONLY\n\
+             DOMAIN,ios.example.test,REJECT #!IOS-ONLY\n\
+             DOMAIN,tvos.example.test,REJECT #!TVOS-ONLY\n\
+             DOMAIN,mac.example.test,REJECT #!MACOS-ONLY\n\
+             #!REQUIREMENT CORE_VERSION>=22 DOMAIN,core.example.test,REJECT\n\
+             FINAL,DIRECT\n"
+        ));
+        let values = |profile: &Profile| {
+            profile.sections[0]
+                .entries
+                .iter()
+                .filter_map(|entry| match entry {
+                    Entry::List { value, .. } => Some(value.clone()),
+                    _ => None,
+                })
+                .collect::<Vec<_>>()
+        };
+
+        let editor = parse_file(&root, &ParseOptions::default()).unwrap();
+        assert_eq!(values(&editor).len(), 6);
+        assert_eq!(editor.include_requirements.len(), 1);
+
+        let runtime = parse_file(
+            &root,
+            &ParseOptions {
+                current_platform_only: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let mut expected = Vec::new();
+        if cfg!(target_os = "macos") {
+            expected.push("DOMAIN,mac.example.test,REJECT".to_string());
+        }
+        expected.extend([
+            "DOMAIN,core.example.test,REJECT".to_string(),
+            "FINAL,DIRECT".to_string(),
+        ]);
+        assert_eq!(values(&runtime), expected);
+        assert!(runtime.include_requirements.is_empty());
+        assert!(runtime.expanded_includes.is_empty());
+
+        // Entry-level filtering keeps expanded include bodies; include scopes
+        // are only dropped while parsing.
+        let mut retained = editor;
+        retained.retain_current_platform();
+        expected.insert(0, "DOMAIN,leaf.example.test,REJECT".to_string());
+        assert_eq!(values(&retained), expected);
+        for path in [root, leaf] {
             fs::remove_file(path).unwrap();
         }
     }

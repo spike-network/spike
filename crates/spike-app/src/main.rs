@@ -1837,6 +1837,7 @@ fn run_cli(cli: Cli, allow_interactive: bool) -> Result<ExitCode> {
             directories.validate_for_profile(&file)?;
             let opts = ParseOptions {
                 expand_includes: !no_includes,
+                current_platform_only: true,
                 ..Default::default()
             };
             let profile = match load_profile_sync(&file, &opts, &directories) {
@@ -1915,6 +1916,7 @@ fn run_cli(cli: Cli, allow_interactive: bool) -> Result<ExitCode> {
                 &file,
                 &ParseOptions {
                     expand_includes: true,
+                    current_platform_only: true,
                     ..Default::default()
                 },
                 &directories,
@@ -1962,6 +1964,7 @@ fn run_cli(cli: Cli, allow_interactive: bool) -> Result<ExitCode> {
                 &file,
                 &ParseOptions {
                     expand_includes: true,
+                    current_platform_only: true,
                     ..Default::default()
                 },
                 &directories,
@@ -2050,6 +2053,7 @@ fn run_cli(cli: Cli, allow_interactive: bool) -> Result<ExitCode> {
                 &file,
                 &ParseOptions {
                     expand_includes: true,
+                    current_platform_only: true,
                     ..Default::default()
                 },
                 &directories,
@@ -3859,6 +3863,7 @@ fn list_profile_groups(
         &file,
         &ParseOptions {
             expand_includes: true,
+            current_platform_only: true,
             ..Default::default()
         },
         &directories.cache_dir,

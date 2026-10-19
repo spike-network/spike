@@ -106,9 +106,10 @@ pub struct CaptureGatewayPlan {
 impl CapturePlanReport {
     /// Compile the last effective value of every relevant `[General]` key.
     ///
-    /// Requirement and platform-only markers are deliberately not evaluated:
-    /// entries retain the same unconditional behavior as the rest of the
-    /// current runtime until requirement semantics are designed separately.
+    /// Requirement markers are deliberately not evaluated: entries retain the
+    /// same unconditional behavior as the rest of the current runtime until
+    /// requirement semantics are designed separately. Platform-only lines are
+    /// dropped by the caller's parse options.
     pub fn compile(profile: &Profile) -> Self {
         let mut issues = Vec::new();
         let ipv6_mode = parse_ipv6_mode(profile, &mut issues);

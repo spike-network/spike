@@ -371,6 +371,7 @@ pub(crate) async fn load_profile_documents(
                     expand_includes: false,
                     keep_comments: options.keep_comments,
                     max_include_depth: options.max_include_depth,
+                    current_platform_only: options.current_platform_only,
                     ..Default::default()
                 },
             )
@@ -523,7 +524,7 @@ fn apply_loaded_modules_kind(
     } else {
         apply_profile_modules_with_sources
     };
-    apply(
+    let mut profile = apply(
         profile,
         path,
         options,
@@ -532,7 +533,11 @@ fn apply_loaded_modules_kind(
         &source_arguments,
         source_overrides.unwrap_or(&Default::default()),
     )
-    .with_context(|| format!("apply modules for {}", path.display()))
+    .with_context(|| format!("apply modules for {}", path.display()))?;
+    if options.current_platform_only {
+        profile.retain_current_platform();
+    }
+    Ok(profile)
 }
 
 fn include_references(profile: &Profile) -> Vec<IncludeReference> {

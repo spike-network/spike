@@ -419,6 +419,7 @@ async fn load_snapshot_inner(
             profile_path,
             &ParseOptions {
                 expand_includes: true,
+                current_platform_only: true,
                 ..Default::default()
             },
             cache_root,
@@ -434,7 +435,9 @@ async fn load_snapshot_inner(
         .await
         .with_context(|| format!("load {}", profile_path.display()))?
     };
-    let profile = loaded.profile;
+    let mut profile = loaded.profile;
+    // Editor candidate namespaces are parsed without platform filtering.
+    profile.retain_current_platform();
 
     if options.activate_runtime_state
         && let Some(error) = device_store.take_load_warning()
@@ -2608,5 +2611,48 @@ mod tests {
             .members
             .push("DIRECT".to_string());
         assert!(ensure_policy_paths_complete(&complete, &PolicyPathReport::default()).is_ok());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn runtime_snapshot_skips_lines_marked_for_other_platforms() {
+        let fixture = EditorFixture::new();
+        let source = fixture.source();
+        let path = fixture.0.join("Platform.conf");
+        let stores = RuntimeStores::open(&path, &source.state_dir).await;
+        let load = |text: &'static str| {
+            std::fs::write(&path, text).unwrap();
+            let (path, stores, source) = (&path, &stores, &source);
+            async move {
+                load_snapshot(
+                    path,
+                    Vec::new(),
+                    stores,
+                    source,
+                    &Default::default(),
+                    None,
+                    &ListenerSecurityConfig::new(Default::default(), false),
+                    None,
+                    false,
+                    None,
+                    &crate::runtime::stats::RuntimeMetrics::new(),
+                    false,
+                )
+                .await
+            }
+        };
+
+        for text in [
+            "#!include Missing.conf\n[Rule]\nFINAL,DIRECT\n",
+            "[Rule]\nDOMAIN,ios.example.test,Missing\nFINAL,DIRECT\n",
+        ] {
+            assert!(load(text).await.is_err(), "{text}");
+        }
+        load(
+            "#!include Missing.conf #!TVOS-ONLY\n[Rule]\n\
+             DOMAIN,ios.example.test,Missing #!IOS-ONLY\nFINAL,DIRECT\n",
+        )
+        .await
+        .unwrap();
     }
 }

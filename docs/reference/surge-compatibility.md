@@ -42,7 +42,7 @@ spike check -f profile.conf --compat-strict --compat-partial warn
 spike check -f profile.conf --compat-strict --compat-partial error
 ```
 
-`--compat-partial` 可取 `ignore`（默认）、`warn` 或 `error`。不传这些严格选项时，现有 `check` 的退出行为不变；单独使用 `--compat` 只打印 JSON 报告。严格检查不会改变 requirement / platform-only 标记仍然“只解析、不求值”的行为。
+`--compat-partial` 可取 `ignore`（默认）、`warn` 或 `error`。不传这些严格选项时，现有 `check` 的退出行为不变；单独使用 `--compat` 只打印 JSON 报告。严格检查不会改变 requirement 标记仍然“只解析、不求值”的行为；platform-only 标记按当前平台求值，报告为生效。
 
 若要在部署前查看最终监听、DNS、outbound、group 选择、展开后的本地规则、provider 与运行参数，可输出稳定的脱敏 JSON：
 
@@ -83,7 +83,8 @@ spike effective -f profile.conf --select PROXY=HK
 | 配置面 | 当前状态 | 差异归因 | 处置 |
 |--------|----------|----------|------|
 | Module 元数据 `#!name` / `#!desc` / `#!system` / `#!arguments` | 🟡 部分生效 | 当前范围 | `.sgmodule` overlay 保留元数据；Control API 返回名称、描述、参数表说明 `#!arguments-desc`、参数默认值与实例覆盖。支持 Surge 当前 `name:default` 加 `{{{name}}}` 写法，也保留 legacy query-string 加 `%name%`；仅替换已声明的大小写敏感参数，未声明占位符和 URL percent 编码保持字面。已安装及本地实例覆盖持久化且可事务式设置或重置；Profile 显式参数优先。`#!system` / `#!requirement` 继续只保留不求值 |
-| `#!REQUIREMENT` / `//!REQUIREMENT` / platform-only 标记 | 🟠 仅解析 | 设计冻结 | 保留原文但不求值；在版本变量、未知条件和 fail-closed 语义确定前不进入 backlog |
+| `#!REQUIREMENT` / `//!REQUIREMENT` | 🟠 仅解析 | 设计冻结 | 保留原文但不求值；在版本变量、未知条件和 fail-closed 语义确定前不进入 backlog |
+| `#!MACOS-ONLY` / `#!IOS-ONLY` / `#!TVOS-ONLY` | ✅ 生效 | 当前范围 | 运行时按当前平台跳过不适用的 entry 与 include；macOS 保留 MACOS-ONLY，Linux / Windows 三者都跳过。`parse` 与编辑器仍保留全部行 |
 | Module 本地叠加、`%APPEND%` / `%INSERT%` / 参数替换 | 🟡 部分生效 | 当前范围 | Spike headless 使用 Profile 中显式 `[Module]` enable list 加载同目录树内 `.sgmodule`，并叠加 XDG state 中独立启用的本地实例和已安装远程模块；支持 General/MITM/WireGuard 覆盖或插入/追加，以及 Rule/Script/URL Rewrite/IP Rewrite/Header Rewrite/Host/Panel/Ruleset 前插。MTProto 与仅解析的 Snell Server 整段替换，不继承被覆盖段的字段；后加载模块优先。普通 module rule 仍只允许内置 policy；`#!spike-managed-client-policy=true` 是供受控管理面生成 LAN `SRC-IP` 规则的 Spike 扩展，最终目标 policy 继续由完整 Profile validation 校验。签名/信任不在当前范围 |
 | `#!MANAGED-CONFIG` | ✅ 生效 | 当前范围 | 解析 URL/`interval`/`strict` 并后台有界拉取；成功后校验托管行并原子写回后 reload。下载使用实例缓存目录，不提前写入；根正文随候选资源缓存代和运行快照发布，验证或加载失败保留已发布缓存。候选校验正常完成、失败或任务取消均清理临时候选文件；启动和更新前回收超过 24 小时的残留候选。写回前在根文件旁记录回滚日志，若进程在写回与缓存代发布之间崩溃，下次加载按已发布缓存判断：缓存与根正文一致则保留新正文，否则恢复写回前正文。`#!FORBIDDEN-AUTO-UPGRADE` 见 Profile 元数据表 |
 | `[URL Rewrite]`、`[Header Rewrite]` | 🟢 生效 | 当前范围 | HTTP 引擎路径按官方顺序先 Header Rewrite 再 URL Rewrite 再 Body Rewrite 再 Script；HTTPS 仅在 MITM 解密后生效 |
@@ -135,15 +136,15 @@ CI 会逐项比较 schema、capability registry 与本文的 General key / group
 | 顶层 `#!name=`、`#!desc=`、`#!system=`、`#!arguments=` 等 Module 元数据 | 🟡 部分生效 | 本地 module overlay 保留元数据；`#!arguments=name:default,name2` 在 overlay 前替换 `{{{name}}}`，缺省默认值为空；legacy query-string 加 `%name%` 同样接受。新语法默认值不做 percent 解码，可含冒号；`#!arguments-desc` 通过模块列表返回。`#!system` / `#!requirement` 不求值 |
 | 行首/行尾 `#!REQUIREMENT …` | 🟠 仅解析 | **设计冻结**：条件文本随 entry 保留；运行时求值暂不执行 |
 | 行尾 `//!REQUIREMENT …` | 🟠 仅解析 | **设计冻结**：规范化为 requirement 并保留；不求值 |
-| `#!MACOS-ONLY`、`#!IOS-ONLY`、`#!TVOS-ONLY` | 🟠 仅解析 | **设计冻结**：标记随 entry 保留；Linux 运行时目前不会据此跳过该 entry |
+| `#!MACOS-ONLY`、`#!IOS-ONLY`、`#!TVOS-ONLY` | ✅ 生效 | 运行时、`check`、`effective` 及采集计划解析时跳过标记平台与当前平台不符的 entry 和 include 行（不读取被跳过的 include 目标）；macOS 保留 MACOS-ONLY 并跳过 IOS/TVOS-ONLY，Linux / Windows 三者都跳过。Module 叠加与远程 include 同样过滤。`parse` 与编辑器保留全部行及标记，写回不丢失；编辑器候选与发布命名空间只做 entry 级过滤 |
 | 本地 Module 叠加 | 🟡 部分生效 | Spike headless 使用 Profile 中显式 `[Module]` enable list 加载同目录树内 `.sgmodule`，按声明顺序叠加后移除 `[Module]` 控制 section；远程 URL 必须先经 Control API 安装到 state 目录。普通 module rule 只接受内置 policy；带 `#!spike-managed-client-policy=true` 的受控本地 module 可引用完整 Profile 中的 policy，未知引用在最终 validation 阶段失败 |
 | `%APPEND%`、`%INSERT%`、Module 参数替换 | 🟡 部分生效 | General/MITM/WireGuard 键支持 override/append/insert；Rule/Script/URL Rewrite/IP Rewrite/Header Rewrite/Host/Panel/Ruleset 行前插；参数支持当前 `name:default` / `{{{name}}}` 与 legacy query-string / `%name%` 两种写法，依次来自 module 已声明默认值、对应来源的实例覆盖、`[Module]` 行的显式 `key=value` 覆盖。未声明参数不替换。本地实例按文件路径独立持久化，启停与参数修改通过 Control API 事务完成，不改写 Profile。本地源码导入与编辑支持指纹前置条件、候选校验及重载回滚；导入不覆盖文件且默认不启用 |
 | `#!MANAGED-CONFIG` / Managed Profile | ✅ 生效 | HTTPS 或 loopback HTTP URL；默认 86400 秒间隔；`strict=true` 时失败不使用过期缓存；缺少托管行则降为本地 Profile；更新中途崩溃时下次加载按已发布缓存保留或回滚根文件，并回收残留候选 |
 | `#!FORBIDDEN-AUTO-UPGRADE` | ❌ 不支持 | **产品形态不适用**：Spike 不执行客户端 Profile 自动升级，也不会把 `url-test` / `load-balance` 自动改写为 `smart`；该声明要禁止的优化（当前仅 `smart-group`）本来就不会发生，因此不需要求值 |
 
-> 注意：含 requirement / platform-only 标记的条目目前仍可能进入运行时。设计确认前，不应依赖这些标记隔离 Linux 不适用的配置。
+> 注意：含 `#!REQUIREMENT` 条件的条目目前仍会进入运行时。设计确认前，不应依赖 requirement 条件隔离不适用的配置；需要按平台隔离时使用 platform-only 标记。
 
-include 路径解析先分离行条件：前置 `#!REQUIREMENT`、尾随 `#!REQUIREMENT` / `//!REQUIREMENT` 及平台标记不再成为文件名或 URL 的一部分。未展开的 include 原始行保留条件拼写；本地及绑定远程 include 仍按冻结行为展开，不求值条件。解析器为选中 section 的 include 条件保留物理文件与行号、section 名与参数、父条件索引及展开条目的有序物理位置；重复引用保留重复位置，无条件中间 include 不截断父条件，模块合并重定位父索引。未展开、未解析或无匹配 section 的 include 不产生展开条目位置。这是解析阶段来源记录，不表示模块覆盖后条目仍有效，也不是写回条件表达式的许可。兼容性报告在展开前后均返回仅解析提示，不输出条件表达式。该信息不增加公开 Profile JSON 字段；条件继承的无损序列化尚未实现，因此独立副本 / 解除关联的物化仍拒绝条件化 include，不能把来源记录当作无损物化已完成。
+include 路径解析先分离行条件：前置 `#!REQUIREMENT`、尾随 `#!REQUIREMENT` / `//!REQUIREMENT` 及平台标记不再成为文件名或 URL 的一部分。未展开的 include 原始行保留条件拼写；运行时解析跳过平台不符的 include；其余本地及绑定远程 include 按冻结行为展开，不求值 requirement 条件。解析器为选中 section 的 include 条件保留物理文件与行号、section 名与参数、父条件索引及展开条目的有序物理位置；重复引用保留重复位置，无条件中间 include 不截断父条件，模块合并重定位父索引。未展开、未解析或无匹配 section 的 include 不产生展开条目位置。这是解析阶段来源记录，不表示模块覆盖后条目仍有效，也不是写回条件表达式的许可。兼容性报告对 requirement 条件在展开前后均返回仅解析提示，对 platform-only 标记返回生效，均不输出条件表达式。该信息不增加公开 Profile JSON 字段；条件继承的无损序列化尚未实现，因此独立副本 / 解除关联的物化仍拒绝条件化 include，不能把来源记录当作无损物化已完成。
 
 ## Section 兼容性
 
@@ -151,7 +152,7 @@ include 路径解析先分离行条件：前置 `#!REQUIREMENT`、尾随 `#!REQU
 它不是 `#!name` 展示标题，也不从来源文件名反查。同一个物理文件被主配置和多个
 模块引用时，每次引用分别保留归属，文件和行号不变；键覆盖后的配置项保留最后
 贡献该项的模块实例。候选/计划来源也使用相同加载路径，不写回文件。该内部标记
-不增加公开 Profile JSON 字段，不改变 REQUIREMENT 或平台标记的冻结行为。
+不增加公开 Profile JSON 字段，不改变 REQUIREMENT 的冻结行为。
 规则资源展开及原生 provider 清单已接入这个标记，按实际引用保留格式与模块归属的
 配对关系；嵌套文件/URL 继承引用者，命名内联规则集使用自身定义的归属，Host-only
 来源也保留归属。同源仍共享一个资源 ID 与下载，重载重新计算引用关系。文件脚本

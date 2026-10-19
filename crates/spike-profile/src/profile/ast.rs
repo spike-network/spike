@@ -255,6 +255,17 @@ impl Profile {
             .filter(move |s| s.name.eq_ignore_ascii_case(&want))
     }
 
+    /// Drops entries whose platform-only marker excludes the running platform.
+    pub fn retain_current_platform(&mut self) {
+        for section in &mut self.sections {
+            section.entries.retain(|entry| {
+                !entry
+                    .requirement()
+                    .is_some_and(super::comment::requirement_excludes_current_platform)
+            });
+        }
+    }
+
     pub fn first_section(&self, name: &str) -> Option<&Section> {
         self.sections_named(name).next()
     }

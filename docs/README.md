@@ -44,10 +44,11 @@ Decision 记录已经接受且会约束后续实现的语义。新决定使用�
 | 编号 | 决定 | 状态 |
 |------|------|------|
 | 001 | [禁止真实节点进入版本控制](decisions/001-no-real-nodes-in-vcs.md) | Accepted |
-| 002 | [Requirement 指令只解析和保留](decisions/002-requirement-evaluation.md) | Accepted |
+| 002 | [Requirement 指令只解析和保留](decisions/002-requirement-evaluation.md) | Accepted；platform-only 部分由 006 取代 |
 | 003 | [Policy group 失败语义](decisions/003-policy-group-failure-semantics.md) | Accepted |
 | 004 | [Proxy test 的计时与失败语义](decisions/004-proxy-test-semantics.md) | Accepted |
 | 005 | [DNS 响应生命周期](decisions/005-dns-response-lifetime.md) | Accepted |
+| 006 | [Platform-only 标记按当前平台求值](decisions/006-platform-only-markers.md) | Accepted |
 
 ## Repository documents
 
