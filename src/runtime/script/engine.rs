@@ -31,7 +31,9 @@ const MAX_CONCURRENT: usize = 4;
 const MAX_HTTP_IN_FLIGHT: usize = 20;
 const MAX_HTTP_API_BODY: usize = 1024 * 1024;
 const MAX_TIMERS: usize = 64;
-const MAX_LOG_LINE: usize = 512 * 1024;
+/// Script log and logbook records stay in the recent event ring, so each
+/// text field is bounded.
+const MAX_RECORD_TEXT: usize = 64 * 1024;
 const MAX_NESTED_SESSIONS: u32 = 3;
 const PRELUDE: &str = r#"
 var __spike = { done: null, jobs: [], callbacks: Object.create(null), nextId: 1, timerCount: 0 };
@@ -1095,10 +1097,7 @@ fn dispatch_host_cmd(
                 .or_else(|| value.get("title"))
                 .and_then(Value::as_str)
                 .unwrap_or("");
-            let mut text = message.to_string();
-            if text.len() > MAX_LOG_LINE {
-                text.truncate(MAX_LOG_LINE);
-            }
+            let text = bounded_record_text(message);
             if !editor {
                 info!(script = %script_name, "{text}");
             }
@@ -1106,11 +1105,14 @@ fn dispatch_host_cmd(
                 let mut payload = serde_json::Map::new();
                 payload.insert("script".into(), Value::String(script_name.to_string()));
                 payload.insert("content".into(), Value::String(text));
-                if let Some(subtitle) = value.get("subtitle") {
-                    payload.insert("subtitle".into(), subtitle.clone());
-                }
-                if let Some(body) = value.get("body") {
-                    payload.insert("body".into(), body.clone());
+                for field in ["subtitle", "body"] {
+                    if let Some(field_value) = value.get(field) {
+                        let field_value = match field_value.as_str() {
+                            Some(text) => Value::String(bounded_record_text(text)),
+                            None => field_value.clone(),
+                        };
+                        payload.insert(field.into(), field_value);
+                    }
                 }
                 if let Some(options) = value.get("options") {
                     payload.insert("options".into(), options.clone());
@@ -1254,6 +1256,15 @@ fn dispatch_host_cmd(
         }
         _ => "null".into(),
     }
+}
+
+fn bounded_record_text(text: &str) -> String {
+    if text.len() <= MAX_RECORD_TEXT {
+        return text.to_string();
+    }
+    let mut bounded = text[..text.floor_char_boundary(MAX_RECORD_TEXT)].to_string();
+    bounded.push('…');
+    bounded
 }
 
 #[allow(dead_code)]
@@ -1423,7 +1434,10 @@ fn bind_surge(
                 if let Some(events) = &logbook_events {
                     events.publish(
                         "script.logbook",
-                        serde_json::json!({ "script": logbook_name, "content": content }),
+                        serde_json::json!({
+                            "script": logbook_name,
+                            "content": bounded_record_text(&content),
+                        }),
                     );
                 }
             }),
@@ -1737,6 +1751,41 @@ pub(crate) fn next_request_id() -> String {
 #[cfg(test)]
 mod permit_tests {
     use super::*;
+
+    #[test]
+    fn script_records_bound_text_on_character_boundaries() {
+        let dir = std::env::temp_dir().join(format!("spike-script-records-{}", next_request_id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let store = ScriptStore::open(&dir).unwrap();
+        let events = RuntimeEventLog::new(64);
+        let long = format!("a{}", "界".repeat(MAX_RECORD_TEXT));
+        let payload = serde_json::json!({
+            "op": "notify", "title": long, "subtitle": long, "body": long
+        });
+        let flags = (AtomicBool::new(false), AtomicBool::new(false));
+        let result = dispatch_host_cmd(
+            &payload.to_string(),
+            &store,
+            "mock",
+            &flags.0,
+            &flags.1,
+            None,
+            None,
+            Some(&events),
+            None,
+            "Mock",
+            false,
+        );
+        assert_eq!(result, "null");
+        let records = events.script_records(None, 10, false);
+        for field in ["content", "subtitle", "body"] {
+            let text = records.events[0].data[field].as_str().unwrap();
+            assert!(text.len() <= MAX_RECORD_TEXT + '…'.len_utf8());
+            assert!(text.ends_with('…'));
+        }
+        assert_eq!(bounded_record_text("short"), "short");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
 
     #[test]
     fn http_client_binary_bodies_are_sent_as_bytes() {

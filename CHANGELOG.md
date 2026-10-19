@@ -71,6 +71,8 @@ in the compatibility, protocol maturity, interoperability, and performance docum
   host unreachable, including servers that close right after the reply code.
 - Inspected HTTP sessions open a new origin connection when the kept-alive one has unread data,
   such as a body sent after a 304 or another response that must not have one, or has been closed.
+- Script log, notification, and logbook records keep at most 64 KiB per text field, and long
+  multibyte messages are cut on a character boundary instead of failing the script.
 
 ## 0.1.0-beta.3 - 2026-09-03
 
