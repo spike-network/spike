@@ -228,7 +228,7 @@
       "category": "section",
       "name": "MITM",
       "status": "partial",
-      "reason": "decrypts matching HTTP CONNECT, SOCKS CONNECT, and peeked transparent TCP hostnames; HTTP/1.1 and optional HTTP/2 MITM apply URL/Header/Body Rewrite and Map Local; auto-quic-block drops matching dest-host or QUIC Initial SNI; request capture is not implemented",
+      "reason": "decrypts matching HTTP CONNECT, SOCKS CONNECT, and peeked transparent TCP hostnames; HTTP/1.1 and optional HTTP/2 MITM apply URL/Header/Body Rewrite and Map Local and route each decrypted request by URL and User-Agent; auto-quic-block drops matching dest-host or QUIC Initial SNI",
       "subject": "MITM",
       "source": "<string>",
       "line": 21
@@ -251,6 +251,6 @@
     "Counts describe capability uses in this profile, not unique names",
     "GEOIP and IP-ASN require compatible MaxMind databases",
     "Listener addresses still require a process restart to change",
-    "Linux TUN routes require --tun-auto-route; TUN and TPROXY capture local and admitted forwarded IPv4/IPv6 TCP/UDP; MITM decrypts matching HTTP CONNECT, SOCKS CONNECT, and peeked transparent TCP hostnames over HTTP/1.1 only"
+    "Linux TUN routes require --tun-auto-route; TUN and TPROXY capture local and admitted forwarded IPv4/IPv6 TCP/UDP; MITM decrypts matching HTTP CONNECT, SOCKS CONNECT, and peeked transparent TCP hostnames over HTTP/1.1 or optional HTTP/2"
   ]
 }

@@ -706,7 +706,7 @@ pub fn compat_report(profile: &Profile, path: &Path) -> CompatReport {
             "Counts describe capability uses in this profile, not unique names".into(),
             "GEOIP and IP-ASN require compatible MaxMind databases".into(),
             "Listener addresses still require a process restart to change".into(),
-            "Linux TUN routes require --tun-auto-route; TUN and TPROXY capture local and admitted forwarded IPv4/IPv6 TCP/UDP; MITM decrypts matching HTTP CONNECT, SOCKS CONNECT, and peeked transparent TCP hostnames over HTTP/1.1 only".into(),
+            "Linux TUN routes require --tun-auto-route; TUN and TPROXY capture local and admitted forwarded IPv4/IPv6 TCP/UDP; MITM decrypts matching HTTP CONNECT, SOCKS CONNECT, and peeked transparent TCP hostnames over HTTP/1.1 or optional HTTP/2".into(),
         ],
     }
 }
@@ -1060,7 +1060,7 @@ fn section_classification(name: &str, kind: SectionKind) -> Classification {
         ),
         "mitm" => classified(
             CapabilityStatus::Partial,
-            "decrypts matching HTTP CONNECT, SOCKS CONNECT, and peeked transparent TCP hostnames; HTTP/1.1 and optional HTTP/2 MITM apply URL/Header/Body Rewrite and Map Local; auto-quic-block drops matching dest-host or QUIC Initial SNI; request capture is not implemented",
+            "decrypts matching HTTP CONNECT, SOCKS CONNECT, and peeked transparent TCP hostnames; HTTP/1.1 and optional HTTP/2 MITM apply URL/Header/Body Rewrite and Map Local and route each decrypted request by URL and User-Agent; auto-quic-block drops matching dest-host or QUIC Initial SNI",
         ),
         "url rewrite" => classified(
             CapabilityStatus::Active,
@@ -1337,7 +1337,7 @@ fn rule_classification(name: &str) -> Classification {
         ),
         "USER-AGENT" | "URL-REGEX" => classified(
             CapabilityStatus::Partial,
-            "full metadata is available only for explicit HTTP requests",
+            "full metadata is available for explicit HTTP and HTTP-engine requests, including MITM-decrypted HTTPS; other SOCKS, transparent TCP, and UDP flows have none",
         ),
         "SUBNET" => classified(
             CapabilityStatus::Partial,

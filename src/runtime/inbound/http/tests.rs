@@ -2476,3 +2476,94 @@ async fn inspected_http_dial_failure_returns_error_page() {
         "{response}"
     );
 }
+
+#[tokio::test]
+async fn decrypted_https_requests_match_url_and_user_agent_rules() {
+    use crate::runtime::snapshot::{RuntimeStores, load_snapshot};
+    use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+
+    let fixture = ResponseRewriteFixture(std::env::temp_dir().join(format!(
+        "spike-inspect-http-rules-{:032x}",
+        rand::random::<u128>()
+    )));
+    let directories = crate::runtime::RuntimeDirectories {
+        cache_dir: fixture.0.join("cache"),
+        state_dir: fixture.0.join("state"),
+        runtime_dir: fixture.0.join("run"),
+    };
+    directories.prepare().unwrap();
+    let profile = fixture.0.join("Profile.conf");
+    std::fs::write(
+        &profile,
+        "[General]\ndns-server=192.0.2.53\n[Rule]\n\
+         URL-REGEX,^https://web\\.example\\.test/url-only,REJECT-DICT\n\
+         USER-AGENT,MockAgent*,REJECT-ARRAY\n\
+         FINAL,REJECT-TINYGIF\n",
+    )
+    .unwrap();
+    let stores = RuntimeStores::open(&profile, &directories.state_dir).await;
+    let snapshot = load_snapshot(
+        &profile,
+        Vec::new(),
+        &stores,
+        &directories,
+        &Default::default(),
+        None,
+        &crate::runtime::listen::ListenerSecurityConfig::new(Default::default(), false),
+        None,
+        false,
+        None,
+        &crate::runtime::stats::RuntimeMetrics::new(),
+        false,
+    )
+    .await
+    .unwrap();
+    let ctx = InboundCtx {
+        router: Arc::clone(&snapshot.router),
+        general: Arc::clone(&snapshot.general),
+        dns: Arc::clone(&snapshot.dns),
+        geoip: Arc::clone(&snapshot.geoip),
+        proxy_auth: None,
+        in_port: 0,
+        activity: ConnectionActivity::channel().0,
+        udp_session_idle_timeout: std::time::Duration::from_secs(60),
+        http_inspect: Arc::clone(&snapshot.http_inspect),
+        http_capture: Arc::new(crate::runtime::http_capture::HttpCaptureStore::new(
+            fixture.0.join("capture"),
+        )),
+        process: Default::default(),
+    };
+
+    for (path, agent, expected) in [
+        ("/url-only", "Other/1", "\r\n\r\n{}"),
+        ("/other", "MockAgent/1", "\r\n\r\n[]"),
+        ("/other", "Other/1", "\r\n\r\nGIF89a"),
+    ] {
+        let (mut client, server) = tokio::io::duplex(1 << 16);
+        client
+            .write_all(
+                format!(
+                    "GET {path} HTTP/1.1\r\nHost: web.example.test\r\nUser-Agent: {agent}\r\n\
+                     Connection: close\r\n\r\n"
+                )
+                .as_bytes(),
+            )
+            .await
+            .unwrap();
+        // The decrypted MITM stream is served as HTTPS origin traffic.
+        let _ = inspect_origin_http(
+            &ctx,
+            &snapshot.engine,
+            server,
+            "127.0.0.1:1000".parse().unwrap(),
+            "web.example.test",
+            443,
+            true,
+        )
+        .await;
+        let mut response = Vec::new();
+        client.read_to_end(&mut response).await.unwrap();
+        let response = String::from_utf8_lossy(&response);
+        assert!(response.contains(expected), "{path} {agent}: {response}");
+    }
+}
