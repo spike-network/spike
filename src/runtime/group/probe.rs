@@ -597,6 +597,8 @@ pub(super) fn restore_group_choice(
 pub(super) fn retransmission_source_from_str(value: &str) -> TcpRetransmissionSource {
     match value {
         "linux-tcp-info" => TcpRetransmissionSource::LinuxTcpInfo,
+        "macos-tcp-connection-info" => TcpRetransmissionSource::MacosTcpConnectionInfo,
+        "windows-tcp-info" => TcpRetransmissionSource::WindowsTcpInfo,
         "unsupported-platform" => TcpRetransmissionSource::UnsupportedPlatform,
         "unsupported-transport" => TcpRetransmissionSource::UnsupportedTransport,
         "sampling-error" => TcpRetransmissionSource::SamplingError,

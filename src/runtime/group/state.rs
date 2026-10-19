@@ -26,7 +26,7 @@ pub(super) struct DecisionHealth {
     pub(super) first_data_delay_ms: Option<f64>,
     /// Smart-group loss/failure EWMA in the 0.0..=1.0 range.
     pub(super) packet_loss_avg: f64,
-    /// TCP retransmission EWMA sampled from Linux TCP_INFO. Kept separate
+    /// TCP retransmission EWMA sampled from native socket counters. Kept separate
     /// from application failures so unsupported transports never fake loss.
     pub(super) tcp_retransmission_avg: Option<f64>,
     pub(super) tcp_retransmission_source: TcpRetransmissionSource,

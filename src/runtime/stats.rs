@@ -690,7 +690,9 @@ impl RuntimeMetrics {
         use crate::runtime::outbound::tcp_retransmission::TcpRetransmissionSource;
 
         match source {
-            TcpRetransmissionSource::LinuxTcpInfo => {
+            TcpRetransmissionSource::LinuxTcpInfo
+            | TcpRetransmissionSource::MacosTcpConnectionInfo
+            | TcpRetransmissionSource::WindowsTcpInfo => {
                 if let Some(sample) = sample {
                     saturating_atomic_add(&self.smart_tcp_retransmission_samples, 1);
                     saturating_atomic_add(

@@ -1096,7 +1096,8 @@ pub struct ControlSmartMember {
     pub application_failure_percent: f64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tcp_retransmission_percent: Option<f64>,
-    /// `linux-tcp-info`, an explicit unsupported state, or `not-observed`.
+    /// `linux-tcp-info`, `macos-tcp-connection-info`, `windows-tcp-info`, an
+    /// explicit unsupported state, or `not-observed`.
     #[serde(default)]
     pub tcp_retransmission_source: String,
     #[serde(default)]

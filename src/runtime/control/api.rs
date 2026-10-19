@@ -1768,7 +1768,7 @@ fn prometheus_metrics(metrics: &crate::runtime::ControlMetrics) -> String {
     let _ = writeln!(
         output,
         concat!(
-            "# HELP spike_smart_tcp_retransmission_samples_total Linux TCP_INFO samples used by smart scoring.\n",
+            "# HELP spike_smart_tcp_retransmission_samples_total Native TCP counter samples used by smart scoring.\n",
             "# TYPE spike_smart_tcp_retransmission_samples_total counter\n",
             "spike_smart_tcp_retransmission_samples_total {}\n",
             "# HELP spike_smart_tcp_retransmitted_segments_total Retransmitted TCP segments observed by smart scoring.\n",
@@ -1777,7 +1777,7 @@ fn prometheus_metrics(metrics: &crate::runtime::ControlMetrics) -> String {
             "# HELP spike_smart_tcp_segments_out_total Outbound TCP segments covered by smart retransmission samples.\n",
             "# TYPE spike_smart_tcp_segments_out_total counter\n",
             "spike_smart_tcp_segments_out_total {}\n",
-            "# HELP spike_smart_tcp_retransmission_unavailable_total Smart connections without a TCP_INFO sample.\n",
+            "# HELP spike_smart_tcp_retransmission_unavailable_total Smart connections without a native TCP counter sample.\n",
             "# TYPE spike_smart_tcp_retransmission_unavailable_total counter\n",
             "spike_smart_tcp_retransmission_unavailable_total{{reason=\"unsupported_platform\"}} {}\n",
             "spike_smart_tcp_retransmission_unavailable_total{{reason=\"unsupported_transport\"}} {}\n",
