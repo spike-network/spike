@@ -24,6 +24,10 @@ rules or duplicate declarations that the profile author never meant to run.
   marker does not match are skipped before include expansion, so a skipped
   `#!include` target is not read or fetched. Module overlays and remote
   include documents are filtered the same way.
+- A module whose `#!system` lists platforms is applied only when the list
+  names the build platform (`mac` or `macos` on macOS). Other runtime loads
+  skip the whole module before validating it; an empty value places no
+  restriction.
 - `parse`, profile diffs and editors keep the default options and see every
   line with its marker, so write-back never drops platform-specific entries.
   Editor candidate and publication namespaces filter entries after loading;

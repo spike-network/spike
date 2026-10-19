@@ -81,6 +81,23 @@ pub fn inspect_module_source(source: &str) -> Result<ModuleSourceInfo, ParseErro
     })
 }
 
+/// Whether a module's `#!system` value restricts it to other platforms.
+///
+/// The value lists platforms separated by commas or spaces. Only macOS builds
+/// match `mac` / `macos`; an empty value places no restriction.
+fn module_system_excludes_current_platform(system: &str) -> bool {
+    let mut platforms = system
+        .split([',', ' '])
+        .map(str::trim)
+        .filter(|platform| !platform.is_empty())
+        .peekable();
+    platforms.peek().is_some()
+        && !platforms.any(|platform| {
+            cfg!(target_os = "macos")
+                && (platform.eq_ignore_ascii_case("mac") || platform.eq_ignore_ascii_case("macos"))
+        })
+}
+
 pub fn validate_module_argument_overrides(
     arguments: &BTreeMap<String, String>,
 ) -> Result<(), ParseError> {
@@ -309,6 +326,18 @@ fn load_profile_modules(
                 line: 1,
                 message: format!("enabled modules exceed {MAX_MODULE_TOTAL_BYTES} bytes in total"),
             });
+        }
+
+        if options.current_platform_only
+            && inspect_module_source(&text)
+                .ok()
+                .and_then(|info| info.system)
+                .is_some_and(|system| module_system_excludes_current_platform(&system))
+        {
+            if local_only {
+                sources.push(module_path);
+            }
+            continue;
         }
 
         let mut arguments = BTreeMap::new();
@@ -2148,6 +2177,70 @@ mod tests {
             list_values(&applied, "Rule"),
             vec!["DOMAIN,blocked.example.test,REJECT", "FINAL,DIRECT"]
         );
+    }
+
+    #[test]
+    fn module_system_matches_only_the_build_platform() {
+        let mac = cfg!(target_os = "macos");
+        assert_eq!(module_system_excludes_current_platform("mac"), !mac);
+        assert_eq!(module_system_excludes_current_platform("macOS, ios"), !mac);
+        assert!(module_system_excludes_current_platform("ios"));
+        assert!(module_system_excludes_current_platform("tvos"));
+        assert!(!module_system_excludes_current_platform(" "));
+    }
+
+    #[test]
+    fn runtime_loads_skip_modules_for_other_systems() {
+        let dir = temp_dir("system");
+        let profile_path = dir.join("profile.conf");
+        fs::write(
+            dir.join("ios.sgmodule"),
+            "#!system=ios\n[Rule]\nDOMAIN,ios.example.test,REJECT\n[Unsupported]\nkey = value\n",
+        )
+        .unwrap();
+        fs::write(
+            dir.join("mac.sgmodule"),
+            "#!system=mac\n[Rule]\nDOMAIN,mac.example.test,REJECT\n",
+        )
+        .unwrap();
+        fs::write(
+            dir.join("any.sgmodule"),
+            "[Rule]\nDOMAIN,any.example.test,REJECT\n",
+        )
+        .unwrap();
+        fs::write(
+            &profile_path,
+            "[Module]\nIOS = ios.sgmodule\nMac = mac.sgmodule\nAny = any.sgmodule\n\
+             [Rule]\nFINAL,DIRECT\n",
+        )
+        .unwrap();
+        let options = ParseOptions {
+            current_platform_only: true,
+            ..Default::default()
+        };
+
+        let parsed = parse_file(&profile_path, &options).unwrap();
+        let applied =
+            apply_profile_modules_with_installs(parsed, &profile_path, &options, None).unwrap();
+        let mut expected = Vec::new();
+        if cfg!(target_os = "macos") {
+            expected.push("DOMAIN,mac.example.test,REJECT");
+        }
+        expected.extend(["DOMAIN,any.example.test,REJECT", "FINAL,DIRECT"]);
+        assert_eq!(list_values(&applied, "Rule"), expected);
+
+        // Editors keep every module, so the invalid iOS module still fails.
+        let parsed = parse_file(&profile_path, &ParseOptions::default()).unwrap();
+        assert!(
+            apply_profile_modules_with_installs(
+                parsed,
+                &profile_path,
+                &ParseOptions::default(),
+                None
+            )
+            .is_err()
+        );
+        fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

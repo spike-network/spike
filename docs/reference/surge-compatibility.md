@@ -82,7 +82,7 @@ spike effective -f profile.conf --select PROXY=HK
 
 | 配置面 | 当前状态 | 差异归因 | 处置 |
 |--------|----------|----------|------|
-| Module 元数据 `#!name` / `#!desc` / `#!system` / `#!arguments` | 🟡 部分生效 | 当前范围 | `.sgmodule` overlay 保留元数据；Control API 返回名称、描述、参数表说明 `#!arguments-desc`、参数默认值与实例覆盖。支持 Surge 当前 `name:default` 加 `{{{name}}}` 写法，也保留 legacy query-string 加 `%name%`；仅替换已声明的大小写敏感参数，未声明占位符和 URL percent 编码保持字面。已安装及本地实例覆盖持久化且可事务式设置或重置；Profile 显式参数优先。`#!system` / `#!requirement` 继续只保留不求值 |
+| Module 元数据 `#!name` / `#!desc` / `#!system` / `#!arguments` | 🟡 部分生效 | 当前范围 | `.sgmodule` overlay 保留元数据；Control API 返回名称、描述、参数表说明 `#!arguments-desc`、参数默认值与实例覆盖。支持 Surge 当前 `name:default` 加 `{{{name}}}` 写法，也保留 legacy query-string 加 `%name%`；仅替换已声明的大小写敏感参数，未声明占位符和 URL percent 编码保持字面。已安装及本地实例覆盖持久化且可事务式设置或重置；Profile 显式参数优先。运行时加载跳过 `#!system` 未列出当前平台的模块（仅 macOS 构建匹配 `mac`），编辑器仍保留全部模块；`#!requirement` 继续只保留不求值 |
 | `#!REQUIREMENT` / `//!REQUIREMENT` | 🟠 仅解析 | 设计冻结 | 保留原文但不求值；在版本变量、未知条件和 fail-closed 语义确定前不进入 backlog |
 | `#!MACOS-ONLY` / `#!IOS-ONLY` / `#!TVOS-ONLY` | ✅ 生效 | 当前范围 | 运行时按当前平台跳过不适用的 entry 与 include；macOS 保留 MACOS-ONLY，Linux / Windows 三者都跳过。`parse` 与编辑器仍保留全部行 |
 | Module 本地叠加、`%APPEND%` / `%INSERT%` / 参数替换 | 🟡 部分生效 | 当前范围 | Spike headless 使用 Profile 中显式 `[Module]` enable list 加载同目录树内 `.sgmodule`，并叠加 XDG state 中独立启用的本地实例和已安装远程模块；支持 General/MITM/WireGuard 覆盖或插入/追加，以及 Rule/Script/URL Rewrite/IP Rewrite/Header Rewrite/Host/Panel/Ruleset 前插。MTProto 与仅解析的 Snell Server 整段替换，不继承被覆盖段的字段；后加载模块优先。普通 module rule 仍只允许内置 policy；`#!spike-managed-client-policy=true` 是供受控管理面生成 LAN `SRC-IP` 规则的 Spike 扩展，最终目标 policy 继续由完整 Profile validation 校验。签名/信任不在当前范围 |
@@ -133,7 +133,7 @@ CI 会逐项比较 schema、capability registry 与本文的 General key / group
 | section 内本地 `#!include` | ✅ 生效 | 展开同名 section；限制在主配置目录树内，检查缺失文件、循环和最大深度 |
 | section 内远程 `#!include http(s)://…` | ✅ 生效 | 安全下载并只遍历/合并同名 section；远程嵌套相对父 URL 解析，不读取本地文件；检查循环、深度、文档数和总大小 |
 | `[Ruleset *]` / `[WireGuard *]` / `[Tailscale *]` 分离引用 | ✅ 生效（Core） | include-only 通配段按引用顺序导入所有同类命名段，不导入无关段；保留定义文件、行号及 entry 来源。导入名称之间或与主配置已有声明冲突时加载失败；普通 include 的同名合并不变。远程嵌套、cache-only 和刷新沿用已有资源边界，本地物理来源目录可按具体名称遍历通配引用。共享远程文档三类段的强制刷新/仅缓存读取回归确认新值与本地独立段不互相覆盖；Mac 已有编辑/删除写回及本地共享嵌套依赖回归，完整多语言界面和远程关联更新验收仍待完成 |
-| 顶层 `#!name=`、`#!desc=`、`#!system=`、`#!arguments=` 等 Module 元数据 | 🟡 部分生效 | 本地 module overlay 保留元数据；`#!arguments=name:default,name2` 在 overlay 前替换 `{{{name}}}`，缺省默认值为空；legacy query-string 加 `%name%` 同样接受。新语法默认值不做 percent 解码，可含冒号；`#!arguments-desc` 通过模块列表返回。`#!system` / `#!requirement` 不求值 |
+| 顶层 `#!name=`、`#!desc=`、`#!system=`、`#!arguments=` 等 Module 元数据 | 🟡 部分生效 | 本地 module overlay 保留元数据；`#!arguments=name:default,name2` 在 overlay 前替换 `{{{name}}}`，缺省默认值为空；legacy query-string 加 `%name%` 同样接受。新语法默认值不做 percent 解码，可含冒号；`#!arguments-desc` 通过模块列表返回。运行时按构建平台求值 `#!system`；`#!requirement` 不求值 |
 | 行首/行尾 `#!REQUIREMENT …` | 🟠 仅解析 | **设计冻结**：条件文本随 entry 保留；运行时求值暂不执行 |
 | 行尾 `//!REQUIREMENT …` | 🟠 仅解析 | **设计冻结**：规范化为 requirement 并保留；不求值 |
 | `#!MACOS-ONLY`、`#!IOS-ONLY`、`#!TVOS-ONLY` | ✅ 生效 | 运行时、`check`、`effective` 及采集计划解析时跳过标记平台与当前平台不符的 entry 和 include 行（不读取被跳过的 include 目标）；macOS 保留 MACOS-ONLY 并跳过 IOS/TVOS-ONLY，Linux / Windows 三者都跳过。Module 叠加与远程 include 同样过滤。`parse` 与编辑器保留全部行及标记，写回不丢失；编辑器候选与发布命名空间只做 entry 级过滤 |
