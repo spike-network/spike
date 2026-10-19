@@ -364,7 +364,7 @@ async fn fetch_url_cached(
     opts: &RemoteCacheOptions,
     fetch_policy: &RemoteFetchPolicy,
 ) -> Result<(Vec<u8>, PathBuf)> {
-    let parsed_url = validate_remote_url(url)?;
+    let parsed_url = validate_remote_url(url, resource_kind)?;
     let safe_url = if opts.redact_resource_urls {
         redact_remote_url(url)
     } else {
@@ -541,7 +541,7 @@ pub(crate) fn touch_cache_mtime(cache_dir: &Path, namespace: &str, url: &str) ->
     file.set_modified(SystemTime::now()).is_ok()
 }
 
-fn validate_remote_url(raw: &str) -> Result<reqwest::Url> {
+fn validate_remote_url(raw: &str, resource_kind: &str) -> Result<reqwest::Url> {
     let url = reqwest::Url::parse(raw).context("invalid remote URL")?;
     if !url.username().is_empty() || url.password().is_some() {
         bail!("remote URL userinfo is not allowed");
@@ -549,7 +549,7 @@ fn validate_remote_url(raw: &str) -> Result<reqwest::Url> {
     if url.fragment().is_some() {
         bail!("remote URL fragments are not allowed");
     }
-    if !remote_url_allowed(&url) {
+    if !remote_url_allowed(&url, resource_kind) {
         bail!(
             "insecure public HTTP remote URL is not allowed: {}",
             display_remote_resource(raw)
@@ -558,12 +558,21 @@ fn validate_remote_url(raw: &str) -> Result<reqwest::Url> {
     Ok(url)
 }
 
-fn remote_url_allowed(url: &reqwest::Url) -> bool {
+fn remote_url_allowed(url: &reqwest::Url, resource_kind: &str) -> bool {
     match url.scheme() {
         "https" => url.host_str().is_some_and(|h| !is_dangerous_host(h)),
-        "http" => url.host_str().is_some_and(is_local_http_host),
+        "http" => url.host_str().is_some_and(|h| {
+            is_local_http_host(h) || (public_http_allowed(resource_kind) && !is_dangerous_host(h))
+        }),
         _ => false,
     }
+}
+
+/// Rule lists only carry routing data, so public plain HTTP is accepted for
+/// them as profiles commonly reference such lists. Executable or configuration
+/// resources such as scripts, includes and policy files still require HTTPS.
+fn public_http_allowed(resource_kind: &str) -> bool {
+    resource_kind == "ruleset"
 }
 
 fn is_dangerous_host(host: &str) -> bool {
@@ -614,7 +623,7 @@ pub(crate) async fn fetch_bytes_with_policy(
     opts: &RemoteCacheOptions,
     fetch_policy: &RemoteFetchPolicy,
 ) -> Result<Vec<u8>> {
-    let url = validate_remote_url(raw_url)?;
+    let url = validate_remote_url(raw_url, resource_kind)?;
     fetch_remote_bytes(url, resource_kind, opts, fetch_policy).await
 }
 
@@ -673,7 +682,7 @@ async fn fetch_remote_bytes_inner(
             if url.scheme() == "https" && next.scheme() == "http" {
                 bail!("remote redirect cannot downgrade from HTTPS");
             }
-            url = validate_remote_url(next.as_str())?;
+            url = validate_remote_url(next.as_str(), resource_kind)?;
             continue;
         }
         if !response.status.is_success() {
@@ -1672,14 +1681,26 @@ mod tests {
 
     #[test]
     fn remote_url_policy_requires_https_or_private_http() {
-        assert!(validate_remote_url("https://example.com/list").is_ok());
-        assert!(validate_remote_url("http://127.0.0.1/list").is_ok());
-        assert!(validate_remote_url("http://10.0.0.2/list").is_ok());
-        assert!(validate_remote_url("http://[::1]/list").is_ok());
-        assert!(validate_remote_url("http://example.com/list").is_err());
-        assert!(validate_remote_url("http://169.254.169.254/latest").is_err());
-        assert!(validate_remote_url("https://user:pass@example.com/list").is_err());
-        assert!(validate_remote_url("https://example.com/list#fragment").is_err());
+        let check = |url| validate_remote_url(url, "include");
+        assert!(check("https://example.com/list").is_ok());
+        assert!(check("http://127.0.0.1/list").is_ok());
+        assert!(check("http://10.0.0.2/list").is_ok());
+        assert!(check("http://[::1]/list").is_ok());
+        assert!(check("http://example.com/list").is_err());
+        assert!(check("http://169.254.169.254/latest").is_err());
+        assert!(check("https://user:pass@example.com/list").is_err());
+        assert!(check("https://example.com/list#fragment").is_err());
+    }
+
+    #[test]
+    fn rule_sets_accept_public_http_but_not_metadata_hosts() {
+        let check = |url| validate_remote_url(url, "ruleset");
+        assert!(check("http://example.com/list").is_ok());
+        assert!(check("http://192.0.2.10/list").is_ok());
+        assert!(check("http://10.0.0.2/list").is_ok());
+        assert!(check("http://169.254.169.254/latest").is_err());
+        assert!(check("http://user:pass@example.com/list").is_err());
+        assert!(check("ftp://example.com/list").is_err());
     }
 
     #[test]

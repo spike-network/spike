@@ -175,7 +175,7 @@ Reload      -> 构建并验证候选 snapshot -> 原子切换或保留旧状态
 ## 安全模型
 
 - TLS 证书校验默认开启。
-- 远程资源受 HTTPS/public-origin、SSRF、redirect、timeout 和大小限制保护。
+- 远程资源受 SSRF、redirect、timeout 和大小限制保护；除规则列表外，公网地址要求 HTTPS。
 - effective config、API 和正常日志会脱敏凭据、私钥、认证 header 与远程 URL 敏感部分。
 - Reload 在切换前完整构造候选 snapshot；候选失败时旧 snapshot 继续服务。
 - TUN route、nftables、socket、临时文件和子进程尽可能按 owner 事务管理和清理。
