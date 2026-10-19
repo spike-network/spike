@@ -122,7 +122,7 @@ fn partial_capabilities_can_fail_the_check() {
 }
 
 #[test]
-fn subnet_settings_validate_values_and_report_partial_runtime_support() {
+fn subnet_settings_validate_values_and_report_active_runtime_support() {
     struct Fixture(PathBuf);
     impl Drop for Fixture {
         fn drop(&mut self) {
@@ -155,14 +155,14 @@ fn subnet_settings_validate_values_and_report_partial_runtime_support() {
             .any(|finding| {
                 finding["category"] == "section"
                     && finding["name"] == "SSID Setting"
-                    && finding["status"] == "partial"
+                    && finding["status"] == "active"
             })
     );
     let output = check(&["--compat-strict"]);
     assert!(output.status.success(), "{}", stderr(&output));
     let output = check(&["--compat-partial", "error"]);
     assert_eq!(output.status.code(), Some(1));
-    assert!(stderr(&output).contains("section `SSID Setting`"));
+    assert!(!stderr(&output).contains("section `SSID Setting`"));
     for parameter in [
         "dns-server=mock-secret",
         "encrypted-dns-server=http://mock-secret.example.test/private",

@@ -4,8 +4,8 @@
   "parsed": true,
   "summary": {
     "total": 26,
-    "active": 13,
-    "partial": 8,
+    "active": 17,
+    "partial": 4,
     "parse_only": 2,
     "unsupported": 3
   },
@@ -169,8 +169,8 @@
     {
       "category": "group",
       "name": "smart",
-      "status": "partial",
-      "reason": "real-traffic scoring, site affinity, adaptive backup connectors, policy priority, fixed-schedule sparse probes, and bounded persistent runtime history are implemented",
+      "status": "active",
+      "reason": "real-traffic scoring, site affinity, adaptive backup connectors, policy priority, fixed-schedule sparse probes, and bounded persistent runtime history are implemented; undisclosed upstream scoring internals are approximated",
       "subject": "Adaptive",
       "source": "<string>",
       "line": 15
@@ -195,7 +195,7 @@
     {
       "category": "rule",
       "name": "GEOIP",
-      "status": "partial",
+      "status": "active",
       "reason": "matcher supports UNKNOWN for empty results from a loaded compatible MaxMind database; unresolved domains still follow DNS and no-resolve semantics",
       "source": "<string>",
       "line": 18
@@ -203,7 +203,7 @@
     {
       "category": "rule",
       "name": "PROCESS-NAME",
-      "status": "partial",
+      "status": "active",
       "reason": "same-host Linux, macOS and Windows TCP/UDP flows receive bounded best-effort process metadata; forwarded clients and PROCESS-CGROUP outside Linux stay unknown",
       "source": "<string>",
       "line": 19
@@ -227,7 +227,7 @@
     {
       "category": "section",
       "name": "MITM",
-      "status": "partial",
+      "status": "active",
       "reason": "decrypts matching HTTP CONNECT, SOCKS CONNECT, and peeked transparent TCP hostnames; HTTP/1.1 and optional HTTP/2 MITM apply URL/Header/Body Rewrite and Map Local and route each decrypted request by URL and User-Agent; auto-quic-block drops matching dest-host or QUIC Initial SNI",
       "subject": "MITM",
       "source": "<string>",

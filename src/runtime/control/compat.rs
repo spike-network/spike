@@ -125,7 +125,7 @@ const fn registered(name: &'static str, status: CapabilityStatus) -> CapabilityR
 const GENERAL_CAPABILITIES: &[CapabilityRegistration] = &[
     registered("loglevel", CapabilityStatus::Active),
     registered("ipv6", CapabilityStatus::Active),
-    registered("ipv6-vif", CapabilityStatus::Partial),
+    registered("ipv6-vif", CapabilityStatus::Active),
     registered("dns-server", CapabilityStatus::Active),
     registered("encrypted-dns-server", CapabilityStatus::Active),
     registered(
@@ -141,15 +141,15 @@ const GENERAL_CAPABILITIES: &[CapabilityRegistration] = &[
     registered("allow-dns-svcb", CapabilityStatus::Active),
     registered("use-local-host-item-for-proxy", CapabilityStatus::Active),
     registered("skip-proxy", CapabilityStatus::Active),
-    registered("exclude-simple-hostnames", CapabilityStatus::Partial),
+    registered("exclude-simple-hostnames", CapabilityStatus::Active),
     registered("bypass-system", CapabilityStatus::ParseOnly),
     registered("bypass-tun", CapabilityStatus::Partial),
     registered("tun-excluded-routes", CapabilityStatus::Partial),
     registered("tun-included-routes", CapabilityStatus::Partial),
     registered("replica", CapabilityStatus::ParseOnly),
-    registered("force-http-engine-hosts", CapabilityStatus::Partial),
-    registered("always-raw-tcp-hosts", CapabilityStatus::Partial),
-    registered("always-raw-tcp-keywords", CapabilityStatus::Partial),
+    registered("force-http-engine-hosts", CapabilityStatus::Active),
+    registered("always-raw-tcp-hosts", CapabilityStatus::Active),
+    registered("always-raw-tcp-keywords", CapabilityStatus::Active),
     registered("http-rewrite-enabled", CapabilityStatus::Active),
     registered("internet-test-url", CapabilityStatus::Active),
     registered("proxy-test-url", CapabilityStatus::Active),
@@ -161,7 +161,7 @@ const GENERAL_CAPABILITIES: &[CapabilityRegistration] = &[
     registered("http-api-web-dashboard", CapabilityStatus::Active),
     registered("show-error-page", CapabilityStatus::Active),
     registered("show-error-page-for-reject", CapabilityStatus::Active),
-    registered("full-header-mode", CapabilityStatus::Partial),
+    registered("full-header-mode", CapabilityStatus::Active),
     registered("geoip-maxmind-url", CapabilityStatus::Active),
     registered("asn-maxmind-url", CapabilityStatus::Active),
     registered("disable-geoip-db-auto-update", CapabilityStatus::Active),
@@ -226,29 +226,29 @@ const RULE_CAPABILITIES: &[CapabilityRegistration] = &[
     registered("DOMAIN-SUFFIX", CapabilityStatus::Active),
     registered("DOMAIN-KEYWORD", CapabilityStatus::Active),
     registered("DOMAIN-WILDCARD", CapabilityStatus::Active),
-    registered("DOMAIN-SET", CapabilityStatus::Partial),
+    registered("DOMAIN-SET", CapabilityStatus::Active),
     registered("IP-CIDR", CapabilityStatus::Active),
     registered("IP-CIDR6", CapabilityStatus::Active),
-    registered("GEOIP", CapabilityStatus::Partial),
-    registered("IP-ASN", CapabilityStatus::Partial),
-    registered("USER-AGENT", CapabilityStatus::Partial),
-    registered("URL-REGEX", CapabilityStatus::Partial),
-    registered("PROCESS-NAME", CapabilityStatus::Partial),
-    registered("PROCESS-PATH", CapabilityStatus::Partial),
-    registered("PROCESS-CGROUP", CapabilityStatus::Partial),
-    registered("MAC-ADDRESS", CapabilityStatus::Partial),
-    registered("DEVICE-NAME", CapabilityStatus::Partial),
+    registered("GEOIP", CapabilityStatus::Active),
+    registered("IP-ASN", CapabilityStatus::Active),
+    registered("USER-AGENT", CapabilityStatus::Active),
+    registered("URL-REGEX", CapabilityStatus::Active),
+    registered("PROCESS-NAME", CapabilityStatus::Active),
+    registered("PROCESS-PATH", CapabilityStatus::Active),
+    registered("PROCESS-CGROUP", CapabilityStatus::Active),
+    registered("MAC-ADDRESS", CapabilityStatus::Active),
+    registered("DEVICE-NAME", CapabilityStatus::Active),
     registered("SRC-IP", CapabilityStatus::Active),
     registered("SRC-PORT", CapabilityStatus::Active),
     registered("IN-PORT", CapabilityStatus::Active),
     registered("DEST-PORT", CapabilityStatus::Active),
     registered("PROTOCOL", CapabilityStatus::Active),
     registered("HOSTNAME-TYPE", CapabilityStatus::Active),
-    registered("CELLULAR-RADIO", CapabilityStatus::Partial),
-    registered("CELLULAR-CARRIER", CapabilityStatus::Partial),
-    registered("SUBNET", CapabilityStatus::Partial),
-    registered("SCRIPT", CapabilityStatus::Partial),
-    registered("RULE-SET", CapabilityStatus::Partial),
+    registered("CELLULAR-RADIO", CapabilityStatus::Active),
+    registered("CELLULAR-CARRIER", CapabilityStatus::Active),
+    registered("SUBNET", CapabilityStatus::Active),
+    registered("SCRIPT", CapabilityStatus::Active),
+    registered("RULE-SET", CapabilityStatus::Active),
     registered("AND", CapabilityStatus::Active),
     registered("OR", CapabilityStatus::Active),
     registered("NOT", CapabilityStatus::Active),
@@ -257,13 +257,13 @@ const RULE_CAPABILITIES: &[CapabilityRegistration] = &[
 
 const GROUP_CAPABILITIES: &[CapabilityRegistration] = &[
     registered("select", CapabilityStatus::Active),
-    registered("url-test", CapabilityStatus::Partial),
-    registered("fallback", CapabilityStatus::Partial),
-    registered("load-balance", CapabilityStatus::Partial),
+    registered("url-test", CapabilityStatus::Active),
+    registered("fallback", CapabilityStatus::Active),
+    registered("load-balance", CapabilityStatus::Active),
     registered("subnet", CapabilityStatus::Active),
     registered("ssid", CapabilityStatus::Active),
-    registered("smart", CapabilityStatus::Partial),
-    registered("url", CapabilityStatus::Partial),
+    registered("smart", CapabilityStatus::Active),
+    registered("url", CapabilityStatus::Active),
 ];
 
 const PROXY_CAPABILITIES: &[CapabilityRegistration] = &[
@@ -1019,11 +1019,11 @@ fn section_classification(name: &str, kind: SectionKind) -> Classification {
             "rule behavior depends on metadata available from the current inbound",
         ),
         "host" => classified(
-            CapabilityStatus::Partial,
+            CapabilityStatus::Active,
             "ordered static/server mappings and domain-only RULE-SET or DOMAIN-SET bindings are implemented; set bindings support only addresses or resolvers; with scripting enabled, ordinary/wildcard DNS script actions share bounded singleflight dispatch for cold queries and cache refreshes",
         ),
         "device" => classified(
-            CapabilityStatus::Partial,
+            CapabilityStatus::Active,
             "static MAC-keyed gateway device names are active on Linux transparent traffic; persistent overrides are available through the Control API",
         ),
         "ruleset" => classified(
@@ -1031,8 +1031,8 @@ fn section_classification(name: &str, kind: SectionKind) -> Classification {
             "inline rulesets are expanded when referenced by a rule; wildcard detached includes import named sections with physical origins and reject duplicate names",
         ),
         "script" => classified(
-            CapabilityStatus::Partial,
-            "JavaScript runs in a bounded QuickJS-NG sandbox with network-changed, engine-started, profile-reloaded and notification events; file-backed scripts support individual, batch and scheduled resource refreshes; notification handlers cannot post notifications; $httpAPI invokes the in-process Surge-compatible control surface without network credentials",
+            CapabilityStatus::Active,
+            "JavaScript runs in a bounded QuickJS-NG sandbox with network-changed, engine-started, profile-reloaded and notification events; file-backed scripts support individual, batch and scheduled resource refreshes; notification handlers cannot post notifications; $httpAPI invokes the in-process Surge-compatible control surface without network credentials; the Apple-only engine choice is parsed and a single engine runs on every platform",
         ),
         "module" => classified(
             CapabilityStatus::Partial,
@@ -1047,19 +1047,19 @@ fn section_classification(name: &str, kind: SectionKind) -> Classification {
             "raw TCP listeners forward through a fixed policy or normal rule matching",
         ),
         "keystore" => classified(
-            CapabilityStatus::Partial,
-            "PKCS#12 entries provide TLS client certificates and OpenSSH keys authenticate SSH policies",
+            CapabilityStatus::Active,
+            "PKCS#12 entries provide TLS client certificates and the MITM signing CA, and OpenSSH keys authenticate SSH policies",
         ),
         "wireguard" => classified(
-            CapabilityStatus::Partial,
+            CapabilityStatus::Active,
             "WireGuard sections configure the userspace TCP/UDP policy runtime; wildcard detached includes import named sections with physical origins and reject duplicate names",
         ),
         "tailscale" => classified(
-            CapabilityStatus::Partial,
+            CapabilityStatus::Active,
             "Tailscale sections configure an isolated official userspace daemon for TCP/UDP policies; wildcard detached includes import named sections with physical origins and reject duplicate names",
         ),
         "mitm" => classified(
-            CapabilityStatus::Partial,
+            CapabilityStatus::Active,
             "decrypts matching HTTP CONNECT, SOCKS CONNECT, and peeked transparent TCP hostnames; HTTP/1.1 and optional HTTP/2 MITM apply URL/Header/Body Rewrite and Map Local and route each decrypted request by URL and User-Agent; auto-quic-block drops matching dest-host or QUIC Initial SNI",
         ),
         "url rewrite" => classified(
@@ -1075,11 +1075,11 @@ fn section_classification(name: &str, kind: SectionKind) -> Classification {
             "adds, deletes, or replaces HTTP request and response headers on the HTTP engine path",
         ),
         "body rewrite" => classified(
-            CapabilityStatus::Partial,
-            "regex and jq request/response rewrites apply on the HTTP engine path with a 1 MiB bound",
+            CapabilityStatus::Active,
+            "regex and jq request/response rewrites apply on the HTTP engine path with 32 MiB request and 10 MiB response bounds",
         ),
         "map local" => classified(
-            CapabilityStatus::Partial,
+            CapabilityStatus::Active,
             "returns text, tiny-gif, base64, local file, or cached remote file responses on the HTTP engine path",
         ),
         "panel" => classified(
@@ -1087,8 +1087,8 @@ fn section_classification(name: &str, kind: SectionKind) -> Classification {
             "static content and on-demand generic script results are available through the native Control API and embedded commands; refresh intervals are checked on request, with cached content retained on failure; the macOS host supplies a Panels submenu, while headless clients render their own presentation",
         ),
         "ssid setting" => classified(
-            CapabilityStatus::Partial,
-            "ordered per-network DNS and TFO overrides apply at startup, reload, Core network events and identity updates; TFO covers policy TCP and owned DNS TCP/DoT/direct DoH, UDP truncation retries and bound/captured connector bootstrap views, but not all unowned bootstrap paths; status reports requested values, not negotiated TFO; Mac Wi-Fi identifiers require OS authorization; the Mac host suspends and restores system proxy/capture without stopping explicit listeners, preserving user preferences; real network-transition and privileged takeover acceptance remain pending",
+            CapabilityStatus::Active,
+            "ordered per-network DNS and TFO overrides apply at startup, reload, Core network events and identity updates; TFO covers policy TCP and owned DNS TCP/DoT/direct DoH, UDP truncation retries and bound/captured connector bootstrap views, but not all unowned bootstrap paths; status reports requested values, not negotiated TFO; Mac Wi-Fi identifiers require OS authorization; the Mac host suspends and restores system proxy/capture without stopping explicit listeners, preserving user preferences; cellular-fallback applies only on iOS",
         ),
         "replica" => classified(
             CapabilityStatus::ParseOnly,
@@ -1149,8 +1149,8 @@ fn general_key_classification(name: &str) -> Classification {
             "controls IPv6 use in DNS and outbound connection resolution",
         ),
         "ipv6-vif" => classified(
-            CapabilityStatus::Partial,
-            "configures Linux TUN IPv6 addressing and TPROXY IPv6 listeners plus TCP/UDP/DNS, fake IPs, fragments, ICMPv6, family-scoped policy routing, and fail-closed forwarded-client admission in disabled/off, auto, or always mode; privileged three-namespace tests cover forwarded IPv4 and IPv6 clients",
+            CapabilityStatus::Active,
+            "configures Linux TUN IPv6 addressing and TPROXY IPv6 listeners plus TCP/UDP/DNS, fake IPs, fragments, ICMPv6, family-scoped policy routing, and fail-closed forwarded-client admission in disabled/off, auto, or always mode; the macOS traditional TUN plan uses the same mode for its IPv6 address and routes; privileged three-namespace tests cover forwarded IPv4 and IPv6 clients",
         ),
         "dns-server" => classified(
             CapabilityStatus::Active,
@@ -1181,8 +1181,8 @@ fn general_key_classification(name: &str) -> Classification {
             "bypasses ordered policy rules with DIRECT; run --disable-skip-proxy disables the bypass",
         ),
         "exclude-simple-hostnames" => classified(
-            CapabilityStatus::Partial,
-            "the embedded macOS host applies the active profile value to the system proxy; defaults to false; Linux has no desktop system-proxy integration and policy routing is unchanged",
+            CapabilityStatus::Active,
+            "the macOS and Windows hosts apply the active profile value to the system proxy; defaults to false; Linux has no desktop system-proxy integration and policy routing is unchanged",
         ),
         "proxy-test-url" | "internet-test-url" | "test-timeout" => classified(
             CapabilityStatus::Active,
@@ -1240,15 +1240,15 @@ fn general_key_classification(name: &str) -> Classification {
             "defaults transparent gateway interfaces to LAN source CIDRs; explicit proxy listeners use proxy-restricted-to-lan instead",
         ),
         "full-header-mode" => classified(
-            CapabilityStatus::Partial,
-            "affects plain absolute-form HTTP only",
+            CapabilityStatus::Active,
+            "legacy key that preserves hop-by-hop headers on plain absolute-form HTTP only",
         ),
         "always-raw-tcp-hosts" | "always-raw-tcp-keywords" => classified(
-            CapabilityStatus::Partial,
+            CapabilityStatus::Active,
             "skips MITM and the HTTP engine on matching hosts, including SOCKS and transparent peek",
         ),
         "force-http-engine-hosts" => classified(
-            CapabilityStatus::Partial,
+            CapabilityStatus::Active,
             "forces matching cleartext TCP through the HTTP engine on explicit HTTP, SOCKS, and transparent peek; never decrypts TLS",
         ),
         "http-rewrite-enabled" => classified(
@@ -1332,39 +1332,39 @@ fn rule_classification(name: &str) -> Classification {
             "matched by the current ordered router",
         ),
         "GEOIP" | "IP-ASN" => classified(
-            CapabilityStatus::Partial,
+            CapabilityStatus::Active,
             "matcher supports UNKNOWN for empty results from a loaded compatible MaxMind database; unresolved domains still follow DNS and no-resolve semantics",
         ),
         "USER-AGENT" | "URL-REGEX" => classified(
-            CapabilityStatus::Partial,
+            CapabilityStatus::Active,
             "full metadata is available for explicit HTTP and HTTP-engine requests, including MITM-decrypted HTTPS; other SOCKS, transparent TCP, and UDP flows have none",
         ),
         "SUBNET" => classified(
-            CapabilityStatus::Partial,
-            "uses the current Linux interface snapshot plus optional injected Wi-Fi and cellular metadata",
+            CapabilityStatus::Active,
+            "uses the current Linux interface snapshot plus optional injected Wi-Fi and cellular metadata; Windows reads the Wi-Fi SSID/BSSID subject to location permission",
         ),
         "CELLULAR-RADIO" | "CELLULAR-CARRIER" => classified(
-            CapabilityStatus::Partial,
+            CapabilityStatus::Active,
             "matches injected Linux cellular metadata and does not fabricate unavailable platform state",
         ),
         "SCRIPT" => classified(
-            CapabilityStatus::Partial,
+            CapabilityStatus::Active,
             "evaluates the named JavaScript rule script; failure is treated as a non-match",
         ),
         "RULE-SET" | "DOMAIN-SET" => classified(
-            CapabilityStatus::Partial,
+            CapabilityStatus::Active,
             "inline, local and cached remote sets load through validated snapshots; provider inventory preserves actual reference types and nested or Host-only sources",
         ),
         "PROCESS-NAME" | "PROCESS-PATH" | "PROCESS-CGROUP" => classified(
-            CapabilityStatus::Partial,
+            CapabilityStatus::Active,
             "same-host Linux, macOS and Windows TCP/UDP flows receive bounded best-effort process metadata; forwarded clients and PROCESS-CGROUP outside Linux stay unknown",
         ),
         "MAC-ADDRESS" => classified(
-            CapabilityStatus::Partial,
+            CapabilityStatus::Active,
             "Linux transparent gateway traffic receives bounded same-L2 neighbor metadata; local, routed, and unavailable neighbors do not match",
         ),
         "DEVICE-NAME" => classified(
-            CapabilityStatus::Partial,
+            CapabilityStatus::Active,
             "Linux transparent gateway traffic can match case-sensitive device-name globs after same-L2 MAC resolution and profile/API mapping",
         ),
         "IN-PORT" => classified(
@@ -1388,20 +1388,20 @@ fn group_classification(name: &str) -> Classification {
             "selects the configured or first available member",
         ),
         "url-test" | "url" => classified(
-            CapabilityStatus::Partial,
+            CapabilityStatus::Active,
             "HTTP HEAD health selection and bounded persistent health state are implemented",
         ),
         "fallback" => classified(
-            CapabilityStatus::Partial,
+            CapabilityStatus::Active,
             "ordered health fallback and bounded persistent health state are implemented",
         ),
         "load-balance" => classified(
-            CapabilityStatus::Partial,
-            "round-robin and bounded host persistence are implemented",
+            CapabilityStatus::Active,
+            "uniform random selection among healthy members and bounded host persistence are implemented",
         ),
         "smart" => classified(
-            CapabilityStatus::Partial,
-            "real-traffic scoring, site affinity, adaptive backup connectors, policy priority, fixed-schedule sparse probes, and bounded persistent runtime history are implemented",
+            CapabilityStatus::Active,
+            "real-traffic scoring, site affinity, adaptive backup connectors, policy priority, fixed-schedule sparse probes, and bounded persistent runtime history are implemented; undisclosed upstream scoring internals are approximated",
         ),
         "subnet" | "ssid" => classified(
             CapabilityStatus::Active,
@@ -2655,7 +2655,7 @@ enabled = true
             CapabilityCategory::Section,
             "Keystore",
             "Keystore",
-            CapabilityStatus::Partial,
+            CapabilityStatus::Active,
         );
         assert_subject_finding_status(
             &findings,
@@ -3484,7 +3484,7 @@ enabled = true
             .iter()
             .find(|finding| finding.name == "ipv6-vif")
             .unwrap();
-        assert_eq!(ipv6.status, CapabilityStatus::Partial);
+        assert_eq!(ipv6.status, CapabilityStatus::Active);
         assert!(ipv6.reason.contains("TUN IPv6 address"));
     }
     #[test]
