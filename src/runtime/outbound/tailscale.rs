@@ -2328,16 +2328,18 @@ async fn socks5_udp_associate<S: AsyncRead + AsyncWrite + Unpin>(
         .write_all(&[0x05, 0x03, 0x00, 0x01, 0, 0, 0, 0, 0, 0])
         .await?;
     let mut header = [0_u8; 4];
-    stream.read_exact(&mut header).await?;
+    stream.read_exact(&mut header[..2]).await?;
     ensure!(
         header[0] == 0x05,
         "invalid Tailscale SOCKS5 UDP response version"
     );
-    ensure!(
-        header[1] == 0x00,
-        "Tailscale SOCKS5 UDP associate failed with code {}",
-        header[1]
-    );
+    if header[1] != 0x00 {
+        return Err(
+            anyhow::Error::new(super::Socks5Rejected { code: header[1] })
+                .context("Tailscale SOCKS5 UDP associate failed"),
+        );
+    }
+    stream.read_exact(&mut header[2..]).await?;
     match header[3] {
         0x01 => {
             let mut address = [0_u8; 6];

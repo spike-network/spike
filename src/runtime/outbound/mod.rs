@@ -1713,6 +1713,42 @@ where
     }
 }
 
+/// A SOCKS5 server answered a request with a non-zero REP code.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Socks5Rejected {
+    pub(crate) code: u8,
+}
+
+impl Socks5Rejected {
+    /// The RFC 1928 meaning of the reply code.
+    pub(crate) fn reason(self) -> &'static str {
+        match self.code {
+            0x01 => "general SOCKS server failure",
+            0x02 => "connection not allowed by ruleset",
+            0x03 => "network unreachable",
+            0x04 => "host unreachable",
+            0x05 => "connection refused",
+            0x06 => "TTL expired",
+            0x07 => "command not supported",
+            0x08 => "address type not supported",
+            _ => "unassigned reply code",
+        }
+    }
+}
+
+impl std::fmt::Display for Socks5Rejected {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "SOCKS5 server rejected the request: {} (code {})",
+            self.reason(),
+            self.code
+        )
+    }
+}
+
+impl std::error::Error for Socks5Rejected {}
+
 pub(crate) async fn socks5_connect<S>(stream: &mut S, host: &str, port: u16) -> Result<()>
 where
     S: AsyncReadExt + AsyncWriteExt + Unpin,
@@ -1736,14 +1772,17 @@ where
     req.extend_from_slice(&port.to_be_bytes());
     stream.write_all(&req).await?;
 
+    // A rejecting server may close right after VER and REP, so the reason is
+    // read before the rest of the reply.
     let mut hdr = [0u8; 4];
-    stream.read_exact(&mut hdr).await?;
+    stream.read_exact(&mut hdr[..2]).await?;
     if hdr[0] != 0x05 {
         bail!("bad SOCKS5 connect response");
     }
     if hdr[1] != 0x00 {
-        bail!("SOCKS5 connect failed with code {}", hdr[1]);
+        return Err(Socks5Rejected { code: hdr[1] }.into());
     }
+    stream.read_exact(&mut hdr[2..]).await?;
     match hdr[3] {
         0x01 => {
             let mut skip = [0u8; 4 + 2];
@@ -1812,6 +1851,35 @@ fn base64_encode(input: &str) -> String {
 mod parse_tests {
     use super::*;
     use crate::runtime::transport::socket::interleave_address_families;
+
+    #[tokio::test]
+    async fn socks5_connect_reports_the_server_rejection_reason() {
+        for (reply, code, reason) in [
+            (&[0x05, 0x05][..], 5, "connection refused"),
+            (
+                &[0x05, 0x04, 0x00, 0x01, 0, 0, 0, 0, 0, 0][..],
+                4,
+                "host unreachable",
+            ),
+            (&[0x05, 0x02][..], 2, "connection not allowed by ruleset"),
+            (&[0x05, 0x7f][..], 0x7f, "unassigned reply code"),
+        ] {
+            let (mut client, mut server) = tokio::io::duplex(64);
+            let reply = reply.to_vec();
+            let server = tokio::spawn(async move {
+                let mut request = [0u8; 4 + 1 + 16 + 2];
+                server.read_exact(&mut request).await.unwrap();
+                server.write_all(&reply).await.unwrap();
+            });
+            let error = socks5_connect(&mut client, "origin.example.test", 443)
+                .await
+                .unwrap_err();
+            server.await.unwrap();
+            let rejected = error.downcast_ref::<Socks5Rejected>().unwrap();
+            assert_eq!(rejected.code, code);
+            assert!(error.to_string().contains(reason), "{error}");
+        }
+    }
 
     #[tokio::test]
     async fn resolved_addresses_do_not_fall_back_to_system_dns() {

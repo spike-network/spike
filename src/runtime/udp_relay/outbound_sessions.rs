@@ -1733,10 +1733,14 @@ pub(crate) async fn session_socks5(
         .write_all(&[0x05, 0x03, 0x00, 0x01, 0, 0, 0, 0, 0, 0])
         .await?;
     let mut hdr = [0u8; 4];
-    control.read_exact(&mut hdr).await?;
+    control.read_exact(&mut hdr[..2]).await?;
     if hdr[1] != 0x00 {
-        bail!("socks5 udp associate failed");
+        return Err(
+            anyhow::Error::new(crate::runtime::outbound::Socks5Rejected { code: hdr[1] })
+                .context("socks5 udp associate failed"),
+        );
     }
+    control.read_exact(&mut hdr[2..]).await?;
     let (bnd_host, bnd_port) = read_socks_addr_stream(&mut control, hdr[3]).await?;
     let udp_host = if bnd_host == "0.0.0.0" || bnd_host.is_empty() {
         server.to_string()

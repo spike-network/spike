@@ -54,6 +54,8 @@ in the compatibility, protocol maturity, interoperability, and performance docum
   graphs.
 - HTTP and SOCKS5 listeners keep independent bind addresses, and sniffed HTTP the engine cannot
   parse is relayed as raw TCP.
+- A SOCKS5 proxy that rejects a request is reported with its reason, such as connection refused or
+  host unreachable, including servers that close right after the reply code.
 
 ## 0.1.0-beta.3 - 2026-09-03
 

@@ -516,11 +516,9 @@ pub(crate) async fn dial_reused(
 }
 
 fn is_target_rejection(error: &anyhow::Error) -> bool {
-    error.chain().any(|cause| {
-        cause
-            .to_string()
-            .starts_with("SOCKS5 connect failed with code ")
-    })
+    error
+        .chain()
+        .any(|cause| cause.is::<super::Socks5Rejected>())
 }
 
 async fn dial_process(
