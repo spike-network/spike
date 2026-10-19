@@ -766,7 +766,7 @@ mod tests {
         let profile = parse_str(
             &format!(
                 "[Script]\n\
-                 binary = type=http-response,pattern=^https://media\\.example\\.test/,script-path={}/binary.js,requires-body=true,binary-body-mode=true\n",
+                 binary = type=http-response,pattern=^https://media\\.example\\.test/,script-path={}/binary.js,requires-body=true,binary-body-mode=true,timeout=60\n",
                 dir.display()
             ),
             &ParseOptions::default(),
