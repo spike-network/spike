@@ -3292,6 +3292,15 @@ impl ControlPlane {
         let current_stores = self.current_stores();
         let gateway_config = self.transparent.gateway_config();
         let same_profile = current_stores.is_profile(&profile_path).await;
+        if !same_profile
+            && let Err(error) = super::recover_interrupted_managed_update(
+                &profile_path,
+                &self.directories.cache_dir,
+            )
+            .await
+        {
+            warn!(error = %error, "managed profile recovery failed");
+        }
         let candidate_stores = if same_profile {
             current_stores
         } else {

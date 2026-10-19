@@ -36,6 +36,14 @@ pub(crate) async fn load_snapshot(
     runtime_metrics: &Arc<crate::runtime::stats::RuntimeMetrics>,
     retain_profile_documents: bool,
 ) -> Result<Arc<RuntimeSnapshot>> {
+    if let Err(error) = crate::runtime::control::recover_interrupted_managed_update(
+        profile_path,
+        &directories.cache_dir,
+    )
+    .await
+    {
+        warn!(error = %error, "managed profile recovery failed");
+    }
     let snapshot = load_snapshot_at_revision(
         profile_path,
         selects,

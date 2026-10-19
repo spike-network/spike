@@ -107,7 +107,9 @@ impl ManagedConfig {
         atomic_write(dest, text.as_bytes())
     }
 
-    fn from_profile_text(text: &str) -> Result<Self> {
+    /// Managed settings from raw profile text without a full parse.
+    #[doc(hidden)]
+    pub fn from_profile_text(text: &str) -> Result<Self> {
         let line = text
             .lines()
             .map(str::trim)

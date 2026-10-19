@@ -770,6 +770,72 @@ impl Drop for ManagedProfileCandidate {
     }
 }
 
+const MANAGED_CANDIDATE_PREFIX: &str = ".managed-profile-candidate-";
+
+/// Candidates left by a process that died during validation.
+fn remove_stale_managed_candidates(base_dir: &Path) {
+    let _ = crate::atomic_file::cleanup_stale_temps(base_dir, MANAGED_CANDIDATE_PREFIX, ".conf");
+}
+
+/// Previous profile text kept while a downloaded managed profile is being
+/// activated, so a crash between the root write and activation can be undone.
+fn managed_rollback_path(dest: &Path) -> PathBuf {
+    let name = dest
+        .file_name()
+        .and_then(|name| name.to_str())
+        .unwrap_or("profile.conf");
+    dest.with_file_name(format!(".{name}.managed-rollback"))
+}
+
+/// Finish a managed update interrupted by a crash. The update counts as
+/// activated only when the published cache holds the same text as the root
+/// file; otherwise the previous text is restored.
+pub(crate) async fn recover_interrupted_managed_update(
+    profile_path: &Path,
+    cache_dir: &Path,
+) -> Result<()> {
+    if let Some(base_dir) = profile_path.parent() {
+        remove_stale_managed_candidates(base_dir);
+    }
+    let journal = managed_rollback_path(profile_path);
+    let previous = match std::fs::read_to_string(&journal) {
+        Ok(previous) => previous,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => {
+            return Err(error).with_context(|| format!("read {}", journal.display()));
+        }
+    };
+    let current = std::fs::read(profile_path).ok();
+    let activated = match (
+        &current,
+        crate::profile::ManagedConfig::from_profile_text(&previous),
+    ) {
+        (Some(current), Ok(managed)) => {
+            let lease = crate::runtime::provider::cache_generation::CacheRead::open(cache_dir)
+                .await
+                .context("open published cache")?;
+            let published = crate::runtime::provider::remote_cache::cache_file(
+                &lease.root,
+                "managed-profile",
+                &managed.url,
+            );
+            std::fs::read(published).is_ok_and(|published| &published == current)
+        }
+        _ => false,
+    };
+    if activated {
+        tracing::info!(path = %profile_path.display(), "managed profile update was activated before exit");
+    } else {
+        crate::profile::ManagedConfig::replace_profile_text(profile_path, &previous)
+            .with_context(|| format!("restore {}", profile_path.display()))?;
+        tracing::warn!(
+            path = %profile_path.display(),
+            "restored the previous managed profile after an interrupted update"
+        );
+    }
+    std::fs::remove_file(&journal).with_context(|| format!("remove {}", journal.display()))
+}
+
 impl ControlPlane {
     /// Explicit update of the active managed profile; returns the new revision.
     pub async fn update_managed_profile_if_profile_matches(
@@ -881,6 +947,7 @@ impl ControlPlane {
     ) -> Result<bool> {
         let base_dir = dest.parent().unwrap_or_else(|| Path::new("."));
 
+        remove_stale_managed_candidates(base_dir);
         let staged = ManagedProfileCandidate::new(base_dir);
         let validation = async {
             ensure!(
@@ -896,14 +963,22 @@ impl ControlPlane {
 
         let previous = std::fs::read_to_string(dest)
             .with_context(|| format!("read active managed profile {}", dest.display()))?;
-        ensure!(
-            crate::profile::ManagedConfig::apply_downloaded_text(dest, text)?,
-            "managed profile candidate lost #!MANAGED-CONFIG"
-        );
+        let journal = managed_rollback_path(dest);
+        crate::profile::ManagedConfig::replace_profile_text(&journal, &previous)
+            .with_context(|| format!("write {}", journal.display()))?;
+        let written = crate::profile::ManagedConfig::apply_downloaded_text(dest, text);
+        if !matches!(written, Ok(true)) {
+            let _ = std::fs::remove_file(&journal);
+        }
+        ensure!(written?, "managed profile candidate lost #!MANAGED-CONFIG");
         let reload = match self.reload_managed_profile_locked(dest, url, text).await {
-            Ok(reload) => reload,
+            Ok(reload) => {
+                let _ = std::fs::remove_file(&journal);
+                reload
+            }
             Err(error) => {
                 let message = format!("{error:#}");
+                // A failed restore keeps the journal for startup recovery.
                 if let Err(rollback) =
                     crate::profile::ManagedConfig::replace_profile_text(dest, &previous)
                 {
@@ -916,6 +991,7 @@ impl ControlPlane {
                         dest.display()
                     );
                 }
+                let _ = std::fs::remove_file(&journal);
                 self.events.publish(
                     "runtime.reload-failed",
                     serde_json::json!({ "error": message }),
@@ -1004,6 +1080,94 @@ mod managed_profile_candidate_tests {
         task.abort();
         assert!(task.await.unwrap_err().is_cancelled());
         assert!(!path.exists());
+    }
+
+    fn recovery_fixture(
+        name: &str,
+    ) -> (std::path::PathBuf, std::path::PathBuf, std::path::PathBuf) {
+        let root = std::env::temp_dir().join(format!(
+            "spike-managed-recovery-{name}-{}-{:016x}",
+            std::process::id(),
+            rand::random::<u64>()
+        ));
+        let profiles = root.join("profiles");
+        std::fs::create_dir_all(&profiles).unwrap();
+        (
+            root.clone(),
+            profiles.join("managed.conf"),
+            root.join("cache"),
+        )
+    }
+
+    const UPDATED: &str =
+        "#!MANAGED-CONFIG https://profiles.example.test/managed\n[Rule]\nFINAL,REJECT\n";
+
+    #[tokio::test]
+    async fn interrupted_update_without_published_cache_restores_previous_text() {
+        let (root, profile, cache) = recovery_fixture("restore");
+        std::fs::write(&profile, UPDATED).unwrap();
+        let journal = super::managed_rollback_path(&profile);
+        std::fs::write(&journal, SOURCE).unwrap();
+
+        super::recover_interrupted_managed_update(&profile, &cache)
+            .await
+            .unwrap();
+
+        assert_eq!(std::fs::read_to_string(&profile).unwrap(), SOURCE);
+        assert!(!journal.exists());
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[tokio::test]
+    async fn interrupted_update_with_published_cache_keeps_new_text() {
+        let (root, profile, cache) = recovery_fixture("keep");
+        std::fs::write(&profile, UPDATED).unwrap();
+        let journal = super::managed_rollback_path(&profile);
+        std::fs::write(&journal, SOURCE).unwrap();
+        let published = crate::runtime::provider::remote_cache::cache_file(
+            &cache,
+            "managed-profile",
+            "https://profiles.example.test/managed",
+        );
+        std::fs::create_dir_all(published.parent().unwrap()).unwrap();
+        std::fs::write(&published, UPDATED).unwrap();
+
+        super::recover_interrupted_managed_update(&profile, &cache)
+            .await
+            .unwrap();
+
+        assert_eq!(std::fs::read_to_string(&profile).unwrap(), UPDATED);
+        assert!(!journal.exists());
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[tokio::test]
+    async fn recovery_removes_only_stale_candidates() {
+        let (root, profile, cache) = recovery_fixture("candidates");
+        std::fs::write(&profile, SOURCE).unwrap();
+        let base = profile.parent().unwrap();
+        let stale = base.join(".managed-profile-candidate-1-0000000000000001.conf");
+        let fresh = base.join(".managed-profile-candidate-1-0000000000000002.conf");
+        let unrelated = base.join("other.conf");
+        for path in [&stale, &fresh, &unrelated] {
+            std::fs::write(path, SOURCE).unwrap();
+        }
+        std::fs::File::options()
+            .write(true)
+            .open(&stale)
+            .unwrap()
+            .set_modified(std::time::SystemTime::now() - std::time::Duration::from_secs(2 * 86_400))
+            .unwrap();
+
+        super::recover_interrupted_managed_update(&profile, &cache)
+            .await
+            .unwrap();
+
+        assert!(!stale.exists());
+        assert!(fresh.exists());
+        assert!(unrelated.exists());
+        assert_eq!(std::fs::read_to_string(&profile).unwrap(), SOURCE);
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
