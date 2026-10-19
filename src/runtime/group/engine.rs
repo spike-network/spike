@@ -1466,7 +1466,7 @@ impl PolicyEngine {
         dial_options: crate::runtime::outbound::DialOptions,
         probe_resolver: Option<Arc<DnsResolver>>,
     ) -> Result<Arc<crate::runtime::outbound::wireguard::WireGuardSession>> {
-        let underlying = underlying.filter(|policy| !policy.eq_ignore_ascii_case("DIRECT"));
+        let underlying = config.transport_underlying(underlying);
         let scope = self.reusable_transport_scope(policy, underlying);
         crate::runtime::outbound::wireguard::session_reused(
             scope,
@@ -5725,10 +5725,8 @@ impl PolicyEngine {
     ) -> Result<u64> {
         let policy = &target.member;
         let leaf = &target.leaf;
-        let underlying = leaf
-            .underlying
-            .as_deref()
-            .filter(|underlying| !underlying.eq_ignore_ascii_case("DIRECT"))
+        let underlying = config
+            .transport_underlying(leaf.underlying.as_deref())
             .map(str::to_string);
         let scope = self.reusable_transport_scope(policy, underlying.as_deref());
         let config = Arc::clone(config);

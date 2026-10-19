@@ -5855,6 +5855,7 @@
           "type": "integer"
         },
         "endpoint": {
+          "description": "The configured endpoint, or `dynamic` for a peer that is reached at\nthe address it connected from.",
           "type": "string"
         },
         "error": {
@@ -5876,7 +5877,7 @@
           ]
         },
         "transport": {
-          "description": "`direct` or `underlying_policy`.",
+          "description": "`direct`, `underlying_policy`, or `listen`.",
           "type": "string"
         },
         "transport_endpoint": {
@@ -5935,7 +5936,7 @@
           "type": "string"
         },
         "transport": {
-          "description": "`direct` or `underlying_policy`.",
+          "description": "`direct`, `underlying_policy`, or `listen`.",
           "type": "string"
         }
       },

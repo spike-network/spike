@@ -1,0 +1,421 @@
+//! Shared UDP sockets for WireGuard sections that accept peers on a local
+//! port.
+//!
+//! One socket serves every peer of a section. Datagrams are routed to a peer
+//! by the static key in a handshake initiation or by the receiver index this
+//! node assigned, and a peer's address is learned from packets the peer's
+//! tunnel has authenticated.
+
+use super::{PeerEvent, PeerOutgoing, WireGuardSessionRuntime, record_peer_error};
+use anyhow::{Context, Result};
+use boringtun::noise::Packet;
+use boringtun::noise::handshake::parse_handshake_anon;
+use boringtun::noise::rate_limiter::RateLimiter;
+use boringtun::x25519;
+use spike_transport::UdpTrafficContext;
+use std::collections::HashMap;
+use std::io;
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
+use std::sync::{Arc, Mutex, OnceLock, Weak};
+use std::time::Duration;
+use tokio::net::UdpSocket;
+use tokio::sync::mpsc;
+use tokio::task::JoinHandle;
+
+const DATAGRAM_QUEUE: usize = 256;
+/// Handshake initiations accepted per second before routing drops them. Each
+/// one costs a Diffie-Hellman operation before the peer is known.
+const HANDSHAKE_ROUTING_LIMIT: u64 = 1_000;
+const BIND_ATTEMPTS: usize = 20;
+const BIND_RETRY_DELAY: Duration = Duration::from_millis(50);
+const RECEIVE_ERROR_DELAY: Duration = Duration::from_millis(100);
+
+type Datagram = (SocketAddr, Vec<u8>);
+
+static ENDPOINTS: OnceLock<Mutex<HashMap<u16, Weak<ListenEndpoint>>>> = OnceLock::new();
+
+/// A bound listen port. Sessions of the same section share it across
+/// reloads; the newest live subscriber receives its datagrams.
+pub(crate) struct ListenEndpoint {
+    socket: Arc<UdpSocket>,
+    subscribers: Arc<Mutex<Vec<mpsc::Sender<Datagram>>>>,
+    reader: JoinHandle<()>,
+}
+
+impl Drop for ListenEndpoint {
+    fn drop(&mut self) {
+        self.reader.abort();
+    }
+}
+
+impl ListenEndpoint {
+    pub(crate) async fn bind(port: u16, traffic: UdpTrafficContext) -> Result<Arc<Self>> {
+        let mut attempt = 0;
+        loop {
+            attempt += 1;
+            match Self::bind_once(port, &traffic) {
+                Ok(endpoint) => return Ok(endpoint),
+                // A replaced session may still be closing the socket.
+                Err(error)
+                    if error.kind() == io::ErrorKind::AddrInUse && attempt < BIND_ATTEMPTS =>
+                {
+                    tokio::time::sleep(BIND_RETRY_DELAY).await;
+                }
+                Err(error) => {
+                    return Err(error)
+                        .with_context(|| format!("bind WireGuard listen-port {port}"));
+                }
+            }
+        }
+    }
+
+    fn bind_once(port: u16, traffic: &UdpTrafficContext) -> io::Result<Arc<Self>> {
+        let mut endpoints = ENDPOINTS
+            .get_or_init(Default::default)
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        endpoints.retain(|_, endpoint| endpoint.strong_count() > 0);
+        if port != 0
+            && let Some(endpoint) = endpoints.get(&port).and_then(Weak::upgrade)
+        {
+            return Ok(endpoint);
+        }
+        let socket = Arc::new(bind_socket(port)?);
+        let subscribers = Arc::new(Mutex::new(Vec::new()));
+        let reader = tokio::spawn(read_datagrams(
+            Arc::clone(&socket),
+            Arc::clone(&subscribers),
+            traffic.clone(),
+        ));
+        let endpoint = Arc::new(Self {
+            socket,
+            subscribers,
+            reader,
+        });
+        if port != 0 {
+            endpoints.insert(port, Arc::downgrade(&endpoint));
+        }
+        Ok(endpoint)
+    }
+
+    pub(crate) fn local_addr(&self) -> io::Result<SocketAddr> {
+        self.socket.local_addr()
+    }
+
+    fn subscribe(&self) -> mpsc::Receiver<Datagram> {
+        let (sender, receiver) = mpsc::channel(DATAGRAM_QUEUE);
+        self.subscribers
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .push(sender);
+        receiver
+    }
+
+    async fn send_to(
+        &self,
+        packet: &[u8],
+        destination: SocketAddr,
+        traffic: &UdpTrafficContext,
+    ) -> io::Result<usize> {
+        let local = self.socket.local_addr()?;
+        let destination = socket_destination(local, destination).ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::AddrNotAvailable,
+                format!("listen socket {local} cannot reach {destination}"),
+            )
+        })?;
+        traffic
+            .meter(&self.socket)
+            .send_to(packet, &destination)
+            .await
+    }
+}
+
+/// Prefer a dual-stack socket so peers of either family can connect.
+fn bind_socket(port: u16) -> io::Result<UdpSocket> {
+    fn bind(address: SocketAddr) -> io::Result<UdpSocket> {
+        let socket = socket2::Socket::new(
+            socket2::Domain::for_address(address),
+            socket2::Type::DGRAM,
+            Some(socket2::Protocol::UDP),
+        )?;
+        if address.is_ipv6() {
+            socket.set_only_v6(false)?;
+        }
+        socket.set_nonblocking(true)?;
+        socket.bind(&address.into())?;
+        UdpSocket::from_std(socket.into())
+    }
+    match bind(SocketAddr::new(IpAddr::V6(Ipv6Addr::UNSPECIFIED), port)) {
+        Err(error) if error.kind() != io::ErrorKind::AddrInUse => {
+            bind(SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), port))
+        }
+        result => result,
+    }
+}
+
+/// Address `destination` the way the listen socket's family requires.
+fn socket_destination(local: SocketAddr, destination: SocketAddr) -> Option<SocketAddr> {
+    match (local, destination) {
+        (SocketAddr::V6(_), SocketAddr::V4(v4)) => Some(SocketAddr::new(
+            IpAddr::V6(v4.ip().to_ipv6_mapped()),
+            v4.port(),
+        )),
+        (SocketAddr::V4(_), SocketAddr::V6(v6)) => v6
+            .ip()
+            .to_ipv4_mapped()
+            .map(|ip| SocketAddr::new(IpAddr::V4(ip), v6.port())),
+        _ => Some(destination),
+    }
+}
+
+/// The first configured endpoint address the listen socket can reach.
+pub(super) fn reachable_address(local: SocketAddr, addresses: &[SocketAddr]) -> Option<SocketAddr> {
+    addresses
+        .iter()
+        .copied()
+        .find(|address| socket_destination(local, *address).is_some())
+}
+
+async fn read_datagrams(
+    socket: Arc<UdpSocket>,
+    subscribers: Arc<Mutex<Vec<mpsc::Sender<Datagram>>>>,
+    traffic: UdpTrafficContext,
+) {
+    let metered = traffic.meter(&socket);
+    let mut buffer = vec![0; 65_535];
+    loop {
+        let (length, source) = match metered.recv_from(&mut buffer).await {
+            Ok(received) => received,
+            Err(error) => {
+                // Unreachable notices for earlier sends surface here on some
+                // platforms; the socket itself keeps working.
+                tracing::debug!(%error, "WireGuard listen socket receive failed");
+                tokio::time::sleep(RECEIVE_ERROR_DELAY).await;
+                continue;
+            }
+        };
+        let source = SocketAddr::new(source.ip().to_canonical(), source.port());
+        let subscriber = {
+            let mut subscribers = subscribers
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            subscribers.retain(|subscriber| !subscriber.is_closed());
+            subscribers.last().cloned()
+        };
+        if let Some(subscriber) = subscriber {
+            // Dropping under backpressure is ordinary UDP loss.
+            let _ = subscriber.try_send((source, buffer[..length].to_vec()));
+        }
+    }
+}
+
+/// Route the session's datagrams to the peer they belong to.
+pub(super) async fn run_listen_demux(
+    endpoint: Arc<ListenEndpoint>,
+    private_key: [u8; 32],
+    public_keys: Vec<[u8; 32]>,
+    incoming: mpsc::Sender<PeerEvent>,
+) {
+    let mut datagrams = endpoint.subscribe();
+    let private = x25519::StaticSecret::from(private_key);
+    let public = x25519::PublicKey::from(&private);
+    let limiter = RateLimiter::new(&public, HANDSHAKE_ROUTING_LIMIT);
+    let mut reset = tokio::time::interval(Duration::from_secs(1));
+    reset.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    loop {
+        tokio::select! {
+            _ = reset.tick() => limiter.reset_count(),
+            datagram = datagrams.recv() => {
+                // A newer session took over the port.
+                let Some((source, mut packet)) = datagram else {
+                    return;
+                };
+                // Reserved header bytes; some clients fill them.
+                if let Some(reserved) = packet.get_mut(1..4) {
+                    reserved.fill(0);
+                }
+                let Some(peer) = route_datagram(&packet, &private, &public, &public_keys, &limiter)
+                else {
+                    tracing::trace!(%source, "dropping WireGuard datagram for no configured peer");
+                    continue;
+                };
+                if incoming
+                    .send(PeerEvent::Packet {
+                        peer,
+                        packet,
+                        source: Some(source),
+                    })
+                    .await
+                    .is_err()
+                {
+                    return;
+                }
+            }
+        }
+    }
+}
+
+fn route_datagram(
+    packet: &[u8],
+    private: &x25519::StaticSecret,
+    public: &x25519::PublicKey,
+    public_keys: &[[u8; 32]],
+    limiter: &RateLimiter,
+) -> Option<usize> {
+    let mut cookie = [0; 64];
+    let receiver_index = match limiter.verify_packet(None, packet, &mut cookie).ok()? {
+        Packet::HandshakeInit(initiation) => {
+            let half = parse_handshake_anon(private, public, &initiation).ok()?;
+            return public_keys
+                .iter()
+                .position(|key| *key == half.peer_static_public);
+        }
+        Packet::HandshakeResponse(response) => response.receiver_idx,
+        Packet::PacketCookieReply(reply) => reply.receiver_idx,
+        Packet::PacketData(data) => data.receiver_idx,
+    };
+    // Sessions number their tunnels from one and keep the number in the
+    // upper 24 bits of every index they assign.
+    usize::try_from(receiver_index >> 8)
+        .ok()?
+        .checked_sub(1)
+        .filter(|peer| *peer < public_keys.len())
+}
+
+/// Send a peer's datagrams from the listen socket to its latest address.
+pub(super) async fn run_listen_peer(
+    peer: usize,
+    endpoint: Arc<ListenEndpoint>,
+    mut address: Option<SocketAddr>,
+    mut outgoing: mpsc::Receiver<PeerOutgoing>,
+    runtime: Arc<Mutex<WireGuardSessionRuntime>>,
+    traffic: UdpTrafficContext,
+) {
+    while let Some(message) = outgoing.recv().await {
+        match message {
+            PeerOutgoing::Learn(source) => {
+                if address == Some(source) {
+                    continue;
+                }
+                tracing::debug!(peer, previous = ?address, %source, "learned WireGuard peer address");
+                address = Some(source);
+                let mut status = runtime
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                if let Some(status) = status.peers.get_mut(peer) {
+                    status.transport_endpoint = Some(source.to_string());
+                    status.error = None;
+                }
+            }
+            PeerOutgoing::Packet(packet) => {
+                let Some(destination) = address else {
+                    tracing::trace!(peer, "WireGuard peer has no address yet");
+                    continue;
+                };
+                // One unreachable peer must not stop the others.
+                if let Err(error) = endpoint.send_to(&packet, destination, &traffic).await {
+                    record_peer_error(&runtime, peer, &error.to_string());
+                    tracing::debug!(peer, %error, "failed to send WireGuard listen datagram");
+                }
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn destinations_follow_the_socket_family() {
+        let v6 = "[::]:51820".parse().unwrap();
+        let v4 = "0.0.0.0:51820".parse().unwrap();
+        let peer_v4: SocketAddr = "192.0.2.1:51820".parse().unwrap();
+        let peer_v6: SocketAddr = "[2001:db8::1]:51820".parse().unwrap();
+        assert_eq!(
+            socket_destination(v6, peer_v4),
+            Some("[::ffff:192.0.2.1]:51820".parse().unwrap())
+        );
+        assert_eq!(socket_destination(v6, peer_v6), Some(peer_v6));
+        assert_eq!(socket_destination(v4, peer_v4), Some(peer_v4));
+        assert_eq!(socket_destination(v4, peer_v6), None);
+        assert_eq!(reachable_address(v4, &[peer_v6, peer_v4]), Some(peer_v4));
+    }
+
+    #[test]
+    fn data_packets_route_by_assigned_index() {
+        let private = x25519::StaticSecret::from([7; 32]);
+        let public = x25519::PublicKey::from(&private);
+        let limiter = RateLimiter::new(&public, HANDSHAKE_ROUTING_LIMIT);
+        let keys = [[1; 32], [2; 32]];
+        let data = |index: u32| {
+            let mut packet = vec![0; 32];
+            packet[0] = 4;
+            packet[4..8].copy_from_slice(&index.to_le_bytes());
+            packet
+        };
+        assert_eq!(
+            route_datagram(&data(2 << 8 | 5), &private, &public, &keys, &limiter),
+            Some(1)
+        );
+        assert_eq!(
+            route_datagram(&data(1 << 8), &private, &public, &keys, &limiter),
+            Some(0)
+        );
+        assert_eq!(
+            route_datagram(&data(3 << 8), &private, &public, &keys, &limiter),
+            None
+        );
+        assert_eq!(
+            route_datagram(&data(5), &private, &public, &keys, &limiter),
+            None
+        );
+        assert_eq!(
+            route_datagram(&[1, 0, 0, 0], &private, &public, &keys, &limiter),
+            None
+        );
+    }
+
+    #[tokio::test]
+    async fn sessions_share_a_port_and_the_newest_receives() {
+        let first = ListenEndpoint::bind(0, UdpTrafficContext::default())
+            .await
+            .unwrap();
+        let port = first.local_addr().unwrap().port();
+        drop(first);
+        let endpoint = ListenEndpoint::bind(port, UdpTrafficContext::default())
+            .await
+            .unwrap();
+        let shared = ListenEndpoint::bind(port, UdpTrafficContext::default())
+            .await
+            .unwrap();
+        assert!(Arc::ptr_eq(&endpoint, &shared));
+        let mut older = endpoint.subscribe();
+        let mut newer = shared.subscribe();
+        let client = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        client
+            .send_to(b"datagram", ("127.0.0.1", port))
+            .await
+            .unwrap();
+        let (source, packet) = tokio::time::timeout(Duration::from_secs(5), newer.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(packet, b"datagram");
+        assert_eq!(source, client.local_addr().unwrap());
+        assert!(older.try_recv().is_err());
+
+        endpoint
+            .send_to(b"reply", source, &UdpTrafficContext::default())
+            .await
+            .unwrap();
+        let mut buffer = [0; 16];
+        let (length, _) =
+            tokio::time::timeout(Duration::from_secs(5), client.recv_from(&mut buffer))
+                .await
+                .unwrap()
+                .unwrap();
+        assert_eq!(&buffer[..length], b"reply");
+    }
+}

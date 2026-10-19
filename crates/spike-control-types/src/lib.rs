@@ -442,7 +442,7 @@ pub struct ControlPolicy {
 pub struct ControlWireGuardStatus {
     /// `idle`, `starting`, `ready`, or `failed`.
     pub state: String,
-    /// `direct` or `underlying_policy`.
+    /// `direct`, `underlying_policy`, or `listen`.
     pub transport: String,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub local_addresses: Vec<String>,
@@ -458,8 +458,10 @@ pub struct ControlWireGuardStatus {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct ControlWireGuardPeerStatus {
+    /// The configured endpoint, or `dynamic` for a peer that is reached at
+    /// the address it connected from.
     pub endpoint: String,
-    /// `direct` or `underlying_policy`.
+    /// `direct`, `underlying_policy`, or `listen`.
     pub transport: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub transport_endpoint: Option<String>,

@@ -8,6 +8,7 @@ use crate::profile::{Entry, Profile};
 mod dns_flight;
 pub(crate) mod editor;
 mod inbound;
+mod listen;
 
 pub(crate) use inbound::{PeerInboundHandler, PeerInboundIo, PeerInboundSlot, PeerTcpConnection};
 
@@ -169,6 +170,12 @@ impl WireGuardPeerConfig {
         self.endpoint_port
     }
 
+    /// Peers of a listening section may omit the endpoint and are reached
+    /// at the address they last connected from.
+    fn has_endpoint(&self) -> bool {
+        !self.endpoint_host.is_empty()
+    }
+
     fn allows(&self, address: IpAddr) -> bool {
         self.allowed_ips
             .iter()
@@ -185,8 +192,10 @@ pub struct WireGuardConfig {
     prefer_ipv6: bool,
     mtu: usize,
     allow_peer_access: bool,
+    listen_port: Option<u16>,
     peers: Vec<WireGuardPeerConfig>,
     identity_digest: [u8; 32],
+    ignored_underlying_reported: Arc<AtomicBool>,
 }
 
 impl fmt::Debug for WireGuardConfig {
@@ -200,6 +209,7 @@ impl fmt::Debug for WireGuardConfig {
             .field("prefer_ipv6", &self.prefer_ipv6)
             .field("mtu", &self.mtu)
             .field("allow_peer_access", &self.allow_peer_access)
+            .field("listen_port", &self.listen_port)
             .field("peers", &self.peers)
             .finish()
     }
@@ -215,8 +225,10 @@ impl WireGuardConfig {
             prefer_ipv6,
             mtu,
             allow_peer_access,
+            listen_port,
             peers,
             identity_digest: _,
+            ignored_underlying_reported: _,
         } = self;
         let dns = dns_servers
             .iter()
@@ -262,8 +274,13 @@ impl WireGuardConfig {
             peers
         ]);
         // Appended only when set so existing policies keep their history.
-        if *allow_peer_access && let Some(fields) = fields.as_array_mut() {
-            fields.push(serde_json::json!(["allow-peer-access"]));
+        if let Some(fields) = fields.as_array_mut() {
+            if *allow_peer_access {
+                fields.push(serde_json::json!(["allow-peer-access"]));
+            }
+            if let Some(port) = listen_port {
+                fields.push(serde_json::json!(["listen-port", port]));
+            }
         }
         super::history::digest(fields)
     }
@@ -276,6 +293,22 @@ impl WireGuardConfig {
     /// keeps the session running from profile load.
     pub(crate) fn peer_access(&self) -> bool {
         self.allow_peer_access
+    }
+
+    /// The policy that carries peer datagrams. A section with a listen-port
+    /// always uses its own socket, so its underlying-proxy is ignored.
+    pub(crate) fn transport_underlying<'a>(&self, underlying: Option<&'a str>) -> Option<&'a str> {
+        let underlying = underlying.filter(|policy| !policy.eq_ignore_ascii_case("DIRECT"));
+        if self.listen_port.is_some() && underlying.is_some() {
+            if !self
+                .ignored_underlying_reported
+                .swap(true, Ordering::Relaxed)
+            {
+                tracing::warn!("WireGuard listen-port ignores underlying-proxy");
+            }
+            return None;
+        }
+        underlying
     }
 
     pub(crate) fn uses_native_probe(&self) -> bool {
@@ -337,6 +370,7 @@ pub(crate) fn config_from_profile(
     let mut prefer_ipv6 = false;
     let mut mtu = DEFAULT_MTU;
     let mut allow_peer_access = None;
+    let mut listen_port = None;
     let mut peers = Vec::new();
 
     for entry in &section.entries {
@@ -385,6 +419,7 @@ pub(crate) fn config_from_profile(
                 parse_bool(value, "allow-peer-access")?,
                 "allow-peer-access",
             )?,
+            "listen-port" => set_once(&mut listen_port, parse_listen_port(value)?, "listen-port")?,
             "peer" => {
                 for peer in split_peer_groups(value)? {
                     peers.push(parse_peer(&peer)?);
@@ -404,7 +439,16 @@ pub(crate) fn config_from_profile(
     if peers.is_empty() {
         bail!("WireGuard section requires at least one peer");
     }
-    let allow_peer_access = allow_peer_access.unwrap_or(false);
+    if listen_port.is_some() {
+        let mut keys = std::collections::HashSet::new();
+        if !peers.iter().all(|peer| keys.insert(peer.public_key)) {
+            bail!("WireGuard peers sharing a listen-port must have distinct public keys.");
+        }
+    } else if peers.iter().any(|peer| !peer.has_endpoint()) {
+        bail!("A WireGuard peer without endpoint requires listen-port.");
+    }
+    // Listening for peers implies accepting their connections.
+    let allow_peer_access = allow_peer_access.unwrap_or(false) || listen_port.is_some();
     for peer in &mut peers {
         peer.keepalive = match peer.keepalive {
             Some(0) => None,
@@ -441,6 +485,7 @@ pub(crate) fn config_from_profile(
         prefer_ipv6,
         mtu,
         allow_peer_access,
+        listen_port,
         &peers,
     );
     Ok(Arc::new(WireGuardConfig {
@@ -451,8 +496,10 @@ pub(crate) fn config_from_profile(
         prefer_ipv6,
         mtu,
         allow_peer_access,
+        listen_port,
         peers,
         identity_digest,
+        ignored_underlying_reported: Arc::default(),
     }))
 }
 
@@ -461,6 +508,14 @@ fn set_once<T>(slot: &mut Option<T>, value: T, name: &str) -> Result<()> {
         bail!("duplicate WireGuard {name}");
     }
     Ok(())
+}
+
+fn parse_listen_port(value: &str) -> Result<u16> {
+    value
+        .trim()
+        .parse::<u16>()
+        .ok()
+        .context("listen-port must be between 0 and 65535.")
 }
 
 fn parse_bool(value: &str, name: &str) -> Result<bool> {
@@ -648,8 +703,11 @@ fn parse_peer(value: &str) -> Result<WireGuardPeerConfig> {
     if allowed_ips.is_empty() {
         bail!("WireGuard peer allowed-ips must not be empty");
     }
-    let (endpoint_host, endpoint_port) =
-        parse_endpoint(param("endpoint").context("WireGuard peer is missing endpoint")?)?;
+    // Whether a peer may omit it depends on the section's listen-port.
+    let (endpoint_host, endpoint_port) = param("endpoint")
+        .map(parse_endpoint)
+        .transpose()?
+        .unwrap_or_default();
     let keepalive = param("keepalive")
         .map(|value| {
             value
@@ -734,6 +792,7 @@ fn config_digest(
     prefer_ipv6: bool,
     mtu: usize,
     allow_peer_access: bool,
+    listen_port: Option<u16>,
     peers: &[WireGuardPeerConfig],
 ) -> [u8; 32] {
     let mut digest = blake3::Hasher::new();
@@ -744,6 +803,10 @@ fn config_digest(
     digest.update(&mtu.to_le_bytes());
     if allow_peer_access {
         digest.update(b"allow-peer-access\0");
+    }
+    if let Some(port) = listen_port {
+        digest.update(b"listen-port\0");
+        digest.update(&port.to_le_bytes());
     }
     for server in dns_servers {
         digest.update(format!("{server:?}\0").as_bytes());
@@ -769,6 +832,13 @@ pub(crate) enum PeerTransport {
         metrics: Arc<RuntimeMetrics>,
     },
     Policy(PolicyDatagram),
+    /// The section's shared listen socket, with the peer's configured
+    /// address when it has one.
+    Listen {
+        endpoint: Arc<listen::ListenEndpoint>,
+        address: Option<SocketAddr>,
+        metrics: Arc<RuntimeMetrics>,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -814,7 +884,9 @@ fn bounded_status_error(error: &str) -> String {
 }
 
 fn configured_peer_endpoint(peer: &WireGuardPeerConfig) -> String {
-    if peer.endpoint_host.contains(':')
+    if !peer.has_endpoint() {
+        "dynamic".into()
+    } else if peer.endpoint_host.contains(':')
         && peer.endpoint_host.parse::<Ipv6Addr>().is_ok()
         && !peer.endpoint_host.starts_with('[')
     {
@@ -829,6 +901,9 @@ pub(crate) async fn prepare_direct_transports(
     resolver: Option<Arc<DnsResolver>>,
     metrics: Arc<RuntimeMetrics>,
 ) -> Result<Vec<PeerTransport>> {
+    if let Some(port) = config.listen_port {
+        return prepare_listen_transports(config, port, resolver, metrics).await;
+    }
     let mut transports = Vec::with_capacity(config.peers.len());
     for peer in &config.peers {
         let addresses = resolve_endpoint_addresses(peer, resolver.as_deref(), false).await?;
@@ -836,6 +911,38 @@ pub(crate) async fn prepare_direct_transports(
         transports.push(PeerTransport::Direct {
             socket,
             resolver: resolver.clone(),
+            metrics: Arc::clone(&metrics),
+        });
+    }
+    Ok(transports)
+}
+
+async fn prepare_listen_transports(
+    config: &WireGuardConfig,
+    port: u16,
+    resolver: Option<Arc<DnsResolver>>,
+    metrics: Arc<RuntimeMetrics>,
+) -> Result<Vec<PeerTransport>> {
+    let endpoint = listen::ListenEndpoint::bind(port, metrics.udp_traffic_context()).await?;
+    let local = endpoint.local_addr()?;
+    let mut transports = Vec::with_capacity(config.peers.len());
+    for (index, peer) in config.peers.iter().enumerate() {
+        let address = if peer.has_endpoint() {
+            // The peer can still connect in, so an unresolved endpoint only
+            // delays this node's first handshake.
+            match resolve_endpoint_addresses(peer, resolver.as_deref(), false).await {
+                Ok(addresses) => listen::reachable_address(local, &addresses),
+                Err(error) => {
+                    tracing::warn!(peer = index, error = %format_args!("{error:#}"), "failed to resolve WireGuard peer endpoint");
+                    None
+                }
+            }
+        } else {
+            None
+        };
+        transports.push(PeerTransport::Listen {
+            endpoint: Arc::clone(&endpoint),
+            address,
             metrics: Arc::clone(&metrics),
         });
     }
@@ -926,8 +1033,23 @@ fn endpoint_refresh_interval() -> Duration {
 }
 
 enum PeerEvent {
-    Packet { peer: usize, packet: Vec<u8> },
-    Error { peer: usize, reason: String },
+    /// `source` is set when the transport can follow the peer to a new
+    /// address.
+    Packet {
+        peer: usize,
+        packet: Vec<u8>,
+        source: Option<SocketAddr>,
+    },
+    Error {
+        peer: usize,
+        reason: String,
+    },
+}
+
+enum PeerOutgoing {
+    Packet(Vec<u8>),
+    /// The peer's tunnel authenticated a packet from this address.
+    Learn(SocketAddr),
 }
 
 enum DriverCommand {
@@ -948,7 +1070,7 @@ async fn run_direct_peer(
     config: WireGuardPeerConfig,
     mut socket: Arc<UdpSocket>,
     resolver: Option<Arc<DnsResolver>>,
-    mut outgoing: mpsc::Receiver<Vec<u8>>,
+    mut outgoing: mpsc::Receiver<PeerOutgoing>,
     incoming: mpsc::Sender<PeerEvent>,
     runtime: Arc<Mutex<WireGuardSessionRuntime>>,
     metrics: Arc<RuntimeMetrics>,
@@ -968,6 +1090,9 @@ async fn run_direct_peer(
                 let Some(packet) = packet else {
                     return;
                 };
+                let PeerOutgoing::Packet(packet) = packet else {
+                    continue;
+                };
                 if let Err(error) = send_direct_peer_packet(&metered, &packet).await {
                     record_peer_error(&runtime, peer, &error.to_string());
                     let _ = incoming.send(PeerEvent::Error {
@@ -983,6 +1108,7 @@ async fn run_direct_peer(
                         if incoming.send(PeerEvent::Packet {
                             peer,
                             packet: buffer[..length].to_vec(),
+                            source: None,
                         }).await.is_err() {
                             return;
                         }
@@ -1118,7 +1244,7 @@ async fn run_policy_peer(
     endpoint_host: String,
     endpoint_port: u16,
     mut datagram: PolicyDatagram,
-    mut outgoing: mpsc::Receiver<Vec<u8>>,
+    mut outgoing: mpsc::Receiver<PeerOutgoing>,
     incoming: mpsc::Sender<PeerEvent>,
     runtime: Arc<Mutex<WireGuardSessionRuntime>>,
 ) {
@@ -1127,6 +1253,9 @@ async fn run_policy_peer(
             packet = outgoing.recv() => {
                 let Some(packet) = packet else {
                     return;
+                };
+                let PeerOutgoing::Packet(packet) = packet else {
+                    continue;
                 };
                 if let Err(error) = datagram
                     .send(endpoint_host.clone(), endpoint_port, packet)
@@ -1153,7 +1282,7 @@ async fn run_policy_peer(
                             );
                             continue;
                         }
-                        if incoming.send(PeerEvent::Packet { peer, packet }).await.is_err() {
+                        if incoming.send(PeerEvent::Packet { peer, packet, source: None }).await.is_err() {
                             return;
                         }
                     }
@@ -1168,6 +1297,18 @@ async fn run_policy_peer(
                 }
             }
         }
+    }
+}
+
+/// Whether the first result of decapsulating a datagram shows that it came
+/// from the configured peer. Cookie replies are sent without authenticating
+/// the initiation, so they prove nothing.
+fn proves_peer(result: &OwnedTunnResult, is_data: bool) -> bool {
+    match result {
+        OwnedTunnResult::Network(packet) => packet.first() != Some(&3),
+        OwnedTunnResult::Tunnel(_, _) => true,
+        OwnedTunnResult::Done => is_data,
+        OwnedTunnResult::Error(_) => false,
     }
 }
 
@@ -1388,7 +1529,7 @@ async fn send_peer_packet(
     peer: usize,
     mut packet: Vec<u8>,
     peers: &[TunnelPeer],
-    transports: &[mpsc::Sender<Vec<u8>>],
+    transports: &[mpsc::Sender<PeerOutgoing>],
     runtime: &Arc<Mutex<WireGuardSessionRuntime>>,
 ) -> Result<()> {
     if packet.first() == Some(&1) {
@@ -1406,7 +1547,7 @@ async fn send_peer_packet(
         packet[1..4].copy_from_slice(&client_id);
     }
     transports[peer]
-        .send(packet)
+        .send(PeerOutgoing::Packet(packet))
         .await
         .map_err(|_| anyhow::anyhow!("WireGuard peer transport {peer} stopped"))
 }
@@ -1417,7 +1558,7 @@ async fn send_inner_packet(
     packet: Bytes,
     config: &WireGuardConfig,
     peers: &mut [TunnelPeer],
-    transports: &[mpsc::Sender<Vec<u8>>],
+    transports: &[mpsc::Sender<PeerOutgoing>],
     runtime: &Arc<Mutex<WireGuardSessionRuntime>>,
     ecn: EcnMode,
     ipv6_identification: &AtomicU32,
@@ -1451,7 +1592,7 @@ async fn run_wireguard_driver(
     config: Arc<WireGuardConfig>,
     mut pipe: WakingPipe,
     mut peers: Vec<TunnelPeer>,
-    peer_transports: Vec<mpsc::Sender<Vec<u8>>>,
+    peer_transports: Vec<mpsc::Sender<PeerOutgoing>>,
     mut peer_events: mpsc::Receiver<PeerEvent>,
     mut commands: mpsc::Receiver<DriverCommand>,
     healthy: Arc<AtomicBool>,
@@ -1463,6 +1604,7 @@ async fn run_wireguard_driver(
     let mut timer = tokio::time::interval(TIMER_INTERVAL);
     timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let mut pending_probes: Vec<PendingProbe> = Vec::new();
+    let mut learned: Vec<Option<SocketAddr>> = vec![None; peers.len()];
     let ipv6_identification = AtomicU32::new(1);
     let result = async {
         loop {
@@ -1571,8 +1713,9 @@ async fn run_wireguard_driver(
                         PeerEvent::Error { peer, reason } => {
                             bail!("WireGuard peer {peer} transport failed: {reason}");
                         }
-                        PeerEvent::Packet { peer, mut packet } => {
+                        PeerEvent::Packet { peer, mut packet, source } => {
                             let is_handshake_response = packet.first() == Some(&2);
+                            let is_data = packet.first() == Some(&4);
                             let (message_type, receiver_index, counter) =
                                 packet_diagnostics(&packet);
                             if peers[peer].config.client_id.is_some() && packet.len() >= 4 {
@@ -1582,11 +1725,25 @@ async fn run_wireguard_driver(
                             let mut accepted_handshake = false;
                             loop {
                                 let mut output = vec![0; config.mtu.saturating_add(256).max(2048)];
-                                let result = peers[peer]
-                                    .tunnel
-                                    .decapsulate(None, input, &mut output);
+                                let first = !input.is_empty();
+                                let result = own_tunn_result(
+                                    peers[peer].tunnel.decapsulate(None, input, &mut output),
+                                );
                                 input = &[];
-                                match own_tunn_result(result) {
+                                // Learn before replying so a handshake response
+                                // reaches a peer that connected from a new address.
+                                if first
+                                    && let Some(source) = source
+                                    && learned[peer] != Some(source)
+                                    && proves_peer(&result, is_data)
+                                {
+                                    learned[peer] = Some(source);
+                                    peer_transports[peer]
+                                        .send(PeerOutgoing::Learn(source))
+                                        .await
+                                        .map_err(|_| anyhow::anyhow!("WireGuard peer transport {peer} stopped"))?;
+                                }
+                                match result {
                                     OwnedTunnResult::Done => break,
                                     OwnedTunnResult::Network(packet) => {
                                         send_peer_packet(
@@ -1769,6 +1926,13 @@ impl WireGuardSession {
                         last_handshake: None,
                         error: None,
                     },
+                    PeerTransport::Listen { address, .. } => WireGuardPeerRuntime {
+                        transport: "listen".into(),
+                        transport_endpoint: address.map(|address| address.to_string()),
+                        handshake_started: None,
+                        last_handshake: None,
+                        error: None,
+                    },
                 })
                 .collect(),
             error: None,
@@ -1814,7 +1978,8 @@ impl WireGuardSession {
 
         let (peer_event_tx, peer_events) = mpsc::channel(NETWORK_PACKET_QUEUE);
         let mut peer_senders = Vec::with_capacity(transports.len());
-        let mut peer_tasks = Vec::with_capacity(transports.len());
+        let mut peer_tasks = Vec::with_capacity(transports.len() + 1);
+        let mut listen_endpoint = None;
         for (index, transport) in transports.into_iter().enumerate() {
             let (sender, receiver) = mpsc::channel(NETWORK_PACKET_QUEUE);
             peer_senders.push(sender);
@@ -1849,7 +2014,30 @@ impl WireGuardSession {
                         Arc::clone(&runtime),
                     )),
                 ),
+                PeerTransport::Listen {
+                    endpoint,
+                    address,
+                    metrics,
+                } => {
+                    listen_endpoint.get_or_insert_with(|| Arc::clone(&endpoint));
+                    tokio::spawn(listen::run_listen_peer(
+                        index,
+                        endpoint,
+                        address,
+                        receiver,
+                        Arc::clone(&runtime),
+                        metrics.udp_traffic_context(),
+                    ))
+                }
             });
+        }
+        if let Some(endpoint) = listen_endpoint {
+            peer_tasks.push(tokio::spawn(listen::run_listen_demux(
+                endpoint,
+                config.private_key,
+                config.peers.iter().map(|peer| peer.public_key).collect(),
+                peer_event_tx.clone(),
+            )));
         }
         drop(peer_event_tx);
 
@@ -2143,7 +2331,9 @@ fn configured_runtime_status(
     config: &WireGuardConfig,
     chained_transport: bool,
 ) -> WireGuardRuntimeStatus {
-    let transport = if chained_transport {
+    let transport = if config.listen_port.is_some() {
+        "listen"
+    } else if chained_transport {
         "underlying_policy"
     } else {
         "direct"
@@ -3034,12 +3224,17 @@ mod tests {
             Arc::clone(&metrics),
         ));
         let first = b"\x04first";
-        send.send(first.to_vec()).await.unwrap();
+        send.send(PeerOutgoing::Packet(first.to_vec()))
+            .await
+            .unwrap();
         let mut buffer = [0; 32];
         let (bytes, peer) = old_server.recv_from(&mut buffer).await.unwrap();
         assert_eq!(&buffer[..bytes], first);
         old_server.send_to(b"one", peer).await.unwrap();
-        let Some(PeerEvent::Packet { peer: 0, packet }) = received.recv().await else {
+        let Some(PeerEvent::Packet {
+            peer: 0, packet, ..
+        }) = received.recv().await
+        else {
             panic!("missing first peer packet");
         };
         assert_eq!(packet, b"one");
@@ -3062,7 +3257,9 @@ mod tests {
         .await
         .unwrap();
         let second = b"\x04second";
-        send.send(second.to_vec()).await.unwrap();
+        send.send(PeerOutgoing::Packet(second.to_vec()))
+            .await
+            .unwrap();
         let (bytes, peer) =
             tokio::time::timeout(Duration::from_secs(1), new_server.recv_from(&mut buffer))
                 .await
@@ -3070,7 +3267,10 @@ mod tests {
                 .unwrap();
         assert_eq!(&buffer[..bytes], second);
         new_server.send_to(b"two", peer).await.unwrap();
-        let Some(PeerEvent::Packet { peer: 0, packet }) = received.recv().await else {
+        let Some(PeerEvent::Packet {
+            peer: 0, packet, ..
+        }) = received.recv().await
+        else {
             panic!("missing refreshed peer packet");
         };
         assert_eq!(packet, b"two");
@@ -3200,17 +3400,209 @@ mod tests {
         let _ = (sent, received);
     }
 
-    #[tokio::test]
-    async fn peer_access_delivers_peer_datagrams_and_encrypts_replies() {
-        struct Capture(std::sync::Mutex<Option<tokio::sync::oneshot::Sender<PeerInboundIo>>>);
-        impl PeerInboundHandler for Capture {
-            fn attach(&self, io: PeerInboundIo) {
-                if let Some(sender) = self.0.lock().unwrap().take() {
-                    let _ = sender.send(io);
-                }
+    /// The peer at 192.0.2.1 sends 40000 -> 198.51.100.1:5353 through this
+    /// node and expects the reply to come back encrypted.
+    fn peer_udp_request() -> Vec<u8> {
+        let mut request = vec![0_u8; 28 + 4];
+        request[0] = 0x45;
+        request[2..4].copy_from_slice(&32_u16.to_be_bytes());
+        request[8] = 64;
+        request[9] = 17;
+        request[12..16].copy_from_slice(&[192, 0, 2, 1]);
+        request[16..20].copy_from_slice(&[198, 51, 100, 1]);
+        let checksum = ipv4_checksum(&request);
+        request[10..12].copy_from_slice(&checksum.to_be_bytes());
+        request[20..22].copy_from_slice(&40000_u16.to_be_bytes());
+        request[22..24].copy_from_slice(&5353_u16.to_be_bytes());
+        request[24..26].copy_from_slice(&12_u16.to_be_bytes());
+        request[28..].copy_from_slice(b"ping");
+        request
+    }
+
+    struct CaptureInbound(std::sync::Mutex<Option<tokio::sync::oneshot::Sender<PeerInboundIo>>>);
+
+    impl PeerInboundHandler for CaptureInbound {
+        fn attach(&self, io: PeerInboundIo) {
+            if let Some(sender) = self.0.lock().unwrap().take() {
+                let _ = sender.send(io);
             }
         }
+    }
 
+    #[tokio::test]
+    async fn listen_port_accepts_a_peer_and_replies_to_its_address() {
+        let client_private = x25519::StaticSecret::from([3_u8; 32]);
+        let client_public = x25519::PublicKey::from(&client_private);
+        let server_private = x25519::StaticSecret::from([4_u8; 32]);
+        let server_public = x25519::PublicKey::from(&server_private);
+        // The connecting peer is listed second so routing by key and index
+        // is exercised; the first peer never connects.
+        let source = profile(&format!(
+            "private-key = {}\n\
+             self-ip = 192.0.2.2\n\
+             listen-port = 0\n\
+             peer = (public-key = {}, allowed-ips = 203.0.113.0/24)\n\
+             peer = (public-key = {}, allowed-ips = \"192.0.2.0/24, 198.51.100.0/24\")",
+            base64::engine::general_purpose::STANDARD.encode(server_private.to_bytes()),
+            key(9),
+            base64::engine::general_purpose::STANDARD.encode(client_public.as_bytes()),
+        ));
+        let config = config_from_profile(&source, "test").unwrap();
+        assert!(config.peer_access());
+
+        let (attached, inbound_io) = tokio::sync::oneshot::channel();
+        let handler: Arc<dyn PeerInboundHandler> =
+            Arc::new(CaptureInbound(std::sync::Mutex::new(Some(attached))));
+        let (_slot, slot) = tokio::sync::watch::channel(Some(handler));
+        let transports = prepare_direct_transports(&config, None, RuntimeMetrics::new())
+            .await
+            .unwrap();
+        let PeerTransport::Listen { endpoint, .. } = &transports[1] else {
+            panic!("expected a listen transport");
+        };
+        let port = endpoint.local_addr().unwrap().port();
+        let session = WireGuardSession::start(config, transports, EcnMode::Off, Some(slot))
+            .await
+            .unwrap();
+
+        let client_socket = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+        let client_address = client_socket.local_addr().unwrap();
+        let server = (Ipv4Addr::LOCALHOST, port);
+        let mut tunnel = Tunn::new(client_private, server_public, None, None, 5, None);
+        let mut received = vec![0_u8; 2048];
+        let mut output = vec![0_u8; 2048];
+        let TunnResult::WriteToNetwork(initiation) =
+            tunnel.format_handshake_initiation(&mut output, false)
+        else {
+            panic!("expected a handshake initiation");
+        };
+        client_socket.send_to(initiation, server).await.unwrap();
+        let length =
+            tokio::time::timeout(Duration::from_secs(5), client_socket.recv(&mut received))
+                .await
+                .unwrap()
+                .unwrap();
+        if let TunnResult::WriteToNetwork(keepalive) =
+            tunnel.decapsulate(None, &received[..length], &mut output)
+        {
+            client_socket.send_to(keepalive, server).await.unwrap();
+        }
+        let TunnResult::WriteToNetwork(data) = tunnel.encapsulate(&peer_udp_request(), &mut output)
+        else {
+            panic!("expected an encrypted peer packet");
+        };
+        client_socket.send_to(data, server).await.unwrap();
+
+        let mut io = tokio::time::timeout(Duration::from_secs(5), inbound_io)
+            .await
+            .unwrap()
+            .unwrap();
+        let datagram = tokio::time::timeout(Duration::from_secs(5), io.udp.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(datagram.flow.source, "192.0.2.1:40000".parse().unwrap());
+        assert_eq!(datagram.payload, b"ping");
+        io.replies
+            .send_udp_reply(datagram.flow, b"pong")
+            .await
+            .unwrap();
+        let reply = loop {
+            let length =
+                tokio::time::timeout(Duration::from_secs(5), client_socket.recv(&mut received))
+                    .await
+                    .unwrap()
+                    .unwrap();
+            if let TunnResult::WriteToTunnelV4(packet, _) =
+                tunnel.decapsulate(None, &received[..length], &mut output)
+            {
+                break packet.to_vec();
+            }
+        };
+        let reply = crate::runtime::capture::tun_tcp::parse_ipv4_udp_packet(&reply)
+            .unwrap()
+            .unwrap();
+        assert_eq!(reply.flow.destination, datagram.flow.source);
+        assert_eq!(reply.payload, b"pong");
+
+        let runtime = session.runtime.lock().unwrap();
+        assert_eq!(runtime.peers[0].transport, "listen");
+        assert_eq!(runtime.peers[0].transport_endpoint, None);
+        assert_eq!(
+            runtime.peers[1].transport_endpoint,
+            Some(client_address.to_string())
+        );
+    }
+
+    #[test]
+    fn listen_port_allows_peers_without_endpoints() {
+        let section = |extra: &str, peers: &str| {
+            profile(&format!(
+                "private-key = {}\nself-ip = 192.0.2.2\n{extra}peer = {peers}",
+                key(1)
+            ))
+        };
+        let dynamic = format!("(public-key = {}, allowed-ips = 192.0.2.0/24)", key(2));
+        let config =
+            config_from_profile(&section("listen-port = 51820\n", &dynamic), "test").unwrap();
+        assert!(config.peer_access());
+        assert_eq!(config.peers[0].keepalive, Some(PEER_ACCESS_KEEPALIVE));
+        assert_eq!(config.transport_underlying(Some("Proxy")), None);
+        assert_eq!(config.transport_underlying(None), None);
+        let status = configured_runtime_status(&config, true);
+        assert_eq!(status.transport, "listen");
+        assert_eq!(status.peers[0].endpoint, "dynamic");
+
+        let other =
+            config_from_profile(&section("listen-port = 51821\n", &dynamic), "test").unwrap();
+        assert_ne!(other.identity_digest, config.identity_digest);
+        assert_ne!(other.history_fingerprint(), config.history_fingerprint());
+
+        let fixed = format!(
+            "(public-key = {}, allowed-ips = 192.0.2.0/24, endpoint = 203.0.113.2:51820)",
+            key(2)
+        );
+        let outbound = config_from_profile(&section("", &fixed), "test").unwrap();
+        assert_eq!(outbound.transport_underlying(Some("Proxy")), Some("Proxy"));
+        assert_eq!(outbound.transport_underlying(Some("direct")), None);
+
+        for (extra, peers, expected) in [
+            (
+                "",
+                dynamic.clone(),
+                "A WireGuard peer without endpoint requires listen-port.",
+            ),
+            (
+                "listen-port = 65536\n",
+                dynamic.clone(),
+                "listen-port must be between 0 and 65535.",
+            ),
+            (
+                "listen-port = -1\n",
+                dynamic.clone(),
+                "listen-port must be between 0 and 65535.",
+            ),
+            (
+                "listen-port = 51820\n",
+                format!("{dynamic}, {fixed}"),
+                "WireGuard peers sharing a listen-port must have distinct public keys.",
+            ),
+            (
+                "listen-port = 51820\nlisten-port = 51821\n",
+                dynamic.clone(),
+                "duplicate WireGuard listen-port",
+            ),
+        ] {
+            let error = config_from_profile(&section(extra, &peers), "test").unwrap_err();
+            assert!(
+                format!("{error:#}").contains(expected),
+                "unexpected error: {error:#}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn peer_access_delivers_peer_datagrams_and_encrypts_replies() {
         let server_socket = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
         let endpoint = server_socket.local_addr().unwrap();
         let client_private = x25519::StaticSecret::from([3_u8; 32]);
@@ -3227,21 +3619,7 @@ mod tests {
         ));
         let config = config_from_profile(&source, "test").unwrap();
 
-        // The peer at 192.0.2.1 sends 40000 -> 198.51.100.1:5353 through
-        // this node and expects the reply to come back encrypted.
-        let mut request = vec![0_u8; 28 + 4];
-        request[0] = 0x45;
-        request[2..4].copy_from_slice(&32_u16.to_be_bytes());
-        request[8] = 64;
-        request[9] = 17;
-        request[12..16].copy_from_slice(&[192, 0, 2, 1]);
-        request[16..20].copy_from_slice(&[198, 51, 100, 1]);
-        let checksum = ipv4_checksum(&request);
-        request[10..12].copy_from_slice(&checksum.to_be_bytes());
-        request[20..22].copy_from_slice(&40000_u16.to_be_bytes());
-        request[22..24].copy_from_slice(&5353_u16.to_be_bytes());
-        request[24..26].copy_from_slice(&12_u16.to_be_bytes());
-        request[28..].copy_from_slice(b"ping");
+        let request = peer_udp_request();
 
         let server = tokio::spawn(async move {
             let mut tunnel = Tunn::new(server_private, client_public, None, None, 78, None);
@@ -3278,7 +3656,7 @@ mod tests {
 
         let (attached, inbound_io) = tokio::sync::oneshot::channel();
         let handler: Arc<dyn PeerInboundHandler> =
-            Arc::new(Capture(std::sync::Mutex::new(Some(attached))));
+            Arc::new(CaptureInbound(std::sync::Mutex::new(Some(attached))));
         let (_slot, slot) = tokio::sync::watch::channel(Some(handler));
         let metrics = RuntimeMetrics::new();
         let transports = prepare_direct_transports(&config, None, metrics)

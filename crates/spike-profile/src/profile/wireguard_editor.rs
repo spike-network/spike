@@ -369,6 +369,12 @@ pub const WIREGUARD_EDITOR_KEYS: &[WireGuardEditorKeySpec] = &[
         default_value: "false",
     },
     WireGuardEditorKeySpec {
+        key: "listen-port",
+        kind: "integer",
+        sensitive: false,
+        default_value: "",
+    },
+    WireGuardEditorKeySpec {
         key: "peer",
         kind: "peers",
         sensitive: true,
