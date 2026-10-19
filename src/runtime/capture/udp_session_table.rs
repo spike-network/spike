@@ -624,17 +624,39 @@ async fn establish_session(
             .await?;
         return Ok(EstablishOutcome::Blocked);
     }
-    if snapshot
+    match snapshot
         .general
-        .blocks_transparent_udp(protocol, &resolved.leaf)
+        .transparent_udp_quic_action(protocol, &resolved.leaf)
     {
-        tracing::debug!(
-            capture = capture.label(),
-            policy = %route.policy,
-            leaf = %resolved.leaf_name,
-            "blocked transparent QUIC datagram"
-        );
-        return Ok(EstablishOutcome::Blocked);
+        crate::runtime::general::QuicAction::Allow => {}
+        crate::runtime::general::QuicAction::Block => {
+            tracing::debug!(
+                capture = capture.label(),
+                policy = %route.policy,
+                leaf = %resolved.leaf_name,
+                "blocked transparent QUIC datagram"
+            );
+            return Ok(EstablishOutcome::Blocked);
+        }
+        crate::runtime::general::QuicAction::Adaptive => {
+            let handshake = crate::runtime::udp_relay::is_quic_initial(&first_payload);
+            let probe_host = handshake
+                .then(|| crate::runtime::http_inspect::quic_initial_sni(&first_payload))
+                .flatten()
+                .unwrap_or_else(|| host.clone());
+            let verdict = crate::runtime::adaptive_quic::detector().decide(&probe_host, handshake);
+            if verdict.blocks() {
+                tracing::debug!(
+                    capture = capture.label(),
+                    policy = %route.policy,
+                    leaf = %resolved.leaf_name,
+                    host = %probe_host,
+                    ?verdict,
+                    "blocked transparent QUIC datagram (adaptive)"
+                );
+                return Ok(EstablishOutcome::Blocked);
+            }
+        }
     }
     if protocol.eq_ignore_ascii_case("QUIC")
         && snapshot.http_inspect.should_drop_quic(
@@ -1110,6 +1132,50 @@ mod tests {
             assert_eq!(conn_log.metrics().await.live, 3);
             table.shutdown().await;
             assert_eq!(conn_log.metrics().await.live, 0);
+            runtime.close().await;
+        }
+
+        #[tokio::test]
+        async fn adaptive_quic_blocks_established_packets_and_probes_handshakes() {
+            let runtime = ScriptedRuntime::new(
+                "[Proxy]\nAdaptive = direct, block-quic=adaptive\n[Rule]\nFINAL,Adaptive\n",
+                immediate_scan,
+            )
+            .await;
+            let conn_log = ConnectionLog::new(16);
+            let semaphore = Arc::new(Semaphore::new(4));
+            let (sink, _written) = TunPacketSink::for_test(1500);
+            let mut table = TransparentUdpSessionTable::new(TransparentUdpCapture::Tun(sink));
+            let flow = TransparentUdpFlow {
+                source: "127.0.0.1:40001".parse().unwrap(),
+                destination: "127.0.0.1:443".parse().unwrap(),
+            };
+            let mut initial = vec![0xc0, 0, 0, 0, 1, 0, 0];
+            initial.resize(1200, 0);
+            for payload in [vec![0x41, 0x01, 0x02], initial] {
+                table
+                    .handle_datagram(
+                        flow,
+                        payload,
+                        Arc::clone(&runtime.snapshot),
+                        &conn_log,
+                        &semaphore,
+                        Duration::from_secs(30),
+                        GatewayClientScope::Local,
+                    )
+                    .unwrap();
+                let (completed, outcome) =
+                    tokio::time::timeout(Duration::from_secs(5), table.establishing.join_next())
+                        .await
+                        .unwrap()
+                        .unwrap()
+                        .unwrap();
+                assert!(matches!(outcome, Ok(EstablishOutcome::Blocked)));
+                table.apply_establish_outcome(completed, outcome);
+                assert!(!table.has_state(), "a blocked QUIC flow keeps no state");
+            }
+            assert_eq!(conn_log.metrics().await.live, 0);
+            table.shutdown().await;
             runtime.close().await;
         }
 

@@ -2093,6 +2093,24 @@ fn udp_protocol_classifier_identifies_stun_and_quic_conservatively() {
 }
 
 #[test]
+fn non_quic_udp_on_port_443_is_not_classified_as_quic() {
+    let mut dtls = vec![0x16, 0xfe, 0xfd, 0x00, 0x00];
+    dtls.resize(64, 0x00);
+    assert_eq!(classify_udp_protocol(&dtls, 443), "UDP");
+
+    for message_type in 1..=4 {
+        let mut wireguard = vec![message_type, 0x00, 0x00, 0x00];
+        wireguard.resize(148, 0x5a);
+        assert_eq!(classify_udp_protocol(&wireguard, 443), "UDP");
+    }
+
+    let mut stun = vec![0u8; 20];
+    stun[0..2].copy_from_slice(&0x0001u16.to_be_bytes());
+    stun[4..8].copy_from_slice(&[0x21, 0x12, 0xA4, 0x42]);
+    assert_eq!(classify_udp_protocol(&stun, 443), "STUN");
+}
+
+#[test]
 fn udp_rule_covers_classified_quic_and_stun() {
     let r = router(
         "[Rule]\n\

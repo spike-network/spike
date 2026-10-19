@@ -2205,7 +2205,7 @@ fn snell_v5_quic_proxy_wire(
     crate::runtime::outbound::snell::encode_quic_proxy_envelope(psk.as_bytes(), host, port, payload)
 }
 
-pub(super) fn is_quic_initial(packet: &[u8]) -> bool {
+pub(crate) fn is_quic_initial(packet: &[u8]) -> bool {
     if packet.len() < 5 || packet[0] & 0xc0 != 0xc0 {
         return false;
     }

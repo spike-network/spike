@@ -321,6 +321,7 @@ fn leaf_fingerprint(
         outbound::BlockQuicMode::Auto => "auto",
         outbound::BlockQuicMode::On => "on",
         outbound::BlockQuicMode::Off => "off",
+        outbound::BlockQuicMode::Adaptive => "adaptive",
     };
     Some(digest(&json!([
         outbound.history_fingerprint()?,

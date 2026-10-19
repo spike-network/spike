@@ -87,6 +87,7 @@ pub enum BlockQuicMode {
     Auto,
     On,
     Off,
+    Adaptive,
 }
 
 impl BlockQuicMode {
@@ -95,7 +96,8 @@ impl BlockQuicMode {
             "auto" => Ok(Self::Auto),
             "on" | "true" | "yes" | "1" => Ok(Self::On),
             "off" | "false" | "no" | "0" => Ok(Self::Off),
-            value => bail!("invalid block-quic `{value}`; expected auto, on, or off"),
+            "adaptive" => Ok(Self::Adaptive),
+            value => bail!("invalid block-quic `{value}`; expected auto, on, off, or adaptive"),
         }
     }
 }
@@ -746,8 +748,8 @@ impl Outbound {
     }
 
     /// Whether forwarding QUIC datagrams is a native capability of this leaf.
-    /// `block-quic=auto` uses this instead of treating every proxy as
-    /// unsuitable, which would also disable QUIC-native policies themselves.
+    /// `block-quic=auto` allows QUIC on these leaves outright instead of
+    /// probing, which would also delay QUIC-native policies themselves.
     pub(crate) fn quic_forwarding_suitable(&self) -> bool {
         matches!(
             self,

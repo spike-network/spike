@@ -37,6 +37,9 @@ in the compatibility, protocol maturity, interoperability, and performance docum
 - Provider refreshes report state per resource, commit partial results, and retain module
   references for rule, database, and script resources.
 - Per-network overrides now apply DNS servers and TCP Fast Open settings to running snapshots.
+- `block-quic=auto` probes QUIC handshakes adaptively on UDP-capable proxies instead of always
+  blocking them: QUIC stays blocked for a host only when the client falls back to TCP within one
+  second. `block-quic=adaptive` selects the same behavior explicitly.
 
 ### Fixed
 

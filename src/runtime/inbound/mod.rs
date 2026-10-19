@@ -107,6 +107,23 @@ pub(crate) async fn resolve_policy_meta_with_metadata(
     client: Option<crate::runtime::ControlClientMetadata>,
 ) -> ResolvedPolicy {
     let started = Instant::now();
+    if meta
+        .protocol
+        .as_deref()
+        .is_some_and(|protocol| matches!(protocol, "TCP" | "HTTP" | "HTTPS"))
+    {
+        // Adaptive QUIC blocking treats a TCP connection to the same host,
+        // by destination or TLS SNI, as the client falling back from QUIC.
+        let detector = crate::runtime::adaptive_quic::detector();
+        detector.note_tcp(&meta.host);
+        if let Some(sni) = meta
+            .tls_sni
+            .as_deref()
+            .filter(|sni| !sni.eq_ignore_ascii_case(&meta.host))
+        {
+            detector.note_tcp(sni);
+        }
+    }
     if let Some(mode) = router.metered_mode()
         && !mode.allows(meta.process_path.as_deref())
     {

@@ -4,6 +4,7 @@
 // POSIX-only for now, which leaves their shared helpers unused elsewhere.
 #![cfg_attr(not(unix), allow(dead_code))]
 
+mod adaptive_quic;
 mod auth;
 mod capture;
 pub(crate) mod client_metadata;
