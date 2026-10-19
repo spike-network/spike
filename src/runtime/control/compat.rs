@@ -1357,7 +1357,7 @@ fn rule_classification(name: &str) -> Classification {
         ),
         "PROCESS-NAME" | "PROCESS-PATH" | "PROCESS-CGROUP" => classified(
             CapabilityStatus::Partial,
-            "same-host Linux and macOS TCP/UDP flows receive bounded best-effort process metadata; forwarded clients and PROCESS-CGROUP outside Linux stay unknown",
+            "same-host Linux, macOS and Windows TCP/UDP flows receive bounded best-effort process metadata; forwarded clients and PROCESS-CGROUP outside Linux stay unknown",
         ),
         "MAC-ADDRESS" => classified(
             CapabilityStatus::Partial,

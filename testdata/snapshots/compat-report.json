@@ -204,7 +204,7 @@
       "category": "rule",
       "name": "PROCESS-NAME",
       "status": "partial",
-      "reason": "same-host Linux and macOS TCP/UDP flows receive bounded best-effort process metadata; forwarded clients and PROCESS-CGROUP outside Linux stay unknown",
+      "reason": "same-host Linux, macOS and Windows TCP/UDP flows receive bounded best-effort process metadata; forwarded clients and PROCESS-CGROUP outside Linux stay unknown",
       "source": "<string>",
       "line": 19
     },
