@@ -568,11 +568,11 @@ fn remote_url_allowed(url: &reqwest::Url, resource_kind: &str) -> bool {
     }
 }
 
-/// Rule lists only carry routing data, so public plain HTTP is accepted for
-/// them as profiles commonly reference such lists. Executable or configuration
-/// resources such as scripts, includes and policy files still require HTTPS.
+/// Rule lists and policy-path lists are commonly served over plain HTTP, so
+/// public HTTP is accepted for them. Scripts, includes, modules and profiles
+/// can change behavior beyond a list and still require HTTPS.
 fn public_http_allowed(resource_kind: &str) -> bool {
-    resource_kind == "ruleset"
+    matches!(resource_kind, "ruleset" | "policy-path")
 }
 
 fn is_dangerous_host(host: &str) -> bool {
@@ -1694,13 +1694,18 @@ mod tests {
 
     #[test]
     fn rule_sets_accept_public_http_but_not_metadata_hosts() {
-        let check = |url| validate_remote_url(url, "ruleset");
-        assert!(check("http://example.com/list").is_ok());
-        assert!(check("http://192.0.2.10/list").is_ok());
-        assert!(check("http://10.0.0.2/list").is_ok());
-        assert!(check("http://169.254.169.254/latest").is_err());
-        assert!(check("http://user:pass@example.com/list").is_err());
-        assert!(check("ftp://example.com/list").is_err());
+        for kind in ["ruleset", "policy-path"] {
+            let check = |url| validate_remote_url(url, kind);
+            assert!(check("http://example.com/list").is_ok());
+            assert!(check("http://192.0.2.10/list").is_ok());
+            assert!(check("http://10.0.0.2/list").is_ok());
+            assert!(check("http://169.254.169.254/latest").is_err());
+            assert!(check("http://user:pass@example.com/list").is_err());
+            assert!(check("ftp://example.com/list").is_err());
+        }
+        for kind in ["include", "script", "module", "managed-profile"] {
+            assert!(validate_remote_url("http://example.com/list", kind).is_err());
+        }
     }
 
     #[test]
