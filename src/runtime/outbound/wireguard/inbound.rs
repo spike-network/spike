@@ -216,6 +216,18 @@ enum Route {
 impl PeerInbound {
     /// Route one decrypted packet from a peer. Returns the packet when it
     /// belongs to the session netstack.
+    /// Note a packet the session netstack sends, so replies to its UDP
+    /// sockets stay local while peers can reach services on other ports.
+    pub(super) fn observe_outgoing(&mut self, packet: &[u8], now: Instant) {
+        if let Some(header) = packet_header(packet)
+            && header.protocol == UDP_PROTOCOL
+            && !header.fragment
+            && self.local.contains(&header.source)
+        {
+            self.flows.record_udp_port(udp_port(&header, 0), now);
+        }
+    }
+
     pub(super) fn accept(&mut self, packet: Bytes, now: Instant) -> Option<Bytes> {
         match route(&self.local, &mut self.flows, &packet, now) {
             Route::Local => return Some(packet),
@@ -328,30 +340,42 @@ fn route(local: &[IpAddr], flows: &mut TrackedFlows, packet: &[u8], now: Instant
                 listen: opening.then_some(destination.port()),
             }
         }
-        UDP_PROTOCOL if to_self && super::is_ephemeral_port(udp_destination_port(&header)) => {
-            Route::Local
-        }
+        UDP_PROTOCOL if to_self && flows.owns_udp_port(udp_port(&header, 2), now) => Route::Local,
         UDP_PROTOCOL => Route::Udp,
         _ if to_self => Route::Local,
         _ => Route::Drop,
     }
 }
 
-fn udp_destination_port(header: &PacketHeader<'_>) -> u16 {
+fn udp_port(header: &PacketHeader<'_>, offset: usize) -> u16 {
     header
         .transport
-        .get(2..4)
+        .get(offset..offset + 2)
         .map_or(0, |port| u16::from_be_bytes([port[0], port[1]]))
 }
 
 /// Connections peers opened to this node's ephemeral ports, which would
-/// otherwise look like replies to the session's own sockets.
+/// otherwise look like replies to the session's own sockets, and the UDP
+/// ports those sockets send from.
 #[derive(Default)]
 struct TrackedFlows {
     flows: HashMap<(SocketAddr, SocketAddr), Instant>,
+    udp_ports: HashMap<u16, Instant>,
 }
 
 impl TrackedFlows {
+    fn record_udp_port(&mut self, port: u16, now: Instant) {
+        if super::is_ephemeral_port(port) {
+            self.udp_ports.insert(port, now);
+        }
+    }
+
+    fn owns_udp_port(&self, port: u16, now: Instant) -> bool {
+        self.udp_ports
+            .get(&port)
+            .is_some_and(|seen| now.saturating_duration_since(*seen) < TRACKED_FLOW_IDLE)
+    }
+
     fn insert(&mut self, source: SocketAddr, destination: SocketAddr, now: Instant) {
         if self.flows.len() >= MAX_TRACKED_FLOWS && !self.flows.contains_key(&(source, destination))
         {
@@ -571,13 +595,34 @@ mod tests {
         assert_eq!(route_of(&mut flows, &dns), Route::Udp);
         let forwarded = ipv4_packet(UDP_PROTOCOL, PEER, REMOTE, &udp(51_000));
         assert_eq!(route_of(&mut flows, &forwarded), Route::Udp);
-        let reply = ipv4_packet(UDP_PROTOCOL, PEER, SELF, &udp(51_000));
-        assert_eq!(route_of(&mut flows, &reply), Route::Local);
+        let service = ipv4_packet(UDP_PROTOCOL, PEER, SELF, &udp(51_000));
+        assert_eq!(route_of(&mut flows, &service), Route::Udp);
         let echo = ipv4_packet(1, PEER, SELF, &[8, 0, 0, 0, 0, 0, 0, 0]);
         assert_eq!(route_of(&mut flows, &echo), Route::Local);
         let elsewhere = ipv4_packet(1, PEER, REMOTE, &[8, 0, 0, 0, 0, 0, 0, 0]);
         assert_eq!(route_of(&mut flows, &elsewhere), Route::Drop);
         assert_eq!(route_of(&mut flows, &[0x45, 0]), Route::Drop);
+    }
+
+    #[test]
+    fn udp_replies_to_session_sockets_stay_local() {
+        let mut inbound = PeerInbound {
+            local: vec![IpAddr::V4(SELF)],
+            forward: mpsc::channel(1).0,
+            udp: mpsc::channel(1).0,
+            flows: TrackedFlows::default(),
+        };
+        let now = Instant::now();
+        let mut sent = udp(40_000);
+        sent[0..2].copy_from_slice(&51_000u16.to_be_bytes());
+        inbound.observe_outgoing(&ipv4_packet(UDP_PROTOCOL, SELF, PEER, &sent), now);
+        let mut route_at = |destination_port, at| {
+            let packet = ipv4_packet(UDP_PROTOCOL, PEER, SELF, &udp(destination_port));
+            route(&inbound.local, &mut inbound.flows, &packet, at)
+        };
+        assert_eq!(route_at(51_000, now), Route::Local);
+        assert_eq!(route_at(51_001, now), Route::Udp);
+        assert_eq!(route_at(51_000, now + TRACKED_FLOW_IDLE), Route::Udp);
     }
 
     #[test]

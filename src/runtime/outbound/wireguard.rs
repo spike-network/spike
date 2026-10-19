@@ -1667,6 +1667,9 @@ async fn run_wireguard_driver(
                     let Some(packet) = packet else {
                         return Ok(());
                     };
+                    if let Some(inbound) = inbound.as_mut() {
+                        inbound.observe_outgoing(&packet, Instant::now());
+                    }
                     send_inner_packet(
                         packet,
                         &config,

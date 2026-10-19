@@ -20,8 +20,8 @@ in the compatibility, protocol maturity, interoperability, and performance docum
   and keeps the session running from profile load.
 - WireGuard sections accept `allow-peer-access` (also read as `accept-incoming`). Peers can then
   open TCP and UDP connections through the tunnel: traffic to the node's tunnel addresses reaches
-  local services and the DNS server, and other destinations are matched against the rules and shown
-  in the request list. Peers without a keepalive default to 25 seconds.
+  local services on any port and the DNS server, and other destinations are matched against the
+  rules and shown in the request list. Peers without a keepalive default to 25 seconds.
 - WireGuard sections accept `listen-port`, which waits for peers on that UDP port and enables peer
   access. Peers may then omit `endpoint` and are reached at the address of their last authenticated
   packet; peers must have distinct public keys, and `underlying-proxy` is ignored.
