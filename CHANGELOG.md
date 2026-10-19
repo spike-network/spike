@@ -15,6 +15,9 @@ in the compatibility, protocol maturity, interoperability, and performance docum
   comments and toggles, general settings, host mappings, IP rewrite rules, modules and module
   parameters, keystore material, MITM sources, and guarded copy, rename, link, and unlink
   publication with rollback checkpoints.
+- Tailscale sections accept `allow-peer-access` (also read as `accept-incoming`),
+  `advertise-exit-node`, and `advertise-routes`. Any of them lets tailnet peers connect to this node
+  and keeps the session running from profile load.
 - Rule set file editing can disable a single member by keeping it as a `#` comment line and
   enable it again in place.
 - Command-line coverage for routing explanations, policy, UDP, DNS, encrypted DNS, and external IP
@@ -42,6 +45,7 @@ in the compatibility, protocol maturity, interoperability, and performance docum
 - `block-quic=auto` probes QUIC handshakes adaptively on UDP-capable proxies instead of always
   blocking them: QUIC stays blocked for a host only when the client falls back to TCP within one
   second. `block-quic=adaptive` selects the same behavior explicitly.
+- Tailscale policies no longer accept connections from tailnet peers unless peer access is enabled.
 
 ### Fixed
 

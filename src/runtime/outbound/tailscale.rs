@@ -140,6 +140,9 @@ pub struct TailscaleConfig {
     prefer_ipv6: bool,
     dns_servers: Vec<SocketAddr>,
     mtu: u16,
+    allow_peer_access: bool,
+    advertise_exit_node: bool,
+    advertise_routes: Vec<String>,
     identity_digest: [u8; 32],
     config_digest: [u8; 32],
     registered_identity: Option<Arc<registry::RegisteredIdentity>>,
@@ -171,6 +174,9 @@ impl fmt::Debug for TailscaleConfig {
             .field("prefer_ipv6", &self.prefer_ipv6)
             .field("dns_servers", &self.dns_servers)
             .field("mtu", &self.mtu)
+            .field("allow_peer_access", &self.allow_peer_access)
+            .field("advertise_exit_node", &self.advertise_exit_node)
+            .field("advertise_routes", &self.advertise_routes)
             .finish()
     }
 }
@@ -190,6 +196,9 @@ impl TailscaleConfig {
             prefer_ipv6,
             dns_servers,
             mtu,
+            allow_peer_access,
+            advertise_exit_node,
+            advertise_routes,
             identity_digest: _,
             config_digest: _,
             registered_identity,
@@ -199,7 +208,7 @@ impl TailscaleConfig {
             ExitNodeSelector::Auto => serde_json::json!(["auto"]),
             ExitNodeSelector::Explicit(value) => serde_json::json!(["explicit", value]),
         };
-        let legacy = super::history::digest(serde_json::json!([
+        let mut fields = serde_json::json!([
             section_name,
             auth_key,
             interactive_login,
@@ -212,7 +221,20 @@ impl TailscaleConfig {
             prefer_ipv6,
             dns_servers,
             mtu
-        ]));
+        ]);
+        // Peer access fields join the digest only when set, so histories of
+        // sections without them keep their identity.
+        if (*allow_peer_access || *advertise_exit_node || !advertise_routes.is_empty())
+            && let Some(fields) = fields.as_array_mut()
+        {
+            fields.push(serde_json::json!([
+                "peer-access-v1",
+                allow_peer_access,
+                advertise_exit_node,
+                advertise_routes
+            ]));
+        }
+        let legacy = super::history::digest(fields);
         match registered_identity {
             Some(identity) => super::history::digest(serde_json::json!([
                 "registered-tailscale-v1",
@@ -225,6 +247,12 @@ impl TailscaleConfig {
 
     pub(crate) fn auto_add_magic_dns_rule(&self) -> bool {
         self.auto_add_magic_dns_rule
+    }
+
+    /// Whether tailnet peers may open connections to this node. Advertising
+    /// an exit node or subnet routes implies it.
+    pub(crate) fn peer_access(&self) -> bool {
+        self.allow_peer_access || self.advertise_exit_node || !self.advertise_routes.is_empty()
     }
 
     pub(crate) fn uses_native_probe(&self) -> bool {
@@ -302,13 +330,20 @@ pub(crate) fn config_from_profile(
     let mut prefer_ipv6 = false;
     let mut dns_servers = Vec::new();
     let mut mtu = DEFAULT_MTU;
+    let mut allow_peer_access = false;
+    let mut advertise_exit_node = false;
+    let mut advertise_routes = Vec::new();
     let mut seen = HashSet::new();
 
     for entry in &section.entries {
         let Entry::KeyValue { key, value, .. } = entry else {
             continue;
         };
-        let normalized = key.to_ascii_lowercase();
+        let mut normalized = key.to_ascii_lowercase();
+        // `accept-incoming` is the earlier name of `allow-peer-access`.
+        if normalized == "accept-incoming" {
+            normalized = "allow-peer-access".to_string();
+        }
         if !seen.insert(normalized.clone()) {
             bail!("duplicate [Tailscale {section_name}] key `{key}`");
         }
@@ -356,6 +391,11 @@ pub(crate) fn config_from_profile(
                     "Tailscale mtu must be between {MIN_MTU} and {MAX_MTU}, got {mtu}"
                 );
             }
+            "allow-peer-access" => allow_peer_access = parse_bool(value, "allow-peer-access")?,
+            "advertise-exit-node" => {
+                advertise_exit_node = parse_bool(value, "advertise-exit-node")?
+            }
+            "advertise-routes" => advertise_routes = parse_advertise_routes(value)?,
             other => bail!("unsupported [Tailscale {section_name}] key `{other}`"),
         }
     }
@@ -383,6 +423,9 @@ pub(crate) fn config_from_profile(
         prefer_ipv6,
         &dns_servers,
         mtu,
+        allow_peer_access,
+        advertise_exit_node,
+        &advertise_routes,
     );
     Ok(Arc::new(TailscaleConfig {
         section_name: section_name.to_string(),
@@ -397,6 +440,9 @@ pub(crate) fn config_from_profile(
         prefer_ipv6,
         dns_servers,
         mtu,
+        allow_peer_access,
+        advertise_exit_node,
+        advertise_routes,
         identity_digest,
         registered_identity: None,
         config_digest,
@@ -468,6 +514,55 @@ fn parse_dns_servers(value: &str) -> Result<Vec<SocketAddr>> {
     Ok(servers)
 }
 
+/// Parse subnet routes to advertise. Each entry is a network prefix without
+/// host bits; default routes belong to `advertise-exit-node`.
+fn parse_advertise_routes(value: &str) -> Result<Vec<String>> {
+    let mut routes = Vec::new();
+    for value in value
+        .split(',')
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+    {
+        let (address, prefix) = value.split_once('/').with_context(|| {
+            format!("Tailscale advertise-routes entry `{value}` must be a CIDR")
+        })?;
+        let address = address
+            .trim()
+            .parse::<IpAddr>()
+            .with_context(|| format!("invalid Tailscale advertise-routes entry `{value}`"))?;
+        let prefix = prefix
+            .trim()
+            .parse::<u8>()
+            .with_context(|| format!("invalid Tailscale advertise-routes entry `{value}`"))?;
+        let bits = if address.is_ipv4() { 32 } else { 128 };
+        ensure!(
+            prefix <= bits,
+            "invalid Tailscale advertise-routes entry `{value}`"
+        );
+        ensure!(
+            prefix > 0,
+            "Tailscale advertise-routes must not contain a default route; use advertise-exit-node"
+        );
+        let host_bits = match address {
+            IpAddr::V4(address) => u32::from(address) & (u32::MAX >> prefix) != 0,
+            IpAddr::V6(address) => u128::from(address) & (u128::MAX >> prefix) != 0,
+        };
+        ensure!(
+            !host_bits,
+            "Tailscale advertise-routes entry `{value}` has host bits set"
+        );
+        let route = format!("{address}/{prefix}");
+        if !routes.contains(&route) {
+            routes.push(route);
+        }
+    }
+    ensure!(
+        !routes.is_empty(),
+        "Tailscale advertise-routes must not be empty"
+    );
+    Ok(routes)
+}
+
 fn identity_digest(section_name: &str, auth_key: Option<&str>) -> [u8; 32] {
     let mut digest = Sha256::new();
     match auth_key {
@@ -496,6 +591,9 @@ fn config_digest(
     prefer_ipv6: bool,
     dns_servers: &[SocketAddr],
     mtu: u16,
+    allow_peer_access: bool,
+    advertise_exit_node: bool,
+    advertise_routes: &[String],
 ) -> [u8; 32] {
     let mut digest = blake3::Hasher::new();
     digest.update(identity_digest);
@@ -526,6 +624,14 @@ fn config_digest(
     for server in dns_servers {
         digest.update(server.to_string().as_bytes());
         digest.update(&[0]);
+    }
+    if allow_peer_access || advertise_exit_node || !advertise_routes.is_empty() {
+        digest.update(b"peer-access\0");
+        digest.update(&[allow_peer_access as u8, advertise_exit_node as u8]);
+        for route in advertise_routes {
+            digest.update(route.as_bytes());
+            digest.update(&[0]);
+        }
     }
     *digest.finalize().as_bytes()
 }
@@ -955,7 +1061,10 @@ impl TailscaleSession {
             timeout,
             Arc::downgrade(&session),
         );
-        session.spawn_idle_reaper(config.idle_keepalive);
+        // Peers may connect at any time, so peer access keeps the session up.
+        if !config.peer_access() {
+            session.spawn_idle_reaper(config.idle_keepalive);
+        }
         Ok(session)
     }
 
@@ -2199,6 +2308,27 @@ enum RegistrationPurpose {
     Authorization,
 }
 
+/// Peers reach this node only when the runtime configuration allows it;
+/// draft authorization never accepts incoming connections.
+fn peer_access_args(config: &TailscaleConfig, purpose: &RegistrationPurpose) -> [String; 3] {
+    let runtime = matches!(purpose, RegistrationPurpose::Runtime);
+    [
+        format!("--shields-up={}", !(runtime && config.peer_access())),
+        format!(
+            "--advertise-exit-node={}",
+            runtime && config.advertise_exit_node
+        ),
+        format!(
+            "--advertise-routes={}",
+            if runtime {
+                config.advertise_routes.join(",")
+            } else {
+                String::new()
+            }
+        ),
+    ]
+}
+
 async fn register_daemon(
     binaries: &Binaries,
     config: &TailscaleConfig,
@@ -2228,10 +2358,7 @@ async fn register_daemon(
             RegistrationPurpose::Runtime => "--accept-routes=true",
             RegistrationPurpose::Authorization => "--accept-routes=false",
         })
-        .arg(match purpose {
-            RegistrationPurpose::Runtime => "--shields-up=false",
-            RegistrationPurpose::Authorization => "--shields-up=true",
-        })
+        .args(peer_access_args(config, &purpose))
         .arg("--report-posture=false")
         .arg(format!("--login-server={}", config.control_url))
         .arg(format!(
@@ -3099,6 +3226,97 @@ mod tests {
         assert!(config.prefer_ipv6);
         assert_eq!(config.dns_servers.len(), 2);
         assert!(!format!("{config:?}").contains("mock-auth-key"));
+    }
+
+    #[test]
+    fn peer_access_is_denied_unless_allowed_or_implied() {
+        let closed = parse_config("auth-key = mock-auth-key").unwrap();
+        assert!(!closed.peer_access());
+        assert_eq!(
+            peer_access_args(&closed, &RegistrationPurpose::Runtime),
+            [
+                "--shields-up=true",
+                "--advertise-exit-node=false",
+                "--advertise-routes="
+            ]
+        );
+
+        let open = parse_config("auth-key = mock-auth-key\nallow-peer-access = true").unwrap();
+        let legacy = parse_config("auth-key = mock-auth-key\naccept-incoming = true").unwrap();
+        assert!(open.peer_access() && legacy.peer_access());
+        assert_eq!(open.config_digest, legacy.config_digest);
+        assert_ne!(open.config_digest, closed.config_digest);
+        assert_eq!(
+            peer_access_args(&open, &RegistrationPurpose::Runtime)[0],
+            "--shields-up=false"
+        );
+        assert_eq!(
+            peer_access_args(&open, &RegistrationPurpose::Authorization)[0],
+            "--shields-up=true"
+        );
+        let duplicate = parse_config(
+            "auth-key = mock-auth-key\naccept-incoming = true\nallow-peer-access = false",
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(duplicate.contains("duplicate"));
+
+        let routes = parse_config(
+            "auth-key = mock-auth-key\nadvertise-exit-node = true\nadvertise-routes = 192.0.2.0/24, 2001:db8::/32, 192.0.2.0/24",
+        )
+        .unwrap();
+        assert!(routes.peer_access() && !routes.allow_peer_access);
+        assert_eq!(
+            peer_access_args(&routes, &RegistrationPurpose::Runtime),
+            [
+                "--shields-up=false",
+                "--advertise-exit-node=true",
+                "--advertise-routes=192.0.2.0/24,2001:db8::/32"
+            ]
+        );
+        assert_eq!(
+            peer_access_args(&routes, &RegistrationPurpose::Authorization),
+            [
+                "--shields-up=true",
+                "--advertise-exit-node=false",
+                "--advertise-routes="
+            ]
+        );
+        let subnet =
+            parse_config("auth-key = mock-auth-key\nadvertise-routes = 198.51.100.0/24").unwrap();
+        assert!(subnet.peer_access());
+
+        for (value, expected) in [
+            ("192.0.2.1/24", "host bits"),
+            ("2001:db8::1/32", "host bits"),
+            ("0.0.0.0/0", "default route"),
+            ("::/0", "default route"),
+            ("192.0.2.0", "CIDR"),
+            ("192.0.2.0/33", "invalid"),
+            ("", "must not be empty"),
+        ] {
+            let error = parse_config(&format!(
+                "auth-key = mock-auth-key\nadvertise-routes = {value}"
+            ))
+            .unwrap_err();
+            assert!(
+                format!("{error:#}").contains(expected),
+                "{value}: {error:#}"
+            );
+        }
+    }
+
+    #[test]
+    fn peer_access_fields_keep_existing_digests_when_unset() {
+        let plain = parse_config("auth-key = mock-auth-key").unwrap();
+        let explicit = parse_config(
+            "auth-key = mock-auth-key\nallow-peer-access = false\nadvertise-exit-node = false",
+        )
+        .unwrap();
+        assert_eq!(plain.config_digest, explicit.config_digest);
+        assert_eq!(plain.history_fingerprint(), explicit.history_fingerprint());
+        let open = parse_config("auth-key = mock-auth-key\nallow-peer-access = true").unwrap();
+        assert_ne!(plain.history_fingerprint(), open.history_fingerprint());
     }
 
     #[test]

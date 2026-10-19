@@ -101,6 +101,21 @@ pub const TAILSCALE_EDITOR_KEYS: &[TailscaleEditorKeySpec] = &[
         kind: "integer",
         sensitive: false,
     },
+    TailscaleEditorKeySpec {
+        key: "allow-peer-access",
+        kind: "bool",
+        sensitive: false,
+    },
+    TailscaleEditorKeySpec {
+        key: "advertise-exit-node",
+        kind: "bool",
+        sensitive: false,
+    },
+    TailscaleEditorKeySpec {
+        key: "advertise-routes",
+        kind: "string",
+        sensitive: false,
+    },
 ];
 
 #[cfg(test)]

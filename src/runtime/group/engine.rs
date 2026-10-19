@@ -1004,7 +1004,8 @@ impl PolicyEngine {
     }
 
     /// Start policies which must discover dynamic routes before traffic is
-    /// matched. Other Tailscale policies remain lazy.
+    /// matched, or which accept connections from tailnet peers. Other
+    /// Tailscale policies remain lazy.
     pub(crate) async fn warm_dynamic_policy_routes(
         self: &Arc<Self>,
         probe_resolver: Arc<DnsResolver>,
@@ -1018,9 +1019,10 @@ impl PolicyEngine {
             if self.table.derived_leaf(policy).is_some() {
                 continue;
             }
-            let Some(route_sink) = self.tailscale_route_sink(policy, config) else {
+            let route_sink = self.tailscale_route_sink(policy, config);
+            if route_sink.is_none() && !config.peer_access() {
                 continue;
-            };
+            }
             if leaf.shadow_tls.is_some() {
                 warn!(
                     policy,
@@ -1077,7 +1079,7 @@ impl PolicyEngine {
                     &self.directories,
                     leaf.physical_dial_options(self.dial_options()),
                     underlying_dial,
-                    Some(route_sink),
+                    route_sink,
                     self.tailscale_control_dial(policy),
                 ))
                 .await

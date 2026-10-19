@@ -229,6 +229,9 @@ mod tests {
             ("dns-server", "", "224.0.0.1"),
             ("derp-only", "", "invalid-mock-secret"),
             ("idle-keepalive", "", "-2"),
+            ("allow-peer-access", "", "invalid-mock-secret"),
+            ("advertise-routes", "", "192.0.2.1/24"),
+            ("advertise-routes", "", "0.0.0.0/0"),
             ("interactive-login", "", "true"),
             ("auth-key", "mock-secret", "injected\n[Rule]"),
         ] {

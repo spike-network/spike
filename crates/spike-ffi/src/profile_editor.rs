@@ -4652,7 +4652,7 @@ mod tests {
         .unwrap();
         assert_eq!(view.matches("[Tailscale second]").count(), 2);
         let schema = request(r#"{"command":"tailscale_schema"}"#).unwrap();
-        assert_eq!(schema["fields"].as_array().unwrap().len(), 11);
+        assert_eq!(schema["fields"].as_array().unwrap().len(), 14);
         assert!(
             schema["fields"]
                 .as_array()
