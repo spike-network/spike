@@ -57,3 +57,18 @@ tar --extract --gzip --file "spike-${tag}-x86_64-unknown-linux-musl.tar.gz"
 Workflow 会拒绝 tag/Cargo version 不匹配、非规范 SemVer、tag 未指向触发 commit、已存在同名 draft/Release、缺失或额外 archive，以及非静态 binary。Release notes 由 GitHub 根据上一个 Release 自动生成。
 
 若 runner 在错误清理前被强制终止，可能保留不可见的 draft。确认没有任何资产曾公开后，删除该 draft，再从相同、未移动的 tag 重跑 workflow；不要通过重写公开 tag 修复发布。
+
+## 随版客户端清单
+
+GitHub workflow 只发布上面的 Linux 资产。其他客户端各自仓库构建，以同一 Core commit 为准，发版前逐项核对：
+
+| 项目 | 版本来源 | 产物 | 构建入口 | 发布前检查 |
+| --- | --- | --- | --- | --- |
+| Core（Linux） | `Cargo.toml` workspace version | 两个 musl archive、`SHA256SUMS`、`RELEASE-MANIFEST.json` | 推送 `vX.Y.Z` tag | `CHANGELOG.md` 已有同版本条目；workflow 全绿 |
+| OpenWrt `spike` | `PKG_VERSION`、`SPIKE_VERSION` | `spike` ipk/apk | OpenWrt SDK 或 feed | `SPIKE_VERSION` 等于 Core version；两个 `SPIKE_SHA256_*` 取自该 Release 的 `RELEASE-MANIFEST.json` |
+| `luci-app-spike` | 随 `spike` 包 | 架构无关 ipk/apk | 同一 feed | `scripts/check.sh` 通过；Control API fixture 与该 Core commit 一致 |
+| macOS 客户端 | `Resources/Info.plist` `CFBundleShortVersionString` | 签名 `Spike.app`、`build/Spike.dmg` | `make dmg`（设置 `CODE_SIGN_IDENTITY`） | `codesign --verify --deep --strict`；About 显示的 Core commit 与发布 tag 一致 |
+| Windows 客户端 | workspace `Cargo.toml` version | `Spike-windows.zip`（三项 EXE、Wintun、安装器、许可证、`build-info.json`） | Windows 上 `scripts/build-release.ps1` | Wintun 来源与哈希独立核对；签名策略与许可证由维护者确认；真机验收记录 |
+| `spike-deck` | `manifest.json` `version` | `dist/` 下扩展 zip | `make package` | 商店上架另需开发者账号与隐私政策 |
+
+客户端各自维护 Control API 模型时，以 `crates/spike-control-types/control-types.schema.json` 为准；macOS 的 `ControlSchemaContractTests` 会按该 schema 检查解码。

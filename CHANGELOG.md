@@ -3,6 +3,55 @@
 This file records user-visible changes in each Spike release. Release qualification details remain
 in the compatibility, protocol maturity, interoperability, and performance documents.
 
+## 0.1.0-beta - Unreleased
+
+### Added
+
+- Windows hosting: a Rust embedding API for native hosts, a Windows service with install-location
+  checks, Wintun capture with ICMP echo forwarding, adapter resolver snapshots, system resolver
+  answers, IP Helper process attribution, network path tracking, resume handling, and Tailscale
+  login identities served over named pipes.
+- Structured profile editing through the Control API and FFI: proxies, policy groups, rules, rule
+  comments and toggles, general settings, host mappings, IP rewrite rules, modules and module
+  parameters, keystore material, MITM sources, and guarded copy, rename, link, and unlink
+  publication with rollback checkpoints.
+- Command-line coverage for routing explanations, policy, UDP, DNS, encrypted DNS, and external IP
+  tests, DNS lookup and trace, effective profile diffs, feature inspection, profile switching,
+  interface and device reports, AEAD throughput benchmarks, and remote connection options.
+- Per-interface traffic accounting for physical TCP, UDP relays, DNS listeners, native QUIC,
+  WireGuard, and Shadowsocks paths, Linux TPROXY capture counters, persisted weekly totals, and
+  process-local policy totals.
+- MITM CA generation and inspection, chunked, compressed, and expect-continue request body
+  inspection, and web-port sniffing for transparent TCP before routing.
+- Independent GeoIP and ASN database updates, including compressed and archived downloads and
+  read-only bundled databases.
+- Script lifecycle and notification events, panel sections in modules, on-demand panel commands,
+  and throttled rule notifications.
+- Public `http://` sources for rule lists and policy paths, and platform-limited profile lines and
+  modules that are skipped on other platforms.
+- A JSON Schema for the Control API wire types in `spike-control-types` behind the `schema`
+  feature, with a drift test that keeps the committed schema current.
+
+### Changed
+
+- Provider refreshes report state per resource, commit partial results, and retain module
+  references for rule, database, and script resources.
+- Per-network overrides now apply DNS servers and TCP Fast Open settings to running snapshots.
+
+### Fixed
+
+- Fake-IP leases are keyed by lowercase name and new names can displace retired reservations.
+- TUIC and Hysteria2 UDP packets are fragmented and reassembled, half-closed TUN flows are reset
+  when the peer never finishes, and raw-IP bridge packets are dropped under receive backpressure.
+- DNS delay is measured from actual resolver responses, protected TCP retries are accounted, and TFO
+  overrides apply to captured bootstrap and policy-routed DoQ and DoH3 lookups.
+- Reloads release pooled transports of the replaced snapshot, unresolved rule targets are rejected
+  before activation, and in-flight FFI requests are released when shutdown begins.
+- Scripts pass binary bodies through base64 in both directions and release retired dependency
+  graphs.
+- HTTP and SOCKS5 listeners keep independent bind addresses, and sniffed HTTP the engine cannot
+  parse is relayed as raw TCP.
+
 ## 0.1.0-beta.3 - 2026-09-03
 
 ### Added
