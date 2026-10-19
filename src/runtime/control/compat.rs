@@ -365,7 +365,7 @@ const GROUP_PARAMETER_CAPABILITIES: &[CapabilityRegistration] = &[
     registered("include-all-proxies", CapabilityStatus::Active),
     registered("include-other-group", CapabilityStatus::Active),
     registered("policy-regex-filter", CapabilityStatus::Active),
-    registered("policy-path", CapabilityStatus::Partial),
+    registered("policy-path", CapabilityStatus::Active),
     registered("policy-path-regex-filter", CapabilityStatus::Active),
     registered("external-policy-modifier", CapabilityStatus::Active),
     registered("external-policy-name-prefix", CapabilityStatus::Active),

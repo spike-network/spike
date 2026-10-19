@@ -127,7 +127,6 @@ spike effective -f profile.conf --select PROXY=HK
 |------|------|----------|
 | Module `#!requirement` | 设计冻结 | 元数据保留但不求值；`#!system` 已按构建平台求值 |
 | `[Panel]` | 实现缺口 | 结果缓存在进程重启后清零；官方保留上次结果直至下次刷新 |
-| 远程 `policy-path` | 实现缺口 | 冷缓存在启动/重载时不同步获取，先以 `DIRECT/SUBSTITUTE` 运行，待后台拉取后切换；规则集已在激活前同步获取 |
 | External、`bypass-tun` / `tun-excluded-routes` / `tun-included-routes` | 实现缺口 | Linux capture 以整个 Spike 有效 UID 排除回环，同 UID 的其他进程也绕过 capture；可改为按 cgroup 或 fwmark 精确排除 |
 | `[General]`、`[Proxy]`、`[Proxy Group]`、`[Rule]` 汇总行 | 汇总 | 状态跟随下方各键、类型与参数表中的 🟠/❌/🟡 项，本身不是独立待办 |
 
@@ -542,7 +541,7 @@ hijack-dns 的实际 UDP/TCP 监听 socket 现计入物理网卡统计，明确�
 | `include-other-group` | ✅ 生效 | 仅展开被引用组的成员，支持前向引用与多级传递展开；被引用组为空或 provider 尚未就绪时不注入组名占位 |
 | group `url` | 🟠 仅解析 | **历史兼容**：保留旧 Profile 语法但不参与测速；使用每个 policy 的 `test-url`，未设置时回退到 `[General] proxy-test-url` / `internet-test-url` |
 | `policy-regex-filter`, `policy-path-regex-filter` | ✅ 生效 | 目标语义对齐 Surge Mac `NSRegularExpression`（ICU）：**部分匹配**、默认区分大小写、支持 look-around / `\x{…}` Unicode 转义 / 内联 `(?i)` 等常见 profile 写法；实现为 `fancy-regex`（非逐位复刻 ICU，极少数 ICU 专有写法可能仍有差异）；非法模式**不匹配任何名称**（不再回退到子串匹配） |
-| `policy-path` 本地/远程 | 🟡 部分生效 | 本地文件在启动/重载时加载；远程 URL 在**启动与普通热重载**时只读已有缓存（不发起网络），无缓存或成功加载为空时该组使用 `DIRECT/SUBSTITUTE`；缓存缺失时后台调度立即拉取（不加抖动），成功后发布新 snapshot；**后台调度**与控制面 `POST /providers/refresh`（全部或按 `id` 单条）会强制拉取；下载/解析失败的资源保留上次缓存，全部刷新时同批成功的资源照常激活，单条刷新失败则保留旧 snapshot |
+| `policy-path` 本地/远程 | ✅ 生效 | 本地文件在启动/重载时加载；远程 URL 在**启动与普通热重载**时只读已有缓存（不发起网络），无缓存或成功加载为空时该组使用 `DIRECT/SUBSTITUTE`，与 Surge Mac 一致（官方同样先启动、空组以 SUBSTITUTE 代替，再自动下载缺失资源，只是额外弹出外部资源窗口；Spike 通过 `GET /providers` 的 `missing`/`refreshing` 暴露该状态）；缓存缺失时后台调度立即拉取（不加抖动），成功后发布新 snapshot；**后台调度**与控制面 `POST /providers/refresh`（全部或按 `id` 单条）会强制拉取；下载/解析失败的资源保留上次缓存，全部刷新时同批成功的资源照常激活，单条刷新失败则保留旧 snapshot |
 | `update-interval` | ✅ 生效 | URL `policy-path` 的缓存新鲜度和后台刷新周期；默认 86400 秒，`0` 或无法解析的值使用默认周期，负数关闭自动刷新（缓存缺失时仍下载一次），调度器增加有界抖动 |
 | `external-policy-name-prefix`, `external-policy-modifier` | ✅ 生效 | 导入 `policy-path` 时应用（如 `underlying-proxy=…` 注入到每条导入代理） |
 | group `underlying-proxy` | ✅ 生效 | 作用于该组的直接代理成员，来源包括显式列出、`policy-path`、`include-all-proxies` 与 `include-other-group`。每个成员显示为派生策略 `Name (via Relay)`，有独立的测速、统计和选择；组的值覆盖成员自身的 `underlying-proxy`（包括 `external-policy-modifier` 注入的值）。嵌套组不受影响，按自己的配置运行；`DIRECT` / `REJECT` 保持原样。只想让部分成员走链路时，把它们放进带 `underlying-proxy` 的子组。`subnet` 组不支持该参数；组以自身为 underlying、引用未知策略、派生名与已有策略重名或链路成环时显式报错。TCP、UDP、健康探测、路由解释和 Control API 使用同一语义。**迁移**：旧版本让最外层组覆盖嵌套组内的叶子，现在不再穿透；依赖该行为的配置需在子组上声明。已保存的选择若是原成员名，会自动对应到派生成员。 |
@@ -735,7 +734,7 @@ Host 的 `RULE-SET:` / `DOMAIN-SET:` URL 可包含查询参数中的 `=`，引�
 | 资源 | 状态 | 当前行为与限制 |
 |------|------|----------------|
 | 远程 `RULE-SET` / `DOMAIN-SET` | ✅ 生效 | 支持 HTTPS 和 HTTP（含公网 HTTP，与官方一致），仍拒绝 URL 凭证、fragment、链路本地与云元数据地址，重定向不能从 HTTPS 降级到 HTTP；单次下载上限 8 MiB；启动时允许有界 stale cache，默认每 86400 秒刷新，引用行可用 `update-interval` 覆盖，`0` 使用默认周期，负数关闭自动刷新；有活动 snapshot 后按当前规则、分组选择和 underlying 链下载 |
-| 远程 `policy-path` | 🟡 部分生效 | 与规则集使用同一安全下载和缓存边界，同样接受公网 HTTP；启动/普通 reload **只读缓存**；缓存缺失时后台立即拉取，到期后由后台按 `update-interval` 强制拉取，或由运维调用 `POST /providers/refresh`（可带 `{"id"}` 只刷一条）触发；下载经活动 snapshot 的 Spike policy，URL 命中资源所属组时也使用该组当前已激活的成员 |
+| 远程 `policy-path` | ✅ 生效 | 与规则集使用同一安全下载和缓存边界，同样接受公网 HTTP；启动/普通 reload **只读缓存**；缓存缺失时后台立即拉取，到期后由后台按 `update-interval` 强制拉取，或由运维调用 `POST /providers/refresh`（可带 `{"id"}` 只刷一条）触发；下载经活动 snapshot 的 Spike policy，URL 命中资源所属组时也使用该组当前已激活的成员 |
 | 远程 `#!include` | ✅ 生效 | 与其他远程资源共用 HTTPS/SSRF/redirect/cache/stale 边界；单文档上限 8 MiB、一次展开最多 128 个文档/32 MiB、默认深度 32；语法无效的文档不保留 fresh cache；实际加载的可达文档纳入 provider 自动刷新，托管文档采用其 interval，其余默认 24 小时；强制 provider 刷新绕过 fresh cache，嵌套引用沿用相同刷新及失败回退策略 |
 | 后台刷新 | ✅ 生效 | 按 cache age 调度并加入有界抖动；每次只下载缓存缺失或已超过各自 interval 的远程资源（关闭自动刷新的规则集和 `policy-path` 仅在缺失时下载），GeoIP/ASN 数据库到期后单独下载；远程 `script-path` 同样按声明的 `script-update-interval`（默认 86400 秒，`0` 使用默认周期，负数关闭）刷新，共用 URL 时取最短周期，只有脚本的配置也会调度；成功的资源先进入候选缓存代，snapshot 验证及启用准备成功后整体发布；单个资源失败只保留该资源的旧缓存，不阻塞其他资源，并指数退避后只重试仍到期的资源；snapshot 构建失败保留旧 revision 和已发布缓存；`/status.provider_refresh` 暴露 enabled、计数（含 `script_providers`）、refreshing、last_result 与累计 attempts/successes/failures |
 | 外部资源清单 API | ✅ 生效 | `GET /providers` 列出当前 profile 的 policy-path / 本地及远程规则资源 / 远程 include / 文件脚本 / 国家与 ASN 数据库：`type`、`source`、`source_kind`、`group`（若有）、`status`（`ready`/`missing`/`refreshing`）、`last_updated_unix`（缓存/本地文件 mtime）、`update_interval_seconds`（`0` 表示无自动下载），以及本进程内该资源最近一次刷新的 `last_refresh_attempt_unix` / `last_refresh_error`（可选，成功后无 error）；规则资源保留原生 `type=ruleset` 与既有远程 ID，可选 `ruleset_types` 数组表达 `RULE-SET` / `DOMAIN-SET`，同一来源不重复下载，包含嵌套及 Host-only 来源，内联/内置集合不列，本地路径取实际加载的规范路径；脚本 `type=script` 按来源合并，内联不列，下载或 UTF-8 失败保留旧缓存；数据库 `type=geoip` / `asn` 列出配置的远程 URL 或捕获的本地加载路径，禁用自动更新仍可显式刷新，下载解码与 MMDB 验证失败保留缓存；`refreshing` 只标记正在刷新的远程批次；本地资源显式刷新沿用校验和重载，不改写源文件；同步/异步全部更新包含数据库，最多并发 10 项并逐项报告；成功刷新响应可附带最新 `providers` 清单供 UI 更新 “Last updated”；兼容 `GET /v1/external_resources` 返回五类资源及成对模块来源，`POST /v1/external_resources/update` 单项或 `all` 仅更新远程资源，复用同一并发与激活流程，按 key 返回 success/错误，本地或空清单返回空对象、未知 key 为 400、刷新占用为 409；普通 `$httpAPI` 同步支持，私有编辑器不回退到活动实例 |
