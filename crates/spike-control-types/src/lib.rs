@@ -5,6 +5,9 @@ use serde_json::Value;
 use std::collections::BTreeMap;
 use std::net::IpAddr;
 
+#[cfg(feature = "schema")]
+pub mod schema;
+
 pub const CONTROL_STATUS_SCHEMA_VERSION: u32 = 1;
 pub const CONTROL_READINESS_SCHEMA_VERSION: u32 = 1;
 pub const CONTROL_RELOAD_SCHEMA_VERSION: u32 = 1;
@@ -22,6 +25,7 @@ pub const CONTROL_VIRTUAL_IP_SCHEMA_VERSION: u32 = 1;
 pub const CONTROL_PERFORMANCE_SCHEMA_VERSION: u32 = 1;
 /// Process-wide rule evaluation mode controlled through the runtime API.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(rename_all = "snake_case")]
 pub enum OutboundMode {
     Direct,
@@ -41,6 +45,7 @@ impl OutboundMode {
 
 /// Pure wire representation of the effective gateway policy.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct ControlGatewayPlan {
     pub forwarding_enabled: bool,
     pub interfaces: Vec<String>,
@@ -50,6 +55,7 @@ pub struct ControlGatewayPlan {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(rename_all = "kebab-case")]
 pub enum GatewayClientRestriction {
     Disabled,
@@ -81,6 +87,7 @@ pub const CONTROL_LOCAL_CLIENT_FORMAT: &str = "spike-local-control-client";
 
 /// Opt-in, owner-only local credential file. Never return this through the API.
 #[derive(Clone, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct ControlLocalClientConfig {
     pub format: String,
     pub schema_version: u32,
@@ -119,6 +126,7 @@ pub const CONTROL_DEVICE_SCHEMA_VERSION: u32 = 1;
 pub const CONTROL_PROCESSES_SCHEMA_VERSION: u32 = 1;
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct ControlApiInfo {
     pub schema_version: u32,
     pub ok: bool,
@@ -162,6 +170,7 @@ impl ControlApiInfo {
 
 /// One active listener exposed by `/status`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct ControlListener {
     /// Listener kind (`mixed`, `http`, `socks`, `wifi-http`, `wifi-socks`,
     /// `port-forward`).
@@ -171,6 +180,7 @@ pub struct ControlListener {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct ControlNetworkChange {
     pub supported: bool,
     pub events_total: u64,
@@ -182,6 +192,7 @@ pub struct ControlNetworkChange {
 
 /// Settings selected at construction of the active runtime snapshot.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct ControlNetworkSetting {
     pub index: usize,
     pub expression: String,
@@ -198,6 +209,7 @@ pub struct ControlNetworkSetting {
 
 /// Metered network mode: only allowed local processes may open connections.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct ControlMeteredMode {
     pub enabled: bool,
     /// Enabled by the current network's `cellular-mode`, not by the operator.
@@ -209,6 +221,7 @@ pub struct ControlMeteredMode {
 
 /// Process-wide rule evaluation mode exposed by `/outbound`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct ControlOutbound {
     pub schema_version: u32,
     pub ok: bool,
@@ -218,6 +231,7 @@ pub struct ControlOutbound {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct ControlOutboundRequest {
     pub mode: OutboundMode,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -229,6 +243,7 @@ pub struct ControlOutboundRequest {
 /// The gateway parameter supports the runtime's legacy payload type. Standalone
 /// consumers normally use the concrete [`ControlStatus`] alias.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(bound(serialize = "G: Serialize", deserialize = "G: Deserialize<'de>"))]
 pub struct ControlStatusPayload<G> {
     pub schema_version: u32,
@@ -288,6 +303,7 @@ pub struct ControlStatusPayload<G> {
 pub type ControlStatus = ControlStatusPayload<ControlGatewayPlan>;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct ControlGeodataStatus {
     pub automatic_updates: bool,
     pub country: ControlGeodataDatabaseStatus,
@@ -295,6 +311,7 @@ pub struct ControlGeodataStatus {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct ControlGeodataDatabaseStatus {
     pub loaded: bool,
     pub update_source_configured: bool,
@@ -308,6 +325,7 @@ pub struct ControlGeodataDatabaseStatus {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(rename_all = "snake_case")]
 pub enum ControlGeodataDatabase {
     Country,
@@ -315,6 +333,7 @@ pub enum ControlGeodataDatabase {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct ControlGeodataUpdateRequest {
     pub database: ControlGeodataDatabase,
 }
@@ -333,6 +352,7 @@ fn is_false(value: &bool) -> bool {
 
 /// One runtime feature exposed by `spike feature`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct ControlFeature {
     pub name: String,
     pub label: String,
@@ -342,6 +362,7 @@ pub struct ControlFeature {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct ControlFeatures {
     pub schema_version: u32,
     pub ok: bool,
@@ -350,6 +371,7 @@ pub struct ControlFeatures {
 
 /// Loaded MITM declarations and live activation state, without private CA material.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct ControlMitmState {
     pub schema_version: u32,
     pub ok: bool,
@@ -371,6 +393,7 @@ pub struct ControlMitmState {
 
 /// Passive network environment used by `spike summary`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct ControlNetworkSummary {
     pub schema_version: u32,
     pub ok: bool,
@@ -391,6 +414,7 @@ pub struct ControlNetworkSummary {
 
 /// Stable policy inventory and protocol-specific runtime diagnostics.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct ControlPolicies {
     pub schema_version: u32,
     pub ok: bool,
@@ -399,6 +423,7 @@ pub struct ControlPolicies {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct ControlPolicy {
     pub name: String,
     #[serde(rename = "type")]
@@ -413,6 +438,7 @@ pub struct ControlPolicy {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct ControlWireGuardStatus {
     /// `idle`, `starting`, `ready`, or `failed`.
     pub state: String,
@@ -430,6 +456,7 @@ pub struct ControlWireGuardStatus {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct ControlWireGuardPeerStatus {
     pub endpoint: String,
     /// `direct` or `underlying_policy`.
@@ -446,6 +473,7 @@ pub struct ControlWireGuardPeerStatus {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct ControlTailscaleStatus {
     /// `idle`, `starting`, `ready`, or `failed`.
     pub state: String,
@@ -480,6 +508,7 @@ pub struct ControlTailscaleStatus {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct ControlTailscalePeerStatus {
     pub name: String,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -499,6 +528,7 @@ pub struct ControlTailscalePeerStatus {
 
 /// Overall and per-check state returned by `/ready`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(rename_all = "snake_case")]
 pub enum ControlReadinessStatus {
     Ready,
@@ -508,6 +538,7 @@ pub enum ControlReadinessStatus {
 
 /// One stable, low-cardinality runtime readiness check.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct ControlReadinessCheck {
     pub name: String,
     pub status: ControlReadinessStatus,
@@ -521,6 +552,7 @@ pub struct ControlReadinessCheck {
 
 /// Stable `/ready` response for supervisors and orchestration probes.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct ControlReadiness {
     pub schema_version: u32,
     /// Whether the runtime may receive new traffic. Degraded runtimes remain ready.
@@ -533,6 +565,7 @@ pub struct ControlReadiness {
 
 /// Scheduler state and cumulative provider refresh counters.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct ControlProviderRefresh {
     pub enabled: bool,
     pub policy_providers: usize,
@@ -561,6 +594,7 @@ pub struct ControlProviderRefresh {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct ControlProviderRefreshResult {
     pub schema_version: u32,
     pub ok: bool,
@@ -575,6 +609,7 @@ pub struct ControlProviderRefreshResult {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(rename_all = "snake_case")]
 pub enum ControlProviderRefreshTaskStatus {
     Running,
@@ -583,6 +618,7 @@ pub enum ControlProviderRefreshTaskStatus {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(rename_all = "snake_case")]
 pub enum ControlProviderRefreshItemStatus {
     Pending,
@@ -593,6 +629,7 @@ pub enum ControlProviderRefreshItemStatus {
 
 /// Outcome for one source participating in an operator refresh task.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct ControlProviderRefreshItem {
     pub provider_id: String,
     pub status: ControlProviderRefreshItemStatus,
@@ -602,6 +639,7 @@ pub struct ControlProviderRefreshItem {
 
 /// One asynchronous operator-requested provider refresh.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct ControlProviderRefreshTask {
     pub schema_version: u32,
     pub id: u64,
@@ -624,6 +662,7 @@ pub struct ControlProviderRefreshTask {
 
 /// A caller-chosen identity scoped to the current runtime; changes are never echoed.
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(deny_unknown_fields)]
 pub struct ControlModuleUpdateRequest {
     pub id: String,
@@ -632,6 +671,7 @@ pub struct ControlModuleUpdateRequest {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(rename_all = "snake_case")]
 pub enum ControlModuleUpdateStatus {
     Running,
@@ -640,6 +680,7 @@ pub enum ControlModuleUpdateStatus {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct ControlModuleUpdateTask {
     pub schema_version: u32,
     pub id: String,
@@ -653,6 +694,7 @@ pub struct ControlModuleUpdateTask {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct ControlModuleUpdateTasks {
     pub schema_version: u32,
     pub task_namespace: String,
@@ -661,6 +703,7 @@ pub struct ControlModuleUpdateTasks {
 
 /// One external policy-path or remote ruleset source.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(rename_all = "snake_case")]
 pub enum ControlProviderAvailability {
     Available,
@@ -668,6 +711,7 @@ pub enum ControlProviderAvailability {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(rename_all = "snake_case")]
 pub enum ControlProviderFreshness {
     Fresh,
@@ -677,6 +721,7 @@ pub enum ControlProviderFreshness {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct ControlProviderReference {
     #[serde(rename = "type")]
     pub type_name: String,
@@ -685,6 +730,7 @@ pub struct ControlProviderReference {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct ControlProvider {
     pub id: String,
     #[serde(rename = "type")]
@@ -722,6 +768,7 @@ pub struct ControlProvider {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct ControlProviders {
     pub schema_version: u32,
     pub ok: bool,
@@ -730,6 +777,7 @@ pub struct ControlProviders {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct ControlProviderRefreshRequest {
     /// When set, only this provider is force-fetched before reload.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -737,6 +785,7 @@ pub struct ControlProviderRefreshRequest {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct ControlConnectionMetrics {
     pub live: usize,
     pub started_total: u64,
@@ -749,6 +798,7 @@ pub struct ControlConnectionMetrics {
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct ControlTrafficMetrics {
     pub upload_bytes_total: u64,
     pub download_bytes_total: u64,
@@ -763,18 +813,21 @@ pub struct ControlTrafficMetrics {
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct ControlTrafficTotals {
     pub upload_bytes: u64,
     pub download_bytes: u64,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct ControlTrafficPeriod {
     pub started_at_unix: u64,
     pub totals: ControlTrafficTotals,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct ControlTrafficHistoryBucket {
     pub started_at_unix: u64,
     pub upload_bytes: u64,
@@ -782,6 +835,7 @@ pub struct ControlTrafficHistoryBucket {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct ControlTrafficRank {
     pub label: String,
     pub upload_bytes: u64,
@@ -789,6 +843,7 @@ pub struct ControlTrafficRank {
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct ControlTrafficRankings {
     pub processes: Vec<ControlTrafficRank>,
     pub devices: Vec<ControlTrafficRank>,
@@ -797,6 +852,7 @@ pub struct ControlTrafficRankings {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct ControlTrafficOverview {
     pub schema_version: u32,
     pub ok: bool,
@@ -813,12 +869,14 @@ pub struct ControlTrafficOverview {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct ControlLatencyBucket {
     pub upper_bound_ms: u64,
     pub count: u64,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct ControlLatencyHistogram {
     pub buckets: Vec<ControlLatencyBucket>,
     pub count: u64,
@@ -826,6 +884,7 @@ pub struct ControlLatencyHistogram {
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct ControlLatencyMetrics {
     pub outbound_connect: ControlLatencyHistogram,
     pub first_remote_byte: ControlLatencyHistogram,
@@ -833,6 +892,7 @@ pub struct ControlLatencyMetrics {
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct ControlSmartTcpRetransmissionMetrics {
     pub samples_total: u64,
     pub retransmitted_segments_total: u64,
@@ -843,6 +903,7 @@ pub struct ControlSmartTcpRetransmissionMetrics {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct ControlDnsMetrics {
     pub cache_entries: usize,
     #[serde(default)]
@@ -859,12 +920,14 @@ pub struct ControlDnsMetrics {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct ControlEventMetrics {
     pub sequence: u64,
     pub retained: usize,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct ControlGroupTestTaskMetrics {
     pub queued: usize,
     pub running: usize,
@@ -874,6 +937,7 @@ pub struct ControlGroupTestTaskMetrics {
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct ControlSessionPoolMetrics {
     pub name: String,
     pub max_keys: usize,
@@ -893,6 +957,7 @@ pub struct ControlSessionPoolMetrics {
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct ControlIpRewriteMetrics {
     pub reflect_packets_total: u64,
     pub reject_packets_total: u64,
@@ -901,6 +966,7 @@ pub struct ControlIpRewriteMetrics {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct ControlMetrics {
     pub schema_version: u32,
     pub ok: bool,
@@ -928,6 +994,7 @@ pub struct ControlMetrics {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct ControlPerformance {
     pub schema_version: u32,
     pub ok: bool,
@@ -947,6 +1014,7 @@ pub struct ControlPerformance {
 
 /// Stable successful `/reload` response consumed by `spike reload`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct ControlReload {
     pub schema_version: u32,
     pub ok: bool,
@@ -966,6 +1034,7 @@ pub struct ControlReload {
 
 /// Stable, secret-free reload result classification.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(rename_all = "snake_case")]
 pub enum ControlReloadClassification {
     NoChange,
@@ -977,6 +1046,7 @@ pub enum ControlReloadClassification {
 
 /// One bounded reload difference. Values are summaries, never raw configuration.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct ControlReloadChange {
     pub field: String,
     pub before: String,
@@ -985,6 +1055,7 @@ pub struct ControlReloadChange {
 
 /// Stable result returned by `POST /reload/preview`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct ControlReloadPreview {
     pub schema_version: u32,
     pub ok: bool,
@@ -1002,6 +1073,7 @@ pub struct ControlReloadPreview {
 
 /// Stable invalid-candidate issue without parser lines or secret-bearing values.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct ControlReloadIssue {
     pub code: String,
     pub message: String,
@@ -1009,6 +1081,7 @@ pub struct ControlReloadIssue {
 
 /// Per-member protocol metadata for group cards (UI labels like `Trojan / UDP`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct ControlGroupMemberInfo {
     pub name: String,
     /// Stable protocol / nested-group kind (`trojan`, `shadowsocks`, `select`, …).
@@ -1038,6 +1111,7 @@ pub struct ControlGroupMemberInfo {
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct ControlGroup {
     pub name: String,
     pub kind: String,
@@ -1064,6 +1138,7 @@ pub struct ControlGroup {
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct ControlGroups {
     pub schema_version: u32,
     pub ok: bool,
@@ -1072,6 +1147,7 @@ pub struct ControlGroups {
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct ControlSmartGroup {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub most_used: Option<String>,
@@ -1082,6 +1158,7 @@ pub struct ControlSmartGroup {
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct ControlSmartMember {
     pub member: String,
     pub priority_adjustment: f64,
@@ -1119,6 +1196,7 @@ pub struct ControlSmartMember {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct ControlActiveRetest {
     pub examined: usize,
     pub pending: usize,
@@ -1129,6 +1207,7 @@ pub struct ControlActiveRetest {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct ControlGroupSelection {
     pub schema_version: u32,
     pub ok: bool,
@@ -1142,6 +1221,7 @@ pub struct ControlGroupSelection {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct ControlGroupTestResult {
     pub member: String,
     /// Membership paths for this effective transport, each ending in `member`.
@@ -1163,6 +1243,7 @@ pub struct ControlGroupTestResult {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct ControlGroupTest {
     pub schema_version: u32,
     pub ok: bool,
@@ -1172,6 +1253,7 @@ pub struct ControlGroupTest {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(rename_all = "kebab-case")]
 pub enum ControlGroupTestTaskStatus {
     Queued,
@@ -1182,6 +1264,7 @@ pub enum ControlGroupTestTaskStatus {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct ControlGroupTestTask {
     pub schema_version: u32,
     pub id: u64,
@@ -1214,6 +1297,7 @@ pub struct ControlGroupTestTask {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct ControlGroupTestTasks {
     pub schema_version: u32,
     pub ok: bool,
@@ -1225,6 +1309,7 @@ pub struct ControlGroupTestTasks {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(rename_all = "kebab-case")]
 pub enum ControlThroughputDirection {
     Download,
@@ -1232,6 +1317,7 @@ pub enum ControlThroughputDirection {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct ControlThroughputTestRequest {
     pub direction: ControlThroughputDirection,
     pub policy: String,
@@ -1246,6 +1332,7 @@ pub struct ControlThroughputTestRequest {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(rename_all = "kebab-case")]
 pub enum ControlThroughputTestStatus {
     Queued,
@@ -1262,6 +1349,7 @@ impl ControlThroughputTestStatus {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct ControlThroughputTestTask {
     pub schema_version: u32,
     pub id: u64,
@@ -1286,6 +1374,7 @@ pub struct ControlThroughputTestTask {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct ControlThroughputTestTasks {
     pub schema_version: u32,
     pub ok: bool,
@@ -1293,6 +1382,7 @@ pub struct ControlThroughputTestTasks {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct ControlConnection {
     pub id: u64,
     pub peer: String,
@@ -1333,6 +1423,7 @@ pub struct ControlConnection {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct ControlConnectionEvent {
     pub elapsed_us: u128,
     pub category: String,
@@ -1344,12 +1435,14 @@ pub struct ControlConnectionEvent {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct ControlConnectionHttp {
     pub method: String,
     pub url: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(tag = "setting", rename_all = "snake_case")]
 pub enum ControlHttpCaptureEdit {
     MemoryFilter { filter: ControlHttpCaptureFilter },
@@ -1358,6 +1451,7 @@ pub enum ControlHttpCaptureEdit {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct ControlHttpCaptureSettings {
     pub enabled: bool,
     pub capture_bodies: bool,
@@ -1398,6 +1492,7 @@ impl Default for ControlHttpCaptureSettings {
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(rename_all = "snake_case")]
 pub enum ControlHttpCaptureFilterMode {
     #[default]
@@ -1408,6 +1503,7 @@ pub enum ControlHttpCaptureFilterMode {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct ControlHttpCaptureFilter {
     #[serde(default = "default_true")]
     pub hide_crash_reporters: bool,
@@ -1454,12 +1550,14 @@ fn default_capture_mitm_hostnames() -> Vec<String> {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct ControlHttpCaptureHeader {
     pub name: String,
     pub value: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct ControlHttpCaptureRecord {
     pub id: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1494,6 +1592,7 @@ pub struct ControlHttpCaptureRecord {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct ControlHttpCaptureStatus {
     pub schema_version: u32,
     pub ok: bool,
@@ -1511,6 +1610,7 @@ pub struct ControlHttpCaptureStatus {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct ControlHttpCaptureRecords {
     pub schema_version: u32,
     pub ok: bool,
@@ -1519,6 +1619,7 @@ pub struct ControlHttpCaptureRecords {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct ControlConnectionDecisionTrace {
     pub rule: String,
     /// Operand captured from the matched rule, not a lookup in the current profile.
@@ -1531,12 +1632,14 @@ pub struct ControlConnectionDecisionTrace {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct ControlConnectionDnsDecision {
     pub mode: String,
     pub addresses: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct ControlConnectionRouteDecision {
     pub policy_chain: Vec<String>,
     pub node: Option<String>,
@@ -1545,6 +1648,7 @@ pub struct ControlConnectionRouteDecision {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct ControlConnectionGroupStep {
     pub group: String,
     pub selected: String,
@@ -1598,6 +1702,7 @@ impl ControlConnectionRouteDecision {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct ControlProcessMetadata {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pid: Option<u32>,
@@ -1617,6 +1722,7 @@ pub struct ControlProcessMetadata {
 
 /// Best-effort source metadata available to transparent gateway traffic.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct ControlClientMetadata {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mac_address: Option<String>,
@@ -1628,6 +1734,7 @@ pub struct ControlClientMetadata {
 
 /// Effective gateway device name keyed by a canonical MAC address.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct ControlDevice {
     pub mac_address: String,
     pub name: String,
@@ -1636,6 +1743,7 @@ pub struct ControlDevice {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct ControlDevices {
     pub schema_version: u32,
     pub ok: bool,
@@ -1645,6 +1753,7 @@ pub struct ControlDevices {
 
 /// Live and recent connections aggregated by the local process that opened them.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct ControlProcess {
     /// Process name, else executable path, else `Unknown`.
     pub name: String,
@@ -1661,6 +1770,7 @@ pub struct ControlProcess {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct ControlProcesses {
     pub schema_version: u32,
     pub ok: bool,
@@ -1669,6 +1779,7 @@ pub struct ControlProcesses {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct ControlConnections {
     #[serde(default = "connection_schema_version")]
     pub schema_version: u32,
@@ -1688,6 +1799,7 @@ pub struct ControlConnections {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct ControlConnectionKill {
     pub schema_version: u32,
     pub ok: bool,
@@ -1696,6 +1808,7 @@ pub struct ControlConnectionKill {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct ControlDnsStep {
     pub stage: String,
     pub status: String,
@@ -1703,6 +1816,7 @@ pub struct ControlDnsStep {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct ControlDnsQuery {
     pub schema_version: u32,
     pub ok: bool,
@@ -1725,6 +1839,7 @@ pub struct ControlDnsQuery {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct ControlDnsFlush {
     pub schema_version: u32,
     pub ok: bool,
@@ -1736,11 +1851,13 @@ pub struct ControlDnsFlush {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct ControlGeoIpLookupRequest {
     pub ip: IpAddr,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct ControlGeoIpLookup {
     pub schema_version: u32,
     pub ok: bool,
@@ -1764,6 +1881,7 @@ pub struct ControlGeoIpLookup {
 
 /// Input accepted by the versioned runtime route explanation endpoint.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct ControlRouteExplainRequest {
     pub host: String,
     pub port: u16,
@@ -1798,6 +1916,7 @@ pub struct ControlRouteExplainRequest {
 
 /// Normalized request context returned with every route explanation.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct ControlRouteContext {
     pub host: String,
     pub port: u16,
@@ -1832,6 +1951,7 @@ pub struct ControlRouteContext {
 
 /// The ordered rule selected by the active router.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct ControlMatchedRule {
     /// Stable runtime label, matching the data-plane log convention.
     pub id: String,
@@ -1848,6 +1968,7 @@ pub struct ControlMatchedRule {
 
 /// One policy-group decision made while previewing the current route.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct ControlRouteGroupStep {
     pub name: String,
     pub kind: String,
@@ -1859,6 +1980,7 @@ pub struct ControlRouteGroupStep {
 
 /// Read-only resolution of the rule policy through groups and underlying proxies.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct ControlRouteResolution {
     /// Dial-order policy names, including group, leaf, and underlying layers.
     pub policy_chain: Vec<String>,
@@ -1878,6 +2000,7 @@ pub struct ControlRouteResolution {
 
 /// Stable schema returned by `POST /rules/explain` and `spike rule match`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct ControlRouteExplanation {
     pub schema_version: u32,
     pub ok: bool,
@@ -1890,6 +2013,7 @@ pub struct ControlRouteExplanation {
 
 /// A single HTTP HEAD through a named policy or the active rule system.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct ControlHttpProbeRequest {
     pub url: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1899,6 +2023,7 @@ pub struct ControlHttpProbeRequest {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct ControlHttpProbe {
     pub schema_version: u32,
     pub ok: bool,
@@ -1916,6 +2041,7 @@ pub struct ControlHttpProbe {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct ControlRuleUsageEntry {
     pub id: String,
     pub rule: String,
@@ -1927,6 +2053,7 @@ pub struct ControlRuleUsageEntry {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct ControlRuleUsage {
     pub schema_version: u32,
     pub ok: bool,
@@ -1939,6 +2066,7 @@ pub struct ControlRuleUsage {
 
 /// One active profile `[Rule]` declaration with hits over its expanded rules.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct ControlRuleDeclaration {
     pub rule: String,
     pub rule_type: String,
@@ -1958,6 +2086,7 @@ pub struct ControlRuleDeclaration {
 
 /// Active rules in matching order: temporary rules precede declarations.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct ControlRuleDeclarations {
     pub schema_version: u32,
     pub ok: bool,
@@ -1969,6 +2098,7 @@ pub struct ControlRuleDeclarations {
 
 /// A bounded benchmark of the active rule matcher.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct ControlRuleMatchingBenchmarkRequest {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub host: Option<String>,
@@ -1977,6 +2107,7 @@ pub struct ControlRuleMatchingBenchmarkRequest {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct ControlRuleMatchingBenchmark {
     pub schema_version: u32,
     pub ok: bool,
@@ -1994,11 +2125,13 @@ pub struct ControlRuleMatchingBenchmark {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct ControlVirtualIpLookupRequest {
     pub query: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct ControlVirtualIpEntry {
     pub domain: String,
     pub address: IpAddr,
@@ -2006,6 +2139,7 @@ pub struct ControlVirtualIpEntry {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct ControlVirtualIpLookup {
     pub schema_version: u32,
     pub ok: bool,
@@ -2016,6 +2150,7 @@ pub struct ControlVirtualIpLookup {
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct ControlEvent {
     #[serde(default)]
     pub event_namespace: String,
@@ -2034,12 +2169,14 @@ pub struct ControlEvent {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct ControlEventAction {
     pub target: String,
     pub label: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct ControlEvents {
     #[serde(default)]
     pub event_namespace: String,
@@ -2060,6 +2197,7 @@ pub struct ControlEvents {
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct ControlLogEntry {
     #[serde(default)]
     pub event_namespace: String,
@@ -2072,6 +2210,7 @@ pub struct ControlLogEntry {
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct ControlLogs {
     #[serde(default)]
     pub event_namespace: String,

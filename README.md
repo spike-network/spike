@@ -93,6 +93,12 @@ still depends on the client for compatibility. Its legacy status keeps the
 runtime `GatewayPlan`, while the standalone client returns `ControlGatewayPlan`
 with the same JSON fields and no runtime compilation methods.
 
+Clients outside Rust should derive or check their decoders against
+`crates/spike-control-types/control-types.schema.json`, a JSON Schema (draft
+2020-12) generated from those types under the optional `schema` feature. A test
+fails when it is stale; regenerate it with
+`SPIKE_BLESS_SCHEMA=1 cargo test -p spike-control-types --features schema`.
+
 `spike-transport` owns shared stream/datagram I/O, physical socket settings,
 TLS, and TCP retransmission sampling. Run `cargo test -p spike-transport` without
 Node/npm or the core protocol stack. DNS resolution, routing, Smart feedback,

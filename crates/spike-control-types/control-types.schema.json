@@ -1,0 +1,5902 @@
+{
+  "$defs": {
+    "ControlActiveRetest": {
+      "properties": {
+        "examined": {
+          "format": "uint",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "indeterminate": {
+          "type": "boolean"
+        },
+        "kill_requested": {
+          "format": "uint",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "pending": {
+          "format": "uint",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "unaffected": {
+          "format": "uint",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "unchanged": {
+          "format": "uint",
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "examined",
+        "pending",
+        "unaffected",
+        "unchanged",
+        "kill_requested",
+        "indeterminate"
+      ],
+      "type": "object"
+    },
+    "ControlApiInfo": {
+      "properties": {
+        "api_version": {
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "features": {
+          "additionalProperties": {
+            "format": "uint32",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "type": "object"
+        },
+        "minimum_supported_api_version": {
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "ok": {
+          "type": "boolean"
+        },
+        "schema_version": {
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "schema_version",
+        "ok",
+        "api_version",
+        "minimum_supported_api_version",
+        "features"
+      ],
+      "type": "object"
+    },
+    "ControlClientMetadata": {
+      "description": "Best-effort source metadata available to transparent gateway traffic.",
+      "properties": {
+        "device_name": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "lookup": {
+          "description": "`matched`, `not_found`, `local`, `timeout`, or another bounded failure mode.",
+          "type": "string"
+        },
+        "mac_address": {
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "lookup"
+      ],
+      "type": "object"
+    },
+    "ControlConnection": {
+      "properties": {
+        "client": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ControlClientMetadata"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "decision_trace": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ControlConnectionDecisionTrace"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "download_bytes": {
+          "default": 0,
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "duration_ms": {
+          "format": "uint128",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "end_reason": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "error": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "host": {
+          "type": "string"
+        },
+        "http": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ControlConnectionHttp"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "id": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "kill_requested": {
+          "type": "boolean"
+        },
+        "kind": {
+          "type": "string"
+        },
+        "ok": {
+          "type": "boolean"
+        },
+        "peer": {
+          "type": "string"
+        },
+        "policy": {
+          "type": "string"
+        },
+        "port": {
+          "format": "uint16",
+          "maximum": 65535,
+          "minimum": 0,
+          "type": "integer"
+        },
+        "process": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ControlProcessMetadata"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "protocol": {
+          "description": "First-byte classification for transparent TCP (`HTTPS`, `HTTP`, `TCP`)\nor the first datagram of a transparent/SOCKS5 UDP flow (`STUN`, `QUIC`).\nUnclassified UDP sessions omit this field.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "started_unix_ms": {
+          "format": "uint128",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "timeline": {
+          "description": "Bounded lifecycle observations, in monotonic elapsed-time order.",
+          "items": {
+            "$ref": "#/$defs/ControlConnectionEvent"
+          },
+          "type": "array"
+        },
+        "upload_bytes": {
+          "default": 0,
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "id",
+        "peer",
+        "host",
+        "port",
+        "policy",
+        "kind",
+        "ok",
+        "started_unix_ms"
+      ],
+      "type": "object"
+    },
+    "ControlConnectionDecisionTrace": {
+      "properties": {
+        "dns": {
+          "$ref": "#/$defs/ControlConnectionDnsDecision"
+        },
+        "pre_matching": {
+          "type": "boolean"
+        },
+        "route": {
+          "$ref": "#/$defs/ControlConnectionRouteDecision"
+        },
+        "rule": {
+          "type": "string"
+        },
+        "rule_policy": {
+          "type": "string"
+        },
+        "rule_value": {
+          "description": "Operand captured from the matched rule, not a lookup in the current profile.",
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "rule",
+        "rule_policy",
+        "pre_matching",
+        "dns",
+        "route"
+      ],
+      "type": "object"
+    },
+    "ControlConnectionDnsDecision": {
+      "properties": {
+        "addresses": {
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "mode": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "mode",
+        "addresses"
+      ],
+      "type": "object"
+    },
+    "ControlConnectionEvent": {
+      "properties": {
+        "category": {
+          "type": "string"
+        },
+        "duration_us": {
+          "format": "uint128",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "elapsed_us": {
+          "format": "uint128",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "message": {
+          "type": "string"
+        },
+        "phase": {
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "elapsed_us",
+        "category",
+        "message"
+      ],
+      "type": "object"
+    },
+    "ControlConnectionGroupStep": {
+      "properties": {
+        "group": {
+          "type": "string"
+        },
+        "manual": {
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
+        "selected": {
+          "type": "string"
+        },
+        "stage": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "group",
+        "selected",
+        "stage"
+      ],
+      "type": "object"
+    },
+    "ControlConnectionHttp": {
+      "properties": {
+        "method": {
+          "type": "string"
+        },
+        "url": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "method",
+        "url"
+      ],
+      "type": "object"
+    },
+    "ControlConnectionKill": {
+      "properties": {
+        "already_requested": {
+          "type": "boolean"
+        },
+        "id": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "ok": {
+          "type": "boolean"
+        },
+        "schema_version": {
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "schema_version",
+        "ok",
+        "id",
+        "already_requested"
+      ],
+      "type": "object"
+    },
+    "ControlConnectionMetrics": {
+      "properties": {
+        "failed_total": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "finished_total": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "idle_timeouts_total": {
+          "default": 0,
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "kill_requests_total": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "live": {
+          "format": "uint",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "started_total": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "succeeded_total": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "live",
+        "started_total",
+        "finished_total",
+        "succeeded_total",
+        "failed_total",
+        "kill_requests_total"
+      ],
+      "type": "object"
+    },
+    "ControlConnectionRouteDecision": {
+      "properties": {
+        "group_steps": {
+          "items": {
+            "$ref": "#/$defs/ControlConnectionGroupStep"
+          },
+          "type": "array"
+        },
+        "node": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "policy_chain": {
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "underlying_chain": {
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        }
+      },
+      "required": [
+        "policy_chain",
+        "group_steps",
+        "underlying_chain"
+      ],
+      "type": "object"
+    },
+    "ControlConnections": {
+      "properties": {
+        "live": {
+          "items": {
+            "$ref": "#/$defs/ControlConnection"
+          },
+          "type": "array"
+        },
+        "ok": {
+          "default": true,
+          "type": "boolean"
+        },
+        "recent": {
+          "items": {
+            "$ref": "#/$defs/ControlConnection"
+          },
+          "type": "array"
+        },
+        "recent_cursor": {
+          "description": "Pass back as `recent_after` to receive only newly finished connections.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "recent_ids": {
+          "description": "Full recent order when `recent` holds only connections finished after\nthe requested cursor; absent when `recent` is complete.",
+          "items": {
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "type": [
+            "array",
+            "null"
+          ]
+        },
+        "schema_version": {
+          "default": 1,
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "sequence": {
+          "default": 0,
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "live",
+        "recent"
+      ],
+      "type": "object"
+    },
+    "ControlDevice": {
+      "description": "Effective gateway device name keyed by a canonical MAC address.",
+      "properties": {
+        "mac_address": {
+          "type": "string"
+        },
+        "name": {
+          "type": "string"
+        },
+        "source": {
+          "description": "`profile` or `override`.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "mac_address",
+        "name",
+        "source"
+      ],
+      "type": "object"
+    },
+    "ControlDevices": {
+      "properties": {
+        "devices": {
+          "items": {
+            "$ref": "#/$defs/ControlDevice"
+          },
+          "type": "array"
+        },
+        "ok": {
+          "type": "boolean"
+        },
+        "revision": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "schema_version": {
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "schema_version",
+        "ok",
+        "revision",
+        "devices"
+      ],
+      "type": "object"
+    },
+    "ControlDnsFlush": {
+      "properties": {
+        "cache_entries_removed": {
+          "format": "uint",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "fake_ip_entries_removed": {
+          "format": "uint",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "ok": {
+          "type": "boolean"
+        },
+        "real_ip_mappings_removed": {
+          "default": 0,
+          "format": "uint",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "revision": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "schema_version": {
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "schema_version",
+        "ok",
+        "revision",
+        "cache_entries_removed",
+        "fake_ip_entries_removed"
+      ],
+      "type": "object"
+    },
+    "ControlDnsMetrics": {
+      "properties": {
+        "cache_entries": {
+          "format": "uint",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "fake_ip_entries": {
+          "format": "uint",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "real_ip_mappings": {
+          "default": 0,
+          "format": "uint",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "refresh_failures_total": {
+          "default": 0,
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "refresh_successes_total": {
+          "default": 0,
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "refreshing_entries": {
+          "default": 0,
+          "format": "uint",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "stale_cache_entries": {
+          "default": 0,
+          "format": "uint",
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "cache_entries",
+        "fake_ip_entries"
+      ],
+      "type": "object"
+    },
+    "ControlDnsQuery": {
+      "properties": {
+        "addresses": {
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "cache_ttl_secs": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "cached": {
+          "type": "boolean"
+        },
+        "elapsed_ms": {
+          "default": 0,
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "interface": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "mode": {
+          "type": "string"
+        },
+        "name": {
+          "type": "string"
+        },
+        "ok": {
+          "type": "boolean"
+        },
+        "qtype": {
+          "type": "string"
+        },
+        "revision": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "schema_version": {
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "server": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "source": {
+          "type": "string"
+        },
+        "steps": {
+          "items": {
+            "$ref": "#/$defs/ControlDnsStep"
+          },
+          "type": "array"
+        }
+      },
+      "required": [
+        "schema_version",
+        "ok",
+        "revision",
+        "name",
+        "qtype",
+        "mode",
+        "source",
+        "cached",
+        "addresses",
+        "steps"
+      ],
+      "type": "object"
+    },
+    "ControlDnsStep": {
+      "properties": {
+        "latency_ms": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "stage": {
+          "type": "string"
+        },
+        "status": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "stage",
+        "status",
+        "latency_ms"
+      ],
+      "type": "object"
+    },
+    "ControlEvent": {
+      "properties": {
+        "action": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ControlEventAction"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "category": {
+          "default": "",
+          "type": "string"
+        },
+        "data": true,
+        "event_namespace": {
+          "default": "",
+          "type": "string"
+        },
+        "kind": {
+          "type": "string"
+        },
+        "occurred_at_unix_ms": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "sequence": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "severity": {
+          "default": "",
+          "type": "string"
+        },
+        "summary": {
+          "default": "",
+          "type": "string"
+        }
+      },
+      "required": [
+        "sequence",
+        "occurred_at_unix_ms",
+        "kind",
+        "data"
+      ],
+      "type": "object"
+    },
+    "ControlEventAction": {
+      "properties": {
+        "label": {
+          "type": "string"
+        },
+        "target": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "target",
+        "label"
+      ],
+      "type": "object"
+    },
+    "ControlEventMetrics": {
+      "properties": {
+        "retained": {
+          "format": "uint",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "sequence": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "sequence",
+        "retained"
+      ],
+      "type": "object"
+    },
+    "ControlEvents": {
+      "properties": {
+        "event_namespace": {
+          "default": "",
+          "type": "string"
+        },
+        "events": {
+          "items": {
+            "$ref": "#/$defs/ControlEvent"
+          },
+          "type": "array"
+        },
+        "next_sequence": {
+          "default": 0,
+          "description": "Cursor to pass as `after` for the next page or stream connection.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "ok": {
+          "type": "boolean"
+        },
+        "oldest_sequence": {
+          "default": 0,
+          "description": "Oldest sequence still retained by the bounded journal.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "schema_version": {
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "sequence": {
+          "description": "Current journal high-water mark.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "truncated": {
+          "default": false,
+          "description": "The requested cursor predates the retained journal window.",
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "schema_version",
+        "ok",
+        "sequence",
+        "events"
+      ],
+      "type": "object"
+    },
+    "ControlFeature": {
+      "description": "One runtime feature exposed by `spike feature`.",
+      "properties": {
+        "available": {
+          "type": "boolean"
+        },
+        "enabled": {
+          "type": "boolean"
+        },
+        "label": {
+          "type": "string"
+        },
+        "mutable": {
+          "type": "boolean"
+        },
+        "name": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "name",
+        "label",
+        "enabled",
+        "mutable",
+        "available"
+      ],
+      "type": "object"
+    },
+    "ControlFeatures": {
+      "properties": {
+        "features": {
+          "items": {
+            "$ref": "#/$defs/ControlFeature"
+          },
+          "type": "array"
+        },
+        "ok": {
+          "type": "boolean"
+        },
+        "schema_version": {
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "schema_version",
+        "ok",
+        "features"
+      ],
+      "type": "object"
+    },
+    "ControlGatewayPlan": {
+      "description": "Pure wire representation of the effective gateway policy.",
+      "properties": {
+        "client_cidrs": {
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "client_restriction": {
+          "$ref": "#/$defs/GatewayClientRestriction"
+        },
+        "forwarding_enabled": {
+          "type": "boolean"
+        },
+        "interfaces": {
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "restricted_to_lan": {
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "forwarding_enabled",
+        "interfaces",
+        "restricted_to_lan",
+        "client_restriction",
+        "client_cidrs"
+      ],
+      "type": "object"
+    },
+    "ControlGeoIpLookup": {
+      "properties": {
+        "asn": {
+          "format": "uint32",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "asn_database_build_unix": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "asn_database_type": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "country_code": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "database_build_unix": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "database_loaded": {
+          "type": "boolean"
+        },
+        "database_type": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "ip": {
+          "format": "ip",
+          "type": "string"
+        },
+        "ok": {
+          "type": "boolean"
+        },
+        "organization": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "schema_version": {
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "schema_version",
+        "ok",
+        "ip",
+        "database_loaded"
+      ],
+      "type": "object"
+    },
+    "ControlGeoIpLookupRequest": {
+      "properties": {
+        "ip": {
+          "format": "ip",
+          "type": "string"
+        }
+      },
+      "required": [
+        "ip"
+      ],
+      "type": "object"
+    },
+    "ControlGeodataDatabase": {
+      "enum": [
+        "country",
+        "asn"
+      ],
+      "type": "string"
+    },
+    "ControlGeodataDatabaseStatus": {
+      "properties": {
+        "cache_modified_unix": {
+          "description": "Local cache-file modification time, not the database build or download time.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "database_build_unix": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "database_type": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "loaded": {
+          "type": "boolean"
+        },
+        "update_source_configured": {
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "loaded",
+        "update_source_configured"
+      ],
+      "type": "object"
+    },
+    "ControlGeodataStatus": {
+      "properties": {
+        "asn": {
+          "$ref": "#/$defs/ControlGeodataDatabaseStatus"
+        },
+        "automatic_updates": {
+          "type": "boolean"
+        },
+        "country": {
+          "$ref": "#/$defs/ControlGeodataDatabaseStatus"
+        }
+      },
+      "required": [
+        "automatic_updates",
+        "country",
+        "asn"
+      ],
+      "type": "object"
+    },
+    "ControlGeodataUpdateRequest": {
+      "properties": {
+        "database": {
+          "$ref": "#/$defs/ControlGeodataDatabase"
+        }
+      },
+      "required": [
+        "database"
+      ],
+      "type": "object"
+    },
+    "ControlGroup": {
+      "properties": {
+        "category": {
+          "description": "Optional display category declared by the profile.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "hidden": {
+          "default": false,
+          "type": "boolean"
+        },
+        "kind": {
+          "type": "string"
+        },
+        "member_info": {
+          "description": "Parallel metadata for [`members`], same order. Additive; older clients ignore it.",
+          "items": {
+            "$ref": "#/$defs/ControlGroupMemberInfo"
+          },
+          "type": "array"
+        },
+        "members": {
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "name": {
+          "type": "string"
+        },
+        "override_member": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "selected": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "selection_basis": {
+          "description": "Stable reason code describing how `selected` was obtained.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "smart": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ControlSmartGroup"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "underlying_proxy": {
+          "description": "Underlying policy applied when this group selects a concrete proxy member.",
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "name",
+        "kind",
+        "members"
+      ],
+      "type": "object"
+    },
+    "ControlGroupMemberInfo": {
+      "description": "Per-member protocol metadata for group cards (UI labels like `Trojan / UDP`).",
+      "properties": {
+        "last_test_at_unix_ms": {
+          "description": "Wall-clock time of the most recent explicit probe.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "last_test_ms": {
+          "description": "Reported probe latency, or elapsed time before the last failure.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "last_test_ok": {
+          "description": "Outcome of the most recent explicit latency probe.",
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
+        "last_udp_test_at_unix_ms": {
+          "description": "Wall-clock time of the most recent UDP relay probe.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "last_udp_test_ms": {
+          "description": "UDP DNS round-trip latency, or elapsed time before the last failure.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "last_udp_test_ok": {
+          "description": "Outcome of the most recent UDP DNS round-trip, when configured.",
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
+        "name": {
+          "type": "string"
+        },
+        "type": {
+          "description": "Stable protocol / nested-group kind (`trojan`, `shadowsocks`, `select`, …).",
+          "type": "string"
+        },
+        "udp": {
+          "default": false,
+          "description": "Whether this member can carry UDP when used as a leaf (or nested group).",
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "name",
+        "type"
+      ],
+      "type": "object"
+    },
+    "ControlGroupSelection": {
+      "properties": {
+        "active_retest": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ControlActiveRetest"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "group": {
+          "type": "string"
+        },
+        "member": {
+          "type": "string"
+        },
+        "ok": {
+          "type": "boolean"
+        },
+        "override_active": {
+          "default": false,
+          "type": "boolean"
+        },
+        "revision": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "schema_version": {
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "schema_version",
+        "ok",
+        "revision",
+        "group",
+        "member"
+      ],
+      "type": "object"
+    },
+    "ControlGroupTest": {
+      "properties": {
+        "group": {
+          "type": "string"
+        },
+        "ok": {
+          "type": "boolean"
+        },
+        "results": {
+          "items": {
+            "$ref": "#/$defs/ControlGroupTestResult"
+          },
+          "type": "array"
+        },
+        "revision": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "schema_version": {
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "schema_version",
+        "ok",
+        "revision",
+        "group",
+        "results"
+      ],
+      "type": "object"
+    },
+    "ControlGroupTestResult": {
+      "properties": {
+        "error": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "latency_ms": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "member": {
+          "type": "string"
+        },
+        "ok": {
+          "type": "boolean"
+        },
+        "paths": {
+          "description": "Membership paths for this effective transport, each ending in `member`.",
+          "items": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "type": "array"
+        },
+        "tested_at_unix_ms": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "udp_error": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "udp_latency_ms": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "udp_ok": {
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
+        "underlying": {
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "member",
+        "ok"
+      ],
+      "type": "object"
+    },
+    "ControlGroupTestTask": {
+      "properties": {
+        "cancel_requested": {
+          "type": "boolean"
+        },
+        "completed": {
+          "format": "uint",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "completed_at_unix_ms": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "created_at_unix_ms": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "error": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "group": {
+          "type": "string"
+        },
+        "id": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "member": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "requested_member": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "result_ok": {
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
+        "results": {
+          "items": {
+            "$ref": "#/$defs/ControlGroupTestResult"
+          },
+          "type": "array"
+        },
+        "revision": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "schema_version": {
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "started_at_unix_ms": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "status": {
+          "$ref": "#/$defs/ControlGroupTestTaskStatus"
+        },
+        "targets": {
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "task_namespace": {
+          "type": "string"
+        },
+        "total": {
+          "format": "uint",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "update_sequence": {
+          "default": 0,
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "schema_version",
+        "id",
+        "revision",
+        "group",
+        "status",
+        "cancel_requested",
+        "created_at_unix_ms",
+        "total",
+        "completed",
+        "results"
+      ],
+      "type": "object"
+    },
+    "ControlGroupTestTaskMetrics": {
+      "properties": {
+        "cancelled": {
+          "format": "uint",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "completed": {
+          "format": "uint",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "failed": {
+          "format": "uint",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "queued": {
+          "format": "uint",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "running": {
+          "format": "uint",
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "queued",
+        "running",
+        "completed",
+        "cancelled",
+        "failed"
+      ],
+      "type": "object"
+    },
+    "ControlGroupTestTaskStatus": {
+      "enum": [
+        "queued",
+        "running",
+        "completed",
+        "cancelled",
+        "failed"
+      ],
+      "type": "string"
+    },
+    "ControlGroupTestTasks": {
+      "properties": {
+        "active_tasks": {
+          "default": [],
+          "items": {
+            "$ref": "#/$defs/ControlGroupTestTask"
+          },
+          "type": "array"
+        },
+        "ok": {
+          "type": "boolean"
+        },
+        "schema_version": {
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "task_namespace": {
+          "type": "string"
+        },
+        "tasks": {
+          "items": {
+            "$ref": "#/$defs/ControlGroupTestTask"
+          },
+          "type": "array"
+        }
+      },
+      "required": [
+        "schema_version",
+        "ok",
+        "tasks"
+      ],
+      "type": "object"
+    },
+    "ControlGroups": {
+      "properties": {
+        "groups": {
+          "items": {
+            "$ref": "#/$defs/ControlGroup"
+          },
+          "type": "array"
+        },
+        "ok": {
+          "type": "boolean"
+        },
+        "revision": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "schema_version": {
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "schema_version",
+        "ok",
+        "revision",
+        "groups"
+      ],
+      "type": "object"
+    },
+    "ControlHttpCaptureEdit": {
+      "oneOf": [
+        {
+          "properties": {
+            "filter": {
+              "$ref": "#/$defs/ControlHttpCaptureFilter"
+            },
+            "setting": {
+              "const": "memory_filter",
+              "type": "string"
+            }
+          },
+          "required": [
+            "setting",
+            "filter"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "filter": {
+              "$ref": "#/$defs/ControlHttpCaptureFilter"
+            },
+            "setting": {
+              "const": "capture_filter",
+              "type": "string"
+            }
+          },
+          "required": [
+            "setting",
+            "filter"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "hostnames": {
+              "items": {
+                "type": "string"
+              },
+              "type": "array"
+            },
+            "setting": {
+              "const": "auto_mitm_hostnames",
+              "type": "string"
+            }
+          },
+          "required": [
+            "setting",
+            "hostnames"
+          ],
+          "type": "object"
+        }
+      ]
+    },
+    "ControlHttpCaptureFilter": {
+      "properties": {
+        "hide_apple": {
+          "default": false,
+          "type": "boolean"
+        },
+        "hide_crash_reporters": {
+          "default": true,
+          "type": "boolean"
+        },
+        "hide_udp": {
+          "default": false,
+          "type": "boolean"
+        },
+        "keywords": {
+          "default": [],
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "mode": {
+          "$ref": "#/$defs/ControlHttpCaptureFilterMode",
+          "default": "none"
+        },
+        "only_http": {
+          "default": false,
+          "type": "boolean"
+        }
+      },
+      "type": "object"
+    },
+    "ControlHttpCaptureFilterMode": {
+      "enum": [
+        "none",
+        "wildcard",
+        "include",
+        "exclude"
+      ],
+      "type": "string"
+    },
+    "ControlHttpCaptureHeader": {
+      "properties": {
+        "name": {
+          "type": "string"
+        },
+        "value": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "name",
+        "value"
+      ],
+      "type": "object"
+    },
+    "ControlHttpCaptureRecord": {
+      "properties": {
+        "capture_session": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "client": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ControlClientMetadata"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "completed_unix_ms": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "connection_id": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "error": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "id": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "method": {
+          "type": "string"
+        },
+        "policy": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "process": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ControlProcessMetadata"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "request_body_base64": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "request_body_bytes": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "request_body_truncated": {
+          "type": "boolean"
+        },
+        "request_headers": {
+          "items": {
+            "$ref": "#/$defs/ControlHttpCaptureHeader"
+          },
+          "type": "array"
+        },
+        "response_body_base64": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "response_body_bytes": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "response_body_truncated": {
+          "type": "boolean"
+        },
+        "response_headers": {
+          "items": {
+            "$ref": "#/$defs/ControlHttpCaptureHeader"
+          },
+          "type": "array"
+        },
+        "started_unix_ms": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "status_code": {
+          "format": "uint16",
+          "maximum": 65535,
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "url": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "id",
+        "started_unix_ms",
+        "method",
+        "url",
+        "request_headers",
+        "response_headers",
+        "request_body_bytes",
+        "response_body_bytes",
+        "request_body_truncated",
+        "response_body_truncated"
+      ],
+      "type": "object"
+    },
+    "ControlHttpCaptureRecords": {
+      "properties": {
+        "ok": {
+          "type": "boolean"
+        },
+        "records": {
+          "items": {
+            "$ref": "#/$defs/ControlHttpCaptureRecord"
+          },
+          "type": "array"
+        },
+        "schema_version": {
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "sequence": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "schema_version",
+        "ok",
+        "sequence",
+        "records"
+      ],
+      "type": "object"
+    },
+    "ControlHttpCaptureSettings": {
+      "properties": {
+        "auto_mitm": {
+          "type": "boolean"
+        },
+        "auto_mitm_hostnames": {
+          "default": [
+            "-*icloud*",
+            "-*.mzstatic.com",
+            "-*.facebook.com",
+            "-*.instagram.com",
+            "-*.twitter.com",
+            "-*dropbox*",
+            "-*apple*",
+            "-<ip-address>",
+            "*"
+          ],
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "capture_bodies": {
+          "type": "boolean"
+        },
+        "capture_filter": {
+          "$ref": "#/$defs/ControlHttpCaptureFilter",
+          "default": {
+            "hide_apple": false,
+            "hide_crash_reporters": true,
+            "hide_udp": false,
+            "keywords": [],
+            "mode": "none",
+            "only_http": false
+          }
+        },
+        "enabled": {
+          "type": "boolean"
+        },
+        "memory_filter": {
+          "$ref": "#/$defs/ControlHttpCaptureFilter",
+          "default": {
+            "hide_apple": false,
+            "hide_crash_reporters": true,
+            "hide_udp": false,
+            "keywords": [],
+            "mode": "none",
+            "only_http": false
+          }
+        },
+        "memory_summary_limit": {
+          "format": "uint",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "merge_application_processes": {
+          "default": true,
+          "type": "boolean"
+        },
+        "merge_system_processes": {
+          "default": true,
+          "type": "boolean"
+        },
+        "request_limit": {
+          "format": "uint",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "size_limit_bytes": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "time_limit_seconds": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "enabled",
+        "capture_bodies",
+        "auto_mitm",
+        "time_limit_seconds",
+        "size_limit_bytes",
+        "request_limit",
+        "memory_summary_limit"
+      ],
+      "type": "object"
+    },
+    "ControlHttpCaptureStatus": {
+      "properties": {
+        "captured_bytes": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "captured_requests": {
+          "format": "uint",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "ok": {
+          "type": "boolean"
+        },
+        "schema_version": {
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "settings": {
+          "$ref": "#/$defs/ControlHttpCaptureSettings"
+        },
+        "started_unix_ms": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "stop_reason": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "stopped_unix_ms": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "storage_path": {
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "schema_version",
+        "ok",
+        "settings",
+        "captured_requests",
+        "captured_bytes"
+      ],
+      "type": "object"
+    },
+    "ControlHttpProbe": {
+      "properties": {
+        "error": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "headers": {
+          "items": {
+            "maxItems": 2,
+            "minItems": 2,
+            "prefixItems": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "string"
+              }
+            ],
+            "type": "array"
+          },
+          "type": "array"
+        },
+        "latency_ms": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "matched_rule": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ControlMatchedRule"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "ok": {
+          "type": "boolean"
+        },
+        "policy": {
+          "type": "string"
+        },
+        "schema_version": {
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "status": {
+          "format": "uint16",
+          "maximum": 65535,
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "url": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "schema_version",
+        "ok",
+        "url",
+        "policy",
+        "headers"
+      ],
+      "type": "object"
+    },
+    "ControlHttpProbeRequest": {
+      "description": "A single HTTP HEAD through a named policy or the active rule system.",
+      "properties": {
+        "policy": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "timeout_seconds": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "url": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "url"
+      ],
+      "type": "object"
+    },
+    "ControlIpRewriteMetrics": {
+      "properties": {
+        "drop_packets_total": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "reflect_packets_total": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "reject_packets_total": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "response_drops_total": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "reflect_packets_total",
+        "reject_packets_total",
+        "drop_packets_total",
+        "response_drops_total"
+      ],
+      "type": "object"
+    },
+    "ControlLatencyBucket": {
+      "properties": {
+        "count": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "upper_bound_ms": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "upper_bound_ms",
+        "count"
+      ],
+      "type": "object"
+    },
+    "ControlLatencyHistogram": {
+      "properties": {
+        "buckets": {
+          "items": {
+            "$ref": "#/$defs/ControlLatencyBucket"
+          },
+          "type": "array"
+        },
+        "count": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "sum_microseconds": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "buckets",
+        "count",
+        "sum_microseconds"
+      ],
+      "type": "object"
+    },
+    "ControlLatencyMetrics": {
+      "properties": {
+        "first_remote_byte": {
+          "$ref": "#/$defs/ControlLatencyHistogram"
+        },
+        "group_probe": {
+          "$ref": "#/$defs/ControlLatencyHistogram"
+        },
+        "outbound_connect": {
+          "$ref": "#/$defs/ControlLatencyHistogram"
+        }
+      },
+      "required": [
+        "outbound_connect",
+        "first_remote_byte",
+        "group_probe"
+      ],
+      "type": "object"
+    },
+    "ControlListener": {
+      "description": "One active listener exposed by `/status`.",
+      "properties": {
+        "address": {
+          "description": "Bind address (`127.0.0.1:6152`, `[::1]:6152`, `0.0.0.0:6152`, …).",
+          "type": "string"
+        },
+        "kind": {
+          "description": "Listener kind (`mixed`, `http`, `socks`, `wifi-http`, `wifi-socks`,\n`port-forward`).",
+          "type": "string"
+        }
+      },
+      "required": [
+        "kind",
+        "address"
+      ],
+      "type": "object"
+    },
+    "ControlLocalClientConfig": {
+      "description": "Opt-in, owner-only local credential file. Never return this through the API.",
+      "properties": {
+        "bearer": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "event_namespace": {
+          "type": "string"
+        },
+        "format": {
+          "type": "string"
+        },
+        "process_id": {
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "schema_version": {
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "socket": {
+          "type": "string"
+        },
+        "startup_generation": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "format",
+        "schema_version",
+        "socket",
+        "process_id",
+        "event_namespace",
+        "startup_generation"
+      ],
+      "type": "object"
+    },
+    "ControlLogEntry": {
+      "properties": {
+        "event_namespace": {
+          "default": "",
+          "type": "string"
+        },
+        "fields": {
+          "additionalProperties": true,
+          "type": "object"
+        },
+        "level": {
+          "type": "string"
+        },
+        "message": {
+          "type": "string"
+        },
+        "occurred_at_unix_ms": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "sequence": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "target": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "sequence",
+        "occurred_at_unix_ms",
+        "level",
+        "target",
+        "message",
+        "fields"
+      ],
+      "type": "object"
+    },
+    "ControlLogs": {
+      "properties": {
+        "entries": {
+          "items": {
+            "$ref": "#/$defs/ControlLogEntry"
+          },
+          "type": "array"
+        },
+        "event_namespace": {
+          "default": "",
+          "type": "string"
+        },
+        "next_sequence": {
+          "default": 0,
+          "description": "Cursor to pass as `after` for the next page or stream connection.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "ok": {
+          "type": "boolean"
+        },
+        "oldest_sequence": {
+          "default": 0,
+          "description": "Oldest sequence still retained by the bounded journal.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "schema_version": {
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "sequence": {
+          "description": "Current journal high-water mark.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "truncated": {
+          "default": false,
+          "description": "The requested cursor predates the retained journal window.",
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "schema_version",
+        "ok",
+        "sequence",
+        "entries"
+      ],
+      "type": "object"
+    },
+    "ControlMatchedRule": {
+      "description": "The ordered rule selected by the active router.",
+      "properties": {
+        "id": {
+          "description": "Stable runtime label, matching the data-plane log convention.",
+          "type": "string"
+        },
+        "index": {
+          "format": "uint",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "kind": {
+          "type": "string"
+        },
+        "resolved_ip": {
+          "format": "ip",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "temporary_rule_id": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "value": {
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "id",
+        "kind"
+      ],
+      "type": "object"
+    },
+    "ControlMeteredMode": {
+      "description": "Metered network mode: only allowed local processes may open connections.",
+      "properties": {
+        "allowed_process_paths": {
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "automatic": {
+          "description": "Enabled by the current network's `cellular-mode`, not by the operator.",
+          "type": "boolean"
+        },
+        "enabled": {
+          "type": "boolean"
+        },
+        "rejected_connections": {
+          "description": "Connections refused since the runtime started.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "enabled",
+        "automatic",
+        "allowed_process_paths",
+        "rejected_connections"
+      ],
+      "type": "object"
+    },
+    "ControlMetrics": {
+      "properties": {
+        "connections": {
+          "$ref": "#/$defs/ControlConnectionMetrics"
+        },
+        "dns": {
+          "$ref": "#/$defs/ControlDnsMetrics"
+        },
+        "events": {
+          "$ref": "#/$defs/ControlEventMetrics"
+        },
+        "group_tests": {
+          "$ref": "#/$defs/ControlGroupTestTaskMetrics"
+        },
+        "ip_rewrite": {
+          "$ref": "#/$defs/ControlIpRewriteMetrics",
+          "default": {
+            "drop_packets_total": 0,
+            "reflect_packets_total": 0,
+            "reject_packets_total": 0,
+            "response_drops_total": 0
+          }
+        },
+        "latency": {
+          "$ref": "#/$defs/ControlLatencyMetrics",
+          "default": {
+            "first_remote_byte": {
+              "buckets": [],
+              "count": 0,
+              "sum_microseconds": 0
+            },
+            "group_probe": {
+              "buckets": [],
+              "count": 0,
+              "sum_microseconds": 0
+            },
+            "outbound_connect": {
+              "buckets": [],
+              "count": 0,
+              "sum_microseconds": 0
+            }
+          }
+        },
+        "ok": {
+          "type": "boolean"
+        },
+        "policy_traffic_totals": {
+          "default": [],
+          "description": "Process-local policy totals, including active connections, sorted by label.",
+          "items": {
+            "$ref": "#/$defs/ControlTrafficRank"
+          },
+          "type": "array"
+        },
+        "provider_refresh": {
+          "$ref": "#/$defs/ControlProviderRefresh"
+        },
+        "revision": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "schema_version": {
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "session_pools": {
+          "default": [],
+          "items": {
+            "$ref": "#/$defs/ControlSessionPoolMetrics"
+          },
+          "type": "array"
+        },
+        "smart_tcp_retransmissions": {
+          "$ref": "#/$defs/ControlSmartTcpRetransmissionMetrics",
+          "default": {
+            "retransmitted_segments_total": 0,
+            "samples_total": 0,
+            "sampling_errors_total": 0,
+            "segments_out_total": 0,
+            "unsupported_platform_total": 0,
+            "unsupported_transport_total": 0
+          }
+        },
+        "started_at_unix": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "traffic": {
+          "$ref": "#/$defs/ControlTrafficMetrics",
+          "default": {
+            "active_download_bytes": 0,
+            "active_upload_bytes": 0,
+            "download_bytes_per_second": 0,
+            "download_bytes_total": 0,
+            "sampled_at_unix_ms": 0,
+            "upload_bytes_per_second": 0,
+            "upload_bytes_total": 0
+          }
+        },
+        "uptime_seconds": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "schema_version",
+        "ok",
+        "revision",
+        "started_at_unix",
+        "uptime_seconds",
+        "connections",
+        "dns",
+        "events",
+        "group_tests",
+        "provider_refresh"
+      ],
+      "type": "object"
+    },
+    "ControlMitmState": {
+      "description": "Loaded MITM declarations and live activation state, without private CA material.",
+      "properties": {
+        "auto_quic_block": {
+          "type": "boolean"
+        },
+        "available": {
+          "type": "boolean"
+        },
+        "ca_certificate_base64": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "client_source_addresses": {
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "configured": {
+          "type": "boolean"
+        },
+        "configured_enabled": {
+          "type": "boolean"
+        },
+        "disabled_hostnames": {
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "enabled": {
+          "type": "boolean"
+        },
+        "h2": {
+          "type": "boolean"
+        },
+        "hostnames": {
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "ok": {
+          "type": "boolean"
+        },
+        "profile": {
+          "type": "string"
+        },
+        "revision": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "schema_version": {
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "skip_server_cert_verify": {
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "schema_version",
+        "ok",
+        "revision",
+        "profile",
+        "configured",
+        "configured_enabled",
+        "available",
+        "enabled",
+        "hostnames",
+        "disabled_hostnames",
+        "client_source_addresses",
+        "skip_server_cert_verify",
+        "auto_quic_block",
+        "h2"
+      ],
+      "type": "object"
+    },
+    "ControlModuleUpdateRequest": {
+      "additionalProperties": false,
+      "description": "A caller-chosen identity scoped to the current runtime; changes are never echoed.",
+      "properties": {
+        "changes": true,
+        "id": {
+          "type": "string"
+        },
+        "task_namespace": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "id",
+        "task_namespace",
+        "changes"
+      ],
+      "type": "object"
+    },
+    "ControlModuleUpdateStatus": {
+      "enum": [
+        "running",
+        "succeeded",
+        "failed"
+      ],
+      "type": "string"
+    },
+    "ControlModuleUpdateTask": {
+      "properties": {
+        "completed_at_unix_ms": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "error": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "id": {
+          "type": "string"
+        },
+        "schema_version": {
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "started_at_unix_ms": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "status": {
+          "$ref": "#/$defs/ControlModuleUpdateStatus"
+        },
+        "task_namespace": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "schema_version",
+        "id",
+        "task_namespace",
+        "status",
+        "started_at_unix_ms"
+      ],
+      "type": "object"
+    },
+    "ControlModuleUpdateTasks": {
+      "properties": {
+        "schema_version": {
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "task_namespace": {
+          "type": "string"
+        },
+        "tasks": {
+          "items": {
+            "$ref": "#/$defs/ControlModuleUpdateTask"
+          },
+          "type": "array"
+        }
+      },
+      "required": [
+        "schema_version",
+        "task_namespace",
+        "tasks"
+      ],
+      "type": "object"
+    },
+    "ControlNetworkChange": {
+      "properties": {
+        "events_total": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "last_changed_unix_ms": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "last_source": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "supported": {
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "supported",
+        "events_total"
+      ],
+      "type": "object"
+    },
+    "ControlNetworkSetting": {
+      "description": "Settings selected at construction of the active runtime snapshot.",
+      "properties": {
+        "cellular_mode_requested": {
+          "description": "Requested configuration only; see `metered_mode` for the applied state.",
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
+        "dns_servers_overridden": {
+          "type": "boolean"
+        },
+        "encrypted_dns_servers_overridden": {
+          "type": "boolean"
+        },
+        "expression": {
+          "type": "string"
+        },
+        "index": {
+          "format": "uint",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "suspend_requested": {
+          "description": "Requested configuration only; this does not indicate host suspension.",
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
+        "tfo_behaviour": {
+          "description": "Requested configuration only; this does not indicate SYN-data negotiation.",
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "index",
+        "expression",
+        "dns_servers_overridden",
+        "encrypted_dns_servers_overridden"
+      ],
+      "type": "object"
+    },
+    "ControlNetworkSummary": {
+      "description": "Passive network environment used by `spike summary`.",
+      "properties": {
+        "addresses": {
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "dns_servers": {
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "interfaces": {
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "network_type": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "ok": {
+          "type": "boolean"
+        },
+        "routers": {
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "schema_version": {
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "ssid": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "warnings": {
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "wifi_access": {
+          "description": "`allowed` or `denied` where the OS gates Wi-Fi identity behind\nlocation privacy (Windows); absent where it does not apply.",
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "schema_version",
+        "ok",
+        "interfaces",
+        "addresses",
+        "routers",
+        "dns_servers",
+        "warnings"
+      ],
+      "type": "object"
+    },
+    "ControlOutbound": {
+      "description": "Process-wide rule evaluation mode exposed by `/outbound`.",
+      "properties": {
+        "global_policy": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "mode": {
+          "$ref": "#/$defs/OutboundMode"
+        },
+        "ok": {
+          "type": "boolean"
+        },
+        "schema_version": {
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "schema_version",
+        "ok",
+        "mode"
+      ],
+      "type": "object"
+    },
+    "ControlOutboundRequest": {
+      "properties": {
+        "mode": {
+          "$ref": "#/$defs/OutboundMode"
+        },
+        "policy": {
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "mode"
+      ],
+      "type": "object"
+    },
+    "ControlPerformance": {
+      "properties": {
+        "active_connections": {
+          "format": "uint",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "dns_cache_entries": {
+          "format": "uint",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "ok": {
+          "type": "boolean"
+        },
+        "physical_footprint_bytes": {
+          "description": "Memory charged to the process: the physical footprint on macOS, the\nprivate working set on Windows and the resident set elsewhere.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "resident_bytes": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "revision": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "schema_version": {
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "temporary_rule_entries": {
+          "format": "uint",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "uptime_seconds": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "virtual_ip_entries": {
+          "format": "uint",
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "schema_version",
+        "ok",
+        "revision",
+        "uptime_seconds",
+        "active_connections",
+        "dns_cache_entries",
+        "virtual_ip_entries",
+        "temporary_rule_entries"
+      ],
+      "type": "object"
+    },
+    "ControlPolicies": {
+      "description": "Stable policy inventory and protocol-specific runtime diagnostics.",
+      "properties": {
+        "ok": {
+          "type": "boolean"
+        },
+        "policies": {
+          "items": {
+            "$ref": "#/$defs/ControlPolicy"
+          },
+          "type": "array"
+        },
+        "revision": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "schema_version": {
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "schema_version",
+        "ok",
+        "revision",
+        "policies"
+      ],
+      "type": "object"
+    },
+    "ControlPolicy": {
+      "properties": {
+        "name": {
+          "type": "string"
+        },
+        "tailscale": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ControlTailscaleStatus"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "type": {
+          "type": "string"
+        },
+        "udp": {
+          "type": "boolean"
+        },
+        "underlying_proxy": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "wireguard": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ControlWireGuardStatus"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "required": [
+        "name",
+        "type",
+        "udp"
+      ],
+      "type": "object"
+    },
+    "ControlProcess": {
+      "description": "Live and recent connections aggregated by the local process that opened them.",
+      "properties": {
+        "active_connections": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "download_bytes": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "last_started_unix_ms": {
+          "format": "uint128",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "name": {
+          "description": "Process name, else executable path, else `Unknown`.",
+          "type": "string"
+        },
+        "path": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "pids": {
+          "description": "Distinct PIDs seen, ascending.",
+          "items": {
+            "format": "uint32",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "type": "array"
+        },
+        "total_connections": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "upload_bytes": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "name",
+        "active_connections",
+        "total_connections",
+        "upload_bytes",
+        "download_bytes",
+        "last_started_unix_ms"
+      ],
+      "type": "object"
+    },
+    "ControlProcessMetadata": {
+      "properties": {
+        "cgroup": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "container": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "lookup": {
+          "description": "`matched`, `not_found`, `permission_denied`, `forwarded`, or a bounded failure mode.",
+          "type": "string"
+        },
+        "name": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "path": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "pid": {
+          "format": "uint32",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "uid": {
+          "format": "uint32",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "lookup"
+      ],
+      "type": "object"
+    },
+    "ControlProcesses": {
+      "properties": {
+        "ok": {
+          "type": "boolean"
+        },
+        "processes": {
+          "items": {
+            "$ref": "#/$defs/ControlProcess"
+          },
+          "type": "array"
+        },
+        "schema_version": {
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "sequence": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "schema_version",
+        "ok",
+        "sequence",
+        "processes"
+      ],
+      "type": "object"
+    },
+    "ControlProvider": {
+      "properties": {
+        "availability": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ControlProviderAvailability"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Whether a usable local file or cached remote source exists."
+        },
+        "freshness": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ControlProviderFreshness"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Whether an available source is inside its configured refresh interval."
+        },
+        "group": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "id": {
+          "type": "string"
+        },
+        "last_refresh_attempt_unix": {
+          "description": "When this process last finished a download attempt for the source.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "last_refresh_error": {
+          "description": "Bounded error from that attempt; absent after a successful attempt.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "last_updated_unix": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "references": {
+          "description": "Paired logical references with their contributing module instances.",
+          "items": {
+            "$ref": "#/$defs/ControlProviderReference"
+          },
+          "type": "array"
+        },
+        "refreshing": {
+          "default": false,
+          "description": "Whether this source is currently part of a refresh operation.",
+          "type": "boolean"
+        },
+        "ruleset_types": {
+          "description": "Reference types for a rule resource: RULE-SET and/or DOMAIN-SET.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "source": {
+          "type": "string"
+        },
+        "source_kind": {
+          "type": "string"
+        },
+        "status": {
+          "description": "`ready` | `missing` | `refreshing`",
+          "type": "string"
+        },
+        "type": {
+          "type": "string"
+        },
+        "update_interval_seconds": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "id",
+        "type",
+        "source",
+        "source_kind",
+        "status",
+        "update_interval_seconds"
+      ],
+      "type": "object"
+    },
+    "ControlProviderAvailability": {
+      "description": "One external policy-path or remote ruleset source.",
+      "enum": [
+        "available",
+        "missing"
+      ],
+      "type": "string"
+    },
+    "ControlProviderFreshness": {
+      "enum": [
+        "fresh",
+        "stale",
+        "unmanaged",
+        "unknown"
+      ],
+      "type": "string"
+    },
+    "ControlProviderReference": {
+      "properties": {
+        "from_module": {
+          "description": "Enabled module instance; null means the main profile.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "type": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "type"
+      ],
+      "type": "object"
+    },
+    "ControlProviderRefresh": {
+      "description": "Scheduler state and cumulative provider refresh counters.",
+      "properties": {
+        "attempts_total": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "backoff_seconds": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "consecutive_failures": {
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "enabled": {
+          "type": "boolean"
+        },
+        "failures_total": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "include_providers": {
+          "default": 0,
+          "format": "uint",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "interval_seconds": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "last_attempt_unix": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "last_result": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "last_success_unix": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "next_attempt_unix": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "policy_providers": {
+          "format": "uint",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "refreshing": {
+          "type": "boolean"
+        },
+        "ruleset_providers": {
+          "format": "uint",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "script_providers": {
+          "default": 0,
+          "format": "uint",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "successes_total": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "enabled",
+        "policy_providers",
+        "ruleset_providers",
+        "refreshing",
+        "attempts_total",
+        "successes_total",
+        "failures_total",
+        "consecutive_failures"
+      ],
+      "type": "object"
+    },
+    "ControlProviderRefreshItem": {
+      "description": "Outcome for one source participating in an operator refresh task.",
+      "properties": {
+        "error": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "provider_id": {
+          "type": "string"
+        },
+        "status": {
+          "$ref": "#/$defs/ControlProviderRefreshItemStatus"
+        }
+      },
+      "required": [
+        "provider_id",
+        "status"
+      ],
+      "type": "object"
+    },
+    "ControlProviderRefreshItemStatus": {
+      "enum": [
+        "pending",
+        "succeeded",
+        "failed",
+        "skipped"
+      ],
+      "type": "string"
+    },
+    "ControlProviderRefreshRequest": {
+      "properties": {
+        "id": {
+          "description": "When set, only this provider is force-fetched before reload.",
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "type": "object"
+    },
+    "ControlProviderRefreshResult": {
+      "properties": {
+        "ok": {
+          "type": "boolean"
+        },
+        "provider_refresh": {
+          "$ref": "#/$defs/ControlProviderRefresh"
+        },
+        "providers": {
+          "description": "Fresh inventory after a successful refresh (mtime/status).",
+          "items": {
+            "$ref": "#/$defs/ControlProvider"
+          },
+          "type": "array"
+        },
+        "refreshed_id": {
+          "description": "Present when a single provider was requested.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "reload": {
+          "$ref": "#/$defs/ControlReload"
+        },
+        "schema_version": {
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "schema_version",
+        "ok",
+        "reload",
+        "provider_refresh"
+      ],
+      "type": "object"
+    },
+    "ControlProviderRefreshTask": {
+      "description": "One asynchronous operator-requested provider refresh.",
+      "properties": {
+        "completed_at_unix_ms": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "error": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "id": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "provider_id": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "provider_results": {
+          "description": "Per-source outcome. A failed aggregate task can still contain sources\nthat refreshed successfully before another source stopped activation.",
+          "items": {
+            "$ref": "#/$defs/ControlProviderRefreshItem"
+          },
+          "type": "array"
+        },
+        "revision": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "schema_version": {
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "started_at_unix_ms": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "status": {
+          "$ref": "#/$defs/ControlProviderRefreshTaskStatus"
+        },
+        "task_namespace": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "schema_version",
+        "id",
+        "task_namespace",
+        "status",
+        "started_at_unix_ms"
+      ],
+      "type": "object"
+    },
+    "ControlProviderRefreshTaskStatus": {
+      "enum": [
+        "running",
+        "succeeded",
+        "failed"
+      ],
+      "type": "string"
+    },
+    "ControlProviders": {
+      "properties": {
+        "ok": {
+          "type": "boolean"
+        },
+        "providers": {
+          "items": {
+            "$ref": "#/$defs/ControlProvider"
+          },
+          "type": "array"
+        },
+        "refreshing": {
+          "type": "boolean"
+        },
+        "schema_version": {
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "schema_version",
+        "ok",
+        "refreshing",
+        "providers"
+      ],
+      "type": "object"
+    },
+    "ControlReadiness": {
+      "description": "Stable `/ready` response for supervisors and orchestration probes.",
+      "properties": {
+        "checks": {
+          "items": {
+            "$ref": "#/$defs/ControlReadinessCheck"
+          },
+          "type": "array"
+        },
+        "ok": {
+          "description": "Whether the runtime may receive new traffic. Degraded runtimes remain ready.",
+          "type": "boolean"
+        },
+        "revision": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "schema_version": {
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "status": {
+          "$ref": "#/$defs/ControlReadinessStatus"
+        }
+      },
+      "required": [
+        "schema_version",
+        "ok",
+        "status",
+        "checks"
+      ],
+      "type": "object"
+    },
+    "ControlReadinessCheck": {
+      "description": "One stable, low-cardinality runtime readiness check.",
+      "properties": {
+        "active": {
+          "format": "uint",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "expected": {
+          "format": "uint",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "name": {
+          "type": "string"
+        },
+        "reason": {
+          "description": "Stable machine-readable reason code. It never contains paths or addresses.",
+          "type": "string"
+        },
+        "status": {
+          "$ref": "#/$defs/ControlReadinessStatus"
+        }
+      },
+      "required": [
+        "name",
+        "status",
+        "reason"
+      ],
+      "type": "object"
+    },
+    "ControlReadinessStatus": {
+      "description": "Overall and per-check state returned by `/ready`.",
+      "enum": [
+        "ready",
+        "degraded",
+        "not_ready"
+      ],
+      "type": "string"
+    },
+    "ControlReload": {
+      "description": "Stable successful `/reload` response consumed by `spike reload`.",
+      "properties": {
+        "classification": {
+          "$ref": "#/$defs/ControlReloadClassification"
+        },
+        "groups": {
+          "format": "uint",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "hot_applied": {
+          "items": {
+            "$ref": "#/$defs/ControlReloadChange"
+          },
+          "type": "array"
+        },
+        "leaves": {
+          "format": "uint",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "loaded_at_unix": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "message": {
+          "type": "string"
+        },
+        "ok": {
+          "type": "boolean"
+        },
+        "profile": {
+          "type": "string"
+        },
+        "restart_required": {
+          "items": {
+            "$ref": "#/$defs/ControlReloadChange"
+          },
+          "type": "array"
+        },
+        "revision": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "rules": {
+          "format": "uint",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "schema_version": {
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "schema_version",
+        "ok",
+        "message",
+        "revision",
+        "profile",
+        "loaded_at_unix",
+        "groups",
+        "leaves",
+        "rules",
+        "classification"
+      ],
+      "type": "object"
+    },
+    "ControlReloadChange": {
+      "description": "One bounded reload difference. Values are summaries, never raw configuration.",
+      "properties": {
+        "after": {
+          "type": "string"
+        },
+        "before": {
+          "type": "string"
+        },
+        "field": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "field",
+        "before",
+        "after"
+      ],
+      "type": "object"
+    },
+    "ControlReloadClassification": {
+      "description": "Stable, secret-free reload result classification.",
+      "enum": [
+        "no_change",
+        "hot_apply",
+        "restart_required",
+        "mixed",
+        "invalid"
+      ],
+      "type": "string"
+    },
+    "ControlReloadIssue": {
+      "description": "Stable invalid-candidate issue without parser lines or secret-bearing values.",
+      "properties": {
+        "code": {
+          "type": "string"
+        },
+        "message": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "code",
+        "message"
+      ],
+      "type": "object"
+    },
+    "ControlReloadPreview": {
+      "description": "Stable result returned by `POST /reload/preview`.",
+      "properties": {
+        "candidate_revision": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "classification": {
+          "$ref": "#/$defs/ControlReloadClassification"
+        },
+        "current_revision": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "errors": {
+          "items": {
+            "$ref": "#/$defs/ControlReloadIssue"
+          },
+          "type": "array"
+        },
+        "hot_applied": {
+          "items": {
+            "$ref": "#/$defs/ControlReloadChange"
+          },
+          "type": "array"
+        },
+        "ok": {
+          "type": "boolean"
+        },
+        "restart_required": {
+          "items": {
+            "$ref": "#/$defs/ControlReloadChange"
+          },
+          "type": "array"
+        },
+        "schema_version": {
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "schema_version",
+        "ok",
+        "classification",
+        "current_revision"
+      ],
+      "type": "object"
+    },
+    "ControlRouteContext": {
+      "description": "Normalized request context returned with every route explanation.",
+      "properties": {
+        "destination_ip": {
+          "format": "ip",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "host": {
+          "type": "string"
+        },
+        "http_host": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "in_port": {
+          "format": "uint16",
+          "maximum": 65535,
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "port": {
+          "format": "uint16",
+          "maximum": 65535,
+          "minimum": 0,
+          "type": "integer"
+        },
+        "process_cgroup": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "process_name": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "process_path": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "protocol": {
+          "type": "string"
+        },
+        "source_device": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "source_ip": {
+          "format": "ip",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "source_mac": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "source_port": {
+          "format": "uint16",
+          "maximum": 65535,
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "tls_sni": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "url": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "user_agent": {
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "host",
+        "port",
+        "protocol"
+      ],
+      "type": "object"
+    },
+    "ControlRouteExplainRequest": {
+      "description": "Input accepted by the versioned runtime route explanation endpoint.",
+      "properties": {
+        "destination_ip": {
+          "format": "ip",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "host": {
+          "type": "string"
+        },
+        "http_host": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "in_port": {
+          "format": "uint16",
+          "maximum": 65535,
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "port": {
+          "format": "uint16",
+          "maximum": 65535,
+          "minimum": 0,
+          "type": "integer"
+        },
+        "process_cgroup": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "process_name": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "process_path": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "protocol": {
+          "type": "string"
+        },
+        "source_device": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "source_ip": {
+          "format": "ip",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "source_mac": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "source_port": {
+          "format": "uint16",
+          "maximum": 65535,
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "tls_sni": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "url": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "user_agent": {
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "host",
+        "port",
+        "protocol"
+      ],
+      "type": "object"
+    },
+    "ControlRouteExplanation": {
+      "description": "Stable schema returned by `POST /rules/explain` and `spike rule match`.",
+      "properties": {
+        "context": {
+          "$ref": "#/$defs/ControlRouteContext"
+        },
+        "matched_rule": {
+          "$ref": "#/$defs/ControlMatchedRule"
+        },
+        "ok": {
+          "type": "boolean"
+        },
+        "resolution": {
+          "$ref": "#/$defs/ControlRouteResolution"
+        },
+        "revision": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "rule_policy": {
+          "type": "string"
+        },
+        "schema_version": {
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "schema_version",
+        "ok",
+        "revision",
+        "context",
+        "matched_rule",
+        "rule_policy",
+        "resolution"
+      ],
+      "type": "object"
+    },
+    "ControlRouteGroupStep": {
+      "description": "One policy-group decision made while previewing the current route.",
+      "properties": {
+        "basis": {
+          "type": "string"
+        },
+        "kind": {
+          "type": "string"
+        },
+        "name": {
+          "type": "string"
+        },
+        "selected": {
+          "type": "string"
+        },
+        "stage": {
+          "description": "`policy` for the rule policy path, `underlying` for a transport path.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "name",
+        "kind",
+        "selected",
+        "stage",
+        "basis"
+      ],
+      "type": "object"
+    },
+    "ControlRouteResolution": {
+      "description": "Read-only resolution of the rule policy through groups and underlying proxies.",
+      "properties": {
+        "builtin_action": {
+          "description": "`direct` or `reject` when the route terminates in a built-in action.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "error": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "final_node": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "groups": {
+          "items": {
+            "$ref": "#/$defs/ControlRouteGroupStep"
+          },
+          "type": "array"
+        },
+        "outbound_type": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "policy_chain": {
+          "description": "Dial-order policy names, including group, leaf, and underlying layers.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "underlying_chain": {
+          "description": "The suffix of `policy_chain` used to reach the outer proxy's server.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        }
+      },
+      "required": [
+        "policy_chain",
+        "groups",
+        "underlying_chain"
+      ],
+      "type": "object"
+    },
+    "ControlRuleDeclaration": {
+      "description": "One active profile `[Rule]` declaration with hits over its expanded rules.",
+      "properties": {
+        "expanded_rules": {
+          "format": "uint",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "file": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "hits": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "line": {
+          "format": "uint",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "modifiers": {
+          "description": "Flags and parameters after the policy, in source order.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "policy": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "rule": {
+          "type": "string"
+        },
+        "rule_type": {
+          "type": "string"
+        },
+        "value": {
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "rule",
+        "rule_type",
+        "line",
+        "expanded_rules",
+        "hits"
+      ],
+      "type": "object"
+    },
+    "ControlRuleDeclarations": {
+      "description": "Active rules in matching order: temporary rules precede declarations.",
+      "properties": {
+        "ok": {
+          "type": "boolean"
+        },
+        "revision": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "rules": {
+          "items": {
+            "$ref": "#/$defs/ControlRuleDeclaration"
+          },
+          "type": "array"
+        },
+        "schema_version": {
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "temporary_generation": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "temporary_rules": {
+          "items": {
+            "$ref": "#/$defs/ControlRuleUsageEntry"
+          },
+          "type": "array"
+        }
+      },
+      "required": [
+        "schema_version",
+        "ok",
+        "revision",
+        "temporary_generation",
+        "temporary_rules",
+        "rules"
+      ],
+      "type": "object"
+    },
+    "ControlRuleMatchingBenchmark": {
+      "properties": {
+        "average_ns": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "elapsed_ns": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "host": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "iterations": {
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "maximum_ns": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "minimum_ns": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "ok": {
+          "type": "boolean"
+        },
+        "port": {
+          "format": "uint16",
+          "maximum": 65535,
+          "minimum": 0,
+          "type": "integer"
+        },
+        "requested_iterations": {
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "revision": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "schema_version": {
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "truncated": {
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "schema_version",
+        "ok",
+        "revision",
+        "port",
+        "requested_iterations",
+        "iterations",
+        "elapsed_ns",
+        "average_ns",
+        "minimum_ns",
+        "maximum_ns",
+        "truncated"
+      ],
+      "type": "object"
+    },
+    "ControlRuleMatchingBenchmarkRequest": {
+      "description": "A bounded benchmark of the active rule matcher.",
+      "properties": {
+        "host": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "iterations": {
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "port": {
+          "format": "uint16",
+          "maximum": 65535,
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "port",
+        "iterations"
+      ],
+      "type": "object"
+    },
+    "ControlRuleUsage": {
+      "properties": {
+        "offset": {
+          "format": "uint",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "ok": {
+          "type": "boolean"
+        },
+        "revision": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "rules": {
+          "items": {
+            "$ref": "#/$defs/ControlRuleUsageEntry"
+          },
+          "type": "array"
+        },
+        "schema_version": {
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "temporary_generation": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "total": {
+          "format": "uint",
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "schema_version",
+        "ok",
+        "revision",
+        "temporary_generation",
+        "offset",
+        "total",
+        "rules"
+      ],
+      "type": "object"
+    },
+    "ControlRuleUsageEntry": {
+      "properties": {
+        "hits": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "id": {
+          "type": "string"
+        },
+        "origin": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "rule": {
+          "type": "string"
+        },
+        "temporary_rule_id": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "id",
+        "rule",
+        "hits"
+      ],
+      "type": "object"
+    },
+    "ControlSessionPoolMetrics": {
+      "properties": {
+        "active": {
+          "format": "uint",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "created_total": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "evictions_total": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "failures_total": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "keys": {
+          "format": "uint",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "last_failure": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "max_keys": {
+          "format": "uint",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "max_sessions_per_key": {
+          "format": "uint",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "misses_total": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "name": {
+          "type": "string"
+        },
+        "rebuilds_total": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "reuses_total": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "sessions": {
+          "format": "uint",
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "name",
+        "max_keys",
+        "max_sessions_per_key",
+        "keys",
+        "sessions",
+        "reuses_total",
+        "misses_total",
+        "created_total",
+        "rebuilds_total",
+        "evictions_total",
+        "failures_total"
+      ],
+      "type": "object"
+    },
+    "ControlSmartGroup": {
+      "properties": {
+        "last_selected": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "members": {
+          "items": {
+            "$ref": "#/$defs/ControlSmartMember"
+          },
+          "type": "array"
+        },
+        "most_used": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "site_records": {
+          "format": "uint",
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "site_records",
+        "members"
+      ],
+      "type": "object"
+    },
+    "ControlSmartMember": {
+      "properties": {
+        "alive": {
+          "type": "boolean"
+        },
+        "application_failure_percent": {
+          "default": 0.0,
+          "format": "double",
+          "type": "number"
+        },
+        "fail_streak": {
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "first_data_delay_ms": {
+          "format": "double",
+          "type": [
+            "number",
+            "null"
+          ]
+        },
+        "handshake_ms": {
+          "format": "double",
+          "type": [
+            "number",
+            "null"
+          ]
+        },
+        "last_site_delay_ms": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "last_test_ms": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "member": {
+          "type": "string"
+        },
+        "packet_loss_percent": {
+          "description": "Combined score loss: application failures plus measured TCP\nretransmissions, capped at 100%.",
+          "format": "double",
+          "type": "number"
+        },
+        "priority_adjustment": {
+          "format": "double",
+          "type": "number"
+        },
+        "score_ms": {
+          "format": "double",
+          "type": [
+            "number",
+            "null"
+          ]
+        },
+        "tcp_retransmission_percent": {
+          "format": "double",
+          "type": [
+            "number",
+            "null"
+          ]
+        },
+        "tcp_retransmission_samples": {
+          "default": 0,
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "tcp_retransmission_source": {
+          "default": "",
+          "description": "`linux-tcp-info`, `macos-tcp-connection-info`, `windows-tcp-info`, an\nexplicit unsupported state, or `not-observed`.",
+          "type": "string"
+        },
+        "tcp_retransmitted_segments": {
+          "default": 0,
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "tcp_segments_out": {
+          "default": 0,
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "usage": {
+          "type": "string"
+        },
+        "use_score": {
+          "format": "double",
+          "type": "number"
+        }
+      },
+      "required": [
+        "member",
+        "priority_adjustment",
+        "packet_loss_percent",
+        "use_score",
+        "alive",
+        "fail_streak",
+        "usage"
+      ],
+      "type": "object"
+    },
+    "ControlSmartTcpRetransmissionMetrics": {
+      "properties": {
+        "retransmitted_segments_total": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "samples_total": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "sampling_errors_total": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "segments_out_total": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "unsupported_platform_total": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "unsupported_transport_total": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "samples_total",
+        "retransmitted_segments_total",
+        "segments_out_total",
+        "unsupported_platform_total",
+        "unsupported_transport_total",
+        "sampling_errors_total"
+      ],
+      "type": "object"
+    },
+    "ControlStatusPayload": {
+      "description": "Stable `/status` response consumed by `spike status`.\n\nThe gateway parameter supports the runtime's legacy payload type. Standalone\nconsumers normally use the concrete [`ControlStatus`] alias.",
+      "properties": {
+        "app_version": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "capture_restart_required": {
+          "description": "The active profile captures differently from the host-managed TUN;\nthe host applies it by restarting Enhanced Mode.",
+          "type": "boolean"
+        },
+        "core_commit": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "core_version": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "device_model": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "dns_servers": {
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "features": {
+          "description": "Feature snapshot captured alongside the status response.",
+          "items": {
+            "$ref": "#/$defs/ControlFeature"
+          },
+          "type": "array"
+        },
+        "gateway": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ControlGatewayPlan"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "geodata": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ControlGeodataStatus"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "geoip_loaded": {
+          "type": "boolean"
+        },
+        "groups": {
+          "format": "uint",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "leaves": {
+          "format": "uint",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "listeners": {
+          "description": "Active explicit proxy and TCP forwarding listeners.",
+          "items": {
+            "$ref": "#/$defs/ControlListener"
+          },
+          "type": "array"
+        },
+        "loaded_at_unix": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "metered_mode": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ControlMeteredMode"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "network_change": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ControlNetworkChange"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "network_setting": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ControlNetworkSetting"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "ok": {
+          "type": "boolean"
+        },
+        "outbound": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ControlOutbound"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "platform_arch": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "platform_os": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "platform_os_version": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "profile": {
+          "type": "string"
+        },
+        "provider_refresh": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ControlProviderRefresh"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "revision": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "rules": {
+          "format": "uint",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "schema_version": {
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "uptime_seconds": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "schema_version",
+        "ok",
+        "profile",
+        "loaded_at_unix",
+        "groups",
+        "leaves",
+        "rules",
+        "geoip_loaded",
+        "dns_servers"
+      ],
+      "type": "object"
+    },
+    "ControlTailscalePeerStatus": {
+      "properties": {
+        "active": {
+          "type": "boolean"
+        },
+        "addresses": {
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "endpoint": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "exit_node_candidate": {
+          "type": "boolean"
+        },
+        "last_handshake": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "name": {
+          "type": "string"
+        },
+        "online": {
+          "type": "boolean"
+        },
+        "path": {
+          "description": "`direct`, `relay`, `unknown`, or `offline`.",
+          "type": "string"
+        },
+        "relay": {
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "name",
+        "online",
+        "active",
+        "path",
+        "exit_node_candidate"
+      ],
+      "type": "object"
+    },
+    "ControlTailscaleStatus": {
+      "properties": {
+        "active_connections": {
+          "format": "uint",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "addresses": {
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "backend_state": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "configured_hostname": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "control_host": {
+          "type": "string"
+        },
+        "dns_name": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "dns_servers": {
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "error": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "exit_node_selector": {
+          "type": "string"
+        },
+        "health_issues": {
+          "format": "uint",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "home_derp": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "hostname": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "magic_dns_suffix": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "peers": {
+          "items": {
+            "$ref": "#/$defs/ControlTailscalePeerStatus"
+          },
+          "type": "array"
+        },
+        "selected_exit_node": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "state": {
+          "description": "`idle`, `starting`, `ready`, or `failed`.",
+          "type": "string"
+        },
+        "transport": {
+          "description": "`direct_or_relay` or `derp_only`.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "state",
+        "control_host",
+        "active_connections",
+        "transport",
+        "exit_node_selector",
+        "health_issues"
+      ],
+      "type": "object"
+    },
+    "ControlThroughputDirection": {
+      "enum": [
+        "download",
+        "upload"
+      ],
+      "type": "string"
+    },
+    "ControlThroughputTestRequest": {
+      "properties": {
+        "byte_limit": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "concurrency": {
+          "format": "uint",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "direction": {
+          "$ref": "#/$defs/ControlThroughputDirection"
+        },
+        "duration_ms": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "policy": {
+          "type": "string"
+        },
+        "url": {
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "direction",
+        "policy"
+      ],
+      "type": "object"
+    },
+    "ControlThroughputTestStatus": {
+      "enum": [
+        "queued",
+        "running",
+        "completed",
+        "cancelled",
+        "failed"
+      ],
+      "type": "string"
+    },
+    "ControlThroughputTestTask": {
+      "properties": {
+        "byte_limit": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "bytes": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "bytes_per_second": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "cancel_requested": {
+          "type": "boolean"
+        },
+        "completed_at_unix_ms": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "concurrency": {
+          "format": "uint",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "created_at_unix_ms": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "direction": {
+          "$ref": "#/$defs/ControlThroughputDirection"
+        },
+        "duration_ms": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "error": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "id": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "policy": {
+          "type": "string"
+        },
+        "revision": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "schema_version": {
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "started_at_unix_ms": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "status": {
+          "$ref": "#/$defs/ControlThroughputTestStatus"
+        },
+        "url": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "schema_version",
+        "id",
+        "revision",
+        "direction",
+        "policy",
+        "url",
+        "concurrency",
+        "duration_ms",
+        "byte_limit",
+        "status",
+        "cancel_requested",
+        "created_at_unix_ms",
+        "bytes",
+        "bytes_per_second"
+      ],
+      "type": "object"
+    },
+    "ControlThroughputTestTasks": {
+      "properties": {
+        "ok": {
+          "type": "boolean"
+        },
+        "schema_version": {
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "tasks": {
+          "items": {
+            "$ref": "#/$defs/ControlThroughputTestTask"
+          },
+          "type": "array"
+        }
+      },
+      "required": [
+        "schema_version",
+        "ok",
+        "tasks"
+      ],
+      "type": "object"
+    },
+    "ControlTrafficHistoryBucket": {
+      "properties": {
+        "download_bytes": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "started_at_unix": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "upload_bytes": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "started_at_unix",
+        "upload_bytes",
+        "download_bytes"
+      ],
+      "type": "object"
+    },
+    "ControlTrafficMetrics": {
+      "properties": {
+        "active_download_bytes": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "active_upload_bytes": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "download_bytes_per_second": {
+          "default": 0,
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "download_bytes_total": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "sampled_at_unix_ms": {
+          "default": 0,
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "upload_bytes_per_second": {
+          "default": 0,
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "upload_bytes_total": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "upload_bytes_total",
+        "download_bytes_total",
+        "active_upload_bytes",
+        "active_download_bytes"
+      ],
+      "type": "object"
+    },
+    "ControlTrafficOverview": {
+      "properties": {
+        "direct": {
+          "$ref": "#/$defs/ControlTrafficTotals"
+        },
+        "history": {
+          "items": {
+            "$ref": "#/$defs/ControlTrafficHistoryBucket"
+          },
+          "type": "array"
+        },
+        "month": {
+          "$ref": "#/$defs/ControlTrafficPeriod"
+        },
+        "ok": {
+          "type": "boolean"
+        },
+        "proxied": {
+          "$ref": "#/$defs/ControlTrafficTotals"
+        },
+        "rankings": {
+          "$ref": "#/$defs/ControlTrafficRankings"
+        },
+        "sampled_at_unix_ms": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "schema_version": {
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "session": {
+          "$ref": "#/$defs/ControlTrafficTotals"
+        },
+        "today": {
+          "$ref": "#/$defs/ControlTrafficPeriod"
+        },
+        "week": {
+          "$ref": "#/$defs/ControlTrafficPeriod",
+          "default": {
+            "started_at_unix": 0,
+            "totals": {
+              "download_bytes": 0,
+              "upload_bytes": 0
+            }
+          }
+        }
+      },
+      "required": [
+        "schema_version",
+        "ok",
+        "sampled_at_unix_ms",
+        "session",
+        "today",
+        "month",
+        "direct",
+        "proxied",
+        "history",
+        "rankings"
+      ],
+      "type": "object"
+    },
+    "ControlTrafficPeriod": {
+      "properties": {
+        "started_at_unix": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "totals": {
+          "$ref": "#/$defs/ControlTrafficTotals"
+        }
+      },
+      "required": [
+        "started_at_unix",
+        "totals"
+      ],
+      "type": "object"
+    },
+    "ControlTrafficRank": {
+      "properties": {
+        "download_bytes": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "label": {
+          "type": "string"
+        },
+        "upload_bytes": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "label",
+        "upload_bytes",
+        "download_bytes"
+      ],
+      "type": "object"
+    },
+    "ControlTrafficRankings": {
+      "properties": {
+        "devices": {
+          "items": {
+            "$ref": "#/$defs/ControlTrafficRank"
+          },
+          "type": "array"
+        },
+        "domains": {
+          "items": {
+            "$ref": "#/$defs/ControlTrafficRank"
+          },
+          "type": "array"
+        },
+        "policies": {
+          "items": {
+            "$ref": "#/$defs/ControlTrafficRank"
+          },
+          "type": "array"
+        },
+        "processes": {
+          "items": {
+            "$ref": "#/$defs/ControlTrafficRank"
+          },
+          "type": "array"
+        }
+      },
+      "required": [
+        "processes",
+        "devices",
+        "domains",
+        "policies"
+      ],
+      "type": "object"
+    },
+    "ControlTrafficTotals": {
+      "properties": {
+        "download_bytes": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "upload_bytes": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "upload_bytes",
+        "download_bytes"
+      ],
+      "type": "object"
+    },
+    "ControlVirtualIpEntry": {
+      "properties": {
+        "address": {
+          "format": "ip",
+          "type": "string"
+        },
+        "domain": {
+          "type": "string"
+        },
+        "expires_in_ms": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "domain",
+        "address",
+        "expires_in_ms"
+      ],
+      "type": "object"
+    },
+    "ControlVirtualIpLookup": {
+      "properties": {
+        "enabled": {
+          "type": "boolean"
+        },
+        "entries": {
+          "items": {
+            "$ref": "#/$defs/ControlVirtualIpEntry"
+          },
+          "type": "array"
+        },
+        "ok": {
+          "type": "boolean"
+        },
+        "query": {
+          "type": "string"
+        },
+        "revision": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "schema_version": {
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "schema_version",
+        "ok",
+        "revision",
+        "query",
+        "enabled",
+        "entries"
+      ],
+      "type": "object"
+    },
+    "ControlVirtualIpLookupRequest": {
+      "properties": {
+        "query": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "query"
+      ],
+      "type": "object"
+    },
+    "ControlWireGuardPeerStatus": {
+      "properties": {
+        "allowed_ip_routes": {
+          "format": "uint",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "endpoint": {
+          "type": "string"
+        },
+        "error": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "handshake_state": {
+          "description": "`idle`, `waiting`, `initiating`, `ready`, or `failed`.",
+          "type": "string"
+        },
+        "last_handshake_age_ms": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "transport": {
+          "description": "`direct` or `underlying_policy`.",
+          "type": "string"
+        },
+        "transport_endpoint": {
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "endpoint",
+        "transport",
+        "allowed_ip_routes",
+        "handshake_state"
+      ],
+      "type": "object"
+    },
+    "ControlWireGuardStatus": {
+      "properties": {
+        "active_tcp": {
+          "format": "uint",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "active_udp": {
+          "format": "uint",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "dns_servers": {
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "error": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "local_addresses": {
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "peers": {
+          "items": {
+            "$ref": "#/$defs/ControlWireGuardPeerStatus"
+          },
+          "type": "array"
+        },
+        "state": {
+          "description": "`idle`, `starting`, `ready`, or `failed`.",
+          "type": "string"
+        },
+        "transport": {
+          "description": "`direct` or `underlying_policy`.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "state",
+        "transport",
+        "active_tcp",
+        "active_udp",
+        "peers"
+      ],
+      "type": "object"
+    },
+    "GatewayClientRestriction": {
+      "enum": [
+        "disabled",
+        "lan",
+        "explicit",
+        "unrestricted"
+      ],
+      "type": "string"
+    },
+    "OutboundMode": {
+      "description": "Process-wide rule evaluation mode controlled through the runtime API.",
+      "enum": [
+        "direct",
+        "global",
+        "rule"
+      ],
+      "type": "string"
+    }
+  },
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "Spike Control API wire types"
+}
