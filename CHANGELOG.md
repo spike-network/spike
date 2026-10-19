@@ -3,7 +3,7 @@
 This file records user-visible changes in each Spike release. Release qualification details remain
 in the compatibility, protocol maturity, interoperability, and performance documents.
 
-## 0.1.0-beta - Unreleased
+## 0.1.0 - Unreleased
 
 ### Added
 
