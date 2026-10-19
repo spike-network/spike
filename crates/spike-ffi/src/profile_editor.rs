@@ -616,6 +616,15 @@ enum Request {
         source: String,
         mutation: spike_core::profile::RulesetProfileMutation,
     },
+    RulesetResourceDisabledEntries {
+        source: String,
+    },
+    SetRulesetResourceEntryEnabled {
+        source: String,
+        line: usize,
+        expected_raw_line: String,
+        enabled: bool,
+    },
     ReadRuleResource {
         #[serde(flatten)]
         request: spike_core::runtime::RuleResourceReadRequest,
@@ -1308,6 +1317,8 @@ pub(super) fn request(source: &str) -> Result<Value> {
         | Request::PlanDomainSetResourceEdit { .. }
         | Request::RulesetResourceEntries { .. }
         | Request::EditRulesetResourceEntry { .. }
+        | Request::RulesetResourceDisabledEntries { .. }
+        | Request::SetRulesetResourceEntryEnabled { .. }
         | Request::PlanRuleResourceEdit { .. }
         | Request::PlanNestedRuleResourceEdit { .. }
         | Request::PlanCachedRuleResourceEdit { .. }
@@ -1411,6 +1422,17 @@ pub(super) fn request(source: &str) -> Result<Value> {
         ),
         Request::EditRulesetResourceEntry { source, mutation } => Ok(
             json!({"source": spike_core::profile::edit_ruleset_resource_entry(&source, mutation).map_err(|error| anyhow!(error))?}),
+        ),
+        Request::RulesetResourceDisabledEntries { source } => Ok(
+            json!({"entries": spike_core::profile::ruleset_resource_disabled_entries(&source).map_err(|error| anyhow!(error))?}),
+        ),
+        Request::SetRulesetResourceEntryEnabled {
+            source,
+            line,
+            expected_raw_line,
+            enabled,
+        } => Ok(
+            json!({"source": spike_core::profile::set_ruleset_resource_entry_enabled(&source, line, &expected_raw_line, enabled).map_err(|error| anyhow!(error))?}),
         ),
         Request::ReadRuleResource { request } => Ok(serde_json::to_value(
             spike_core::runtime::read_rule_resource(request)?,
@@ -4921,6 +4943,22 @@ mod tests {
         assert_eq!(plan["documents"].as_array().unwrap().len(), 2);
         assert_eq!(std::fs::read_to_string(&resource).unwrap(), original);
         assert!(request(&json!({"command":"edit_ruleset_resource_entry","source":original,"mutation":{"operation":"add","definition":{"rule_type":"DOMAIN","value":"example.test","modifiers":[],"policy":"DIRECT"}}}).to_string()).is_err());
+        let disabled = request(&json!({"command":"set_ruleset_resource_entry_enabled","source":original,"line":2,"expected_raw_line":document["entries"][0]["raw_line"],"enabled":false}).to_string()).unwrap();
+        assert_eq!(
+            disabled["source"],
+            original.replace("\nDOMAIN", "\n#DOMAIN")
+        );
+        let listed = request(
+            &json!({"command":"ruleset_resource_disabled_entries","source":disabled["source"]})
+                .to_string(),
+        )
+        .unwrap();
+        assert_eq!(
+            listed["entries"][0]["value"],
+            "DOMAIN,example.test,extended-matching"
+        );
+        let restored = request(&json!({"command":"set_ruleset_resource_entry_enabled","source":disabled["source"],"line":2,"expected_raw_line":listed["entries"][0]["raw_line"],"enabled":true}).to_string()).unwrap();
+        assert_eq!(restored["source"], original);
         std::fs::remove_dir_all(directory).unwrap();
     }
 

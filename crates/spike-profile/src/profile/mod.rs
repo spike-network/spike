@@ -220,7 +220,10 @@ pub use ruleset_editor::{
     parse_ruleset_definition, ruleset_profile_entries, serialize_ruleset_definition,
     validate_ruleset_file, validate_ruleset_profile, validate_ruleset_source_edit,
 };
-pub use ruleset_resource_editor::{edit_ruleset_resource_entry, ruleset_resource_entries};
+pub use ruleset_resource_editor::{
+    edit_ruleset_resource_entry, ruleset_resource_disabled_entries, ruleset_resource_entries,
+    set_ruleset_resource_entry_enabled,
+};
 pub use script_editor::{
     ScriptProfileEntry, ScriptSourceDefinition, add_script_profile_entry,
     delete_script_profile_entry, move_script_profile_entry, script_profile_entries,

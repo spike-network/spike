@@ -1,7 +1,8 @@
 //! Physical edits of external RULE-SET text without synthetic profile sections.
 
 use super::{
-    DomainSetEntry, RulesetProfileMutation, parse_ruleset_definition, serialize_ruleset_definition,
+    DomainSetEntry, RulesetDefinition, RulesetProfileMutation, parse_ruleset_definition,
+    serialize_ruleset_definition,
 };
 
 pub fn ruleset_resource_entries(source: &str) -> Result<Vec<DomainSetEntry>, String> {
@@ -34,6 +35,77 @@ pub fn ruleset_resource_entries(source: &str) -> Result<Vec<DomainSetEntry>, Str
         });
     }
     Ok(entries)
+}
+
+/// Rules kept behind `#` in a RULE-SET resource. `value` is the rule without
+/// the marker; other comments are not listed.
+pub fn ruleset_resource_disabled_entries(source: &str) -> Result<Vec<DomainSetEntry>, String> {
+    ruleset_resource_entries(source)?;
+    Ok(source
+        .split_inclusive('\n')
+        .enumerate()
+        .filter_map(|(index, raw)| {
+            let definition = disabled_ruleset_rule(raw)?;
+            Some(DomainSetEntry {
+                line: index + 1,
+                raw_line: raw.to_owned(),
+                value: serialize_ruleset_definition(&definition).ok()?,
+                rule_type: Some(definition.rule_type.clone()),
+                error: None,
+                definition: Some(definition),
+            })
+        })
+        .collect())
+}
+
+fn disabled_ruleset_rule(raw: &str) -> Option<RulesetDefinition> {
+    let body = raw.trim().strip_prefix('#')?.trim_start();
+    let definition = parse_ruleset_definition(body).ok()?;
+    serialize_ruleset_definition(&definition).ok()?;
+    Some(definition)
+}
+
+/// Comments a RULE-SET member out with `#`, or restores a member disabled
+/// that way. Other lines are left byte for byte.
+pub fn set_ruleset_resource_entry_enabled(
+    source: &str,
+    line: usize,
+    expected_raw_line: &str,
+    enabled: bool,
+) -> Result<String, String> {
+    let entries = ruleset_resource_entries(source)?;
+    let disabled = ruleset_resource_disabled_entries(source)?;
+    let stale = || "ruleset source changed; reload before editing".to_owned();
+    let mut lines: Vec<String> = source.split_inclusive('\n').map(str::to_owned).collect();
+    let selected = if enabled { &disabled } else { &entries }
+        .iter()
+        .find(|entry| entry.line == line && entry.raw_line == expected_raw_line)
+        .ok_or_else(stale)?;
+    let definition = selected
+        .definition
+        .clone()
+        .ok_or("unknown rules cannot be disabled")?;
+    let raw = &mut lines[line - 1];
+    let indentation = raw.len() - raw.trim_start().len();
+    if enabled {
+        let body = &raw[indentation + 1..];
+        let spaces = body.len() - body.trim_start_matches([' ', '\t']).len();
+        raw.replace_range(indentation..indentation + 1 + spaces, "");
+    } else {
+        raw.insert(indentation, '#');
+    }
+    let result = lines.concat();
+    let toggled = if enabled {
+        ruleset_resource_entries(&result)?
+    } else {
+        ruleset_resource_disabled_entries(&result)?
+    }
+    .iter()
+    .any(|entry| entry.line == line && entry.definition.as_ref() == Some(&definition));
+    if !toggled {
+        return Err("rule cannot be toggled without altering its text".into());
+    }
+    Ok(result)
 }
 
 pub fn edit_ruleset_resource_entry(
@@ -110,7 +182,14 @@ pub fn edit_ruleset_resource_entry(
             line,
             expected_raw_line,
         } => {
-            checked(line, &expected_raw_line)?;
+            // Disabled members can be deleted like active ones.
+            let disabled = ruleset_resource_disabled_entries(source)?;
+            if !disabled
+                .iter()
+                .any(|entry| entry.line == line && entry.raw_line == expected_raw_line)
+            {
+                checked(line, &expected_raw_line)?;
+            }
             lines.remove(line - 1);
         }
         RulesetProfileMutation::Move {
@@ -217,6 +296,71 @@ mod tests {
                     line: 2,
                     expected_raw_line: stale
                 }
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn members_disable_as_comments_and_restore_in_place() {
+        let source = "# Example services\r\n  DOMAIN,a.example.test,extended-matching\r\n#  DOMAIN-SUFFIX,b.example.test\r\n# not a rule\r\nIP-CIDR,192.0.2.0/24,no-resolve";
+        let disabled = ruleset_resource_disabled_entries(source).unwrap();
+        assert_eq!(
+            disabled
+                .iter()
+                .map(|entry| (entry.line, entry.value.as_str()))
+                .collect::<Vec<_>>(),
+            [(3, "DOMAIN-SUFFIX,b.example.test")]
+        );
+        assert_eq!(ruleset_resource_entries(source).unwrap().len(), 2);
+
+        let enabled =
+            set_ruleset_resource_entry_enabled(source, 3, &disabled[0].raw_line, true).unwrap();
+        assert_eq!(enabled, source.replace("#  DOMAIN-SUFFIX", "DOMAIN-SUFFIX"));
+        let entries = ruleset_resource_entries(source).unwrap();
+        let off =
+            set_ruleset_resource_entry_enabled(source, 2, &entries[0].raw_line, false).unwrap();
+        assert_eq!(off, source.replace("  DOMAIN,a", "  #DOMAIN,a"));
+        let back = ruleset_resource_disabled_entries(&off).unwrap();
+        assert_eq!(
+            set_ruleset_resource_entry_enabled(&off, 2, &back[0].raw_line, true).unwrap(),
+            source
+        );
+        let last =
+            set_ruleset_resource_entry_enabled(source, 5, &entries[1].raw_line, false).unwrap();
+        assert!(last.ends_with("\r\n#IP-CIDR,192.0.2.0/24,no-resolve"));
+
+        for (line, raw, enabled) in [
+            (1, "# Example services\r\n", true),
+            (4, "# not a rule\r\n", true),
+            (3, disabled[0].raw_line.as_str(), false),
+            (2, entries[0].raw_line.as_str(), true),
+            (2, "changed", false),
+        ] {
+            assert!(set_ruleset_resource_entry_enabled(source, line, raw, enabled).is_err());
+        }
+        let invalid = "UNKNOWN,old\n";
+        assert!(set_ruleset_resource_entry_enabled(invalid, 1, invalid, false).is_err());
+
+        let deleted = edit_ruleset_resource_entry(
+            source,
+            RulesetProfileMutation::Delete {
+                line: 3,
+                expected_raw_line: disabled[0].raw_line.clone(),
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            deleted,
+            source.replace("#  DOMAIN-SUFFIX,b.example.test\r\n", "")
+        );
+        assert!(
+            edit_ruleset_resource_entry(
+                source,
+                RulesetProfileMutation::Delete {
+                    line: 4,
+                    expected_raw_line: "# not a rule\r\n".into(),
+                },
             )
             .is_err()
         );

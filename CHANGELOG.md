@@ -15,6 +15,8 @@ in the compatibility, protocol maturity, interoperability, and performance docum
   comments and toggles, general settings, host mappings, IP rewrite rules, modules and module
   parameters, keystore material, MITM sources, and guarded copy, rename, link, and unlink
   publication with rollback checkpoints.
+- Rule set file editing can disable a single member by keeping it as a `#` comment line and
+  enable it again in place.
 - Command-line coverage for routing explanations, policy, UDP, DNS, encrypted DNS, and external IP
   tests, DNS lookup and trace, effective profile diffs, feature inspection, profile switching,
   interface and device reports, AEAD throughput benchmarks, and remote connection options.
