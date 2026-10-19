@@ -2533,6 +2533,9 @@ async fn session_snell_v6(
     };
     let conn = client.dial_udp(stream).await?;
     let mut idle = IdleTimer::new(idle_timeout);
+    // The receive future outlives loop iterations: it may be partway through
+    // the tunnel reply or a record when a datagram is sent.
+    let mut recv = std::pin::pin!(conn.recv_packet());
     loop {
         tokio::select! {
             msg = rx.recv() => {
@@ -2541,7 +2544,8 @@ async fn session_snell_v6(
                     debug!(error = %e, "snell v6 udp send");
                 }
             }
-            r = conn.recv_packet() => {
+            r = &mut recv => {
+                recv.set(conn.recv_packet());
                 match r {
                     Ok((h, p, data)) => {
                         reply_sink.send_owned(h, p, data).await?;

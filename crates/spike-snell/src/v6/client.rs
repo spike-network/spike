@@ -73,7 +73,6 @@ impl SnellV6Client {
         self.mode
     }
 
-    #[allow(dead_code)] // wired with UDP relay
     fn udp_request_addr(&self, host: &str, port: u16, out: &mut Vec<u8>) -> Result<()> {
         if let Ok(ip) = host.parse::<std::net::IpAddr>() {
             out.push(0x00);
@@ -687,15 +686,22 @@ pub fn parse_reply(record: Option<Vec<u8>>) -> Result<Option<Vec<u8>>> {
 // UDP -----------------------------------------------------------------------
 
 pub struct V6UdpConn {
-    reader: tokio::sync::Mutex<RecordReader>,
+    reader: tokio::sync::Mutex<UdpReader>,
     writer: tokio::sync::Mutex<RecordWriter>,
     client: SnellV6Client,
 }
 
+/// The tunnel reply is read with the first datagram rather than at dial time,
+/// so outgoing datagrams follow the request without waiting a round trip.
+#[allow(clippy::large_enum_variant)]
+enum UdpReader {
+    AwaitingReply(Option<tokio::io::ReadHalf<AnyStream>>),
+    Ready(RecordReader),
+}
+
 impl V6UdpConn {
-    /// Dial a UDP-associate session: write the UDP request and consume the
-    /// reply handshake up front, so send/recv never hold an in-flight future
-    /// (safe to use inside a `select!` loop where futures may be dropped).
+    /// Dial a UDP-associate session. Only the request is written here; the
+    /// server's tunnel reply is consumed by the first [`Self::recv_packet`].
     pub(crate) async fn dial(stream: AnyStream, client: &SnellV6Client) -> Result<Self> {
         let (read, write) = split(stream);
         let mut request = Vec::with_capacity(4);
@@ -704,14 +710,8 @@ impl V6UdpConn {
             .write_first_record(write, &request)
             .await
             .map_err(|e| anyhow::anyhow!("snell v6 udp request: {e}"))?;
-        let mut reader = build_udp_reader(read, client).await?;
-        let record = reader
-            .read_record()
-            .await?
-            .ok_or_else(|| anyhow::anyhow!("snell v6 udp handshake eof"))?;
-        parse_reply(Some(record))?;
         Ok(Self {
-            reader: tokio::sync::Mutex::new(reader),
+            reader: tokio::sync::Mutex::new(UdpReader::AwaitingReply(Some(read))),
             writer: tokio::sync::Mutex::new(writer),
             client: client.clone(),
         })
@@ -729,8 +729,25 @@ impl V6UdpConn {
     }
 
     /// Receive one datagram; returns (source_host, source_port, data).
+    ///
+    /// Not cancel safe: keep one receive future alive until it completes.
     pub async fn recv_packet(&self) -> Result<(String, u16, Vec<u8>)> {
-        let mut reader = self.reader.lock().await;
+        let mut state = self.reader.lock().await;
+        if let UdpReader::AwaitingReply(read) = &mut *state {
+            let read = read
+                .take()
+                .ok_or_else(|| anyhow::anyhow!("snell v6 udp handshake interrupted"))?;
+            let mut reader = build_udp_reader(read, &self.client).await?;
+            let record = reader
+                .read_record()
+                .await?
+                .ok_or_else(|| anyhow::anyhow!("snell v6 udp handshake eof"))?;
+            parse_reply(Some(record))?;
+            *state = UdpReader::Ready(reader);
+        }
+        let UdpReader::Ready(reader) = &mut *state else {
+            unreachable!("the reply was consumed above");
+        };
         let record = match reader.read_record().await? {
             Some(record) => record,
             None => bail!("snell v6 udp closed"),
@@ -739,7 +756,6 @@ impl V6UdpConn {
     }
 }
 
-#[allow(dead_code)] // wired with UDP relay
 async fn build_udp_reader(
     read: tokio::io::ReadHalf<AnyStream>,
     client: &SnellV6Client,
@@ -763,7 +779,6 @@ async fn build_udp_reader(
     }
 }
 
-#[allow(dead_code)] // wired with UDP relay
 fn parse_udp_response(record: &[u8]) -> Result<(String, u16, Vec<u8>)> {
     if record.len() < 3 {
         bail!("snell v6 truncated udp response");
@@ -804,10 +819,12 @@ mod tests {
 
     /// Serve one v6 session in a background task: read the CONNECT request
     /// (mode-dependent), reply tunnel, then echo data both ways.
-    async fn serve_session(stream: AnyStream, psk: &[u8], mode: Mode) -> Result<()> {
-        let profile = (mode == Mode::Default).then(|| new_profile(psk));
-        let (read, mut write) = tokio::io::split(stream);
-        let mut reader = match mode {
+    async fn server_reader(
+        read: tokio::io::ReadHalf<AnyStream>,
+        psk: &[u8],
+        mode: Mode,
+    ) -> Result<Reader> {
+        Ok(match mode {
             Mode::UnsafeRaw => Reader::Raw(RawReader::new(read)),
             Mode::Unshaped => {
                 let mut salt = [0u8; SALT_LEN];
@@ -816,22 +833,16 @@ mod tests {
                 let key = derive_key(psk, &salt)?;
                 Reader::Unshaped(UnshapedReader::new(read, key))
             }
-            Mode::Default => Reader::Shaped(ShapedReader::new(read, psk, profile.unwrap())),
-        };
-        // Read request
-        let request = reader
-            .read_record()
-            .await?
-            .ok_or_else(|| anyhow::anyhow!("request eof"))?;
-        // REQUEST_VERSION + CMD_CONNECT_V2 + client-id + host + port
-        assert_eq!(request[0], REQUEST_VERSION);
-        assert_eq!(request[1], CMD_CONNECT_V2);
-        let id_len = request[2] as usize;
-        let host_len = request[3 + id_len] as usize;
-        let host = String::from_utf8_lossy(&request[4 + id_len..4 + id_len + host_len]);
-        assert_eq!(host, "example.test");
-        // Reply tunnel
-        let mut writer = match mode {
+            Mode::Default => Reader::Shaped(ShapedReader::new(read, psk, new_profile(psk))),
+        })
+    }
+
+    async fn reply_tunnel(
+        mut write: tokio::io::WriteHalf<AnyStream>,
+        psk: &[u8],
+        mode: Mode,
+    ) -> Result<Writer> {
+        Ok(match mode {
             Mode::UnsafeRaw => {
                 let mut w = RawWriter::new(write);
                 w.write_bytes(&[REPLY_TUNNEL]).await?;
@@ -861,7 +872,26 @@ mod tests {
                 w.write_bytes(&[REPLY_TUNNEL]).await?;
                 Writer::Shaped(w)
             }
-        };
+        })
+    }
+
+    async fn serve_session(stream: AnyStream, psk: &[u8], mode: Mode) -> Result<()> {
+        let (read, write) = tokio::io::split(stream);
+        let mut reader = server_reader(read, psk, mode).await?;
+        // Read request
+        let request = reader
+            .read_record()
+            .await?
+            .ok_or_else(|| anyhow::anyhow!("request eof"))?;
+        // REQUEST_VERSION + CMD_CONNECT_V2 + client-id + host + port
+        assert_eq!(request[0], REQUEST_VERSION);
+        assert_eq!(request[1], CMD_CONNECT_V2);
+        let id_len = request[2] as usize;
+        let host_len = request[3 + id_len] as usize;
+        let host = String::from_utf8_lossy(&request[4 + id_len..4 + id_len + host_len]);
+        assert_eq!(host, "example.test");
+        // Reply tunnel
+        let mut writer = reply_tunnel(write, psk, mode).await?;
         // Echo loop: echo data records; a zero chunk ends the logical
         // connection (echo the EOF marker back).
         while let Some(record) = reader.read_record().await? {
@@ -988,6 +1018,44 @@ mod tests {
     #[tokio::test]
     async fn echo_unsafe_raw_mode() {
         run_echo(Mode::UnsafeRaw).await;
+    }
+
+    /// The server holds its tunnel reply until the first datagram arrives,
+    /// which only works when the client sends without waiting for it.
+    async fn udp_sends_before_the_tunnel_reply(mode: Mode) {
+        let client = SnellV6Client::new(PSK.as_bytes().to_vec(), Vec::new(), mode);
+        let (a, b) = tokio::io::duplex(1 << 20);
+        let server = tokio::spawn(async move {
+            let (read, write) = tokio::io::split(AnyStream::new(b));
+            let mut reader = server_reader(read, PSK.as_bytes(), mode).await?;
+            let request = reader.read_record().await?.expect("udp request");
+            assert_eq!(request[..2], [REQUEST_VERSION, CMD_UDP]);
+            let datagram = reader.read_record().await?.expect("first datagram");
+            let mut writer = reply_tunnel(write, PSK.as_bytes(), mode).await?;
+            let mut response = vec![ADDR_TYPE_IPV4, 192, 0, 2, 1, 0, 53];
+            response.extend_from_slice(&datagram);
+            writer.write_bytes(&response).await?;
+            anyhow::Ok(reader)
+        });
+        let conn = client.dial_udp(AnyStream::new(a)).await.unwrap();
+        conn.send_packet("192.0.2.1", 53, b"mock-query")
+            .await
+            .unwrap();
+        let (host, port, data) =
+            tokio::time::timeout(std::time::Duration::from_secs(5), conn.recv_packet())
+                .await
+                .expect("reply timeout")
+                .unwrap();
+        assert_eq!((host.as_str(), port), ("192.0.2.1", 53));
+        assert!(data.ends_with(b"mock-query"), "{mode:?}");
+        server.await.unwrap().unwrap();
+    }
+
+    #[tokio::test]
+    async fn udp_does_not_wait_for_the_tunnel_reply() {
+        for mode in [Mode::Default, Mode::Unshaped, Mode::UnsafeRaw] {
+            udp_sends_before_the_tunnel_reply(mode).await;
+        }
     }
 
     #[test]
