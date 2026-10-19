@@ -23,10 +23,19 @@ pub(crate) fn decode(codings: &str, body: &[u8], limit: usize) -> Option<Vec<u8>
                 brotli_decompressor::Decompressor::new(decoded.as_slice(), 16 * 1024),
                 limit,
             )?,
+            "zstd" => read_limited(zstd_decoder(decoded.as_slice())?, limit)?,
             _ => return None,
         };
     }
     Some(decoded)
+}
+
+/// HTTP zstd senders keep the window at or below 8 MiB (RFC 9659), so larger
+/// windows are refused instead of allocating for them.
+fn zstd_decoder(body: &[u8]) -> Option<impl Read + '_> {
+    let mut decoder = zstd::stream::read::Decoder::new(body).ok()?;
+    decoder.window_log_max(23).ok()?;
+    Some(decoder)
 }
 
 fn read_limited(reader: impl Read, limit: usize) -> Option<Vec<u8>> {
@@ -60,12 +69,38 @@ mod tests {
         out
     }
 
+    fn zstd(data: &[u8]) -> Vec<u8> {
+        zstd::stream::encode_all(data, 1).unwrap()
+    }
+
+    #[test]
+    fn rejects_zstd_windows_above_eight_mib() {
+        let body = vec![b'z'; 64];
+        let encode = |window_log| {
+            let mut encoder = zstd::stream::write::Encoder::new(Vec::new(), 1).unwrap();
+            encoder.window_log(window_log).unwrap();
+            encoder.include_contentsize(false).unwrap();
+            encoder.write_all(&body).unwrap();
+            encoder.finish().unwrap()
+        };
+        assert_eq!(decode("zstd", &encode(23), 1024).unwrap(), body);
+        assert!(decode("zstd", &encode(24), 1024).is_none());
+    }
+
     #[test]
     fn decodes_supported_codings_in_reverse_order() {
         let body = br#"{"mock":"example.test"}"#;
         assert_eq!(decode("gzip", &gzip(body), 1024).unwrap(), body);
         assert_eq!(decode("X-Gzip", &gzip(body), 1024).unwrap(), body);
         assert_eq!(decode("br", &brotli(body), 1024).unwrap(), body);
+        assert_eq!(decode("zstd", &zstd(body), 1024).unwrap(), body);
+        assert_eq!(
+            decode("zstd, gzip", &gzip(&zstd(body)), 1024).unwrap(),
+            body
+        );
+        let mut frames = zstd(b"mock-");
+        frames.extend(zstd(b"pass"));
+        assert_eq!(decode("zstd", &frames, 1024).unwrap(), b"mock-pass");
         assert_eq!(
             decode("gzip, br", &brotli(&gzip(body)), 1024).unwrap(),
             body
@@ -88,7 +123,10 @@ mod tests {
     #[test]
     fn rejects_unsupported_invalid_and_oversized_bodies() {
         let body = vec![b'a'; 4096];
+        assert!(decode("compress", &body, 8192).is_none());
         assert!(decode("zstd", &body, 8192).is_none());
+        assert!(decode("zstd", &zstd(&body), 4095).is_none());
+        assert_eq!(decode("zstd", &zstd(&body), 4096).unwrap(), body);
         assert!(decode("gzip", b"not gzip", 8192).is_none());
         assert!(decode("gzip", &gzip(&body), 4095).is_none());
         assert_eq!(decode("gzip", &gzip(&body), 4096).unwrap(), body);

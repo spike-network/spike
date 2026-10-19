@@ -112,7 +112,7 @@ async fn mitm_h2_streams_are_processed_concurrently() {
 
 #[tokio::test]
 async fn h2_response_sends_body_larger_than_rewrite_limit() {
-    let size = MAX_REWRITE_BODY + 64 * 1024;
+    let size = RESPONSE_REWRITE_BODY + 64 * 1024;
     let (client_io, server_io) = tokio::io::duplex(256 * 1024);
     let server = tokio::spawn(async move {
         let mut connection = h2::server::Builder::new()
@@ -1950,7 +1950,8 @@ async fn forward_rewritten_h1(ctx: &InboundCtx, head: &str, body: &[u8]) -> (Vec
     upstream.extend_from_slice(body);
     upstream.extend_from_slice(next);
     let mut remote = BufferedStream::new(Cursor::new(Vec::<u8>::new()), &upstream);
-    let (client_stream, mut reader) = tokio::io::duplex(4 * 1024 * 1024);
+    // Sized so the whole response fits before the test starts reading.
+    let (client_stream, mut reader) = tokio::io::duplex(upstream.len() + 64 * 1024);
     let mut client = BufferedStream::new(client_stream, &[]);
     forward_http_response(
         &mut remote,
@@ -1990,7 +1991,8 @@ fn split_head(output: &[u8]) -> (String, &[u8]) {
 async fn response_body_rewrite_decodes_chunked_and_compressed_bodies() {
     let (_fixture, ctx) = response_rewrite_context(false).await;
     let gzip = gzip_body(b"original");
-    let cases: [(&str, Vec<u8>); 3] = [
+    let zstd = zstd::stream::encode_all(&b"original"[..], 1).unwrap();
+    let cases: [(&str, Vec<u8>); 4] = [
         (
             "Transfer-Encoding: chunked\r\n",
             chunked(&[b"orig", b"inal"]),
@@ -2005,6 +2007,10 @@ async fn response_body_rewrite_decodes_chunked_and_compressed_bodies() {
         (
             "Content-Encoding: gzip\r\nTransfer-Encoding: chunked\r\n",
             chunked(&[&gzip[..5], &gzip[5..]]),
+        ),
+        (
+            "Content-Encoding: zstd\r\nTransfer-Encoding: chunked\r\n",
+            chunked(&[&zstd]),
         ),
     ];
     for (framing, body) in cases {
@@ -2024,14 +2030,14 @@ async fn response_body_rewrite_decodes_chunked_and_compressed_bodies() {
 async fn response_body_rewrite_passes_through_undecodable_and_oversized_bodies() {
     let (_fixture, ctx) = response_rewrite_context(false).await;
 
-    let head = "HTTP/1.1 200 Mock\r\nContent-Encoding: zstd\r\nContent-Length: 8\r\n\r\n";
+    let head = "HTTP/1.1 200 Mock\r\nContent-Encoding: compress\r\nContent-Length: 8\r\n\r\n";
     let (output, _) = forward_rewritten_h1(&ctx, head, b"original").await;
     let (head, body) = split_head(&output);
-    assert!(head.contains("Content-Encoding: zstd\r\n"), "{head}");
+    assert!(head.contains("Content-Encoding: compress\r\n"), "{head}");
     assert!(head.contains("Content-Length: 8\r\n"), "{head}");
     assert_eq!(body, b"original");
 
-    let large = vec![b'x'; MAX_REWRITE_BODY];
+    let large = vec![b'x'; RESPONSE_REWRITE_BODY];
     let upstream = chunked(&[b"original", &large]);
     let head = "HTTP/1.1 200 Mock\r\nTransfer-Encoding: chunked\r\n\r\n";
     let (output, _) = forward_rewritten_h1(&ctx, head, &upstream).await;
@@ -2133,7 +2139,8 @@ async fn take_rewritten_h1(
     fields: &[&str],
     body: &[u8],
 ) -> (Option<Vec<u8>>, ParsedRequestHeaders, Vec<u8>, Vec<u8>) {
-    let (client_io, mut peer) = tokio::io::duplex(4 * 1024 * 1024);
+    // Sized so the whole request fits before the body is taken.
+    let (client_io, mut peer) = tokio::io::duplex(body.len() + 64 * 1024);
     peer.write_all(body).await.unwrap();
     peer.write_all(b"NEXT").await.unwrap();
     peer.shutdown().await.unwrap();
@@ -2160,7 +2167,9 @@ async fn request_body_rewrite_decodes_chunked_compressed_and_expect_bodies() {
     let (_fixture, ctx) = response_rewrite_context(false).await;
     let gzip = gzip_body(b"original");
     let gzip_length = format!("Content-Length: {}", gzip.len());
-    let cases: [(Vec<&str>, Vec<u8>, &[u8]); 4] = [
+    let zstd = zstd::stream::encode_all(&b"original"[..], 1).unwrap();
+    let zstd_length = format!("Content-Length: {}", zstd.len());
+    let cases: [(Vec<&str>, Vec<u8>, &[u8]); 5] = [
         (
             vec!["Transfer-Encoding: chunked"],
             chunked(&[b"orig", b"inal"]),
@@ -2174,6 +2183,11 @@ async fn request_body_rewrite_decodes_chunked_compressed_and_expect_bodies() {
         (
             vec!["Content-Encoding: gzip", "Transfer-Encoding: chunked"],
             chunked(&[&gzip[..5], &gzip[5..]]),
+            b"",
+        ),
+        (
+            vec!["Content-Encoding: zstd", &zstd_length],
+            zstd.clone(),
             b"",
         ),
         (
@@ -2198,10 +2212,10 @@ async fn request_body_rewrite_decodes_chunked_compressed_and_expect_bodies() {
 #[tokio::test]
 async fn request_body_rewrite_leaves_undecodable_and_oversized_bodies_unread() {
     let (_fixture, ctx) = response_rewrite_context(false).await;
-    let large = vec![b'x'; MAX_REWRITE_BODY];
+    let large = vec![b'x'; REQUEST_REWRITE_BODY];
     let cases: [(&[&str], Vec<u8>); 2] = [
         (
-            &["Content-Encoding: zstd", "Content-Length: 8"],
+            &["Content-Encoding: compress", "Content-Length: 8"],
             b"original".to_vec(),
         ),
         (

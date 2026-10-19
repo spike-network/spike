@@ -6,13 +6,22 @@ use regex::Regex;
 
 const MAX_REGEX_SIZE: usize = 64 * 1024;
 const MAX_REPLACEMENT: usize = 64 * 1024;
-/// Bounds both the body a rewrite reads and the body it may produce.
-pub(crate) const MAX_REWRITE_BODY: usize = 1024 * 1024;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum BodyDirection {
     Request,
     Response,
+}
+
+impl BodyDirection {
+    /// Bounds both the body a rewrite reads and the body it may produce:
+    /// 32 MiB for requests and 10 MiB for responses.
+    pub(crate) const fn rewrite_limit(self) -> usize {
+        match self {
+            Self::Request => 32 * 1024 * 1024,
+            Self::Response => 10 * 1024 * 1024,
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -91,6 +100,7 @@ impl BodyRewriteRules {
         let Ok(text) = std::str::from_utf8(body) else {
             return false;
         };
+        let limit = direction.rewrite_limit();
         let mut current = text.to_string();
         let mut changed = false;
         for rule in &self.rules {
@@ -100,7 +110,7 @@ impl BodyRewriteRules {
             match &rule.kind {
                 BodyRewriteKind::Regex { replacements } => {
                     for pair in replacements {
-                        match bounded_replace(pair, &current) {
+                        match bounded_replace(pair, &current, limit) {
                             Some(next) if next != current => {
                                 current = next;
                                 changed = true;
@@ -108,14 +118,14 @@ impl BodyRewriteRules {
                             Some(_) => {}
                             None => tracing::warn!(
                                 url,
-                                limit = MAX_REWRITE_BODY,
+                                limit,
                                 "body rewrite skipped: the result exceeds the size limit"
                             ),
                         }
                     }
                 }
                 #[cfg(feature = "jq-rewrite")]
-                BodyRewriteKind::Jq { filter, .. } => match apply_jq(filter, &current) {
+                BodyRewriteKind::Jq { filter, .. } => match apply_jq(filter, &current, limit) {
                     Ok(Some(next)) if next != current => {
                         current = next;
                         changed = true;
@@ -138,9 +148,9 @@ impl BodyRewriteRules {
     }
 }
 
-/// `replace_all` with the result capped at `MAX_REWRITE_BODY`; `None` once
-/// the output would grow past it.
-fn bounded_replace(pair: &BodyReplace, text: &str) -> Option<String> {
+/// `replace_all` with the result capped at `limit`; `None` once the output
+/// would grow past it.
+fn bounded_replace(pair: &BodyReplace, text: &str, limit: usize) -> Option<String> {
     let mut output = String::with_capacity(text.len());
     let mut last = 0;
     for captures in pair.pattern.captures_iter(text) {
@@ -148,12 +158,12 @@ fn bounded_replace(pair: &BodyReplace, text: &str) -> Option<String> {
         output.push_str(&text[last..matched.start()]);
         captures.expand(&pair.replacement, &mut output);
         last = matched.end();
-        if output.len() > MAX_REWRITE_BODY {
+        if output.len() > limit {
             return None;
         }
     }
     output.push_str(&text[last..]);
-    (output.len() <= MAX_REWRITE_BODY).then_some(output)
+    (output.len() <= limit).then_some(output)
 }
 
 #[cfg(feature = "jq-rewrite")]
@@ -186,7 +196,7 @@ fn compile_jq(expression: &str) -> Result<CompiledJq> {
 }
 
 #[cfg(feature = "jq-rewrite")]
-fn apply_jq(filter: &CompiledJq, body: &str) -> Result<Option<String>> {
+fn apply_jq(filter: &CompiledJq, body: &str, limit: usize) -> Result<Option<String>> {
     use jaq_core::{Ctx, Vars, data, unwrap_valr};
     use jaq_json::read;
 
@@ -201,8 +211,8 @@ fn apply_jq(filter: &CompiledJq, body: &str) -> Result<Option<String>> {
         let value = result.map_err(|error| anyhow::anyhow!("jq evaluation failed: {error}"))?;
         let value = value.to_string();
         size += value.len() + 1;
-        if size > MAX_REWRITE_BODY {
-            bail!("jq output exceeds {MAX_REWRITE_BODY} bytes");
+        if size > limit {
+            bail!("jq output exceeds {limit} bytes");
         }
         outputs.push(value);
     }
@@ -409,14 +419,15 @@ mod tests {
                 .unwrap(),
             ],
         };
-        // 64 copies would reach 4 MiB, so only the second pair applies.
-        let mut body = format!("{}b", "a".repeat(64)).into_bytes();
+        // One copy past the response limit, so only the second pair applies.
+        let copies = BodyDirection::Response.rewrite_limit() / MAX_REPLACEMENT + 1;
+        let mut body = format!("{}b", "a".repeat(copies)).into_bytes();
         assert!(rules.apply(
             BodyDirection::Response,
             "https://app.example.test/",
             &mut body
         ));
-        assert_eq!(body, format!("{}c", "a".repeat(64)).into_bytes());
+        assert_eq!(body, format!("{}c", "a".repeat(copies)).into_bytes());
     }
 
     #[test]

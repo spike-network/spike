@@ -14,7 +14,7 @@ use crate::runtime::provider::remote_cache::{
 
 pub const SCRIPT_DEFAULT_TIMEOUT_SECS: u64 = 5;
 pub const SCRIPT_DEFAULT_UPDATE_INTERVAL_SECS: u64 = 86_400;
-pub const SCRIPT_DEFAULT_MAX_BODY: usize = 1024 * 1024;
+pub const SCRIPT_DEFAULT_MAX_BODY: usize = 10 * 1024 * 1024;
 const DEFAULT_TIMEOUT: Duration = Duration::from_secs(SCRIPT_DEFAULT_TIMEOUT_SECS);
 const DEFAULT_UPDATE_INTERVAL: Duration = Duration::from_secs(SCRIPT_DEFAULT_UPDATE_INTERVAL_SECS);
 const DEFAULT_MAX_BODY: usize = SCRIPT_DEFAULT_MAX_BODY;

@@ -7,7 +7,7 @@ use regex::Regex;
 use std::path::{Path, PathBuf};
 
 const MAX_REGEX_SIZE: usize = 64 * 1024;
-const MAX_MAP_LOCAL_BYTES: usize = 1024 * 1024;
+const MAX_MAP_LOCAL_BYTES: usize = 15 * 1024 * 1024;
 
 const TINY_GIF: &[u8] = b"GIF89a\x01\0\x01\0\x80\0\0\0\0\0\xff\xff\xff!\xf9\x04\x01\0\0\0\0,\0\0\0\0\x01\0\x01\0\0\x02\x02D\x01\0;";
 

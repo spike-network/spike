@@ -6,9 +6,7 @@ mod origin_pool;
 
 use crate::runtime::ProxyAuth;
 use crate::runtime::group::{HttpForwardMetadata, PolicyEngine};
-use crate::runtime::http_inspect::{
-    BodyDirection, InspectAction, UrlRewriteOutcome, body::MAX_REWRITE_BODY,
-};
+use crate::runtime::http_inspect::{BodyDirection, InspectAction, UrlRewriteOutcome};
 use crate::runtime::inbound::{
     ActivityStream, InboundCtx, base_meta, log_outbound_connected, outbound_route_snapshot,
     record_data_plane_fallback_chain, record_data_plane_request,
@@ -37,6 +35,8 @@ use tracing::{info, warn};
 
 const MAX_HTTP_HEADER_BYTES: usize = 64 * 1024;
 const MAX_MITM_H2_STREAMS: usize = 32;
+const REQUEST_REWRITE_BODY: usize = BodyDirection::Request.rewrite_limit();
+const RESPONSE_REWRITE_BODY: usize = BodyDirection::Response.rewrite_limit();
 
 type OriginRequestBody = UnsyncBoxBody<Bytes, io::Error>;
 type InspectOriginStream = BufferedStream<ActivityStream<AnyStream>>;
@@ -2933,7 +2933,7 @@ where
     if !can_buffer_request_body(headers) {
         return Ok(None);
     }
-    let limit = script.map_or(MAX_REWRITE_BODY, |script| script.max_size);
+    let limit = script.map_or(REQUEST_REWRITE_BODY, |script| script.max_size);
     let exceeded = || match script {
         Some(script) => Err(anyhow::anyhow!(
             "http-request script `{}` body exceeds max-size {}",
@@ -2985,7 +2985,7 @@ where
             .retain(|field| !field.name.eq_ignore_ascii_case("content-encoding"));
         body = decoded;
     }
-    if rewrite_wants && body.len() <= MAX_REWRITE_BODY {
+    if rewrite_wants && body.len() <= REQUEST_REWRITE_BODY {
         ctx.http_inspect
             .body
             .apply(BodyDirection::Request, url, &mut body);
@@ -3084,7 +3084,7 @@ where
     }
     let limit = match script.as_ref().filter(|script| script.requires_body) {
         Some(script) => script.max_size,
-        None => MAX_REWRITE_BODY,
+        None => RESPONSE_REWRITE_BODY,
     };
     let raw = match response.body {
         ResponseBodyKind::None => Vec::new(),
@@ -3120,7 +3120,7 @@ where
     } else {
         raw
     };
-    if rewrite_wants && body.len() <= MAX_REWRITE_BODY {
+    if rewrite_wants && body.len() <= RESPONSE_REWRITE_BODY {
         ctx.http_inspect
             .body
             .apply(BodyDirection::Response, url, &mut body);
@@ -3511,9 +3511,9 @@ async fn handle_h2_stream(
         script.as_ref().filter(|script| script.requires_body),
         rewrite_wants,
     ) {
-        (Some(script), true) => Some(script.max_size.max(MAX_REWRITE_BODY)),
+        (Some(script), true) => Some(script.max_size.max(REQUEST_REWRITE_BODY)),
         (Some(script), false) => Some(script.max_size),
-        (None, true) => Some(MAX_REWRITE_BODY),
+        (None, true) => Some(REQUEST_REWRITE_BODY),
         (None, false) => None,
     };
     // Bytes already read from the client that are forwarded without inspection.
@@ -3563,7 +3563,7 @@ async fn handle_h2_stream(
     };
     if rewrite_wants
         && let Some(body) = request_body.as_mut()
-        && body.len() <= MAX_REWRITE_BODY
+        && body.len() <= REQUEST_REWRITE_BODY
     {
         ctx.http_inspect
             .body
@@ -3809,7 +3809,7 @@ async fn forward_mitm_h2_origin_response(
             .http_inspect
             .body
             .wants(BodyDirection::Response, request_url)
-        && content_length.is_none_or(|length| length <= MAX_REWRITE_BODY as u64);
+        && content_length.is_none_or(|length| length <= RESPONSE_REWRITE_BODY as u64);
 
     if response_script
         .as_ref()
@@ -3846,9 +3846,9 @@ async fn forward_mitm_h2_origin_response(
         response_script.as_ref().filter(|_| script_wants),
         rewrite_wants,
     ) {
-        (Some(script), true) => Some(script.max_size.max(MAX_REWRITE_BODY)),
+        (Some(script), true) => Some(script.max_size.max(RESPONSE_REWRITE_BODY)),
         (Some(script), false) => Some(script.max_size),
-        (None, true) => Some(MAX_REWRITE_BODY),
+        (None, true) => Some(RESPONSE_REWRITE_BODY),
         (None, false) => None,
     };
     if let Some(limit) = buffer_limit {
