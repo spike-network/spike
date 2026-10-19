@@ -53,6 +53,8 @@ in the compatibility, protocol maturity, interoperability, and performance docum
   blocking them: QUIC stays blocked for a host only when the client falls back to TCP within one
   second. `block-quic=adaptive` selects the same behavior explicitly.
 - Tailscale policies no longer accept connections from tailnet peers unless peer access is enabled.
+- Snell v6 UDP sessions send their first datagram right after the tunnel request instead of waiting
+  a round trip for the tunnel reply.
 
 ### Fixed
 
