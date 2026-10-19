@@ -235,7 +235,9 @@
         "policy",
         "kind",
         "ok",
-        "started_unix_ms"
+        "started_unix_ms",
+        "upload_bytes",
+        "download_bytes"
       ],
       "type": "object"
     },
@@ -438,6 +440,7 @@
         "finished_total",
         "succeeded_total",
         "failed_total",
+        "idle_timeouts_total",
         "kill_requests_total"
       ],
       "type": "object"
@@ -471,6 +474,7 @@
       },
       "required": [
         "policy_chain",
+        "node",
         "group_steps",
         "underlying_chain"
       ],
@@ -527,6 +531,9 @@
         }
       },
       "required": [
+        "schema_version",
+        "ok",
+        "sequence",
         "live",
         "recent"
       ],
@@ -620,7 +627,8 @@
         "ok",
         "revision",
         "cache_entries_removed",
-        "fake_ip_entries_removed"
+        "fake_ip_entries_removed",
+        "real_ip_mappings_removed"
       ],
       "type": "object"
     },
@@ -669,7 +677,12 @@
       },
       "required": [
         "cache_entries",
-        "fake_ip_entries"
+        "stale_cache_entries",
+        "refreshing_entries",
+        "refresh_successes_total",
+        "refresh_failures_total",
+        "fake_ip_entries",
+        "real_ip_mappings"
       ],
       "type": "object"
     },
@@ -751,6 +764,7 @@
         "mode",
         "source",
         "cached",
+        "elapsed_ms",
         "addresses",
         "steps"
       ],
@@ -821,9 +835,13 @@
         }
       },
       "required": [
+        "event_namespace",
         "sequence",
         "occurred_at_unix_ms",
         "kind",
+        "category",
+        "severity",
+        "summary",
         "data"
       ],
       "type": "object"
@@ -909,9 +927,13 @@
         }
       },
       "required": [
+        "event_namespace",
         "schema_version",
         "ok",
         "sequence",
+        "oldest_sequence",
+        "next_sequence",
+        "truncated",
         "events"
       ],
       "type": "object"
@@ -1235,7 +1257,9 @@
       "required": [
         "name",
         "kind",
-        "members"
+        "members",
+        "hidden",
+        "selected"
       ],
       "type": "object"
     },
@@ -1307,7 +1331,8 @@
       },
       "required": [
         "name",
-        "type"
+        "type",
+        "udp"
       ],
       "type": "object"
     },
@@ -1352,7 +1377,8 @@
         "ok",
         "revision",
         "group",
-        "member"
+        "member",
+        "override_active"
       ],
       "type": "object"
     },
@@ -1459,7 +1485,9 @@
       },
       "required": [
         "member",
-        "ok"
+        "ok",
+        "latency_ms",
+        "error"
       ],
       "type": "object"
     },
@@ -1570,6 +1598,7 @@
         "schema_version",
         "id",
         "revision",
+        "update_sequence",
         "group",
         "status",
         "cancel_requested",
@@ -1657,6 +1686,7 @@
       "required": [
         "schema_version",
         "ok",
+        "active_tasks",
         "tasks"
       ],
       "type": "object"
@@ -1776,6 +1806,14 @@
           "type": "boolean"
         }
       },
+      "required": [
+        "hide_crash_reporters",
+        "hide_udp",
+        "only_http",
+        "hide_apple",
+        "mode",
+        "keywords"
+      ],
       "type": "object"
     },
     "ControlHttpCaptureFilterMode": {
@@ -2054,7 +2092,12 @@
         "time_limit_seconds",
         "size_limit_bytes",
         "request_limit",
-        "memory_summary_limit"
+        "memory_summary_limit",
+        "memory_filter",
+        "capture_filter",
+        "auto_mitm_hostnames",
+        "merge_system_processes",
+        "merge_application_processes"
       ],
       "type": "object"
     },
@@ -2371,7 +2414,8 @@
         "socket",
         "process_id",
         "event_namespace",
-        "startup_generation"
+        "startup_generation",
+        "bearer"
       ],
       "type": "object"
     },
@@ -2406,6 +2450,7 @@
         }
       },
       "required": [
+        "event_namespace",
         "sequence",
         "occurred_at_unix_ms",
         "level",
@@ -2462,9 +2507,13 @@
         }
       },
       "required": [
+        "event_namespace",
         "schema_version",
         "ok",
         "sequence",
+        "oldest_sequence",
+        "next_sequence",
+        "truncated",
         "entries"
       ],
       "type": "object"
@@ -2661,10 +2710,16 @@
         "started_at_unix",
         "uptime_seconds",
         "connections",
+        "traffic",
+        "policy_traffic_totals",
+        "ip_rewrite",
+        "latency",
+        "smart_tcp_retransmissions",
         "dns",
         "events",
         "group_tests",
-        "provider_refresh"
+        "provider_refresh",
+        "session_pools"
       ],
       "type": "object"
     },
@@ -2921,7 +2976,9 @@
         "index",
         "expression",
         "dns_servers_overridden",
-        "encrypted_dns_servers_overridden"
+        "encrypted_dns_servers_overridden",
+        "suspend_requested",
+        "tfo_behaviour"
       ],
       "type": "object"
     },
@@ -3429,6 +3486,7 @@
         "source",
         "source_kind",
         "status",
+        "refreshing",
         "update_interval_seconds"
       ],
       "type": "object"
@@ -3464,7 +3522,8 @@
         }
       },
       "required": [
-        "type"
+        "type",
+        "from_module"
       ],
       "type": "object"
     },
@@ -3570,6 +3629,8 @@
         "enabled",
         "policy_providers",
         "ruleset_providers",
+        "include_providers",
+        "script_providers",
         "refreshing",
         "attempts_total",
         "successes_total",
@@ -4877,6 +4938,11 @@
         "member",
         "priority_adjustment",
         "packet_loss_percent",
+        "application_failure_percent",
+        "tcp_retransmission_source",
+        "tcp_retransmission_samples",
+        "tcp_retransmitted_segments",
+        "tcp_segments_out",
         "use_score",
         "alive",
         "fail_streak",
@@ -5544,7 +5610,10 @@
         "upload_bytes_total",
         "download_bytes_total",
         "active_upload_bytes",
-        "active_download_bytes"
+        "active_download_bytes",
+        "upload_bytes_per_second",
+        "download_bytes_per_second",
+        "sampled_at_unix_ms"
       ],
       "type": "object"
     },
@@ -5604,6 +5673,7 @@
         "sampled_at_unix_ms",
         "session",
         "today",
+        "week",
         "month",
         "direct",
         "proxied",

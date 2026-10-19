@@ -1,5 +1,7 @@
 //! JSON Schema for every Control API wire type, generated from the Rust
-//! definitions so clients can check or derive their decoders from Core.
+//! definitions so clients can check or derive their decoders from Core. It
+//! describes the JSON Core sends: fields Core may omit are optional, and
+//! fields it always writes are required even when decoding has a default.
 
 use schemars::{SchemaGenerator, generate::SchemaSettings};
 use serde_json::{Map, Value, json};
@@ -154,7 +156,7 @@ wire_types![
 /// A draft 2020-12 document whose `$defs` hold every wire type by name.
 /// Keys are sorted so the output does not depend on serde_json features.
 pub fn json_schema() -> Value {
-    let mut generator = SchemaGenerator::new(SchemaSettings::draft2020_12());
+    let mut generator = SchemaGenerator::new(SchemaSettings::draft2020_12().for_serialize());
     register(&mut generator);
     sorted(json!({
         "$schema": "https://json-schema.org/draft/2020-12/schema",

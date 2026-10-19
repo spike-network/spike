@@ -95,7 +95,8 @@ with the same JSON fields and no runtime compilation methods.
 
 Clients outside Rust should derive or check their decoders against
 `crates/spike-control-types/control-types.schema.json`, a JSON Schema (draft
-2020-12) generated from those types under the optional `schema` feature. A test
+2020-12) generated from those types under the optional `schema` feature. It
+describes the JSON Core sends, so fields Core may omit are optional. A test
 fails when it is stale; regenerate it with
 `SPIKE_BLESS_SCHEMA=1 cargo test -p spike-control-types --features schema`.
 
