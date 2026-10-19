@@ -80,6 +80,10 @@ pub struct PolicyEngine {
     pub(in crate::runtime::group) runtime_router:
         StdMutex<Option<std::sync::Weak<crate::runtime::router::Router>>>,
     runtime_geoip: StdMutex<Option<std::sync::Weak<crate::runtime::geoip::GeoDb>>>,
+    /// Routes connections that WireGuard peers open through this node.
+    peer_inbound: tokio::sync::watch::Sender<
+        Option<Arc<dyn crate::runtime::outbound::wireguard::PeerInboundHandler>>,
+    >,
     /// Cancelled once a newer runtime snapshot replaces this engine.
     retired: tokio_util::sync::CancellationToken,
 }
@@ -272,6 +276,7 @@ impl PolicyEngine {
             connection_log: StdMutex::new(None),
             runtime_router: StdMutex::new(None),
             runtime_geoip: StdMutex::new(None),
+            peer_inbound: tokio::sync::watch::Sender::new(None),
             retired: tokio_util::sync::CancellationToken::new(),
         })
     }
@@ -822,6 +827,25 @@ impl PolicyEngine {
         }
     }
 
+    /// Attach the runtime handler for connections WireGuard peers open
+    /// through this node. Sessions started earlier attach once it is set.
+    pub(crate) fn attach_peer_inbound(
+        &self,
+        handler: Arc<dyn crate::runtime::outbound::wireguard::PeerInboundHandler>,
+    ) {
+        self.peer_inbound.send_replace(Some(handler));
+    }
+
+    pub(crate) fn peer_inbound(
+        &self,
+    ) -> Option<Arc<dyn crate::runtime::outbound::wireguard::PeerInboundHandler>> {
+        self.peer_inbound.borrow().clone()
+    }
+
+    pub(crate) fn peer_inbound_slot(&self) -> crate::runtime::outbound::wireguard::PeerInboundSlot {
+        self.peer_inbound.subscribe()
+    }
+
     pub(in crate::runtime::group) async fn active_route_retest_member(
         &self,
         group: &GroupDef,
@@ -1004,13 +1028,38 @@ impl PolicyEngine {
     }
 
     /// Start policies which must discover dynamic routes before traffic is
-    /// matched, or which accept connections from tailnet peers. Other
-    /// Tailscale policies remain lazy.
+    /// matched, or which accept connections from tailnet or WireGuard peers.
+    /// Other Tailscale and WireGuard policies remain lazy.
     pub(crate) async fn warm_dynamic_policy_routes(
         self: &Arc<Self>,
         probe_resolver: Arc<DnsResolver>,
     ) {
         for (policy, leaf) in &self.table.leaves {
+            if let Outbound::WireGuard(config) = &leaf.outbound {
+                if !config.peer_access() || self.table.derived_leaf(policy).is_some() {
+                    continue;
+                }
+                if let Err(error) = self
+                    .metrics
+                    .outbound_traffic_context()
+                    .scope(self.wireguard_session(
+                        policy,
+                        config,
+                        leaf.underlying.as_deref(),
+                        Vec::new(),
+                        leaf.physical_dial_options(self.dial_options()),
+                        Some(Arc::clone(&probe_resolver)),
+                    ))
+                    .await
+                {
+                    warn!(
+                        policy,
+                        error = %format!("{error:#}"),
+                        "WireGuard peer access start failed; policy remains available on demand"
+                    );
+                }
+                continue;
+            }
             let Outbound::Tailscale(config) = &leaf.outbound else {
                 continue;
             };
@@ -1405,6 +1454,63 @@ impl PolicyEngine {
                     .flatten()
             })
             .map(|generation| generation.load(Ordering::Acquire))
+    }
+
+    /// Start or reuse the WireGuard session of `policy`.
+    async fn wireguard_session(
+        self: &Arc<Self>,
+        policy: &str,
+        config: &Arc<crate::runtime::outbound::wireguard::WireGuardConfig>,
+        underlying: Option<&str>,
+        chain: Vec<String>,
+        dial_options: crate::runtime::outbound::DialOptions,
+        probe_resolver: Option<Arc<DnsResolver>>,
+    ) -> Result<Arc<crate::runtime::outbound::wireguard::WireGuardSession>> {
+        let underlying = underlying.filter(|policy| !policy.eq_ignore_ascii_case("DIRECT"));
+        let scope = self.reusable_transport_scope(policy, underlying);
+        crate::runtime::outbound::wireguard::session_reused(
+            scope,
+            Arc::clone(config),
+            dial_options.physical_identity(),
+            dial_options.ecn,
+            Some(self.peer_inbound_slot()),
+            || async {
+                if let Some(underlying) = underlying {
+                    let mut transports = Vec::with_capacity(config.peers().len());
+                    for peer in config.peers() {
+                        let datagram = crate::runtime::udp_relay::open_policy_datagram(
+                            self,
+                            underlying,
+                            peer.endpoint_host(),
+                            chain.clone(),
+                            crate::runtime::limits::DEFAULT_UDP_SESSION_IDLE_TIMEOUT,
+                            dial_options,
+                            probe_resolver.clone(),
+                        )
+                        .await
+                        .with_context(|| {
+                            format!(
+                                "WireGuard underlying-proxy `{underlying}` to {}:{}",
+                                peer.endpoint_host(),
+                                peer.endpoint_port()
+                            )
+                        })?;
+                        transports.push(
+                            crate::runtime::outbound::wireguard::PeerTransport::Policy(datagram),
+                        );
+                    }
+                    Ok(transports)
+                } else {
+                    crate::runtime::outbound::wireguard::prepare_direct_transports(
+                        config,
+                        probe_resolver.clone(),
+                        self.runtime_metrics(),
+                    )
+                    .await
+                }
+            },
+        )
+        .await
     }
 
     /// Stable pool identity for a concrete policy transport and its resolved
@@ -3559,58 +3665,17 @@ impl PolicyEngine {
             );
         }
         if let Outbound::WireGuard(config) = &leaf.outbound {
-            let underlying = leaf
-                .underlying
-                .as_deref()
-                .filter(|policy| !policy.eq_ignore_ascii_case("DIRECT"))
-                .map(str::to_string);
-            let scope = self.reusable_transport_scope(policy, underlying.as_deref());
             let route_chain = chain.clone();
-            let config = Arc::clone(config);
-            let session = crate::runtime::outbound::wireguard::session_reused(
-                scope,
-                Arc::clone(&config),
-                leaf_dial_opts.physical_identity(),
-                leaf_dial_opts.ecn,
-                || async {
-                    if let Some(underlying) = underlying.as_deref() {
-                        let mut transports = Vec::with_capacity(config.peers().len());
-                        for peer in config.peers() {
-                            let datagram = crate::runtime::udp_relay::open_policy_datagram(
-                                self,
-                                underlying,
-                                peer.endpoint_host(),
-                                chain.clone(),
-                                crate::runtime::limits::DEFAULT_UDP_SESSION_IDLE_TIMEOUT,
-                                leaf_dial_opts,
-                                dial_context.probe_resolver.clone(),
-                            )
-                            .await
-                            .with_context(|| {
-                                format!(
-                                    "WireGuard underlying-proxy `{underlying}` to {}:{}",
-                                    peer.endpoint_host(),
-                                    peer.endpoint_port()
-                                )
-                            })?;
-                            transports.push(
-                                crate::runtime::outbound::wireguard::PeerTransport::Policy(
-                                    datagram,
-                                ),
-                            );
-                        }
-                        Ok(transports)
-                    } else {
-                        crate::runtime::outbound::wireguard::prepare_direct_transports(
-                            &config,
-                            dial_context.probe_resolver.clone(),
-                            self.runtime_metrics(),
-                        )
-                        .await
-                    }
-                },
-            )
-            .await;
+            let session = self
+                .wireguard_session(
+                    policy,
+                    config,
+                    leaf.underlying.as_deref(),
+                    chain,
+                    leaf_dial_opts,
+                    dial_context.probe_resolver.clone(),
+                )
+                .await;
             let result = match session {
                 Ok(session) => {
                     session
@@ -5678,6 +5743,7 @@ impl PolicyEngine {
             leaf.physical_dial_options(self.dial_options())
                 .physical_identity(),
             leaf.physical_dial_options(self.dial_options()).ecn,
+            Some(self.peer_inbound_slot()),
             || async {
                 if let Some(underlying) = underlying.as_deref() {
                     let mut transports = Vec::with_capacity(config.peers().len());

@@ -156,6 +156,9 @@ pub(crate) fn validate_wireguard_editor_fields(
                     .all(|value| super::parse_dns_server(value).is_ok())
             }),
             "prefer-ipv6" => super::parse_bool(value, "prefer-ipv6").is_ok(),
+            "allow-peer-access" | "accept-incoming" => {
+                super::parse_bool(value, "allow-peer-access").is_ok()
+            }
             "mtu" => value
                 .trim()
                 .parse::<usize>()
@@ -482,6 +485,53 @@ mod tests {
         assert!(
             update_wireguard_editor_module_draft(source, "shared", &[], &[], &invalid)
                 .is_err_and(|error| !error.to_string().contains("mock-secret"))
+        );
+    }
+
+    #[test]
+    fn peer_access_accepts_only_boolean_values() {
+        let source = "[WireGuard shared]\nmtu = 1280\naccept-incoming = true\n";
+        let blocks = profile::wireguard_editor_blocks(source, "shared", true).unwrap();
+        let change = |key: &str, expected: &str, value: &str| {
+            [WireGuardBlockChange {
+                header_line: blocks[0].header_line,
+                expected_header_raw: blocks[0].header_raw.clone(),
+                changes: vec![ProfileValueChange {
+                    key: key.into(),
+                    expected_value: expected.into(),
+                    value: Some(value.into()),
+                }],
+                declarations: vec![],
+            }]
+        };
+        // The legacy name stays valid in sources edited for another field.
+        let updated = update_wireguard_editor_module_draft(
+            source,
+            "shared",
+            &[],
+            &[],
+            &change("mtu", "1280", "1400"),
+        )
+        .unwrap();
+        assert!(updated.contains("accept-incoming = true"));
+        let updated = update_wireguard_editor_module_draft(
+            source,
+            "shared",
+            &[],
+            &[],
+            &change("allow-peer-access", "", "true"),
+        )
+        .unwrap();
+        assert!(updated.contains("allow-peer-access = true"));
+        assert!(
+            update_wireguard_editor_module_draft(
+                source,
+                "shared",
+                &[],
+                &[],
+                &change("allow-peer-access", "", "mock-secret"),
+            )
+            .is_err_and(|error| !error.to_string().contains("mock-secret"))
         );
     }
 

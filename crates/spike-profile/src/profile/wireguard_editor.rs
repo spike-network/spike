@@ -363,6 +363,12 @@ pub const WIREGUARD_EDITOR_KEYS: &[WireGuardEditorKeySpec] = &[
         default_value: "1280",
     },
     WireGuardEditorKeySpec {
+        key: "allow-peer-access",
+        kind: "bool",
+        sensitive: false,
+        default_value: "false",
+    },
+    WireGuardEditorKeySpec {
         key: "peer",
         kind: "peers",
         sensitive: true,

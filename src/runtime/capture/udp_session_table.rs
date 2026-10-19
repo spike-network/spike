@@ -79,6 +79,9 @@ pub(crate) struct TransparentUdpFlow {
 pub(crate) enum TransparentUdpCapture {
     Tun(TunPacketSink),
     Tproxy,
+    /// Flows that WireGuard peers send through this node; replies are
+    /// encapsulated back to the peer.
+    WireGuard(TunPacketSink),
 }
 
 impl TransparentUdpCapture {
@@ -86,6 +89,7 @@ impl TransparentUdpCapture {
         match self {
             Self::Tun(_) => "TUN",
             Self::Tproxy => "TPROXY",
+            Self::WireGuard(_) => "WireGuard",
         }
     }
 
@@ -93,6 +97,7 @@ impl TransparentUdpCapture {
         match self {
             Self::Tun(_) => "tun-udp-session",
             Self::Tproxy => "tproxy-udp-session",
+            Self::WireGuard(_) => "wireguard-udp-session",
         }
     }
 
@@ -102,7 +107,7 @@ impl TransparentUdpCapture {
         traffic: spike_transport::UdpTrafficContext,
     ) -> Result<(UdpReplySink, Option<JoinHandle<()>>)> {
         match self {
-            Self::Tun(packet_sink) => {
+            Self::Tun(packet_sink) | Self::WireGuard(packet_sink) => {
                 let (reply_tx, mut reply_rx) =
                     mpsc::channel::<UdpSessionPacket>(UDP_SESSION_QUEUE_SIZE);
                 let sink = packet_sink.clone();
@@ -143,7 +148,7 @@ impl TransparentUdpCapture {
         host: &str,
         policy: crate::runtime::reject::RejectPolicy,
     ) -> Result<()> {
-        if let Self::Tun(packet_sink) = self
+        if let Self::Tun(packet_sink) | Self::WireGuard(packet_sink) = self
             && matches!(
                 general.reject_tracker.decide(policy, host),
                 crate::runtime::reject::RejectDecision::Respond(_)

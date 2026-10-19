@@ -755,6 +755,16 @@ pub(crate) struct TunPacketSink {
 }
 
 impl TunPacketSink {
+    /// A sink that writes encoded IP packets to `packets`.
+    pub(crate) fn new(packets: mpsc::Sender<Vec<u8>>, mtu: usize) -> Self {
+        Self {
+            packets,
+            mtu,
+            next_ipv4_id: Arc::new(AtomicU16::new(rand::random())),
+            next_ipv6_id: Arc::new(AtomicU32::new(rand::random())),
+        }
+    }
+
     /// A sink whose packets go to the returned receiver instead of a device.
     #[cfg(test)]
     pub(crate) fn for_test(mtu: usize) -> (Self, mpsc::Receiver<Vec<u8>>) {
@@ -791,7 +801,7 @@ impl TunPacketSink {
             self.packets
                 .send(packet)
                 .await
-                .map_err(|_| anyhow::anyhow!("Linux TUN packet writer stopped"))?;
+                .map_err(|_| anyhow::anyhow!("packet writer stopped"))?;
         }
         Ok(())
     }
@@ -813,7 +823,7 @@ impl TunPacketSink {
         self.packets
             .send(packet)
             .await
-            .map_err(|_| anyhow::anyhow!("Linux TUN packet writer stopped"))
+            .map_err(|_| anyhow::anyhow!("packet writer stopped"))
     }
 }
 
@@ -961,12 +971,7 @@ impl TunTcpRuntime {
                 accepted,
                 udp_io: Some(TunUdpIo {
                     incoming: udp_incoming,
-                    packet_sink: TunPacketSink {
-                        packets: packet_tx,
-                        mtu: config.mtu as usize,
-                        next_ipv4_id: Arc::new(AtomicU16::new(rand::random())),
-                        next_ipv6_id: Arc::new(AtomicU32::new(rand::random())),
-                    },
+                    packet_sink: TunPacketSink::new(packet_tx, config.mtu as usize),
                 }),
                 icmp_runtime,
                 commands,
@@ -2222,7 +2227,7 @@ struct ParsedTcpPacket {
     initial_syn: bool,
 }
 
-fn parse_ipv4_udp_packet(
+pub(crate) fn parse_ipv4_udp_packet(
     packet: &[u8],
 ) -> std::result::Result<Option<TunUdpDatagram>, &'static str> {
     let Some(version_and_header_length) = packet.first().copied() else {
@@ -2339,7 +2344,7 @@ fn parse_ipv6_transport(packet: &[u8]) -> std::result::Result<Option<Ipv6Transpo
     Err("IPv6 extension header chain is too deep")
 }
 
-fn parse_ipv6_udp_packet(
+pub(crate) fn parse_ipv6_udp_packet(
     packet: &[u8],
 ) -> std::result::Result<Option<TunUdpDatagram>, &'static str> {
     let Some(transport) = parse_ipv6_transport(packet)? else {

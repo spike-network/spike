@@ -39,6 +39,8 @@ use tracing::{Instrument, error, info, warn};
 use tracing_subscriber::layer::SubscriberExt;
 use tracing_subscriber::util::SubscriberInitExt;
 
+mod wireguard_peer;
+
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum LogFormat {
     #[default]
@@ -912,6 +914,16 @@ async fn run_with_shutdown_source(
     snap.engine.attach_connection_log(Arc::clone(&conn_log));
     let state = Arc::new(ArcSwap::from(snap));
     let conn_sem = Arc::new(tokio::sync::Semaphore::new(opts.limits.max_connections));
+    state
+        .load()
+        .engine
+        .attach_peer_inbound(wireguard_peer::WireGuardPeerHandler::new(
+            Arc::downgrade(&state),
+            Arc::clone(&conn_log),
+            Arc::clone(&conn_sem),
+            opts.limits.tcp_idle_timeout,
+            opts.limits.udp_session_idle_timeout,
+        ));
     let (mut tun_runtime, active_tun_config) = match opts.tun.clone() {
         Some(config) => {
             let device = if let Some(descriptor) = tun_descriptor.take() {
@@ -2308,6 +2320,57 @@ where
         client_scope = client_scope.as_str(),
         "transparent client accepted"
     );
+    handle_scoped_transparent_tcp(
+        client,
+        source,
+        destination,
+        router,
+        engine,
+        conn_log,
+        general,
+        dns,
+        geoip,
+        process_resolver,
+        client_resolver,
+        devices,
+        gateway.plan().interfaces.clone(),
+        client_scope,
+        http_inspect,
+        tcp_idle_timeout,
+        kind,
+        dns_kind,
+        capture,
+    )
+    .await
+}
+
+/// Route one authorized transparent TCP flow: DNS hijack, sniffing, rule
+/// matching, MITM, and the relay to the selected policy.
+#[allow(clippy::too_many_arguments)]
+async fn handle_scoped_transparent_tcp<S>(
+    client: S,
+    source: SocketAddr,
+    destination: SocketAddr,
+    router: Arc<crate::runtime::router::Router>,
+    engine: Arc<crate::runtime::group::PolicyEngine>,
+    conn_log: Arc<ConnectionLog>,
+    general: Arc<crate::runtime::general::GeneralSettings>,
+    dns: Arc<crate::runtime::dns::DnsResolver>,
+    geoip: Arc<crate::runtime::geoip::GeoDb>,
+    process_resolver: Arc<crate::runtime::process::ProcessMetadataResolver>,
+    client_resolver: Arc<crate::runtime::client_metadata::ClientMetadataResolver>,
+    devices: Arc<crate::runtime::device::DeviceRegistry>,
+    interfaces: Vec<String>,
+    client_scope: crate::runtime::capture::gateway::GatewayClientScope,
+    http_inspect: Arc<crate::runtime::http_inspect::HttpInspectConfig>,
+    tcp_idle_timeout: Duration,
+    kind: &'static str,
+    dns_kind: &'static str,
+    capture: &'static str,
+) -> Result<()>
+where
+    S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+{
     if dns.should_hijack(destination) {
         return handle_transparent_dns_tcp(
             client,
@@ -2318,7 +2381,7 @@ where
             process_resolver,
             client_resolver,
             devices,
-            gateway.plan().interfaces.clone(),
+            interfaces,
             client_scope,
             dns_kind,
             capture,
@@ -2340,7 +2403,7 @@ where
             destination,
             client_scope,
         ),
-        client_resolver.resolve(source.ip(), client_scope, &gateway.plan().interfaces),
+        client_resolver.resolve(source.ip(), client_scope, &interfaces),
         async {
             if sniff {
                 Some(crate::runtime::http_inspect::peek_inspect_hint(&mut client).await)

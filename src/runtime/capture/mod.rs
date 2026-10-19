@@ -13,7 +13,7 @@ pub(crate) mod tproxy_udp;
 pub(crate) mod tun;
 pub(crate) mod tun_tcp;
 pub(crate) mod tun_udp;
-mod udp_session_table;
+pub(crate) mod udp_session_table;
 
 #[cfg(feature = "bench-internals")]
 #[doc(hidden)]

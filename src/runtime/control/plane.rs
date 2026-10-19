@@ -3528,6 +3528,9 @@ impl ControlPlane {
                 apply_group_selections(&snap.engine, &candidate_stores.selection, Vec::new()).await;
             snap.engine
                 .attach_connection_log(Arc::clone(&self.conn_log));
+            if let Some(handler) = current.engine.peer_inbound() {
+                snap.engine.attach_peer_inbound(handler);
+            }
             bind_script_runtime(&snap, &self.events, self.script_control_plane());
             snap.router
                 .attach_metered_mode(Some(Arc::clone(&self.metered)));

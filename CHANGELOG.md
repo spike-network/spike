@@ -18,6 +18,10 @@ in the compatibility, protocol maturity, interoperability, and performance docum
 - Tailscale sections accept `allow-peer-access` (also read as `accept-incoming`),
   `advertise-exit-node`, and `advertise-routes`. Any of them lets tailnet peers connect to this node
   and keeps the session running from profile load.
+- WireGuard sections accept `allow-peer-access` (also read as `accept-incoming`). Peers can then
+  open TCP and UDP connections through the tunnel: traffic to the node's tunnel addresses reaches
+  local services and the DNS server, and other destinations are matched against the rules and shown
+  in the request list. Peers without a keepalive default to 25 seconds.
 - Rule set file editing can disable a single member by keeping it as a `#` comment line and
   enable it again in place.
 - Command-line coverage for routing explanations, policy, UDP, DNS, encrypted DNS, and external IP

@@ -1104,6 +1104,7 @@ async fn open_leaf_datagram(
                 Arc::clone(&config),
                 opts.physical_identity(),
                 opts.ecn,
+                Some(engine.peer_inbound_slot()),
                 || async {
                     if let Some(underlying) = underlying.as_deref() {
                         let mut transports = Vec::with_capacity(config.peers().len());

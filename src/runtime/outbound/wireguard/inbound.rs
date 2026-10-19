@@ -1,0 +1,603 @@
+//! Connections that WireGuard peers open through this node.
+//!
+//! The session netstack only carries the policy's own outgoing sockets. When
+//! peer access is enabled, the driver hands every other decrypted packet to
+//! this module: TCP goes to a second, any-address netstack whose accepted
+//! streams keep the address the peer dialed, and UDP is parsed into datagrams.
+//! A runtime handler attached to the policy engine routes both, and its UDP
+//! replies come back here to be encrypted for the peer.
+
+use super::{NETSTACK_MTU, NETWORK_PACKET_QUEUE, WireGuardConfig};
+use crate::runtime::capture::tun_tcp::{
+    TunPacketSink, TunUdpDatagram, parse_ipv4_udp_packet, parse_ipv6_udp_packet,
+};
+use anyhow::{Context, Result};
+use bytes::Bytes;
+use std::collections::HashMap;
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+use tokio::sync::{mpsc, watch};
+use tokio::task::{AbortHandle, JoinHandle, JoinSet};
+use ts_netstack_smoltcp::netcore::smoltcp::phy::Medium;
+use ts_netstack_smoltcp::netcore::{Channel, HasChannel, NetstackControl};
+use ts_netstack_smoltcp::netsock::{TcpListener, TcpStream};
+use ts_netstack_smoltcp::{
+    CreateSocket, Netstack, WakingPipe, WakingPipeDev, WakingPipeReceiver, WakingPipeSender,
+};
+
+const TCP_PROTOCOL: u8 = 6;
+const UDP_PROTOCOL: u8 = 17;
+const TCP_SYN: u8 = 0x02;
+const TCP_ACK: u8 = 0x10;
+const PEER_CONNECTION_QUEUE: usize = 64;
+const MAX_FORWARD_LISTENERS: usize = 256;
+const MAX_TRACKED_FLOWS: usize = 1024;
+const TRACKED_FLOW_IDLE: Duration = Duration::from_secs(30 * 60);
+
+/// A TCP connection a peer opened through this node.
+pub(crate) struct PeerTcpConnection {
+    pub(crate) stream: TcpStream,
+    pub(crate) source: SocketAddr,
+    /// The address the peer dialed, which may be this node's tunnel address.
+    pub(crate) destination: SocketAddr,
+}
+
+/// Inbound traffic of one WireGuard session.
+pub(crate) struct PeerInboundIo {
+    pub(crate) tcp: mpsc::Receiver<PeerTcpConnection>,
+    pub(crate) udp: mpsc::Receiver<TunUdpDatagram>,
+    /// Writes UDP replies, addressed with the original flow, to the peer.
+    pub(crate) replies: TunPacketSink,
+    /// The tunnel addresses of this node.
+    pub(crate) local_addresses: Vec<IpAddr>,
+}
+
+/// Routes the traffic WireGuard peers send through this node.
+pub(crate) trait PeerInboundHandler: Send + Sync {
+    fn attach(&self, io: PeerInboundIo);
+}
+
+/// The handler a session attaches its inbound traffic to once it is set.
+pub(crate) type PeerInboundSlot = watch::Receiver<Option<Arc<dyn PeerInboundHandler>>>;
+
+/// Routes decrypted peer packets for the session driver.
+pub(super) struct PeerInbound {
+    local: Vec<IpAddr>,
+    forward: mpsc::Sender<ForwardPacket>,
+    udp: mpsc::Sender<TunUdpDatagram>,
+    flows: TrackedFlows,
+}
+
+/// Packets that peer access sends back to peers.
+pub(super) struct PeerInboundEgress {
+    /// Output of the forwarding netstack.
+    packets: WakingPipeReceiver,
+    /// UDP replies from the runtime handler.
+    replies: mpsc::Receiver<Vec<u8>>,
+    replies_open: bool,
+}
+
+impl PeerInboundEgress {
+    /// The next packet to encrypt for a peer, or `None` once the forwarding
+    /// netstack stopped.
+    pub(super) async fn recv(&mut self) -> Option<Bytes> {
+        loop {
+            tokio::select! {
+                packet = self.packets.recv_async() => return packet,
+                reply = self.replies.recv(), if self.replies_open => match reply {
+                    Some(reply) => return Some(Bytes::from(reply)),
+                    None => self.replies_open = false,
+                },
+            }
+        }
+    }
+}
+
+/// Tasks that serve peer access for one session.
+pub(super) struct PeerInboundTasks {
+    stack: JoinHandle<()>,
+    forwarder: JoinHandle<()>,
+    attach: JoinHandle<()>,
+}
+
+impl PeerInboundTasks {
+    pub(super) fn abort(&self) {
+        self.attach.abort();
+        self.forwarder.abort();
+        self.stack.abort();
+    }
+
+    pub(super) fn is_finished(&self) -> bool {
+        self.stack.is_finished() || self.forwarder.is_finished()
+    }
+}
+
+struct ForwardPacket {
+    packet: Bytes,
+    /// The port a new connection is opened to, which needs a listener.
+    listen: Option<u16>,
+}
+
+pub(super) async fn start(
+    config: &WireGuardConfig,
+    slot: PeerInboundSlot,
+) -> Result<(PeerInbound, PeerInboundEgress, PeerInboundTasks)> {
+    let netstack_config = ts_netstack_smoltcp::netcore::Config {
+        mtu: NETSTACK_MTU,
+        tcp_buffer_size: 64 * 1024,
+        command_channel_capacity: Some(256),
+        ..Default::default()
+    };
+    let (stack_pipe, network_pipe) = WakingPipe::bounded(NETWORK_PACKET_QUEUE);
+    let stack = Netstack::new(
+        WakingPipeDev {
+            pipe: stack_pipe,
+            medium: Medium::Ip,
+            mtu: NETSTACK_MTU,
+        },
+        netstack_config,
+    );
+    let command = stack.command_channel();
+    let stack = stack.spawn_tokio();
+    let local = config
+        .self_ipv4
+        .map(IpAddr::V4)
+        .into_iter()
+        .chain(config.self_ipv6.map(IpAddr::V6))
+        .collect::<Vec<_>>();
+    let configured = async {
+        command.set_ips(local.iter().copied()).await?;
+        // This netstack only terminates forwarded connections, so it may
+        // accept any destination address.
+        command.set_any_ip(true).await
+    }
+    .await;
+    if let Err(error) = configured {
+        stack.abort();
+        return Err(anyhow::anyhow!(error)).context("configure WireGuard forwarding netstack");
+    }
+
+    let (forward, forward_rx) = mpsc::channel(NETWORK_PACKET_QUEUE);
+    let (tcp_tx, tcp) = mpsc::channel(PEER_CONNECTION_QUEUE);
+    let (udp, udp_rx) = mpsc::channel(NETWORK_PACKET_QUEUE);
+    let (reply_tx, replies) = mpsc::channel(NETWORK_PACKET_QUEUE);
+    let forwarder = tokio::spawn(run_forwarder(command, network_pipe.tx, forward_rx, tcp_tx));
+    let attach = tokio::spawn(attach_when_ready(
+        slot,
+        PeerInboundIo {
+            tcp,
+            udp: udp_rx,
+            replies: TunPacketSink::new(reply_tx, config.mtu),
+            local_addresses: local.clone(),
+        },
+    ));
+    Ok((
+        PeerInbound {
+            local,
+            forward,
+            udp,
+            flows: TrackedFlows::default(),
+        },
+        PeerInboundEgress {
+            packets: network_pipe.rx,
+            replies,
+            replies_open: true,
+        },
+        PeerInboundTasks {
+            stack,
+            forwarder,
+            attach,
+        },
+    ))
+}
+
+async fn attach_when_ready(mut slot: PeerInboundSlot, io: PeerInboundIo) {
+    let handler = match slot.wait_for(Option::is_some).await {
+        Ok(handler) => handler.clone(),
+        Err(_) => return,
+    };
+    if let Some(handler) = handler {
+        handler.attach(io);
+    }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum Route {
+    /// The session netstack, which owns this node's outgoing sockets.
+    Local,
+    Forward {
+        listen: Option<u16>,
+    },
+    Udp,
+    Drop,
+}
+
+impl PeerInbound {
+    /// Route one decrypted packet from a peer. Returns the packet when it
+    /// belongs to the session netstack.
+    pub(super) fn accept(&mut self, packet: Bytes, now: Instant) -> Option<Bytes> {
+        match route(&self.local, &mut self.flows, &packet, now) {
+            Route::Local => return Some(packet),
+            Route::Forward { listen } => {
+                if self
+                    .forward
+                    .try_send(ForwardPacket { packet, listen })
+                    .is_err()
+                {
+                    tracing::debug!("dropping WireGuard peer TCP packet at forwarding queue limit");
+                }
+            }
+            Route::Udp => {
+                let datagram = match packet.first().map(|byte| byte >> 4) {
+                    Some(4) => parse_ipv4_udp_packet(&packet),
+                    _ => parse_ipv6_udp_packet(&packet),
+                };
+                match datagram {
+                    Ok(Some(datagram)) => {
+                        if self.udp.try_send(datagram).is_err() {
+                            tracing::debug!("dropping WireGuard peer UDP datagram at queue limit");
+                        }
+                    }
+                    Ok(None) => {}
+                    Err(error) => {
+                        tracing::debug!(error, "dropping malformed WireGuard peer UDP packet");
+                    }
+                }
+            }
+            Route::Drop => {}
+        }
+        None
+    }
+}
+
+struct PacketHeader<'a> {
+    source: IpAddr,
+    destination: IpAddr,
+    protocol: u8,
+    transport: &'a [u8],
+    fragment: bool,
+}
+
+fn packet_header(packet: &[u8]) -> Option<PacketHeader<'_>> {
+    match packet.first()? >> 4 {
+        4 => {
+            let header_len = usize::from(packet[0] & 0x0f) * 4;
+            let total_len = usize::from(u16::from_be_bytes(packet.get(2..4)?.try_into().ok()?));
+            if header_len < 20 || total_len < header_len || total_len > packet.len() {
+                return None;
+            }
+            let fragment = u16::from_be_bytes([packet[6], packet[7]]) & 0x3fff != 0;
+            Some(PacketHeader {
+                source: IpAddr::V4(Ipv4Addr::from(<[u8; 4]>::try_from(&packet[12..16]).ok()?)),
+                destination: IpAddr::V4(Ipv4Addr::from(<[u8; 4]>::try_from(&packet[16..20]).ok()?)),
+                protocol: packet[9],
+                transport: &packet[header_len..total_len],
+                fragment,
+            })
+        }
+        6 => {
+            let payload_len = usize::from(u16::from_be_bytes(packet.get(4..6)?.try_into().ok()?));
+            let end = 40usize.checked_add(payload_len)?;
+            if end > packet.len() {
+                return None;
+            }
+            Some(PacketHeader {
+                source: IpAddr::V6(Ipv6Addr::from(<[u8; 16]>::try_from(&packet[8..24]).ok()?)),
+                destination: IpAddr::V6(Ipv6Addr::from(
+                    <[u8; 16]>::try_from(&packet[24..40]).ok()?,
+                )),
+                // Extension headers, including fragments, are left to the
+                // session netstack.
+                protocol: packet[6],
+                transport: &packet[40..end],
+                fragment: false,
+            })
+        }
+        _ => None,
+    }
+}
+
+fn route(local: &[IpAddr], flows: &mut TrackedFlows, packet: &[u8], now: Instant) -> Route {
+    let Some(header) = packet_header(packet) else {
+        return Route::Drop;
+    };
+    let to_self = local.contains(&header.destination);
+    if header.fragment {
+        return if to_self { Route::Local } else { Route::Drop };
+    }
+    match header.protocol {
+        TCP_PROTOCOL if header.transport.len() >= 20 => {
+            let ports = |offset: usize| {
+                u16::from_be_bytes([header.transport[offset], header.transport[offset + 1]])
+            };
+            let source = SocketAddr::new(header.source, ports(0));
+            let destination = SocketAddr::new(header.destination, ports(2));
+            let flags = header.transport[13];
+            let opening = flags & TCP_SYN != 0 && flags & TCP_ACK == 0;
+            // Replies to the session's own connections arrive at its
+            // ephemeral ports; anything else is a connection a peer opened.
+            if to_self && super::is_ephemeral_port(destination.port()) {
+                if opening {
+                    flows.insert(source, destination, now);
+                } else if !flows.touch(source, destination, now) {
+                    return Route::Local;
+                }
+            }
+            Route::Forward {
+                listen: opening.then_some(destination.port()),
+            }
+        }
+        UDP_PROTOCOL if to_self && super::is_ephemeral_port(udp_destination_port(&header)) => {
+            Route::Local
+        }
+        UDP_PROTOCOL => Route::Udp,
+        _ if to_self => Route::Local,
+        _ => Route::Drop,
+    }
+}
+
+fn udp_destination_port(header: &PacketHeader<'_>) -> u16 {
+    header
+        .transport
+        .get(2..4)
+        .map_or(0, |port| u16::from_be_bytes([port[0], port[1]]))
+}
+
+/// Connections peers opened to this node's ephemeral ports, which would
+/// otherwise look like replies to the session's own sockets.
+#[derive(Default)]
+struct TrackedFlows {
+    flows: HashMap<(SocketAddr, SocketAddr), Instant>,
+}
+
+impl TrackedFlows {
+    fn insert(&mut self, source: SocketAddr, destination: SocketAddr, now: Instant) {
+        if self.flows.len() >= MAX_TRACKED_FLOWS && !self.flows.contains_key(&(source, destination))
+        {
+            self.flows
+                .retain(|_, seen| now.saturating_duration_since(*seen) < TRACKED_FLOW_IDLE);
+            if self.flows.len() >= MAX_TRACKED_FLOWS
+                && let Some(oldest) = self
+                    .flows
+                    .iter()
+                    .min_by_key(|(_, seen)| **seen)
+                    .map(|(flow, _)| *flow)
+            {
+                self.flows.remove(&oldest);
+            }
+        }
+        self.flows.insert((source, destination), now);
+    }
+
+    fn touch(&mut self, source: SocketAddr, destination: SocketAddr, now: Instant) -> bool {
+        match self.flows.get_mut(&(source, destination)) {
+            Some(seen) if now.saturating_duration_since(*seen) < TRACKED_FLOW_IDLE => {
+                *seen = now;
+                true
+            }
+            Some(_) => {
+                self.flows.remove(&(source, destination));
+                false
+            }
+            None => false,
+        }
+    }
+}
+
+async fn run_forwarder(
+    command: Channel,
+    stack: WakingPipeSender,
+    mut packets: mpsc::Receiver<ForwardPacket>,
+    connections: mpsc::Sender<PeerTcpConnection>,
+) {
+    let mut listeners = ForwardListeners::default();
+    while let Some(ForwardPacket { packet, listen }) = packets.recv().await {
+        if let Some(port) = listen {
+            listeners.ensure(&command, port, &connections).await;
+        }
+        stack.send_async(&packet).await;
+    }
+}
+
+/// Listeners of the forwarding netstack, one per destination port and
+/// shared by every destination address.
+#[derive(Default)]
+struct ForwardListeners {
+    tasks: JoinSet<()>,
+    ports: HashMap<u16, (AbortHandle, Instant)>,
+}
+
+impl ForwardListeners {
+    async fn ensure(
+        &mut self,
+        command: &Channel,
+        port: u16,
+        connections: &mpsc::Sender<PeerTcpConnection>,
+    ) {
+        let now = Instant::now();
+        if let Some((task, used)) = self.ports.get_mut(&port)
+            && !task.is_finished()
+        {
+            *used = now;
+            return;
+        }
+        while self.tasks.try_join_next().is_some() {}
+        self.ports.retain(|_, (task, _)| !task.is_finished());
+        if self.ports.len() >= MAX_FORWARD_LISTENERS
+            && let Some(oldest) = self
+                .ports
+                .iter()
+                .min_by_key(|(_, (_, used))| *used)
+                .map(|(port, _)| *port)
+            && let Some((task, _)) = self.ports.remove(&oldest)
+        {
+            task.abort();
+        }
+        let listener = match command
+            .tcp_listen(SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), port))
+            .await
+        {
+            Ok(listener) => listener,
+            Err(error) => {
+                tracing::debug!(port, %error, "WireGuard forwarding listener failed");
+                return;
+            }
+        };
+        let task = self
+            .tasks
+            .spawn(accept_connections(listener, connections.clone()));
+        self.ports.insert(port, (task, now));
+    }
+}
+
+async fn accept_connections(listener: TcpListener, connections: mpsc::Sender<PeerTcpConnection>) {
+    loop {
+        let stream = match listener.accept().await {
+            Ok(stream) => stream,
+            Err(error) => {
+                tracing::debug!(%error, "WireGuard forwarding listener stopped");
+                return;
+            }
+        };
+        let connection = PeerTcpConnection {
+            source: stream.remote_addr(),
+            destination: stream.local_addr(),
+            stream,
+        };
+        if connections.send(connection).await.is_err() {
+            return;
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const PEER: Ipv4Addr = Ipv4Addr::new(192, 0, 2, 2);
+    const SELF: Ipv4Addr = Ipv4Addr::new(192, 0, 2, 1);
+    const REMOTE: Ipv4Addr = Ipv4Addr::new(198, 51, 100, 7);
+
+    fn ipv4_packet(
+        protocol: u8,
+        source: Ipv4Addr,
+        destination: Ipv4Addr,
+        transport: &[u8],
+    ) -> Vec<u8> {
+        let total = 20 + transport.len();
+        let mut packet = vec![0; total];
+        packet[0] = 0x45;
+        packet[2..4].copy_from_slice(&(total as u16).to_be_bytes());
+        packet[8] = 64;
+        packet[9] = protocol;
+        packet[12..16].copy_from_slice(&source.octets());
+        packet[16..20].copy_from_slice(&destination.octets());
+        packet[20..].copy_from_slice(transport);
+        packet
+    }
+
+    fn tcp(source_port: u16, destination_port: u16, flags: u8) -> Vec<u8> {
+        let mut segment = vec![0; 20];
+        segment[0..2].copy_from_slice(&source_port.to_be_bytes());
+        segment[2..4].copy_from_slice(&destination_port.to_be_bytes());
+        segment[12] = 5 << 4;
+        segment[13] = flags;
+        segment
+    }
+
+    fn udp(destination_port: u16) -> Vec<u8> {
+        let mut datagram = vec![0; 12];
+        datagram[0..2].copy_from_slice(&40_000u16.to_be_bytes());
+        datagram[2..4].copy_from_slice(&destination_port.to_be_bytes());
+        datagram[4..6].copy_from_slice(&12u16.to_be_bytes());
+        datagram
+    }
+
+    fn route_of(flows: &mut TrackedFlows, packet: &[u8]) -> Route {
+        route(&[IpAddr::V4(SELF)], flows, packet, Instant::now())
+    }
+
+    #[test]
+    fn peer_connections_are_forwarded_and_replies_stay_local() {
+        let mut flows = TrackedFlows::default();
+        let opening = ipv4_packet(TCP_PROTOCOL, PEER, REMOTE, &tcp(40_000, 443, TCP_SYN));
+        assert_eq!(
+            route_of(&mut flows, &opening),
+            Route::Forward { listen: Some(443) }
+        );
+        let to_self = ipv4_packet(TCP_PROTOCOL, PEER, SELF, &tcp(40_000, 22, TCP_SYN));
+        assert_eq!(
+            route_of(&mut flows, &to_self),
+            Route::Forward { listen: Some(22) }
+        );
+        let established = ipv4_packet(TCP_PROTOCOL, PEER, SELF, &tcp(40_000, 22, TCP_ACK));
+        assert_eq!(
+            route_of(&mut flows, &established),
+            Route::Forward { listen: None }
+        );
+        let reply = ipv4_packet(
+            TCP_PROTOCOL,
+            PEER,
+            SELF,
+            &tcp(443, 50_000, TCP_SYN | TCP_ACK),
+        );
+        assert_eq!(route_of(&mut flows, &reply), Route::Local);
+    }
+
+    #[test]
+    fn connections_to_ephemeral_ports_are_tracked() {
+        let mut flows = TrackedFlows::default();
+        let opening = ipv4_packet(TCP_PROTOCOL, PEER, SELF, &tcp(40_000, 50_001, TCP_SYN));
+        assert_eq!(
+            route_of(&mut flows, &opening),
+            Route::Forward {
+                listen: Some(50_001)
+            }
+        );
+        let established = ipv4_packet(TCP_PROTOCOL, PEER, SELF, &tcp(40_000, 50_001, TCP_ACK));
+        assert_eq!(
+            route_of(&mut flows, &established),
+            Route::Forward { listen: None }
+        );
+        let other = ipv4_packet(TCP_PROTOCOL, PEER, SELF, &tcp(40_001, 50_001, TCP_ACK));
+        assert_eq!(route_of(&mut flows, &other), Route::Local);
+    }
+
+    #[test]
+    fn udp_and_other_protocols_are_routed_by_destination() {
+        let mut flows = TrackedFlows::default();
+        let dns = ipv4_packet(UDP_PROTOCOL, PEER, SELF, &udp(53));
+        assert_eq!(route_of(&mut flows, &dns), Route::Udp);
+        let forwarded = ipv4_packet(UDP_PROTOCOL, PEER, REMOTE, &udp(51_000));
+        assert_eq!(route_of(&mut flows, &forwarded), Route::Udp);
+        let reply = ipv4_packet(UDP_PROTOCOL, PEER, SELF, &udp(51_000));
+        assert_eq!(route_of(&mut flows, &reply), Route::Local);
+        let echo = ipv4_packet(1, PEER, SELF, &[8, 0, 0, 0, 0, 0, 0, 0]);
+        assert_eq!(route_of(&mut flows, &echo), Route::Local);
+        let elsewhere = ipv4_packet(1, PEER, REMOTE, &[8, 0, 0, 0, 0, 0, 0, 0]);
+        assert_eq!(route_of(&mut flows, &elsewhere), Route::Drop);
+        assert_eq!(route_of(&mut flows, &[0x45, 0]), Route::Drop);
+    }
+
+    #[test]
+    fn tracked_flows_are_bounded() {
+        let mut flows = TrackedFlows::default();
+        let now = Instant::now();
+        let destination = SocketAddr::new(IpAddr::V4(SELF), 50_000);
+        for port in 0..=MAX_TRACKED_FLOWS as u16 {
+            flows.insert(
+                SocketAddr::new(IpAddr::V4(PEER), port),
+                destination,
+                now + Duration::from_millis(u64::from(port)),
+            );
+        }
+        assert_eq!(flows.flows.len(), MAX_TRACKED_FLOWS);
+        assert!(!flows.touch(SocketAddr::new(IpAddr::V4(PEER), 0), destination, now));
+        assert!(!flows.touch(
+            SocketAddr::new(IpAddr::V4(PEER), 1),
+            destination,
+            now + TRACKED_FLOW_IDLE + Duration::from_secs(1),
+        ));
+    }
+}
