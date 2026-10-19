@@ -116,6 +116,25 @@ impl<S> BufferedStream<S> {
         bytes
     }
 
+    /// Whether a kept-alive connection can carry the next request: nothing is
+    /// buffered or waiting to be read and the peer has not closed. Bytes left
+    /// over from the previous response, such as a body sent after a response
+    /// that must not have one, would otherwise be read as the next response.
+    fn is_idle(&mut self) -> bool
+    where
+        S: AsyncRead + Unpin,
+    {
+        if !self.buffered.is_empty() {
+            return false;
+        }
+        let mut byte = [0u8; 1];
+        let mut buffer = ReadBuf::new(&mut byte);
+        let mut context = std::task::Context::from_waker(std::task::Waker::noop());
+        std::pin::Pin::new(&mut self.inner)
+            .poll_read(&mut context, &mut buffer)
+            .is_pending()
+    }
+
     async fn read_header_block(&mut self) -> Result<Option<Vec<u8>>>
     where
         S: AsyncRead + Unpin,
@@ -4504,19 +4523,19 @@ where
             tls: origin_tls,
             skip_cert_verify: skip,
         };
-        let remote_result: Result<InspectOriginStream> = match reusable_origin.take() {
-            Some((existing_key, remote)) if existing_key == origin_key => Ok(remote),
-            Some((_, mut remote)) => {
-                let _ = remote.shutdown().await;
-                dial_inspect_origin(
-                    ctx,
-                    engine,
-                    &origin_key,
-                    route.resolved_addresses,
-                    route.proxy_target,
-                )
-                .await
+        let reused = match reusable_origin.take() {
+            Some((existing_key, mut remote)) => {
+                if existing_key == origin_key && remote.is_idle() {
+                    Some(remote)
+                } else {
+                    let _ = remote.shutdown().await;
+                    None
+                }
             }
+            None => None,
+        };
+        let remote_result: Result<InspectOriginStream> = match reused {
+            Some(remote) => Ok(remote),
             None => {
                 dial_inspect_origin(
                     ctx,

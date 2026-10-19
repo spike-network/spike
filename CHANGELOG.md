@@ -56,6 +56,8 @@ in the compatibility, protocol maturity, interoperability, and performance docum
   parse is relayed as raw TCP.
 - A SOCKS5 proxy that rejects a request is reported with its reason, such as connection refused or
   host unreachable, including servers that close right after the reply code.
+- Inspected HTTP sessions open a new origin connection when the kept-alive one has unread data,
+  such as a body sent after a 304 or another response that must not have one, or has been closed.
 
 ## 0.1.0-beta.3 - 2026-09-03
 
