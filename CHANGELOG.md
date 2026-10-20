@@ -77,6 +77,9 @@ in the compatibility, protocol maturity, interoperability, and performance docum
   such as a body sent after a 304 or another response that must not have one, or has been closed.
 - Script log, notification, and logbook records keep at most 64 KiB per text field, and long
   multibyte messages are cut on a character boundary instead of failing the script.
+- A `[Script]` entry whose local `script-path` is missing or unreadable no longer stops the profile
+  from loading. The failure is logged once at load, and each invocation of that script returns no
+  result: HTTP messages pass unchanged and `SCRIPT` rules do not match.
 
 ## 0.1.0-beta.3 - 2026-09-03
 

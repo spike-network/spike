@@ -161,6 +161,11 @@ impl ScriptRuntime {
         let Some(script) = self.first_matching(ScriptKind::HttpRequest, url) else {
             return Ok(None);
         };
+        if let Some(error) = script.load_error() {
+            // Like a script that finishes without a result, the message passes unchanged.
+            debug!(script = %script.name, error, "Failed to load script");
+            return Ok(None);
+        }
         let input = ScriptInput {
             request: Some(http_request_object(
                 url,
@@ -192,6 +197,11 @@ impl ScriptRuntime {
         let Some(script) = self.first_matching(ScriptKind::HttpResponse, url) else {
             return Ok(None);
         };
+        if let Some(error) = script.load_error() {
+            // Like a script that finishes without a result, the message passes unchanged.
+            debug!(script = %script.name, error, "Failed to load script");
+            return Ok(None);
+        }
         let input = ScriptInput {
             request: Some(serde_json::json!({ "url": url, "id": next_request_id() })),
             response: Some(http_response_object(
@@ -742,6 +752,89 @@ mod tests {
             .unwrap()
             .unwrap();
         assert_eq!(result.body.as_deref(), Some(b"got:hello".as_slice()));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn missing_local_script_file_leaves_the_profile_and_traffic_untouched() {
+        let dir = std::env::temp_dir().join(format!(
+            "spike-script-missing-{}",
+            SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let options = RemoteCacheOptions {
+            cache_dir: dir.join("cache"),
+            cache_only: true,
+            cache_writes: false,
+            allow_stale_on_error: false,
+            ..RemoteCacheOptions::default()
+        };
+        let profile = parse_str(
+            "[Script]\n\
+             request = type=http-request,pattern=^http://mock\\.example\\.test/,script-path=missing/req.js,requires-body=true\n\
+             response = type=http-response,pattern=^http://mock\\.example\\.test/,script-path=missing/resp.js\n\
+             check = type=rule,script-path=missing/rule.js\n\
+             allow = true\n",
+            &ParseOptions::default(),
+        )
+        .unwrap();
+        let store = ScriptStore::open(&dir).unwrap();
+        let runtime = ScriptRuntime::load(
+            &profile,
+            &dir,
+            store,
+            &options,
+            &RemoteFetchPolicy::default(),
+            1,
+        )
+        .await
+        .unwrap();
+        assert!(
+            runtime
+                .run_http_request("http://mock.example.test/post", "POST", &[], Some(b"hi"))
+                .await
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            runtime
+                .run_http_response("http://mock.example.test/post", 200, &[], Some(b"hi"))
+                .await
+                .unwrap()
+                .is_none()
+        );
+        let meta = RequestMeta::default();
+        assert_eq!(runtime.evaluate_rule_blocking("check", &meta), Some(false));
+        assert_eq!(runtime.evaluate_rule_blocking("allow", &meta), Some(true));
+        let error = runtime
+            .evaluate(runtime.find("request").unwrap(), ScriptInput::default())
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(error.starts_with("Failed to load script: load script `missing/req.js`"));
+
+        // A remote source without any copy still fails the load.
+        let profile = parse_str(
+            "[Script]\nremote = type=generic,script-path=https://scripts.example.test/a.js\n",
+            &ParseOptions::default(),
+        )
+        .unwrap();
+        let store = ScriptStore::open(&dir).unwrap();
+        assert!(
+            ScriptRuntime::load(
+                &profile,
+                &dir,
+                store,
+                &options,
+                &RemoteFetchPolicy::default(),
+                1
+            )
+            .await
+            .is_err()
+        );
         let _ = std::fs::remove_dir_all(dir);
     }
 

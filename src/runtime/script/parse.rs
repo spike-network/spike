@@ -6,6 +6,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
+use tracing::warn;
 
 use crate::profile::{Entry, Profile};
 use crate::runtime::provider::remote_cache::{
@@ -224,7 +225,14 @@ impl ScriptEnginePref {
 pub(crate) enum ScriptBody {
     Constant(bool),
     SpikeEval(String),
-    JavaScript { source: String, origin: String },
+    JavaScript {
+        source: String,
+        origin: String,
+    },
+    /// A local `script-path` that could not be read when the profile loaded.
+    Unavailable {
+        error: String,
+    },
 }
 
 #[derive(Debug, Clone)]
@@ -295,6 +303,13 @@ impl ScriptDefinition {
             source_content: None,
             resource: None,
         })
+    }
+
+    pub(crate) fn load_error(&self) -> Option<&str> {
+        match &self.body {
+            ScriptBody::Unavailable { error } => Some(error),
+            _ => None,
+        }
     }
 
     pub(crate) fn matches_url(&self, url: &str) -> bool {
@@ -424,7 +439,21 @@ async fn load_definition(
     } = parse_script_options(raw)?;
 
     let (body, local_path, source_content) = if let Some(path) = params.get("script-path") {
-        load_script_source(path, base_dir, update_interval, cache_opts, fetch_policy).await?
+        match load_script_source(path, base_dir, update_interval, cache_opts, fetch_policy).await {
+            Ok(loaded) => loaded,
+            // An unreadable local file disables only this script; the rest of the
+            // profile keeps working and each invocation reports the failure.
+            Err(error) if !looks_like_url(path) => {
+                let error = format!("{error:#}");
+                warn!(script = %name, error = %error, "Failed to load script");
+                (
+                    ScriptBody::Unavailable { error },
+                    Some(remote_cache::resolve_local(base_dir, path)),
+                    None,
+                )
+            }
+            Err(error) => return Err(error),
+        }
     } else if looks_like_javascript(raw) {
         (
             ScriptBody::JavaScript {

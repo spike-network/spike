@@ -38,6 +38,10 @@ pub(super) fn loaded_script_binding(scripts: &[ScriptDefinition]) -> blake3::Has
                 field(&mut hash, source.as_bytes());
                 field(&mut hash, origin.as_bytes());
             }
+            ScriptBody::Unavailable { error } => {
+                hash.update(&[3]);
+                field(&mut hash, error.as_bytes());
+            }
         }
     }
     hash.finalize()

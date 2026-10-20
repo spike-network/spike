@@ -3044,7 +3044,7 @@ mod tests {
         let port = reserved.local_addr().unwrap().port();
         drop(reserved);
         let source = format!(
-            "[General]\nmixed-port=0\n[MTProto]\ninterface=127.0.0.1\nport={port}\nsecret=000102030405060708090a0b0c0d0e0f\ndc-config-url=http://{address}/dc\n[Script]\nBad = type=generic,script-path=Missing.js\n[Rule]\nFINAL,DIRECT\n"
+            "[General]\nmixed-port=0\n[MTProto]\ninterface=127.0.0.1\nport={port}\nsecret=000102030405060708090a0b0c0d0e0f\ndc-config-url=http://{address}/dc\n[Script]\nBad = type=generic,timeout=never,script-path=Bad.js\n[Rule]\nFINAL,DIRECT\n"
         );
         std::fs::write(&fixture.active, &source).unwrap();
         let error = plane.reload().await.unwrap_err();
@@ -3060,7 +3060,7 @@ mod tests {
                 .join("mtproto/dc-config.json")
                 .exists()
         );
-        std::fs::write(fixture.root.join("Missing.js"), "$done({});").unwrap();
+        std::fs::write(&fixture.active, source.replace("timeout=never,", "")).unwrap();
         let result = plane.reload().await.unwrap();
         assert_eq!(result.revision, current.revision + 1);
         let (mut stream, _) =

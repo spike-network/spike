@@ -20,7 +20,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, Weak};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tokio::sync::Semaphore;
-use tracing::{info, warn};
+use tracing::{debug, info, warn};
 
 const MAX_HEAP: usize = 16 * 1024 * 1024;
 /// Heap allowed per byte of `max-size` on top of `MAX_HEAP`, so a body at the
@@ -425,6 +425,10 @@ impl ScriptRuntime {
         match &script.body {
             ScriptBody::Constant(value) => Some(*value),
             ScriptBody::SpikeEval(spec) => Some(spike_eval(spec, meta)),
+            ScriptBody::Unavailable { error } => {
+                debug!(script = %script.name, error = %error, "Failed to load script");
+                Some(false)
+            }
             ScriptBody::JavaScript { .. } => {
                 let input = ScriptInput {
                     request: Some(rule_request(meta)),
@@ -454,6 +458,9 @@ impl ScriptRuntime {
     ) -> Result<ScriptOutput> {
         if !self.enabled() {
             bail!("scripting is disabled");
+        }
+        if let Some(error) = script.load_error() {
+            bail!("Failed to load script: {error}");
         }
         // Pin this invocation before admission can await; retained scripts alone
         // must not keep an entire retired routing graph alive.
