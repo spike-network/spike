@@ -25,6 +25,8 @@ in the compatibility, protocol maturity, interoperability, and performance docum
 - WireGuard sections accept `listen-port`, which waits for peers on that UDP port and enables peer
   access. Peers may then omit `endpoint` and are reached at the address of their last authenticated
   packet; peers must have distinct public keys, and `underlying-proxy` is ignored.
+- Native hosts can measure DNS delay with the `dns_delay` runtime request, which reports how long a
+  probe query takes through the active resolver.
 - Rule set file editing can disable a single member by keeping it as a `#` comment line and
   enable it again in place.
 - Command-line coverage for routing explanations, policy, UDP, DNS, encrypted DNS, and external IP

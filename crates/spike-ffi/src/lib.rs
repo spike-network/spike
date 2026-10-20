@@ -464,6 +464,7 @@ enum RuntimeRequest {
     },
     FlushDns,
     DnsCache,
+    DnsDelay,
     ExplainRoute {
         request: ControlRouteExplainRequest,
     },
@@ -1057,6 +1058,10 @@ impl SpikeRuntime {
                 serde_json::to_value(plane.flush_dns().await?).context("serialize DNS flush")
             }
             RuntimeRequest::DnsCache => Ok(plane.dns_cache().await),
+            RuntimeRequest::DnsDelay => match plane.dns_delay_ms().await {
+                Ok(delay_ms) => Ok(json!({ "delay_ms": delay_ms })),
+                Err(error) => anyhow::bail!("DNS delay probe failed: {error}"),
+            },
             RuntimeRequest::ExplainRoute { request } => {
                 serde_json::to_value(plane.explain_route(request).await?)
                     .context("serialize route explanation")
@@ -4391,6 +4396,9 @@ mod tests {
         let dns_cache: RuntimeRequest =
             serde_json::from_str(r#"{"command":"dns_cache"}"#).expect("DNS cache parses");
         assert!(matches!(dns_cache, RuntimeRequest::DnsCache));
+        let dns_delay: RuntimeRequest =
+            serde_json::from_str(r#"{"command":"dns_delay"}"#).expect("DNS delay parses");
+        assert!(matches!(dns_delay, RuntimeRequest::DnsDelay));
 
         let query: RuntimeRequest = serde_json::from_str(
             r#"{"command":"query_dns","name":"example.com","qtype":"AAAA","client_mode":true}"#,

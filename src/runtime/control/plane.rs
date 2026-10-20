@@ -4348,8 +4348,13 @@ impl ControlPlane {
         super::context::dns_cache_value(&snapshot.dns).await
     }
 
+    /// Milliseconds a probe query takes through the active resolver.
+    pub async fn dns_delay_ms(&self) -> Result<u64, String> {
+        self.current().dns.measure_delay().await
+    }
+
     pub(crate) async fn surge_dns_delay(&self) -> Value {
-        match self.current().dns.measure_delay().await {
+        match self.dns_delay_ms().await {
             Ok(delay) => serde_json::json!({ "delay": delay }),
             Err(error) => control_error_value(error),
         }
