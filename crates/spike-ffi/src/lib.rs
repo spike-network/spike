@@ -653,6 +653,7 @@ impl SpikeRuntime {
         let options = config.into_options()?;
         let runtime = Builder::new_multi_thread()
             .worker_threads(embedded_worker_threads())
+            .thread_stack_size(EMBEDDED_THREAD_STACK)
             .enable_all()
             .thread_name("spike-runtime")
             .build()
@@ -668,6 +669,7 @@ impl SpikeRuntime {
         let (exit, exited) = std::sync::mpsc::channel();
         let thread = std::thread::Builder::new()
             .name("spike-runtime-host".into())
+            .stack_size(EMBEDDED_THREAD_STACK)
             .spawn(move || {
                 let _exit: std::sync::mpsc::Sender<()> = exit;
                 let _ = host_executor.block_on(run_embedded(options, None, runtime_control));
@@ -1314,6 +1316,11 @@ impl SpikeRuntime {
         }
     }
 }
+
+/// Group probes that dial through an underlying group nest several dial futures
+/// on one poll stack. Unoptimized builds keep large frames for each of them and
+/// overflow the 2 MiB default; the reservation is committed only as it is used.
+const EMBEDDED_THREAD_STACK: usize = 8 * 1024 * 1024;
 
 fn embedded_worker_threads() -> usize {
     std::thread::available_parallelism()
