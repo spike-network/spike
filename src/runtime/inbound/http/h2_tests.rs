@@ -3,6 +3,85 @@ use bytes::Bytes;
 use http::{Request, Response};
 use std::time::Duration;
 use tokio::io::duplex;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+#[tokio::test]
+async fn malformed_headers_reset_only_the_affected_h2_stream() {
+    let (mut client, server_io) = duplex(16 * 1024);
+    let (accepted_tx, mut accepted_rx) = tokio::sync::mpsc::channel(4);
+    let server = tokio::spawn(async move {
+        let mut connection = h2::server::handshake(server_io).await.unwrap();
+        serve_mitm_h2_streams(&mut connection, move |request, mut respond| {
+            let accepted_tx = accepted_tx.clone();
+            async move {
+                accepted_tx
+                    .send(respond.stream_id().as_u32())
+                    .await
+                    .unwrap();
+                assert_eq!(request.uri().host(), Some("example.test"));
+                super::send_h2_response(&mut respond, 200, &[], b"mock-ok".to_vec())
+                    .await
+                    .unwrap();
+            }
+        })
+        .await
+        .unwrap();
+    });
+    async fn frame(io: &mut tokio::io::DuplexStream, kind: u8, flags: u8, id: u32, data: &[u8]) {
+        let len = data.len() as u32;
+        io.write_all(&len.to_be_bytes()[1..]).await.unwrap();
+        io.write_all(&[kind, flags]).await.unwrap();
+        io.write_all(&id.to_be_bytes()).await.unwrap();
+        io.write_all(data).await.unwrap();
+    }
+    client
+        .write_all(b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n")
+        .await
+        .unwrap();
+    frame(&mut client, 4, 0, 0, &[]).await;
+    // Static HPACK pseudo-headers and an unindexed authority require no shared table.
+    let mut headers = vec![0x82, 0x87, 0x84, 0x01, 12];
+    headers.extend_from_slice(b"example.test");
+    frame(&mut client, 1, 5, 1, &headers).await;
+    // A decodable request missing :method is a stream-level message error.
+    let invalid = headers[1..].to_vec();
+    frame(&mut client, 1, 5, 3, &invalid).await;
+    frame(&mut client, 1, 5, 5, &headers).await;
+    tokio::time::timeout(Duration::from_secs(5), async {
+        let mut completed = std::collections::HashSet::new();
+        let mut reset = false;
+        while completed.len() != 2 || !reset {
+            let mut head = [0; 9];
+            client.read_exact(&mut head).await.unwrap();
+            let len = u32::from_be_bytes([0, head[0], head[1], head[2]]) as usize;
+            assert!(len <= 16 * 1024);
+            let id = u32::from_be_bytes(head[5..9].try_into().unwrap());
+            let mut data = vec![0; len];
+            client.read_exact(&mut data).await.unwrap();
+            assert_ne!(head[3], 7, "malformed stream sent GOAWAY");
+            if head[3] == 3 {
+                assert_eq!(id, 3);
+                assert_eq!(data, u32::from(h2::Reason::PROTOCOL_ERROR).to_be_bytes());
+                reset = true;
+            }
+            if head[3] == 0 && head[4] & 1 == 1 {
+                assert_eq!(data, b"mock-ok");
+                completed.insert(id);
+            }
+        }
+        assert_eq!(completed, [1, 5].into_iter().collect());
+        let mut accepted = vec![
+            accepted_rx.recv().await.unwrap(),
+            accepted_rx.recv().await.unwrap(),
+        ];
+        accepted.sort_unstable();
+        assert_eq!(accepted, [1, 5]);
+    })
+    .await
+    .unwrap();
+    server.abort();
+    let _ = server.await;
+}
 
 async fn send_body(send: &mut h2::SendStream<Bytes>, mut data: Bytes) {
     while !data.is_empty() {

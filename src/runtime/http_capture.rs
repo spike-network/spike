@@ -97,6 +97,11 @@ impl HttpCaptureBodyWriter {
         }
     }
 
+    pub(crate) async fn finish_incomplete(mut self) {
+        self.truncated = true;
+        self.finish().await;
+    }
+
     pub(crate) async fn finish(mut self) {
         if let Some(mut file) = self.file.take()
             && let Err(error) = file.flush().await
@@ -361,13 +366,22 @@ impl HttpCaptureStore {
     }
 
     pub(crate) async fn fail(&self, id: u64, error: impl Into<String>) {
+        self.fail_inner(id, error.into(), false).await;
+    }
+
+    pub(crate) async fn fail_response(&self, id: u64, error: impl Into<String>) {
+        self.fail_inner(id, error.into(), true).await;
+    }
+
+    async fn fail_inner(&self, id: u64, error: String, incomplete_response: bool) {
         let now = unix_time_millis();
         let mut state = self.state.write().await;
         let Some(record) = state.records.iter_mut().find(|record| record.id == id) else {
             return;
         };
         record.completed_unix_ms = Some(now);
-        record.error = Some(error.into());
+        record.error = Some(error);
+        record.response_body_truncated |= incomplete_response;
         let record = record.clone();
         state.sequence = state.sequence.saturating_add(1);
         drop(state);

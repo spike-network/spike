@@ -1,5 +1,7 @@
 # 协议实现与成熟度
 
+HTTP/2 完整性补充回归通过 Hyper 内存上游提前关闭 Content-Length 正文，核对缓冲和流式响应的捕获错误、截断标记与客户端 reset，流式保留部分正文；原始 HTTP/2 帧覆盖缺失 :method 的单流错误以及前后正常流继续完成。不覆盖外部 TLS 上游或连接级 HPACK 损坏恢复，不调整成熟度。
+
 WireGuard peer UDP 到本机服务与规则 DIRECT 路径保留空闲的原始源端口，首选端口不可用时回退系统端口；回环测试覆盖 IPv4/IPv6 本机服务，以及真实 UDP session 的 DIRECT 请求、回包和占用回退。另以故障注入覆盖低端口 PermissionDenied 回退及第二次失败错误保留，session 回归用非地址日志验证端口独立传递。这不是外部 WireGuard reference 或部署网络互操作证据，不调整成熟度。
 
 脚本 `$httpClient` 的 IPv6 literal URL 在选路 / 拨号 / TLS 前移除方括号，HTTP Host 保留原 URL authority；沿用策略、IPv6 开关和证书校验。真实隔离 ControlPlane 的 Panel 刷新回归覆盖 IPv4、IPv6、显式 policy 及 temporary policy-descriptor，核对 HTTP 请求路径 / Host 和缓存正文。此证据不覆盖 HTTPS 外部互操作、SYN-data 或安装版 Panels 菜单，不提升协议成熟度。

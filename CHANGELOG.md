@@ -65,6 +65,8 @@ in the compatibility, protocol maturity, interoperability, and performance docum
 
 ### Fixed
 
+- MITM HTTP/2 captures mark interrupted origin responses as incomplete, retain streamed body
+  prefixes, and reset the affected response stream instead of reporting a successful completion.
 - UDP forwarded from WireGuard peers to local services or DIRECT destinations preserves the
   client's source port when available and uses an ephemeral port when the preferred bind fails,
   including insufficient permission for low ports. Forwarding passes the port independently of logs.

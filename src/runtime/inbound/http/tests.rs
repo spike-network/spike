@@ -2,6 +2,8 @@ use super::*;
 use crate::runtime::inbound::{ActivityStream, ConnectionActivity};
 use std::sync::atomic::{AtomicBool, Ordering};
 
+mod completeness;
+
 #[tokio::test]
 async fn mapped_h2_head_preserves_representation_length_without_body() {
     for method in ["GET", "HEAD"] {

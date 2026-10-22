@@ -3798,6 +3798,34 @@ async fn forward_mitm_h2_origin_response(
     respond: &mut h2::server::SendResponse<Bytes>,
     capture_id: Option<u64>,
 ) -> Result<()> {
+    let result = forward_mitm_h2_origin_response_inner(
+        ctx,
+        request_url,
+        method,
+        origin_response,
+        respond,
+        capture_id,
+    )
+    .await;
+    if let Err(error) = &result {
+        respond.send_reset(h2::Reason::INTERNAL_ERROR);
+        if let Some(id) = capture_id {
+            ctx.http_capture
+                .fail_response(id, format_error_chain(error))
+                .await;
+        }
+    }
+    result
+}
+
+async fn forward_mitm_h2_origin_response_inner(
+    ctx: &InboundCtx,
+    request_url: &str,
+    method: &str,
+    origin_response: http::Response<hyper::body::Incoming>,
+    respond: &mut h2::server::SendResponse<Bytes>,
+    capture_id: Option<u64>,
+) -> Result<()> {
     let (parts, mut origin_body) = origin_response.into_parts();
     let status = parts.status.as_u16();
     let has_body = !response_has_no_body(method, status);
@@ -4071,7 +4099,7 @@ async fn collect_hyper_body_limited(
 ) -> Result<LimitedBody> {
     let mut collected = Vec::new();
     while let Some(frame) = body.frame().await {
-        let frame = frame.context("MITM origin response body")?;
+        let frame = frame.context("MITM origin response body incomplete")?;
         if let Some(data) = frame.data_ref() {
             collected.extend_from_slice(data);
             if collected.len() > limit {
@@ -4284,7 +4312,15 @@ async fn send_h2_streaming_response(
         send_h2_bytes(&mut send, Bytes::from(prefix), false).await?;
     }
     while let Some(frame) = body.frame().await {
-        let frame = frame.context("MITM origin response body")?;
+        let frame = match frame.context("MITM origin response body incomplete") {
+            Ok(frame) => frame,
+            Err(error) => {
+                if let Some(captured) = captured.take() {
+                    captured.finish_incomplete().await;
+                }
+                return Err(error);
+            }
+        };
         if let Some(data) = frame.data_ref() {
             if let Some(captured) = captured.as_mut() {
                 captured.observe(data).await;
