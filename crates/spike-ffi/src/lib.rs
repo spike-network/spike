@@ -135,6 +135,7 @@ struct EmbeddedConfig {
     cache_dir: Option<PathBuf>,
     state_dir: Option<PathBuf>,
     runtime_dir: Option<PathBuf>,
+    log_directory: Option<PathBuf>,
     #[serde(default)]
     bundled_geodata: spike_core::runtime::BundledGeodata,
     #[serde(default)]
@@ -197,6 +198,7 @@ impl EmbeddedConfig {
             disable_skip_proxy: self.disable_skip_proxy,
             log_level: None,
             log_format: LogFormat::Text,
+            log_directory: self.log_directory,
             directories,
             bundled_geodata: self.bundled_geodata,
             proxy_auth: None,
@@ -4056,6 +4058,24 @@ mod tests {
         assert_eq!(reset.rules, rules.rules);
         assert_eq!(rules.rules[0].line, 4);
         assert_eq!(rules.rules[0].expanded_rules, 1);
+    }
+
+    #[test]
+    fn embedded_log_directory_is_optional_and_passed_through_without_creating_it() {
+        for directory in [None, Some("/tmp/mock-runtime-logs")] {
+            let mut value = json!({"profile_path":"/tmp/mock-profile.conf"});
+            if let Some(directory) = directory {
+                value["log_directory"] = json!(directory);
+            }
+            let options = serde_json::from_value::<EmbeddedConfig>(value)
+                .unwrap()
+                .into_options()
+                .unwrap();
+            assert_eq!(
+                options.log_directory.as_deref(),
+                directory.map(std::path::Path::new)
+            );
+        }
     }
 
     #[test]

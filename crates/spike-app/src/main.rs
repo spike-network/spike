@@ -2212,6 +2212,7 @@ fn run_cli(cli: Cli, allow_interactive: bool) -> Result<ExitCode> {
                     disable_skip_proxy,
                     log_level: log_level.map(Into::into),
                     log_format: log_format.into(),
+                    log_directory: None,
                     directories,
                     bundled_geodata: Default::default(),
                     proxy_auth,

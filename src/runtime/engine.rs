@@ -82,6 +82,8 @@ pub struct RunOptions {
     /// and the Profile `loglevel` setting.
     pub log_level: Option<LogLevel>,
     pub log_format: LogFormat,
+    /// Optional process-lifetime event log file for embedded hosts; CLI leaves this unset.
+    pub log_directory: Option<PathBuf>,
     pub directories: RuntimeDirectories,
     /// Read-only host MMDB inputs, separate from writable cache destinations.
     pub bundled_geodata: crate::runtime::BundledGeodata,
@@ -125,6 +127,7 @@ const SHUTDOWN_IDLE_THRESHOLD: Duration = Duration::from_secs(1);
 
 struct RuntimeTracing {
     events: Arc<ArcSwapOption<RuntimeEventLog>>,
+    files: Arc<crate::runtime::log_file::RuntimeLogFiles>,
     log_filter: tracing_subscriber::reload::Handle<
         tracing_subscriber::EnvFilter,
         tracing_subscriber::Registry,
@@ -137,20 +140,34 @@ fn configure_runtime_tracing(
     filter: tracing_subscriber::EnvFilter,
     events: Arc<RuntimeEventLog>,
     format: LogFormat,
+    log_directory: Option<&std::path::Path>,
 ) -> tracing_subscriber::reload::Handle<tracing_subscriber::EnvFilter, tracing_subscriber::Registry>
 {
+    let verbose = filter
+        .max_level_hint()
+        .is_some_and(|level| level >= tracing::level_filters::LevelFilter::DEBUG);
     if let Some(runtime) = RUNTIME_TRACING.get() {
         runtime.events.store(Some(events));
-        let _ = runtime.log_filter.reload(filter);
+        if runtime.log_filter.reload(filter).is_ok() {
+            let deleted = runtime.files.install(log_directory, verbose);
+            for file in deleted {
+                info!("Auto delete log: {file}");
+            }
+        }
         return runtime.log_filter.clone();
     }
 
     let event_slot = Arc::new(ArcSwapOption::from(Some(events)));
+    let files = Arc::new(crate::runtime::log_file::RuntimeLogFiles::default());
+    let deleted = files.install(log_directory, verbose);
     let (filter, log_filter) = tracing_subscriber::reload::Layer::new(filter);
     let installed = match format {
         LogFormat::Text => tracing_subscriber::registry()
             .with(filter)
-            .with(RuntimeEventLayer::from_slot(Arc::clone(&event_slot)))
+            .with(RuntimeEventLayer::with_files(
+                Arc::clone(&event_slot),
+                Arc::clone(&files),
+            ))
             .with(
                 tracing_subscriber::fmt::layer()
                     .with_ansi(false)
@@ -160,7 +177,10 @@ fn configure_runtime_tracing(
             .is_ok(),
         LogFormat::Json => tracing_subscriber::registry()
             .with(filter)
-            .with(RuntimeEventLayer::from_slot(Arc::clone(&event_slot)))
+            .with(RuntimeEventLayer::with_files(
+                Arc::clone(&event_slot),
+                Arc::clone(&files),
+            ))
             .with(
                 tracing_subscriber::fmt::layer()
                     .json()
@@ -175,10 +195,20 @@ fn configure_runtime_tracing(
     if installed {
         let _ = RUNTIME_TRACING.set(RuntimeTracing {
             events: event_slot,
+            files,
             log_filter: log_filter.clone(),
         });
+        for file in deleted {
+            info!("Auto delete log: {file}");
+        }
     }
     log_filter
+}
+
+pub(crate) fn set_runtime_log_verbose(verbose: bool) {
+    if let Some(runtime) = RUNTIME_TRACING.get() {
+        runtime.files.set_verbose(verbose);
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -795,7 +825,12 @@ async fn run_with_shutdown_source(
         },
         |level| tracing_subscriber::EnvFilter::new(level.env_filter()),
     );
-    let log_filter = configure_runtime_tracing(filter, Arc::clone(&events), opts.log_format);
+    let log_filter = configure_runtime_tracing(
+        filter,
+        Arc::clone(&events),
+        opts.log_format,
+        opts.log_directory.as_deref(),
+    );
     crate::runtime::limits::maximize_open_file_limit();
     info!(
         profile_loglevel = ?snap.general.loglevel,

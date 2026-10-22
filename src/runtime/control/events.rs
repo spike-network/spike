@@ -621,6 +621,7 @@ fn unix_time_ms() -> u64 {
 #[derive(Clone)]
 pub(crate) struct RuntimeEventLayer {
     events: Arc<ArcSwapOption<RuntimeEventLog>>,
+    files: Arc<crate::runtime::log_file::RuntimeLogFiles>,
 }
 
 impl RuntimeEventLayer {
@@ -628,11 +629,23 @@ impl RuntimeEventLayer {
     pub(crate) fn new(events: Arc<RuntimeEventLog>) -> Self {
         Self {
             events: Arc::new(ArcSwapOption::from(Some(events))),
+            files: Arc::default(),
         }
     }
 
+    #[cfg(test)]
     pub(crate) fn from_slot(events: Arc<ArcSwapOption<RuntimeEventLog>>) -> Self {
-        Self { events }
+        Self {
+            events,
+            files: Arc::default(),
+        }
+    }
+
+    pub(crate) fn with_files(
+        events: Arc<ArcSwapOption<RuntimeEventLog>>,
+        files: Arc<crate::runtime::log_file::RuntimeLogFiles>,
+    ) -> Self {
+        Self { events, files }
     }
 }
 
@@ -682,13 +695,12 @@ where
         event.record(&mut event_fields);
         fields.extend(event_fields.0);
         let message = fields.remove("message").map(value_text).unwrap_or_default();
+        let message = truncate(message, MAX_LOG_MESSAGE_BYTES);
+        let level = event.metadata().level().as_str().to_ascii_lowercase();
+        let target = event.metadata().target().to_string();
+        self.files.write(&level, &target, &message, &fields);
         if let Some(events) = self.events.load_full() {
-            events.publish_log(
-                event.metadata().level().as_str().to_ascii_lowercase(),
-                event.metadata().target().to_string(),
-                truncate(message, MAX_LOG_MESSAGE_BYTES),
-                fields,
-            );
+            events.publish_log(level, target, message, fields);
         }
     }
 }

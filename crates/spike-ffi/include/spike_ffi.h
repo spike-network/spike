@@ -15,6 +15,9 @@ typedef struct SpikeRuntime SpikeRuntime;
  * Optional listen overrides every data listener host. If absent, Profile
  * addresses are preserved; unspecified proxy addresses still use loopback.
  * The host-owned dashboard control endpoint remains loopback-only.
+ * Optional log_directory enables a process-lifetime file sink alongside the
+ * runtime event log. The first directory wins across runtime restarts; file
+ * I/O failures silently disable this sink without affecting the runtime.
  * Optional disable_default_mixed_listener (default false) suppresses only the
  * automatic mixed 6152 fallback when no proxy listener is declared. Explicit
  * profile/startup and LAN listeners remain enabled; this is not a proxy-service

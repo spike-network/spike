@@ -7,6 +7,9 @@ in the compatibility, protocol maturity, interoperability, and performance docum
 
 ### Added
 
+- Embedded hosts can save filtered runtime event logs to one process-lifetime file,
+  with seven-day retention, per-line flushing and a bounded size limit.
+
 - Windows TUN service protocol v2 can prepare IPv4 gateway forwarding on its active session,
   journal only interfaces it enabled, and restore owned forwarding on close or recovery.
 - macOS and Windows managed TUN hosts can toggle IPv4 gateway admission with `set_gateway`,

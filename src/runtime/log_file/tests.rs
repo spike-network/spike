@@ -1,0 +1,172 @@
+use super::*;
+use crate::runtime::control::events::{RuntimeEventLayer, RuntimeEventLog};
+use std::{path::PathBuf, sync::atomic::AtomicU64};
+use tracing_subscriber::prelude::*;
+
+struct Temp(PathBuf);
+impl Temp {
+    fn new() -> Self {
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        let path = std::env::temp_dir().join(format!(
+            "mock-runtime-logs-{}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        ));
+        fs::create_dir_all(&path).unwrap();
+        Self(path)
+    }
+    fn text(&self) -> String {
+        let path = fs::read_dir(&self.0)
+            .unwrap()
+            .next()
+            .unwrap()
+            .unwrap()
+            .path();
+        fs::read_to_string(path).unwrap()
+    }
+}
+impl Drop for Temp {
+    fn drop(&mut self) {
+        fs::remove_dir_all(&self.0).unwrap();
+    }
+}
+fn now() -> DateTime<Local> {
+    DateTime::parse_from_rfc3339("2026-01-15T12:34:56.123456Z")
+        .unwrap()
+        .with_timezone(&Local)
+}
+
+#[test]
+fn retention_removes_only_old_direct_log_files() {
+    let root = Temp::new();
+    for name in [
+        "old.log",
+        "fresh.log",
+        "boundary.log",
+        "future.log",
+        "old.txt",
+    ] {
+        fs::write(root.0.join(name), "mock").unwrap();
+    }
+    fs::create_dir(root.0.join("nested.log")).unwrap();
+    fs::write(root.0.join("nested.log/old.log"), "mock").unwrap();
+    let now: SystemTime = now().into();
+    let removed = remove_old_logs(&root.0, now, |path, _| {
+        Ok(match path.file_name().unwrap().to_str().unwrap() {
+            "old.log" | "old.txt" => now - RETENTION - Duration::from_secs(1),
+            "boundary.log" => now - RETENTION,
+            "future.log" => now + RETENTION,
+            _ => now,
+        })
+    })
+    .unwrap();
+    assert_eq!(removed, ["old.log"]);
+    assert_eq!(fs::read_dir(&root.0).unwrap().count(), 5);
+    assert!(root.0.join("nested.log/old.log").exists());
+}
+
+#[test]
+fn filename_and_lines_use_local_time_microseconds_and_published_values() {
+    let root = Temp::new();
+    let (sink, _) = RuntimeLogFile::open(&root.0, now(), Caps::default()).unwrap();
+    let fields = BTreeMap::from([
+        ("host".into(), Value::String("example.test".into())),
+        ("port".into(), Value::from(443)),
+    ]);
+    sink.write_at(now(), "info", "mock-target", "mock message", &fields);
+    let path = root
+        .0
+        .join(format!("Spike-{}.log", now().format("%Y-%m-%d-%H%M%S")));
+    assert_eq!(
+        fs::read_to_string(path).unwrap(),
+        format!(
+            "{} info [mock-target] mock message host=example.test port=443\n",
+            now().format("%Y-%m-%d %H:%M:%S%.6f")
+        )
+    );
+}
+
+#[test]
+fn cap_tracks_verbose_and_marker_is_written_once_then_permanently_stops() {
+    let root = Temp::new();
+    let (sink, _) = RuntimeLogFile::open(
+        &root.0,
+        now(),
+        Caps {
+            normal: 1,
+            verbose: 1000,
+        },
+    )
+    .unwrap();
+    sink.verbose.store(true, Ordering::Relaxed);
+    sink.write_at(now(), "debug", "mock", "kept", &BTreeMap::new());
+    sink.verbose.store(false, Ordering::Relaxed);
+    sink.write_at(now(), "info", "mock", "exceeds", &BTreeMap::new());
+    sink.verbose.store(true, Ordering::Relaxed);
+    sink.write_at(now(), "debug", "mock", "never written", &BTreeMap::new());
+    let text = root.text();
+    assert!(text.contains("kept"));
+    assert!(!text.contains("exceeds") && !text.contains("never written"));
+    assert!(text.ends_with(LIMIT_MARKER));
+    assert_eq!(text.matches(LIMIT_MARKER).count(), 1);
+}
+
+#[test]
+fn runtime_replacement_reuses_first_file_and_matches_filtered_redacted_events() {
+    let root = Temp::new();
+    let other = root.0.join("other");
+    let files = Arc::new(RuntimeLogFiles::default());
+    files.install_at(Some(&root.0), false, now(), Caps::default());
+    let first = RuntimeEventLog::new(10);
+    let slot = Arc::new(ArcSwapOption::from(Some(first.clone())));
+    let subscriber = tracing_subscriber::registry()
+        .with(tracing_subscriber::EnvFilter::new("info"))
+        .with(RuntimeEventLayer::with_files(slot.clone(), files.clone()));
+    tracing::subscriber::with_default(subscriber, || {
+        tracing::debug!("filtered out");
+        tracing::info!(target: "mock", password = "mock-secret", host = "example.test", "first runtime");
+        files.install_at(
+            Some(&other),
+            false,
+            now() + chrono::Duration::seconds(30),
+            Caps::default(),
+        );
+        slot.store(Some(RuntimeEventLog::new(10)));
+        tracing::info!(target: "mock", "second runtime");
+    });
+    assert!(!other.exists());
+    assert_eq!(fs::read_dir(&root.0).unwrap().count(), 1);
+    let text = root.text();
+    assert!(!text.contains("filtered out") && !text.contains("mock-secret"));
+    let entry = &first.logs(0, 10).entries[0];
+    assert!(text.contains(&format!(
+        "{} [{}] {} host=example.test password=<redacted>",
+        entry.level, entry.target, entry.message
+    )));
+    assert!(text.contains("second runtime"));
+}
+
+#[test]
+fn failed_initial_open_silently_disables_sink_for_the_process_lifetime() {
+    let root = Temp::new();
+    let blocked = root.0.join("blocked");
+    fs::write(&blocked, "mock").unwrap();
+    let files = RuntimeLogFiles::default();
+    files.install_at(Some(&blocked), false, now(), Caps::default());
+    files.install_at(Some(&root.0.join("later")), false, now(), Caps::default());
+    files.write("info", "mock", "not written", &BTreeMap::new());
+    assert_eq!(fs::read_dir(&root.0).unwrap().count(), 1);
+}
+
+#[test]
+fn write_error_closes_the_sink_without_logging_or_retrying() {
+    let root = Temp::new();
+    let path = root.0.join("mock.log");
+    fs::write(&path, "mock").unwrap();
+    let mut sink = RuntimeLogFile::disabled(Caps::default());
+    sink.state = Mutex::new(Some((File::open(&path).unwrap(), 4)));
+    sink.write_at(now(), "info", "mock", "cannot write", &BTreeMap::new());
+    assert!(sink.state.lock().unwrap().is_none());
+    sink.write_at(now(), "info", "mock", "still disabled", &BTreeMap::new());
+    assert_eq!(fs::read_to_string(path).unwrap(), "mock");
+}

@@ -2172,7 +2172,12 @@ impl ControlPlane {
             .log_filter
             .reload(tracing_subscriber::EnvFilter::new(level.env_filter()))
         {
-            Ok(()) => serde_json::json!({ "ok": true, "level": level.env_filter() }),
+            Ok(()) => {
+                crate::runtime::engine::set_runtime_log_verbose(
+                    level == crate::runtime::general::LogLevel::Verbose,
+                );
+                serde_json::json!({ "ok": true, "level": level.env_filter() })
+            }
             Err(error) => control_error_value(format!("failed to update log level: {error}")),
         }
     }
@@ -3601,12 +3606,17 @@ impl ControlPlane {
                     ));
                 }
             };
-            if self.profile_log_reload
-                && let Err(error) = self.log_filter.reload(tracing_subscriber::EnvFilter::new(
+            if self.profile_log_reload {
+                match self.log_filter.reload(tracing_subscriber::EnvFilter::new(
                     snap.general.loglevel.env_filter(),
-                ))
-            {
-                warn!(%error, "log filter reload failed; keeping the previous filter");
+                )) {
+                    Ok(()) => crate::runtime::engine::set_runtime_log_verbose(
+                        snap.general.loglevel == crate::runtime::general::LogLevel::Verbose,
+                    ),
+                    Err(error) => {
+                        warn!(%error, "log filter reload failed; keeping the previous filter")
+                    }
+                }
             }
             self.transparent
                 .reload_config

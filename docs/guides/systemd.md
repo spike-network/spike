@@ -4,6 +4,15 @@ Spike 提供面向普通显式代理的 hardened system service。默认 unit �
 
 该 unit 以 systemd 247 及以上为基线，并在 Ubuntu 24.04 CI 中执行真实的 start、reload、restart、异常恢复和 stop 测试。桌面 user service、TUN/TPROXY 与网关不属于默认 unit 的合同，必须使用下方显式 drop-in。
 
+## 运行日志
+
+CLI 继续向标准输出写日志，由 journald 收集，不主动创建日志文件。嵌入式宿主可通过
+`log_directory` 开启进程级文件日志：本地时间命名 `Spike-yyyy-MM-dd-HHmmss.log`，引擎重启
+继续追加同一文件，内容与事件日志使用同一 filter、级别、target、消息及字段，每行写入并 flush。
+创建前只清理目录直属、创建时间（不可用则修改时间）超过 7 天的 `.log` 文件，删除消息在新文件
+打开后按 info 记录。上限 200 MiB，verbose 时 400 MiB；超限写入固定标记后停写至进程退出，
+不轮转。文件 I/O 错误静默停用文件 sink，不影响事件日志或引擎。
+
 ## 安装
 
 先构建 release binary，再安装 system user、配置目录声明、Profile 和 unit：
