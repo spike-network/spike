@@ -132,7 +132,7 @@ fn unicast(address: IpAddr) -> bool {
 }
 
 /// Locate transport without reassembling; noninitial fragments cannot elicit errors.
-fn ipv6_transport(packet: &[u8]) -> PacketResult<Option<(IpProtocol, usize, bool)>> {
+pub(super) fn ipv6_transport(packet: &[u8]) -> PacketResult<Option<(IpProtocol, usize, bool)>> {
     let mut protocol = IpProtocol::from(packet[6]);
     let mut offset = 40;
     let mut fragmented = false;
@@ -247,4 +247,62 @@ fn emit_ip(response: &mut [u8], addresses: Addresses, protocol: IpProtocol, payl
         .emit(&mut Ipv6Packet::new_unchecked(response)),
         _ => unreachable!(),
     }
+}
+
+#[cfg(any(target_os = "macos", test))]
+pub(super) fn mtu_error(packet: &[u8], mtu: usize, reply_mtu: usize) -> Option<Vec<u8>> {
+    let (addresses, header_len, protocol, limit) = match packet.first()? >> 4 {
+        4 => {
+            let ip = Ipv4Packet::new_checked(packet).ok()?;
+            (
+                Addresses {
+                    source: ip.src_addr().into(),
+                    destination: ip.dst_addr().into(),
+                    len: usize::from(ip.total_len()),
+                },
+                20,
+                IpProtocol::Icmp,
+                576,
+            )
+        }
+        6 => {
+            let ip = Ipv6Packet::new_checked(packet).ok()?;
+            (
+                Addresses {
+                    source: ip.src_addr().into(),
+                    destination: ip.dst_addr().into(),
+                    len: 40 + usize::from(ip.payload_len()),
+                },
+                40,
+                IpProtocol::Icmpv6,
+                1280,
+            )
+        }
+        _ => return None,
+    };
+    if !unicast(addresses.source) || !unicast(addresses.destination) {
+        return None;
+    }
+    let quote_len = addresses
+        .len
+        .min(reply_mtu.min(limit).checked_sub(header_len + 8)?);
+    let mut response = vec![0; header_len + 8 + quote_len];
+    emit_ip(&mut response, addresses, protocol, 8 + quote_len);
+    response[header_len + 8..].copy_from_slice(packet.get(..quote_len)?);
+    if let (IpAddr::V6(source), IpAddr::V6(destination)) = (addresses.source, addresses.destination)
+    {
+        let mut icmp = Icmpv6Packet::new_unchecked(&mut response[header_len..]);
+        icmp.set_msg_type(Icmpv6Message::PktTooBig);
+        icmp.set_msg_code(0);
+        icmp.set_pkt_too_big_mtu(u32::try_from(mtu).ok()?);
+        icmp.fill_checksum(&destination, &source);
+    } else {
+        response[header_len + 6..header_len + 8]
+            .copy_from_slice(&u16::try_from(mtu).ok()?.to_be_bytes());
+        let mut icmp = Icmpv4Packet::new_unchecked(&mut response[header_len..]);
+        icmp.set_msg_type(Icmpv4Message::DstUnreachable);
+        icmp.set_msg_code(4);
+        icmp.fill_checksum();
+    }
+    Some(response)
 }

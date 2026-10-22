@@ -1,0 +1,434 @@
+use super::*;
+use smoltcp::phy::ChecksumCapabilities;
+use smoltcp::wire::{Icmpv4Message, Icmpv4Packet, Icmpv6Message, Icmpv6Packet, Ipv4Repr, Ipv6Repr};
+
+fn addresses(v6: bool) -> (IpAddr, IpAddr, IpAddr) {
+    if v6 {
+        (
+            "2001:db8::2".parse().unwrap(),
+            "2001:db8::1".parse().unwrap(),
+            "2001:db8:1::1".parse().unwrap(),
+        )
+    } else {
+        (
+            "192.0.2.2".parse().unwrap(),
+            "192.0.2.1".parse().unwrap(),
+            "198.51.100.1".parse().unwrap(),
+        )
+    }
+}
+
+fn packet(protocol: u8, source: SocketAddr, destination: SocketAddr, payload: usize) -> Vec<u8> {
+    let ip_len = if source.is_ipv4() { 20 } else { 40 };
+    let transport_len = if protocol == 6 { 20 } else { 8 };
+    let mut packet = vec![0; ip_len + transport_len + payload];
+    match (source.ip(), destination.ip()) {
+        (IpAddr::V4(src_addr), IpAddr::V4(dst_addr)) => Ipv4Repr {
+            src_addr,
+            dst_addr,
+            next_header: IpProtocol::from(protocol),
+            payload_len: transport_len + payload,
+            hop_limit: 64,
+        }
+        .emit(
+            &mut Ipv4Packet::new_unchecked(&mut packet[..]),
+            &ChecksumCapabilities::default(),
+        ),
+        (IpAddr::V6(src_addr), IpAddr::V6(dst_addr)) => Ipv6Repr {
+            src_addr,
+            dst_addr,
+            next_header: IpProtocol::from(protocol),
+            payload_len: transport_len + payload,
+            hop_limit: 64,
+        }
+        .emit(&mut Ipv6Packet::new_unchecked(&mut packet[..])),
+        _ => unreachable!(),
+    }
+    if protocol == 6 {
+        let mut tcp = TcpPacket::new_unchecked(&mut packet[ip_len..]);
+        tcp.set_src_port(source.port());
+        tcp.set_dst_port(destination.port());
+        tcp.set_header_len(20);
+        tcp.set_syn(true);
+        tcp.fill_checksum(&source.ip().into(), &destination.ip().into());
+    } else {
+        let mut udp = UdpPacket::new_unchecked(&mut packet[ip_len..]);
+        udp.set_src_port(source.port());
+        udp.set_dst_port(destination.port());
+        udp.set_len((8 + payload) as u16);
+        udp.fill_checksum(&source.ip().into(), &destination.ip().into());
+    }
+    packet
+}
+
+fn request(protocol: u8, v6: bool, port: u16, payload: usize) -> Vec<u8> {
+    let (peer, tunnel, _) = addresses(v6);
+    packet(
+        protocol,
+        SocketAddr::new(peer, 40000),
+        SocketAddr::new(tunnel, port),
+        payload,
+    )
+}
+
+#[test]
+fn only_screen_sharing_to_this_tunnel_is_a_candidate() {
+    for v6 in [false, true] {
+        let (_, tunnel, _) = addresses(v6);
+        for (protocol, port, expected) in [
+            (6, 5900, true),
+            (6, 5901, false),
+            (17, 5900, true),
+            (17, 5909, true),
+            (17, 5910, false),
+        ] {
+            let packet = request(protocol, v6, port, 0);
+            assert_eq!(candidate(&packet, &[tunnel]).is_some(), expected);
+            assert!(candidate(&packet, &[]).is_none());
+        }
+        let mut broken = request(6, v6, 5900, 1);
+        *broken.last_mut().unwrap() = 1;
+        assert!(candidate(&broken, &[tunnel]).is_none());
+    }
+}
+
+#[test]
+fn double_translation_preserves_peer_addresses_ports_and_valid_checksums() {
+    for v6 in [false, true] {
+        let (peer, tunnel, host) = addresses(v6);
+        for protocol in [6, 17] {
+            let bridge = Arc::new(HostPassthrough::default());
+            let (sink, mut injected) = TunPacketSink::for_test(1500);
+            let registration = bridge.register("mock-tun".into(), sink);
+            let active = bridge.active().unwrap();
+            assert_eq!(active.interface, "mock-tun");
+            let (replies, mut encrypted) = TunPacketSink::for_test(1420);
+            let request = request(protocol, v6, 5900, 5);
+            let info = candidate(&request, &[tunnel]).unwrap();
+            let now = Instant::now();
+            assert!(bridge.forward_ready(
+                &request,
+                info,
+                &active,
+                Some(host),
+                &replies,
+                now,
+                Duration::from_secs(60)
+            ));
+            let translated = injected.try_recv().unwrap();
+            let translated = header(&translated).expect("valid IP and transport checksums");
+            assert_eq!(translated.key.source, SocketAddr::new(peer, 40000));
+            assert_eq!(translated.key.destination, SocketAddr::new(host, 5900));
+            assert_eq!(bridge.cached_host(info.key, &replies, now), Some(host));
+            assert_eq!(
+                bridge.cached_host(info.key, &replies, now + ROUTE_CHECK_INTERVAL),
+                None
+            );
+            assert_eq!(
+                bridge.state.lock().unwrap().flows[&info.key].idle,
+                if protocol == 6 {
+                    TCP_IDLE
+                } else {
+                    Duration::from_secs(60)
+                }
+            );
+
+            let reply = packet(
+                protocol,
+                SocketAddr::new(host, 5900),
+                SocketAddr::new(peer, 40000),
+                7,
+            );
+            assert!(bridge.reply(&reply, now));
+            let returned = encrypted.try_recv().unwrap();
+            let returned = header(&returned).unwrap();
+            assert_eq!(returned.key.source, SocketAddr::new(tunnel, 5900));
+            assert_eq!(returned.key.destination, SocketAddr::new(peer, 40000));
+            drop(registration);
+            assert!(bridge.active().is_none());
+            assert!(!bridge.reply(&reply, now));
+            assert!(bridge.state.lock().unwrap().flows.is_empty());
+        }
+    }
+}
+
+#[cfg(target_os = "macos")]
+#[tokio::test]
+async fn no_runtime_tun_never_attempts_host_injection() {
+    let bridge = HostPassthrough::default();
+    let (_, tunnel, _) = addresses(false);
+    let (replies, mut output) = TunPacketSink::for_test(1420);
+    assert!(
+        !bridge
+            .forward(
+                &request(6, false, 5900, 0),
+                &[tunnel],
+                &replies,
+                Duration::from_secs(60)
+            )
+            .await
+    );
+    assert!(output.try_recv().is_err());
+}
+
+#[test]
+fn failed_route_revalidation_removes_the_reverse_mapping() {
+    let (_, tunnel, host) = addresses(false);
+    let bridge = Arc::new(HostPassthrough::default());
+    let (sink, _) = TunPacketSink::for_test(1500);
+    let _registration = bridge.register("mock-tun".into(), sink);
+    let active = bridge.active().unwrap();
+    let (replies, _) = TunPacketSink::for_test(1420);
+    let bytes = request(6, false, 5900, 0);
+    let info = candidate(&bytes, &[tunnel]).unwrap();
+    let now = Instant::now();
+    assert!(bridge.forward_ready(
+        &bytes,
+        info,
+        &active,
+        Some(host),
+        &replies,
+        now,
+        Duration::from_secs(60)
+    ));
+    assert!(!bridge.forward_ready(
+        &bytes,
+        info,
+        &active,
+        None,
+        &replies,
+        now + ROUTE_CHECK_INTERVAL,
+        Duration::from_secs(60)
+    ));
+    assert!(bridge.state.lock().unwrap().reverse.is_empty());
+}
+
+#[test]
+fn missing_tun_host_route_or_stale_registration_keeps_the_relay_path() {
+    let (_, tunnel, host) = addresses(false);
+    let bridge = Arc::new(HostPassthrough::default());
+    let request = request(17, false, 5900, 0);
+    let info = candidate(&request, &[tunnel]).unwrap();
+    assert!(bridge.active().is_none());
+    let (sink, mut injected) = TunPacketSink::for_test(1500);
+    let first = bridge.register("mock-old".into(), sink);
+    let active = bridge.active().unwrap();
+    let (replies, mut returned) = TunPacketSink::for_test(1420);
+    let now = Instant::now();
+    assert!(!bridge.forward_ready(
+        &request,
+        info,
+        &active,
+        None,
+        &replies,
+        now,
+        Duration::from_secs(60)
+    ));
+    assert!(!bridge.forward_ready(
+        &request,
+        info,
+        &active,
+        Some("2001:db8::1".parse().unwrap()),
+        &replies,
+        now,
+        Duration::from_secs(60)
+    ));
+    let (sink, _) = TunPacketSink::for_test(1500);
+    let second = bridge.register("mock-new".into(), sink);
+    assert!(!bridge.forward_ready(
+        &request,
+        info,
+        &active,
+        Some(host),
+        &replies,
+        now,
+        Duration::from_secs(60)
+    ));
+    drop(first);
+    assert_eq!(bridge.active().unwrap().interface, "mock-new");
+    assert!(injected.try_recv().is_err());
+    assert!(returned.try_recv().is_err());
+    drop(second);
+}
+
+#[test]
+fn flow_table_is_bounded_idle_expired_and_does_not_steal_another_session() {
+    let (peer, tunnel, host) = addresses(false);
+    let bridge = Arc::new(HostPassthrough::default());
+    let (sink, mut injected) = TunPacketSink::for_test(1500);
+    let _registration = bridge.register("mock-tun".into(), sink);
+    let active = bridge.active().unwrap();
+    let (replies, _) = TunPacketSink::for_test(1420);
+    let (other, _) = TunPacketSink::for_test(1420);
+    let now = Instant::now();
+    for port in 10000..10000 + MAX_FLOWS as u16 {
+        let bytes = packet(
+            17,
+            SocketAddr::new(peer, port),
+            SocketAddr::new(tunnel, 5900),
+            1,
+        );
+        assert!(bridge.forward_ready(
+            &bytes,
+            header(&bytes).unwrap(),
+            &active,
+            Some(host),
+            &replies,
+            now,
+            Duration::from_secs(5)
+        ));
+        injected.try_recv().unwrap();
+    }
+    let first = packet(
+        17,
+        SocketAddr::new(peer, 10000),
+        SocketAddr::new(tunnel, 5900),
+        1,
+    );
+    assert!(!bridge.forward_ready(
+        &first,
+        header(&first).unwrap(),
+        &active,
+        Some(host),
+        &other,
+        now,
+        Duration::from_secs(5)
+    ));
+    let bytes = request(17, false, 5900, 1);
+    let info = header(&bytes).unwrap();
+    assert!(!bridge.forward_ready(
+        &bytes,
+        info,
+        &active,
+        Some(host),
+        &replies,
+        now,
+        Duration::from_secs(5)
+    ));
+    assert_eq!(bridge.state.lock().unwrap().flows.len(), MAX_FLOWS);
+    assert!(bridge.forward_ready(
+        &bytes,
+        info,
+        &active,
+        Some(host),
+        &replies,
+        now + Duration::from_secs(5),
+        Duration::from_secs(5)
+    ));
+    assert_eq!(bridge.state.lock().unwrap().flows.len(), 1);
+    let reply = packet(
+        17,
+        SocketAddr::new(host, 5900),
+        SocketAddr::new(peer, 40000),
+        1,
+    );
+    assert!(!bridge.reply(&reply, now + Duration::from_secs(10)));
+    assert!(bridge.state.lock().unwrap().flows.is_empty());
+}
+
+#[test]
+fn oversize_df_and_ipv6_packets_return_valid_mtu_errors_in_both_directions() {
+    for v6 in [false, true] {
+        let (peer, tunnel, host) = addresses(v6);
+        let bridge = Arc::new(HostPassthrough::default());
+        let (sink, mut injected) = TunPacketSink::for_test(1280);
+        let _registration = bridge.register("mock-tun".into(), sink);
+        let active = bridge.active().unwrap();
+        let (replies, mut returned) = TunPacketSink::for_test(1280);
+        let request = request(17, v6, 5900, 1400);
+        assert!(bridge.forward_ready(
+            &request,
+            header(&request).unwrap(),
+            &active,
+            Some(host),
+            &replies,
+            Instant::now(),
+            Duration::from_secs(60)
+        ));
+        assert!(injected.try_recv().is_err());
+        verify_mtu_error(&returned.try_recv().unwrap(), v6, tunnel, peer);
+        let reply = packet(
+            17,
+            SocketAddr::new(host, 5900),
+            SocketAddr::new(peer, 40000),
+            1400,
+        );
+        assert!(bridge.reply(&reply, Instant::now()));
+        assert!(returned.try_recv().is_err());
+        verify_mtu_error(&injected.try_recv().unwrap(), v6, peer, host);
+    }
+}
+
+fn verify_mtu_error(packet: &[u8], v6: bool, source: IpAddr, destination: IpAddr) {
+    if v6 {
+        let ip = Ipv6Packet::new_checked(packet).unwrap();
+        assert_eq!(
+            (IpAddr::from(ip.src_addr()), IpAddr::from(ip.dst_addr())),
+            (source, destination)
+        );
+        let icmp = Icmpv6Packet::new_checked(ip.payload()).unwrap();
+        assert_eq!(icmp.msg_type(), Icmpv6Message::PktTooBig);
+        assert_eq!(icmp.pkt_too_big_mtu(), 1280);
+        assert!(icmp.verify_checksum(&ip.src_addr(), &ip.dst_addr()));
+    } else {
+        let ip = Ipv4Packet::new_checked(packet).unwrap();
+        assert!(ip.verify_checksum());
+        assert_eq!(
+            (IpAddr::from(ip.src_addr()), IpAddr::from(ip.dst_addr())),
+            (source, destination)
+        );
+        let icmp = Icmpv4Packet::new_checked(ip.payload()).unwrap();
+        assert_eq!(
+            (icmp.msg_type(), icmp.msg_code()),
+            (Icmpv4Message::DstUnreachable, 4)
+        );
+        assert_eq!(u16::from_be_bytes([ip.payload()[6], ip.payload()[7]]), 1280);
+        assert!(icmp.verify_checksum());
+    }
+}
+
+#[test]
+fn non_df_ipv4_is_fragmented_and_queue_pressure_does_not_fall_back() {
+    let (_, tunnel, host) = addresses(false);
+    let bridge = Arc::new(HostPassthrough::default());
+    let (sink, mut injected) = TunPacketSink::for_test(100);
+    let _registration = bridge.register("mock-tun".into(), sink);
+    let active = bridge.active().unwrap();
+    let (replies, _) = TunPacketSink::for_test(1420);
+    let mut bytes = request(17, false, 5900, 200);
+    let mut ip = Ipv4Packet::new_unchecked(&mut bytes);
+    ip.set_dont_frag(false);
+    ip.fill_checksum();
+    assert!(bridge.forward_ready(
+        &bytes,
+        candidate(&bytes, &[tunnel]).unwrap(),
+        &active,
+        Some(host),
+        &replies,
+        Instant::now(),
+        Duration::from_secs(60)
+    ));
+    let mut count = 0;
+    while let Ok(fragment) = injected.try_recv() {
+        assert!(fragment.len() <= 100);
+        assert!(
+            Ipv4Packet::new_checked(&fragment)
+                .unwrap()
+                .verify_checksum()
+        );
+        count += 1;
+    }
+    assert_eq!(count, 3);
+    let bytes = request(17, false, 5900, 0);
+    for _ in 0..65 {
+        assert!(bridge.forward_ready(
+            &bytes,
+            header(&bytes).unwrap(),
+            &active,
+            Some(host),
+            &replies,
+            Instant::now(),
+            Duration::from_secs(60)
+        ));
+    }
+}

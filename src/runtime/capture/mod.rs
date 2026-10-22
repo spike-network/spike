@@ -6,6 +6,8 @@ pub(crate) mod linux_route;
 pub(crate) mod linux_tproxy;
 #[cfg(target_os = "macos")]
 pub(crate) mod macos_route;
+#[cfg(any(target_os = "macos", test))]
+pub(crate) mod peer_host;
 mod recovery;
 pub(crate) mod route_manager;
 pub(crate) mod tproxy;

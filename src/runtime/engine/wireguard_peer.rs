@@ -63,6 +63,22 @@ impl WireGuardPeerHandler {
 }
 
 impl PeerInboundHandler for WireGuardPeerHandler {
+    #[cfg(target_os = "macos")]
+    fn forward_host_packet<'a>(
+        &'a self,
+        packet: &'a [u8],
+        local: &'a [IpAddr],
+        replies: &'a TunPacketSink,
+    ) -> futures_util::future::BoxFuture<'a, bool> {
+        Box::pin(async move {
+            let metrics = self.conn_log.runtime_metrics();
+            metrics
+                .peer_host
+                .forward(packet, local, replies, self.udp_idle_timeout)
+                .await
+        })
+    }
+
     fn attach(&self, io: PeerInboundIo) {
         let server = PeerServer {
             state: self.state.clone(),

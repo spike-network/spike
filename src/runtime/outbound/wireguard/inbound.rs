@@ -56,6 +56,15 @@ pub(crate) struct PeerInboundIo {
 /// Routes the traffic WireGuard peers send through this node.
 pub(crate) trait PeerInboundHandler: Send + Sync {
     fn attach(&self, io: PeerInboundIo);
+    #[cfg(target_os = "macos")]
+    fn forward_host_packet<'a>(
+        &'a self,
+        _packet: &'a [u8],
+        _local: &'a [IpAddr],
+        _replies: &'a TunPacketSink,
+    ) -> futures_util::future::BoxFuture<'a, bool> {
+        Box::pin(async { false })
+    }
 }
 
 /// The handler a session attaches its inbound traffic to once it is set.
@@ -67,6 +76,8 @@ pub(super) struct PeerInbound {
     forward: mpsc::Sender<ForwardPacket>,
     udp: mpsc::Sender<TunUdpDatagram>,
     flows: TrackedFlows,
+    #[cfg(target_os = "macos")]
+    host: (PeerInboundSlot, TunPacketSink),
 }
 
 /// Packets that peer access sends back to peers.
@@ -162,13 +173,16 @@ pub(super) async fn start(
     let (tcp_tx, tcp) = mpsc::channel(PEER_CONNECTION_QUEUE);
     let (udp, udp_rx) = mpsc::channel(NETWORK_PACKET_QUEUE);
     let (reply_tx, replies) = mpsc::channel(NETWORK_PACKET_QUEUE);
+    let reply_sink = TunPacketSink::new(reply_tx, config.mtu);
+    #[cfg(target_os = "macos")]
+    let host = (slot.clone(), reply_sink.clone());
     let forwarder = tokio::spawn(run_forwarder(command, network_pipe.tx, forward_rx, tcp_tx));
     let attach = tokio::spawn(attach_when_ready(
         slot,
         PeerInboundIo {
             tcp,
             udp: udp_rx,
-            replies: TunPacketSink::new(reply_tx, config.mtu),
+            replies: reply_sink,
             local_addresses: local.clone(),
         },
     ));
@@ -178,6 +192,8 @@ pub(super) async fn start(
             forward,
             udp,
             flows: TrackedFlows::default(),
+            #[cfg(target_os = "macos")]
+            host,
         },
         PeerInboundEgress {
             packets: network_pipe.rx,
@@ -228,7 +244,18 @@ impl PeerInbound {
         }
     }
 
-    pub(super) fn accept(&mut self, packet: Bytes, now: Instant) -> Option<Bytes> {
+    pub(super) async fn accept(&mut self, packet: Bytes, now: Instant) -> Option<Bytes> {
+        #[cfg(target_os = "macos")]
+        if crate::runtime::capture::peer_host::is_candidate(&packet, &self.local) {
+            let handler = self.host.0.borrow().clone();
+            if let Some(handler) = handler
+                && handler
+                    .forward_host_packet(&packet, &self.local, &self.host.1)
+                    .await
+            {
+                return None;
+            }
+        }
         match route(&self.local, &mut self.flows, &packet, now) {
             Route::Local => return Some(packet),
             Route::Forward { listen } => {
@@ -611,6 +638,8 @@ mod tests {
             forward: mpsc::channel(1).0,
             udp: mpsc::channel(1).0,
             flows: TrackedFlows::default(),
+            #[cfg(target_os = "macos")]
+            host: (watch::channel(None).1, TunPacketSink::for_test(1420).0),
         };
         let now = Instant::now();
         let mut sent = udp(40_000);

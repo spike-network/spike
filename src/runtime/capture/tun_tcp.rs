@@ -746,7 +746,7 @@ pub(crate) struct TunUdpIo {
     pub packet_sink: TunPacketSink,
 }
 
-#[derive(Clone)]
+#[derive(Clone, Debug)]
 pub(crate) struct TunPacketSink {
     packets: mpsc::Sender<Vec<u8>>,
     mtu: usize,
@@ -755,6 +755,21 @@ pub(crate) struct TunPacketSink {
 }
 
 impl TunPacketSink {
+    #[cfg(any(target_os = "macos", test))]
+    pub(crate) fn try_send_packet(&self, packet: Vec<u8>) -> bool {
+        self.packets.try_send(packet).is_ok()
+    }
+
+    #[cfg(any(target_os = "macos", test))]
+    pub(crate) fn same_channel(&self, other: &Self) -> bool {
+        self.packets.same_channel(&other.packets)
+    }
+
+    #[cfg(any(target_os = "macos", test))]
+    pub(crate) fn mtu(&self) -> usize {
+        self.mtu
+    }
+
     /// A sink that writes encoded IP packets to `packets`.
     pub(crate) fn new(packets: mpsc::Sender<Vec<u8>>, mtu: usize) -> Self {
         Self {
@@ -940,8 +955,15 @@ impl TunTcpRuntime {
                 config.mtu as usize,
                 config.ipv6_address.is_some(),
             )?);
+            #[cfg(target_os = "macos")]
+            let host_tun = metrics.peer_host.register(
+                config.name.clone(),
+                TunPacketSink::new(packet_tx.clone(), config.mtu as usize),
+            );
             let task = tokio::spawn(async move {
                 let _readiness_guard = readiness_guard;
+                #[cfg(target_os = "macos")]
+                let _host_tun = host_tun;
                 run_tun_driver(
                     device,
                     shared,
@@ -2544,7 +2566,7 @@ fn encode_ipv4_udp_reply(
     fragment_ipv4_packet(&packet, mtu)
 }
 
-fn fragment_ipv4_packet(packet: &[u8], mtu: usize) -> Result<TunPackets> {
+pub(super) fn fragment_ipv4_packet(packet: &[u8], mtu: usize) -> Result<TunPackets> {
     let Some(metadata) = ipv4_fragment_metadata(packet).map_err(anyhow::Error::msg)? else {
         if packet.len() < 20 || packet[0] >> 4 != 4 {
             bail!("cannot fragment a non-IPv4 packet");
@@ -3476,6 +3498,11 @@ impl TunPacketIngress<'_> {
         } else {
             packet
         };
+        #[cfg(target_os = "macos")]
+        if metrics.peer_host.reply(&packet, Instant::now()) {
+            shared.lock()?.device.recycle(packet);
+            return Ok(());
+        }
         let parsed_icmp = if packet.first().is_some_and(|byte| byte >> 4 == 6) {
             parse_ipv6_icmp_packet(&packet)
         } else {
@@ -3969,6 +3996,98 @@ async fn run_tun_driver(
 mod tests {
     use super::*;
     use smoltcp::wire::TcpControl;
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn peer_host_replies_are_reassembled_and_intercepted_before_udp_flow_creation() {
+        let peer: std::net::IpAddr = "192.0.2.2".parse().unwrap();
+        let tunnel: std::net::IpAddr = "192.0.2.1".parse().unwrap();
+        let host: std::net::IpAddr = "198.51.100.1".parse().unwrap();
+        let metrics = RuntimeMetrics::new();
+        let (host_sink, mut injected) = TunPacketSink::for_test(1500);
+        let _registration = metrics.peer_host.register("mock-tun".into(), host_sink);
+        let (replies, mut returned) = TunPacketSink::for_test(1420);
+        let request = encode_ipv4_udp_reply(
+            TunUdpFlow {
+                source: SocketAddr::new(tunnel, 5900),
+                destination: SocketAddr::new(peer, 40000),
+            },
+            b"mock",
+            1500,
+            0,
+        )
+        .unwrap()
+        .remove(0);
+        assert!(metrics.peer_host.forward_with_host_for_test(
+            &request,
+            &[tunnel],
+            &replies,
+            Some(host)
+        ));
+        assert_eq!(
+            parse_ipv4_udp_packet(&injected.try_recv().unwrap())
+                .unwrap()
+                .unwrap()
+                .flow
+                .destination
+                .ip(),
+            host
+        );
+
+        let config = TunDeviceConfig::default();
+        let shared = Arc::new(SharedStack::new(&config).unwrap());
+        let semaphore = Arc::new(Semaphore::new(1));
+        let (udp_tx, mut udp_rx) = mpsc::channel(8);
+        let (icmp_tx, _icmp_rx) = mpsc::channel(8);
+        let mut ipv4_fragments = Ipv4FragmentReassembler::default();
+        let mut ipv6_fragments = Ipv6FragmentReassembler::default();
+        let rules = IpRewriteRules::default();
+        let payload = vec![0xA5; 1600];
+        let fragments = encode_ipv4_udp_reply(
+            TunUdpFlow {
+                source: SocketAddr::new(peer, 40000),
+                destination: SocketAddr::new(host, 5900),
+            },
+            &payload,
+            1000,
+            1,
+        )
+        .unwrap();
+        assert!(fragments.len() > 1);
+        for fragment in fragments.into_iter().rev() {
+            TunPacketIngress {
+                ip_rewrite: &rules,
+                metrics: &metrics,
+                mtu: 1500,
+                shared: &shared,
+                semaphore: &semaphore,
+                udp_tx: &udp_tx,
+                icmp_tx: &icmp_tx,
+                ipv4_fragments: &mut ipv4_fragments,
+                ipv6_fragments: &mut ipv6_fragments,
+                accepting: true,
+            }
+            .enqueue(fragment)
+            .unwrap();
+        }
+        assert!(udp_rx.try_recv().is_err());
+        assert!(shared.lock().unwrap().flows.is_empty());
+        let mut reassembler = Ipv4FragmentReassembler::default();
+        let mut packet = None;
+        while let Ok(fragment) = returned.try_recv() {
+            if let Some(complete) = reassembler.push(fragment, Instant::now()).unwrap() {
+                packet = Some(complete);
+            }
+        }
+        let packet = packet.unwrap();
+        let ip = smoltcp::wire::Ipv4Packet::new_checked(&packet).unwrap();
+        let udp = smoltcp::wire::UdpPacket::new_checked(ip.payload()).unwrap();
+        assert!(udp.verify_checksum(&ip.src_addr().into(), &ip.dst_addr().into()));
+        let reply = parse_ipv4_udp_packet(&packet).unwrap().unwrap();
+        assert_eq!(reply.flow.source, SocketAddr::new(tunnel, 5900));
+        assert_eq!(reply.flow.destination, SocketAddr::new(peer, 40000));
+        assert_eq!(reply.payload, payload);
+    }
 
     #[test]
     fn bridge_backpressure_drops_only_macos_raw_ip_enobufs() {

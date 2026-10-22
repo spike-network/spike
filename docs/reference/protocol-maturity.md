@@ -1,5 +1,7 @@
 # 协议实现与成熟度
 
+macOS WireGuard peer 的屏幕共享 L3 路径以离线合成包和有界队列回归覆盖：TCP 5900 / UDP 5900–5909 分类、IPv4/IPv6 双向地址与校验和转换、回包分片重组、MTU 错误、流表容量与空闲淘汰、TUN 替换以及条件缺失时保留 loopback relay。系统路由和主接口查询仅做解析测试，未修改真实路由或执行真实屏幕共享；该路径仍需设备验收，不调整协议成熟度。具体准入条件见兼容性表的 `[WireGuard name]` 行。
+
 HTTP/2 完整性补充回归通过 Hyper 内存上游提前关闭 Content-Length 正文，核对缓冲和流式响应的捕获错误、截断标记与客户端 reset，流式保留部分正文；原始 HTTP/2 帧覆盖缺失 :method 的单流错误以及前后正常流继续完成。不覆盖外部 TLS 上游或连接级 HPACK 损坏恢复，不调整成熟度。
 
 WireGuard peer UDP 到本机服务与规则 DIRECT 路径保留空闲的原始源端口，首选端口不可用时回退系统端口；回环测试覆盖 IPv4/IPv6 本机服务，以及真实 UDP session 的 DIRECT 请求、回包和占用回退。另以故障注入覆盖低端口 PermissionDenied 回退及第二次失败错误保留，session 回归用非地址日志验证端口独立传递。这不是外部 WireGuard reference 或部署网络互操作证据，不调整成熟度。

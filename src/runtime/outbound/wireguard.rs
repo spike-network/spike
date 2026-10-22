@@ -1766,7 +1766,7 @@ async fn run_wireguard_driver(
                                                 ecn,
                                             );
                                             let packet = match inbound.as_mut() {
-                                                Some(inbound) => inbound.accept(packet, Instant::now()),
+                                                Some(inbound) => inbound.accept(packet, Instant::now()).await,
                                                 None => Some(packet),
                                             };
                                             if let Some(packet) = packet {

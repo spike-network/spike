@@ -7,6 +7,11 @@ in the compatibility, protocol maturity, interoperability, and performance docum
 
 ### Added
 
+- macOS WireGuard peer access can pass screen-sharing TCP/UDP packets through
+  the active runtime TUN with the real peer source address, checked host return
+  routes, bounded reverse translation and MTU errors; unavailable paths retain
+  the loopback relay.
+
 - Rule and domain sets no longer have entry-count limits. Shared byte budgets
   cover 128 MiB per rule resource, 512 MiB of sources and 1 GiB of expanded text;
   editors, retained previews, remote downloads and unlink verification agree.

@@ -569,6 +569,8 @@ fn traffic_total_shard() -> usize {
 /// transactional runtime snapshot reloads.
 #[derive(Debug, Default)]
 pub(crate) struct RuntimeMetrics {
+    #[cfg(target_os = "macos")]
+    pub(crate) peer_host: Arc<crate::runtime::capture::peer_host::HostPassthrough>,
     interface_traffic: Arc<interface_traffic::InterfaceTraffic>,
     ip_rewrite_reflect: AtomicU64,
     ip_rewrite_reject: AtomicU64,
