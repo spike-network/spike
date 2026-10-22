@@ -4197,6 +4197,7 @@ dependencies = [
  "maxminddb",
  "notify",
  "p12-keystore",
+ "percent-encoding",
  "quinn",
  "rand",
  "rcgen",

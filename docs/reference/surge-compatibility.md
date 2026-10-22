@@ -206,6 +206,8 @@ URL 的本地、缓存或内置数据库归属为 null。重载重新计算来�
 
 Panel 等 generic 脚本的 `$httpClient` 支持 IPv6 literal URL：选路、拨号与 TLS 使用不含方括号的 IP，HTTP Host 仍保留 URL authority 的方括号；普通选路、显式 policy 与 `policy-descriptor` 共用该处理，不绕过全局 IPv6 或证书校验。IPv4/IPv6 回环 Panel 刷新回归核对真实 HTTP Host 和结果缓存，不作为 HTTPS 外部互操作或安装版菜单验收。
 
+`$httpClient` 将 URL userinfo 中的用户名和密码先作 percent-decode，再生成 Basic Authorization；显式 Authorization 头优先，选路及实际请求不携带 URL userinfo。响应按 Content-Encoding 逆序、有界解码 gzip/deflate/br/zstd；编码未知、压缩内容损坏或解压超过响应体上限时回调 error，data 为 null，不将原始压缩字节作为成功正文。HEAD、204、304 的无正文响应不解压。
+
 私有配置编辑接口提供 DHCP 的三个租期秒数字段和两个布尔字段。`dhcp_schema` 返回仅用于源码编辑的字段与能力提示，不从文档示例推测缺省值；`dhcp_entries` / `update_dhcp_source` 保留物理行号、条件、注释、CRLF、未知字段及其他 section。租期必须为正整数秒数，布尔值为 `true` / `false`；只有明确、唯一且不带条件的字段参与最短 / 默认 / 最长租期顺序校验，不求值平台或 Requirement 条件，也不推测重复声明的有效值。`validate_dhcp_file` 展开本地来源复核，缺失 include 或无效字段明确失败；原生来源事务在保存后失败时回滚。DHCP 仍按 unknown section 保留，能力状态仍是仅解析，该编辑入口不创建监听、分配租约或提供 DHCP 服务。
 
 私有源码编辑接口 `snell_server_schema` / `snell_server_entries` / `update_snell_server_source` 提供 `[Snell Server]` 的监听 IP、端口、PSK、版本和模式；PSK 标为敏感字段，版本与模式的可选值由 Core schema 给出。仅支持文档定义的版本 `1` / `6`、模式 `default` / `unshaped` / `unsafe-raw`；版本省略的默认值为 `1`，不将缺省值自动写入文件。片段编辑保留未知字段、条件、注释和行尾；显式且无条件的版本 / 模式组合必须兼容，带条件或重复的版本不被求值。`validate_snell_server_file` 展开本地来源后检查跨来源组合，完整配置没有版本声明时才使用 v1 默认值检查 mode 的 v6 要求，缺失来源明确失败。该入口只检查已声明字段及其组合，不宣称未完整配置的片段可运行；能力保持 unknown section / 仅解析，不创建入站监听或运行 Snell server。

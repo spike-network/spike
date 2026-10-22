@@ -2,6 +2,7 @@
 
 use super::{MAX_BINARY_BODY_BYTES, encode_body};
 use anyhow::{Context, Result, bail};
+use base64::Engine as _;
 use bytes::Bytes;
 use http_body_util::{BodyExt, Full};
 use hyper::{Method, Request};
@@ -122,6 +123,7 @@ async fn exchange(
     dns: Option<&Arc<DnsResolver>>,
     geoip: Option<&Arc<GeoDb>>,
 ) -> Result<ScriptHttpResponse> {
+    let (url, authorization) = prepare_url(url, &request.headers)?;
     let authority_host = url.host_str().context("$httpClient URL has no host")?;
     let host = authority_host.trim_start_matches('[').trim_end_matches(']');
     let port = url
@@ -216,6 +218,9 @@ async fn exchange(
     for (name, value) in &request.headers {
         builder = builder.header(name.as_str(), value.as_str());
     }
+    if let Some(authorization) = authorization {
+        builder = builder.header(hyper::header::AUTHORIZATION, authorization);
+    }
     let body = request.body.clone().unwrap_or_default();
     if body.len() > MAX_BODY {
         bail!("$httpClient request body exceeds {MAX_BODY} bytes");
@@ -259,12 +264,64 @@ async fn exchange(
             body.extend_from_slice(data);
         }
     }
+    let body = if request.method.eq_ignore_ascii_case("HEAD") || matches!(status, 204 | 304) {
+        body
+    } else {
+        decode_response_body(&header_map, &body, body_limit)?
+    };
     Ok(ScriptHttpResponse {
         error: None,
         status,
         headers: encode_headers(&header_map, request.full_header_mode),
         data: encode_body(&body, request.binary_mode),
     })
+}
+
+fn prepare_url(
+    url: &reqwest::Url,
+    headers: &[(String, String)],
+) -> Result<(reqwest::Url, Option<String>)> {
+    let mut clean = url.clone();
+    let authorization = if (!url.username().is_empty() || url.password().is_some())
+        && !headers
+            .iter()
+            .any(|(name, _)| name.eq_ignore_ascii_case("authorization"))
+    {
+        let mut credentials =
+            percent_encoding::percent_decode_str(url.username()).collect::<Vec<_>>();
+        credentials.push(b':');
+        credentials.extend(percent_encoding::percent_decode_str(
+            url.password().unwrap_or_default(),
+        ));
+        Some(format!(
+            "Basic {}",
+            base64::engine::general_purpose::STANDARD.encode(credentials)
+        ))
+    } else {
+        None
+    };
+    clean
+        .set_username("")
+        .map_err(|_| anyhow::anyhow!("invalid $httpClient URL authority"))?;
+    clean
+        .set_password(None)
+        .map_err(|_| anyhow::anyhow!("invalid $httpClient URL authority"))?;
+    Ok((clean, authorization))
+}
+
+fn decode_response_body(headers: &hyper::HeaderMap, body: &[u8], limit: usize) -> Result<Vec<u8>> {
+    let codings = headers
+        .get_all(hyper::header::CONTENT_ENCODING)
+        .iter()
+        .map(|value| {
+            value
+                .to_str()
+                .context("invalid $httpClient content encoding")
+        })
+        .collect::<Result<Vec<_>>>()?
+        .join(",");
+    crate::runtime::http_inspect::content_coding::decode(&codings, body, limit)
+        .context("$httpClient response content decoding failed")
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -352,6 +409,9 @@ fn header_value(headers: &Value, name: &str) -> Option<String> {
         _ => None,
     }
 }
+
+#[cfg(test)]
+mod tests;
 
 #[cfg(test)]
 mod timeout_tests {

@@ -62,6 +62,8 @@ in the compatibility, protocol maturity, interoperability, and performance docum
 
 ### Fixed
 
+- Script HTTP requests decode URL credentials before Basic authentication, honor explicit
+  Authorization headers, and report invalid or oversized compressed responses as callback errors.
 - Fake-IP leases are keyed by lowercase name and new names can displace retired reservations.
 - TUIC and Hysteria2 UDP packets are fragmented and reassembled, half-closed TUN flows are reset
   when the peer never finishes, and raw-IP bridge packets are dropped under receive backpressure.
