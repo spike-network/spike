@@ -813,7 +813,7 @@ fn module_update_tasks_survive_client_disconnect_and_reject_conflicts() {
 }
 
 #[test]
-fn module_arguments_apply_transactionally_and_survive_runtime_restart() {
+fn module_platform_metadata_survives_runtime_restart() {
     let mut runtime = RunningSpike::start();
     let client = Client::builder()
         .timeout(Duration::from_secs(10))
@@ -821,7 +821,43 @@ fn module_arguments_apply_transactionally_and_survive_runtime_restart() {
         .unwrap();
     let namespace = read_native(&client, &runtime, "module-updates")["task_namespace"].clone();
     let source = HeldModule::new(
-        "#!name=Example Module\n#!desc=Mock module parameters\n#!system=ios\n#!requirement=CORE_VERSION>=99999\n#!arguments=host=default.example.test&policy=REJECT\n[Rule]\nDOMAIN,%host%,%policy%\n",
+        "#!name=Mock Platform Module\n#!system=ios\n[Rule]\nDOMAIN,platform.example.test,REJECT\n",
+    );
+    let response = post_json(
+        &client,
+        format!("{}/spike/module-updates", runtime.base_url),
+        serde_json::json!({
+            "id": "install-platform-metadata", "task_namespace": namespace,
+            "changes": { "name": "mock-platform", "url": source.url() }
+        }),
+    )
+    .bearer_auth(CONTROL_PASSWORD)
+    .send()
+    .unwrap();
+    assert_eq!(response.status(), reqwest::StatusCode::ACCEPTED);
+    source.entered.recv_timeout(Duration::from_secs(5)).unwrap();
+    source.release.send(()).unwrap();
+    let task = wait_module_task(&client, &runtime, "install-platform-metadata");
+    assert_eq!(task["status"], "succeeded", "{task}");
+    let installed = read_native(&client, &runtime, "modules")["modules"][0].clone();
+    assert_eq!(installed["system"], "ios");
+    runtime.restart();
+    let restored = read_native(&client, &runtime, "modules")["modules"][0].clone();
+    assert_eq!(restored["system"], installed["system"]);
+    assert_eq!(restored["display_name"], installed["display_name"]);
+}
+
+#[test]
+fn module_arguments_apply_transactionally_and_survive_runtime_restart() {
+    let mut runtime = RunningSpike::start();
+    let client = Client::builder()
+        .timeout(Duration::from_secs(10))
+        .build()
+        .unwrap();
+    let namespace = read_native(&client, &runtime, "module-updates")["task_namespace"].clone();
+    // Keep rules active on every host; platform metadata is tested separately.
+    let source = HeldModule::new(
+        "#!name=Example Module\n#!desc=Mock module parameters\n#!requirement=CORE_VERSION>=99999\n#!arguments=host=default.example.test&policy=REJECT\n[Rule]\nDOMAIN,%host%,%policy%\n",
     );
     let post = |id: &str, changes: Value| {
         let response = post_json(
@@ -848,7 +884,6 @@ fn module_arguments_apply_transactionally_and_survive_runtime_restart() {
     let initial = read_native(&client, &runtime, "modules")["modules"][0].clone();
     assert_eq!(initial["display_name"], "Example Module");
     assert_eq!(initial["description"], "Mock module parameters");
-    assert_eq!(initial["system"], "ios");
     assert_eq!(initial["requirement"], "CORE_VERSION>=99999");
     assert_eq!(initial["argument_defaults"]["host"], "default.example.test");
     assert_eq!(initial["arguments"]["host"], "initial.example.test");
