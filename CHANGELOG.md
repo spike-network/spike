@@ -69,6 +69,8 @@ in the compatibility, protocol maturity, interoperability, and performance docum
 
 ### Fixed
 
+- Windows gateway neighbor metadata retains resolved Probe/Delay/Stale entries as well as
+  Reachable/Permanent entries, preventing intermittent device-rule misses after cache aging.
 - MITM HTTP/2 captures mark interrupted origin responses as incomplete, retain streamed body
   prefixes, and reset the affected response stream instead of reporting a successful completion.
 - UDP forwarded from WireGuard peers to local services or DIRECT destinations preserves the

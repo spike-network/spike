@@ -16,8 +16,8 @@ fn unique(matches: BTreeSet<String>) -> Option<String> {
 
 #[cfg(any(windows, test))]
 fn windows_neighbor_reachable(state: i32, flags: u8) -> bool {
-    // NL_NEIGHBOR_STATE: Reachable=5, Permanent=6; bit 1 marks IsUnreachable.
-    matches!(state, 5 | 6) && flags & 2 == 0
+    // Keep resolved Probe/Delay/Stale entries as well as Reachable/Permanent.
+    (2..=6).contains(&state) && flags & 2 == 0
 }
 
 #[cfg(target_os = "macos")]

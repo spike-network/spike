@@ -1,9 +1,12 @@
 use super::*;
 
 #[test]
-fn windows_neighbor_states_exclude_incomplete_stale_and_unreachable_entries() {
+fn windows_neighbor_states_keep_resolved_entries_but_exclude_incomplete_and_unreachable() {
     for state in 0..=7 {
-        assert_eq!(windows_neighbor_reachable(state, 0), matches!(state, 5 | 6));
+        assert_eq!(
+            windows_neighbor_reachable(state, 0),
+            (2..=6).contains(&state)
+        );
         assert!(!windows_neighbor_reachable(state, 2));
     }
 }

@@ -49,7 +49,7 @@ spike doctor -f /config/profile.conf --gateway --json
 时 gateway 仍可为 null。事件为 `gateway.changed` 和 `gateway.change-failed`。
 
 MAC 仅查询网关物理接口上的现有同二层 IPv4 邻居：macOS 读取 sysctl ARP 表，过滤接口、
-到期/拒绝标志和不完整地址；Windows 读取 `GetIpNetTable2`，只接受 Reachable/Permanent 且
+到期/拒绝标志和不完整地址；Windows 读取 `GetIpNetTable2`，接受 Probe/Delay/Stale/Reachable/Permanent 且
 非 IsUnreachable 的记录。未知、歧义、失效条目保持未知，不主动 ARP 或发网络请求。
 IPv6 邻居解析本版不支持。本机来源永远没有 MAC。现有 100ms/4 worker、4096 项有界缓存、
 正/负 30/2 秒 TTL 与网络变化清空不变。宿主 helper/服务和真实转发尚需分别集成验收。
