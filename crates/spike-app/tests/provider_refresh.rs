@@ -450,6 +450,9 @@ impl RunningSpike {
                 &ports[0].to_string(),
                 "--api-port",
                 &ports[1].to_string(),
+                // Tests reload explicitly; the watcher would also reload on
+                // sibling .list writes at an uncontrolled time.
+                "--no-profile-watch",
             ])
             .env("XDG_CACHE_HOME", root.join("cache"))
             .env("XDG_STATE_HOME", root.join("state"))
