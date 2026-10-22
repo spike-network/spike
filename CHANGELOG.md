@@ -78,6 +78,9 @@ in the compatibility, protocol maturity, interoperability, and performance docum
 
 ### Fixed
 
+- Stopped embedded runtimes release their tracing event journal, allowing host
+  event readers to drain buffered events and then receive a closed-stream error.
+
 - Embedded runtime file logging continues when retention cannot inspect or remove
   an older log file, while new-file and write failures still disable the file sink.
 

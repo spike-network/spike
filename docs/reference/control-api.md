@@ -44,6 +44,14 @@ requires retrying the load, rather than expanding an unleased dependency.
 Older binaries/processes do not advertise this capability. Ordinary Profiles
 without the versioned store do not create lock files or opt into reclamation.
 
+## Embedded host event lifecycle
+
+After an embedded runtime stops, its FFI event reader drains buffered events
+and then returns an error envelope containing `closed`; hosts should terminate
+that event pump. The process-wide tracing subscriber detaches the stopped
+runtime's journal without detaching a newer runtime's journal. File logging
+remains process-scoped and can continue across engine restarts.
+
 ## Embedded host runtime log files
 
 Embedded hosts can set optional `log_directory` in their FFI startup JSON
