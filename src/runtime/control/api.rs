@@ -3099,16 +3099,15 @@ async fn spike_outbound_global_set(State(state): State<ControlApiState>, body: B
     }
 }
 
-async fn spike_policies(State(state): State<ControlApiState>) -> Response {
-    let policies = state.plane.list_policies().await;
-    let names = policies
-        .policies
-        .iter()
-        .map(|policy| policy.name.clone())
-        .collect::<Vec<_>>();
+async fn spike_policies(
+    State(state): State<ControlApiState>,
+    RawQuery(query): RawQuery,
+) -> Response {
+    let query = parse_http_api_query(query.as_deref());
+    let include_external = super::context::http_api_flag(query.get("include_external").cloned());
     control_json(
         StatusCode::OK,
-        serde_json::json!({ "policies": names, "details": policies.policies }),
+        state.plane.policies_http_api(include_external).await,
     )
 }
 

@@ -2136,6 +2136,13 @@ Provider = select, policy-path=policy-path/nodes.list
             .iter()
             .any(|member| member == "Provider/NodeA")
     );
+    assert_eq!(
+        table.external_leaves(),
+        [
+            ("Provider/NodeA".to_owned(), "Provider".to_owned()),
+            ("NodeB".to_owned(), "Provider".to_owned()),
+        ]
+    );
     table.validate_compiled_policy_names().unwrap();
 }
 

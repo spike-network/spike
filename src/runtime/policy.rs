@@ -343,6 +343,8 @@ pub struct PolicyTable {
     policy_path_binding: blake3::Hash,
     /// Leaves named `Name (via Relay)`, keyed by their canonical name.
     derived_leaves: HashMap<String, DerivedLeaf>,
+    /// Leaves loaded from `policy-path` sources with their group, in load order.
+    external_leaves: Vec<(String, String)>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -710,6 +712,7 @@ impl PolicyTable {
             keystore,
             policy_path_binding: policy_path_content_binding(&BTreeMap::new()),
             derived_leaves: HashMap::new(),
+            external_leaves: Vec::new(),
         };
         table.validate_compiled_policy_names()?;
         table.reexpand_include_other_groups()?;
@@ -883,6 +886,12 @@ impl PolicyTable {
             .await
     }
 
+    /// Leaves loaded from `policy-path` sources, each with the group that
+    /// loaded it.
+    pub(crate) fn external_leaves(&self) -> &[(String, String)] {
+        &self.external_leaves
+    }
+
     pub(crate) fn policy_path_content_binding(&self) -> blake3::Hash {
         self.policy_path_binding
     }
@@ -1030,6 +1039,8 @@ impl PolicyTable {
                             Ok(ob) => {
                                 self.leaves.insert(name.clone(), ob);
                                 known_names.insert(name.to_ascii_lowercase());
+                                self.external_leaves
+                                    .push((name.clone(), group_name.clone()));
                                 if let Some(g) = self.groups.get_mut(&group_name)
                                     && direct_member_names
                                         .entry(group_name.clone())

@@ -1658,13 +1658,12 @@ impl ControlPlane {
                 }
             }
             ("GET", "/policies") => {
-                let policies = self.list_policies().await;
-                let names = policies
-                    .policies
-                    .iter()
-                    .map(|policy| policy.name.clone())
-                    .collect::<Vec<_>>();
-                Ok(serde_json::json!({ "policies": names, "details": policies.policies }))
+                let include_external = super::context::http_api_flag(http_api_param(
+                    &body,
+                    &query,
+                    "include_external",
+                ));
+                Ok(self.policies_http_api(include_external).await)
             }
             ("GET", "/policies/detail") => {
                 let Some(policy_name) = http_api_param(&body, &query, "policy_name") else {
@@ -3901,6 +3900,11 @@ impl ControlPlane {
         let snap = self.state.load_full();
         let group = snap.engine.table().find_group(group)?;
         snap.engine.current_selection(&group.name).await
+    }
+
+    pub(crate) async fn policies_http_api(&self, include_external: bool) -> Value {
+        let snap = self.state.load_full();
+        super::context::policies_http_api_value(&snap.engine, include_external).await
     }
 
     pub async fn list_policies(&self) -> crate::runtime::ControlPolicies {

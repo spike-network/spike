@@ -98,6 +98,38 @@ pub(super) fn group_probe_results(
         .collect()
 }
 
+/// The HTTP API policy list. With `include_external`, `external-policies`
+/// also lists the leaves loaded from `policy-path` sources with their group.
+/// A leaf's identifier is the unique name it is registered under, which
+/// `$httpClient` accepts as its `policy`.
+pub(super) async fn policies_http_api_value(
+    engine: &PolicyEngine,
+    include_external: bool,
+) -> Value {
+    let policies = list_context_policies(engine).await;
+    let names = policies
+        .iter()
+        .map(|policy| policy.name.clone())
+        .collect::<Vec<_>>();
+    let mut value = serde_json::json!({ "policies": names, "details": policies });
+    if include_external {
+        value["external-policies"] = engine
+            .table()
+            .external_leaves()
+            .iter()
+            .map(|(name, group)| {
+                serde_json::json!({ "name": name, "group": group, "identifier": name })
+            })
+            .collect();
+    }
+    value
+}
+
+/// Whether an HTTP API flag such as `include_external` is set.
+pub(super) fn http_api_flag(value: Option<String>) -> bool {
+    value.is_some_and(|value| matches!(value.as_str(), "true" | "1"))
+}
+
 pub(super) async fn list_context_policies(
     engine: &PolicyEngine,
 ) -> Vec<crate::runtime::ControlPolicy> {
@@ -304,4 +336,64 @@ pub(super) async fn list_context_groups(
         });
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::profile::{ParseOptions, parse_str};
+    use crate::runtime::policy::PolicyTable;
+
+    #[tokio::test]
+    async fn external_policies_are_listed_only_on_request() {
+        let profile = parse_str(
+            "[Proxy Group]\nProvider = select, policy-path=policy-path/nodes.list\n",
+            &ParseOptions {
+                expand_includes: false,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let mut table = PolicyTable::from_profile(&profile).unwrap();
+        let report = table
+            .load_policy_paths(
+                &profile,
+                crate::runtime::provider::policy_path::PolicyPathLoadOptions {
+                    base_dir: std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+                        .join("testdata/fixtures/synthetic"),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        assert!(report.ok());
+        let engine = PolicyEngine::new(table);
+
+        let plain = policies_http_api_value(&engine, false).await;
+        assert!(plain.get("external-policies").is_none());
+        assert!(
+            plain["policies"]
+                .as_array()
+                .unwrap()
+                .contains(&"NodeA".into())
+        );
+
+        let value = policies_http_api_value(&engine, true).await;
+        assert_eq!(value["policies"], plain["policies"]);
+        assert_eq!(
+            value["external-policies"],
+            serde_json::json!([
+                { "name": "NodeA", "group": "Provider", "identifier": "NodeA" },
+                { "name": "NodeB", "group": "Provider", "identifier": "NodeB" },
+            ])
+        );
+    }
+
+    #[test]
+    fn http_api_flags_accept_true_and_one() {
+        assert!(http_api_flag(Some("true".into())));
+        assert!(http_api_flag(Some("1".into())));
+        assert!(!http_api_flag(Some("false".into())));
+        assert!(!http_api_flag(None));
+    }
 }

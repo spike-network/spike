@@ -85,12 +85,12 @@ impl EditorControlContext<'_> {
                 }
             }
             ("GET", "/policies") => {
-                let policies = list_context_policies(self.engine).await;
-                let names = policies
-                    .iter()
-                    .map(|policy| policy.name.clone())
-                    .collect::<Vec<_>>();
-                Ok(serde_json::json!({ "policies": names, "details": policies }))
+                let include_external = super::context::http_api_flag(http_api_param(
+                    &body,
+                    &query,
+                    "include_external",
+                ));
+                Ok(super::context::policies_http_api_value(self.engine, include_external).await)
             }
             ("GET", "/policies/detail") => {
                 let Some(name) = http_api_param(&body, &query, "policy_name") else {
