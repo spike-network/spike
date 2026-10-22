@@ -1,4 +1,7 @@
-//! Fail-closed client and forwarding boundaries for Linux transparent capture.
+//! Fail-closed client and forwarding boundaries for transparent capture.
+
+#[cfg(any(target_os = "macos", windows))]
+mod platform;
 
 use crate::profile::Profile;
 use crate::runtime::capture::gateway_restricted_to_lan;
@@ -12,6 +15,7 @@ use std::fmt;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::str::FromStr;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, atomic::AtomicBool};
 
 const MAX_GATEWAY_INTERFACES: usize = 32;
 const MAX_GATEWAY_CLIENT_CIDRS: usize = 256;
@@ -44,9 +48,50 @@ pub(crate) struct GatewayRuntimeConfig {
     outbound_interface: Option<crate::runtime::outbound::InterfaceBinding>,
     helper_tun_plan: Option<crate::runtime::EmbeddedTunPlan>,
     capture_dns: Option<std::sync::Arc<crate::runtime::dns::CaptureDnsContext>>,
+    managed_enabled: Option<Arc<AtomicBool>>,
 }
 
 impl GatewayRuntimeConfig {
+    #[cfg(any(target_os = "macos", windows))]
+    pub(crate) fn managed_gateway_enabled(&self) -> bool {
+        self.managed_enabled
+            .as_ref()
+            .is_some_and(|enabled| enabled.load(Ordering::Acquire))
+    }
+    #[cfg(any(target_os = "macos", windows))]
+    pub(crate) fn disable_managed_gateway(&self) {
+        if let Some(enabled) = &self.managed_enabled {
+            enabled.store(false, Ordering::Release);
+        }
+    }
+
+    #[cfg(any(target_os = "macos", windows))]
+    pub(crate) fn enable_managed_gateway(&self) {
+        if let Some(enabled) = &self.managed_enabled {
+            enabled.store(true, Ordering::Release);
+        }
+    }
+    #[cfg(any(target_os = "macos", windows))]
+    pub(crate) fn with_gateway_enabled(&self, enabled: bool) -> Result<Self> {
+        let plan = self
+            .helper_tun_plan()
+            .context("gateway requires an attached managed TUN")?;
+        let mut next = self.clone();
+        next.policy = if enabled {
+            GatewayConfig {
+                interfaces: vec![plan.physical_interface.clone()],
+                client_cidrs: Vec::new(),
+            }
+        } else {
+            GatewayConfig::default()
+        };
+        if enabled {
+            // A later enable must not reopen policies retained by an older snapshot.
+            next.managed_enabled = Some(Arc::new(AtomicBool::new(false)));
+        }
+        Ok(next)
+    }
+
     pub(crate) fn new(
         policy: GatewayConfig,
         trusted_local_ips: impl IntoIterator<Item = IpAddr>,
@@ -58,6 +103,7 @@ impl GatewayRuntimeConfig {
             outbound_interface: None,
             helper_tun_plan: None,
             capture_dns: None,
+            managed_enabled: None,
         }
     }
 
@@ -78,6 +124,9 @@ impl GatewayRuntimeConfig {
         mut self,
         plan: Option<crate::runtime::EmbeddedTunPlan>,
     ) -> Self {
+        if plan.is_some() && self.managed_enabled.is_none() {
+            self.managed_enabled = Some(Arc::new(AtomicBool::new(self.policy.is_configured())));
+        }
         self.helper_tun_plan = plan;
         self
     }
@@ -119,6 +168,10 @@ pub struct GatewayPlan {
     pub restricted_to_lan: bool,
     pub client_restriction: GatewayClientRestriction,
     pub client_cidrs: Vec<String>,
+    #[serde(default)]
+    pub ipv6_forwarding_enabled: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_error: Option<String>,
 }
 
 impl GatewayPlan {
@@ -137,6 +190,11 @@ impl GatewayPlan {
             ensure!(
                 interface != "lo",
                 "gateway interface `lo` is reserved for local transparent capture"
+            );
+            #[cfg(target_os = "macos")]
+            ensure!(
+                interface != "lo0" && !interface.starts_with("utun"),
+                "gateway interface `{interface}` is reserved for local transparent capture"
             );
         }
         interfaces.sort();
@@ -203,6 +261,9 @@ impl GatewayPlan {
             )
         };
 
+        let ipv6_forwarding_enabled = forwarding_enabled
+            && !cfg!(any(target_os = "macos", windows))
+            && client_cidrs.iter().any(|prefix| prefix.address().is_ipv6());
         Ok(Self {
             forwarding_enabled,
             interfaces,
@@ -212,6 +273,8 @@ impl GatewayPlan {
                 .into_iter()
                 .map(|prefix| prefix.to_string())
                 .collect(),
+            ipv6_forwarding_enabled,
+            last_error: None,
         })
     }
 
@@ -293,6 +356,7 @@ pub(crate) struct GatewayRuntimePolicy {
     local_ips: BTreeSet<IpAddr>,
     rejection_window: AtomicU64,
     capture_restart_required: bool,
+    managed_enabled: Option<Arc<AtomicBool>>,
 }
 
 impl GatewayRuntimePolicy {
@@ -328,7 +392,12 @@ impl GatewayRuntimePolicy {
                 .client_prefixes()
                 .any(|prefix| matches!(prefix.address(), IpAddr::V6(_)))
                 && ipv6_capture_enabled;
-            check_forwarding(needs_ipv4, needs_ipv6)?;
+            check_forwarding(
+                needs_ipv4,
+                needs_ipv6,
+                &plan.interfaces,
+                config.tun.as_ref(),
+            )?;
             if needs_ipv4 && let Some(tun) = config.tun.as_ref() {
                 check_tun_reverse_path_filter(tun)?;
             }
@@ -350,11 +419,28 @@ impl GatewayRuntimePolicy {
             local_ips,
             rejection_window: AtomicU64::new(0),
             capture_restart_required,
+            managed_enabled: config.managed_enabled.clone(),
         })
     }
 
     pub(crate) fn plan(&self) -> &GatewayPlan {
         &self.plan
+    }
+
+    pub(crate) fn effective_plan(&self) -> GatewayPlan {
+        let mut plan = self.plan.clone();
+        if self
+            .managed_enabled
+            .as_ref()
+            .is_some_and(|enabled| !enabled.load(Ordering::Acquire))
+        {
+            plan.forwarding_enabled = false;
+            plan.ipv6_forwarding_enabled = false;
+            plan.interfaces.clear();
+            plan.client_cidrs.clear();
+            plan.client_restriction = GatewayClientRestriction::Disabled;
+        }
+        plan
     }
 
     /// The profile captures differently from the host-managed TUN, which
@@ -373,8 +459,22 @@ impl GatewayRuntimePolicy {
         if source_ip.is_loopback() || self.local_ips.contains(&source_ip) {
             return Ok(GatewayClientScope::Local);
         }
-        if !self.plan.forwarding_enabled {
+        if !self.plan.forwarding_enabled
+            || self
+                .managed_enabled
+                .as_ref()
+                .is_some_and(|enabled| !enabled.load(Ordering::Acquire))
+        {
             return self.reject(source, destination, capture, "forwarding-not-enabled");
+        }
+        #[cfg(any(target_os = "macos", windows))]
+        if source_ip.is_ipv6() {
+            return self.reject(
+                source,
+                destination,
+                capture,
+                "ipv6-forwarding-not-supported",
+            );
         }
         if !self.plan.allows_forwarded_source(source_ip) {
             return self.reject(source, destination, capture, "source-cidr-not-allowed");
@@ -415,13 +515,20 @@ impl GatewayRuntimePolicy {
             local_ips: local_ips.into_iter().collect(),
             rejection_window: AtomicU64::new(0),
             capture_restart_required: false,
+            managed_enabled: None,
         }
     }
 }
 
-fn check_forwarding(ipv4: bool, ipv6: bool) -> Result<()> {
+fn check_forwarding(
+    ipv4: bool,
+    ipv6: bool,
+    interfaces: &[String],
+    tun: Option<&TunDeviceConfig>,
+) -> Result<()> {
     #[cfg(target_os = "linux")]
     {
+        let _ = (interfaces, tun);
         if ipv4 {
             let value = std::fs::read_to_string("/proc/sys/net/ipv4/ip_forward")
                 .context("read /proc/sys/net/ipv4/ip_forward")?;
@@ -434,10 +541,15 @@ fn check_forwarding(ipv4: bool, ipv6: bool) -> Result<()> {
         }
         Ok(())
     }
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(any(target_os = "macos", windows))]
     {
-        let _ = (ipv4, ipv6);
-        bail!("gateway forwarding is supported only on Linux")
+        let _ = ipv6;
+        platform::check_ipv4_forwarding(ipv4, interfaces, tun)
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
+    {
+        let _ = (ipv4, ipv6, interfaces, tun);
+        bail!("gateway forwarding is not supported on this platform")
     }
 }
 
@@ -466,7 +578,12 @@ fn check_tun_reverse_path_filter(tun: &TunDeviceConfig) -> Result<()> {
             std::fs::read_to_string(&path).with_context(|| format!("read {}", path.display()))?;
         ensure_reverse_path_filter_compatible(&value, &sysctl)
     }
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(any(target_os = "macos", windows))]
+    {
+        let _ = tun;
+        Ok(())
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
     {
         let _ = tun;
         bail!("TUN gateway reverse-path filtering is supported only on Linux")
@@ -542,6 +659,20 @@ const MAX_INTERFACE_NAME: usize = 257;
 
 fn validate_interface(interface: &str) -> Result<()> {
     ensure!(!interface.is_empty(), "gateway interface name is empty");
+    #[cfg(windows)]
+    {
+        ensure!(
+            !interface.chars().any(char::is_control)
+                && !interface.starts_with('-')
+                && !interface.contains(['/', '\\']),
+            "gateway interface contains control characters"
+        );
+        ensure!(
+            !interface.eq_ignore_ascii_case(crate::runtime::embedded_tun::WINDOWS_TUN_ADAPTER),
+            "gateway interface is reserved for local transparent capture"
+        );
+    }
+    #[cfg(not(windows))]
     ensure!(
         interface.len() < MAX_INTERFACE_NAME,
         "gateway interface `{interface}` is too long"
@@ -639,6 +770,146 @@ fn ipv6_mask(prefix: u8) -> u128 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn managed_admission_gate_closes_without_reloading_the_profile() {
+        let plan = GatewayPlan::compile(
+            &profile(""),
+            &GatewayConfig {
+                interfaces: vec!["mock-lan".into()],
+                client_cidrs: vec!["192.0.2.0/24".into()],
+            },
+        )
+        .unwrap();
+        let enabled = Arc::new(AtomicBool::new(true));
+        let mut policy = GatewayRuntimePolicy::for_test(plan, ["192.0.2.1".parse().unwrap()]);
+        policy.managed_enabled = Some(enabled.clone());
+        let source = "192.0.2.5:40000".parse().unwrap();
+        let destination = "198.51.100.1:443".parse().unwrap();
+        assert!(policy.authorize(source, destination, "mock-tun").is_ok());
+        enabled.store(false, Ordering::Release);
+        assert!(policy.authorize(source, destination, "mock-tun").is_err());
+        assert!(!policy.effective_plan().forwarding_enabled);
+        assert_eq!(
+            policy.effective_plan().client_restriction,
+            GatewayClientRestriction::Disabled
+        );
+        assert_eq!(
+            policy
+                .authorize("192.0.2.1:40000".parse().unwrap(), destination, "mock-tun")
+                .unwrap(),
+            GatewayClientScope::Local
+        );
+    }
+
+    #[cfg(any(target_os = "macos", windows))]
+    #[test]
+    fn hot_gateway_uses_only_the_attached_physical_interface_and_profile_scope() {
+        let profile = profile("");
+        let config = GatewayRuntimeConfig::new(GatewayConfig::default(), []);
+        assert!(config.with_gateway_enabled(true).is_err());
+        let config = config.with_helper_tun_plan(Some(crate::runtime::EmbeddedTunPlan {
+            schema_version: 1,
+            mtu: 1500,
+            ipv4_address: "198.18.0.1/15".into(),
+            ipv6_address: None,
+            physical_interface: "mock-lan".into(),
+            dns_server: "198.18.0.2".into(),
+            capture_plan: serde_json::to_value(CapturePlanReport::compile(&profile).plan).unwrap(),
+        }));
+        let next = config.with_gateway_enabled(true).unwrap();
+        let plan = GatewayPlan::compile(&profile, &next.policy).unwrap();
+        assert_eq!(plan.interfaces, ["mock-lan"]);
+        assert_eq!(plan.client_restriction, GatewayClientRestriction::Lan);
+        assert_eq!(plan.client_cidrs.len(), DEFAULT_LAN_CLIENT_CIDRS.len());
+        assert!(!plan.ipv6_forwarding_enabled);
+        assert!(
+            !next
+                .managed_enabled
+                .as_ref()
+                .unwrap()
+                .load(Ordering::Acquire)
+        );
+        next.enable_managed_gateway();
+        assert!(next.managed_gateway_enabled());
+        assert!(
+            !config
+                .managed_enabled
+                .as_ref()
+                .unwrap()
+                .load(Ordering::Acquire)
+        );
+        next.disable_managed_gateway();
+        assert!(
+            !next
+                .managed_enabled
+                .as_ref()
+                .unwrap()
+                .load(Ordering::Acquire)
+        );
+        assert!(
+            !GatewayPlan::compile(
+                &profile,
+                &config.with_gateway_enabled(false).unwrap().policy
+            )
+            .unwrap()
+            .forwarding_enabled
+        );
+    }
+
+    #[cfg(any(target_os = "macos", windows))]
+    #[test]
+    fn desktop_gateway_rejects_forwarded_ipv6_and_preserves_local_ipv6() {
+        let plan = GatewayPlan::compile(
+            &profile(""),
+            &GatewayConfig {
+                interfaces: vec!["mock-lan".into()],
+                client_cidrs: vec!["2001:db8::/32".into()],
+            },
+        )
+        .unwrap();
+        assert!(!plan.ipv6_forwarding_enabled);
+        let policy = GatewayRuntimePolicy::for_test(plan, ["2001:db8::1".parse().unwrap()]);
+        let destination = "[2001:db8:1::1]:443".parse().unwrap();
+        assert!(
+            policy
+                .authorize(
+                    "[2001:db8::5]:40000".parse().unwrap(),
+                    destination,
+                    "mock-tun"
+                )
+                .unwrap_err()
+                .to_string()
+                .contains("ipv6-forwarding-not-supported")
+        );
+        assert_eq!(
+            policy
+                .authorize(
+                    "[2001:db8::1]:40000".parse().unwrap(),
+                    destination,
+                    "mock-tun"
+                )
+                .unwrap(),
+            GatewayClientScope::Local
+        );
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn macos_gateway_rejects_loopback_and_tunnel_interfaces() {
+        for interface in ["lo0", "utun0", "utun42"] {
+            assert!(
+                GatewayPlan::compile(
+                    &profile(""),
+                    &GatewayConfig {
+                        interfaces: vec![interface.into()],
+                        client_cidrs: Vec::new(),
+                    }
+                )
+                .is_err()
+            );
+        }
+    }
     use crate::profile::{ParseOptions, parse_str};
 
     fn profile(general: &str) -> Profile {
@@ -789,6 +1060,7 @@ mod tests {
         assert!(error.to_string().contains("forwarding-not-enabled"));
     }
 
+    #[cfg(not(any(target_os = "macos", windows)))]
     #[test]
     fn runtime_policy_admits_only_configured_ipv6_clients() {
         let plan = GatewayPlan::compile(

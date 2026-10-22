@@ -1011,6 +1011,16 @@
           },
           "type": "array"
         },
+        "ipv6_forwarding_enabled": {
+          "default": false,
+          "type": "boolean"
+        },
+        "last_error": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
         "restricted_to_lan": {
           "type": "boolean"
         }
@@ -1020,7 +1030,8 @@
         "interfaces",
         "restricted_to_lan",
         "client_restriction",
-        "client_cidrs"
+        "client_cidrs",
+        "ipv6_forwarding_enabled"
       ],
       "type": "object"
     },

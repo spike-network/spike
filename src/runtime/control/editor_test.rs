@@ -903,6 +903,59 @@ mod tests {
         }
     }
 
+    #[cfg(any(target_os = "macos", windows))]
+    #[tokio::test]
+    async fn managed_gateway_errors_remain_observable_and_disable_does_not_read_dirty_profile() {
+        let fixture = Fixture::new();
+        let plane = fixture.plane_with_default_listener(false).await;
+        let revision = plane.status().revision;
+        assert!(
+            plane
+                .set_gateway(true)
+                .await
+                .unwrap_err()
+                .to_string()
+                .contains("attached managed TUN")
+        );
+        let status = plane.status().gateway.unwrap();
+        assert!(!status.forwarding_enabled);
+        assert!(status.last_error.unwrap().contains("attached managed TUN"));
+        assert_eq!(plane.status().revision, revision);
+        let snapshot = plane.current();
+        let config =
+            crate::runtime::capture::gateway::GatewayRuntimeConfig::new(Default::default(), [])
+                .with_helper_tun_plan(Some(crate::runtime::EmbeddedTunPlan {
+                    schema_version: 1,
+                    mtu: 1500,
+                    ipv4_address: "198.18.0.1/15".into(),
+                    ipv6_address: None,
+                    physical_interface: "mock-lan".into(),
+                    dns_server: "198.18.0.2".into(),
+                    capture_plan: serde_json::to_value(
+                        crate::runtime::CapturePlanReport::compile(&snapshot.profile).plan,
+                    )
+                    .unwrap(),
+                }));
+        config.enable_managed_gateway();
+        plane
+            .transparent
+            .gateway_config
+            .store(Some(Arc::new(config.clone())));
+        std::fs::write(&fixture.active, "[Rule]\nMOCK-INVALID-RULE\n").unwrap();
+        assert!(plane.set_gateway(true).await.is_err());
+        assert!(!config.managed_gateway_enabled());
+        let status = plane.status().gateway.unwrap();
+        assert!(!status.forwarding_enabled && !status.ipv6_forwarding_enabled);
+        assert!(status.last_error.is_some());
+        let status = plane.set_gateway(false).await.unwrap();
+        assert!(!status.forwarding_enabled);
+        assert!(status.last_error.is_none());
+        assert!(status.interfaces.is_empty() && status.client_cidrs.is_empty());
+        config.enable_managed_gateway();
+        assert!(plane.set_embedded_tun_gateway(None).await.is_err());
+        assert!(!config.managed_gateway_enabled());
+    }
+
     impl Drop for Fixture {
         fn drop(&mut self) {
             std::fs::remove_dir_all(&self.root).unwrap();
@@ -4688,6 +4741,7 @@ mod tests {
 
     /// Each scenario owns its fixture, plane and task registry, so they run
     /// as separate tests instead of one long serial loop.
+    #[cfg(unix)]
     macro_rules! prepared_publication_scenarios {
         ($($name:ident => ($retirement:literal, $with_keystore:literal),)*) => {
             mod prepared_publication_task_binds_final_preview_and_retains_joint_cleanup_ownership {

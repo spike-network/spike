@@ -60,7 +60,7 @@ spike effective -f profile.conf --select PROXY=HK
 
 | 状态 | 含义 |
 |------|------|
-| ✅ 生效 | 已解析、校验，并进入当前运行时主路径；只因平台或产品形态取不到的上下文（如未解密 HTTPS 没有 URL、非 Linux gateway 没有邻居 MAC）在说明中注明，不再计为部分生效 |
+| ✅ 生效 | 已解析、校验，并进入当前运行时主路径；只因平台或产品形态取不到的上下文（如未解密 HTTPS 没有 URL、跨三层网关没有邻居 MAC）在说明中注明，不再计为部分生效 |
 | 🟡 部分生效 | 常用路径可用，但仍有可补的实现缺口或设计冻结项；清单见[剩余部分生效项](#remaining-partial) |
 | 🟠 仅解析 | AST / schema 接受或保留，运行时不会执行对应语义 |
 | ❌ 不支持 | 当前不接受，或没有可用的解析与运行路径 |
@@ -183,7 +183,7 @@ URL 的本地、缓存或内置数据库归属为 null。重载重新计算来�
 | `[Proxy Group]` | 🟡 部分生效 | `select`、`url-test`、`fallback`、`load-balance`、`smart`、`subnet`/`ssid` 可运行；部分参数仍按下表注明降级 |
 | `[Rule]` | 🟡 部分生效 | 首条命中生效；规则类型及上下文限制见下表 |
 | `[Host]` | ✅ 生效 | IP mapping 支持声明顺序首条命中、`*`/`?` whole-host wildcard、多 A/AAAA 与有界 alias 递归；alias 循环、超深或非法目标 fail closed。`server:` 支持可选端口的 IP、`tcp://`/DoH/DoH3/DoT/DoQ、多 endpoint 竞速及 `system`/`syslib`/`force-syslib`；显式 exact/wildcard 保留声明顺序，父域 server fallback 取最长后缀。`DOMAIN-SET:`/`RULE-SET:` 支持 inline、本地和远程资源，可绑定静态 IP 或 `server:` action；只消费 domain child rule，与 rule provider 在同一 snapshot 内原子刷新。启用 scripting 时，`script:name` 在冷查询、flush 后查询及过期刷新中调用同名 dns 脚本；同名并发查询共享一次执行，受 DNS admission 和脚本超时/并发上限约束；地址与指定 server 结果按同一缓存规则处理。空结果回退到普通解析；脚本错误或指定 server 无可用答案也保留当前 fallback 行为，诊断步骤显示失败 |
-| `[Device]` | ✅ 生效（Spike 扩展） | Spike Linux gateway 扩展，使用 `name = MAC-ADDRESS` 建立一对一静态资产映射；名称与 MAC 重复会在 check/启动阶段拒绝。Control API 的持久 override 优先于 Profile，reload/restart 后恢复；未知 MAC 不产生设备名 |
+| `[Device]` | ✅ 生效（Spike 扩展） | 网关设备映射，使用 `name = MAC-ADDRESS` 建立一对一静态资产映射；名称与 MAC 重复会在 check/启动阶段拒绝。Linux TUN/TPROXY 与 macOS/Windows 托管 TUN 的 IPv4 网关可用。Control API 的持久 override 优先于 Profile，reload/restart 后恢复；未知 MAC 不产生设备名 |
 | `[Ruleset Name]` | ✅ 生效 | 可由 `RULE-SET` / `DOMAIN-SET` 引用并展开，含嵌套深度与循环检查 |
 | `[Script]` | ✅ 生效 | QuickJS-NG 执行已声明脚本。`script-path` 可为本地或远程资源；本地文件缺失或无法读取时不阻止配置加载：加载时记录一次 `Failed to load script` 告警，资源列表显示 missing，该脚本每次触发都按无结果处理（HTTP 请求/响应原样放行、`SCRIPT` 规则不匹配、DNS 脚本回落到常规解析、cron/event 记为失败），补齐文件后重新加载配置生效；远程脚本在没有可用缓存时仍使加载失败；`requires-body` 会缓冲请求/响应体并允许脚本改写，`max-size` 默认 10 MiB（官方 macOS 默认值）、最大 32 MiB（响应体与 Body Rewrite 相同：合并 chunked、解除 gzip / deflate / br / zstd 编码后交给脚本，无法解码时透传并跳过脚本；请求体同样处理 chunked、压缩体与 `Expect: 100-continue`，无法解码的请求体透传且脚本拿不到 body；超限请求 fail closed、超限响应跳过脚本）。`engine=jsc/webview/auto` 是 Apple 平台的引擎选择，只解析，运行时是单一引擎。内置全局对象已提供，`$httpAPI` 调用 Surge 兼容控制面；`POST /v1/scripting/evaluate` 可求值临时 `script_text`；Spike 原生控制面在 `/spike/*`。FFI 配置编辑器可读取绑定本地声明的源码并生成带 SHA-256 冲突检查与配置源快照的编辑计划（8 MiB 上限）；仅编译校验语法，不执行脚本或写文件；包含托管源的配置上下文只读，远程源码尚不支持此文件编辑接口 |
 | `[URL Rewrite]` | ✅ 生效 | 支持 `header` / `302` / `307` / `reject`；按完整 URL、Host 头重建 URL 和连接主机名匹配；`header` 模式只应用首条命中；非法 `http`/`https`/`ws` 替换会被丢弃 |
@@ -470,7 +470,7 @@ HTTP 与 SSH 节点的编辑字段元数据将 `test-timeout`、`test-udp`、`hy
 | ✅ 生效 | `use-local-host-item-for-proxy` | 开启后，命中 `[Host]` IP 地址映射的代理请求会随机选择一个符合当前 IP family 设置的地址，在线协议中以该 IP 作为最终目标；规则匹配和 group 选择仍使用原始域名。alias、`server:` 与 script 映射不参与，关闭时仍将原域名交给远端解析 |
 | ✅ 生效 | `hijack-dns` | 同一地址/端口启动有界 UDP/TCP DNS listener；`*:53` 等 wildcard 会截获已进入 TUN 或 manual TPROXY 的任意 IPv4/IPv6 目的地址同端口查询，精确地址只截获精确目的；普通 fake A/AAAA 不预先查询真实地址，TTL 为 30 秒，IPv4 pool 为 `198.18.1.1–198.19.255.254`，IPv4 client transport 只返回 A fake-IP、IPv6 只返回 AAAA，跨族请求为空且不分配 lease。lease 原子持久化到 XDG state v3 并兼容读取 v1/v2 state，旧 `198.18.0.x` lease 仅在剩余租期内恢复；成功复用续租一小时，同一运行实例的新旧 generation 共享分配与反查，热切 Profile 保留当前租约并在激活时交接持久投影，落盘失败保留旧运行时。有效 lease 在租期/容量内跨 reload/restart 恢复，损坏状态安全丢弃。真实地址回答按来源客户端隔离并在固定 8192 项容量内保留 60 秒，同一客户端共享 IP 的最新 DNS 回答确定性覆盖旧域名；DNS flush 同步删除 cache、fake-IP 与 real-IP mapping，但把旧 fake 地址作为匿名预留持久保留到原租期结束，仍占同一有界容量，避免立即复用客户端缓存地址。TUN/TPROXY 恢复域名时 fake-IP 隐藏合成地址，real-IP mapping 同时保留真实目标 IP 供有序 IP 规则使用；TXT、MX、SRV、PTR 等其他 IN 查询按 `[Host] server:`、专用 DNS、普通 DNS、system 的既有优先级原样转发，保留 rcode、authority/additional、EDNS 与截断语义；内核 capture 只在原生 `--tun-auto-route` 或 TPROXY plan 中显式启用 |
 | ✅ 生效 | `udp-policy-not-supported-behaviour` | 最终策略叶子不支持 UDP relay 时，`REJECT` 明确拒绝（Surge Mac 6.0 起的安全默认值），`DIRECT` 显式回退直连；SOCKS5 UDP、TUN、TPROXY、DNS follow-outbound 与递归 datagram `underlying-proxy` 共用同一行为 |
-| ✅ 生效 | `gateway-restricted-to-lan` | 只控制透明 gateway 在已显式允许 interface、但未传 `--gateway-client-cidr` 时的默认来源：`true`（默认）使用 LAN CIDR，`false` 使用 `0.0.0.0/0`；不再影响显式 HTTP/SOCKS5/mixed listener |
+| ✅ 生效 | `gateway-restricted-to-lan` | 只控制透明 gateway 在已显式允许 interface、但未传 `--gateway-client-cidr` 时的默认来源：`true`（默认）使用既有 LAN CIDR 集合（不是当前子网），`false` 使用 unrestricted 来源；不影响显式 HTTP/SOCKS5/mixed listener。macOS/Windows 已挂载托管 TUN 可经 `set_gateway` 热开关，只开放 IPv4，不要求 IPv6 forwarding；状态公开准入、限制与最近错误，卸载即关闭；宿主特权组件负责转发开关与路由 |
 | ✅ 生效 | `full-header-mode` | 只影响明文 absolute-form HTTP 转发；不解密 CONNECT 内的 HTTPS。官方当前手册未列此 General 键，作为历史兼容保留；脚本的 `full-header-mode` 参数另行生效 |
 | ✅ 生效 | `always-raw-tcp-hosts`, `always-raw-tcp-keywords`, `force-http-engine-hosts` | `always-raw-tcp` 会跳过 MITM/HTTP 引擎（含 SOCKS 与透明 peek）；`force-http-engine-hosts` 会把匹配的明文 HTTP（显式 HTTP、SOCKS、TUN/TPROXY peek）送进 HTTP 引擎，从不解密 TLS |
 | ✅ 生效 | `http-rewrite-enabled` | Spike 扩展；默认 `true`。设为 `false` 时停用 URL/Header/Body Rewrite 与 Map Local，但不改变 `[MITM] enabled` 的独立解密状态 |
@@ -572,8 +572,8 @@ hijack-dns 的实际 UDP/TCP 监听 socket 现计入物理网卡统计，明确�
 | `URL-REGEX` | ✅ 生效 | 明文 HTTP 测试完整 URL；MITM 解密后的 HTTPS 请求按解密 URL（`https://…`）逐请求匹配，与官方一致；未解密的 HTTPS 没有 URL；`extended-matching` 可将 URL host 替换为已观察到的 TLS SNI 或 HTTP Host/`:authority`，无 URL 上下文时不伪造匹配 |
 | `PROCESS-NAME`, `PROCESS-PATH` | ✅ 生效 | Linux/macOS/Windows 本机 TUN/TPROXY 以及同机显式 HTTP/SOCKS/mixed/MTProto/端口转发 TCP/UDP 通过有界 lookup 填充（Linux `/proc`，macOS libproc，Windows IP Helper owner-PID 表）；`PROCESS-NAME` 按 value 形态执行大小写敏感的 basename glob、绝对路径 glob 或末尾 `/` 路径前缀，`PROCESS-PATH` 是大小写敏感的 Spike 扩展。远程/转发客户端、其他平台、权限不足或歧义时不命中，unknown 原因可在 `/connections` 观察 |
 | `PROCESS-CGROUP` | ✅ 生效（Spike 扩展） | Linux 本机透明流量可按大小写敏感的 cgroup path glob 匹配，并在连接 API 给出 PID/UID/cgroup/container 摘要；不是标准 profile rule |
-| `MAC-ADDRESS` | ✅ 生效 | Linux TUN/TPROXY forwarded client 在配置的 gateway interface 上执行 100 ms、4 worker 有界 netlink neighbor lookup；只接受 source IP、interface 和可达 NUD state 同时一致的 6-byte 地址，规范化为大写冒号格式。跨 L3、未知、歧义、超时、本机与非 Linux 流量不命中（官方同样只对网关模式的同二层客户端有 MAC）；结果及原因由 `/connections[].client` 暴露，正/负缓存分别在 30/2 秒过期并随网络变化清空 |
-| `DEVICE-NAME` | ✅ 生效 | 对 `[Device]` 与 Control API override 合成的有效设备名执行大小写敏感 `*`/`?` glob；只在 Linux forwarded gateway flow 已解析出 MAC 时命中。规则与 `/connections[].client.device_name` 使用同一原子快照；`GET /devices` 列出来源，`PUT`/`DELETE /devices/{mac}` 设置或清除持久 override |
+| `MAC-ADDRESS` | ✅ 生效 | forwarded client 在配置的 gateway interface 上执行 100 ms、4 worker 有界邻居查询：Linux 使用 netlink；macOS 使用 sysctl ARP 表，Windows 使用 GetIpNetTable2（后两者本版仅 IPv4）。只接受 source IP、interface 和有效可达状态一致的 6-byte 单播地址，规范化为大写冒号格式。跨 L3、未知、歧义、失效、超时与本机流量不命中；结果及原因由 `/connections[].client` 暴露，正/负缓存分别在 30/2 秒过期并随网络变化清空 |
+| `DEVICE-NAME` | ✅ 生效 | 对 `[Device]` 与 Control API override 合成的有效设备名执行大小写敏感 `*`/`?` glob；只在 forwarded gateway flow 已解析出 MAC 时命中（macOS/Windows P1 仅 IPv4）。规则与 `/connections[].client.device_name` 使用同一原子快照；`GET /devices` 列出来源，`PUT`/`DELETE /devices/{mac}` 设置或清除持久 override |
 | `SRC-IP` | ✅ 生效 | 使用显式代理客户端的 peer IP |
 | `SRC-PORT` | ✅ 生效 | 使用 HTTP/SOCKS/mixed/MTProto 客户端 peer port，以及 TUN/TPROXY TCP/UDP flow source port；缺少该元数据时不命中 |
 | `IN-PORT` | ✅ 生效 | 匹配 HTTP、SOCKS5、mixed 与 Wi-Fi/LAN 显式入站的本地监听端口 |

@@ -1,5 +1,7 @@
 use super::*;
 
+mod gateway;
+
 struct ReloadCacheTarget {
     profile_path: PathBuf,
     targeted_provider_refresh: bool,
@@ -453,6 +455,13 @@ impl ControlPlane {
             plan.physical_interface = next_name.clone();
             next_config = next_config.with_helper_tun_plan(Some(plan));
         }
+        if previous_binding != next_binding && current_config.managed_gateway_enabled() {
+            current_config.disable_managed_gateway();
+            next_config = next_config.with_gateway_enabled(false)?;
+            *self.transparent.gateway_error.lock().unwrap_or_else(|p| p.into_inner()) = Some(
+                "Gateway physical interface changed; enable gateway again after checking host forwarding".into()
+            );
+        }
 
         current.engine.update_capture_interface(Some(next_binding));
         self.transparent
@@ -563,7 +572,7 @@ impl ControlPlane {
                 .map(ToString::to_string)
                 .collect(),
             listeners: self.listeners(),
-            gateway: snap.gateway.as_ref().map(|gateway| gateway.plan().clone()),
+            gateway: self.gateway_status(&snap),
             provider_refresh: Some(self.provider_refresh_status()),
             network_change: Some(self.network_change_status()),
             network_setting: snap
@@ -2234,6 +2243,19 @@ impl ControlPlane {
         config: Option<GatewayRuntimeConfig>,
     ) -> Result<()> {
         let _reload_guard = self.reload_lock.lock().await;
+        if config.is_none()
+            && let Some(previous) = self.transparent.gateway_config()
+        {
+            previous.disable_managed_gateway();
+        }
+        self.set_embedded_tun_gateway_locked(config).await
+    }
+
+    #[cfg(any(target_os = "macos", windows))]
+    async fn set_embedded_tun_gateway_locked(
+        &self,
+        config: Option<GatewayRuntimeConfig>,
+    ) -> Result<()> {
         let previous = self.transparent.gateway_config();
         self.transparent.gateway_config.store(config.map(Arc::new));
         if let Err(error) = self.reload_snapshot_locked(false, false, true).await {

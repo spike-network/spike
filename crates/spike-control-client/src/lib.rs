@@ -1689,6 +1689,8 @@ mod tests {
                 restricted_to_lan: true,
                 client_restriction: GatewayClientRestriction::Lan,
                 client_cidrs: vec!["192.0.2.0/24".into()],
+                ipv6_forwarding_enabled: true,
+                last_error: None,
             }),
             provider_refresh: None,
             network_change: None,

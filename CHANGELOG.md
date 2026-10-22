@@ -7,6 +7,10 @@ in the compatibility, protocol maturity, interoperability, and performance docum
 
 ### Added
 
+- macOS and Windows managed TUN hosts can toggle IPv4 gateway admission with `set_gateway`,
+  inspect forwarding prerequisites without changing system settings, and resolve same-link
+  client MAC addresses from the platform neighbor table. Status reports admission, client scope,
+  IPv6 exclusion, and the latest failed change; detaching capture closes gateway admission.
 - Windows hosting: a Rust embedding API for native hosts, a Windows service with install-location
   checks, Wintun capture with ICMP echo forwarding, adapter resolver snapshots, system resolver
   answers, IP Helper process attribution, network path tracking, resume handling, and Tailscale

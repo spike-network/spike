@@ -52,6 +52,10 @@ pub struct ControlGatewayPlan {
     pub restricted_to_lan: bool,
     pub client_restriction: GatewayClientRestriction,
     pub client_cidrs: Vec<String>,
+    #[serde(default)]
+    pub ipv6_forwarding_enabled: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_error: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

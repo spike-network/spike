@@ -5,20 +5,19 @@ use crate::runtime::capture::gateway::GatewayClientScope;
 use crate::runtime::router::RequestMeta;
 use std::collections::HashMap;
 use std::net::IpAddr;
-#[cfg(target_os = "linux")]
 use std::sync::Arc;
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
-#[cfg(target_os = "linux")]
 use tokio::sync::Semaphore;
 
-#[cfg(target_os = "linux")]
 const LOOKUP_TIMEOUT: Duration = Duration::from_millis(100);
 const POSITIVE_CACHE_TTL: Duration = Duration::from_secs(30);
 const NEGATIVE_CACHE_TTL: Duration = Duration::from_secs(2);
 const MAX_CACHE_ENTRIES: usize = 4096;
-#[cfg(target_os = "linux")]
 const MAX_CONCURRENT_LOOKUPS: usize = 4;
+
+#[cfg(any(target_os = "macos", windows))]
+mod platform;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct ClientMetadata {
@@ -66,7 +65,6 @@ struct CacheEntry {
 #[derive(Debug)]
 pub(crate) struct ClientMetadataResolver {
     cache: Mutex<HashMap<CacheKey, CacheEntry>>,
-    #[cfg(target_os = "linux")]
     lookups: Arc<Semaphore>,
 }
 
@@ -74,7 +72,6 @@ impl Default for ClientMetadataResolver {
     fn default() -> Self {
         Self {
             cache: Mutex::new(HashMap::new()),
-            #[cfg(target_os = "linux")]
             lookups: Arc::new(Semaphore::new(MAX_CONCURRENT_LOOKUPS)),
         }
     }
@@ -105,16 +102,16 @@ impl ClientMetadataResolver {
             return cached;
         }
 
-        #[cfg(target_os = "linux")]
         let value = {
             let semaphore = Arc::clone(&self.lookups);
             match tokio::time::timeout(LOOKUP_TIMEOUT, async move {
-                let _permit = semaphore
+                let permit = semaphore
                     .acquire_owned()
                     .await
                     .map_err(|_| "lookup_unavailable")?;
                 tokio::task::spawn_blocking(move || {
-                    linux::lookup_neighbor(source, &selected_interfaces)
+                    let _permit = permit;
+                    lookup_neighbor(source, &selected_interfaces)
                 })
                 .await
                 .map_err(|_| "lookup_task_failed")?
@@ -131,11 +128,6 @@ impl ClientMetadataResolver {
                 Ok(Err(reason)) => ClientMetadata::unknown(reason),
                 Err(_) => ClientMetadata::unknown("timeout"),
             }
-        };
-        #[cfg(not(target_os = "linux"))]
-        let value = {
-            let _ = selected_interfaces;
-            ClientMetadata::unknown("unsupported_platform")
         };
 
         self.insert(key, value.clone());
@@ -191,12 +183,27 @@ impl ClientMetadataResolver {
     }
 }
 
-#[cfg(target_os = "linux")]
 fn format_mac_address(bytes: [u8; 6]) -> String {
     format!(
         "{:02X}:{:02X}:{:02X}:{:02X}:{:02X}:{:02X}",
         bytes[0], bytes[1], bytes[2], bytes[3], bytes[4], bytes[5]
     )
+}
+
+fn lookup_neighbor(source: IpAddr, interfaces: &[String]) -> anyhow::Result<Option<String>> {
+    #[cfg(target_os = "linux")]
+    {
+        linux::lookup_neighbor(source, interfaces)
+    }
+    #[cfg(any(target_os = "macos", windows))]
+    {
+        platform::lookup_neighbor(source, interfaces)
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
+    {
+        let _ = (source, interfaces);
+        Ok(None)
+    }
 }
 
 #[cfg(target_os = "linux")]

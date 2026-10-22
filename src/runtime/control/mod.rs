@@ -127,6 +127,7 @@ pub(crate) struct TransparentControl {
     routes: Option<Arc<StdMutex<TunRouteManager>>>,
     tproxy: Option<Arc<StdMutex<LinuxTproxyManager>>>,
     gateway_config: ArcSwapOption<GatewayRuntimeConfig>,
+    gateway_error: StdMutex<Option<String>>,
     reload_config: ReloadRuntimeConfig,
 }
 
@@ -308,6 +309,7 @@ impl TransparentControl {
             routes,
             tproxy,
             gateway_config: ArcSwapOption::from(gateway_config.map(Arc::new)),
+            gateway_error: StdMutex::new(None),
             reload_config,
         }
     }

@@ -1024,7 +1024,7 @@ fn section_classification(name: &str, kind: SectionKind) -> Classification {
         ),
         "device" => classified(
             CapabilityStatus::Active,
-            "static MAC-keyed gateway device names are active on Linux transparent traffic; persistent overrides are available through the Control API",
+            "static MAC-keyed gateway device names are active on Linux transparent traffic and macOS/Windows IPv4 managed TUN gateways; persistent overrides are available through the Control API",
         ),
         "ruleset" => classified(
             CapabilityStatus::Active,
@@ -1361,11 +1361,11 @@ fn rule_classification(name: &str) -> Classification {
         ),
         "MAC-ADDRESS" => classified(
             CapabilityStatus::Active,
-            "Linux transparent gateway traffic receives bounded same-L2 neighbor metadata; local, routed, and unavailable neighbors do not match",
+            "Linux transparent and macOS/Windows IPv4 managed TUN gateway traffic receives bounded same-L2 neighbor metadata; local, routed, and unavailable neighbors do not match",
         ),
         "DEVICE-NAME" => classified(
             CapabilityStatus::Active,
-            "Linux transparent gateway traffic can match case-sensitive device-name globs after same-L2 MAC resolution and profile/API mapping",
+            "gateway traffic can match case-sensitive device-name globs after same-L2 MAC resolution and profile/API mapping; macOS/Windows managed TUN gateways support IPv4 only",
         ),
         "IN-PORT" => classified(
             CapabilityStatus::Active,

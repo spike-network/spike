@@ -278,6 +278,9 @@ impl EditorDraftProbeRequest {
 #[serde(tag = "command", rename_all = "snake_case", deny_unknown_fields)]
 enum RuntimeRequest {
     Status,
+    SetGateway {
+        enabled: bool,
+    },
     Readiness,
     Metrics,
     Performance,
@@ -736,6 +739,10 @@ impl SpikeRuntime {
         match request {
             RuntimeRequest::Status => {
                 serde_json::to_value(plane.status()).context("serialize runtime status")
+            }
+            RuntimeRequest::SetGateway { enabled } => {
+                serde_json::to_value(plane.set_gateway(enabled).await?)
+                    .context("serialize gateway status")
             }
             RuntimeRequest::Readiness => {
                 serde_json::to_value(plane.readiness()).context("serialize runtime readiness")
@@ -3027,6 +3034,26 @@ mod tests {
         runtime.control.shutdown();
         runtime.join();
         std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn gateway_request_accepts_only_an_explicit_boolean() {
+        for enabled in [true, false] {
+            let request: RuntimeRequest = serde_json::from_value(json!({
+                "command":"set_gateway", "enabled":enabled
+            }))
+            .unwrap();
+            assert!(
+                matches!(request, RuntimeRequest::SetGateway { enabled: actual } if actual == enabled)
+            );
+        }
+        for request in [
+            json!({"command":"set_gateway"}),
+            json!({"command":"set_gateway","enabled":"true"}),
+            json!({"command":"set_gateway","enabled":true,"interface":"mock-lan"}),
+        ] {
+            assert!(serde_json::from_value::<RuntimeRequest>(request).is_err());
+        }
     }
 
     #[test]

@@ -19,6 +19,43 @@ spike doctor -f /config/profile.conf --gateway --json
 
 ## 开放 gateway client
 
+### macOS / Windows 托管 TUN（IPv4 P1）
+
+两平台的宿主通过已有 `spike_runtime_request` 调用 `{"command":"set_gateway","enabled":true}`
+开启网关，`enabled:false` 关闭；不重启 Core，也不新增 FFI 函数。开关要求托管 TUN 已挂载
+（macOS `attach_helper_tun` / Windows `attach_packet_pipe`），网关接口只能取该挂载计划的
+`physical_interface`，请求不能自行传接口或 CIDR。卸载 TUN 或开启校验失败都会关闭网关准入。
+关闭使用即时准入门，不依赖磁盘上的 Profile 是否仍有效。重新挂载后默认仍为关闭。
+物理出口变化时也会先关闭准入；宿主完成新接口的转发设置后，应再次请求开启以重新校验。
+
+宿主特权组件负责开启系统转发以及准备客户端路由、DNS 和防火墙。Core **只读**检查：macOS
+要求 `net.inet.ip.forwarding=1`，拒绝 `lo0` / `utun*` 作为网关接口；Windows 使用
+`GetIpInterfaceEntry` 检查物理接口与托管 TUN 接口两侧 IPv4 `ForwardingEnabled`。
+任一未开时请求返回具体开关/接口的错误；Core 不写 sysctl 或接口转发状态。两平台没有 Linux
+`rp_filter`，不执行该检查；Linux 原有 IPv4/IPv6 forwarding 与 rp_filter 检查保持不变。
+
+这一版只接纳转发的 **IPv4** 客户端，不检查或要求 IPv6 转发；转发 IPv6 以
+`ipv6-forwarding-not-supported` 拒绝，本机 IPv6 不受影响。macOS 开启 IPv6 forwarding
+可能影响 RA 和本机 IPv6 默认路由，因此本版不要求宿主开启它。
+`gateway-restricted-to-lan` 沿用下面列出的既有 LAN CIDR 集合，**不是当前接口子网**；
+`false` 沿用 unrestricted 来源策略，但 IPv6 转发仍不准入。策略 CIDR 中保留 IPv6 网段不代表
+两平台已开放 IPv6 网关。
+
+成功开关直接返回 gateway 对象；`status.gateway` 返回相同结构：`forwarding_enabled`、
+`interfaces`、`restricted_to_lan`、`client_restriction`（disabled/lan/explicit/unrestricted）、
+`client_cidrs`，新增 `ipv6_forwarding_enabled`（两平台固定 false）和可选 `last_error`。
+`last_error` 记录本进程最近一次失败原因，成功开关清除；即使没有挂载 TUN，失败后也可从该字段
+读取原因。关闭时 interfaces/client_cidrs 为空、client_restriction=disabled；未挂载且尚无失败
+时 gateway 仍可为 null。事件为 `gateway.changed` 和 `gateway.change-failed`。
+
+MAC 仅查询网关物理接口上的现有同二层 IPv4 邻居：macOS 读取 sysctl ARP 表，过滤接口、
+到期/拒绝标志和不完整地址；Windows 读取 `GetIpNetTable2`，只接受 Reachable/Permanent 且
+非 IsUnreachable 的记录。未知、歧义、失效条目保持未知，不主动 ARP 或发网络请求。
+IPv6 邻居解析本版不支持。本机来源永远没有 MAC。现有 100ms/4 worker、4096 项有界缓存、
+正/负 30/2 秒 TTL 与网络变化清空不变。宿主 helper/服务和真实转发尚需分别集成验收。
+
+### Linux CLI
+
 TUN auto-route 与 TPROXY 使用同一组 Spike 原生 CLI 边界：
 
 | 参数/配置 | 默认 | 行为 |
