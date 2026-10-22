@@ -3,6 +3,7 @@
 use crate::runtime::capture::tproxy::TproxyUdpReplySocket;
 use crate::runtime::capture::tun_tcp::{TunPacketSink, TunUdpFlow};
 use crate::runtime::group::{UdpGroupChoice, policy_identity_key};
+use crate::runtime::http_inspect::{QuicHello, QuicHelloAssembler};
 use crate::runtime::inbound::{group_for_policy, proxy_target_host};
 use crate::runtime::router::{RequestMeta, classify_udp_protocol};
 use crate::runtime::snapshot::RuntimeSnapshot;
@@ -191,6 +192,8 @@ impl ManagedSession {
 struct PendingFlow {
     queued: Vec<Vec<u8>>,
     started: Instant,
+    /// A QUIC ClientHello still arriving; routing waits for the rest of it.
+    hello: Option<QuicHelloAssembler>,
 }
 
 impl PendingFlow {
@@ -198,6 +201,7 @@ impl PendingFlow {
         Self {
             queued: Vec::new(),
             started: Instant::now(),
+            hello: None,
         }
     }
 
@@ -301,17 +305,63 @@ impl TransparentUdpSessionTable {
                     Some(previous),
                     client_scope,
                     Vec::new(),
+                    None,
                 );
             }
             return self.send_packet(flow, host, port, payload);
         }
         if let Some(pending) = self.pending.get_mut(&flow) {
-            return pending.queue(payload);
+            let hello = pending.hello.as_mut().map(|hello| hello.push(&payload));
+            pending.queue(payload)?;
+            let Some(hello) = hello.filter(|hello| *hello != QuicHello::Incomplete) else {
+                return Ok(());
+            };
+            // The ClientHello is whole or unreadable, so routing can start.
+            let gathered = self
+                .pending
+                .remove(&flow)
+                .context("pending transparent UDP flow disappeared")?;
+            let first_payload = gathered.queued[0].clone();
+            self.spawn_establish(
+                flow,
+                classify_udp_protocol(&first_payload, port),
+                snapshot,
+                conn_log,
+                semaphore,
+                idle_timeout,
+                None,
+                client_scope,
+                first_payload,
+                hello_sni(hello),
+            )?;
+            self.pending
+                .get_mut(&flow)
+                .context("pending transparent UDP flow disappeared")?
+                .queued = gathered.queued;
+            return Ok(());
         }
         self.maintain();
+        let protocol = classify_udp_protocol(&payload, port);
+        let mut quic_sni = None;
+        if protocol == "QUIC" && crate::runtime::udp_relay::is_quic_initial(&payload) {
+            let mut hello = QuicHelloAssembler::default();
+            match hello.push(&payload) {
+                QuicHello::Incomplete => {
+                    // A ClientHello spanning several Initial packets is
+                    // gathered before routing, so decisions see its SNI.
+                    ensure_establish_capacity(self.pending.len(), self.establishing.len())?;
+                    let mut pending = PendingFlow::new();
+                    pending.hello = Some(hello);
+                    pending.queue(payload)?;
+                    self.pending.insert(flow, pending);
+                    return Ok(());
+                }
+                hello => quic_sni = hello_sni(hello),
+            }
+        }
         self.spawn_establish(
             flow,
-            classify_udp_protocol(&payload, port),
+            protocol,
             snapshot,
             conn_log,
             semaphore,
@@ -319,6 +369,7 @@ impl TransparentUdpSessionTable {
             None,
             client_scope,
             payload.clone(),
+            quic_sni,
         )?;
         self.pending
             .get_mut(&flow)
@@ -338,6 +389,7 @@ impl TransparentUdpSessionTable {
         previous: Option<TransparentUdpRouteState>,
         client_scope: crate::runtime::capture::gateway::GatewayClientScope,
         first_payload: Vec<u8>,
+        quic_sni: Option<String>,
     ) -> Result<()> {
         ensure_establish_capacity(self.pending.len(), self.establishing.len())?;
         self.pending.insert(flow, PendingFlow::new());
@@ -358,6 +410,7 @@ impl TransparentUdpSessionTable {
                     previous,
                     client_scope,
                     first_payload,
+                    quic_sni,
                 ),
             )
             .await;
@@ -498,6 +551,13 @@ fn retire_session(reapers: &mut JoinSet<()>, session: ManagedSession) {
     reapers.spawn(session.shutdown());
 }
 
+fn hello_sni(hello: QuicHello) -> Option<String> {
+    match hello {
+        QuicHello::Sni(sni) => Some(sni),
+        QuicHello::Incomplete | QuicHello::Unavailable => None,
+    }
+}
+
 fn ensure_establish_capacity(pending: usize, establishing: usize) -> Result<()> {
     if pending >= MAX_PENDING_FLOWS || establishing >= MAX_PENDING_FLOWS {
         bail!("transparent UDP pending-flow limit ({MAX_PENDING_FLOWS}) reached");
@@ -526,6 +586,7 @@ async fn establish_session(
     previous: Option<TransparentUdpRouteState>,
     client_scope: crate::runtime::capture::gateway::GatewayClientScope,
     first_payload: Vec<u8>,
+    quic_sni: Option<String>,
 ) -> Result<EstablishOutcome> {
     let source = flow.source;
     let destination = flow.destination;
@@ -646,7 +707,7 @@ async fn establish_session(
         crate::runtime::general::QuicAction::Adaptive => {
             let handshake = crate::runtime::udp_relay::is_quic_initial(&first_payload);
             let probe_host = handshake
-                .then(|| crate::runtime::http_inspect::quic_initial_sni(&first_payload))
+                .then(|| quic_sni.clone())
                 .flatten()
                 .unwrap_or_else(|| host.clone());
             let verdict = crate::runtime::adaptive_quic::detector().decide(&probe_host, handshake);
@@ -668,7 +729,7 @@ async fn establish_session(
             source.ip(),
             &host,
             destination.port(),
-            &first_payload,
+            quic_sni.as_deref(),
         )
     {
         tracing::debug!(
@@ -1050,6 +1111,7 @@ mod tests {
                     None,
                     GatewayClientScope::Local,
                     b"ping".to_vec(),
+                    None,
                 );
                 tokio::time::timeout(Duration::from_secs(5), establish)
                     .await
@@ -1180,6 +1242,45 @@ mod tests {
                 assert!(!table.has_state(), "a blocked QUIC flow keeps no state");
             }
             assert_eq!(conn_log.metrics().await.live, 0);
+            table.shutdown().await;
+            runtime.close().await;
+        }
+
+        #[tokio::test]
+        async fn split_quic_client_hello_is_gathered_before_routing() {
+            let runtime = ScriptedRuntime::new("[Rule]\nFINAL,DIRECT\n", immediate_scan).await;
+            let conn_log = ConnectionLog::new(16);
+            let semaphore = Arc::new(Semaphore::new(4));
+            let (sink, _written) = TunPacketSink::for_test(1500);
+            let mut table = TransparentUdpSessionTable::new(TransparentUdpCapture::Tun(sink));
+            let flow = TransparentUdpFlow {
+                source: "127.0.0.1:40002".parse().unwrap(),
+                destination: "127.0.0.1:443".parse().unwrap(),
+            };
+            let (first, second) =
+                crate::runtime::http_inspect::quic_test_packets::split_initials(1);
+            let handle = |table: &mut TransparentUdpSessionTable, payload: &Vec<u8>| {
+                table
+                    .handle_datagram(
+                        flow,
+                        payload.clone(),
+                        Arc::clone(&runtime.snapshot),
+                        &conn_log,
+                        &semaphore,
+                        Duration::from_secs(30),
+                        GatewayClientScope::Local,
+                    )
+                    .unwrap();
+            };
+            handle(&mut table, &first);
+            assert!(table.establishing.is_empty(), "routing waits for the hello");
+            assert!(table.pending[&flow].hello.is_some());
+
+            handle(&mut table, &second);
+            assert_eq!(table.establishing.len(), 1);
+            let pending = &table.pending[&flow];
+            assert!(pending.hello.is_none());
+            assert_eq!(pending.queued, [first, second]);
             table.shutdown().await;
             runtime.close().await;
         }

@@ -420,6 +420,10 @@ impl MitmRuntime {
         self.h2
     }
 
+    pub(crate) fn auto_quic_block_enabled(&self) -> bool {
+        self.auto_quic_block
+    }
+
     pub(crate) fn should_block_quic(&self, client: IpAddr, host: &str, port: u16) -> bool {
         self.auto_quic_block && self.should_intercept(client, host, port)
     }
@@ -633,7 +637,7 @@ fn issuer_from_material(
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     #[test]
@@ -744,7 +748,7 @@ mod tests {
             .encode(store.writer("mock-secret").write().unwrap())
     }
 
-    fn sample_runtime(hostname: &str, auto_quic_block: bool) -> Arc<MitmRuntime> {
+    pub(crate) fn sample_runtime(hostname: &str, auto_quic_block: bool) -> Arc<MitmRuntime> {
         let encoded = test_p12();
         let toggle = if auto_quic_block { "true" } else { "false" };
         let profile = crate::profile::parse_str(

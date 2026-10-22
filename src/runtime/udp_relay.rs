@@ -14,6 +14,7 @@ pub mod bench;
 mod cache;
 mod opening;
 mod outbound_sessions;
+mod quic_hello;
 mod session;
 
 pub(crate) use crate::runtime::transport::PolicyDatagram;
@@ -106,7 +107,8 @@ where
         let mut route_cache: HashMap<(String, u16), CachedUdpRoute> = HashMap::new();
         let mut pending_policy_sweeps = HashSet::new();
         let mut opening = OpeningUdpSessions::default();
-        loop {
+        let mut quic_hellos = quic_hello::QuicHelloGate::default();
+        'worker: loop {
             let packet = tokio::select! {
                 biased;
                 _ = &mut stop_rx => break,
@@ -121,24 +123,26 @@ where
             };
             let (packet, from) = packet;
             ctx.activity.mark();
-            let handled = tokio::select! {
-                biased;
-                _ = &mut stop_rx => break,
-                handled = handle_client_udp(
-                    &worker_socket,
-                    &packet,
-                    from,
-                    &ctx,
-                    &engine,
-                    &conn_log,
-                    &mut sessions,
-                    &mut route_cache,
-                    &mut pending_policy_sweeps,
-                    &mut opening,
-                ) => handled,
-            };
-            if let Err(error) = handled {
-                debug!(error = %error, "socks5 udp packet drop");
+            for packet in quic_hellos.admit(&ctx.http_inspect, from.ip(), packet) {
+                let handled = tokio::select! {
+                    biased;
+                    _ = &mut stop_rx => break 'worker,
+                    handled = handle_client_udp(
+                        &worker_socket,
+                        &packet,
+                        from,
+                        &ctx,
+                        &engine,
+                        &conn_log,
+                        &mut sessions,
+                        &mut route_cache,
+                        &mut pending_policy_sweeps,
+                        &mut opening,
+                    ) => handled,
+                };
+                if let Err(error) = handled {
+                    debug!(error = %error, "socks5 udp packet drop");
+                }
             }
         }
         // Dropping the set aborts unfinished opens; a finished but unclaimed
@@ -286,14 +290,6 @@ async fn handle_client_udp(
     opening: &mut OpeningUdpSessions,
 ) -> Result<()> {
     let (host, port, payload) = parse_socks5_udp(packet)?;
-    if classify_udp_protocol(payload, port).eq_ignore_ascii_case("QUIC")
-        && ctx
-            .http_inspect
-            .should_drop_quic(from.ip(), &host, port, payload)
-    {
-        debug!(%host, port, "blocked SOCKS QUIC datagram (MITM auto-quic-block)");
-        return Ok(());
-    }
     let cache_key = (host.clone(), port);
     let mut sweep_sessions = false;
     let mut sweep_association_sessions = false;

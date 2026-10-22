@@ -59,6 +59,9 @@ in the compatibility, protocol maturity, interoperability, and performance docum
 - Tailscale policies no longer accept connections from tailnet peers unless peer access is enabled.
 - Snell v6 UDP sessions send their first datagram right after the tunnel request instead of waiting
   a round trip for the tunnel reply.
+- QUIC SNI detection for `auto-quic-block` and adaptive `block-quic` reassembles a ClientHello
+  spread over several Initial packets, accepts out-of-order CRYPTO frames and coalesced packets, and
+  reads draft-29 to draft-32 Initials.
 
 ### Fixed
 

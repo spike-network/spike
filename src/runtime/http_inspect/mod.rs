@@ -22,8 +22,12 @@ pub(crate) use body::{BodyDirection, BodyRewriteRules};
 pub(crate) use map_local::MapLocalRules;
 pub(crate) use map_local::read_editor_map_local_binding;
 pub(crate) use mitm::MitmRuntime;
+#[cfg(test)]
+pub(crate) use mitm::tests::sample_runtime as sample_mitm_runtime;
 pub(crate) use peek::{InspectHint, PrefixedStream, http_request_url, peek_inspect_hint};
-pub(crate) use quic_sni::quic_initial_sni;
+#[cfg(test)]
+pub(crate) use quic_sni::test_packets as quic_test_packets;
+pub(crate) use quic_sni::{QuicHello, QuicHelloAssembler};
 pub(crate) use rewrite::{RewriteRules, UrlRewriteOutcome};
 
 #[derive(Clone, Default)]
@@ -260,12 +264,13 @@ impl HttpInspectConfig {
         }
     }
 
+    /// Whether QUIC to `host` is dropped, given the SNI of its ClientHello.
     pub(crate) fn should_drop_quic(
         &self,
         client: IpAddr,
         host: &str,
         port: u16,
-        payload: &[u8],
+        sni: Option<&str>,
     ) -> bool {
         if self.should_block_quic(client, host, port) {
             return true;
@@ -273,7 +278,23 @@ impl HttpInspectConfig {
         let Some(mitm) = &self.mitm else {
             return false;
         };
-        quic_initial_sni(payload).is_some_and(|sni| mitm.should_block_quic_sni(client, &sni, port))
+        sni.is_some_and(|sni| mitm.should_block_quic_sni(client, sni, port))
+    }
+
+    /// Whether any QUIC flow can be dropped for MITM.
+    pub(crate) fn blocks_quic(&self) -> bool {
+        self.mitm
+            .as_ref()
+            .is_some_and(|mitm| mitm.auto_quic_block_enabled())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_mitm(mitm: Arc<MitmRuntime>) -> Self {
+        Self {
+            mitm: Some(mitm),
+            mitm_enabled: Arc::new(AtomicBool::new(true)),
+            ..Self::default()
+        }
     }
 }
 
