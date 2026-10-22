@@ -787,6 +787,8 @@ async fn establish_session(
             client: route.client.clone(),
         },
         UdpSessionRoute {
+            preferred_source_port: matches!(capture, TransparentUdpCapture::WireGuard(_))
+                .then_some(flow.source.port()),
             dns: crate::runtime::inbound::connection_dns_decision(&host, &route.resolved_addresses),
             pre_matching: route.pre_matching_reject,
             engine: Arc::clone(&snapshot.engine),

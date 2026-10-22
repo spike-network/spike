@@ -659,24 +659,69 @@ fn bind_udp_socket_std_at(bind: SocketAddr, opts: DialOptions) -> Result<std::ne
     Ok(socket.into())
 }
 
-/// Retain a forwarded client's source port, falling back only when it is occupied.
+/// Prefer a forwarded client's source port, falling back when it cannot be bound.
 pub fn bind_udp_socket_with_preferred_address(
-    mut bind: SocketAddr,
+    bind: SocketAddr,
     opts: DialOptions,
 ) -> Result<UdpSocket> {
-    let socket = match bind_udp_socket_std_at(bind, opts) {
-        Err(error)
-            if bind.port() != 0
-                && error
-                    .downcast_ref::<std::io::Error>()
-                    .is_some_and(|error| error.kind() == std::io::ErrorKind::AddrInUse) =>
-        {
-            bind.set_port(0);
-            bind_udp_socket_std_at(bind, opts)?
-        }
-        result => result?,
-    };
+    let socket = bind_udp_preferred(bind, |address| bind_udp_socket_std_at(address, opts))?;
     UdpSocket::from_std(socket).context("register UDP socket with async runtime")
+}
+
+fn bind_udp_preferred<T>(
+    mut bind: SocketAddr,
+    mut bind_once: impl FnMut(SocketAddr) -> Result<T>,
+) -> Result<T> {
+    match bind_once(bind) {
+        Err(_) if bind.port() != 0 => {
+            bind.set_port(0);
+            bind_once(bind)
+        }
+        result => result,
+    }
+}
+
+#[cfg(test)]
+mod preferred_port_tests {
+    use super::*;
+
+    #[test]
+    fn denied_low_source_port_falls_back_and_second_error_is_preserved() {
+        let address: SocketAddr = "127.0.0.1:123".parse().unwrap();
+        let mut attempts = Vec::new();
+        let result = bind_udp_preferred(address, |address| {
+            attempts.push(address);
+            if address.port() != 0 {
+                return Err(std::io::Error::from(std::io::ErrorKind::PermissionDenied).into());
+            }
+            Ok(address)
+        })
+        .unwrap();
+        assert_eq!(attempts, [address, SocketAddr::new(address.ip(), 0)]);
+        assert_eq!(result.port(), 0);
+        let error = bind_udp_preferred::<()>(address, |address| {
+            Err(std::io::Error::from(if address.port() == 0 {
+                std::io::ErrorKind::AddrNotAvailable
+            } else {
+                std::io::ErrorKind::PermissionDenied
+            })
+            .into())
+        })
+        .unwrap_err();
+        assert_eq!(
+            error.downcast_ref::<std::io::Error>().unwrap().kind(),
+            std::io::ErrorKind::AddrNotAvailable
+        );
+        let mut calls = 0;
+        assert!(
+            bind_udp_preferred::<()>(SocketAddr::new(address.ip(), 0), |_| {
+                calls += 1;
+                Err(std::io::Error::from(std::io::ErrorKind::PermissionDenied).into())
+            })
+            .is_err()
+        );
+        assert_eq!(calls, 1);
+    }
 }
 
 pub fn bind_udp_socket(ipv6: bool, opts: DialOptions) -> Result<UdpSocket> {

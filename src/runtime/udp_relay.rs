@@ -481,6 +481,7 @@ async fn handle_client_udp(
             client: None,
         },
         UdpSessionRoute {
+            preferred_source_port: None,
             engine: Arc::clone(engine),
             resolver: Arc::clone(&ctx.dns),
             policy: route.policy.clone(),
@@ -746,6 +747,7 @@ pub(crate) async fn open_udp_session(
     permit: Option<OwnedSemaphorePermit>,
 ) -> Result<UdpSessionHandle> {
     let UdpSessionRoute {
+        preferred_source_port,
         engine,
         resolver,
         policy,
@@ -765,10 +767,6 @@ pub(crate) async fn open_udp_session(
     }
     let suppress_smart_failure = Arc::new(AtomicBool::new(false));
     let wake_epoch = crate::runtime::network_change::transport_wake_epoch();
-    let preferred_source_port = (log.kind == "wireguard-udp-session")
-        .then(|| log.peer.parse::<std::net::SocketAddr>())
-        .transpose()?
-        .map(|source| source.port());
     let mut datagram = open_leaf_datagram(
         &engine,
         &leaf_name,

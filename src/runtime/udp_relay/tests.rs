@@ -231,6 +231,7 @@ async fn system_wake_retires_udp_session_but_new_session_still_transfers() {
                 client: None,
             },
             UdpSessionRoute {
+                preferred_source_port: None,
                 engine: Arc::clone(&engine),
                 resolver: DnsResolver::new(crate::runtime::dns::DnsConfig::default()),
                 policy: "Proxy".into(),
@@ -323,6 +324,7 @@ async fn udp_session_records_a_process_lookup_that_finishes_after_it_opens() {
             client: None,
         },
         UdpSessionRoute {
+            preferred_source_port: None,
             engine: Arc::clone(&engine),
             resolver: DnsResolver::new(crate::runtime::dns::DnsConfig::default()),
             policy: "DIRECT".into(),
@@ -3084,15 +3086,16 @@ async fn wireguard_forwarded_direct_udp_retains_the_source_port_when_available()
         let session = open_udp_session(
             UdpReplySink::Channel(reply_tx),
             UdpSessionLog {
-                peer: format!("192.0.2.2:{source_port}"),
+                peer: "mock-peer".into(),
                 host: "127.0.0.1".into(),
                 port,
-                kind: "wireguard-udp-session",
+                kind: "mock-udp-record",
                 protocol: "UDP",
                 process: Default::default(),
                 client: None,
             },
             UdpSessionRoute {
+                preferred_source_port: Some(source_port),
                 engine: Arc::clone(&engine),
                 resolver: DnsResolver::new(Default::default()),
                 policy: "DIRECT".into(),

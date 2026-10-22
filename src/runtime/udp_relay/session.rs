@@ -408,6 +408,7 @@ impl DatagramUnderlying {
 }
 
 pub(crate) struct UdpSessionRoute {
+    pub preferred_source_port: Option<u16>,
     pub engine: Arc<PolicyEngine>,
     pub resolver: Arc<DnsResolver>,
     pub policy: String,

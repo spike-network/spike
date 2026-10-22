@@ -238,7 +238,7 @@ MITM 原始配置编辑通过 FFI 的 `mitm_schema`、`mitm_entries`、`update_m
 
 WireGuard 的本地多来源表单可按命名 section 切换物理文件。`update_wireguard_source` 的可选 `fragment` 模式仍校验本文件声明的字段及 peer，但允许必需字段在其他来源；保存事务必须调用 `validate_wireguard_file` 展开配置后复用 runtime 校验完整命名配置，失败回滚。默认完整源码编辑继续要求本文件包含完整配置。这两个接口不启动隧道、不访问网络、不求值条件，错误不返回字段值或文件路径。
 
-WireGuard peer 访问本机服务或经规则 DIRECT 转发 UDP 时，先尝试绑定客户端原始源端口；端口被占用才退回系统分配端口。IPv4/IPv6 保留原地址族，DIRECT 仍应用配置的物理接口和流量类别；其他绑定错误明确失败，不抢占现有 socket，也不改变代理策略或其底层传输端口。
+WireGuard peer 访问本机服务或经规则 DIRECT 转发 UDP 时，先尝试绑定客户端原始源端口；首选端口不可用（包括端口占用或低端口权限不足）时回退系统分配端口，回退也失败才返回错误。源端口由 WireGuard capture 分支显式传入，不从日志字段推断。IPv4/IPv6 保留原地址族，DIRECT 仍应用配置的物理接口和流量类别，不抢占现有 socket，也不改变代理策略或其底层传输端口。
 
 `file_mitm_ca_material` 是本地编辑器专用的 FFI 读取接口，展开本地 include 后复用 runtime 的 CA 解析，支持内联证书及 Keystore 引用，引用错误不会回退到内联材料。无证书声明时返回空材料；不下载远程来源、不叠加模块、不求值条件。结果包含私钥归档和密码，禁止记录日志或公开到控制 API。macOS 客户端可用其检查证书、导出公钥证书及按用户操作安装信任，不改写 Keystore 引用。`generate_mitm_ca` 在宿主没有系统工具时生成新的自签 CA（ECDSA P-256，十年有效，随机密码），返回可写入 `ca-p12` / `ca-passphrase` 的材料和证书描述；`inspect_mitm_ca` 按数据面相同的方式校验材料并返回通用名、DER、SHA-1 / SHA-256 指纹及有效期，供 Windows 客户端安装和查询证书存储中的信任。两者都不写文件、不修改信任存储，材料同样禁止记录日志。
 
