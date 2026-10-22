@@ -2,6 +2,7 @@
 
 use std::io;
 use std::num::NonZeroU32;
+#[cfg(unix)]
 use std::os::fd::BorrowedFd;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -15,6 +16,7 @@ pub struct SocketInterface {
 /// `None` means the kernel has not recorded an outbound interface. This does
 /// not identify an individual received datagram's ingress interface, or predict
 /// where a future send will go. Other platforms return `Unsupported`.
+#[cfg(unix)]
 pub fn last_outbound_interface(socket: BorrowedFd<'_>) -> io::Result<Option<SocketInterface>> {
     #[cfg(target_os = "macos")]
     {
@@ -28,6 +30,37 @@ pub fn last_outbound_interface(socket: BorrowedFd<'_>) -> io::Result<Option<Sock
             "socket outbound interface observation is not implemented on this platform",
         ))
     }
+}
+
+#[cfg(windows)]
+pub(crate) fn interface_from_index(index: u32) -> io::Result<Option<SocketInterface>> {
+    use windows_sys::Win32::NetworkManagement::IpHelper::{
+        ConvertInterfaceIndexToLuid, ConvertInterfaceLuidToAlias,
+    };
+    use windows_sys::Win32::NetworkManagement::Ndis::NET_LUID_LH;
+    let Some(index) = NonZeroU32::new(index) else {
+        return Ok(None);
+    };
+    let mut luid = NET_LUID_LH::default();
+    // SAFETY: both the index and output storage have the documented native types.
+    let status = unsafe { ConvertInterfaceIndexToLuid(index.get(), &mut luid) };
+    if status != 0 {
+        return Err(io::Error::from_raw_os_error(status as i32));
+    }
+    let mut alias = [0u16; 257];
+    // SAFETY: alias has the supplied capacity in UTF-16 code units; luid is initialized.
+    let status = unsafe { ConvertInterfaceLuidToAlias(&luid, alias.as_mut_ptr(), alias.len()) };
+    if status != 0 {
+        return Err(io::Error::from_raw_os_error(status as i32));
+    }
+    let end = alias.iter().position(|&unit| unit == 0).ok_or_else(|| {
+        io::Error::new(
+            io::ErrorKind::InvalidData,
+            "interface alias is not terminated",
+        )
+    })?;
+    let name = String::from_utf16_lossy(&alias[..end]);
+    Ok((!name.is_empty()).then_some(SocketInterface { index, name }))
 }
 
 #[cfg(any(target_os = "macos", target_os = "linux"))]

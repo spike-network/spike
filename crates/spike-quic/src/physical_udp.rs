@@ -1,4 +1,4 @@
-//! Native macOS Quinn I/O with engine-owned physical byte observations.
+//! Native desktop Quinn I/O with engine-owned physical byte observations.
 
 use quinn::udp::{EcnCodepoint, RecvMeta, Transmit, UdpSocketState};
 use quinn::{AsyncUdpSocket, UdpPoller};
@@ -27,7 +27,7 @@ impl PhysicalUdpSocket {
         let io = UdpSocket::from_std(socket)?;
         // Linux keeps quinn-udp's batched GRO receive; the single-message
         // metadata path would trade throughput for ingress labels.
-        let ingress_metadata = cfg!(target_os = "macos")
+        let ingress_metadata = cfg!(any(target_os = "macos", windows))
             && UdpInterfaceReceiver::new(&io)
                 .map_err(
                     |error| tracing::debug!(%error, "QUIC ingress interface metadata unavailable"),
@@ -67,13 +67,19 @@ impl PhysicalUdpSocket {
             );
             // Quinn's native single-message path consumes but never delivers
             // truncated payloads. Physical observations still retain the read.
-            if packet.payload_truncated {
+            // Lost Windows ancillary data may hide a URO stride. Keep physical
+            // byte observations, but do not merge coalesced datagrams for Quinn.
+            if packet.payload_truncated || (cfg!(windows) && packet.metadata_truncated) {
                 continue;
             }
+            #[cfg(windows)]
+            let stride = packet.segment_size.unwrap_or(packet.bytes);
+            #[cfg(not(windows))]
+            let stride = packet.bytes;
             meta[0] = RecvMeta {
                 addr: packet.source,
                 len: packet.bytes,
-                stride: packet.bytes,
+                stride,
                 ecn: packet.traffic_class.and_then(EcnCodepoint::from_bits),
                 dst_ip: packet.destination,
             };
@@ -126,7 +132,11 @@ impl AsyncUdpSocket for PhysicalUdpSocket {
                 // Preserve Quinn's non-fatal UDP/MTU-probe behavior, but never
                 // count bytes when the underlying syscall rejected the send.
                 Err(error) => {
-                    if error.raw_os_error() != Some(libc::EMSGSIZE) {
+                    #[cfg(unix)]
+                    let message_size_error = libc::EMSGSIZE;
+                    #[cfg(windows)]
+                    let message_size_error = 10040; // Winsock WSAEMSGSIZE.
+                    if error.raw_os_error() != Some(message_size_error) {
                         self.log_send_error(&error);
                     }
                     Ok(())
@@ -200,8 +210,11 @@ impl UdpPoller for WritePoller {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(target_os = "macos")]
     use quinn::Runtime;
-    use spike_transport::{PhysicalTrafficCounters, PhysicalTrafficSnapshot, UdpTrafficObserver};
+    #[cfg(target_os = "macos")]
+    use spike_transport::PhysicalTrafficSnapshot;
+    use spike_transport::{PhysicalTrafficCounters, UdpTrafficObserver};
     use std::future::poll_fn;
     use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
     use std::task::Waker;
@@ -411,11 +424,24 @@ mod tests {
             )
             .unwrap();
             socket.ingress_metadata = false;
-            let peer = UdpSocket::bind("[::1]:0").await.unwrap();
-            peer.set_tclass_v6(0x2b).unwrap();
-            peer.send_to(b"fallback", socket.local_addr().unwrap())
-                .await
-                .unwrap();
+            let peer = Arc::new(
+                PhysicalUdpSocket::new(
+                    raw(Ipv6Addr::LOCALHOST.into()),
+                    UdpTrafficContext::default(),
+                )
+                .unwrap(),
+            );
+            send(
+                peer,
+                &Transmit {
+                    destination: socket.local_addr().unwrap(),
+                    ecn: Some(EcnCodepoint::Ce),
+                    contents: b"fallback",
+                    segment_size: None,
+                    src_ip: None,
+                },
+            )
+            .await;
             let mut buffer = [0; 32];
             let meta = receive(&socket, &mut buffer).await;
             assert_eq!(&buffer[..meta.len], b"fallback");

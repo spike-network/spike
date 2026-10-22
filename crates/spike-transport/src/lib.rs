@@ -5,12 +5,12 @@
 //! protocol implementations may live in core or a dedicated protocol crate.
 
 mod datagram;
-#[cfg(any(target_os = "linux", test))]
+#[cfg(any(target_os = "linux", windows, test))]
 mod route_cache;
 #[cfg(target_os = "linux")]
 mod route_interface;
 mod socket;
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 mod socket_interface;
 mod stream;
 pub mod tasks;
@@ -20,7 +20,16 @@ mod tls;
 mod traffic;
 #[cfg(unix)]
 mod udp_interface;
+#[cfg(windows)]
+#[path = "udp_interface_windows.rs"]
+mod udp_interface;
 mod udp_traffic;
+#[cfg(any(windows, test))]
+mod windows_interface_policy;
+#[cfg(any(windows, test))]
+mod windows_packet_info;
+#[cfg(windows)]
+mod windows_route_interface;
 
 pub use datagram::{DatagramFeedback, DatagramObserver, PolicyDatagram, UdpSessionPacket};
 #[cfg(target_os = "linux")]
@@ -31,8 +40,10 @@ pub use socket::{
     bind_udp_socket_with_preferred_address, connect_candidates, interface_index_by_name,
     interleave_address_families, interleave_families_limited, order_dial_candidates,
 };
+#[cfg(any(unix, windows))]
+pub use socket_interface::SocketInterface;
 #[cfg(unix)]
-pub use socket_interface::{SocketInterface, last_outbound_interface};
+pub use socket_interface::last_outbound_interface;
 pub use stream::{AnyStream, AsyncRw, OutboundRoute, finish_pending_write, format_route_chain};
 pub use tcp_connection::TcpConnection;
 pub use tcp_retransmission::{
@@ -48,6 +59,8 @@ pub use traffic::{
     MeteredStream, PhysicalTrafficCounters, PhysicalTrafficSnapshot, StreamTrafficObserver,
     TcpTrafficContext,
 };
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 pub use udp_interface::{ReceivedUdpPacket, UdpInterfaceReceiver};
 pub use udp_traffic::{MeteredUdpSocket, UdpTrafficContext, UdpTrafficObserver};
+#[cfg(windows)]
+pub use windows_route_interface::routed_interface;

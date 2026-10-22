@@ -3,11 +3,11 @@ use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
 use tokio::net::TcpStream;
 
-#[cfg(any(target_os = "macos", target_os = "linux", test))]
+#[cfg(any(target_os = "macos", target_os = "linux", windows, test))]
 const MAX_INTERFACE_TRAFFIC_KEYS: usize = 128;
 
 /// Retained by RuntimeMetrics across reloads, never persisted. Labels are only
-/// taken from successful OS socket observations, not configured bindings.
+/// taken from verified OS socket metadata or route decisions, not configuration.
 #[derive(Debug, Default)]
 pub(super) struct InterfaceTraffic {
     interfaces: Mutex<BTreeMap<String, Arc<PhysicalTrafficCounters>>>,
@@ -37,17 +37,17 @@ impl InterfaceTraffic {
         }
     }
 
-    #[cfg(any(target_os = "macos", target_os = "linux", test))]
+    #[cfg(any(target_os = "macos", target_os = "linux", windows, test))]
     fn record(&self, interface: Option<String>, bytes: usize, received: bool) {
         self.record_with_fallback(interface, bytes, received, &self.unattributed);
     }
 
-    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[cfg(any(target_os = "macos", target_os = "linux", windows))]
     pub(super) fn record_udp(&self, interface: Option<String>, bytes: usize, received: bool) {
         self.record_with_fallback(interface, bytes, received, &self.udp_unattributed);
     }
 
-    #[cfg(any(target_os = "macos", target_os = "linux", test))]
+    #[cfg(any(target_os = "macos", target_os = "linux", windows, test))]
     fn record_with_fallback(
         &self,
         interface: Option<String>,
@@ -88,7 +88,13 @@ impl InterfaceTraffic {
             let interface = super::interface_udp::socket_interface(stream.as_fd(), None);
             self.record(interface, bytes, received);
         }
-        #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+        #[cfg(windows)]
+        {
+            use std::os::windows::io::AsSocket;
+            let interface = super::interface_udp::socket_interface(stream.as_socket(), None);
+            self.record(interface, bytes, received);
+        }
+        #[cfg(not(any(target_os = "macos", target_os = "linux", windows)))]
         {
             let _ = (stream, bytes, received);
         }

@@ -7,17 +7,17 @@ use std::marker::PhantomData;
 use std::net::SocketAddr;
 use std::rc::Rc;
 use std::sync::Arc;
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", windows))]
 use std::time::{Duration, Instant};
 use tokio::net::UdpSocket;
 
-/// Linux has no per-socket record of the egress interface, so a sent datagram
-/// is attributed by a kernel route lookup. One lookup per socket and
+/// Linux and Windows attribute sent datagrams by a kernel route decision,
+/// rather than macOS's last-outbound observation. One lookup per socket and
 /// destination per interval keeps steady flows off the per-datagram path.
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", windows))]
 const SENT_ROUTE_INTERVAL: Duration = Duration::from_secs(1);
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", windows))]
 struct SentRoute {
     destination: Option<SocketAddr>,
     resolved_at: Instant,
@@ -56,7 +56,7 @@ impl UdpTrafficContext {
     }
 
     pub fn meter<'a>(&self, socket: &'a UdpSocket) -> MeteredUdpSocket<'a> {
-        #[cfg(any(target_os = "macos", target_os = "linux"))]
+        #[cfg(any(target_os = "macos", target_os = "linux", windows))]
         let receiver = if self.is_scoped() {
             crate::UdpInterfaceReceiver::new(socket)
                 .map_err(
@@ -69,9 +69,9 @@ impl UdpTrafficContext {
         MeteredUdpSocket {
             socket,
             traffic: self.clone(),
-            #[cfg(any(target_os = "macos", target_os = "linux"))]
+            #[cfg(any(target_os = "macos", target_os = "linux", windows))]
             receiver,
-            #[cfg(target_os = "linux")]
+            #[cfg(any(target_os = "linux", windows))]
             sent_route: std::sync::Mutex::new(None),
         }
     }
@@ -99,7 +99,7 @@ impl UdpTrafficContext {
     }
 
     /// Counts bytes received on the interface with this kernel index.
-    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[cfg(any(target_os = "macos", target_os = "linux", windows))]
     pub fn received_on_index(&self, index: u32, bytes: usize) {
         if let Some(observer) = &self.0 {
             observer.received(interface_name(index).as_deref(), bytes);
@@ -107,7 +107,7 @@ impl UdpTrafficContext {
     }
 
     /// Counts bytes sent on the interface with this kernel index.
-    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[cfg(any(target_os = "macos", target_os = "linux", windows))]
     pub fn sent_on_index(&self, index: u32, bytes: usize) {
         if let Some(observer) = &self.0 {
             observer.sent_on(interface_name(index).as_deref(), bytes);
@@ -122,7 +122,7 @@ impl UdpTrafficContext {
     }
 }
 
-#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[cfg(any(target_os = "macos", target_os = "linux", windows))]
 fn interface_name(index: u32) -> Option<String> {
     crate::socket_interface::interface_from_index(index)
         .map_err(|error| tracing::debug!(%error, index, "UDP interface name unavailable"))
@@ -147,9 +147,9 @@ impl Drop for UdpTrafficGuard {
 pub struct MeteredUdpSocket<'a> {
     socket: &'a UdpSocket,
     traffic: UdpTrafficContext,
-    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[cfg(any(target_os = "macos", target_os = "linux", windows))]
     receiver: Option<crate::UdpInterfaceReceiver<'a>>,
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", windows))]
     sent_route: std::sync::Mutex<Option<SentRoute>>,
 }
 
@@ -171,7 +171,7 @@ impl MeteredUdpSocket<'_> {
     }
 
     fn sent(&self, destination: Option<SocketAddr>, bytes: usize) {
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", windows))]
         if let Some(observer) = &self.traffic.0 {
             observer.sent_on(self.sent_interface(destination).as_deref(), bytes);
             return;
@@ -179,9 +179,8 @@ impl MeteredUdpSocket<'_> {
         self.traffic.sent(self.socket, destination, bytes);
     }
 
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", windows))]
     fn sent_interface(&self, destination: Option<SocketAddr>) -> Option<String> {
-        use std::os::fd::AsFd;
         let now = Instant::now();
         let mut route = self
             .sent_route
@@ -193,7 +192,17 @@ impl MeteredUdpSocket<'_> {
         {
             return route.interface.clone();
         }
-        let interface = crate::routed_interface(self.socket.as_fd(), destination)
+        #[cfg(target_os = "linux")]
+        let socket = {
+            use std::os::fd::AsFd;
+            self.socket.as_fd()
+        };
+        #[cfg(windows)]
+        let socket = {
+            use std::os::windows::io::AsSocket;
+            self.socket.as_socket()
+        };
+        let interface = crate::routed_interface(socket, destination)
             .ok()
             .flatten()
             .map(|interface| interface.name);
@@ -224,7 +233,7 @@ impl MeteredUdpSocket<'_> {
     }
 
     pub fn try_recv_from(&self, buffer: &mut [u8]) -> io::Result<(usize, SocketAddr)> {
-        #[cfg(any(target_os = "macos", target_os = "linux"))]
+        #[cfg(any(target_os = "macos", target_os = "linux", windows))]
         if let Some(receiver) = &self.receiver {
             let packet = receiver.try_recv_from(buffer)?;
             self.traffic.received(

@@ -7,6 +7,10 @@ in the compatibility, protocol maturity, interoperability, and performance docum
 
 ### Added
 
+- Windows physical TCP/UDP traffic counters now use IP Helper socket route
+  decisions, explicit unicast bindings and per-packet UDP ingress metadata,
+  with bounded one-second route caching and host-compatible interface aliases.
+
 - Embedded hosts can save filtered runtime event logs to one process-lifetime file,
   with seven-day retention, per-line flushing and a bounded size limit.
 

@@ -247,7 +247,7 @@ Older servers may omit `ip_rewrite`; typed clients default it to zero.
 
 ## Scraping compatible metrics
 
-**Partial compatibility:** interface counters currently cover macOS and Linux
+**Partial compatibility:** interface counters currently cover macOS, Linux and Windows
 policy-directed outbound TCP opened by the shared connector and accepted proxy
 TCP sockets (HTTP/SOCKS, MTProto, TCP port forwarding, DNS hijack and Linux
 TPROXY capture), plus DIRECT, native Shadowsocks/SOCKS5 UDP, SOCKS5/DNS
@@ -368,6 +368,22 @@ netfilter reroutes after the lookup are not reflected. Failed lookups, and
 sends on an unconnected UDP socket without a destination, count as
 unattributed. Native QUIC sockets keep quinn-udp's batched GRO receive path on
 Linux, so their received bytes count as unattributed UDP.
+
+Windows uses IP Helper `GetBestRoute2` with the socket's local source and actual
+send destination (or connected peer), preferring explicit `IP_UNICAST_IF` or
+`IPV6_UNICAST_IF` bindings. Results and misses are cached for one second per
+source/destination/interface key, including IPv6 scope IDs; mapped IPv4 addresses
+are normalized. Labels use interface aliases, matching the Windows host's network
+interface list. Like Linux this is the kernel route decision, not observed
+transmit: a later routing change is visible after cache expiry. Rejected lookups
+and unconnected sockets without a destination stay unattributed. UDP receives use
+Winsock `WSARecvMsg` IPv4/IPv6 packet info when the provider supports it, never the
+last send's route. Missing or truncated ancillary data leaves the bytes
+unattributed; truncated payloads count only copied bytes. Native Windows QUIC
+keeps packet-info, ECN and coalesced datagram boundaries below protocol parsing;
+if control truncation loses those boundaries, it counts but does not deliver
+that receive to QUIC. This does not
+include external daemons' remote traffic or change logical traffic totals.
 
 DIRECT, native Shadowsocks and SOCKS5 UDP sessions use this receiver below logical
 datagram framing, with the engine owner passed explicitly into the session

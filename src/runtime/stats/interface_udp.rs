@@ -1,4 +1,4 @@
-#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[cfg(any(target_os = "macos", target_os = "linux", windows))]
 use super::interface_traffic::InterfaceTraffic;
 use std::io;
 use std::net::SocketAddr;
@@ -21,15 +21,35 @@ pub(super) fn socket_interface(
     interface.ok().flatten().map(|interface| interface.name)
 }
 
-#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[cfg(windows)]
+pub(super) fn socket_interface(
+    socket: std::os::windows::io::BorrowedSocket<'_>,
+    destination: Option<SocketAddr>,
+) -> Option<String> {
+    spike_transport::routed_interface(socket, destination)
+        .ok()
+        .flatten()
+        .map(|interface| interface.name)
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux", windows))]
 impl InterfaceTraffic {
     fn observe_udp_sent(&self, socket: &UdpSocket, destination: Option<SocketAddr>, bytes: usize) {
-        use std::os::fd::AsFd;
-        self.record_udp(socket_interface(socket.as_fd(), destination), bytes, false);
+        #[cfg(unix)]
+        let interface = {
+            use std::os::fd::AsFd;
+            socket_interface(socket.as_fd(), destination)
+        };
+        #[cfg(windows)]
+        let interface = {
+            use std::os::windows::io::AsSocket;
+            socket_interface(socket.as_socket(), destination)
+        };
+        self.record_udp(interface, bytes, false);
     }
 }
 
-#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[cfg(any(target_os = "macos", target_os = "linux", windows))]
 impl spike_transport::UdpTrafficObserver for InterfaceTraffic {
     fn received(&self, interface: Option<&str>, bytes: usize) {
         self.record_udp(interface.map(str::to_owned), bytes, true);
@@ -52,7 +72,7 @@ impl super::RuntimeMetrics {
         destination: SocketAddr,
     ) -> io::Result<usize> {
         let bytes = socket.try_send_to(buffer, destination)?;
-        #[cfg(any(target_os = "macos", target_os = "linux"))]
+        #[cfg(any(target_os = "macos", target_os = "linux", windows))]
         self.interface_traffic
             .observe_udp_sent(socket, Some(destination), bytes);
         Ok(bytes)
