@@ -634,3 +634,38 @@ UI_BASELINE_REF=bda01b3 npm run browser:cost
 全量请求优先于组切片，切换连接不等待旧连接。必需请求失败会取消并等待同批读请求结束。
 metrics 独立轮询，完成后可见页面间隔 1 秒、隐藏页面间隔 10 秒，前台恢复时立即刷新；隐藏页面
 跳过非必要的全量 watchdog。任务恢复与任务轮询仍独立运行，不把页面隐藏视为取消任务。
+
+## Two-million-entry local rule resources
+
+2026-10-22，macOS / Apple M5 Max / 64 GiB，同机 release 串行样本。每种资源在独立进程中
+生成临时文件，含 2,000,000 个唯一的 `mock-00000000.example.test` 格式域名；RULE-SET
+每行另加 `DOMAIN,`。不下载、不启动监听器、不访问网络，结束后删除文件。
+
+| 资源 | 文件字节 | 展开耗时 | 展开及路由构建总耗时 | 峰值 RSS | 末条命中 p50 / p99 | 未命中 p50 / p99 |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| DOMAIN-SET | 54,000,000 | 841 ms | 1,325 ms | 1,445,478,400 bytes | 83 / 125 ns | 83 / 84 ns |
+| RULE-SET | 68,000,000 | 736 ms | 1,177 ms | 1,445,101,568 bytes | 83 / 125 ns | 83 / 84 ns |
+
+匹配各采样 10,000 次；时间包含时钟开销，不是网络吞吐或跨机器性能承诺。RSS 使用 macOS
+`getrusage` 峰值，涵盖展开与索引构建；不含编译器，也不是整个运行时的稳态内存。
+
+峰值超过 1 GiB：2M 个 `ExpandedRule` 的结构体占 416,000,000 字节，字符串正文及来源
+占 536,000,039 字节（包含逐条复制的 origin/file 路径）；还有字符串分配、编译规则、匹配器
+和哈希索引开销。本次只移除条数限制，没有重构这些表示。字节预算限制输入及展开文本，不能
+当作进程 RSS 上限。根据实测 68 MB 最大源文件和 536 MB 展开文本，默认单资源预算取
+128 MiB，聚合来源取 512 MiB，展开文本及来源取 1 GiB，为多个资源及较长路径保留余量；
+这些预算仍会拒绝过大输入，不改变嵌套深度、文档数、冲突检查及事务回滚。
+
+可复测（临时文件由测试生成）：
+
+```bash
+SPIKE_SET_BENCH_KIND=DOMAIN-SET cargo test -p spike-core --release --features bench-internals --lib \
+  -- --ignored --exact runtime::router::bench::large_set_file_measurement --nocapture
+SPIKE_SET_BENCH_KIND=RULE-SET cargo test -p spike-core --release --features bench-internals --lib \
+  -- --ignored --exact runtime::router::bench::large_set_file_measurement --nocapture
+cargo test -p spike-profile --release --lib \
+  -- --ignored --exact profile::ruleset::tests::large_resources_have_no_entry_count_limit
+```
+
+最后一项分别验证 1,000,001 个有效成员的编辑器解析与展开；普通 CI 运行注入的小字节预算
+及资源类型边界测试，百万条测试为显式 release 验证，避免放大常规并行测试的峰值内存。

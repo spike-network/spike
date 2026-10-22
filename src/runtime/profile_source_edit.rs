@@ -50,7 +50,9 @@ pub fn verify_profile_source_edit(
                         .checked_add(document.original.len())?
                         .checked_add(document.source.len())
                 })
-                .is_some_and(|total| total <= 64 * 1024 * 1024),
+                .is_some_and(
+                    |total| total <= 2 * crate::profile::DEFAULT_MAX_TOTAL_RULESET_SOURCE_BYTES
+                ),
         "Configuration publication plan exceeds the limit"
     );
     let document_count = documents.len();

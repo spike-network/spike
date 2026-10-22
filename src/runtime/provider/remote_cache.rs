@@ -338,6 +338,13 @@ pub(crate) async fn load_bytes_with_policy(
     opts: &RemoteCacheOptions,
     fetch_policy: &RemoteFetchPolicy,
 ) -> Result<(Vec<u8>, PathBuf)> {
+    // Rule resources have their own memory budget; executable/configuration
+    // documents retain the smaller default. Explicit caller budgets still win.
+    let mut resource_options = opts.clone();
+    if resource_kind == "ruleset" && opts.max_bytes == DEFAULT_MAX_BYTES {
+        resource_options.max_bytes = crate::profile::DEFAULT_MAX_RULESET_SOURCE_BYTES;
+    }
+    let opts = &resource_options;
     if looks_like_url(path_or_url) {
         return fetch_url_cached(
             path_or_url,
@@ -1600,6 +1607,50 @@ async fn write_cache_atomic_async(
 mod tests {
     use super::*;
     use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+
+    #[tokio::test]
+    async fn rule_resource_budget_is_larger_without_relaxing_other_resource_types() {
+        let root = temp_dir("mock-large-ruleset");
+        fs::create_dir_all(&root).unwrap();
+        let path = root.join("mock-list");
+        fs::write(&path, "x".repeat(DEFAULT_MAX_BYTES + 1)).unwrap();
+        let options = RemoteCacheOptions::default();
+        let policy = RemoteFetchPolicy::default();
+        for (kind, allowed) in [("ruleset", true), ("script", false), ("include", false)] {
+            assert_eq!(
+                load_text_with_policy(
+                    "mock-list",
+                    &root,
+                    kind,
+                    kind,
+                    Duration::MAX,
+                    &options,
+                    &policy
+                )
+                .await
+                .is_ok(),
+                allowed
+            );
+        }
+        let options = RemoteCacheOptions {
+            max_bytes: 10,
+            ..options
+        };
+        assert!(
+            load_text_with_policy(
+                "mock-list",
+                &root,
+                "ruleset",
+                "ruleset",
+                Duration::MAX,
+                &options,
+                &policy
+            )
+            .await
+            .is_err()
+        );
+        fs::remove_dir_all(root).unwrap();
+    }
 
     #[test]
     fn cancelled_cache_writes_keep_staging_owned_until_blocking_io_finishes() {

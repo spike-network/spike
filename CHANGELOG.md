@@ -7,6 +7,10 @@ in the compatibility, protocol maturity, interoperability, and performance docum
 
 ### Added
 
+- Rule and domain sets no longer have entry-count limits. Shared byte budgets
+  cover 128 MiB per rule resource, 512 MiB of sources and 1 GiB of expanded text;
+  editors, retained previews, remote downloads and unlink verification agree.
+
 - Windows physical TCP/UDP traffic counters now use IP Helper socket route
   decisions, explicit unicast bindings and per-packet UDP ingress metadata,
   with bounded one-second route caching and host-compatible interface aliases.

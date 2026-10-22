@@ -209,11 +209,13 @@ pub use rule_schema::{
     supports_pre_matching, validate_rule_line, validate_rules,
 };
 pub use ruleset::{
-    BUILTIN_RULESETS, DEFAULT_RULESET_UPDATE_INTERVAL, ExpandOptions, ExpandReport, ExpandedRule,
-    ExpandedRuleDeclaration, RemoteRuleset, RulesetSourceReference, RulesetSourceReferences,
-    RulesetSourceTypes, builtin_ruleset, collect_remote_ruleset_urls, collect_remote_rulesets,
-    expand_profile_rules, expand_set_reference, expand_set_reference_from_entry,
-    host_set_reference, merge_remote_ruleset, resolve_ruleset_local_path, validate_rulesets,
+    BUILTIN_RULESETS, DEFAULT_MAX_EXPANDED_RULE_BYTES, DEFAULT_MAX_RULESET_SOURCE_BYTES,
+    DEFAULT_MAX_TOTAL_RULESET_SOURCE_BYTES, DEFAULT_RULESET_UPDATE_INTERVAL, ExpandOptions,
+    ExpandReport, ExpandedRule, ExpandedRuleDeclaration, RemoteRuleset, RulesetSourceReference,
+    RulesetSourceReferences, RulesetSourceTypes, builtin_ruleset, collect_remote_ruleset_urls,
+    collect_remote_rulesets, expand_profile_rules, expand_set_reference,
+    expand_set_reference_from_entry, host_set_reference, merge_remote_ruleset,
+    resolve_ruleset_local_path, validate_rulesets,
 };
 pub use ruleset_editor::{
     RulesetDefinition, RulesetProfileEntry, RulesetProfileMutation, edit_ruleset_profile_entry,

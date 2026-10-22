@@ -462,6 +462,17 @@ fn portable_path(base: &Path, path: &Path) -> Result<PathBuf> {
 }
 
 pub(super) fn read_file(path: &Path) -> Result<Vec<u8>> {
+    read_file_with_limit(path, MAX_FILE_BYTES)
+}
+
+pub(super) fn read_rule_resource_file(path: &Path) -> Result<Vec<u8>> {
+    read_file_with_limit(
+        path,
+        crate::profile::DEFAULT_MAX_RULESET_SOURCE_BYTES as u64,
+    )
+}
+
+fn read_file_with_limit(path: &Path, limit: u64) -> Result<Vec<u8>> {
     ensure!(
         std::fs::metadata(path)?.is_file(),
         "import dependency is not a regular file"
@@ -472,10 +483,10 @@ pub(super) fn read_file(path: &Path) -> Result<Vec<u8>> {
         "import dependency is not a regular file"
     );
     let mut bytes = Vec::new();
-    file.take(MAX_FILE_BYTES + 1).read_to_end(&mut bytes)?;
+    file.take(limit + 1).read_to_end(&mut bytes)?;
     ensure!(
-        bytes.len() as u64 <= MAX_FILE_BYTES,
-        "import dependency exceeds the 8 MiB limit"
+        bytes.len() as u64 <= limit,
+        "import dependency exceeds the {limit} byte limit"
     );
     Ok(bytes)
 }

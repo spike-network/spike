@@ -19,11 +19,19 @@ use tracing::info;
 
 const REMOTE_RULESET_LOAD_CONCURRENCY: usize = 8;
 const MAX_REMOTE_RULESET_DOCUMENTS: usize = 128;
-const MAX_REMOTE_RULESET_BYTES: usize = 64 * 1024 * 1024;
+const MAX_REMOTE_RULESET_BYTES: usize = crate::profile::DEFAULT_MAX_TOTAL_RULESET_SOURCE_BYTES;
 
 fn check_editor_sources(
     local: &HashMap<PathBuf, std::sync::Arc<str>>,
     remote: &HashMap<String, String>,
+) -> Result<()> {
+    check_editor_sources_with_limit(local, remote, MAX_REMOTE_RULESET_BYTES)
+}
+
+fn check_editor_sources_with_limit(
+    local: &HashMap<PathBuf, std::sync::Arc<str>>,
+    remote: &HashMap<String, String>,
+    max_bytes: usize,
 ) -> Result<()> {
     anyhow::ensure!(
         local.len().saturating_add(remote.len()) <= 512,
@@ -35,7 +43,7 @@ fn check_editor_sources(
         .chain(remote.values().map(String::len))
         .fold(0usize, usize::saturating_add);
     anyhow::ensure!(
-        bytes <= MAX_REMOTE_RULESET_BYTES,
+        bytes <= max_bytes,
         "Editor rule sources exceed the size limit"
     );
     Ok(())
@@ -410,13 +418,16 @@ mod tests {
             declarations.push_str(&format!("DOMAIN-SET:{name} = 192.0.2.5\n"));
         }
         let profile = crate::profile::parse_str(&declarations, &Default::default()).unwrap();
+        load_editor(&profile, fixture.0.clone(), options, Duration::MAX, &policy)
+            .await
+            .unwrap();
         assert!(
-            load_editor(&profile, fixture.0.clone(), options, Duration::MAX, &policy)
-                .await
-                .err()
-                .unwrap()
-                .to_string()
-                .contains("size limit")
+            check_editor_sources_with_limit(
+                &HashMap::new(),
+                &HashMap::from([("mock-source".into(), "abc".into())]),
+                2
+            )
+            .is_err()
         );
         assert_eq!(
             std::fs::read(fixture.0.join("Large0.list")).unwrap(),

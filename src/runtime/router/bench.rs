@@ -2,6 +2,115 @@ use super::*;
 use crate::profile::{ParseOptions, parse_str};
 use std::net::Ipv6Addr;
 
+#[test]
+#[ignore = "release-only two-million-entry local-file measurement; select SPIKE_SET_BENCH_KIND"]
+fn large_set_file_measurement() {
+    use std::io::Write;
+    use std::time::Instant;
+    const COUNT: usize = 2_000_000;
+    let kind = std::env::var("SPIKE_SET_BENCH_KIND").expect("DOMAIN-SET or RULE-SET");
+    assert!(matches!(kind.as_str(), "DOMAIN-SET" | "RULE-SET"));
+    let dir = std::env::temp_dir().join(format!("spike-large-set-{:x}", rand::random::<u64>()));
+    std::fs::create_dir(&dir).unwrap();
+    let path = dir.join("mock-list.txt");
+    let mut output = std::io::BufWriter::new(std::fs::File::create(&path).unwrap());
+    for index in 0..COUNT {
+        let prefix = if kind == "RULE-SET" { "DOMAIN," } else { "" };
+        writeln!(output, "{prefix}mock-{index:08}.example.test").unwrap();
+    }
+    output.flush().unwrap();
+    drop(output);
+    let source_bytes = std::fs::metadata(&path).unwrap().len();
+    let profile = parse_str(
+        &format!("[Rule]\n{kind},mock-list.txt,REJECT\nFINAL,DIRECT\n"),
+        &ParseOptions::default(),
+    )
+    .unwrap();
+    let started = Instant::now();
+    let report = crate::profile::expand_profile_rules(
+        &profile,
+        &crate::profile::ExpandOptions {
+            base_dir: dir.clone(),
+            ..Default::default()
+        },
+    );
+    let expand_ms = started.elapsed().as_millis();
+    assert!(
+        report
+            .diagnostics
+            .iter()
+            .all(|diagnostic| diagnostic.severity != crate::profile::Severity::Error),
+        "{:?}",
+        report.diagnostics
+    );
+    assert_eq!(report.rules.len(), COUNT + 1);
+    let text_bytes: usize = report
+        .rules
+        .iter()
+        .map(|entry| {
+            entry.rule.rtype.len()
+                + entry.rule.value.as_ref().map_or(0, String::len)
+                + entry.rule.policy.as_ref().map_or(0, String::len)
+                + entry.rule.raw.len()
+                + entry.origin.len()
+                + entry
+                    .file
+                    .as_ref()
+                    .map_or(0, |file| file.as_os_str().as_encoded_bytes().len())
+        })
+        .sum();
+    let expanded_struct_bytes = COUNT * std::mem::size_of::<crate::profile::ExpandedRule>();
+    let router = Router::from_expand_report(report, &profile);
+    let load_ms = started.elapsed().as_millis();
+    let mut latencies = Vec::new();
+    for (host, expected) in [
+        ("mock-01999999.example.test", "REJECT"),
+        ("missing.example.test", "DIRECT"),
+    ] {
+        let meta = RequestMeta {
+            host: host.into(),
+            port: 443,
+            ..Default::default()
+        };
+        let mut samples = Vec::new();
+        for _ in 0..10_000 {
+            let now = Instant::now();
+            let policy = std::hint::black_box(&router).match_policy(std::hint::black_box(&meta));
+            samples.push(now.elapsed().as_nanos());
+            assert_eq!(policy, expected);
+        }
+        samples.sort_unstable();
+        latencies.push(
+            serde_json::json!({"host": host, "p50_ns": samples[4999], "p99_ns": samples[9899]}),
+        );
+    }
+    #[cfg(unix)]
+    let peak_rss_bytes = {
+        let mut usage = std::mem::MaybeUninit::<libc::rusage>::zeroed();
+        // SAFETY: the output pointer is writable and getrusage only reads process counters.
+        assert_eq!(
+            unsafe { libc::getrusage(libc::RUSAGE_SELF, usage.as_mut_ptr()) },
+            0
+        );
+        // SAFETY: the successful call initialized usage.
+        let value = unsafe { usage.assume_init() }.ru_maxrss as u64;
+        if cfg!(target_os = "macos") {
+            value
+        } else {
+            value * 1024
+        }
+    };
+    #[cfg(not(unix))]
+    let peak_rss_bytes = 0u64;
+    println!(
+        "SET_BASELINE {}",
+        serde_json::json!({"kind":kind, "entries":COUNT,
+        "source_bytes":source_bytes, "expanded_text_bytes":text_bytes, "expanded_struct_bytes":expanded_struct_bytes,
+        "expand_ms":expand_ms, "load_ms":load_ms, "peak_rss_bytes":peak_rss_bytes, "matching":latencies})
+    );
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
 /// Matches a `*`/`?` glob as process-name and user-agent rules do.
 pub fn glob_match(pattern: &str, text: &str, ascii_case_insensitive: bool) -> bool {
     evaluate::glob_match_with_case(pattern, text, ascii_case_insensitive)

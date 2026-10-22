@@ -6,7 +6,7 @@ use super::{
 };
 
 pub fn ruleset_resource_entries(source: &str) -> Result<Vec<DomainSetEntry>, String> {
-    if source.len() > 8 * 1024 * 1024 || source.contains('\0') {
+    if source.len() > super::ruleset::DEFAULT_MAX_RULESET_SOURCE_BYTES || source.contains('\0') {
         return Err("ruleset resource exceeds the size limit or contains NUL bytes".into());
     }
     let mut entries = Vec::new();
@@ -14,9 +14,6 @@ pub fn ruleset_resource_entries(source: &str) -> Result<Vec<DomainSetEntry>, Str
         let body = raw.trim();
         if body.is_empty() || body.starts_with(['#', ';']) || body.starts_with("//") {
             continue;
-        }
-        if entries.len() >= 1_000_000 {
-            return Err("ruleset resource has too many entries".into());
         }
         let parsed = parse_ruleset_definition(body).and_then(|definition| {
             serialize_ruleset_definition(&definition)?;

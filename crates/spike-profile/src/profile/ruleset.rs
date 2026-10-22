@@ -20,10 +20,9 @@ use std::time::Duration;
 /// Built-in ruleset names that do not map to files.
 pub const BUILTIN_RULESETS: &[&str] = &["SYSTEM", "LAN"];
 pub const DEFAULT_RULESET_UPDATE_INTERVAL: Duration = Duration::from_secs(24 * 60 * 60);
-const DEFAULT_MAX_RULESET_SOURCE_BYTES: usize = 8 * 1024 * 1024;
-const DEFAULT_MAX_TOTAL_RULESET_SOURCE_BYTES: usize = 64 * 1024 * 1024;
-const DEFAULT_MAX_EXPANDED_RULES: usize = 500_000;
-const DEFAULT_MAX_EXPANDED_RULE_BYTES: usize = 64 * 1024 * 1024;
+pub const DEFAULT_MAX_RULESET_SOURCE_BYTES: usize = 128 * 1024 * 1024;
+pub const DEFAULT_MAX_TOTAL_RULESET_SOURCE_BYTES: usize = 512 * 1024 * 1024;
+pub const DEFAULT_MAX_EXPANDED_RULE_BYTES: usize = 1024 * 1024 * 1024;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RemoteRuleset {
@@ -122,8 +121,6 @@ pub struct ExpandOptions {
     pub max_source_bytes: usize,
     /// Maximum aggregate bytes accepted from unique set sources.
     pub max_total_source_bytes: usize,
-    /// Maximum concrete rules emitted by one expansion operation.
-    pub max_expanded_rules: usize,
     /// Maximum aggregate bytes retained in emitted rule text and origins.
     pub max_expanded_rule_bytes: usize,
 }
@@ -141,7 +138,6 @@ impl Default for ExpandOptions {
             retain_local_texts: false,
             max_source_bytes: DEFAULT_MAX_RULESET_SOURCE_BYTES,
             max_total_source_bytes: DEFAULT_MAX_TOTAL_RULESET_SOURCE_BYTES,
-            max_expanded_rules: DEFAULT_MAX_EXPANDED_RULES,
             max_expanded_rule_bytes: DEFAULT_MAX_EXPANDED_RULE_BYTES,
         }
     }
@@ -840,15 +836,13 @@ fn push_expanded_rule(
     }
     let bytes = expanded_rule_bytes(&expanded);
     let next_bytes = state.expanded_rule_bytes.saturating_add(bytes);
-    if report.rules.len() >= options.max_expanded_rules
-        || next_bytes > options.max_expanded_rule_bytes
-    {
+    if next_bytes > options.max_expanded_rule_bytes {
         state.budget_exhausted = true;
         report.diagnostics.push(Diagnostic {
             severity: Severity::Error,
             message: format!(
-                "ruleset expansion budget exceeded (max {} rules and {} bytes)",
-                options.max_expanded_rules, options.max_expanded_rule_bytes
+                "ruleset expansion budget exceeded (max {} bytes)",
+                options.max_expanded_rule_bytes
             ),
             line: expanded.line,
             file: expanded.file,
@@ -1720,7 +1714,7 @@ mod tests {
     }
 
     #[test]
-    fn expansion_stops_at_the_configured_rule_budget() {
+    fn expansion_stops_at_the_configured_byte_budget() {
         let profile = crate::profile::parse_str(
             "[Ruleset Many]\n\
              DOMAIN,one.example.test\n\
@@ -1732,10 +1726,12 @@ mod tests {
             &ParseOptions::default(),
         )
         .unwrap();
+        let baseline = expand_profile_rules(&profile, &ExpandOptions::default());
+        let budget = baseline.rules.iter().take(2).map(expanded_rule_bytes).sum();
         let report = expand_profile_rules(
             &profile,
             &ExpandOptions {
-                max_expanded_rules: 2,
+                max_expanded_rule_bytes: budget,
                 ..Default::default()
             },
         );
@@ -1755,6 +1751,51 @@ mod tests {
                 .iter()
                 .all(|expanded| expanded.rule.rtype == "DOMAIN")
         );
+    }
+
+    #[test]
+    #[ignore = "release-only million-entry resource regression"]
+    fn large_resources_have_no_entry_count_limit() {
+        const COUNT: usize = 1_000_001;
+        for (kind, line) in [
+            ("DOMAIN-SET", "example.test\n"),
+            ("RULE-SET", "DOMAIN,example.test\n"),
+        ] {
+            let source = line.repeat(COUNT);
+            let entries = if kind == "DOMAIN-SET" {
+                crate::profile::domain_set_entries(&source)
+            } else {
+                crate::profile::ruleset_resource_entries(&source)
+            }
+            .unwrap();
+            assert_eq!(entries.len(), COUNT);
+            assert!(entries.iter().all(|entry| entry.error.is_none()));
+            drop(entries);
+            let profile = crate::profile::parse_str(
+                &format!("[Rule]\n{kind},https://sets.example.test/mock-list,DIRECT\n"),
+                &ParseOptions::default(),
+            )
+            .unwrap();
+            let report = expand_profile_rules(
+                &profile,
+                &ExpandOptions {
+                    remote_texts: HashMap::from([(
+                        "https://sets.example.test/mock-list".into(),
+                        source,
+                    )]),
+                    ..Default::default()
+                },
+            );
+            assert!(
+                report
+                    .diagnostics
+                    .iter()
+                    .all(|diagnostic| diagnostic.severity != Severity::Error),
+                "{:?}",
+                report.diagnostics
+            );
+            assert_eq!(report.rules.len(), COUNT);
+        }
     }
 
     #[test]

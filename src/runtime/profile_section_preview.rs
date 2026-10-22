@@ -3832,12 +3832,12 @@ fn resource_namespace(
             origin.clone()
         };
         let path = path.canonicalize()?;
-        let bytes = super::profile_import::read_file(&path)?;
+        let bytes = super::profile_import::read_rule_resource_file(&path)?;
         total = total
             .checked_add(bytes.len())
             .context("Resource editor source size overflow")?;
         ensure!(
-            total <= 64 * 1024 * 1024,
+            total <= crate::profile::DEFAULT_MAX_TOTAL_RULESET_SOURCE_BYTES,
             "Resource editor sources exceed the size limit"
         );
         let original = String::from_utf8(bytes).context("Resource editor sources must be UTF-8")?;
@@ -4009,7 +4009,8 @@ pub async fn validate_cached_rule_resource_changes(
     );
     for document in documents {
         ensure!(
-            super::profile_import::read_file(&document.path)? == document.source.as_bytes(),
+            super::profile_import::read_rule_resource_file(&document.path)?
+                == document.source.as_bytes(),
             "Resource editor sources changed; reopen the editor"
         );
     }
@@ -4022,7 +4023,8 @@ pub async fn validate_cached_rule_resource_changes(
     validate_resource_namespace(&cached.loaded.profile, path, ruleset_name, &options)?;
     for document in documents {
         ensure!(
-            super::profile_import::read_file(&document.path)? == document.source.as_bytes(),
+            super::profile_import::read_rule_resource_file(&document.path)?
+                == document.source.as_bytes(),
             "Resource editor sources changed; reopen the editor"
         );
     }
@@ -4333,13 +4335,17 @@ fn input_fingerprints_with_scope(
             "Cached section exceeds the source limit"
         );
         let path = remote_cache::cache_file(cache_root, "ruleset", &resource);
-        let fingerprint = match remote_cache::read_bounded_bytes(&path, 8 * 1024 * 1024, true) {
+        let fingerprint = match remote_cache::read_bounded_bytes(
+            &path,
+            crate::profile::DEFAULT_MAX_RULESET_SOURCE_BYTES,
+            true,
+        ) {
             Ok(bytes) => {
                 total = total
                     .checked_add(bytes.len())
                     .context("Cached source size overflow")?;
                 ensure!(
-                    total <= 64 * 1024 * 1024,
+                    total <= crate::profile::DEFAULT_MAX_TOTAL_RULESET_SOURCE_BYTES,
                     "Cached section exceeds the size limit"
                 );
                 if let Ok(source) = std::str::from_utf8(&bytes) {

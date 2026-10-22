@@ -2610,13 +2610,13 @@ fn verify_cache_dependency_successor(
         let Ok(relative) = path.strip_prefix(previous) else {
             continue;
         };
-        let previous = super::profile_import::read_file(path)?;
-        let successor = super::profile_import::read_file(&current.join(relative))?;
+        let previous = super::profile_import::read_rule_resource_file(path)?;
+        let successor = super::profile_import::read_rule_resource_file(&current.join(relative))?;
         total = total
             .saturating_add(previous.len())
             .saturating_add(successor.len());
         ensure!(
-            total <= 128 * 1024 * 1024,
+            total <= 2 * profile::DEFAULT_MAX_TOTAL_RULESET_SOURCE_BYTES,
             "Unlink cache sources exceed the size limit"
         );
         ensure!(
@@ -2703,10 +2703,10 @@ fn dependency_fingerprints(paths: &BTreeSet<PathBuf>) -> Result<BTreeMap<PathBuf
                 Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
                 Err(error) => return Err(error.into()),
                 Ok(_) => {
-                    let bytes = super::profile_import::read_file(path)?;
+                    let bytes = super::profile_import::read_rule_resource_file(path)?;
                     total = total.saturating_add(bytes.len());
                     ensure!(
-                        total <= 64 * 1024 * 1024,
+                        total <= profile::DEFAULT_MAX_TOTAL_RULESET_SOURCE_BYTES,
                         "Unlink dependencies exceed the size limit"
                     );
                     Some(preview::fingerprint_bytes(path, &bytes)?)
@@ -2858,7 +2858,6 @@ fn rule_digest(
 ) -> Result<String> {
     let expansion_options = options.clone();
     let mut digest = Sha256::new();
-    let mut count = 0usize;
     let mut bytes = 0usize;
     for report in preview::resource_expansions(profile, root, &expansion_options) {
         ensure!(
@@ -2875,7 +2874,7 @@ fn rule_digest(
         digest.update(report.rules.len().to_le_bytes());
         paths.extend(report.loaded_files);
         for (path, text) in report.loaded_local_texts {
-            let actual = super::profile_import::read_file(&path)?;
+            let actual = super::profile_import::read_rule_resource_file(&path)?;
             ensure!(
                 actual == text.as_bytes(),
                 "Local rule resource changed during unlinking"
@@ -2895,10 +2894,9 @@ fn rule_digest(
                 rule.flags,
                 rule.params,
             ))?;
-            count += 1;
             bytes = bytes.saturating_add(value.len());
             ensure!(
-                count <= 1_000_000 && bytes <= 64 * 1024 * 1024,
+                bytes <= profile::DEFAULT_MAX_EXPANDED_RULE_BYTES,
                 "Unlink expanded rules exceed the size limit"
             );
             digest.update(value.len().to_le_bytes());

@@ -150,12 +150,12 @@ pub(crate) fn retain_remote_rule_documents(
     documents: std::collections::HashMap<String, String>,
 ) -> Option<std::collections::HashMap<String, String>> {
     let total = documents.values().try_fold(0usize, |total, text| {
-        if text.len() > 8 * 1024 * 1024 {
+        if text.len() > profile::DEFAULT_MAX_RULESET_SOURCE_BYTES {
             return None;
         }
         total
             .checked_add(text.len())
-            .filter(|total| *total <= 64 * 1024 * 1024)
+            .filter(|total| *total <= profile::DEFAULT_MAX_TOTAL_RULESET_SOURCE_BYTES)
     });
     total.map(|_| documents)
 }
@@ -219,7 +219,7 @@ where
             .checked_add(document.content.len())
             .ok_or_else(|| anyhow!("rule resource exceeds the size limit"))?;
         ensure!(
-            total <= 64 * 1024 * 1024,
+            total <= profile::DEFAULT_MAX_TOTAL_RULESET_SOURCE_BYTES,
             "rule resource exceeds the size limit"
         );
         if index == 0
@@ -425,7 +425,7 @@ pub(crate) fn read_only_rule_resource_document(
     content: String,
 ) -> Result<RuleResourceDocument> {
     ensure!(
-        content.len() <= 8 * 1024 * 1024,
+        content.len() <= profile::DEFAULT_MAX_RULESET_SOURCE_BYTES,
         "rule resource exceeds the size limit"
     );
     let path = PathBuf::from(if let Some((name, _)) = profile::builtin_ruleset(value) {
@@ -501,7 +501,7 @@ pub(crate) fn read_only_named_resource_document(
     let content = profile::profile_section_view_source(profile, "Ruleset", Some(&name), None)
         .map_err(anyhow::Error::msg)?;
     ensure!(
-        content.len() <= 8 * 1024 * 1024,
+        content.len() <= profile::DEFAULT_MAX_RULESET_SOURCE_BYTES,
         "rule resource exceeds the size limit"
     );
     let path = PathBuf::from(format!(
@@ -722,9 +722,10 @@ fn read_text(path: &std::path::Path) -> Result<String> {
         "rule resource must be a regular file"
     );
     let mut bytes = Vec::new();
-    file.take(8 * 1024 * 1024 + 1).read_to_end(&mut bytes)?;
+    file.take(profile::DEFAULT_MAX_RULESET_SOURCE_BYTES as u64 + 1)
+        .read_to_end(&mut bytes)?;
     ensure!(
-        bytes.len() <= 8 * 1024 * 1024,
+        bytes.len() <= profile::DEFAULT_MAX_RULESET_SOURCE_BYTES,
         "rule resource exceeds the size limit"
     );
     String::from_utf8(bytes).map_err(|_| anyhow!("rule resource must be UTF-8 text"))
@@ -2106,7 +2107,7 @@ mod tests {
         assert!(
             retain_remote_rule_documents(std::collections::HashMap::from([(
                 "https://resource.example.test/rules".into(),
-                "x".repeat(8 * 1024 * 1024 + 1)
+                "x".repeat(profile::DEFAULT_MAX_RULESET_SOURCE_BYTES + 1)
             )]))
             .is_none()
         );

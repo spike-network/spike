@@ -2,8 +2,7 @@
 
 use serde::{Deserialize, Serialize};
 
-const MAX_BYTES: usize = 8 * 1024 * 1024;
-const MAX_ENTRIES: usize = 1_000_000;
+const MAX_BYTES: usize = super::ruleset::DEFAULT_MAX_RULESET_SOURCE_BYTES;
 
 #[derive(Debug, Serialize)]
 pub struct RuleResourceEntry {
@@ -85,9 +84,6 @@ pub fn domain_set_entries(source: &str) -> Result<Vec<DomainSetEntry>, String> {
         let value = raw_line.trim();
         if value.is_empty() || value.starts_with(['#', ';']) || value.starts_with("//") {
             continue;
-        }
-        if entries.len() >= MAX_ENTRIES {
-            return Err("domain set has too many entries".into());
         }
         let parsed = rule_type(value);
         entries.push(DomainSetEntry {
