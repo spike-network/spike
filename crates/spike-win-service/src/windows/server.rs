@@ -97,6 +97,12 @@ impl Platform for WindowsPlatform {
     fn clear_journal(&mut self) -> Result<()> {
         registry::clear_journal()
     }
+    fn ipv4_forwarding(&mut self, luid: u64) -> Result<Option<bool>> {
+        net::ipv4_forwarding(luid)
+    }
+    fn set_ipv4_forwarding(&mut self, luid: u64, enabled: bool) -> Result<()> {
+        net::set_ipv4_forwarding(luid, enabled)
+    }
 }
 
 #[derive(Default)]
@@ -303,6 +309,7 @@ fn handle(
         Request::Activate => "activate",
         Request::Validate => "validate",
         Request::Stop => "stop",
+        Request::SetGateway { .. } => "set gateway",
     };
     let result = match request {
         Request::Version => unreachable!("answered above"),
@@ -337,6 +344,15 @@ fn handle(
                 })
                 .map(|()| Response::Stopped),
         },
+        Request::SetGateway { enabled } => {
+            let Some((_, session)) = state.owner.as_mut() else {
+                return ServiceError::new(ErrorKind::NotPrepared, "no TUN session is prepared")
+                    .into();
+            };
+            session
+                .set_gateway(&mut WindowsPlatform, enabled)
+                .map(|enabled| Response::Gateway { enabled })
+        }
         Request::Activate | Request::Validate => {
             let Some((_, session)) = state.owner.as_mut() else {
                 return ServiceError::new(ErrorKind::NotPrepared, "no TUN session is prepared")
@@ -361,6 +377,9 @@ fn handle(
             log::info(format_args!("TUN session active; name resolution {dns:?}"));
         }
         Ok(Response::Stopped) if owned => log::info("TUN session stopped"),
+        Ok(Response::Gateway { enabled }) => {
+            log::info(format_args!("TUN gateway forwarding enabled={enabled}"))
+        }
         Ok(_) => {}
         Err(error) => log::warning(format_args!("TUN {action} failed: {error:#}")),
     }

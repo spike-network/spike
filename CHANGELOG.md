@@ -7,6 +7,8 @@ in the compatibility, protocol maturity, interoperability, and performance docum
 
 ### Added
 
+- Windows TUN service protocol v2 can prepare IPv4 gateway forwarding on its active session,
+  journal only interfaces it enabled, and restore owned forwarding on close or recovery.
 - macOS and Windows managed TUN hosts can toggle IPv4 gateway admission with `set_gateway`,
   inspect forwarding prerequisites without changing system settings, and resolve same-link
   client MAC addresses from the platform neighbor table. Status reports admission, client scope,

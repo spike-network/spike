@@ -9,7 +9,7 @@ use std::collections::BTreeSet;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::time::{Duration, Instant};
 use windows_sys::Win32::Foundation::{
-    ERROR_NOT_FOUND, ERROR_OBJECT_ALREADY_EXISTS, NO_ERROR, WIN32_ERROR,
+    ERROR_FILE_NOT_FOUND, ERROR_NOT_FOUND, ERROR_OBJECT_ALREADY_EXISTS, NO_ERROR, WIN32_ERROR,
 };
 use windows_sys::Win32::NetworkManagement::IpHelper::{
     ConvertInterfaceAliasToLuid, ConvertInterfaceLuidToGuid, CreateIpForwardEntry2,
@@ -44,6 +44,33 @@ fn check(status: WIN32_ERROR, what: &str) -> Result<()> {
 
 fn net_luid(value: u64) -> NET_LUID_LH {
     NET_LUID_LH { Value: value }
+}
+
+fn ipv4_interface(luid: u64) -> Result<Option<MIB_IPINTERFACE_ROW>> {
+    let mut row: MIB_IPINTERFACE_ROW = unsafe { std::mem::zeroed() };
+    row.Family = AF_INET;
+    row.InterfaceLuid = net_luid(luid);
+    let status = unsafe { GetIpInterfaceEntry(&mut row) };
+    if matches!(status, ERROR_NOT_FOUND | ERROR_FILE_NOT_FOUND) {
+        return Ok(None);
+    }
+    check(status, "read IPv4 interface forwarding")?;
+    Ok(Some(row))
+}
+
+pub fn ipv4_forwarding(luid: u64) -> Result<Option<bool>> {
+    Ok(ipv4_interface(luid)?.map(|row| row.ForwardingEnabled))
+}
+
+pub fn set_ipv4_forwarding(luid: u64, enabled: bool) -> Result<()> {
+    let mut row =
+        ipv4_interface(luid)?.ok_or_else(|| anyhow::anyhow!("IPv4 interface disappeared"))?;
+    row.ForwardingEnabled = enabled;
+    row.SitePrefixLength = 0;
+    check(
+        unsafe { SetIpInterfaceEntry(&mut row) },
+        "set IPv4 interface forwarding",
+    )
 }
 
 pub fn luid(alias: &str) -> Result<u64> {

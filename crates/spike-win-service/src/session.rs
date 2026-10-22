@@ -3,8 +3,8 @@
 //! Privileged effects go through [`Platform`] so the transaction is tested
 //! without changing a real route table. Every persistent effect is journaled
 //! before it happens; the adapter itself, and with it every route through it,
-//! disappears when its handle closes, so only physical routes and the name
-//! resolution policy need a journal.
+//! disappears when its handle closes. Physical routes, name resolution and
+//! owned IPv4 forwarding changes share the durable recovery journal.
 
 use crate::plan::{FamilyRoutes, Prefix, TunPlan};
 use crate::protocol::{DnsMode, ErrorKind, ServiceError};
@@ -12,6 +12,8 @@ use anyhow::{Result, ensure};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+
+mod gateway;
 
 const MAX_JOURNAL_ROUTES: usize = 1024;
 
@@ -30,11 +32,20 @@ pub struct Journal {
     pub version: u32,
     pub routes: Vec<Route>,
     pub resolver_policy: bool,
+    /// IPv4 interfaces this session changed from disabled to enabled.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub forwarding: Vec<u64>,
 }
 
 impl Journal {
     pub fn validate(&self) -> Result<()> {
         ensure!(self.version == 1, "unsupported recovery journal");
+        ensure!(
+            self.forwarding.len() <= 2
+                && self.forwarding.iter().all(|luid| *luid != 0)
+                && self.forwarding.iter().collect::<BTreeSet<_>>().len() == self.forwarding.len(),
+            "invalid forwarding recovery journal"
+        );
         ensure!(
             self.routes.len() <= MAX_JOURNAL_ROUTES,
             "recovery journal is too large"
@@ -86,6 +97,9 @@ pub trait Platform {
     fn load_journal(&mut self) -> Result<Option<Journal>>;
     fn store_journal(&mut self, journal: &Journal) -> Result<()>;
     fn clear_journal(&mut self) -> Result<()>;
+    /// None means the interface no longer exists; never probes the network.
+    fn ipv4_forwarding(&mut self, luid: u64) -> Result<Option<bool>>;
+    fn set_ipv4_forwarding(&mut self, luid: u64, enabled: bool) -> Result<()>;
 }
 
 pub struct Session<P: Platform> {
@@ -93,6 +107,7 @@ pub struct Session<P: Platform> {
     physical: Physical,
     adapter: P::Adapter,
     active: Option<DnsMode>,
+    gateway: bool,
     /// Every route through the adapter, including those it already had;
     /// they vanish with the adapter, so they are checked but not journaled.
     tunnel_routes: Vec<Route>,
@@ -120,6 +135,7 @@ impl<P: Platform> Session<P> {
                 physical,
                 adapter,
                 active: None,
+                gateway: false,
                 tunnel_routes: Vec::new(),
             },
             pipe,
@@ -158,6 +174,7 @@ impl<P: Platform> Session<P> {
                 .cloned()
                 .collect(),
             resolver_policy: true,
+            forwarding: Vec::new(),
         };
         platform.store_journal(&journal)?;
         let applied = (|| -> Result<DnsMode> {
@@ -234,6 +251,7 @@ impl<P: Platform> Session<P> {
             ))
         })?;
         self.active = None;
+        self.gateway = false;
         Ok(())
     }
 
@@ -267,11 +285,16 @@ fn ownership_changed(message: &str) -> anyhow::Error {
 /// Undoes every journaled change. The journal stays on any failure so the
 /// next attempt, or the next service start, retries.
 pub fn restore<P: Platform>(platform: &mut P) -> Result<()> {
+    let forwarding = gateway::restore_forwarding(platform);
     let Some(journal) = platform.load_journal()? else {
-        return Ok(());
+        return forwarding;
     };
     journal.validate()?;
-    let mut errors = Vec::new();
+    let mut errors: Vec<String> = forwarding
+        .err()
+        .map(|error| format!("{error:#}"))
+        .into_iter()
+        .collect();
     if journal.resolver_policy
         && let Err(error) = platform.clear_resolver_policy()
     {

@@ -16,6 +16,10 @@ struct Fake {
     bridge_dead: bool,
     adapter_changed: bool,
     log: Vec<String>,
+    forwarding: std::collections::BTreeMap<u64, bool>,
+    missing_forwarding: BTreeSet<u64>,
+    fail_forwarding: Option<(u64, bool)>,
+    fail_store: bool,
 }
 
 impl Fake {
@@ -91,11 +95,33 @@ impl Platform for Fake {
         Ok(self.journal.clone())
     }
     fn store_journal(&mut self, journal: &Journal) -> Result<()> {
+        ensure!(!self.fail_store, "mock journal write failed");
         self.journal = Some(journal.clone());
         Ok(())
     }
     fn clear_journal(&mut self) -> Result<()> {
         self.journal = None;
+        Ok(())
+    }
+    fn ipv4_forwarding(&mut self, luid: u64) -> Result<Option<bool>> {
+        Ok((!self.missing_forwarding.contains(&luid))
+            .then(|| self.forwarding.get(&luid).copied().unwrap_or(false)))
+    }
+    fn set_ipv4_forwarding(&mut self, luid: u64, enabled: bool) -> Result<()> {
+        ensure!(
+            self.fail_forwarding != Some((luid, enabled)),
+            "mock forwarding write failed"
+        );
+        if enabled {
+            ensure!(
+                self.journal
+                    .as_ref()
+                    .is_some_and(|j| j.forwarding.contains(&luid)),
+                "forwarding before journal"
+            );
+        }
+        self.log.push(format!("forward:{luid}:{enabled}"));
+        self.forwarding.insert(luid, enabled);
         Ok(())
     }
 }
@@ -318,6 +344,84 @@ fn plans_without_ipv6_or_with_a_bypassed_default_add_no_halves() {
             next_hop: "192.0.2.1".parse().unwrap(),
         }],
         resolver_policy: false,
+        forwarding: Vec::new(),
     };
     assert!(journal.validate().is_err());
+}
+
+#[test]
+fn gateway_only_changes_owned_ipv4_forwarding_on_an_active_session() {
+    for already_enabled in [None, Some(PHYSICAL), Some(TUNNEL)] {
+        let mut fake = Fake::new();
+        if let Some(luid) = already_enabled {
+            fake.forwarding.insert(luid, true);
+        }
+        let (mut session, _) = Session::prepare(&mut fake, plan(), 5).unwrap();
+        assert!(session.set_gateway(&mut fake, true).is_err());
+        session.activate(&mut fake).unwrap();
+        assert!(session.set_gateway(&mut fake, true).unwrap());
+        let journal = fake.journal.clone().unwrap();
+        assert_eq!(
+            journal.forwarding.len(),
+            if already_enabled.is_some() { 1 } else { 2 }
+        );
+        for luid in [PHYSICAL, TUNNEL] {
+            assert_eq!(fake.ipv4_forwarding(luid).unwrap(), Some(true));
+            assert_eq!(
+                journal.forwarding.contains(&luid),
+                already_enabled != Some(luid)
+            );
+        }
+        assert!(!session.set_gateway(&mut fake, false).unwrap());
+        assert!(session.active.is_some() && fake.policy);
+        assert!(fake.journal.as_ref().unwrap().forwarding.is_empty());
+        for luid in [PHYSICAL, TUNNEL] {
+            assert_eq!(
+                fake.ipv4_forwarding(luid).unwrap(),
+                Some(already_enabled == Some(luid))
+            );
+        }
+        session.stop(&mut fake).unwrap();
+    }
+}
+
+#[test]
+fn gateway_failures_roll_back_forwarding_without_stopping_capture_and_retry_recovery() {
+    let mut fake = Fake::new();
+    let (mut session, _) = Session::prepare(&mut fake, plan(), 5).unwrap();
+    session.activate(&mut fake).unwrap();
+    fake.fail_store = true;
+    assert!(session.set_gateway(&mut fake, true).is_err());
+    assert!(fake.forwarding.is_empty());
+    fake.fail_store = false;
+    fake.fail_forwarding = Some((TUNNEL, true));
+    assert!(session.set_gateway(&mut fake, true).is_err());
+    assert_eq!(fake.ipv4_forwarding(PHYSICAL).unwrap(), Some(false));
+    assert!(session.active.is_some() && fake.policy);
+    fake.fail_forwarding = None;
+    session.set_gateway(&mut fake, true).unwrap();
+    fake.fail_forwarding = Some((PHYSICAL, false));
+    assert!(session.set_gateway(&mut fake, false).is_err());
+    assert_eq!(fake.journal.as_ref().unwrap().forwarding, [PHYSICAL]);
+    fake.fail_forwarding = None;
+    // A new service instance restores the same journal; the old adapter may be gone.
+    fake.missing_forwarding.insert(TUNNEL);
+    restore(&mut fake).unwrap();
+    assert_eq!(fake.ipv4_forwarding(PHYSICAL).unwrap(), Some(false));
+    assert!(fake.journal.is_none());
+}
+
+#[test]
+fn stopping_restores_gateway_and_legacy_journals_remain_readable() {
+    let legacy: Journal =
+        serde_json::from_str(r#"{"version":1,"routes":[],"resolver_policy":false}"#).unwrap();
+    assert!(legacy.forwarding.is_empty());
+    let mut fake = Fake::new();
+    let (mut session, _) = Session::prepare(&mut fake, plan(), 5).unwrap();
+    session.activate(&mut fake).unwrap();
+    session.set_gateway(&mut fake, true).unwrap();
+    session.stop(&mut fake).unwrap();
+    assert_eq!(fake.ipv4_forwarding(PHYSICAL).unwrap(), Some(false));
+    assert_eq!(fake.ipv4_forwarding(TUNNEL).unwrap(), Some(false));
+    assert!(fake.journal.is_none());
 }

@@ -2,7 +2,25 @@
 
 `spike-service.exe`（crate `spike-win-service`）是 Windows 增强模式的特权
 组件，以 LocalSystem 服务 `SpikeTun` 运行。它只负责 Wintun 网卡、路由和
-系统 DNS 接管；规则、DNS 解析和出站仍全部在应用进程内的 Spike Core 中执行。
+系统 DNS 接管及会话内 IPv4 网关转发；规则、DNS 解析和出站仍全部在应用进程内的 Spike Core 中执行。
+
+协议 v2 增加会话内的 IPv4 网关转发，不修改 IPv6 forwarding 或 RA。应用先查询 `version`
+确认协议至少为 2，再发送 `{"command":"set_gateway","enabled":true}`；旧服务可继续处理
+已有命令，网关请求在客户端明确报告需要更新服务，不发送未知命令或断开现有会话。
+网关请求仍绑定已认证的原会话连接，不接受接口名、LUID 或其他任意系统设置。
+
+开启要求会话已 `activate`，并复核物理网络。服务读取物理出口和 Wintun 接口的 IPv4
+`ForwardingEnabled`：原本开启的视为他人所有，不修改也不记录；其余先把 LUID 追加到同一
+`HKLM\SOFTWARE\Spike\Service\Recovery` 日志的 `forwarding` 数组并 flush，再开启并读回确认。
+系统调用使用 GetIpInterfaceEntry/SetIpInterfaceEntry，保留其他接口属性。
+回复 `{"result":"gateway","enabled":true}` 表示本会话的网关转发准备完成。
+
+`enabled:false` 恢复本会话记录的转发，返回 gateway/false；他人原本开启的接口仍保持开启，
+因此该回执不是对系统全局 forwarding 的宣称。网关开关失败仅回滚网关记录，不结束 TUN 会话。
+恢复失败保留剩余日志可重试；关闭会话、连接断开、停止服务与服务重启均先恢复这些记录，
+接口已消失或已关闭视为已恢复。旧日志没有 forwarding 字段时按空数组读取。
+应用的数据准入顺序为：服务开启转发 → Core `set_gateway(true)`；关闭则相反。Core 开启失败时
+应用应关闭服务转发，增强模式继续工作。新服务会话默认不开网关。
 
 ## 安装布局
 

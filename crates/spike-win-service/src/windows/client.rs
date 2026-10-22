@@ -143,6 +143,16 @@ impl Client {
         }
     }
 
+    pub fn set_gateway(&mut self, enabled: bool) -> Result<()> {
+        // Negotiate first: a v1 service closes its session on an unknown command.
+        let (_, protocol) = self.version()?;
+        crate::protocol::require_gateway_protocol(protocol)?;
+        match self.request(&Request::SetGateway { enabled })? {
+            Response::Gateway { enabled: actual } if actual == enabled => Ok(()),
+            other => Err(unexpected(other)),
+        }
+    }
+
     pub fn stop(&mut self) -> Result<()> {
         match self.request(&Request::Stop)? {
             Response::Stopped => Ok(()),

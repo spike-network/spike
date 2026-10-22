@@ -11,8 +11,16 @@ use std::io::{Read, Write};
 
 pub const PIPE_NAME: &str = r"\\.\pipe\spike-tun-service";
 pub const SERVICE_NAME: &str = "SpikeTun";
-pub const PROTOCOL_VERSION: u32 = 1;
+pub const PROTOCOL_VERSION: u32 = 2;
 pub const MAX_MESSAGE: usize = 256 * 1024;
+
+pub fn require_gateway_protocol(protocol: u32) -> Result<()> {
+    ensure!(
+        protocol >= 2,
+        "Gateway Mode requires an updated TUN service"
+    );
+    Ok(())
+}
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "command", rename_all = "snake_case", deny_unknown_fields)]
@@ -27,6 +35,9 @@ pub enum Request {
     Activate,
     /// Confirms the physical network and every owned change are unchanged.
     Validate,
+    SetGateway {
+        enabled: bool,
+    },
     Stop,
 }
 
@@ -46,6 +57,9 @@ pub enum Response {
         dns: DnsMode,
     },
     Valid,
+    Gateway {
+        enabled: bool,
+    },
     Stopped,
     Error {
         kind: ErrorKind,
@@ -161,6 +175,8 @@ mod tests {
 
     #[test]
     fn messages_round_trip_and_reject_bad_lengths() {
+        assert!(require_gateway_protocol(1).is_err());
+        assert!(require_gateway_protocol(2).is_ok());
         let plan = TunPlan::parse(crate::plan::tests::plan_value()).unwrap();
         let mut buffer = Vec::new();
         for request in [
@@ -169,6 +185,8 @@ mod tests {
                 plan: Box::new(plan),
             },
             Request::Stop,
+            Request::SetGateway { enabled: true },
+            Request::SetGateway { enabled: false },
         ] {
             buffer.clear();
             write_message(&mut buffer, &request).unwrap();
