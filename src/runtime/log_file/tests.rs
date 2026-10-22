@@ -51,18 +51,83 @@ fn retention_removes_only_old_direct_log_files() {
     fs::create_dir(root.0.join("nested.log")).unwrap();
     fs::write(root.0.join("nested.log/old.log"), "mock").unwrap();
     let now: SystemTime = now().into();
-    let removed = remove_old_logs(&root.0, now, |path, _| {
-        Ok(match path.file_name().unwrap().to_str().unwrap() {
-            "old.log" | "old.txt" => now - RETENTION - Duration::from_secs(1),
-            "boundary.log" => now - RETENTION,
-            "future.log" => now + RETENTION,
-            _ => now,
-        })
-    })
-    .unwrap();
+    let removed = remove_old_logs(
+        &root.0,
+        now,
+        |path, _| {
+            Ok(match path.file_name().unwrap().to_str().unwrap() {
+                "old.log" | "old.txt" => now - RETENTION - Duration::from_secs(1),
+                "boundary.log" => now - RETENTION,
+                "future.log" => now + RETENTION,
+                _ => now,
+            })
+        },
+        |path| fs::remove_file(path),
+    );
     assert_eq!(removed, ["old.log"]);
     assert_eq!(fs::read_dir(&root.0).unwrap().count(), 5);
     assert!(root.0.join("nested.log/old.log").exists());
+}
+
+#[test]
+fn retention_skips_failed_timestamps_and_removals_and_keeps_logging() {
+    let root = Temp::new();
+    for name in ["locked.log", "no-date.log", "old.log", "other-old.log"] {
+        fs::write(root.0.join(name), "mock").unwrap();
+    }
+    let clock = now();
+    let system_clock: SystemTime = clock.into();
+    let (sink, mut removed) = RuntimeLogFile::open_with_retention(
+        &root.0,
+        clock,
+        Caps::default(),
+        |path, _| {
+            if path.ends_with("no-date.log") {
+                Err(io::ErrorKind::PermissionDenied.into())
+            } else {
+                Ok(system_clock - RETENTION - Duration::from_secs(1))
+            }
+        },
+        |path| {
+            if path.ends_with("locked.log") {
+                Err(io::ErrorKind::PermissionDenied.into())
+            } else {
+                fs::remove_file(path)
+            }
+        },
+    )
+    .unwrap();
+    removed.sort();
+    assert_eq!(removed, ["old.log", "other-old.log"]);
+    assert!(root.0.join("locked.log").exists());
+    assert!(root.0.join("no-date.log").exists());
+
+    sink.write_at(clock, "info", "mock", "still writing", &BTreeMap::new());
+    let new_log = root
+        .0
+        .join(format!("Spike-{}.log", clock.format("%Y-%m-%d-%H%M%S")));
+    assert!(
+        fs::read_to_string(new_log)
+            .unwrap()
+            .contains("still writing")
+    );
+    assert!(sink.state.lock().unwrap().is_some());
+}
+
+#[test]
+fn retention_skips_an_unreadable_directory() {
+    let root = Temp::new();
+    let not_directory = root.0.join("mock-file");
+    fs::write(&not_directory, "mock").unwrap();
+    assert!(
+        remove_old_logs(
+            &not_directory,
+            now().into(),
+            |_, metadata| metadata.modified(),
+            |path| fs::remove_file(path),
+        )
+        .is_empty()
+    );
 }
 
 #[test]

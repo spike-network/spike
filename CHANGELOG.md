@@ -74,6 +74,9 @@ in the compatibility, protocol maturity, interoperability, and performance docum
 
 ### Fixed
 
+- Embedded runtime file logging continues when retention cannot inspect or remove
+  an older log file, while new-file and write failures still disable the file sink.
+
 - Windows gateway neighbor metadata retains resolved Probe/Delay/Stale entries as well as
   Reachable/Permanent entries, preventing intermittent device-rule misses after cache aging.
 - MITM HTTP/2 captures mark interrupted origin responses as incomplete, retain streamed body

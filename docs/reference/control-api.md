@@ -44,6 +44,28 @@ requires retrying the load, rather than expanding an unleased dependency.
 Older binaries/processes do not advertise this capability. Ordinary Profiles
 without the versioned store do not create lock files or opt into reclamation.
 
+## Embedded host runtime log files
+
+Embedded hosts can set optional `log_directory` in their FFI startup JSON
+(`RunOptions.log_directory` for Rust hosts) to enable process-lifetime file
+logging. The first runtime creates `Spike-yyyy-MM-dd-HHmmss.log` using local
+time; subsequent engine restarts in the same process append to that file.
+File entries use the same filter, redaction, level, target, message and fields
+as event logs, and each line is flushed after writing.
+
+Before opening the new file, retention removes only direct `.log` files whose
+creation time (or modification time when creation time is unavailable) is more
+than seven days old. Directory enumeration, metadata, timestamp and removal
+failures are skipped without disabling the new log sink; successfully removed
+filenames are logged at info level after the new file opens. Failure to create
+the directory or open the new file disables file logging for the process.
+Later write or flush failures also disable the sink, without affecting event
+logs or the engine and without recursive error logging.
+
+The file limit is 200 MiB, or 400 MiB with verbose logging. Exceeding the limit
+writes `LOG FILE EXCEEDED THE SIZE LIMIT!` once and stops file logging until
+the process exits; files are not rotated.
+
 ## Geodata status
 
 `GET /v1/geoip?ip=203.0.113.7` and the unversioned `/geoip` alias query the same

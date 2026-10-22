@@ -101,10 +101,24 @@ impl RuntimeLogFile {
     }
 
     fn open(directory: &Path, now: DateTime<Local>, caps: Caps) -> io::Result<(Self, Vec<String>)> {
+        Self::open_with_retention(
+            directory,
+            now,
+            caps,
+            |_, meta| meta.created().or_else(|_| meta.modified()),
+            |path| fs::remove_file(path),
+        )
+    }
+
+    fn open_with_retention(
+        directory: &Path,
+        now: DateTime<Local>,
+        caps: Caps,
+        timestamp: impl Fn(&Path, &Metadata) -> io::Result<SystemTime>,
+        remove: impl Fn(&Path) -> io::Result<()>,
+    ) -> io::Result<(Self, Vec<String>)> {
         fs::create_dir_all(directory)?;
-        let deleted = remove_old_logs(directory, now.into(), |_, meta| {
-            meta.created().or_else(|_| meta.modified())
-        })?;
+        let deleted = remove_old_logs(directory, now.into(), timestamp, remove);
         let name = format!("Spike-{}.log", now.format("%Y-%m-%d-%H%M%S"));
         let file = OpenOptions::new()
             .create(true)
@@ -166,22 +180,28 @@ fn remove_old_logs(
     directory: &Path,
     now: SystemTime,
     timestamp: impl Fn(&Path, &Metadata) -> io::Result<SystemTime>,
-) -> io::Result<Vec<String>> {
+    remove: impl Fn(&Path) -> io::Result<()>,
+) -> Vec<String> {
     let mut deleted = Vec::new();
-    for entry in fs::read_dir(directory)? {
-        let entry = entry?;
+    let Ok(entries) = fs::read_dir(directory) else {
+        return deleted;
+    };
+    for entry in entries.flatten() {
         let path = entry.path();
-        let metadata = fs::symlink_metadata(&path)?;
+        let Ok(metadata) = fs::symlink_metadata(&path) else {
+            continue;
+        };
         if !metadata.is_file() || path.extension().is_none_or(|ext| ext != "log") {
             continue;
         }
-        let date = timestamp(&path, &metadata)?;
-        if now.duration_since(date).is_ok_and(|age| age > RETENTION) {
-            fs::remove_file(&path)?;
+        let Ok(date) = timestamp(&path, &metadata) else {
+            continue;
+        };
+        if now.duration_since(date).is_ok_and(|age| age > RETENTION) && remove(&path).is_ok() {
             deleted.push(entry.file_name().to_string_lossy().into_owned());
         }
     }
-    Ok(deleted)
+    deleted
 }
 
 #[cfg(test)]
