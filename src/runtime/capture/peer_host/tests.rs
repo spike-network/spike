@@ -114,11 +114,11 @@ fn decisions_are_looked_up_once_and_pinned_including_negative_results() {
                 || {
                     calls.set(calls.get() + 1);
                     // A changed lookup result must never change an established flow.
-                    if seconds == 0 {
+                    Some(if seconds == 0 {
                         passthrough.then_some(host)
                     } else {
                         (!passthrough).then_some(host)
-                    }
+                    })
                 },
                 &replies,
                 start + Duration::from_secs(seconds),
@@ -140,7 +140,7 @@ fn decisions_are_looked_up_once_and_pinned_including_negative_results() {
                 &next,
                 || {
                     calls.set(calls.get() + 1);
-                    (!passthrough).then_some(host)
+                    Some((!passthrough).then_some(host))
                 },
                 &replies,
                 start,
@@ -264,7 +264,7 @@ fn no_runtime_tun_never_attempts_host_injection() {
 }
 
 #[test]
-fn network_invalidation_removes_the_reverse_mapping() {
+fn network_refresh_retains_live_flows_until_their_path_is_no_longer_valid() {
     let (_, tunnel, host) = addresses(false);
     let bridge = Arc::new(HostPassthrough::default());
     let (sink, _) = TunPacketSink::for_test(1500);
@@ -284,7 +284,7 @@ fn network_invalidation_removes_the_reverse_mapping() {
         Duration::from_secs(60)
     ));
     bridge.invalidate();
-    assert!(!bridge.forward_ready(
+    assert!(bridge.forward_ready(
         &bytes,
         info,
         &active,
@@ -293,7 +293,110 @@ fn network_invalidation_removes_the_reverse_mapping() {
         now + Duration::from_secs(2),
         Duration::from_secs(60)
     ));
-    assert!(bridge.state.lock().unwrap().reverse.is_empty());
+    {
+        let mut state = bridge.state.lock().unwrap();
+        HostPassthrough::retain_valid_flows(&mut state, |_, address, _| address == host);
+        assert_eq!(state.reverse.len(), 1);
+        HostPassthrough::retain_valid_flows(&mut state, |_, address, _| {
+            address == "198.51.100.2".parse::<IpAddr>().unwrap()
+        });
+        assert!(state.flows.is_empty());
+        assert!(state.reverse.is_empty());
+    }
+}
+
+#[test]
+fn unavailable_context_is_not_pinned_and_unknown_tcp_requires_syn_without_ack() {
+    let (_, _tunnel, host) = addresses(false);
+    let bridge = Arc::new(HostPassthrough::default());
+    let (sink, _) = TunPacketSink::for_test(1500);
+    let _registration = bridge.register("mock-tun".into(), sink);
+    let active = bridge.active().unwrap();
+    let (replies, _) = TunPacketSink::for_test(1420);
+    for protocol in [6, 17] {
+        let mut bytes = request(protocol, false, 5900, 0);
+        let info = header(&bytes).unwrap();
+        assert!(!bridge.forward_decide(
+            &bytes,
+            info,
+            &active,
+            || None,
+            &replies,
+            Instant::now(),
+            Duration::from_secs(60)
+        ));
+        assert!(bridge.state.lock().unwrap().flows.is_empty());
+        if protocol == 6 {
+            for (syn, ack) in [(false, true), (true, true), (false, false)] {
+                let mut tcp = TcpPacket::new_unchecked(&mut bytes[info.offset..]);
+                tcp.set_syn(syn);
+                tcp.set_ack(ack);
+                tcp.fill_checksum(
+                    &info.key.source.ip().into(),
+                    &info.key.destination.ip().into(),
+                );
+                assert!(!bridge.forward_decide(
+                    &bytes,
+                    header(&bytes).unwrap(),
+                    &active,
+                    || panic!("midstream lookup"),
+                    &replies,
+                    Instant::now(),
+                    Duration::from_secs(60)
+                ));
+                assert!(bridge.state.lock().unwrap().flows.is_empty());
+            }
+            bytes = request(6, false, 5900, 0);
+        }
+        assert!(bridge.forward_ready(
+            &bytes,
+            header(&bytes).unwrap(),
+            &active,
+            Some(host),
+            &replies,
+            Instant::now(),
+            Duration::from_secs(60)
+        ));
+        bridge.state.lock().unwrap().flows.clear();
+        bridge.state.lock().unwrap().reverse.clear();
+    }
+}
+
+#[cfg(target_os = "macos")]
+#[tokio::test(start_paused = true)]
+async fn snapshot_capture_is_event_driven_and_requests_are_coalesced() {
+    use std::sync::atomic::AtomicUsize;
+    let bridge = Arc::new(HostPassthrough::default());
+    let (sink, _) = TunPacketSink::for_test(1500);
+    let registration = bridge.register("mock-tun".into(), sink);
+    let calls = Arc::new(AtomicUsize::new(0));
+    let counted = Arc::clone(&calls);
+    bridge.start_context_worker_with(move |_| {
+        counted.fetch_add(1, Ordering::SeqCst);
+        Some(macos::Snapshot::empty_for_test())
+    });
+    bridge.start_context_worker_with(|_| panic!("a second worker must not start"));
+    async fn ready(bridge: &HostPassthrough) {
+        while bridge.state.lock().unwrap().context.is_none() {
+            tokio::task::yield_now().await;
+        }
+    }
+    ready(&bridge).await;
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+    tokio::time::advance(Duration::from_secs(60)).await;
+    tokio::task::yield_now().await;
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+    bridge.invalidate();
+    bridge.invalidate();
+    ready(&bridge).await;
+    assert_eq!(calls.load(Ordering::SeqCst), 2);
+    let (sink, _) = TunPacketSink::for_test(1500);
+    let replacement = bridge.register("mock-next".into(), sink);
+    ready(&bridge).await;
+    assert_eq!(calls.load(Ordering::SeqCst), 3);
+    drop(registration);
+    assert!(bridge.active().is_some());
+    drop(replacement);
 }
 
 #[test]

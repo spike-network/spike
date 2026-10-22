@@ -15,6 +15,7 @@ struct Route {
 pub(super) struct Snapshot {
     routes: Vec<Route>,
     hosts: Vec<IpAddr>,
+    owned: Vec<IpAddr>,
 }
 
 impl Snapshot {
@@ -25,8 +26,9 @@ impl Snapshot {
         // Use the runtime's capture outlet after TUN routes replace the default,
         // rather than inferring a default route or consulting another runtime.
         let physical = physical?;
-        let hosts = if_addrs::get_if_addrs()
-            .ok()?
+        let addresses = if_addrs::get_if_addrs().ok()?;
+        let owned = addresses.iter().map(|address| address.ip()).collect();
+        let hosts = addresses
             .into_iter()
             .filter(|address| address.name == physical.name())
             .map(|address| address.ip())
@@ -38,11 +40,16 @@ impl Snapshot {
                     }
             })
             .collect();
-        Some(Self { routes, hosts })
+        Some(Self {
+            routes,
+            hosts,
+            owned,
+        })
     }
 
     pub(super) fn host_address(&self, peer: IpAddr, tun: &str) -> Option<IpAddr> {
         let tun = std::ffi::CString::new(tun).ok()?;
+        // SAFETY: CString owns a valid NUL-terminated name for the duration of the call.
         let index = unsafe { libc::if_nametoindex(tun.as_ptr()) };
         if index == 0 || self.route_interface(peer)? != index {
             return None;
@@ -51,6 +58,23 @@ impl Snapshot {
             .iter()
             .copied()
             .find(|host| host.is_ipv4() == peer.is_ipv4())
+    }
+
+    pub(super) fn retains(&self, peer: IpAddr, host: IpAddr, tun: &str) -> bool {
+        let tun = std::ffi::CString::new(tun).ok();
+        // SAFETY: a present CString is NUL-terminated and lives across this call.
+        let index = tun.map(|tun| unsafe { libc::if_nametoindex(tun.as_ptr()) });
+        self.owned.contains(&host)
+            && index.is_some_and(|index| index != 0 && self.route_interface(peer) == Some(index))
+    }
+
+    #[cfg(test)]
+    pub(super) fn empty_for_test() -> Self {
+        Self {
+            routes: vec![],
+            hosts: vec![],
+            owned: vec![],
+        }
     }
 
     fn route_interface(&self, peer: IpAddr) -> Option<u32> {
@@ -195,6 +219,7 @@ mod tests {
             let snapshot = Snapshot {
                 routes,
                 hosts: vec![],
+                owned: vec![],
             };
             assert_eq!(snapshot.route_interface(peer), Some(7));
             let outside = if v4 { "198.51.100.2" } else { "2001:db8:1::2" }
@@ -209,6 +234,7 @@ mod tests {
         let peer = "192.0.2.2".parse().unwrap();
         let mut snapshot = Snapshot {
             hosts: vec![],
+            owned: vec![],
             routes: vec![
                 Route {
                     destination: "0.0.0.0".parse().unwrap(),

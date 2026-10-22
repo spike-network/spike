@@ -12,8 +12,10 @@ in the compatibility, protocol maturity, interoperability, and performance docum
   routes, bounded reverse translation and MTU errors; unavailable paths retain
   the loopback relay.
   Host addresses and routes are read in the background without subprocesses;
-  positive and negative path decisions stay pinned until flow expiry or a
-  network/TUN invalidation. Empty reverse tables bypass TUN packet parsing.
+  snapshots refresh only on registration or invalidation. Network refreshes
+  preserve live flows whose host address and TUN return route remain valid;
+  undecided traffic is not pinned without a snapshot, and new TCP decisions
+  require SYN without ACK. Empty reverse tables bypass TUN packet parsing.
 
 - Rule and domain sets no longer have entry-count limits. Shared byte budgets
   cover 128 MiB per rule resource, 512 MiB of sources and 1 GiB of expanded text;

@@ -176,6 +176,10 @@ struct State {
     context: Option<Arc<macos::Snapshot>>,
     #[cfg(target_os = "macos")]
     physical: Option<crate::runtime::outbound::InterfaceBinding>,
+    #[cfg(target_os = "macos")]
+    refresh_requested: bool,
+    #[cfg(target_os = "macos")]
+    worker_running: bool,
 }
 
 impl State {
@@ -207,6 +211,8 @@ impl State {
 pub(crate) struct HostPassthrough {
     state: Mutex<State>,
     has_replies: AtomicBool,
+    #[cfg(target_os = "macos")]
+    refresh: Arc<tokio::sync::Notify>,
 }
 
 pub(crate) struct Registration {
@@ -232,6 +238,7 @@ impl Drop for Registration {
                 #[cfg(target_os = "macos")]
                 {
                     state.context = None;
+                    owner.refresh.notify_one();
                 }
             }
         }
@@ -248,48 +255,74 @@ impl HostPassthrough {
             .lock()
             .unwrap_or_else(|error| error.into_inner())
             .physical = physical;
+        self.invalidate();
     }
     pub(crate) fn invalidate(&self) {
         let mut state = self.state.lock().unwrap_or_else(|error| error.into_inner());
         state.epoch = state.epoch.saturating_add(1);
-        state.flows.clear();
-        state.reverse.clear();
-        self.has_replies.store(false, Ordering::Release);
         #[cfg(target_os = "macos")]
         {
             state.context = None;
+            state.refresh_requested = true;
+            self.refresh.notify_one();
         }
     }
 
     #[cfg(target_os = "macos")]
-    fn start_context_worker(self: &Arc<Self>, generation: u64) {
+    fn start_context_worker(self: &Arc<Self>) {
+        self.start_context_worker_with(macos::Snapshot::capture);
+    }
+
+    #[cfg(target_os = "macos")]
+    fn start_context_worker_with(
+        self: &Arc<Self>,
+        capture: impl Fn(Option<crate::runtime::outbound::InterfaceBinding>) -> Option<macos::Snapshot>
+        + Send
+        + Sync
+        + 'static,
+    ) {
+        let mut state = self.state.lock().unwrap_or_else(|error| error.into_inner());
+        if state.worker_running {
+            return;
+        }
+        state.worker_running = true;
+        drop(state);
         let owner = Arc::downgrade(self);
+        let refresh = Arc::clone(&self.refresh);
+        let capture = Arc::new(capture);
         tokio::spawn(async move {
             loop {
                 let Some(bridge) = owner.upgrade() else {
                     break;
                 };
-                let (epoch, physical) = {
-                    let state = bridge
+                let work = {
+                    let mut state = bridge
                         .state
                         .lock()
                         .unwrap_or_else(|error| error.into_inner());
-                    if state
-                        .active
-                        .as_ref()
-                        .is_none_or(|active| active.generation != generation)
-                    {
+                    let Some(generation) = state.active.as_ref().map(|active| active.generation)
+                    else {
+                        state.worker_running = false;
                         break;
+                    };
+                    if !state.refresh_requested {
+                        None
+                    } else {
+                        state.refresh_requested = false;
+                        Some((generation, state.epoch, state.physical))
                     }
-                    (state.epoch, state.physical)
                 };
                 drop(bridge);
+                let Some((generation, epoch, physical)) = work else {
+                    refresh.notified().await;
+                    continue;
+                };
                 // OS reads stay on the blocking pool, never on either packet driver.
-                let context =
-                    tokio::task::spawn_blocking(move || macos::Snapshot::capture(physical))
-                        .await
-                        .ok()
-                        .flatten();
+                let capture = Arc::clone(&capture);
+                let context = tokio::task::spawn_blocking(move || capture(physical))
+                    .await
+                    .ok()
+                    .flatten();
                 let Some(bridge) = owner.upgrade() else {
                     break;
                 };
@@ -298,21 +331,44 @@ impl HostPassthrough {
                         .state
                         .lock()
                         .unwrap_or_else(|error| error.into_inner());
-                    if state
-                        .active
-                        .as_ref()
-                        .is_none_or(|active| active.generation != generation)
+                    if state.epoch == epoch
+                        && state
+                            .active
+                            .as_ref()
+                            .is_some_and(|active| active.generation == generation)
                     {
-                        break;
-                    }
-                    if state.epoch == epoch {
+                        if let Some(context) = context.as_ref() {
+                            Self::retain_valid_flows(&mut state, |peer, host, tun| {
+                                context.retains(peer, host, tun)
+                            });
+                            bridge
+                                .has_replies
+                                .store(!state.reverse.is_empty(), Ordering::Release);
+                        }
                         state.context = context.map(Arc::new);
                     }
                 }
                 drop(bridge);
-                tokio::time::sleep(Duration::from_secs(1)).await;
             }
         });
+    }
+
+    fn retain_valid_flows(state: &mut State, valid: impl Fn(IpAddr, IpAddr, &str) -> bool) {
+        let Some(active) = &state.active else {
+            return;
+        };
+        let invalid = state
+            .flows
+            .iter()
+            .filter_map(|(key, flow)| {
+                flow.host
+                    .filter(|host| !valid(key.source.ip(), host.ip(), &active.interface))
+                    .map(|_| *key)
+            })
+            .collect::<Vec<_>>();
+        for key in invalid {
+            state.remove(&key);
+        }
     }
 
     #[cfg(all(test, target_os = "macos"))]
@@ -350,6 +406,8 @@ impl HostPassthrough {
         #[cfg(target_os = "macos")]
         {
             state.context = None;
+            state.refresh_requested = true;
+            self.refresh.notify_one();
         }
         state.active = Some(ActiveTun {
             interface,
@@ -359,7 +417,7 @@ impl HostPassthrough {
         drop(state);
         #[cfg(target_os = "macos")]
         if !cfg!(test) {
-            self.start_context_worker(generation);
+            self.start_context_worker();
         }
         Registration {
             owner: Arc::downgrade(self),
@@ -390,8 +448,8 @@ impl HostPassthrough {
                 let state = self.state.lock().unwrap_or_else(|error| error.into_inner());
                 state
                     .context
-                    .as_ref()?
-                    .host_address(header.key.source.ip(), &active.interface)
+                    .as_ref()
+                    .map(|context| context.host_address(header.key.source.ip(), &active.interface))
             },
             replies,
             now,
@@ -419,7 +477,15 @@ impl HostPassthrough {
         now: Instant,
         udp_idle: Duration,
     ) -> bool {
-        self.forward_decide(packet, header, active, || host, replies, now, udp_idle)
+        self.forward_decide(
+            packet,
+            header,
+            active,
+            || Some(host),
+            replies,
+            now,
+            udp_idle,
+        )
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -428,7 +494,7 @@ impl HostPassthrough {
         packet: &[u8],
         header: Header,
         active: &ActiveTun,
-        lookup: impl FnOnce() -> Option<IpAddr>,
+        lookup: impl FnOnce() -> Option<Option<IpAddr>>,
         replies: &TunPacketSink,
         now: Instant,
         udp_idle: Duration,
@@ -456,6 +522,12 @@ impl HostPassthrough {
             deliver(translated, packet, &active.sink, replies);
             return true;
         }
+        if header.key.protocol == 6 {
+            let tcp = TcpPacket::new_unchecked(&packet[header.offset..header.len]);
+            if !tcp.syn() || tcp.ack() {
+                return false;
+            }
+        }
         // Established traffic must not scan the whole table per packet.
         if state
             .flows
@@ -474,7 +546,10 @@ impl HostPassthrough {
         }
         let epoch = state.epoch;
         drop(state);
-        let host = lookup()
+        let Some(host) = lookup() else {
+            return false;
+        };
+        let host = host
             .filter(|host| host.is_ipv4() == header.key.source.is_ipv4() && usable_address(*host))
             .map(|host| SocketAddr::new(host, header.key.destination.port()));
         let mut state = self.state.lock().unwrap_or_else(|error| error.into_inner());
