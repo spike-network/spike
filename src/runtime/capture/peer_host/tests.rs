@@ -93,6 +93,107 @@ fn only_screen_sharing_to_this_tunnel_is_a_candidate() {
 }
 
 #[test]
+fn decisions_are_looked_up_once_and_pinned_including_negative_results() {
+    use std::cell::Cell;
+    for passthrough in [false, true] {
+        let (_, tunnel, host) = addresses(false);
+        let bridge = Arc::new(HostPassthrough::default());
+        let (sink, _output) = TunPacketSink::for_test(1500);
+        let registration = bridge.register("mock-tun".into(), sink.clone());
+        let (replies, _) = TunPacketSink::for_test(1420);
+        let bytes = request(6, false, 5900, 0);
+        let info = candidate(&bytes, &[tunnel]).unwrap();
+        let active = bridge.active().unwrap();
+        let calls = Cell::new(0);
+        let start = Instant::now();
+        for seconds in [0, 2, 60, 600] {
+            let result = bridge.forward_decide(
+                &bytes,
+                info,
+                &active,
+                || {
+                    calls.set(calls.get() + 1);
+                    // A changed lookup result must never change an established flow.
+                    if seconds == 0 {
+                        passthrough.then_some(host)
+                    } else {
+                        (!passthrough).then_some(host)
+                    }
+                },
+                &replies,
+                start + Duration::from_secs(seconds),
+                Duration::from_secs(60),
+            );
+            assert_eq!(result, passthrough);
+        }
+        assert_eq!(calls.get(), 1);
+        let replacement = bridge.register("mock-next".into(), sink);
+        assert!(bridge.state.lock().unwrap().flows.is_empty());
+        assert!(!bridge.has_replies.load(Ordering::Acquire));
+        drop(registration);
+        assert!(bridge.active().is_some());
+        let next = bridge.active().unwrap();
+        assert_eq!(
+            bridge.forward_decide(
+                &bytes,
+                info,
+                &next,
+                || {
+                    calls.set(calls.get() + 1);
+                    (!passthrough).then_some(host)
+                },
+                &replies,
+                start,
+                Duration::from_secs(60)
+            ),
+            !passthrough
+        );
+        assert_eq!(calls.get(), 2);
+        drop(replacement);
+    }
+}
+
+#[test]
+fn empty_reverse_table_never_parses_a_packet() {
+    let bridge = HostPassthrough::default();
+    // Holding the lock also proves the empty fast path does not acquire it.
+    let _lock = bridge.state.lock().unwrap();
+    assert!(!bridge.reply_with(&[], Instant::now(), || panic!(
+        "empty table parsed a packet"
+    )));
+}
+
+#[test]
+fn reverse_lookup_precedes_checksum_validation_but_hits_are_validated() {
+    let (peer, tunnel, host) = addresses(false);
+    let bridge = Arc::new(HostPassthrough::default());
+    let (sink, _) = TunPacketSink::for_test(1500);
+    let _registration = bridge.register("mock-tun".into(), sink);
+    let (replies, mut returned) = TunPacketSink::for_test(1420);
+    let bytes = request(6, false, 5900, 0);
+    assert!(bridge.forward_ready(
+        &bytes,
+        candidate(&bytes, &[tunnel]).unwrap(),
+        &bridge.active().unwrap(),
+        Some(host),
+        &replies,
+        Instant::now(),
+        Duration::from_secs(60)
+    ));
+    let mut reply = packet(
+        6,
+        SocketAddr::new(host, 5900),
+        SocketAddr::new(peer, 40000),
+        1,
+    );
+    *reply.last_mut().unwrap() ^= 1;
+    assert!(parse_header(&reply, false).is_some());
+    assert!(header(&reply).is_none());
+    assert!(!bridge.reply(&reply, Instant::now()));
+    assert!(returned.try_recv().is_err());
+}
+
+#[test]
 fn double_translation_preserves_peer_addresses_ports_and_valid_checksums() {
     for v6 in [false, true] {
         let (peer, tunnel, host) = addresses(v6);
@@ -119,11 +220,6 @@ fn double_translation_preserves_peer_addresses_ports_and_valid_checksums() {
             let translated = header(&translated).expect("valid IP and transport checksums");
             assert_eq!(translated.key.source, SocketAddr::new(peer, 40000));
             assert_eq!(translated.key.destination, SocketAddr::new(host, 5900));
-            assert_eq!(bridge.cached_host(info.key, &replies, now), Some(host));
-            assert_eq!(
-                bridge.cached_host(info.key, &replies, now + ROUTE_CHECK_INTERVAL),
-                None
-            );
             assert_eq!(
                 bridge.state.lock().unwrap().flows[&info.key].idle,
                 if protocol == 6 {
@@ -153,26 +249,22 @@ fn double_translation_preserves_peer_addresses_ports_and_valid_checksums() {
 }
 
 #[cfg(target_os = "macos")]
-#[tokio::test]
-async fn no_runtime_tun_never_attempts_host_injection() {
+#[test]
+fn no_runtime_tun_never_attempts_host_injection() {
     let bridge = HostPassthrough::default();
     let (_, tunnel, _) = addresses(false);
     let (replies, mut output) = TunPacketSink::for_test(1420);
-    assert!(
-        !bridge
-            .forward(
-                &request(6, false, 5900, 0),
-                &[tunnel],
-                &replies,
-                Duration::from_secs(60)
-            )
-            .await
-    );
+    assert!(!bridge.forward(
+        &request(6, false, 5900, 0),
+        &[tunnel],
+        &replies,
+        Duration::from_secs(60)
+    ));
     assert!(output.try_recv().is_err());
 }
 
 #[test]
-fn failed_route_revalidation_removes_the_reverse_mapping() {
+fn network_invalidation_removes_the_reverse_mapping() {
     let (_, tunnel, host) = addresses(false);
     let bridge = Arc::new(HostPassthrough::default());
     let (sink, _) = TunPacketSink::for_test(1500);
@@ -191,13 +283,14 @@ fn failed_route_revalidation_removes_the_reverse_mapping() {
         now,
         Duration::from_secs(60)
     ));
+    bridge.invalidate();
     assert!(!bridge.forward_ready(
         &bytes,
         info,
         &active,
         None,
         &replies,
-        now + ROUTE_CHECK_INTERVAL,
+        now + Duration::from_secs(2),
         Duration::from_secs(60)
     ));
     assert!(bridge.state.lock().unwrap().reverse.is_empty());

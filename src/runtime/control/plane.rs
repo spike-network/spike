@@ -304,6 +304,8 @@ impl ControlPlane {
 
     #[cfg(any(target_os = "linux", target_os = "macos", windows, test))]
     async fn handle_network_change_inner(&self, source: &str, system_wake: bool) {
+        #[cfg(target_os = "macos")]
+        self.conn_log.runtime_metrics().peer_host.invalidate();
         let _editor_network_change = self.editor_network.begin_change();
         #[cfg(any(target_os = "macos", windows))]
         let capture_refresh = match self.refresh_capture_network().await {
@@ -313,6 +315,9 @@ impl ControlPlane {
                 None
             }
         };
+        // Discard a background read that raced with the physical outlet refresh.
+        #[cfg(target_os = "macos")]
+        self.conn_log.runtime_metrics().peer_host.invalidate();
         let rebound = {
             let _reload_guard = self.reload_lock.lock().await;
             if self.host_network_provided.load(Ordering::Acquire) {
@@ -404,6 +409,11 @@ impl ControlPlane {
             self.transparent.routes.is_some(),
         )
         .context("configure TUN outbound interface binding")?;
+        #[cfg(target_os = "macos")]
+        self.conn_log
+            .runtime_metrics()
+            .peer_host
+            .set_physical(Some(next_binding));
 
         let _reload_guard = self.reload_lock.lock().await;
         let _device_guard = self.device_lock.lock().await;

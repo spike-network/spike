@@ -934,6 +934,7 @@ impl TunTcpRuntime {
         state: Arc<ArcSwap<RuntimeSnapshot>>,
         readiness_guard: RuntimeComponentGuard,
         metrics: Arc<RuntimeMetrics>,
+        #[cfg(target_os = "macos")] physical: Option<crate::runtime::outbound::InterfaceBinding>,
     ) -> Result<Self> {
         #[cfg(any(target_os = "linux", target_os = "macos", windows))]
         {
@@ -942,6 +943,8 @@ impl TunTcpRuntime {
                 .enable_nonblocking_io()
                 .context("put TUN queue in nonblocking mode")?;
             let config = device.config().clone();
+            #[cfg(target_os = "macos")]
+            metrics.peer_host.set_physical(physical);
             let shared = Arc::new(SharedStack::new(&config)?);
             let (accepted_tx, accepted) = mpsc::unbounded_channel();
             let (udp_tx, udp_incoming) = mpsc::channel(UDP_PACKET_CHANNEL_SIZE);

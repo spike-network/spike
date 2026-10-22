@@ -4,6 +4,7 @@ use super::tun_tcp::TunPacketSink;
 use smoltcp::wire::{IpAddress, IpProtocol, Ipv4Packet, Ipv6Packet, TcpPacket, UdpPacket};
 use std::collections::HashMap;
 use std::net::{IpAddr, SocketAddr};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, Weak};
 use std::time::{Duration, Instant};
 
@@ -14,7 +15,6 @@ mod tests;
 
 const MAX_FLOWS: usize = 1024;
 const TCP_IDLE: Duration = Duration::from_secs(30 * 60);
-const ROUTE_CHECK_INTERVAL: Duration = Duration::from_secs(1);
 
 #[derive(Clone, Copy, Debug, Hash, PartialEq, Eq)]
 struct FlowKey {
@@ -31,10 +31,14 @@ struct Header {
 }
 
 fn header(packet: &[u8]) -> Option<Header> {
+    parse_header(packet, true)
+}
+
+fn parse_header(packet: &[u8], verify: bool) -> Option<Header> {
     let (source, destination, protocol, offset, len) = match packet.first()? >> 4 {
         4 => {
             let ip = Ipv4Packet::new_checked(packet).ok()?;
-            if ip.more_frags() || ip.frag_offset() != 0 || !ip.verify_checksum() {
+            if ip.more_frags() || ip.frag_offset() != 0 || (verify && !ip.verify_checksum()) {
                 return None;
             }
             (
@@ -67,14 +71,15 @@ fn header(packet: &[u8]) -> Option<Header> {
     let (source_port, destination_port) = match protocol {
         IpProtocol::Tcp => {
             let tcp = TcpPacket::new_checked(payload).ok()?;
-            if !tcp.verify_checksum(&source.into(), &destination.into()) {
+            if verify && !tcp.verify_checksum(&source.into(), &destination.into()) {
                 return None;
             }
             (tcp.src_port(), tcp.dst_port())
         }
         IpProtocol::Udp => {
             let udp = UdpPacket::new_checked(payload).ok()?;
-            if !(source.is_ipv4() && udp.checksum() == 0)
+            if verify
+                && !(source.is_ipv4() && udp.checksum() == 0)
                 && !udp.verify_checksum(&source.into(), &destination.into())
             {
                 return None;
@@ -154,10 +159,9 @@ struct ActiveTun {
 
 #[derive(Clone, Debug)]
 struct Flow {
-    host: SocketAddr,
+    host: Option<SocketAddr>,
     replies: TunPacketSink,
     seen: Instant,
-    verified: Instant,
     idle: Duration,
 }
 
@@ -167,14 +171,21 @@ struct State {
     active: Option<ActiveTun>,
     flows: HashMap<FlowKey, Flow>,
     reverse: HashMap<FlowKey, FlowKey>,
+    epoch: u64,
+    #[cfg(target_os = "macos")]
+    context: Option<Arc<macos::Snapshot>>,
+    #[cfg(target_os = "macos")]
+    physical: Option<crate::runtime::outbound::InterfaceBinding>,
 }
 
 impl State {
     fn remove(&mut self, key: &FlowKey) {
-        if let Some(flow) = self.flows.remove(key) {
+        if let Some(flow) = self.flows.remove(key)
+            && let Some(host) = flow.host
+        {
             self.reverse.remove(&FlowKey {
                 protocol: key.protocol,
-                source: flow.host,
+                source: host,
                 destination: key.source,
             });
         }
@@ -195,6 +206,7 @@ impl State {
 #[derive(Debug, Default)]
 pub(crate) struct HostPassthrough {
     state: Mutex<State>,
+    has_replies: AtomicBool,
 }
 
 pub(crate) struct Registration {
@@ -216,12 +228,93 @@ impl Drop for Registration {
                 state.active = None;
                 state.flows.clear();
                 state.reverse.clear();
+                owner.has_replies.store(false, Ordering::Release);
+                #[cfg(target_os = "macos")]
+                {
+                    state.context = None;
+                }
             }
         }
     }
 }
 
 impl HostPassthrough {
+    #[cfg(target_os = "macos")]
+    pub(crate) fn set_physical(
+        &self,
+        physical: Option<crate::runtime::outbound::InterfaceBinding>,
+    ) {
+        self.state
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .physical = physical;
+    }
+    pub(crate) fn invalidate(&self) {
+        let mut state = self.state.lock().unwrap_or_else(|error| error.into_inner());
+        state.epoch = state.epoch.saturating_add(1);
+        state.flows.clear();
+        state.reverse.clear();
+        self.has_replies.store(false, Ordering::Release);
+        #[cfg(target_os = "macos")]
+        {
+            state.context = None;
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    fn start_context_worker(self: &Arc<Self>, generation: u64) {
+        let owner = Arc::downgrade(self);
+        tokio::spawn(async move {
+            loop {
+                let Some(bridge) = owner.upgrade() else {
+                    break;
+                };
+                let (epoch, physical) = {
+                    let state = bridge
+                        .state
+                        .lock()
+                        .unwrap_or_else(|error| error.into_inner());
+                    if state
+                        .active
+                        .as_ref()
+                        .is_none_or(|active| active.generation != generation)
+                    {
+                        break;
+                    }
+                    (state.epoch, state.physical)
+                };
+                drop(bridge);
+                // OS reads stay on the blocking pool, never on either packet driver.
+                let context =
+                    tokio::task::spawn_blocking(move || macos::Snapshot::capture(physical))
+                        .await
+                        .ok()
+                        .flatten();
+                let Some(bridge) = owner.upgrade() else {
+                    break;
+                };
+                {
+                    let mut state = bridge
+                        .state
+                        .lock()
+                        .unwrap_or_else(|error| error.into_inner());
+                    if state
+                        .active
+                        .as_ref()
+                        .is_none_or(|active| active.generation != generation)
+                    {
+                        break;
+                    }
+                    if state.epoch == epoch {
+                        state.context = context.map(Arc::new);
+                    }
+                }
+                drop(bridge);
+                tokio::time::sleep(Duration::from_secs(1)).await;
+            }
+        });
+    }
+
     #[cfg(all(test, target_os = "macos"))]
     pub(crate) fn forward_with_host_for_test(
         &self,
@@ -253,11 +346,21 @@ impl HostPassthrough {
         let generation = state.generation;
         state.flows.clear();
         state.reverse.clear();
+        self.has_replies.store(false, Ordering::Release);
+        #[cfg(target_os = "macos")]
+        {
+            state.context = None;
+        }
         state.active = Some(ActiveTun {
             interface,
             sink,
             generation,
         });
+        drop(state);
+        #[cfg(target_os = "macos")]
+        if !cfg!(test) {
+            self.start_context_worker(generation);
+        }
         Registration {
             owner: Arc::downgrade(self),
             generation,
@@ -265,7 +368,7 @@ impl HostPassthrough {
     }
 
     #[cfg(target_os = "macos")]
-    pub(crate) async fn forward(
+    pub(crate) fn forward(
         &self,
         packet: &[u8],
         local: &[IpAddr],
@@ -279,11 +382,21 @@ impl HostPassthrough {
         let Some(active) = self.active() else {
             return false;
         };
-        let host = match self.cached_host(header.key, replies, now) {
-            Some(host) => Some(host),
-            None => macos::host_address(header.key.source.ip(), &active.interface).await,
-        };
-        self.forward_ready(packet, header, &active, host, replies, now, udp_idle)
+        self.forward_decide(
+            packet,
+            header,
+            &active,
+            || {
+                let state = self.state.lock().unwrap_or_else(|error| error.into_inner());
+                state
+                    .context
+                    .as_ref()?
+                    .host_address(header.key.source.ip(), &active.interface)
+            },
+            replies,
+            now,
+            udp_idle,
+        )
     }
 
     fn active(&self) -> Option<ActiveTun> {
@@ -294,15 +407,7 @@ impl HostPassthrough {
             .clone()
     }
 
-    fn cached_host(&self, key: FlowKey, replies: &TunPacketSink, now: Instant) -> Option<IpAddr> {
-        let state = self.state.lock().unwrap_or_else(|error| error.into_inner());
-        let flow = state.flows.get(&key)?;
-        (flow.replies.same_channel(replies)
-            && now.saturating_duration_since(flow.seen) < flow.idle
-            && now.saturating_duration_since(flow.verified) < ROUTE_CHECK_INTERVAL)
-            .then_some(flow.host.ip())
-    }
-
+    #[cfg(test)]
     #[allow(clippy::too_many_arguments)]
     fn forward_ready(
         &self,
@@ -310,6 +415,20 @@ impl HostPassthrough {
         header: Header,
         active: &ActiveTun,
         host: Option<IpAddr>,
+        replies: &TunPacketSink,
+        now: Instant,
+        udp_idle: Duration,
+    ) -> bool {
+        self.forward_decide(packet, header, active, || host, replies, now, udp_idle)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn forward_decide(
+        &self,
+        packet: &[u8],
+        header: Header,
+        active: &ActiveTun,
+        lookup: impl FnOnce() -> Option<IpAddr>,
         replies: &TunPacketSink,
         now: Instant,
         udp_idle: Duration,
@@ -322,12 +441,21 @@ impl HostPassthrough {
         {
             return false;
         }
-        let Some(host) = host
-            .filter(|host| host.is_ipv4() == header.key.source.is_ipv4() && usable_address(*host))
-        else {
-            state.remove(&header.key);
-            return false;
-        };
+        if let Some(flow) = state.flows.get_mut(&header.key)
+            && now.saturating_duration_since(flow.seen) < flow.idle
+        {
+            if !flow.replies.same_channel(replies) {
+                return false;
+            }
+            flow.seen = now;
+            let Some(host) = flow.host else {
+                return false;
+            };
+            let mut translated = packet[..header.len].to_vec();
+            rewrite(&mut translated, header, header.key.source.ip(), host.ip());
+            deliver(translated, packet, &active.sink, replies);
+            return true;
+        }
         // Established traffic must not scan the whole table per packet.
         if state
             .flows
@@ -344,33 +472,46 @@ impl HostPassthrough {
         if state.flows.len() >= MAX_FLOWS && !state.flows.contains_key(&header.key) {
             return false;
         }
-        let host = SocketAddr::new(host, header.key.destination.port());
-        let reverse = FlowKey {
-            protocol: header.key.protocol,
-            source: host,
-            destination: header.key.source,
-        };
-        if state
-            .reverse
-            .get(&reverse)
-            .is_some_and(|key| *key != header.key)
+        let epoch = state.epoch;
+        drop(state);
+        let host = lookup()
+            .filter(|host| host.is_ipv4() == header.key.source.is_ipv4() && usable_address(*host))
+            .map(|host| SocketAddr::new(host, header.key.destination.port()));
+        let mut state = self.state.lock().unwrap_or_else(|error| error.into_inner());
+        if state.epoch != epoch
+            || state
+                .active
+                .as_ref()
+                .is_none_or(|current| current.generation != active.generation)
         {
             return false;
         }
-        let verified = state
-            .flows
-            .get(&header.key)
-            .filter(|flow| now.saturating_duration_since(flow.verified) < ROUTE_CHECK_INTERVAL)
-            .map_or(now, |flow| flow.verified);
+        // A concurrent session must not replace the first decision or exceed the bound.
+        if state.flows.contains_key(&header.key) || state.flows.len() >= MAX_FLOWS {
+            return false;
+        }
+        let reverse = host.map(|host| FlowKey {
+            protocol: header.key.protocol,
+            source: host,
+            destination: header.key.source,
+        });
+        let host = if reverse.is_some_and(|reverse| state.reverse.contains_key(&reverse)) {
+            None
+        } else {
+            host
+        };
         state.remove(&header.key);
-        state.reverse.insert(reverse, header.key);
+        if let Some(reverse) = reverse.filter(|_| host.is_some()) {
+            state.reverse.insert(reverse, header.key);
+        }
+        self.has_replies
+            .store(!state.reverse.is_empty(), Ordering::Release);
         state.flows.insert(
             header.key,
             Flow {
                 host,
                 replies: replies.clone(),
                 seen: now,
-                verified,
                 idle: if header.key.protocol == 6 {
                     TCP_IDLE
                 } else {
@@ -378,6 +519,9 @@ impl HostPassthrough {
                 },
             },
         );
+        let Some(host) = host else {
+            return false;
+        };
         let mut translated = packet[..header.len].to_vec();
         if rewrite(&mut translated, header, header.key.source.ip(), host.ip()).is_none() {
             return true;
@@ -387,7 +531,19 @@ impl HostPassthrough {
     }
 
     pub(crate) fn reply(&self, packet: &[u8], now: Instant) -> bool {
-        let Some(header) = header(packet) else {
+        self.reply_with(packet, now, || parse_header(packet, false))
+    }
+
+    fn reply_with(
+        &self,
+        packet: &[u8],
+        now: Instant,
+        parse: impl FnOnce() -> Option<Header>,
+    ) -> bool {
+        if !self.has_replies.load(Ordering::Acquire) {
+            return false;
+        }
+        let Some(header) = parse() else {
             return false;
         };
         let mut state = self.state.lock().unwrap_or_else(|error| error.into_inner());
@@ -399,6 +555,11 @@ impl HostPassthrough {
         };
         if now.saturating_duration_since(flow.seen) >= flow.idle {
             state.remove(&key);
+            self.has_replies
+                .store(!state.reverse.is_empty(), Ordering::Release);
+            return false;
+        }
+        if self::header(packet).is_none() {
             return false;
         }
         flow.seen = now;

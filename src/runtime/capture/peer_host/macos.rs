@@ -1,128 +1,244 @@
-//! Read-only route confirmation; no host routes or forwarding settings change.
+//! Read-only network snapshots, collected outside packet drivers.
 
-use std::net::IpAddr;
-use std::time::Duration;
-use tokio::io::AsyncWriteExt;
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
-fn interface(output: &[u8]) -> Option<String> {
-    let text = std::str::from_utf8(output).ok()?;
-    let flags = text
-        .lines()
-        .find_map(|line| line.trim().strip_prefix("flags:"))?;
-    let flags = flags
-        .trim()
-        .trim_matches(['<', '>'])
-        .split(',')
-        .map(str::trim)
-        .collect::<Vec<_>>();
-    if !flags.contains(&"UP")
-        || flags
+#[derive(Debug)]
+struct Route {
+    destination: IpAddr,
+    mask: u128,
+    prefix: u32,
+    interface: u16,
+    usable: bool,
+}
+
+#[derive(Debug)]
+pub(super) struct Snapshot {
+    routes: Vec<Route>,
+    hosts: Vec<IpAddr>,
+}
+
+impl Snapshot {
+    pub(super) fn capture(
+        physical: Option<crate::runtime::outbound::InterfaceBinding>,
+    ) -> Option<Self> {
+        let routes = parse_routes(&crate::runtime::network_change::macos_route_dump().ok()?)?;
+        // Use the runtime's capture outlet after TUN routes replace the default,
+        // rather than inferring a default route or consulting another runtime.
+        let physical = physical?;
+        let hosts = if_addrs::get_if_addrs()
+            .ok()?
+            .into_iter()
+            .filter(|address| address.name == physical.name())
+            .map(|address| address.ip())
+            .filter(|ip| {
+                super::usable_address(*ip)
+                    && match ip {
+                        IpAddr::V4(ip) => !ip.is_link_local(),
+                        IpAddr::V6(ip) => !ip.is_unicast_link_local(),
+                    }
+            })
+            .collect();
+        Some(Self { routes, hosts })
+    }
+
+    pub(super) fn host_address(&self, peer: IpAddr, tun: &str) -> Option<IpAddr> {
+        let tun = std::ffi::CString::new(tun).ok()?;
+        let index = unsafe { libc::if_nametoindex(tun.as_ptr()) };
+        if index == 0 || self.route_interface(peer)? != index {
+            return None;
+        }
+        self.hosts
             .iter()
-            .any(|flag| matches!(*flag, "REJECT" | "BLACKHOLE" | "LOCAL"))
-    {
-        return None;
+            .copied()
+            .find(|host| host.is_ipv4() == peer.is_ipv4())
     }
-    text.lines().find_map(|line| {
-        line.trim()
-            .strip_prefix("interface:")
-            .map(str::trim)
-            .filter(|name| !name.is_empty())
-            .map(str::to_owned)
-    })
-}
 
-pub(super) async fn host_address(peer: IpAddr, tun_interface: &str) -> Option<IpAddr> {
-    let mut command = tokio::process::Command::new("/sbin/route");
-    command
-        .env("LC_ALL", "C")
-        .kill_on_drop(true)
-        .args(["-n", "get", if peer.is_ipv4() { "-inet" } else { "-inet6" }])
-        .arg(peer.to_string());
-    let output = tokio::time::timeout(Duration::from_millis(250), command.output())
-        .await
-        .ok()?
-        .ok()?;
-    if !output.status.success() || interface(&output.stdout).as_deref() != Some(tun_interface) {
-        return None;
-    }
-    // Read SystemConfiguration's primary interface, rather than mistaking the
-    // capture route for the physical default. Both subprocesses are bounded.
-    let physical = tokio::time::timeout(Duration::from_millis(250), async {
-        let mut child = tokio::process::Command::new("/usr/sbin/scutil")
-            .env("LC_ALL", "C")
-            .kill_on_drop(true)
-            .stdin(std::process::Stdio::piped())
-            .stdout(std::process::Stdio::piped())
-            .stderr(std::process::Stdio::null())
-            .spawn()
-            .ok()?;
-        let family = if peer.is_ipv4() { "IPv4" } else { "IPv6" };
-        child
-            .stdin
-            .take()?
-            .write_all(format!("show State:/Network/Global/{family}\nquit\n").as_bytes())
-            .await
-            .ok()?;
-        let output = child.wait_with_output().await.ok()?;
-        output
-            .status
-            .success()
-            .then(|| primary_interface(&output.stdout))
-            .flatten()
-    })
-    .await
-    .ok()??;
-    if_addrs::get_if_addrs()
-        .ok()?
-        .into_iter()
-        .filter(|address| address.name == physical)
-        .map(|address| address.ip())
-        .find(|ip| {
-            ip.is_ipv4() == peer.is_ipv4()
-                && !ip.is_loopback()
-                && !ip.is_unspecified()
-                && !ip.is_multicast()
-                && match ip {
-                    IpAddr::V4(ip) => !ip.is_link_local(),
-                    IpAddr::V6(ip) => !ip.is_unicast_link_local(),
+    fn route_interface(&self, peer: IpAddr) -> Option<u32> {
+        let mut best: Option<&Route> = None;
+        let mut ambiguous = false;
+        for route in &self.routes {
+            if peer.is_ipv4() != route.destination.is_ipv4()
+                || bits(peer) & route.mask != bits(route.destination) & route.mask
+            {
+                continue;
+            }
+            match best {
+                Some(old) if old.prefix > route.prefix => {}
+                Some(old) if old.prefix == route.prefix => {
+                    ambiguous |= old.interface != route.interface || !route.usable;
                 }
-        })
+                _ => {
+                    best = Some(route);
+                    ambiguous = false;
+                }
+            }
+        }
+        best.filter(|route| route.usable && !ambiguous)
+            .map(|route| u32::from(route.interface))
+    }
 }
 
-fn primary_interface(output: &[u8]) -> Option<String> {
-    std::str::from_utf8(output).ok()?.lines().find_map(|line| {
-        let (key, value) = line.trim().split_once(':')?;
-        let value = value.trim();
-        (key.trim() == "PrimaryInterface"
-            && !value.is_empty()
-            && value != "lo0"
-            && !value.starts_with("utun")
-            && !value.starts_with("ipsec")
-            && value
-                .bytes()
-                .all(|byte| byte.is_ascii_alphanumeric() || b"_-".contains(&byte)))
-        .then(|| value.to_owned())
-    })
+fn bits(ip: IpAddr) -> u128 {
+    match ip {
+        IpAddr::V4(ip) => u128::from(u32::from(ip)),
+        IpAddr::V6(ip) => u128::from(ip),
+    }
+}
+
+fn address(bytes: &[u8], v4: bool) -> Option<IpAddr> {
+    if v4 {
+        Some(Ipv4Addr::from(<[u8; 4]>::try_from(bytes.get(4..8)?).ok()?).into())
+    } else {
+        Some(Ipv6Addr::from(<[u8; 16]>::try_from(bytes.get(8..24)?).ok()?).into())
+    }
+}
+
+fn parse_routes(mut dump: &[u8]) -> Option<Vec<Route>> {
+    use crate::runtime::network_change::macos_route_sockaddr;
+    let mut routes = Vec::new();
+    while !dump.is_empty() {
+        let length = usize::from(u16::from_ne_bytes(dump.get(..2)?.try_into().ok()?));
+        if length < std::mem::size_of::<libc::rt_msghdr>() {
+            return None;
+        }
+        let message = dump.get(..length)?;
+        dump = dump.get(length..)?;
+        if message[2] != libc::RTM_VERSION as u8 {
+            return None;
+        }
+        let flags = i32::from_ne_bytes(message[8..12].try_into().ok()?);
+        if flags & libc::RTF_IFSCOPE != 0 {
+            continue;
+        }
+        let addrs = i32::from_ne_bytes(message[12..16].try_into().ok()?);
+        let Some(dst) = macos_route_sockaddr(message, addrs, libc::RTAX_DST as usize) else {
+            continue;
+        };
+        let v4 = match i32::from(*dst.get(1)?) {
+            libc::AF_INET => true,
+            libc::AF_INET6 => false,
+            _ => continue,
+        };
+        let destination = address(dst, v4)?;
+        let width = if v4 { 32 } else { 128 };
+        let mask = if flags & libc::RTF_HOST != 0 {
+            if v4 { u128::from(u32::MAX) } else { u128::MAX }
+        } else {
+            let raw = macos_route_sockaddr(message, addrs, libc::RTAX_NETMASK as usize)?;
+            // BSD netmasks may omit trailing zero bytes and the address family.
+            let mut padded = [0u8; 28];
+            let declared = usize::from(*raw.first()?);
+            let count = declared.min(raw.len()).min(padded.len());
+            padded[..count].copy_from_slice(&raw[..count]);
+            bits(address(&padded, v4)?)
+        };
+        let prefix = mask.count_ones();
+        let expected = if prefix == 0 {
+            0
+        } else {
+            u128::MAX << (width - prefix)
+        };
+        let expected = if v4 {
+            expected & u128::from(u32::MAX)
+        } else {
+            expected
+        };
+        if mask != expected {
+            return None;
+        }
+        routes.push(Route {
+            destination,
+            mask,
+            prefix,
+            interface: u16::from_ne_bytes(message[4..6].try_into().ok()?),
+            usable: flags & libc::RTF_UP != 0
+                && flags & (libc::RTF_REJECT | libc::RTF_BLACKHOLE | libc::RTF_LOCAL) == 0,
+        });
+    }
+    Some(routes)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     #[test]
-    fn route_interface_requires_an_explicit_field() {
-        assert_eq!(
-            interface(b"route to: 192.0.2.2\n flags: <UP,STATIC>\n interface: mock-tun\n"),
-            Some("mock-tun".into())
-        );
-        assert_eq!(interface(b"route to: 192.0.2.2\n"), None);
-        assert_eq!(
-            interface(b"flags: <UP,BLACKHOLE>\ninterface: mock-tun\n"),
-            None
-        );
-        assert_eq!(
-            primary_interface(b"<dictionary> {\n PrimaryInterface : mock-en\n}"),
-            Some("mock-en".into())
-        );
-        assert_eq!(primary_interface(b"PrimaryInterface : utun1\n"), None);
+    fn route_dump_parses_both_families_and_compact_masks() {
+        for v4 in [true, false] {
+            let size = if v4 { 16 } else { 28 };
+            let aligned = if v4 { 16 } else { 32 };
+            let header = std::mem::size_of::<libc::rt_msghdr>();
+            let mut bytes = vec![0; header + aligned * 2];
+            let length = bytes.len() as u16;
+            bytes[..2].copy_from_slice(&length.to_ne_bytes());
+            bytes[2] = libc::RTM_VERSION as u8;
+            bytes[4..6].copy_from_slice(&7u16.to_ne_bytes());
+            bytes[8..12].copy_from_slice(&libc::RTF_UP.to_ne_bytes());
+            bytes[12..16].copy_from_slice(&(libc::RTA_DST | libc::RTA_NETMASK).to_ne_bytes());
+            bytes[header] = size;
+            bytes[header + 1] = if v4 { libc::AF_INET } else { libc::AF_INET6 } as u8;
+            let offset = if v4 { 4 } else { 8 };
+            let peer: IpAddr = if v4 { "192.0.2.2" } else { "2001:db8::2" }
+                .parse()
+                .unwrap();
+            let raw = match peer {
+                IpAddr::V4(ip) => ip.octets().to_vec(),
+                IpAddr::V6(ip) => ip.octets().to_vec(),
+            };
+            bytes[header + offset..header + offset + raw.len()].copy_from_slice(&raw);
+            let mask = header + aligned;
+            let count = if v4 { 3 } else { 8 };
+            bytes[mask] = (offset + count) as u8;
+            bytes[mask + offset..mask + offset + count].fill(255);
+            let routes = parse_routes(&bytes).unwrap();
+            assert_eq!(routes.len(), 1);
+            assert_eq!(routes[0].prefix, if v4 { 24 } else { 64 });
+            let snapshot = Snapshot {
+                routes,
+                hosts: vec![],
+            };
+            assert_eq!(snapshot.route_interface(peer), Some(7));
+            let outside = if v4 { "198.51.100.2" } else { "2001:db8:1::2" }
+                .parse()
+                .unwrap();
+            assert_eq!(snapshot.route_interface(outside), None);
+        }
+    }
+
+    #[test]
+    fn longest_route_wins_and_unusable_or_ambiguous_paths_are_rejected() {
+        let peer = "192.0.2.2".parse().unwrap();
+        let mut snapshot = Snapshot {
+            hosts: vec![],
+            routes: vec![
+                Route {
+                    destination: "0.0.0.0".parse().unwrap(),
+                    mask: 0,
+                    prefix: 0,
+                    interface: 1,
+                    usable: true,
+                },
+                Route {
+                    destination: "192.0.2.0".parse().unwrap(),
+                    mask: u128::from(0xffffff00u32),
+                    prefix: 24,
+                    interface: 2,
+                    usable: true,
+                },
+            ],
+        };
+        assert_eq!(snapshot.route_interface(peer), Some(2));
+        snapshot.routes[1].usable = false;
+        assert_eq!(snapshot.route_interface(peer), None);
+        snapshot.routes[1].usable = true;
+        snapshot.routes.push(Route {
+            destination: peer,
+            mask: u128::from(0xffffff00u32),
+            prefix: 24,
+            interface: 3,
+            usable: true,
+        });
+        assert_eq!(snapshot.route_interface(peer), None);
+        assert!(parse_routes(&[0; 4]).is_none());
+        assert!(parse_routes(&[]).unwrap().is_empty());
     }
 }

@@ -849,7 +849,7 @@ fn macos_route_is_default(message: &[u8]) -> bool {
 }
 
 #[cfg(target_os = "macos")]
-fn macos_route_sockaddr(message: &[u8], addrs: i32, wanted: usize) -> Option<&[u8]> {
+pub(crate) fn macos_route_sockaddr(message: &[u8], addrs: i32, wanted: usize) -> Option<&[u8]> {
     let mut offset = std::mem::size_of::<libc::rt_msghdr>();
     for index in 0..libc::RTAX_MAX as usize {
         if addrs & (1_i32 << index) == 0 {
@@ -970,7 +970,7 @@ fn current_path_fingerprint() -> std::io::Result<NetworkPathFingerprint> {
 }
 
 #[cfg(target_os = "macos")]
-fn macos_route_dump() -> std::io::Result<Vec<u8>> {
+pub(crate) fn macos_route_dump() -> std::io::Result<Vec<u8>> {
     let mut mib = [
         libc::CTL_NET,
         libc::PF_ROUTE,

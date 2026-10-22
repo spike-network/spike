@@ -1008,6 +1008,8 @@ async fn run_with_shutdown_source(
                 Arc::clone(&state),
                 readiness.capture_guard(),
                 conn_log.runtime_metrics(),
+                #[cfg(target_os = "macos")]
+                capture_outbound_interface,
             )?;
             (Some(runtime), Some(active_config))
         }
@@ -1806,6 +1808,8 @@ async fn start_dynamic_tun(
         Arc::clone(state),
         readiness.capture_guard(),
         conn_log.runtime_metrics(),
+        #[cfg(target_os = "macos")]
+        Some(binding),
     ) {
         Ok(tcp) => tcp,
         Err(error) => {

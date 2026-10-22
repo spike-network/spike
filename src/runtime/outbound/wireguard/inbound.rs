@@ -57,13 +57,13 @@ pub(crate) struct PeerInboundIo {
 pub(crate) trait PeerInboundHandler: Send + Sync {
     fn attach(&self, io: PeerInboundIo);
     #[cfg(target_os = "macos")]
-    fn forward_host_packet<'a>(
-        &'a self,
-        _packet: &'a [u8],
-        _local: &'a [IpAddr],
-        _replies: &'a TunPacketSink,
-    ) -> futures_util::future::BoxFuture<'a, bool> {
-        Box::pin(async { false })
+    fn forward_host_packet(
+        &self,
+        _packet: &[u8],
+        _local: &[IpAddr],
+        _replies: &TunPacketSink,
+    ) -> bool {
+        false
     }
 }
 
@@ -244,14 +244,12 @@ impl PeerInbound {
         }
     }
 
-    pub(super) async fn accept(&mut self, packet: Bytes, now: Instant) -> Option<Bytes> {
+    pub(super) fn accept(&mut self, packet: Bytes, now: Instant) -> Option<Bytes> {
         #[cfg(target_os = "macos")]
         if crate::runtime::capture::peer_host::is_candidate(&packet, &self.local) {
             let handler = self.host.0.borrow().clone();
             if let Some(handler) = handler
-                && handler
-                    .forward_host_packet(&packet, &self.local, &self.host.1)
-                    .await
+                && handler.forward_host_packet(&packet, &self.local, &self.host.1)
             {
                 return None;
             }
