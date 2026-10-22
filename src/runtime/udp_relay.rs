@@ -765,6 +765,10 @@ pub(crate) async fn open_udp_session(
     }
     let suppress_smart_failure = Arc::new(AtomicBool::new(false));
     let wake_epoch = crate::runtime::network_change::transport_wake_epoch();
+    let preferred_source_port = (log.kind == "wireguard-udp-session")
+        .then(|| log.peer.parse::<std::net::SocketAddr>())
+        .transpose()?
+        .map(|source| source.port());
     let mut datagram = open_leaf_datagram(
         &engine,
         &leaf_name,
@@ -773,6 +777,7 @@ pub(crate) async fn open_udp_session(
         idle_timeout,
         dial_options,
         OpenDatagramContext {
+            preferred_source_port,
             smart: smart_group.map(|group| SmartDatagramContext {
                 group,
                 target_host: smart_target_host,
@@ -979,6 +984,7 @@ pub(crate) async fn open_leaf_probe_datagram(
         idle_timeout,
         dial_options,
         OpenDatagramContext {
+            preferred_source_port: None,
             smart: None,
             resolvers: DatagramResolvers {
                 target: None,
@@ -1022,6 +1028,7 @@ fn open_policy_datagram_inner<'a>(
             idle_timeout,
             dial_options,
             OpenDatagramContext {
+                preferred_source_port: None,
                 smart: resolved.smart_group.map(|group| SmartDatagramContext {
                     group,
                     target_host: target_host.to_string(),
@@ -1042,7 +1049,11 @@ async fn open_leaf_datagram(
     dial_options: DialOptions,
     context: OpenDatagramContext,
 ) -> Result<PolicyDatagram> {
-    let OpenDatagramContext { smart, resolvers } = context;
+    let OpenDatagramContext {
+        preferred_source_port,
+        smart,
+        resolvers,
+    } = context;
     let suppress_smart_failure = Arc::clone(&resolvers.suppress_smart_failure);
     if !chain
         .last()
@@ -1445,6 +1456,7 @@ async fn open_leaf_datagram(
     let (reply_tx, reply_rx) = mpsc::channel::<UdpSessionPacket>(256);
     let (done_tx, done) = oneshot::channel();
     let session = PreparedOutboundSession {
+        preferred_source_port,
         metrics: engine.runtime_metrics(),
         outbound: leaf.outbound,
         shadow_tls: leaf.shadow_tls,

@@ -624,6 +624,16 @@ fn enable_tcp_fast_open(_socket: &socket2::Socket, _force: bool) -> std::io::Res
 /// Create a nonblocking UDP socket for the requested address family and apply
 /// the leaf policy's physical interface binding before the wildcard bind.
 pub fn bind_udp_socket_std(ipv6: bool, opts: DialOptions) -> Result<std::net::UdpSocket> {
+    let ip = if ipv6 {
+        IpAddr::V6(Ipv6Addr::UNSPECIFIED)
+    } else {
+        IpAddr::V4(Ipv4Addr::UNSPECIFIED)
+    };
+    bind_udp_socket_std_at(SocketAddr::new(ip, 0), opts)
+}
+
+fn bind_udp_socket_std_at(bind: SocketAddr, opts: DialOptions) -> Result<std::net::UdpSocket> {
+    let ipv6 = bind.is_ipv6();
     let domain = if ipv6 {
         socket2::Domain::IPV6
     } else {
@@ -643,15 +653,30 @@ pub fn bind_udp_socket_std(ipv6: bool, opts: DialOptions) -> Result<std::net::Ud
             )
         })?;
     }
-    let bind = if ipv6 {
-        SocketAddr::new(IpAddr::V6(Ipv6Addr::UNSPECIFIED), 0)
-    } else {
-        SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 0)
-    };
     socket
         .bind(&bind.into())
         .with_context(|| format!("bind UDP socket {bind}"))?;
     Ok(socket.into())
+}
+
+/// Retain a forwarded client's source port, falling back only when it is occupied.
+pub fn bind_udp_socket_with_preferred_address(
+    mut bind: SocketAddr,
+    opts: DialOptions,
+) -> Result<UdpSocket> {
+    let socket = match bind_udp_socket_std_at(bind, opts) {
+        Err(error)
+            if bind.port() != 0
+                && error
+                    .downcast_ref::<std::io::Error>()
+                    .is_some_and(|error| error.kind() == std::io::ErrorKind::AddrInUse) =>
+        {
+            bind.set_port(0);
+            bind_udp_socket_std_at(bind, opts)?
+        }
+        result => result?,
+    };
+    UdpSocket::from_std(socket).context("register UDP socket with async runtime")
 }
 
 pub fn bind_udp_socket(ipv6: bool, opts: DialOptions) -> Result<UdpSocket> {

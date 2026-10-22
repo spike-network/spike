@@ -389,10 +389,9 @@ impl LoopbackUdp {
             "too many UDP flows to this node"
         );
         let target = loopback(flow.destination);
-        let bind = SocketAddr::new(target.ip(), 0);
-        let socket = UdpSocket::bind(bind)
-            .await
-            .with_context(|| format!("bind {bind}"))?;
+        let bind = SocketAddr::new(target.ip(), flow.source.port());
+        let socket =
+            spike_transport::bind_udp_socket_with_preferred_address(bind, Default::default())?;
         socket
             .connect(target)
             .await
@@ -505,6 +504,51 @@ mod tests {
         assert_eq!(&buffer[..len], b"again");
         assert_eq!(same_client, client);
         assert_eq!(loopback.flows.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn peer_udp_preserves_a_free_source_port_and_falls_back_when_occupied() {
+        for ip in [
+            IpAddr::V4(Ipv4Addr::LOCALHOST),
+            IpAddr::V6(Ipv6Addr::LOCALHOST),
+        ] {
+            for occupied in [false, true] {
+                let service = UdpSocket::bind(SocketAddr::new(ip, 0)).await.unwrap();
+                let reservation = UdpSocket::bind(SocketAddr::new(ip, 0)).await.unwrap();
+                let source_port = reservation.local_addr().unwrap().port();
+                let reservation = occupied.then_some(reservation);
+                let (replies, _) = sink();
+                let mut relay = LoopbackUdp::new(replies, Duration::from_secs(5));
+                let tunnel_ip: IpAddr = if ip.is_ipv4() {
+                    "192.0.2.1"
+                } else {
+                    "2001:db8::1"
+                }
+                .parse()
+                .unwrap();
+                let flow = TunUdpFlow {
+                    source: SocketAddr::new(tunnel_ip, source_port),
+                    destination: SocketAddr::new(tunnel_ip, service.local_addr().unwrap().port()),
+                };
+                relay
+                    .send(TunUdpDatagram {
+                        flow,
+                        payload: b"mock-payload".to_vec(),
+                    })
+                    .await
+                    .unwrap();
+                let mut buffer = [0; 32];
+                let (len, source) =
+                    tokio::time::timeout(Duration::from_secs(5), service.recv_from(&mut buffer))
+                        .await
+                        .unwrap()
+                        .unwrap();
+                assert_eq!(&buffer[..len], b"mock-payload");
+                assert_eq!(source.port() == source_port, !occupied);
+                relay.tasks.shutdown().await;
+                drop(reservation);
+            }
+        }
     }
 
     #[tokio::test]

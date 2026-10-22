@@ -3068,6 +3068,78 @@ async fn configured_negative_cache_is_scoped_to_resolver_instance() {
 }
 
 #[tokio::test]
+async fn wireguard_forwarded_direct_udp_retains_the_source_port_when_available() {
+    for occupied in [false, true] {
+        let server = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let reservation = UdpSocket::bind("0.0.0.0:0").await.unwrap();
+        let source_port = reservation.local_addr().unwrap().port();
+        let reservation = occupied.then_some(reservation);
+        let port = server.local_addr().unwrap().port();
+        let engine = engine_from_profile("[Rule]\nFINAL,DIRECT\n");
+        let resolved = engine
+            .resolve_udp_leaf("DIRECT", "127.0.0.1")
+            .await
+            .unwrap();
+        let (reply_tx, mut replies) = mpsc::channel(8);
+        let session = open_udp_session(
+            UdpReplySink::Channel(reply_tx),
+            UdpSessionLog {
+                peer: format!("192.0.2.2:{source_port}"),
+                host: "127.0.0.1".into(),
+                port,
+                kind: "wireguard-udp-session",
+                protocol: "UDP",
+                process: Default::default(),
+                client: None,
+            },
+            UdpSessionRoute {
+                engine: Arc::clone(&engine),
+                resolver: DnsResolver::new(Default::default()),
+                policy: "DIRECT".into(),
+                group: "DIRECT".into(),
+                rule: "FINAL".into(),
+                rule_value: None,
+                leaf_name: resolved.leaf_name,
+                leaf: resolved.leaf,
+                smart_group: None,
+                smart_target_host: "127.0.0.1".into(),
+                group_choices: resolved.group_choices,
+                dns: crate::runtime::ControlConnectionDnsDecision {
+                    mode: "literal".into(),
+                    addresses: vec![],
+                },
+                pre_matching: false,
+            },
+            ConnectionLog::new(16),
+            Duration::from_secs(5),
+            DialOptions::default(),
+            None,
+        )
+        .await
+        .unwrap();
+        session
+            .try_send("127.0.0.1".into(), port, b"mock-ping".to_vec())
+            .unwrap();
+        let mut buffer = [0; 32];
+        let (len, source) =
+            tokio::time::timeout(Duration::from_secs(5), server.recv_from(&mut buffer))
+                .await
+                .unwrap()
+                .unwrap();
+        assert_eq!(&buffer[..len], b"mock-ping");
+        assert_eq!(source.port() == source_port, !occupied);
+        server.send_to(b"mock-pong", source).await.unwrap();
+        let (_, _, payload) = tokio::time::timeout(Duration::from_secs(5), replies.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(payload, b"mock-pong");
+        session.shutdown().await;
+        drop(reservation);
+    }
+}
+
+#[tokio::test]
 async fn direct_session_does_not_fall_back_after_configured_dns_failure() {
     let trap = UdpSocket::bind("127.0.0.1:0").await.unwrap();
     let trap_port = trap.local_addr().unwrap().port();
@@ -3089,6 +3161,7 @@ async fn direct_session_does_not_fall_back_after_configured_dns_failure() {
         DialOptions::default(),
         Some(resolver),
         crate::runtime::stats::RuntimeMetrics::new(),
+        None,
     ));
 
     sender
@@ -3143,6 +3216,7 @@ async fn direct_session_uses_configured_idle_timeout() {
             DialOptions::default(),
             None,
             crate::runtime::stats::RuntimeMetrics::new(),
+            None,
         ),
     )
     .await
@@ -3165,6 +3239,7 @@ async fn direct_session_idle_timeout_restarts_with_each_datagram() {
         DialOptions::default(),
         None,
         crate::runtime::stats::RuntimeMetrics::new(),
+        None,
     ));
 
     // Three datagrams 6 s apart keep the session past one idle timeout.

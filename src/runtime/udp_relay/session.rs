@@ -276,6 +276,7 @@ pub(super) struct DatagramResolvers {
 }
 
 pub(super) struct OpenDatagramContext {
+    pub(super) preferred_source_port: Option<u16>,
     pub(super) smart: Option<SmartDatagramContext>,
     pub(super) resolvers: DatagramResolvers,
 }

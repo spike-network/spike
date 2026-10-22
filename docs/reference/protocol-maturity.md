@@ -1,5 +1,7 @@
 # 协议实现与成熟度
 
+WireGuard peer UDP 到本机服务与规则 DIRECT 路径保留空闲的原始源端口，占用时回退系统端口；回环测试覆盖 IPv4/IPv6 本机服务，以及真实 UDP session 的 DIRECT 请求、回包和占用回退。这不是外部 WireGuard reference 或部署网络互操作证据，不调整成熟度。
+
 脚本 `$httpClient` 的 IPv6 literal URL 在选路 / 拨号 / TLS 前移除方括号，HTTP Host 保留原 URL authority；沿用策略、IPv6 开关和证书校验。真实隔离 ControlPlane 的 Panel 刷新回归覆盖 IPv4、IPv6、显式 policy 及 temporary policy-descriptor，核对 HTTP 请求路径 / Host 和缓存正文。此证据不覆盖 HTTPS 外部互操作、SYN-data 或安装版 Panels 菜单，不提升协议成熟度。
 
 HTTP/1 无正文响应在正文重写 / requires-body 脚本处理前保持原 framing，避免 HEAD / 304 的表示长度被改成零；响应头重写仍执行。真实 profile 构建及内存转发回归覆盖顺序响应头 / 正文重写、GET 更新长度、HEAD / 304 保留长度、捕获与客户端结果一致，以及下一条响应未被消费。这不是上游 TCP / TLS 转发、HTTP/2 响应重写或原生保存验收，不提升成熟度。

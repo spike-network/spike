@@ -1,6 +1,8 @@
 use super::*;
+use std::net::{Ipv4Addr, Ipv6Addr};
 
 pub(super) struct PreparedOutboundSession {
+    pub(super) preferred_source_port: Option<u16>,
     pub(super) metrics: Arc<crate::runtime::stats::RuntimeMetrics>,
     pub(super) outbound: Outbound,
     pub(super) shadow_tls: Option<ShadowTlsConfig>,
@@ -34,6 +36,7 @@ async fn run_outbound_session_transport(
     rx: mpsc::Receiver<UdpSessionPacket>,
 ) -> Result<()> {
     let PreparedOutboundSession {
+        preferred_source_port,
         metrics,
         outbound,
         shadow_tls,
@@ -49,7 +52,16 @@ async fn run_outbound_session_transport(
     match outbound {
         Outbound::Direct => match underlying {
             PreparedUnderlying::None => {
-                session_direct(reply_sink, rx, idle_timeout, opts, resolver, metrics).await
+                session_direct(
+                    reply_sink,
+                    rx,
+                    idle_timeout,
+                    opts,
+                    resolver,
+                    metrics,
+                    preferred_source_port,
+                )
+                .await
             }
             PreparedUnderlying::Datagram(_)
             | PreparedUnderlying::DatagramDial(_)
@@ -1396,10 +1408,18 @@ pub(super) async fn session_direct(
     opts: DialOptions,
     resolver: Option<Arc<DnsResolver>>,
     metrics: Arc<crate::runtime::stats::RuntimeMetrics>,
+    preferred_source_port: Option<u16>,
 ) -> Result<()> {
-    let ipv4_socket = crate::runtime::outbound::bind_udp_socket(false, opts)?;
+    let port = preferred_source_port.unwrap_or(0);
+    let ipv4_socket = spike_transport::bind_udp_socket_with_preferred_address(
+        SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), port),
+        opts,
+    )?;
     let ipv6_socket = if opts.ipv6_enabled() {
-        Some(crate::runtime::outbound::bind_udp_socket(true, opts)?)
+        Some(spike_transport::bind_udp_socket_with_preferred_address(
+            SocketAddr::new(IpAddr::V6(Ipv6Addr::UNSPECIFIED), port),
+            opts,
+        )?)
     } else {
         None
     };

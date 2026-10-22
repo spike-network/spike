@@ -65,6 +65,8 @@ in the compatibility, protocol maturity, interoperability, and performance docum
 
 ### Fixed
 
+- UDP forwarded from WireGuard peers to local services or DIRECT destinations preserves the
+  client's source port when available and uses an ephemeral port when it is occupied.
 - Script HTTP requests decode URL credentials before Basic authentication, honor explicit
   Authorization headers, and report invalid or oversized compressed responses as callback errors.
 - Fake-IP leases are keyed by lowercase name and new names can displace retired reservations.
