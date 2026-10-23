@@ -223,6 +223,7 @@ enum TlsVerifierKey {
 
 #[derive(Clone, PartialEq, Eq, Hash)]
 struct TlsConfigKey {
+    ech: Option<Vec<u8>>,
     verifier: TlsVerifierKey,
     alpn: Vec<Vec<u8>>,
     disable_sni: bool,
@@ -287,11 +288,40 @@ pub fn cached_tls_config_alpn_with_identity(
         TlsVerifierKey::WebPki
     };
     let key = TlsConfigKey {
+        ech: None,
         verifier,
         alpn: alpn.to_vec(),
         disable_sni,
         client_identity: client_identity.map(TlsClientIdentity::cache_key),
     };
+    get_tls_config(key, client_identity)
+}
+
+pub(super) fn cached_ech_config(
+    ech: &[u8],
+    skip: bool,
+    fingerprint: Option<[u8; 32]>,
+) -> Result<Arc<ClientConfig>> {
+    let key = TlsConfigKey {
+        ech: Some(ech.to_vec()),
+        verifier: fingerprint
+            .map(TlsVerifierKey::Fingerprint)
+            .unwrap_or(if skip {
+                TlsVerifierKey::Skip
+            } else {
+                TlsVerifierKey::WebPki
+            }),
+        alpn: vec![crate::ech::ALPN.to_vec()],
+        disable_sni: false,
+        client_identity: None,
+    };
+    get_tls_config(key, None)
+}
+
+fn get_tls_config(
+    key: TlsConfigKey,
+    client_identity: Option<&TlsClientIdentity>,
+) -> Result<Arc<ClientConfig>> {
     let mut cache = tls_config_cache().lock().unwrap();
     if let Some(config) = cache.get(&key) {
         return Ok(Arc::clone(config));
@@ -311,17 +341,22 @@ fn build_tls_config(
     client_identity: Option<&TlsClientIdentity>,
 ) -> Result<ClientConfig> {
     let provider = tls_provider();
-    let builder = match &key.verifier {
-        TlsVerifierKey::Fingerprint(expected) => ClientConfig::builder_with_provider(provider)
+    let builder = if let Some(bytes) = &key.ech {
+        ClientConfig::builder_with_provider(provider)
+            .with_ech(rustls::client::EchMode::Enable(crate::ech::parse(bytes)?))
+            .context("configure ECH TLS 1.3")?
+    } else {
+        ClientConfig::builder_with_provider(provider)
             .with_safe_default_protocol_versions()
-            .map_err(|e| anyhow::anyhow!("tls versions: {e}"))?
+            .context("TLS versions")?
+    };
+    let builder = match &key.verifier {
+        TlsVerifierKey::Fingerprint(expected) => builder
             .dangerous()
             .with_custom_certificate_verifier(Arc::new(FingerprintVerifier {
                 expected: *expected,
             })),
-        TlsVerifierKey::Skip => ClientConfig::builder_with_provider(provider)
-            .with_safe_default_protocol_versions()
-            .map_err(|e| anyhow::anyhow!("tls versions: {e}"))?
+        TlsVerifierKey::Skip => builder
             .dangerous()
             .with_custom_certificate_verifier(Arc::new(NoVerifier)),
         TlsVerifierKey::VerifyName(verify_name) => {
@@ -333,19 +368,14 @@ fn build_tls_config(
             let verify_name = ServerName::try_from(verify_name.clone()).map_err(|e| {
                 anyhow::anyhow!("invalid server-cert-verify-name `{verify_name}`: {e}")
             })?;
-            ClientConfig::builder_with_provider(provider)
-                .with_safe_default_protocol_versions()
-                .map_err(|e| anyhow::anyhow!("tls versions: {e}"))?
+            builder
                 .dangerous()
                 .with_custom_certificate_verifier(Arc::new(VerifyNameVerifier {
                     inner,
                     verify_name,
                 }))
         }
-        TlsVerifierKey::WebPki => ClientConfig::builder_with_provider(provider)
-            .with_safe_default_protocol_versions()
-            .map_err(|e| anyhow::anyhow!("tls versions: {e}"))?
-            .with_root_certificates(root_cert_store()),
+        TlsVerifierKey::WebPki => builder.with_root_certificates(root_cert_store()),
     };
     let mut config = if let Some(identity) = client_identity {
         let (certificates, key) = identity.rustls_material();

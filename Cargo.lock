@@ -4360,8 +4360,11 @@ name = "spike-transport"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "base64 0.22.1",
  "futures-util",
+ "getrandom 0.4.3",
  "libc",
+ "ring",
  "rustls",
  "rustls-pki-types",
  "sha2",
@@ -4371,6 +4374,8 @@ dependencies = [
  "tracing",
  "webpki-roots",
  "windows-sys 0.61.2",
+ "x25519-dalek",
+ "zeroize",
 ]
 
 [[package]]

@@ -5,6 +5,8 @@
 //! protocol implementations may live in core or a dedicated protocol crate.
 
 mod datagram;
+pub mod ech;
+mod hpke;
 #[cfg(any(target_os = "linux", windows, test))]
 mod route_cache;
 #[cfg(target_os = "linux")]
