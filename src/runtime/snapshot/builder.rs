@@ -518,7 +518,7 @@ async fn load_snapshot_inner(
         .gateway_config
         .map(|config| GatewayRuntimePolicy::activate(&profile, config).map(Arc::new))
         .transpose()
-        .context("activate Linux gateway policy")?;
+        .context("activate gateway policy")?;
     let base_dir = profile_path
         .parent()
         .unwrap_or_else(|| Path::new("."))

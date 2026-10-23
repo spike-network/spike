@@ -659,13 +659,15 @@ const MAX_INTERFACE_NAME: usize = 257;
 
 fn validate_interface(interface: &str) -> Result<()> {
     ensure!(!interface.is_empty(), "gateway interface name is empty");
+    // Windows resolves adapter aliases such as `Ethernet 9`, which may contain
+    // spaces and non-ASCII text.
     #[cfg(windows)]
     {
         ensure!(
             !interface.chars().any(char::is_control)
                 && !interface.starts_with('-')
                 && !interface.contains(['/', '\\']),
-            "gateway interface contains control characters"
+            "gateway interface `{interface}` contains unsupported characters"
         );
         ensure!(
             !interface.eq_ignore_ascii_case(crate::runtime::embedded_tun::WINDOWS_TUN_ADAPTER),
@@ -673,17 +675,19 @@ fn validate_interface(interface: &str) -> Result<()> {
         );
     }
     #[cfg(not(windows))]
-    ensure!(
-        interface.len() < MAX_INTERFACE_NAME,
-        "gateway interface `{interface}` is too long"
-    );
-    ensure!(
-        !interface.starts_with('-')
-            && interface
-                .bytes()
-                .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-' | b'.')),
-        "gateway interface `{interface}` contains unsupported characters"
-    );
+    {
+        ensure!(
+            interface.len() < MAX_INTERFACE_NAME,
+            "gateway interface `{interface}` is too long"
+        );
+        ensure!(
+            !interface.starts_with('-')
+                && interface.bytes().all(|byte| {
+                    byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-' | b'.')
+                }),
+            "gateway interface `{interface}` contains unsupported characters"
+        );
+    }
     Ok(())
 }
 
@@ -1016,6 +1020,21 @@ mod tests {
                 .is_err(),
                 "accepted {interface:?}"
             );
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_gateway_accepts_adapter_aliases() {
+        for interface in ["Ethernet 9", "\u{4ee5}\u{592a}\u{7f51} 2"] {
+            GatewayPlan::compile(
+                &profile(""),
+                &GatewayConfig {
+                    interfaces: vec![interface.into()],
+                    client_cidrs: Vec::new(),
+                },
+            )
+            .unwrap();
         }
     }
 
