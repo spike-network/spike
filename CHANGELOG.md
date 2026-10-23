@@ -7,10 +7,6 @@ in the compatibility, protocol maturity, interoperability, and performance docum
 
 ### Added
 
-- Opt-in INFO URL-probe timing diagnostics correlate connector/ECH handshake,
-  HEAD rounds, score fallback and ECH pool reuse without logging raw endpoints,
-  policy names, credentials or HTTP content.
-
 - Experimental Snell v4 ECH-TLS outbounds with pure-Rust HPKE, Identity v2,
   exporter-bound first flights, UDP-over-TCP and bounded sequential reuse.
   ECH and ALPN must be accepted; authenticated retry configurations retry once

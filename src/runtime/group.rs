@@ -37,7 +37,6 @@ pub(crate) use probe::HTTP_PROBE_USER_AGENT;
 pub(crate) use probe::ProbeTarget;
 pub(crate) use probe::http_probe_once;
 pub(crate) use probe::probe_leaves_pooled;
-pub(crate) use probe::read_http_response_headers;
 pub(crate) use probe::validate_probe_url;
 use probe::{
     ProbeAdmission, build_probe_owner_index, choose_random_load_balance_member,
@@ -51,8 +50,8 @@ use probe::{
 };
 #[cfg(test)]
 use probe::{
-    build_probe_request, probe_udp_policy_at_port, response_allows_connection_reuse,
-    validate_http_status_line,
+    build_probe_request, probe_udp_policy_at_port, read_http_response_headers,
+    response_allows_connection_reuse, validate_http_status_line,
 };
 use projection::{ProbeProjection, ProjectionPlan};
 #[cfg(test)]

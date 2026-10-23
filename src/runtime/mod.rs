@@ -51,7 +51,6 @@ mod panel;
 pub use panel::PanelTrigger;
 mod policy;
 mod private_fs;
-mod probe_timing;
 mod process;
 mod process_path;
 pub use process::{SocketOwnerLookup, SocketOwnerQuery, SocketOwners, set_socket_owner_lookup};

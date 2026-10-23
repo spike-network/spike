@@ -1,9 +1,4 @@
 use super::*;
-use crate::runtime::probe_timing;
-
-#[cfg(test)]
-#[path = "probe/diagnostics_tests.rs"]
-mod diagnostics_tests;
 
 pub(crate) const HTTP_PROBE_USER_AGENT: &str = concat!("Spike/", env!("CARGO_PKG_VERSION"));
 
@@ -766,49 +761,33 @@ pub(super) async fn probe_policy_without_group(
         || ResolvedAddresses::Unresolved,
         ResolvedAddresses::deferred,
     );
-    probe_timing::run(policy, is_https_url, async {
-        let started = Instant::now();
-        let dial = async {
-            if is_https_url {
-                let stream = engine
-                    .dial_with_resolution(
-                        policy,
-                        &host,
-                        port,
-                        resolved_addresses,
-                        resolver.clone(),
-                        None,
-                    )
-                    .await
-                    .with_context(|| format!("probe policy `{policy}`"))?;
-                Ok::<_, anyhow::Error>((stream, None))
-            } else {
-                let dial = engine
-                    .dial_http_with_resolution(
-                        policy,
-                        &host,
-                        port,
-                        resolved_addresses,
-                        resolver,
-                        None,
-                    )
-                    .await
-                    .with_context(|| format!("probe policy `{policy}`"))?;
-                Ok((dial.stream, dial.forward))
-            }
-        }
-        .await;
-        probe_timing::stage("connector", started.elapsed(), dial.is_ok());
-        let (stream, forward) = dial?;
-        let target = if forward.is_some() { &absolute } else { &path };
-        let req = build_probe_request(target, &authority, forward.as_ref());
-        measure_probe_rounds(
-            prepare_probe_stream(stream, &host, is_https_url),
-            &req,
-            policy,
-        )
-        .await
-    })
+    let (stream, forward) = if is_https_url {
+        let stream = engine
+            .dial_with_resolution(
+                policy,
+                &host,
+                port,
+                resolved_addresses,
+                resolver.clone(),
+                None,
+            )
+            .await
+            .with_context(|| format!("probe policy `{policy}`"))?;
+        (stream, None)
+    } else {
+        let dial = engine
+            .dial_http_with_resolution(policy, &host, port, resolved_addresses, resolver, None)
+            .await
+            .with_context(|| format!("probe policy `{policy}`"))?;
+        (dial.stream, dial.forward)
+    };
+    let target = if forward.is_some() { &absolute } else { &path };
+    let req = build_probe_request(target, &authority, forward.as_ref());
+    measure_probe_rounds(
+        prepare_probe_stream(stream, &host, is_https_url),
+        &req,
+        policy,
+    )
     .await
 }
 
@@ -1009,38 +988,34 @@ pub(super) async fn probe_policy(
         probe_resolver: resolver,
         proxy_target: None,
     };
-    probe_timing::run(policy, is_https_url, async {
-        // Connector setup (TCP/TLS/proxy handshake) — outside measured RTT.
-        let started = Instant::now();
-        let dial = with_dial_deadline(engine.dial_options().timeout, policy, &host, port, async {
-            if is_https_url {
-                engine
-                    .dial_leaf(policy, &target.leaf, &host, port, chain, context)
-                    .await
-                    .map(|stream| HttpDial {
-                        stream,
-                        forward: None,
-                    })
-            } else {
-                engine
-                    .dial_http_leaf(policy, &target.leaf, &host, port, chain, context)
-                    .await
-            }
-        })
-        .await;
-        engine.metrics.observe_outbound_connect(started.elapsed());
-        probe_timing::stage("connector", started.elapsed(), dial.is_ok());
-        let dial = dial.with_context(|| format!("probe policy `{policy}`"))?;
-        let (stream, forward) = (dial.stream, dial.forward);
-        let target = if forward.is_some() { &absolute } else { &path };
-        let req = build_probe_request(target, &authority, forward.as_ref());
-        measure_probe_rounds(
-            prepare_probe_stream(stream, &host, is_https_url),
-            &req,
-            policy,
-        )
-        .await
+    // Connector setup (TCP/TLS/proxy handshake) — outside measured RTT.
+    let started = Instant::now();
+    let dial = with_dial_deadline(engine.dial_options().timeout, policy, &host, port, async {
+        if is_https_url {
+            engine
+                .dial_leaf(policy, &target.leaf, &host, port, chain, context)
+                .await
+                .map(|stream| HttpDial {
+                    stream,
+                    forward: None,
+                })
+        } else {
+            engine
+                .dial_http_leaf(policy, &target.leaf, &host, port, chain, context)
+                .await
+        }
     })
+    .await;
+    engine.metrics.observe_outbound_connect(started.elapsed());
+    let dial = dial.with_context(|| format!("probe policy `{policy}`"))?;
+    let (stream, forward) = (dial.stream, dial.forward);
+    let target = if forward.is_some() { &absolute } else { &path };
+    let req = build_probe_request(target, &authority, forward.as_ref());
+    measure_probe_rounds(
+        prepare_probe_stream(stream, &host, is_https_url),
+        &req,
+        policy,
+    )
     .await
 }
 
@@ -1058,15 +1033,15 @@ async fn measure_probe_rounds(
     policy: &str,
 ) -> Result<u64> {
     // Await TLS setup inside the caller's total timeout, before starting the RTT clock.
-    let started = Instant::now();
-    let setup = setup.await;
-    probe_timing::stage("origin_setup", started.elapsed(), setup.is_ok());
-    let mut stream = setup?;
+    let mut stream = setup.await?;
     // Round 1: warm-up HEAD (may pay remote DNS / origin connect / cold path).
-    let (round1_ms, round1_headers) = probe_timing::head(&mut stream, req, 1).await?;
+    let round1_start = Instant::now();
+    stream.write_all(req.as_bytes()).await?;
+    let _ = stream.flush().await;
+    let round1_headers = read_http_response_headers(&mut stream).await?;
+    let round1_ms = (round1_start.elapsed().as_millis() as u64).max(1);
     if !response_allows_connection_reuse(&round1_headers) {
         debug!(%policy, "probe: no keep-alive after first HEAD; using round-1 RTT");
-        probe_timing::score(1, round1_ms, "no_keep_alive");
         return Ok(round1_ms);
     }
 
@@ -1074,21 +1049,21 @@ async fn measure_probe_rounds(
     // Bound reuse tightly: some tunnels advertise keep-alive but hang on a second
     // request; burning the whole test-timeout would mark a healthy node dead.
     let round2_budget = Duration::from_millis(round1_ms.saturating_mul(5).clamp(800, 5_000));
-    let started = Instant::now();
-    let round2 = timeout(round2_budget, probe_timing::head(&mut stream, req, 2)).await;
+    let round2 = timeout(round2_budget, async {
+        let started = Instant::now();
+        stream.write_all(req.as_bytes()).await?;
+        let _ = stream.flush().await;
+        read_http_response_headers(&mut stream).await?;
+        Ok::<u64, anyhow::Error>((started.elapsed().as_millis() as u64).max(1))
+    })
+    .await;
     match round2 {
-        Ok(Ok((ms, _))) => {
-            probe_timing::score(2, ms, "second_head");
-            Ok(ms)
-        }
+        Ok(Ok(ms)) => Ok(ms),
         Ok(Err(error)) => {
             debug!(%policy, %error, "probe: second HEAD failed; using round-1 RTT");
-            probe_timing::score(1, round1_ms, "second_head_error");
             Ok(round1_ms)
         }
         Err(_) => {
-            probe_timing::stage("round2_timeout", started.elapsed(), false);
-            probe_timing::score(1, round1_ms, "second_head_timeout");
             debug!(
                 %policy,
                 round1_ms,
@@ -1310,7 +1285,7 @@ fn build_probe_request_with_user_agent(
 
 /// Read a full HTTP/1.x response header block (through CRLFCRLF) and validate
 /// the status line. Required so keep-alive reuse can issue a second HEAD.
-pub(crate) async fn read_http_response_headers<S>(stream: &mut S) -> Result<String>
+pub(super) async fn read_http_response_headers<S>(stream: &mut S) -> Result<String>
 where
     S: AsyncRead + Unpin,
 {

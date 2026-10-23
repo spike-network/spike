@@ -1,7 +1,6 @@
 //! Per-node ECH retry state and bounded sequential v4 connection reuse.
 
 use crate::runtime::outbound::PhysicalDialIdentity;
-use crate::runtime::probe_timing;
 use anyhow::{Context as _, Result};
 use sha2::{Digest, Sha256};
 use spike_snell::ech::EchConn;
@@ -22,7 +21,6 @@ use tokio::{
     io::{AsyncRead, AsyncWrite, ReadBuf},
     time::Instant,
 };
-use tracing::instrument::WithSubscriber;
 
 const MAX_NODES: usize = 128;
 const MAX_IDLE: usize = 8;
@@ -65,15 +63,14 @@ impl Node {
         let old = std::mem::take(&mut *self.idle.lock().unwrap());
         drop(old);
     }
-    fn store(&self, idle: Idle) -> bool {
+    fn store(&self, idle: Idle) {
         let mut list = self.idle.lock().unwrap();
         if !self.retired.load(Ordering::Acquire) && list.len() < MAX_IDLE && idle.uses < MAX_USES {
             list.push(idle);
-            return true;
+            return;
         }
         drop(list);
         drop(idle);
-        false
     }
     fn take(&self) -> Option<Idle> {
         let mut expired = vec![];
@@ -179,14 +176,12 @@ impl Options<'_> {
     }
 }
 
-fn stream(idle: Idle, node: Arc<Node>, reusable: bool, trace: Option<tracing::Span>) -> AnyStream {
+fn stream(idle: Idle, node: Arc<Node>, reusable: bool) -> AnyStream {
     let route = idle.route.clone();
     let mut stream = AnyStream::new(Connection {
         idle: Some(idle),
         node,
         reusable,
-        trace,
-        shutdown_completed: false,
     });
     if let Some(name) = route.last() {
         stream.set_outbound_route(route.clone(), name.clone());
@@ -208,10 +203,8 @@ where
     Fut: Future<Output = Result<AnyStream>> + Send,
     S: FnOnce(&[String]) -> Option<String> + Send,
 {
-    let trace = probe_timing::current();
     let key = options.key();
     let lookup = node(key.clone(), options.config)?;
-    let mut stale = 0;
     if options.reuse {
         while let Some(mut idle) = lookup.take() {
             if tokio::time::timeout(options.timeout, idle.conn.begin_reuse(host, port))
@@ -219,37 +212,20 @@ where
                 .is_ok_and(|result| result.is_ok())
             {
                 idle.uses += 1;
-                if let Some(span) = &trace {
-                    tracing::info!(target: probe_timing::TARGET, parent: span,
-                        pool_hit = true, stale_discards = stale, uses = idle.uses,
-                        reuse_enabled = true, "ECH probe pool lookup");
-                }
-                return Ok(stream(idle, lookup, true, trace));
+                return Ok(stream(idle, lookup, true));
             }
-            stale += 1;
         }
     }
-    if let Some(span) = &trace {
-        tracing::info!(target: probe_timing::TARGET, parent: span,
-            pool_hit = false, stale_discards = stale, uses = 0,
-            reuse_enabled = options.reuse, "ECH probe pool lookup");
-    }
     let route = Arc::new(Mutex::new(vec![]));
-    let mut attempts = 0_u64;
-    let started = Instant::now();
     let handshake = lookup.ech.connect(
         options.sni,
         options.config.skip_verify,
         options.config.fingerprint,
         || {
-            attempts += 1;
             let future = connect();
             let route = Arc::clone(&route);
             async move {
-                let started = Instant::now();
-                let result = future.await;
-                probe_timing::stage("ech_transport", started.elapsed(), result.is_ok());
-                let stream = result?;
+                let stream = future.await?;
                 *route.lock().unwrap() = stream
                     .outbound_route()
                     .map(|route| route.policy_chain().to_vec())
@@ -258,18 +234,10 @@ where
             }
         },
     );
-    let result = tokio::time::timeout(options.timeout, handshake)
+    let (raw, exporter) = tokio::time::timeout(options.timeout, handshake)
         .await
-        .context("Snell ECH-TLS handshake timed out")
-        .and_then(|result| result);
-    if let Some(span) = &trace {
-        tracing::info!(target: probe_timing::TARGET, parent: span,
-            stage = "ech_handshake", elapsed_ms = probe_timing::millis(started.elapsed()),
-            attempts, ok = result.is_ok(), "probe stage");
-    }
-    let (raw, exporter) = result?;
+        .context("Snell ECH-TLS handshake timed out")??;
     let route = route.lock().unwrap().clone();
-    let started = Instant::now();
     let conn = tokio::time::timeout(
         options.timeout,
         EchConn::connect(
@@ -282,10 +250,7 @@ where
         ),
     )
     .await
-    .context("Snell ECH first flight timed out")
-    .and_then(|result| result);
-    probe_timing::stage("snell_first_flight", started.elapsed(), conn.is_ok());
-    let conn = conn?;
+    .context("Snell ECH first flight timed out")??;
     let current = if let Some(scope) = store_scope(&route) {
         node(Key { scope, ..key }, options.config)?
     } else {
@@ -301,7 +266,6 @@ where
         },
         current,
         reusable,
-        trace,
     ))
 }
 
@@ -335,8 +299,6 @@ struct Connection {
     idle: Option<Idle>,
     node: Arc<Node>,
     reusable: bool,
-    trace: Option<tracing::Span>,
-    shutdown_completed: bool,
 }
 impl AsyncRead for Connection {
     fn poll_read(
@@ -372,9 +334,6 @@ impl AsyncWrite for Connection {
     }
     fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         let result = Pin::new(&mut self.idle.as_mut().unwrap().conn).poll_shutdown(cx);
-        if matches!(result, Poll::Ready(Ok(()))) {
-            self.shutdown_completed = true;
-        }
         if matches!(result, Poll::Ready(Err(_))) {
             self.reusable = false;
         }
@@ -384,35 +343,19 @@ impl AsyncWrite for Connection {
 impl Drop for Connection {
     fn drop(&mut self) {
         if !self.reusable || self.node.retired.load(Ordering::Acquire) {
-            if let Some(span) = &self.trace {
-                tracing::info!(target: probe_timing::TARGET, parent: span,
-                    stored = false, reason = "not_eligible", "ECH probe pool return");
-            }
             return;
         }
         let Some(mut idle) = self.idle.take() else {
             return;
         };
         let node = Arc::clone(&self.node);
-        let trace = self.trace.clone();
-        let shutdown_completed = self.shutdown_completed;
         if let Ok(runtime) = tokio::runtime::Handle::try_current() {
             runtime.spawn(async move {
-                let started = Instant::now();
-                let closed = idle.conn.finish_reuse().await.is_ok();
-                let stored = if closed {
+                if idle.conn.finish_reuse().await.is_ok() {
                     idle.since = Instant::now();
-                    node.store(idle)
-                } else { false };
-                if let Some(span) = &trace {
-                    let reason = if stored { "stored" } else if !shutdown_completed {
-                        "write_shutdown_missing"
-                    } else if !closed { "close_handshake_failed" } else { "pool_rejected" };
-                    tracing::info!(target: probe_timing::TARGET, parent: span,
-                        stored, reason, close_ok = closed, write_shutdown = shutdown_completed,
-                        elapsed_ms = probe_timing::millis(started.elapsed()), "ECH probe pool return");
+                    node.store(idle);
                 }
-            }.with_current_subscriber());
+            });
         }
     }
 }
