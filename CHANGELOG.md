@@ -7,6 +7,12 @@ in the compatibility, protocol maturity, interoperability, and performance docum
 
 ### Added
 
+- Experimental Snell v4 ECH-TLS outbounds with pure-Rust HPKE, Identity v2,
+  exporter-bound first flights, UDP-over-TCP and bounded sequential reuse.
+  ECH and ALPN must be accepted; authenticated retry configurations retry once
+  through the original route. Offline vectors and mock servers qualify the
+  implementation; external interoperability is not yet qualified.
+
 - macOS WireGuard peer access can pass screen-sharing TCP/UDP packets through
   the active runtime TUN with the real peer source address, checked host return
   routes, bounded reverse translation and MTU errors; unavailable paths retain

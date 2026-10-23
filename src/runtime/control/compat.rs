@@ -326,6 +326,7 @@ const PROXY_PARAMETER_CAPABILITIES: &[CapabilityRegistration] = &[
     registered("encrypt-method", CapabilityStatus::Partial),
     registered("password", CapabilityStatus::Active),
     registered("obfs", CapabilityStatus::Partial),
+    registered("ech-config", CapabilityStatus::Partial),
     registered("obfs-host", CapabilityStatus::Active),
     registered("obfs-uri", CapabilityStatus::Active),
     registered("plugin", CapabilityStatus::Active),
@@ -746,7 +747,16 @@ fn scan_proxy_entry(findings: &mut Vec<CapabilityFinding>, entry: &Entry, profil
         }
     };
     let type_name = parsed.type_name.to_ascii_lowercase();
-    let base = proxy_type_classification(&type_name);
+    let base = if type_name == "snell"
+        && proxy_obfs_mode(&parsed).is_some_and(|value| value.eq_ignore_ascii_case("ech-tls"))
+    {
+        classified(
+            CapabilityStatus::Partial,
+            "v4 ECH-TLS is implemented and tested offline; external interoperability is not qualified",
+        )
+    } else {
+        proxy_type_classification(&type_name)
+    };
     let mut type_was_reported = false;
     let runtime_result = if parsed.type_name.eq_ignore_ascii_case("wireguard")
         || parsed.type_name.eq_ignore_ascii_case("tailscale")
@@ -1790,7 +1800,8 @@ fn proxy_parameter_classification(
             } else if matches!(
                 proxy_type,
                 "socks5" | "socks5-tls" | "ss" | "external" | "h2-connect"
-            ) {
+            ) || (proxy_type == "snell" && proxy_param(proxy, "version") != Some("6"))
+            {
                 classified(
                     CapabilityStatus::Active,
                     "flag enables this proxy dialer's datagram relay path",
@@ -1804,6 +1815,10 @@ fn proxy_parameter_classification(
         }
         "encrypt-method" => encrypt_method_classification(proxy_type, value),
         "obfs" => obfs_classification(proxy, value),
+        "ech-config" => classified(
+            CapabilityStatus::Partial,
+            "selects an ECHConfigList for experimental Snell v4 ECH-TLS",
+        ),
         "obfs-host" => {
             if proxy_has_active_obfs(proxy) {
                 classified(
@@ -2007,6 +2022,12 @@ fn encrypt_method_classification(proxy_type: &str, value: &str) -> Classificatio
 fn obfs_classification(proxy: &crate::profile::ParsedProxy, value: &str) -> Classification {
     let proxy_type = proxy.type_name.to_ascii_lowercase();
     let value = value.trim().to_ascii_lowercase();
+    if proxy_type == "snell" && value == "ech-tls" {
+        return classified(
+            CapabilityStatus::Partial,
+            "v4 ECH-TLS is implemented; stock TLS exposes the application ALPN in the outer hello",
+        );
+    }
     let snell_legacy_tls = proxy_type == "snell"
         && value == "tls"
         && proxy_param(proxy, "version").is_some_and(|version| matches!(version, "1" | "2" | "3"));
@@ -2046,6 +2067,13 @@ fn proxy_parameter_allowed_for_type(proxy_type: &str, name: &str) -> bool {
 fn proxy_uses_tls_parameter(proxy: &crate::profile::ParsedProxy, name: &str) -> bool {
     let proxy_type = proxy.type_name.to_ascii_lowercase();
     let proxy_type = proxy_type.as_str();
+    if proxy_type == "snell" {
+        return proxy_obfs_mode(proxy).is_some_and(|value| value.eq_ignore_ascii_case("ech-tls"))
+            && matches!(
+                name,
+                "skip-cert-verify" | "skip-server-cert-verify" | "server-cert-fingerprint-sha256"
+            );
+    }
     if name == "skip-server-cert-verify" && proxy_type == "socks5-tls" {
         return false;
     }
@@ -2101,7 +2129,8 @@ fn proxy_has_active_obfs(proxy: &crate::profile::ParsedProxy) -> bool {
     let proxy_type = proxy.type_name.to_ascii_lowercase();
     proxy_obfs_mode(proxy).is_some_and(|mode| {
         (proxy_type == "ss" && matches!(mode.to_ascii_lowercase().as_str(), "http" | "tls"))
-            || (proxy_type == "snell" && mode.eq_ignore_ascii_case("http"))
+            || (proxy_type == "snell"
+                && matches!(mode.to_ascii_lowercase().as_str(), "http" | "ech-tls"))
     })
 }
 
@@ -2634,6 +2663,48 @@ enabled = true
             "vmess-aead",
             "VmessLegacy",
             CapabilityStatus::Active,
+        );
+    }
+
+    #[test]
+    fn snell_ech_capabilities_remain_experimental_and_fixed_tls_options_are_visible() {
+        let config = include_str!("../../../testdata/mock-snell-ech-config.txt").trim();
+        let profile = parse_str(
+            &format!(
+                "[Proxy]\nMock = snell, example.test, 443, psk=mock-secret, version=4, obfs=ech-tls, obfs-host=front.example.test, ech-config={config}, skip-cert-verify=true, udp-relay=false, sni=ignored.example.test, alpn=mock-alpn\n"
+            ),
+            &ParseOptions::default(),
+        )
+        .unwrap();
+        let findings = capability_registry(&profile);
+        assert_subject_finding_status(
+            &findings,
+            CapabilityCategory::ProxyType,
+            "snell",
+            "Mock",
+            CapabilityStatus::Partial,
+        );
+        for (name, status) in [
+            ("obfs", CapabilityStatus::Partial),
+            ("ech-config", CapabilityStatus::Partial),
+            ("obfs-host", CapabilityStatus::Active),
+            ("skip-cert-verify", CapabilityStatus::Active),
+            ("udp-relay", CapabilityStatus::Active),
+            ("sni", CapabilityStatus::ParseOnly),
+            ("alpn", CapabilityStatus::ParseOnly),
+        ] {
+            assert_subject_finding_status(
+                &findings,
+                CapabilityCategory::ProxyParameter,
+                name,
+                "Mock",
+                status,
+            );
+        }
+        assert!(
+            !findings
+                .iter()
+                .any(|finding| finding.status == CapabilityStatus::Unsupported)
         );
     }
 

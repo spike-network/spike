@@ -4,6 +4,15 @@
 >
 > 本文描述“配置写进去后是否会影响 Spike 运行时”，不是 Surge 官方能力清单。
 
+Snell v4 的 `obfs=ech-tls` 是独立的 Experimental 数据平面扩展，不在普通 Snell 的 Stable 互操作承诺内。
+仅支持版本 4 与有效 ECHConfigList；`obfs-host` 为 SNI 和验证名（默认 server），拒绝 `obfs-uri`。
+固定 TLS 1.3／ALPN、Identity v2、UDP 和有界复用已接线，未执行真实节点互操作；
+详见 [Snell ECH-TLS 使用与限制](../guides/snell-ech-tls.md)。
+
+| 扩展参数 | 兼容状态 | 行为与证据 |
+|---|---|---|
+| `ech-config` | 🟡 部分生效 | 仅 Snell v4 ECH-TLS 使用标准 Base64 ECHConfigList；实现有离线向量和 mock 测试，外层 ALPN 可见，外部互操作未确认 |
+
 MITM 的 HTTP/2 路径在上游正文提前结束时将捕获记录标为失败、响应正文截断，并重置该响应流，不发送正常 END_STREAM；流式路径保留已收到的正文前缀。可解码但缺失必需伪头的畸形请求由 h2 重置该 stream，同连接其他请求继续处理；连接级帧或 HPACK 解码错误仍按 h2 的连接错误处理，不伪装为可恢复请求。
 
 私有托管配置转换的图计划支持没有 include 的单文件根：内部 seed 保留原根正文且不创建额外分离文件，沿用完整来源 / 缓存绑定、检查点、提交及撤销核验。普通解除同步仍拒绝空 section 选择；托管根存在 include 时也不能用空列表绕过物化。此项只补齐编辑事务的计划范围，不改变 Profile 展开、条件冻结或数据面行为，不代表真实崩溃 / 断电恢复已验收。
@@ -346,7 +355,7 @@ SOCKS5 / SOCKS5-TLS / Trojan / AnyTLS 的字段清单也按协议文档与运行
 
 私有节点 schema 为每种协议提供 `parameter_choices`，VMess 的 `encrypt-method` 候选仅包含 `aes-128-gcm` 和 `chacha20-ietf-poly1305`，Shadowsocks 排除仅供 VMess 使用的 `auto`、保留已有 cipher 及 `none`，其他参数沿用通用候选。Shadowsocks 主字段仅提供密码凭证，不补用户名或普通 TLS 字段；SIP003 插件及 ShadowTLS 在更多设置中编辑。根级通用候选保留，旧客户端可以继续读取；该元数据不改变 parser 或运行时取值，已有其他值应由客户端原样显示和保留。
 
-私有 `proxy_editor_presentation` 接受未完成的节点草稿，只返回字段与选项、不回传凭证或启动运行时。Snell 提供 PSK、1–6 版本选择和 ShadowTLS 高级设置，不补用户名、密码或普通 TLS。版本省略时按 v1 展示，显式非法版本不回退到 v1；同名重复及大小写变体遵循运行时的参数 map 优先级。v1–v3 提供 HTTP / TLS 混淆，v4/v5 只提供 HTTP，v6 不补混淆字段；连接复用在 v4–v6 提供，UDP 端口在 v3–v6 提供，mode / user-key 只在 v6 提供。已有不适用声明仍须由客户端显示和保留；字段变化不自动改写或删除配置，不改变运行时或条件求值。
+私有 `proxy_editor_presentation` 接受未完成的节点草稿，只返回字段与选项、不回传凭证或启动运行时。Snell 提供 PSK、1–6 版本选择和 ShadowTLS 高级设置，不补用户名、密码或普通 TLS。版本省略时按 v1 展示，显式非法版本不回退到 v1；同名重复及大小写变体遵循运行时的参数 map 优先级。v1–v3 提供 HTTP / TLS 混淆，v4 提供 HTTP / ECH-TLS，v5 只提供 HTTP，v6 不补混淆字段；连接复用在 v4–v6 提供，UDP 端口在 v3–v6 提供，mode / user-key 只在 v6 提供。已有不适用声明仍须由客户端显示和保留；字段变化不自动改写或删除配置，不改变运行时或条件求值。
 
 SSH 节点编辑提供用户名、密码、Keystore 私钥引用、空闲超时及服务端指纹，不默认补普通 TLS、ShadowTLS 或 UDP 字段。私有 `file_ssh_private_key_names` 展开本地来源后只返回最终类型为 `openssh-private-key` 的名称，不返回私钥材料或密码；大小写名称冲突、缺失及未解析远程来源明确失败。已有不适用字段仍显示和保留，运行时认证优先级与验证规则不改变。
 
@@ -399,7 +408,7 @@ MASQUE 节点编辑提供可选用户名 / 密码和 TLS 字段，端口跳跃�
 | Shadowsocks SIP003 `plugin` / `plugin-opts` | ✅ TCP 生效 | 作为 Spike 扩展按 SIP003 标准环境启动外部进程，同 policy 连接共享进程；direct 与 stream `underlying-proxy` 均有进程级 interop。经典 SIP003 不承载 UDP，且不能与内建 `obfs` 叠加 |
 | External `exec` / `local-port` / `args` / `addresses` / `udp-relay` | 🟡 部分生效 | 首次使用时直接启动绝对路径 executable，并经其 loopback SOCKS5 转发；重复 `args`/`addresses` 保持声明顺序。已占用的 `local-port` 在启动 executable 前拒绝；listener 每 500 ms 重试、最多 6 次；本地 SOCKS 异常会终止旧 generation 并重建，策略销毁时终止整个进程组；stdout/stderr 写入私有 runtime log。`addresses` 成为 Linux capture 的精确 bypass route，`udp-relay=true` 启用 SOCKS5 UDP；GOST reference CI 和 opt-in soak 覆盖并发 TCP/UDP、反复重建、端口冲突、FD 与进程组/log/runtime artifact 清理。`underlying-proxy`/ShadowTLS 不支持（与官方一致：external 进程自身的流量总走 DIRECT）；Linux 以整个 Spike UID 排除 capture，范围比仅排除该进程及 descendants 更宽（待改为精确排除） |
 | WireGuard `section-name` | ✅ 生效 | 引用 `[WireGuard name]` 并启用 userspace WireGuard TCP/UDP runtime；direct 与 Shadowsocks UDP underlying 均有 LinuxServer reference CI，原生 handshake test 和结构化 runtime/peer status 已生效，部署验证要求见协议成熟度矩阵 |
-| Snell `version` / `mode` / `user-key` | ✅ 生效 | `version` 可省略并按 Surge 默认为 v1，也可显式选择 v1-v6；`mode=default|unshaped|unsafe-raw` 仅允许 v6，旧版本配置会 fail closed；v1-v3 obfs 只接受 HTTP/TLS，v4/v5 只接受 HTTP，v6 拒绝全部 obfs 参数；v1-v3 使用 legacy AEAD framing，v2 固定 ConnectV2；v5 UDP 自动识别 QUIC Initial，直连或经 UDP-capable underlying 使用 QUIC Proxy Mode，stream-only underlying 回退 UDP-over-TCP；v6 消费可选 `user-key` 并支持 `reuse`，UDP 在写出隧道请求后立即发送数据报，隧道回复随首个回包读取，不再多等一个往返；三种 mode 的 TCP 与 UDP-over-TCP 均有 direct 及 HTTP `underlying-proxy` reference CI |
+| Snell `version` / `mode` / `user-key` | ✅ 生效 | `version` 可省略并按 Surge 默认为 v1，也可显式选择 v1-v6；`mode=default|unshaped|unsafe-raw` 仅允许 v6，旧版本配置会 fail closed；v1-v3 obfs 只接受 HTTP/TLS，v4 额外支持 Experimental ECH-TLS（见下文），v4/v5 常规混淆只接受 HTTP，v6 拒绝全部 obfs 参数；v1-v3 使用 legacy AEAD framing，v2 固定 ConnectV2；v5 UDP 自动识别 QUIC Initial，直连或经 UDP-capable underlying 使用 QUIC Proxy Mode，stream-only underlying 回退 UDP-over-TCP；v6 消费可选 `user-key` 并支持 `reuse`，UDP 在写出隧道请求后立即发送数据报，隧道回复随首个回包读取，不再多等一个往返；三种 mode 的 TCP 与 UDP-over-TCP 均有 direct 及 HTTP `underlying-proxy` reference CI |
 | VMess `vmess-aead` | ✅ 生效 | `true` 选择 AEAD；省略或 `false` 按 Surge 默认选择 deprecated legacy MD5/AES-CFB。两条路径均已对 V2Fly Core 做 TCP、TLS、WebSocket 与 UDP reference CI；AEAD 另覆盖经 HTTP `underlying-proxy` 的 TCP 与 UDP-over-TCP |
 | Trojan / VMess `ws-headers` | ✅ 按 WebSocket 生效 | 使用 `Name:value\|Name:value` 的竖线分隔语法，保留普通字段的顺序、重复声明和空值；最后一个大小写不敏感的 Host 替换默认 Host。分号属于字段值，不作分隔，旧分号多字段写法必须迁移为竖线；例如 `Host:a;X-Test:b` 是单个 Host 值。无随机模板展开。非法 HTTP 字段、CR/LF/NUL、空 Host 和握手控制字段（Connection、Upgrade、Sec-WebSocket-Key/Version/Extensions/Protocol）明确拒绝；当前不协商扩展或子协议 |
 | h2-connect `udp-relay` | ✅ 生效 | `true` 启用 RFC 9298 CONNECT-UDP，HTTP/2 DATA 承载 RFC 9297 DATAGRAM capsules；固定 Go/x-net wire fixture reference CI 覆盖 extended CONNECT negotiation、双目标 session 复用、fragmented capsules、认证拒绝、缺少 setting 时 fail closed 与服务端重启后重建 |

@@ -1177,6 +1177,7 @@ impl PolicyEngine {
         crate::runtime::outbound::anytls::clear_reused_transport_scopes(prefix);
         crate::runtime::outbound::h2_connect::clear_session_scopes(prefix);
         crate::runtime::outbound::snell::v6::reuse::clear_scope(prefix);
+        crate::runtime::outbound::snell::ech::clear_scope(prefix);
         crate::runtime::outbound::hysteria2::clear_session_scopes(prefix);
         crate::runtime::outbound::tuic::clear_session_scopes(prefix);
         crate::runtime::outbound::h3_connect::clear_session_scopes(prefix);
@@ -3857,6 +3858,103 @@ impl PolicyEngine {
                 policy,
                 route_chain,
             );
+        }
+        if let Outbound::Snell {
+            server,
+            port,
+            psk,
+            reuse,
+            obfs_host,
+            ech_config: Some(config),
+            ..
+        } = &leaf.outbound
+        {
+            let underlying = leaf.underlying.clone();
+            let shadow_tls = leaf.shadow_tls.clone();
+            let via = if let Some(und) = underlying.as_deref() {
+                let explained = self.explain_policy(und, server, "TCP").await;
+                if explained.policy_chain.is_empty() {
+                    und.to_owned()
+                } else {
+                    explained.policy_chain.join("::")
+                }
+            } else {
+                "DIRECT".into()
+            };
+            let base_scope = self.reusable_transport_scope(policy, underlying.as_deref());
+            let shadow_identity = shadow_tls
+                .as_ref()
+                .map(|config| config.history_fingerprint());
+            let scope = format!("{base_scope}:via={via}:shadow={shadow_identity:?}");
+            let chain_len = chain.len();
+            let store_scope = |actual: &[String]| {
+                underlying.as_deref()?;
+                let via = actual
+                    .get(chain_len..)
+                    .filter(|hops| !hops.is_empty())?
+                    .join("::");
+                Some(format!("{base_scope}:via={via}:shadow={shadow_identity:?}"))
+            };
+            let options = crate::runtime::outbound::snell::ech::Options {
+                scope: &scope,
+                server,
+                port: *port,
+                psk,
+                sni: obfs_host.as_deref().unwrap_or(server),
+                config,
+                reuse: *reuse,
+                physical: leaf_dial_opts.physical_identity(),
+                timeout: leaf_dial_opts.timeout,
+            };
+            let result = crate::runtime::outbound::snell::ech::dial(
+                options,
+                target_host,
+                target_port,
+                store_scope,
+                || async {
+                    let transport = if let Some(und) = underlying.as_deref() {
+                        self.dial_inner(
+                            und,
+                            server,
+                            *port,
+                            chain.clone(),
+                            DialContext::unresolved(dial_context.probe_resolver.clone()),
+                        )
+                        .await?
+                    } else {
+                        AnyStream::new(
+                            crate::runtime::outbound::tcp_connect(server, *port, leaf_dial_opts)
+                                .await?,
+                        )
+                    };
+                    if let Some(config) = shadow_tls.as_ref() {
+                        let route = transport.outbound_route().cloned();
+                        let mut wrapped = crate::runtime::outbound::shadow_tls::wrap(
+                            transport,
+                            server,
+                            config,
+                            leaf_dial_opts.timeout,
+                        )
+                        .await?;
+                        if let Some(route) = route {
+                            let (chain, node) = route.into_parts();
+                            wrapped.set_outbound_route(chain, node);
+                        }
+                        Ok(wrapped)
+                    } else {
+                        Ok(transport)
+                    }
+                },
+            )
+            .await;
+            let route_chain = result
+                .as_ref()
+                .ok()
+                .and_then(|stream| stream.outbound_route())
+                .map(|route| route.policy_chain().to_vec())
+                .filter(|hops| !hops.is_empty())
+                .unwrap_or_else(|| chain.clone());
+            return finish_outbound_route(result, policy, route_chain);
         }
         // Snell v6 reuse is sequential CONNECTs on one physical TCP. Consult
         // the node-scoped pool before dialing underlying-proxy so a hit does

@@ -7649,6 +7649,39 @@ mod tests {
     }
 
     #[test]
+    fn snell_ech_editor_roundtrips_new_options_without_materializing_credentials() {
+        let config = include_str!("../../../testdata/mock-snell-ech-config.txt").trim();
+        let body = format!(
+            "snell, example.test, 443, psk=mock-secret, version=4, obfs=ech-tls, obfs-host=front.example.test, ech-config={config}, reuse=true"
+        );
+        let definition =
+            request(&json!({"command":"parse_proxy","body":body}).to_string()).unwrap();
+        let presentation = request(
+            &json!({"command":"proxy_editor_presentation","definition":definition}).to_string(),
+        )
+        .unwrap();
+        assert!(
+            presentation["editor_parameters"]
+                .as_array()
+                .unwrap()
+                .contains(&json!("ech-config"))
+        );
+        assert!(
+            !presentation["editor_parameters"]
+                .as_array()
+                .unwrap()
+                .contains(&json!("obfs-uri"))
+        );
+        assert!(!presentation.to_string().contains("mock-secret"));
+        let rendered =
+            request(&json!({"command":"serialize_proxy","definition":definition}).to_string())
+                .unwrap();
+        let reparsed =
+            request(&json!({"command":"parse_proxy","body":rendered["body"]}).to_string()).unwrap();
+        assert_eq!(reparsed, definition);
+    }
+
+    #[test]
     fn proxy_editor_presentation_accepts_partial_drafts_without_echoing_credentials() {
         let presentation = request(
             &json!({"command":"proxy_editor_presentation", "definition":{
@@ -7666,7 +7699,10 @@ mod tests {
             presentation["parameter_choices"]["mode"],
             json!(["default", "unshaped", "unsafe-raw"])
         );
-        assert_eq!(presentation["refresh_parameters"], json!(["version"]));
+        assert_eq!(
+            presentation["refresh_parameters"],
+            json!(["version", "obfs"])
+        );
         assert!(!presentation.to_string().contains("mock-secret"));
         let schema = request(r#"{"command":"proxy_schema"}"#).unwrap();
         let snell = schema["types"]
@@ -7681,7 +7717,7 @@ mod tests {
                 .unwrap()
                 .contains(&json!("mode"))
         );
-        assert_eq!(snell["refresh_parameters"], json!(["version"]));
+        assert_eq!(snell["refresh_parameters"], json!(["version", "obfs"]));
     }
 
     #[test]

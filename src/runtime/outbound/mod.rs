@@ -569,10 +569,12 @@ pub enum Outbound {
         /// Version 1 through 5.
         version: u8,
         reuse: bool,
-        /// simple-obfs: `http` | `tls`
+        /// simple-obfs (`http` | `tls`) or authenticated v4 `ech-tls`.
         obfs: Option<String>,
         obfs_host: Option<String>,
         obfs_uri: Option<String>,
+        ech_config: Option<snell::ech::Config>,
+        udp_relay: bool,
     },
     SnellV6 {
         server: String,
@@ -780,7 +782,9 @@ impl Outbound {
             Self::Shadowsocks {
                 udp_relay, plugin, ..
             } => *udp_relay && plugin.is_none(),
-            Self::Snell { version, .. } => *version >= 3,
+            Self::Snell {
+                version, udp_relay, ..
+            } => *version >= 3 && *udp_relay,
             Self::Trojan { .. }
             | Self::SnellV6 { .. }
             | Self::AnyTls { .. }
@@ -1099,8 +1103,44 @@ pub async fn dial_with_transport(
             obfs,
             obfs_host,
             obfs_uri,
+            ech_config,
             ..
         } => {
+            if let Some(config) = ech_config {
+                let mut pending = transport;
+                let provided = pending.is_some();
+                return snell::ech::dial(
+                    snell::ech::Options {
+                        scope: reuse_scope,
+                        server,
+                        port: *port,
+                        psk,
+                        sni: obfs_host.as_deref().unwrap_or(server),
+                        config,
+                        reuse: *reuse,
+                        physical: opts.physical_identity(),
+                        timeout: opts.timeout,
+                    },
+                    target_host,
+                    target_port,
+                    |_| None,
+                    || {
+                        let stream = pending.take();
+                        async move {
+                            if let Some(stream) = stream {
+                                return Ok(stream);
+                            }
+                            if provided {
+                                anyhow::bail!(
+                                    "ECH retry requires a repeatable underlying transport"
+                                );
+                            }
+                            tcp_connect(server, *port, opts).await.map(AnyStream::new)
+                        }
+                    },
+                )
+                .await;
+            }
             if let Some(t) = transport {
                 let host = obfs_host.as_deref().unwrap_or(server);
                 let t = crate::runtime::outbound::simple_obfs::wrap_obfs(

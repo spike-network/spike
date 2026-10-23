@@ -440,6 +440,8 @@ async fn run_outbound_session_transport(
             udp_port,
             psk,
             version,
+            ech_config,
+            obfs_host,
             ..
         } => {
             if version < 3 {
@@ -466,6 +468,9 @@ async fn run_outbound_session_transport(
                 rx,
                 idle_timeout,
                 metrics,
+                ech_config.as_ref(),
+                obfs_host.as_deref(),
+                &reuse_scope,
             )
             .await
         }
@@ -1887,7 +1892,28 @@ async fn session_snell(
     rx: mpsc::Receiver<UdpSessionPacket>,
     idle_timeout: Duration,
     metrics: Arc<crate::runtime::stats::RuntimeMetrics>,
+    ech_config: Option<&crate::runtime::outbound::snell::ech::Config>,
+    obfs_host: Option<&str>,
+    reuse_scope: &str,
 ) -> Result<()> {
+    if let Some(config) = ech_config {
+        let options = crate::runtime::outbound::snell::ech::Options {
+            scope: reuse_scope,
+            server,
+            port: sport,
+            psk,
+            sni: obfs_host.unwrap_or(server),
+            config,
+            reuse: false,
+            physical: opts.physical_identity(),
+            timeout: opts.timeout,
+        };
+        let stream = crate::runtime::outbound::snell::ech::udp(options, || {
+            dial_shadowable_stream(transport.as_ref(), server, sport, shadow_tls.as_ref(), opts)
+        })
+        .await?;
+        return session_snell_udp_stream(reply_sink, stream, rx, idle_timeout, true).await;
+    }
     if version == 5 {
         let quic_transport = match transport.as_ref() {
             None => Some(SnellV5QuicTransport::Direct(metrics)),
@@ -2256,12 +2282,10 @@ async fn session_snell_udp_over_tcp(
     shadow_tls: Option<&ShadowTlsConfig>,
     transport: Option<StreamUnderlying>,
     opts: DialOptions,
-    mut rx: mpsc::Receiver<UdpSessionPacket>,
+    rx: mpsc::Receiver<UdpSessionPacket>,
     idle_timeout: Duration,
 ) -> Result<()> {
     use crate::runtime::outbound::snell::{SnellConn, SnellLegacyConn};
-    use tokio::io::{AsyncReadExt, AsyncWriteExt};
-
     let stream =
         dial_shadowable_stream(transport.as_ref(), server, sport, shadow_tls, opts).await?;
     // The UDP command must be the first encrypted payload. Sending a CONNECT
@@ -2276,7 +2300,18 @@ async fn session_snell_udp_over_tcp(
         AnyStream::new(conn)
     };
 
-    let (mut rd, mut wr) = tokio::io::split(snell_stream);
+    session_snell_udp_stream(reply_sink, snell_stream, rx, idle_timeout, false).await
+}
+
+async fn session_snell_udp_stream(
+    reply_sink: UdpReplySink,
+    stream: AnyStream,
+    mut rx: mpsc::Receiver<UdpSessionPacket>,
+    idle_timeout: Duration,
+    limit_record: bool,
+) -> Result<()> {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let (mut rd, mut wr) = tokio::io::split(stream);
     let mut buf = vec![0u8; 65535];
 
     let mut idle = IdleTimer::new(idle_timeout);
@@ -2285,6 +2320,10 @@ async fn session_snell_udp_over_tcp(
             msg = rx.recv() => {
                 let Some((host, port, payload)) = msg else { break; };
                 let packet = encode_snell_udp(&host, port, &payload);
+                if limit_record && packet.len()>0x3fff {
+                    debug!("Snell ECH UDP datagram exceeds the record limit");
+                    continue;
+                }
                 wr.write_all(&packet)
                     .await
                     .context("write Snell UDP-over-TCP packet")?;

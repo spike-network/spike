@@ -2,6 +2,37 @@ use super::*;
 use crate::profile::{ParseOptions, parse_str};
 
 #[test]
+fn snell_ech_policy_validates_before_dial_and_honors_existing_certificate_options() {
+    let config = include_str!("../../../testdata/mock-snell-ech-config.txt").trim();
+    let body = format!(
+        "snell, example.test, 443, psk=mock-secret, version=4, obfs=ech-tls, obfs-host=front.example.test, ech-config={config}, reuse=true, skip-cert-verify=true"
+    );
+    let out = outbound_from_proxy_body(&body).unwrap();
+    let Outbound::Snell {
+        version: 4,
+        reuse: true,
+        ech_config: Some(settings),
+        obfs_host: Some(name),
+        ..
+    } = out
+    else {
+        panic!("expected ECH outbound")
+    };
+    assert_eq!(name, "front.example.test");
+    assert!(settings.skip_verify);
+    assert_eq!(settings.encoded, config);
+    for invalid in [
+        body.replace("version=4", "version=5"),
+        body.replace(config, "AAAA"),
+        format!("{body}, obfs-uri=/mock"),
+        body.replace(", obfs=ech-tls", ""),
+        body.replace(&format!(", ech-config={config}"), ""),
+    ] {
+        assert!(outbound_from_proxy_body(&invalid).is_err());
+    }
+}
+
+#[test]
 fn policy_path_interval_uses_shared_default_and_keeps_explicit_values() {
     for (parameter, expected) in [
         (
@@ -896,7 +927,11 @@ fn snell_parsed() {
             obfs,
             obfs_host,
             obfs_uri,
+            ech_config,
+            udp_relay,
         } => {
+            assert!(ech_config.is_none());
+            assert!(udp_relay);
             assert_eq!(server, "1.2.3.4");
             assert_eq!(port, 11280);
             assert_eq!(udp_port, Some(11281));

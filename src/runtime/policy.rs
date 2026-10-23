@@ -2215,6 +2215,36 @@ fn outbound_from_parsed(
                 bail!("Snell mode is only supported by v6, not version {version}");
             }
             let obfs = param_str(p, "obfs");
+            let ech_config = param_str(p, "ech-config");
+            let ech = obfs
+                .as_deref()
+                .is_some_and(|mode| mode.eq_ignore_ascii_case("ech-tls"));
+            if ech {
+                if version != 4 {
+                    bail!("Snell ech-tls requires version=4");
+                }
+                if param_str(p, "obfs-uri").is_some() {
+                    bail!("Snell ech-tls does not support obfs-uri");
+                }
+                let config = ech_config
+                    .as_deref()
+                    .context("Snell ech-tls requires ech-config")?;
+                spike_transport::ech::EchClient::new(config)?;
+            } else if ech_config.is_some() {
+                bail!("Snell ech-config requires obfs=ech-tls");
+            }
+            let ech_config = ech_config
+                .map(|encoded| {
+                    Ok::<_, anyhow::Error>(crate::runtime::outbound::snell::ech::Config {
+                        encoded,
+                        skip_verify: param_bool(
+                            p,
+                            &["skip-cert-verify", "skip-server-cert-verify"],
+                        ),
+                        fingerprint: tls_fingerprint(p)?,
+                    })
+                })
+                .transpose()?;
             if version == 6
                 && (obfs.is_some()
                     || param_str(p, "obfs-host").is_some()
@@ -2222,7 +2252,7 @@ fn outbound_from_parsed(
             {
                 bail!("Snell v6 does not support obfuscation parameters");
             }
-            if let Some(mode) = obfs.as_deref() {
+            if let Some(mode) = obfs.as_deref().filter(|_| !ech) {
                 if version <= 3 && !matches!(mode.to_ascii_lowercase().as_str(), "http" | "tls") {
                     bail!("Snell v1-v3 obfs expects `http` or `tls`, got `{mode}`");
                 }
@@ -2255,6 +2285,8 @@ fn outbound_from_parsed(
                         obfs,
                         obfs_host,
                         obfs_uri,
+                        ech_config,
+                        udp_relay: param_bool_strict(p, "udp-relay")?.unwrap_or(true),
                     })
                 }
                 4 | 5 => {
@@ -2271,6 +2303,8 @@ fn outbound_from_parsed(
                         obfs,
                         obfs_host,
                         obfs_uri,
+                        ech_config,
+                        udp_relay: param_bool_strict(p, "udp-relay")?.unwrap_or(true),
                     })
                 }
                 6 => {

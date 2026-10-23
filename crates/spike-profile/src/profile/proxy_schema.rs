@@ -143,6 +143,9 @@ pub fn proxy_editor_parameter_choices(name: &str, key: &str) -> Option<&'static 
         return Some(&["aes-128-gcm", "chacha20-ietf-poly1305"]);
     }
     if schema.name == "snell" {
+        if key.eq_ignore_ascii_case("obfs") {
+            return Some(&["http", "tls", "ech-tls"]);
+        }
         if key.eq_ignore_ascii_case("version") {
             return Some(&["1", "2", "3", "4", "5", "6"]);
         }
@@ -393,8 +396,14 @@ pub fn proxy_editor_presentation(definition: &ProxyDefinition) -> Option<ProxyEd
     let version = declared
         .map_or(Some(1), |(_, value)| value.parse::<u8>().ok())
         .filter(|version| (1..=6).contains(version));
+    let ech = parameters.iter().any(|(key, value)| {
+        key.eq_ignore_ascii_case("obfs") && value.eq_ignore_ascii_case("ech-tls")
+    });
     let enabled = |key: &&str| match *key {
-        "obfs" | "obfs-host" | "obfs-uri" => matches!(version, Some(1..=5)),
+        "obfs" | "obfs-host" => matches!(version, Some(1..=5)),
+        "obfs-uri" => matches!(version, Some(1..=5)) && !ech,
+        "ech-config" => version == Some(4) && ech,
+        "udp-relay" => matches!(version, Some(3..=5)),
         "reuse" => matches!(version, Some(4..=6)),
         "udp-port" => matches!(version, Some(3..=6)),
         "mode" | "user-key" => version == Some(6),
@@ -407,7 +416,8 @@ pub fn proxy_editor_presentation(definition: &ProxyDefinition) -> Option<ProxyEd
         "obfs",
         match version {
             Some(1..=3) => &["http", "tls"],
-            Some(4..=5) => &["http"],
+            Some(4) => &["http", "ech-tls"],
+            Some(5) => &["http"],
             _ => &[],
         },
     );
@@ -419,6 +429,7 @@ pub fn proxy_editor_presentation(definition: &ProxyDefinition) -> Option<ProxyEd
     }
     presentation.default_values.insert("version", "1");
     presentation.refresh_parameters.push("version");
+    presentation.refresh_parameters.push("obfs");
     Some(presentation)
 }
 
@@ -495,6 +506,8 @@ pub static PROXY_TYPES: &[ProxyTypeSchema] = &[
             "udp-port",
             "mode",
             "user-key",
+            "ech-config",
+            "udp-relay",
         ],
         supports_udp_flag: true,
     },
@@ -1222,7 +1235,11 @@ fn validate_one_proxy(
                 "proxy `{name}` ({}): unknown parameter `{key}`",
                 schema.name
             )));
-        } else if let Some(vals) = param_enum_values(key) {
+        } else if let Some(vals) = if schema.name == "snell" && key.eq_ignore_ascii_case("obfs") {
+            proxy_editor_parameter_choices("snell", "obfs")
+        } else {
+            param_enum_values(key)
+        } {
             let v = parsed.params.get(key).map(|s| s.as_str()).unwrap_or("");
             if !vals.iter().any(|a| a.eq_ignore_ascii_case(v)) {
                 diags.push(err(format!(
@@ -1331,6 +1348,37 @@ fn validate_snell_parameters(
             .map(|(_, value)| value.as_str())
     };
 
+    let ech = parameter("obfs").is_some_and(|value| value.eq_ignore_ascii_case("ech-tls"));
+    if ech {
+        if version != 4 {
+            diags.push(err(format!(
+                "proxy `{name}` (snell): ech-tls requires version=4"
+            )));
+        }
+        if parameter("obfs-uri").is_some() {
+            diags.push(err(format!(
+                "proxy `{name}` (snell): ech-tls does not support obfs-uri"
+            )));
+        }
+        use base64::Engine as _;
+        let valid = parameter("ech-config")
+            .filter(|value| value.len() <= 87384)
+            .and_then(|value| base64::engine::general_purpose::STANDARD.decode(value).ok())
+            .is_some_and(|bytes| {
+                (4..=65536).contains(&bytes.len())
+                    && usize::from(u16::from_be_bytes([bytes[0], bytes[1]])) == bytes.len() - 2
+            });
+        if !valid {
+            diags.push(err(format!(
+                "proxy `{name}` (snell): ech-tls requires a valid standard Base64 ECHConfigList"
+            )));
+        }
+    } else if parameter("ech-config").is_some() {
+        diags.push(err(format!(
+            "proxy `{name}` (snell): ech-config requires obfs=ech-tls"
+        )));
+    }
+
     // Surge allows HTTP/TLS obfuscating on v1-v3. Versions 4/5 reject TLS
     // obfuscating but still accept HTTP, while v6 has no obfs parameters.
     if version == 6 {
@@ -1356,7 +1404,7 @@ fn validate_snell_parameters(
         diags.push(err(format!(
             "proxy `{name}` (snell): `mode` is only supported by Snell v6, not version {version}"
         )));
-    } else if let Some(obfs) = parameter("obfs") {
+    } else if let Some(obfs) = parameter("obfs").filter(|_| !ech) {
         if version <= 3 {
             if !matches!(obfs.to_ascii_lowercase().as_str(), "http" | "tls") {
                 diags.push(err(format!(
@@ -1381,6 +1429,10 @@ fn is_boolish(v: &str) -> bool {
         "true" | "false" | "yes" | "no" | "on" | "off" | "1" | "0"
     )
 }
+
+#[cfg(test)]
+#[path = "proxy_schema/ech_tests.rs"]
+mod ech_tests;
 
 #[cfg(test)]
 mod tests {
@@ -1868,12 +1920,13 @@ AnonymousH2 = h2-connect, 192.0.2.1, 443\n\
             assert_eq!(fields.contains(&"user-key"), version == 6);
             let obfs: &[&str] = match version {
                 1..=3 => &["http", "tls"],
-                4..=5 => &["http"],
+                4 => &["http", "ech-tls"],
+                5 => &["http"],
                 _ => &[],
             };
             assert_eq!(presentation.parameter_choices["obfs"], obfs);
             assert_eq!(presentation.default_values["version"], "1");
-            assert_eq!(presentation.refresh_parameters, ["version"]);
+            assert_eq!(presentation.refresh_parameters, ["version", "obfs"]);
             assert_eq!(definition, before);
         }
     }

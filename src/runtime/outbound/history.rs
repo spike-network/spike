@@ -196,10 +196,13 @@ impl Outbound {
                 obfs,
                 obfs_host,
                 obfs_uri,
+                ech_config,
+                udp_relay,
             } => json!([
                 "snell",
                 fields!(
-                    server, port, udp_port, psk, version, reuse, obfs, obfs_host, obfs_uri
+                    server, port, udp_port, psk, version, reuse, obfs, obfs_host, obfs_uri,
+                    ech_config, udp_relay
                 )
             ]),
             Self::SnellV6 {

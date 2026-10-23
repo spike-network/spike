@@ -14,6 +14,7 @@ pub use spike_snell::{
 #[allow(dead_code)]
 pub type ReplyError = spike_snell::ReplyError;
 
+pub(crate) mod ech;
 pub(crate) mod v6;
 
 /// Dial the v1-v5 Snell path over TCP and open a tunnel to target.
