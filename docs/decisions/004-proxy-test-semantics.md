@@ -56,6 +56,35 @@ path tests check origin certificate rejection through direct and nested
 underlying policies. These checks do not establish HTTPS-specific external
 WireGuard/Tailscale interoperability or large-batch performance.
 
+## Timing diagnostics
+
+Enable INFO logging temporarily to record URL probes under the
+`spike_probe_timing` target. Alternatively, start the host process with
+`RUST_LOG=warn,spike_probe_timing=info` to retain warnings elsewhere. Embedded
+hosts apply their configured log level; environment filters must be supplied
+when starting the process. On macOS the runtime log files are under
+`~/Library/Logs/Spike`.
+
+Each probe has a `probe_id`, a `policy_tag` (the first 16 hexadecimal characters
+of SHA-256 over its policy name), and an `https` flag. The tag correlates repeated
+tests without writing the original name; it is not an anonymity guarantee.
+Events report connector/origin setup, each HEAD's write/flush/header durations,
+numeric HTTP status, total duration, and the selected round and score. Selection
+reasons are `second_head`, `no_keep_alive`, `second_head_error`, or
+`second_head_timeout`. An interrupted probe reports interruption/timeout without
+claiming a successful score. Durations are captured before emitting each event;
+logging does not add its own event-write time to the reported HEAD duration.
+
+For Snell ECH-TLS probes, additional events report transport and handshake time,
+handshake attempt count, first-flight time, pool hits, and whether the connection
+was returned to the pool. A `write_shutdown_missing` return reason identifies
+a stream dropped before write shutdown; diagnostics do not change reuse or
+shutdown behavior. These events contain no raw policy names, endpoint addresses,
+URLs, request/response headers, bodies, credentials, or error strings, and use
+an isolated span so ambient connection fields are not inherited. Ordinary
+application traffic does not emit these probe diagnostics. Existing logs from
+other targets retain their own content and filtering behavior.
+
 ## References
 
 - [Profile compatibility](../reference/surge-compatibility.md)

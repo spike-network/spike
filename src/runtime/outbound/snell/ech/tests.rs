@@ -1,4 +1,39 @@
 use super::*;
+use crate::runtime::control::events::{RuntimeEventLayer, RuntimeEventLog};
+use tracing_subscriber::prelude::*;
+
+#[tokio::test]
+async fn probe_diagnostics_report_missing_write_shutdown_without_private_fields() {
+    let events = RuntimeEventLog::new(32);
+    let subscriber =
+        tracing_subscriber::registry().with(RuntimeEventLayer::new(Arc::clone(&events)));
+    async {
+        probe_timing::run("mock-secret-policy", false, async {
+            let config = config();
+            let node = node(options("mock-ech-diagnostics", &config).key(), &config)?;
+            drop(stream(idle(1).await, node, true, probe_timing::current()));
+            tokio::task::yield_now().await;
+            Ok(1)
+        })
+        .await
+        .unwrap();
+    }
+    .with_subscriber(subscriber)
+    .await;
+    let entries = events.logs(0, 32).entries;
+    let returned = entries
+        .iter()
+        .find(|entry| entry.message == "ECH probe pool return")
+        .unwrap();
+    assert_eq!(returned.fields["stored"], false);
+    assert_eq!(returned.fields["write_shutdown"], false);
+    assert_eq!(returned.fields["reason"], "write_shutdown_missing");
+    assert!(returned.fields["probe_id"].is_number());
+    let json = serde_json::to_string(&entries).unwrap();
+    assert!(!json.contains("mock-secret"));
+    assert!(!json.contains("example.test"));
+    clear_scope("mock-ech-diagnostics");
+}
 
 fn config() -> Config {
     Config {
