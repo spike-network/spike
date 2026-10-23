@@ -1137,7 +1137,7 @@ async fn run_with_shutdown_source(
         Arc::clone(&readiness),
         live_listeners,
         log_filter,
-        cli_log_override,
+        !cli_log_override,
         stop_token.clone(),
         embedded_host,
     ));

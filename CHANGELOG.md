@@ -102,6 +102,9 @@ in the compatibility, protocol maturity, interoperability, and performance docum
 
 ### Fixed
 
+- Reloading a profile now applies its changed log level when no explicit CLI
+  log-level override is present; explicit overrides remain authoritative.
+
 - Stopped embedded runtimes release their tracing event journal, allowing host
   event readers to drain buffered events and then receive a closed-stream error.
 

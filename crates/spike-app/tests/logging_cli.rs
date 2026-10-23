@@ -114,6 +114,7 @@ struct LoggedRuntime {
     child: Option<Child>,
     profile: PathBuf,
     mixed_address: SocketAddr,
+    api_address: SocketAddr,
     startup_attempts: usize,
 }
 
@@ -167,6 +168,7 @@ impl LoggedRuntime {
             child: None,
             profile: profile.clone(),
             mixed_address: SocketAddr::from((Ipv4Addr::LOCALHOST, 0)),
+            api_address: SocketAddr::from((Ipv4Addr::LOCALHOST, 0)),
             startup_attempts: 0,
         };
         for attempt in 1..=3 {
@@ -225,6 +227,7 @@ impl LoggedRuntime {
                     .unwrap(),
             );
             runtime.mixed_address = mixed_address;
+            runtime.api_address = api_address;
             runtime.startup_attempts = attempt;
             let deadline = Instant::now() + Duration::from_secs(5);
             while Instant::now() < deadline {
@@ -586,4 +589,35 @@ fn loglevel_alias_overrides_rust_log_and_profile() {
         !logs.contains("relay: spawning two copy tasks"),
         "--loglevel warning must override RUST_LOG and Profile verbose: {logs}"
     );
+}
+
+#[test]
+fn reload_updates_profile_logging_but_preserves_explicit_cli_override() {
+    let _guard = serial_runtime();
+    for override_level in [None, Some(("--log-level", "warning"))] {
+        let origin = OriginServer::start();
+        let runtime =
+            LoggedRuntime::start_with_options(None, "warning", "mock-route", override_level, None);
+        let source = std::fs::read_to_string(&runtime.profile).unwrap();
+        std::fs::write(
+            &runtime.profile,
+            source.replace("loglevel = warning", "loglevel = verbose"),
+        )
+        .unwrap();
+        let client = ControlApiClient::new(
+            &format!("http://{}", runtime.api_address),
+            None,
+            Duration::from_secs(5),
+        )
+        .unwrap();
+        assert!(client.reload().unwrap().ok);
+        runtime.connect_request(origin.address);
+        origin.finish();
+        let logs = runtime.finish();
+        assert_eq!(
+            logs.contains("relay: spawning two copy tasks"),
+            override_level.is_none(),
+            "{logs}"
+        );
+    }
 }
