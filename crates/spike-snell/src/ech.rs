@@ -1,0 +1,244 @@
+//! Identity v2 and the authenticated v4 stream over an ECH-TLS transport.
+
+use crate::{ReplyError, SnellConn};
+use anyhow::{Result, ensure};
+use ring::{digest, hmac};
+use spike_transport::AnyStream;
+use std::{
+    future::Future,
+    io,
+    pin::Pin,
+    task::{Context, Poll},
+    time::Duration,
+};
+use tokio::{
+    io::{AsyncRead, AsyncReadExt, AsyncWrite, ReadBuf},
+    time::Sleep,
+};
+
+pub fn identity(psk: &[u8], exporter: &[u8; 32], nonce: &[u8; 16]) -> Result<[u8; 56]> {
+    ensure!(!psk.is_empty(), "Snell PSK cannot be empty");
+    let label = digest::digest(&digest::SHA256, b"oix/snell-ech/2/auth-root");
+    let root = hmac::sign(&hmac::Key::new(hmac::HMAC_SHA256, label.as_ref()), psk);
+    let root = hmac::Key::new(hmac::HMAC_SHA256, root.as_ref());
+    let id = hmac::sign(&root, b"identity\x01");
+    let auth = hmac::sign(&root, b"authentication\x01");
+    let context = [b"DLSNID02".as_slice(), exporter, nonce, &id.as_ref()[..16]].concat();
+    let auth = hmac::sign(&hmac::Key::new(hmac::HMAC_SHA256, auth.as_ref()), &context);
+    let mut preface = [0; 56];
+    preface[..16].copy_from_slice(nonce);
+    preface[16..24].copy_from_slice(b"DLSNID02");
+    preface[24..40].copy_from_slice(&id.as_ref()[..16]);
+    preface[40..].copy_from_slice(&auth.as_ref()[..16]);
+    Ok(preface)
+}
+
+pub struct EchConn {
+    inner: SnellConn,
+    reply: Vec<u8>,
+    reply_done: bool,
+    failed: bool,
+    reusable: bool,
+    deadline: Option<Pin<Box<Sleep>>>,
+}
+
+impl EchConn {
+    pub async fn connect(
+        raw: AnyStream,
+        psk: &[u8],
+        exporter: &[u8; 32],
+        host: &str,
+        port: u16,
+        reuse: bool,
+    ) -> Result<Self> {
+        ensure!(
+            !host.is_empty() && host.len() <= 255 && port != 0,
+            "invalid Snell CONNECT target"
+        );
+        let mut request = vec![1, if reuse { 5 } else { 1 }, 0, host.len() as u8];
+        request.extend_from_slice(host.as_bytes());
+        request.extend_from_slice(&port.to_be_bytes());
+        Self::open(raw, psk, exporter, &request, reuse).await
+    }
+
+    pub async fn udp(raw: AnyStream, psk: &[u8], exporter: &[u8; 32]) -> Result<Self> {
+        Self::open(raw, psk, exporter, &[1, 6, 0], false).await
+    }
+
+    async fn open(
+        raw: AnyStream,
+        psk: &[u8],
+        exporter: &[u8; 32],
+        request: &[u8],
+        reuse: bool,
+    ) -> Result<Self> {
+        let mut nonce = [0; 16];
+        getrandom::fill(&mut nonce)
+            .map_err(|_| anyhow::anyhow!("generate Snell identity nonce"))?;
+        let preface = identity(psk, exporter, &nonce)?;
+        let inner = SnellConn::new_ech(raw, psk, nonce, preface, request, reuse).await?;
+        Ok(Self {
+            inner,
+            reply: vec![],
+            reply_done: false,
+            failed: false,
+            reusable: reuse,
+            deadline: None,
+        })
+    }
+
+    pub async fn begin_reuse(&mut self, host: &str, port: u16) -> Result<()> {
+        ensure!(
+            !host.is_empty() && host.len() <= 255 && port != 0,
+            "invalid Snell CONNECT target"
+        );
+        ensure!(
+            !self.failed && self.reusable && self.inner.ech_write_closed(),
+            "Snell session cannot be reused"
+        );
+        ensure!(
+            !self.inner.ech_input_ready().await,
+            "Snell idle connection has unexpected input"
+        );
+        self.inner.ech_begin_reuse(host, port).await?;
+        self.reply.clear();
+        self.reply_done = false;
+        self.deadline = None;
+        Ok(())
+    }
+
+    /// A caller may drop while waiting for the peer's zero. Resume the owned
+    /// read state, but never discard application data to manufacture a clean end.
+    pub async fn finish_reuse(&mut self) -> Result<()> {
+        ensure!(
+            !self.failed && self.reusable && self.inner.ech_write_closed(),
+            "Snell session cannot be reused"
+        );
+        let wait = async {
+            let mut byte = [0];
+            ensure!(
+                self.read(&mut byte).await? == 0,
+                "Snell session has unread application data"
+            );
+            ensure!(
+                self.inner.ech_zero_received(),
+                "Snell peer closed without a zero record"
+            );
+            ensure!(
+                !self.inner.ech_input_ready().await,
+                "Snell session has trailing input"
+            );
+            Ok(())
+        };
+        let result = tokio::time::timeout(Duration::from_secs(2), wait)
+            .await
+            .unwrap_or_else(|_| Err(anyhow::anyhow!("Snell reuse close timed out")));
+        if result.is_err() {
+            self.failed = true;
+        }
+        result
+    }
+
+    fn poll_reply(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        while !self.reply_done {
+            let mut byte = [0];
+            let mut buf = ReadBuf::new(&mut byte);
+            std::task::ready!(Pin::new(&mut self.inner).poll_read(cx, &mut buf))?;
+            if buf.filled().is_empty() {
+                return Poll::Ready(Err(io::Error::new(
+                    io::ErrorKind::UnexpectedEof,
+                    ReplyError::Closed,
+                )));
+            }
+            self.reply.push(byte[0]);
+            match self.reply[0] {
+                0 => self.reply_done = true,
+                2 => {
+                    if self.reply.len() >= 3 && self.reply.len() == 3 + usize::from(self.reply[2]) {
+                        // The peer's arbitrary message is deliberately not surfaced.
+                        return Poll::Ready(Err(io::Error::other(ReplyError::RejectedWithCode(
+                            self.reply[1],
+                        ))));
+                    }
+                }
+                other => return Poll::Ready(Err(io::Error::other(ReplyError::Unknown(other)))),
+            }
+        }
+        Poll::Ready(Ok(()))
+    }
+}
+
+impl AsyncRead for EchConn {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        if buf.remaining() == 0 {
+            return Poll::Ready(Ok(()));
+        }
+        if self.failed {
+            return Poll::Ready(Err(io::Error::other("Snell ECH session failed")));
+        }
+        if !self.inner.ech_zero_received()
+            && self
+                .deadline
+                .as_mut()
+                .is_some_and(|deadline| deadline.as_mut().poll(cx).is_ready())
+        {
+            self.failed = true;
+            return Poll::Ready(Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                "Snell reuse close timed out",
+            )));
+        }
+        let result = match self.poll_reply(cx) {
+            Poll::Ready(Ok(())) => Pin::new(&mut self.inner).poll_read(cx, buf),
+            other => other,
+        };
+        if matches!(result, Poll::Ready(Err(_))) {
+            self.failed = true;
+        }
+        result
+    }
+}
+
+impl AsyncWrite for EchConn {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        if self.failed || self.inner.ech_write_closed() {
+            return Poll::Ready(Err(io::Error::new(
+                io::ErrorKind::BrokenPipe,
+                "Snell write side is closed",
+            )));
+        }
+        let result = Pin::new(&mut self.inner).poll_write(cx, buf);
+        if matches!(result, Poll::Ready(Err(_))) {
+            self.failed = true;
+        }
+        result
+    }
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        let result = Pin::new(&mut self.inner).poll_flush(cx);
+        if matches!(result, Poll::Ready(Err(_))) {
+            self.failed = true;
+        }
+        result
+    }
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        let result = Pin::new(&mut self.inner).poll_shutdown(cx);
+        if matches!(result, Poll::Ready(Ok(()))) && self.reusable && self.deadline.is_none() {
+            self.deadline = Some(Box::pin(tokio::time::sleep(Duration::from_secs(2))));
+        }
+        if matches!(result, Poll::Ready(Err(_))) {
+            self.failed = true;
+        }
+        result
+    }
+}
+
+#[cfg(test)]
+mod tests;

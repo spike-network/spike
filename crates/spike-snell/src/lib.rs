@@ -6,6 +6,7 @@
 #[cfg(feature = "bench-internals")]
 #[doc(hidden)]
 pub mod bench;
+pub mod ech;
 mod legacy;
 mod v4_v5;
 pub mod v6;
@@ -46,6 +47,7 @@ pub enum ReplyError {
     Closed,
     Rejected,
     Unknown(u8),
+    RejectedWithCode(u8),
 }
 
 impl std::fmt::Display for ReplyError {
@@ -54,6 +56,9 @@ impl std::fmt::Display for ReplyError {
             Self::Closed => formatter.write_str("snell closed before reply"),
             Self::Rejected => formatter.write_str("snell server returned error"),
             Self::Unknown(status) => write!(formatter, "snell unknown response 0x{status:02x}"),
+            Self::RejectedWithCode(code) => {
+                write!(formatter, "snell server rejected request with code {code}")
+            }
         }
     }
 }

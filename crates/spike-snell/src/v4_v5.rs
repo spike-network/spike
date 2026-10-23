@@ -6,7 +6,7 @@ use super::{
     SALT_SIZE, TAG_SIZE, aead, open_in_place, read_exact_or_clean_eof, seal_appending, snell_kdf,
 };
 use anyhow::{Context, Result, bail};
-use rand::Rng;
+use rand::{Rng, RngExt};
 use ring::aead::LessSafeKey;
 use spike_transport::{AnyStream, finish_pending_write};
 use std::future::Future;
@@ -95,6 +95,7 @@ fn make_v4_padding(payload_cipher: &[u8], padding_length: usize) -> Vec<u8> {
 }
 
 struct SnellReader {
+    zero_received: bool,
     raw: tokio::io::ReadHalf<AnyStream>,
     psk: Vec<u8>,
     aead: Option<LessSafeKey>,
@@ -128,6 +129,7 @@ impl SnellReader {
             if padding_len != 0 {
                 bail!("snell zero chunk with padding");
             }
+            self.zero_received = true;
             return Ok(Vec::new());
         }
         if payload_len > MAX_PAYLOAD || padding_len > MAX_PAYLOAD {
@@ -154,6 +156,8 @@ impl SnellReader {
 }
 
 struct SnellWriter {
+    preface: Vec<u8>,
+    ech: bool,
     raw: tokio::io::WriteHalf<AnyStream>,
     aead: LessSafeKey,
     nonce: [u8; NONCE_SIZE],
@@ -168,6 +172,8 @@ impl SnellWriter {
         rand::rng().fill_bytes(&mut salt);
         let key = snell_kdf(psk, &salt)?;
         Ok(Self {
+            preface: Vec::new(),
+            ech: false,
             raw,
             aead: aead(&key)?,
             nonce: [0u8; NONCE_SIZE],
@@ -211,9 +217,11 @@ impl SnellWriter {
         };
         let mut frame =
             Vec::with_capacity(salt_len + HEADER_CIPHER + padding_len + payload_cipher_len);
+        frame.extend_from_slice(&self.preface);
         frame.extend_from_slice(&self.salt[..salt_len]);
+        let header_start = frame.len();
         frame.extend_from_slice(&header);
-        seal_appending(&self.aead, &mut self.nonce, &mut frame, salt_len)
+        seal_appending(&self.aead, &mut self.nonce, &mut frame, header_start)
             .map_err(|error| anyhow::anyhow!("snell seal header: {error}"))?;
         let padding_start = frame.len();
         let payload_start = padding_start + padding_len;
@@ -226,11 +234,19 @@ impl SnellWriter {
         if padding_len > 0 {
             let (head, payload_cipher) = frame.split_at_mut(payload_start);
             let padding = &mut head[padding_start..];
-            padding.copy_from_slice(&make_v4_padding(payload_cipher, padding_len));
+            padding.copy_from_slice(&if self.ech {
+                make_v4_random_padding(padding_len)
+            } else {
+                make_v4_padding(payload_cipher, padding_len)
+            });
             swap_padding(padding, payload_cipher);
         }
 
         self.raw.write_all(&frame).await?;
+        if self.ech {
+            self.raw.flush().await?;
+        }
+        self.preface.clear();
         self.salt_sent = true;
         Ok(())
     }
@@ -242,6 +258,9 @@ type WriteFramesFuture =
     Pin<Box<dyn Future<Output = (SnellWriter, io::Result<usize>)> + Send + 'static>>;
 
 pub struct SnellConn {
+    reuse_shutdown: bool,
+    write_closed: bool,
+    shutdown_started: bool,
     reader: Option<SnellReader>,
     writer: Option<SnellWriter>,
     read_future: Option<ReadFrameFuture>,
@@ -257,7 +276,11 @@ impl SnellConn {
     pub(super) fn new(raw: AnyStream, psk: &[u8]) -> Result<Self> {
         let (read, write) = tokio::io::split(raw);
         Ok(Self {
+            reuse_shutdown: false,
+            write_closed: false,
+            shutdown_started: false,
             reader: Some(SnellReader {
+                zero_received: false,
                 raw: read,
                 psk: psk.to_vec(),
                 aead: None,
@@ -276,6 +299,72 @@ impl SnellConn {
 
     pub fn new_for_udp(raw: AnyStream, psk: &[u8]) -> Result<Self> {
         Self::new(raw, psk)
+    }
+
+    pub(super) async fn new_ech(
+        raw: AnyStream,
+        psk: &[u8],
+        nonce: [u8; 16],
+        preface: [u8; 56],
+        request: &[u8],
+        reuse: bool,
+    ) -> Result<Self> {
+        let mut connection = Self::new(raw, psk)?;
+        connection.reply_done = true; // Identity v2 has its own strict reply decoder.
+        connection.reuse_shutdown = reuse;
+        let writer = connection.writer.as_mut().unwrap();
+        writer.salt = nonce;
+        writer.aead = aead(&snell_kdf(psk, &nonce)?)?;
+        writer.salt_sent = true;
+        writer.preface = preface.to_vec();
+        writer.ech = true;
+        let budget = 0x491usize.saturating_sub(request.len());
+        let padding = if budget == 0 {
+            0
+        } else {
+            rand::rng().random_range(1..=budget)
+        };
+        writer.write_frame(request, padding).await?;
+        writer.raw.flush().await?;
+        Ok(connection)
+    }
+
+    pub(super) fn ech_zero_received(&self) -> bool {
+        self.read_eof
+            && self
+                .reader
+                .as_ref()
+                .is_some_and(|reader| reader.zero_received)
+    }
+
+    pub(super) fn ech_write_closed(&self) -> bool {
+        self.write_closed
+    }
+
+    pub(super) async fn ech_begin_reuse(&mut self, host: &str, port: u16) -> Result<()> {
+        anyhow::ensure!(
+            self.ech_zero_received() && self.r_plain_pos == self.r_plain.len(),
+            "Snell connection has unread bytes"
+        );
+        self.read_eof = false;
+        self.reader.as_mut().unwrap().zero_received = false;
+        self.write_closed = false;
+        self.shutdown_started = false;
+        self.write_connect_header(host, port, true).await?;
+        self.flush().await?;
+        Ok(())
+    }
+
+    pub(super) async fn ech_input_ready(&mut self) -> bool {
+        let Some(reader) = self.reader.as_mut() else {
+            return true;
+        };
+        std::future::poll_fn(|cx| {
+            let mut byte = [0];
+            let mut buf = ReadBuf::new(&mut byte);
+            Poll::Ready(Pin::new(&mut reader.raw).poll_read(cx, &mut buf).is_ready())
+        })
+        .await
     }
 
     pub async fn write_udp_header(&mut self) -> Result<()> {
@@ -462,12 +551,41 @@ impl AsyncWrite for SnellConn {
     }
 
     fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut TaskContext<'_>) -> Poll<io::Result<()>> {
+        if self.write_closed {
+            return Poll::Ready(Ok(()));
+        }
         if self.write_future.is_some() {
             match self.poll_write_completion(cx) {
                 Poll::Pending => return Poll::Pending,
                 Poll::Ready(Err(error)) => return Poll::Ready(Err(error)),
                 Poll::Ready(Ok(_)) => {}
             }
+        }
+        if self.shutdown_started {
+            self.write_closed = true;
+            return Poll::Ready(Ok(()));
+        }
+        if self.reuse_shutdown {
+            self.shutdown_started = true;
+            let mut writer = self.writer.take().unwrap();
+            self.write_future = Some(Box::pin(async move {
+                let result = async {
+                    writer.write_frame(&[], 0).await?;
+                    writer.raw.flush().await?;
+                    Ok::<usize, anyhow::Error>(0)
+                }
+                .await
+                .map_err(io::Error::other);
+                (writer, result)
+            }));
+            return match self.poll_write_completion(cx) {
+                Poll::Pending => Poll::Pending,
+                Poll::Ready(result) => {
+                    result?;
+                    self.write_closed = true;
+                    Poll::Ready(Ok(()))
+                }
+            };
         }
         let Some(writer) = self.writer.as_mut() else {
             return Poll::Ready(Err(io::Error::other("snell writer unavailable")));
@@ -491,13 +609,19 @@ pub mod bench {
     fn keyed_conn(io: MemoryIo) -> SnellConn {
         let (read, write) = tokio::io::split(AnyStream::new(io));
         SnellConn {
+            reuse_shutdown: false,
+            write_closed: false,
+            shutdown_started: false,
             reader: Some(SnellReader {
+                zero_received: false,
                 raw: read,
                 psk: Vec::new(),
                 aead: Some(aead(&KEY).unwrap()),
                 nonce: [0; NONCE_SIZE],
             }),
             writer: Some(SnellWriter {
+                preface: Vec::new(),
+                ech: false,
                 raw: write,
                 aead: aead(&KEY).unwrap(),
                 nonce: [0; NONCE_SIZE],
