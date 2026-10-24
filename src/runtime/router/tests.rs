@@ -2481,9 +2481,12 @@ fn process_name_supports_filename_path_and_bundle_modes() {
         ..Default::default()
     };
     let r = router(
-        "[Rule]\nPROCESS-NAME,Curl*,WRONG_CASE\nPROCESS-NAME,/opt/*,WRONG_PATH\nPROCESS-NAME,/usr/bin/,PREFIX\nFINAL,DIRECT\n",
+        "[Rule]\nPROCESS-NAME,/USR/bin/,WRONG_CASE\nPROCESS-NAME,/opt/*,WRONG_PATH\nPROCESS-NAME,/usr/bin/,PREFIX\nFINAL,DIRECT\n",
     );
     assert_eq!(r.match_policy(&meta), "PREFIX");
+
+    let name_case = router("[Rule]\nPROCESS-NAME,CU?l*,NAME\nFINAL,DIRECT\n");
+    assert_eq!(name_case.match_policy(&meta), "NAME");
 
     let exact_path = router("[Rule]\nPROCESS-NAME,/usr/*/curl,PATH\nFINAL,DIRECT\n");
     assert_eq!(exact_path.match_policy(&meta), "PATH");

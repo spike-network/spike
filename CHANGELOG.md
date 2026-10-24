@@ -83,6 +83,8 @@ in the compatibility, protocol maturity, interoperability, and performance docum
 
 ### Changed
 
+- `PROCESS-NAME` matches executable names case-insensitively on Linux and macOS as well as
+  Windows; absolute path patterns keep each platform's path case rules.
 - Provider refreshes report state per resource, commit partial results, and retain module
   references for rule, database, and script resources.
 - Per-network overrides now apply DNS servers and TCP Fast Open settings to running snapshots.
