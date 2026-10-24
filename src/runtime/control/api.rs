@@ -545,7 +545,10 @@ fn control_cors() -> CorsLayer {
             HeaderName::from_static(client::CONTROL_API_VERSION_HEADER),
             HeaderName::from_static(client::CONTROL_API_RUNTIME_HEADER),
         ])
-        .expose_headers([HeaderName::from_static(client::CONTROL_API_VERSION_HEADER)])
+        .expose_headers([
+            HeaderName::from_static(client::CONTROL_API_VERSION_HEADER),
+            HeaderName::from_static(client::CONTROL_API_RUNTIME_HEADER),
+        ])
         .max_age(Duration::from_secs(3600))
 }
 
@@ -3611,6 +3614,33 @@ mod stream_tests;
 
 #[cfg(test)]
 mod tests {
+    #[tokio::test]
+    async fn browser_clients_can_observe_runtime_identity_for_refresh_feedback() {
+        use super::*;
+        use tower::ServiceExt;
+        let response = AxumRouter::new()
+            .route("/mock", get(|| async { "mock" }))
+            .layer(control_cors())
+            .oneshot(
+                Request::builder()
+                    .uri("/mock")
+                    .header("origin", "https://example.test")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let exposed = response.headers()["access-control-expose-headers"]
+            .to_str()
+            .unwrap();
+        for header in [
+            client::CONTROL_API_VERSION_HEADER,
+            client::CONTROL_API_RUNTIME_HEADER,
+        ] {
+            assert!(exposed.split(',').any(|item| item.trim() == header));
+        }
+    }
+
     #[tokio::test]
     async fn provider_refresh_control_errors_have_additive_codes() {
         use super::*;

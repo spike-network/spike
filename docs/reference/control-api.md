@@ -1233,7 +1233,9 @@ is the resource state above. Optional `last_successful_activation_unix_ms` chang
 only after successful activation, including repeated activations in the same second.
 Clients can flash Updated for about three seconds when an observed operation ends
 with a new activation timestamp; row state and errors come from this inventory,
-not whichever task the client most recently submitted. Optional
+not whichever task the client most recently submitted. The existing response header
+`spike-control-runtime-namespace` is exposed through CORS so browser clients can
+discard an observed operation when Core restarts before its completion. Optional
 `last_refresh_attempt_unix` and `last_refresh_error` describe the latest
 background or manual attempt for that source in this process: the error is
 bounded and absent after a successful attempt, and both are absent before the

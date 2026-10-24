@@ -1018,15 +1018,18 @@ export function Dashboard() {
 
   const refreshProviders = async (id?: string): Promise<ControlProviderRefreshTask | null> => {
     if (!connection) return null;
-    return mutate<ControlProviderRefreshTask>(
-      id ? `refresh-providers:${id}` : "refresh-providers",
-      (signal) =>
-        apiFetch<ControlProviderRefreshTask>(connection, "/spike/provider-refreshes", {
-          signal,
-          method: "POST",
-          body: id ? { id } : undefined,
-        }),
+    const ticket = requests.capture(connection);
+    if (!ticket) return null;
+    const task = await apiFetch<ControlProviderRefreshTask>(
+      connection,
+      "/spike/provider-refreshes",
+      {
+        signal: ticket.signal,
+        method: "POST",
+        body: id ? { id } : undefined,
+      },
     );
+    return ticket.current() ? task : null;
   };
 
   if (phase === "boot") {

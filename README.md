@@ -84,6 +84,15 @@ Node/npm (`cargo build -p spike-core --lib`, `cargo test -p spike-profile`). Lib
 enable the dashboard provide their static payloads with `run_with_dashboard_assets`; `run` remains
 the compatibility wrapper for callers that do not embed application assets.
 
+The dashboard's External Resources manager refreshes rows independently. Update All
+joins resources already updating and remains available while any row is idle. Rows
+show queued/download/activation progress from Core, keep each resource's last error,
+and flash Updated for three seconds only after successful activation. Inventory polling
+runs at 350 ms while work is active and stops when idle; flash expiry uses a local timer.
+Up to 32 unresolved request references survive closing/reopening the dialog. After three
+task-query failures, Check status resumes the original query without starting another update.
+Task totals are omitted because overlapping requests share resources.
+
 `spike-control-types` contains the versioned Control API data contracts, and
 `spike-control-client` provides the blocking HTTP/Unix-socket client without
 depending on core or profile parsing. Test them independently with

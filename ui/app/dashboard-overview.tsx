@@ -1,14 +1,12 @@
 import { Message } from "./i18n";
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useState } from "react";
 import { type ConnectionConfig } from "@/lib/connection";
 import {
   type ControlOutbound,
   type ControlOutboundMode,
   type ControlProviderRefreshTask,
-  type ControlProviders,
   type Overview,
   type ProviderRefreshStatus,
-  SpikeClientError,
   apiFetch,
 } from "@/lib/spike-api";
 import { ConnectionTable } from "./dashboard-connections";
@@ -24,12 +22,9 @@ import {
   outboundPolicyNames,
   shortProfile,
 } from "./dashboard-model";
-import {
-  providerRefreshError,
-  providerTaskDisplayStatus,
-  providerTaskProgress,
-  summarizeProviderRefreshError,
-} from "./provider-refresh";
+import { summarizeProviderRefreshError } from "./provider-refresh";
+import { providerIsRefreshing } from "./provider-feedback";
+import { useProviderResources } from "./use-provider-resources";
 
 export function OverviewView({
   providersOpen,
@@ -394,7 +389,6 @@ export function OverviewView({
       />
       {providersOpen && (
         <ExternalResourcesDialog
-          busy={busy}
           connection={connection}
           onClose={() => onProvidersOpenChange(false)}
           onRefresh={onRefreshProviders}
@@ -549,160 +543,25 @@ function ProviderRefreshPanel({
 }
 
 function ExternalResourcesDialog({
-  busy,
   connection,
   onClose,
   onRefresh,
 }: {
-  busy: string;
   connection: ConnectionConfig;
   onClose: () => void;
   onRefresh: (id?: string) => Promise<ControlProviderRefreshTask | null>;
 }) {
-  const [providers, setProviders] = useState<ExternalProvider[]>([]);
-  const [refreshing, setRefreshing] = useState(false);
-  const [loading, setLoading] = useState(true);
-  const [error, setError] = useState("");
-  const [notReadyOnly, setNotReadyOnly] = useState(false);
-  const [rowBusy, setRowBusy] = useState("");
-  const taskStorageKey = `spike.eui.provider-refresh-task:${connection.baseUrl}`;
-  const [taskReference, setTaskReference] = useState<Pick<
-    ControlProviderRefreshTask,
-    "id" | "task_namespace"
-  > | null>(() => {
-    try {
-      const value = JSON.parse(window.localStorage.getItem(taskStorageKey) ?? "null") as {
-        id?: unknown;
-        task_namespace?: unknown;
-      } | null;
-      if (
-        value &&
-        Number.isSafeInteger(value.id) &&
-        Number(value.id) > 0 &&
-        typeof value.task_namespace === "string" &&
-        value.task_namespace.length > 0
-      ) {
-        return { id: Number(value.id), task_namespace: value.task_namespace };
-      }
-      window.localStorage.removeItem(taskStorageKey);
-      return null;
-    } catch {
-      try {
-        window.localStorage.removeItem(taskStorageKey);
-      } catch {
-        // Storage can be unavailable; start without a persisted reference.
-      }
-      return null;
-    }
-  });
-  const [task, setTask] = useState<ControlProviderRefreshTask | null>(null);
-  const [taskError, setTaskError] = useState("");
-  const [retry, setRetry] = useState(0);
-  // Force relative-time labels to recompute after a successful update.
-  const [clock, setClock] = useState(0);
-
-  const loadProviders = useCallback(async () => {
-    setError("");
-    try {
-      const data = await apiFetch<ControlProviders>(connection, "/spike/providers");
-      setProviders(data.providers);
-      setRefreshing(data.refreshing);
-      setClock(Date.now());
-    } catch (err) {
-      setError(err instanceof Error ? err.message : "Failed to load providers");
-    } finally {
-      setLoading(false);
-    }
-  }, [connection]);
-
-  useEffect(() => {
-    // The fetch is async; setState runs in callbacks, not synchronously in
-    // the effect body. The compiler rule cannot see through the promise.
-    // eslint-disable-next-line react-hooks/set-state-in-effect
-    void loadProviders();
-  }, [loadProviders]);
-
-  useEffect(() => {
-    if (taskReference == null) return;
-    let cancelled = false;
-    let timer = 0;
-    let failures = 0;
-    const controller = new AbortController();
-    const forgetTask = () => {
-      try {
-        window.localStorage.removeItem(taskStorageKey);
-      } catch {
-        // Storage can be unavailable; in-page task tracking still works.
-      }
-      setTaskReference(null);
-    };
-    const pollTask = async () => {
-      try {
-        const next = await apiFetch<ControlProviderRefreshTask>(
-          connection,
-          `/spike/provider-refreshes/${taskReference.id}`,
-          { signal: controller.signal },
-        );
-        if (cancelled) return;
-        if (next.task_namespace !== taskReference.task_namespace) {
-          forgetTask();
-          setTask(null);
-          setRefreshing(false);
-          setTaskError(
-            "Core restarted before the refresh outcome was known. Check provider status.",
-          );
-          await loadProviders();
-          return;
-        }
-        failures = 0;
-        setTaskError("");
-        setTask(next);
-        setRefreshing(next.status === "running");
-        if (next.status === "running") {
-          timer = window.setTimeout(pollTask, 800);
-          return;
-        }
-        forgetTask();
-        if (next.status === "failed") setTaskError("");
-        await loadProviders();
-      } catch (err) {
-        if (cancelled) return;
-        if (err instanceof SpikeClientError && err.status === 404) {
-          forgetTask();
-          setTask(null);
-          setRefreshing(false);
-          setTaskError("Refresh task is no longer available. Check provider status.");
-          await loadProviders();
-          return;
-        }
-        setTaskError("Unable to query refresh task. Retrying; the task may still be running.");
-        failures += 1;
-        timer = window.setTimeout(pollTask, Math.min(800 * 2 ** Math.min(failures, 4), 10000));
-      }
-    };
-    void pollTask();
-    return () => {
-      cancelled = true;
-      controller.abort();
-      window.clearTimeout(timer);
-    };
-  }, [connection, loadProviders, taskReference, taskStorageKey, retry]);
-
-  useEffect(() => {
-    if (taskReference != null || !refreshing) return;
-    let cancelled = false;
-    let timer = 0;
-    const synchronize = async () => {
-      await loadProviders();
-      if (!cancelled) timer = window.setTimeout(synchronize, 1500);
-    };
-    timer = window.setTimeout(synchronize, 1500);
-    return () => {
-      cancelled = true;
-      window.clearTimeout(timer);
-    };
-  }, [loadProviders, refreshing, taskReference]);
-
+  const {
+    providers,
+    loading,
+    error,
+    taskError,
+    run: runRefresh,
+    check,
+    pendingIDs,
+    clock,
+    feedback,
+  } = useProviderResources(connection, onRefresh);
   useEffect(() => {
     const onKey = (event: KeyboardEvent) => {
       if (event.key === "Escape") onClose();
@@ -710,46 +569,16 @@ function ExternalResourcesDialog({
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
   }, [onClose]);
-
+  const [notReadyOnly, setNotReadyOnly] = useState(false);
+  const statusFor = (provider: ExternalProvider) =>
+    providerDisplayStatus(
+      provider,
+      feedback.updated(provider.id, clock),
+      pendingIDs.has(provider.id),
+    );
   const visible = notReadyOnly
-    ? providers.filter((provider) => providerDisplayStatus(provider, task) !== "ready")
+    ? providers.filter((provider) => statusFor(provider) !== "ready")
     : providers;
-
-  const runRefresh = async (id?: string) => {
-    const key = id ?? "*";
-    setRowBusy(key);
-    try {
-      const started = await onRefresh(id);
-      if (!started) return;
-      if (!started.task_namespace) {
-        setTaskError("Core returned a refresh task without process identity.");
-        await loadProviders();
-        return;
-      }
-      setTaskError("");
-      setTask(started);
-      const reference = { id: started.id, task_namespace: started.task_namespace };
-      setTaskReference(reference);
-      setRefreshing(true);
-      try {
-        window.localStorage.setItem(taskStorageKey, JSON.stringify(reference));
-      } catch {
-        // The accepted task remains tracked until this dialog is closed.
-      }
-    } finally {
-      setRowBusy("");
-    }
-  };
-
-  const refreshingAll =
-    busy === "refresh-providers" ||
-    taskReference != null ||
-    refreshing ||
-    task?.status === "running" ||
-    rowBusy === "*";
-  const taskProgress = providerTaskProgress(task);
-  // Touch so relative "Last updated" strings recompute after Update.
-  void clock;
 
   return (
     <div
@@ -776,44 +605,9 @@ function ExternalResourcesDialog({
           {taskError && (
             <p className="form-error" role="status">
               <Message text={taskError} values={{}} />{" "}
-              <button
-                type="button"
-                className="button secondary small"
-                onClick={() => {
-                  if (taskReference != null) setRetry((value) => value + 1);
-                  else void loadProviders();
-                }}
-              >
+              <button type="button" className="button secondary small" onClick={check}>
                 Check status
               </button>
-            </p>
-          )}
-          {task && (
-            <p
-              className={`diagnostic-feedback provider-refresh-feedback${task.status === "failed" ? " is-error" : task.status === "succeeded" ? " is-success" : ""}`}
-              role="status"
-            >
-              {task.status === "running" ? (
-                taskProgress.total > 0 ? (
-                  <Message text="Updating resources: {completed}/{total}" values={taskProgress} />
-                ) : (
-                  <Message text="Updating resources…" values={{}} />
-                )
-              ) : task.status === "failed" ? (
-                taskProgress.failed > 0 ? (
-                  <Message
-                    text="{failed} resources failed; active configuration unchanged."
-                    values={taskProgress}
-                  />
-                ) : (
-                  <Message
-                    text="Provider refresh failed; active configuration unchanged."
-                    values={{}}
-                  />
-                )
-              ) : (
-                <Message text="All resources updated." values={{}} />
-              )}
             </p>
           )}
           {loading ? (
@@ -842,8 +636,8 @@ function ExternalResourcesDialog({
                   </tr>
                 ) : (
                   visible.map((provider) => {
-                    const displayStatus = providerDisplayStatus(provider, task);
-                    const refreshError = providerRefreshError(task, provider.id);
+                    const displayStatus = statusFor(provider);
+                    const refreshError = provider.last_refresh_error ?? "";
                     return (
                       <tr key={provider.id} data-provider-id={provider.id}>
                         <td className="provider-type">{providerTypeLabel(provider.type)}</td>
@@ -878,7 +672,7 @@ function ExternalResourcesDialog({
                           <span
                             className={`provider-status status-${displayStatus}`}
                             tabIndex={0}
-                            data-tooltip={providerStatusTooltip(provider, task)}
+                            data-tooltip={providerStatusTooltip(provider, displayStatus)}
                           >
                             {providerStatusLabel(displayStatus)}
                           </span>
@@ -887,14 +681,10 @@ function ExternalResourcesDialog({
                           <button
                             type="button"
                             className="button secondary small"
-                            disabled={
-                              refreshingAll ||
-                              rowBusy === provider.id ||
-                              busy.startsWith("refresh-providers")
-                            }
+                            disabled={providerIsRefreshing(provider) || pendingIDs.has(provider.id)}
                             onClick={() => void runRefresh(provider.id)}
                           >
-                            {rowBusy === provider.id ? "…" : "Update"}
+                            Update
                           </button>
                         </td>
                       </tr>
@@ -920,17 +710,13 @@ function ExternalResourcesDialog({
               type="button"
               className="button secondary"
               disabled={
-                refreshingAll || providers.length === 0 || busy.startsWith("refresh-providers")
+                !providers.some(
+                  (provider) => !providerIsRefreshing(provider) && !pendingIDs.has(provider.id),
+                )
               }
               onClick={() => void runRefresh()}
             >
-              {refreshingAll && taskProgress.total > 1 && taskProgress.completed > 0 ? (
-                <Message text="Updating {completed}/{total}" values={taskProgress} />
-              ) : refreshingAll ? (
-                "Updating…"
-              ) : (
-                "Update all"
-              )}
+              Update All
             </button>
             <button type="button" className="button" onClick={onClose}>
               Done
@@ -952,20 +738,19 @@ function providerStatusLabel(status: string) {
   if (status === "ready") return "Ready";
   if (status === "missing") return "Missing";
   if (status === "stale") return "Stale";
-  if (status === "refreshing") return "Updating";
-  if (status === "refresh_succeeded") return "Fetched";
-  if (status === "update_failed") return "Update failed";
+  if (status === "queued") return "Waiting…";
+  if (status === "refreshing") return "Updating…";
+  if (status === "refresh_succeeded") return "Updated";
+  if (status === "update_failed") return "Failed";
   if (status === "skipped") return "Skipped";
   return status;
 }
 
-function providerDisplayStatus(
-  provider: ExternalProvider,
-  task: ControlProviderRefreshTask | null,
-) {
-  const taskStatus = providerTaskDisplayStatus(task, provider.id);
-  if (taskStatus) return taskStatus;
-  if (provider.refreshing || provider.status === "refreshing") return "refreshing";
+function providerDisplayStatus(provider: ExternalProvider, updated: boolean, pending: boolean) {
+  if (pending || provider.refresh_state === "queued") return "queued";
+  if (providerIsRefreshing(provider)) return "refreshing";
+  if (provider.last_refresh_error) return "update_failed";
+  if (updated) return "refresh_succeeded";
   const availability =
     provider.availability ?? (provider.status === "missing" ? "missing" : "available");
   if (availability === "missing") return "missing";
@@ -973,12 +758,8 @@ function providerDisplayStatus(
   return "ready";
 }
 
-function providerStatusTooltip(
-  provider: ExternalProvider,
-  task: ControlProviderRefreshTask | null,
-) {
-  const displayStatus = providerDisplayStatus(provider, task);
-  const refreshError = providerRefreshError(task, provider.id);
+function providerStatusTooltip(provider: ExternalProvider, displayStatus: string) {
+  const refreshError = provider.last_refresh_error;
   const lines = [
     `Status: ${providerStatusLabel(displayStatus)}`,
     `Availability: ${provider.availability ?? "unknown"}`,

@@ -30,7 +30,28 @@ try {
   let heldEvents;
   let taskId = 0;
   let providerTaskNamespace = "provider-process-1";
-  let taskRunning = false;
+  let providerHold = true;
+  let manualProviderRows = false;
+  let providerReads = 0;
+  const providerFetches = {};
+  const providerStarts = [];
+  const taskScopes = new Map();
+  const providerRows = [
+    ["mock-provider", "policy-group", "https://provider.example.test/list"],
+    ["slow-provider", "ruleset", "https://provider.example.test/slow.list"],
+    ["third-provider", "include", "https://provider.example.test/mock-third.conf"],
+  ].map(([id, type, source]) => ({
+    id,
+    type,
+    source,
+    source_kind: "remote",
+    refresh_state: "idle",
+    last_updated_unix: 1,
+    last_successful_activation_unix_ms: 1,
+    availability: "available",
+    freshness: "fresh",
+    update_interval_seconds: 3600,
+  }));
   let taskReads = 0;
   let taskResponses = [];
   let bootNamespace;
@@ -66,7 +87,7 @@ try {
             enabled: true,
             policy_providers: 1,
             ruleset_providers: 0,
-            refreshing: taskRunning,
+            refreshing: providerRows.some((row) => row.refresh_state !== "idle"),
             attempts_total: 0,
             successes_total: 0,
             failures_total: 0,
@@ -112,7 +133,11 @@ try {
     route.fulfill({
       status,
       contentType: "application/json",
-      headers: { "Access-Control-Allow-Origin": "*" },
+      headers: {
+        "Access-Control-Allow-Origin": "*",
+        "spike-control-runtime-namespace": providerTaskNamespace,
+        "Access-Control-Expose-Headers": "spike-control-runtime-namespace",
+      },
       body: JSON.stringify(data),
     });
   await page.route("http://*.example.test/**", async (route) => {
@@ -140,66 +165,69 @@ try {
       return;
     }
     if (url.pathname === "/spike/providers") {
+      providerReads += 1;
       await reply(route, {
-        refreshing: taskRunning,
-        providers: [
-          {
-            id: "mock-provider",
-            type: "policy-group",
-            source: "https://provider.example.test/list",
-            source_kind: "remote",
-            status: taskRunning ? "refreshing" : "ready",
-            last_updated_unix: 1,
-          },
-          {
-            id: "slow-provider",
-            type: "ruleset",
-            source: "https://provider.example.test/slow.list",
-            source_kind: "remote",
-            status: taskRunning ? "refreshing" : "ready",
-            last_updated_unix: 1,
-          },
-        ],
+        refreshing: providerRows.some((row) => row.refresh_state !== "idle"),
+        providers: providerRows.map((row) => ({
+          ...row,
+          refreshing: row.refresh_state !== "idle",
+          status: row.refresh_state === "idle" ? "ready" : "refreshing",
+        })),
       });
       return;
     }
     if (url.pathname === "/spike/provider-refreshes") {
       taskId += 1;
-      taskRunning = true;
+      const body = route.request().postDataJSON() ?? {};
+      const ids = body.id ? [body.id] : (body.ids ?? providerRows.map((row) => row.id));
+      const results = ids.map((provider_id) => {
+        const row = providerRows.find((row) => row.id === provider_id);
+        const joined = row.refresh_state !== "idle";
+        if (!joined) {
+          providerFetches[provider_id] = (providerFetches[provider_id] ?? 0) + 1;
+          row.refresh_state = "downloading";
+        }
+        return { provider_id, status: joined ? "running" : "pending", joined };
+      });
+      providerStarts.push(body);
+      taskScopes.set(taskId, ids);
       await reply(route, {
         schema_version: 3,
         id: taskId,
         task_namespace: providerTaskNamespace,
         status: "running",
         started_at_unix_ms: 1,
-        provider_results: ["mock-provider", "slow-provider"].map((provider_id) => ({
-          provider_id,
-          status: "pending",
-        })),
+        provider_results: results,
       });
       return;
     }
     if (url.pathname.startsWith("/spike/provider-refreshes/")) {
       taskReads += 1;
-      const result = taskResponses.shift() ?? "succeeded";
+      const id = Number(url.pathname.split("/").at(-1));
+      const result = taskResponses.shift() ?? (providerHold ? "running" : "succeeded");
       if (result === "network") await route.abort("connectionreset");
       else if (typeof result === "number")
         await reply(route, { error: "fixture query failure" }, result);
       else {
         const status = typeof result === "object" ? result.status : result;
-        const namespace =
-          typeof result === "object"
-            ? (result.task_namespace ?? providerTaskNamespace)
-            : providerTaskNamespace;
         const details = typeof result === "object" ? result : {};
-        taskRunning = status === "running";
+        if (status === "succeeded" && !manualProviderRows) {
+          for (const row of providerRows.filter((row) => taskScopes.get(id)?.includes(row.id))) {
+            if (row.refresh_state !== "idle") {
+              row.refresh_state = "idle";
+              row.last_successful_activation_unix_ms += 1;
+              row.last_updated_unix += 1;
+              delete row.last_refresh_error;
+            }
+          }
+        }
         await reply(route, {
           schema_version: 3,
-          id: taskId,
+          id,
           status,
           started_at_unix_ms: 1,
           ...details,
-          task_namespace: namespace,
+          task_namespace: details.task_namespace ?? providerTaskNamespace,
         });
       }
       return;
@@ -288,139 +316,195 @@ try {
   await page.getByRole("button", { name: /Overview$/ }).click();
   await page.getByRole("button", { name: "External resources", exact: true }).click();
   let dialog = page.getByRole("dialog", { name: "External resources" });
-  taskResponses = ["running", 503, "succeeded"];
-  await dialog.getByRole("button", { name: "Update all", exact: true }).click();
-  await until(() => taskReads === 1);
-  await page.clock.fastForward(801);
-  await dialog
-    .getByText("Unable to query refresh task. Retrying; the task may still be running.", {
-      exact: true,
-    })
-    .waitFor();
+  const providerRow = (id) => dialog.locator(`tr[data-provider-id="${id}"]`);
+  const sourceRow = (id) => providerRows.find((row) => row.id === id);
   const storedTask = () =>
     page.evaluate(() =>
       localStorage.getItem("spike.eui.provider-refresh-task:http://b.example.test"),
     );
-  assert.deepEqual(JSON.parse(await storedTask()), {
-    id: 1,
-    task_namespace: providerTaskNamespace,
-  });
+  const startCount = providerStarts.length;
+  await providerRow("mock-provider").getByRole("button", { name: "Update", exact: true }).click();
+  await until(() => taskReads >= 1);
   assert.equal(
-    await dialog.getByRole("button", { name: "Updating…", exact: true }).isEnabled(),
+    await providerRow("mock-provider")
+      .getByRole("button", { name: "Update", exact: true })
+      .isEnabled(),
     false,
+  );
+  assert.equal(
+    await providerRow("slow-provider")
+      .getByRole("button", { name: "Update", exact: true })
+      .isEnabled(),
+    true,
+  );
+  assert.equal(
+    await dialog.getByRole("button", { name: "Update All", exact: true }).isEnabled(),
+    true,
+  );
+  await providerRow("slow-provider").getByRole("button", { name: "Update", exact: true }).click();
+  await dialog.getByRole("button", { name: "Update All", exact: true }).click();
+  await until(() => providerStarts.length === startCount + 3);
+  assert.deepEqual(providerFetches, {
+    "mock-provider": 1,
+    "slow-provider": 1,
+    "third-provider": 1,
+  });
+  await until(async () => JSON.parse(await storedTask())?.length === 3);
+  manualProviderRows = true;
+  providerHold = false;
+  await page.clock.fastForward(400);
+  await until(async () => (await storedTask()) === null);
+  assert.equal(
+    await providerRow("mock-provider").getByText("Updating…", { exact: true }).count(),
+    1,
+    "terminal task data cannot override inventory",
   );
   await dialog.getByRole("button", { name: "Done", exact: true }).click();
   await page.getByRole("button", { name: "External resources", exact: true }).click();
   dialog = page.getByRole("dialog", { name: "External resources" });
-  await dialog.getByRole("button", { name: "Update all", exact: true }).waitFor();
-  assert.equal(await storedTask(), null);
-
-  const providerErrors = {
-    "mock-provider": "source: HTTP 500 Internal Server Error",
-    "slow-provider": "source: policy-path download timed out after 30s: deadline has elapsed",
-  };
-  const results = (slowStatus) => [
-    {
-      provider_id: "mock-provider",
-      status: "failed",
-      error: providerErrors["mock-provider"],
-    },
-    {
-      provider_id: "slow-provider",
-      status: slowStatus,
-      ...(slowStatus === "failed" ? { error: providerErrors["slow-provider"] } : {}),
-    },
-  ];
-  const readsBeforeIncremental = taskReads;
-  taskResponses = [
-    { status: "running", provider_results: results("pending") },
-    { status: "running", provider_results: results("failed") },
-    {
-      status: "failed",
-      error: "provider loading failed with 2 errors: full aggregate detail",
-      provider_results: results("failed"),
-    },
-  ];
-  await dialog.getByRole("button", { name: "Update all", exact: true }).click();
-  await until(() => taskReads === readsBeforeIncremental + 1);
-  const fastProvider = dialog.locator('tr[data-provider-id="mock-provider"]');
-  const slowProvider = dialog.locator('tr[data-provider-id="slow-provider"]');
-  await fastProvider.getByText("Update failed", { exact: true }).waitFor();
-  assert.equal(await slowProvider.getByText("Updating", { exact: true }).count(), 1);
-  assert.equal(await dialog.getByText("Updating resources: 1/2", { exact: true }).count(), 1);
-  await page.clock.fastForward(801);
-  await slowProvider.getByText("Update failed", { exact: true }).waitFor();
+  await providerRow("mock-provider").getByText("Updating…", { exact: true }).waitFor();
+  for (const row of providerRows) {
+    row.refresh_state = "idle";
+    row.last_successful_activation_unix_ms = 20;
+    row.last_updated_unix = 2;
+  }
+  await page.clock.fastForward(400);
+  await providerRow("mock-provider").getByText("Updated", { exact: true }).waitFor();
   assert.equal(
-    await slowProvider.getByText("Download timed out (30s)", { exact: true }).count(),
+    await dialog.getByRole("button", { name: "Update All", exact: true }).isEnabled(),
+    true,
+  );
+  await page.clock.fastForward(3001);
+  await providerRow("mock-provider").getByText("Ready", { exact: true }).waitFor();
+  const idleReads = providerReads;
+  await page.clock.fastForward(1000);
+  assert.equal(providerReads, idleReads, "inventory polling stops at idle; flash expiry is local");
+
+  providerHold = true;
+  manualProviderRows = false;
+  await dialog.getByRole("button", { name: "Update All", exact: true }).click();
+  await until(() => providerStarts.length === startCount + 4);
+  sourceRow("mock-provider").refresh_state = "idle";
+  sourceRow("mock-provider").last_refresh_error = "source: HTTP 500 Internal Server Error";
+  sourceRow("slow-provider").refresh_state = "queued";
+  sourceRow("third-provider").refresh_state = "idle";
+  sourceRow("third-provider").last_successful_activation_unix_ms = 30;
+  await page.clock.fastForward(400);
+  await providerRow("mock-provider").getByText("Failed", { exact: true }).waitFor();
+  await providerRow("slow-provider").getByText("Waiting…", { exact: true }).waitFor();
+  assert.equal(
+    await providerRow("mock-provider")
+      .getByRole("button", { name: "Update", exact: true })
+      .isEnabled(),
+    true,
+  );
+  assert.equal(
+    await dialog.getByRole("button", { name: "Update All", exact: true }).isEnabled(),
+    true,
+  );
+  assert.equal(
+    await providerRow("mock-provider")
+      .getByText("HTTP 500 Internal Server Error", { exact: true })
+      .count(),
     1,
   );
-  await page.clock.fastForward(801);
-  await dialog
-    .getByText("2 resources failed; active configuration unchanged.", { exact: true })
-    .waitFor();
-  assert.equal(await dialog.locator(".provider-error-line").count(), 2);
+  await providerRow("mock-provider").getByRole("button", { name: "Update", exact: true }).click();
+  sourceRow("mock-provider").refresh_state = "idle";
+  delete sourceRow("mock-provider").last_refresh_error;
+  sourceRow("mock-provider").last_successful_activation_unix_ms = 40;
+  sourceRow("slow-provider").refresh_state = "idle";
+  sourceRow("slow-provider").last_refresh_error =
+    "source: policy-path download timed out after 30s: deadline has elapsed";
+  manualProviderRows = true;
+  providerHold = false;
+  await page.clock.fastForward(400);
+  await providerRow("mock-provider").getByText("Updated", { exact: true }).waitFor();
+  await providerRow("slow-provider").getByText("Failed", { exact: true }).waitFor();
   assert.equal(
-    await dialog.getByText("provider loading failed with 2 errors: full aggregate detail").count(),
-    0,
+    await providerRow("slow-provider")
+      .getByText("Download timed out (30s)", { exact: true })
+      .count(),
+    1,
+  );
+  await until(async () => (await storedTask()) === null);
+  await page.clock.fastForward(3500);
+  assert.equal(
+    await providerRow("slow-provider").getByText("Failed", { exact: true }).count(),
+    1,
+    "resource error persists after task history disappears",
   );
 
-  taskReads = 0;
-  taskResponses = ["network", 503, 503, "succeeded"];
-  await dialog.getByRole("button", { name: "Update all", exact: true }).click();
-  await until(() => taskReads === 1);
-  for (const [expectedReads, delay] of [
-    [2, 1601],
-    [3, 3201],
-    [4, 6401],
-  ]) {
-    await dialog.getByRole("button", { name: "Check status", exact: true }).waitFor();
-    assert.deepEqual(JSON.parse(await storedTask()), {
-      id: 3,
-      task_namespace: providerTaskNamespace,
-    });
-    await page.waitForTimeout(30);
-    await page.clock.fastForward(delay);
-    await until(() => taskReads === expectedReads);
-  }
-  await dialog.getByRole("button", { name: "Update all", exact: true }).waitFor();
-  assert.equal(await storedTask(), null);
+  providerHold = true;
+  manualProviderRows = false;
+  const readsBeforeFailure = taskReads;
+  taskResponses = ["network", 503, 503];
+  await providerRow("mock-provider").getByRole("button", { name: "Update", exact: true }).click();
+  await until(() => taskReads === readsBeforeFailure + 1);
+  await page.clock.fastForward(400);
+  await until(() => taskReads === readsBeforeFailure + 2);
+  await page.clock.fastForward(400);
+  await until(() => taskReads === readsBeforeFailure + 3);
+  await dialog
+    .getByText("Unable to query refresh task. Check status; the task may still be running.", {
+      exact: true,
+    })
+    .waitFor();
+  const paused = JSON.parse(await storedTask());
+  assert.equal(paused[0].paused, true);
+  await page.clock.fastForward(1200);
+  assert.equal(taskReads, readsBeforeFailure + 3);
+  await dialog.getByRole("button", { name: "Done", exact: true }).click();
+  await page.getByRole("button", { name: "External resources", exact: true }).click();
+  dialog = page.getByRole("dialog", { name: "External resources" });
+  await dialog.getByRole("button", { name: "Check status", exact: true }).waitFor();
+  providerHold = false;
+  await dialog.getByRole("button", { name: "Check status", exact: true }).click();
+  await until(async () => (await storedTask()) === null);
+  await providerRow("mock-provider").getByText("Updated", { exact: true }).waitFor();
 
+  providerHold = true;
   taskResponses = [404];
-  await dialog.getByRole("button", { name: "Update all", exact: true }).click();
+  await providerRow("mock-provider").getByRole("button", { name: "Update", exact: true }).click();
   await dialog
     .getByText("Refresh task is no longer available. Check provider status.", { exact: true })
     .waitFor();
   assert.equal(await storedTask(), null);
-  // A missing task can coexist with other provider work: watchdog state must
-  // converge when that work finishes, without retaining the old running task.
-  taskRunning = false;
-  await page.clock.fastForward(1501);
-  await dialog.getByRole("button", { name: "Update all", exact: true }).waitFor();
+  await providerRow("mock-provider").getByText("Updating…", { exact: true }).waitFor();
+  sourceRow("mock-provider").refresh_state = "idle";
+  sourceRow("mock-provider").last_successful_activation_unix_ms = 60;
+  await page.clock.fastForward(400);
+  await providerRow("mock-provider").getByText("Updated", { exact: true }).waitFor();
   assert.equal(
-    await dialog.getByRole("button", { name: "Update all", exact: true }).isEnabled(),
+    await providerRow("mock-provider")
+      .getByRole("button", { name: "Update", exact: true })
+      .isEnabled(),
     true,
   );
   await dialog.getByRole("button", { name: "Check status", exact: true }).click();
-  taskResponses = ["failed"];
-  await dialog.getByRole("button", { name: "Update all", exact: true }).click();
-  await dialog
-    .getByText("Provider refresh failed; active configuration unchanged.", { exact: true })
-    .waitFor();
-  assert.equal(await storedTask(), null);
 
-  taskResponses = [{ status: "running", task_namespace: "provider-process-2" }];
-  await dialog.getByRole("button", { name: "Update all", exact: true }).click();
+  const beforeRestart = taskReads;
+  await providerRow("mock-provider").getByRole("button", { name: "Update", exact: true }).click();
+  await until(() => taskReads > beforeRestart);
+  providerTaskNamespace = "provider-process-2";
+  for (const row of providerRows) {
+    row.refresh_state = "idle";
+    row.last_successful_activation_unix_ms = 100;
+    delete row.last_refresh_error;
+  }
+  await page.clock.fastForward(400);
   await dialog
     .getByText("Core restarted before the refresh outcome was known. Check provider status.", {
       exact: true,
     })
     .waitFor();
   assert.equal(await storedTask(), null);
-  taskRunning = false;
-  await page.clock.fastForward(1501);
-  await dialog.getByRole("button", { name: "Update all", exact: true }).waitFor();
   assert.equal(
-    await dialog.getByRole("button", { name: "Update all", exact: true }).isEnabled(),
+    await providerRow("mock-provider").getByText("Updated", { exact: true }).count(),
+    0,
+    "a restarted Core cannot flash an old operation as successful",
+  );
+  assert.equal(
+    await dialog.getByRole("button", { name: "Update All", exact: true }).isEnabled(),
     true,
   );
   await dialog.getByRole("button", { name: "Done", exact: true }).click();

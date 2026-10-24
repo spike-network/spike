@@ -2121,8 +2121,13 @@ fn provider_refresh_swaps_atomically_backs_off_and_recovers() {
     wait_for_member(&mut runtime, &server, "Node-B");
     let refreshed = wait_for_status(
         &runtime,
-        |status| status["provider_refresh"]["successes_total"].as_u64() >= Some(1),
-        "successful provider refresh",
+        |status| {
+            status["provider_refresh"]["successes_total"].as_u64() >= Some(1)
+                && status["provider_refresh"]["refreshing"] != true
+                && runtime.matched_policy("blocked.example") == "Remote"
+                && runtime.matched_policy("refreshed.example") == "REJECT"
+        },
+        "successful independent policy and ruleset refreshes",
     );
     assert!(refreshed["revision"].as_u64().unwrap() >= 2);
     assert!(server.policy_requests.load(Ordering::Relaxed) >= 2);

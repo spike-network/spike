@@ -261,6 +261,10 @@ export interface ControlProvider {
   availability?: "available" | "missing";
   freshness?: "fresh" | "stale" | "unmanaged" | "unknown";
   refreshing?: boolean;
+  refresh_state?: "idle" | "queued" | "downloading" | "activating";
+  last_successful_activation_unix_ms?: number;
+  last_refresh_error?: string;
+  last_refresh_attempt_unix?: number;
   last_updated_unix?: number;
   update_interval_seconds: number;
 }
@@ -311,8 +315,9 @@ export type ControlProviderRefreshTaskStatus = "running" | "succeeded" | "failed
 
 export interface ControlProviderRefreshItem {
   provider_id: string;
-  status: "pending" | "succeeded" | "failed" | "skipped";
+  status: "pending" | "running" | "succeeded" | "failed" | "skipped";
   error?: string;
+  joined?: boolean;
 }
 
 export interface ControlProviderRefreshTask {
@@ -587,6 +592,7 @@ interface ApiFetchOptions {
   body?: unknown;
   timeoutMs?: number;
   signal?: AbortSignal;
+  onRuntime?: (namespace: string | null) => void;
 }
 
 function timeoutSignal(timeoutMs: number, signal?: AbortSignal): AbortSignal {
@@ -667,6 +673,7 @@ export async function apiFetch<T>(
     }
     throw new SpikeClientError(message, "http", response.status);
   }
+  options.onRuntime?.(response.headers.get("spike-control-runtime-namespace"));
   return (await response.json()) as T;
 }
 

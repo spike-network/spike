@@ -7,6 +7,10 @@ in the compatibility, protocol maturity, interoperability, and performance docum
 
 ### Added
 
+- Embedded resource controls now refresh independently, follow Core's per-resource
+  queue and activation states, preserve individual failures, and show a brief success
+  indication only after activation. Update All joins in-flight work without blocking idle rows.
+
 - Independent external-resource refreshes share in-flight downloads across manual,
   scheduled and Update All requests, with bounded concurrency, coalesced activation,
   per-resource failure isolation and explicit queued/downloading/activating states.

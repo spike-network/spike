@@ -14,6 +14,9 @@ const LANGUAGE_STORAGE_KEY = "spike.eui.language";
 const LOCALIZED_ATTRIBUTES = ["aria-label", "data-tooltip", "placeholder", "title"] as const;
 
 const zhCN: Record<string, string> = {
+  "Waiting…": "等待中…",
+  Updated: "已更新",
+  "Update All": "全部更新",
   OPERATIONS: "运行事件",
   "Bounded event timeline": "有界事件时间线",
   "Filter category, kind, or summary": "筛选分类、类型或摘要",
@@ -58,6 +61,10 @@ const zhCN: Record<string, string> = {
   "Unable to query refresh task. Retrying; the task may still be running.":
     "暂时无法查询刷新任务，正在重试；任务可能仍在运行。",
   "Check status": "检查状态",
+  "Unable to query refresh task. Check status; the task may still be running.":
+    "暂时无法查询刷新任务，请检查状态；任务可能仍在运行。",
+  "Too many unresolved refresh requests. Check status before starting another update.":
+    "尚未确认结果的刷新请求过多，请先检查状态再开始更新。",
   "Provider refresh failed": "资源刷新失败",
   "Updating resources: {completed}/{total}": "正在更新资源：{completed}/{total}",
   "Updating resources…": "正在更新资源…",
