@@ -99,8 +99,8 @@ fn process_name_match(pattern: &str, meta: &RequestMeta) -> bool {
 }
 
 /// An absolute pattern matches the executable path, as a prefix when it ends
-/// with a separator; any other pattern matches the executable name, ignoring
-/// case on every platform.
+/// with a separator; any other pattern matches the executable name. Both forms
+/// ignore case on every platform while retaining host separator semantics.
 pub(super) fn process_name_match_in(style: PathStyle, pattern: &str, meta: &RequestMeta) -> bool {
     if style.is_absolute(pattern) {
         return meta.process_path.as_deref().is_some_and(|path| {
@@ -118,7 +118,7 @@ pub(super) fn process_name_match_in(style: PathStyle, pattern: &str, meta: &Requ
 
 fn process_glob_match(style: PathStyle, pattern: &str, text: &str) -> bool {
     match style {
-        PathStyle::Posix => case_sensitive_glob_match(pattern, text),
+        PathStyle::Posix => glob_match(pattern, text),
         PathStyle::Windows => {
             let pattern: Vec<char> = pattern.chars().collect();
             let text: Vec<char> = text.chars().collect();

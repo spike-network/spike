@@ -7,6 +7,10 @@ in the compatibility, protocol maturity, interoperability, and performance docum
 
 ### Added
 
+- Process path rules and absolute process-name patterns now ignore ASCII case
+  on every platform, including directory prefixes, without changing which path
+  separators each platform accepts.
+
 - Embedded and HTTP provider refresh errors expose stable optional error codes,
   allowing hosts to distinguish a busy refresh from other failures independently
   of the displayed error text.

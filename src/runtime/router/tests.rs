@@ -2474,25 +2474,61 @@ fn windows_process_names_and_paths_ignore_case_and_separator_style() {
 #[test]
 fn process_name_supports_filename_path_and_bundle_modes() {
     let meta = RequestMeta {
-        host: "x.com".into(),
+        host: "example.test".into(),
         port: 80,
         process_name: Some("curl".into()),
         process_path: Some("/usr/bin/curl".into()),
         ..Default::default()
     };
     let r = router(
-        "[Rule]\nPROCESS-NAME,/USR/bin/,WRONG_CASE\nPROCESS-NAME,/opt/*,WRONG_PATH\nPROCESS-NAME,/usr/bin/,PREFIX\nFINAL,DIRECT\n",
+        "[Rule]\nPROCESS-NAME,/opt/*,WRONG_PATH\nPROCESS-NAME,/USR/BIN/,PREFIX\nFINAL,DIRECT\n",
     );
     assert_eq!(r.match_policy(&meta), "PREFIX");
 
     let name_case = router("[Rule]\nPROCESS-NAME,CU?l*,NAME\nFINAL,DIRECT\n");
     assert_eq!(name_case.match_policy(&meta), "NAME");
 
-    let exact_path = router("[Rule]\nPROCESS-NAME,/usr/*/curl,PATH\nFINAL,DIRECT\n");
+    let exact_path = router("[Rule]\nPROCESS-NAME,/USR/*/CURL,PATH\nFINAL,DIRECT\n");
     assert_eq!(exact_path.match_policy(&meta), "PATH");
 
     let filename = router("[Rule]\nPROCESS-NAME,cu?l,NAME\nFINAL,DIRECT\n");
     assert_eq!(filename.match_policy(&meta), "NAME");
+}
+
+#[cfg(unix)]
+#[test]
+fn process_paths_ignore_case_without_accepting_posix_backslash_separators() {
+    let meta = RequestMeta {
+        host: "example.test".into(),
+        port: 443,
+        process_name: Some("Mock".into()),
+        process_path: Some("/opt/Mock/bin/Mock".into()),
+        ..Default::default()
+    };
+    for rule in [
+        "PROCESS-PATH,/OPT/MOCK/B?N/MOCK,PROXY",
+        "PROCESS-PATH,/OPT/MOCK/*,PROXY",
+        "PROCESS-NAME,/OPT/MOCK/,PROXY",
+        "PROCESS-NAME,/OPT/MOCK/B?N/MOCK,PROXY",
+        "AND,((PROCESS-PATH,/OPT/MOCK/*),(DOMAIN,example.test)),PROXY",
+    ] {
+        assert_eq!(
+            router(&format!("[Rule]\n{rule}\nFINAL,DIRECT\n")).match_policy(&meta),
+            "PROXY",
+            "{rule}"
+        );
+    }
+    for rule in [
+        r"PROCESS-PATH,/OPT\MOCK\*,PROXY",
+        r"PROCESS-NAME,/OPT\MOCK\,PROXY",
+        r"PROCESS-NAME,C:\OPT\MOCK\,PROXY",
+    ] {
+        assert_eq!(
+            router(&format!("[Rule]\n{rule}\nFINAL,DIRECT\n")).match_policy(&meta),
+            "DIRECT",
+            "{rule}"
+        );
+    }
 }
 
 #[test]

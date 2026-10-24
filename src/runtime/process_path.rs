@@ -39,16 +39,13 @@ impl PathStyle {
         }
     }
 
+    /// Rule path prefixes ignore case without changing separator conventions.
     pub(crate) fn starts_with(self, path: &str, prefix: &str) -> bool {
-        match self {
-            Self::Posix => path.starts_with(prefix),
-            Self::Windows => {
-                let mut path = path.chars();
-                prefix
-                    .chars()
-                    .all(|unit| path.next().is_some_and(|other| self.same(unit, other)))
-            }
-        }
+        let mut path = path.chars();
+        prefix.chars().all(|unit| {
+            path.next()
+                .is_some_and(|other| self.same(unit, other) || unit.eq_ignore_ascii_case(&other))
+        })
     }
 
     pub(crate) fn is_absolute(self, path: &str) -> bool {
