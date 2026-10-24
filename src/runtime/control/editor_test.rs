@@ -718,6 +718,7 @@ impl ControlPlane {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::runtime::ProviderRefreshRequestError;
     use crate::runtime::snapshot::{RuntimeStores, SnapshotLoadOptions, load_snapshot_at_revision};
     use std::path::PathBuf;
     use std::sync::atomic::Ordering;
@@ -2301,6 +2302,32 @@ mod tests {
             .unwrap_err();
         assert!(error.to_string().contains("refresh is already running"));
         assert!(Arc::ptr_eq(&plane.current(), &baseline));
+    }
+
+    #[tokio::test]
+    async fn embedded_provider_refresh_keeps_typed_request_errors() {
+        let fixture = Fixture::new();
+        let plane = Arc::new(fixture.plane().await);
+        let disabled = plane
+            .start_embedded_provider_refresh_task(None)
+            .unwrap_err();
+        assert_eq!(
+            disabled
+                .downcast_ref::<ProviderRefreshRequestError>()
+                .unwrap()
+                .code(),
+            Some("provider_refresh_disabled")
+        );
+        plane.provider_refresh_state.begin_attempt();
+        let busy = plane
+            .start_embedded_provider_refresh_task(None)
+            .unwrap_err();
+        assert_eq!(
+            busy.downcast_ref::<ProviderRefreshRequestError>()
+                .unwrap()
+                .code(),
+            Some("provider_refresh_busy")
+        );
     }
 
     #[tokio::test]

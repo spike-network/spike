@@ -2489,7 +2489,7 @@ impl ControlPlane {
         provider_id: Option<String>,
     ) -> anyhow::Result<crate::runtime::ControlProviderRefreshTask> {
         self.start_provider_refresh_task(provider_id)
-            .map_err(|error| anyhow::anyhow!(error.to_string()))
+            .map_err(anyhow::Error::new)
     }
 
     pub fn provider_refresh_task(

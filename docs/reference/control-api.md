@@ -44,6 +44,18 @@ requires retrying the load, rather than expanding an unleased dependency.
 Older binaries/processes do not advertise this capability. Ordinary Profiles
 without the versioned store do not create lock files or opt into reclamation.
 
+## Embedded request errors
+
+The C ABI and Rust embedded request API share the JSON envelope
+`{"ok":true,"result":...}` / `{"ok":false,"error":"..."}`. Errors may also
+contain an optional stable `code`; errors without a classification omit it.
+Clients must branch on `code`, not the human-readable `error` text. Provider
+refresh errors use `provider_refresh_busy`, `provider_refresh_disabled`, and
+`provider_refresh_not_found`. The HTTP provider refresh endpoints include the
+same additive codes in their 409/404 bodies (and resource-compatibility 400
+responses), without changing status codes or error text. Unknown refresh task
+IDs also return `provider_refresh_not_found`.
+
 ## Embedded host event lifecycle
 
 After an embedded runtime stops, its FFI event reader drains buffered events

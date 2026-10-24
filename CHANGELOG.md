@@ -7,6 +7,10 @@ in the compatibility, protocol maturity, interoperability, and performance docum
 
 ### Added
 
+- Embedded and HTTP provider refresh errors expose stable optional error codes,
+  allowing hosts to distinguish a busy refresh from other failures independently
+  of the displayed error text.
+
 - Experimental Snell v4 ECH-TLS outbounds with pure-Rust HPKE, Identity v2,
   exporter-bound first flights, UDP-over-TCP and bounded sequential reuse.
   ECH and ALPN must be accepted; authenticated retry configurations retry once

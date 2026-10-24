@@ -13,8 +13,8 @@ use serde_json::{Value, json};
 use spike_core::runtime::{
     ControlHttpCaptureSettings, ControlOutboundRequest, ControlPlane, ControlRouteExplainRequest,
     ControlThroughputTestRequest, DirectoryOverrides, GatewayConfig, LinuxRouteConfig, LogFormat,
-    OutboundMode, RunOptions, RuntimeControl, RuntimeDirectories, RuntimeLimits, TunDeviceConfig,
-    UnsafeListenerConfiguration, run_embedded,
+    OutboundMode, ProviderRefreshRequestError, RunOptions, RuntimeControl, RuntimeDirectories,
+    RuntimeLimits, TunDeviceConfig, UnsafeListenerConfiguration, run_embedded,
 };
 use std::ffi::{CStr, CString, c_char};
 #[cfg(unix)]
@@ -603,6 +603,8 @@ struct Response<T> {
     result: Option<T>,
     #[serde(skip_serializing_if = "Option::is_none")]
     error: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    code: Option<&'static str>,
 }
 
 impl<T> Response<T> {
@@ -611,6 +613,7 @@ impl<T> Response<T> {
             ok: true,
             result: Some(result),
             error: None,
+            code: None,
         }
     }
 }
@@ -1374,7 +1377,7 @@ fn response(result: Result<Value>) -> *mut c_char {
         .unwrap_or(ptr::null_mut())
 }
 
-/// Serializes the `{ok, result, error}` envelope shared by the C ABI and the
+/// Serializes the `{ok, result, error, code?}` envelope shared by the C ABI and the
 /// Rust embedding API.
 fn envelope(result: Result<Value>) -> String {
     let response = match result {
@@ -1383,6 +1386,9 @@ fn envelope(result: Result<Value>) -> String {
             ok: false,
             result: None,
             error: Some(error_message(&error)),
+            code: error
+                .downcast_ref::<ProviderRefreshRequestError>()
+                .and_then(|error| error.code()),
         },
     };
     serde_json::to_string(&response).unwrap_or_else(|error| {
@@ -1795,6 +1801,52 @@ mod tests {
     use super::*;
     use std::io::{Read, Write};
     use std::path::Path;
+
+    #[test]
+    fn embedded_error_envelope_preserves_provider_refresh_codes() {
+        let value = |result| serde_json::from_str::<Value>(&envelope(result)).unwrap();
+        assert_eq!(
+            value(Ok(json!({"mock":true}))),
+            json!({"ok":true,"result":{"mock":true}})
+        );
+        assert_eq!(
+            value(Err(anyhow!("Mock failure"))),
+            json!({"ok":false,"error":"Mock failure"})
+        );
+        // Identical text without the typed cause must never acquire a code.
+        assert_eq!(
+            value(Err(anyhow!(ProviderRefreshRequestError::Busy.to_string())))["code"],
+            Value::Null
+        );
+        for (error, code) in [
+            (ProviderRefreshRequestError::Busy, "provider_refresh_busy"),
+            (
+                ProviderRefreshRequestError::Disabled,
+                "provider_refresh_disabled",
+            ),
+            (
+                ProviderRefreshRequestError::NotFound,
+                "provider_refresh_not_found",
+            ),
+        ] {
+            let result = value(Err(anyhow::Error::new(error).context("Mock context")));
+            assert_eq!(result["code"], code);
+            assert_eq!(result["ok"], false);
+            assert!(
+                result["error"]
+                    .as_str()
+                    .unwrap()
+                    .starts_with("Mock context:")
+            );
+        }
+        assert!(
+            value(Err(anyhow::Error::new(
+                ProviderRefreshRequestError::Failed(anyhow!("Mock failure"))
+            )))
+            .get("code")
+            .is_none()
+        );
+    }
 
     unsafe extern "C" fn scripted_socket_owners(
         queries: *const SpikeSocketOwnerQuery,

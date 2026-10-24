@@ -524,7 +524,7 @@ fn control_latency_histogram(
 }
 
 #[derive(Debug, thiserror::Error)]
-pub(crate) enum ProviderRefreshRequestError {
+pub enum ProviderRefreshRequestError {
     #[error("no remote policy or ruleset providers are configured")]
     Disabled,
     #[error("a provider refresh is already in progress")]
@@ -533,6 +533,18 @@ pub(crate) enum ProviderRefreshRequestError {
     NotFound,
     #[error(transparent)]
     Failed(anyhow::Error),
+}
+
+impl ProviderRefreshRequestError {
+    /// Stable control/embedded error codes; display text is for people only.
+    pub fn code(&self) -> Option<&'static str> {
+        match self {
+            Self::Busy => Some("provider_refresh_busy"),
+            Self::Disabled => Some("provider_refresh_disabled"),
+            Self::NotFound => Some("provider_refresh_not_found"),
+            Self::Failed(_) => None,
+        }
+    }
 }
 
 fn bounded_provider_refresh_error(error: &ProviderRefreshRequestError) -> String {

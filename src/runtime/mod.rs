@@ -208,7 +208,7 @@ pub use control::effective::{
 pub use control::socket::{
     ControlSocketConfig, DEFAULT_CONTROL_SOCKET_MODE, DEFAULT_CONTROL_SOCKET_NAME,
 };
-pub use control::{ControlPlane, DashboardAssets, EditorTestInputs};
+pub use control::{ControlPlane, DashboardAssets, EditorTestInputs, ProviderRefreshRequestError};
 pub use control::{
     EditorDraftConfiguration, EditorDraftDependencies, EditorDraftTestRequest,
     EditorDraftTestSession, EditorDraftTestSource, EditorDraftTestTask, EditorDraftTestTaskStatus,

@@ -805,6 +805,22 @@ fn control_error(status: StatusCode, error: impl Into<String>) -> Response {
     control_json(status, control_error_value(error))
 }
 
+fn provider_refresh_error(status: StatusCode, error: ProviderRefreshRequestError) -> Response {
+    coded_control_error(status, error.to_string(), error.code())
+}
+
+fn coded_control_error(
+    status: StatusCode,
+    error: impl Into<String>,
+    code: Option<&str>,
+) -> Response {
+    let mut value = control_error_value(error);
+    if let Some(code) = code {
+        value["code"] = code.into();
+    }
+    control_json(status, value)
+}
+
 pub(super) fn control_error_value(error: impl Into<String>) -> Value {
     serde_json::json!({ "ok": false, "error": error.into() })
 }
@@ -2657,11 +2673,11 @@ async fn surge_external_resources_update(
     match state.plane.surge_external_resources_update(key).await {
         Ok(value) => control_json(StatusCode::OK, value),
         Err(error @ ProviderRefreshRequestError::NotFound) => {
-            control_error(StatusCode::BAD_REQUEST, error.to_string())
+            provider_refresh_error(StatusCode::BAD_REQUEST, error)
         }
         Err(error @ ProviderRefreshRequestError::Busy)
         | Err(error @ ProviderRefreshRequestError::Disabled) => {
-            control_error(StatusCode::CONFLICT, error.to_string())
+            provider_refresh_error(StatusCode::CONFLICT, error)
         }
         Err(ProviderRefreshRequestError::Failed(error)) => {
             control_error(StatusCode::INTERNAL_SERVER_ERROR, format!("{error:#}"))
@@ -2682,10 +2698,10 @@ async fn control_provider_refresh(State(state): State<ControlApiState>, body: By
         Ok(refreshed) => control_json(StatusCode::OK, refreshed),
         Err(error @ ProviderRefreshRequestError::Disabled)
         | Err(error @ ProviderRefreshRequestError::Busy) => {
-            control_error(StatusCode::CONFLICT, error.to_string())
+            provider_refresh_error(StatusCode::CONFLICT, error)
         }
         Err(error @ ProviderRefreshRequestError::NotFound) => {
-            control_error(StatusCode::NOT_FOUND, error.to_string())
+            provider_refresh_error(StatusCode::NOT_FOUND, error)
         }
         Err(ProviderRefreshRequestError::Failed(error)) => {
             control_error(StatusCode::INTERNAL_SERVER_ERROR, format!("{error:#}"))
@@ -2705,10 +2721,10 @@ async fn control_provider_refresh_start(
         Ok(task) => control_json(StatusCode::ACCEPTED, task),
         Err(error @ ProviderRefreshRequestError::Disabled)
         | Err(error @ ProviderRefreshRequestError::Busy) => {
-            control_error(StatusCode::CONFLICT, error.to_string())
+            provider_refresh_error(StatusCode::CONFLICT, error)
         }
         Err(error @ ProviderRefreshRequestError::NotFound) => {
-            control_error(StatusCode::NOT_FOUND, error.to_string())
+            provider_refresh_error(StatusCode::NOT_FOUND, error)
         }
         Err(ProviderRefreshRequestError::Failed(error)) => {
             control_error(StatusCode::INTERNAL_SERVER_ERROR, format!("{error:#}"))
@@ -2722,7 +2738,11 @@ async fn control_provider_refresh_task(
 ) -> Response {
     match state.plane.provider_refresh_task(id) {
         Some(task) => control_json(StatusCode::OK, task),
-        None => control_error(StatusCode::NOT_FOUND, "provider refresh task not found"),
+        None => coded_control_error(
+            StatusCode::NOT_FOUND,
+            "provider refresh task not found",
+            ProviderRefreshRequestError::NotFound.code(),
+        ),
     }
 }
 
@@ -3596,6 +3616,44 @@ mod stream_tests;
 
 #[cfg(test)]
 mod tests {
+    #[tokio::test]
+    async fn provider_refresh_control_errors_have_additive_codes() {
+        use super::*;
+        for (error, status, code) in [
+            (
+                ProviderRefreshRequestError::Busy,
+                StatusCode::CONFLICT,
+                "provider_refresh_busy",
+            ),
+            (
+                ProviderRefreshRequestError::Disabled,
+                StatusCode::CONFLICT,
+                "provider_refresh_disabled",
+            ),
+            (
+                ProviderRefreshRequestError::NotFound,
+                StatusCode::NOT_FOUND,
+                "provider_refresh_not_found",
+            ),
+        ] {
+            let text = error.to_string();
+            let response = provider_refresh_error(status, error);
+            assert_eq!(response.status(), status);
+            let body = axum::body::to_bytes(response.into_body(), 4096)
+                .await
+                .unwrap();
+            let value: Value = serde_json::from_slice(&body).unwrap();
+            assert_eq!(
+                value,
+                serde_json::json!({"ok":false,"error":text,"code":code})
+            );
+        }
+        assert_eq!(
+            control_error_value("Mock failure"),
+            serde_json::json!({"ok":false,"error":"Mock failure"})
+        );
+    }
+
     #[test]
     fn ip_rewrite_prometheus_exports_all_actions_and_response_drops() {
         let mut output = String::new();
