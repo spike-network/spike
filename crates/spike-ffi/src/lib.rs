@@ -13,8 +13,9 @@ use serde_json::{Value, json};
 use spike_core::runtime::{
     ControlHttpCaptureSettings, ControlOutboundRequest, ControlPlane, ControlRouteExplainRequest,
     ControlThroughputTestRequest, DirectoryOverrides, GatewayConfig, LinuxRouteConfig, LogFormat,
-    OutboundMode, ProviderRefreshRequestError, RunOptions, RuntimeControl, RuntimeDirectories,
-    RuntimeLimits, TunDeviceConfig, UnsafeListenerConfiguration, run_embedded,
+    OutboundMode, ProviderRefreshRequestError, ProviderRefreshTaskNotFound, RunOptions,
+    RuntimeControl, RuntimeDirectories, RuntimeLimits, TunDeviceConfig,
+    UnsafeListenerConfiguration, run_embedded,
 };
 use std::ffi::{CStr, CString, c_char};
 #[cfg(unix)]
@@ -997,7 +998,7 @@ impl SpikeRuntime {
             RuntimeRequest::ProviderRefresh { id } => serde_json::to_value(
                 plane
                     .provider_refresh_task(id)
-                    .with_context(|| format!("unknown external resource refresh task {id}"))?,
+                    .ok_or(ProviderRefreshTaskNotFound { id })?,
             )
             .context("serialize external resource refresh task"),
             RuntimeRequest::ResumeResourceSchedulers => {
@@ -1388,7 +1389,12 @@ fn envelope(result: Result<Value>) -> String {
             error: Some(error_message(&error)),
             code: error
                 .downcast_ref::<ProviderRefreshRequestError>()
-                .and_then(|error| error.code()),
+                .and_then(|error| error.code())
+                .or_else(|| {
+                    error
+                        .is::<ProviderRefreshTaskNotFound>()
+                        .then_some(ProviderRefreshTaskNotFound::CODE)
+                }),
         },
     };
     serde_json::to_string(&response).unwrap_or_else(|error| {
@@ -1846,6 +1852,21 @@ mod tests {
             .get("code")
             .is_none()
         );
+    }
+
+    #[test]
+    fn missing_provider_refresh_task_has_its_own_code() {
+        let error = anyhow::Error::new(ProviderRefreshTaskNotFound { id: 23 });
+        let value: Value = serde_json::from_str(&envelope(Err(error))).unwrap();
+        assert_eq!(
+            value,
+            json!({"ok":false,"error":"unknown external resource refresh task 23",
+            "code":"provider_refresh_task_not_found"})
+        );
+        let resource: Value =
+            serde_json::from_str(&envelope(Err(ProviderRefreshRequestError::NotFound.into())))
+                .unwrap();
+        assert_eq!(resource["code"], "provider_refresh_not_found");
     }
 
     unsafe extern "C" fn scripted_socket_owners(

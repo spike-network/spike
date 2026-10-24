@@ -547,6 +547,16 @@ impl ProviderRefreshRequestError {
     }
 }
 
+#[derive(Debug, thiserror::Error)]
+#[error("unknown external resource refresh task {id}")]
+pub struct ProviderRefreshTaskNotFound {
+    pub id: u64,
+}
+
+impl ProviderRefreshTaskNotFound {
+    pub const CODE: &str = "provider_refresh_task_not_found";
+}
+
 fn bounded_provider_refresh_error(error: &ProviderRefreshRequestError) -> String {
     let detail = match error {
         ProviderRefreshRequestError::Failed(error) => format!("{error:#}"),

@@ -7,6 +7,9 @@ in the compatibility, protocol maturity, interoperability, and performance docum
 
 ### Added
 
+- Unknown provider refresh task queries now return `provider_refresh_task_not_found`
+  over HTTP and embedded FFI, distinct from an unknown resource at task creation.
+
 - Process path rules and absolute process-name patterns now ignore ASCII case
   on every platform, including directory prefixes, without changing which path
   separators each platform accepts.

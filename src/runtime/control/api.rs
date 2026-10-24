@@ -2741,7 +2741,7 @@ async fn control_provider_refresh_task(
         None => coded_control_error(
             StatusCode::NOT_FOUND,
             "provider refresh task not found",
-            ProviderRefreshRequestError::NotFound.code(),
+            Some(ProviderRefreshTaskNotFound::CODE),
         ),
     }
 }
@@ -3651,6 +3651,30 @@ mod tests {
         assert_eq!(
             control_error_value("Mock failure"),
             serde_json::json!({"ok":false,"error":"Mock failure"})
+        );
+    }
+
+    #[tokio::test]
+    async fn missing_refresh_task_code_is_distinct_from_an_unknown_resource() {
+        use super::*;
+        let response = coded_control_error(
+            StatusCode::NOT_FOUND,
+            "provider refresh task not found",
+            Some(ProviderRefreshTaskNotFound::CODE),
+        );
+        assert_eq!(response.status(), StatusCode::NOT_FOUND);
+        let body = axum::body::to_bytes(response.into_body(), 4096)
+            .await
+            .unwrap();
+        let value: Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(
+            value,
+            serde_json::json!({"ok":false,"error":"provider refresh task not found",
+            "code":"provider_refresh_task_not_found"})
+        );
+        assert_ne!(
+            Some(ProviderRefreshTaskNotFound::CODE),
+            ProviderRefreshRequestError::NotFound.code()
         );
     }
 

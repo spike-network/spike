@@ -54,7 +54,9 @@ refresh errors use `provider_refresh_busy`, `provider_refresh_disabled`, and
 `provider_refresh_not_found`. The HTTP provider refresh endpoints include the
 same additive codes in their 409/404 bodies (and resource-compatibility 400
 responses), without changing status codes or error text. Unknown refresh task
-IDs also return `provider_refresh_not_found`.
+IDs return `provider_refresh_task_not_found` on HTTP and embedded queries;
+`provider_refresh_not_found` is reserved for an unknown resource when starting a
+refresh. Clients must not confuse an expired task with a missing resource.
 
 ## Embedded host event lifecycle
 
