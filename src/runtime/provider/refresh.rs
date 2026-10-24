@@ -10,7 +10,7 @@ use crate::runtime::{
     ControlProviderReference, ControlProviderRefresh, ControlProviderRefreshItem,
 };
 use sha2::{Digest, Sha256};
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 use std::sync::Mutex;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -388,6 +388,51 @@ pub(crate) struct ProviderItemState {
 #[derive(Debug, Default)]
 pub(crate) struct ProviderItemStates {
     inner: Mutex<std::collections::HashMap<String, ProviderItemState>>,
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct ProviderLoadOutcome {
+    pub(crate) kind: String,
+    pub(crate) source: String,
+    pub(crate) error: Option<String>,
+}
+
+/// Candidate-owned results: cache hits do not clear errors, and successes are
+/// published only with the snapshot that actually activates their contents.
+#[derive(Debug, Default)]
+pub(crate) struct ProviderLoadOutcomes {
+    inner: Mutex<BTreeMap<(String, String), Option<String>>>,
+}
+
+impl ProviderLoadOutcomes {
+    pub(crate) fn record(&self, kind: &str, source: &str, error: Option<String>) {
+        self.inner.lock().unwrap_or_else(|e| e.into_inner()).insert(
+            (kind.into(), source.into()),
+            error.map(bounded_provider_refresh_item_error),
+        );
+    }
+
+    pub(crate) fn fail_if_recorded(&self, kind: &str, source: &str, error: &str) {
+        let mut outcomes = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(outcome) = outcomes.get_mut(&(kind.into(), source.into()))
+            && outcome.is_none()
+        {
+            *outcome = Some(bounded_provider_refresh_item_error(error));
+        }
+    }
+
+    // Draining prevents a network-context activation from replaying results of
+    // its reused cache generation and clearing a more recent refresh error.
+    pub(crate) fn take(&self) -> Vec<ProviderLoadOutcome> {
+        std::mem::take(&mut *self.inner.lock().unwrap_or_else(|e| e.into_inner()))
+            .into_iter()
+            .map(|((kind, source), error)| ProviderLoadOutcome {
+                kind,
+                source,
+                error,
+            })
+            .collect()
+    }
 }
 
 impl ProviderItemStates {

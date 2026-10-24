@@ -1186,13 +1186,28 @@ to settle. Item errors are source-specific and bounded; the aggregate task still
 controls whether the staged generation is activated.
 
 `GET /spike/providers` reports refresh state per row. `refreshing` (and the
-`refreshing` status) is set only on remote sources in the batch being
+`refreshing` status) is set only on resources in the batch being
 downloaded and activated, not on every row while any refresh runs; the
 top-level `refreshing` still reflects any refresh in progress. Optional
 `last_refresh_attempt_unix` and `last_refresh_error` describe the latest
 background or manual attempt for that source in this process: the error is
 bounded and absent after a successful attempt, and both are absent before the
 first attempt. Older responses omit them; clients must allow this.
+
+The `providers` readiness check considers the active Profile's current inventory,
+even without an automatic refresh schedule. A non-refreshing resource needs
+attention if its last refresh failed or its status/availability is `missing`.
+`expected` counts all resources and `active` counts resources without such a
+problem; resources being refreshed are deferred, not counted as failures.
+Any recorded error gives `provider_refresh_failed`; missing-only problems give
+`provider_resources_missing`. Otherwise the check reports in-progress, healthy,
+or not-configured as appropriate. Scheduler `consecutive_failures` remains a
+backoff/metrics value and does not determine readiness.
+
+Scheduler, Update All, single-resource, and Profile loading/reloading outcomes
+are recorded per resource. Successful reads of an existing remote cache do not
+erase a refresh error. Downloaded contents clear errors only after successful
+snapshot activation; failed candidates retain errors on affected active resources.
 
 Remote profile includes appear once per URL in the provider
 inventory as `type = include`, including linked profiles with no other providers.

@@ -2305,6 +2305,123 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn provider_readiness_uses_item_outcomes_without_scheduled_refresh() {
+        use crate::runtime::ControlReadinessStatus::{Degraded, Ready};
+        let fixture = Fixture::new();
+        std::fs::write(&fixture.active, "[General]\nmixed-port=0\n[Rule]\nRULE-SET,Mock-A.rules,DIRECT\nRULE-SET,Mock-B.rules,DIRECT\nFINAL,DIRECT\n").unwrap();
+        for name in ["Mock-A.rules", "Mock-B.rules"] {
+            std::fs::write(fixture.root.join(name), "DOMAIN,example.test\n").unwrap();
+        }
+        let plane = fixture.plane().await;
+        assert!(!plane.provider_refresh_status().enabled);
+        let rows = plane.list_providers().providers;
+        let id = &rows[0].id;
+        let provider_check = || {
+            plane
+                .readiness()
+                .checks
+                .into_iter()
+                .find(|check| check.name == "providers")
+                .unwrap()
+        };
+        plane.provider_items.finish(id, Some("Mock failure".into()));
+        plane.provider_refresh_state.record_failure();
+        assert_eq!(provider_check().status, Degraded);
+        assert_eq!(
+            (provider_check().active, provider_check().expected),
+            (Some(1), Some(2))
+        );
+        plane
+            .force_refresh_providers_request(Some(id))
+            .await
+            .unwrap();
+        assert!(plane.provider_items.get(id).last_error.is_none());
+        // Scheduler history is independent of the resources' current health.
+        plane.provider_refresh_state.record_failure();
+        assert!(plane.provider_refresh_status().consecutive_failures > 0);
+        assert_eq!(provider_check().status, Ready);
+        plane.provider_items.finish(id, Some("Mock failure".into()));
+        plane.reload().await.unwrap();
+        assert_eq!(
+            provider_check().status,
+            Ready,
+            "a successful local reload clears its item error"
+        );
+        assert!(plane.provider_refresh_status().consecutive_failures > 0);
+        let missing = &rows[1];
+        std::fs::remove_file(&missing.source).unwrap();
+        assert_eq!(provider_check().reason, "provider_resources_missing");
+        let error = plane.reload().await.unwrap_err();
+        assert_eq!(
+            provider_check().reason,
+            "provider_refresh_failed",
+            "{error:#}"
+        );
+        assert_eq!(provider_check().active, Some(1));
+        assert!(plane.provider_items.get(id).last_error.is_none());
+        let refreshing = plane.provider_items.begin(vec![missing.id.clone()]);
+        assert_eq!(provider_check().status, Ready);
+        drop(refreshing);
+        assert_eq!(provider_check().status, Degraded);
+    }
+
+    #[tokio::test]
+    async fn unpublished_resource_loads_do_not_clear_active_errors() {
+        use crate::runtime::provider::{
+            cache_generation::CacheGeneration, refresh::ProviderLoadOutcome,
+        };
+        let fixture = Fixture::new();
+        std::fs::write(
+            &fixture.active,
+            "[General]\nmixed-port=0\n[Rule]\nRULE-SET,Mock.rules,DIRECT\nFINAL,DIRECT\n",
+        )
+        .unwrap();
+        std::fs::write(fixture.root.join("Mock.rules"), "DOMAIN,example.test\n").unwrap();
+        let plane = fixture.plane().await;
+        let provider = plane.list_providers().providers.remove(0);
+        plane
+            .provider_items
+            .finish(&provider.id, Some("Mock earlier failure".into()));
+        let generation = CacheGeneration::begin(&fixture.directories.cache_dir)
+            .await
+            .unwrap();
+        generation
+            .provider_loads()
+            .record("ruleset", &provider.source, None);
+        plane.record_provider_load_outcomes(
+            &plane.current(),
+            generation.provider_loads().take(),
+            true,
+        );
+        assert_eq!(
+            plane.provider_items.get(&provider.id).last_error.as_deref(),
+            Some("Mock earlier failure")
+        );
+        plane.record_provider_load_outcomes(
+            &plane.current(),
+            vec![ProviderLoadOutcome {
+                kind: "ruleset".into(),
+                source: provider.source.clone(),
+                error: None,
+            }],
+            false,
+        );
+        assert!(plane.provider_items.get(&provider.id).last_error.is_none());
+        plane
+            .provider_items
+            .finish(&provider.id, Some("Mock later failure".into()));
+        plane.record_provider_load_outcomes(
+            &plane.current(),
+            generation.provider_loads().take(),
+            false,
+        );
+        assert_eq!(
+            plane.provider_items.get(&provider.id).last_error.as_deref(),
+            Some("Mock later failure")
+        );
+    }
+
+    #[tokio::test]
     async fn provider_refresh_tasks_keep_the_requested_scope_from_pending_to_completion() {
         use crate::runtime::{
             ControlProviderRefreshItemStatus as Item, ControlProviderRefreshTaskStatus as Status,

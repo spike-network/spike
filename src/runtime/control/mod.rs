@@ -681,7 +681,7 @@ fn control_provider_source(source: String) -> String {
 fn readiness_report(
     revision: u64,
     runtime: crate::runtime::control::readiness::RuntimeReadinessSnapshot,
-    provider: &crate::runtime::ControlProviderRefresh,
+    providers: &crate::runtime::ControlProviders,
 ) -> crate::runtime::ControlReadiness {
     use crate::runtime::ControlReadinessStatus::{Degraded, NotReady, Ready};
 
@@ -715,24 +715,7 @@ fn readiness_report(
     checks.push(component_readiness_check("listeners", runtime.listeners));
     checks.push(component_readiness_check("capture", runtime.capture));
 
-    let (provider_status, provider_reason) = if !provider.enabled {
-        (Ready, "provider_refresh_not_configured")
-    } else if provider.consecutive_failures > 0 {
-        // The active transaction snapshot remains usable after refresh failures.
-        // Surface the operator signal without taking the data plane out of service.
-        (Degraded, "provider_refresh_failed")
-    } else if provider.refreshing {
-        (Ready, "provider_refresh_in_progress")
-    } else {
-        (Ready, "provider_refresh_healthy")
-    };
-    checks.push(crate::runtime::ControlReadinessCheck {
-        name: "providers".into(),
-        status: provider_status,
-        reason: provider_reason.into(),
-        expected: None,
-        active: None,
-    });
+    checks.push(provider_health::check(providers));
 
     let ok = checks.iter().all(|check| check.status != NotReady);
     let status = if !ok {
@@ -1351,3 +1334,4 @@ mod listener_default_tests {
 }
 
 mod plane;
+mod provider_health;

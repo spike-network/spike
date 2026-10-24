@@ -523,8 +523,16 @@ async fn download_db(
         cache_database_download(bytes, database_name, &dest, &safe_url)
     })
     .await
-    .context("geoip cache writer task failed")??;
-    Ok(database)
+    .context("geoip cache writer task failed")
+    .and_then(|result| result);
+    if let Some(generation) = &fetch_policy.cache_generation {
+        generation.provider_loads().record(
+            "geoip",
+            url,
+            database.as_ref().err().map(|error| format!("{error:#}")),
+        );
+    }
+    database
 }
 
 fn cache_database_download(

@@ -174,6 +174,8 @@ pub struct ExpandReport {
     pub remote_rulesets: Vec<RemoteRuleset>,
     pub source_types: RulesetSourceTypes,
     pub source_references: RulesetSourceReferences,
+    /// Source identities whose read or expansion failed.
+    pub failed_sources: BTreeSet<String>,
     /// Local files successfully loaded.
     pub loaded_files: Vec<PathBuf>,
     /// Actual local UTF-8 contents read during this expansion, keyed by canonical path.
@@ -469,6 +471,7 @@ fn expand_one(
         );
         if let Some(text) = options.remote_texts.get(&ref_name) {
             if text.len() > options.max_source_bytes {
+                report.failed_sources.insert(ref_name.clone());
                 report.diagnostics.push(Diagnostic {
                     severity: Severity::Error,
                     message: format!(
@@ -492,10 +495,12 @@ fn expand_one(
                     &rule.rtype,
                 )
             {
+                report.failed_sources.insert(ref_name.clone());
                 return;
             }
             state.remote_sources.insert(ref_name.clone());
             if depth >= options.max_depth {
+                report.failed_sources.insert(ref_name.clone());
                 report.diagnostics.push(Diagnostic {
                     severity: Severity::Error,
                     message: format!("{} expansion depth exceeded for `{ref_name}`", rule.rtype),
@@ -507,6 +512,7 @@ fn expand_one(
             }
             let key = format!("remote:{}", ref_name.to_ascii_lowercase());
             if !stack.insert(key.clone()) {
+                report.failed_sources.insert(ref_name.clone());
                 report.diagnostics.push(Diagnostic {
                     severity: Severity::Error,
                     message: format!("cyclic remote ruleset: {ref_name}"),
@@ -516,6 +522,7 @@ fn expand_one(
                 });
                 return;
             }
+            let diagnostic_start = report.diagnostics.len();
             for (idx, raw_line) in text.lines().enumerate() {
                 if state.budget_exhausted {
                     break;
@@ -544,6 +551,12 @@ fn expand_one(
                     state,
                     &rule.rtype,
                 );
+            }
+            if report.diagnostics[diagnostic_start..]
+                .iter()
+                .any(|diagnostic| diagnostic.severity == Severity::Error)
+            {
+                report.failed_sources.insert(ref_name.clone());
             }
             stack.remove(&key);
             propagate_set_extended_matching(&mut report.rules[expanded_start..]);
@@ -658,9 +671,17 @@ fn expand_one(
 
     // Local file
     let path = resolve_path(&options.base_dir, file, &ref_name);
-    let canonical_path = path.canonicalize().unwrap_or_else(|_| path.clone());
+    let canonical_path = path.canonicalize().unwrap_or_else(|_| {
+        path.parent()
+            .and_then(|parent| parent.canonicalize().ok())
+            .zip(path.file_name())
+            .map(|(parent, name)| parent.join(name))
+            .unwrap_or_else(|| path.clone())
+    });
     let canon_key = canonical_path.to_string_lossy().to_string();
+    record_source_reference(report, canon_key.clone(), &rule.rtype, module);
     if !stack.insert(canon_key.clone()) {
+        report.failed_sources.insert(canon_key.clone());
         report.diagnostics.push(Diagnostic {
             severity: Severity::Error,
             message: format!("cyclic ruleset include: {}", path.display()),
@@ -672,6 +693,7 @@ fn expand_one(
     }
 
     if !path.is_file() {
+        report.failed_sources.insert(canon_key.clone());
         report.diagnostics.push(Diagnostic {
             severity: Severity::Error,
             message: format!(
@@ -703,6 +725,7 @@ fn expand_one(
         let loaded = match loaded {
             Ok(text) => text,
             Err(e) => {
+                report.failed_sources.insert(canon_key.clone());
                 report.diagnostics.push(Diagnostic {
                     severity: Severity::Error,
                     message: format!("failed to read {}: {e}", path.display()),
@@ -723,6 +746,7 @@ fn expand_one(
             file,
             &rule.rtype,
         ) {
+            report.failed_sources.insert(canon_key.clone());
             stack.remove(&canon_key);
             return;
         }
@@ -734,13 +758,7 @@ fn expand_one(
         loaded
     };
 
-    record_source_reference(
-        report,
-        canonical_path.to_string_lossy().into_owned(),
-        &rule.rtype,
-        module,
-    );
-
+    let diagnostic_start = report.diagnostics.len();
     for (idx, raw_line) in text.lines().enumerate() {
         if state.budget_exhausted {
             break;
@@ -772,6 +790,12 @@ fn expand_one(
         );
     }
 
+    if report.diagnostics[diagnostic_start..]
+        .iter()
+        .any(|diagnostic| diagnostic.severity == Severity::Error)
+    {
+        report.failed_sources.insert(canon_key.clone());
+    }
     stack.remove(&canon_key);
     propagate_set_extended_matching(&mut report.rules[expanded_start..]);
 }
@@ -1179,6 +1203,44 @@ mod tests {
     use crate::profile::parse::{ParseOptions, parse_file};
     use std::fs;
     use std::io::Write;
+
+    #[test]
+    fn failed_sources_keep_local_and_remote_resource_identities() {
+        let root = std::env::temp_dir().join(format!(
+            "spike-mock-ruleset-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir(&root).unwrap();
+        let url = "https://example.test/mock-rules";
+        let profile = crate::profile::parse_str(
+            &format!("[Rule]\nRULE-SET,mock-missing.list,DIRECT\nRULE-SET,{url},DIRECT\n"),
+            &ParseOptions::default(),
+        )
+        .unwrap();
+        let report = expand_profile_rules(
+            &profile,
+            &ExpandOptions {
+                base_dir: root.clone(),
+                remote_texts: HashMap::from([(url.into(), format!("RULE-SET,{url}"))]),
+                ..Default::default()
+            },
+        );
+        let missing = root
+            .canonicalize()
+            .unwrap()
+            .join("mock-missing.list")
+            .to_string_lossy()
+            .into_owned();
+        assert!(report.source_references.contains_key(&missing));
+        assert!(report.failed_sources.contains(&missing));
+        assert!(report.failed_sources.contains(url));
+        assert!(report.loaded_files.is_empty());
+        fs::remove_dir(root).unwrap();
+    }
 
     #[test]
     fn resource_references_pair_module_ownership_with_format_through_nested_sources() {

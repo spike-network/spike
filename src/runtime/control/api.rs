@@ -3868,24 +3868,28 @@ mod tests {
     fn provider_status(
         enabled: bool,
         consecutive_failures: u32,
-    ) -> crate::runtime::ControlProviderRefresh {
-        crate::runtime::ControlProviderRefresh {
-            enabled,
-            policy_providers: usize::from(enabled),
-            ruleset_providers: 0,
-            include_providers: 0,
-            script_providers: 0,
-            interval_seconds: enabled.then_some(3600),
-            next_attempt_unix: None,
+    ) -> crate::runtime::ControlProviders {
+        let mut providers = Vec::new();
+        if enabled {
+            let mut provider = control_provider(
+                &external_provider(
+                    "mock",
+                    "ruleset",
+                    "https://example.test/mock-list",
+                    None,
+                    10,
+                ),
+                10,
+            );
+            provider.last_refresh_error =
+                (consecutive_failures > 0).then(|| "Mock refresh failed".into());
+            providers.push(provider);
+        }
+        crate::runtime::ControlProviders {
+            schema_version: 1,
+            ok: true,
             refreshing: false,
-            backoff_seconds: None,
-            last_attempt_unix: None,
-            last_success_unix: None,
-            last_result: (consecutive_failures > 0).then(|| "error".into()),
-            attempts_total: u64::from(consecutive_failures),
-            successes_total: 0,
-            failures_total: u64::from(consecutive_failures),
-            consecutive_failures,
+            providers,
         }
     }
 

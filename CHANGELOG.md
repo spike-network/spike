@@ -7,6 +7,11 @@ in the compatibility, protocol maturity, interoperability, and performance docum
 
 ### Added
 
+- Provider readiness now reports per-resource missing/error states and healthy
+  counts independently of scheduler failure history, including resources without
+  an automatic schedule. Profile loads/reloads retain transactional resource
+  outcomes; cached reads do not erase failed refreshes.
+
 - Single-resource refresh tasks now report only the selected resource from
   pending through completion; Update All retains its full result list.
 

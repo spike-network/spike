@@ -65,7 +65,7 @@ impl ControlPlane {
             .duration_since(UNIX_EPOCH)
             .map(|duration| duration.as_secs())
             .unwrap_or(0);
-        Self {
+        let plane = Self {
             state,
             conn_log,
             profile_path: profile_path.clone(),
@@ -113,7 +113,9 @@ impl ControlPlane {
             host_feature_requests: StdMutex::new(BTreeMap::new()),
             host_feature_request_ids: AtomicU64::new(0),
             metered: Arc::default(),
-        }
+        };
+        plane.record_snapshot_provider_loads(&plane.current());
+        plane
     }
 
     pub fn set_host_feature_states(
@@ -537,8 +539,8 @@ impl ControlPlane {
     pub fn readiness(&self) -> crate::runtime::ControlReadiness {
         let snap = self.state.load_full();
         let runtime = self.readiness.snapshot();
-        let provider = self.provider_refresh_status();
-        readiness_report(snap.revision, runtime, &provider)
+        let providers = self.providers_for_snapshot(&snap);
+        readiness_report(snap.revision, runtime, &providers)
     }
 
     pub fn status(&self) -> crate::runtime::ControlStatus {
@@ -2366,8 +2368,11 @@ impl ControlPlane {
         }
     }
 
-    fn external_provider_inventory(&self, snap: &RuntimeSnapshot) -> Vec<ExternalProvider> {
-        let base_dir = self.profile_path.parent().unwrap_or_else(|| Path::new("."));
+    pub(super) fn external_provider_inventory(
+        &self,
+        snap: &RuntimeSnapshot,
+    ) -> Vec<ExternalProvider> {
+        let base_dir = snap.profile_path.parent().unwrap_or_else(|| Path::new("."));
         let mut providers = list_external_providers(
             &snap.ruleset_resources,
             snap.engine.table(),
@@ -2387,9 +2392,13 @@ impl ControlPlane {
 
     pub fn list_providers(&self) -> crate::runtime::ControlProviders {
         let snap = self.current();
+        self.providers_for_snapshot(&snap)
+    }
+
+    fn providers_for_snapshot(&self, snap: &RuntimeSnapshot) -> crate::runtime::ControlProviders {
         let refreshing = self.provider_refresh_status().refreshing;
         let providers = self
-            .external_provider_inventory(&snap)
+            .external_provider_inventory(snap)
             .into_iter()
             .map(|provider| {
                 let state = self.provider_items.get(&provider.id);
@@ -2989,7 +2998,6 @@ impl ControlPlane {
         let _refreshing = self.provider_items.begin(
             providers
                 .iter()
-                .filter(|provider| provider.source_kind == "remote")
                 .map(|provider| provider.id.clone())
                 .collect(),
         );
@@ -3038,10 +3046,7 @@ impl ControlPlane {
                 let detail = crate::runtime::provider::refresh::bounded_provider_refresh_item_error(
                     format!("activation failed: {error:#}"),
                 );
-                for fetched in succeeded
-                    .iter()
-                    .filter(|fetched| fetched.provider.source_kind == "remote")
-                {
+                for fetched in &succeeded {
                     self.provider_items
                         .finish(&fetched.provider.id, Some(detail.clone()));
                 }
@@ -3057,10 +3062,7 @@ impl ControlPlane {
                 return Err(error);
             }
         };
-        for fetched in succeeded
-            .iter()
-            .filter(|fetched| fetched.provider.source_kind == "remote")
-        {
+        for fetched in &succeeded {
             self.provider_items.finish(&fetched.provider.id, None);
         }
         Ok(DueProviderRefresh {
@@ -3152,33 +3154,28 @@ impl ControlPlane {
         &self,
         provider: &ExternalProvider,
     ) -> Result<crate::runtime::ControlReload> {
-        if provider.source_kind != "remote" && provider.geodata_database().is_none() {
+        let _refreshing = self.provider_items.begin(vec![provider.id.clone()]);
+        let result = if provider.source_kind != "remote" && provider.geodata_database().is_none() {
             let _reload_guard = self.reload_lock.lock().await;
             let fetched = FetchedProvider {
                 provider: provider.clone(),
                 text: None,
             };
-            return self
-                .reload_snapshot_with_provider_locked(true, false, true, Some(&fetched))
-                .await;
-        }
-        let _refreshing = self.provider_items.begin(
-            (provider.source_kind == "remote")
-                .then(|| provider.id.clone())
-                .into_iter()
-                .collect(),
-        );
-        let result = async {
-            // Download before taking the reload lock, as the full refresh does.
-            let fetched = FetchedProvider {
-                provider: provider.clone(),
-                text: self.fetch_external_provider(provider).await?,
-            };
-            let _reload_guard = self.reload_lock.lock().await;
             self.reload_snapshot_with_provider_locked(true, false, true, Some(&fetched))
                 .await
-        }
-        .await;
+        } else {
+            async {
+                // Download before taking the reload lock, as the full refresh does.
+                let fetched = FetchedProvider {
+                    provider: provider.clone(),
+                    text: self.fetch_external_provider(provider).await?,
+                };
+                let _reload_guard = self.reload_lock.lock().await;
+                self.reload_snapshot_with_provider_locked(true, false, true, Some(&fetched))
+                    .await
+            }
+            .await
+        };
         self.provider_items.finish(
             &provider.id,
             result.as_ref().err().map(|error| format!("{error:#}")),
@@ -3345,7 +3342,7 @@ impl ControlPlane {
                 RuntimeStores::open_for_reload(&profile_path, &self.directories.state_dir).await,
             )
         };
-        let snap = load_snapshot_at_revision(
+        let candidate = load_snapshot_at_revision(
             &profile_path,
             Vec::new(),
             revision,
@@ -3387,10 +3384,22 @@ impl ControlPlane {
                 runtime_metrics: &runtime_metrics,
             },
         )
-        .await?;
-        snap.prepare_remote_cache()
-            .await
-            .context("prepare remote resource caches")?;
+        .await;
+        let snap = match candidate {
+            Ok(snapshot) => snapshot,
+            Err(error) => {
+                self.record_provider_load_outcomes(
+                    &current,
+                    cache_generation.provider_loads().take(),
+                    true,
+                );
+                return Err(error);
+            }
+        };
+        if let Err(error) = snap.prepare_remote_cache().await {
+            self.record_provider_load_outcomes(&current, snap.take_provider_load_outcomes(), true);
+            return Err(error).context("prepare remote resource caches");
+        }
         self.activate_prepared_snapshot_locked(
             current,
             snap,
@@ -3410,16 +3419,25 @@ impl ControlPlane {
         same_profile: bool,
         scheduled_provider_refresh: bool,
     ) -> Result<crate::runtime::ControlReload> {
-        self.activate_snapshot_locked(
-            current,
-            snap,
-            candidate_stores,
-            same_profile,
-            SnapshotActivationReason::Profile {
-                scheduled_provider_refresh,
-            },
-        )
-        .await
+        let previous = Arc::clone(&current);
+        let generation = snap.provider_load_generation();
+        let result = self
+            .activate_snapshot_locked(
+                current,
+                snap,
+                candidate_stores,
+                same_profile,
+                SnapshotActivationReason::Profile {
+                    scheduled_provider_refresh,
+                },
+            )
+            .await;
+        if result.is_err()
+            && let Some(generation) = generation
+        {
+            self.record_provider_load_outcomes(&previous, generation.provider_loads().take(), true);
+        }
+        result
     }
 
     async fn activate_snapshot_locked(
@@ -3659,6 +3677,7 @@ impl ControlPlane {
                 .unwrap_or_else(|error| error.into_inner()) = profile_path;
             (previous, selection_warnings)
         };
+        self.record_snapshot_provider_loads(&self.current());
         // Abort previous hijack listeners so :53 can re-bind.
         prev.hijack.abort();
         // Live client connections keep the replaced snapshot alive, so its

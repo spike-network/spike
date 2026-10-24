@@ -160,6 +160,21 @@ impl RuntimeSnapshot {
         Ok(())
     }
 
+    pub(crate) fn take_provider_load_outcomes(
+        &self,
+    ) -> Vec<crate::runtime::provider::refresh::ProviderLoadOutcome> {
+        self.cache_generation
+            .as_ref()
+            .map(|generation| generation.provider_loads().take())
+            .unwrap_or_default()
+    }
+
+    pub(crate) fn provider_load_generation(
+        &self,
+    ) -> Option<Arc<crate::runtime::provider::cache_generation::CacheGeneration>> {
+        self.cache_generation.clone()
+    }
+
     /// Directory of the cache generation this snapshot will publish, if any.
     pub(crate) fn staged_cache_dir(&self) -> Option<&std::path::Path> {
         self.cache_generation

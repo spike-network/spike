@@ -66,6 +66,70 @@ struct MacosLanCurlTestHooks {
 }
 
 #[cfg(test)]
+#[tokio::test]
+async fn resource_load_tracking_ignores_cached_reads_and_records_failures_without_network() {
+    let root = std::env::temp_dir().join(format!(
+        "spike-resource-outcomes-{:032x}",
+        rand::random::<u128>()
+    ));
+    crate::runtime::directories::ensure_private_directory(&root).unwrap();
+    let generation = Arc::new(CacheGeneration::begin(&root).await.unwrap());
+    let policy = RemoteFetchPolicy {
+        pinned_cache: true,
+        cache_generation: Some(generation.clone()),
+        ..Default::default()
+    };
+    let url = "https://example.test/mock-list";
+    let cache = cache_file(generation.directory(), "ruleset", url);
+    crate::runtime::directories::ensure_private_directory(cache.parent().unwrap()).unwrap();
+    write_cache_atomic(&cache, b"mock cached").unwrap();
+    let options = RemoteCacheOptions {
+        cache_dir: generation.directory().into(),
+        cache_only: true,
+        ..Default::default()
+    };
+    let (text, _) = load_text_with_policy(
+        url,
+        &root,
+        "ruleset",
+        "ruleset",
+        Duration::MAX,
+        &options,
+        &policy,
+    )
+    .await
+    .unwrap();
+    assert_eq!(text, "mock cached");
+    assert!(generation.provider_loads().take().is_empty());
+    let options = RemoteCacheOptions {
+        cache_only: false,
+        ..options
+    };
+    let invalid = "https://[2001:db8::";
+    assert!(
+        load_text_with_policy(
+            invalid,
+            &root,
+            "ruleset",
+            "ruleset",
+            Duration::MAX,
+            &options,
+            &policy
+        )
+        .await
+        .is_err()
+    );
+    let outcomes = generation.provider_loads().take();
+    assert_eq!(outcomes.len(), 1);
+    assert_eq!(outcomes[0].source, invalid);
+    assert!(outcomes[0].error.is_some());
+    assert!(generation.provider_loads().take().is_empty());
+    drop(policy);
+    drop(generation);
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[cfg(test)]
 thread_local! {
     static MACOS_LAN_CURL_TEST_HOOKS: RefCell<MacosLanCurlTestHooks> =
         const { RefCell::new(MacosLanCurlTestHooks {
@@ -314,19 +378,41 @@ pub(crate) async fn load_text_with_policy(
     opts: &RemoteCacheOptions,
     fetch_policy: &RemoteFetchPolicy,
 ) -> Result<(String, PathBuf)> {
-    let (bytes, path) = load_bytes_with_policy(
-        path_or_url,
-        base_dir,
-        namespace,
-        resource_kind,
-        update_interval,
-        opts,
-        fetch_policy,
-    )
-    .await?;
-    let text =
-        String::from_utf8(bytes).with_context(|| format!("{} is not UTF-8", path.display()))?;
-    Ok((text, path))
+    let result = async {
+        let (bytes, path) = load_bytes_with_policy(
+            path_or_url,
+            base_dir,
+            namespace,
+            resource_kind,
+            update_interval,
+            opts,
+            fetch_policy,
+        )
+        .await?;
+        let text =
+            String::from_utf8(bytes).with_context(|| format!("{} is not UTF-8", path.display()))?;
+        Ok((text, path))
+    }
+    .await;
+    if let Some(generation) = &fetch_policy.cache_generation {
+        if !looks_like_url(path_or_url) {
+            generation.provider_loads().record(
+                resource_kind,
+                path_or_url,
+                result
+                    .as_ref()
+                    .err()
+                    .map(|error: &anyhow::Error| format!("{error:#}")),
+            );
+        } else if result.is_err() {
+            generation.provider_loads().fail_if_recorded(
+                resource_kind,
+                path_or_url,
+                "External resource text could not be loaded.",
+            );
+        }
+    }
+    result
 }
 
 pub(crate) async fn load_bytes_with_policy(
@@ -364,6 +450,34 @@ pub(crate) async fn load_bytes_with_policy(
 }
 
 async fn fetch_url_cached(
+    url: &str,
+    namespace: &str,
+    resource_kind: &str,
+    update_interval: Duration,
+    opts: &RemoteCacheOptions,
+    fetch_policy: &RemoteFetchPolicy,
+) -> Result<(Vec<u8>, PathBuf)> {
+    let result = fetch_url_cached_inner(
+        url,
+        namespace,
+        resource_kind,
+        update_interval,
+        opts,
+        fetch_policy,
+    )
+    .await;
+    if !opts.cache_only
+        && let Err(error) = &result
+        && let Some(generation) = &fetch_policy.cache_generation
+    {
+        generation
+            .provider_loads()
+            .record(resource_kind, url, Some(format!("{error:#}")));
+    }
+    result
+}
+
+async fn fetch_url_cached_inner(
     url: &str,
     namespace: &str,
     resource_kind: &str,
@@ -477,10 +591,20 @@ async fn fetch_url_cached(
         .await;
     match shared {
         SharedRemoteFetch::Success(bytes) => {
+            if let Some(generation) = &fetch_policy.cache_generation {
+                generation.provider_loads().record(resource_kind, url, None);
+            }
             let bytes = bytes.as_ref().clone();
             Ok((bytes, cache_path))
         }
         SharedRemoteFetch::Failure(fetch_error) => {
+            if let Some(generation) = &fetch_policy.cache_generation {
+                generation.provider_loads().record(
+                    resource_kind,
+                    url,
+                    Some(fetch_error.to_string()),
+                );
+            }
             let fetch_error = anyhow::anyhow!(fetch_error.to_string());
             if !opts.allow_stale_on_error {
                 return Err(fetch_error);
@@ -630,8 +754,22 @@ pub(crate) async fn fetch_bytes_with_policy(
     opts: &RemoteCacheOptions,
     fetch_policy: &RemoteFetchPolicy,
 ) -> Result<Vec<u8>> {
-    let url = validate_remote_url(raw_url, resource_kind)?;
-    fetch_remote_bytes(url, resource_kind, opts, fetch_policy).await
+    let result = async {
+        let url = validate_remote_url(raw_url, resource_kind)?;
+        fetch_remote_bytes(url, resource_kind, opts, fetch_policy).await
+    }
+    .await;
+    if let Some(generation) = &fetch_policy.cache_generation {
+        generation.provider_loads().record(
+            resource_kind,
+            raw_url,
+            result
+                .as_ref()
+                .err()
+                .map(|error: &anyhow::Error| format!("{error:#}")),
+        );
+    }
+    result
 }
 
 async fn fetch_remote_bytes(

@@ -78,6 +78,7 @@ fn expand_resources(
                 check_editor_sources(&report.loaded_local_texts, &options.remote_texts)?;
             }
             report.diagnostics.extend(host.diagnostics);
+            report.failed_sources.extend(host.failed_sources);
             report.remote_refs.extend(host.remote_refs);
             for (source, types) in host.source_types {
                 report.source_types.entry(source).or_default().extend(types);
@@ -264,6 +265,18 @@ async fn load_inner(
             );
         }
     };
+
+    if let Some(generation) = &fetch_policy.cache_generation {
+        for source in report.source_references.keys() {
+            let error = report
+                .failed_sources
+                .contains(source)
+                .then(|| "External ruleset could not be loaded or expanded.".to_owned());
+            if error.is_some() || !remote_cache::looks_like_url(source) {
+                generation.provider_loads().record("ruleset", source, error);
+            }
+        }
+    }
 
     let missing_remote: Vec<String> = report
         .remote_refs

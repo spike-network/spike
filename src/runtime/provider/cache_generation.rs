@@ -171,9 +171,13 @@ pub(crate) struct CacheGeneration {
     directory: PathBuf,
     // Releasing the exclusive file lock also marks this generation committed.
     lock: Mutex<Option<FileLease>>,
+    provider_loads: super::refresh::ProviderLoadOutcomes,
 }
 
 impl CacheGeneration {
+    pub(crate) fn provider_loads(&self) -> &super::refresh::ProviderLoadOutcomes {
+        &self.provider_loads
+    }
     pub(crate) async fn begin(root: &Path) -> Result<Self> {
         let root = root.to_path_buf();
         let lock_root = root.clone();
@@ -283,6 +287,7 @@ impl CacheGeneration {
             source: source.clone(),
             directory,
             lock: Mutex::new(Some(lock)),
+            provider_loads: Default::default(),
         };
         ensure_private_directory(&candidate.directory)?;
         let mut options = OpenOptions::new();
