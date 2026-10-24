@@ -100,6 +100,10 @@ in the compatibility, protocol maturity, interoperability, and performance docum
 
 ### Fixed
 
+- Windows process attribution can resolve service executable names without opening
+  their process handles. Native device paths are exposed only after conversion to
+  a drive-letter path; otherwise attribution retains the executable name alone.
+
 - Reloading a profile now applies its changed log level when no explicit CLI
   log-level override is present; explicit overrides remain authoritative.
 

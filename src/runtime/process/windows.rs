@@ -147,6 +147,16 @@ pub(super) fn image_name(path: &str) -> Option<&str> {
         .filter(|name| !name.is_empty())
 }
 
+/// Map a complete NT device component, never a similarly prefixed volume.
+pub(super) fn nt_path_to_win32(path: &str, mappings: &[(String, String)]) -> Option<String> {
+    mappings.iter().find_map(|(device, drive)| {
+        let prefix = path.get(..device.len())?;
+        let suffix = path.get(device.len()..)?;
+        (prefix.eq_ignore_ascii_case(device) && suffix.starts_with('\\'))
+            .then(|| format!("{drive}{suffix}"))
+    })
+}
+
 #[cfg(windows)]
 pub(super) fn scan(flows: &[LookupFlow]) -> Vec<ProcessMetadata> {
     let ports = FlowPorts::new(flows);
@@ -167,12 +177,13 @@ pub(super) fn scan(flows: &[LookupFlow]) -> Vec<ProcessMetadata> {
         }
     }
     let mut processes = std::collections::HashMap::new();
+    let mut drive_mappings = None;
     matches
         .into_iter()
         .map(|matches| match select_owner(matches) {
             Ok(pid) => processes
                 .entry(pid)
-                .or_insert_with(|| process_metadata(pid))
+                .or_insert_with(|| process_metadata(pid, &mut drive_mappings))
                 .clone(),
             Err("not_found") if unavailable => ProcessMetadata::unknown("proc_unavailable"),
             Err(reason) => ProcessMetadata::unknown(reason),
@@ -181,16 +192,25 @@ pub(super) fn scan(flows: &[LookupFlow]) -> Vec<ProcessMetadata> {
 }
 
 #[cfg(windows)]
-fn process_metadata(pid: u32) -> ProcessMetadata {
-    let path = system::image_path(pid)
+fn process_metadata(pid: u32, mappings: &mut Option<Vec<(String, String)>>) -> ProcessMetadata {
+    let direct_path = system::image_path(pid);
+    let native_path = direct_path
+        .is_none()
+        .then(|| system::nt_image_path(pid))
+        .flatten();
+    let image = direct_path.as_deref().or(native_path.as_deref());
+    let name = (pid == 4)
+        .then(|| "System".to_owned())
+        .or_else(|| image.and_then(image_name).map(super::bounded_text));
+    let path = direct_path
+        .or_else(|| {
+            nt_path_to_win32(
+                native_path.as_deref()?,
+                mappings.get_or_insert_with(system::drive_mappings),
+            )
+        })
         .map(|path| super::bounded_text(&path))
         .filter(|path| !path.is_empty());
-    let name = path
-        .as_deref()
-        .and_then(image_name)
-        .map(super::bounded_text)
-        // The kernel's System process has no image path.
-        .or_else(|| (pid == 4).then(|| "System".to_owned()));
     ProcessMetadata {
         pid: Some(pid),
         uid: None,
@@ -207,11 +227,15 @@ fn process_metadata(pid: u32) -> ProcessMetadata {
 mod system {
     use super::{Family, TransportProtocol};
     use std::os::windows::io::{FromRawHandle, OwnedHandle};
-    use windows_sys::Win32::Foundation::{ERROR_INSUFFICIENT_BUFFER, NO_ERROR};
+    use windows_sys::Wdk::System::SystemInformation::NtQuerySystemInformation;
+    use windows_sys::Win32::Foundation::{
+        ERROR_INSUFFICIENT_BUFFER, NO_ERROR, STATUS_INFO_LENGTH_MISMATCH, UNICODE_STRING,
+    };
     use windows_sys::Win32::NetworkManagement::IpHelper::{
         GetExtendedTcpTable, GetExtendedUdpTable, TCP_TABLE_OWNER_PID_CONNECTIONS,
         UDP_TABLE_OWNER_PID,
     };
+    use windows_sys::Win32::Storage::FileSystem::{GetLogicalDriveStringsW, QueryDosDeviceW};
     use windows_sys::Win32::System::Threading::{
         OpenProcess, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION,
         QueryFullProcessImageNameW,
@@ -293,6 +317,97 @@ mod system {
             }
         }
         None
+    }
+
+    #[repr(C)]
+    struct ProcessIdInformation {
+        process_id: *mut std::ffi::c_void,
+        image_name: UNICODE_STRING,
+    }
+
+    pub(super) fn nt_image_path(pid: u32) -> Option<String> {
+        let mut capacity = 260_usize;
+        for _ in 0..TABLE_ATTEMPTS {
+            // UNICODE_STRING lengths are byte counts in a USHORT.
+            let mut buffer = vec![0_u16; capacity];
+            let mut info = ProcessIdInformation {
+                process_id: pid as usize as *mut _,
+                image_name: UNICODE_STRING {
+                    Length: 0,
+                    MaximumLength: u16::try_from(capacity * 2).ok()?,
+                    Buffer: buffer.as_mut_ptr(),
+                },
+            };
+            // SAFETY: the C-layout record and its aligned UTF-16 buffer remain
+            // writable for the call. Class 88 queries by PID without a handle.
+            let status = unsafe {
+                NtQuerySystemInformation(
+                    88,
+                    (&mut info as *mut ProcessIdInformation).cast(),
+                    std::mem::size_of::<ProcessIdInformation>() as u32,
+                    std::ptr::null_mut(),
+                )
+            };
+            if status >= 0 {
+                let length = usize::from(info.image_name.Length);
+                if length == 0 || length % 2 != 0 || length > buffer.len() * 2 {
+                    return None;
+                }
+                return Some(String::from_utf16_lossy(&buffer[..length / 2]));
+            }
+            if status != STATUS_INFO_LENGTH_MISMATCH {
+                return None;
+            }
+            capacity = capacity
+                .saturating_mul(2)
+                .max(usize::from(info.image_name.MaximumLength).div_ceil(2))
+                .min(32_767);
+        }
+        None
+    }
+
+    pub(super) fn drive_mappings() -> Vec<(String, String)> {
+        // A MULTI_SZ drive list has at most 26 drive roots and a final NUL.
+        let mut drives = [0_u16; 26 * 4 + 1];
+        // SAFETY: the buffer is valid for its supplied length.
+        let written =
+            unsafe { GetLogicalDriveStringsW(drives.len() as u32, drives.as_mut_ptr()) } as usize;
+        if written == 0 || written >= drives.len() {
+            return Vec::new();
+        }
+        let mut mappings = Vec::new();
+        for root in drives[..written]
+            .split(|value| *value == 0)
+            .filter(|root| !root.is_empty())
+        {
+            let drive = String::from_utf16_lossy(root)
+                .trim_end_matches('\\')
+                .to_owned();
+            let name = drive.encode_utf16().chain(Some(0)).collect::<Vec<_>>();
+            let mut capacity = 512;
+            for _ in 0..TABLE_ATTEMPTS {
+                let mut target = vec![0_u16; capacity];
+                // SAFETY: `name` is NUL terminated and `target` is writable.
+                let written = unsafe {
+                    QueryDosDeviceW(name.as_ptr(), target.as_mut_ptr(), target.len() as u32)
+                } as usize;
+                if written != 0 {
+                    let end = target[..written]
+                        .iter()
+                        .position(|value| *value == 0)
+                        .unwrap_or(written);
+                    mappings.push((String::from_utf16_lossy(&target[..end]), drive));
+                    break;
+                }
+                if std::io::Error::last_os_error().raw_os_error()
+                    != Some(ERROR_INSUFFICIENT_BUFFER as i32)
+                {
+                    break;
+                }
+                capacity *= 2;
+            }
+        }
+        mappings
     }
 }
 
@@ -475,5 +590,28 @@ mod tests {
         );
         assert_eq!(image_name("example.exe"), Some("example.exe"));
         assert_eq!(image_name(r"C:\Example\"), None);
+    }
+
+    #[test]
+    fn device_paths_require_a_complete_case_insensitive_volume_prefix() {
+        let mappings = vec![(r"\Device\HarddiskVolume1".to_owned(), "C:".to_owned())];
+        assert_eq!(
+            nt_path_to_win32(
+                r"\Device\HarddiskVolume1\Windows\System32\mock-service.exe",
+                &mappings
+            ),
+            Some(r"C:\Windows\System32\mock-service.exe".to_owned())
+        );
+        assert_eq!(
+            nt_path_to_win32(r"\device\HARDDISKVOLUME1\mock-service.exe", &mappings),
+            Some(r"C:\mock-service.exe".to_owned())
+        );
+        for path in [
+            r"\Device\HarddiskVolume2\mock-service.exe",
+            r"\Device\HarddiskVolume10\mock-service.exe",
+        ] {
+            assert_eq!(nt_path_to_win32(path, &mappings), None);
+            assert_eq!(image_name(path), Some("mock-service.exe"));
+        }
     }
 }
