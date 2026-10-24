@@ -2440,6 +2440,7 @@ impl ControlPlane {
             error: None,
             provider_results: inventory
                 .iter()
+                .filter(|provider| provider_id.as_deref().is_none_or(|id| provider.id == id))
                 .map(|provider| crate::runtime::ControlProviderRefreshItem {
                     provider_id: provider.id.clone(),
                     status: crate::runtime::ControlProviderRefreshItemStatus::Pending,

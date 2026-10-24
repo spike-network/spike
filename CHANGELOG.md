@@ -7,6 +7,9 @@ in the compatibility, protocol maturity, interoperability, and performance docum
 
 ### Added
 
+- Single-resource refresh tasks now report only the selected resource from
+  pending through completion; Update All retains its full result list.
+
 - Unknown provider refresh task queries now return `provider_refresh_task_not_found`
   over HTTP and embedded FFI, distinct from an unknown resource at task creation.
 

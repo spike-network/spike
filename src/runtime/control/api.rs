@@ -4109,7 +4109,7 @@ mod tests {
 
     #[test]
     fn successful_single_refresh_marks_only_the_selected_source() {
-        use crate::runtime::ControlProviderRefreshItemStatus::{Skipped, Succeeded};
+        use crate::runtime::ControlProviderRefreshItemStatus::Succeeded;
 
         let selected = external_provider(
             "policy-group-selected",
@@ -4133,8 +4133,9 @@ mod tests {
 
         let results =
             provider_refresh_results(&before, &after, Some("policy-group-selected"), true, None);
+        assert_eq!(results.len(), 1);
+        assert_eq!(results[0].provider_id, selected.id);
         assert_eq!(results[0].status, Succeeded);
-        assert_eq!(results[1].status, Skipped);
     }
 
     #[test]

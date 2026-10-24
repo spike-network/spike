@@ -1177,6 +1177,10 @@ replay the refresh automatically.
 
 While a task is `running`, each entry in `provider_results` moves independently
 from `pending` to `succeeded` or `failed` as that source finishes. Clients should
+use the array length as the progress denominator. A task with `provider_id` set
+contains only that resource in `provider_results`, both initially and at completion;
+an Update All task retains the full inventory. Unrelated resources do not receive
+Pending or Skipped entries in a single-resource task. Clients should
 render these item states on every poll instead of waiting for the aggregate task
 to settle. Item errors are source-specific and bounded; the aggregate task still
 controls whether the staged generation is activated.

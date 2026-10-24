@@ -574,6 +574,7 @@ fn provider_refresh_results(
 ) -> Vec<crate::runtime::ControlProviderRefreshItem> {
     before
         .iter()
+        .filter(|provider| selected_id.is_none_or(|id| provider.id == id))
         .map(|provider| {
             let refreshed = task_succeeded
                 && selected_id.is_none_or(|selected| selected == provider.id)

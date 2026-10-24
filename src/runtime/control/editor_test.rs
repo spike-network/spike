@@ -2305,6 +2305,55 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn provider_refresh_tasks_keep_the_requested_scope_from_pending_to_completion() {
+        use crate::runtime::{
+            ControlProviderRefreshItemStatus as Item, ControlProviderRefreshTaskStatus as Status,
+        };
+        for single in [true, false] {
+            let fixture = Fixture::new();
+            std::fs::write(&fixture.active, "[General]\nmixed-port=0\n[Rule]\nRULE-SET,Mock-A.rules,DIRECT\nRULE-SET,Mock-B.rules,DIRECT\nFINAL,DIRECT\n").unwrap();
+            for name in ["Mock-A.rules", "Mock-B.rules"] {
+                std::fs::write(fixture.root.join(name), "DOMAIN,example.test\n").unwrap();
+            }
+            let plane = Arc::new(fixture.plane().await);
+            let rows = plane.list_providers().providers;
+            assert_eq!(rows.len(), 2);
+            let selected = &rows[0].id;
+            let task = plane
+                .start_embedded_provider_refresh_task(single.then(|| selected.clone()))
+                .unwrap();
+            let expected = if single { 1 } else { 2 };
+            assert_eq!(task.provider_results.len(), expected);
+            assert!(
+                task.provider_results
+                    .iter()
+                    .all(|item| item.status == Item::Pending)
+            );
+            if single {
+                assert_eq!(task.provider_results[0].provider_id, *selected);
+            }
+            let task = tokio::time::timeout(std::time::Duration::from_secs(3), async {
+                loop {
+                    let task = plane.provider_refresh_task(task.id).unwrap();
+                    assert_eq!(task.provider_results.len(), expected);
+                    if task.status != Status::Running {
+                        break task;
+                    }
+                    tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+                }
+            })
+            .await
+            .unwrap();
+            assert_eq!(task.status, Status::Succeeded, "{:?}", task.error);
+            assert!(
+                task.provider_results
+                    .iter()
+                    .all(|item| item.status == Item::Succeeded)
+            );
+        }
+    }
+
+    #[tokio::test]
     async fn embedded_provider_refresh_keeps_typed_request_errors() {
         let fixture = Fixture::new();
         let plane = Arc::new(fixture.plane().await);
