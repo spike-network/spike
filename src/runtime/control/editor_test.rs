@@ -2326,7 +2326,7 @@ mod tests {
             (Some(1), Some(2))
         );
         plane
-            .force_refresh_providers_request(Some(id))
+            .force_refresh_providers_request_with_progress(Some(id), None, false)
             .await
             .unwrap();
         assert!(plane.provider_items.get(id).last_error.is_none());
@@ -2353,9 +2353,15 @@ mod tests {
         );
         assert_eq!(provider_check().active, Some(1));
         assert!(plane.provider_items.get(id).last_error.is_none());
-        let refreshing = plane.provider_items.begin(vec![missing.id.clone()]);
+        plane.provider_items.phase(
+            &missing.id,
+            crate::runtime::ControlProviderRefreshState::Downloading,
+        );
         assert_eq!(provider_check().status, Ready);
-        drop(refreshing);
+        plane.provider_items.phase(
+            &missing.id,
+            crate::runtime::ControlProviderRefreshState::Idle,
+        );
         assert_eq!(provider_check().status, Degraded);
     }
 
@@ -2711,6 +2717,7 @@ mod tests {
         };
         let baseline = plane.current().revision;
         let reload = plane.reload_lock.lock().await;
+        let mut events = plane.events.subscribe();
         let a = plane
             .start_embedded_provider_refresh_task(Some(id(0)))
             .unwrap();
@@ -2772,6 +2779,32 @@ mod tests {
         let mut counts = requests.lock().unwrap().clone();
         counts.sort();
         assert_eq!(counts, [0, 1, 2]);
+        wait_independent(|| {
+            !plane
+                .events
+                .snapshot(0, 100, Some("provider.refresh-succeeded"))
+                .events
+                .is_empty()
+        })
+        .await;
+        let mut successes = Vec::new();
+        while let Ok(event) = events.try_recv() {
+            if event.kind == "provider.refresh-succeeded" {
+                successes.push(event);
+            }
+        }
+        assert_eq!(
+            successes.len(),
+            1,
+            "one success event per coalesced activation"
+        );
+        let mut ids: Vec<String> =
+            serde_json::from_value(successes[0].data["ids"].clone()).unwrap();
+        ids.sort();
+        let mut expected = vec![id(0), id(1), id(2)];
+        expected.sort();
+        assert_eq!(ids, expected);
+        assert_eq!(successes[0].data["revision"], baseline + 1);
         for row in plane.list_providers().providers {
             assert!(!row.refreshing);
             assert!(row.last_successful_activation_unix_ms.is_some());
@@ -3058,7 +3091,10 @@ mod tests {
             .await
             .unwrap();
         let old_binding = old_cached["binding"].as_str().unwrap();
-        plane.force_refresh_providers_request(None).await.unwrap();
+        plane
+            .force_refresh_providers_request_with_progress(None, None, false)
+            .await
+            .unwrap();
         let published = plane.current();
         assert_eq!(published.revision, previous.revision + 1);
         assert_eq!(route(&published, "old.example.test"), "DIRECT");
@@ -3114,7 +3150,12 @@ mod tests {
                 .is_err()
         );
         *response.lock().unwrap() = format!("{new}[Ruleset Local]\nDOMAIN,conflict.example.test\n");
-        assert!(plane.force_refresh_providers_request(None).await.is_err());
+        assert!(
+            plane
+                .force_refresh_providers_request_with_progress(None, None, false)
+                .await
+                .is_err()
+        );
         assert!(Arc::ptr_eq(&plane.current(), &published));
         for (section, view, cached) in views {
             assert_eq!(
@@ -3490,7 +3531,10 @@ mod tests {
         };
         let geoip_requests = requested("/geoip");
 
-        let error = match plane.force_refresh_providers_request(None).await {
+        let error = match plane
+            .force_refresh_providers_request_with_progress(None, None, false)
+            .await
+        {
             Err(crate::runtime::control::ProviderRefreshRequestError::Failed(error)) => {
                 format!("{error:#}")
             }

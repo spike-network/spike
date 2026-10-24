@@ -461,15 +461,6 @@ impl ProviderItemStates {
         self.lock()
             .retain(|id, state| state.refreshing || ids.contains(id));
     }
-    /// Marks the given providers as refreshing until the returned guard drops.
-    #[cfg(test)]
-    pub(crate) fn begin<'a>(&'a self, ids: Vec<String>) -> ProviderItemRefreshGuard<'a> {
-        let mut states = self.lock();
-        for id in &ids {
-            states.entry(id.clone()).or_default().refreshing = true;
-        }
-        ProviderItemRefreshGuard { states: self, ids }
-    }
 
     pub(crate) fn finish(&self, id: &str, error: Option<String>) {
         let mut states = self.lock();
@@ -508,24 +499,6 @@ impl ProviderItemStates {
         self.inner
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
-    }
-}
-
-#[cfg(test)]
-pub(crate) struct ProviderItemRefreshGuard<'a> {
-    states: &'a ProviderItemStates,
-    ids: Vec<String>,
-}
-
-#[cfg(test)]
-impl Drop for ProviderItemRefreshGuard<'_> {
-    fn drop(&mut self) {
-        let mut states = self.states.lock();
-        for id in &self.ids {
-            if let Some(state) = states.get_mut(id) {
-                state.refreshing = false;
-            }
-        }
     }
 }
 
@@ -885,14 +858,6 @@ fn due_external_providers_at(
         .collect()
 }
 
-#[cfg(test)]
-pub(crate) fn find_external_provider<'a>(
-    providers: &'a [ExternalProvider],
-    id: &str,
-) -> Option<&'a ExternalProvider> {
-    providers.iter().find(|provider| provider.id == id)
-}
-
 pub(crate) fn provider_id(kind: &str, key: &str, source: &str) -> String {
     let mut hasher = Sha256::new();
     hasher.update(kind.as_bytes());
@@ -1160,14 +1125,6 @@ mod tests {
             Some(7)
         );
         assert!(list.iter().all(|p| p.status == "missing"));
-        let remote = list
-            .iter()
-            .find(|p| p.source.contains("provider.invalid"))
-            .unwrap();
-        assert_eq!(
-            find_external_provider(&list, &remote.id).map(|p| p.id.as_str()),
-            Some(remote.id.as_str())
-        );
     }
 
     #[test]
@@ -1511,7 +1468,14 @@ mod tests {
         let states = ProviderItemStates::default();
         states.finish("old", Some("HTTP 500".into()));
         {
-            let _guard = states.begin(vec!["a".into(), "old".into()]);
+            states.phase(
+                "a",
+                crate::runtime::ControlProviderRefreshState::Downloading,
+            );
+            states.phase(
+                "old",
+                crate::runtime::ControlProviderRefreshState::Activating,
+            );
             assert!(states.get("a").refreshing);
             assert!(states.get("old").refreshing);
             assert!(!states.get("b").refreshing);
@@ -1519,8 +1483,9 @@ mod tests {
             states.finish("old", None);
             assert!(!states.get("old").refreshing);
         }
+        states.finish("a", None);
         assert!(!states.get("a").refreshing);
-        assert_eq!(states.get("a").last_attempt_unix, None);
+        assert!(states.get("a").last_attempt_unix.is_some());
         assert!(states.get("old").last_attempt_unix.is_some());
         assert_eq!(states.get("old").last_error, None);
         states.finish("long", Some("x".repeat(600)));

@@ -320,13 +320,9 @@ impl ControlPlane {
             Outcome::Removed
         };
         match &result {
-            Outcome::Live(reload) => {
+            Outcome::Live(_) => {
                 self.touch_provider_cache(&job.provider);
                 self.provider_items.finish(&job.provider.id, None);
-                self.events.publish(
-                    "provider.refresh-succeeded",
-                    serde_json::json!({"ids":[job.provider.id], "revision":reload.revision}),
-                );
             }
             Outcome::Failed(error) => {
                 self.provider_items
@@ -413,9 +409,17 @@ impl ControlPlane {
             let fetched: Vec<_> = live.iter().map(|(_, fetched)| fetched.clone()).collect();
             match self.activate_downloaded_providers(&fetched).await {
                 Ok(reload) => {
+                    let ids: Vec<_> = live
+                        .iter()
+                        .map(|(job, _)| job.provider.id.clone())
+                        .collect();
                     for (job, _) in live {
                         self.complete_provider_job(&job, Outcome::Live(reload.clone()));
                     }
+                    self.events.publish(
+                        "provider.refresh-succeeded",
+                        serde_json::json!({"ids":ids, "revision":reload.revision}),
+                    );
                 }
                 Err(error) if live.len() == 1 => self.complete_provider_job(
                     &live[0].0,
@@ -427,11 +431,24 @@ impl ControlPlane {
                 ),
                 Err(_) => {
                     for (job, fetched) in live {
-                        let outcome = match self.activate_downloaded_providers(std::slice::from_ref(&fetched)).await {
-                        Ok(reload) => Outcome::Live(reload),
-                        Err(error) => Outcome::Failed(crate::runtime::provider::refresh::bounded_provider_refresh_item_error(format!("{error:#}"))),
-                    };
-                        self.complete_provider_job(&job, outcome);
+                        let outcome = match self
+                            .activate_downloaded_providers(std::slice::from_ref(&fetched))
+                            .await
+                        {
+                            Ok(reload) => Outcome::Live(reload),
+                            Err(error) => Outcome::Failed(
+                                crate::runtime::provider::refresh::bounded_provider_refresh_item_error(
+                                    format!("{error:#}"),
+                                ),
+                            ),
+                        };
+                        self.complete_provider_job(&job, outcome.clone());
+                        if let Outcome::Live(reload) = outcome {
+                            self.events.publish(
+                                "provider.refresh-succeeded",
+                                serde_json::json!({"ids":[job.provider.id], "revision":reload.revision}),
+                            );
+                        }
                     }
                 }
             }
@@ -489,17 +506,8 @@ impl ControlPlane {
             .await
         }
         .await;
-        if result.is_err() {
-            for (path, previous) in databases.into_iter().rev() {
-                match previous {
-                    Some(bytes) => {
-                        crate::runtime::provider::remote_cache::write_cache_atomic(&path, &bytes)
-                            .context("restore geodata after failed activation")?
-                    }
-                    None => std::fs::remove_file(&path)
-                        .context("remove unpublished geodata after failed activation")?,
-                }
-            }
+        if let Err(error) = result {
+            return Err(restore_geodata_after_activation_failure(error, databases));
         }
         result
     }
@@ -517,18 +525,6 @@ impl ControlPlane {
             }
             notified.await;
         }
-    }
-
-    #[cfg(test)]
-    pub(crate) async fn force_refresh_providers_request(
-        self: &Arc<Self>,
-        id: Option<&str>,
-    ) -> std::result::Result<
-        crate::runtime::ControlProviderRefreshResult,
-        ProviderRefreshRequestError,
-    > {
-        self.force_refresh_providers_request_with_progress(id, None, false)
-            .await
     }
 
     pub(in crate::runtime::control) async fn force_refresh_providers_request_with_progress(
@@ -750,5 +746,42 @@ impl ControlPlane {
             ),
         };
         result.map_err(anyhow::Error::new)
+    }
+}
+
+fn restore_geodata_after_activation_failure(
+    mut error: anyhow::Error,
+    databases: Vec<(std::path::PathBuf, Option<Vec<u8>>)>,
+) -> anyhow::Error {
+    for (path, previous) in databases.into_iter().rev() {
+        let restore = match previous {
+            Some(bytes) => {
+                crate::runtime::provider::remote_cache::write_cache_atomic(&path, &bytes)
+                    .context("restore geodata after failed activation")
+            }
+            None => std::fs::remove_file(&path)
+                .context("remove unpublished geodata after failed activation"),
+        };
+        if let Err(restore) = restore {
+            error = error.context(format!("{restore:#}"));
+        }
+    }
+    error
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn geodata_restore_failure_retains_activation_error() {
+        let missing = std::env::temp_dir().join(format!(
+            "mock-unpublished-geodata-{:032x}",
+            rand::random::<u128>()
+        ));
+        let error = super::restore_geodata_after_activation_failure(
+            anyhow::anyhow!("mock activation failed"),
+            vec![(missing, None)],
+        );
+        assert!(format!("{error:#}").contains("remove unpublished geodata"));
+        assert_eq!(error.root_cause().to_string(), "mock activation failed");
     }
 }

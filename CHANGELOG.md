@@ -15,6 +15,8 @@ in the compatibility, protocol maturity, interoperability, and performance docum
   scheduled and Update All requests, with bounded concurrency, coalesced activation,
   per-resource failure isolation and explicit queued/downloading/activating states.
   Refresh tasks accept ID lists and report joined resources and post-activation outcomes.
+  Successful coalesced activations emit one event listing all resources made live,
+  avoiding redundant client refreshes; geodata rollback errors retain the activation failure.
 
 - Provider readiness now reports per-resource missing/error states and healthy
   counts independently of scheduler failure history, including resources without

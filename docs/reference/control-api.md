@@ -1215,9 +1215,11 @@ Completed tasks are evicted oldest-first; running tasks are not evicted. Capacit
 errors are explicit request failures, not the removed Busy response.
 
 `provider.refresh-requested` is emitted once per accepted request and includes
-`task_id`, `ids` and `joined_ids`. `provider.refresh-succeeded` / `failed` report
-individual post-activation outcomes and include affected `ids` (success also
-includes the live `revision`). Removed resources emit neither outcome event.
+`task_id`, `ids` and `joined_ids`. Each successful snapshot rebuild emits one
+`provider.refresh-succeeded` with all resource `ids` made live by that activation
+and its live `revision`. A coalesced batch emits one success event; successful
+single-resource fallback activations each emit their own event.
+`provider.refresh-failed` remains per resource. Removed resources emit neither outcome event.
 Scheduler retry/backoff failures use `provider.refresh-round-failed`. Manual
 requests retain their existing attempt/outcome metrics; joined requests count
 once per request rather than duplicating network operations. Scheduled rounds
