@@ -475,6 +475,7 @@ pub(crate) async fn load_geoip_with_bundled(
     ))
 }
 
+#[cfg(test)]
 pub(crate) async fn update_database(
     database: crate::runtime::ControlGeodataDatabase,
     source: &str,
@@ -506,18 +507,7 @@ async fn download_db(
     }
     let safe_url = crate::runtime::provider::remote_cache::display_remote_resource(url);
     info!(url = %safe_url, path = %dest.display(), "downloading geoip database");
-    let fetch_options = crate::runtime::provider::remote_cache::RemoteCacheOptions {
-        timeout: std::time::Duration::from_secs(120),
-        max_bytes: MAX_GEOIP_SIZE,
-        ..Default::default()
-    };
-    let bytes = crate::runtime::provider::remote_cache::fetch_bytes_with_policy(
-        url,
-        "geoip",
-        &fetch_options,
-        fetch_policy,
-    )
-    .await?;
+    let bytes = fetch_database_contents(url, database_name, fetch_policy).await?;
     let dest = dest.to_path_buf();
     let database = tokio::task::spawn_blocking(move || {
         cache_database_download(bytes, database_name, &dest, &safe_url)
@@ -533,6 +523,41 @@ async fn download_db(
         );
     }
     database
+}
+
+pub(crate) async fn fetch_database_contents(
+    url: &str,
+    database_name: &'static str,
+    fetch_policy: &crate::runtime::provider::remote_cache::RemoteFetchPolicy,
+) -> Result<Vec<u8>> {
+    let fetch_options = crate::runtime::provider::remote_cache::RemoteCacheOptions {
+        timeout: std::time::Duration::from_secs(120),
+        max_bytes: MAX_GEOIP_SIZE,
+        ..Default::default()
+    };
+    let bytes = crate::runtime::provider::remote_cache::fetch_bytes_with_policy(
+        url,
+        "geoip",
+        &fetch_options,
+        fetch_policy,
+    )
+    .await?;
+    let result = tokio::task::spawn_blocking(move || {
+        let bytes = decode_database_download(bytes, database_name, MAX_GEOIP_SIZE)?;
+        GeoDb::from_bytes(bytes.clone(), "external geodata")?;
+        Ok(bytes)
+    })
+    .await
+    .context("geodata decoder task failed")
+    .and_then(|result| result);
+    if let Some(generation) = &fetch_policy.cache_generation {
+        generation.provider_loads().record(
+            "geoip",
+            url,
+            result.as_ref().err().map(|error| format!("{error:#}")),
+        );
+    }
+    result
 }
 
 fn cache_database_download(

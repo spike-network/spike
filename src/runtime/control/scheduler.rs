@@ -93,12 +93,10 @@ pub(crate) async fn run_provider_refresh_scheduler(plane: Arc<ControlPlane>) {
             }
         }
 
-        let _refresh_guard = plane.provider_refresh_lock.lock().await;
         plane.provider_refresh_state.begin_attempt();
         let (error, partial) = match plane.refresh_due_providers().await {
             Ok(outcome) => {
                 if let Some(reload) = &outcome.reload {
-                    plane.events.publish("provider.refresh-succeeded", reload);
                     info!(
                         revision = reload.revision,
                         failed = outcome.failures.len(),
@@ -126,7 +124,7 @@ pub(crate) async fn run_provider_refresh_scheduler(plane: Arc<ControlPlane>) {
         let backoff = retry_backoff(interval, consecutive_failures);
         retry_delay = Some(backoff);
         plane.events.publish(
-            "provider.refresh-failed",
+            "provider.refresh-round-failed",
             serde_json::json!({
                 "error": format!("{error:#}"),
                 "consecutive_failures": consecutive_failures,

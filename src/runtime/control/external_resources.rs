@@ -46,7 +46,7 @@ impl ControlPlane {
     }
 
     pub(crate) async fn surge_external_resources_update(
-        &self,
+        self: &Arc<Self>,
         key: &str,
     ) -> Result<Value, ProviderRefreshRequestError> {
         let inventory = self.list_providers().providers;

@@ -41,6 +41,13 @@ pub(super) fn check(providers: &ControlProviders) -> ControlReadinessCheck {
 
 impl ControlPlane {
     pub(super) fn record_snapshot_provider_loads(&self, snapshot: &RuntimeSnapshot) {
+        self.provider_items.retain_inventory(
+            &self
+                .external_provider_inventory(snapshot)
+                .into_iter()
+                .map(|provider| provider.id)
+                .collect(),
+        );
         self.record_provider_load_outcomes(snapshot, snapshot.take_provider_load_outcomes(), false);
     }
 
@@ -67,7 +74,7 @@ impl ControlPlane {
                     }
             }) {
                 self.provider_items
-                    .finish(&provider.id, outcome.error.clone());
+                    .finish_loaded(&provider.id, outcome.error.clone());
             }
         }
     }

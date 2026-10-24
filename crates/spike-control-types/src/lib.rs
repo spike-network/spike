@@ -154,6 +154,7 @@ impl ControlApiInfo {
                 ("http_capture".into(), 1),
                 ("group_test_tasks".into(), 1),
                 ("provider_refresh_tasks".into(), 3),
+                ("provider_refresh_independent".into(), 1),
                 ("geodata_update".into(), 1),
                 ("module_update_tasks".into(), 1),
                 ("installed_module_source_edit".into(), 1),
@@ -628,6 +629,7 @@ pub enum ControlProviderRefreshTaskStatus {
 #[serde(rename_all = "snake_case")]
 pub enum ControlProviderRefreshItemStatus {
     Pending,
+    Running,
     Succeeded,
     Failed,
     Skipped,
@@ -641,6 +643,9 @@ pub struct ControlProviderRefreshItem {
     pub status: ControlProviderRefreshItemStatus,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
+    /// This request joined an existing refresh instead of starting a download.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub joined: bool,
 }
 
 /// One asynchronous operator-requested provider refresh.
@@ -762,6 +767,11 @@ pub struct ControlProvider {
     /// Whether this source is currently part of a refresh operation.
     #[serde(default)]
     pub refreshing: bool,
+    #[serde(default)]
+    pub refresh_state: ControlProviderRefreshState,
+    /// Monotonic within this runtime, including same-second activations.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_successful_activation_unix_ms: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_updated_unix: Option<u64>,
     pub update_interval_seconds: u64,
@@ -788,6 +798,19 @@ pub struct ControlProviderRefreshRequest {
     /// When set, only this provider is force-fetched before reload.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ids: Option<Vec<String>>,
+}
+
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[serde(rename_all = "snake_case")]
+pub enum ControlProviderRefreshState {
+    #[default]
+    Idle,
+    Queued,
+    Downloading,
+    Activating,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

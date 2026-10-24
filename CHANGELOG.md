@@ -7,6 +7,11 @@ in the compatibility, protocol maturity, interoperability, and performance docum
 
 ### Added
 
+- Independent external-resource refreshes share in-flight downloads across manual,
+  scheduled and Update All requests, with bounded concurrency, coalesced activation,
+  per-resource failure isolation and explicit queued/downloading/activating states.
+  Refresh tasks accept ID lists and report joined resources and post-activation outcomes.
+
 - Provider readiness now reports per-resource missing/error states and healthy
   counts independently of scheduler failure history, including resources without
   an automatic schedule. Profile loads/reloads retain transactional resource

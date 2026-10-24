@@ -50,13 +50,14 @@ The C ABI and Rust embedded request API share the JSON envelope
 `{"ok":true,"result":...}` / `{"ok":false,"error":"..."}`. Errors may also
 contain an optional stable `code`; errors without a classification omit it.
 Clients must branch on `code`, not the human-readable `error` text. Provider
-refresh errors use `provider_refresh_busy`, `provider_refresh_disabled`, and
+refresh errors use `provider_refresh_disabled` and
 `provider_refresh_not_found`. The HTTP provider refresh endpoints include the
 same additive codes in their 409/404 bodies (and resource-compatibility 400
 responses), without changing status codes or error text. Unknown refresh task
 IDs return `provider_refresh_task_not_found` on HTTP and embedded queries;
 `provider_refresh_not_found` is reserved for an unknown resource when starting a
 refresh. Clients must not confuse an expired task with a missing resource.
+Refresh requests join work already in flight; `provider_refresh_busy` is no longer emitted.
 
 ## Embedded host event lifecycle
 
@@ -1166,6 +1167,9 @@ completion of an in-flight request solely from equality of module inventory.
 
 ## Provider refresh transactions
 
+`features.provider_refresh_independent = 1` advertises joining, per-resource states
+and coalesced activation. The task schema/version remains 3; new fields are additive.
+
 `features.provider_refresh_tasks = 3` identifies each asynchronous refresh by
 the pair `(task_namespace, id)`. `POST /spike/provider-refreshes` and
 `GET /spike/provider-refreshes/{id}` return `schema_version = 3` and the current
@@ -1175,20 +1179,61 @@ an equal numeric ID from a different namespace is unrelated work. On namespace
 change, report the old outcome as unknown and reread provider inventory. Do not
 replay the refresh automatically.
 
-While a task is `running`, each entry in `provider_results` moves independently
-from `pending` to `succeeded` or `failed` as that source finishes. Clients should
-use the array length as the progress denominator. A task with `provider_id` set
-contains only that resource in `provider_results`, both initially and at completion;
-an Update All task retains the full inventory. Unrelated resources do not receive
-Pending or Skipped entries in a single-resource task. Clients should
-render these item states on every poll instead of waiting for the aggregate task
-to settle. Item errors are source-specific and bounded; the aggregate task still
-controls whether the staged generation is activated.
+Requests accept `{"id":"resource-id"}`, `{"ids":["resource-a","resource-b"]}`,
+or `{}` / an empty body for the complete current inventory. `id` and `ids` cannot
+be combined; an explicit list must be nonempty. Duplicates are collapsed and every
+ID is validated before work starts. The same shapes work through embedded
+`start_provider_refresh`. Task results cover exactly those resources in inventory
+order, including resources already refreshing. An item's `joined: true` means this
+request shares the existing operation; it does not restart or download it again.
+
+Resource state moves `idle → queued → downloading → activating → idle`.
+`provider_results` uses `pending` while queued, `running` during downloading and
+activation, then `succeeded` or `failed`. Only successful snapshot activation can
+produce success. Each task becomes terminal after all covered operations finish;
+it succeeds only if all items succeeded. Task errors are short aggregate summaries;
+bounded source-specific errors are attached to the failed items. Removed resources
+finish as `skipped` with no item error, are never activated, and make the request
+unsuccessful. A resource is still eligible after reload/switch only if its ID and
+source both remain in the current inventory. Unrelated resources never receive
+Pending or Skipped entries. Tasks remain process-local and namespace-bound.
+
+All manual, scheduled and explicit database refreshes share one download queue.
+At most ten resources are downloaded or awaiting activation at once; permits are
+held through activation so downloaded bodies cannot accumulate behind a slow
+rebuild. A single activator takes all ready downloads and rebuilds once from their
+staged caches. Downloads finishing during a rebuild join the next batch. A failed
+multi-resource rebuild is retried once for each downloaded resource alone, without
+refetching; valid individual candidates can become live while others retain their
+old cache and report failure. Ordinary local files retain the existing reread-on-
+rebuild behavior: invalid unrelated configuration can still prevent a valid candidate.
+GeoIP/ASN downloads are validated before replacement, replaced only under the
+reload lock after the identity check, and restored if activation fails.
+
+The queue retains at most 4096 active resource operations and 32 request tasks.
+Completed tasks are evicted oldest-first; running tasks are not evicted. Capacity
+errors are explicit request failures, not the removed Busy response.
+
+`provider.refresh-requested` is emitted once per accepted request and includes
+`task_id`, `ids` and `joined_ids`. `provider.refresh-succeeded` / `failed` report
+individual post-activation outcomes and include affected `ids` (success also
+includes the live `revision`). Removed resources emit neither outcome event.
+Scheduler retry/backoff failures use `provider.refresh-round-failed`. Manual
+requests retain their existing attempt/outcome metrics; joined requests count
+once per request rather than duplicating network operations. Scheduled rounds
+record their aggregate outcome once. Readiness never derives health from these
+aggregate counters. The synchronous compatibility endpoint retains detailed
+errors (bounded to 8192 characters); asynchronous task errors remain short summaries.
 
 `GET /spike/providers` reports refresh state per row. `refreshing` (and the
 `refreshing` status) is set only on resources in the batch being
 downloaded and activated, not on every row while any refresh runs; the
-top-level `refreshing` still reflects any refresh in progress. Optional
+top-level `refreshing` still reflects any refresh in progress. `refresh_state`
+is the resource state above. Optional `last_successful_activation_unix_ms` changes
+only after successful activation, including repeated activations in the same second.
+Clients can flash Updated for about three seconds when an observed operation ends
+with a new activation timestamp; row state and errors come from this inventory,
+not whichever task the client most recently submitted. Optional
 `last_refresh_attempt_unix` and `last_refresh_error` describe the latest
 background or manual attempt for that source in this process: the error is
 bounded and absent after a successful attempt, and both are absent before the
@@ -1316,8 +1361,8 @@ behavior.
 
 A single-provider refresh activates only when its target succeeds. A full
 refresh (`POST /spike/provider-refreshes` or `POST /providers/refresh` without an
-ID) force-fetches every resource independently and rebuilds once from the
-resources that succeeded; failed ones keep their previous cache. If any resource
+ID) joins every resource already in flight and force-fetches the others,
+coalescing activation as described above; failed ones keep their previous cache. If any resource
 failed, the request still reports failure after that partial result is active:
 the task becomes `failed`, and the synchronous endpoint returns `500` with
 `error`. Compare the status revision to detect a partial activation. When no

@@ -960,6 +960,7 @@ impl PolicyTable {
                         ),
                     };
                     progress(ControlProviderRefreshItem {
+                        joined: false,
                         provider_id: provider_id("policy-group", &group_name, &path),
                         status,
                         error,

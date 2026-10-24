@@ -73,8 +73,7 @@ use crate::runtime::group_test_tasks::GroupTestTaskManager;
 use crate::runtime::listen::{ListenPlan, ListenerOverrides, ListenerSecurityConfig};
 use crate::runtime::policy::PolicyTable;
 use crate::runtime::provider::refresh::{
-    ExternalProvider, ProviderRefreshPlan, ProviderRefreshState, find_external_provider,
-    list_external_providers,
+    ExternalProvider, ProviderRefreshPlan, ProviderRefreshState, list_external_providers,
 };
 use crate::runtime::snapshot::{
     RuntimeSnapshot, RuntimeStores, SnapshotLoadOptions, apply_group_selections,
@@ -339,7 +338,7 @@ pub struct ControlPlane {
     provider_items: crate::runtime::provider::refresh::ProviderItemStates,
     provider_refresh_notify: tokio::sync::Notify,
     resource_resume_notify: tokio::sync::Notify,
-    provider_refresh_lock: tokio::sync::Mutex<()>,
+    provider_refresh_engine: plane::resource_refresh::RefreshEngine,
     provider_refresh_tasks: StdMutex<BTreeMap<u64, crate::runtime::ControlProviderRefreshTask>>,
     provider_refresh_task_ids: AtomicU64,
     module_updates: module_tasks::ModuleUpdates,
@@ -527,8 +526,6 @@ fn control_latency_histogram(
 pub enum ProviderRefreshRequestError {
     #[error("no remote policy or ruleset providers are configured")]
     Disabled,
-    #[error("a provider refresh is already in progress")]
-    Busy,
     #[error("provider not found")]
     NotFound,
     #[error(transparent)]
@@ -539,7 +536,6 @@ impl ProviderRefreshRequestError {
     /// Stable control/embedded error codes; display text is for people only.
     pub fn code(&self) -> Option<&'static str> {
         match self {
-            Self::Busy => Some("provider_refresh_busy"),
             Self::Disabled => Some("provider_refresh_disabled"),
             Self::NotFound => Some("provider_refresh_not_found"),
             Self::Failed(_) => None,
@@ -565,6 +561,7 @@ fn bounded_provider_refresh_error(error: &ProviderRefreshRequestError) -> String
     detail.chars().take(512).collect()
 }
 
+#[cfg(test)]
 fn provider_refresh_results(
     before: &[ExternalProvider],
     after: &[crate::runtime::ControlProvider],
@@ -596,6 +593,7 @@ fn provider_refresh_results(
                 crate::runtime::ControlProviderRefreshItemStatus::Skipped
             };
             crate::runtime::ControlProviderRefreshItem {
+                joined: false,
                 provider_id: provider.id.clone(),
                 status,
                 error: failed.then(|| task_error.unwrap_or_default().to_string()),
@@ -604,6 +602,7 @@ fn provider_refresh_results(
         .collect()
 }
 
+#[cfg(test)]
 fn merge_provider_refresh_results(
     progress: &[crate::runtime::ControlProviderRefreshItem],
     inferred: Vec<crate::runtime::ControlProviderRefreshItem>,
@@ -632,6 +631,7 @@ fn merge_provider_refresh_results(
         .collect()
 }
 
+#[cfg(test)]
 fn provider_error_mentions(provider: &ExternalProvider, error: &str) -> bool {
     if error.contains(&format!("provider {}", provider.id)) {
         return true;
@@ -667,6 +667,8 @@ fn control_provider_from_external(
         availability: Some(availability),
         freshness: Some(freshness),
         refreshing,
+        refresh_state: state.refresh_state,
+        last_successful_activation_unix_ms: state.last_successful_activation_unix_ms,
         last_updated_unix: provider.last_updated_unix,
         update_interval_seconds: provider.update_interval_seconds,
         last_refresh_attempt_unix: state.last_attempt_unix,
@@ -1259,6 +1261,7 @@ mod control_provider_source_tests {
                 refreshing: true,
                 last_attempt_unix: Some(2),
                 last_error: Some("HTTP 500".into()),
+                ..Default::default()
             },
         );
 

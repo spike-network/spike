@@ -426,6 +426,7 @@ enum RuntimeRequest {
     InspectEditorTailscalePendingCount,
     StartProviderRefresh {
         id: Option<String>,
+        ids: Option<Vec<String>>,
     },
     ProviderRefresh {
         id: u64,
@@ -991,9 +992,11 @@ impl SpikeRuntime {
                     .map_err(|_| anyhow!("Editor identity staging inspection failed"))?;
                 Ok(serde_json::json!({"count": count}))
             }
-            RuntimeRequest::StartProviderRefresh { id } => {
-                serde_json::to_value(plane.start_embedded_provider_refresh_task(id)?)
-                    .context("serialize external resource refresh task")
+            RuntimeRequest::StartProviderRefresh { id, ids } => {
+                serde_json::to_value(plane.start_embedded_provider_refresh_request(
+                    spike_core::runtime::ControlProviderRefreshRequest { id, ids },
+                )?)
+                .context("serialize external resource refresh task")
             }
             RuntimeRequest::ProviderRefresh { id } => serde_json::to_value(
                 plane
@@ -1821,11 +1824,12 @@ mod tests {
         );
         // Identical text without the typed cause must never acquire a code.
         assert_eq!(
-            value(Err(anyhow!(ProviderRefreshRequestError::Busy.to_string())))["code"],
+            value(Err(anyhow!(
+                ProviderRefreshRequestError::Disabled.to_string()
+            )))["code"],
             Value::Null
         );
         for (error, code) in [
-            (ProviderRefreshRequestError::Busy, "provider_refresh_busy"),
             (
                 ProviderRefreshRequestError::Disabled,
                 "provider_refresh_disabled",
@@ -1852,6 +1856,21 @@ mod tests {
             .get("code")
             .is_none()
         );
+    }
+
+    #[test]
+    fn provider_refresh_request_accepts_explicit_ids() {
+        let request: RuntimeRequest = serde_json::from_str(
+            r#"{"command":"start_provider_refresh","ids":["mock-a","mock-b"]}"#,
+        )
+        .unwrap();
+        match request {
+            RuntimeRequest::StartProviderRefresh { id, ids } => {
+                assert!(id.is_none());
+                assert_eq!(ids, Some(vec!["mock-a".into(), "mock-b".into()]));
+            }
+            _ => panic!("wrong command"),
+        }
     }
 
     #[test]
@@ -4424,7 +4443,7 @@ mod tests {
         .expect("refresh start parses");
         assert!(matches!(
             start,
-            RuntimeRequest::StartProviderRefresh { id: Some(id) }
+            RuntimeRequest::StartProviderRefresh { id: Some(id), ids: None }
                 if id == "policy-path-example"
         ));
 

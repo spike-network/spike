@@ -588,6 +588,7 @@ impl<G> ControlApiClientImpl<G> {
     ) -> Result<ControlProviderRefreshResult, ControlClientError> {
         self.refresh_providers_request(&ControlProviderRefreshRequest {
             id: Some(id.to_string()),
+            ids: None,
         })
     }
 
@@ -595,18 +596,17 @@ impl<G> ControlApiClientImpl<G> {
         &self,
         request: &ControlProviderRefreshRequest,
     ) -> Result<ControlProviderRefreshResult, ControlClientError> {
-        let refreshed: ControlProviderRefreshResult = if request.id.is_some() {
-            self.post_json_body("providers/refresh", request)?
-        } else {
-            self.post_json("providers/refresh")?
-        };
+        let refreshed: ControlProviderRefreshResult =
+            if request.id.is_some() || request.ids.is_some() {
+                self.post_json_body("providers/refresh", request)?
+            } else {
+                self.post_json("providers/refresh")?
+            };
         if refreshed.schema_version != CONTROL_PROVIDER_REFRESH_SCHEMA_VERSION
             || !refreshed.ok
             || !refreshed.reload.ok
             || refreshed.reload.schema_version != CONTROL_RELOAD_SCHEMA_VERSION
             || refreshed.reload.revision == 0
-            || refreshed.provider_refresh.refreshing
-            || refreshed.provider_refresh.last_result.as_deref() != Some("success")
         {
             return Err(ControlClientError::InvalidReload(
                 "provider refresh response invariants are invalid".into(),
@@ -620,7 +620,7 @@ impl<G> ControlApiClientImpl<G> {
         &self,
         request: &ControlProviderRefreshRequest,
     ) -> Result<ControlProviderRefreshTask, ControlClientError> {
-        let task: ControlProviderRefreshTask = if request.id.is_some() {
+        let task: ControlProviderRefreshTask = if request.id.is_some() || request.ids.is_some() {
             self.post_json_body("provider-refreshes", request)?
         } else {
             self.post_json("provider-refreshes")?
@@ -1191,7 +1191,8 @@ fn validate_provider_refresh_task(
     let valid_provider_results = task.provider_results.iter().all(|result| {
         !result.provider_id.is_empty()
             && match result.status {
-                ControlProviderRefreshItemStatus::Pending => {
+                ControlProviderRefreshItemStatus::Pending
+                | ControlProviderRefreshItemStatus::Running => {
                     task.status == ControlProviderRefreshTaskStatus::Running
                         && result.error.is_none()
                 }
@@ -1211,7 +1212,6 @@ fn validate_provider_refresh_task(
         }
         ControlProviderRefreshTaskStatus::Failed => {
             task.completed_at_unix_ms.is_some()
-                && task.revision.is_none()
                 && task.error.as_ref().is_some_and(|error| !error.is_empty())
         }
     };
@@ -2240,6 +2240,23 @@ mod tests {
             validate_provider_refresh_task(&task),
             Err(ControlClientError::InvalidReload(_))
         ));
+    }
+
+    #[test]
+    fn refresh_tasks_accept_running_joined_items_and_partial_activation_revisions() {
+        let mut task: ControlProviderRefreshTask = serde_json::from_value(serde_json::json!({
+            "schema_version":CONTROL_PROVIDER_REFRESH_TASK_SCHEMA_VERSION,"id":1,"task_namespace":"mock-runtime",
+            "status":"running","started_at_unix_ms":1,
+            "provider_results":[{"provider_id":"mock-a","status":"running","joined":true}]
+        })).unwrap();
+        validate_provider_refresh_task(&task).unwrap();
+        task.status = ControlProviderRefreshTaskStatus::Failed;
+        task.completed_at_unix_ms = Some(2);
+        task.revision = Some(3);
+        task.error = Some("1 external resource(s) did not update".into());
+        task.provider_results[0].status = ControlProviderRefreshItemStatus::Failed;
+        task.provider_results[0].error = Some("Mock failure".into());
+        validate_provider_refresh_task(&task).unwrap();
     }
 
     #[test]

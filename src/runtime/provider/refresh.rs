@@ -381,6 +381,8 @@ fn unix_now() -> u64 {
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub(crate) struct ProviderItemState {
     pub(crate) refreshing: bool,
+    pub(crate) refresh_state: crate::runtime::ControlProviderRefreshState,
+    pub(crate) last_successful_activation_unix_ms: Option<u64>,
     pub(crate) last_attempt_unix: Option<u64>,
     pub(crate) last_error: Option<String>,
 }
@@ -436,7 +438,31 @@ impl ProviderLoadOutcomes {
 }
 
 impl ProviderItemStates {
+    pub(crate) fn phase(&self, id: &str, phase: crate::runtime::ControlProviderRefreshState) {
+        let mut states = self.lock();
+        let state = states.entry(id.into()).or_default();
+        state.refresh_state = phase;
+        state.refreshing = phase != crate::runtime::ControlProviderRefreshState::Idle;
+    }
+
+    pub(crate) fn remove(&self, id: &str) {
+        self.lock().remove(id);
+    }
+
+    pub(crate) fn finish_loaded(&self, id: &str, error: Option<String>) {
+        let mut states = self.lock();
+        let state = states.entry(id.into()).or_default();
+        if !state.refreshing {
+            Self::finish_state(state, error);
+        }
+    }
+
+    pub(crate) fn retain_inventory(&self, ids: &BTreeSet<String>) {
+        self.lock()
+            .retain(|id, state| state.refreshing || ids.contains(id));
+    }
     /// Marks the given providers as refreshing until the returned guard drops.
+    #[cfg(test)]
     pub(crate) fn begin<'a>(&'a self, ids: Vec<String>) -> ProviderItemRefreshGuard<'a> {
         let mut states = self.lock();
         for id in &ids {
@@ -448,8 +474,27 @@ impl ProviderItemStates {
     pub(crate) fn finish(&self, id: &str, error: Option<String>) {
         let mut states = self.lock();
         let state = states.entry(id.to_owned()).or_default();
+        Self::finish_state(state, error);
+    }
+
+    fn finish_state(state: &mut ProviderItemState, error: Option<String>) {
         state.refreshing = false;
+        state.refresh_state = crate::runtime::ControlProviderRefreshState::Idle;
         state.last_attempt_unix = Some(unix_now());
+        if error.is_none() {
+            let now = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_millis() as u64;
+            state.last_successful_activation_unix_ms = Some(
+                now.max(
+                    state
+                        .last_successful_activation_unix_ms
+                        .unwrap_or(0)
+                        .saturating_add(1),
+                ),
+            );
+        }
         state.last_error = error.map(bounded_provider_refresh_item_error);
     }
 
@@ -466,11 +511,13 @@ impl ProviderItemStates {
     }
 }
 
+#[cfg(test)]
 pub(crate) struct ProviderItemRefreshGuard<'a> {
     states: &'a ProviderItemStates,
     ids: Vec<String>,
 }
 
+#[cfg(test)]
 impl Drop for ProviderItemRefreshGuard<'_> {
     fn drop(&mut self) {
         let mut states = self.states.lock();
@@ -838,6 +885,7 @@ fn due_external_providers_at(
         .collect()
 }
 
+#[cfg(test)]
 pub(crate) fn find_external_provider<'a>(
     providers: &'a [ExternalProvider],
     id: &str,

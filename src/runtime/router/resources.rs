@@ -223,6 +223,7 @@ async fn load_inner(
                 .await;
                 if let Some(progress) = progress {
                     progress(ControlProviderRefreshItem {
+                        joined: false,
                         provider_id: provider_id("ruleset", "", &url),
                         status: if result.is_ok() {
                             ControlProviderRefreshItemStatus::Succeeded

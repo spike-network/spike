@@ -3445,6 +3445,15 @@
             "null"
           ]
         },
+        "last_successful_activation_unix_ms": {
+          "description": "Monotonic within this runtime, including same-second activations.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
         "last_updated_unix": {
           "format": "uint64",
           "minimum": 0,
@@ -3459,6 +3468,10 @@
             "$ref": "#/$defs/ControlProviderReference"
           },
           "type": "array"
+        },
+        "refresh_state": {
+          "$ref": "#/$defs/ControlProviderRefreshState",
+          "default": "idle"
         },
         "refreshing": {
           "default": false,
@@ -3498,6 +3511,7 @@
         "source_kind",
         "status",
         "refreshing",
+        "refresh_state",
         "update_interval_seconds"
       ],
       "type": "object"
@@ -3659,6 +3673,10 @@
             "null"
           ]
         },
+        "joined": {
+          "description": "This request joined an existing refresh instead of starting a download.",
+          "type": "boolean"
+        },
         "provider_id": {
           "type": "string"
         },
@@ -3675,6 +3693,7 @@
     "ControlProviderRefreshItemStatus": {
       "enum": [
         "pending",
+        "running",
         "succeeded",
         "failed",
         "skipped"
@@ -3687,6 +3706,15 @@
           "description": "When set, only this provider is force-fetched before reload.",
           "type": [
             "string",
+            "null"
+          ]
+        },
+        "ids": {
+          "items": {
+            "type": "string"
+          },
+          "type": [
+            "array",
             "null"
           ]
         }
@@ -3731,6 +3759,15 @@
         "provider_refresh"
       ],
       "type": "object"
+    },
+    "ControlProviderRefreshState": {
+      "enum": [
+        "idle",
+        "queued",
+        "downloading",
+        "activating"
+      ],
+      "type": "string"
     },
     "ControlProviderRefreshTask": {
       "description": "One asynchronous operator-requested provider refresh.",

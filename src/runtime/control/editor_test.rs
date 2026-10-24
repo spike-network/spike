@@ -832,11 +832,11 @@ mod tests {
             .unwrap()
         }
 
-        async fn plane(&self) -> ControlPlane {
+        async fn plane(&self) -> Arc<ControlPlane> {
             self.plane_with_default_listener(true).await
         }
 
-        async fn plane_with_default_listener(&self, enabled: bool) -> ControlPlane {
+        async fn plane_with_default_listener(&self, enabled: bool) -> Arc<ControlPlane> {
             self.plane_with_bundled(&Default::default(), enabled).await
         }
 
@@ -844,7 +844,7 @@ mod tests {
             &self,
             bundled: &crate::runtime::BundledGeodata,
             enabled: bool,
-        ) -> ControlPlane {
+        ) -> Arc<ControlPlane> {
             let effective = crate::runtime::EffectiveConfigOptions {
                 disable_default_mixed_listener: !enabled,
                 ..Default::default()
@@ -858,7 +858,7 @@ mod tests {
             &self,
             bundled: &crate::runtime::BundledGeodata,
             effective: crate::runtime::EffectiveConfigOptions,
-        ) -> ControlPlane {
+        ) -> Arc<ControlPlane> {
             let metrics = crate::runtime::stats::RuntimeMetrics::new();
             let snapshot = self.snapshot_with_metrics(7, bundled, &metrics).await;
             let stores =
@@ -887,7 +887,7 @@ mod tests {
                 tracing_subscriber::EnvFilter,
                 tracing_subscriber::Registry,
             >::new(tracing_subscriber::EnvFilter::new("off"));
-            ControlPlane::new(
+            Arc::new(ControlPlane::new(
                 Arc::new(ArcSwap::from(snapshot)),
                 crate::runtime::stats::ConnectionLog::new_inner(16, None, metrics),
                 self.directories.clone(),
@@ -900,7 +900,7 @@ mod tests {
                 false,
                 tokio_util::sync::CancellationToken::new(),
                 true,
-            )
+            ))
         }
     }
 
@@ -1255,7 +1255,7 @@ mod tests {
                 ),
             )
             .unwrap();
-            let plane = Arc::new(fixture.plane_with_default_listener(false).await);
+            let plane = fixture.plane_with_default_listener(false).await;
             plane.attach_current_runtime();
             let exchange = async {
                 let (mut stream, _) =
@@ -1308,7 +1308,7 @@ mod tests {
                 $done({title:'Result',content:JSON.stringify({input:$input,trigger:$trigger,count,argument:$argument}),style:'good',icon:'bolt.fill','icon-color':'00AA11'});
             }
         "#).unwrap();
-        let plane = Arc::new(fixture.plane_with_default_listener(false).await);
+        let plane = fixture.plane_with_default_listener(false).await;
         plane.attach_current_runtime();
         let initial = plane.panels();
         assert_eq!(initial["panels"][0]["name"], "Static");
@@ -1404,7 +1404,7 @@ mod tests {
         let source = "[Rule]\nFINAL,DIRECT\n[Panel]\nStatus = title=Initial,script-name=report\n[Script]\nreport = type=generic,script-path=panel.js\n";
         std::fs::write(fixture.root.join("panel.js"), "$done({title:'Result'});").unwrap();
         std::fs::write(&fixture.active, source).unwrap();
-        let plane = Arc::new(fixture.plane_with_default_listener(false).await);
+        let plane = fixture.plane_with_default_listener(false).await;
         plane.attach_current_runtime();
         plane.refresh_panel("Status", Button).await.unwrap();
         let revision = plane.current().revision;
@@ -1458,7 +1458,7 @@ mod tests {
              FINAL,REJECT,notification-text=Final\n",
         )
         .unwrap();
-        let plane = Arc::new(fixture.plane_with_default_listener(false).await);
+        let plane = fixture.plane_with_default_listener(false).await;
         plane.attach_current_runtime();
         let mut script_events = plane.take_script_events();
         let snapshot = plane.current();
@@ -2284,7 +2284,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn geodata_manual_update_rejects_missing_source_and_busy_refresh() {
+    async fn geodata_manual_update_rejects_missing_source() {
         let fixture = Fixture::new();
         let plane = fixture.plane().await;
         let baseline = plane.current();
@@ -2295,12 +2295,6 @@ mod tests {
             let error = plane.update_geodata(database).await.unwrap_err();
             assert!(error.to_string().contains("source is not configured"));
         }
-        let _guard = plane.provider_refresh_lock.lock().await;
-        let error = plane
-            .update_geodata(crate::runtime::ControlGeodataDatabase::Country)
-            .await
-            .unwrap_err();
-        assert!(error.to_string().contains("refresh is already running"));
         assert!(Arc::ptr_eq(&plane.current(), &baseline));
     }
 
@@ -2432,7 +2426,7 @@ mod tests {
             for name in ["Mock-A.rules", "Mock-B.rules"] {
                 std::fs::write(fixture.root.join(name), "DOMAIN,example.test\n").unwrap();
             }
-            let plane = Arc::new(fixture.plane().await);
+            let plane = fixture.plane().await;
             let rows = plane.list_providers().providers;
             assert_eq!(rows.len(), 2);
             let selected = &rows[0].id;
@@ -2473,7 +2467,7 @@ mod tests {
     #[tokio::test]
     async fn embedded_provider_refresh_keeps_typed_request_errors() {
         let fixture = Fixture::new();
-        let plane = Arc::new(fixture.plane().await);
+        let plane = fixture.plane().await;
         let disabled = plane
             .start_embedded_provider_refresh_task(None)
             .unwrap_err();
@@ -2483,16 +2477,6 @@ mod tests {
                 .unwrap()
                 .code(),
             Some("provider_refresh_disabled")
-        );
-        plane.provider_refresh_state.begin_attempt();
-        let busy = plane
-            .start_embedded_provider_refresh_task(None)
-            .unwrap_err();
-        assert_eq!(
-            busy.downcast_ref::<ProviderRefreshRequestError>()
-                .unwrap()
-                .code(),
-            Some("provider_refresh_busy")
         );
     }
 
@@ -2505,7 +2489,7 @@ mod tests {
                     "[General]\nmixed-port=0\n{key}=file:///mock.mmdb\ndisable-geoip-db-auto-update={disabled}\n[Rule]\nFINAL,DIRECT\n"
                 );
                 std::fs::write(&fixture.active, &source).unwrap();
-                let plane = Arc::new(fixture.plane().await);
+                let plane = fixture.plane().await;
                 let baseline = plane.current();
                 let stores = plane.current_stores();
                 let providers = plane.list_providers().providers;
@@ -2516,7 +2500,6 @@ mod tests {
                 if disabled {
                     assert_eq!(providers[0].update_interval_seconds, 0);
                 }
-                let expected = format!("{}: ", providers[0].id);
                 let started = plane.start_embedded_provider_refresh_task(None).unwrap();
                 let task = tokio::time::timeout(std::time::Duration::from_secs(2), async {
                     loop {
@@ -2534,7 +2517,8 @@ mod tests {
                     task.status,
                     crate::runtime::ControlProviderRefreshTaskStatus::Failed
                 );
-                assert!(task.error.unwrap().contains(&expected));
+                assert!(task.error.unwrap().contains("1 external resource(s)"));
+                assert!(task.provider_results[0].error.is_some());
                 assert!(Arc::ptr_eq(&plane.current(), &baseline));
                 assert!(Arc::ptr_eq(&plane.current_stores(), &stores));
                 assert_eq!(std::fs::read_to_string(&fixture.active).unwrap(), source);
@@ -2624,6 +2608,383 @@ mod tests {
             .unwrap()
             .set_modified(std::time::SystemTime::now() - age)
             .unwrap();
+    }
+
+    async fn serve_independent_rules(
+        bodies: Vec<String>,
+    ) -> (
+        std::net::SocketAddr,
+        Arc<std::sync::Mutex<Vec<usize>>>,
+        Vec<Arc<tokio::sync::Semaphore>>,
+        tokio::task::JoinHandle<()>,
+    ) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let requests = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let gates: Vec<_> = bodies
+            .iter()
+            .map(|_| Arc::new(tokio::sync::Semaphore::new(0)))
+            .collect();
+        let server = tokio::spawn({
+            let gates = gates.clone();
+            let requests = Arc::clone(&requests);
+            async move {
+                let mut connections = tokio::task::JoinSet::new();
+                loop {
+                    let (mut socket, _) = listener.accept().await.unwrap();
+                    let gates = gates.clone();
+                    let bodies = bodies.clone();
+                    let requests = Arc::clone(&requests);
+                    connections.spawn(async move {
+                        let mut bytes = [0;4096];
+                        let count = socket.read(&mut bytes).await.unwrap();
+                        let request = String::from_utf8_lossy(&bytes[..count]);
+                        let index: usize = request.split_whitespace().nth(1).unwrap().trim_start_matches('/').parse().unwrap();
+                        requests.lock().unwrap().push(index);
+                        let _permit = gates[index].acquire().await.unwrap();
+                        let body = &bodies[index];
+                        socket.write_all(format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).as_bytes()).await.unwrap();
+                    });
+                    while connections.try_join_next().is_some() {}
+                }
+            }
+        });
+        (address, requests, gates, server)
+    }
+
+    async fn wait_independent(predicate: impl Fn() -> bool) {
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            while !predicate() {
+                tokio::time::sleep(std::time::Duration::from_millis(2)).await;
+            }
+        })
+        .await
+        .unwrap();
+    }
+
+    async fn independent_plane(
+        fixture: &Fixture,
+        address: std::net::SocketAddr,
+        count: usize,
+    ) -> Arc<ControlPlane> {
+        let mut rules = String::new();
+        for index in 0..count {
+            let url = format!("http://{address}/{index}");
+            seed_rule_set_cache(
+                fixture,
+                &url,
+                &format!("DOMAIN,old-{index}.example.test\n"),
+                std::time::Duration::from_secs(7200),
+            );
+            rules.push_str(&format!("RULE-SET,{url},REJECT,update-interval=3600\n"));
+        }
+        std::fs::write(
+            &fixture.active,
+            format!("[General]\ndns-server=192.0.2.53\n[Rule]\n{rules}FINAL,DIRECT\n"),
+        )
+        .unwrap();
+        fixture.plane_with_default_listener(false).await
+    }
+
+    #[tokio::test]
+    async fn independent_refresh_joins_manual_all_and_scheduler_and_coalesces_after_downloads() {
+        use crate::runtime::{
+            ControlProviderRefreshRequest as Request, ControlProviderRefreshTaskStatus as Status,
+        };
+        let (address, requests, gates, server) = serve_independent_rules(
+            (0..3)
+                .map(|i| format!("DOMAIN,new-{i}.example.test\n"))
+                .collect(),
+        )
+        .await;
+        let fixture = Fixture::new();
+        let plane = independent_plane(&fixture, address, 3).await;
+        let inventory = plane.list_providers().providers;
+        let id = |index: usize| {
+            inventory
+                .iter()
+                .find(|p| p.source.ends_with(&format!("/{index}")))
+                .unwrap()
+                .id
+                .clone()
+        };
+        let baseline = plane.current().revision;
+        let reload = plane.reload_lock.lock().await;
+        let a = plane
+            .start_embedded_provider_refresh_task(Some(id(0)))
+            .unwrap();
+        wait_independent(|| requests.lock().unwrap().contains(&0)).await;
+        let b = plane
+            .start_embedded_provider_refresh_task(Some(id(1)))
+            .unwrap();
+        wait_independent(|| requests.lock().unwrap().contains(&1)).await;
+        let all = plane
+            .start_embedded_provider_refresh_request(Request::default())
+            .unwrap();
+        assert_eq!(all.provider_results.len(), 3);
+        assert_eq!(all.provider_results.iter().filter(|p| p.joined).count(), 2);
+        let scheduled = tokio::spawn({
+            let plane = Arc::clone(&plane);
+            async move { plane.refresh_due_providers().await.unwrap() }
+        });
+        wait_independent(|| requests.lock().unwrap().len() == 3).await;
+        for gate in &gates {
+            gate.add_permits(1);
+        }
+        wait_independent(|| {
+            plane
+                .list_providers()
+                .providers
+                .iter()
+                .all(|p| p.refresh_state == crate::runtime::ControlProviderRefreshState::Activating)
+        })
+        .await;
+        for task in [&a, &b, &all] {
+            let task = plane.provider_refresh_task(task.id).unwrap();
+            assert_eq!(task.status, Status::Running);
+            assert!(
+                task.provider_results
+                    .iter()
+                    .all(|p| p.status == crate::runtime::ControlProviderRefreshItemStatus::Running)
+            );
+        }
+        assert_eq!(
+            plane.current().revision,
+            baseline,
+            "downloads are not an activation"
+        );
+        drop(reload);
+        wait_independent(|| plane.provider_refresh_task(all.id).unwrap().status != Status::Running)
+            .await;
+        for task in [&a, &b, &all] {
+            assert_eq!(
+                plane.provider_refresh_task(task.id).unwrap().status,
+                Status::Succeeded
+            );
+        }
+        assert!(scheduled.await.unwrap().failures.is_empty());
+        assert_eq!(
+            plane.current().revision,
+            baseline + 1,
+            "one coalesced rebuild"
+        );
+        let mut counts = requests.lock().unwrap().clone();
+        counts.sort();
+        assert_eq!(counts, [0, 1, 2]);
+        for row in plane.list_providers().providers {
+            assert!(!row.refreshing);
+            assert!(row.last_successful_activation_unix_ms.is_some());
+        }
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn independent_refresh_failed_batch_retries_individually_and_keeps_good_results_live() {
+        use crate::runtime::{
+            ControlProviderRefreshItemStatus as Item, ControlProviderRefreshTaskStatus as Status,
+        };
+        let (address, requests, gates, server) = serve_independent_rules(vec![
+            "DOMAIN,new.example.test\n".into(),
+            "RULE-SET,https://example.test/mock-not-in-cache\n".into(),
+        ])
+        .await;
+        let fixture = Fixture::new();
+        let plane = independent_plane(&fixture, address, 2).await;
+        let baseline = plane.current().revision;
+        let reload = plane.reload_lock.lock().await;
+        let task = plane.start_embedded_provider_refresh_task(None).unwrap();
+        wait_independent(|| requests.lock().unwrap().len() == 2).await;
+        for gate in &gates {
+            gate.add_permits(1);
+        }
+        wait_independent(|| {
+            plane
+                .list_providers()
+                .providers
+                .iter()
+                .all(|p| p.refresh_state == crate::runtime::ControlProviderRefreshState::Activating)
+        })
+        .await;
+        drop(reload);
+        wait_independent(|| {
+            plane.provider_refresh_task(task.id).unwrap().status != Status::Running
+        })
+        .await;
+        let task = plane.provider_refresh_task(task.id).unwrap();
+        assert_eq!(task.status, Status::Failed);
+        assert_eq!(
+            task.provider_results
+                .iter()
+                .filter(|p| p.status == Item::Succeeded)
+                .count(),
+            1
+        );
+        assert_eq!(
+            task.provider_results
+                .iter()
+                .filter(|p| p.status == Item::Failed)
+                .count(),
+            1
+        );
+        assert_eq!(plane.current().revision, baseline + 1);
+        assert_eq!(
+            plane
+                .current()
+                .router
+                .match_policy(&crate::runtime::router::RequestMeta {
+                    host: "new.example.test".into(),
+                    port: 443,
+                    ..Default::default()
+                }),
+            "REJECT"
+        );
+        assert_eq!(
+            requests.lock().unwrap().len(),
+            2,
+            "fallback activates downloaded contents without refetching"
+        );
+        let rows = plane.list_providers().providers;
+        assert_eq!(
+            rows.iter()
+                .filter(|p| p.last_refresh_error.is_some())
+                .count(),
+            1
+        );
+        assert!(!task.error.unwrap().contains("http"));
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn independent_refresh_drops_removed_profile_resources_without_activation() {
+        use crate::runtime::{
+            ControlProviderRefreshItemStatus as Item, ControlProviderRefreshTaskStatus as Status,
+        };
+        let (address, requests, gates, server) =
+            serve_independent_rules(vec!["DOMAIN,new.example.test\n".into()]).await;
+        let fixture = Fixture::new();
+        let plane = independent_plane(&fixture, address, 1).await;
+        let task = plane.start_embedded_provider_refresh_task(None).unwrap();
+        wait_independent(|| requests.lock().unwrap().len() == 1).await;
+        std::fs::write(
+            &fixture.edited,
+            "[General]\ndns-server=192.0.2.53\n[Rule]\nFINAL,DIRECT\n",
+        )
+        .unwrap();
+        plane.switch_named_profile("Edited").await.unwrap();
+        let revision = plane.current().revision;
+        gates[0].add_permits(1);
+        wait_independent(|| {
+            plane.provider_refresh_task(task.id).unwrap().status != Status::Running
+        })
+        .await;
+        assert_eq!(
+            plane
+                .provider_refresh_task(task.id)
+                .unwrap()
+                .provider_results[0]
+                .status,
+            Item::Skipped
+        );
+        assert_eq!(plane.current().revision, revision);
+        assert!(plane.list_providers().providers.is_empty());
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn independent_refresh_bounds_downloads_and_keeps_excess_resources_queued() {
+        use crate::runtime::{
+            ControlProviderRefreshState as Phase, ControlProviderRefreshTaskStatus as Status,
+        };
+        let count = super::super::PROVIDER_REFRESH_CONCURRENCY + 1;
+        let (address, requests, gates, server) =
+            serve_independent_rules(vec!["DOMAIN,new.example.test\n".into(); count]).await;
+        let fixture = Fixture::new();
+        let plane = independent_plane(&fixture, address, count).await;
+        let task = plane.start_embedded_provider_refresh_task(None).unwrap();
+        wait_independent(|| requests.lock().unwrap().len() == count - 1).await;
+        let rows = plane.list_providers();
+        assert!(rows.refreshing);
+        assert_eq!(
+            rows.providers
+                .iter()
+                .filter(|p| p.refresh_state == Phase::Downloading)
+                .count(),
+            count - 1
+        );
+        assert_eq!(
+            rows.providers
+                .iter()
+                .filter(|p| p.refresh_state == Phase::Queued)
+                .count(),
+            1
+        );
+        assert!(rows.providers.iter().all(|p| p.refreshing));
+        for gate in gates {
+            gate.add_permits(1);
+        }
+        wait_independent(|| {
+            plane.provider_refresh_task(task.id).unwrap().status != Status::Running
+        })
+        .await;
+        assert_eq!(
+            plane.provider_refresh_task(task.id).unwrap().status,
+            Status::Succeeded
+        );
+        assert_eq!(requests.lock().unwrap().len(), count);
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn independent_refresh_id_lists_validate_before_queueing_and_deduplicate() {
+        use crate::runtime::{
+            ControlProviderRefreshRequest as Request, ControlProviderRefreshTaskStatus as Status,
+        };
+        let fixture = Fixture::new();
+        std::fs::write(
+            &fixture.active,
+            "[Rule]\nRULE-SET,mock.rules,DIRECT\nFINAL,DIRECT\n",
+        )
+        .unwrap();
+        std::fs::write(fixture.root.join("mock.rules"), "DOMAIN,example.test\n").unwrap();
+        let plane = fixture.plane_with_default_listener(false).await;
+        let id = plane.list_providers().providers[0].id.clone();
+        for request in [
+            Request {
+                id: Some(id.clone()),
+                ids: Some(vec![id.clone()]),
+            },
+            Request {
+                id: None,
+                ids: Some(vec![]),
+            },
+            Request {
+                id: None,
+                ids: Some(vec![id.clone(), "mock-unknown".into()]),
+            },
+        ] {
+            assert!(
+                plane
+                    .start_embedded_provider_refresh_request(request)
+                    .is_err()
+            );
+            assert!(!plane.list_providers().refreshing);
+        }
+        let task = plane
+            .start_embedded_provider_refresh_request(Request {
+                id: None,
+                ids: Some(vec![id.clone(), id]),
+            })
+            .unwrap();
+        assert_eq!(task.provider_results.len(), 1);
+        wait_independent(|| {
+            plane.provider_refresh_task(task.id).unwrap().status != Status::Running
+        })
+        .await;
+        assert_eq!(
+            plane.provider_refresh_task(task.id).unwrap().status,
+            Status::Succeeded
+        );
     }
 
     #[tokio::test]
@@ -3159,7 +3520,7 @@ mod tests {
             "[General]\nmixed-port=0\n[Rule]\nFINAL,DIRECT\n",
         )
         .unwrap();
-        let plane = Arc::new(fixture.plane().await);
+        let plane = fixture.plane().await;
         let original = plane.state.load_full();
         let original_stores = plane.current_stores();
         let writer = crate::runtime::provider::cache_generation::CacheGeneration::begin(
@@ -3194,7 +3555,7 @@ mod tests {
             "[General]\nmixed-port=0\n[Rule]\nFINAL,DIRECT\n",
         )
         .unwrap();
-        let plane = Arc::new(fixture.plane().await);
+        let plane = fixture.plane().await;
         let original = plane.state.load_full();
         let original_stores = plane.current_stores();
         std::fs::write(
@@ -3702,7 +4063,7 @@ mod tests {
             "[General]\nmixed-port=0\n[Rule]\nFINAL,DIRECT\n",
         )
         .unwrap();
-        let plane = Arc::new(fixture.plane().await);
+        let plane = fixture.plane().await;
         let current = plane.state.load_full();
         let stores = plane.current_stores();
         let startup = plane
@@ -3880,7 +4241,7 @@ mod tests {
     #[tokio::test]
     async fn staging_identity_task_rejects_unowned_or_closed_requests_without_creating_storage() {
         let fixture = Fixture::new();
-        let plane = Arc::new(fixture.plane().await);
+        let plane = fixture.plane().await;
         let owner = plane.create_editor_tailscale_authorization_owner().unwrap();
         let other = plane.create_editor_tailscale_authorization_owner().unwrap();
         for candidate in [&owner, &other, "mock-unknown-owner"] {
@@ -3919,7 +4280,7 @@ mod tests {
     #[tokio::test]
     async fn save_preview_rejects_unowned_or_closed_requests_without_creating_storage() {
         let fixture = Fixture::new();
-        let plane = Arc::new(fixture.plane().await);
+        let plane = fixture.plane().await;
         let owner = plane.create_editor_tailscale_authorization_owner().unwrap();
         let draft = || crate::runtime::profile_section_preview::EditorProxySaveDraft::Proxy {
             proxy_path: fixture.edited.clone(),
@@ -3964,7 +4325,7 @@ mod tests {
     #[tokio::test]
     async fn prepared_publication_rejects_unowned_or_closed_requests_without_creating_storage() {
         let fixture = Fixture::new();
-        let plane = Arc::new(fixture.plane().await);
+        let plane = fixture.plane().await;
         let owner = plane.create_editor_tailscale_authorization_owner().unwrap();
         for candidate in [&owner, "mock-unknown-owner"] {
             assert!(
@@ -3999,7 +4360,7 @@ mod tests {
     async fn current_activation_decision_and_commit_reject_unowned_or_closed_requests_without_writes()
      {
         let fixture = Fixture::new();
-        let plane = Arc::new(fixture.plane().await);
+        let plane = fixture.plane().await;
         let owner = plane.create_editor_tailscale_authorization_owner().unwrap();
         for request_owner in [&owner, "mock-unknown-owner"] {
             assert!(
@@ -4186,7 +4547,7 @@ mod tests {
         std::fs::write(&tunnel, tunnel_source).unwrap();
         // Copy graphs address their root canonically; temp directories may be symlinks.
         fixture.active = fixture.edited.canonicalize().unwrap();
-        let plane = Arc::new(fixture.plane().await);
+        let plane = fixture.plane().await;
         let tasks = &plane.editor_authorizations;
         let owner = tasks.create_owner().unwrap();
         let original = plane.state.load_full();
@@ -4507,13 +4868,12 @@ mod tests {
             } else {
                 fixture.plane().await
             };
-            plane.editor_authorizations =
+            Arc::get_mut(&mut plane).unwrap().editor_authorizations =
                 authorization_tasks::EditorTailscaleAuthorizationTasks::new(
                     1,
                     4,
                     std::time::Duration::from_secs(30),
                 );
-            let plane = Arc::new(plane);
             if occupied.is_some() {
                 let plan = plane
                     .transparent
@@ -4996,9 +5356,13 @@ mod tests {
         }
         let mut plane = fixture.plane().await;
         if retirement.starts_with("publish-candidate-production") {
-            plane.transparent.reload_config.effective.mtproto_port = Some(43125);
+            Arc::get_mut(&mut plane)
+                .unwrap()
+                .transparent
+                .reload_config
+                .effective
+                .mtproto_port = Some(43125);
         }
-        let plane = Arc::new(plane);
         // Expiring scenarios advance the clock past this lifetime once
         // they reach the step under test, so it only needs to outlast
         // every step of a loaded test run.
@@ -6496,7 +6860,7 @@ mod tests {
         drop(listener);
         for retirement in ["cancel", "replaced"] {
             let fixture = Fixture::new();
-            let plane = Arc::new(fixture.plane().await);
+            let plane = fixture.plane().await;
             let tasks = authorization_tasks::EditorTailscaleAuthorizationTasks::new(
                 1,
                 4,
@@ -6829,7 +7193,7 @@ mod tests {
         let fixture = Fixture::new();
         let second = Fixture::new();
         let third = Fixture::new();
-        let plane = Arc::new(fixture.plane().await);
+        let plane = fixture.plane().await;
         let tasks = authorization_tasks::EditorTailscaleAuthorizationTasks::new(
             2,
             3,
@@ -6908,7 +7272,7 @@ mod tests {
         let lifetime = std::time::Duration::from_secs(60);
         for retirement in ["cancel", "expire", "abort"] {
             let fixture = Fixture::new();
-            let plane = Arc::new(fixture.plane().await);
+            let plane = fixture.plane().await;
             let tasks = authorization_tasks::EditorTailscaleAuthorizationTasks::new(1, 2, lifetime);
             let owner = tasks.create_owner().unwrap();
             let task = tasks
@@ -6976,7 +7340,7 @@ mod tests {
     async fn editor_authorization_tasks_expire_unpublished_identity_and_bound_terminal_records() {
         use EditorTailscaleAuthorizationTaskStatus as Status;
         let fixture = Fixture::new();
-        let plane = Arc::new(fixture.plane().await);
+        let plane = fixture.plane().await;
         let lifetime = std::time::Duration::from_secs(60);
         let tasks = authorization_tasks::EditorTailscaleAuthorizationTasks::new(1, 2, lifetime);
         let up = "touch \"$0.approved\"";
@@ -7013,7 +7377,7 @@ mod tests {
         use EditorTailscaleAuthorizationTaskStatus as Status;
         for kind in ["managed", "unrelated", "tunnel-managed", "stale"] {
             let fixture = Fixture::new();
-            let plane = Arc::new(fixture.plane().await);
+            let plane = fixture.plane().await;
             let tasks = authorization_tasks::EditorTailscaleAuthorizationTasks::default();
             let owner = tasks.create_owner().unwrap();
             let mut request = authorization_request(&fixture, &plane, &owner, "exit 0").await;
@@ -7054,7 +7418,7 @@ mod tests {
     async fn editor_authorization_tasks_close_owners_and_reject_late_requests() {
         use EditorTailscaleAuthorizationTaskStatus as Status;
         let fixture = Fixture::new();
-        let plane = Arc::new(fixture.plane().await);
+        let plane = fixture.plane().await;
         let tasks = authorization_tasks::EditorTailscaleAuthorizationTasks::default();
         let owners: Vec<_> = (0..32).map(|_| tasks.create_owner().unwrap()).collect();
         assert!(tasks.create_owner().is_err());
@@ -7081,7 +7445,7 @@ mod tests {
     async fn editor_authorization_tasks_invalidate_unpublished_identity_on_source_change() {
         use EditorTailscaleAuthorizationTaskStatus as Status;
         let fixture = Fixture::new();
-        let plane = Arc::new(fixture.plane().await);
+        let plane = fixture.plane().await;
         let tasks = authorization_tasks::EditorTailscaleAuthorizationTasks::default();
         let owner = tasks.create_owner().unwrap();
         let request =
@@ -7105,7 +7469,7 @@ mod tests {
         use EditorTailscaleAuthorizationTaskStatus as Status;
         for replace in [false, true] {
             let fixture = Fixture::new();
-            let plane = Arc::new(fixture.plane().await);
+            let plane = fixture.plane().await;
             let tasks = authorization_tasks::EditorTailscaleAuthorizationTasks::default();
             let owner = tasks.create_owner().unwrap();
             let request =
@@ -7156,7 +7520,7 @@ mod tests {
         use EditorTailscaleAuthorizationTaskStatus as Status;
         let fixture = Fixture::new();
         let second = Fixture::new();
-        let plane = Arc::new(fixture.plane().await);
+        let plane = fixture.plane().await;
         let owner = plane.create_editor_tailscale_authorization_owner().unwrap();
         let other = plane.create_editor_tailscale_authorization_owner().unwrap();
         let pending = plane.start_editor_tailscale_authorization(authorization_request(&fixture, &plane, &owner,
@@ -7425,7 +7789,7 @@ mod tests {
                 .unwrap();
             }
         });
-        let plane = Arc::new(fixture.plane().await);
+        let plane = fixture.plane().await;
         let definition = format!(
             "https,127.0.0.1,{port},skip-cert-verify=true,client-cert=Client Identity,test-url=http://probe.example.test/"
         );
@@ -7687,7 +8051,7 @@ mod tests {
     #[tokio::test]
     async fn editor_keystore_dependency_limits_precede_storage_creation() {
         let fixture = Fixture::new();
-        let plane = Arc::new(fixture.plane().await);
+        let plane = fixture.plane().await;
         for oversized in [false, true] {
             let mut request = task_request(&fixture, "direct");
             request.keystore_draft = Some(
@@ -7727,7 +8091,7 @@ mod tests {
         let fixture = Fixture::new();
         let original = "[Proxy]\nDraft = tailscale,section-name=mock-tunnel\n[Tailscale mock-tunnel]\nauth-key=mock-secret\n[Rule]\nFINAL,DIRECT\n";
         std::fs::write(&fixture.edited, original).unwrap();
-        let plane = Arc::new(fixture.plane().await);
+        let plane = fixture.plane().await;
         let request = named_tunnel_request(
             &fixture,
             "tailscale,section-name=mock-tunnel",
@@ -7762,7 +8126,7 @@ mod tests {
             "[Proxy]\nDraft = wireguard,section-name=mock-tunnel\n[WireGuard mock-tunnel]\nprivate-key=AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE=\nself-ip=192.0.2.2\npeer={saved_peer}\n[Rule]\nFINAL,DIRECT\n"
         );
         std::fs::write(&fixture.edited, &original).unwrap();
-        let plane = Arc::new(fixture.plane().await);
+        let plane = fixture.plane().await;
         let request = named_tunnel_request(
             &fixture,
             "wireguard,section-name=mock-tunnel",
@@ -7837,7 +8201,7 @@ mod tests {
         );
         std::fs::write(&fixture.edited, &original).unwrap();
         std::fs::write(&tunnel_path, &tunnel_source).unwrap();
-        let plane = Arc::new(fixture.plane().await);
+        let plane = fixture.plane().await;
         let active = plane.state.load_full();
         let active_groups = active.engine.group_runtime_state().await;
         let request = named_tunnel_request(
@@ -7933,7 +8297,7 @@ mod tests {
     #[tokio::test]
     async fn editor_tasks_manage_one_temporary_namespace_and_clean_it_on_shutdown() {
         let fixture = Fixture::new();
-        let plane = Arc::new(fixture.plane().await);
+        let plane = fixture.plane().await;
         assert!(plane.editor_tests.temporary_storage_root().is_none());
         let first = plane
             .start_editor_protocol_test_in_temporary_storage(task_request(&fixture, "reject"))
@@ -7971,7 +8335,7 @@ mod tests {
     async fn editor_tasks_bound_admission_and_shutdown_actual_connections() {
         use tokio::io::AsyncReadExt;
         let fixture = Fixture::new();
-        let plane = Arc::new(fixture.plane().await);
+        let plane = fixture.plane().await;
         let parent = fixture.root.join("task-storage");
         crate::runtime::directories::ensure_private_directory(&parent).unwrap();
         let endpoint = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -8048,7 +8412,7 @@ mod tests {
     async fn editor_tasks_retain_cleanup_authority_and_admission_until_retry() {
         use tokio::io::AsyncWriteExt;
         let fixture = Fixture::new();
-        let plane = Arc::new(fixture.plane().await);
+        let plane = fixture.plane().await;
         let parent = fixture.root.join("task-storage");
         crate::runtime::directories::ensure_private_directory(&parent).unwrap();
         let manager = tasks::EditorDraftTestTasks::new(1, 2);
@@ -8125,7 +8489,7 @@ mod tests {
     #[tokio::test]
     async fn editor_tasks_retire_interrupted_workers_and_bound_completed_records() {
         let fixture = Fixture::new();
-        let plane = Arc::new(fixture.plane().await);
+        let plane = fixture.plane().await;
         let parent = fixture.root.join("task-storage");
         crate::runtime::directories::ensure_private_directory(&parent).unwrap();
         let manager = tasks::EditorDraftTestTasks::new(1, 2);
@@ -8203,7 +8567,7 @@ mod tests {
     async fn editor_tasks_restore_interrupted_shutdown_handles_and_retire_active_graphs() {
         use tokio::io::AsyncReadExt;
         let fixture = Fixture::new();
-        let plane = Arc::new(fixture.plane().await);
+        let plane = fixture.plane().await;
         let parent = fixture.root.join("task-storage");
         crate::runtime::directories::ensure_private_directory(&parent).unwrap();
         let manager = tasks::EditorDraftTestTasks::new(1, 2);

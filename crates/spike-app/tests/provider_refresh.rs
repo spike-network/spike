@@ -2095,7 +2095,7 @@ fn asynchronous_operator_refresh_is_owned_by_the_runtime() {
             .unwrap(),
     )
     .unwrap();
-    assert_eq!(restarted["id"], task_id);
+    assert!(restarted["id"].as_u64().is_some_and(|id| id > 0));
     assert_ne!(restarted["task_namespace"], task_namespace);
 }
 
@@ -2213,15 +2213,16 @@ fn operator_refresh_downloads_at_most_ten_resources_concurrently() {
             .filter(|row| row["type"] == "ruleset")
             .all(|row| row["ready"] == true)
     );
-    assert_eq!(
-        runtime
-            .compatible_request(
-                reqwest::Method::POST,
-                "/v1/external_resources/update",
-                serde_json::json!({"key":"all"})
-            )
-            .status(),
-        reqwest::StatusCode::CONFLICT
+    let joined = runtime.start_refresh_task();
+    assert_eq!(joined.status(), reqwest::StatusCode::ACCEPTED);
+    let joined: Value = serde_json::from_str(&joined.text().unwrap()).unwrap();
+    assert_eq!(joined["provider_results"].as_array().unwrap().len(), 11);
+    assert!(
+        joined["provider_results"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|item| item["joined"] == true)
     );
     server.release();
     let deadline = Instant::now() + Duration::from_secs(10);
@@ -2238,6 +2239,16 @@ fn operator_refresh_downloads_at_most_ten_resources_concurrently() {
     assert_eq!(server.peak.load(Ordering::Relaxed), 10);
     assert_eq!(runtime.provider("geoip")["status"], "ready");
     assert_eq!(runtime.provider("asn")["status"], "ready");
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while runtime.refresh_task(joined["id"].as_u64().unwrap())["status"] == "running" {
+        assert!(Instant::now() < deadline);
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert_eq!(
+        server.requests.load(Ordering::Relaxed),
+        11,
+        "joined request must not fetch again"
+    );
 
     server.begin_measurement();
     let base_url = runtime.base_url.clone();

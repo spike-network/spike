@@ -1769,6 +1769,7 @@ pub(super) fn run_resource(command: ResourceCmd, runtime_dir: &Path) -> Result<E
             };
             let request = ControlProviderRefreshRequest {
                 id: id.filter(|value| value != "all"),
+                ids: None,
             };
             let mut task = match client.start_provider_refresh_task(&request) {
                 Ok(task) => task,

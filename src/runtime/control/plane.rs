@@ -1,6 +1,7 @@
 use super::*;
 
 mod gateway;
+pub(super) mod resource_refresh;
 
 struct ReloadCacheTarget {
     profile_path: PathBuf,
@@ -14,9 +15,11 @@ enum SnapshotActivationReason {
 
 /// A resource downloaded outside the reload lock, waiting to be staged into
 /// the next cache generation. `text` is absent when there is nothing to stage.
+#[derive(Clone)]
 struct FetchedProvider {
     provider: ExternalProvider,
     text: Option<String>,
+    database: Option<Vec<u8>>,
 }
 
 /// Outcome of a background refresh of the resources that were due.
@@ -84,7 +87,7 @@ impl ControlPlane {
             provider_items: Default::default(),
             provider_refresh_notify: tokio::sync::Notify::new(),
             resource_resume_notify: tokio::sync::Notify::new(),
-            provider_refresh_lock: tokio::sync::Mutex::new(()),
+            provider_refresh_engine: Default::default(),
             provider_refresh_tasks: StdMutex::new(BTreeMap::new()),
             provider_refresh_task_ids: AtomicU64::new(0),
             module_updates: module_tasks::ModuleUpdates::default(),
@@ -1601,7 +1604,7 @@ impl ControlPlane {
 
     #[cfg_attr(not(feature = "scripting"), allow(dead_code))]
     pub(crate) async fn call_surge_http_api(
-        &self,
+        self: &Arc<Self>,
         method: &str,
         path: &str,
         body: Value,
@@ -2396,8 +2399,7 @@ impl ControlPlane {
     }
 
     fn providers_for_snapshot(&self, snap: &RuntimeSnapshot) -> crate::runtime::ControlProviders {
-        let refreshing = self.provider_refresh_status().refreshing;
-        let providers = self
+        let providers: Vec<_> = self
             .external_provider_inventory(snap)
             .into_iter()
             .map(|provider| {
@@ -2408,336 +2410,9 @@ impl ControlPlane {
         crate::runtime::ControlProviders {
             schema_version: crate::runtime::CONTROL_PROVIDERS_SCHEMA_VERSION,
             ok: true,
-            refreshing,
+            refreshing: providers.iter().any(|provider| provider.refreshing),
             providers,
         }
-    }
-
-    pub(crate) fn start_provider_refresh_task(
-        self: &Arc<Self>,
-        provider_id: Option<String>,
-    ) -> std::result::Result<crate::runtime::ControlProviderRefreshTask, ProviderRefreshRequestError>
-    {
-        if self.provider_refresh_status().refreshing {
-            return Err(ProviderRefreshRequestError::Busy);
-        }
-        let snap = self.current();
-        let inventory = self.external_provider_inventory(&snap);
-        if inventory.is_empty() {
-            return Err(ProviderRefreshRequestError::Disabled);
-        }
-        if provider_id
-            .as_deref()
-            .is_some_and(|id| find_external_provider(&inventory, id).is_none())
-        {
-            return Err(ProviderRefreshRequestError::NotFound);
-        }
-
-        let id = self
-            .provider_refresh_task_ids
-            .fetch_add(1, Ordering::Relaxed)
-            .saturating_add(1);
-        let task = crate::runtime::ControlProviderRefreshTask {
-            schema_version: crate::runtime::CONTROL_PROVIDER_REFRESH_TASK_SCHEMA_VERSION,
-            id,
-            task_namespace: self.events.namespace().to_owned(),
-            status: crate::runtime::ControlProviderRefreshTaskStatus::Running,
-            provider_id: provider_id.clone(),
-            started_at_unix_ms: unix_time_millis(),
-            completed_at_unix_ms: None,
-            revision: None,
-            error: None,
-            provider_results: inventory
-                .iter()
-                .filter(|provider| provider_id.as_deref().is_none_or(|id| provider.id == id))
-                .map(|provider| crate::runtime::ControlProviderRefreshItem {
-                    provider_id: provider.id.clone(),
-                    status: crate::runtime::ControlProviderRefreshItemStatus::Pending,
-                    error: None,
-                })
-                .collect(),
-        };
-        {
-            let mut tasks = self
-                .provider_refresh_tasks
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
-            if tasks.values().any(|task| {
-                task.status == crate::runtime::ControlProviderRefreshTaskStatus::Running
-            }) {
-                return Err(ProviderRefreshRequestError::Busy);
-            }
-            while tasks.len() >= MAX_PROVIDER_REFRESH_TASKS {
-                let Some(oldest) = tasks.keys().next().copied() else {
-                    break;
-                };
-                tasks.remove(&oldest);
-            }
-            tasks.insert(id, task.clone());
-        }
-
-        let plane = Arc::clone(self);
-        tokio::spawn(async move {
-            let progress_plane = Arc::clone(&plane);
-            let progress = move |item| {
-                progress_plane.update_provider_refresh_task_item(id, item);
-            };
-            let result = plane
-                .force_refresh_providers_request_with_progress(
-                    provider_id.as_deref(),
-                    Some(&progress),
-                    false,
-                )
-                .await;
-            plane.finish_provider_refresh_task(id, result, &inventory);
-        });
-        Ok(task)
-    }
-
-    pub fn start_embedded_provider_refresh_task(
-        self: &Arc<Self>,
-        provider_id: Option<String>,
-    ) -> anyhow::Result<crate::runtime::ControlProviderRefreshTask> {
-        self.start_provider_refresh_task(provider_id)
-            .map_err(anyhow::Error::new)
-    }
-
-    pub fn provider_refresh_task(
-        &self,
-        id: u64,
-    ) -> Option<crate::runtime::ControlProviderRefreshTask> {
-        self.provider_refresh_tasks
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .get(&id)
-            .cloned()
-    }
-
-    fn update_provider_refresh_task_item(
-        &self,
-        id: u64,
-        item: crate::runtime::ControlProviderRefreshItem,
-    ) {
-        let mut tasks = self
-            .provider_refresh_tasks
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        let Some(task) = tasks.get_mut(&id) else {
-            return;
-        };
-        if task.status != crate::runtime::ControlProviderRefreshTaskStatus::Running {
-            return;
-        }
-        if let Some(current) = task
-            .provider_results
-            .iter_mut()
-            .find(|result| result.provider_id == item.provider_id)
-        {
-            *current = item;
-        }
-    }
-
-    pub(super) fn finish_provider_refresh_task(
-        &self,
-        id: u64,
-        result: std::result::Result<
-            crate::runtime::ControlProviderRefreshResult,
-            ProviderRefreshRequestError,
-        >,
-        before: &[ExternalProvider],
-    ) {
-        let mut tasks = self
-            .provider_refresh_tasks
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        let Some(task) = tasks.get_mut(&id) else {
-            return;
-        };
-        task.completed_at_unix_ms = Some(unix_time_millis());
-        let error = result.as_ref().err().map(bounded_provider_refresh_error);
-        let after = self.list_providers().providers;
-        let inferred_results = provider_refresh_results(
-            before,
-            &after,
-            task.provider_id.as_deref(),
-            result.is_ok(),
-            error.as_deref(),
-        );
-        task.provider_results =
-            merge_provider_refresh_results(&task.provider_results, inferred_results);
-        match result {
-            Ok(refreshed) => {
-                task.status = crate::runtime::ControlProviderRefreshTaskStatus::Succeeded;
-                task.revision = Some(refreshed.reload.revision);
-                task.error = None;
-            }
-            Err(error) => {
-                task.status = crate::runtime::ControlProviderRefreshTaskStatus::Failed;
-                task.error = Some(bounded_provider_refresh_error(&error));
-            }
-        }
-    }
-
-    pub(crate) async fn force_refresh_providers_request(
-        &self,
-        id: Option<&str>,
-    ) -> std::result::Result<
-        crate::runtime::ControlProviderRefreshResult,
-        ProviderRefreshRequestError,
-    > {
-        self.force_refresh_providers_request_with_progress(id, None, false)
-            .await
-    }
-
-    pub(super) async fn force_refresh_providers_request_with_progress(
-        &self,
-        id: Option<&str>,
-        progress: Option<&crate::runtime::provider::refresh::ProviderRefreshProgress>,
-        remote_only: bool,
-    ) -> std::result::Result<
-        crate::runtime::ControlProviderRefreshResult,
-        ProviderRefreshRequestError,
-    > {
-        let _refresh_guard = self
-            .provider_refresh_lock
-            .try_lock()
-            .map_err(|_| ProviderRefreshRequestError::Busy)?;
-        let snap = self.current();
-        let inventory = self
-            .external_provider_inventory(&snap)
-            .into_iter()
-            .filter(|provider| !remote_only || provider.source_kind == "remote")
-            .collect::<Vec<_>>();
-        let plan = snap.provider_refresh;
-        if inventory.is_empty() {
-            return Err(ProviderRefreshRequestError::Disabled);
-        }
-
-        let selected = if let Some(id) = id {
-            let Some(provider) = find_external_provider(&inventory, id).cloned() else {
-                return Err(ProviderRefreshRequestError::NotFound);
-            };
-            Some(provider)
-        } else {
-            None
-        };
-        // Record the exact request scope before staging can fail.
-        if let Some(progress) = progress {
-            for provider in inventory
-                .iter()
-                .filter(|provider| id.is_none_or(|id| provider.id == id))
-            {
-                progress(crate::runtime::ControlProviderRefreshItem {
-                    provider_id: provider.id.clone(),
-                    status: crate::runtime::ControlProviderRefreshItemStatus::Pending,
-                    error: None,
-                });
-            }
-        }
-        self.provider_refresh_state.begin_attempt();
-        self.events.publish(
-            "provider.refresh-requested",
-            serde_json::json!({
-                "policy_providers": plan.policy_providers,
-                "ruleset_providers": plan.ruleset_providers,
-                "include_providers": plan.include_providers,
-                "script_providers": plan.script_providers,
-                "geoip_provider": plan.geoip_provider,
-                "id": selected.as_ref().map(|provider| provider.id.clone()),
-            }),
-        );
-
-        let result = async {
-            if let Some(provider) = selected.as_ref() {
-                // Stage only the target, then rebuild from the same cache view
-                // without pulling unrelated stale providers.
-                let result = self.activate_provider_caches(provider).await;
-                if let Some(progress) = progress {
-                    progress(crate::runtime::ControlProviderRefreshItem {
-                        provider_id: provider.id.clone(),
-                        status: if result.is_ok() {
-                            crate::runtime::ControlProviderRefreshItemStatus::Succeeded
-                        } else {
-                            crate::runtime::ControlProviderRefreshItemStatus::Failed
-                        },
-                        error: result.as_ref().err().map(|error| {
-                            crate::runtime::provider::refresh::bounded_provider_refresh_item_error(
-                                format!("{error:#}"),
-                            )
-                        }),
-                    });
-                }
-                result.map_err(ProviderRefreshRequestError::Failed)
-            } else {
-                self.refresh_external_providers_concurrently(&inventory, progress)
-                    .await
-                    .map_err(ProviderRefreshRequestError::Failed)
-            }
-        }
-        .await;
-
-        let result = match result {
-            Ok(reload) => {
-                self.provider_refresh_state.record_success();
-                self.events.publish("provider.refresh-succeeded", &reload);
-                // Stamp "last updated" for the operator-visible inventory.
-                // Single-target refresh may rewrite identical bytes; still bump
-                // mtime so UI does not keep a multi-hour-old relative time.
-                if let Some(provider) = selected.as_ref() {
-                    self.touch_provider_cache(provider);
-                }
-                let refreshed_id = selected.as_ref().map(|provider| provider.id.clone());
-                let now = SystemTime::now()
-                    .duration_since(UNIX_EPOCH)
-                    .map(|duration| duration.as_secs())
-                    .unwrap_or(0);
-                let mut providers = self.list_providers().providers;
-                for entry in &mut providers {
-                    let touched = match &refreshed_id {
-                        Some(id) => entry.id == *id,
-                        None => !remote_only || entry.source_kind == "remote",
-                    };
-                    if touched {
-                        entry.last_updated_unix = Some(
-                            entry
-                                .last_updated_unix
-                                .map(|previous| previous.max(now))
-                                .unwrap_or(now),
-                        );
-                        if entry.status == "missing" {
-                            entry.status = "ready".into();
-                        }
-                    }
-                }
-                Ok(crate::runtime::ControlProviderRefreshResult {
-                    schema_version: crate::runtime::CONTROL_PROVIDER_REFRESH_SCHEMA_VERSION,
-                    ok: true,
-                    reload,
-                    provider_refresh: self.provider_refresh_status(),
-                    refreshed_id,
-                    providers,
-                })
-            }
-            Err(error) => {
-                let detail = match &error {
-                    ProviderRefreshRequestError::Failed(err) => format!("{err:#}"),
-                    other => other.to_string(),
-                };
-                let consecutive_failures = self.provider_refresh_state.record_failure();
-                self.events.publish(
-                    "provider.refresh-failed",
-                    serde_json::json!({
-                        "error": detail,
-                        "consecutive_failures": consecutive_failures,
-                        "operator_requested": true,
-                        "id": id,
-                    }),
-                );
-                Err(error)
-            }
-        };
-        self.provider_refresh_notify.notify_one();
-        result
     }
 
     pub(super) fn touch_provider_cache(&self, provider: &ExternalProvider) {
@@ -2760,11 +2435,19 @@ impl ControlPlane {
     /// Download one resource without holding the reload lock or a cache
     /// generation. Databases are replaced in place; other remote resources are
     /// returned so the caller can stage them into the next generation.
-    async fn fetch_external_provider(&self, provider: &ExternalProvider) -> Result<Option<String>> {
+    async fn fetch_external_provider(
+        &self,
+        provider: &ExternalProvider,
+    ) -> Result<FetchedProvider> {
+        let mut fetched = FetchedProvider {
+            provider: provider.clone(),
+            text: None,
+            database: None,
+        };
         if let Some(database) = provider.geodata_database() {
             if provider.source_kind != "remote" {
                 super::super::geoip::GeoDb::open(Path::new(&provider.source))?;
-                return Ok(None);
+                return Ok(fetched);
             }
             let snap = self.current();
             let policy = crate::runtime::provider::remote_cache::RemoteFetchPolicy::active(
@@ -2772,18 +2455,20 @@ impl ControlPlane {
                 Arc::clone(&snap.engine),
                 Arc::clone(&snap.geoip),
             );
-            super::super::geoip::update_database(
-                database,
-                &provider.source,
-                &self.directories.cache_dir,
-                &policy,
-            )
-            .await?;
-            return Ok(None);
+            let name = match database {
+                crate::runtime::ControlGeodataDatabase::Country => "GeoLite2-Country.mmdb",
+                crate::runtime::ControlGeodataDatabase::Asn => "GeoLite2-ASN.mmdb",
+            };
+            fetched.database = Some(
+                super::super::geoip::fetch_database_contents(&provider.source, name, &policy)
+                    .await
+                    .context("update selected geodata database")?,
+            );
+            return Ok(fetched);
         }
         if provider.source_kind != "remote" {
             // Local files are re-read during the subsequent reload.
-            return Ok(None);
+            return Ok(fetched);
         }
         let snap = self.current();
         let base_dir = self
@@ -2836,7 +2521,8 @@ impl ControlPlane {
                 crate::runtime::provider::remote_cache::display_remote_resource(&provider.source)
             );
         }
-        Ok(Some(text))
+        fetched.text = Some(text);
+        Ok(fetched)
     }
 
     fn provider_cache_location(
@@ -2873,98 +2559,6 @@ impl ControlPlane {
         Ok(())
     }
 
-    async fn fetch_external_providers(
-        &self,
-        providers: &[ExternalProvider],
-        progress: Option<&crate::runtime::provider::refresh::ProviderRefreshProgress>,
-    ) -> (Vec<FetchedProvider>, Vec<(String, String)>) {
-        let outcomes = stream::iter(providers.iter().cloned())
-            .map(|provider| async move {
-                let result = self.fetch_external_provider(&provider).await;
-                if let Some(progress) = progress {
-                    progress(crate::runtime::ControlProviderRefreshItem {
-                        provider_id: provider.id.clone(),
-                        status: if result.is_ok() {
-                            crate::runtime::ControlProviderRefreshItemStatus::Succeeded
-                        } else {
-                            crate::runtime::ControlProviderRefreshItemStatus::Failed
-                        },
-                        error: result.as_ref().err().map(|error| {
-                            crate::runtime::provider::refresh::bounded_provider_refresh_item_error(
-                                format!("{error:#}"),
-                            )
-                        }),
-                    });
-                }
-                (provider, result)
-            })
-            .buffer_unordered(PROVIDER_REFRESH_CONCURRENCY)
-            .collect::<Vec<_>>()
-            .await;
-
-        let mut succeeded = Vec::new();
-        let mut failures = Vec::new();
-        for (provider, result) in outcomes {
-            match result {
-                Ok(text) => succeeded.push(FetchedProvider { provider, text }),
-                Err(error) => failures.push((provider.id, format!("{error:#}"))),
-            }
-        }
-        (succeeded, failures)
-    }
-
-    /// Operator full refresh: force-fetch every external resource, including
-    /// configured databases, activate whatever succeeded, and
-    /// report the failures after the partial result is live.
-    async fn refresh_external_providers_concurrently(
-        &self,
-        providers: &[ExternalProvider],
-        progress: Option<&crate::runtime::provider::refresh::ProviderRefreshProgress>,
-    ) -> Result<crate::runtime::ControlReload> {
-        let refresh = self.refresh_external_resources(providers, progress).await?;
-        if !refresh.failures.is_empty() {
-            anyhow::bail!(
-                "failed to refresh {} external resource(s): {}",
-                refresh.failures.len(),
-                refresh.failures.join("; ")
-            );
-        }
-        refresh
-            .reload
-            .context("provider refresh produced no reload")
-    }
-
-    /// Background refresh: fetch only resources whose cache is missing or past
-    /// its interval, activate whatever succeeded, and report the rest so the
-    /// scheduler can retry them without re-fetching fresh resources.
-    pub(super) async fn refresh_due_providers(&self) -> Result<DueProviderRefresh> {
-        let snap = self.current();
-        let inventory = self.external_provider_inventory(&snap);
-        let mut providers = crate::runtime::provider::refresh::due_external_providers(
-            inventory
-                .iter()
-                .filter(|p| p.geodata_database().is_none())
-                .cloned()
-                .collect(),
-        );
-        let geodata = Self::geodata_sources(&snap, &self.directories.cache_dir)
-            .into_iter()
-            .filter(|(_, _, remaining)| remaining.is_zero())
-            .collect::<Vec<_>>();
-        providers.extend(inventory.into_iter().filter(|provider| {
-            provider
-                .geodata_database()
-                .is_some_and(|database| geodata.iter().any(|(kind, _, _)| *kind == database))
-        }));
-        if providers.is_empty() {
-            return Ok(DueProviderRefresh {
-                reload: None,
-                failures: Vec::new(),
-            });
-        }
-        self.refresh_external_resources(&providers, None).await
-    }
-
     fn geodata_sources<'a>(
         snap: &'a RuntimeSnapshot,
         cache_root: &Path,
@@ -2983,163 +2577,6 @@ impl ControlPlane {
         )
     }
 
-    /// Download the given resources independently and rebuild once from
-    /// caches. Fails only when nothing succeeded; otherwise returns the reload
-    /// together with the resources that kept their previous contents.
-    ///
-    /// Callers hold `provider_refresh_lock`. Downloads run before the reload
-    /// lock is taken so profile reloads and capture changes never wait on the
-    /// network.
-    async fn refresh_external_resources(
-        &self,
-        providers: &[ExternalProvider],
-        progress: Option<&crate::runtime::provider::refresh::ProviderRefreshProgress>,
-    ) -> Result<DueProviderRefresh> {
-        let _refreshing = self.provider_items.begin(
-            providers
-                .iter()
-                .map(|provider| provider.id.clone())
-                .collect(),
-        );
-        let mut failures = Vec::new();
-        let (succeeded, provider_failures) =
-            self.fetch_external_providers(providers, progress).await;
-        for (id, error) in provider_failures {
-            self.provider_items.finish(&id, Some(error.clone()));
-            failures.push(format!("{id}: {error}"));
-        }
-        if succeeded.is_empty() {
-            anyhow::bail!(
-                "failed to refresh {} external resource(s): {}",
-                failures.len(),
-                failures.join("; ")
-            );
-        }
-
-        // Rebuild from caches only: resources that failed keep their previous
-        // entry and are not fetched a second time during the rebuild.
-        let activation = async {
-            let _reload_guard = self.reload_lock.lock().await;
-            let cache_generation = Arc::new(
-                crate::runtime::provider::cache_generation::CacheGeneration::begin(
-                    &self.directories.cache_dir,
-                )
-                .await?,
-            );
-            Self::stage_fetched_providers(&succeeded, &cache_generation).await?;
-            self.reload_snapshot_with_cache_generation_locked(
-                true,
-                false,
-                true,
-                ReloadCacheTarget {
-                    profile_path: self.active_profile_path(),
-                    targeted_provider_refresh: true,
-                },
-                None,
-                cache_generation,
-            )
-            .await
-        };
-        let reload = match activation.await {
-            Ok(reload) => reload,
-            Err(error) => {
-                let detail = crate::runtime::provider::refresh::bounded_provider_refresh_item_error(
-                    format!("activation failed: {error:#}"),
-                );
-                for fetched in &succeeded {
-                    self.provider_items
-                        .finish(&fetched.provider.id, Some(detail.clone()));
-                }
-                if let Some(progress) = progress {
-                    for fetched in &succeeded {
-                        progress(crate::runtime::ControlProviderRefreshItem {
-                            provider_id: fetched.provider.id.clone(),
-                            status: crate::runtime::ControlProviderRefreshItemStatus::Failed,
-                            error: Some(detail.clone()),
-                        });
-                    }
-                }
-                return Err(error);
-            }
-        };
-        for fetched in &succeeded {
-            self.provider_items.finish(&fetched.provider.id, None);
-        }
-        Ok(DueProviderRefresh {
-            reload: Some(reload),
-            failures,
-        })
-    }
-
-    /// Explicit database update, independent of automatic provider refresh/retry.
-    pub async fn update_geodata(
-        &self,
-        database: crate::runtime::ControlGeodataDatabase,
-    ) -> Result<crate::runtime::ControlReload> {
-        self.update_geodata_if_profile_matches(database, None).await
-    }
-
-    pub async fn update_geodata_if_profile_matches(
-        &self,
-        database: crate::runtime::ControlGeodataDatabase,
-        expected: Option<&Path>,
-    ) -> Result<crate::runtime::ControlReload> {
-        let _refresh_guard = self
-            .provider_refresh_lock
-            .try_lock()
-            .context("resource refresh is already running")?;
-        ensure!(
-            expected.is_none_or(|path| self.active_profile_path() == path),
-            "Active configuration changed; retry the operation"
-        );
-        let current = self.current();
-        let source = match database {
-            crate::runtime::ControlGeodataDatabase::Country => {
-                current.general.geoip_maxmind_url.as_deref()
-            }
-            crate::runtime::ControlGeodataDatabase::Asn => {
-                current.general.asn_maxmind_url.as_deref()
-            }
-        }
-        .filter(|source| !source.is_empty())
-        .context("database update source is not configured")?;
-        let policy = crate::runtime::provider::remote_cache::RemoteFetchPolicy::active(
-            Arc::clone(&current.router),
-            Arc::clone(&current.engine),
-            Arc::clone(&current.geoip),
-        );
-        self.events.publish(
-            "geodata.update-requested",
-            serde_json::json!({ "database": database }),
-        );
-        let result = async {
-            super::super::geoip::update_database(
-                database,
-                source,
-                &self.directories.cache_dir,
-                &policy,
-            )
-            .await?;
-            // The download above replaces the file atomically without the
-            // reload lock. Rebuild from caches: do not force-fetch
-            // subscriptions or invoke background GeoIP retries.
-            let _reload_guard = self.reload_lock.lock().await;
-            self.reload_snapshot_locked(false, false, true).await
-        }
-        .await;
-        match &result {
-            Ok(reload) => self.events.publish(
-                "geodata.update-succeeded",
-                serde_json::json!({ "database": database, "revision": reload.revision }),
-            ),
-            Err(error) => self.events.publish(
-                "geodata.update-failed",
-                serde_json::json!({ "database": database, "error": format!("{error:#}") }),
-            ),
-        };
-        result
-    }
-
     #[cfg(test)]
     pub(super) async fn refresh_providers(
         &self,
@@ -3148,39 +2585,6 @@ impl ControlPlane {
     ) -> Result<crate::runtime::ControlReload> {
         self.reload_snapshot_with_progress(true, force_refresh, false, progress)
             .await
-    }
-
-    pub(super) async fn activate_provider_caches(
-        &self,
-        provider: &ExternalProvider,
-    ) -> Result<crate::runtime::ControlReload> {
-        let _refreshing = self.provider_items.begin(vec![provider.id.clone()]);
-        let result = if provider.source_kind != "remote" && provider.geodata_database().is_none() {
-            let _reload_guard = self.reload_lock.lock().await;
-            let fetched = FetchedProvider {
-                provider: provider.clone(),
-                text: None,
-            };
-            self.reload_snapshot_with_provider_locked(true, false, true, Some(&fetched))
-                .await
-        } else {
-            async {
-                // Download before taking the reload lock, as the full refresh does.
-                let fetched = FetchedProvider {
-                    provider: provider.clone(),
-                    text: self.fetch_external_provider(provider).await?,
-                };
-                let _reload_guard = self.reload_lock.lock().await;
-                self.reload_snapshot_with_provider_locked(true, false, true, Some(&fetched))
-                    .await
-            }
-            .await
-        };
-        self.provider_items.finish(
-            &provider.id,
-            result.as_ref().err().map(|error| format!("{error:#}")),
-        );
-        result
     }
 
     #[cfg(test)]
@@ -3831,7 +3235,12 @@ impl ControlPlane {
     }
 
     pub(crate) fn provider_refresh_status(&self) -> crate::runtime::ControlProviderRefresh {
-        self.provider_refresh_state.snapshot()
+        let mut status = self.provider_refresh_state.snapshot();
+        status.refreshing |= self
+            .external_provider_inventory(&self.current())
+            .iter()
+            .any(|provider| self.provider_items.get(&provider.id).refreshing);
+        status
     }
 
     pub async fn select_group(

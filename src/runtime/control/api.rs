@@ -2675,8 +2675,7 @@ async fn surge_external_resources_update(
         Err(error @ ProviderRefreshRequestError::NotFound) => {
             provider_refresh_error(StatusCode::BAD_REQUEST, error)
         }
-        Err(error @ ProviderRefreshRequestError::Busy)
-        | Err(error @ ProviderRefreshRequestError::Disabled) => {
+        Err(error @ ProviderRefreshRequestError::Disabled) => {
             provider_refresh_error(StatusCode::CONFLICT, error)
         }
         Err(ProviderRefreshRequestError::Failed(error)) => {
@@ -2686,18 +2685,17 @@ async fn surge_external_resources_update(
 }
 
 async fn control_provider_refresh(State(state): State<ControlApiState>, body: Bytes) -> Response {
-    let id = match parse_provider_refresh_id(&body) {
+    let request = match parse_provider_refresh_request(&body) {
         Ok(id) => id,
         Err(error) => return control_error(StatusCode::BAD_REQUEST, error),
     };
     match state
         .plane
-        .force_refresh_providers_request(id.as_deref())
+        .force_refresh_provider_request(request, None, false)
         .await
     {
         Ok(refreshed) => control_json(StatusCode::OK, refreshed),
-        Err(error @ ProviderRefreshRequestError::Disabled)
-        | Err(error @ ProviderRefreshRequestError::Busy) => {
+        Err(error @ ProviderRefreshRequestError::Disabled) => {
             provider_refresh_error(StatusCode::CONFLICT, error)
         }
         Err(error @ ProviderRefreshRequestError::NotFound) => {
@@ -2713,14 +2711,13 @@ async fn control_provider_refresh_start(
     State(state): State<ControlApiState>,
     body: Bytes,
 ) -> Response {
-    let provider_id = match parse_provider_refresh_id(&body) {
+    let request = match parse_provider_refresh_request(&body) {
         Ok(id) => id,
         Err(error) => return control_error(StatusCode::BAD_REQUEST, error),
     };
-    match state.plane.start_provider_refresh_task(provider_id) {
+    match state.plane.start_provider_refresh_request(request) {
         Ok(task) => control_json(StatusCode::ACCEPTED, task),
-        Err(error @ ProviderRefreshRequestError::Disabled)
-        | Err(error @ ProviderRefreshRequestError::Busy) => {
+        Err(error @ ProviderRefreshRequestError::Disabled) => {
             provider_refresh_error(StatusCode::CONFLICT, error)
         }
         Err(error @ ProviderRefreshRequestError::NotFound) => {
@@ -2746,15 +2743,13 @@ async fn control_provider_refresh_task(
     }
 }
 
-fn parse_provider_refresh_id(body: &[u8]) -> std::result::Result<Option<String>, String> {
+fn parse_provider_refresh_request(
+    body: &[u8],
+) -> std::result::Result<crate::runtime::ControlProviderRefreshRequest, String> {
     if body.is_empty() {
-        return Ok(None);
+        return Ok(Default::default());
     }
-    let value = parse_json_value(body)?;
-    Ok(value
-        .get("id")
-        .and_then(|value| value.as_str())
-        .map(str::to_owned))
+    serde_json::from_slice(body).map_err(|_| "invalid resource refresh request".into())
 }
 
 async fn control_group_select(
@@ -3621,11 +3616,6 @@ mod tests {
         use super::*;
         for (error, status, code) in [
             (
-                ProviderRefreshRequestError::Busy,
-                StatusCode::CONFLICT,
-                "provider_refresh_busy",
-            ),
-            (
                 ProviderRefreshRequestError::Disabled,
                 StatusCode::CONFLICT,
                 "provider_refresh_disabled",
@@ -3930,6 +3920,8 @@ mod tests {
             availability: Some(crate::runtime::ControlProviderAvailability::Available),
             freshness: Some(crate::runtime::ControlProviderFreshness::Fresh),
             refreshing: false,
+            refresh_state: Default::default(),
+            last_successful_activation_unix_ms: None,
             last_updated_unix: Some(updated),
             update_interval_seconds: provider.update_interval_seconds,
             last_refresh_attempt_unix: None,
@@ -4150,6 +4142,7 @@ mod tests {
 
         let item = |provider_id: &str, status, error: Option<&str>| {
             crate::runtime::ControlProviderRefreshItem {
+                joined: false,
                 provider_id: provider_id.into(),
                 status,
                 error: error.map(str::to_string),
