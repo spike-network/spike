@@ -1444,6 +1444,17 @@ counts removed domain mappings, not the retained anonymous reservations. A faile
 reservation write returns an error and leaves Fake-IP mappings intact; other DNS
 cache entries may already have been cleared.
 
+## Embedded reload preview
+
+The embedded configuration page exposes `POST /spike/reload/preview` as a
+read-only **Reload preview** action. Opening the page does not run it. It shows
+the current/candidate revisions, hot-update differences, restart-required
+differences and safe invalid-candidate feedback. Preview never applies the
+candidate; **Reload profile** remains a separate action. Context reads and
+runtime namespace preconditions scope each preview, and profile/connection
+changes discard old results. A failed preview can be requested again explicitly
+without submitting a reload or restart.
+
 ## Group metadata
 
 `GET /spike/groups` returns groups in Profile declaration order. The additive

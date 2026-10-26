@@ -16,6 +16,7 @@ import {
 import { shortProfile } from "./dashboard-model";
 import { useModuleUpdates } from "./use-module-updates";
 import { useTranslate } from "./i18n";
+import { ReloadPreview } from "./dashboard-reload-preview";
 
 function formatManagedLabel(info: ManagedProfileInfo | null): string | null {
   if (!info) return null;
@@ -269,6 +270,8 @@ export function ConfigView({
   return (
     <div className="view-stack config-stack">
       <ProfileBar connection={connection} status={status} onRuntimeChanged={onRuntimeChanged} />
+
+      <ReloadPreview connection={connection} status={status} />
 
       <section className="panel diagnostic-panel">
         <div className="panel-head diagnostic-head">

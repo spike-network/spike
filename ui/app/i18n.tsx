@@ -14,6 +14,31 @@ const LANGUAGE_STORAGE_KEY = "spike.eui.language";
 const LOCALIZED_ATTRIBUTES = ["aria-label", "data-tooltip", "placeholder", "title"] as const;
 
 const zhCN: Record<string, string> = {
+  "Reload preview": "重载预览",
+  "Preview checks the active profile without applying changes. Reload profile is a separate action.":
+    "预览只检查当前配置，不应用更改。重新加载 Profile 是独立操作。",
+  "Preview reload": "预览重载",
+  "Previewing…": "正在预览…",
+  "No changes": "无更改",
+  "Hot update": "热更新",
+  "Restart required": "需要重启",
+  "Hot update and restart required": "包含热更新和需重启项",
+  "Invalid candidate": "候选配置无效",
+  Field: "字段",
+  Before: "更改前",
+  After: "更改后",
+  "Current revision": "当前版本",
+  "Candidate revision": "候选版本",
+  "Runtime identity unavailable. Refresh status before previewing.":
+    "无法确认运行时身份，请刷新状态后再预览。",
+  "Profile changed. Refresh status and run the preview again.":
+    "配置已变化，请刷新状态后重新预览。",
+  "Unable to preview reload. Check the active profile and try again.":
+    "无法预览重载，请检查当前配置后重试。",
+  "The revision limit was reached. Restart the engine before reloading.":
+    "已达到版本编号上限，请重启引擎后再重载。",
+  "The candidate profile could not be validated. Check the configuration before reloading.":
+    "无法校验候选配置，请检查配置后再重载。",
   "Cross-group tests": "跨组测速",
   "Test matching groups": "测试匹配的组",
   "Cancel batch": "取消批量测速",

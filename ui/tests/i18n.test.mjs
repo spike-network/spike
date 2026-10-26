@@ -32,6 +32,33 @@ test("event UI labels and diagnostics are translated", () => {
   }
 });
 
+test("reload preview classification and safe recovery text are translated", () => {
+  for (const source of [
+    "Reload preview",
+    "Preview reload",
+    "Previewing…",
+    "No changes",
+    "Hot update",
+    "Restart required",
+    "Hot update and restart required",
+    "Invalid candidate",
+    "Field",
+    "Before",
+    "After",
+    "Current revision",
+    "Candidate revision",
+    "Preview checks the active profile without applying changes. Reload profile is a separate action.",
+    "Runtime identity unavailable. Refresh status before previewing.",
+    "Profile changed. Refresh status and run the preview again.",
+    "Unable to preview reload. Check the active profile and try again.",
+    "The revision limit was reached. Restart the engine before reloading.",
+    "The candidate profile could not be validated. Check the configuration before reloading.",
+  ]) {
+    assert.notEqual(translate(source, "zh-CN"), source);
+    assert.equal(translate(source, "en"), source);
+  }
+});
+
 test("cross-group test admission and recovery controls are translated", () => {
   for (const source of [
     "Cross-group tests",

@@ -7,6 +7,10 @@ in the compatibility, protocol maturity, interoperability, and performance docum
 
 ### Added
 
+- The embedded configuration page offers a read-only reload preview with
+  hot-update differences, restart-required differences and safe invalid-candidate
+  feedback. Namespace-bound reads discard stale profile observations.
+
 - The embedded policy toolbar can test all matching groups in full using a
   serial, cancellable queue. Pending starts retain cancellation intent, and
   unconfirmed starts or exhausted status reads pause the queue without replay.
