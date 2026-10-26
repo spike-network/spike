@@ -9,7 +9,9 @@ in the compatibility, protocol maturity, interoperability, and performance docum
 
 - Embedded macOS and Windows TUN preparation now distinguishes a temporarily
   unavailable physical network with `network_unavailable`, preserving real route,
-  command and configuration errors for hosts to report normally.
+  command and configuration errors for hosts to report normally. A missing macOS
+  default route is recognized even when `route` exits successfully; IPv4-only and
+  IPv6-only networks and later reachable scoped outlets remain usable.
 
 - Embedded resource controls now refresh independently, follow Core's per-resource
   queue and activation states, preserve individual failures, and show a brief success

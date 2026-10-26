@@ -485,15 +485,12 @@ fn macos_route_query(
         .arg("default")
         .output()
         .context("query macOS default route")?;
-    if !output.status.success() {
-        let text = format!(
-            "{}{}",
-            String::from_utf8_lossy(&output.stdout),
-            String::from_utf8_lossy(&output.stderr)
-        );
-        if text.contains("not in table") || text.contains("route has not been found") {
-            return Err(MissingDefaultRoute.into());
-        }
+    if outlet::macos_route_missing(
+        output.status.success(),
+        &String::from_utf8_lossy(&output.stdout),
+        &String::from_utf8_lossy(&output.stderr),
+    ) {
+        return Err(MissingDefaultRoute.into());
     }
     ensure!(
         output.status.success(),

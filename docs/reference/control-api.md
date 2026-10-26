@@ -67,6 +67,9 @@ command/API failures, parse errors, invalid plans and timeouts retain their norm
 errors without this code. Hosts may quietly retry automatic recovery while showing
 “Waiting for network”; explicit user activation still fails visibly. This does not
 change Linux routing or grant permission to modify system network settings.
+Missing one address family's default route does not make the other unavailable.
+macOS missing-route diagnostics are recognized regardless of the command's exit
+status, and a missing scoped route proceeds to the next reachable interface.
 
 ## Embedded host event lifecycle
 

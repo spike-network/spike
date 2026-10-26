@@ -19,6 +19,14 @@ impl std::fmt::Display for NetworkUnavailable {
 impl std::error::Error for NetworkUnavailable {}
 
 #[cfg(any(target_os = "macos", test))]
+pub(super) fn macos_route_missing(success: bool, stdout: &str, stderr: &str) -> bool {
+    [stdout, stderr]
+        .into_iter()
+        .any(|text| text.contains("not in table") || text.contains("route has not been found"))
+        || (success && stdout.trim().is_empty())
+}
+
+#[cfg(any(target_os = "macos", test))]
 pub(super) fn macos_physical_outlet(
     mut route: impl FnMut(&str, Option<&str>) -> Result<Option<String>>,
     reachable: impl FnOnce() -> Result<Vec<String>>,
@@ -43,11 +51,7 @@ pub(super) fn macos_physical_outlet(
     let reachable = reachable()?;
     for family in ["-inet", "-inet6"] {
         for interface in reachable.iter().filter(|name| physical(name)) {
-            if let Some(found) = route(family, Some(interface))? {
-                anyhow::ensure!(
-                    found == *interface,
-                    "macOS scoped default route returned an unexpected interface"
-                );
+            if route(family, Some(interface))?.is_some() {
                 return Ok(interface.clone());
             }
         }
@@ -107,6 +111,79 @@ pub(super) fn reachable_interfaces(output: &str) -> Result<Vec<String>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    const MISSING_ROUTE: &str = "route: writing to routing socket: not in table\n";
+
+    #[test]
+    fn missing_route_output_is_independent_of_exit_status() {
+        for success in [true, false] {
+            assert!(macos_route_missing(success, "", MISSING_ROUTE));
+            assert!(macos_route_missing(success, MISSING_ROUTE, ""));
+            assert!(macos_route_missing(success, "", "route has not been found"));
+        }
+        assert!(macos_route_missing(true, " \n", ""));
+        assert!(!macos_route_missing(false, "", "mock permission denied"));
+        assert!(!macos_route_missing(
+            true,
+            "mock malformed non-empty output",
+            ""
+        ));
+        assert!(!macos_route_missing(true, "interface: mock-physical\n", ""));
+    }
+
+    #[test]
+    fn a_missing_family_does_not_block_the_other_physical_default() {
+        for present in ["-inet", "-inet6"] {
+            let interface =
+                macos_physical_outlet(
+                    |family, _| {
+                        let stdout = if family == present {
+                            "interface: mock-physical\n"
+                        } else {
+                            ""
+                        };
+                        let stderr = if family == present { "" } else { MISSING_ROUTE };
+                        Ok((!macos_route_missing(true, stdout, stderr))
+                            .then(|| "mock-physical".into()))
+                    },
+                    || panic!("a physical default is already available"),
+                )
+                .unwrap();
+            assert_eq!(interface, "mock-physical");
+        }
+    }
+
+    #[test]
+    fn missing_scoped_route_continues_to_the_next_reachable_interface() {
+        let mut scoped = Vec::new();
+        let interface = macos_physical_outlet(
+            |_, scope| {
+                let Some(scope) = scope else {
+                    return Ok(Some("utun0".into()));
+                };
+                scoped.push(scope.to_owned());
+                if scope == "mock-first" && macos_route_missing(true, "", MISSING_ROUTE) {
+                    Ok(None)
+                } else {
+                    Ok(Some(scope.to_owned()))
+                }
+            },
+            || Ok(vec!["mock-first".into(), "mock-second".into()]),
+        )
+        .unwrap();
+        assert_eq!(interface, "mock-second");
+        assert_eq!(scoped, ["mock-first", "mock-second"]);
+    }
+
+    #[test]
+    fn scoped_probe_keeps_the_previously_accepted_success_semantics() {
+        let interface = macos_physical_outlet(
+            |_, scope| Ok(scope.map(|_| "mock-route-interface".into())),
+            || Ok(vec!["mock-physical".into()]),
+        )
+        .unwrap();
+        assert_eq!(interface, "mock-physical");
+    }
 
     #[test]
     fn empty_reachability_and_missing_scoped_routes_are_typed_offline() {
