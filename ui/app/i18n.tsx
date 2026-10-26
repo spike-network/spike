@@ -14,6 +14,9 @@ const LANGUAGE_STORAGE_KEY = "spike.eui.language";
 const LOCALIZED_ATTRIBUTES = ["aria-label", "data-tooltip", "placeholder", "title"] as const;
 
 const zhCN: Record<string, string> = {
+  "Available profiles": "可用配置文件",
+  "Unable to load profiles. Retry the profile list.": "无法读取配置文件列表，请重试。",
+  "Retry profile list": "重试配置列表",
   "Module update status checks paused. Check again to continue.":
     "模块更新状态查询已暂停，请重新检查以继续。",
   "Unable to check module updates. Retry the status query.": "无法查询模块更新，请重试状态查询。",

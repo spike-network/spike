@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { type ConnectionConfig } from "@/lib/connection";
 import {
   type ControlModules,
@@ -47,9 +47,19 @@ export function ProfileBar({
   const [managed, setManaged] = useState<ManagedProfileInfo | null>(null);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
+  const [listError, setListError] = useState("");
+  const [listLoading, setListLoading] = useState(true);
+  const [listRead, setListRead] = useState(0);
+  const listScope = useRef({ connection, profile: status.profile });
 
   useEffect(() => {
     let cancelled = false;
+    if (listScope.current.connection !== connection) setNames([]);
+    if (listScope.current.connection !== connection || listScope.current.profile !== status.profile)
+      setManaged(null);
+    listScope.current = { connection, profile: status.profile };
+    setListLoading(true);
+    setListError("");
     void (async () => {
       try {
         const [list, current] = await Promise.all([
@@ -57,19 +67,22 @@ export function ProfileBar({
           apiFetch<ControlProfileCurrent>(connection, "/spike/profiles/current"),
         ]);
         if (cancelled) return;
-        setNames(list.profiles ?? []);
+        if (!Array.isArray(list.profiles)) throw new Error("Invalid profile inventory");
+        setNames(list.profiles);
         setManaged(current.profile ? parseManagedProfile(current.profile) : null);
       } catch {
-        if (!cancelled) setNames([]);
+        if (!cancelled) setListError("Unable to load profiles. Retry the profile list.");
+      } finally {
+        if (!cancelled) setListLoading(false);
       }
     })();
     return () => {
       cancelled = true;
     };
-  }, [connection, status.profile, status.revision]);
+  }, [connection, status.profile, status.revision, listRead]);
 
   const switchProfile = async () => {
-    if (!selected || selected === currentStem) return;
+    if (!selected || selected === currentStem || listLoading || listError) return;
     setBusy(true);
     setError("");
     try {
@@ -103,9 +116,10 @@ export function ProfileBar({
       </div>
       <div className="profile-bar-actions">
         <select
+          aria-label="Available profiles"
           value={names.includes(selected) ? selected : currentStem}
           onChange={(event) => setSelected(event.target.value)}
-          disabled={busy || names.length === 0}
+          disabled={busy || listLoading || !!listError || names.length === 0}
         >
           {(names.length ? names : [currentStem]).map((name) => (
             <option key={name} value={name} data-i18n-ignore>
@@ -117,11 +131,19 @@ export function ProfileBar({
           className="button primary"
           type="button"
           onClick={() => void switchProfile()}
-          disabled={busy || selected === currentStem}
+          disabled={busy || listLoading || !!listError || selected === currentStem}
         >
           {busy ? "Switching…" : "Switch"}
         </button>
       </div>
+      {listError && (
+        <div className="diagnostic-feedback is-error" role="alert">
+          <span>{listError}</span>{" "}
+          <button type="button" className="button" onClick={() => setListRead((read) => read + 1)}>
+            Retry profile list
+          </button>
+        </div>
+      )}
       {error && (
         <p className="diagnostic-feedback is-error" role="alert">
           {error}

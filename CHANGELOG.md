@@ -7,6 +7,11 @@ in the compatibility, protocol maturity, interoperability, and performance docum
 
 ### Added
 
+- Embedded profile selectors now distinguish failed inventory reads from empty
+  lists, retain the last successful list for the current connection, and offer
+  a read-only retry without exposing raw transport errors. Switching connections
+  clears old inventory and late replies cannot replace the new connection's data.
+
 - Linux plain kernel TCP relays now use nonblocking `splice` through per-direction
   pipes when only known identity wrappers remain. Buffered prefixes, byte and
   activity accounting, half-close, idle timeout and connection cancellation are

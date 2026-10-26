@@ -93,6 +93,11 @@ Up to 32 unresolved request references survive closing/reopening the dialog. Aft
 task-query failures, Check status resumes the original query without starting another update.
 Task totals are omitted because overlapping requests share resources.
 
+Profile-list read failures retain the current connection's last successful list
+and show a read-only retry action. Profile switching stays disabled until the
+list is readable again. Connection changes clear old inventory and discard late
+responses from previous reads.
+
 `spike-control-types` contains the versioned Control API data contracts, and
 `spike-control-client` provides the blocking HTTP/Unix-socket client without
 depending on core or profile parsing. Test them independently with
