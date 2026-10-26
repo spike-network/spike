@@ -584,6 +584,10 @@ char *spike_runtime_wait_ready_timeout(SpikeRuntime *runtime, uint64_t timeout_m
 /* Private host wake command: resume_resource_schedulers returns {} and wakes
  * resource schedule waiters to recheck elapsed wall time. It does not force a
  * download, reset a retry backoff, reload the profile, or alter resource settings. */
+/* test_policies {policy_names:[1..16 names],url} runs transient HTTP/HTTPS
+ * probes using the existing policy tester. The result is an array of
+ * ControlGroupTestResult records (member,ok,latency_ms,error,...), in request
+ * order. No profile settings or permanent test URL is changed. */
 char *spike_runtime_request(SpikeRuntime *runtime, const char *request_json);
 /* Module runtime commands: modules, module_source {file,profile_path},
  * installed_module_source {name,profile_path}, module_update_tasks,

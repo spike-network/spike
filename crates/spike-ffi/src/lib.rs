@@ -476,6 +476,10 @@ enum RuntimeRequest {
     ExplainRoute {
         request: ControlRouteExplainRequest,
     },
+    TestPolicies {
+        policy_names: Vec<String>,
+        url: String,
+    },
     StartThroughputTest {
         request: ControlThroughputTestRequest,
     },
@@ -1086,6 +1090,10 @@ impl SpikeRuntime {
             RuntimeRequest::ExplainRoute { request } => {
                 serde_json::to_value(plane.explain_route(request).await?)
                     .context("serialize route explanation")
+            }
+            RuntimeRequest::TestPolicies { policy_names, url } => {
+                serde_json::to_value(plane.test_policies(&policy_names, &url).await?)
+                    .context("serialize custom URL policy probes")
             }
             RuntimeRequest::StartThroughputTest { request } => {
                 serde_json::to_value(plane.start_throughput_test(request)?)
@@ -4588,6 +4596,86 @@ mod tests {
             throughput,
             RuntimeRequest::StartThroughputTest { .. }
         ));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn custom_url_policy_probes_cross_c_abi_without_changing_profile() {
+        let (mut runtime, root, _) = start_test_runtime();
+        let original = std::fs::read(root.join("profile.conf")).unwrap();
+        let revision =
+            abi_request(&mut runtime, json!({"command":"status"}))["result"]["revision"].clone();
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let port = listener.local_addr().unwrap().port();
+        listener.set_nonblocking(true).unwrap();
+        let server = std::thread::spawn(move || {
+            let deadline = Instant::now() + Duration::from_secs(5);
+            let mut seen = 0;
+            while seen < 2 {
+                match listener.accept() {
+                    Ok((mut stream, _)) => {
+                        stream
+                            .set_read_timeout(Some(Duration::from_secs(1)))
+                            .unwrap();
+                        let mut request = Vec::new();
+                        let mut byte = [0];
+                        while !request.ends_with(b"\r\n\r\n") {
+                            if stream.read(&mut byte).unwrap() == 0 {
+                                break;
+                            }
+                            request.push(byte[0]);
+                            assert!(request.len() < 8192);
+                        }
+                        assert!(
+                            String::from_utf8(request)
+                                .unwrap()
+                                .starts_with("HEAD /mock?raw=1 ")
+                        );
+                        stream.write_all(b"HTTP/1.1 204 No Content\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").unwrap();
+                        seen += 1;
+                    }
+                    Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                        assert!(Instant::now() < deadline, "mock probes did not arrive");
+                        std::thread::sleep(Duration::from_millis(5));
+                    }
+                    Err(error) => panic!("mock listener failed: {error}"),
+                }
+            }
+        });
+        let response = abi_request(
+            &mut runtime,
+            json!({
+                "command":"test_policies", "policy_names":["DIRECT", "PROXY"],
+                "url":format!("http://127.0.0.1:{port}/mock?raw=1")
+            }),
+        );
+        server.join().unwrap();
+        assert_eq!(response["ok"], true, "{response}");
+        let results = response["result"].as_array().unwrap();
+        assert_eq!(results.len(), 2);
+        assert_eq!(results[0]["member"], "DIRECT");
+        assert_eq!(results[1]["member"], "PROXY");
+        assert!(
+            results
+                .iter()
+                .all(|row| row["ok"] == true && row["latency_ms"].is_number())
+        );
+        for names in [Vec::<String>::new(), vec!["DIRECT".to_owned(); 17]] {
+            let rejected = abi_request(
+                &mut runtime,
+                json!({
+                    "command":"test_policies", "policy_names":names, "url":"https://example.test/mock"
+                }),
+            );
+            assert_eq!(rejected["ok"], false);
+        }
+        assert_eq!(std::fs::read(root.join("profile.conf")).unwrap(), original);
+        assert_eq!(
+            abi_request(&mut runtime, json!({"command":"status"}))["result"]["revision"],
+            revision
+        );
+        drop(runtime);
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[test]

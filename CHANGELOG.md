@@ -7,6 +7,10 @@ in the compatibility, protocol maturity, interoperability, and performance docum
 
 ### Added
 
+- Embedded hosts can request transient custom-URL policy probes through
+  `test_policies {policy_names,url}`. It forwards to the existing bounded policy
+  tester and returns per-member results without changing profile settings.
+
 - Throughput progress and recent-task rows stay synchronized. Delayed history
   or progress responses cannot undo a terminal result, accepted cancellation,
   running state or transferred-byte progress.
