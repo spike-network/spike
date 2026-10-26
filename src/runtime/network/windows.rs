@@ -78,7 +78,7 @@ fn format_bssid(octets: [u8; 6]) -> Option<String> {
 }
 
 #[cfg(windows)]
-pub(crate) use system::{default_routes, is_tunnel, wifi_identity};
+pub(crate) use system::{default_routes, default_routes_checked, is_tunnel, wifi_identity};
 #[cfg(windows)]
 pub(super) use system::{network_type, ping_v4};
 
@@ -110,13 +110,20 @@ mod system {
     /// metric is the route metric plus the interface metric, which is how
     /// Windows itself orders them.
     pub(crate) fn default_routes() -> Vec<(u32, String, IpAddr)> {
+        default_routes_checked().unwrap_or_default()
+    }
+
+    pub(crate) fn default_routes_checked() -> anyhow::Result<Vec<(u32, String, IpAddr)>> {
         let mut table: *mut MIB_IPFORWARD_TABLE2 = std::ptr::null_mut();
         // SAFETY: on success the table is allocated by IP Helper and released
         // with `FreeMibTable` below; `NumEntries` bounds the trailing rows.
         let rows = unsafe {
-            if GetIpForwardTable2(AF_UNSPEC, &mut table) != NO_ERROR || table.is_null() {
-                return Vec::new();
-            }
+            let status = GetIpForwardTable2(AF_UNSPEC, &mut table);
+            anyhow::ensure!(
+                status == NO_ERROR,
+                "query Windows default routes failed ({status})"
+            );
+            anyhow::ensure!(!table.is_null(), "Windows default-route table is null");
             std::slice::from_raw_parts((*table).Table.as_ptr(), (*table).NumEntries as usize)
         };
         let mut routes = Vec::new();
@@ -138,7 +145,7 @@ mod system {
         // SAFETY: `table` came from `GetIpForwardTable2`; `rows` is not used
         // after this point.
         unsafe { FreeMibTable(table.cast()) };
-        routes
+        Ok(routes)
     }
 
     pub(in super::super) fn network_type(alias: &str) -> Option<NetworkType> {

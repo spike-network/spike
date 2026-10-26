@@ -1400,6 +1400,11 @@ fn envelope(result: Result<Value>) -> String {
                     error
                         .is::<ProviderRefreshTaskNotFound>()
                         .then_some(ProviderRefreshTaskNotFound::CODE)
+                })
+                .or_else(|| {
+                    error
+                        .is::<spike_core::runtime::NetworkUnavailable>()
+                        .then_some(spike_core::runtime::NetworkUnavailable::CODE)
                 }),
         },
     };
@@ -1813,6 +1818,22 @@ mod tests {
     use super::*;
     use std::io::{Read, Write};
     use std::path::Path;
+
+    #[test]
+    fn network_unavailable_envelope_uses_only_the_typed_cause() {
+        let encode = |error| serde_json::from_str::<Value>(&envelope(Err(error))).unwrap();
+        let typed = encode(
+            anyhow::Error::new(spike_core::runtime::NetworkUnavailable)
+                .context("resolve physical outlet before preparing TUN"),
+        );
+        assert_eq!(typed["code"], "network_unavailable");
+        assert_eq!(typed["ok"], false);
+        for message in [spike_core::runtime::NetworkUnavailable.to_string(),
+            "macOS reachability did not report any interfaces".into(),
+            "macOS IPv4 and IPv6 default routes use different physical interfaces (mock-one and mock-two)".into()] {
+            assert!(encode(anyhow!(message)).get("code").is_none());
+        }
+    }
 
     #[test]
     fn embedded_error_envelope_preserves_provider_refresh_codes() {

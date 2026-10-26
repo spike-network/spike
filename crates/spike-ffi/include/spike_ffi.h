@@ -44,7 +44,9 @@ char *spike_runtime_detach_helper_tun(SpikeRuntime *runtime);
 
 
 /* Plan preparation does not alter system routes, interfaces, or DNS.
- * Returns the standard {ok,result,error} envelope; release with spike_string_free.
+ * Returns the standard {ok,result,error,code?} envelope; release with spike_string_free.
+ * code=network_unavailable means no usable physical outlet on macOS/Windows;
+ * command failures, malformed route output and conflicting routes have no such code.
  */
 char *spike_tun_prepare(const char *config_json);
 

@@ -43,6 +43,7 @@ pub mod named_tunnel_proxy_editor;
 #[doc(hidden)]
 pub mod named_tunnel_proxy_sources;
 mod network;
+pub use network::NetworkUnavailable;
 mod network_change;
 mod ssid_setting;
 pub use editor_network::EditorNetworkRevision;

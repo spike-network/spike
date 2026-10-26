@@ -7,6 +7,10 @@ in the compatibility, protocol maturity, interoperability, and performance docum
 
 ### Added
 
+- Embedded macOS and Windows TUN preparation now distinguishes a temporarily
+  unavailable physical network with `network_unavailable`, preserving real route,
+  command and configuration errors for hosts to report normally.
+
 - Embedded resource controls now refresh independently, follow Core's per-resource
   queue and activation states, preserve individual failures, and show a brief success
   indication only after activation. Update All joins in-flight work without blocking idle rows.

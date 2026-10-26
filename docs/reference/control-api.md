@@ -59,6 +59,15 @@ IDs return `provider_refresh_task_not_found` on HTTP and embedded queries;
 refresh. Clients must not confuse an expired task with a missing resource.
 Refresh requests join work already in flight; `provider_refresh_busy` is no longer emitted.
 
+Managed TUN preparation (`spike_tun_prepare` / `prepare_tun_json`) returns
+`network_unavailable` only when no usable physical outlet exists on macOS or
+Windows. The same typed cause is preserved through embedded request and managed
+TUN attach envelopes. Context wrappers do not change this code. Route conflicts,
+command/API failures, parse errors, invalid plans and timeouts retain their normal
+errors without this code. Hosts may quietly retry automatic recovery while showing
+“Waiting for network”; explicit user activation still fails visibly. This does not
+change Linux routing or grant permission to modify system network settings.
+
 ## Embedded host event lifecycle
 
 After an embedded runtime stops, its FFI event reader drains buffered events
