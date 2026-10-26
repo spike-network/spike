@@ -32,6 +32,27 @@ test("event UI labels and diagnostics are translated", () => {
   }
 });
 
+test("cross-group test admission and recovery controls are translated", () => {
+  for (const source of [
+    "Cross-group tests",
+    "Test matching groups",
+    "Cancel batch",
+    "Retry status",
+    "Reload group catalog",
+    "{done} of {total} groups processed",
+    "Stop observing this batch? An accepted test may continue in Core.",
+    "Tests each matching group in full, one group at a time. Closing this page stops the queue; an accepted test may continue in Core.",
+    "Could not bind batch tests to this runtime. Reload the group catalog.",
+    "Batch runtime changed. Reload the group catalog before testing.",
+    "Unable to confirm this group test. Retry status or stop observing.",
+    "Group test start is unconfirmed. Check recent tasks before starting again.",
+    "Unable to confirm cancellation. Retry Cancel or inspect task status.",
+  ]) {
+    assert.notEqual(translate(source, "zh-CN"), source);
+    assert.equal(translate(source, "en"), source);
+  }
+});
+
 test("throughput controls, recovery and terminal statuses are translated", () => {
   for (const source of [
     "Policy throughput test",

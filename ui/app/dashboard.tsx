@@ -1279,6 +1279,12 @@ export function Dashboard() {
             onAuto={resumeAutomaticSelection}
             onTest={testGroup}
             onCancel={cancelGroupTest}
+            connection={connection}
+            revision={overview.groups.revision}
+            onTask={(task) => {
+              adoptGroupTaskNamespace(task.task_namespace);
+              return recordGroupTask(task);
+            }}
           />
         ) : tab === "connections" ? (
           <ConnectionsView connections={overview.connections} busy={busy} onKill={killConnection} />

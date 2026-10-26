@@ -1453,6 +1453,19 @@ category entry. Neither field changes routing or selection behavior.
 
 ## Group probe results
 
+The embedded Policies toolbar offers **Test matching groups**. It snapshots the
+groups matching the current search/visibility controls, then submits each full
+group through `POST /spike/group-tests`, one group at a time. A member search does
+not truncate the submitted group's membership. Already active groups are skipped.
+Requests carry runtime namespace preconditions, and a changed profile revision
+retires the observer and queue. Batch tests do not save selections or configured
+test URLs. Cancel drops queued groups and
+cancels the accepted task, including a task whose start receipt is still pending.
+An ambiguous start pauses without resubmission. Three consecutive status failures
+pause observation; Retry status reads the same task. Stop observing requires
+confirmation and never invents a terminal task state. Closing the page retires
+the remaining queue; an accepted task can continue and remains in task history.
+
 Synchronous group tests and `/spike/group-tests` task snapshots report one result
 per effective probe transport, not necessarily one result per distinct `member`
 name. A leaf reached through two different underlying policies produces separate

@@ -1072,6 +1072,18 @@ td small {
   min-width: 0;
   gap: 4px;
 }
+.group-batch-controls {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  min-width: 0;
+}
+.group-batch-actions {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+}
 .group-toolbar-controls :is(input, select) {
   width: 100%;
   min-width: 0;

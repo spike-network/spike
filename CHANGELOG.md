@@ -7,6 +7,10 @@ in the compatibility, protocol maturity, interoperability, and performance docum
 
 ### Added
 
+- The embedded policy toolbar can test all matching groups in full using a
+  serial, cancellable queue. Pending starts retain cancellation intent, and
+  unconfirmed starts or exhausted status reads pause the queue without replay.
+
 - Embedded hosts can request transient custom-URL policy probes through
   `test_policies {policy_names,url}`. It forwards to the existing bounded policy
   tester and returns per-member results without changing profile settings.

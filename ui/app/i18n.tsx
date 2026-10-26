@@ -14,6 +14,26 @@ const LANGUAGE_STORAGE_KEY = "spike.eui.language";
 const LOCALIZED_ATTRIBUTES = ["aria-label", "data-tooltip", "placeholder", "title"] as const;
 
 const zhCN: Record<string, string> = {
+  "Cross-group tests": "跨组测速",
+  "Test matching groups": "测试匹配的组",
+  "Cancel batch": "取消批量测速",
+  "Retry status": "重试查询状态",
+  "Reload group catalog": "重新读取组目录",
+  "{done} of {total} groups processed": "已处理 {done}/{total} 个组",
+  "Stop observing this batch? An accepted test may continue in Core.":
+    "停止观察此批测试？已接受的测试可能继续在引擎中运行。",
+  "Tests each matching group in full, one group at a time. Closing this page stops the queue; an accepted test may continue in Core.":
+    "依次测试每个匹配组的全部成员。关闭此页会停止后续排队，已接受的测试可能继续在引擎中运行。",
+  "Could not bind batch tests to this runtime. Reload the group catalog.":
+    "无法绑定当前运行时的批量测试，请重新读取组目录。",
+  "Batch runtime changed. Reload the group catalog before testing.":
+    "批量测试的运行时已变化，请重新读取组目录后再测试。",
+  "Unable to confirm this group test. Retry status or stop observing.":
+    "无法确认此组测试的状态，请重试查询或停止观察。",
+  "Group test start is unconfirmed. Check recent tasks before starting again.":
+    "组测试的启动结果尚未确认，请先检查最近任务再重新启动。",
+  "Unable to confirm cancellation. Retry Cancel or inspect task status.":
+    "无法确认取消结果，请重试取消或检查任务状态。",
   Download: "下载",
   Upload: "上传",
   Direction: "方向",

@@ -14,6 +14,8 @@ import {
   resolveMemberProbeResult,
 } from "./dashboard-model";
 import { groupMemberAction, isAutomaticGroupKind } from "./group-selection";
+import { GroupBatchControl } from "./dashboard-group-batch";
+import type { ConnectionConfig } from "@/lib/connection";
 
 function policyGroupDomId(name: string) {
   return `policy-group-${encodeURIComponent(name)}`;
@@ -119,6 +121,9 @@ export const GroupsView = memo(function GroupsView({
   onAuto,
   onTest,
   onCancel,
+  connection,
+  revision,
+  onTask,
 }: {
   groups: Group[];
   probeResults: Record<string, ProbeResult[]>;
@@ -128,7 +133,11 @@ export const GroupsView = memo(function GroupsView({
   onAuto: (group: string) => Promise<void>;
   onTest: (group: string, member?: string) => Promise<void>;
   onCancel: (task: GroupTestTask) => Promise<void>;
+  connection?: ConnectionConfig;
+  revision?: number;
+  onTask?: (task: GroupTestTask) => unknown;
 }) {
+  const [reservedGroups, setReservedGroups] = useState<string[]>([]);
   const [hiddenMode, setHiddenMode] = useState<HiddenGroupsMode>(() =>
     storedChoice(HIDDEN_GROUPS_MODE_KEY, ["hide", "smart", "show"], "hide"),
   );
@@ -240,6 +249,16 @@ export const GroupsView = memo(function GroupsView({
             </label>
           </div>
         </div>
+        {connection && revision !== undefined && onTask && (
+          <GroupBatchControl
+            connection={connection}
+            revision={revision}
+            names={visibleGroups.map((group) => group.name)}
+            tasks={tasks}
+            onTask={onTask}
+            onReserved={setReservedGroups}
+          />
+        )}
         {visibleGroups.length > 0 && (
           <nav className="group-jump-list" aria-label="Jump to policy group">
             {visibleGroups.map((group) => (
@@ -279,6 +298,7 @@ export const GroupsView = memo(function GroupsView({
         onAuto={onAuto}
         onTest={onTest}
         onCancel={onCancel}
+        reservedGroups={reservedGroups}
         emptyMessage={
           search.trim()
             ? "No policy group or member matches this search."
@@ -306,6 +326,7 @@ function GroupGrid({
   onTest,
   onCancel,
   emptyMessage,
+  reservedGroups,
 }: {
   groups: Group[];
   /** Full profile groups (including hidden) for nested member result lookup. */
@@ -322,6 +343,7 @@ function GroupGrid({
   onTest: (group: string, member?: string) => Promise<void>;
   onCancel: (task: GroupTestTask) => Promise<void>;
   emptyMessage: string;
+  reservedGroups: string[];
 }) {
   const [expandedGroups, setExpandedGroups] = useState<Record<string, boolean>>(storedExpandStates);
   const [highlightedGroup, setHighlightedGroup] = useState<string | null>(null);
@@ -616,7 +638,11 @@ function GroupGrid({
                 <button
                   className="button secondary small"
                   onClick={() => void onTest(group.name)}
-                  disabled={Boolean(taskActive) || busy.startsWith(`test:${group.name}:`)}
+                  disabled={
+                    Boolean(taskActive) ||
+                    reservedGroups.includes(group.name) ||
+                    busy.startsWith(`test:${group.name}:`)
+                  }
                 >
                   {busy === `test:${group.name}:*` ? "Testing…" : "Test all"}
                 </button>
@@ -718,7 +744,11 @@ function GroupGrid({
                                 .filter(Boolean)
                                 .join(" ")}
                               onClick={() => void onTest(group.name, member)}
-                              disabled={Boolean(taskActive) || testing}
+                              disabled={
+                                Boolean(taskActive) ||
+                                testing ||
+                                reservedGroups.includes(group.name)
+                              }
                               aria-label={
                                 latencyLabel != null
                                   ? `Retest ${member} (last ${latencyLabel}${result?.ok === false ? "" : " ms"})`
