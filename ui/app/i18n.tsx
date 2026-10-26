@@ -14,6 +14,26 @@ const LANGUAGE_STORAGE_KEY = "spike.eui.language";
 const LOCALIZED_ATTRIBUTES = ["aria-label", "data-tooltip", "placeholder", "title"] as const;
 
 const zhCN: Record<string, string> = {
+  "Module update status checks paused. Check again to continue.":
+    "模块更新状态查询已暂停，请重新检查以继续。",
+  "Unable to check module updates. Retry the status query.": "无法查询模块更新，请重试状态查询。",
+  "Module update result is unconfirmed. Check again before submitting changes.":
+    "模块更新结果尚未确认，请重新检查后再提交更改。",
+  "Module task storage is unavailable. No new update was submitted.":
+    "模块任务存储不可用，未提交新的更新。",
+  "Module update failed. Inspect the current module and runtime state.":
+    "模块更新失败，请检查当前模块和运行状态。",
+  "Module update was not accepted.": "模块更新请求未被接受。",
+  "A module update is already in progress.": "已有模块更新正在进行。",
+  "Submitting module update…": "正在提交模块更新…",
+  "Updating modules…": "正在更新模块…",
+  "Module update completed.": "模块更新已完成。",
+  "Module update failed.": "模块更新失败。",
+  "Module update result is unconfirmed.": "模块更新结果尚未确认。",
+  "Check again": "重新检查",
+  "Stop observing": "停止观察",
+  "Stop observing this unconfirmed module update? This does not cancel an engine operation.":
+    "停止观察这个结果尚未确认的模块更新？此操作不会取消引擎任务。",
   "Waiting…": "等待中…",
   Updated: "已更新",
   "Update All": "全部更新",

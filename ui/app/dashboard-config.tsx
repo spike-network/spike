@@ -14,6 +14,8 @@ import {
   profileStem,
 } from "@/lib/spike-api";
 import { shortProfile } from "./dashboard-model";
+import { useModuleUpdates } from "./use-module-updates";
+import { useTranslate } from "./i18n";
 
 function formatManagedLabel(info: ManagedProfileInfo | null): string | null {
   if (!info) return null;
@@ -138,6 +140,7 @@ export function ConfigView({
   status: StatusResponse;
   onRuntimeChanged: () => Promise<void>;
 }) {
+  const t = useTranslate();
   const [exportText, setExportText] = useState("");
   const [exportError, setExportError] = useState("");
   const [modules, setModules] = useState<ControlModules | null>(null);
@@ -151,6 +154,17 @@ export function ConfigView({
   const [scriptResult, setScriptResult] = useState("");
   const [scriptBusy, setScriptBusy] = useState("");
   const [scriptError, setScriptError] = useState("");
+  const moduleUpdate = useModuleUpdates(connection, async (isCurrent) => {
+    try {
+      const result = await apiFetch<ControlModules>(connection, "/spike/modules");
+      if (!isCurrent()) return;
+      setModules(result);
+      setModuleError(result.error ?? "");
+      await onRuntimeChanged();
+    } catch {
+      if (isCurrent()) setModuleError("Unable to list modules");
+    }
+  });
 
   useEffect(() => {
     let cancelled = false;
@@ -195,14 +209,7 @@ export function ConfigView({
     setModuleBusy(label);
     setModuleError("");
     try {
-      const result = await apiFetch<ControlModules>(connection, "/spike/modules", {
-        method: "POST",
-        body,
-        timeoutMs: 30_000,
-      });
-      setModules(result);
-      if (result.error) setModuleError(result.error);
-      else await onRuntimeChanged();
+      await moduleUpdate.start(body);
     } catch (error) {
       setModuleError(error instanceof Error ? error.message : "Module update failed");
     } finally {
@@ -293,11 +300,56 @@ export function ConfigView({
               required
             />
           </label>
-          <button className="button primary" disabled={moduleBusy !== ""}>
+          <button className="button primary" disabled={moduleBusy !== "" || moduleUpdate.locked}>
             {moduleBusy === "install" ? "Installing…" : "Install"}
           </button>
         </form>
         {moduleError && <p className="diagnostic-feedback is-error">{moduleError}</p>}
+        {(moduleUpdate.phase || moduleUpdate.error) && (
+          <div className="diagnostic-feedback" role="status">
+            {moduleUpdate.phase && (
+              <p>
+                {
+                  {
+                    submitting: "Submitting module update…",
+                    running: "Updating modules…",
+                    succeeded: "Module update completed.",
+                    failed: "Module update failed.",
+                    unknown: "Module update result is unconfirmed.",
+                  }[moduleUpdate.phase]
+                }
+              </p>
+            )}
+            {moduleUpdate.error && <p role="alert">{moduleUpdate.error}</p>}
+            <button
+              className="button secondary small"
+              type="button"
+              disabled={moduleUpdate.querying || moduleBusy !== ""}
+              onClick={() => void moduleUpdate.check()}
+            >
+              Check again
+            </button>
+            {moduleUpdate.canDismiss && (
+              <button
+                className="button secondary small"
+                type="button"
+                onClick={() => {
+                  if (
+                    window.confirm(
+                      t(
+                        "Stop observing this unconfirmed module update? This does not cancel an engine operation.",
+                      ),
+                    )
+                  ) {
+                    void moduleUpdate.dismiss();
+                  }
+                }}
+              >
+                Stop observing
+              </button>
+            )}
+          </div>
+        )}
         <div className="table-scroll">
           <table>
             <thead>
@@ -321,7 +373,7 @@ export function ConfigView({
                     <button
                       className="button secondary small"
                       type="button"
-                      disabled={moduleBusy !== ""}
+                      disabled={moduleBusy !== "" || moduleUpdate.locked}
                       onClick={() =>
                         void mutateModules({ [module.name]: !module.enabled }, module.name)
                       }
@@ -331,7 +383,7 @@ export function ConfigView({
                     <button
                       className="button danger small"
                       type="button"
-                      disabled={moduleBusy !== ""}
+                      disabled={moduleBusy !== "" || moduleUpdate.locked}
                       onClick={() => void mutateModules({ uninstall: module.name }, module.name)}
                     >
                       Uninstall
