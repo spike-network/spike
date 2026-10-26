@@ -3057,6 +3057,17 @@ body {
   margin-bottom: 14px;
 }
 
+.connection-filters {
+  margin: 16px;
+}
+
+.connection-filters label {
+  display: flex;
+  min-width: 0;
+  flex-direction: column;
+  gap: 6px;
+}
+
 .event-list {
   display: grid;
   gap: 8px;

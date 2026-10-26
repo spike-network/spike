@@ -1,3 +1,4 @@
+import { useMemo, useState } from "react";
 import { Message } from "./i18n";
 import { type Connection, type Overview } from "@/lib/spike-api";
 import { duration, formatMemberType } from "./dashboard-model";
@@ -12,6 +13,24 @@ export function ConnectionsView({
   busy: string;
   onKill: (id: number) => Promise<void>;
 }) {
+  const [query, setQuery] = useState("");
+  const [state, setState] = useState("all");
+  const visible = useMemo(() => {
+    const keyword = query.trim().toLocaleLowerCase();
+    const matches = (item: Connection) =>
+      !keyword ||
+      [item.id, item.peer, item.host, item.port, item.policy, item.kind]
+        .join(" ")
+        .toLocaleLowerCase()
+        .includes(keyword);
+    return {
+      live: state === "recent" || state === "failed" ? [] : connections.live.filter(matches),
+      recent:
+        state === "live"
+          ? []
+          : connections.recent.filter((item) => matches(item) && (state !== "failed" || !item.ok)),
+    };
+  }, [connections, query, state]);
   return (
     <div className="view-stack">
       <section className="connection-summary">
@@ -31,18 +50,43 @@ export function ConnectionsView({
           <span>Atomic snapshot counter</span>
         </div>
       </section>
+      <section className="panel" aria-label="Connection filters">
+        <div className="event-filters connection-filters">
+          <label>
+            <span>Filter connections</span>
+            <input
+              type="search"
+              placeholder="Filter host, client, policy or kind"
+              value={query}
+              onChange={(event) => setQuery(event.target.value)}
+            />
+          </label>
+          <label>
+            <span>Connection state</span>
+            <select value={state} onChange={(event) => setState(event.target.value)}>
+              <option value="all">All connections</option>
+              <option value="live">Live sessions</option>
+              <option value="recent">Recent history</option>
+              <option value="failed">Failed connections</option>
+            </select>
+          </label>
+          <Message
+            text="{shown} of {total} connections"
+            values={{
+              shown: visible.live.length + visible.recent.length,
+              total: connections.live.length + connections.recent.length,
+            }}
+          />
+        </div>
+      </section>
       <ConnectionTable
-        connections={connections.live}
+        connections={visible.live}
         liveIds={new Set(connections.live.map((item) => item.id))}
         busy={busy}
         onKill={onKill}
         title="Live sessions"
       />
-      <ConnectionTable
-        connections={connections.recent}
-        liveIds={new Set()}
-        title="Recent history"
-      />
+      <ConnectionTable connections={visible.recent} liveIds={new Set()} title="Recent history" />
     </div>
   );
 }

@@ -14,6 +14,13 @@ const LANGUAGE_STORAGE_KEY = "spike.eui.language";
 const LOCALIZED_ATTRIBUTES = ["aria-label", "data-tooltip", "placeholder", "title"] as const;
 
 const zhCN: Record<string, string> = {
+  "Connection filters": "连接筛选",
+  "Filter connections": "筛选连接",
+  "Filter host, client, policy or kind": "筛选主机、客户端、策略或类型",
+  "Connection state": "连接状态",
+  "All connections": "全部连接",
+  "Failed connections": "失败连接",
+  "{shown} of {total} connections": "显示 {shown} / {total} 个连接",
   "Runtime readiness": "运行就绪检查",
   "Readiness checks are unavailable on this runtime.": "当前运行时不支持就绪检查。",
   "Unable to read readiness checks. Retry the status query.": "无法读取就绪检查，请重试状态查询。",
