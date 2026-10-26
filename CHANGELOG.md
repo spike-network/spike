@@ -7,6 +7,12 @@ in the compatibility, protocol maturity, interoperability, and performance docum
 
 ### Added
 
+- Linux plain kernel TCP relays now use nonblocking `splice` through per-direction
+  pipes when only known identity wrappers remain. Buffered prefixes, byte and
+  activity accounting, half-close, idle timeout and connection cancellation are
+  preserved; unsupported setup/syscalls fall back to buffered copying. Inspection,
+  encryption, plugins, rate limiting and unknown adapters retain the copy path.
+
 - Embedded macOS and Windows TUN preparation now distinguishes a temporarily
   unavailable physical network with `network_unavailable`, preserving real route,
   command and configuration errors for hosts to report normally. A missing macOS

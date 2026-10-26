@@ -25,8 +25,15 @@ pub fn finish_pending_write(
 }
 
 /// Object-safe async read + write.
+#[cfg(not(target_os = "linux"))]
 pub trait AsyncRw: AsyncRead + AsyncWrite + Unpin + Send {}
+#[cfg(not(target_os = "linux"))]
 impl<T: AsyncRead + AsyncWrite + Unpin + Send> AsyncRw for T {}
+
+#[cfg(target_os = "linux")]
+pub trait AsyncRw: AsyncRead + AsyncWrite + Unpin + Send + std::any::Any {}
+#[cfg(target_os = "linux")]
+impl<T: AsyncRead + AsyncWrite + Unpin + Send + std::any::Any> AsyncRw for T {}
 
 /// Outbound (or relay) stream that may be TCP, TLS, or AEAD-wrapped.
 pub struct AnyStream {
@@ -94,6 +101,17 @@ impl AnyStream {
 
     pub fn outbound_route(&self) -> Option<&OutboundRoute> {
         self.route.as_ref()
+    }
+
+    /// Inspect only the outer adapter; never unwrap encryption or transformations.
+    #[cfg(target_os = "linux")]
+    pub fn inner_any(&self) -> &dyn std::any::Any {
+        &*self.inner
+    }
+
+    #[cfg(target_os = "linux")]
+    pub fn into_any(self) -> Box<dyn std::any::Any + Send> {
+        self.inner
     }
 }
 

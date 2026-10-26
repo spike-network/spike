@@ -3,6 +3,10 @@ mod mixed;
 pub(crate) mod mtproto;
 pub(crate) mod port_forwarding;
 mod socks5;
+#[cfg(all(target_os = "linux", feature = "bench-internals"))]
+pub mod relay_bench {
+    pub use super::http::relay_bench::*;
+}
 
 pub(crate) use http::{accepts_request_head, relay, run_inspect_session};
 pub use mixed::handle_connection;
@@ -550,6 +554,35 @@ impl<S> ActivityStream<S> {
             role: ActivityStreamRole::Remote,
         }
     }
+
+    fn record_read(&self, bytes: usize) {
+        if bytes == 0 {
+            return;
+        }
+        self.activity.mark();
+        match self.role {
+            ActivityStreamRole::Client => self.activity.add_upload_bytes(bytes),
+            ActivityStreamRole::Remote => {
+                let marker = self.activity.connection_marker.load();
+                if let Some(marker) = marker.as_ref() {
+                    marker.record_first_remote_byte();
+                }
+            }
+        }
+    }
+
+    fn record_write(&self, bytes: usize) {
+        if bytes == 0 {
+            return;
+        }
+        self.activity.mark();
+        if self.role == ActivityStreamRole::Client {
+            let marker = self.activity.connection_marker.load();
+            if let Some(marker) = marker.as_ref() {
+                marker.add_download_bytes(bytes);
+            }
+        }
+    }
 }
 
 impl<S: AsyncRead + Unpin> AsyncRead for ActivityStream<S> {
@@ -562,19 +595,7 @@ impl<S: AsyncRead + Unpin> AsyncRead for ActivityStream<S> {
         let filled = buf.filled().len();
         let result = Pin::new(&mut this.inner).poll_read(cx, buf);
         if matches!(&result, Poll::Ready(Ok(()))) && buf.filled().len() > filled {
-            let read = buf.filled().len() - filled;
-            this.activity.mark();
-            match this.role {
-                ActivityStreamRole::Client => {
-                    this.activity.add_upload_bytes(read);
-                }
-                ActivityStreamRole::Remote => {
-                    let marker = this.activity.connection_marker.load();
-                    if let Some(marker) = marker.as_ref() {
-                        marker.record_first_remote_byte();
-                    }
-                }
-            }
+            this.record_read(buf.filled().len() - filled);
         }
         result
     }
@@ -588,16 +609,8 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for ActivityStream<S> {
     ) -> Poll<std::io::Result<usize>> {
         let this = self.get_mut();
         let result = Pin::new(&mut this.inner).poll_write(cx, buf);
-        if matches!(&result, Poll::Ready(Ok(written)) if *written > 0) {
-            this.activity.mark();
-            if this.role == ActivityStreamRole::Client
-                && let Poll::Ready(Ok(written)) = &result
-            {
-                let marker = this.activity.connection_marker.load();
-                if let Some(marker) = marker.as_ref() {
-                    marker.add_download_bytes(*written);
-                }
-            }
+        if let Poll::Ready(Ok(written)) = &result {
+            this.record_write(*written);
         }
         result
     }

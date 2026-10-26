@@ -101,6 +101,8 @@ pub mod bench {
     pub use crate::runtime::control::events::bench as event_log;
     pub use crate::runtime::dns::cache_bench as dns_cache;
     pub use crate::runtime::dns::endpoint_bench as endpoint_dns;
+    #[cfg(target_os = "linux")]
+    pub use crate::runtime::inbound::relay_bench as direct_relay;
     pub use crate::runtime::outbound::snell::bench as snell;
     pub use crate::runtime::outbound::ss::bench as ss;
     pub use crate::runtime::outbound::vmess::bench as vmess;

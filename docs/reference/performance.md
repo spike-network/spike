@@ -225,6 +225,52 @@ cargo bench --locked --features bench-internals --bench connection_contention
 cargo bench --locked --features bench-internals --bench hotpath -- '^connection_log_(lifecycle|recorded)/'
 ```
 
+## Linux 原始 TCP splice
+
+Linux 的 `relay` 在两端均为内核 TCP socket 且只剩已知身份包装层时，以每方向一条非阻塞
+pipe 执行 socket → pipe → socket。使用 `SPLICE_F_MOVE | SPLICE_F_NONBLOCK`，等待 Tokio
+socket 的读写就绪；pipe 始终先完全排空再填充，因此不额外注册 pipe 的就绪事件。
+这是避免用户态中转缓冲，不保证内核内部不复制；`SPLICE_F_MOVE` 是内核提示，见
+[splice(2)](https://man7.org/linux/man-pages/man2/splice.2.html)。
+
+准入包括 DIRECT、拨号后返回原始 TCP 的出站，以及内核 TCP 的 TPROXY/redirect、端口转发、
+SOCKS5 和 HTTP CONNECT。已消费的 sniff/握手剩余字节先走普通写入，并按原包装层边界计数，
+避免重复累计物理接收字节。加密/TLS、MITM/HTTP 检查、脚本、SIP003、限速和未知包装层不被
+解包；用户态 TUN TCP 栈、非 Linux 平台继续 copy。HTTP 记录尚未结束时不转换缓冲层。
+
+splice 的实际读取/写入量进入原来的物理流量、连接流量、首字节与活动记录；完成、半关闭、
+错误分类、空闲超时、Control API 终止和 abort 回收共用原有 relay 生命周期。每条活动流多用
+4 个 pipe fd，pipe 容量采用内核默认值，不调整系统设置。pipe 创建失败直接保留 copy；
+syscall 不支持时，已经进入 pipe 的字节先排空再续接 copy，既不丢弃也不重放数据。
+未增加运行配置或长期后台任务。
+
+### 2 GiB 回环对照
+
+基准包括同一进程里的生产者、消费者、完整计数包装层与 relay；user/sys CPU 是整个进程
+全部线程的时间，不是单独 relay 线程。命令只创建回环 socket，不启动代理引擎或修改路由：
+
+```sh
+cargo bench -p spike-core --features bench-internals --bench direct_relay -- --copy-only --rounds 3
+cargo bench -p spike-core --features bench-internals --bench direct_relay -- --rounds 5
+```
+
+默认每轮 2 GiB，第二条命令交替测量强制 copy 和生产选择路径，输出每轮 JSON。可用
+`--bytes`、`--rounds` 调整工作量，仅影响基准。原生 x86_64 Linux 6.12、4 个逻辑 CPU、
+Rust 1.99.0、项目 bench/release 优化设置、2 个 Tokio worker 的最终复测如下；五轮各列分别取中位数，
+总 CPU 先按每轮 user+sys 求和再取中位数：
+
+| 路径 | GiB/s | wall 秒 | user 秒 | sys 秒 | 总 CPU 秒 |
+|---|---:|---:|---:|---:|---:|
+| 强制 copy | 1.147 | 1.744 | 0.166 | 2.876 | 3.043 |
+| 生产选择的 splice | 1.777 | 1.125 | 0.106 | 1.944 | 2.042 |
+
+最终复测的吞吐增加约 54.9%，总 CPU 减少约 32.9%。同环境先前五轮交替初测为
+copy 1.318 / splice 1.614 GiB/s（约 +22.5%），总 CPU 2.848 / 2.366 秒（约 −16.9%）。
+独立的优化前三轮 copy 基线中位数为 1.197 GiB/s（范围 0.971–1.209）。两次对照都显示收益，
+但幅度存在明显环境波动，不将单次增幅视为固定保证；比较应使用同一二进制的交替对照。
+该结果不是 ARM 路由器、真实 TPROXY/WAN、限速或 TLS 的
+吞吐结论；本次没有部署或接触路由器，后续应在目标硬件用相同基准复测。
+
 ## 流量计数
 
 `traffic_accounting/<N>` 让 N 条连接同时转发。与引擎的 relay 一样，每条连接的两个方向各占一个线程：一个从客户端

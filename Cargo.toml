@@ -264,6 +264,11 @@ harness = false
 required-features = ["bench-internals"]
 
 [[bench]]
+name = "direct_relay"
+harness = false
+required-features = ["bench-internals"]
+
+[[bench]]
 name = "connection_contention"
 harness = false
 required-features = ["bench-internals"]

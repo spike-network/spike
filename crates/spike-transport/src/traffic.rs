@@ -178,6 +178,18 @@ impl<T> MeteredStream<T> {
         &self.inner
     }
 
+    /// Account successful kernel-side reads that bypass poll_read.
+    #[cfg(target_os = "linux")]
+    pub fn record_received(&self, bytes: usize) {
+        self.received(bytes);
+    }
+
+    /// Account successful kernel-side writes that bypass poll_write.
+    #[cfg(target_os = "linux")]
+    pub fn record_sent(&self, bytes: usize) {
+        self.sent(bytes);
+    }
+
     fn received(&self, bytes: usize) {
         if bytes != 0 {
             match &self.observer {

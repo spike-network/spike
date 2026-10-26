@@ -3,6 +3,10 @@
 #[cfg(test)]
 mod h2_tests;
 mod origin_pool;
+#[cfg(all(target_os = "linux", feature = "bench-internals"))]
+pub(super) mod relay_bench;
+#[cfg(target_os = "linux")]
+mod splice;
 
 use crate::runtime::ProxyAuth;
 use crate::runtime::group::{HttpForwardMetadata, PolicyEngine};
@@ -100,6 +104,19 @@ impl<S> BufferedStream<S> {
 
     fn stop_recording(&mut self) -> Vec<u8> {
         self.recorded.take().unwrap_or_default()
+    }
+
+    #[cfg(target_os = "linux")]
+    fn into_relay_prefix(
+        self,
+    ) -> std::result::Result<crate::runtime::http_inspect::PrefixedStream<S>, Self> {
+        if self.recorded.is_some() {
+            return Err(self);
+        }
+        Ok(crate::runtime::http_inspect::PrefixedStream::new(
+            self.inner,
+            self.buffered,
+        ))
     }
 
     /// Returns consumed bytes to the front of the stream.
@@ -459,6 +476,13 @@ Content-Length: 0\r\nConnection: close\r\n\r\n",
                             client
                                 .write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n")
                                 .await?;
+                            // Once the handshake is complete, non-recording read-ahead
+                            // is an identity prefix, not an HTTP inspection adapter.
+                            #[cfg(target_os = "linux")]
+                            let client = match client.into_relay_prefix() {
+                                Ok(client) => return relay(client, remote).await,
+                                Err(client) => client,
+                            };
                             relay(client, remote).await
                         })
                         .await;
@@ -2298,6 +2322,18 @@ where
     A: AsyncRead + AsyncWrite + Unpin + Send + 'static,
     B: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
+    #[cfg(target_os = "linux")]
+    if let Some(pipes) = splice::prepare(&a, &b) {
+        return finish_relay_tasks(splice::tasks(a, b, pipes)).await;
+    }
+    relay_copy(a, b).await
+}
+
+async fn relay_copy<A, B>(a: A, b: B) -> Result<()>
+where
+    A: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+    B: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+{
     // Two independent tasks instead of copy_bidirectional: outbound poll_read
     // blocks in place (e.g. waiting for a VMess/Hysteria2 response header that
     // the server only flushes once request bytes flow), and copy_bidirectional
@@ -2310,10 +2346,14 @@ where
         tokio::spawn(async move { copy_then_shutdown(&mut a_read, &mut b_write).await });
     let remote_to_client =
         tokio::spawn(async move { copy_then_shutdown(&mut b_read, &mut a_write).await });
-    let mut tasks = RelayTasks {
+    finish_relay_tasks(RelayTasks {
         client_to_remote,
         remote_to_client,
-    };
+    })
+    .await
+}
+
+async fn finish_relay_tasks(mut tasks: RelayTasks) -> Result<()> {
     let first = tokio::select! {
         biased;
         result = &mut tasks.client_to_remote => FirstRelayTask::ClientToRemote(result),

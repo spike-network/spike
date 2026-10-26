@@ -67,6 +67,21 @@ impl<S> PrefixedStream<S> {
     pub(crate) fn new(inner: S, prefix: Vec<u8>) -> Self {
         Self { inner, prefix }
     }
+
+    #[cfg(target_os = "linux")]
+    pub(crate) fn get_ref(&self) -> &S {
+        &self.inner
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(crate) fn get_mut(&mut self) -> &mut S {
+        &mut self.inner
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(crate) fn take_prefix(&mut self) -> Vec<u8> {
+        std::mem::take(&mut self.prefix)
+    }
 }
 
 impl<S: AsyncRead + Unpin> AsyncRead for PrefixedStream<S> {
