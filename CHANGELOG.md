@@ -7,6 +7,9 @@ in the compatibility, protocol maturity, interoperability, and performance docum
 
 ### Added
 
+- Embedded DNS diagnostics discard the displayed cache snapshot after a
+  successful flush, while cancelled or failed flushes keep the last snapshot.
+
 - Embedded Overview now exposes runtime readiness with per-check reasons and
   active/expected counts, including valid HTTP 503 not-ready reports and
   read-only retry for unavailable checks.

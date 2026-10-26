@@ -154,6 +154,7 @@ export function DiagnosticsView({
         `Flushed ${result.cache_entries_removed} cached address entries, ${result.fake_ip_entries_removed} fake-IP mappings, and ${result.real_ip_mappings_removed ?? 0} real-IP mappings at revision ${result.revision}.`,
       );
       setDnsResult(null);
+      setDnsCache(null);
       void onRuntimeChanged();
     } catch (requestError) {
       setDnsError(
