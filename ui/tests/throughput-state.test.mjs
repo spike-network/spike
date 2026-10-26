@@ -88,6 +88,7 @@ try {
   pending.resolve(receipt(first.state.snapshot));
   await starting;
   assert.equal(first.session.task.status, "cancelled");
+  assert.equal(first.session.tasks[0].status, "cancelled");
   assert.deepEqual(
     first.calls.filter((item) => Array.isArray(item) && item[0] === "start"),
     [["start", { direction: "upload", policy: "Mock Policy" }, "mock-runtime"]],
@@ -132,6 +133,7 @@ try {
   polling.state.snapshot = task({ status: "completed", bytes: 500 });
   await polling.session.check();
   assert.equal(polling.session.task.bytes, 500);
+  assert.equal(polling.session.tasks[0].bytes, 500);
   assert.equal(polling.session.error, "");
   assert.equal(
     polling.calls.filter((item) => Array.isArray(item) && item[0] === "start").length,
@@ -142,12 +144,18 @@ try {
   await race.session.load();
   await race.session.start("download", "Mock Policy");
   const oldRead = deferred();
+  const oldList = deferred();
   race.api.get = async () => oldRead.promise;
+  race.api.list = async () => oldList.promise;
   const reading = race.session.check();
+  const listing = race.session.load();
   await race.session.cancel();
   oldRead.resolve(receipt(task({ bytes: 1 })));
+  oldList.resolve(receipt({ tasks: [task()] }));
   await reading;
+  await listing;
   assert.equal(race.session.task.status, "cancelled", "late progress cannot undo cancellation");
+  assert.equal(race.session.tasks[0].status, "cancelled", "late history cannot undo cancellation");
   assert.equal(timers.size, 0);
 
   const changed = fixture();

@@ -7,6 +7,10 @@ in the compatibility, protocol maturity, interoperability, and performance docum
 
 ### Added
 
+- Throughput progress and recent-task rows stay synchronized. Delayed history
+  or progress responses cannot undo a terminal result, accepted cancellation,
+  running state or transferred-byte progress.
+
 - Embedded diagnostics expose bounded download/upload throughput tasks with
   policy selection, byte/rate progress, pending-start cancellation and recent
   task observation. Requests are bound to the runtime identity; failed status

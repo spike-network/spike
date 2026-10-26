@@ -78,6 +78,20 @@ export class ThroughputSession {
   private current(generation: number) {
     return this.live && generation === this.generation;
   }
+  private accept(task: ThroughputTask) {
+    const current = this.task;
+    if (
+      current &&
+      sameTask(current, task) &&
+      ((throughputFinished(current) && !throughputFinished(task)) ||
+        current.bytes > task.bytes ||
+        (current.status === "running" && task.status === "queued") ||
+        (current.cancel_requested && !task.cancel_requested && !throughputFinished(task)))
+    )
+      task = current;
+    this.task = task;
+    this.tasks = this.tasks.map((item) => (sameTask(item, task) ? task : item));
+  }
   private schedule() {
     clearTimeout(this.timer);
     if (this.live && this.task && !throughputFinished(this.task))
@@ -106,6 +120,11 @@ export class ThroughputSession {
       }
       this.namespace = result.namespace;
       this.tasks = result.value.tasks.filter(valid).slice(0, 20);
+      const active = this.task && this.tasks.find((task) => sameTask(task, this.task!));
+      if (active) {
+        this.accept(active);
+        if (throughputFinished(this.task!)) clearTimeout(this.timer);
+      }
     } catch {
       if (!this.current(generation)) return;
       this.error = "Unable to read throughput tasks. Retry checks status only.";
@@ -200,7 +219,7 @@ export class ThroughputSession {
         !sameTask(original, result.value)
       )
         throw new Error("Task identity changed");
-      this.task = result.value;
+      this.accept(result.value);
       this.error = "";
       this.schedule();
     } catch {
@@ -238,7 +257,7 @@ export class ThroughputSession {
         !sameTask(original, result.value)
       )
         throw new Error("Task identity changed");
-      this.task = result.value;
+      this.accept(result.value);
       this.error = "";
       this.schedule();
     } catch {
