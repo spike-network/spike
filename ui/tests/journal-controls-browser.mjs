@@ -16,6 +16,7 @@ window.journalHarness={
  reset(){namespace='mock-next';logs=[log(1,'Mock New Runtime')];events=[event(1,'Mock New Event')];render();},
  empty(){key='mock-empty';namespace='';logs=[];events=[];render();},
  first(){namespace='mock-first';logs=[log(1,'Mock First Arrival')];render();},
+ legacy(){key='mock-legacy';namespace='';logs=[{...log(1,'Mock Legacy'),event_namespace:undefined}];events=[];render();},
  clearCalls:[], originals:()=>({logs,events}),
 };
 function render(){root.render(React.createElement(React.Fragment,null,
@@ -117,6 +118,16 @@ try {
   assert.equal(await logs.getByRole("button", { name: "Resume", exact: true }).count(), 1);
   await logs.getByRole("button", { name: "Resume", exact: true }).click();
   await logs.locator(".log-line").filter({ hasText: "Mock First Arrival" }).waitFor();
+  await page.evaluate(() => window.journalHarness.legacy());
+  await logs.locator(".log-line").filter({ hasText: "Mock Legacy" }).waitFor();
+  await logs.getByRole("button", { name: "Pause", exact: true }).click();
+  await page.evaluate(() => window.journalHarness.first());
+  await logs.locator(".log-line").filter({ hasText: "Mock First Arrival" }).waitFor();
+  assert.equal(
+    await logs.getByRole("button", { name: "Pause", exact: true }).count(),
+    1,
+    "a legacy frozen snapshot cannot cross into a named runtime",
+  );
   await page.evaluate(() => {
     URL.createObjectURL = () => {
       throw new Error("mock-secret");

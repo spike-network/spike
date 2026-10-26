@@ -19,7 +19,12 @@ export function useJournalView<T extends JournalRecord>(records: T[], key = "", 
   const initial = (): Snapshot<T> => ({ key, namespace, paused: false, frozen: [] });
   const [state, setState] = useState<Snapshot<T>>(initial);
   const changed =
-    state.key !== key || Boolean(state.namespace && namespace && state.namespace !== namespace);
+    state.key !== key ||
+    Boolean(
+      namespace &&
+      state.namespace !== namespace &&
+      (state.namespace || state.frozen.length || state.floor !== undefined),
+    );
   const current = changed ? initial() : state;
   useEffect(() => {
     if (changed) setState({ key, namespace, paused: false, frozen: [] });
