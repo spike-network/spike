@@ -7,6 +7,11 @@ in the compatibility, protocol maturity, interoperability, and performance docum
 
 ### Added
 
+- Embedded log/event views can pause observation, clear local snapshots, order
+  records by time and export visible records as JSONL or text. Log filters can
+  include one term and exclude another simultaneously. Clearing never deletes
+  server records, and namespace changes retire old frozen views and watermarks.
+
 - Embedded route diagnostics accept optional source port and process
   name/path/cgroup alongside IP, inbound port, URL and User-Agent context.
   These are read-only diagnostic inputs and never modify runtime settings.

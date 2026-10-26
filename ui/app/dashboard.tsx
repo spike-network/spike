@@ -99,8 +99,11 @@ export function Dashboard() {
   >("idle");
   const logSequence = useRef(0);
   const clearedLogSequence = useRef(0);
+  const clearedEventSequence = useRef(0);
   const eventSequence = useRef(0);
   const eventNamespace = useRef("");
+  const journalNamespace = eventNamespace.current;
+  const journalConnection = connectionEpoch.current;
   const refreshTimer = useRef<number | null>(null);
   const groupHealthRefreshNeeded = useRef(false);
 
@@ -110,6 +113,7 @@ export function Dashboard() {
     eventSequence.current = 0;
     logSequence.current = 0;
     clearedLogSequence.current = 0;
+    clearedEventSequence.current = 0;
     setEvents([]);
     setLogs([]);
     return true;
@@ -214,7 +218,11 @@ export function Dashboard() {
         eventSequence.current,
         payload.next_sequence ?? payload.sequence,
       );
-      setEvents(payload.events.filter((event) => event.kind !== "log").reverse());
+      setEvents(
+        payload.events
+          .filter((event) => event.kind !== "log" && event.sequence > clearedEventSequence.current)
+          .reverse(),
+      );
       return payload;
     } catch (eventError) {
       if (!ticket.current() || namespace !== eventNamespace.current) return null;
@@ -279,7 +287,7 @@ export function Dashboard() {
   const loadGroups = useCallback(() => loadRuntime(true, "groups"), [loadRuntime]);
 
   const addOperationalEvent = useCallback((event: OperationalEvent) => {
-    if (event.kind === "log") return;
+    if (event.kind === "log" || event.sequence <= clearedEventSequence.current) return;
     setEvents((current) =>
       [event, ...current.filter((item) => item.sequence !== event.sequence)].slice(0, 500),
     );
@@ -313,10 +321,19 @@ export function Dashboard() {
     });
   }, []);
 
-  const clearLogView = useCallback(() => {
-    const watermark = logSequence.current;
-    clearedLogSequence.current = Math.max(clearedLogSequence.current, watermark);
-    setLogs((current) => current.filter((entry) => entry.sequence > watermark));
+  const clearLogView = useCallback(
+    (watermark = logSequence.current, namespace: string, epoch: number) => {
+      if (namespace !== eventNamespace.current || epoch !== connectionEpoch.current) return;
+      clearedLogSequence.current = Math.max(clearedLogSequence.current, watermark);
+      setLogs((current) => current.filter((entry) => entry.sequence > watermark));
+    },
+    [],
+  );
+
+  const clearEventView = useCallback((watermark: number, namespace: string, epoch: number) => {
+    if (namespace !== eventNamespace.current || epoch !== connectionEpoch.current) return;
+    clearedEventSequence.current = Math.max(clearedEventSequence.current, watermark);
+    setEvents((current) => current.filter((entry) => entry.sequence > watermark));
   }, []);
 
   useEffect(() => {
@@ -860,6 +877,7 @@ export function Dashboard() {
     setLogStreamState("idle");
     logSequence.current = 0;
     clearedLogSequence.current = 0;
+    clearedEventSequence.current = 0;
     eventSequence.current = 0;
     eventNamespace.current = "";
     setPhase("setup");
@@ -1270,13 +1288,21 @@ export function Dashboard() {
             onRuntimeChanged={() => loadOverview(true)}
           />
         ) : tab === "events" ? (
-          <EventsView events={events} onNavigate={navigate} />
+          <EventsView
+            events={events}
+            onNavigate={navigate}
+            onClear={(through) => clearEventView(through, journalNamespace, journalConnection)}
+            journalKey={String(connectionEpoch.current)}
+            namespace={eventNamespace.current}
+          />
         ) : (
           <LogsView
             logs={logs}
             streamState={logStreamState}
             runtimeLogs={overview.capabilities.runtime_logs}
-            onClear={clearLogView}
+            onClear={(through) => clearLogView(through, journalNamespace, journalConnection)}
+            journalKey={String(connectionEpoch.current)}
+            namespace={eventNamespace.current}
           />
         )}
       </main>

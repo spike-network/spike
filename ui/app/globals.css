@@ -2269,12 +2269,13 @@ body {
 .stream-label.reconnecting {
   color: var(--amber);
 }
-.stream-label.fallback {
+.stream-label.fallback,
+.stream-label.paused {
   color: var(--sd-muted);
 }
 .log-filter {
   display: grid;
-  grid-template-columns: minmax(220px, 1fr) auto auto auto;
+  grid-template-columns: repeat(auto-fit, minmax(180px, 1fr));
   gap: 10px;
   align-items: end;
   padding: 10px 16px;
@@ -2319,6 +2320,22 @@ body {
 .log-filter-actions {
   display: flex;
   gap: 7px;
+}
+
+.journal-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  padding: 12px 16px;
+}
+.journal-actions label {
+  display: flex;
+  gap: 8px;
+  align-items: center;
+}
+.journal-controls > p {
+  padding: 0 16px;
 }
 .log-filter .button {
   color: var(--sd-muted);

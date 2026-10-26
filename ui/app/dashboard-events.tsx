@@ -1,30 +1,42 @@
 import { useMemo, useState } from "react";
 import { type OperationalEvent, dateTime } from "./dashboard-model";
 import { eventDestination, type EventDestination } from "./event-navigation";
+import { chronological, JournalActions, useJournalView } from "./journal-view";
 
 export function EventsView({
   events,
   onNavigate,
+  onClear,
+  journalKey,
+  namespace,
 }: {
   events: OperationalEvent[];
   onNavigate: (destination: EventDestination) => void;
+  onClear?: (through: number) => void;
+  journalKey?: string;
+  namespace?: string;
 }) {
   const [keyword, setKeyword] = useState("");
   const [severity, setSeverity] = useState("all");
+  const [order, setOrder] = useState<"ascending" | "descending">("descending");
+  const journal = useJournalView(events, journalKey, namespace);
   const normalized = keyword.trim().toLocaleLowerCase();
   const filtered = useMemo(
     () =>
-      events.filter((event) => {
-        if (severity !== "all" && event.severity !== severity) return false;
-        return (
-          !normalized ||
-          [event.category, event.kind, event.summary]
-            .join(" ")
-            .toLocaleLowerCase()
-            .includes(normalized)
-        );
-      }),
-    [events, normalized, severity],
+      chronological(
+        journal.records.filter((event) => {
+          if (severity !== "all" && event.severity !== severity) return false;
+          return (
+            !normalized ||
+            [event.category, event.kind, event.summary]
+              .join(" ")
+              .toLocaleLowerCase()
+              .includes(normalized)
+          );
+        }),
+        order === "ascending",
+      ),
+    [journal.records, normalized, severity, order],
   );
   return (
     <div className="view-stack">
@@ -35,17 +47,35 @@ export function EventsView({
             <h3>Bounded event timeline</h3>
           </div>
           <strong>
-            {filtered.length}/{events.length}
+            {filtered.length}/{journal.records.length}
           </strong>
         </div>
+        <JournalActions
+          records={filtered}
+          retained={journal.records.length}
+          paused={journal.paused}
+          onPause={journal.togglePause}
+          onClear={() => {
+            const through = journal.clear();
+            onClear?.(through);
+          }}
+          name="spike-events"
+          order={order}
+          onOrder={setOrder}
+        />
         <div className="event-filters">
           <input
             type="search"
             value={keyword}
             placeholder="Filter category, kind, or summary"
+            aria-label="Filter events"
             onChange={(event) => setKeyword(event.target.value)}
           />
-          <select value={severity} onChange={(event) => setSeverity(event.target.value)}>
+          <select
+            aria-label="Event severity"
+            value={severity}
+            onChange={(event) => setSeverity(event.target.value)}
+          >
             <option value="all">All severities</option>
             <option value="info">Info</option>
             <option value="warning">Warning</option>

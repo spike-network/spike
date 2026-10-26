@@ -14,6 +14,17 @@ const LANGUAGE_STORAGE_KEY = "spike.eui.language";
 const LOCALIZED_ATTRIBUTES = ["aria-label", "data-tooltip", "placeholder", "title"] as const;
 
 const zhCN: Record<string, string> = {
+  Pause: "暂停",
+  Resume: "继续",
+  PAUSED: "已暂停",
+  "Export JSONL": "导出 JSONL",
+  "Export Text": "导出文本",
+  "Exclude keyword": "排除关键词",
+  "Exclude message, target, or fields": "排除消息、目标或字段",
+  "Event time order": "事件时间顺序",
+  "Filter events": "筛选事件",
+  "Event severity": "事件严重性",
+  "Unable to export the selected records.": "无法导出选定的记录。",
   "Source port": "来源端口",
   "Process name": "进程名称",
   "Process path": "进程路径",
