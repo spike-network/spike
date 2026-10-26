@@ -1,6 +1,7 @@
 import { Message } from "./i18n";
 import { type Connection, type Overview } from "@/lib/spike-api";
 import { duration, formatMemberType } from "./dashboard-model";
+import { connectionFailureReason } from "./connection-presentation";
 
 export function ConnectionsView({
   connections,
@@ -90,6 +91,7 @@ export function ConnectionTable({
           <tbody>
             {connections.map((item) => {
               const live = liveIds.has(item.id);
+              const failure = !live && !item.ok ? connectionFailureReason(item.error) : "";
               return (
                 <tr key={`${live ? "live" : "recent"}-${item.id}`}>
                   <td className="mono">#{item.id}</td>
@@ -128,6 +130,7 @@ export function ConnectionTable({
                       <i />
                       {live ? "live" : item.ok ? "complete" : "failed"}
                     </span>
+                    {failure && <small data-i18n-ignore>{failure}</small>}
                   </td>
                   {onKill && (
                     <td>

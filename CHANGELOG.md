@@ -7,6 +7,9 @@ in the compatibility, protocol maturity, interoperability, and performance docum
 
 ### Added
 
+- Embedded connection history displays bounded failure reasons as plain text,
+  redacting URL credentials, queries and recognized secret fields.
+
 - Embedded policy selection supports manual pinning and restoring automatic
   selection for load-balance and subnet groups, matching the Core contract.
 
