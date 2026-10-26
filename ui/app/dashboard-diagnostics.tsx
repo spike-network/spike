@@ -33,10 +33,14 @@ export function DiagnosticsView({
     port: "443",
     protocol: "TCP",
     sourceIp: "",
+    sourcePort: "",
     inPort: "",
     destinationIp: "",
     userAgent: "",
     url: "",
+    processName: "",
+    processPath: "",
+    processCgroup: "",
   });
   const [routeResult, setRouteResult] = useState<RouteExplanation | null>(null);
   const [routeBusy, setRouteBusy] = useState(false);
@@ -72,10 +76,14 @@ export function DiagnosticsView({
         port: Number(routeForm.port),
         protocol: routeForm.protocol,
         ...(routeForm.sourceIp ? { source_ip: routeForm.sourceIp } : {}),
+        ...(routeForm.sourcePort.trim() ? { source_port: Number(routeForm.sourcePort) } : {}),
         ...(routeForm.inPort ? { in_port: Number(routeForm.inPort) } : {}),
         ...(routeForm.destinationIp ? { destination_ip: routeForm.destinationIp } : {}),
         ...(routeForm.userAgent ? { user_agent: routeForm.userAgent } : {}),
         ...(routeForm.url ? { url: routeForm.url } : {}),
+        ...(routeForm.processName ? { process_name: routeForm.processName } : {}),
+        ...(routeForm.processPath ? { process_path: routeForm.processPath } : {}),
+        ...(routeForm.processCgroup ? { process_cgroup: routeForm.processCgroup } : {}),
       });
     } catch (validationError) {
       setRouteResult(null);
@@ -256,7 +264,7 @@ export function DiagnosticsView({
                     host: event.target.value,
                   }))
                 }
-                placeholder="www.example.com"
+                placeholder="example.test"
                 maxLength={253}
                 autoCapitalize="none"
                 autoCorrect="off"
@@ -297,8 +305,21 @@ export function DiagnosticsView({
           </div>
           <details className="diagnostic-context">
             <summary>Request context</summary>
-            <p>Add only the metadata needed by SRC-IP, IN-PORT, IP, URL or USER-AGENT rules.</p>
+            <p>Add only the request metadata needed by your rules.</p>
             <div className="diagnostic-context-grid">
+              <label>
+                <span>Source port</span>
+                <input
+                  type="number"
+                  value={routeForm.sourcePort}
+                  min={1}
+                  max={65535}
+                  placeholder="Optional"
+                  onChange={(event) =>
+                    setRouteForm((current) => ({ ...current, sourcePort: event.target.value }))
+                  }
+                />
+              </label>
               <label>
                 <span>Source / client IP</span>
                 <input
@@ -367,10 +388,27 @@ export function DiagnosticsView({
                       url: event.target.value,
                     }))
                   }
-                  placeholder="https://www.example.com/path"
+                  placeholder="https://example.test/path"
                   maxLength={4096}
                 />
               </label>
+              {[
+                ["processName", "Process name"],
+                ["processPath", "Process path"],
+                ["processCgroup", "Process cgroup"],
+              ].map(([key, title]) => (
+                <label key={key}>
+                  <span>{title}</span>
+                  <input
+                    value={routeForm[key as "processName" | "processPath" | "processCgroup"]}
+                    maxLength={4096}
+                    placeholder="Optional"
+                    onChange={(event) =>
+                      setRouteForm((current) => ({ ...current, [key]: event.target.value }))
+                    }
+                  />
+                </label>
+              ))}
             </div>
           </details>
           <button className="button primary diagnostic-submit" disabled={routeBusy}>

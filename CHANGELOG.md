@@ -7,6 +7,10 @@ in the compatibility, protocol maturity, interoperability, and performance docum
 
 ### Added
 
+- Embedded route diagnostics accept optional source port and process
+  name/path/cgroup alongside IP, inbound port, URL and User-Agent context.
+  These are read-only diagnostic inputs and never modify runtime settings.
+
 - Embedded connection details expose ordered group choices, process identity,
   individual phase durations and absolute lifecycle events. Detail bodies are
   built only while expanded; legacy records explicitly show missing timing data.

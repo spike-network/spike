@@ -410,10 +410,14 @@ export interface ControlRouteContext {
   port: number;
   protocol: string;
   source_ip?: string;
+  source_port?: number;
   in_port?: number;
   destination_ip?: string;
   user_agent?: string;
   url?: string;
+  process_name?: string;
+  process_path?: string;
+  process_cgroup?: string;
 }
 
 export interface ControlMatchedRule {
@@ -1048,19 +1052,27 @@ export function routeExplainRequest(body: Record<string, unknown>) {
     throw new Error("protocol must be an alphanumeric tag");
   }
   const sourceIp = optionalIpField(body.source_ip, "source_ip");
+  const sourcePort = optionalPortField(body.source_port, "source_port");
   const inPort = optionalPortField(body.in_port, "in_port");
   const destinationIp = optionalIpField(body.destination_ip, "destination_ip");
   const userAgent = optionalTextField(body.user_agent, "user_agent", 1024);
   const url = optionalTextField(body.url, "url", 4096);
+  const processName = optionalTextField(body.process_name, "process_name", 4096);
+  const processPath = optionalTextField(body.process_path, "process_path", 4096);
+  const processCgroup = optionalTextField(body.process_cgroup, "process_cgroup", 4096);
   return {
     host,
     port,
     protocol,
     ...(sourceIp ? { source_ip: sourceIp } : {}),
+    ...(sourcePort ? { source_port: sourcePort } : {}),
     ...(inPort ? { in_port: inPort } : {}),
     ...(destinationIp ? { destination_ip: destinationIp } : {}),
     ...(userAgent ? { user_agent: userAgent } : {}),
     ...(url ? { url } : {}),
+    ...(processName ? { process_name: processName } : {}),
+    ...(processPath ? { process_path: processPath } : {}),
+    ...(processCgroup ? { process_cgroup: processCgroup } : {}),
   };
 }
 

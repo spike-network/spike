@@ -14,6 +14,11 @@ const LANGUAGE_STORAGE_KEY = "spike.eui.language";
 const LOCALIZED_ATTRIBUTES = ["aria-label", "data-tooltip", "placeholder", "title"] as const;
 
 const zhCN: Record<string, string> = {
+  "Source port": "来源端口",
+  "Process name": "进程名称",
+  "Process path": "进程路径",
+  "Process cgroup": "进程控制组",
+  "Add only the request metadata needed by your rules.": "仅补充规则匹配所需的请求元数据。",
   "Connection details": "连接详情",
   Process: "进程",
   Container: "容器",
