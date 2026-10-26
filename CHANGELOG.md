@@ -7,6 +7,10 @@ in the compatibility, protocol maturity, interoperability, and performance docum
 
 ### Added
 
+- Embedded Overview now exposes runtime readiness with per-check reasons and
+  active/expected counts, including valid HTTP 503 not-ready reports and
+  read-only retry for unavailable checks.
+
 - Embedded profile selectors now distinguish failed inventory reads from empty
   lists, retain the last successful list for the current connection, and offer
   a read-only retry without exposing raw transport errors. Switching connections

@@ -14,6 +14,15 @@ const LANGUAGE_STORAGE_KEY = "spike.eui.language";
 const LOCALIZED_ATTRIBUTES = ["aria-label", "data-tooltip", "placeholder", "title"] as const;
 
 const zhCN: Record<string, string> = {
+  "Runtime readiness": "运行就绪检查",
+  "Readiness checks are unavailable on this runtime.": "当前运行时不支持就绪检查。",
+  "Unable to read readiness checks. Retry the status query.": "无法读取就绪检查，请重试状态查询。",
+  "Not ready": "未就绪",
+  Degraded: "已降级",
+  "Checking…": "正在检查…",
+  "Active / Expected": "活动 / 预期",
+  Check: "检查项",
+  Reason: "原因",
   "Available profiles": "可用配置文件",
   "Unable to load profiles. Retry the profile list.": "无法读取配置文件列表，请重试。",
   "Retry profile list": "重试配置列表",

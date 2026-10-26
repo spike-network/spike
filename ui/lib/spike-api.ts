@@ -559,6 +559,8 @@ export interface Overview {
   metrics: ControlMetrics | null;
   outbound: ControlOutbound | null;
   policies: ControlPolicies | null;
+  readiness?: ControlReadiness | null;
+  readiness_error?: "unsupported" | "query";
   capabilities: {
     group_selection: boolean;
     group_test: boolean;
@@ -593,6 +595,7 @@ interface ApiFetchOptions {
   timeoutMs?: number;
   signal?: AbortSignal;
   onRuntime?: (namespace: string | null) => void;
+  allowNotReady?: boolean;
 }
 
 function timeoutSignal(timeoutMs: number, signal?: AbortSignal): AbortSignal {
@@ -661,7 +664,12 @@ export async function apiFetch<T>(
   if (response.status === 401) {
     throw new SpikeClientError("Control API rejected the connection secret", "unauthorized", 401);
   }
-  if (!response.ok) {
+  const readinessResponse =
+    options.allowNotReady &&
+    response.status === 503 &&
+    nativeApiPath(path) === "/spike/ready" &&
+    (options.method ?? "GET") === "GET";
+  if (!response.ok && !readinessResponse) {
     let message = `Control API returned HTTP ${response.status}`;
     try {
       const payload = (await response.json()) as { error?: unknown };
@@ -675,6 +683,69 @@ export async function apiFetch<T>(
   }
   options.onRuntime?.(response.headers.get("spike-control-runtime-namespace"));
   return (await response.json()) as T;
+}
+
+export interface ControlReadiness {
+  schema_version: 1;
+  ok: boolean;
+  status: "ready" | "degraded" | "not_ready";
+  revision?: number;
+  checks: {
+    name: string;
+    status: "ready" | "degraded" | "not_ready";
+    reason: string;
+    expected?: number;
+    active?: number;
+  }[];
+}
+
+export async function readReadiness(
+  config: ConnectionConfig,
+  signal?: AbortSignal,
+): Promise<ControlReadiness> {
+  const report = await apiFetch<ControlReadiness>(config, "/spike/ready", {
+    signal,
+    allowNotReady: true,
+  });
+  const validState = (value: unknown) =>
+    typeof value === "string" && ["ready", "degraded", "not_ready"].includes(value);
+  const validCode = (value: unknown) =>
+    typeof value === "string" && /^[a-z0-9_]{1,128}$/.test(value);
+  const validCount = (value: unknown) =>
+    value == null || (Number.isSafeInteger(value) && Number(value) >= 0);
+  if (
+    report?.schema_version !== 1 ||
+    typeof report.ok !== "boolean" ||
+    !validState(report.status) ||
+    report.ok !== (report.status !== "not_ready") ||
+    !Array.isArray(report.checks) ||
+    report.checks.length > 32 ||
+    report.checks.some(
+      (check) =>
+        !check ||
+        !validCode(check.name) ||
+        !validState(check.status) ||
+        !validCode(check.reason) ||
+        !validCount(check.expected) ||
+        !validCount(check.active),
+    )
+  )
+    throw new SpikeClientError("Invalid readiness response", "http");
+  return report;
+}
+
+async function readinessProbe(config: ConnectionConfig, signal?: AbortSignal) {
+  try {
+    return { report: await readReadiness(config, signal), error: undefined };
+  } catch (error) {
+    return {
+      report: null,
+      error:
+        error instanceof SpikeClientError && error.status === 404
+          ? ("unsupported" as const)
+          : ("query" as const),
+    };
+  }
 }
 
 // ---------------------------------------------------------------------------
@@ -829,15 +900,26 @@ export async function loadOverview(
     includeMetrics ? optionalProbe<ControlMetrics>(config, "/spike/metrics.json", signal) : null,
     optionalProbe<ControlOutbound>(config, "/spike/outbound", signal),
     optionalProbe<ControlPolicies>(config, "/spike/policies", signal),
+    readinessProbe(config, signal),
   ] as const;
-  const [status, groups, connections, logs, events, groupTests, metrics, outbound, policies] =
-    await Promise.all(pending).catch(async (error) => {
-      // A mandatory failure must not leave sibling reads behind while the
-      // refresh queue admits another batch. Wait even for abort-ignoring transports.
-      batch.abort();
-      await Promise.allSettled(pending);
-      throw error;
-    });
+  const [
+    status,
+    groups,
+    connections,
+    logs,
+    events,
+    groupTests,
+    metrics,
+    outbound,
+    policies,
+    readiness,
+  ] = await Promise.all(pending).catch(async (error) => {
+    // A mandatory failure must not leave sibling reads behind while the
+    // refresh queue admits another batch. Wait even for abort-ignoring transports.
+    batch.abort();
+    await Promise.allSettled(pending);
+    throw error;
+  });
   return {
     fetched_at: new Date().toISOString(),
     status,
@@ -846,6 +928,8 @@ export async function loadOverview(
     metrics,
     outbound,
     policies,
+    readiness: readiness.report,
+    readiness_error: readiness.error,
     capabilities: {
       group_selection: true,
       group_test: true,

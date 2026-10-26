@@ -1853,6 +1853,11 @@ body {
   background: var(--sd-surface-alt);
   border-color: var(--sd-line);
 }
+.diagnostic-feedback.is-warning {
+  color: var(--sd-warning);
+  background: var(--sd-surface);
+  border-color: var(--sd-line);
+}
 .diagnostic-result {
   margin: 16px 20px 20px;
   overflow: hidden;

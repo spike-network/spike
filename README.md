@@ -98,6 +98,11 @@ and show a read-only retry action. Profile switching stays disabled until the
 list is readable again. Connection changes clear old inventory and discard late
 responses from previous reads.
 
+Overview also displays Core readiness separately from HTTP connectivity, including
+ready/degraded/not-ready status, per-check reason codes and active/expected counts.
+The readiness endpoint's HTTP 503 report is decoded without treating ordinary API
+errors as success; unsupported or unreadable checks have an explicit status retry.
+
 `spike-control-types` contains the versioned Control API data contracts, and
 `spike-control-client` provides the blocking HTTP/Unix-socket client without
 depending on core or profile parsing. Test them independently with

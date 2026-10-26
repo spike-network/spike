@@ -5,9 +5,9 @@ import {
   type ControlOutbound,
   type ControlOutboundMode,
   type ControlProviderRefreshTask,
+  type ControlReadiness,
   type Overview,
   type ProviderRefreshStatus,
-  apiFetch,
 } from "@/lib/spike-api";
 import { ConnectionTable } from "./dashboard-connections";
 import { ProfileBar } from "./dashboard-config";
@@ -97,6 +97,11 @@ export function OverviewView({
       </section>
 
       <ProfileBar connection={connection} status={status} onRuntimeChanged={onRuntimeChanged} />
+      <ReadinessPanel
+        report={overview.readiness}
+        error={overview.readiness_error}
+        onRefresh={onRuntimeChanged}
+      />
 
       <section className="throughput-strip" aria-label="Live throughput">
         <div>
@@ -395,6 +400,89 @@ export function OverviewView({
         />
       )}
     </div>
+  );
+}
+
+export function ReadinessPanel({
+  report,
+  error,
+  onRefresh,
+}: {
+  report?: ControlReadiness | null;
+  error?: "unsupported" | "query";
+  onRefresh: () => Promise<void>;
+}) {
+  const [checking, setChecking] = useState(false);
+  const [refreshError, setRefreshError] = useState(false);
+  const statusLabel = (status: string) =>
+    status === "ready" ? "Ready" : status === "degraded" ? "Degraded" : "Not ready";
+  return (
+    <section className="panel" aria-label="Runtime readiness">
+      <div className="panel-head">
+        <h3>Runtime readiness</h3>
+        <button
+          className="button"
+          type="button"
+          disabled={checking}
+          onClick={() => {
+            setChecking(true);
+            setRefreshError(false);
+            void onRefresh()
+              .catch(() => setRefreshError(true))
+              .finally(() => setChecking(false));
+          }}
+        >
+          {checking ? "Checking…" : "Check status"}
+        </button>
+      </div>
+      {refreshError && <p role="alert">Unable to read readiness checks. Retry the status query.</p>}
+      {!report ? (
+        <p role="status">
+          {error === "unsupported"
+            ? "Readiness checks are unavailable on this runtime."
+            : "Unable to read readiness checks. Retry the status query."}
+        </p>
+      ) : (
+        <>
+          <p
+            className={
+              report.status === "ready"
+                ? "diagnostic-feedback is-success"
+                : report.status === "degraded"
+                  ? "diagnostic-feedback is-warning"
+                  : "diagnostic-feedback is-error"
+            }
+          >
+            {statusLabel(report.status)}
+            {report.revision == null ? "" : ` · revision ${report.revision}`}
+          </p>
+          <div className="table-wrap">
+            <table>
+              <thead>
+                <tr>
+                  <th>Check</th>
+                  <th>Status</th>
+                  <th>Reason</th>
+                  <th>Active / Expected</th>
+                </tr>
+              </thead>
+              <tbody>
+                {report.checks.map((check) => (
+                  <tr key={check.name}>
+                    <td data-i18n-ignore>{check.name}</td>
+                    <td>{statusLabel(check.status)}</td>
+                    <td data-i18n-ignore>{check.reason}</td>
+                    <td>
+                      {check.active ?? "—"} / {check.expected ?? "—"}
+                    </td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+        </>
+      )}
+    </section>
   );
 }
 
