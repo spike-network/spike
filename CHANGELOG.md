@@ -7,6 +7,9 @@ in the compatibility, protocol maturity, interoperability, and performance docum
 
 ### Added
 
+- Embedded policy selection supports manual pinning and restoring automatic
+  selection for load-balance and subnet groups, matching the Core contract.
+
 - Embedded DNS diagnostics discard the displayed cache snapshot after a
   successful flush, while cancelled or failed flushes keep the last snapshot.
 

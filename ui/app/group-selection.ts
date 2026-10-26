@@ -7,11 +7,15 @@ interface GroupSelectionState {
 }
 
 export function isAutomaticGroupKind(kind: string): boolean {
-  return ["url-test", "fallback", "smart"].includes(kind);
+  return ["url-test", "fallback", "load-balance", "smart", "subnet"].includes(kind);
 }
 
 export function groupMemberAction(group: GroupSelectionState, member: string): GroupMemberAction {
-  if (!["select", "other", "url-test", "fallback", "smart"].includes(group.kind)) {
+  if (
+    !["select", "other", "url-test", "fallback", "load-balance", "smart", "subnet"].includes(
+      group.kind,
+    )
+  ) {
     return "none";
   }
   if (isAutomaticGroupKind(group.kind) && group.override_member === member) return "auto";
