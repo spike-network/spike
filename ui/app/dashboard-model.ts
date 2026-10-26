@@ -72,6 +72,7 @@ export type Tab =
   | "diagnostics"
   | "config"
   | "events"
+  | "panels"
   | "logs";
 export type ConnectionPhase = "boot" | "setup" | "connecting" | "connected";
 

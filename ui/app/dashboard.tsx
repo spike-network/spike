@@ -41,6 +41,7 @@ import { LogsView } from "./dashboard-logs";
 import { ConnectionsView } from "./dashboard-connections";
 import { ConfigView } from "./dashboard-config";
 import { DiagnosticsView } from "./dashboard-diagnostics";
+import { PanelsView } from "./dashboard-panels";
 import { GroupsView } from "./dashboard-groups";
 import { OverviewView } from "./dashboard-overview";
 import {
@@ -1175,6 +1176,12 @@ export function Dashboard() {
             active={tab === "diagnostics"}
             onClick={() => navigate({ tab: "diagnostics" })}
           />
+          <NavButton
+            index="08"
+            label="Panels"
+            active={tab === "panels"}
+            onClick={() => navigate({ tab: "panels" })}
+          />
         </nav>
         <div className="sidebar-foot">
           <ThemeSwitcher />
@@ -1280,6 +1287,11 @@ export function Dashboard() {
             connection={connection}
             policies={overview.policies}
             onRuntimeChanged={() => loadOverview(true)}
+          />
+        ) : tab === "panels" ? (
+          <PanelsView
+            key={`${connectionEpoch.current}:${overview.status.revision}`}
+            connection={connection}
           />
         ) : tab === "config" ? (
           <ConfigView

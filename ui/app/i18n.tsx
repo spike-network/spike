@@ -14,6 +14,16 @@ const LANGUAGE_STORAGE_KEY = "spike.eui.language";
 const LOCALIZED_ATTRIBUTES = ["aria-label", "data-tooltip", "placeholder", "title"] as const;
 
 const zhCN: Record<string, string> = {
+  Panels: "信息面板",
+  "Information panels": "信息面板",
+  "Reload panel list": "重新读取面板列表",
+  "Read-only information from the active profile. Refresh runs only the selected panel script.":
+    "当前配置的只读信息。刷新只运行所选面板的脚本。",
+  "Loading panels…": "正在读取面板…",
+  "Unable to load panels. Retry the status query.": "无法读取面板，请重试状态查询。",
+  "Panel refresh failed. Previous content is retained.": "面板刷新失败，已保留原有内容。",
+  "No panels configured": "未配置面板",
+  "Refresh panel {name}": "刷新面板 {name}",
   Pause: "暂停",
   Resume: "继续",
   PAUSED: "已暂停",

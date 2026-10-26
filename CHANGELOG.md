@@ -7,6 +7,11 @@ in the compatibility, protocol maturity, interoperability, and performance docum
 
 ### Added
 
+- Embedded information panels display read-only profile content and provide
+  explicit per-script refresh. Opening the page only reads its snapshot;
+  failed refreshes retain previous content and stale runtime/profile results
+  cannot overwrite the active panel list.
+
 - Embedded log/event views can pause observation, clear local snapshots, order
   records by time and export visible records as JSONL or text. Log filters can
   include one term and exclude another simultaneously. Clearing never deletes

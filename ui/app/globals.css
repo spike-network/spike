@@ -1178,6 +1178,29 @@ td small {
   cursor: default;
   opacity: 0.55;
 }
+.information-panel {
+  border: 1px solid var(--line);
+  border-left: 3px solid var(--muted);
+  padding: 14px;
+  border-radius: 7px;
+  min-width: 0;
+}
+.information-panel.panel-style-good {
+  border-left-color: #22a06b;
+}
+.information-panel.panel-style-alert {
+  border-left-color: #d99a16;
+}
+.information-panel.panel-style-error {
+  border-left-color: #e04f5f;
+}
+.information-panel-content {
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  max-height: 240px;
+  overflow: auto;
+  font-family: inherit;
+}
 .visibility-toggle span {
   color: inherit;
   font-size: inherit;
