@@ -7,6 +7,12 @@ in the compatibility, protocol maturity, interoperability, and performance docum
 
 ### Added
 
+- Embedded diagnostics expose bounded download/upload throughput tasks with
+  policy selection, byte/rate progress, pending-start cancellation and recent
+  task observation. Requests are bound to the runtime identity; failed status
+  queries stop after three attempts and retries never resubmit tests. Unknown
+  start receipts remain visible until inspected or explicitly forgotten.
+
 - Embedded information panels display read-only profile content and provide
   explicit per-script refresh. Opening the page only reads its snapshot;
   failed refreshes retain previous content and stale runtime/profile results

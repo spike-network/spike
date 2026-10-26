@@ -1,4 +1,5 @@
 import { Message, useTranslate } from "./i18n";
+import { ThroughputView } from "./dashboard-throughput";
 import { type FormEvent, useState } from "react";
 import { type ConnectionConfig } from "@/lib/connection";
 import {
@@ -243,6 +244,9 @@ export function DiagnosticsView({
 
   return (
     <div className="diagnostics-grid">
+      <div className="diagnostics-throughput">
+        <ThroughputView connection={connection} policies={policies} />
+      </div>
       <section className="panel diagnostic-panel route-diagnostic">
         <div className="panel-head diagnostic-head">
           <div>

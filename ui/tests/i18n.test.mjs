@@ -32,6 +32,47 @@ test("event UI labels and diagnostics are translated", () => {
   }
 });
 
+test("throughput controls, recovery and terminal statuses are translated", () => {
+  for (const source of [
+    "Policy throughput test",
+    "Direction",
+    "Download",
+    "Upload",
+    "Transfer direction",
+    "Throughput policy",
+    "Start throughput test",
+    "Cancel throughput test",
+    "Queued",
+    "Running",
+    "Completed",
+    "Cancelled",
+    "Starting throughput test…",
+    "Cancellation will be sent when the task starts.",
+    "Transferred bytes",
+    "Unable to read throughput tasks. Retry checks status only.",
+    "Start result is unconfirmed. Check recent tasks before starting again.",
+    "Unable to start throughput test. Check the policy, runtime and configured Testing URL.",
+    "Unable to observe throughput test. Check status to resume; no test is resubmitted.",
+    "Cancellation is unconfirmed. Check task status before retrying.",
+    "Check task status",
+    "Recent throughput tests",
+    "Reload recent tests",
+    "Reading throughput tasks…",
+    "No recent throughput tests",
+    "Observe",
+    "Stop observing",
+    "Stop observing this task? It may continue in Core.",
+    "Observe throughput task {id}",
+    "Forget the unconfirmed start? This does not cancel or confirm any Core task.",
+    "Forget unconfirmed start",
+    "Throughput test failed. Check the policy and configured Testing URL.",
+    "Measure bounded transfer throughput using the configured Testing URL. Tests continue in Core when this page closes.",
+  ]) {
+    assert.notEqual(translate(source, "zh-CN"), source, source);
+    assert.equal(translate(source, "en"), source);
+  }
+});
+
 test("dynamic messages localize before interpolation and preserve parameter data", () => {
   assert.equal(
     translate("Status: Ready\nPath: https://rules.example.test/a", "zh-CN"),

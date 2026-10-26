@@ -99,6 +99,7 @@ export function PanelsView({ connection }: { connection: ConnectionConfig }) {
       !snapshot ||
       state.busy ||
       state.pending.has(panel.name) ||
+      !state.namespace ||
       panel.script_name == null ||
       panel.refreshing
     )
@@ -119,6 +120,7 @@ export function PanelsView({ connection }: { connection: ConnectionConfig }) {
         {
           method: "POST",
           body: { trigger: "button" },
+          runtimeNamespace: state.namespace ?? undefined,
           signal: state.abort.signal,
           onRuntime: (value) => {
             namespace = value;
@@ -143,8 +145,13 @@ export function PanelsView({ connection }: { connection: ConnectionConfig }) {
             panels: previous.panels.map((item) => (item.name === panel.name ? result.panel : item)),
           },
       );
-    } catch {
+    } catch (error) {
       if (state !== scope.current || generation !== state.generation) return;
+      if ((error as { status?: number })?.status === 412) {
+        setSnapshot(null);
+        void load(true);
+        return;
+      }
       setErrors((previous) => new Set(previous).add(panel.name));
     } finally {
       if (state === scope.current && generation === state.generation) {
@@ -176,6 +183,9 @@ export function PanelsView({ connection }: { connection: ConnectionConfig }) {
         </p>
       )}
       {!loading && snapshot?.panels.length === 0 && <p>No panels configured</p>}
+      {snapshot?.panels.some((panel) => panel.script_name != null) && !scope.current.namespace && (
+        <p role="alert">Panel refresh needs a runtime identity. Reload the panel list to retry.</p>
+      )}
       {snapshot?.panels.map((panel) => {
         const failed = errors.has(panel.name) || Boolean(panel.error);
         const refreshing = pending.includes(panel.name) || panel.refreshing;
@@ -208,7 +218,7 @@ export function PanelsView({ connection }: { connection: ConnectionConfig }) {
                 <button
                   className="button secondary small"
                   aria-label={t("Refresh panel {name}").replace("{name}", panel.name)}
-                  disabled={loading || refreshing}
+                  disabled={loading || refreshing || !scope.current.namespace}
                   onClick={() => void refresh(panel)}
                 >
                   Refresh

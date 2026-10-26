@@ -1178,6 +1178,20 @@ td small {
   cursor: default;
   opacity: 0.55;
 }
+.diagnostics-throughput {
+  grid-column: 1 / -1;
+  min-width: 0;
+}
+.throughput-recent {
+  padding: 8px 0;
+  border-bottom: 1px solid var(--line);
+  overflow-wrap: anywhere;
+}
+.throughput-progress progress {
+  display: block;
+  width: 100%;
+  margin-block: 10px;
+}
 .information-panel {
   border: 1px solid var(--line);
   border-left: 3px solid var(--muted);

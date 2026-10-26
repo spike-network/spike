@@ -91,6 +91,12 @@ try {
       return;
     }
     assert.equal(url.pathname.startsWith("/spike/panels/"), true);
+    const expected = request.headers()["spike-control-runtime-namespace"];
+    assert.ok(expected, "script refresh must send a runtime precondition");
+    if (expected !== namespace) {
+      await route.fulfill({ status: 412, headers, body: JSON.stringify({ error: "mock-secret" }) });
+      return;
+    }
     assert.deepEqual(request.postDataJSON(), { trigger: "button" });
     const name = decodeURIComponent(
       url.pathname.slice("/spike/panels/".length, -"/refresh".length),

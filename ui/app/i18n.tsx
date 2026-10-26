@@ -14,6 +14,49 @@ const LANGUAGE_STORAGE_KEY = "spike.eui.language";
 const LOCALIZED_ATTRIBUTES = ["aria-label", "data-tooltip", "placeholder", "title"] as const;
 
 const zhCN: Record<string, string> = {
+  Download: "下载",
+  Upload: "上传",
+  Direction: "方向",
+  Queued: "排队中",
+  Running: "运行中",
+  Completed: "已完成",
+  Cancelled: "已取消",
+  "Policy throughput test": "策略吞吐测试",
+  TRANSFER: "传输",
+  "Measure bounded transfer throughput using the configured Testing URL. Tests continue in Core when this page closes.":
+    "使用配置中 Testing 的 URL 进行有界吞吐测试。关闭此页后，测试仍在 Core 中继续。",
+  "Transfer direction": "传输方向",
+  "Throughput policy": "吞吐测试策略",
+  "Start throughput test": "开始吞吐测试",
+  "Cancel throughput test": "取消吞吐测试",
+  "Starting throughput test…": "正在启动吞吐测试…",
+  "Cancellation will be sent when the task starts.": "任务启动后将发送取消请求。",
+  "Unable to read throughput tasks. Retry checks status only.":
+    "无法读取吞吐任务，重试只查询状态。",
+  "Start result is unconfirmed. Check recent tasks before starting again.":
+    "启动结果尚未确认，请先查看最近任务，再考虑重新启动。",
+  "Unable to start throughput test. Check the policy, runtime and configured Testing URL.":
+    "无法启动吞吐测试，请检查策略、运行时及 Testing URL 配置。",
+  "Unable to observe throughput test. Check status to resume; no test is resubmitted.":
+    "无法观察吞吐测试，请查询状态以恢复观察，不会重新提交测试。",
+  "Cancellation is unconfirmed. Check task status before retrying.":
+    "取消结果尚未确认，请先查询任务状态再重试。",
+  "Forget the unconfirmed start? This does not cancel or confirm any Core task.":
+    "忘记未确认的启动请求？这不会取消或确认任何 Core 任务。",
+  "Forget unconfirmed start": "忘记未确认的启动请求",
+  "Throughput progress": "吞吐测试进度",
+  "Transferred bytes": "已传输字节",
+  "Throughput test failed. Check the policy and configured Testing URL.":
+    "吞吐测试失败，请检查策略及 Testing URL 配置。",
+  "Check task status": "查询任务状态",
+  "Recent throughput tests": "最近的吞吐测试",
+  "Reload recent tests": "重新读取最近任务",
+  "Reading throughput tasks…": "正在读取吞吐任务…",
+  "No recent throughput tests": "没有最近的吞吐测试",
+  "Observe throughput task {id}": "观察吞吐任务 {id}",
+  Observe: "观察",
+  "Stop observing this task? It may continue in Core.":
+    "停止观察此任务？任务可能仍在 Core 中继续。",
   Panels: "信息面板",
   "Information panels": "信息面板",
   "Reload panel list": "重新读取面板列表",
@@ -24,6 +67,8 @@ const zhCN: Record<string, string> = {
   "Panel refresh failed. Previous content is retained.": "面板刷新失败，已保留原有内容。",
   "No panels configured": "未配置面板",
   "Refresh panel {name}": "刷新面板 {name}",
+  "Panel refresh needs a runtime identity. Reload the panel list to retry.":
+    "面板刷新需要验证运行时身份，请重新读取面板列表后重试。",
   Pause: "暂停",
   Resume: "继续",
   PAUSED: "已暂停",

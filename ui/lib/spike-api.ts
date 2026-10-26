@@ -614,6 +614,7 @@ interface ApiFetchOptions {
   timeoutMs?: number;
   signal?: AbortSignal;
   onRuntime?: (namespace: string | null) => void;
+  runtimeNamespace?: string;
   allowNotReady?: boolean;
 }
 
@@ -649,6 +650,8 @@ export async function apiFetch<T>(
 ): Promise<T> {
   const headers = new Headers();
   headers.set(CONTROL_API_VERSION_HEADER, String(CONTROL_API_VERSION));
+  if (options.runtimeNamespace)
+    headers.set("spike-control-runtime-namespace", options.runtimeNamespace);
   if (config.secret) headers.set("Authorization", `Bearer ${config.secret}`);
   if (options.body !== undefined) headers.set("Content-Type", "application/json");
   else headers.set("Accept", "application/json");
