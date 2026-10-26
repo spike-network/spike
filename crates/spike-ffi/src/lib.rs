@@ -290,6 +290,7 @@ enum RuntimeRequest {
     TrafficOverview,
     SystemProxyBypass,
     Groups,
+    Policies,
     Panels,
     RefreshPanel {
         name: String,
@@ -774,6 +775,8 @@ impl SpikeRuntime {
             RuntimeRequest::Groups => {
                 serde_json::to_value(plane.list_groups().await).context("serialize policy groups")
             }
+            RuntimeRequest::Policies => serde_json::to_value(plane.list_policies().await)
+                .context("serialize policy catalog"),
             RuntimeRequest::Panels => Ok(plane.panels()),
             RuntimeRequest::RefreshPanel { name, trigger } => {
                 plane.refresh_panel(&name, trigger).await

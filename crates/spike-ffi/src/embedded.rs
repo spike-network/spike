@@ -3,6 +3,9 @@
 //! Requests, responses and events use exactly the same JSON as the C ABI:
 //! every call returns the `{ok, result, error}` envelope as a string, so a
 //! host can share its decoding with hosts that use the C functions.
+//! The `policies` request returns the same runtime leaf policy catalog as
+//! HTTP `GET /policies`, including unreferenced proxies and built-in policies.
+//! Combine it with `groups` when presenting a Global target selector.
 //!
 //! All methods block the calling thread. Call them from a dedicated thread,
 //! never from a UI thread or from inside another async runtime.
@@ -164,7 +167,8 @@ mod tests {
         let profile = root.join("profile.conf");
         std::fs::write(
             &profile,
-            "[General]\nloglevel = error\n[Rule]\nFINAL,DIRECT\n",
+            "[General]\nloglevel = error\n[Proxy]\nmock-proxy = http, 192.0.2.1, 443\n\
+             [Proxy Group]\nmock-group = select, mock-proxy\n[Rule]\nFINAL,DIRECT\n",
         )
         .unwrap();
         let config = json!({
@@ -185,6 +189,18 @@ mod tests {
         let status = parse(&runtime.request_json(r#"{"command":"status"}"#));
         assert_eq!(status["ok"], true);
         assert_eq!(status["result"]["rules"], 1);
+
+        let policies = parse(&runtime.request_json(r#"{"command":"policies"}"#));
+        assert_eq!(policies["ok"], true);
+        let names: Vec<_> = policies["result"]["policies"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|policy| policy["name"].as_str().unwrap())
+            .collect();
+        for name in ["mock-proxy", "DIRECT", "REJECT"] {
+            assert!(names.contains(&name), "missing policy: {name}");
+        }
 
         let cache = parse(&runtime.request_json(r#"{"command":"dns_cache"}"#));
         assert_eq!(cache["ok"], true);
