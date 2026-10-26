@@ -7,6 +7,10 @@ in the compatibility, protocol maturity, interoperability, and performance docum
 
 ### Added
 
+- Embedded connection details expose ordered group choices, process identity,
+  individual phase durations and absolute lifecycle events. Detail bodies are
+  built only while expanded; legacy records explicitly show missing timing data.
+
 - Embedded connection lists support local keyword and state filters with
   visible/total counts, preserving snapshot summaries and original action IDs.
 

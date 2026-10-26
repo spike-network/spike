@@ -114,6 +114,21 @@ export interface Connection {
   duration_ms?: number;
   kill_requested?: boolean;
   decision_trace?: ConnectionDecisionTrace;
+  end_reason?: string;
+  process?: {
+    name?: string;
+    pid?: number;
+    path?: string;
+    container?: string;
+    lookup?: string;
+  } | null;
+  timeline?: Array<{
+    elapsed_us: number;
+    category: string;
+    message: string;
+    phase?: string;
+    duration_us?: number;
+  }>;
 }
 
 export interface ConnectionDecisionTrace {

@@ -14,6 +14,19 @@ const LANGUAGE_STORAGE_KEY = "spike.eui.language";
 const LOCALIZED_ATTRIBUTES = ["aria-label", "data-tooltip", "placeholder", "title"] as const;
 
 const zhCN: Record<string, string> = {
+  "Connection details": "连接详情",
+  Process: "进程",
+  Container: "容器",
+  "Process lookup": "进程查询",
+  "Group decisions": "分组决策",
+  "Phase timings": "阶段耗时",
+  "Phase timings unavailable": "此连接没有阶段耗时记录",
+  "Rule evaluation (including DNS)": "规则评估（含 DNS）",
+  "Establishing outbound connection": "建立出站连接",
+  Started: "开始时间",
+  "Connection lifetime": "连接存续时间",
+  "Event timeline": "事件时间线",
+  "Event timeline unavailable": "此连接没有事件时间线",
   "Connection filters": "连接筛选",
   "Filter connections": "筛选连接",
   "Filter host, client, policy or kind": "筛选主机、客户端、策略或类型",

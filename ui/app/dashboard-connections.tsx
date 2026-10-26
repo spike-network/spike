@@ -3,6 +3,7 @@ import { Message } from "./i18n";
 import { type Connection, type Overview } from "@/lib/spike-api";
 import { duration, formatMemberType } from "./dashboard-model";
 import { connectionFailureReason } from "./connection-presentation";
+import { ConnectionDetails } from "./dashboard-connection-details";
 
 export function ConnectionsView({
   connections,
@@ -144,6 +145,7 @@ export function ConnectionTable({
                       {item.host}:{item.port}
                     </strong>
                     <small>{item.peer}</small>
+                    {!compact && <ConnectionDetails connection={item} live={live} />}
                   </td>
                   <td>
                     <span className="policy-pill" data-i18n-ignore>

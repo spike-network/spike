@@ -3068,6 +3068,20 @@ body {
   gap: 6px;
 }
 
+.connection-details {
+  max-width: 56ch;
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+
+.connection-details dt {
+  color: var(--muted);
+}
+
+.connection-details dd {
+  margin: 4px 0 10px;
+}
+
 .event-list {
   display: grid;
   gap: 8px;
