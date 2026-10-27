@@ -12,9 +12,26 @@ const initial: ModuleUpdateState = {
   id: null,
   phase: null,
   locked: true,
+  busy: false,
   error: "",
   canDismiss: false,
 };
+
+// Without persistent storage, the reference is kept for this page only and
+// Core's running task still blocks a second submission.
+function taskStorage(key: string): Storage {
+  try {
+    localStorage.getItem(key);
+    return localStorage;
+  } catch {
+    const entries = new Map<string, string>();
+    return {
+      getItem: (name) => entries.get(name) ?? null,
+      setItem: (name, value) => void entries.set(name, value),
+      removeItem: (name) => void entries.delete(name),
+    } as Storage;
+  }
+}
 
 export function useModuleUpdates(
   connection: ConnectionConfig,
@@ -51,13 +68,13 @@ export function useModuleUpdates(
       }
       previous = completion;
       if (
-        (next.phase === "running" || next.phase === "submitting") &&
+        (next.phase === "running" || next.phase === "submitting" || next.busy) &&
         failures < 3 &&
         reads < 120
       ) {
         clearTimeout(timer);
         timer = setTimeout(() => void check(), 500);
-      } else if (reads >= 120 && next.phase === "running" && !next.error) {
+      } else if (reads >= 120 && (next.phase === "running" || next.busy) && !next.error) {
         setState({
           ...next,
           error: "Module update status checks paused. Check again to continue.",
@@ -79,9 +96,11 @@ export function useModuleUpdates(
               ...(body ? { method: "POST", body } : {}),
               timeoutMs: 30_000,
             }),
-          localStorage,
+          taskStorage(key),
           key,
         );
+        // A completion stored by an earlier page was already reconciled.
+        previous = moduleCompletion(owner.current.state());
         await check();
       } catch {
         if (current)

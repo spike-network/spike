@@ -20,6 +20,8 @@ export interface ModuleUpdateState {
   phase: Phase | null;
   error: string;
   locked: boolean;
+  /** Another operation is running after this reference completed. */
+  busy: boolean;
   canDismiss: boolean;
 }
 const queryError = "Unable to check module updates. Retry the status query.";
@@ -28,6 +30,9 @@ const storageError = "Module task storage is unavailable. No new update was subm
 const failedError = "Module update failed. Inspect the current module and runtime state.";
 const isRunning = (phase?: Phase) =>
   phase === "running" || phase === "submitting" || phase === "unknown";
+// An unreadable stored reference names no task, so it is treated as an
+// unconfirmed operation that can be dismissed once no task is running.
+const unreadable: Reference = { id: "", namespace: null, phase: "unknown" };
 
 export class ModuleUpdates {
   private ref: Reference | null;
@@ -36,6 +41,7 @@ export class ModuleUpdates {
   private error = "";
   private canDismiss = false;
   private queryFailed = false;
+  private otherRunning = false;
   private checking: Promise<ModuleUpdateState> | null = null;
   private request: Request;
   private storage: Storage;
@@ -55,13 +61,27 @@ export class ModuleUpdates {
     this.storage = storage;
     this.key = key;
     this.makeId = makeId;
-    this.ref = this.read();
+    try {
+      this.ref = this.read();
+    } catch {
+      this.ref = null;
+    }
   }
 
   private read(): Reference | null {
-    const raw = this.storage.getItem(this.key);
+    let raw: string | null;
+    try {
+      raw = this.storage.getItem(this.key);
+    } catch {
+      throw new Error(storageError);
+    }
     if (!raw) return null;
-    const ref = JSON.parse(raw) as Reference;
+    let ref: Reference;
+    try {
+      ref = JSON.parse(raw) as Reference;
+    } catch {
+      return unreadable;
+    }
     if (
       !ref ||
       typeof ref.id !== "string" ||
@@ -69,7 +89,7 @@ export class ModuleUpdates {
       !(ref.namespace === null || typeof ref.namespace === "string") ||
       !["submitting", "running", "unknown", "succeeded", "failed"].includes(ref.phase)
     ) {
-      throw new Error(storageError);
+      return unreadable;
     }
     return ref;
   }
@@ -86,7 +106,9 @@ export class ModuleUpdates {
       id: this.ref?.id ?? null,
       phase: this.ref?.phase ?? null,
       error: this.error,
-      locked: this.submitting || this.queryFailed || isRunning(this.ref?.phase),
+      locked:
+        this.submitting || this.queryFailed || this.otherRunning || isRunning(this.ref?.phase),
+      busy: this.otherRunning,
       canDismiss: this.canDismiss,
     };
   }
@@ -116,6 +138,7 @@ export class ModuleUpdates {
     this.error = "";
     this.canDismiss = false;
     this.queryFailed = false;
+    this.otherRunning = false;
     try {
       this.ref = this.read();
       let list: TaskList;
@@ -148,13 +171,17 @@ export class ModuleUpdates {
         this.write({ ...this.ref, phase: "unknown" });
         this.error = unknownError;
         this.canDismiss = !running;
-      } else if (running || matched) {
-        this.accept((running || matched)!, list.task_namespace);
+      } else if (matched && (isRunning(this.ref?.phase) || !running)) {
+        // Report this reference's own completion before observing another task.
+        this.accept(matched, list.task_namespace);
+        this.otherRunning = !!running && running !== matched;
+      } else if (running) {
+        this.accept(running, list.task_namespace);
       } else if (this.ref?.phase === "failed") {
         this.error = failedError;
       }
-    } catch {
-      this.error = queryError;
+    } catch (error) {
+      this.error = (error as Error)?.message === storageError ? storageError : queryError;
       this.queryFailed = true;
     }
     return this.state();

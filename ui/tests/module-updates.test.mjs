@@ -200,3 +200,54 @@ test("lost tasks stay locked until an explicit read-only dismissal", async () =>
   assert.equal((await manager.dismissUnknown()).locked, false);
   assert.equal(f.posts, 1);
 });
+
+test("an unreadable stored reference can be dismissed once no task is running", async () => {
+  const f = fixture();
+  f.entries.set("mock-key", "{mock-corrupt");
+  const manager = f.create();
+  const state = await manager.check();
+  assert.equal(state.phase, "unknown");
+  assert.equal(state.locked, true);
+  assert.equal(state.canDismiss, true);
+  assert.equal((await manager.dismissUnknown()).locked, false);
+  assert.equal(f.entries.has("mock-key"), false);
+  assert.equal((await manager.start({ "mock-module": true })).phase, "running");
+  assert.equal(f.posts, 1);
+});
+
+test("unavailable storage reports a storage error and a later check can recover", async () => {
+  const f = fixture();
+  let denied = true;
+  const storage = {
+    ...f.storage,
+    getItem(key) {
+      if (denied) throw new Error("mock storage denied");
+      return f.storage.getItem(key);
+    },
+  };
+  const manager = new ModuleUpdates(f.request, storage, "mock-key");
+  const failed = await manager.check();
+  assert.match(failed.error, /storage/);
+  assert.equal(failed.locked, true);
+  denied = false;
+  assert.equal((await manager.check()).locked, false);
+});
+
+test("a task's own completion is reported before observing another running task", async () => {
+  const f = fixture();
+  const manager = f.create();
+  const started = await manager.start({ "mock-module": true });
+  f.tasks[0].status = "succeeded";
+  f.tasks.push({ id: "mock-other", task_namespace: "mock-runtime", status: "running" });
+  const own = await manager.check();
+  assert.equal(own.id, started.id);
+  assert.equal(own.phase, "succeeded");
+  assert.equal(own.locked, true);
+  assert.equal(own.busy, true);
+  const other = await manager.check();
+  assert.equal(other.id, "mock-other");
+  assert.equal(other.phase, "running");
+  assert.equal(other.busy, false);
+  f.tasks[1].status = "succeeded";
+  assert.equal((await manager.check()).locked, false);
+});
