@@ -3,9 +3,14 @@ export function connectionFailureReason(error?: string): string {
   if (!error) return "";
   const safe = error
     .slice(0, 4096)
-    .replace(/\b(?:https?|socks5?|snell|trojan|ss):\/\/[^\s<>"']+/gi, (address) => {
+    .replace(/\b([a-z][a-z\d+.-]*):\/\/[^\s<>"']+/gi, (address, scheme: string) => {
       try {
         const url = new URL(address);
+        // Share links may carry credentials in the authority itself, so only keep a host
+        // that was separated from userinfo.
+        if (!/^(?:https?|wss?|socks5?h?)$/i.test(scheme)) {
+          return url.username && url.host ? `${scheme}://${url.host}` : `${scheme}://[redacted]`;
+        }
         url.username = "";
         url.password = "";
         url.search = "";

@@ -13,6 +13,25 @@ const safe = connectionFailureReason(unsafe);
 assert.match(safe, /example\.test\/path/);
 assert.doesNotMatch(safe, /mock-user|mock-pass|mock-secret|mock-fragment/);
 assert.doesNotMatch(connectionFailureReason("Authorization: Bearer mock-secret"), /mock-secret/);
+for (const link of [
+  "vmess://bW9jay1zZWNyZXQ=",
+  "vless://mock-secret@example.test:443?security=tls#mock-fragment",
+  "hysteria2://mock-secret@example.test:443/?sni=example.test",
+  "tuic://mock-user:mock-secret@example.test:443",
+  "wss://mock-user:mock-secret@example.test/path?token=mock-secret",
+  "trojan://mock-secret@example.test:443",
+]) {
+  const reason = connectionFailureReason(`mock dial ${link} failed`);
+  assert.doesNotMatch(reason, /mock-secret|mock-user|bW9jay1zZWNyZXQ|mock-fragment/, link);
+}
+assert.match(
+  connectionFailureReason("mock dial vless://mock-secret@example.test:443"),
+  /vless:\/\/example\.test:443/,
+);
+assert.match(
+  connectionFailureReason("mock dial vmess://bW9jay1zZWNyZXQ="),
+  /vmess:\/\/\[redacted\]/,
+);
 
 const html = `<!doctype html><div id="root"></div><script type="module">
 import React from 'react';
