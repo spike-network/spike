@@ -38,18 +38,22 @@ export function PanelsView({ connection }: { connection: ConnectionConfig }) {
     generation: 0,
     namespace: null as string | null,
     busy: false,
+    polls: 0,
     pending: new Set<string>(),
     abort: new AbortController(),
   });
 
-  async function load(force = false) {
+  async function load(force = false, quiet = false) {
     const state = scope.current;
     if (!force && (state.busy || state.pending.size)) return;
     const generation = ++state.generation;
     state.busy = true;
-    state.pending.clear();
-    setPending([]);
-    setLoading(true);
+    if (!quiet) {
+      state.polls = 0;
+      state.pending.clear();
+      setPending([]);
+      setLoading(true);
+    }
     setError("");
     let namespace: string | null = null;
     try {
@@ -80,6 +84,7 @@ export function PanelsView({ connection }: { connection: ConnectionConfig }) {
       generation: 0,
       namespace: null as string | null,
       busy: false,
+      polls: 0,
       pending: new Set<string>(),
       abort: new AbortController(),
     };
@@ -92,6 +97,19 @@ export function PanelsView({ connection }: { connection: ConnectionConfig }) {
       state.abort.abort();
     };
   }, [connection]);
+
+  // Core runs a panel script in the background; re-read the list until it settles.
+  useEffect(() => {
+    const state = scope.current;
+    if (loading || pending.length || state.polls >= 30) return;
+    if (!snapshot?.panels.some((panel) => panel.refreshing)) return;
+    const timer = setTimeout(() => {
+      if (state !== scope.current) return;
+      state.polls++;
+      void load(false, true);
+    }, 2000);
+    return () => clearTimeout(timer);
+  }, [snapshot, loading, pending]);
 
   async function refresh(panel: Panel) {
     const state = scope.current;

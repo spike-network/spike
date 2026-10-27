@@ -203,6 +203,17 @@ try {
     1,
     "user content is never translated",
   );
+  panels = [{ ...panel("mock / name", "mock-script"), content: "Mock running", refreshing: true }];
+  await page.getByRole("button", { name: "重新读取面板列表" }).click();
+  await page.getByText("Mock running", { exact: true }).waitFor();
+  const reads = calls.filter((call) => call.method === "GET").length;
+  panels = [{ ...panel("mock / name", "mock-script"), content: "Mock settled" }];
+  await page.getByText("Mock settled", { exact: true }).waitFor();
+  assert.equal(
+    calls.filter((call) => call.method === "GET").length,
+    reads + 1,
+    "a background panel refresh is re-read until it settles",
+  );
   panels = [];
   await page.getByRole("button", { name: "重新读取面板列表" }).click();
   await page.getByText("未配置面板", { exact: true }).waitFor();
