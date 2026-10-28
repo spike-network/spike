@@ -41,9 +41,6 @@ export function confirmAction(
       accepted = true;
       dialog.close();
     });
-    dialog.addEventListener("keydown", (event) => {
-      if (event.key === "Enter") event.preventDefault();
-    });
     dialog.addEventListener(
       "close",
       () => {
