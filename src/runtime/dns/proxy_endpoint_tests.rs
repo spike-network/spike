@@ -275,14 +275,79 @@ async fn proxy_endpoint_host_dns_keeps_dns_follow_interface_binding() {
         interface: Some(binding),
         ..Default::default()
     };
-    let result = ConnectorDnsContext::scope_proxy_resolver(
+    for _ in 0..2 {
+        let result = ConnectorDnsContext::scope_proxy_resolver(
+            Some(resolver.clone()),
+            crate::runtime::outbound::resolve_addresses("entry.proxy.example.test", 443, options),
+        )
+        .await
+        .unwrap();
+        assert_eq!(result, vec!["127.0.0.1:443".parse().unwrap()]);
+    }
+    assert_eq!(
+        queries.load(Ordering::Relaxed),
+        1,
+        "Interface-scoped endpoint answers are reused across dials"
+    );
+    server.abort();
+}
+
+#[tokio::test]
+async fn proxy_endpoint_ip_version_enables_ipv6_when_global_ipv6_is_off() {
+    let upstream = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let dns = upstream.local_addr().unwrap();
+    let queries = Arc::new(AtomicUsize::new(0));
+    let seen = queries.clone();
+    let server = tokio::spawn(async move {
+        let mut buffer = [0u8; 1024];
+        loop {
+            let (length, peer) = upstream.recv_from(&mut buffer).await.unwrap();
+            let query = &buffer[..length];
+            seen.fetch_add(1, Ordering::Relaxed);
+            let response = match parse_dns_question(query).unwrap().qtype {
+                1 => a_response(query, Ipv4Addr::new(192, 0, 2, 21)),
+                28 => aaaa_response(query, "2001:db8::21".parse().unwrap()),
+                other => panic!("unexpected DNS query type {other}"),
+            };
+            upstream.send_to(&response, peer).await.unwrap();
+        }
+    });
+    let resolver = resolver_for(&format!(
+        "[Host]\n*.proxy.example.test = server:{dns}\nstatic.example.test = 2001:db8::22\n"
+    ));
+    assert!(!resolver.config().ipv6);
+    let options = DialOptions {
+        ip_version: crate::runtime::outbound::IpVersion::V6Only,
+        ..Default::default()
+    };
+    for (host, expected) in [
+        ("entry.proxy.example.test", "[2001:db8::21]:443"),
+        ("entry.proxy.example.test", "[2001:db8::21]:443"),
+        ("static.example.test", "[2001:db8::22]:443"),
+    ] {
+        let result = ConnectorDnsContext::scope_proxy_resolver(
+            Some(resolver.clone()),
+            crate::runtime::outbound::resolve_addresses(host, 443, options),
+        )
+        .await
+        .unwrap();
+        assert_eq!(result, vec![expected.parse().unwrap()]);
+    }
+    assert_eq!(
+        queries.load(Ordering::Relaxed),
+        2,
+        "One A and one AAAA lookup, then the scoped cache answers"
+    );
+    let default = ConnectorDnsContext::scope_proxy_resolver(
         Some(resolver),
-        crate::runtime::outbound::resolve_addresses("entry.proxy.example.test", 443, options),
+        crate::runtime::outbound::resolve_addresses(
+            "static.example.test",
+            443,
+            DialOptions::default(),
+        ),
     )
-    .await
-    .unwrap();
-    assert_eq!(result, vec!["127.0.0.1:443".parse().unwrap()]);
-    assert_eq!(queries.load(Ordering::Relaxed), 1);
+    .await;
+    assert!(default.is_err(), "Global IPv6 off still drops IPv6 answers");
     server.abort();
 }
 

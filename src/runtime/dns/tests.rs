@@ -963,14 +963,6 @@ async fn host_alias_cycle_depth_and_invalid_targets_fail_closed() {
 async fn proxy_server_resolution_honors_host_mappings() {
     let upstream = UdpSocket::bind("127.0.0.1:0").await.unwrap();
     let upstream_address = upstream.local_addr().unwrap();
-    let server = tokio::spawn(async move {
-        let mut query = [0_u8; 512];
-        let (length, peer) = upstream.recv_from(&mut query).await.unwrap();
-        let question = parse_dns_question(&query[..length]).unwrap();
-        assert_eq!(question.name, "proxy.example.test");
-        let response = a_response(&query[..length], Ipv4Addr::new(192, 0, 2, 53));
-        upstream.send_to(&response, peer).await.unwrap();
-    });
     let profile = parse_str(
         "[Host]\nproxy.example.test = 203.0.113.53\n",
         &ParseOptions {
@@ -991,7 +983,12 @@ async fn proxy_server_resolution_honors_host_mappings() {
         resolver.resolve_proxy_server("proxy.example.test").await,
         vec!["203.0.113.53".parse::<IpAddr>().unwrap()]
     );
-    server.abort();
+    let mut query = [0_u8; 512];
+    assert_eq!(
+        upstream.try_recv_from(&mut query).unwrap_err().kind(),
+        std::io::ErrorKind::WouldBlock,
+        "a static Host mapping answers without asking the upstream"
+    );
 }
 
 #[test]

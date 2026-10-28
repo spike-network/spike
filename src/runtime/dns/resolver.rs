@@ -98,7 +98,16 @@ pub struct DnsResolver {
     traffic: Option<Arc<crate::runtime::stats::RuntimeMetrics>>,
     capture_bootstrap: std::sync::OnceLock<Arc<DnsResolver>>,
     pub(super) editor_connector_dns: std::sync::OnceLock<Arc<ConnectorDnsContext>>,
+    /// Proxy-endpoint views that differ by interface, TCP Fast Open or AAAA
+    /// lookups, kept so their caches and upstream sessions outlive one dial.
+    proxy_scopes: std::sync::Mutex<HashMap<ProxyDnsScope, Arc<DnsResolver>>>,
 }
+
+type ProxyDnsScope = (
+    Option<crate::runtime::outbound::InterfaceBinding>,
+    Option<bool>,
+    bool,
+);
 
 pub(crate) struct FakeIpActivation<'a> {
     pool: tokio::sync::RwLockWriteGuard<'a, FakeIpPool>,
@@ -585,6 +594,7 @@ impl DnsResolver {
             traffic,
             capture_bootstrap: std::sync::OnceLock::new(),
             editor_connector_dns: std::sync::OnceLock::new(),
+            proxy_scopes: std::sync::Mutex::new(HashMap::new()),
         })
     }
 
@@ -1047,6 +1057,9 @@ impl DnsResolver {
             .collect()
     }
 
+    /// Resolve a proxy endpoint for one dial. `ipv6` is the proxy's own
+    /// address-family choice and also enables AAAA lookups when the global
+    /// IPv6 setting is off; the caller filters by its IP version.
     pub(crate) async fn resolve_proxy_endpoint(
         &self,
         host: &str,
@@ -1054,7 +1067,8 @@ impl DnsResolver {
         binding: Option<crate::runtime::outbound::InterfaceBinding>,
         tfo_override: Option<bool>,
     ) -> Result<Vec<IpAddr>> {
-        if binding.is_none() && self.cfg.tfo_override == tfo_override {
+        let ipv6 = ipv6 || self.cfg.ipv6;
+        if binding.is_none() && self.cfg.tfo_override == tfo_override && ipv6 == self.cfg.ipv6 {
             return Ok(self.resolve_proxy_server(host).await);
         }
         let normalized = normalize_name(host);
@@ -1062,16 +1076,33 @@ impl DnsResolver {
             && matches!(self.host_lookup(host), HostLookup::None { name } if name == normalized)
             && domain_servers_for(&self.cfg.domain_servers, host).is_none()
         {
-            return self.resolve_system_bound(host, ipv6, binding).await;
+            return endpoint_addresses_on_interface(host, ipv6, binding, tfo_override).await;
         }
-        // Explicit Host DNS still uses the policy's requested physical interface.
-        let mut cfg = self.cfg.clone();
-        cfg.tfo_override = tfo_override;
-        if let Some(binding) = binding {
-            cfg.diagnostic_interface = Some(binding);
-            cfg.follow_outbound = false;
-        }
-        let scoped = Self::new_inner_with_traffic(cfg, self.outbound.clone(), self.traffic.clone());
+        let scoped = {
+            let mut scopes = self
+                .proxy_scopes
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            Arc::clone(
+                scopes
+                    .entry((binding, tfo_override, ipv6))
+                    .or_insert_with(|| {
+                        // Explicit Host DNS still uses the policy's requested physical interface.
+                        let mut cfg = self.cfg.clone();
+                        cfg.ipv6 = ipv6;
+                        cfg.tfo_override = tfo_override;
+                        if let Some(binding) = binding {
+                            cfg.diagnostic_interface = Some(binding);
+                            cfg.follow_outbound = false;
+                        }
+                        Self::new_inner_with_traffic(
+                            cfg,
+                            self.outbound.clone(),
+                            self.traffic.clone(),
+                        )
+                    }),
+            )
+        };
         Ok(scoped.resolve_proxy_server(host).await)
     }
 
