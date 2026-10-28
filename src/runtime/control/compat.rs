@@ -1164,11 +1164,11 @@ fn general_key_classification(name: &str) -> Classification {
         ),
         "dns-server" => classified(
             CapabilityStatus::Active,
-            "configures plain UDP endpoints or persistent tcp:// DNS upstreams",
+            "configures plain UDP endpoints or persistent tcp:// DNS upstreams for destinations and snapshot-bound proxy endpoints, following ordered Host overrides",
         ),
         "encrypted-dns-server" | "doh-server" => classified(
             CapabilityStatus::Active,
-            "configures TCP DNS, DoH, DoH3, DoT, or DoQ upstreams",
+            "configures TCP DNS, DoH, DoH3, DoT, or DoQ upstreams for destinations and snapshot-bound proxy endpoints without a Host override",
         ),
         "encrypted-dns-skip-cert-verification" | "doh-skip-cert-verification" => classified(
             CapabilityStatus::Active,

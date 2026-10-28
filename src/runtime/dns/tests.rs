@@ -6,6 +6,9 @@ use crate::runtime::policy::PolicyTable;
 use crate::runtime::router::Router;
 use std::path::PathBuf;
 
+#[path = "proxy_endpoint_tests.rs"]
+mod proxy_endpoint_tests;
+
 #[cfg(feature = "scripting")]
 #[path = "script_tests.rs"]
 mod script_tests;
@@ -957,7 +960,7 @@ async fn host_alias_cycle_depth_and_invalid_targets_fail_closed() {
 }
 
 #[tokio::test]
-async fn proxy_server_resolution_bypasses_host_mappings() {
+async fn proxy_server_resolution_honors_host_mappings() {
     let upstream = UdpSocket::bind("127.0.0.1:0").await.unwrap();
     let upstream_address = upstream.local_addr().unwrap();
     let server = tokio::spawn(async move {
@@ -986,9 +989,9 @@ async fn proxy_server_resolution_bypasses_host_mappings() {
     );
     assert_eq!(
         resolver.resolve_proxy_server("proxy.example.test").await,
-        vec!["192.0.2.53".parse::<IpAddr>().unwrap()]
+        vec!["203.0.113.53".parse::<IpAddr>().unwrap()]
     );
-    server.await.unwrap();
+    server.abort();
 }
 
 #[test]

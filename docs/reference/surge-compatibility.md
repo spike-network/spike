@@ -529,6 +529,18 @@ Tailscale policy HTTP bridge 的 accepted socket 也在 CONNECT/HTTP 解析前�
 
 hijack-dns 的实际 UDP/TCP 监听 socket 现计入物理网卡统计，明确使用其 resolver 的引擎 owner。macOS 在 UDP 地址公布前准备元数据；Linux UDP 查询按同一 packet-info 中的到达网卡计入，透明回包源地址非本机、无法按回包 socket 查路由，因此回复计在查询的到达网卡上（路由不对称时可能与实际出口不同）。DNS 校验或并发满额丢弃不抹去已收字节；macOS 共享 socket 的回复发送/归属查询串行化；两平台都只计成功写入。TCP 在校验前计已读 framing/body 和实际回复，未读数据不计。监听与上游为不同物理 socket，各计一次；TUN/netstack 内存路径不另计，DNS 语义、并发上限及 Linux 透明回包不变。Linux TPROXY 透明捕获自身的客户端侧 socket 同样计入：接受的 TCP 双向按回到客户端的路由归属（透明 socket 去掉非本机源地址后查询）；UDP 监听启用 packet-info，每个数据报在网关授权与会话准入前按到达网卡计入，会话回包只计成功写入、按透明回包 socket 到客户端的路由归属，监听自行应答的 DNS 回包计在查询的到达网卡上；代理或 DIRECT 出站是另一物理 socket，各计一次。完整覆盖仍受上述 direct DoH、系统/外部 daemon 和其他未接线传输限制。
 
+### 节点服务器域名解析
+
+运行时传入当前 DNS 快照的节点拨号使用与普通真实地址查询相同的 `[Host]` 声明顺序、
+通配符、静态 IP、alias 和 `server:` 上游；无匹配项时使用该快照的全局 DNS 链，包含
+专用加密上游。结果保留原有 TTL 缓存、地址族限制和绑定接口约束，不使用 fake-IP。
+TCP、HTTP forward 与 Core 管理的 UDP connector 共享该作用域，异步传输 worker 继承
+原快照；reload 后的新请求不会借用另一个快照的解析器。WireGuard 定期重解析也遵循
+`[Host]`，但不复用旧正响应。`dns-follow-interface` 下的显式 Host DNS 保持物理接口绑定；
+无 Host 覆盖时仍使用原有接口系统 DNS 视图。已有 underlying 传输不重复在本地解析后级
+节点域名；加密 DNS 自身的 bootstrap 继续使用原有独立视图，不能重新进入父解析链。
+仅携带 DialOptions、没有配置快照的独立 connector 保留原有受保护系统解析路径。
+
 ## `[Proxy Group]`
 
 ### Group 类型

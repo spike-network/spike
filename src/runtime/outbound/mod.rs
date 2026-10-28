@@ -422,6 +422,33 @@ pub(crate) async fn resolve_addresses(
         return Ok(vec![SocketAddr::new(ip, port)]);
     }
 
+    if let Some(context) = crate::runtime::dns::ConnectorDnsContext::current()
+        && let Some(resolver) = &context.proxy_resolver
+    {
+        let resolver = resolver
+            .upgrade()
+            .context("proxy DNS snapshot is no longer available")?;
+        let addresses = resolver
+            .resolve_proxy_endpoint(
+                host,
+                opts.ipv6_enabled(),
+                opts.interface.filter(InterfaceBinding::dns_follow),
+                opts.tfo_override,
+            )
+            .await?;
+        let candidates = order_dial_candidates(
+            addresses
+                .into_iter()
+                .filter(|ip| opts.ip_version.allows(*ip, opts.ipv6))
+                .map(|ip| SocketAddr::new(ip, port)),
+            opts.ip_version,
+        );
+        if candidates.is_empty() {
+            bail!("configured proxy DNS returned no usable addresses for {host}:{port}");
+        }
+        return Ok(candidates);
+    }
+
     let mut candidates = Vec::new();
     if opts.read_etc_hosts {
         candidates = order_dial_candidates(

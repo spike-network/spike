@@ -203,6 +203,10 @@ in the compatibility, protocol maturity, interoperability, and performance docum
 
 ### Fixed
 
+- Proxy endpoint dials honor the active profile's ordered Host mappings and
+  per-domain DNS servers instead of bypassing them through system DNS. Endpoint
+  resolution retains snapshot isolation, address-family and interface constraints.
+
 - Windows process attribution can resolve service executable names without opening
   their process handles. Native device paths are exposed only after conversion to
   a drive-letter path; otherwise attribution retains the executable name alone.

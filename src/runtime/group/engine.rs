@@ -3386,17 +3386,20 @@ impl PolicyEngine {
         chain: Vec<String>,
         dial_context: DialContext,
     ) -> Result<HttpDial> {
-        self.metrics
-            .outbound_traffic_context()
-            .scope(self.dial_http_leaf_transport(
-                leaf_name,
-                leaf,
-                target_host,
-                target_port,
-                chain,
-                dial_context,
-            ))
-            .await
+        crate::runtime::dns::ConnectorDnsContext::scope_proxy_resolver(
+            dial_context.probe_resolver.clone(),
+            self.metrics
+                .outbound_traffic_context()
+                .scope(self.dial_http_leaf_transport(
+                    leaf_name,
+                    leaf,
+                    target_host,
+                    target_port,
+                    chain,
+                    dial_context,
+                )),
+        )
+        .await
     }
 
     async fn dial_http_leaf_transport(
@@ -3528,17 +3531,20 @@ impl PolicyEngine {
         chain: Vec<String>,
         dial_context: DialContext,
     ) -> Result<AnyStream> {
-        self.metrics
-            .outbound_traffic_context()
-            .scope(self.dial_leaf_transport(
-                policy,
-                leaf,
-                target_host,
-                target_port,
-                chain,
-                dial_context,
-            ))
-            .await
+        crate::runtime::dns::ConnectorDnsContext::scope_proxy_resolver(
+            dial_context.probe_resolver.clone(),
+            self.metrics
+                .outbound_traffic_context()
+                .scope(self.dial_leaf_transport(
+                    policy,
+                    leaf,
+                    target_host,
+                    target_port,
+                    chain,
+                    dial_context,
+                )),
+        )
+        .await
     }
 
     async fn dial_leaf_transport(

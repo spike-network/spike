@@ -6,12 +6,14 @@ use std::cell::RefCell;
 use std::future::Future;
 use std::marker::PhantomData;
 use std::rc::Rc;
-use std::sync::Arc;
+use std::sync::{Arc, Weak};
 use std::time::Duration;
 
+#[derive(Clone)]
 pub(crate) struct ConnectorDnsContext {
     pub(super) capture: Option<Arc<CaptureDnsContext>>,
-    pub(super) interfaces: EndpointCache,
+    pub(super) interfaces: Arc<EndpointCache>,
+    pub(crate) proxy_resolver: Option<Weak<super::DnsResolver>>,
     pub(crate) children: Arc<crate::runtime::outbound::child_lifecycle::ChildExitTracker>,
     pub(super) tasks: Arc<super::editor_tasks::EditorTasks>,
     storage: Option<crate::runtime::ProxyEditorStorageLease>,
@@ -60,7 +62,8 @@ impl ConnectorDnsContext {
     ) -> Arc<Self> {
         Arc::new(Self {
             capture,
-            interfaces: EndpointCache::default(),
+            interfaces: Arc::default(),
+            proxy_resolver: None,
             children: Arc::new(
                 crate::runtime::outbound::child_lifecycle::ChildExitTracker::with_storage(
                     storage.clone(),
@@ -78,6 +81,22 @@ impl ConnectorDnsContext {
             .try_with(Arc::clone)
             .ok()
             .or_else(|| BLOCKING.with(|slot| slot.borrow().clone()))
+    }
+
+    /// Keep endpoint resolution on the dial's snapshot, including inherited workers.
+    /// A nested bootstrap dial with no resolver must shadow the caller's resolver.
+    pub(crate) async fn scope_proxy_resolver<F: Future>(
+        resolver: Option<Arc<super::DnsResolver>>,
+        future: F,
+    ) -> F::Output {
+        let current = Self::current();
+        if current.is_none() && resolver.is_none() {
+            return future.await;
+        }
+        let base = current.unwrap_or_else(|| Self::new(super::active_capture_dns()));
+        let mut context = (*base).clone();
+        context.proxy_resolver = resolver.as_ref().map(Arc::downgrade);
+        Arc::new(context).scope(future).await
     }
 
     pub(crate) async fn retire_tasks(&self, timeout: Duration) -> anyhow::Result<()> {

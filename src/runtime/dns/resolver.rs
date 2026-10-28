@@ -1037,46 +1037,60 @@ impl DnsResolver {
         (resolution.ips, expires_at)
     }
 
-    /// Resolve a proxy transport endpoint without applying `[Host]` items.
-    ///
-    /// Surge excludes proxy-server hostnames from local host mappings to avoid
-    /// recursive endpoint resolution. Global dedicated/plain/system DNS and
-    /// `/etc/hosts` remain available.
+    /// Resolve a proxy endpoint through the snapshot's real-address DNS chain,
+    /// including ordered `[Host]` mappings and dedicated upstreams.
     pub(crate) async fn resolve_proxy_server(&self, host: &str) -> Vec<IpAddr> {
-        let absolute_simple = is_absolute_simple_name(host);
-        let host = normalize_name(host);
-        if host.is_empty() {
-            return Vec::new();
+        self.resolve(host)
+            .await
+            .into_iter()
+            .filter(|ip| self.cfg.ipv6 || ip.is_ipv4())
+            .collect()
+    }
+
+    pub(crate) async fn resolve_proxy_endpoint(
+        &self,
+        host: &str,
+        ipv6: bool,
+        binding: Option<crate::runtime::outbound::InterfaceBinding>,
+        tfo_override: Option<bool>,
+    ) -> Result<Vec<IpAddr>> {
+        if binding.is_none() && self.cfg.tfo_override == tfo_override {
+            return Ok(self.resolve_proxy_server(host).await);
         }
-        if let Ok(ip) = host.parse::<IpAddr>() {
-            return (self.cfg.ipv6 || ip.is_ipv4())
-                .then_some(ip)
-                .into_iter()
-                .collect();
+        let normalized = normalize_name(host);
+        if let Some(binding) = binding
+            && matches!(self.host_lookup(host), HostLookup::None { name } if name == normalized)
+            && domain_servers_for(&self.cfg.domain_servers, host).is_none()
+        {
+            return self.resolve_system_bound(host, ipv6, binding).await;
         }
-        let mut ips = if self.cfg.read_etc_hosts {
-            lookup_etc_hosts(&host).await
-        } else {
-            Vec::new()
-        };
-        if ips.is_empty() {
-            let query_name = if absolute_simple {
-                format!("{host}.")
-            } else {
-                host.clone()
-            };
-            ips = self.run_upstream_chain_inner(&query_name, false).await.ips;
+        // Explicit Host DNS still uses the policy's requested physical interface.
+        let mut cfg = self.cfg.clone();
+        cfg.tfo_override = tfo_override;
+        if let Some(binding) = binding {
+            cfg.diagnostic_interface = Some(binding);
+            cfg.follow_outbound = false;
         }
-        if !self.cfg.ipv6 {
-            ips.retain(IpAddr::is_ipv4);
-        }
-        ips
+        let scoped = Self::new_inner_with_traffic(cfg, self.outbound.clone(), self.traffic.clone());
+        Ok(scoped.resolve_proxy_server(host).await)
     }
 
     /// Resolve a long-lived transport endpoint without reusing an older
     /// positive answer from Spike's shared DNS cache.
     pub(crate) async fn resolve_fresh(&self, host: &str) -> Vec<IpAddr> {
-        self.resolve_proxy_server(host).await
+        if let Ok(ip) = normalize_name(host).parse::<IpAddr>() {
+            return (self.cfg.ipv6 || ip.is_ipv4())
+                .then_some(ip)
+                .into_iter()
+                .collect();
+        }
+        self.run_host_chain(host)
+            .await
+            .ips
+            .iter()
+            .copied()
+            .filter(|ip| self.cfg.ipv6 || ip.is_ipv4())
+            .collect()
     }
 
     /// Resolve for DNS hijack answers: may return fake-IP unless always-real-ip.

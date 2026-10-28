@@ -1042,6 +1042,30 @@ async fn open_leaf_datagram(
     engine: &Arc<PolicyEngine>,
     leaf_name: &str,
     leaf: LeafPolicy,
+    chain: Vec<String>,
+    idle_timeout: Duration,
+    dial_options: DialOptions,
+    context: OpenDatagramContext,
+) -> Result<PolicyDatagram> {
+    crate::runtime::dns::ConnectorDnsContext::scope_proxy_resolver(
+        context.resolvers.probe.clone(),
+        open_leaf_datagram_inner(
+            engine,
+            leaf_name,
+            leaf,
+            chain,
+            idle_timeout,
+            dial_options,
+            context,
+        ),
+    )
+    .await
+}
+
+async fn open_leaf_datagram_inner(
+    engine: &Arc<PolicyEngine>,
+    leaf_name: &str,
+    leaf: LeafPolicy,
     mut chain: Vec<String>,
     idle_timeout: Duration,
     dial_options: DialOptions,
