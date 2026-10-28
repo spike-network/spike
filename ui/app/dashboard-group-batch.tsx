@@ -1,4 +1,5 @@
 import { useEffect, useReducer, useRef, useState } from "react";
+import { confirmAction } from "./confirm-dialog";
 import type { ConnectionConfig } from "@/lib/connection";
 import { apiFetch, type ControlGroupTestTask, type GroupsResponse } from "@/lib/spike-api";
 import { GroupTestBatch } from "./group-batch-state";
@@ -111,10 +112,12 @@ export function GroupBatchControl({
             type="button"
             className="button secondary small"
             disabled={session.starting || session.reading || session.cancelling}
-            onClick={() => {
+            onClick={async () => {
               if (
-                window.confirm(
+                await confirmAction(
+                  t("Stop observing"),
                   t("Stop observing this batch? An accepted test may continue in Core."),
+                  t("Cancel"),
                 )
               )
                 session.forget();

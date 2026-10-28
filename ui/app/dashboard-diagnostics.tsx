@@ -1,4 +1,5 @@
 import { Message, useTranslate } from "./i18n";
+import { confirmAction } from "./confirm-dialog";
 import { ThroughputView } from "./dashboard-throughput";
 import { type FormEvent, useState } from "react";
 import { type ConnectionConfig } from "@/lib/connection";
@@ -144,11 +145,13 @@ export function DiagnosticsView({
 
   const flushDns = async () => {
     if (
-      !window.confirm(
+      !(await confirmAction(
+        t("Flush DNS cache"),
         t(
           "Flush every cached DNS answer and fake-IP mapping in the active runtime? Existing traffic stays open, but future lookups must resolve again.",
         ),
-      )
+        t("Cancel"),
+      ))
     ) {
       return;
     }

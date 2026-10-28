@@ -1,4 +1,5 @@
 import { useEffect, useReducer, useState } from "react";
+import { confirmAction } from "./confirm-dialog";
 import type { ConnectionConfig } from "@/lib/connection";
 import { apiFetch, type ControlPolicies } from "@/lib/spike-api";
 import { dateTime, formatByteCount, formatRate } from "./dashboard-model";
@@ -153,10 +154,12 @@ export function ThroughputView({
       {session?.uncertain && (
         <button
           className="button secondary"
-          onClick={() => {
+          onClick={async () => {
             if (
-              window.confirm(
+              await confirmAction(
+                t("Forget unconfirmed start"),
                 t("Forget the unconfirmed start? This does not cancel or confirm any Core task."),
+                t("Cancel"),
               )
             )
               session.dismissUnconfirmed();
@@ -197,8 +200,14 @@ export function ThroughputView({
           <button
             className="button secondary"
             disabled={session?.starting || session?.cancelling}
-            onClick={() => {
-              if (window.confirm(t("Stop observing this task? It may continue in Core.")))
+            onClick={async () => {
+              if (
+                await confirmAction(
+                  t("Stop observing"),
+                  t("Stop observing this task? It may continue in Core."),
+                  t("Cancel"),
+                )
+              )
                 session?.stopObserving();
             }}
           >

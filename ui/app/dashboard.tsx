@@ -1,4 +1,5 @@
 import { type FormEvent, useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { confirmAction } from "./confirm-dialog";
 import {
   type ConnectionConfig,
   DEFAULT_BASE_URL,
@@ -1007,7 +1008,8 @@ export function Dashboard() {
 
   const killConnection = async (id: number) => {
     if (!connection) return;
-    if (!window.confirm(t(`Terminate live connection #${id}?`))) return;
+    if (!(await confirmAction(t("Terminate"), t(`Terminate live connection #${id}?`), t("Cancel"))))
+      return;
     const result = await mutate(`kill:${id}`, (signal) =>
       apiFetch(connection, `/spike/connections/${id}`, { method: "DELETE", signal }),
     );

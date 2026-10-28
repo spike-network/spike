@@ -12,6 +12,18 @@ const { translate, formatMessage } = await import(
   `data:text/javascript;base64,${Buffer.from(output[0].code).toString("base64")}`
 );
 
+test("confirmation labels and dynamic connection prompts are translated", () => {
+  for (const source of [
+    "Cancel",
+    "Terminate",
+    "Flush DNS cache",
+    "Stop observing",
+    "Forget unconfirmed start",
+  ])
+    assert.notEqual(translate(source, "zh-CN"), source);
+  assert.equal(translate("Terminate live connection #42?", "zh-CN"), "终止活跃连接 #42？");
+});
+
 test("event UI labels and diagnostics are translated", () => {
   for (const source of [
     "OPERATIONS",

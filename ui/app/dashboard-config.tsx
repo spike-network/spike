@@ -1,4 +1,5 @@
 import { useEffect, useRef, useState } from "react";
+import { confirmAction } from "./confirm-dialog";
 import { type ConnectionConfig } from "@/lib/connection";
 import {
   type ControlModules,
@@ -358,12 +359,14 @@ export function ConfigView({
               <button
                 className="button secondary small"
                 type="button"
-                onClick={() => {
+                onClick={async () => {
                   if (
-                    window.confirm(
+                    await confirmAction(
+                      t("Stop observing"),
                       t(
                         "Stop observing this unconfirmed module update? This does not cancel an engine operation.",
                       ),
+                      t("Cancel"),
                     )
                   ) {
                     void moduleUpdate.dismiss();

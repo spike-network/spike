@@ -14,6 +14,7 @@ const LANGUAGE_STORAGE_KEY = "spike.eui.language";
 const LOCALIZED_ATTRIBUTES = ["aria-label", "data-tooltip", "placeholder", "title"] as const;
 
 const zhCN: Record<string, string> = {
+  Cancel: "取消",
   "Reload preview": "重载预览",
   "Preview checks the active profile without applying changes. Reload profile is a separate action.":
     "预览只检查当前配置，不应用更改。重新加载 Profile 是独立操作。",
