@@ -925,6 +925,11 @@ It is retained across profile reloads, including for completed records. Older
 servers and operand-free rules may omit this field; clients should not resolve
 historical rule identifiers against the current profile.
 
+`decision_trace.route` names the node the current group selections lead to as
+soon as the rule matches, before the outbound dial starts; once the dial
+connects it is replaced with the route the connection actually took. The
+connection's `policy` stays the policy the rule matched.
+
 ## DNS records
 
 `GET /spike/dns/cache` retains the legacy `dnsCache` array and additionally

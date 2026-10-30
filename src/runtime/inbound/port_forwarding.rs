@@ -94,7 +94,7 @@ pub(crate) async fn handle_connection(
         .await;
     process.backfill(&conn_log, id, &route.process);
     activity.bind(id, connection.activity_marker());
-    record_data_plane_request(&conn_log, id, &route, &config.target_host).await;
+    record_data_plane_request(&engine, &conn_log, id, &route, &config.target_host).await;
 
     if crate::runtime::reject::RejectPolicy::from_name(&policy).is_some() {
         record_data_plane_fallback_chain(&policy);

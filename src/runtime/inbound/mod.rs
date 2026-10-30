@@ -240,6 +240,7 @@ pub(crate) fn connection_dns_decision(
 }
 
 pub(crate) async fn record_data_plane_request(
+    engine: &PolicyEngine,
     conn_log: &ConnectionLog,
     connection: u64,
     route: &ResolvedPolicy,
@@ -261,13 +262,31 @@ pub(crate) async fn record_data_plane_request(
                 rule_policy: route.policy.clone(),
                 pre_matching: route.pre_matching_reject,
                 dns: connection_dns_decision(target_host, &route.resolved_addresses),
-                route: crate::runtime::ControlConnectionRouteDecision::from_policy_chain(
-                    vec![route.policy.clone()],
-                    None,
-                ),
+                route: preview_route_decision(engine, &route.policy, target_host).await,
             },
         )
         .await;
+}
+
+/// The route current group selections lead to, so the trace names the node before the dial
+/// confirms it; the dial's own route replaces it once the connection is established.
+async fn preview_route_decision(
+    engine: &PolicyEngine,
+    policy: &str,
+    target_host: &str,
+) -> crate::runtime::ControlConnectionRouteDecision {
+    let preview = engine.explain_policy(policy, target_host, "TCP").await;
+    if preview.error.is_some() || preview.policy_chain.is_empty() {
+        return crate::runtime::ControlConnectionRouteDecision::from_policy_chain(
+            vec![policy.to_string()],
+            None,
+        );
+    }
+    // Built-in leaves such as DIRECT end the chain and are the node the dial reports.
+    let node = preview
+        .final_node
+        .or_else(|| preview.policy_chain.last().cloned());
+    crate::runtime::ControlConnectionRouteDecision::from_policy_chain(preview.policy_chain, node)
 }
 
 /// Record the entry policy when no concrete outbound stream was produced.
@@ -689,6 +708,7 @@ mod tests {
     use crate::runtime::dns::DnsConfig;
     use crate::runtime::general::GeneralSettings;
     use crate::runtime::geoip::GeoDb;
+    use crate::runtime::policy::PolicyTable;
     use crate::runtime::router::{RequestMeta, Router};
     use crate::runtime::stats::ConnectionLog;
     use std::io::Cursor;
@@ -734,10 +754,68 @@ mod tests {
                 "http",
             )
             .await;
-        record_data_plane_request(&log, connection.id(), &route, "www.example.test").await;
+        let engine = PolicyEngine::new(PolicyTable::from_profile(&profile).unwrap());
+        record_data_plane_request(&engine, &log, connection.id(), &route, "www.example.test").await;
         let trace = log.snapshot().await.1[0].decision_trace.clone().unwrap();
         assert_eq!(trace.rule, "DOMAIN-SUFFIX#0");
         assert_eq!(trace.rule_value.as_deref(), Some("example.test"));
+    }
+
+    #[tokio::test]
+    async fn connection_trace_names_the_selected_node_before_the_dial() {
+        let profile = parse_str(
+            "[Proxy]\nnode-a = http, 192.0.2.10, 8080\nnode-b = http, 192.0.2.11, 8080\n\
+             [Proxy Group]\nProxy = select, node-a, node-b\nLocal = select, DIRECT, node-a\n\
+             [Rule]\nDOMAIN-SUFFIX,local.example.test,Local\nFINAL,Proxy\n",
+            &ParseOptions {
+                expand_includes: false,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let general = GeneralSettings::from_profile(&profile);
+        let dns = DnsResolver::new(DnsConfig::from_general(&profile, &general));
+        let router = Router::from_profile(&profile, PathBuf::from("."));
+        let engine = PolicyEngine::new(PolicyTable::from_profile(&profile).unwrap());
+        let log = ConnectionLog::new(10);
+        for (host, chain, node) in [
+            ("www.example.test", ["Proxy", "node-a"], "node-a"),
+            ("www.local.example.test", ["Local", "DIRECT"], "DIRECT"),
+        ] {
+            let route = resolve_policy_meta(
+                &general,
+                &router,
+                &dns,
+                &GeoDb::empty(),
+                RequestMeta {
+                    host: host.into(),
+                    port: 443,
+                    ..Default::default()
+                },
+            )
+            .await;
+            let connection = log
+                .start(
+                    "127.0.0.1:50000".into(),
+                    host.into(),
+                    443,
+                    route.policy.clone(),
+                    "http",
+                )
+                .await;
+            record_data_plane_request(&engine, &log, connection.id(), &route, host).await;
+            let view = log
+                .snapshot()
+                .await
+                .1
+                .into_iter()
+                .find(|view| view.id == connection.id())
+                .unwrap();
+            assert_eq!(view.policy, chain[0], "the rule's policy stays the group");
+            let trace = view.decision_trace.unwrap();
+            assert_eq!(trace.route.policy_chain, chain);
+            assert_eq!(trace.route.node.as_deref(), Some(node));
+        }
     }
 
     #[tokio::test]
