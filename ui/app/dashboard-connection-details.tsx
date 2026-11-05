@@ -1,6 +1,7 @@
 import { useState } from "react";
 import { type Connection } from "@/lib/spike-api";
-import { dateTime, duration } from "./dashboard-model";
+import { duration } from "@/lib/duration";
+import { dateTime } from "./dashboard-model";
 import { connectionFailureReason } from "./connection-presentation";
 
 const phaseNames: Record<string, string> = {

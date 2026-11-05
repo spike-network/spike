@@ -1,7 +1,8 @@
 import { useMemo, useState } from "react";
 import { Message } from "./i18n";
 import { type Connection, type Overview } from "@/lib/spike-api";
-import { duration, formatMemberType } from "./dashboard-model";
+import { duration } from "@/lib/duration";
+import { formatMemberType } from "./dashboard-model";
 import { connectionFailureReason } from "./connection-presentation";
 import { ConnectionDetails } from "./dashboard-connection-details";
 

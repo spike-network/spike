@@ -92,13 +92,6 @@ export function dateTime(value: string | number, milliseconds = false): string {
   }).format(date);
 }
 
-export function duration(value?: number): string {
-  if (value === undefined) return "live";
-  if (value < 1000) return `${value} ms`;
-  if (value < 60_000) return `${(value / 1000).toFixed(1)} s`;
-  return `${Math.floor(value / 60_000)}m ${Math.round((value % 60_000) / 1000)}s`;
-}
-
 export function formatByteCount(bytes?: number): string {
   const value = Number.isFinite(bytes) ? Math.max(0, Number(bytes)) : 0;
   if (value < 1024) return `${Math.round(value)} B`;

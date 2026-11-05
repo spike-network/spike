@@ -1,6 +1,7 @@
 import { Message } from "./i18n";
 import { useEffect, useMemo, useState } from "react";
 import { type ConnectionConfig } from "@/lib/connection";
+import { duration } from "@/lib/duration";
 import {
   type ControlOutbound,
   type ControlOutboundMode,
@@ -15,7 +16,6 @@ import {
   type ExternalProvider,
   type RuntimeModeChoice,
   dateTime,
-  duration,
   formatByteCount,
   formatRate,
   outboundModeLabel,
