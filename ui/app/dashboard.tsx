@@ -1057,7 +1057,9 @@ export function Dashboard() {
     return (
       <main className="gate-shell">
         <div className="gate-card loading-card" aria-live="polite">
-          <LanguageSwitcher compact />
+          <div className="gate-tools">
+            <LanguageSwitcher compact />
+          </div>
           <Brand />
           <div className="loading-line" />
           <p>Opening the control console…</p>
@@ -1070,8 +1072,10 @@ export function Dashboard() {
     return (
       <main className="gate-shell">
         <section className="gate-card">
-          <ThemeSwitcher />
-          <LanguageSwitcher compact />
+          <div className="gate-tools">
+            <ThemeSwitcher />
+            <LanguageSwitcher compact />
+          </div>
           <Brand />
           <div className="gate-copy">
             <p className="eyebrow">LOCAL MANAGEMENT PLANE</p>

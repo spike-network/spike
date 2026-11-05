@@ -2545,10 +2545,19 @@ body {
   border-radius: 6px;
   box-shadow: none;
 }
-.gate-card > .language-switcher.compact {
-  position: absolute;
-  top: 24px;
-  right: 24px;
+.gate-tools {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 12px;
+  margin-bottom: 24px;
+}
+.gate-tools .theme-switcher {
+  margin-block: 0;
+}
+.gate-tools .language-switcher.compact {
+  width: auto;
 }
 .language-switcher.compact .language-switcher-options {
   grid-template-columns: auto auto;
@@ -2966,10 +2975,6 @@ body {
   }
   .gate-card {
     padding: 28px;
-  }
-  .gate-card > .language-switcher.compact {
-    top: 18px;
-    right: 18px;
   }
   .login-row {
     grid-template-columns: 1fr;
