@@ -2593,6 +2593,9 @@ body {
   grid-template-columns: 1fr auto;
   gap: 8px;
 }
+.login-row + label {
+  margin-top: 16px;
+}
 .login-row input {
   min-width: 0;
   height: 42px;
@@ -2617,7 +2620,7 @@ body {
   font-weight: 600;
 }
 .login-form .login-submit {
-  margin-top: 10px;
+  margin-top: 20px;
   width: 100%;
   height: 42px;
   color: var(--sd-on-accent);
