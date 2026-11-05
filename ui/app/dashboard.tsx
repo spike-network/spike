@@ -4,6 +4,7 @@ import {
   type ConnectionConfig,
   DEFAULT_BASE_URL,
   clearConnection,
+  defaultBaseUrl,
   loadConnection,
   normalizeBaseUrl,
   saveConnection,
@@ -500,6 +501,7 @@ export function Dashboard() {
         setPhase("connecting");
         void connectWith(stored);
       } else {
+        setBaseUrl(defaultBaseUrl(window.location));
         setPhase("setup");
       }
     }, 0);

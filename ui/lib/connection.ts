@@ -15,6 +15,16 @@ const STORAGE_KEY = "spike-web:connection:v1";
 export const DEFAULT_BASE_URL = "http://127.0.0.1:6170";
 
 /**
+ * The Control API serves the embedded console at its root, so a page loaded
+ * over HTTP(S) defaults to its own origin; other pages use the local default.
+ */
+export function defaultBaseUrl(location: Pick<Location, "protocol" | "origin">): string {
+  return location.protocol === "http:" || location.protocol === "https:"
+    ? location.origin
+    : DEFAULT_BASE_URL;
+}
+
+/**
  * Validate and normalize a user-entered Control API URL. Allows a path
  * prefix (reverse-proxy friendly) but rejects credentials, query strings
  * and fragments; strips trailing slashes so `baseUrl + "/spike/status"`
