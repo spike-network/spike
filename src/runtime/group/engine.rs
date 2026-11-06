@@ -1760,6 +1760,29 @@ impl PolicyEngine {
         self.current_selection_snapshot(group).await?.selected
     }
 
+    /// The group followed by its current selection through selected nested
+    /// groups, matching the membership paths of probe targets.
+    pub(crate) async fn current_selection_path(&self, group: &GroupDef) -> Vec<String> {
+        let mut path = vec![group.name.clone()];
+        while path.len() < usize::from(MAX_POLICY_CHAIN_HOPS) {
+            let Some(selected) = self.current_selection(&path[path.len() - 1]).await else {
+                break;
+            };
+            if path
+                .iter()
+                .any(|ancestor| ancestor.eq_ignore_ascii_case(&selected))
+            {
+                break;
+            }
+            let nested = self.table.find_group(&selected).is_some();
+            path.push(selected);
+            if !nested {
+                break;
+            }
+        }
+        path
+    }
+
     pub(in crate::runtime::group) fn selected_group_cycle(
         &self,
         root: &GroupDef,
@@ -2179,7 +2202,8 @@ impl PolicyEngine {
     ///
     /// Nested group members are expanded to leaf policies so a parent group
     /// "Test all" (e.g. Netflix → SG → FCLD/OIXC/…) measures the same leaves
-    /// that appear on child group panels.
+    /// that appear on child group panels. Leaves on the current selection
+    /// path are probed first so the active choice reports soonest.
     pub(crate) async fn test_group(
         self: &Arc<Self>,
         group: &str,
@@ -2215,7 +2239,8 @@ impl PolicyEngine {
         }
 
         let coverage = ProbeBatchCoverage::from_targets(&leaves);
-        let results = probe_leaves_pooled(self, &group, leaves, resolver, None).await?;
+        let selection = self.current_selection_path(&group).await;
+        let results = probe_leaves_pooled(self, &group, leaves, &selection, resolver, None).await?;
 
         if testing_all {
             self.finalize_probe_batch(group.as_ref(), &coverage).await;
@@ -2323,7 +2348,8 @@ impl PolicyEngine {
             targets.len() == 1,
             "Editor target did not resolve to one leaf"
         );
-        let mut results = probe_leaves_pooled(self, &group, targets, Some(resolver), None).await?;
+        let mut results =
+            probe_leaves_pooled(self, &group, targets, &[], Some(resolver), None).await?;
         ensure!(results.len() == 1, "Editor probe returned no result");
         Ok(results.remove(0))
     }

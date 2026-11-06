@@ -1487,6 +1487,11 @@ per effective probe transport, not necessarily one result per distinct `member`
 name. A leaf reached through two different underlying policies produces separate
 results even when both are named `Leaf`.
 
+Probes start with the leaves on the group's current selection path, followed
+through selected nested groups, so the active choice reports progress first.
+Members under a selected nested group start before other members. Final results
+keep the configured member order.
+
 Each result can include these additive fields:
 
 | Field | Meaning |

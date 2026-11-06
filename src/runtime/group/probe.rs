@@ -455,6 +455,32 @@ pub(super) fn probe_based_winner(group: &GroupDef, state: &GroupRuntimeState) ->
         .or_else(|| group.members.first().cloned())
 }
 
+/// Probe order for a batch: targets on the current selection path start first,
+/// deepest match first; the rest keep their configured order. The indexes are
+/// the configured positions, so results can still be reported in that order.
+pub(crate) fn selection_first(
+    targets: Vec<ProbeTarget>,
+    selection: &[String],
+) -> Vec<(usize, ProbeTarget)> {
+    let mut ordered = targets.into_iter().enumerate().collect::<Vec<_>>();
+    ordered.sort_by_key(|(_, target)| {
+        std::cmp::Reverse(
+            target
+                .paths
+                .iter()
+                .map(|path| {
+                    path.iter()
+                        .zip(selection)
+                        .take_while(|(step, selected)| step.eq_ignore_ascii_case(selected))
+                        .count()
+                })
+                .max()
+                .unwrap_or(0),
+        )
+    });
+    ordered
+}
+
 /// Flat global leaf pool: up to [`GROUP_PROBE_CONCURRENCY`] probes in flight.
 ///
 /// When `on_result` is set it is invoked as each leaf finishes (unordered).
@@ -462,6 +488,7 @@ pub(crate) async fn probe_leaves_pooled(
     engine: &Arc<PolicyEngine>,
     group: &Arc<GroupDef>,
     leaves: Vec<ProbeTarget>,
+    selection: &[String],
     resolver: Option<Arc<DnsResolver>>,
     mut on_result: Option<&mut (dyn FnMut(GroupProbeResult) + Send)>,
 ) -> Result<Vec<GroupProbeResult>> {
@@ -469,7 +496,7 @@ pub(crate) async fn probe_leaves_pooled(
         return Ok(Vec::new());
     }
 
-    let mut pending = leaves.into_iter().enumerate();
+    let mut pending = selection_first(leaves, selection).into_iter();
     let mut probes = tokio::task::JoinSet::new();
     let mut indexed_results = Vec::new();
 

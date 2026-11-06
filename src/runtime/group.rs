@@ -37,6 +37,7 @@ pub(crate) use probe::HTTP_PROBE_USER_AGENT;
 pub(crate) use probe::ProbeTarget;
 pub(crate) use probe::http_probe_once;
 pub(crate) use probe::probe_leaves_pooled;
+pub(crate) use probe::selection_first;
 pub(crate) use probe::validate_probe_url;
 use probe::{
     ProbeAdmission, build_probe_owner_index, choose_random_load_balance_member,

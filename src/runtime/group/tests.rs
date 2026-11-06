@@ -693,6 +693,43 @@ async fn nested_group_probe_snapshot_resolves_through_multiple_groups() {
 }
 
 #[tokio::test]
+async fn group_test_probes_the_current_selection_first() {
+    let engine = engine_from_profile(
+        "[Proxy]\n\
+             Other = direct\n\
+             First = direct\n\
+             Second = direct\n\
+             Third = direct\n\
+             [Proxy Group]\n\
+             Inner = url-test, First, Second, Third, url=http://example.test/\n\
+             Top = select, Other, Inner\n",
+    );
+    let top = engine.table().find_group("Top").unwrap().clone();
+    engine.select_member("Top", "Inner").await.unwrap();
+
+    let selection = engine.current_selection_path(&top).await;
+    assert_eq!(selection, ["Top", "Inner", "First"]);
+
+    let targets = engine
+        .expand_group_probe_targets(&top, top.members.clone())
+        .await
+        .unwrap();
+    let order = selection_first(targets, &selection)
+        .into_iter()
+        .map(|(index, target)| (index, target.member))
+        .collect::<Vec<_>>();
+    assert_eq!(
+        order,
+        [
+            (1, "First".to_string()),
+            (2, "Second".to_string()),
+            (3, "Third".to_string()),
+            (0, "Other".to_string()),
+        ]
+    );
+}
+
+#[tokio::test]
 async fn nested_group_probe_snapshot_follows_current_override() {
     let engine = engine_from_profile(
         "[Proxy]\n\

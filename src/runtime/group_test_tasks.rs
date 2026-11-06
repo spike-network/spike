@@ -3,7 +3,7 @@
 use crate::runtime::control::events::RuntimeEventLog;
 use crate::runtime::dns::DnsResolver;
 use crate::runtime::group::{
-    GROUP_PROBE_CONCURRENCY, PolicyEngine, ProbeBatchCoverage, ProbeTarget,
+    GROUP_PROBE_CONCURRENCY, PolicyEngine, ProbeBatchCoverage, ProbeTarget, selection_first,
 };
 use crate::runtime::policy::{GroupDef, PolicyTable};
 use crate::runtime::{
@@ -30,6 +30,8 @@ struct GroupTestRun {
     definition: GroupDef,
     /// Expanded effective transports, retaining their membership paths.
     leaves: Vec<ProbeTarget>,
+    /// Current selection path at request time; its leaves are probed first.
+    selection: Vec<String>,
     testing_all: bool,
     cancellation: watch::Receiver<bool>,
 }
@@ -122,6 +124,7 @@ impl GroupTestTaskManager {
         if total == 0 {
             bail!("group `{}` has no probe targets", definition.name);
         }
+        let selection = engine.current_selection_path(&definition).await;
         // Multi-leaf runs report as full-group results (no single member filter on UI merge).
         let member = if leaves.len() == 1
             && requested
@@ -207,6 +210,7 @@ impl GroupTestTaskManager {
                         resolver,
                         definition,
                         leaves,
+                        selection,
                         testing_all,
                         cancellation: receiver,
                     },
@@ -340,6 +344,7 @@ impl GroupTestTaskManager {
             resolver,
             definition,
             leaves,
+            selection,
             testing_all,
             mut cancellation,
         } = run;
@@ -366,7 +371,7 @@ impl GroupTestTaskManager {
 
         // Flat global leaf pool: up to GROUP_PROBE_CONCURRENCY probes in flight.
         let coverage = ProbeBatchCoverage::from_targets(&leaves);
-        let mut pending = leaves.into_iter().enumerate();
+        let mut pending = selection_first(leaves, &selection).into_iter();
         let group = Arc::new(definition.clone());
         let mut probes = JoinSet::new();
         let mut indexed_results = Vec::new();
