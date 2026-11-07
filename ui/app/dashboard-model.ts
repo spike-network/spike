@@ -20,6 +20,8 @@ import {
   shouldAcceptGroupTask,
 } from "./group-test-state";
 
+export { formatRate } from "@/lib/rate";
+
 export {
   fanOutProbeResults,
   mergeProbeResultsByMember,
@@ -100,10 +102,6 @@ export function formatByteCount(bytes?: number): string {
     return `${(value / (1024 * 1024)).toFixed(1)} MB`;
   }
   return `${(value / (1024 * 1024 * 1024)).toFixed(1)} GB`;
-}
-
-export function formatRate(bytesPerSecond?: number): string {
-  return `${formatByteCount(bytesPerSecond)}/s`;
 }
 
 export function latencyClass(latency?: number | null): string {
