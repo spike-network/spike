@@ -32,9 +32,6 @@ mod module_tasks;
 mod performance;
 mod platform;
 mod profile_section_view;
-pub(crate) use profile_section_view::{
-    loaded_section_view, named_section_inventory, source_document_view,
-};
 mod reload;
 mod scheduler;
 mod security_ban;

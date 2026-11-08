@@ -20,6 +20,7 @@ pub mod profile_reference_editor;
 pub mod profile_rename;
 #[doc(hidden)]
 pub mod profile_section_preview;
+pub(super) mod profile_section_view;
 pub mod profile_source_edit;
 #[doc(hidden)]
 pub mod profile_unlink;

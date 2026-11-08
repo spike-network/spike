@@ -737,7 +737,7 @@ pub async fn read_cached_section_view(
 ) -> Result<Value> {
     validate_editor_section(section, arg)?;
     let cached = load_cached_sources(path, cache_root, installed_dir, expected_binding).await?;
-    let mut view = crate::runtime::control::loaded_section_view(
+    let mut view = super::profile_section_view::loaded_section_view(
         &cached.loaded.profile,
         &cached.root,
         0,
@@ -767,7 +767,7 @@ pub async fn read_cached_source_document(
     validate_editor_section(section, arg)?;
     let cached =
         load_cached_sources(path, cache_root, installed_dir, Some(expected_binding)).await?;
-    let mut view = crate::runtime::control::source_document_view(
+    let mut view = super::profile_section_view::source_document_view(
         &cached.loaded.profile,
         &cached.root,
         None,
@@ -794,7 +794,7 @@ pub async fn read_cached_named_section_names(
     crate::profile::profile_named_section_names(&empty_profile(), section)
         .map_err(anyhow::Error::msg)?;
     let cached = load_cached_sources(path, cache_root, installed_dir, expected_binding).await?;
-    let inventory = crate::runtime::control::named_section_inventory(
+    let inventory = super::profile_section_view::named_section_inventory(
         &cached.loaded.profile,
         &cached.root,
         section,
@@ -1795,7 +1795,7 @@ pub async fn read_cached_named_tunnel_proxy_context(
             }
         }
     }
-    let mut tunnel_view = crate::runtime::control::loaded_section_view(
+    let mut tunnel_view = super::profile_section_view::loaded_section_view(
         &cached.loaded.profile,
         &cached.root,
         0,
