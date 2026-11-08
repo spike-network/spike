@@ -1298,6 +1298,8 @@ export function Dashboard() {
           <ConnectionsView connections={overview.connections} busy={busy} onKill={killConnection} />
         ) : tab === "diagnostics" ? (
           <DiagnosticsView
+            // Drops route and probe results that land after the runtime changed.
+            key={`${connectionEpoch.current}:${journalNamespace}`}
             connection={connection}
             policies={overview.policies}
             onRuntimeChanged={() => loadOverview(true)}

@@ -28,6 +28,7 @@ try {
   let heldMutation;
   let eventsEnabled = false;
   let heldEvents;
+  let heldExplain;
   let taskId = 0;
   let providerTaskNamespace = "provider-process-1";
   let providerHold = true;
@@ -243,6 +244,25 @@ try {
     }
     if (url.pathname === "/spike/reload" && instance === "a") {
       heldMutation = () => reply(route, { error: "old instance failure" }, 500);
+      return;
+    }
+    if (url.pathname === "/spike/rules/explain") {
+      const context = route.request().postDataJSON();
+      heldExplain = () =>
+        reply(route, {
+          schema_version: 1,
+          ok: true,
+          revision: 1,
+          context,
+          matched_rule: { id: "stale-runtime-rule", kind: "FINAL" },
+          rule_policy: "DIRECT",
+          resolution: {
+            policy_chain: ["DIRECT"],
+            groups: [],
+            underlying_chain: [],
+            builtin_action: "direct",
+          },
+        });
       return;
     }
     const payload = payloads(instance, url.pathname);
@@ -644,6 +664,24 @@ try {
       "explicit collapse-all wins after navigation",
     );
   }
+  await page.getByRole("button", { name: /Diagnostics$/ }).click();
+  const host = page.getByLabel("Host", { exact: true });
+  await host.fill("example.test");
+  await page.getByRole("button", { name: "Explain route", exact: true }).click();
+  await until(() => heldExplain);
+  bootNamespace = "boot-e";
+  const remountDeadline = Date.now() + 5000;
+  while ((await host.inputValue()) !== "") {
+    assert.ok(Date.now() < remountDeadline, "a runtime change starts a fresh diagnostics view");
+    await page.clock.runFor(500);
+  }
+  await heldExplain();
+  await page.clock.runFor(200);
+  assert.equal(
+    await page.getByText("stale-runtime-rule", { exact: true }).count(),
+    0,
+    "a route explanation from the previous runtime is dropped",
+  );
   assert.deepEqual(errors, []);
   console.log(
     "Dashboard request isolation, provider recovery, process-scoped log cursors, event navigation, and group navigation passed",
