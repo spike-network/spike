@@ -68,7 +68,7 @@ impl EditorTailscaleCopySavePreview {
         candidates: &[super::EditorTailscaleCandidateFile],
         restores: &[super::EditorTailscaleCandidateFile],
     ) -> Result<EditorTailscaleCopyFileReceipt> {
-        use crate::runtime::outbound::tailscale::publication::files::SealedFiles;
+        use crate::runtime::editor::tailscale_publication::files::SealedFiles;
         let creations = self.seal_creation_files(creations).await?;
         let plan = self.plan.replacement_file_plan();
         let candidates = SealedFiles::seal(&plan, candidates)?;
@@ -91,7 +91,7 @@ impl EditorTailscaleCopySavePreview {
     ) -> Result<EditorTailscaleCopyCreationReceipt> {
         self.verify_sources().await?;
         let files =
-            crate::runtime::outbound::tailscale::publication::creations::SealedCreations::seal(
+            crate::runtime::editor::tailscale_publication::creations::SealedCreations::seal(
                 &self.plan, inputs,
             )?;
         self.verify_sources().await?;
@@ -110,8 +110,8 @@ impl EditorTailscaleCopySavePreview {
 pub struct EditorTailscaleCopyFileReceipt {
     pub id: String,
     creations: EditorTailscaleCopyCreationReceipt,
-    candidates: Arc<crate::runtime::outbound::tailscale::publication::files::SealedFiles>,
-    restores: Arc<crate::runtime::outbound::tailscale::publication::files::SealedFiles>,
+    candidates: Arc<crate::runtime::editor::tailscale_publication::files::SealedFiles>,
+    restores: Arc<crate::runtime::editor::tailscale_publication::files::SealedFiles>,
 }
 
 impl EditorTailscaleCopyFileReceipt {
@@ -197,7 +197,7 @@ impl EditorTailscaleCopyFileReceipt {
 pub struct EditorTailscaleCopyCreationReceipt {
     pub id: String,
     preview: EditorTailscaleCopySavePreview,
-    files: Arc<crate::runtime::outbound::tailscale::publication::creations::SealedCreations>,
+    files: Arc<crate::runtime::editor::tailscale_publication::creations::SealedCreations>,
 }
 
 impl EditorTailscaleCopyCreationReceipt {
@@ -271,7 +271,7 @@ impl EditorTailscaleCopyCreationReceipt {
 pub struct EditorTailscaleCopyCreationCheckpoint {
     pub id: String,
     receipt: EditorTailscaleCopyCreationReceipt,
-    guards: Arc<Vec<crate::runtime::outbound::tailscale::publication::SealedCreationGuard>>,
+    guards: Arc<Vec<crate::runtime::editor::tailscale_publication::SealedCreationGuard>>,
 }
 
 impl EditorTailscaleCopyCreationCheckpoint {
@@ -325,7 +325,7 @@ pub struct EditorTailscaleFileReceipt {
     pub id: String,
     publication_id: String,
     preview: EditorTailscaleSavePreview,
-    files: Arc<crate::runtime::outbound::tailscale::publication::files::SealedFiles>,
+    files: Arc<crate::runtime::editor::tailscale_publication::files::SealedFiles>,
 }
 
 impl EditorTailscaleFileReceipt {
@@ -363,7 +363,7 @@ pub struct EditorTailscaleRestoreReceipt {
     pub id: String,
     publication_id: String,
     preview: EditorTailscaleSavePreview,
-    files: Arc<crate::runtime::outbound::tailscale::publication::files::SealedFiles>,
+    files: Arc<crate::runtime::editor::tailscale_publication::files::SealedFiles>,
 }
 
 impl EditorTailscaleRestoreReceipt {
@@ -437,7 +437,7 @@ pub struct EditorTailscaleAuthorizationSession {
     copy_save_preview: Option<EditorTailscaleCopySavePreview>,
     copy_creation_checkpoint: Option<EditorTailscaleCopyCreationCheckpoint>,
     copy_file_receipt: Option<EditorTailscaleCopyFileReceipt>,
-    publication: Option<crate::runtime::outbound::tailscale::publication::PreparedPublication>,
+    publication: Option<crate::runtime::editor::tailscale_publication::PreparedPublication>,
     file_receipt: Option<EditorTailscaleFileReceipt>,
     restore_receipt: Option<EditorTailscaleRestoreReceipt>,
     publication_token: Option<String>,
@@ -1824,7 +1824,7 @@ impl EditorTailscaleAuthorizationSession {
             publication_id: publication_id.into(),
             preview: preview.clone(),
             files: Arc::new(
-                crate::runtime::outbound::tailscale::publication::files::SealedFiles::seal_restore(
+                crate::runtime::editor::tailscale_publication::files::SealedFiles::seal_restore(
                     preview.plan(),
                     files,
                 )
@@ -1918,7 +1918,7 @@ impl EditorTailscaleAuthorizationSession {
             publication_id: publication_id.into(),
             preview: preview.clone(),
             files: Arc::new(
-                crate::runtime::outbound::tailscale::publication::files::SealedFiles::seal(
+                crate::runtime::editor::tailscale_publication::files::SealedFiles::seal(
                     preview.plan(),
                     files,
                 )
@@ -1963,7 +1963,7 @@ impl EditorTailscaleAuthorizationSession {
                 self.publication.take();
             }
             let publication =
-                crate::runtime::outbound::tailscale::publication::PreparedPublication::create_copy(
+                crate::runtime::editor::tailscale_publication::PreparedPublication::create_copy(
                     state_root,
                     self.staged
                         .as_ref()
@@ -1994,7 +1994,7 @@ impl EditorTailscaleAuthorizationSession {
             self.publication.take();
         }
         let publication =
-            crate::runtime::outbound::tailscale::publication::PreparedPublication::create(
+            crate::runtime::editor::tailscale_publication::PreparedPublication::create(
                 state_root,
                 self.staged
                     .as_ref()
@@ -2866,10 +2866,10 @@ mod rejection_tests {
 #[cfg(all(test, unix))]
 mod publication_tests {
     use super::*;
-    use crate::runtime::editor_storage::tests::Fixture;
-    use crate::runtime::outbound::tailscale::publication::{
+    use crate::runtime::editor::tailscale_publication::{
         PreparedPublication, tests::prepared_fixture,
     };
+    use crate::runtime::editor_storage::tests::Fixture;
 
     #[tokio::test]
     async fn copy_save_preview_retains_graph_and_cannot_use_replacement_publication() {
@@ -3079,7 +3079,7 @@ mod publication_tests {
         );
         assert!(session.copy_file_receipt.is_none());
         let (identity, identity_stage) =
-            crate::runtime::outbound::tailscale::publication::tests::stage_identity(
+            crate::runtime::editor::tailscale_publication::tests::stage_identity(
                 &session.storage,
                 &fixture.active.state_dir,
                 &owner,
@@ -3312,7 +3312,7 @@ mod publication_tests {
 
     #[tokio::test]
     async fn registration_publication_requires_the_complete_candidate_and_joint_restore() {
-        use crate::runtime::outbound::tailscale::publication::tests::stage_contents;
+        use crate::runtime::editor::tailscale_publication::tests::stage_contents;
         let fixture = Fixture::new();
         let (storage, identity, staged, plan, _, _) = prepared_fixture(&fixture).await;
         let scope = hex::encode(identity.scope_digest());

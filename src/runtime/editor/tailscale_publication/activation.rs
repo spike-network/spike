@@ -3,7 +3,7 @@
 use super::*;
 
 impl PreparedPublication {
-    pub(crate) fn finalize_runtime_identity(
+    pub(in crate::runtime) fn finalize_runtime_identity(
         &mut self,
         registration: &mut registration::Registration,
         handoff: &registration::PreviousSelectionHandoff,
@@ -86,7 +86,7 @@ impl PreparedPublication {
     }
 
     #[allow(clippy::too_many_arguments)]
-    pub(crate) fn decide_runtime_activation(
+    pub(in crate::runtime) fn decide_runtime_activation(
         &mut self,
         registration: &mut registration::Registration,
         handoff: &registration::PreviousSelectionHandoff,
@@ -164,7 +164,7 @@ impl PreparedPublication {
         Ok(record.intent)
     }
 
-    pub(crate) fn decide_copy_runtime_activation(
+    pub(in crate::runtime) fn decide_copy_runtime_activation(
         &mut self,
         registration: &mut registration::Registration,
         handoff: &registration::PreviousSelectionHandoff,
@@ -193,7 +193,7 @@ impl PreparedPublication {
         Ok(intent)
     }
 
-    pub(crate) fn finalize_copy_runtime_identity(
+    pub(in crate::runtime) fn finalize_copy_runtime_identity(
         &mut self,
         registration: &mut registration::Registration,
         handoff: &registration::PreviousSelectionHandoff,

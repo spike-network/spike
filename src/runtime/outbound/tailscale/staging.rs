@@ -80,11 +80,11 @@ pub(crate) fn inspect_pending_count(
 
 #[derive(serde::Serialize, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
-pub(super) struct StagedIdentityGuard {
-    pub(super) id: String,
-    pub(super) inode: [u64; 2],
-    pub(super) length: u64,
-    pub(super) sha256: String,
+pub(in crate::runtime) struct StagedIdentityGuard {
+    pub(in crate::runtime) id: String,
+    pub(in crate::runtime) inode: [u64; 2],
+    pub(in crate::runtime) length: u64,
+    pub(in crate::runtime) sha256: String,
 }
 
 pub(crate) struct StagedIdentity {
@@ -100,7 +100,10 @@ pub(crate) struct StagedIdentity {
 }
 
 impl StagedIdentity {
-    pub(super) fn publication_guard(&self, state_root: &Path) -> Result<StagedIdentityGuard> {
+    pub(in crate::runtime) fn publication_guard(
+        &self,
+        state_root: &Path,
+    ) -> Result<StagedIdentityGuard> {
         self.anchors
             .first()
             .expect("staging root")

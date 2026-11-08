@@ -38,7 +38,7 @@ pub(crate) mod identity;
 mod orphan;
 pub(crate) mod publication;
 mod registration;
-mod registry;
+pub(in crate::runtime) mod registry;
 pub(crate) use registry::maintenance;
 pub(crate) mod staging;
 mod status;
@@ -143,9 +143,9 @@ pub struct TailscaleConfig {
     allow_peer_access: bool,
     advertise_exit_node: bool,
     advertise_routes: Vec<String>,
-    identity_digest: [u8; 32],
+    pub(in crate::runtime) identity_digest: [u8; 32],
     config_digest: [u8; 32],
-    registered_identity: Option<Arc<registry::RegisteredIdentity>>,
+    pub(in crate::runtime) registered_identity: Option<Arc<registry::RegisteredIdentity>>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -296,7 +296,10 @@ impl TailscaleConfig {
         Ok(())
     }
 
-    fn state_directory(&self, directories: &RuntimeDirectories) -> Result<PathBuf> {
+    pub(in crate::runtime) fn state_directory(
+        &self,
+        directories: &RuntimeDirectories,
+    ) -> Result<PathBuf> {
         if let Some(identity) = &self.registered_identity {
             return identity.state_directory(&directories.state_dir);
         }
@@ -2987,7 +2990,7 @@ fn remove_runtime_socket(_path: &Path) -> io::Result<()> {
     Ok(())
 }
 
-fn hex_prefix(bytes: &[u8], characters: usize) -> String {
+pub(in crate::runtime) fn hex_prefix(bytes: &[u8], characters: usize) -> String {
     let encoded = hex::encode(bytes);
     encoded[..characters.min(encoded.len())].to_string()
 }

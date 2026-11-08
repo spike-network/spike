@@ -85,7 +85,7 @@ impl AuthorizedIdentity {
         Ok(bytes)
     }
 
-    pub(super) fn capture(
+    pub(in crate::runtime) fn capture(
         owner: &Path,
         config: &TailscaleConfig,
         storage: ProxyEditorStorageLease,

@@ -76,10 +76,10 @@ impl PreparedIdentityBinding {
 
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub(in crate::runtime::outbound::tailscale) struct FileGuard {
-    pub(in crate::runtime::outbound::tailscale) inode: [u64; 2],
-    pub(in crate::runtime::outbound::tailscale) length: u64,
-    pub(in crate::runtime::outbound::tailscale) sha256: String,
+pub(in crate::runtime) struct FileGuard {
+    pub(in crate::runtime) inode: [u64; 2],
+    pub(in crate::runtime) length: u64,
+    pub(in crate::runtime) sha256: String,
 }
 
 #[cfg(all(test, unix))]
@@ -113,7 +113,7 @@ pub(crate) mod tests {
     async fn previous_runtime_handoff_preserves_all_compiled_bindings_only_for_pinned_relocation() {
         let fixture = Fixture::new();
         let (mut storage, identity, mut staged, _, owner, text) =
-            super::super::tests::prepared_fixture(&fixture).await;
+            crate::runtime::editor::tailscale_publication::tests::prepared_fixture(&fixture).await;
         let profile =
             crate::profile::parse_str(&text, &crate::profile::ParseOptions::default()).unwrap();
         let config = config_from_profile(&profile, "mock-tailnet").unwrap();
@@ -242,7 +242,8 @@ pub(crate) mod tests {
         for previous in [true, false] {
             let fixture = Fixture::new();
             let (mut storage, identity, mut staged, _, owner, text) =
-                super::super::tests::prepared_fixture(&fixture).await;
+                crate::runtime::editor::tailscale_publication::tests::prepared_fixture(&fixture)
+                    .await;
             let profile =
                 crate::profile::parse_str(&text, &crate::profile::ParseOptions::default()).unwrap();
             let config = config_from_profile(&profile, "mock-tailnet").unwrap();
@@ -333,7 +334,8 @@ pub(crate) mod tests {
         for previous in [false, true] {
             let fixture = Fixture::new();
             let (mut storage, identity, mut staged, _, owner, text) =
-                super::super::tests::prepared_fixture(&fixture).await;
+                crate::runtime::editor::tailscale_publication::tests::prepared_fixture(&fixture)
+                    .await;
             let profile =
                 crate::profile::parse_str(&text, &crate::profile::ParseOptions::default()).unwrap();
             let config = config_from_profile(&profile, "mock-tailnet").unwrap();
@@ -393,7 +395,8 @@ pub(crate) mod tests {
             let previous = previous_mode.is_some();
             let fixture = Fixture::new();
             let (mut storage, identity, mut staged, _, owner, _) =
-                super::super::tests::prepared_fixture(&fixture).await;
+                crate::runtime::editor::tailscale_publication::tests::prepared_fixture(&fixture)
+                    .await;
             let scope = hex::encode(identity.scope_digest());
             let tail = fixture.active.state_dir.join("tailscale");
             let record = tail.join("registry-v1").join(format!("{scope}.json"));
@@ -551,7 +554,7 @@ pub(crate) mod tests {
     async fn prepared_binding_rejects_scope_substitution_and_outliving_publication_owner() {
         let fixture = Fixture::new();
         let (mut storage, identity, mut staged, _, owner, text) =
-            super::super::tests::prepared_fixture(&fixture).await;
+            crate::runtime::editor::tailscale_publication::tests::prepared_fixture(&fixture).await;
         let config = config_from_profile(
             &crate::profile::parse_str(&text, &crate::profile::ParseOptions::default()).unwrap(),
             "mock-tailnet",
@@ -640,7 +643,8 @@ pub(crate) mod tests {
         for changed in ["record", "state", "marker", "mode", "hardlink", "directory"] {
             let fixture = Fixture::new();
             let (mut storage, identity, mut staged, _, owner, text) =
-                super::super::tests::prepared_fixture(&fixture).await;
+                crate::runtime::editor::tailscale_publication::tests::prepared_fixture(&fixture)
+                    .await;
             let scope = hex::encode(identity.scope_digest());
             let mut registration =
                 Registration::create(&fixture.active.state_dir, &scope, &"1".repeat(32)).unwrap();
@@ -723,7 +727,7 @@ pub(crate) mod tests {
     async fn registration_cleanup_retries_partial_retirement_and_never_removes_foreign_entries() {
         let fixture = Fixture::new();
         let (mut storage, identity, mut staged, _, _, _) =
-            super::super::tests::prepared_fixture(&fixture).await;
+            crate::runtime::editor::tailscale_publication::tests::prepared_fixture(&fixture).await;
         let scope = hex::encode(identity.scope_digest());
         let mut registration =
             Registration::create(&fixture.active.state_dir, &scope, &"1".repeat(32)).unwrap();
@@ -750,17 +754,17 @@ pub(crate) mod tests {
 
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub(in crate::runtime::outbound::tailscale) struct RegistrationGuard {
-    pub(in crate::runtime::outbound::tailscale) transaction: String,
-    pub(in crate::runtime::outbound::tailscale) storage_inode: [u64; 2],
-    pub(in crate::runtime::outbound::tailscale) scope: String,
-    pub(in crate::runtime::outbound::tailscale) identity: String,
-    pub(in crate::runtime::outbound::tailscale) directory_inode: [u64; 2],
-    pub(in crate::runtime::outbound::tailscale) directory_mode: u32,
-    pub(in crate::runtime::outbound::tailscale) state: FileGuard,
-    pub(in crate::runtime::outbound::tailscale) marker: FileGuard,
-    pub(in crate::runtime::outbound::tailscale) candidate: FileGuard,
-    pub(in crate::runtime::outbound::tailscale) previous: Option<FileGuard>,
+pub(in crate::runtime) struct RegistrationGuard {
+    pub(in crate::runtime) transaction: String,
+    pub(in crate::runtime) storage_inode: [u64; 2],
+    pub(in crate::runtime) scope: String,
+    pub(in crate::runtime) identity: String,
+    pub(in crate::runtime) directory_inode: [u64; 2],
+    pub(in crate::runtime) directory_mode: u32,
+    pub(in crate::runtime) state: FileGuard,
+    pub(in crate::runtime) marker: FileGuard,
+    pub(in crate::runtime) candidate: FileGuard,
+    pub(in crate::runtime) previous: Option<FileGuard>,
 }
 
 struct File {
@@ -1171,7 +1175,7 @@ impl Registration {
         Ok(())
     }
 
-    pub(super) fn checkpoint(&self) -> Result<RegistrationGuard> {
+    pub(in crate::runtime) fn checkpoint(&self) -> Result<RegistrationGuard> {
         ensure!(
             self.ready && !self.published && !self.restored,
             "Registration is not prepared"
@@ -1200,7 +1204,7 @@ impl Registration {
         })
     }
 
-    pub(super) fn verify_checkpoint(&self, expected: &RegistrationGuard) -> Result<()> {
+    pub(in crate::runtime) fn verify_checkpoint(&self, expected: &RegistrationGuard) -> Result<()> {
         ensure!(
             self.ready && !self.restored && self.guard()? == *expected,
             "Registration checkpoint changed"
@@ -1226,7 +1230,7 @@ impl Registration {
         Ok(())
     }
 
-    pub(super) fn publish(&mut self) -> Result<()> {
+    pub(in crate::runtime) fn publish(&mut self) -> Result<()> {
         ensure!(
             self.ready && !self.restored,
             "Registration cannot be published"

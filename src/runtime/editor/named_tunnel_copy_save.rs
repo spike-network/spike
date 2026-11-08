@@ -48,7 +48,7 @@ pub(crate) struct CopyReplacementFilePlan<'a> {
     source_targets: &'a [ProfileSourceTarget],
 }
 
-impl crate::runtime::outbound::tailscale::publication::files::FilePlan
+impl crate::runtime::editor::tailscale_publication::files::FilePlan
     for CopyReplacementFilePlan<'_>
 {
     fn documents(&self) -> &[profile::PolicyFileEdit] {

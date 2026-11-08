@@ -12,12 +12,12 @@ use std::sync::{Arc, Weak};
 
 mod authorization;
 mod session;
+pub use crate::runtime::editor::tailscale_publication::files::EditorTailscaleCandidateFile;
+pub use crate::runtime::editor::tailscale_publication::recovery::{
+    EditorTailscaleJournalInspection, EditorTailscaleJournalState,
+};
 pub use crate::runtime::outbound::tailscale::authorization::{
     EditorTailscaleAuthorizationProgress, EditorTailscaleAuthorizationStage,
-};
-pub use crate::runtime::outbound::tailscale::publication::files::EditorTailscaleCandidateFile;
-pub use crate::runtime::outbound::tailscale::publication::recovery::{
-    EditorTailscaleJournalInspection, EditorTailscaleJournalState,
 };
 pub use authorization::EditorTailscaleAuthorizationRequest;
 pub use authorization::EditorTailscaleAuthorizationSession;
@@ -213,7 +213,7 @@ impl ControlPlane {
         let cancel = self.stop_token.clone();
         tokio::task::spawn_blocking(move || {
             let _admission = admission;
-            crate::runtime::outbound::tailscale::publication::recovery::discard_unpublished(
+            crate::runtime::editor::tailscale_publication::recovery::discard_unpublished(
                 &root, &id, &cancel,
             )
         })
@@ -239,7 +239,7 @@ impl ControlPlane {
         let root = self.directories.state_dir.clone();
         let cancel = self.stop_token.clone();
         tokio::task::spawn_blocking(move || {
-            crate::runtime::outbound::tailscale::publication::recovery::inspect_all(&root, &cancel)
+            crate::runtime::editor::tailscale_publication::recovery::inspect_all(&root, &cancel)
         })
         .await
         .map_err(|_| anyhow::anyhow!("Publication inspection worker interrupted"))?
@@ -4866,7 +4866,7 @@ mod tests {
 
     #[cfg(unix)]
     async fn exercise_current_profile_save(interrupted: &str) {
-        use crate::runtime::outbound::tailscale::publication::tests::stage_contents;
+        use crate::runtime::editor::tailscale_publication::tests::stage_contents;
         use EditorTailscaleAuthorizationTaskStatus as Status;
         struct ReleaseGates(Vec<Arc<tokio::sync::Semaphore>>);
         impl Drop for ReleaseGates {
@@ -5206,7 +5206,7 @@ mod tests {
                 assert!(journal_path.exists());
                 drop(session);
                 drop(plane);
-                use crate::runtime::outbound::tailscale::publication::recovery::{
+                use crate::runtime::editor::tailscale_publication::recovery::{
                     EditorTailscaleJournalState, inspect_all,
                 };
                 // A child forked by a concurrent test shares the journal lock
@@ -5264,7 +5264,7 @@ mod tests {
             assert_eq!(records[7]["phase"], "runtime_activated");
             assert_eq!(records[7]["active_revision"], 8);
             if interrupted == "normal" {
-                use crate::runtime::outbound::tailscale::publication::recovery::{
+                use crate::runtime::editor::tailscale_publication::recovery::{
                     EditorTailscaleJournalState, inspect_all, validate_activated_journal_for_test,
                 };
                 let bytes = std::fs::read(&journal_path).unwrap();
@@ -5388,7 +5388,7 @@ mod tests {
 
     #[cfg(unix)]
     async fn run_prepared_publication_scenario(retirement: &'static str, with_keystore: bool) {
-        use crate::runtime::outbound::tailscale::publication::recovery::{
+        use crate::runtime::editor::tailscale_publication::recovery::{
             EditorTailscaleJournalState, inspect_all,
         };
         use EditorTailscaleAuthorizationTaskStatus as Status;

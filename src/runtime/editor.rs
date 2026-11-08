@@ -1,7 +1,8 @@
 //! Profile editing, file management and named-tunnel publication.
 //!
 //! These modules plan and publish changes to profile files on disk. They read
-//! runtime state but are not part of the data plane.
+//! runtime state but are not part of the data plane, and data-plane modules do
+//! not depend on them.
 
 pub(super) mod domain_set_editor;
 pub(super) mod editor_network;
@@ -28,3 +29,4 @@ pub mod profile_unlink_transaction;
 pub(super) mod tailscale_editor;
 #[doc(hidden)]
 pub mod tailscale_identities;
+pub(crate) mod tailscale_publication;

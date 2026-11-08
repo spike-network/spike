@@ -14,7 +14,7 @@ use std::path::{Path, PathBuf};
 const MAX_RECORD_BYTES: u64 = 1024;
 const MAX_STATE_BYTES: u64 = 16 * 1024 * 1024;
 
-mod handoff;
+pub(in crate::runtime) mod handoff;
 pub(crate) mod maintenance;
 pub(in crate::runtime) use handoff::PreviousSelectionHandoff;
 
@@ -26,14 +26,14 @@ pub(super) struct Record {
     pub(super) identity: String,
 }
 
-pub(super) struct Anchor {
+pub(in crate::runtime) struct Anchor {
     path: PathBuf,
-    pub(super) dir: Dir,
+    pub(in crate::runtime) dir: Dir,
     inode: (u64, u64),
 }
 
 impl Anchor {
-    pub(super) fn from_file(path: PathBuf, file: cap_std::fs::File) -> Result<Self> {
+    pub(in crate::runtime) fn from_file(path: PathBuf, file: cap_std::fs::File) -> Result<Self> {
         let metadata = file
             .stat()
             .map_err(|_| anyhow!("Identity directory unavailable"))?;
@@ -45,7 +45,7 @@ impl Anchor {
         })
     }
 
-    pub(super) fn child(&self, name: &str) -> Result<Option<Self>> {
+    pub(in crate::runtime) fn child(&self, name: &str) -> Result<Option<Self>> {
         match self.dir.open_with(name, &directory_options()) {
             Ok(file) => Self::from_file(self.path.join(name), file).map(Some),
             Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
@@ -53,7 +53,7 @@ impl Anchor {
         }
     }
 
-    pub(super) fn verify(&self) -> Result<()> {
+    pub(in crate::runtime) fn verify(&self) -> Result<()> {
         let file = std::fs::OpenOptions::new()
             .read(true)
             .directory()
@@ -68,14 +68,14 @@ impl Anchor {
         Ok(())
     }
 
-    pub(super) fn sync(&self) -> Result<()> {
+    pub(in crate::runtime) fn sync(&self) -> Result<()> {
         self.verify()?;
         private_fs::sync_directory(&self.dir)
             .map_err(|_| anyhow!("Sync identity directory failed"))?;
         self.verify()
     }
 
-    pub(super) fn try_clone(&self) -> Result<Self> {
+    pub(in crate::runtime) fn try_clone(&self) -> Result<Self> {
         self.verify()?;
         Ok(Self {
             path: self.path.clone(),
@@ -84,7 +84,7 @@ impl Anchor {
         })
     }
 
-    pub(super) fn verify_path(&self, path: &Path) -> Result<()> {
+    pub(in crate::runtime) fn verify_path(&self, path: &Path) -> Result<()> {
         ensure!(
             path.canonicalize()
                 .map_err(|_| anyhow!("Identity storage unavailable"))?
@@ -96,7 +96,7 @@ impl Anchor {
 }
 
 /// Takes the registry writer lock shared by publication and maintenance.
-pub(super) fn lock_writer(registry: &Anchor) -> Result<cap_std::fs::File> {
+pub(in crate::runtime) fn lock_writer(registry: &Anchor) -> Result<cap_std::fs::File> {
     let lock = registry.dir.open_with(
         "spike-publication.lock",
         cap_std::fs::OpenOptions::new()
@@ -132,7 +132,7 @@ pub(super) fn exchange_name(scope: &str) -> String {
     format!(".{scope}.exchange")
 }
 
-pub(super) fn exchange_settled(registry: &Anchor, scope: &str) -> bool {
+pub(in crate::runtime) fn exchange_settled(registry: &Anchor, scope: &str) -> bool {
     registry
         .dir
         .stat_at(exchange_name(scope))
@@ -147,7 +147,7 @@ pub(super) fn exchange_settled(registry: &Anchor, scope: &str) -> bool {
 /// layout; once one is missing the transient name takes its place, completing
 /// the exchange (or its rollback).
 #[cfg(windows)]
-pub(super) fn settle_exchange(registry: &Anchor, scope: &str) -> Result<()> {
+pub(in crate::runtime) fn settle_exchange(registry: &Anchor, scope: &str) -> Result<()> {
     let entry = |name: &str| match registry.dir.stat_at(name) {
         Ok(metadata) => Ok(Some(metadata)),
         Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
@@ -279,7 +279,7 @@ fn valid_hex(value: &str, length: usize) -> bool {
 }
 
 /// Metadata only. Neither identity state nor its path is exposed to clients.
-pub(super) struct RegisteredIdentity {
+pub(in crate::runtime) struct RegisteredIdentity {
     anchors: Vec<Anchor>,
     record_name: String,
     public_record_name: String,
@@ -290,7 +290,7 @@ pub(super) struct RegisteredIdentity {
     selection_handoff: std::sync::Mutex<Option<handoff::RelocationBinding>>,
 }
 
-pub(super) struct IdentityWriter {
+pub(in crate::runtime) struct IdentityWriter {
     file: std::sync::Arc<cap_std::fs::File>,
 }
 
@@ -355,7 +355,7 @@ impl RegisteredIdentity {
         self.binding
     }
 
-    pub(super) fn acquire_writer(&self) -> Result<IdentityWriter> {
+    pub(in crate::runtime) fn acquire_writer(&self) -> Result<IdentityWriter> {
         self.state_directory(&self.anchors[0].path)?;
         let identity = &self.anchors[4];
         let mut options = cap_std::fs::OpenOptions::new();
@@ -410,7 +410,7 @@ impl RegisteredIdentity {
         })
     }
 
-    pub(super) fn state_directory(&self, state_root: &Path) -> Result<PathBuf> {
+    pub(in crate::runtime) fn state_directory(&self, state_root: &Path) -> Result<PathBuf> {
         self.checked_state_directory(state_root, false)
     }
 
@@ -695,7 +695,7 @@ pub(crate) mod tests {
     /// Acquires once a lock its holder just released is free. A child forked
     /// by a concurrent test shares every descriptor until it execs, so only a
     /// lasting lock means the holder leaked it.
-    pub(in super::super) fn released_writer(identity: &RegisteredIdentity) -> IdentityWriter {
+    pub(in crate::runtime) fn released_writer(identity: &RegisteredIdentity) -> IdentityWriter {
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
         loop {
             match identity.acquire_writer() {

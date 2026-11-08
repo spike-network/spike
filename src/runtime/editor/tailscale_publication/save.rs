@@ -2,29 +2,6 @@
 
 use super::*;
 
-impl CommittedIdentityPermit {
-    pub(in crate::runtime::outbound::tailscale) fn verify_journal(&self) -> Result<()> {
-        let journal = &self.journal;
-        let _owner = journal
-            .owner
-            .upgrade()
-            .ok_or_else(|| anyhow!("Save journal owner retired"))?;
-        PreparedPublication::verify_snapshot(
-            &journal.anchors,
-            &journal.name,
-            journal.inode,
-            &journal.bytes,
-            journal.bytes.len(),
-        )
-    }
-
-    pub(in crate::runtime::outbound::tailscale) fn registration(
-        &self,
-    ) -> &registration::RegistrationGuard {
-        &self.journal.registration
-    }
-}
-
 impl PreparedPublication {
     pub(crate) fn has_save_decision(&self) -> bool {
         self.save_only.is_some() || self.runtime_activation.is_some()
@@ -37,7 +14,7 @@ impl PreparedPublication {
         self.discard()
     }
     #[allow(clippy::too_many_arguments)]
-    pub(crate) fn commit_save_only(
+    pub(in crate::runtime) fn commit_save_only(
         &mut self,
         registration: &mut registration::Registration,
         handoff: &registration::PreviousSelectionHandoff,
@@ -124,7 +101,7 @@ impl PreparedPublication {
         Ok(record.intent)
     }
 
-    pub(crate) fn commit_copy_save_only(
+    pub(in crate::runtime) fn commit_copy_save_only(
         &mut self,
         registration: &mut registration::Registration,
         handoff: &registration::PreviousSelectionHandoff,

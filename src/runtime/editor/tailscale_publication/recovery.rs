@@ -5,6 +5,7 @@ use super::{
     RuntimeActivatedRecord, RuntimeActivationDecisionRecord, RuntimeCommitRecord, SaveOnlyRecord,
     SelectionExchangeRecord,
 };
+use crate::runtime::outbound::tailscale::publication::verify_journal_snapshot;
 use crate::runtime::outbound::tailscale::registry::Anchor;
 use crate::runtime::private_fs::{self, Inspect as _, InspectAt as _, PrivateOpen as _, Stat};
 use anyhow::{Result, anyhow, ensure};
@@ -727,9 +728,9 @@ fn registration_artifacts(
     // The journal lock is held, so an unfinished exchange belongs to a
     // transaction that is gone.
     #[cfg(windows)]
-    if !super::super::registry::exchange_settled(&registry, &guard.scope) {
-        let _writer = super::super::registry::lock_writer(&registry)?;
-        super::super::registry::settle_exchange(&registry, &guard.scope)?;
+    if !crate::runtime::outbound::tailscale::registry::exchange_settled(&registry, &guard.scope) {
+        let _writer = crate::runtime::outbound::tailscale::registry::lock_writer(&registry)?;
+        crate::runtime::outbound::tailscale::registry::settle_exchange(&registry, &guard.scope)?;
     }
     let identities = anchors[1]
         .child("registered-v1")?
@@ -762,32 +763,33 @@ fn registration_artifacts(
         Ok(())
     };
     verify_directory()?;
-    let mut verify_file = |anchor: &Anchor,
-                           name: &str,
-                           expected: &super::registration::FileGuard,
-                           limit: u64|
-     -> Result<()> {
-        let mut file = private_file(anchor, name, limit)?;
-        ensure!(
-            file.stat()?.len() == expected.length,
-            "Registration artifact length changed"
-        );
-        let (observed, _) = read(&mut file, limit, budget, false)?;
-        let held = file.stat()?;
-        let named = anchor.dir.stat_at(name)?;
-        ensure!(
-            observed.inode == expected.inode
-                && observed.sha256 == expected.sha256
-                && named.is_file()
-                && [named.dev(), named.ino()] == observed.inode
-                && named.len() == expected.length
-                && named.uid() == held.uid()
-                && named.mode() == held.mode()
-                && named.nlink() == held.nlink(),
-            "Registration artifact changed"
-        );
-        anchor.verify()
-    };
+    let mut verify_file =
+        |anchor: &Anchor,
+         name: &str,
+         expected: &crate::runtime::outbound::tailscale::publication::registration::FileGuard,
+         limit: u64|
+         -> Result<()> {
+            let mut file = private_file(anchor, name, limit)?;
+            ensure!(
+                file.stat()?.len() == expected.length,
+                "Registration artifact length changed"
+            );
+            let (observed, _) = read(&mut file, limit, budget, false)?;
+            let held = file.stat()?;
+            let named = anchor.dir.stat_at(name)?;
+            ensure!(
+                observed.inode == expected.inode
+                    && observed.sha256 == expected.sha256
+                    && named.is_file()
+                    && [named.dev(), named.ino()] == observed.inode
+                    && named.len() == expected.length
+                    && named.uid() == held.uid()
+                    && named.mode() == held.mode()
+                    && named.nlink() == held.nlink(),
+                "Registration artifact changed"
+            );
+            anchor.verify()
+        };
     let admitted = allow_saved
         && identity
             .dir
@@ -1370,7 +1372,7 @@ fn discard_unpublished_in(
     if bytes.is_empty() {
         // Abandoned before population: no source, staging file or identity
         // was ever bound to it.
-        super::PreparedPublication::verify_snapshot(
+        verify_journal_snapshot(
             anchors,
             &name,
             (observed.inode[0], observed.inode[1]),
@@ -1482,7 +1484,7 @@ fn discard_unpublished_in(
         Ok(true)
     };
     verify_pending(budget, decoded.discarding)?;
-    super::PreparedPublication::verify_snapshot(
+    verify_journal_snapshot(
         anchors,
         &name,
         (observed.inode[0], observed.inode[1]),
@@ -1527,7 +1529,7 @@ fn discard_unpublished_in(
     file.sync_all()?;
     journal.sync()?;
     verify_original(budget)?;
-    super::PreparedPublication::verify_snapshot(
+    verify_journal_snapshot(
         anchors,
         &name,
         (observed.inode[0], observed.inode[1]),
@@ -1543,7 +1545,7 @@ fn discard_unpublished_in(
     }
     // Complete directory durability even when a prior attempt already removed the state.
     pending.sync()?;
-    super::PreparedPublication::verify_snapshot(
+    verify_journal_snapshot(
         anchors,
         &name,
         (observed.inode[0], observed.inode[1]),
@@ -2134,12 +2136,13 @@ mod tests {
         std::fs::rename(&owner, &held_original).unwrap();
         std::fs::rename(&candidate_inputs[0].path, &owner).unwrap();
         std::fs::rename(&candidate, &document.path).unwrap();
-        let mut registration = super::super::registration::Registration::create(
-            &fixture.active.state_dir,
-            &hex::encode(identity.scope_digest()),
-            registered_journal.id().unwrap(),
-        )
-        .unwrap();
+        let mut registration =
+            crate::runtime::outbound::tailscale::publication::registration::Registration::create(
+                &fixture.active.state_dir,
+                &hex::encode(identity.scope_digest()),
+                registered_journal.id().unwrap(),
+            )
+            .unwrap();
         registration.populate(&staged).unwrap();
         registered_journal
             .publish_copy_registration(&mut registration, &save, &files, &replacements)
@@ -2669,7 +2672,7 @@ mod tests {
             let fixture = Fixture::new();
             let mut child = std::process::Command::new(std::env::current_exe().unwrap())
                 .args([
-                    "runtime::outbound::tailscale::publication::recovery::tests::restart_inspection_after_process_exit_preserves_unconfirmed_publication",
+                    "runtime::editor::tailscale_publication::recovery::tests::restart_inspection_after_process_exit_preserves_unconfirmed_publication",
                     "--exact",
                 ])
                 .env("SPIKE_PUBLICATION_EXIT_TEST_ROOT", &fixture.parent)
@@ -2863,7 +2866,7 @@ mod tests {
             let fixture = Fixture::new();
             let output = std::process::Command::new(std::env::current_exe().unwrap())
                 .args([
-                    "runtime::outbound::tailscale::publication::recovery::tests::restart_inspection_after_process_exit_preserves_unconfirmed_publication",
+                    "runtime::editor::tailscale_publication::recovery::tests::restart_inspection_after_process_exit_preserves_unconfirmed_publication",
                     "--exact",
                 ])
                 .env(CHILD_ROOT, &fixture.parent)

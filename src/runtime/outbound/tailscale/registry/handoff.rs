@@ -263,7 +263,7 @@ impl PreviousSelectionHandoff {
     }
 
     #[cfg(test)]
-    pub(in crate::runtime::outbound::tailscale) fn binding_count(&self) -> usize {
+    pub(in crate::runtime) fn binding_count(&self) -> usize {
         self.bindings.len()
     }
 }
