@@ -170,6 +170,12 @@ Tailscale policy HTTP bridge 的 accepted socket 在请求解析前计量，已�
 
 ## UDP 出站
 
+AnyTLS 的 `obfs=wss-tls` CDN carrier 属于 **Experimental** 扩展，不包含在普通
+AnyTLS 的 Stable/reference 资格中。它把原有 TLS → AnyTLS 放入外层经过验证的
+TLS → WebSocket，TCP 与 UoT v2 共用 carrier 与有界复用池。当前证据限本地双层
+合成证书、SNI/ALPN/HTTP Host/path、证书拒绝、帧背压/控制帧、超时取消、mux/UoT
+与字段合同测试；真实 CDN 及固定外部 reference、重启恢复和 soak 尚未验收。
+
 UDP-over-TCP dispatcher 显式传递引擎计量归属，HTTP/2、VMess、AnyTLS、Snell 子任务沿用 connector 的统计及私有测试所有权。新增本机回归精确核对失败 TLS 握手的物理字节，并验证保留 UDP handle 时私有 scope 退役仍关闭握手 socket；不改变 wire、路由、队列或复用作用域，也不增加固定参考互操作、Linux 执行或 soak 证据，不提升协议成熟度。
 
 macOS 共享 UDP 接收观察器可同时返回逐包接口、目的地址和完整 DSCP/ECN 字节；目的地址及 traffic class 沿用调用者开启的 socket 选项，不新增必需选项、不复制 descriptor 或猜测缺失元数据。IPv4/IPv6 真实收包及 IPv6 一字节 / 原生整数 ancillary ABI 回归通过，截断控制信息仍不提供归属。下述 Quinn 接收层复用此元数据基础，不新增 reference interop / Linux / soak 证据，不提升成熟度。

@@ -1443,7 +1443,7 @@ fn proxy_type_classification(name: &str) -> Classification {
         ),
         "anytls" => classified(
             CapabilityStatus::Active,
-            "TLS, multiplexed TCP, UoT UDP, chaining, and recovery paths are qualified",
+            "plain TLS, multiplexed TCP, UoT UDP, chaining and recovery are qualified; the opt-in CDN carrier is experimental with local wire tests only",
         ),
         "hysteria2" => classified(
             CapabilityStatus::Active,
@@ -1799,7 +1799,7 @@ fn proxy_parameter_classification(
                 )
             } else if matches!(
                 proxy_type,
-                "socks5" | "socks5-tls" | "ss" | "external" | "h2-connect"
+                "socks5" | "socks5-tls" | "ss" | "external" | "h2-connect" | "anytls"
             ) || (proxy_type == "snell" && proxy_param(proxy, "version") != Some("6"))
             {
                 classified(
@@ -1833,10 +1833,10 @@ fn proxy_parameter_classification(
             }
         }
         "obfs-uri" => {
-            if proxy_has_http_obfs(proxy) {
+            if proxy_has_http_obfs(proxy) || proxy_has_anytls_cdn(proxy) {
                 classified(
                     CapabilityStatus::Active,
-                    "configures the request path used by HTTP obfuscation",
+                    "configures the request path used by the HTTP or WebSocket carrier",
                 )
             } else {
                 classified(
@@ -2022,6 +2022,12 @@ fn encrypt_method_classification(proxy_type: &str, value: &str) -> Classificatio
 fn obfs_classification(proxy: &crate::profile::ParsedProxy, value: &str) -> Classification {
     let proxy_type = proxy.type_name.to_ascii_lowercase();
     let value = value.trim().to_ascii_lowercase();
+    if proxy_type == "anytls" && value == "wss-tls" {
+        return classified(
+            CapabilityStatus::Active,
+            "opt-in CDN extension: verified outer TLS, WebSocket and inner TLS before AnyTLS",
+        );
+    }
     if proxy_type == "snell" && value == "ech-tls" {
         return classified(
             CapabilityStatus::Partial,
@@ -2126,12 +2132,20 @@ fn proxy_obfs_mode(proxy: &crate::profile::ParsedProxy) -> Option<&str> {
 }
 
 fn proxy_has_active_obfs(proxy: &crate::profile::ParsedProxy) -> bool {
+    if proxy_has_anytls_cdn(proxy) {
+        return true;
+    }
     let proxy_type = proxy.type_name.to_ascii_lowercase();
     proxy_obfs_mode(proxy).is_some_and(|mode| {
         (proxy_type == "ss" && matches!(mode.to_ascii_lowercase().as_str(), "http" | "tls"))
             || (proxy_type == "snell"
                 && matches!(mode.to_ascii_lowercase().as_str(), "http" | "ech-tls"))
     })
+}
+
+fn proxy_has_anytls_cdn(proxy: &crate::profile::ParsedProxy) -> bool {
+    proxy.type_name.eq_ignore_ascii_case("anytls")
+        && proxy_obfs_mode(proxy).is_some_and(|mode| mode.eq_ignore_ascii_case("wss-tls"))
 }
 
 fn proxy_has_http_obfs(proxy: &crate::profile::ParsedProxy) -> bool {
@@ -3593,7 +3607,7 @@ enabled = true
         assert_eq!(finding.status, status, "unexpected finding: {finding:?}");
     }
 
-    fn assert_subject_finding_status(
+    pub(super) fn assert_subject_finding_status(
         findings: &[CapabilityFinding],
         category: CapabilityCategory,
         name: &str,
@@ -3609,5 +3623,35 @@ enabled = true
             })
             .unwrap_or_else(|| panic!("missing {category:?} capability `{name}` for `{subject}`"));
         assert_eq!(finding.status, status, "unexpected finding: {finding:?}");
+    }
+}
+
+#[cfg(test)]
+mod anytls_cdn_contract_tests {
+    use super::*;
+    use crate::profile::{ParseOptions, parse_str};
+    #[test]
+    fn anytls_cdn_raw_contract_is_active_without_claiming_reference_interop() {
+        let raw = include_str!(
+            "../../../crates/spike-profile/src/profile/proxy_schema/anytls-raw-provider.txt"
+        );
+        let profile = parse_str(&format!("[Proxy]\n{raw}"), &ParseOptions::default()).unwrap();
+        let findings = capability_registry(&profile);
+        for parameter in ["obfs", "obfs-host", "obfs-uri", "reuse", "udp-relay", "sni"] {
+            tests::assert_subject_finding_status(
+                &findings,
+                CapabilityCategory::ProxyParameter,
+                parameter,
+                "CDN AnyTLS",
+                CapabilityStatus::Active,
+            );
+        }
+        tests::assert_subject_finding_status(
+            &findings,
+            CapabilityCategory::ProxyType,
+            "anytls",
+            "CDN AnyTLS",
+            CapabilityStatus::Active,
+        );
     }
 }

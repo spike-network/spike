@@ -3799,6 +3799,8 @@ impl PolicyEngine {
             server,
             port,
             password,
+            cdn,
+            udp_relay: _,
             sni,
             skip_cert_verify,
             server_cert_fingerprint_sha256,
@@ -3825,6 +3827,7 @@ impl PolicyEngine {
                     server,
                     *port,
                     password,
+                    cdn.as_ref(),
                     sni.as_deref(),
                     *skip_cert_verify,
                     *server_cert_fingerprint_sha256,
@@ -3855,9 +3858,7 @@ impl PolicyEngine {
                                     leaf_dial_opts,
                                 )
                                 .await
-                                .with_context(|| {
-                                    format!("ShadowTLS connect {server}:{port}")
-                                })?,
+                                .with_context(|| format!("ShadowTLS connect {server}:{port}"))?,
                             )
                         };
                         let transport = if let Some(config) = shadow_tls.as_ref() {
@@ -3872,15 +3873,18 @@ impl PolicyEngine {
                         } else {
                             transport
                         };
-                        crate::runtime::transport::tls::wrap_tls_stream_proxy_configured_with_identity(
+                        crate::runtime::outbound::anytls::wrap_carrier(
                             transport,
                             server,
+                            *port,
+                            cdn.as_ref(),
                             sni.as_deref(),
                             *skip_cert_verify,
                             *server_cert_fingerprint_sha256,
                             alpn,
                             server_cert_verify_name.as_deref(),
                             client_identity.as_deref(),
+                            leaf_dial_opts.timeout,
                         )
                         .await
                         .context("anytls TLS over underlying-proxy")

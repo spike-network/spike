@@ -523,6 +523,8 @@ async fn run_outbound_session_transport(
             server,
             port: sport,
             password,
+            cdn,
+            udp_relay,
             sni,
             skip_cert_verify,
             server_cert_fingerprint_sha256,
@@ -531,6 +533,9 @@ async fn run_outbound_session_transport(
             server_cert_verify_name,
             reuse,
         } => {
+            if !udp_relay {
+                bail!("AnyTLS UDP relay is disabled");
+            }
             let transport = match underlying {
                 PreparedUnderlying::None => None,
                 PreparedUnderlying::Stream(underlying) => Some(underlying),
@@ -545,6 +550,7 @@ async fn run_outbound_session_transport(
                 &server,
                 sport,
                 &password,
+                cdn.as_ref(),
                 sni.as_deref(),
                 skip_cert_verify,
                 server_cert_fingerprint_sha256,
@@ -726,6 +732,7 @@ async fn session_anytls(
     server: &str,
     sport: u16,
     password: &str,
+    cdn: Option<&crate::profile::AnyTlsCdn>,
     sni: Option<&str>,
     skip_cert_verify: bool,
     server_cert_fingerprint_sha256: Option<[u8; 32]>,
@@ -751,6 +758,7 @@ async fn session_anytls(
             server,
             sport,
             password,
+            cdn,
             sni,
             skip_cert_verify,
             server_cert_fingerprint_sha256,
@@ -767,15 +775,18 @@ async fn session_anytls(
                     opts,
                 )
                 .await?;
-                crate::runtime::transport::tls::wrap_tls_stream_proxy_configured_with_identity(
+                crate::runtime::outbound::anytls::wrap_carrier(
                     stream,
                     server,
+                    sport,
+                    cdn,
                     sni,
                     skip_cert_verify,
                     server_cert_fingerprint_sha256,
                     alpn,
                     verify_name,
                     client_identity,
+                    opts.timeout,
                 )
                 .await
                 .context("AnyTLS UDP TLS over underlying-proxy")
@@ -786,19 +797,21 @@ async fn session_anytls(
         let stream =
             dial_shadowable_stream(transport.as_ref(), server, sport, shadow_tls.as_ref(), opts)
                 .await?;
-        let stream =
-            crate::runtime::transport::tls::wrap_tls_stream_proxy_configured_with_identity(
-                stream,
-                server,
-                sni,
-                skip_cert_verify,
-                server_cert_fingerprint_sha256,
-                alpn,
-                verify_name,
-                client_identity,
-            )
-            .await
-            .context("AnyTLS UDP TLS over underlying-proxy")?;
+        let stream = crate::runtime::outbound::anytls::wrap_carrier(
+            stream,
+            server,
+            sport,
+            cdn,
+            sni,
+            skip_cert_verify,
+            server_cert_fingerprint_sha256,
+            alpn,
+            verify_name,
+            client_identity,
+            opts.timeout,
+        )
+        .await
+        .context("AnyTLS UDP TLS over underlying-proxy")?;
         crate::runtime::outbound::anytls::dial_anytls_udp_over(stream, password, opts.timeout)
             .await?
     } else {
@@ -806,6 +819,7 @@ async fn session_anytls(
             server,
             sport,
             password,
+            cdn,
             sni,
             skip_cert_verify,
             server_cert_fingerprint_sha256,

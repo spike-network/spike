@@ -477,6 +477,11 @@ fn effective_outbounds(profile: &Profile) -> Result<Vec<EffectiveOutbound>> {
             }
             for (key, value) in parsed.params {
                 let key = key.to_ascii_lowercase();
+                if parsed.type_name.eq_ignore_ascii_case("anytls") && key == "obfs-uri" {
+                    has_credentials = true;
+                    parameters.insert(key, REDACTED.into());
+                    continue;
+                }
                 if is_sensitive_value(&key, &value) {
                     has_credentials = true;
                 }
@@ -1210,5 +1215,33 @@ mod tests {
         );
         let expected = include_str!("../../../testdata/snapshots/effective-config.json").trim();
         assert_eq!(normalized, expected);
+    }
+}
+
+#[cfg(test)]
+mod anytls_cdn_contract_tests {
+    use super::*;
+    use crate::profile::{ParseOptions, parse_str};
+    #[test]
+    fn anytls_cdn_effective_preserves_carrier_and_redacts_credentials() {
+        let raw = include_str!(
+            "../../../crates/spike-profile/src/profile/proxy_schema/anytls-raw-provider.txt"
+        );
+        let profile = parse_str(&format!("[Proxy]\n{raw}"), &ParseOptions::default()).unwrap();
+        let outbounds = effective_outbounds(&profile).unwrap();
+        assert_eq!(outbounds.len(), 2);
+        let cdn = outbounds
+            .iter()
+            .find(|outbound| outbound.name == "CDN AnyTLS")
+            .unwrap();
+        assert_eq!(cdn.parameters["obfs"], "wss-tls");
+        assert_eq!(cdn.parameters["obfs-host"], "cdn.example.test");
+        assert_eq!(cdn.parameters["obfs-uri"], REDACTED);
+        assert_eq!(cdn.parameters["sni"], "origin.example.test");
+        assert_eq!(cdn.parameters["password"], REDACTED);
+        assert_eq!(
+            redact_parameter("obfs-uri", "/carrier?token=mock-secret"),
+            REDACTED
+        );
     }
 }

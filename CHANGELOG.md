@@ -7,6 +7,16 @@ in the compatibility, protocol maturity, interoperability, and performance docum
 
 ### Added
 
+- AnyTLS supports an opt-in `obfs=wss-tls` CDN carrier: verified outer TLS
+  with HTTP/1.1 WebSocket, then the existing inner TLS and AnyTLS protocol.
+  `obfs-host` preserves the CDN identity independently of the dial IP;
+  `obfs-uri` preserves the path and query. TCP, UoT v2 and scoped session
+  reuse share the carrier. `udp-relay=false` disables AnyTLS UDP; omission
+  retains its previous enabled behavior. Invalid carrier fields fail closed.
+  WebSocket upgrade/control writes and AnyTLS authentication/data now flush
+  buffered carriers; incremental binary framing and control replies remain
+  bounded when the peer applies backpressure.
+
 - The embedded configuration page offers a read-only reload preview with
   hot-update differences, restart-required differences and safe invalid-candidate
   feedback. Namespace-bound reads discard stale profile observations.

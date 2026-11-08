@@ -351,7 +351,35 @@ Proxy type 的整体成熟度、TCP/UDP 组合与 reference interop 证据见[�
 
 私有 `proxy_schema` 编辑接口为已核对的 HTTP / HTTPS / VMess 返回 `editor_parameters` 与 `advanced_editor_parameters`。HTTP 主表单不补 TLS 字段，HTTPS / VMess 保留 TLS 编辑入口，VMess 只补 username ID、不补未使用的 password；ShadowTLS 在更多设置中可编辑。已有声明（包括重复、未知与不适用字段）仍由编辑器保留并显示，不通过字段清单删除。其他协议暂返回空元数据并使用既有表单；这些字段仅控制展示，不改变 parser、校验、兼容状态或运行时能力。
 
-SOCKS5 / SOCKS5-TLS / Trojan / AnyTLS 的字段清单也按协议文档与运行时消费核对：SOCKS5 系列补可选用户名与密码，TLS 字段仅在 SOCKS5-TLS 展示；Trojan / AnyTLS 只补密码凭证且保留 TLS 设置。Trojan 不补运行时未消费的 `udp-relay`，UDP 自动可用；AnyTLS 提供 `reuse`。SOCKS5-TLS 不补未消费的 `skip-server-cert-verify` 别名，保留有效的 `skip-cert-verify`。上述旧字段仍显示和保留，不修改数据面或旧配置。
+SOCKS5 / SOCKS5-TLS / Trojan / AnyTLS 的字段清单也按协议文档与运行时消费核对：SOCKS5 系列补可选用户名与密码，TLS 字段仅在 SOCKS5-TLS 展示；Trojan / AnyTLS 只补密码凭证且保留 TLS 设置。Trojan 不补运行时未消费的 `udp-relay`，UDP 自动可用；AnyTLS 提供 `reuse`、`udp-relay` 及显式 CDN 扩展字段（见下文）。SOCKS5-TLS 不补未消费的 `skip-server-cert-verify` 别名，保留有效的 `skip-cert-verify`。
+
+### AnyTLS CDN 扩展（非上游兼容承诺）
+
+`obfs=wss-tls` 是 Spike 的 opt-in 扩展：
+
+```ini
+[Proxy]
+Mock CDN = anytls, 203.0.113.11, 443, password=mock-secret, sni=origin.example.test, obfs=wss-tls, obfs-host=cdn.example.test, obfs-uri=/carrier?route=1&mode=tls, reuse=true, udp-relay=true
+```
+
+链路为 TCP → 外层 TLS → HTTP/1.1 WebSocket → 内层 TLS → AnyTLS，
+不是明文 AnyTLS over WSS。`server` 只决定 TCP 目标，允许预解析 IP；
+`obfs-host` 独立决定外层 SNI、证书名和 HTTP Host，不能被该 IP 或内层 `sni` 覆盖。
+外层固定只提供 `http/1.1` ALPN，使用标准证书验证；内层默认空 ALPN，继续消费原有
+SNI、验证名、pin、client-cert 和显式验证开关，内层选项不会继承到外层。
+
+CDN 模式必须同时有非空 `obfs-host` 和 `obfs-uri`。URI 必须为 `/` 开头的 HTTP path，
+可含 query，按原文发送，不做路径归一化；hostname 不含端口。
+未知模式、残缺字段、孤立 host/path、非法 HTTP 字符均明确拒绝，不降级为 plain。
+完全省略这三个字段保持普通 TLS → AnyTLS；`reuse` 默认 true，`udp-relay`
+省略时保持原 UDP 能力，显式 false 时禁用。直连、stream underlying 和作为其他协议的
+underlying 共用 byte-stream carrier；UoT v2 仍在 SYNACK 前发送 request early data。
+池键隔离封装模式、host/path、内层 TLS、物理网络身份、underlying 和 runtime scope。
+原始配置和数据面保留完整 URI；`effective` 与 carrier Debug 输出隐藏 URI，避免暴露
+私有 carrier path/query。
+
+当前扩展的证据为本地合成证书 wire/状态机测试及跨项目 raw fixture；
+不代表真实 CDN、远端部署或该扩展的固定外部 reference 互操作通过。
 
 私有节点 schema 为每种协议提供 `parameter_choices`，VMess 的 `encrypt-method` 候选仅包含 `aes-128-gcm` 和 `chacha20-ietf-poly1305`，Shadowsocks 排除仅供 VMess 使用的 `auto`、保留已有 cipher 及 `none`，其他参数沿用通用候选。Shadowsocks 主字段仅提供密码凭证，不补用户名或普通 TLS 字段；SIP003 插件及 ShadowTLS 在更多设置中编辑。根级通用候选保留，旧客户端可以继续读取；该元数据不改变 parser 或运行时取值，已有其他值应由客户端原样显示和保留。
 

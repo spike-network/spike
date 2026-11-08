@@ -1,4 +1,4 @@
-//! Minimal WebSocket client (RFC 6455) for VMess/Trojan `ws=` transport.
+//! Bounded WebSocket byte-stream carrier (RFC 6455).
 //!
 //! Only binary frames; client always masks. No extensions/permessage-deflate.
 
@@ -64,6 +64,7 @@ Sec-WebSocket-Version: 13\r\n"
     }
     req.push_str("\r\n");
     stream.write_all(req.as_bytes()).await?;
+    stream.flush().await?;
 
     // Read response headers
     let mut acc = Vec::new();
@@ -75,12 +76,27 @@ Sec-WebSocket-Version: 13\r\n"
         }
         acc.extend_from_slice(&tmp[..n]);
         if let Some(idx) = find_header_end(&acc) {
+            if idx > 64 * 1024 {
+                bail!("websocket handshake headers too large");
+            }
             let header = std::str::from_utf8(&acc[..idx]).context("ws handshake not utf-8")?;
             let status_line = header.lines().next().unwrap_or("");
-            if !status_line.contains(" 101 ") {
-                bail!("websocket upgrade failed: {status_line}");
+            if status_line.split_whitespace().take(2).collect::<Vec<_>>() != ["HTTP/1.1", "101"] {
+                bail!("websocket upgrade rejected");
             }
             validate_accept_header(header, &key_b64)?;
+            for (name, token) in [("Upgrade", "websocket"), ("Connection", "upgrade")] {
+                if !header.lines().skip(1).any(|line| {
+                    line.split_once(':').is_some_and(|(key, value)| {
+                        key.eq_ignore_ascii_case(name)
+                            && value
+                                .split(',')
+                                .any(|part| part.trim().eq_ignore_ascii_case(token))
+                    })
+                }) {
+                    bail!("websocket missing upgrade response header");
+                }
+            }
             // leftover body (should be empty normally) becomes pending WS data
             let leftover = acc[idx..].to_vec();
             return Ok(AnyStream::new(WsStream {
@@ -92,6 +108,8 @@ Sec-WebSocket-Version: 13\r\n"
                 read_closed: false,
                 write_pending: Vec::new(),
                 close_sent: false,
+                fragmented: false,
+                control_flush_pending: false,
             }));
         }
         if acc.len() > 64 * 1024 {
@@ -114,6 +132,8 @@ struct WsStream {
     read_closed: bool,
     write_pending: Vec<u8>,
     close_sent: bool,
+    fragmented: bool,
+    control_flush_pending: bool,
 }
 
 struct ReadFrame {
@@ -172,6 +192,12 @@ impl WsStream {
         let fin = (available[0] & 0x80) != 0;
         let opcode = available[0] & 0x0f;
         let masked = (available[1] & 0x80) != 0;
+        if available[0] & 0x70 != 0 || masked || !matches!(opcode, 0 | 2 | 8..=10) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "invalid websocket server frame",
+            ));
+        }
         let mut payload_len = (available[1] & 0x7f) as usize;
         let mut header_len = 2;
         if payload_len == 126 {
@@ -211,6 +237,21 @@ impl WsStream {
         let mask_len = usize::from(masked) * 4;
         if available.len() < header_len + mask_len {
             return Ok(false);
+        }
+        if opcode == 0 && !self.fragmented || opcode == 2 && self.fragmented {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "invalid websocket continuation",
+            ));
+        }
+        if opcode <= 2 {
+            self.fragmented = !fin;
+        }
+        if opcode == 8 && payload_len == 1 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "invalid websocket close payload",
+            ));
         }
         let mask = if masked {
             let mut mask = [0u8; 4];
@@ -347,7 +388,10 @@ impl AsyncWrite for WsStream {
                 other => return other,
             }
         }
-        Pin::new(&mut self.inner).poll_shutdown(cx)
+        match Pin::new(&mut self.inner).poll_flush(cx) {
+            Poll::Ready(Ok(())) => Pin::new(&mut self.inner).poll_shutdown(cx),
+            other => other,
+        }
     }
 }
 
@@ -358,8 +402,13 @@ impl AsyncRead for WsStream {
         buf: &mut ReadBuf<'_>,
     ) -> Poll<io::Result<()>> {
         loop {
-            if let Poll::Ready(Err(error)) = self.poll_write_pending(cx) {
-                return Poll::Ready(Err(error));
+            // Do not read another control frame until its reply has reached the
+            // transport. This bounds queued replies under a slow writer.
+            if self.control_flush_pending {
+                match self.as_mut().poll_flush(cx) {
+                    Poll::Ready(Ok(())) => self.control_flush_pending = false,
+                    other => return other,
+                }
             }
             if buf.remaining() == 0 {
                 return Poll::Ready(Ok(()));
@@ -402,17 +451,20 @@ impl AsyncRead for WsStream {
             if let Some(opcode) = completed {
                 match opcode {
                     0x08 => {
-                        self.read_control.clear();
+                        let payload = std::mem::take(&mut self.read_control);
+                        if !self.close_sent {
+                            self.write_pending
+                                .extend_from_slice(&encode_client_frame(0x08, &payload));
+                            self.close_sent = true;
+                            self.control_flush_pending = true;
+                        }
                         self.read_closed = true;
-                        return Poll::Ready(Ok(()));
                     }
                     0x09 => {
                         let payload = std::mem::take(&mut self.read_control);
                         self.write_pending
                             .extend_from_slice(&encode_client_frame(0x0a, &payload));
-                        if let Poll::Ready(Err(error)) = self.poll_write_pending(cx) {
-                            return Poll::Ready(Err(error));
-                        }
+                        self.control_flush_pending = true;
                     }
                     0x0a => self.read_control.clear(),
                     _ => self.read_control.clear(),
@@ -420,6 +472,9 @@ impl AsyncRead for WsStream {
             }
             if wrote_data {
                 return Poll::Ready(Ok(()));
+            }
+            if completed.is_some() {
+                continue;
             }
 
             let mut tmp = [0u8; 4096];
@@ -512,6 +567,8 @@ mod tests {
             read_closed: false,
             write_pending: Vec::new(),
             close_sent: false,
+            fragmented: false,
+            control_flush_pending: false,
         }
     }
 
@@ -563,7 +620,7 @@ mod tests {
         tokio::time::timeout(
             std::time::Duration::from_secs(5),
             upgrade_websocket(
-                AnyStream::new(client),
+                AnyStream::new(tokio::io::BufStream::new(client)),
                 "origin.example.test",
                 address.port(),
                 "/socket?mock=1",
@@ -716,5 +773,99 @@ mod tests {
             *byte ^= mask[index % 4];
         }
         assert_eq!(&frame[6..], b"payload");
+    }
+
+    #[tokio::test]
+    async fn fragmented_binary_with_coalesced_control_frames_is_incremental() {
+        let (client, mut server) = tokio::io::duplex(256);
+        let mut stream = websocket_stream(AnyStream::new(tokio::io::BufStream::new(client)));
+        server
+            .write_all(b"\x02\x03one\x89\x01?\x8a\x00\x80\x03two")
+            .await
+            .unwrap();
+        let mut output = [0; 6];
+        tokio::time::timeout(
+            std::time::Duration::from_secs(1),
+            stream.read_exact(&mut output),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(&output, b"onetwo");
+        let mut pong = [0; 7];
+        server.read_exact(&mut pong).await.unwrap();
+        assert_eq!(pong[0], 0x8a);
+        assert_eq!(pong[1], 0x81);
+        assert_eq!(pong[6] ^ pong[2], b'?');
+    }
+
+    #[tokio::test]
+    async fn close_reply_is_flushed_before_eof() {
+        let (client, mut server) = tokio::io::duplex(256);
+        let mut stream = websocket_stream(AnyStream::new(tokio::io::BufStream::new(client)));
+        server.write_all(b"\x88\x02\x03\xe8").await.unwrap();
+        assert_eq!(stream.read(&mut [0; 1]).await.unwrap(), 0);
+        let mut close = [0; 8];
+        server.read_exact(&mut close).await.unwrap();
+        assert_eq!(close[0], 0x88);
+        assert_eq!([close[6] ^ close[2], close[7] ^ close[3]], [3, 232]);
+    }
+
+    #[tokio::test]
+    async fn rejects_invalid_frames_and_truncated_payloads() {
+        for data in [
+            b"\xc2\x00".as_slice(),
+            b"\x82\x80",
+            b"\x80\x00",
+            b"\x81\x00",
+            b"\x09\x00",
+            b"\x88\x01x",
+            b"\x82\x03x",
+        ] {
+            let (client, mut server) = tokio::io::duplex(64);
+            let mut stream = websocket_stream(AnyStream::new(client));
+            server.write_all(data).await.unwrap();
+            server.shutdown().await.unwrap();
+            assert!(stream.read_to_end(&mut Vec::new()).await.is_err());
+        }
+    }
+
+    #[tokio::test]
+    async fn ping_flood_backpressures_without_unbounded_replies() {
+        let (client, mut server) = tokio::io::duplex(64);
+        let mut stream = websocket_stream(AnyStream::new(client));
+        server.write_all(&[0x89, 0].repeat(32)).await.unwrap();
+        let waker = Waker::noop();
+        let mut context = TaskContext::from_waker(waker);
+        let mut output = [0; 1];
+        let mut buf = ReadBuf::new(&mut output);
+        for _ in 0..10 {
+            assert!(
+                Pin::new(&mut stream)
+                    .poll_read(&mut context, &mut buf)
+                    .is_pending()
+            );
+            assert!(stream.write_pending.len() <= 6);
+            assert!(stream.pending.len() <= 4096);
+        }
+    }
+
+    #[tokio::test]
+    async fn cancelled_upgrade_drops_the_transport() {
+        let (client, mut server) = tokio::io::duplex(4096);
+        let task = tokio::spawn(upgrade_websocket(
+            AnyStream::new(client),
+            "cdn.example.test",
+            443,
+            "/carrier",
+            &[],
+        ));
+        let mut request = Vec::new();
+        while !request.ends_with(b"\r\n\r\n") {
+            request.push(server.read_u8().await.unwrap());
+        }
+        task.abort();
+        assert!(matches!(task.await, Err(error) if error.is_cancelled()));
+        assert_eq!(server.read(&mut [0; 1]).await.unwrap(), 0);
     }
 }

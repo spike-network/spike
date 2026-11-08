@@ -1,5 +1,6 @@
 //! Surge-compatible profile parsing and validation.
 
+mod anytls_cdn;
 mod ast;
 mod comment;
 mod device;
@@ -33,6 +34,7 @@ mod ponte_editor;
 mod port_forwarding;
 mod proxy_listen;
 mod proxy_schema;
+pub use anytls_cdn::AnyTlsCdn;
 mod rewrite_editor;
 mod rule_editor;
 mod rule_schema;

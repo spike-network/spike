@@ -617,6 +617,8 @@ pub enum Outbound {
         server: String,
         port: u16,
         password: String,
+        cdn: Option<crate::profile::AnyTlsCdn>,
+        udp_relay: bool,
         sni: Option<String>,
         skip_cert_verify: bool,
         server_cert_fingerprint_sha256: Option<[u8; 32]>,
@@ -802,6 +804,7 @@ impl Outbound {
             Self::Direct => true,
             Self::Reject(_) | Self::Http { .. } | Self::Ssh(_) => false,
             Self::H2Connect { udp_relay, .. } => *udp_relay,
+            Self::AnyTls { udp_relay, .. } => *udp_relay,
             Self::Masque { .. } => true,
             Self::WireGuard(_) | Self::Tailscale(_) => true,
             Self::External(config) => config.udp_relay(),
@@ -814,7 +817,6 @@ impl Outbound {
             } => *version >= 3 && *udp_relay,
             Self::Trojan { .. }
             | Self::SnellV6 { .. }
-            | Self::AnyTls { .. }
             | Self::Vmess { .. }
             | Self::Hysteria2 { .. }
             | Self::Tuic { .. } => true,
@@ -1251,6 +1253,8 @@ pub async fn dial_with_transport(
             server,
             port,
             password,
+            cdn,
+            udp_relay: _,
             sni,
             skip_cert_verify,
             server_cert_fingerprint_sha256,
@@ -1260,25 +1264,28 @@ pub async fn dial_with_transport(
             reuse,
         } => {
             if let Some(t) = transport {
-                let t =
-                    crate::runtime::transport::tls::wrap_tls_stream_proxy_configured_with_identity(
-                        t,
-                        server,
-                        sni.as_deref(),
-                        *skip_cert_verify,
-                        *server_cert_fingerprint_sha256,
-                        alpn,
-                        server_cert_verify_name.as_deref(),
-                        client_identity.as_deref(),
-                    )
-                    .await
-                    .context("anytls TLS over underlying-proxy")?;
+                let t = anytls::wrap_carrier(
+                    t,
+                    server,
+                    *port,
+                    cdn.as_ref(),
+                    sni.as_deref(),
+                    *skip_cert_verify,
+                    *server_cert_fingerprint_sha256,
+                    alpn,
+                    server_cert_verify_name.as_deref(),
+                    client_identity.as_deref(),
+                    opts.timeout,
+                )
+                .await
+                .context("anytls TLS over underlying-proxy")?;
                 anytls::dial_anytls_over(t, password, target_host, target_port, opts.timeout).await
             } else {
                 anytls::dial_anytls(
                     server,
                     *port,
                     password,
+                    cdn.as_ref(),
                     sni.as_deref(),
                     *skip_cert_verify,
                     *server_cert_fingerprint_sha256,
@@ -2234,6 +2241,8 @@ mod parse_tests {
                 server: "proxy.example".into(),
                 port: 443,
                 password: "test-password".into(),
+                cdn: None,
+                udp_relay: true,
                 sni: None,
                 skip_cert_verify: true,
                 server_cert_fingerprint_sha256: None,

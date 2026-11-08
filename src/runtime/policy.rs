@@ -2339,6 +2339,12 @@ fn outbound_from_parsed(
         "anytls" => {
             let password = param_str(p, "password")
                 .ok_or_else(|| anyhow::anyhow!("anytls missing password"))?;
+            let cdn = crate::profile::AnyTlsCdn::parse(
+                param_str(p, "obfs").as_deref(),
+                param_str(p, "obfs-host").as_deref(),
+                param_str(p, "obfs-uri").as_deref(),
+            )
+            .map_err(anyhow::Error::msg)?;
             Ok(Outbound::AnyTls {
                 server: p
                     .server
@@ -2346,6 +2352,8 @@ fn outbound_from_parsed(
                     .ok_or_else(|| anyhow::anyhow!("missing server"))?,
                 port: p.port.ok_or_else(|| anyhow::anyhow!("missing port"))?,
                 password,
+                cdn,
+                udp_relay: param_bool_strict(p, "udp-relay")?.unwrap_or(true),
                 sni: param_str(p, "sni"),
                 skip_cert_verify: param_bool(p, &["skip-cert-verify", "skip-server-cert-verify"]),
                 server_cert_fingerprint_sha256: tls_fingerprint(p)?,

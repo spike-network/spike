@@ -15,6 +15,83 @@ const MAX_POOL_KEYS: usize = 128;
 const MAX_SESSIONS_PER_KEY: usize = 16;
 const SESSION_IDLE_TTL: Duration = Duration::from_secs(300);
 
+/// Apply the same carrier to physical dials and arbitrary underlying streams.
+/// Outer TLS always verifies the CDN host, without inheriting inner TLS options.
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn wrap_carrier(
+    stream: AnyStream,
+    server: &str,
+    port: u16,
+    cdn: Option<&crate::profile::AnyTlsCdn>,
+    sni: Option<&str>,
+    skip_cert_verify: bool,
+    fingerprint: Option<[u8; 32]>,
+    alpn: &[String],
+    verify_name: Option<&str>,
+    identity: Option<&TlsClientIdentity>,
+    timeout: Duration,
+) -> Result<AnyStream> {
+    tokio::time::timeout(
+        timeout,
+        wrap_carrier_using(stream, port, cdn, |stream, outer| async move {
+            if outer {
+                let cdn = cdn.context("AnyTLS missing CDN carrier")?;
+                crate::runtime::transport::tls::wrap_tls_stream_proxy_configured_with_identity(
+                    stream,
+                    &cdn.host,
+                    Some(&cdn.host),
+                    false,
+                    None,
+                    &["http/1.1".into()],
+                    None,
+                    None,
+                )
+                .await
+            } else {
+                crate::runtime::transport::tls::wrap_tls_stream_proxy_configured_with_identity(
+                    stream,
+                    server,
+                    sni,
+                    skip_cert_verify,
+                    fingerprint,
+                    alpn,
+                    verify_name,
+                    identity,
+                )
+                .await
+            }
+        }),
+    )
+    .await
+    .context("AnyTLS carrier handshake timed out")?
+}
+
+async fn wrap_carrier_using<F, Fut>(
+    mut stream: AnyStream,
+    port: u16,
+    cdn: Option<&crate::profile::AnyTlsCdn>,
+    mut tls: F,
+) -> Result<AnyStream>
+where
+    F: FnMut(AnyStream, bool) -> Fut,
+    Fut: Future<Output = Result<AnyStream>>,
+{
+    if let Some(cdn) = cdn {
+        stream = tls(stream, true).await.context("AnyTLS CDN outer TLS")?;
+        // Host is exactly the original CDN hostname, even on a non-default port.
+        stream = super::ws::upgrade_websocket(
+            stream,
+            &cdn.host,
+            port,
+            &cdn.path,
+            &[["Host".into(), cdn.host.clone()]],
+        )
+        .await
+        .context("AnyTLS CDN WebSocket upgrade")?;
+    }
+    tls(stream, false).await.context("AnyTLS inner TLS")
+}
+
 /// Dial AnyTLS and open a tunnel to `target_host:target_port`.
 ///
 /// When `reuse` is true, multiplexed sessions are pooled so concurrent dials
@@ -25,6 +102,7 @@ pub async fn dial_anytls(
     server: &str,
     port: u16,
     password: &str,
+    cdn: Option<&crate::profile::AnyTlsCdn>,
     sni: Option<&str>,
     skip_cert_verify: bool,
     server_cert_fingerprint_sha256: Option<[u8; 32]>,
@@ -42,6 +120,7 @@ pub async fn dial_anytls(
         server: server.to_string(),
         port,
         password: password.to_string(),
+        cdn: cdn.cloned(),
         sni: sni.map(str::to_string),
         skip_cert_verify,
         server_cert_fingerprint_sha256,
@@ -58,6 +137,7 @@ pub async fn dial_anytls(
             &key.server,
             key.port,
             &key.password,
+            key.cdn.as_ref(),
             key.sni.as_deref(),
             key.skip_cert_verify,
             key.server_cert_fingerprint_sha256,
@@ -89,6 +169,7 @@ pub(crate) async fn dial_anytls_udp(
     server: &str,
     port: u16,
     password: &str,
+    cdn: Option<&crate::profile::AnyTlsCdn>,
     sni: Option<&str>,
     skip_cert_verify: bool,
     server_cert_fingerprint_sha256: Option<[u8; 32]>,
@@ -104,6 +185,7 @@ pub(crate) async fn dial_anytls_udp(
         server: server.to_string(),
         port,
         password: password.to_string(),
+        cdn: cdn.cloned(),
         sni: sni.map(str::to_string),
         skip_cert_verify,
         server_cert_fingerprint_sha256,
@@ -120,6 +202,7 @@ pub(crate) async fn dial_anytls_udp(
             &key.server,
             key.port,
             &key.password,
+            key.cdn.as_ref(),
             key.sni.as_deref(),
             key.skip_cert_verify,
             key.server_cert_fingerprint_sha256,
@@ -182,6 +265,7 @@ pub(crate) async fn dial_anytls_over_reused<F, Fut>(
     server: &str,
     port: u16,
     password: &str,
+    cdn: Option<&crate::profile::AnyTlsCdn>,
     sni: Option<&str>,
     skip_cert_verify: bool,
     server_cert_fingerprint_sha256: Option<[u8; 32]>,
@@ -202,6 +286,7 @@ where
         server: server.to_string(),
         port,
         password: password.to_string(),
+        cdn: cdn.cloned(),
         sni: sni.map(str::to_string),
         skip_cert_verify,
         server_cert_fingerprint_sha256,
@@ -226,6 +311,7 @@ pub(crate) async fn dial_anytls_udp_over_reused<F, Fut>(
     server: &str,
     port: u16,
     password: &str,
+    cdn: Option<&crate::profile::AnyTlsCdn>,
     sni: Option<&str>,
     skip_cert_verify: bool,
     server_cert_fingerprint_sha256: Option<[u8; 32]>,
@@ -244,6 +330,7 @@ where
         server: server.to_string(),
         port,
         password: password.to_string(),
+        cdn: cdn.cloned(),
         sni: sni.map(str::to_string),
         skip_cert_verify,
         server_cert_fingerprint_sha256,
@@ -263,6 +350,7 @@ async fn connect_anytls(
     server: &str,
     port: u16,
     password: &str,
+    cdn: Option<&crate::profile::AnyTlsCdn>,
     sni: Option<&str>,
     skip_cert_verify: bool,
     server_cert_fingerprint_sha256: Option<[u8; 32]>,
@@ -274,19 +362,20 @@ async fn connect_anytls(
     let tcp = crate::runtime::outbound::tcp_connect(server, port, opts)
         .await
         .with_context(|| format!("anytls connect {server}:{port}"))?;
-    let (server_name, _) = crate::runtime::transport::tls::resolve_sni(server, sni);
-    let tls = crate::runtime::transport::tls::wrap_tls_stream_proxy_configured_with_identity(
+    let tls = wrap_carrier(
         AnyStream::new(tcp),
         server,
+        port,
+        cdn,
         sni,
         skip_cert_verify,
         server_cert_fingerprint_sha256,
         alpn,
         verify_name,
         client_identity,
+        opts.timeout,
     )
-    .await
-    .with_context(|| format!("anytls TLS to {server_name}"))?;
+    .await?;
     Session::from_raw(tls, password).await
 }
 
@@ -296,6 +385,7 @@ struct PoolKey {
     server: String,
     port: u16,
     password: String,
+    cdn: Option<crate::profile::AnyTlsCdn>,
     sni: Option<String>,
     skip_cert_verify: bool,
     server_cert_fingerprint_sha256: Option<[u8; 32]>,
@@ -348,6 +438,7 @@ async fn get_or_create_session(
         &key.server,
         key.port,
         &key.password,
+        key.cdn.as_ref(),
         key.sni.as_deref(),
         key.skip_cert_verify,
         key.server_cert_fingerprint_sha256,
@@ -479,7 +570,7 @@ mod tests {
     use super::*;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
-    fn direct_pool_key(
+    pub(super) fn direct_pool_key(
         transport_scope: &str,
         options: crate::runtime::outbound::DialOptions,
     ) -> PoolKey {
@@ -488,6 +579,7 @@ mod tests {
             server: "proxy.example.test".into(),
             port: 443,
             password: "mock-secret".into(),
+            cdn: None,
             sni: None,
             skip_cert_verify: false,
             server_cert_fingerprint_sha256: None,
@@ -511,6 +603,29 @@ mod tests {
         );
     }
 
+    #[test]
+    fn cdn_pool_keys_isolate_carrier_inner_tls_and_transport() {
+        let plain = direct_pool_key("mock-generation", Default::default());
+        let mut cdn = plain.clone();
+        cdn.cdn = Some(crate::profile::AnyTlsCdn {
+            host: "cdn.example.test".into(),
+            path: "/carrier?route=1".into(),
+        });
+        assert_ne!(plain, cdn);
+        let mut variants = vec![cdn.clone(); 8];
+        variants[0].cdn.as_mut().unwrap().host = "other.example.test".into();
+        variants[1].cdn.as_mut().unwrap().path = "/carrier?route=2".into();
+        variants[2].sni = Some("origin.example.test".into());
+        variants[3].skip_cert_verify = true;
+        variants[4].server_cert_fingerprint_sha256 = Some([1; 32]);
+        variants[5].alpn = vec![];
+        variants[6].verify_name = Some("other.example.test".into());
+        variants[7].transport_scope = "mock-next-generation-or-underlying".into();
+        for variant in variants {
+            assert_ne!(cdn, variant);
+        }
+    }
+
     #[tokio::test]
     async fn chained_reuse_keeps_an_idle_session() {
         let connects = Arc::new(AtomicUsize::new(0));
@@ -521,6 +636,7 @@ mod tests {
             "proxy.test",
             443,
             "secret",
+            None,
             None,
             true,
             None,
@@ -548,6 +664,7 @@ mod tests {
             "proxy.test",
             443,
             "secret",
+            None,
             None,
             true,
             None,
@@ -586,6 +703,7 @@ mod tests {
                     443,
                     "mock-secret",
                     None,
+                    None,
                     true,
                     None,
                     &[],
@@ -618,3 +736,6 @@ mod tests {
         clear_reused_transport_scopes(&prefix);
     }
 }
+
+#[cfg(test)]
+mod cdn_tests;

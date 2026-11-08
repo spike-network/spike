@@ -911,6 +911,44 @@ fn anytls_parsed() {
 }
 
 #[test]
+fn anytls_cdn_contract_builds_distinct_carrier_and_udp_capability() {
+    let raw = include_str!(
+        "../../../crates/spike-profile/src/profile/proxy_schema/anytls-raw-provider.txt"
+    );
+    for (index, line) in raw.lines().enumerate() {
+        let (_, body) = line.split_once(" = ").unwrap();
+        let outbound = outbound_from_proxy_body(body).unwrap();
+        assert!(outbound.udp_capable());
+        let Outbound::AnyTls {
+            server,
+            cdn,
+            sni,
+            alpn,
+            ..
+        } = outbound
+        else {
+            panic!("expected AnyTLS")
+        };
+        assert_eq!(server, "203.0.113.10");
+        assert_eq!(sni.as_deref(), Some("origin.example.test"));
+        assert!(alpn.is_empty());
+        assert_eq!(cdn.is_some(), index == 1);
+        if let Some(cdn) = cdn {
+            assert_eq!(cdn.host, "cdn.example.test");
+            assert_eq!(cdn.path, "/carrier?route=1&mode=tls");
+        }
+    }
+    let disabled =
+        outbound_from_proxy_body("anytls, 192.0.2.1, 443, password=mock-secret, udp-relay=false")
+            .unwrap();
+    assert!(!disabled.udp_capable());
+    assert!(
+        outbound_from_proxy_body("anytls, 192.0.2.1, 443, password=mock-secret, obfs=wss-tls")
+            .is_err()
+    );
+}
+
+#[test]
 fn snell_parsed() {
     let leaf = leaf_from_proxy_body(
             "snell, 1.2.3.4, 11280, psk=secret, version=4, reuse=true, obfs=http, obfs-host=cdn.example.com, obfs-uri=/camouflage, udp-port=11281",

@@ -1,5 +1,19 @@
 # Protocol interoperability testing
 
+## Local AnyTLS CDN contract checks
+
+`cargo test -p spike-profile anytls` checks the two-line mixed raw provider fixture
+in `crates/spike-profile/src/profile/proxy_schema/anytls-raw-provider.txt`.
+It preserves the exported IP, inner SNI, mock credential and complete query.
+`cargo test -p spike-core --lib anytls` covers runtime/effective/compat wiring,
+scoped pooling and local nested TLS/WebSocket/AnyTLS TCP and UoT wire peers.
+The peer uses generated test-only trust roots on both TLS layers; production's
+outer layer still uses normal trust roots and cannot inherit inner skip/pin/client
+identity settings. `cargo test -p spike-core --lib outbound::ws::tests` covers
+incremental framing, control replies, bounded buffers, cancellation and flush.
+These tests make no external requests and do not qualify real CDN interoperability
+or replace the existing pinned plain AnyTLS reference/soak suite.
+
 > External-reference tests are opt-in and ignored by default. The ordinary unit/integration suite never pulls images, downloads tools, or requires public network access.
 
 Spike runs external reference servers in dedicated Linux CI jobs. Most suites use the shared Docker harness: images must carry both a readable version tag and a `sha256` digest; service startup uses `--pull never`, loopback-only ephemeral host ports, log capture, and forced cleanup. The MASQUE suite combines the upstream proxy command with a repository fixture built from the same exact Go module version; both binaries have their embedded module checksum verified before startup.

@@ -200,7 +200,10 @@ impl Session {
 
         let writer = spike_transport::tasks::spawn(async move {
             while let Some((permit, buf)) = write_rx.recv().await {
-                let failed = wr.write_all(&buf).await.is_err();
+                let failed = match wr.write_all(&buf).await {
+                    Ok(()) => wr.flush().await.is_err(),
+                    Err(_) => true,
+                };
                 // Release the queue slot only once the frame has reached the
                 // socket, then let parked writers compete for the freed slot.
                 drop(permit);
@@ -735,6 +738,7 @@ async fn auth_and_settings(stream: &mut AnyStream, password: &str) -> Result<()>
     hdr[5..7].copy_from_slice(&(settings.len() as u16).to_be_bytes());
     stream.write_all(&hdr).await?;
     stream.write_all(settings).await?;
+    stream.flush().await?;
     Ok(())
 }
 
@@ -899,9 +903,10 @@ mod tests {
         // would hang until the configured timeout. Completing quickly proves order.
         let (client, server) = tokio::io::duplex(4096);
         tokio::spawn(test_support::run_fake_anytls_server(server));
-        let session = Session::from_raw(AnyStream::new(client), "secret")
-            .await
-            .unwrap();
+        let session =
+            Session::from_raw(AnyStream::new(tokio::io::BufStream::new(client)), "secret")
+                .await
+                .unwrap();
         let reservation = session.try_reserve_stream().unwrap();
         let started = std::time::Instant::now();
         let stream = tokio::time::timeout(

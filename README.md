@@ -153,6 +153,10 @@ framing, backpressure, and UoT packet codec. Its only workspace dependency is
 runtime scope/metrics. Run `cargo test -p spike-anytls` to test the protocol
 crate independently.
 
+The optional AnyTLS CDN carrier (`obfs=wss-tls`, `obfs-host`, `obfs-uri`) is
+core-owned and experimental. It adds verified TLS and WebSocket outside the
+existing TLS/AnyTLS stream; see the [field contract and limitations](docs/reference/surge-compatibility.md#anytls-cdn-扩展非上游兼容承诺).
+
 `spike-state` owns profile-scoped selection, group, device, and fake-IP
 persistence, including schema handling and deferred lease writes. It depends on
 `spike-profile` for shared device validation and atomic-file cleanup; core retains

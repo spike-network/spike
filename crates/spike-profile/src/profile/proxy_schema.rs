@@ -139,6 +139,9 @@ pub fn proxy_parameter_choices(key: &str) -> Option<&'static [&'static str]> {
 /// Preferred protocol-specific editor choices; parser acceptance is unchanged.
 pub fn proxy_editor_parameter_choices(name: &str, key: &str) -> Option<&'static [&'static str]> {
     let schema = lookup_proxy_type(name)?;
+    if schema.name == "anytls" && key.eq_ignore_ascii_case("obfs") {
+        return Some(&["wss-tls"]);
+    }
     if schema.name == "vmess" && key.eq_ignore_ascii_case("encrypt-method") {
         return Some(&["aes-128-gcm", "chacha20-ietf-poly1305"]);
     }
@@ -381,6 +384,10 @@ pub fn proxy_editor_presentation(definition: &ProxyDefinition) -> Option<ProxyEd
     if schema.name == "ssh" {
         presentation.default_values.insert("idle-timeout", "180");
     }
+    if schema.name == "anytls" {
+        presentation.default_values.insert("reuse", "true");
+        presentation.default_values.insert("udp-relay", "true");
+    }
     if schema.name == "masque" {
         presentation
             .default_values
@@ -565,8 +572,8 @@ pub static PROXY_TYPES: &[ProxyTypeSchema] = &[
         name: "anytls",
         layout: ProxyLayout::ServerPort,
         required_params: &["password"],
-        optional_params: &["reuse"],
-        supports_udp_flag: false,
+        optional_params: &["reuse", "udp-relay", "obfs", "obfs-host", "obfs-uri"],
+        supports_udp_flag: true,
     },
     ProxyTypeSchema {
         name: "trust-tunnel",
@@ -1226,6 +1233,20 @@ fn validate_one_proxy(
     if schema.name == "snell" {
         validate_snell_parameters(name, &parsed, &err, diags);
     }
+    if schema.name == "anytls" {
+        let value = |key: &str| {
+            parsed
+                .params
+                .iter()
+                .find(|(name, _)| name.eq_ignore_ascii_case(key))
+                .map(|(_, value)| value.as_str())
+        };
+        if let Err(message) =
+            super::AnyTlsCdn::parse(value("obfs"), value("obfs-host"), value("obfs-uri"))
+        {
+            diags.push(err(format!("proxy `{name}`: {message}")));
+        }
+    }
 
     // Allowed params
     let allowed = allowed_param_set(schema);
@@ -1235,8 +1256,11 @@ fn validate_one_proxy(
                 "proxy `{name}` ({}): unknown parameter `{key}`",
                 schema.name
             )));
-        } else if let Some(vals) = if schema.name == "snell" && key.eq_ignore_ascii_case("obfs") {
-            proxy_editor_parameter_choices("snell", "obfs")
+        } else if let Some(vals) = if schema.name == "anytls" && key.eq_ignore_ascii_case("obfs") {
+            // The carrier validator reports invalid values without echoing them.
+            None
+        } else if schema.name == "snell" && key.eq_ignore_ascii_case("obfs") {
+            proxy_editor_parameter_choices(schema.name, "obfs")
         } else {
             param_enum_values(key)
         } {
@@ -1430,6 +1454,8 @@ fn is_boolish(v: &str) -> bool {
     )
 }
 
+#[cfg(test)]
+mod anytls_tests;
 #[cfg(test)]
 #[path = "proxy_schema/ech_tests.rs"]
 mod ech_tests;
@@ -1806,7 +1832,7 @@ AnonymousH2 = h2-connect, 192.0.2.1, 443\n\
             assert_eq!(fields.contains(&"username"), protocol.starts_with("socks5"));
             assert_eq!(
                 fields.contains(&"udp-relay"),
-                protocol.starts_with("socks5")
+                protocol.starts_with("socks5") || protocol == "anytls"
             );
             assert_eq!(fields.contains(&"client-cert"), protocol != "socks5");
             assert_eq!(fields.contains(&"ws-headers"), protocol == "trojan");
