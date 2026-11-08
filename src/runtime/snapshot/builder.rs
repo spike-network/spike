@@ -923,8 +923,7 @@ async fn load_snapshot_inner(
         ruleset_source_references,
         ruleset_content_binding,
         remote_profile_documents: loaded.remote_documents,
-        remote_rule_documents:
-            crate::runtime::editor::domain_set_editor::retain_remote_rule_documents(ruleset_texts),
+        remote_rule_documents: retain_remote_rule_documents(ruleset_texts),
         general: Arc::new(general),
         network_setting,
         network_context,
@@ -1052,6 +1051,20 @@ fn ensure_policy_paths_complete(_table: &PolicyTable, report: &PolicyPathReport)
         );
     }
     Ok(())
+}
+
+fn retain_remote_rule_documents(
+    documents: std::collections::HashMap<String, String>,
+) -> Option<std::collections::HashMap<String, String>> {
+    let total = documents.values().try_fold(0usize, |total, text| {
+        if text.len() > crate::profile::DEFAULT_MAX_RULESET_SOURCE_BYTES {
+            return None;
+        }
+        total
+            .checked_add(text.len())
+            .filter(|total| *total <= crate::profile::DEFAULT_MAX_TOTAL_RULESET_SOURCE_BYTES)
+    });
+    total.map(|_| documents)
 }
 
 #[cfg(test)]
@@ -2654,5 +2667,23 @@ mod tests {
         )
         .await
         .unwrap();
+    }
+
+    #[test]
+    fn retained_remote_rule_documents_are_bounded_without_changing_routing() {
+        assert!(
+            retain_remote_rule_documents(std::collections::HashMap::from([(
+                "https://resource.example.test/rules".into(),
+                "DOMAIN,example.test\n".into()
+            )]))
+            .is_some()
+        );
+        assert!(
+            retain_remote_rule_documents(std::collections::HashMap::from([(
+                "https://resource.example.test/rules".into(),
+                "x".repeat(crate::profile::DEFAULT_MAX_RULESET_SOURCE_BYTES + 1)
+            )]))
+            .is_none()
+        );
     }
 }

@@ -12,8 +12,9 @@ mod control;
 mod device;
 mod directories;
 pub mod editor;
+mod editor_storage;
 #[doc(hidden)]
-pub use editor::editor_storage::{ProxyEditorStorage, ProxyEditorStorageLease};
+pub use editor_storage::{ProxyEditorStorage, ProxyEditorStorageLease};
 mod dns;
 mod domain_pattern;
 mod embedded_tun;
@@ -44,6 +45,7 @@ pub use editor::editor_network::EditorNetworkRevision;
 mod outbound;
 mod panel;
 pub use panel::PanelTrigger;
+pub mod file_identity;
 mod policy;
 mod private_fs;
 mod process;

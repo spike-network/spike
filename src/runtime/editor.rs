@@ -5,7 +5,6 @@
 
 pub(super) mod domain_set_editor;
 pub(super) mod editor_network;
-pub(super) mod editor_storage;
 pub(super) mod general_service_preview;
 pub(super) mod mtproto_editor;
 #[doc(hidden)]

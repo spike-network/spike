@@ -57,7 +57,7 @@ impl RuntimeDirectories {
             }
             #[cfg(windows)]
             {
-                use crate::runtime::editor::editor_storage::windows::{is_private, open_directory};
+                use crate::runtime::editor_storage::windows::{is_private, open_directory};
                 let directory =
                     open_directory(path).context("Editor runtime directory is unavailable")?;
                 anyhow::ensure!(

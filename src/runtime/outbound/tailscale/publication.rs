@@ -1101,7 +1101,7 @@ pub(crate) mod tests {
     use crate::runtime::editor::profile_section_preview::{
         EditorProxySaveDraft, EditorTestSources, read_cached_named_tunnel_proxy_sources,
     };
-    use crate::runtime::{ProxyEditorStorage, editor::editor_storage::tests::Fixture};
+    use crate::runtime::{ProxyEditorStorage, editor_storage::tests::Fixture};
     use std::os::unix::fs::{PermissionsExt, symlink};
 
     fn private_write(path: &Path, bytes: &[u8]) {

@@ -135,7 +135,7 @@ async fn stop(pid: i32) {
 #[cfg(all(test, target_os = "macos"))]
 mod tests {
     use crate::runtime::ProxyEditorStorage;
-    use crate::runtime::editor::editor_storage::tests::Fixture;
+    use crate::runtime::editor_storage::tests::Fixture;
     use std::path::Path;
 
     /// Starts `daemon` through a shell that exits at once, reparenting it to

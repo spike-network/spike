@@ -2715,7 +2715,7 @@ impl EditorTailscaleAuthorizationSession {
     #[cfg(test)]
     pub(super) fn retained_storage_lease(
         &self,
-    ) -> crate::runtime::editor::editor_storage::ProxyEditorStorageLease {
+    ) -> crate::runtime::editor_storage::ProxyEditorStorageLease {
         self.storage.lease().expect("owned test storage")
     }
 
@@ -2866,7 +2866,7 @@ mod rejection_tests {
 #[cfg(all(test, unix))]
 mod publication_tests {
     use super::*;
-    use crate::runtime::editor::editor_storage::tests::Fixture;
+    use crate::runtime::editor_storage::tests::Fixture;
     use crate::runtime::outbound::tailscale::publication::{
         PreparedPublication, tests::prepared_fixture,
     };

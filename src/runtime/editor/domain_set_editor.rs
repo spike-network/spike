@@ -146,20 +146,6 @@ pub struct LocalRuleResourceSnapshotDocument {
     pub local_selections: Vec<RuleResourceSelection>,
 }
 
-pub(crate) fn retain_remote_rule_documents(
-    documents: std::collections::HashMap<String, String>,
-) -> Option<std::collections::HashMap<String, String>> {
-    let total = documents.values().try_fold(0usize, |total, text| {
-        if text.len() > profile::DEFAULT_MAX_RULESET_SOURCE_BYTES {
-            return None;
-        }
-        total
-            .checked_add(text.len())
-            .filter(|total| *total <= profile::DEFAULT_MAX_TOTAL_RULESET_SOURCE_BYTES)
-    });
-    total.map(|_| documents)
-}
-
 /// Follow only the bound namespace and owned remote documents. Local files are
 /// deliberately excluded from snapshot navigation.
 pub(crate) async fn read_snapshot_rule_resource<F, Fut>(
@@ -2098,24 +2084,6 @@ fn finish_resource_plan(
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn retained_remote_rule_documents_are_bounded_without_changing_routing() {
-        assert!(
-            retain_remote_rule_documents(std::collections::HashMap::from([(
-                "https://resource.example.test/rules".into(),
-                "DOMAIN,example.test\n".into()
-            )]))
-            .is_some()
-        );
-        assert!(
-            retain_remote_rule_documents(std::collections::HashMap::from([(
-                "https://resource.example.test/rules".into(),
-                "x".repeat(profile::DEFAULT_MAX_RULESET_SOURCE_BYTES + 1)
-            )]))
-            .is_none()
-        );
-    }
 
     #[test]
     fn builtin_resources_show_runtime_members_and_cannot_be_saved() {

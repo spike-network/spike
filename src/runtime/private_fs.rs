@@ -213,9 +213,7 @@ mod platform {
 #[cfg(windows)]
 mod platform {
     use super::*;
-    use crate::runtime::editor::editor_storage::windows::{
-        access, create_private_directory, information,
-    };
+    use crate::runtime::editor_storage::windows::{access, create_private_directory, information};
     use cap_std::fs::OpenOptionsExt as _;
     use std::os::windows::ffi::{OsStrExt as _, OsStringExt as _};
     use std::os::windows::io::{AsHandle, AsRawHandle};

@@ -2963,7 +2963,7 @@ mod tests {
             let temporary = self.root.join("OwnedPublication.conf");
             std::fs::write(&temporary, &plan.document.source).unwrap();
             std::fs::rename(&temporary, &self.path).unwrap();
-            super::super::profile_file_management::path_identity(&self.path)
+            crate::runtime::file_identity::path_identity(&self.path)
                 .unwrap()
                 .unwrap()
         }
@@ -3069,7 +3069,7 @@ mod tests {
             file.write_all(source.as_bytes()).unwrap();
             receipts.push(PublishedProfileSource {
                 path: path.into(),
-                identity: super::super::profile_file_management::file_identity(&file)
+                identity: crate::runtime::file_identity::file_identity(&file)
                     .unwrap()
                     .unwrap(),
             });
@@ -3315,7 +3315,7 @@ mod tests {
         std::fs::rename(restored, &fixture.path).unwrap();
         let restored = [super::super::profile_source_edit::PublishedProfileSource {
             path: fixture.path.clone(),
-            identity: super::super::profile_file_management::path_identity(&fixture.path)
+            identity: crate::runtime::file_identity::path_identity(&fixture.path)
                 .unwrap()
                 .unwrap(),
         }];
@@ -3353,7 +3353,7 @@ mod tests {
             file.write_all(document.source.as_bytes()).unwrap();
             receipts.push(PublishedProfileSource {
                 path: document.path.clone(),
-                identity: super::super::profile_file_management::file_identity(&file)
+                identity: crate::runtime::file_identity::file_identity(&file)
                     .unwrap()
                     .unwrap(),
             });
@@ -3365,7 +3365,7 @@ mod tests {
             0,
             PublishedProfileSource {
                 path: fixture.path.clone(),
-                identity: super::super::profile_file_management::path_identity(&fixture.path)
+                identity: crate::runtime::file_identity::path_identity(&fixture.path)
                     .unwrap()
                     .unwrap(),
             },
@@ -3479,7 +3479,7 @@ mod tests {
         std::fs::rename(restored, &fixture.path).unwrap();
         let restored = [PublishedProfileSource {
             path: fixture.path.clone(),
-            identity: super::super::profile_file_management::path_identity(&fixture.path)
+            identity: crate::runtime::file_identity::path_identity(&fixture.path)
                 .unwrap()
                 .unwrap(),
         }];
@@ -6204,7 +6204,7 @@ mod tests {
             file.write_all(source.as_bytes()).unwrap();
             receipts.push(PublishedProfileSource {
                 path: path.into(),
-                identity: super::super::profile_file_management::file_identity(&file)
+                identity: crate::runtime::file_identity::file_identity(&file)
                     .unwrap()
                     .unwrap(),
             });

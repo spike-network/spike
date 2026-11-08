@@ -190,7 +190,7 @@ fn inspect_into(
 #[cfg(all(test, unix))]
 mod tests {
     use super::*;
-    use crate::runtime::{ProxyEditorStorage, editor::editor_storage::tests::Fixture};
+    use crate::runtime::{ProxyEditorStorage, editor_storage::tests::Fixture};
     use std::os::unix::fs::{OpenOptionsExt as _, PermissionsExt, symlink};
     use std::sync::Arc;
 

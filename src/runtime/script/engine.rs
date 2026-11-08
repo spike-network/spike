@@ -1929,7 +1929,7 @@ mod permit_tests {
         dns: Arc<DnsResolver>,
         scripts: Arc<ScriptRuntime>,
         owner: crate::runtime::ProxyEditorStorage,
-        fixture: crate::runtime::editor::editor_storage::tests::Fixture,
+        fixture: crate::runtime::editor_storage::tests::Fixture,
     }
 
     #[cfg(unix)]
@@ -1976,7 +1976,7 @@ mod permit_tests {
         ) -> Self {
             use crate::runtime::policy::PolicyTable;
             use crate::runtime::stats::RuntimeMetrics;
-            let fixture = crate::runtime::editor::editor_storage::tests::Fixture::new();
+            let fixture = crate::runtime::editor_storage::tests::Fixture::new();
             let profile = crate::profile::parse_str(
                 &format!("[General]\nproxy-test-url = {test_url}\n[Proxy]\nA = direct\nB = reject\n[Proxy Group]\nPick = select,A,B\n[Rule]\nFINAL,Pick\n"),
                 &Default::default(),

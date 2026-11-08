@@ -417,7 +417,7 @@ mod tests {
 
         fn create(&self, plan: &CachedManagedLinkedCopyPlan) -> [u64; 2] {
             std::fs::write(&self.candidate, plan.source()).unwrap();
-            super::super::super::profile_file_management::path_identity(&self.candidate)
+            crate::runtime::file_identity::path_identity(&self.candidate)
                 .unwrap()
                 .unwrap()
         }

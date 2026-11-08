@@ -151,7 +151,7 @@ mod tests {
     use crate::profile::{ParseOptions, parse_str};
     use crate::runtime::ProxyEditorStorage;
     use crate::runtime::dns::ConnectorDnsContext;
-    use crate::runtime::editor::editor_storage::tests::Fixture;
+    use crate::runtime::editor_storage::tests::Fixture;
     use std::os::unix::fs::PermissionsExt;
     use std::time::Duration;
 

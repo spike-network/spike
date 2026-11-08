@@ -1480,7 +1480,7 @@ mod seed_tests {
                 std::fs::write(&stage, source).unwrap();
                 files.push(PublishedProfileSource {
                     path: target.to_path_buf(),
-                    identity: super::super::super::profile_file_management::path_identity(&stage)
+                    identity: crate::runtime::file_identity::path_identity(&stage)
                         .unwrap()
                         .unwrap(),
                 });
@@ -2141,11 +2141,9 @@ mod seed_tests {
                     file.write_all(source.as_bytes()).unwrap();
                     super::super::super::profile_source_edit::PublishedProfileSource {
                         path: path.into(),
-                        identity: super::super::super::profile_file_management::file_identity(
-                            &file,
-                        )
-                        .unwrap()
-                        .unwrap(),
+                        identity: crate::runtime::file_identity::file_identity(&file)
+                            .unwrap()
+                            .unwrap(),
                     }
                 })
                 .collect()

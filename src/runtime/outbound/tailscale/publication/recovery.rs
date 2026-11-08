@@ -1611,7 +1611,7 @@ mod tests {
         tests::{discarded, prepared_fixture, released},
     };
     use super::*;
-    use crate::runtime::editor::editor_storage::tests::Fixture;
+    use crate::runtime::editor_storage::tests::Fixture;
     use std::os::fd::AsRawFd;
     use std::os::unix::fs::{MetadataExt as _, OpenOptionsExt, PermissionsExt, symlink};
 

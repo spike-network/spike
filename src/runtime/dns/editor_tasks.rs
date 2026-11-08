@@ -184,7 +184,7 @@ mod tests {
     #[test]
     fn editor_storage_task_admission_failure_survives_tracker_destruction() {
         use crate::runtime::ProxyEditorStorage;
-        use crate::runtime::editor::editor_storage::tests::Fixture;
+        use crate::runtime::editor_storage::tests::Fixture;
         let fixture = Fixture::new();
         let mut owner = ProxyEditorStorage::create(&fixture.parent, &fixture.active).unwrap();
         let tracker = Arc::new(EditorTasks::with_storage(Some(owner.lease().unwrap())));

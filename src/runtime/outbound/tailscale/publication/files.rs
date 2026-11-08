@@ -719,9 +719,9 @@ impl SealedFiles {
 pub(super) mod tests {
     use super::super::tests::prepared_fixture;
     use super::*;
-    use crate::runtime::editor::editor_storage::tests::Fixture;
     use crate::runtime::editor::profile_file_management::fingerprint;
     use crate::runtime::editor::profile_source_edit::ProfileSourceTarget;
+    use crate::runtime::editor_storage::tests::Fixture;
     use std::io::Write;
     use std::os::unix::fs::{OpenOptionsExt as _, PermissionsExt, symlink};
 

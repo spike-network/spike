@@ -139,7 +139,7 @@ pub async fn unlink_renamed_tailscale_identities(
 #[cfg(all(test, unix))]
 mod tests {
     use super::*;
-    use crate::runtime::editor::editor_storage::tests::Fixture;
+    use crate::runtime::editor_storage::tests::Fixture;
     use crate::runtime::outbound::tailscale::install_mock_registered_identity;
 
     const SECTION: &str = "[Tailscale mock-tailnet]\ninteractive-login=true\ncontrol-url=https://control.example.test\n";
