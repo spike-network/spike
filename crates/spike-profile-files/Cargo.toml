@@ -1,0 +1,19 @@
+[package]
+name = "spike-profile-files"
+version.workspace = true
+edition = "2024"
+description = "Internal profile file reads, fingerprints and source edit checks for Spike"
+license = "MIT"
+rust-version = "1.99.0"
+publish = false
+
+[dependencies]
+anyhow = "1"
+hex = "0.4"
+serde = { version = "1", features = ["derive"] }
+sha2 = "0.11"
+spike-fs = { path = "../spike-fs" }
+spike-profile = { path = "../spike-profile" }
+
+[dev-dependencies]
+rand = "0.10"

@@ -21,7 +21,7 @@ pub mod profile_rename;
 #[doc(hidden)]
 pub mod profile_section_preview;
 pub(super) mod profile_section_view;
-pub mod profile_source_edit;
+pub use spike_profile_files::source_edit as profile_source_edit;
 #[doc(hidden)]
 pub mod profile_unlink;
 #[doc(hidden)]

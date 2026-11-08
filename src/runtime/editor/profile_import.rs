@@ -5,11 +5,11 @@ use crate::profile::{self, Entry, ParseOptions, Profile};
 use anyhow::{Context, Result, anyhow, bail, ensure};
 use base64::Engine as _;
 use serde::Serialize;
+use spike_profile_files::read::MAX_FILE_BYTES;
+pub(in crate::runtime) use spike_profile_files::read::{read_file, read_rule_resource_file};
 use std::collections::{BTreeMap, BTreeSet};
-use std::io::Read;
 use std::path::{Component, Path, PathBuf};
 
-const MAX_FILE_BYTES: u64 = 8 * 1024 * 1024;
 const MAX_TOTAL_BYTES: usize = 32 * 1024 * 1024;
 const MAX_FILES: usize = 128;
 
@@ -461,36 +461,6 @@ fn portable_path(base: &Path, path: &Path) -> Result<PathBuf> {
         "import resource symlink escapes the profile directory"
     );
     Ok(normalized)
-}
-
-pub(in crate::runtime) fn read_file(path: &Path) -> Result<Vec<u8>> {
-    read_file_with_limit(path, MAX_FILE_BYTES)
-}
-
-pub(in crate::runtime) fn read_rule_resource_file(path: &Path) -> Result<Vec<u8>> {
-    read_file_with_limit(
-        path,
-        crate::profile::DEFAULT_MAX_RULESET_SOURCE_BYTES as u64,
-    )
-}
-
-fn read_file_with_limit(path: &Path, limit: u64) -> Result<Vec<u8>> {
-    ensure!(
-        std::fs::metadata(path)?.is_file(),
-        "import dependency is not a regular file"
-    );
-    let file = std::fs::File::open(path).context("import dependency is unreadable")?;
-    ensure!(
-        file.metadata()?.is_file(),
-        "import dependency is not a regular file"
-    );
-    let mut bytes = Vec::new();
-    file.take(limit + 1).read_to_end(&mut bytes)?;
-    ensure!(
-        bytes.len() as u64 <= limit,
-        "import dependency exceeds the {limit} byte limit"
-    );
-    Ok(bytes)
 }
 
 fn insert_snapshot(

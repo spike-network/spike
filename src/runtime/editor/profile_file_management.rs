@@ -4,16 +4,10 @@ use anyhow::{Result, anyhow, ensure};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use spike_fs::identity::path_identity;
+pub use spike_profile_files::fingerprint::ProfileFileFingerprint;
+pub(in crate::runtime) use spike_profile_files::fingerprint::{fingerprint, roots};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
-
-#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct ProfileFileFingerprint {
-    pub path: PathBuf,
-    pub sha256: String,
-    pub identity: Option<[u64; 2]>,
-}
 
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -24,50 +18,6 @@ pub struct ProfileTrashPlan {
     pub references: Vec<String>,
     pub profiles: Vec<PathBuf>,
     pub documents: Vec<ProfileFileFingerprint>,
-}
-
-pub(in crate::runtime) fn roots(directory: &Path) -> Result<Vec<PathBuf>> {
-    let mut result = Vec::new();
-    for (index, entry) in std::fs::read_dir(directory)?.enumerate() {
-        ensure!(
-            index < 4096,
-            "configuration directory exceeds the entry limit"
-        );
-        let entry = entry?;
-        if entry
-            .path()
-            .extension()
-            .is_some_and(|ext| ext.eq_ignore_ascii_case("conf"))
-        {
-            ensure!(
-                entry.file_type()?.is_file(),
-                "configuration root must be a regular file without a symlink"
-            );
-            result.push(entry.path());
-            ensure!(
-                result.len() <= 128,
-                "configuration directory exceeds the profile limit"
-            );
-        }
-    }
-    result.sort();
-    Ok(result)
-}
-
-pub(in crate::runtime) fn fingerprint(
-    path: &Path,
-    expected: Option<&[u8]>,
-) -> Result<ProfileFileFingerprint> {
-    let bytes = super::profile_import::read_file(path)?;
-    ensure!(
-        expected.is_none_or(|expected| bytes == expected),
-        "configuration sources changed; reopen the file action"
-    );
-    Ok(ProfileFileFingerprint {
-        path: path.to_path_buf(),
-        sha256: hex::encode(Sha256::digest(&bytes)),
-        identity: path_identity(path)?,
-    })
 }
 
 pub fn plan_profile_trash(

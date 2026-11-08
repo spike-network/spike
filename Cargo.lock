@@ -4235,6 +4235,7 @@ dependencies = [
  "spike-control-types",
  "spike-fs",
  "spike-profile",
+ "spike-profile-files",
  "spike-quic",
  "spike-shadowsocks",
  "spike-snell",
@@ -4297,6 +4298,19 @@ dependencies = [
  "sha2",
  "thiserror",
  "url",
+]
+
+[[package]]
+name = "spike-profile-files"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "hex",
+ "rand",
+ "serde",
+ "sha2",
+ "spike-fs",
+ "spike-profile",
 ]
 
 [[package]]

@@ -1,11 +1,11 @@
 //! Physical source guards shared by configuration draft publishers.
 //! These checks do not authorize edits or replace full namespace validation.
 
-use super::profile_file_management::{ProfileFileFingerprint, fingerprint};
-use crate::profile::PolicyFileEdit;
+use crate::fingerprint::{ProfileFileFingerprint, fingerprint};
 use anyhow::{Result, anyhow, ensure};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
+use spike_profile::profile::{self, PolicyFileEdit};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
 
@@ -50,9 +50,7 @@ pub fn verify_profile_source_edit(
                         .checked_add(document.original.len())?
                         .checked_add(document.source.len())
                 })
-                .is_some_and(
-                    |total| total <= 2 * crate::profile::DEFAULT_MAX_TOTAL_RULESET_SOURCE_BYTES
-                ),
+                .is_some_and(|total| total <= 2 * profile::DEFAULT_MAX_TOTAL_RULESET_SOURCE_BYTES),
         "Configuration publication plan exceeds the limit"
     );
     let document_count = documents.len();
@@ -134,7 +132,7 @@ pub fn verify_profile_source_edit(
     Ok(())
 }
 
-pub(in crate::runtime) fn recheck_targets(targets: &[ProfileSourceTarget]) -> Result<()> {
+pub fn recheck_targets(targets: &[ProfileSourceTarget]) -> Result<()> {
     for source in targets {
         ensure!(
             source.path.canonicalize().ok().as_ref() == Some(&source.target),

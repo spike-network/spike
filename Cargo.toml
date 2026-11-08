@@ -14,6 +14,7 @@ members = [
   ".",
   "crates/spike-profile",
   "crates/spike-fs",
+  "crates/spike-profile-files",
   "crates/spike-state",
   "crates/spike-control-types",
   "crates/spike-control-client",
@@ -35,6 +36,7 @@ default-members = [
   ".",
   "crates/spike-profile",
   "crates/spike-fs",
+  "crates/spike-profile-files",
   "crates/spike-state",
   "crates/spike-control-types",
   "crates/spike-control-client",
@@ -86,6 +88,7 @@ interop-mtproto = ["interop-tests"]
 [dependencies]
 spike-profile = { path = "crates/spike-profile" }
 spike-fs = { path = "crates/spike-fs" }
+spike-profile-files = { path = "crates/spike-profile-files" }
 spike-state = { path = "crates/spike-state" }
 spike-control-types = { path = "crates/spike-control-types" }
 spike-control-client = { path = "crates/spike-control-client" }

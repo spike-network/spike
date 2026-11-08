@@ -168,6 +168,12 @@ profile file transactions: physical file identities, owner-only opens and
 checks, and the Windows owner and DACL helpers behind them. It has no workspace
 dependencies. Run `cargo test -p spike-fs` to test it independently.
 
+`spike-profile-files` owns the profile file layer below the runtime: bounded
+reads of profiles and their local dependencies, content and identity
+fingerprints, and the checks that bind a native source edit to the files it was
+planned against. It depends only on `spike-profile` and `spike-fs`. Run
+`cargo test -p spike-profile-files` to test it independently.
+
 `spike-quic` owns shared QUIC session/cache telemetry, datagram adapters,
 obfuscation, port hopping, CONNECT-UDP framing helpers, and the Hysteria2,
 TUIC, and HTTP/3 CONNECT drivers. Core retains resolver installation, policy
