@@ -207,6 +207,22 @@ impl DraftAuthorization {
         Ok(())
     }
 
+    /// An idle login over mock binaries, for identity checks without a daemon.
+    #[cfg(test)]
+    pub(crate) fn mock(config: Arc<TailscaleConfig>, directories: RuntimeDirectories) -> Self {
+        Self {
+            config,
+            binaries: Binaries {
+                tailscaled: "mock-daemon".into(),
+                tailscale: "mock-cli".into(),
+            },
+            directories,
+            dial_options: super::super::DialOptions::default(),
+            transport: None,
+            daemon: None,
+        }
+    }
+
     #[cfg(test)]
     pub(crate) fn set_test_binaries(&mut self, daemon: &std::path::Path, cli: &std::path::Path) {
         self.binaries = Binaries {
@@ -221,115 +237,6 @@ mod save_tests {
     use super::*;
     use crate::runtime::{ProxyEditorStorage, editor_storage::tests::Fixture};
     use std::os::unix::fs::OpenOptionsExt;
-
-    #[tokio::test]
-    async fn tailscale_identity_matches_frozen_copy_candidate_not_original_section() {
-        use crate::runtime::editor::named_tunnel_proxy_editor::ProxyDraftMutation;
-        use crate::runtime::editor::named_tunnel_proxy_sources::BoundNamedTunnelProxyDraft;
-        let fixture = Fixture::new();
-        let owner = fixture.parent.join("Owner.conf");
-        let leaf = fixture.parent.join("Tunnel.conf");
-        let cache = fixture.parent.join("cache");
-        let text = "[Proxy]\nOriginal = tailscale,section-name=Original\n[Tailscale Original]\n#!include Tunnel.conf #!MACOS-ONLY\n[Rule]\nFINAL,DIRECT\n";
-        std::fs::write(&owner, text).unwrap();
-        std::fs::write(&leaf, "[Tailscale Original]\ninteractive-login=true\ncontrol-url=https://control.example.test/service\n").unwrap();
-        let entry = crate::profile::proxy_profile_entries(text)
-            .unwrap()
-            .remove(0);
-        let prepared =
-            crate::runtime::editor::profile_unlink_transaction::prepare_copied_named_tunnel_proxy_graph(
-                &owner,
-                &owner,
-                &cache,
-                None,
-                entry.definition.unwrap(),
-            )
-            .await
-            .unwrap();
-        let save = Arc::new(prepared.graph)
-            .prepare_node_save(BoundNamedTunnelProxyDraft {
-                profile_path: owner.clone(),
-                proxy_path: owner.clone(),
-                installed_dir: None,
-                expected_binding: prepared.sources.sources.binding,
-                mutation: ProxyDraftMutation::Duplicate {
-                    line: entry.line,
-                    expected_raw_line: entry.raw_line,
-                    name: "Copy".into(),
-                    definition: prepared.definition,
-                },
-                tunnel_sources: Vec::new(),
-                acknowledge_shared_references: false,
-            })
-            .await
-            .unwrap();
-        let section = &save.plan().edit.name;
-        let config = super::super::config_from_profile(save.candidate_profile(), section).unwrap();
-        let mut storage = ProxyEditorStorage::create(&fixture.parent, &fixture.active).unwrap();
-        let lease = storage.lease().unwrap();
-        let directory = lease
-            .directories()
-            .state_dir
-            .join("tailscale")
-            .join(super::super::hex_prefix(&config.identity_digest, 32));
-        crate::runtime::directories::ensure_private_directory(&directory).unwrap();
-        let path = directory.join("tailscaled.state");
-        let mut file = std::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .mode(0o600)
-            .open(&path)
-            .unwrap();
-        std::io::Write::write_all(&mut file, b"mock-copy-identity").unwrap();
-        drop(file);
-        let identity =
-            super::super::identity::AuthorizedIdentity::capture(&owner, &config, lease).unwrap();
-        let login = DraftAuthorization {
-            config,
-            binaries: Binaries {
-                tailscaled: "mock-daemon".into(),
-                tailscale: "mock-cli".into(),
-            },
-            directories: fixture.active.clone(),
-            dial_options: super::super::super::DialOptions::default(),
-            transport: None,
-            daemon: None,
-        };
-        login
-            .verify_save_identity(&owner, save.candidate_profile(), section, &identity)
-            .unwrap();
-        assert!(
-            login
-                .verify_save_identity(&owner, save.candidate_profile(), "Original", &identity)
-                .is_err()
-        );
-        let mut foreign = save.candidate_profile().clone();
-        for block in &mut foreign.sections {
-            if block.name == "Tailscale" && block.arg.as_deref() == Some(section) {
-                for entry in &mut block.entries {
-                    if let crate::profile::Entry::KeyValue { key, value, .. } = entry
-                        && key == "control-url"
-                    {
-                        *value = "https://other.example.test/service".into();
-                    }
-                }
-            }
-        }
-        assert!(
-            login
-                .verify_save_identity(&owner, &foreign, section, &identity)
-                .is_err()
-        );
-        assert!(
-            save.plan()
-                .new_documents
-                .iter()
-                .all(|document| !document.path.exists())
-        );
-        assert_eq!(std::fs::read_to_string(&owner).unwrap(), text);
-        drop(identity);
-        storage.cleanup().unwrap();
-    }
 
     #[test]
     fn tailscale_save_identity_rejects_final_scope_or_login_substitution() {
@@ -363,17 +270,7 @@ mod save_tests {
         drop(file);
         let identity =
             super::super::identity::AuthorizedIdentity::capture(&owner, &config, lease).unwrap();
-        let login = DraftAuthorization {
-            config,
-            binaries: Binaries {
-                tailscaled: "mock-daemon".into(),
-                tailscale: "mock-cli".into(),
-            },
-            directories: fixture.active.clone(),
-            dial_options: super::super::super::DialOptions::default(),
-            transport: None,
-            daemon: None,
-        };
+        let login = DraftAuthorization::mock(config, fixture.active.clone());
         login
             .verify_save_identity(&owner, &candidate, "mock-tunnel", &identity)
             .unwrap();

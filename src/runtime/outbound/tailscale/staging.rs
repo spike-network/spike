@@ -336,10 +336,65 @@ impl StagedIdentity {
 }
 
 #[cfg(all(test, unix))]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::runtime::{ProxyEditorStorage, editor_storage::tests::Fixture};
     use std::os::unix::fs::{PermissionsExt, symlink};
+    use std::path::{Path, PathBuf};
+
+    /// Owner profile shared by publication tests on both sides of the editor.
+    pub(crate) const PUBLICATION_PROFILE: &str = "[Proxy]\nLocal = tailscale,section-name=mock-tailnet\n[Keystore]\nSaved = type=openssh-private-key,base64=bW9jaw==\n[Tailscale mock-tailnet]\ninteractive-login=true\ncontrol-url=https://control.example.test\nhostname=mock-before\n[Rule]\nFINAL,DIRECT\n";
+
+    /// Owner profile, storage and an authorized identity staged for publication.
+    pub(crate) fn staged_fixture(
+        fixture: &Fixture,
+    ) -> (
+        ProxyEditorStorage,
+        AuthorizedIdentity,
+        StagedIdentity,
+        PathBuf,
+        String,
+    ) {
+        let owner = fixture.parent.join("Owner.conf");
+        std::fs::write(&owner, PUBLICATION_PROFILE).unwrap();
+        let profile = crate::profile::parse_str(
+            PUBLICATION_PROFILE,
+            &crate::profile::ParseOptions::default(),
+        )
+        .unwrap();
+        let storage = ProxyEditorStorage::create(&fixture.parent, &fixture.active).unwrap();
+        let (identity, staged) = stage_identity(
+            &storage,
+            &fixture.active.state_dir,
+            &owner,
+            &profile,
+            "mock-tailnet",
+        );
+        (storage, identity, staged, owner, PUBLICATION_PROFILE.into())
+    }
+
+    pub(crate) fn stage_identity(
+        storage: &ProxyEditorStorage,
+        state_root: &Path,
+        owner: &Path,
+        profile: &crate::profile::Profile,
+        section: &str,
+    ) -> (AuthorizedIdentity, StagedIdentity) {
+        let config =
+            crate::runtime::outbound::tailscale::config_from_profile(profile, section).unwrap();
+        let lease = storage.lease().unwrap();
+        let directory = lease.directories().state_dir.join("tailscale").join(
+            crate::runtime::outbound::tailscale::hex_prefix(&config.identity_digest, 32),
+        );
+        crate::runtime::directories::ensure_private_directory(&directory).unwrap();
+        let state = directory.join("tailscaled.state");
+        std::fs::write(&state, b"mock-private-state").unwrap();
+        std::fs::set_permissions(&state, std::fs::Permissions::from_mode(0o600)).unwrap();
+        let identity = AuthorizedIdentity::capture(owner, &config, lease).unwrap();
+        let mut staged = StagedIdentity::create(state_root).unwrap();
+        staged.populate(&identity).unwrap();
+        (identity, staged)
+    }
 
     #[test]
     fn pending_inventory_counts_unpublished_files_without_mutation() {

@@ -1023,6 +1023,8 @@ pub(crate) mod tests {
         EditorProxySaveDraft, EditorTestSources, read_cached_named_tunnel_proxy_sources,
     };
     use crate::runtime::outbound::tailscale::identity::AuthorizedIdentity;
+    use crate::runtime::outbound::tailscale::staging::tests::PUBLICATION_PROFILE;
+    pub(crate) use crate::runtime::outbound::tailscale::staging::tests::stage_identity;
     use crate::runtime::{ProxyEditorStorage, editor_storage::tests::Fixture};
     use std::os::unix::fs::{PermissionsExt, symlink};
 
@@ -2310,7 +2312,7 @@ pub(crate) mod tests {
     ) {
         let owner = fixture.parent.join("Owner.conf");
         let cache = fixture.parent.join("cache");
-        let text = "[Proxy]\nLocal = tailscale,section-name=mock-tailnet\n[Keystore]\nSaved = type=openssh-private-key,base64=bW9jaw==\n[Tailscale mock-tailnet]\ninteractive-login=true\ncontrol-url=https://control.example.test\nhostname=mock-before\n[Rule]\nFINAL,DIRECT\n";
+        let text = PUBLICATION_PROFILE;
         std::fs::write(&owner, text).unwrap();
         let sources = EditorTestSources::load(&owner, &cache, None, None)
             .await
@@ -2371,27 +2373,105 @@ pub(crate) mod tests {
         (storage, identity, staged, plan, owner, text.into())
     }
 
-    pub(crate) fn stage_identity(
-        storage: &ProxyEditorStorage,
-        state_root: &Path,
-        owner: &Path,
-        profile: &crate::profile::Profile,
-        section: &str,
-    ) -> (AuthorizedIdentity, StagedIdentity) {
-        let config =
-            crate::runtime::outbound::tailscale::config_from_profile(profile, section).unwrap();
+    #[tokio::test]
+    async fn tailscale_identity_matches_frozen_copy_candidate_not_original_section() {
+        use crate::runtime::editor::named_tunnel_proxy_sources::BoundNamedTunnelProxyDraft;
+        use crate::runtime::outbound::tailscale::{
+            authorization::DraftAuthorization, config_from_profile, hex_prefix,
+        };
+        use std::os::unix::fs::OpenOptionsExt;
+        let fixture = Fixture::new();
+        let owner = fixture.parent.join("Owner.conf");
+        let leaf = fixture.parent.join("Tunnel.conf");
+        let cache = fixture.parent.join("cache");
+        let text = "[Proxy]\nOriginal = tailscale,section-name=Original\n[Tailscale Original]\n#!include Tunnel.conf #!MACOS-ONLY\n[Rule]\nFINAL,DIRECT\n";
+        std::fs::write(&owner, text).unwrap();
+        std::fs::write(&leaf, "[Tailscale Original]\ninteractive-login=true\ncontrol-url=https://control.example.test/service\n").unwrap();
+        let entry = crate::profile::proxy_profile_entries(text)
+            .unwrap()
+            .remove(0);
+        let prepared =
+            crate::runtime::editor::profile_unlink_transaction::prepare_copied_named_tunnel_proxy_graph(
+                &owner,
+                &owner,
+                &cache,
+                None,
+                entry.definition.unwrap(),
+            )
+            .await
+            .unwrap();
+        let save = std::sync::Arc::new(prepared.graph)
+            .prepare_node_save(BoundNamedTunnelProxyDraft {
+                profile_path: owner.clone(),
+                proxy_path: owner.clone(),
+                installed_dir: None,
+                expected_binding: prepared.sources.sources.binding,
+                mutation: ProxyDraftMutation::Duplicate {
+                    line: entry.line,
+                    expected_raw_line: entry.raw_line,
+                    name: "Copy".into(),
+                    definition: prepared.definition,
+                },
+                tunnel_sources: Vec::new(),
+                acknowledge_shared_references: false,
+            })
+            .await
+            .unwrap();
+        let section = &save.plan().edit.name;
+        let config = config_from_profile(save.candidate_profile(), section).unwrap();
+        let mut storage = ProxyEditorStorage::create(&fixture.parent, &fixture.active).unwrap();
         let lease = storage.lease().unwrap();
-        let directory = lease.directories().state_dir.join("tailscale").join(
-            crate::runtime::outbound::tailscale::hex_prefix(&config.identity_digest, 32),
-        );
+        let directory = lease
+            .directories()
+            .state_dir
+            .join("tailscale")
+            .join(hex_prefix(&config.identity_digest, 32));
         crate::runtime::directories::ensure_private_directory(&directory).unwrap();
-        let state = directory.join("tailscaled.state");
-        std::fs::write(&state, b"mock-private-state").unwrap();
-        std::fs::set_permissions(&state, std::fs::Permissions::from_mode(0o600)).unwrap();
-        let identity = AuthorizedIdentity::capture(owner, &config, lease).unwrap();
-        let mut staged = StagedIdentity::create(state_root).unwrap();
-        staged.populate(&identity).unwrap();
-        (identity, staged)
+        let path = directory.join("tailscaled.state");
+        let mut file = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&path)
+            .unwrap();
+        std::io::Write::write_all(&mut file, b"mock-copy-identity").unwrap();
+        drop(file);
+        let identity = AuthorizedIdentity::capture(&owner, &config, lease).unwrap();
+        let login = DraftAuthorization::mock(config, fixture.active.clone());
+        login
+            .verify_save_identity(&owner, save.candidate_profile(), section, &identity)
+            .unwrap();
+        assert!(
+            login
+                .verify_save_identity(&owner, save.candidate_profile(), "Original", &identity)
+                .is_err()
+        );
+        let mut foreign = save.candidate_profile().clone();
+        for block in &mut foreign.sections {
+            if block.name == "Tailscale" && block.arg.as_deref() == Some(section) {
+                for entry in &mut block.entries {
+                    if let crate::profile::Entry::KeyValue { key, value, .. } = entry
+                        && key == "control-url"
+                    {
+                        *value = "https://other.example.test/service".into();
+                    }
+                }
+            }
+        }
+        assert!(
+            login
+                .verify_save_identity(&owner, &foreign, section, &identity)
+                .is_err()
+        );
+        assert!(
+            save.plan()
+                .new_documents
+                .iter()
+                .all(|document| !document.path.exists())
+        );
+        assert_eq!(std::fs::read_to_string(&owner).unwrap(), text);
+        drop(identity);
+        storage.cleanup().unwrap();
     }
 
     #[tokio::test]

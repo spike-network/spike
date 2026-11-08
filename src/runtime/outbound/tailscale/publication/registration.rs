@@ -86,6 +86,7 @@ pub(in crate::runtime) struct FileGuard {
 pub(crate) mod tests {
     use super::*;
     use crate::runtime::editor_storage::tests::Fixture;
+    use crate::runtime::outbound::tailscale::staging::tests::staged_fixture;
     use crate::runtime::outbound::tailscale::{config_from_profile, registry};
     use std::os::unix::fs::{MetadataExt as _, PermissionsExt};
 
@@ -112,8 +113,7 @@ pub(crate) mod tests {
     #[tokio::test]
     async fn previous_runtime_handoff_preserves_all_compiled_bindings_only_for_pinned_relocation() {
         let fixture = Fixture::new();
-        let (mut storage, identity, mut staged, _, owner, text) =
-            crate::runtime::editor::tailscale_publication::tests::prepared_fixture(&fixture).await;
+        let (mut storage, identity, mut staged, owner, text) = staged_fixture(&fixture);
         let profile =
             crate::profile::parse_str(&text, &crate::profile::ParseOptions::default()).unwrap();
         let config = config_from_profile(&profile, "mock-tailnet").unwrap();
@@ -241,9 +241,7 @@ pub(crate) mod tests {
     async fn provisional_registration_preserves_live_identity_and_legacy_selection() {
         for previous in [true, false] {
             let fixture = Fixture::new();
-            let (mut storage, identity, mut staged, _, owner, text) =
-                crate::runtime::editor::tailscale_publication::tests::prepared_fixture(&fixture)
-                    .await;
+            let (mut storage, identity, mut staged, owner, text) = staged_fixture(&fixture);
             let profile =
                 crate::profile::parse_str(&text, &crate::profile::ParseOptions::default()).unwrap();
             let config = config_from_profile(&profile, "mock-tailnet").unwrap();
@@ -333,9 +331,7 @@ pub(crate) mod tests {
     async fn private_preparation_rejects_foreign_public_selection_without_overwriting_it() {
         for previous in [false, true] {
             let fixture = Fixture::new();
-            let (mut storage, identity, mut staged, _, owner, text) =
-                crate::runtime::editor::tailscale_publication::tests::prepared_fixture(&fixture)
-                    .await;
+            let (mut storage, identity, mut staged, owner, text) = staged_fixture(&fixture);
             let profile =
                 crate::profile::parse_str(&text, &crate::profile::ParseOptions::default()).unwrap();
             let config = config_from_profile(&profile, "mock-tailnet").unwrap();
@@ -394,9 +390,7 @@ pub(crate) mod tests {
         for previous_mode in [None, Some(0o600), Some(0o400)] {
             let previous = previous_mode.is_some();
             let fixture = Fixture::new();
-            let (mut storage, identity, mut staged, _, owner, _) =
-                crate::runtime::editor::tailscale_publication::tests::prepared_fixture(&fixture)
-                    .await;
+            let (mut storage, identity, mut staged, owner, _) = staged_fixture(&fixture);
             let scope = hex::encode(identity.scope_digest());
             let tail = fixture.active.state_dir.join("tailscale");
             let record = tail.join("registry-v1").join(format!("{scope}.json"));
@@ -553,8 +547,7 @@ pub(crate) mod tests {
     #[tokio::test]
     async fn prepared_binding_rejects_scope_substitution_and_outliving_publication_owner() {
         let fixture = Fixture::new();
-        let (mut storage, identity, mut staged, _, owner, text) =
-            crate::runtime::editor::tailscale_publication::tests::prepared_fixture(&fixture).await;
+        let (mut storage, identity, mut staged, owner, text) = staged_fixture(&fixture);
         let config = config_from_profile(
             &crate::profile::parse_str(&text, &crate::profile::ParseOptions::default()).unwrap(),
             "mock-tailnet",
@@ -642,9 +635,7 @@ pub(crate) mod tests {
     async fn registration_rejects_foreign_record_state_marker_and_directory_changes() {
         for changed in ["record", "state", "marker", "mode", "hardlink", "directory"] {
             let fixture = Fixture::new();
-            let (mut storage, identity, mut staged, _, owner, text) =
-                crate::runtime::editor::tailscale_publication::tests::prepared_fixture(&fixture)
-                    .await;
+            let (mut storage, identity, mut staged, owner, text) = staged_fixture(&fixture);
             let scope = hex::encode(identity.scope_digest());
             let mut registration =
                 Registration::create(&fixture.active.state_dir, &scope, &"1".repeat(32)).unwrap();
@@ -726,8 +717,7 @@ pub(crate) mod tests {
     #[tokio::test]
     async fn registration_cleanup_retries_partial_retirement_and_never_removes_foreign_entries() {
         let fixture = Fixture::new();
-        let (mut storage, identity, mut staged, _, _, _) =
-            crate::runtime::editor::tailscale_publication::tests::prepared_fixture(&fixture).await;
+        let (mut storage, identity, mut staged, _, _) = staged_fixture(&fixture);
         let scope = hex::encode(identity.scope_digest());
         let mut registration =
             Registration::create(&fixture.active.state_dir, &scope, &"1".repeat(32)).unwrap();
