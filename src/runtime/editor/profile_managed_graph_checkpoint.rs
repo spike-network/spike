@@ -645,8 +645,8 @@ fn write_record(path: &Path, record: &impl Serialize) -> Result<()> {
 /// there is no separate directory sync.
 #[cfg(windows)]
 mod windows_storage {
-    use crate::runtime::editor_storage::windows::{is_private, open_directory, same_directory};
     use anyhow::{Result, anyhow, ensure};
+    use spike_fs::windows::{is_private, open_directory, same_directory};
     use std::fs::File;
     use std::os::windows::fs::{MetadataExt as _, OpenOptionsExt as _};
     use std::path::{Path, PathBuf};
@@ -854,7 +854,7 @@ mod tests {
                 std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o700)).unwrap();
             }
             #[cfg(windows)]
-            crate::runtime::editor_storage::windows::create_private_directory(&root).unwrap();
+            spike_fs::windows::create_private_directory(&root).unwrap();
             let fixture = Fixture(root.canonicalize().unwrap());
             let old = fixture.0.join("previous.json");
             write_record(&old, &json!({"version":1,"previous":true})).unwrap();

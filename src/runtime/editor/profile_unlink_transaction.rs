@@ -2963,7 +2963,7 @@ mod tests {
             let temporary = self.root.join("OwnedPublication.conf");
             std::fs::write(&temporary, &plan.document.source).unwrap();
             std::fs::rename(&temporary, &self.path).unwrap();
-            crate::runtime::file_identity::path_identity(&self.path)
+            spike_fs::identity::path_identity(&self.path)
                 .unwrap()
                 .unwrap()
         }
@@ -3069,9 +3069,7 @@ mod tests {
             file.write_all(source.as_bytes()).unwrap();
             receipts.push(PublishedProfileSource {
                 path: path.into(),
-                identity: crate::runtime::file_identity::file_identity(&file)
-                    .unwrap()
-                    .unwrap(),
+                identity: spike_fs::identity::file_identity(&file).unwrap().unwrap(),
             });
         }
         assert!(
@@ -3315,7 +3313,7 @@ mod tests {
         std::fs::rename(restored, &fixture.path).unwrap();
         let restored = [super::super::profile_source_edit::PublishedProfileSource {
             path: fixture.path.clone(),
-            identity: crate::runtime::file_identity::path_identity(&fixture.path)
+            identity: spike_fs::identity::path_identity(&fixture.path)
                 .unwrap()
                 .unwrap(),
         }];
@@ -3353,9 +3351,7 @@ mod tests {
             file.write_all(document.source.as_bytes()).unwrap();
             receipts.push(PublishedProfileSource {
                 path: document.path.clone(),
-                identity: crate::runtime::file_identity::file_identity(&file)
-                    .unwrap()
-                    .unwrap(),
+                identity: spike_fs::identity::file_identity(&file).unwrap().unwrap(),
             });
         }
         let temporary = fixture.root.join("GraphPublication.conf");
@@ -3365,7 +3361,7 @@ mod tests {
             0,
             PublishedProfileSource {
                 path: fixture.path.clone(),
-                identity: crate::runtime::file_identity::path_identity(&fixture.path)
+                identity: spike_fs::identity::path_identity(&fixture.path)
                     .unwrap()
                     .unwrap(),
             },
@@ -3479,7 +3475,7 @@ mod tests {
         std::fs::rename(restored, &fixture.path).unwrap();
         let restored = [PublishedProfileSource {
             path: fixture.path.clone(),
-            identity: crate::runtime::file_identity::path_identity(&fixture.path)
+            identity: spike_fs::identity::path_identity(&fixture.path)
                 .unwrap()
                 .unwrap(),
         }];
@@ -6204,9 +6200,7 @@ mod tests {
             file.write_all(source.as_bytes()).unwrap();
             receipts.push(PublishedProfileSource {
                 path: path.into(),
-                identity: crate::runtime::file_identity::file_identity(&file)
-                    .unwrap()
-                    .unwrap(),
+                identity: spike_fs::identity::file_identity(&file).unwrap().unwrap(),
             });
         }
         assert!(verify_cached_managed_profile_graph(plan).await.is_err());

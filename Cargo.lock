@@ -4233,6 +4233,7 @@ dependencies = [
  "spike-anytls",
  "spike-control-client",
  "spike-control-types",
+ "spike-fs",
  "spike-profile",
  "spike-quic",
  "spike-shadowsocks",
@@ -4268,6 +4269,17 @@ dependencies = [
  "serde_json",
  "spike-core",
  "tokio",
+]
+
+[[package]]
+name = "spike-fs"
+version = "0.1.0"
+dependencies = [
+ "cap-std",
+ "libc",
+ "rand",
+ "tracing",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]

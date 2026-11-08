@@ -13,6 +13,7 @@ categories = ["command-line-utilities", "network-programming"]
 members = [
   ".",
   "crates/spike-profile",
+  "crates/spike-fs",
   "crates/spike-state",
   "crates/spike-control-types",
   "crates/spike-control-client",
@@ -33,6 +34,7 @@ members = [
 default-members = [
   ".",
   "crates/spike-profile",
+  "crates/spike-fs",
   "crates/spike-state",
   "crates/spike-control-types",
   "crates/spike-control-client",
@@ -83,6 +85,7 @@ interop-mtproto = ["interop-tests"]
 
 [dependencies]
 spike-profile = { path = "crates/spike-profile" }
+spike-fs = { path = "crates/spike-fs" }
 spike-state = { path = "crates/spike-state" }
 spike-control-types = { path = "crates/spike-control-types" }
 spike-control-client = { path = "crates/spike-control-client" }

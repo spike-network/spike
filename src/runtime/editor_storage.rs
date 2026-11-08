@@ -10,7 +10,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 #[cfg(windows)]
-pub(in crate::runtime) mod windows;
+use spike_fs::windows;
 #[cfg(windows)]
 use windows::open_directory;
 

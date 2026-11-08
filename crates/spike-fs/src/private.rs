@@ -20,7 +20,7 @@ const DIRECTORY: u32 = 0o040_000;
 
 /// The metadata the identity stores compare across opens.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub(in crate::runtime) struct Stat {
+pub struct Stat {
     len: u64,
     modified: Option<SystemTime>,
     dev: u64,
@@ -30,57 +30,58 @@ pub(in crate::runtime) struct Stat {
     nlink: u64,
 }
 
+#[expect(clippy::len_without_is_empty, reason = "mirrors `fs::Metadata::len`")]
 impl Stat {
-    pub(in crate::runtime) fn is_file(&self) -> bool {
+    pub fn is_file(&self) -> bool {
         self.mode & FILE_TYPE == REGULAR
     }
 
-    pub(in crate::runtime) fn is_dir(&self) -> bool {
+    pub fn is_dir(&self) -> bool {
         self.mode & FILE_TYPE == DIRECTORY
     }
 
-    pub(in crate::runtime) fn len(&self) -> u64 {
+    pub fn len(&self) -> u64 {
         self.len
     }
 
-    pub(in crate::runtime) fn modified(&self) -> io::Result<SystemTime> {
+    pub fn modified(&self) -> io::Result<SystemTime> {
         self.modified
             .ok_or_else(|| io::Error::other("Modification time unavailable"))
     }
 
-    pub(in crate::runtime) fn dev(&self) -> u64 {
+    pub fn dev(&self) -> u64 {
         self.dev
     }
 
-    pub(in crate::runtime) fn ino(&self) -> u64 {
+    pub fn ino(&self) -> u64 {
         self.ino
     }
 
-    pub(in crate::runtime) fn mode(&self) -> u32 {
+    pub fn mode(&self) -> u32 {
         self.mode
     }
 
-    pub(in crate::runtime) fn uid(&self) -> u32 {
+    pub fn uid(&self) -> u32 {
         self.uid
     }
 
-    pub(in crate::runtime) fn nlink(&self) -> u64 {
+    pub fn nlink(&self) -> u64 {
         self.nlink
     }
 }
 
 /// Metadata of an open file or directory.
-pub(in crate::runtime) trait Inspect {
+pub trait Inspect {
     fn stat(&self) -> io::Result<Stat>;
 }
 
 /// Metadata of a directory entry itself, never the target of a link.
-pub(in crate::runtime) trait InspectAt {
+pub trait InspectAt {
     fn stat_at<P: AsRef<Path>>(&self, name: P) -> io::Result<Stat>;
 }
 
 /// Open flags for the private stores.
-pub(in crate::runtime) trait PrivateOpen {
+pub trait PrivateOpen {
     /// Never follow a final link; do not block on special files.
     fn no_follow(&mut self) -> &mut Self;
     /// Open a directory itself without following a link.
@@ -149,7 +150,7 @@ mod platform {
         }
     }
 
-    pub(in crate::runtime) fn stat_path(path: &Path) -> io::Result<Stat> {
+    pub fn stat_path(path: &Path) -> io::Result<Stat> {
         Ok(Stat::from(&std::fs::symlink_metadata(path)?))
     }
 
@@ -185,27 +186,27 @@ mod platform {
     }
 
     /// The owner every private object must have.
-    pub(in crate::runtime) fn current_owner() -> u32 {
+    pub fn current_owner() -> u32 {
         // SAFETY: `geteuid` has no preconditions.
         unsafe { libc::geteuid() }
     }
 
     /// Takes an exclusive advisory lock without waiting. The lock is shared
     /// with every descriptor duplicated or inherited from this one.
-    pub(in crate::runtime) fn try_lock(file: &impl AsRawFd) -> bool {
+    pub fn try_lock(file: &impl AsRawFd) -> bool {
         // SAFETY: the descriptor is open for the duration of the call.
         unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) == 0 }
     }
 
     /// Create a `0700` directory below `parent`.
-    pub(in crate::runtime) fn create_private_dir(parent: &Dir, name: &str) -> io::Result<()> {
+    pub fn create_private_dir(parent: &Dir, name: &str) -> io::Result<()> {
         let mut builder = DirBuilder::new();
         builder.mode(0o700);
         parent.create_dir_with(name, &builder)
     }
 
     /// Persist the entries of `directory`.
-    pub(in crate::runtime) fn sync_directory(directory: &Dir) -> io::Result<()> {
+    pub fn sync_directory(directory: &Dir) -> io::Result<()> {
         directory.try_clone()?.into_std_file().sync_all()
     }
 }
@@ -213,7 +214,7 @@ mod platform {
 #[cfg(windows)]
 mod platform {
     use super::*;
-    use crate::runtime::editor_storage::windows::{access, create_private_directory, information};
+    use crate::windows::{access, create_private_directory, information};
     use cap_std::fs::OpenOptionsExt as _;
     use std::os::windows::ffi::{OsStrExt as _, OsStringExt as _};
     use std::os::windows::io::{AsHandle, AsRawHandle};
@@ -310,7 +311,7 @@ mod platform {
         }
     }
 
-    pub(in crate::runtime) fn stat_path(path: &Path) -> io::Result<Stat> {
+    pub fn stat_path(path: &Path) -> io::Result<Stat> {
         use std::os::windows::fs::OpenOptionsExt as _;
         std::fs::OpenOptions::new()
             .access_mode(READ_CONTROL | FILE_READ_ATTRIBUTES)
@@ -349,13 +350,13 @@ mod platform {
         }
     }
 
-    pub(in crate::runtime) fn current_owner() -> u32 {
+    pub fn current_owner() -> u32 {
         OWNED
     }
 
     /// Takes an exclusive lock on the whole file without waiting. The lock
     /// belongs to this handle and ends when it closes.
-    pub(in crate::runtime) fn try_lock(file: &impl AsRawHandle) -> bool {
+    pub fn try_lock(file: &impl AsRawHandle) -> bool {
         let mut overlapped = OVERLAPPED::default();
         // SAFETY: the handle is open and synchronous, so the call completes
         // before `overlapped` goes out of scope.
@@ -380,7 +381,7 @@ mod platform {
     }
 
     /// The final path of an open directory, as `\\?\` form.
-    pub(in crate::runtime) fn directory_path(directory: &Dir) -> io::Result<std::path::PathBuf> {
+    pub fn directory_path(directory: &Dir) -> io::Result<std::path::PathBuf> {
         let handle = directory.as_handle();
         let mut buffer = vec![0u16; 512];
         loop {
@@ -405,11 +406,7 @@ mod platform {
     }
 
     /// Rename `from` to `to` within `directory`, failing if `to` exists.
-    pub(in crate::runtime) fn rename_no_replace(
-        directory: &Dir,
-        from: &str,
-        to: &str,
-    ) -> io::Result<()> {
+    pub fn rename_no_replace(directory: &Dir, from: &str, to: &str) -> io::Result<()> {
         let base = directory_path(directory)?;
         let wide = |name: &str| {
             base.join(name)
@@ -427,15 +424,15 @@ mod platform {
     }
 
     /// Create a directory below `parent` with a protected owner-only DACL.
-    pub(in crate::runtime) fn create_private_dir(parent: &Dir, name: &str) -> io::Result<()> {
+    pub fn create_private_dir(parent: &Dir, name: &str) -> io::Result<()> {
         create_private_directory(&directory_path(parent)?.join(name))
     }
 
     /// NTFS journals directory changes; a directory handle cannot be flushed
     /// without write access, so this only confirms the handle is usable.
-    pub(in crate::runtime) fn sync_directory(directory: &Dir) -> io::Result<()> {
+    pub fn sync_directory(directory: &Dir) -> io::Result<()> {
         directory.stat().map(drop)
     }
 }
 
-pub(in crate::runtime) use platform::*;
+pub use platform::*;

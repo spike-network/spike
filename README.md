@@ -163,6 +163,11 @@ persistence, including schema handling and deferred lease writes. It depends on
 store assembly and application of restored state to runtime policy and DNS.
 Run `cargo test -p spike-state` to test persistence independently of the app and UI.
 
+`spike-fs` owns the private-file primitives shared by the identity stores and
+profile file transactions: physical file identities, owner-only opens and
+checks, and the Windows owner and DACL helpers behind them. It has no workspace
+dependencies. Run `cargo test -p spike-fs` to test it independently.
+
 `spike-quic` owns shared QUIC session/cache telemetry, datagram adapters,
 obfuscation, port hopping, CONNECT-UDP framing helpers, and the Hysteria2,
 TUIC, and HTTP/3 CONNECT drivers. Core retains resolver installation, policy

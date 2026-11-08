@@ -1,9 +1,9 @@
 //! Guard native file operations with offline configuration dependency snapshots.
 
-use crate::runtime::file_identity::path_identity;
 use anyhow::{Result, anyhow, ensure};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
+use spike_fs::identity::path_identity;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 

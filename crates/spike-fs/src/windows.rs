@@ -1,4 +1,4 @@
-//! Windows identity and owner-only access for editor storage directories.
+//! Windows identity and owner-only access for private directories.
 //!
 //! Directories are opened without following reparse points and keep delete
 //! sharing, so cleanup can remove a tree whose handles are still held; their
@@ -37,7 +37,7 @@ const ACCESS_ALLOWED_ACE_TYPE: u8 = 0;
 const ACCESS_DENIED_ACE_TYPE: u8 = 1;
 
 /// Open a plain directory itself, never the target of a reparse point.
-pub(in crate::runtime) fn open_directory(path: &Path) -> io::Result<std::fs::File> {
+pub fn open_directory(path: &Path) -> io::Result<std::fs::File> {
     let file = std::fs::OpenOptions::new()
         .read(true)
         .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
@@ -50,10 +50,7 @@ pub(in crate::runtime) fn open_directory(path: &Path) -> io::Result<std::fs::Fil
     Ok(file)
 }
 
-pub(in crate::runtime) fn same_directory(
-    first: &impl AsRawHandle,
-    second: &impl AsRawHandle,
-) -> io::Result<bool> {
+pub fn same_directory(first: &impl AsRawHandle, second: &impl AsRawHandle) -> io::Result<bool> {
     let (first, second) = (information(first)?, information(second)?);
     Ok(first.dwVolumeSerialNumber == second.dwVolumeSerialNumber
         && first.nFileIndexHigh == second.nFileIndexHigh
@@ -62,7 +59,7 @@ pub(in crate::runtime) fn same_directory(
 
 /// Create `path` with a protected DACL, so it never inherits broader access
 /// from its parent.
-pub(in crate::runtime) fn create_private_directory(path: &Path) -> io::Result<()> {
+pub fn create_private_directory(path: &Path) -> io::Result<()> {
     let user = token_information(TokenUser)?;
     // SAFETY: a successful `TokenUser` query starts with a `TOKEN_USER`
     // whose SID points into the same buffer.
@@ -117,20 +114,20 @@ pub(in crate::runtime) fn create_private_directory(path: &Path) -> io::Result<()
 /// Owned by this process's user (or its default owner, Administrators when
 /// elevated), and every allow entry is for that user, SYSTEM or
 /// Administrators. Entry kinds this does not interpret are rejected.
-pub(in crate::runtime) fn is_private(object: &impl AsRawHandle) -> io::Result<bool> {
+pub fn is_private(object: &impl AsRawHandle) -> io::Result<bool> {
     let access = access(object)?;
     Ok(access.owned && !access.foreign_read && !access.foreign_write)
 }
 
 /// What an object's owner and DACL grant beyond this process's user.
-pub(in crate::runtime) struct Access {
+pub struct Access {
     /// Owned by this process's user or its default owner.
-    pub(in crate::runtime) owned: bool,
+    pub owned: bool,
     /// Another principal may read it.
-    pub(in crate::runtime) foreign_read: bool,
+    pub foreign_read: bool,
     /// Another principal may modify, delete or re-permission it; also set for
     /// entry kinds this does not interpret.
-    pub(in crate::runtime) foreign_write: bool,
+    pub foreign_write: bool,
 }
 
 /// Rights that change an object, its children, its security or its owner.
@@ -147,7 +144,7 @@ const WRITE_RIGHTS: u32 = 0x0002 // FILE_WRITE_DATA / FILE_ADD_FILE
 
 /// Reads the owner and DACL of a handle opened with `READ_CONTROL`. Deny
 /// entries are ignored, so the result never understates foreign access.
-pub(in crate::runtime) fn access(object: &impl AsRawHandle) -> io::Result<Access> {
+pub fn access(object: &impl AsRawHandle) -> io::Result<Access> {
     let mut owner: PSID = std::ptr::null_mut();
     let mut dacl: *mut ACL = std::ptr::null_mut();
     let mut descriptor = std::ptr::null_mut();
@@ -228,9 +225,7 @@ pub(in crate::runtime) fn access(object: &impl AsRawHandle) -> io::Result<Access
     Ok(access)
 }
 
-pub(in crate::runtime) fn information(
-    file: &impl AsRawHandle,
-) -> io::Result<BY_HANDLE_FILE_INFORMATION> {
+pub fn information(file: &impl AsRawHandle) -> io::Result<BY_HANDLE_FILE_INFORMATION> {
     let mut information = BY_HANDLE_FILE_INFORMATION::default();
     // SAFETY: the handle is open for the duration of the call.
     if unsafe { GetFileInformationByHandle(file.as_raw_handle(), &mut information) } == 0 {

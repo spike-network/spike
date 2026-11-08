@@ -1480,9 +1480,7 @@ mod seed_tests {
                 std::fs::write(&stage, source).unwrap();
                 files.push(PublishedProfileSource {
                     path: target.to_path_buf(),
-                    identity: crate::runtime::file_identity::path_identity(&stage)
-                        .unwrap()
-                        .unwrap(),
+                    identity: spike_fs::identity::path_identity(&stage).unwrap().unwrap(),
                 });
                 let checkpoint = directory.join(format!("publishing-{index}.json"));
                 save_managed_graph_publication_checkpoint(&checkpoint, &plan, &files)
@@ -2141,9 +2139,7 @@ mod seed_tests {
                     file.write_all(source.as_bytes()).unwrap();
                     super::super::super::profile_source_edit::PublishedProfileSource {
                         path: path.into(),
-                        identity: crate::runtime::file_identity::file_identity(&file)
-                            .unwrap()
-                            .unwrap(),
+                        identity: spike_fs::identity::file_identity(&file).unwrap().unwrap(),
                     }
                 })
                 .collect()

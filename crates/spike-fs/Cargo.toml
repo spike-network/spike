@@ -1,0 +1,28 @@
+[package]
+name = "spike-fs"
+version.workspace = true
+edition = "2024"
+description = "Internal private-file primitives for Spike"
+license = "MIT"
+rust-version = "1.99.0"
+publish = false
+
+[dependencies]
+cap-std = "4.0.3"
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
+[target.'cfg(windows)'.dependencies]
+tracing = "0.1"
+windows-sys = { version = "0.61.2", features = [
+  "Win32_Foundation",
+  "Win32_Security",
+  "Win32_Security_Authorization",
+  "Win32_Storage_FileSystem",
+  "Win32_System_IO",
+  "Win32_System_Threading",
+] }
+
+[dev-dependencies]
+rand = "0.10"
