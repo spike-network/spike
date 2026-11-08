@@ -435,7 +435,7 @@ fn writer(identity: &Anchor) -> Result<Writer> {
 mod tests {
     use super::super::tests::install_fixture;
     use super::*;
-    use crate::runtime::editor_storage::tests::Fixture;
+    use crate::runtime::editor::editor_storage::tests::Fixture;
     use std::os::fd::AsRawFd;
     use std::os::unix::fs::PermissionsExt;
     use std::path::PathBuf;

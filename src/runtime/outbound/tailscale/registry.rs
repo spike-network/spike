@@ -679,7 +679,7 @@ fn resolve_binding(
 pub(crate) mod tests {
     use super::*;
     use crate::runtime::directories::ensure_private_directory;
-    use crate::runtime::editor_storage::tests::Fixture;
+    use crate::runtime::editor::editor_storage::tests::Fixture;
     use std::os::unix::fs::{PermissionsExt, symlink};
     use std::sync::Arc;
 

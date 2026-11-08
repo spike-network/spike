@@ -42,13 +42,14 @@ struct EditorAuthorizationRequest {
     definition: spike_core::profile::ProxyDefinition,
     #[serde(default)]
     named_tunnel_draft:
-        Option<spike_core::runtime::named_tunnel_proxy_sources::BoundNamedTunnelProxyDraft>,
+        Option<spike_core::runtime::editor::named_tunnel_proxy_sources::BoundNamedTunnelProxyDraft>,
     #[serde(default)]
     named_tunnel_copy_origin: Option<String>,
     #[serde(default)]
     named_tunnel_copy_graph: Option<u64>,
     #[serde(default)]
-    keystore_draft: Option<spike_core::runtime::profile_section_preview::EditorKeystoreDraft>,
+    keystore_draft:
+        Option<spike_core::runtime::editor::profile_section_preview::EditorKeystoreDraft>,
 }
 
 impl std::fmt::Debug for EditorAuthorizationRequest {
@@ -83,7 +84,7 @@ impl EditorAuthorizationRequest {
             expected_revision: self.expected_revision,
             definition: self.definition,
             named_tunnel_draft: self.named_tunnel_draft.map(|draft| {
-                spike_core::runtime::named_tunnel_proxy_sources::EditorNamedTunnelDraft {
+                spike_core::runtime::editor::named_tunnel_proxy_sources::EditorNamedTunnelDraft {
                     draft,
                     original_name: self.named_tunnel_copy_origin,
                     copy_graph,
@@ -224,13 +225,14 @@ struct EditorDraftProbeRequest {
     definition: spike_core::profile::ProxyDefinition,
     #[serde(default)]
     named_tunnel_draft:
-        Option<spike_core::runtime::named_tunnel_proxy_sources::BoundNamedTunnelProxyDraft>,
+        Option<spike_core::runtime::editor::named_tunnel_proxy_sources::BoundNamedTunnelProxyDraft>,
     #[serde(default)]
     named_tunnel_copy_origin: Option<String>,
     #[serde(default)]
     named_tunnel_copy_graph: Option<u64>,
     #[serde(default)]
-    keystore_draft: Option<spike_core::runtime::profile_section_preview::EditorKeystoreDraft>,
+    keystore_draft:
+        Option<spike_core::runtime::editor::profile_section_preview::EditorKeystoreDraft>,
     timeout_ms: u64,
 }
 
@@ -265,7 +267,7 @@ impl EditorDraftProbeRequest {
             expected_revision: self.expected_revision,
             definition: self.definition,
             named_tunnel_draft: self.named_tunnel_draft.map(|draft| {
-                spike_core::runtime::named_tunnel_proxy_sources::EditorNamedTunnelDraft {
+                spike_core::runtime::editor::named_tunnel_proxy_sources::EditorNamedTunnelDraft {
                     draft,
                     original_name: self.named_tunnel_copy_origin,
                     copy_graph,

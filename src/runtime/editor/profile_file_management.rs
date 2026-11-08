@@ -25,7 +25,7 @@ pub struct ProfileTrashPlan {
     pub documents: Vec<ProfileFileFingerprint>,
 }
 
-pub(super) fn roots(directory: &Path) -> Result<Vec<PathBuf>> {
+pub(in crate::runtime) fn roots(directory: &Path) -> Result<Vec<PathBuf>> {
     let mut result = Vec::new();
     for (index, entry) in std::fs::read_dir(directory)?.enumerate() {
         ensure!(
@@ -111,7 +111,10 @@ pub fn file_identity(file: &std::fs::File) -> std::io::Result<Option<[u64; 2]>> 
     }
 }
 
-pub(super) fn fingerprint(path: &Path, expected: Option<&[u8]>) -> Result<ProfileFileFingerprint> {
+pub(in crate::runtime) fn fingerprint(
+    path: &Path,
+    expected: Option<&[u8]>,
+) -> Result<ProfileFileFingerprint> {
     let bytes = super::profile_import::read_file(path)?;
     ensure!(
         expected.is_none_or(|expected| bytes == expected),

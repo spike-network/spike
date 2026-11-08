@@ -1,8 +1,8 @@
 //! Physical phase guards for an immutable, validated named-tunnel copy batch.
 
 use super::*;
-use crate::runtime::profile_file_management::{ProfileFileFingerprint, fingerprint};
-use crate::runtime::profile_source_edit::{
+use crate::runtime::editor::profile_file_management::{ProfileFileFingerprint, fingerprint};
+use crate::runtime::editor::profile_source_edit::{
     ProfileSourceEditPhase, ProfileSourceTarget, PublishedProfileSource, verify_profile_source_edit,
 };
 use std::sync::Arc;
@@ -13,7 +13,7 @@ use std::sync::Arc;
 pub struct PreparedNamedTunnelCopySave {
     origin: Arc<CachedNamedTunnelCopyGraphSources>,
     proxy_path: PathBuf,
-    plan: crate::runtime::named_tunnel_proxy_editor::NamedTunnelProxyGraphEditPlan,
+    plan: crate::runtime::editor::named_tunnel_proxy_editor::NamedTunnelProxyGraphEditPlan,
     fingerprints: Vec<ProfileFileFingerprint>,
     targets: Vec<ProfileSourceTarget>,
     dependencies: BTreeMap<PathBuf, Option<String>>,
@@ -42,7 +42,7 @@ pub(crate) struct CopyJournalBinding {
 
 #[derive(Serialize)]
 pub(crate) struct CopyReplacementFilePlan<'a> {
-    edit: &'a crate::runtime::named_tunnel_proxy_editor::NamedTunnelProxyEditPlan,
+    edit: &'a crate::runtime::editor::named_tunnel_proxy_editor::NamedTunnelProxyEditPlan,
     candidate_sha256: &'a str,
     fingerprints: &'a [ProfileFileFingerprint],
     source_targets: &'a [ProfileSourceTarget],
@@ -68,7 +68,7 @@ impl CachedNamedTunnelCopyGraphSources {
     /// Freeze the final candidate before entering a multi-file transaction.
     pub async fn prepare_node_save(
         self: Arc<Self>,
-        draft: crate::runtime::named_tunnel_proxy_sources::BoundNamedTunnelProxyDraft,
+        draft: crate::runtime::editor::named_tunnel_proxy_sources::BoundNamedTunnelProxyDraft,
     ) -> Result<PreparedNamedTunnelCopySave> {
         let proxy_path = draft.proxy_path.canonicalize()?;
         let (plan, candidate) = self.validate_node_draft_candidate(draft).await?;
@@ -78,7 +78,7 @@ impl CachedNamedTunnelCopyGraphSources {
 
     pub async fn prepare_node_keystore_save(
         self: Arc<Self>,
-        draft: crate::runtime::named_tunnel_proxy_sources::BoundNamedTunnelProxyDraft,
+        draft: crate::runtime::editor::named_tunnel_proxy_sources::BoundNamedTunnelProxyDraft,
         keystore: &preview::EditorKeystoreDraft,
         acknowledge_shared_references: bool,
     ) -> Result<PreparedNamedTunnelCopySave> {
@@ -100,7 +100,7 @@ impl CachedNamedTunnelCopyGraphSources {
     async fn prepare_save_plan(
         self: Arc<Self>,
         proxy_path: PathBuf,
-        plan: crate::runtime::named_tunnel_proxy_editor::NamedTunnelProxyGraphEditPlan,
+        plan: crate::runtime::editor::named_tunnel_proxy_editor::NamedTunnelProxyGraphEditPlan,
         candidate: remote_include::ProfileWithDocuments,
         shared_references: Vec<profile::KeystoreReferenceChange>,
     ) -> Result<PreparedNamedTunnelCopySave> {
@@ -387,7 +387,7 @@ impl PreparedNamedTunnelCopySave {
 
     pub fn plan(
         &self,
-    ) -> &crate::runtime::named_tunnel_proxy_editor::NamedTunnelProxyGraphEditPlan {
+    ) -> &crate::runtime::editor::named_tunnel_proxy_editor::NamedTunnelProxyGraphEditPlan {
         &self.plan
     }
 

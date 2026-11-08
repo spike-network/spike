@@ -31,7 +31,7 @@ pub struct ProfileRenamePlan {
 
 /// Caller-bound namespace for one root. Remote documents and protected local
 /// sources participate in reference checks without becoming writable.
-pub(super) struct ResolvedRenameNamespace {
+pub(in crate::runtime) struct ResolvedRenameNamespace {
     pub discovery: super::profile_import::LocalProfileDependencies,
     pub profile: profile::Profile,
     pub module_sources: Vec<profile::ModuleResolvedDeclaration>,
@@ -65,7 +65,7 @@ fn local_rename_namespace(root: &Path) -> Result<ResolvedRenameNamespace> {
             .flat_map(|section| &section.entries)
             .any(
                 |entry| matches!(entry, profile::Entry::Include { paths, .. }
-            if paths.iter().any(|path| super::provider::remote_cache::looks_like_url(path)))
+            if paths.iter().any(|path| crate::runtime::provider::remote_cache::looks_like_url(path)))
             ),
         "Remote include sources must be resolved before renaming configuration files"
     );
@@ -192,7 +192,7 @@ fn resolve_reference(
     let value = &reference.value;
     match reference.kind {
         FileReferenceKind::Include => {
-            if super::provider::remote_cache::looks_like_url(&document.to_string_lossy()) {
+            if crate::runtime::provider::remote_cache::looks_like_url(&document.to_string_lossy()) {
                 return None;
             }
             Some(profile::resolve_include_path(base, document, value))
@@ -629,7 +629,7 @@ pub fn plan_profile_rename(
 /// Shared planner for caller-bound namespaces. The caller supplies every profile
 /// root and protected binding on both passes and must recheck external dependencies
 /// before applying the result. This planner never fetches or writes.
-pub(super) fn plan_resolved_profile_rename(
+pub(in crate::runtime) fn plan_resolved_profile_rename(
     directory: &Path,
     path: &Path,
     name: &str,

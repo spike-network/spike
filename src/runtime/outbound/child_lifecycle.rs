@@ -373,7 +373,7 @@ mod tests {
     #[test]
     fn editor_storage_cleanup_failure_still_runs_other_owned_actions() {
         use crate::runtime::ProxyEditorStorage;
-        use crate::runtime::editor_storage::tests::Fixture;
+        use crate::runtime::editor::editor_storage::tests::Fixture;
         use std::sync::atomic::{AtomicBool, Ordering};
         let fixture = Fixture::new();
         let mut owner = ProxyEditorStorage::create(&fixture.parent, &fixture.active).unwrap();
@@ -399,7 +399,7 @@ mod tests {
     #[test]
     fn editor_storage_child_cleanup_preserves_a_replaced_path() {
         use crate::runtime::ProxyEditorStorage;
-        use crate::runtime::editor_storage::tests::Fixture;
+        use crate::runtime::editor::editor_storage::tests::Fixture;
         let fixture = Fixture::new();
         let mut owner = ProxyEditorStorage::create(&fixture.parent, &fixture.active).unwrap();
         let lease = owner.lease().unwrap();
@@ -425,7 +425,7 @@ mod tests {
     #[tokio::test]
     async fn editor_storage_child_tracker_retains_lease_until_exit_acknowledgement() {
         use crate::runtime::ProxyEditorStorage;
-        use crate::runtime::editor_storage::tests::Fixture;
+        use crate::runtime::editor::editor_storage::tests::Fixture;
         let fixture = Fixture::new();
         let mut owner = ProxyEditorStorage::create(&fixture.parent, &fixture.active).unwrap();
         let context = ConnectorDnsContext::new_with_storage(None, Some(owner.lease().unwrap()));
@@ -454,7 +454,7 @@ mod tests {
     #[test]
     fn editor_storage_lost_child_receipt_permanently_prevents_cleanup() {
         use crate::runtime::ProxyEditorStorage;
-        use crate::runtime::editor_storage::tests::Fixture;
+        use crate::runtime::editor::editor_storage::tests::Fixture;
         let fixture = Fixture::new();
         let mut owner = ProxyEditorStorage::create(&fixture.parent, &fixture.active).unwrap();
         let tracker = Arc::new(ChildExitTracker::with_storage(Some(owner.lease().unwrap())));

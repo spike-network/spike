@@ -219,13 +219,13 @@ impl DraftAuthorization {
 #[cfg(all(test, unix))]
 mod save_tests {
     use super::*;
-    use crate::runtime::{ProxyEditorStorage, editor_storage::tests::Fixture};
+    use crate::runtime::{ProxyEditorStorage, editor::editor_storage::tests::Fixture};
     use std::os::unix::fs::OpenOptionsExt;
 
     #[tokio::test]
     async fn tailscale_identity_matches_frozen_copy_candidate_not_original_section() {
-        use crate::runtime::named_tunnel_proxy_editor::ProxyDraftMutation;
-        use crate::runtime::named_tunnel_proxy_sources::BoundNamedTunnelProxyDraft;
+        use crate::runtime::editor::named_tunnel_proxy_editor::ProxyDraftMutation;
+        use crate::runtime::editor::named_tunnel_proxy_sources::BoundNamedTunnelProxyDraft;
         let fixture = Fixture::new();
         let owner = fixture.parent.join("Owner.conf");
         let leaf = fixture.parent.join("Tunnel.conf");
@@ -237,7 +237,7 @@ mod save_tests {
             .unwrap()
             .remove(0);
         let prepared =
-            crate::runtime::profile_unlink_transaction::prepare_copied_named_tunnel_proxy_graph(
+            crate::runtime::editor::profile_unlink_transaction::prepare_copied_named_tunnel_proxy_graph(
                 &owner,
                 &owner,
                 &cache,

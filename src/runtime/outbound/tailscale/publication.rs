@@ -1,8 +1,8 @@
 //! Owner-bound publication journal. Runtime activation remains a separate handoff.
 
 use super::{registry::Anchor, staging::StagedIdentity};
+use crate::runtime::editor::profile_section_preview::EditorProxyKeystoreEditPlan;
 use crate::runtime::private_fs::{self, Inspect as _, InspectAt as _, PrivateOpen as _, Stat};
-use crate::runtime::profile_section_preview::EditorProxyKeystoreEditPlan;
 use anyhow::{Result, anyhow, ensure};
 use serde::Serialize;
 use sha2::{Digest, Sha256};
@@ -248,11 +248,11 @@ impl PreparedPublication {
         preview: &str,
         plan: &EditorProxyKeystoreEditPlan,
     ) -> Result<Self> {
-        crate::runtime::profile_source_edit::verify_profile_source_edit(
+        crate::runtime::editor::profile_source_edit::verify_profile_source_edit(
             &plan.documents,
             &plan.fingerprints,
             &plan.source_targets,
-            crate::runtime::profile_source_edit::ProfileSourceEditPhase::Original,
+            crate::runtime::editor::profile_source_edit::ProfileSourceEditPhase::Original,
         )?;
         ensure!(
             preview.len() == 32
@@ -348,15 +348,15 @@ impl PreparedPublication {
         staged: &StagedIdentity,
         scope: [u8; 32],
         preview: &str,
-        plan: &crate::runtime::profile_unlink_transaction::PreparedNamedTunnelCopySave,
+        plan: &crate::runtime::editor::profile_unlink_transaction::PreparedNamedTunnelCopySave,
         creations: &[SealedCreationGuard],
     ) -> Result<Self> {
         let binding = plan.journal_binding()?;
-        crate::runtime::profile_source_edit::verify_profile_source_edit(
+        crate::runtime::editor::profile_source_edit::verify_profile_source_edit(
             &plan.plan().edit.documents,
             &binding.fingerprints,
             &binding.targets,
-            crate::runtime::profile_source_edit::ProfileSourceEditPhase::Original,
+            crate::runtime::editor::profile_source_edit::ProfileSourceEditPhase::Original,
         )?;
         ensure!(
             plan.plan().edit.section == "Tailscale",
@@ -572,7 +572,7 @@ impl PreparedPublication {
     pub(crate) fn checkpoint_copy_files(
         &mut self,
         preview: &str,
-        plan: &crate::runtime::profile_unlink_transaction::PreparedNamedTunnelCopySave,
+        plan: &crate::runtime::editor::profile_unlink_transaction::PreparedNamedTunnelCopySave,
         creations: &[SealedCreationGuard],
         candidates: &files::SealedFiles,
         restores: &files::SealedFiles,
@@ -711,7 +711,7 @@ impl PreparedPublication {
     pub(crate) fn publish_copy_registration(
         &mut self,
         registration: &mut registration::Registration,
-        plan: &crate::runtime::profile_unlink_transaction::PreparedNamedTunnelCopySave,
+        plan: &crate::runtime::editor::profile_unlink_transaction::PreparedNamedTunnelCopySave,
         creations: &creations::SealedCreations,
         candidates: &files::SealedFiles,
     ) -> Result<()> {
@@ -804,7 +804,7 @@ impl PreparedPublication {
     pub(crate) fn prepare_copy_runtime_commit(
         &mut self,
         registration: &registration::Registration,
-        plan: &crate::runtime::profile_unlink_transaction::PreparedNamedTunnelCopySave,
+        plan: &crate::runtime::editor::profile_unlink_transaction::PreparedNamedTunnelCopySave,
         creations: &creations::SealedCreations,
         candidates: &files::SealedFiles,
         runtime_revision: u64,
@@ -1095,11 +1095,13 @@ pub(crate) mod tests {
     use super::super::identity::AuthorizedIdentity;
     pub(crate) use super::files::tests::stage_contents;
     use super::*;
-    use crate::runtime::named_tunnel_proxy_editor::{NamedTunnelSourceDraft, ProxyDraftMutation};
-    use crate::runtime::profile_section_preview::{
+    use crate::runtime::editor::named_tunnel_proxy_editor::{
+        NamedTunnelSourceDraft, ProxyDraftMutation,
+    };
+    use crate::runtime::editor::profile_section_preview::{
         EditorProxySaveDraft, EditorTestSources, read_cached_named_tunnel_proxy_sources,
     };
-    use crate::runtime::{ProxyEditorStorage, editor_storage::tests::Fixture};
+    use crate::runtime::{ProxyEditorStorage, editor::editor_storage::tests::Fixture};
     use std::os::unix::fs::{PermissionsExt, symlink};
 
     fn private_write(path: &Path, bytes: &[u8]) {
@@ -2393,7 +2395,7 @@ pub(crate) mod tests {
         .unwrap();
         let node = EditorProxySaveDraft::NamedTunnel {
             original_name: None,
-            draft: crate::runtime::named_tunnel_proxy_sources::BoundNamedTunnelProxyDraft {
+            draft: crate::runtime::editor::named_tunnel_proxy_sources::BoundNamedTunnelProxyDraft {
                 profile_path: owner.clone(),
                 proxy_path: owner.clone(),
                 installed_dir: None,
@@ -2464,13 +2466,15 @@ pub(crate) mod tests {
             prepared_fixture(&fixture).await;
         let alias = fixture.parent.join("Alias.conf");
         symlink(&owner, &alias).unwrap();
-        plan.fingerprints
-            .push(crate::runtime::profile_file_management::fingerprint(&alias, None).unwrap());
-        plan.source_targets
-            .push(crate::runtime::profile_source_edit::ProfileSourceTarget {
+        plan.fingerprints.push(
+            crate::runtime::editor::profile_file_management::fingerprint(&alias, None).unwrap(),
+        );
+        plan.source_targets.push(
+            crate::runtime::editor::profile_source_edit::ProfileSourceTarget {
                 path: alias,
                 target: owner.clone(),
-            });
+            },
+        );
         let mut journal = PreparedPublication::create(
             &fixture.active.state_dir,
             &staged,

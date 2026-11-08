@@ -209,7 +209,7 @@ where
             document
         } else {
             ensure!(
-                super::provider::remote_cache::looks_like_url(&value),
+                crate::runtime::provider::remote_cache::looks_like_url(&value),
                 "Local rule resources require a physical source selection"
             );
             let content = remote(value.clone()).await?;
@@ -308,7 +308,7 @@ pub(crate) fn rule_resource_view_reference(
             .flat_map(|section| section.entries.iter().filter_map(|entry| entry.file()))
             .find(|path| {
                 let origin = path.to_string_lossy();
-                super::provider::remote_cache::looks_like_url(&origin)
+                crate::runtime::provider::remote_cache::looks_like_url(&origin)
                     && hex::encode(Sha256::digest(origin.as_bytes())) == *id
             })
             .cloned()
@@ -411,7 +411,7 @@ pub(crate) fn rule_resource_view_reference(
     if profile::builtin_ruleset(&value).is_none() && named_ruleset_name(profile, &value)?.is_none()
     {
         ensure!(
-            super::provider::remote_cache::looks_like_url(&value),
+            crate::runtime::provider::remote_cache::looks_like_url(&value),
             "Local rule resources require a physical source selection"
         );
     }
@@ -575,7 +575,7 @@ fn named_resource_document(
     if origins.len() == 1
         && let Some(origin) = origins.first()
         && origin != std::path::Path::new("<string>")
-        && !super::provider::remote_cache::looks_like_url(&origin.to_string_lossy())
+        && !crate::runtime::provider::remote_cache::looks_like_url(&origin.to_string_lossy())
     {
         let canonical = origin.canonicalize()?;
         if let Some(source) = catalog
@@ -613,7 +613,9 @@ fn named_resource_document(
     }
     let declarations: Vec<_> = origins
         .into_iter()
-        .filter(|origin| !super::provider::remote_cache::looks_like_url(&origin.to_string_lossy()))
+        .filter(|origin| {
+            !crate::runtime::provider::remote_cache::looks_like_url(&origin.to_string_lossy())
+        })
         .collect();
     let declarations = if declarations.is_empty() {
         vec![request.path.clone()]
@@ -915,7 +917,7 @@ fn load_with_namespace(
     };
     let value = value.ok_or_else(|| anyhow!("rule resource path is missing"))?;
     ensure!(
-        !super::provider::remote_cache::looks_like_url(&value),
+        !crate::runtime::provider::remote_cache::looks_like_url(&value),
         "remote rule resources cannot be edited as local files"
     );
     let base = request
@@ -991,7 +993,7 @@ fn load_with_namespace(
             .chain(section.entries.iter().filter_map(|entry| entry.file()))
     }) {
         if source != std::path::Path::new("<string>")
-            && !super::provider::remote_cache::looks_like_url(&source.to_string_lossy())
+            && !crate::runtime::provider::remote_cache::looks_like_url(&source.to_string_lossy())
         {
             protected_paths.insert(source.canonicalize()?);
         }
@@ -1093,7 +1095,7 @@ fn load_with_namespace(
         for entry in &section.entries {
             if entry.line() == request.line
                 && let Some(file) = entry.file()
-                && !super::provider::remote_cache::looks_like_url(&file.to_string_lossy())
+                && !crate::runtime::provider::remote_cache::looks_like_url(&file.to_string_lossy())
                 && file.canonicalize()? == selected
             {
                 logical_resources.push(profile::resolve_ruleset_local_path(
@@ -1310,7 +1312,7 @@ pub(crate) fn local_remote_reference_with_namespace(
         .as_ref()
         .ok_or_else(|| anyhow!("rule resource path is missing"))?;
     ensure!(
-        super::provider::remote_cache::looks_like_url(value)
+        crate::runtime::provider::remote_cache::looks_like_url(value)
             && profile::builtin_ruleset(value).is_none()
             && named_ruleset_name(&namespace.profile, value)?.is_none(),
         "selected declaration does not reference a remote rule resource"
@@ -1469,7 +1471,7 @@ fn load_nested_with_namespace(
                 .ok_or_else(|| anyhow!("named ruleset declaration source is unavailable"))?;
             if profile::builtin_ruleset(value).is_none()
                 && named_ruleset_name(expanded, value)?.is_none()
-                && !super::provider::remote_cache::looks_like_url(value)
+                && !crate::runtime::provider::remote_cache::looks_like_url(value)
             {
                 let paths: std::collections::BTreeSet<_> = origins
                     .iter()
@@ -1530,7 +1532,7 @@ fn load_nested_with_namespace(
             )
         } else {
             ensure!(
-                !super::provider::remote_cache::looks_like_url(value),
+                !crate::runtime::provider::remote_cache::looks_like_url(value),
                 "nested remote rule resources require a bound runtime or cached view"
             );
             let logical = profile::resolve_ruleset_local_path(
@@ -1883,7 +1885,7 @@ pub(crate) fn bound_resource_candidate(
         .iter()
         .map(|document| (document.path.clone(), document.source.clone()))
         .collect();
-    super::provider::remote_include::apply_loaded_modules(
+    crate::runtime::provider::remote_include::apply_loaded_modules(
         parsed,
         &declaration.path,
         &Default::default(),
@@ -1921,7 +1923,7 @@ fn candidate_source_namespace(
             .iter()
             .map(|document| (document.path.clone(), document.original.clone()))
             .collect();
-        return super::provider::remote_include::apply_loaded_modules(
+        return crate::runtime::provider::remote_include::apply_loaded_modules(
             parsed,
             &declaration.path,
             &Default::default(),
@@ -1960,7 +1962,9 @@ fn guarded_candidate_namespace(
                 .chain(section.entries.iter().filter_map(|entry| entry.file()))
         }))
         .filter(|path| path.as_path() != std::path::Path::new("<string>"))
-        .filter(|path| !super::provider::remote_cache::looks_like_url(&path.to_string_lossy()))
+        .filter(|path| {
+            !crate::runtime::provider::remote_cache::looks_like_url(&path.to_string_lossy())
+        })
         .map(|path| path.canonicalize().map_err(Into::into))
         .collect::<Result<_>>()?;
     for path in origins {

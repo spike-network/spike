@@ -1577,7 +1577,7 @@ mod seed_tests {
             fixture.add_independent_general();
             let path = checkpoint_directory(&fixture).join("cache-intent.json");
             let child = std::process::Command::new(std::env::current_exe().unwrap())
-                .args(["--exact", "runtime::profile_unlink_transaction::managed_graph_copy::seed_tests::cache_commit_checkpoint_process_fixture", "--ignored"])
+                .args(["--exact", "runtime::editor::profile_unlink_transaction::managed_graph_copy::seed_tests::cache_commit_checkpoint_process_fixture", "--ignored"])
                 .env("SPIKE_TEST_GRAPH_COMMIT_ROOT", &fixture.root)
                 .env("SPIKE_TEST_GRAPH_COMMIT_BOUNDARY", boundary)
                 .output().unwrap();

@@ -43,7 +43,7 @@ pub fn plan_copied_named_tunnel_graph(
     .map_err(anyhow::Error::msg)
 }
 
-pub(super) fn resolve_section_graph_references(
+pub(in crate::runtime) fn resolve_section_graph_references(
     root: &Path,
     documents: &[PolicyFileEdit],
     target: &LinkedProfileSection,
@@ -78,8 +78,8 @@ pub(super) fn resolve_section_graph_references(
         )
         .map_err(|_| anyhow!("Section graph source is invalid"))?;
         let parent = path.to_string_lossy();
-        let remote_parent =
-            super::provider::remote_cache::looks_like_url(&parent).then_some(parent.as_ref());
+        let remote_parent = crate::runtime::provider::remote_cache::looks_like_url(&parent)
+            .then_some(parent.as_ref());
         for block in physical
             .sections
             .iter()
@@ -92,7 +92,7 @@ pub(super) fn resolve_section_graph_references(
                 let mut targets = Vec::new();
                 for reference in paths {
                     let target = if remote_parent.is_some()
-                        || super::provider::remote_cache::looks_like_url(reference)
+                        || crate::runtime::provider::remote_cache::looks_like_url(reference)
                     {
                         PathBuf::from(
                             profile::resolve_remote_include_url(remote_parent, reference).map_err(
@@ -143,7 +143,7 @@ pub fn materialize_unlinked_section(
 
 /// Relocate physical copied rows using the same resource rules as flattened
 /// unlinking. Include rows and their conditions are not changed here.
-pub(super) fn relocate_section_resources(
+pub(in crate::runtime) fn relocate_section_resources(
     namespace: &Profile,
     original: &Profile,
     target: &LinkedProfileSection,
@@ -316,7 +316,7 @@ fn relocate_reference(
     source: &Path,
     reference: &str,
 ) -> Result<Option<String>> {
-    if super::provider::remote_cache::looks_like_url(reference)
+    if crate::runtime::provider::remote_cache::looks_like_url(reference)
         || profile::builtin_ruleset(reference).is_some()
         || profile.sections_named("Ruleset").any(|block| {
             block

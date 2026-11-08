@@ -198,7 +198,7 @@ async fn editor_physical_network_freezes_helper_view_and_rejects_incoherent_inpu
 async fn editor_context_retirement_preserves_ownership_until_tasks_and_children_exit() {
     use crate::runtime::ProxyEditorStorage;
     use crate::runtime::outbound::child_lifecycle::ManagedChild;
-    let fixture = crate::runtime::editor_storage::tests::Fixture::new();
+    let fixture = crate::runtime::editor::editor_storage::tests::Fixture::new();
     let profile = parse_str("[Rule]\nFINAL,DIRECT\n", &ParseOptions::default()).unwrap();
     let active = PolicyEngine::with_runtime_context(
         PolicyTable::from_profile(&profile).unwrap(),
@@ -316,7 +316,7 @@ async fn editor_context_retirement_preserves_ownership_until_tasks_and_children_
 #[tokio::test]
 async fn editor_storage_follows_forked_engine_dns_and_blocking_worker_lifetimes() {
     use crate::runtime::ProxyEditorStorage;
-    use crate::runtime::editor_storage::tests::Fixture;
+    use crate::runtime::editor::editor_storage::tests::Fixture;
     let fixture = Fixture::new();
     let profile = parse_str(
         "[Proxy]\nSaved = direct\n[Rule]\nFINAL,DIRECT\n",

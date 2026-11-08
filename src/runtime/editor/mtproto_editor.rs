@@ -70,7 +70,7 @@ fn validate_fields(profile: &profile::Profile) -> Result<()> {
                         matches!(url.scheme(), "http" | "https") && url.host_str().is_some()
                     })
             }
-            "secret" => super::inbound::mtproto::parse_secret(value).is_ok(),
+            "secret" => crate::runtime::inbound::mtproto::parse_secret(value).is_ok(),
             _ => true,
         };
         ensure!(
@@ -83,9 +83,12 @@ fn validate_fields(profile: &profile::Profile) -> Result<()> {
 
 fn validate_complete(profile: &profile::Profile) -> Result<()> {
     validate_fields(profile)?;
-    let config = super::inbound::mtproto::MtprotoConfig::from_profile_with_port(profile, None)
-        .map_err(|_| anyhow!("MTProto requires a listener address, valid port and valid secret"))?
-        .ok_or_else(|| anyhow!("Missing MTProto section"))?;
+    let config =
+        crate::runtime::inbound::mtproto::MtprotoConfig::from_profile_with_port(profile, None)
+            .map_err(|_| {
+                anyhow!("MTProto requires a listener address, valid port and valid secret")
+            })?
+            .ok_or_else(|| anyhow!("Missing MTProto section"))?;
     config
         .listen_addr()
         .map_err(|_| anyhow!("Invalid MTProto listener address"))?;

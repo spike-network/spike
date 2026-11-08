@@ -1,11 +1,11 @@
 //! Pin native-publisher candidate and restore inodes before source changes.
 //! Receipts validate files only; they do not authorize identity publication.
 
-use crate::runtime::private_fs::{self, Inspect as _, InspectAt as _, PrivateOpen as _, Stat};
-use crate::runtime::profile_section_preview::EditorProxyKeystoreEditPlan;
-use crate::runtime::profile_source_edit::{
+use crate::runtime::editor::profile_section_preview::EditorProxyKeystoreEditPlan;
+use crate::runtime::editor::profile_source_edit::{
     ProfileSourceEditPhase, PublishedProfileSource, verify_profile_source_edit,
 };
+use crate::runtime::private_fs::{self, Inspect as _, InspectAt as _, PrivateOpen as _, Stat};
 use anyhow::{Result, anyhow, ensure};
 use cap_std::fs::Dir;
 use sha2::{Digest, Sha256};
@@ -17,8 +17,11 @@ use std::time::SystemTime;
 
 pub(crate) trait FilePlan: serde::Serialize {
     fn documents(&self) -> &[crate::profile::PolicyFileEdit];
-    fn fingerprints(&self) -> &[crate::runtime::profile_file_management::ProfileFileFingerprint];
-    fn source_targets(&self) -> &[crate::runtime::profile_source_edit::ProfileSourceTarget];
+    fn fingerprints(
+        &self,
+    ) -> &[crate::runtime::editor::profile_file_management::ProfileFileFingerprint];
+    fn source_targets(&self)
+    -> &[crate::runtime::editor::profile_source_edit::ProfileSourceTarget];
 }
 
 impl FilePlan for EditorProxyKeystoreEditPlan {
@@ -26,11 +29,15 @@ impl FilePlan for EditorProxyKeystoreEditPlan {
         &self.documents
     }
 
-    fn fingerprints(&self) -> &[crate::runtime::profile_file_management::ProfileFileFingerprint] {
+    fn fingerprints(
+        &self,
+    ) -> &[crate::runtime::editor::profile_file_management::ProfileFileFingerprint] {
         &self.fingerprints
     }
 
-    fn source_targets(&self) -> &[crate::runtime::profile_source_edit::ProfileSourceTarget] {
+    fn source_targets(
+        &self,
+    ) -> &[crate::runtime::editor::profile_source_edit::ProfileSourceTarget] {
         &self.source_targets
     }
 }
@@ -712,9 +719,9 @@ impl SealedFiles {
 pub(super) mod tests {
     use super::super::tests::prepared_fixture;
     use super::*;
-    use crate::runtime::editor_storage::tests::Fixture;
-    use crate::runtime::profile_file_management::fingerprint;
-    use crate::runtime::profile_source_edit::ProfileSourceTarget;
+    use crate::runtime::editor::editor_storage::tests::Fixture;
+    use crate::runtime::editor::profile_file_management::fingerprint;
+    use crate::runtime::editor::profile_source_edit::ProfileSourceTarget;
     use std::io::Write;
     use std::os::unix::fs::{OpenOptionsExt as _, PermissionsExt, symlink};
 

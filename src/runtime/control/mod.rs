@@ -357,7 +357,7 @@ pub struct ControlPlane {
     profile_log_reload: bool,
     network_change_events: AtomicU64,
     host_network_provided: AtomicBool,
-    editor_network: crate::runtime::editor_network::EditorNetworkTracker,
+    editor_network: crate::runtime::editor::editor_network::EditorNetworkTracker,
     last_network_change: StdMutex<Option<(u64, String)>>,
     script_control_plane: StdMutex<Option<Weak<ControlPlane>>>,
     script_event_sender: tokio::sync::mpsc::Sender<crate::runtime::script::ScriptEvent>,
@@ -787,7 +787,7 @@ impl ControlPlane {
         &self,
         url: &str,
         directory: &Path,
-    ) -> Result<crate::runtime::profile_import::ProfileImportPlan> {
+    ) -> Result<crate::runtime::editor::profile_import::ProfileImportPlan> {
         crate::profile::ManagedConfig::parse(url)
             .context("profile URL must use HTTPS or loopback HTTP")?;
         ensure!(directory.is_dir(), "profile folder is unavailable");
@@ -813,7 +813,7 @@ impl ControlPlane {
             &fetch_policy,
         )
         .await?;
-        crate::runtime::profile_import::plan_downloaded_profile(url, &text, directory)
+        crate::runtime::editor::profile_import::plan_downloaded_profile(url, &text, directory)
     }
 
     pub(crate) async fn refresh_managed_profile(&self, force: bool) -> Result<bool> {

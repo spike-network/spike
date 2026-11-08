@@ -11,20 +11,17 @@ pub(crate) mod client_metadata;
 mod control;
 mod device;
 mod directories;
-mod editor_storage;
+pub mod editor;
 #[doc(hidden)]
-pub use editor_storage::{ProxyEditorStorage, ProxyEditorStorageLease};
+pub use editor::editor_storage::{ProxyEditorStorage, ProxyEditorStorageLease};
 mod dns;
 mod domain_pattern;
 mod embedded_tun;
 mod engine;
 mod log_file;
 pub use embedded_tun::{EmbeddedTunPlan, WINDOWS_TUN_ADAPTER, prepare_embedded_tun_plan};
-mod domain_set_editor;
-mod editor_network;
 mod etc_hosts;
 mod general;
-mod general_service_preview;
 mod geoip;
 pub use geoip::BundledGeodata;
 mod group;
@@ -37,16 +34,11 @@ mod listen;
 pub(crate) mod live_listeners;
 mod metered;
 pub(crate) mod modules;
-mod mtproto_editor;
-#[doc(hidden)]
-pub mod named_tunnel_proxy_editor;
-#[doc(hidden)]
-pub mod named_tunnel_proxy_sources;
 mod network;
 pub use network::NetworkUnavailable;
 mod network_change;
 mod ssid_setting;
-pub use editor_network::EditorNetworkRevision;
+pub use editor::editor_network::EditorNetworkRevision;
 mod outbound;
 mod panel;
 pub use panel::PanelTrigger;
@@ -55,19 +47,6 @@ mod private_fs;
 mod process;
 mod process_path;
 pub use process::{SocketOwnerLookup, SocketOwnerQuery, SocketOwners, set_socket_owner_lookup};
-pub mod profile_file_management;
-pub mod profile_import;
-#[doc(hidden)]
-pub mod profile_reference_editor;
-#[doc(hidden)]
-pub mod profile_rename;
-#[doc(hidden)]
-pub mod profile_section_preview;
-pub mod profile_source_edit;
-#[doc(hidden)]
-pub mod profile_unlink;
-#[doc(hidden)]
-pub mod profile_unlink_transaction;
 mod provider;
 mod reject;
 mod router;
@@ -77,9 +56,6 @@ mod state;
 mod stats;
 mod stream;
 mod systemd;
-mod tailscale_editor;
-#[doc(hidden)]
-pub mod tailscale_identities;
 mod throughput_tasks;
 pub(crate) mod transport;
 pub(crate) mod udp_relay;
@@ -233,7 +209,7 @@ pub use control::{
 };
 pub use directories::{DirectoryOverrides, RuntimeDirectories};
 pub use dns::{dns_script_names, inspect_host_mapping};
-pub use domain_set_editor::{
+pub use editor::domain_set_editor::{
     DomainSetDocument, DomainSetEditPlan, DomainSetEditRequest, DomainSetReadRequest,
     LocalRuleResourceSnapshotDocument, LocalRuleResourceSnapshotRequest,
     NestedRuleResourceDocument, NestedRuleResourceEditRequest, NestedRuleResourceReadRequest,
@@ -243,14 +219,7 @@ pub use domain_set_editor::{
     plan_rule_resource_edit, plan_rule_resource_source_edit, read_domain_set_resource,
     read_nested_rule_resource, read_rule_resource, read_rule_resource_sources,
 };
-pub use engine::{
-    LogFormat, RunOptions, RuntimeControl, TunDescriptor, run, run_embedded,
-    run_with_dashboard_assets,
-};
-pub use general::{
-    ControllerAccess, GeneralSettings, LogLevel, SkipPattern, UdpPolicyNotSupportedBehaviour,
-};
-pub use general_service_preview::{
+pub use editor::general_service_preview::{
     GeneralProxyListenerOverrides, GeneralProxyRemoteAccess,
     GeneralProxyRemoteAccessUnavailableReason, GeneralServiceNotice, GeneralServicePreview,
     GeneralServicePreviewState, migrate_general_proxy_listeners_for_editor,
@@ -259,6 +228,19 @@ pub use general_service_preview::{
     preview_general_proxy_remote_access_with_overrides_for_editor, preview_general_services,
     set_general_proxy_remote_access_for_editor,
     set_general_proxy_remote_access_with_overrides_for_editor,
+};
+pub use editor::mtproto_editor::{
+    MTPROTO_EDITOR_FIELDS, update_mtproto_editor_source, validate_mtproto_editor_file,
+};
+pub use editor::tailscale_editor::{
+    update_tailscale_editor_source, validate_tailscale_editor_file,
+};
+pub use engine::{
+    LogFormat, RunOptions, RuntimeControl, TunDescriptor, run, run_embedded,
+    run_with_dashboard_assets,
+};
+pub use general::{
+    ControllerAccess, GeneralSettings, LogLevel, SkipPattern, UdpPolicyNotSupportedBehaviour,
 };
 pub use group::PolicyEngine;
 pub use http_inspect::editor::{
@@ -278,9 +260,6 @@ pub use limits::{
     MAX_CONFIGURED_TIMEOUT, RuntimeLimits,
 };
 pub use listen::{ListenPlan, UnsafeListenerConfiguration};
-pub use mtproto_editor::{
-    MTPROTO_EDITOR_FIELDS, update_mtproto_editor_source, validate_mtproto_editor_file,
-};
 pub use outbound::wireguard::editor::{
     WireGuardBlockChange, WireGuardPeerEditorDefinition, parse_wireguard_editor_peers,
     serialize_wireguard_editor_peers, update_wireguard_editor_blocks,
@@ -313,4 +292,3 @@ pub use spike_quic::proxy_headers::{
     ProxyHeader, parse_for_editor as parse_proxy_headers,
     serialize_for_editor as serialize_proxy_headers,
 };
-pub use tailscale_editor::{update_tailscale_editor_source, validate_tailscale_editor_file};

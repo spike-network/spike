@@ -1611,7 +1611,7 @@ mod tests {
         tests::{discarded, prepared_fixture, released},
     };
     use super::*;
-    use crate::runtime::editor_storage::tests::Fixture;
+    use crate::runtime::editor::editor_storage::tests::Fixture;
     use std::os::fd::AsRawFd;
     use std::os::unix::fs::{MetadataExt as _, OpenOptionsExt, PermissionsExt, symlink};
 
@@ -1710,8 +1710,8 @@ mod tests {
     }
 
     async fn copy_lifecycle(outcome: CopyOutcome) {
-        use crate::runtime::named_tunnel_proxy_editor::ProxyDraftMutation;
-        use crate::runtime::named_tunnel_proxy_sources::BoundNamedTunnelProxyDraft;
+        use crate::runtime::editor::named_tunnel_proxy_editor::ProxyDraftMutation;
+        use crate::runtime::editor::named_tunnel_proxy_sources::BoundNamedTunnelProxyDraft;
         use EditorTailscaleJournalState::*;
         let fixture = Fixture::new();
         let (mut storage, old_identity, mut old_stage, _, owner, _) =
@@ -1735,7 +1735,7 @@ mod tests {
             .unwrap()
             .remove(0);
         let prepared =
-            crate::runtime::profile_unlink_transaction::prepare_copied_named_tunnel_proxy_graph(
+            crate::runtime::editor::profile_unlink_transaction::prepare_copied_named_tunnel_proxy_graph(
                 &owner,
                 &owner,
                 &fixture.parent.join("copy-cache"),
@@ -3225,22 +3225,27 @@ mod tests {
             original: "# mock-original\n".into(),
             source: "# mock-candidate\n".into(),
         });
-        plan.fingerprints
-            .push(crate::runtime::profile_file_management::fingerprint(&dependency, None).unwrap());
-        plan.source_targets
-            .push(crate::runtime::profile_source_edit::ProfileSourceTarget {
+        plan.fingerprints.push(
+            crate::runtime::editor::profile_file_management::fingerprint(&dependency, None)
+                .unwrap(),
+        );
+        plan.source_targets.push(
+            crate::runtime::editor::profile_source_edit::ProfileSourceTarget {
                 path: dependency.clone(),
                 target: dependency.clone(),
-            });
+            },
+        );
         let alias = fixture.parent.join("Alias.conf");
         symlink(&owner, &alias).unwrap();
-        plan.fingerprints
-            .push(crate::runtime::profile_file_management::fingerprint(&alias, None).unwrap());
-        plan.source_targets
-            .push(crate::runtime::profile_source_edit::ProfileSourceTarget {
+        plan.fingerprints.push(
+            crate::runtime::editor::profile_file_management::fingerprint(&alias, None).unwrap(),
+        );
+        plan.source_targets.push(
+            crate::runtime::editor::profile_source_edit::ProfileSourceTarget {
                 path: alias,
                 target: owner.clone(),
-            });
+            },
+        );
         let mut journal = PreparedPublication::create(
             &fixture.active.state_dir,
             &staged,

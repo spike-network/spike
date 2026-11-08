@@ -25,7 +25,7 @@ pub fn file_editor_namespace_info(path: &Path, installed_dir: Option<&Path>) -> 
             return Ok(true);
         }
         if let Some(dir) = installed_dir {
-            let catalog = super::modules::ModuleCatalog::at(dir);
+            let catalog = crate::runtime::modules::ModuleCatalog::at(dir);
             if catalog.list()?.iter().any(|module| module.enabled) {
                 return Ok(true);
             }
@@ -251,7 +251,7 @@ pub fn document_errors(profile: &Profile) -> Vec<String> {
         .map(|diagnostic| diagnostic.message.clone())
         .collect();
     errors.extend(crate::profile::keystore_reference_errors(profile));
-    let scripts = super::dns_script_names(profile);
+    let scripts = crate::runtime::dns_script_names(profile);
     let mut script_kinds = BTreeMap::new();
     let mut unconditional_names = BTreeSet::new();
     for section in profile
@@ -273,7 +273,7 @@ pub fn document_errors(profile: &Profile) -> Vec<String> {
             if requirement.is_none() && !unconditional_names.insert(key.clone()) {
                 errors.push(format!("duplicate Script declaration `{name}`"));
             }
-            match super::inspect_script_declaration(body) {
+            match crate::runtime::inspect_script_declaration(body) {
                 Ok(info) => {
                     script_kinds.entry(key).or_insert(info.kind);
                 }
@@ -302,7 +302,7 @@ pub fn document_errors(profile: &Profile) -> Vec<String> {
             };
             let label =
                 crate::profile::host_set_reference(name).map_or(name.as_str(), |(kind, _)| kind);
-            match super::inspect_host_mapping(name, value) {
+            match crate::runtime::inspect_host_mapping(name, value) {
                 Err(error) => errors.push(format!("invalid Host mapping `{label}`: {error}")),
                 Ok("script") => {
                     let script = value.split_once(':').map_or("", |(_, name)| name.trim());
@@ -563,10 +563,12 @@ pub async fn validate_cached_section(
             );
         }
         match section {
-            "WireGuard" => super::outbound::wireguard::editor::validate_wireguard_editor_profile(
-                profile,
-                arg.context("WireGuard section name is required")?,
-            )?,
+            "WireGuard" => {
+                crate::runtime::outbound::wireguard::editor::validate_wireguard_editor_profile(
+                    profile,
+                    arg.context("WireGuard section name is required")?,
+                )?
+            }
             "Tailscale" => super::tailscale_editor::validate_tailscale_editor_profile(
                 profile,
                 arg.context("Tailscale section name is required")?,
@@ -735,7 +737,7 @@ pub async fn read_cached_section_view(
 ) -> Result<Value> {
     validate_editor_section(section, arg)?;
     let cached = load_cached_sources(path, cache_root, installed_dir, expected_binding).await?;
-    let mut view = super::control::loaded_section_view(
+    let mut view = crate::runtime::control::loaded_section_view(
         &cached.loaded.profile,
         &cached.root,
         0,
@@ -765,7 +767,7 @@ pub async fn read_cached_source_document(
     validate_editor_section(section, arg)?;
     let cached =
         load_cached_sources(path, cache_root, installed_dir, Some(expected_binding)).await?;
-    let mut view = super::control::source_document_view(
+    let mut view = crate::runtime::control::source_document_view(
         &cached.loaded.profile,
         &cached.root,
         None,
@@ -792,8 +794,11 @@ pub async fn read_cached_named_section_names(
     crate::profile::profile_named_section_names(&empty_profile(), section)
         .map_err(anyhow::Error::msg)?;
     let cached = load_cached_sources(path, cache_root, installed_dir, expected_binding).await?;
-    let inventory =
-        super::control::named_section_inventory(&cached.loaded.profile, &cached.root, section)?;
+    let inventory = crate::runtime::control::named_section_inventory(
+        &cached.loaded.profile,
+        &cached.root,
+        section,
+    )?;
     Ok(
         serde_json::json!({ "kind": "cached", "profile_path": cached.root,
         "revision": null, "binding": cached.binding, "section": section,
@@ -1143,7 +1148,7 @@ fn read_only_named_tunnel_projections(
     Ok(projections)
 }
 
-pub(super) struct CachedEditorModules {
+pub(in crate::runtime) struct CachedEditorModules {
     parsed: Profile,
     instance_arguments: crate::profile::ModuleInstanceArguments,
     source_arguments: crate::profile::ModuleSourceArguments,
@@ -1159,7 +1164,7 @@ fn prepare_cached_editor_modules(
     prepare_bound_editor_modules(parsed, root, installed_dir)
 }
 
-pub(super) fn prepare_bound_editor_modules(
+pub(in crate::runtime) fn prepare_bound_editor_modules(
     mut parsed: Profile,
     root: &Path,
     installed_dir: Option<&Path>,
@@ -1168,7 +1173,7 @@ pub(super) fn prepare_bound_editor_modules(
     let mut instance_arguments = Default::default();
     let mut source_arguments = Default::default();
     if let Some(dir) = installed_dir {
-        let catalog = super::modules::ModuleCatalog::at(dir);
+        let catalog = crate::runtime::modules::ModuleCatalog::at(dir);
         instance_arguments = catalog.instance_arguments()?;
         source_arguments = catalog.local_arguments()?;
         catalog.merge_enabled_into_profile(&mut parsed)?;
@@ -1352,7 +1357,7 @@ async fn plan_cached_named_tunnel_proxy_edit_inner(
     })
 }
 
-pub(super) async fn cached_named_tunnel_copy_seed(
+pub(in crate::runtime) async fn cached_named_tunnel_copy_seed(
     sources: &super::named_tunnel_proxy_sources::NamedTunnelProxySources,
     cache_root: &Path,
     installed_dir: Option<&Path>,
@@ -1790,7 +1795,7 @@ pub async fn read_cached_named_tunnel_proxy_context(
             }
         }
     }
-    let mut tunnel_view = super::control::loaded_section_view(
+    let mut tunnel_view = crate::runtime::control::loaded_section_view(
         &cached.loaded.profile,
         &cached.root,
         0,
@@ -1824,13 +1829,13 @@ fn empty_profile() -> Profile {
     }
 }
 
-pub(super) fn validate_editor_section(section: &str, arg: Option<&str>) -> Result<()> {
+pub(in crate::runtime) fn validate_editor_section(section: &str, arg: Option<&str>) -> Result<()> {
     crate::profile::profile_section_view_source(&empty_profile(), section, arg, None)
         .map_err(anyhow::Error::msg)?;
     Ok(())
 }
 
-pub(super) struct CachedSources {
+pub(in crate::runtime) struct CachedSources {
     pub(super) root: PathBuf,
     pub(super) loaded: remote_include::ProfileWithDocuments,
     pub(super) binding: String,
@@ -3871,7 +3876,7 @@ fn resource_namespace(
     })
 }
 
-pub(super) async fn resource_expand_options(
+pub(in crate::runtime) async fn resource_expand_options(
     cached: &CachedSources,
     installed_dir: Option<&Path>,
     documents: &[crate::profile::PolicyFileEdit],
@@ -4059,7 +4064,7 @@ fn validate_resource_namespace(
     Ok(())
 }
 
-pub(super) fn resource_expansions<'a>(
+pub(in crate::runtime) fn resource_expansions<'a>(
     profile: &'a Profile,
     path: &'a Path,
     options: &'a crate::profile::ExpandOptions,
@@ -4111,7 +4116,7 @@ pub(super) fn resource_expansions<'a>(
         .chain(hosts)
 }
 
-pub(super) async fn load_cached_sources(
+pub(in crate::runtime) async fn load_cached_sources(
     path: &Path,
     cache_root: &Path,
     installed_dir: Option<&Path>,
@@ -4180,7 +4185,7 @@ async fn load(
     .map_err(|_| anyhow::anyhow!("Cached configuration sources are unavailable or invalid; update the resources and retry"))
 }
 
-pub(super) fn input_fingerprints(
+pub(in crate::runtime) fn input_fingerprints(
     profile: &Profile,
     root: &Path,
     cache_root: &Path,
@@ -4192,7 +4197,7 @@ pub(super) fn input_fingerprints(
 fn resolved_module_paths(root: &Path, installed_dir: Option<&Path>) -> Result<BTreeSet<PathBuf>> {
     let mut discovery = crate::profile::parse_file(root, &ParseOptions::default())?;
     if let Some(dir) = installed_dir {
-        let catalog = super::modules::ModuleCatalog::at(dir);
+        let catalog = crate::runtime::modules::ModuleCatalog::at(dir);
         catalog.merge_enabled_into_profile(&mut discovery)?;
         catalog.merge_enabled_local_into_profile(&mut discovery, root)?;
     }
@@ -4450,8 +4455,8 @@ pub async fn read_cached_local_rule_resource(
     cache_root: &Path,
     installed_dir: Option<&Path>,
     expected_binding: Option<&str>,
-    request: &super::LocalRuleResourceSnapshotRequest,
-) -> Result<super::LocalRuleResourceSnapshotDocument> {
+    request: &crate::runtime::LocalRuleResourceSnapshotRequest,
+) -> Result<crate::runtime::LocalRuleResourceSnapshotDocument> {
     read_cached_resolved_local_rule_resource(
         cache_root,
         installed_dir,
@@ -4467,14 +4472,14 @@ pub async fn read_cached_resolved_local_rule_resource(
     installed_dir: Option<&Path>,
     expected_binding: Option<&str>,
     namespace_binding: Option<&str>,
-    request: &super::LocalRuleResourceSnapshotRequest,
-) -> Result<super::LocalRuleResourceSnapshotDocument> {
+    request: &crate::runtime::LocalRuleResourceSnapshotRequest,
+) -> Result<crate::runtime::LocalRuleResourceSnapshotDocument> {
     use super::domain_set_editor::{
         follow_snapshot_rule_resource, local_remote_reference_with_namespace,
     };
     let mut navigation = request.navigation.clone();
     navigation.declaration.installed_dir = installed_dir.map(Path::to_path_buf);
-    let request = super::LocalRuleResourceSnapshotRequest {
+    let request = crate::runtime::LocalRuleResourceSnapshotRequest {
         navigation,
         selections: request.selections.clone(),
     };
@@ -4537,14 +4542,14 @@ pub async fn read_cached_resolved_local_rule_resource(
         "Cached configuration sources changed; reload the sources"
     );
     load_cached_sources(path, cache_root, installed_dir, Some(&cached.binding)).await?;
-    Ok(super::LocalRuleResourceSnapshotDocument {
+    Ok(crate::runtime::LocalRuleResourceSnapshotDocument {
         document,
         binding,
         local_selections: local.local_selections,
     })
 }
 
-pub(super) fn fingerprint_bytes(path: &Path, bytes: &[u8]) -> Result<String> {
+pub(in crate::runtime) fn fingerprint_bytes(path: &Path, bytes: &[u8]) -> Result<String> {
     let canonical = path.canonicalize()?;
     let identity = super::profile_file_management::path_identity(path)?;
     let mut digest = Sha256::new();
@@ -5509,7 +5514,7 @@ mod tests {
                 .plan_tailscale_identity_save(node(), keystore.as_ref(), false)
                 .await
                 .unwrap();
-            super::super::outbound::tailscale::config_from_profile(
+            crate::runtime::outbound::tailscale::config_from_profile(
                 &candidate.profile,
                 &context.sources.name,
             )
@@ -5894,7 +5899,7 @@ mod tests {
         fs::write(&keys, key_text).unwrap();
         let remote = fixture.cache(&cache, url, "[Proxy]\nRemote = reject\n");
         let remote_text = fs::read(&remote).unwrap();
-        super::super::modules::ModuleCatalog::at(&modules)
+        crate::runtime::modules::ModuleCatalog::at(&modules)
             .install(
                 "Mock",
                 "https://modules.example.test/mock",
@@ -6343,7 +6348,7 @@ mod tests {
         let modules = fixture.0.join("modules");
         let module = modules.join("Mock.sgmodule");
         let module_text = "#!name=Mock\n[General]\nloglevel = verbose\n";
-        super::super::modules::ModuleCatalog::at(&modules)
+        crate::runtime::modules::ModuleCatalog::at(&modules)
             .install(
                 "Mock",
                 "https://modules.example.test/mock",
@@ -6400,7 +6405,7 @@ mod tests {
         fs::write(&local, "[Proxy]\nLocal = direct\n").unwrap();
         let remote = fixture.cache(&cache, url, "[Proxy]\nRemote = reject\n");
         fs::write(cache.join("remote-cache.lock"), "").unwrap();
-        let catalog = super::super::modules::ModuleCatalog::at(&modules);
+        let catalog = crate::runtime::modules::ModuleCatalog::at(&modules);
         catalog
             .install(
                 "Mock",
@@ -6676,7 +6681,7 @@ mod tests {
             "[Module]\nInstall = https://modules.example.test/install,asset=Old.conf\n",
         )
         .unwrap();
-        let catalog = super::super::modules::ModuleCatalog::at(&modules);
+        let catalog = crate::runtime::modules::ModuleCatalog::at(&modules);
         catalog.install("Install", "https://modules.example.test/install",
             b"#!name=Install\n#!arguments=asset=Unused.js\n[Script]\nLocal = type=generic,script-path=%asset%\n").unwrap();
         let request = CachedProfileRenameRequest {
@@ -6813,7 +6818,7 @@ mod tests {
         )
         .unwrap();
         fs::write(fixture.0.join("Unused.js"), "$done(true);\n").unwrap();
-        let catalog = super::super::modules::ModuleCatalog::at(&modules);
+        let catalog = crate::runtime::modules::ModuleCatalog::at(&modules);
         let module_source = b"#!name=Install\n#!arguments=asset=Unused.js&level=info\n[Script]\nAmbient = type=generic,script-path=%asset%\n[General]\nloglevel = %level%\n";
         catalog
             .install(
@@ -7274,7 +7279,7 @@ mod tests {
         )
         .unwrap();
         let modules = fixture.0.join("modules");
-        let catalog = super::super::modules::ModuleCatalog::at(&modules);
+        let catalog = crate::runtime::modules::ModuleCatalog::at(&modules);
         catalog
             .install(
                 "Mock",
@@ -9397,7 +9402,7 @@ mod tests {
             true
         );
         fs::write(&root, "[Rule]\nFINAL,DIRECT\n").unwrap();
-        let catalog = super::super::modules::ModuleCatalog::at(&modules);
+        let catalog = crate::runtime::modules::ModuleCatalog::at(&modules);
         let local = fixture.0.join("Local.sgmodule");
         fs::write(&local, "[General]\nloglevel = info\n").unwrap();
         catalog
@@ -10400,7 +10405,7 @@ mod tests {
         )
         .unwrap();
         let modules = fixture.0.join("modules");
-        let catalog = super::super::modules::ModuleCatalog::at(&modules);
+        let catalog = crate::runtime::modules::ModuleCatalog::at(&modules);
         catalog
             .install(
                 "Mock",

@@ -1,8 +1,8 @@
 //! Physical proof for the new files of a frozen graph copy, not publication authority.
 
 use super::files::{Candidate, EditorTailscaleCandidateFile};
-use crate::runtime::profile_source_edit::PublishedProfileSource;
-use crate::runtime::profile_unlink_transaction::PreparedNamedTunnelCopySave;
+use crate::runtime::editor::profile_source_edit::PublishedProfileSource;
+use crate::runtime::editor::profile_unlink_transaction::PreparedNamedTunnelCopySave;
 use anyhow::{Result, ensure};
 use std::collections::{BTreeMap, BTreeSet};
 

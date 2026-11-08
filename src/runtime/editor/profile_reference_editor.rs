@@ -52,7 +52,7 @@ fn shape(section: &str, entry: &Entry) -> Result<LineShape> {
     }
     let mut references = Vec::new();
     let mut add = |kind, reference: &str, field: String| {
-        if !super::provider::remote_cache::looks_like_url(reference) {
+        if !crate::runtime::provider::remote_cache::looks_like_url(reference) {
             references.push(FileProfileReference {
                 line: entry.line(),
                 kind,
@@ -126,7 +126,7 @@ fn shape(section: &str, entry: &Entry) -> Result<LineShape> {
             object.insert("body".into(), serde_json::to_value(definition)?);
         }
         Entry::Named { body, .. } if matches!(section, "Script" | "Scripting") => {
-            let inspection = super::inspect_script_declaration(body)
+            let inspection = crate::runtime::inspect_script_declaration(body)
                 .map_err(|_| anyhow!("Cannot inspect script file references"))?;
             for (index, [key, reference]) in inspection.definition.parameters.iter().enumerate() {
                 if key.eq_ignore_ascii_case("script-path") {
@@ -140,7 +140,7 @@ fn shape(section: &str, entry: &Entry) -> Result<LineShape> {
             object.insert("body".into(), serde_json::to_value(inspection.definition)?);
         }
         Entry::List { value: body, .. } if section == "Map Local" => {
-            let tokens = super::http_inspect::map_local::tokenize_map_local(body);
+            let tokens = crate::runtime::http_inspect::map_local::tokenize_map_local(body);
             let parameters: Vec<_> = tokens
                 .iter()
                 .enumerate()
@@ -212,7 +212,7 @@ pub fn file_profile_references(source: &str) -> Result<Vec<FileProfileReference>
 /// Compare physical configuration semantics after shared rename proposals are
 /// combined. Module arguments are checked through their expanded instances by
 /// the graph planner, rather than as unrelated declaration text here.
-pub(super) fn rename_configuration_shape(source: &str) -> Result<Value> {
+pub(in crate::runtime) fn rename_configuration_shape(source: &str) -> Result<Value> {
     ensure!(
         source.len() <= MAX_DOCUMENT_BYTES,
         "Configuration source exceeds the size limit"
@@ -301,7 +301,7 @@ pub fn update_file_profile_reference(
         replacement.len() <= MAX_DOCUMENT_BYTES
             && !replacement.contains("#!")
             && !replacement.contains("//!")
-            && !super::provider::remote_cache::looks_like_url(replacement),
+            && !crate::runtime::provider::remote_cache::looks_like_url(replacement),
         "File reference cannot introduce directives or remote sources"
     );
     let original = profile::parse_str(source, &options())

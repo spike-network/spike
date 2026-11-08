@@ -293,7 +293,7 @@ pub fn verify_named_tunnel_proxy_edit_sources(
     verify_source_state(plan, published, false)
 }
 
-pub(super) fn verify_named_tunnel_proxy_restored_sources(
+pub(in crate::runtime) fn verify_named_tunnel_proxy_restored_sources(
     plan: &BoundNamedTunnelProxyEditPlan,
     restored: &[PublishedNamedTunnelSource],
 ) -> Result<()> {
@@ -377,14 +377,14 @@ pub struct EditorNamedTunnelDraft {
     >,
 }
 
-pub(super) fn plan_named_tunnel_proxy_edit_from_sources(
+pub(in crate::runtime) fn plan_named_tunnel_proxy_edit_from_sources(
     draft: BoundNamedTunnelProxyDraft,
     snapshot: NamedTunnelProxySources,
 ) -> Result<BoundNamedTunnelProxyEditPlan> {
     plan_named_tunnel_proxy_edit_from_sources_with_seed(draft, snapshot, None)
 }
 
-pub(super) fn plan_named_tunnel_proxy_edit_from_sources_with_seed(
+pub(in crate::runtime) fn plan_named_tunnel_proxy_edit_from_sources_with_seed(
     draft: BoundNamedTunnelProxyDraft,
     snapshot: NamedTunnelProxySources,
     seed: Option<PolicyFileEdit>,
@@ -538,7 +538,7 @@ pub fn plan_bound_copied_named_tunnel_proxy_edit(
     plan_named_tunnel_proxy_edit_from_sources_with_seed(draft, snapshot, Some(seed))
 }
 
-pub(super) fn validate_copy_origin(
+pub(in crate::runtime) fn validate_copy_origin(
     draft: &BoundNamedTunnelProxyDraft,
     snapshot: &NamedTunnelProxySources,
     original_name: &str,
@@ -624,7 +624,7 @@ fn local_named_tunnel_copy_seed(
     append_copy_fragment(snapshot, &fragment)
 }
 
-pub(super) fn materialize_copy_fragment(
+pub(in crate::runtime) fn materialize_copy_fragment(
     profile: &profile::Profile,
     documents: &[PolicyFileEdit],
     section: &str,
@@ -691,7 +691,7 @@ fn local_copy_documents(
         .collect()
 }
 
-pub(super) fn validate_copy_namespace(
+pub(in crate::runtime) fn validate_copy_namespace(
     snapshot: &NamedTunnelProxySources,
     profile: &profile::Profile,
     original_name: &str,
@@ -731,7 +731,7 @@ pub(super) fn validate_copy_namespace(
     Ok(())
 }
 
-pub(super) fn append_copy_fragment(
+pub(in crate::runtime) fn append_copy_fragment(
     snapshot: &NamedTunnelProxySources,
     fragment: &str,
 ) -> Result<PolicyFileEdit> {
@@ -1711,7 +1711,7 @@ mod tests {
                     name: "shared".into(),
                     changes: vec![],
                     declarations: vec![],
-                    blocks: vec![super::super::WireGuardBlockChange {
+                    blocks: vec![crate::runtime::WireGuardBlockChange {
                         header_line: blocks[1].header_line,
                         expected_header_raw: blocks[1].header_raw.clone(),
                         changes: vec![ProfileValueChange {

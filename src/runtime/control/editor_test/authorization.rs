@@ -44,17 +44,19 @@ impl std::error::Error for EditorTailscaleSaveRejection {}
 #[derive(Clone)]
 pub struct EditorTailscaleCopySavePreview {
     pub id: String,
-    plan: Arc<crate::runtime::profile_unlink_transaction::PreparedNamedTunnelCopySave>,
+    plan: Arc<crate::runtime::editor::profile_unlink_transaction::PreparedNamedTunnelCopySave>,
 }
 
 impl EditorTailscaleCopySavePreview {
-    pub fn plan(&self) -> &crate::runtime::profile_unlink_transaction::PreparedNamedTunnelCopySave {
+    pub fn plan(
+        &self,
+    ) -> &crate::runtime::editor::profile_unlink_transaction::PreparedNamedTunnelCopySave {
         &self.plan
     }
 
     pub async fn verify_sources(&self) -> Result<()> {
         self.plan
-            .verify(crate::runtime::profile_source_edit::ProfileSourceEditPhase::Original)
+            .verify(crate::runtime::editor::profile_source_edit::ProfileSourceEditPhase::Original)
             .await
     }
 
@@ -221,12 +223,12 @@ impl EditorTailscaleCopyCreationReceipt {
 
     pub async fn verify_published(
         &self,
-        replacements: &[crate::runtime::profile_source_edit::PublishedProfileSource],
+        replacements: &[crate::runtime::editor::profile_source_edit::PublishedProfileSource],
         cache_handoff: bool,
     ) -> Result<()> {
         let mut published = self.files.published_sources()?;
         published.extend(replacements.iter().map(|source| {
-            crate::runtime::profile_source_edit::PublishedProfileSource {
+            crate::runtime::editor::profile_source_edit::PublishedProfileSource {
                 path: source.path.clone(),
                 identity: source.identity,
             }
@@ -234,7 +236,9 @@ impl EditorTailscaleCopyCreationReceipt {
         self.preview
             .plan
             .verify_loaded(
-                crate::runtime::profile_source_edit::ProfileSourceEditPhase::Published(&published),
+                crate::runtime::editor::profile_source_edit::ProfileSourceEditPhase::Published(
+                    &published,
+                ),
                 cache_handoff,
             )
             .await?;
@@ -244,14 +248,16 @@ impl EditorTailscaleCopyCreationReceipt {
 
     pub async fn verify_restored(
         &self,
-        replacements: &[crate::runtime::profile_source_edit::PublishedProfileSource],
+        replacements: &[crate::runtime::editor::profile_source_edit::PublishedProfileSource],
         cache_handoff: bool,
     ) -> Result<()> {
         self.files.verify_removed()?;
         self.preview
             .plan
             .verify_loaded(
-                crate::runtime::profile_source_edit::ProfileSourceEditPhase::Restored(replacements),
+                crate::runtime::editor::profile_source_edit::ProfileSourceEditPhase::Restored(
+                    replacements,
+                ),
                 cache_handoff,
             )
             .await?;
@@ -284,12 +290,14 @@ impl EditorTailscaleCopyCreationCheckpoint {
 #[derive(Clone)]
 pub struct EditorTailscaleSavePreview {
     pub id: String,
-    plan: Arc<crate::runtime::profile_section_preview::EditorProxyKeystoreEditPlan>,
+    plan: Arc<crate::runtime::editor::profile_section_preview::EditorProxyKeystoreEditPlan>,
     namespace: Option<Arc<crate::runtime::provider::remote_include::ProfileWithDocuments>>,
 }
 
 impl EditorTailscaleSavePreview {
-    pub fn plan(&self) -> &crate::runtime::profile_section_preview::EditorProxyKeystoreEditPlan {
+    pub fn plan(
+        &self,
+    ) -> &crate::runtime::editor::profile_section_preview::EditorProxyKeystoreEditPlan {
         &self.plan
     }
 
@@ -297,10 +305,10 @@ impl EditorTailscaleSavePreview {
     /// a live authorization owner and a future guarded publication transaction.
     pub async fn verify_sources(
         &self,
-        phase: crate::runtime::profile_source_edit::ProfileSourceEditPhase<'_>,
+        phase: crate::runtime::editor::profile_source_edit::ProfileSourceEditPhase<'_>,
         after_runtime_reload: bool,
     ) -> Result<()> {
-        crate::runtime::profile_section_preview::verify_editor_proxy_keystore_edit(
+        crate::runtime::editor::profile_section_preview::verify_editor_proxy_keystore_edit(
             &self.plan,
             phase,
             after_runtime_reload,
@@ -325,7 +333,7 @@ impl EditorTailscaleFileReceipt {
         self.files.verify_staged(self.preview.plan())?;
         self.preview
             .verify_sources(
-                crate::runtime::profile_source_edit::ProfileSourceEditPhase::Original,
+                crate::runtime::editor::profile_source_edit::ProfileSourceEditPhase::Original,
                 false,
             )
             .await?;
@@ -337,7 +345,9 @@ impl EditorTailscaleFileReceipt {
         let identities = self.files.published_sources(self.preview.plan())?;
         self.preview
             .verify_sources(
-                crate::runtime::profile_source_edit::ProfileSourceEditPhase::Published(&identities),
+                crate::runtime::editor::profile_source_edit::ProfileSourceEditPhase::Published(
+                    &identities,
+                ),
                 after_runtime_reload,
             )
             .await?;
@@ -361,7 +371,7 @@ impl EditorTailscaleRestoreReceipt {
         self.files.verify_staged(self.preview.plan())?;
         self.preview
             .verify_sources(
-                crate::runtime::profile_source_edit::ProfileSourceEditPhase::Original,
+                crate::runtime::editor::profile_source_edit::ProfileSourceEditPhase::Original,
                 false,
             )
             .await?;
@@ -372,7 +382,9 @@ impl EditorTailscaleRestoreReceipt {
         let identities = self.files.restored_sources(self.preview.plan())?;
         self.preview
             .verify_sources(
-                crate::runtime::profile_source_edit::ProfileSourceEditPhase::Restored(&identities),
+                crate::runtime::editor::profile_source_edit::ProfileSourceEditPhase::Restored(
+                    &identities,
+                ),
                 after_runtime_reload,
             )
             .await?;
@@ -390,8 +402,9 @@ pub struct EditorTailscaleAuthorizationRequest {
     pub expected_revision: u64,
     pub definition: crate::profile::ProxyDefinition,
     pub named_tunnel_draft:
-        Option<crate::runtime::named_tunnel_proxy_sources::EditorNamedTunnelDraft>,
-    pub keystore_draft: Option<crate::runtime::profile_section_preview::EditorKeystoreDraft>,
+        Option<crate::runtime::editor::named_tunnel_proxy_sources::EditorNamedTunnelDraft>,
+    pub keystore_draft:
+        Option<crate::runtime::editor::profile_section_preview::EditorKeystoreDraft>,
     #[cfg(test)]
     pub(super) mock_binaries: Option<(std::path::PathBuf, std::path::PathBuf)>,
 }
@@ -1027,7 +1040,7 @@ impl EditorTailscaleAuthorizationSession {
             let verified = async {
                 restore.files.verify_staging_only(candidate.preview.plan())?;
                 let complete = candidate.files.verify_progress(candidate.preview.plan())?;
-                crate::runtime::profile_section_preview::verify_editor_proxy_keystore_publication_dependencies(
+                crate::runtime::editor::profile_section_preview::verify_editor_proxy_keystore_publication_dependencies(
                     candidate.preview.plan(),
                 ).await.map_err(|_| anyhow!("File publication dependencies are unavailable or changed"))?;
                 if complete { candidate.verify_published(false).await.map_err(|_| anyhow!("Published candidate is unavailable or invalid"))?; }
@@ -2167,8 +2180,8 @@ impl EditorTailscaleAuthorizationSession {
 
     pub(super) async fn prepare_copy_save_preview(
         &mut self,
-        node: crate::runtime::named_tunnel_proxy_sources::BoundNamedTunnelProxyDraft,
-        keystore: Option<&crate::runtime::profile_section_preview::EditorKeystoreDraft>,
+        node: crate::runtime::editor::named_tunnel_proxy_sources::BoundNamedTunnelProxyDraft,
+        keystore: Option<&crate::runtime::editor::profile_section_preview::EditorKeystoreDraft>,
         acknowledge_shared_references: bool,
     ) -> Result<EditorTailscaleCopySavePreview> {
         ensure!(
@@ -2223,8 +2236,8 @@ impl EditorTailscaleAuthorizationSession {
 
     pub(super) async fn prepare_save_preview(
         &mut self,
-        node: crate::runtime::profile_section_preview::EditorProxySaveDraft,
-        keystore: Option<&crate::runtime::profile_section_preview::EditorKeystoreDraft>,
+        node: crate::runtime::editor::profile_section_preview::EditorProxySaveDraft,
+        keystore: Option<&crate::runtime::editor::profile_section_preview::EditorKeystoreDraft>,
         acknowledge_shared_references: bool,
     ) -> Result<EditorTailscaleSavePreview> {
         ensure!(
@@ -2310,7 +2323,7 @@ impl EditorTailscaleAuthorizationSession {
             .filter(|preview| preview.id == preview_id)
             .ok_or_else(|| anyhow!("Identity save preview changed"))?
             .verify_sources(
-                crate::runtime::profile_source_edit::ProfileSourceEditPhase::Original,
+                crate::runtime::editor::profile_source_edit::ProfileSourceEditPhase::Original,
                 false,
             )
             .await
@@ -2619,7 +2632,7 @@ impl EditorTailscaleAuthorizationSession {
                     .as_ref()
                     .expect("owned publication preview")
                     .verify_sources(
-                        crate::runtime::profile_source_edit::ProfileSourceEditPhase::Original,
+                        crate::runtime::editor::profile_source_edit::ProfileSourceEditPhase::Original,
                         false,
                     )
                     .await
@@ -2702,7 +2715,7 @@ impl EditorTailscaleAuthorizationSession {
     #[cfg(test)]
     pub(super) fn retained_storage_lease(
         &self,
-    ) -> crate::runtime::editor_storage::ProxyEditorStorageLease {
+    ) -> crate::runtime::editor::editor_storage::ProxyEditorStorageLease {
         self.storage.lease().expect("owned test storage")
     }
 
@@ -2853,7 +2866,7 @@ mod rejection_tests {
 #[cfg(all(test, unix))]
 mod publication_tests {
     use super::*;
-    use crate::runtime::editor_storage::tests::Fixture;
+    use crate::runtime::editor::editor_storage::tests::Fixture;
     use crate::runtime::outbound::tailscale::publication::{
         PreparedPublication, tests::prepared_fixture,
     };
@@ -2869,9 +2882,9 @@ mod publication_tests {
     }
 
     async fn copy_save_preview_files(combined: bool) {
-        use crate::runtime::named_tunnel_proxy_editor::ProxyDraftMutation;
-        use crate::runtime::named_tunnel_proxy_sources::BoundNamedTunnelProxyDraft;
-        use crate::runtime::profile_source_edit::PublishedProfileSource;
+        use crate::runtime::editor::named_tunnel_proxy_editor::ProxyDraftMutation;
+        use crate::runtime::editor::named_tunnel_proxy_sources::BoundNamedTunnelProxyDraft;
+        use crate::runtime::editor::profile_source_edit::PublishedProfileSource;
         use std::os::unix::fs::OpenOptionsExt;
         let fixture = Fixture::new();
         let owner = fixture.parent.join("Owner.conf");
@@ -2882,7 +2895,7 @@ mod publication_tests {
             .unwrap()
             .remove(0);
         let prepared =
-            crate::runtime::profile_unlink_transaction::prepare_copied_named_tunnel_proxy_graph(
+            crate::runtime::editor::profile_unlink_transaction::prepare_copied_named_tunnel_proxy_graph(
                 &owner,
                 &owner,
                 &fixture.parent.join("cache"),
@@ -3161,7 +3174,7 @@ mod publication_tests {
         std::fs::rename(&replacement, &root_document.path).unwrap();
         let observed = |path: &std::path::Path| PublishedProfileSource {
             path: path.into(),
-            identity: crate::runtime::profile_file_management::fingerprint(path, None)
+            identity: crate::runtime::editor::profile_file_management::fingerprint(path, None)
                 .unwrap()
                 .identity
                 .unwrap(),

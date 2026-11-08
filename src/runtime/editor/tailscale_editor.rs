@@ -41,15 +41,18 @@ fn validate_fields(profile: &profile::Profile, name: &str) -> Result<()> {
                     // may belong to a fragment whose auth key lives elsewhere.
                     let mut standalone = candidate.clone();
                     standalone.sections[0].entries = vec![entry.clone()];
-                    if super::outbound::tailscale::config_from_profile(&standalone, "editor")
-                        .is_ok()
+                    if crate::runtime::outbound::tailscale::config_from_profile(
+                        &standalone,
+                        "editor",
+                    )
+                    .is_ok()
                     {
                         continue;
                     }
                 }
             }
             candidate.sections[0].entries.push(entry.clone());
-            super::outbound::tailscale::config_from_profile(&candidate, "editor")
+            crate::runtime::outbound::tailscale::config_from_profile(&candidate, "editor")
                 .map_err(|_| anyhow!("Invalid Tailscale field value"))?;
         }
     }
@@ -74,7 +77,7 @@ fn validate_complete(profile: &profile::Profile, name: &str) -> Result<()> {
         "Tailscale editing requires exactly one matching section"
     );
     validate_fields(profile, name)?;
-    super::outbound::tailscale::config_from_profile(profile, name)
+    crate::runtime::outbound::tailscale::config_from_profile(profile, name)
         .map_err(|_| anyhow!("Invalid Tailscale configuration; check login method, duplicate keys and supported fields"))?;
     Ok(())
 }

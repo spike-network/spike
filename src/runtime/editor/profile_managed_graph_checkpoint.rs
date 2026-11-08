@@ -862,7 +862,7 @@ mod tests {
             write_record(&old, &json!({"version":1,"previous":true})).unwrap();
             let path = fixture.0.join("next.json");
             let child = std::process::Command::new(std::env::current_exe().unwrap())
-                .args(["--exact", "runtime::profile_unlink_transaction::managed_graph_checkpoint::tests::checkpoint_write_process_fixture", "--ignored"])
+                .args(["--exact", "runtime::editor::profile_unlink_transaction::managed_graph_checkpoint::tests::checkpoint_write_process_fixture", "--ignored"])
                 .env("SPIKE_TEST_CHECKPOINT_PATH", &path)
                 .env("SPIKE_TEST_CHECKPOINT_BOUNDARY", boundary)
                 .output().unwrap();

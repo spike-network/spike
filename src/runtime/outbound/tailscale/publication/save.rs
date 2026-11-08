@@ -128,7 +128,7 @@ impl PreparedPublication {
         &mut self,
         registration: &mut registration::Registration,
         handoff: &registration::PreviousSelectionHandoff,
-        plan: &crate::runtime::profile_unlink_transaction::PreparedNamedTunnelCopySave,
+        plan: &crate::runtime::editor::profile_unlink_transaction::PreparedNamedTunnelCopySave,
         files: (&creations::SealedCreations, &files::SealedFiles),
         active: (&Path, u64),
         check: &dyn Fn() -> Result<()>,

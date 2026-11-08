@@ -922,9 +922,8 @@ async fn load_snapshot_inner(
         ruleset_source_references,
         ruleset_content_binding,
         remote_profile_documents: loaded.remote_documents,
-        remote_rule_documents: super::super::domain_set_editor::retain_remote_rule_documents(
-            ruleset_texts,
-        ),
+        remote_rule_documents:
+            crate::runtime::editor::domain_set_editor::retain_remote_rule_documents(ruleset_texts),
         general: Arc::new(general),
         network_setting,
         network_context,

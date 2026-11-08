@@ -85,7 +85,7 @@ pub(in crate::runtime::outbound::tailscale) struct FileGuard {
 #[cfg(all(test, unix))]
 pub(crate) mod tests {
     use super::*;
-    use crate::runtime::editor_storage::tests::Fixture;
+    use crate::runtime::editor::editor_storage::tests::Fixture;
     use crate::runtime::outbound::tailscale::{config_from_profile, registry};
     use std::os::unix::fs::{MetadataExt as _, PermissionsExt};
 

@@ -3,8 +3,8 @@
 //! Profiles are read from cache only. A profile that cannot be read refuses
 //! the whole operation rather than treating its logins as unused.
 
-use super::outbound::tailscale::{config_from_profile, maintenance};
 use super::profile_section_preview::load_cached_sources;
+use crate::runtime::outbound::tailscale::{config_from_profile, maintenance};
 use anyhow::Result;
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
@@ -139,7 +139,7 @@ pub async fn unlink_renamed_tailscale_identities(
 #[cfg(all(test, unix))]
 mod tests {
     use super::*;
-    use crate::runtime::editor_storage::tests::Fixture;
+    use crate::runtime::editor::editor_storage::tests::Fixture;
     use crate::runtime::outbound::tailscale::install_mock_registered_identity;
 
     const SECTION: &str = "[Tailscale mock-tailnet]\ninteractive-login=true\ncontrol-url=https://control.example.test\n";

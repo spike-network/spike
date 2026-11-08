@@ -784,7 +784,7 @@ mod tests {
             router::Router,
             stats::RuntimeMetrics,
         };
-        let fixture = crate::runtime::editor_storage::tests::Fixture::new();
+        let fixture = crate::runtime::editor::editor_storage::tests::Fixture::new();
         let profile = crate::profile::parse_str(
             "[Proxy]\nSaved=direct\n[Rule]\nFINAL,DIRECT\n",
             &Default::default(),

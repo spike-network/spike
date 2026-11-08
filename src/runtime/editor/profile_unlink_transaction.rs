@@ -1,8 +1,8 @@
 //! Cache-only unlink plans and verification around a native file transaction.
 
 use super::profile_section_preview as preview;
-use super::provider::{cache_generation::CacheRead, remote_cache, remote_include};
 use crate::profile::{self, LinkedProfileSection, ParseOptions, PolicyFileEdit, Profile};
+use crate::runtime::provider::{cache_generation::CacheRead, remote_cache, remote_include};
 use anyhow::{Result, anyhow, ensure};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -541,7 +541,7 @@ impl CachedNamedTunnelCopyGraphSources {
         .await?;
         check_document_errors(&cached.loaded.profile, &candidate.namespace.profile)?;
         if check_fields {
-            super::outbound::wireguard::editor::validate_wireguard_editor_fields(
+            crate::runtime::outbound::wireguard::editor::validate_wireguard_editor_fields(
                 &candidate.namespace.profile,
                 &self.new_name,
                 false,
@@ -660,7 +660,7 @@ impl CachedNamedTunnelCopyGraphSources {
         .map_err(|_| anyhow!("Copied node module candidate is invalid"))?;
         check_document_errors(&cached.loaded.profile, &candidate)?;
         if edits_module_context {
-            super::outbound::wireguard::editor::validate_wireguard_editor_fields(
+            crate::runtime::outbound::wireguard::editor::validate_wireguard_editor_fields(
                 &candidate,
                 &self.new_name,
                 false,
@@ -3677,9 +3677,10 @@ mod tests {
         verify_section_graph_publication(&prepared, &receipts)
             .await
             .unwrap();
-        let next = super::super::provider::cache_generation::CacheGeneration::begin(&fixture.cache)
-            .await
-            .unwrap();
+        let next =
+            crate::runtime::provider::cache_generation::CacheGeneration::begin(&fixture.cache)
+                .await
+                .unwrap();
         next.prepare_commit().unwrap();
         next.commit().unwrap();
         assert!(
@@ -3706,7 +3707,7 @@ mod tests {
     async fn section_graph_preparation_applies_modules_without_copying_overlays() {
         let fixture = Fixture::new();
         let modules = fixture.root.join("modules");
-        let catalog = super::super::modules::ModuleCatalog::at(&modules);
+        let catalog = crate::runtime::modules::ModuleCatalog::at(&modules);
         catalog
             .install(
                 "Mock",
@@ -3805,7 +3806,7 @@ mod tests {
         .unwrap();
         std::fs::write(nested.join("rules.list"), "DOMAIN,original.example.test\n").unwrap();
         let modules = fixture.root.join("modules");
-        let catalog = super::super::modules::ModuleCatalog::at(&modules);
+        let catalog = crate::runtime::modules::ModuleCatalog::at(&modules);
         catalog
             .install(
                 "Mock",
@@ -4001,7 +4002,7 @@ mod tests {
         let cached = preview::load_cached_sources(&fixture.path, &fixture.cache, None, None)
             .await
             .unwrap();
-        super::super::outbound::wireguard::editor::validate_wireguard_editor_fields(
+        crate::runtime::outbound::wireguard::editor::validate_wireguard_editor_fields(
             &cached.loaded.profile,
             "Original",
             true,
@@ -5298,9 +5299,10 @@ mod tests {
             .verify_loaded(ProfileSourceEditPhase::Published(&published), false)
             .await
             .unwrap();
-        let next = super::super::provider::cache_generation::CacheGeneration::begin(&fixture.cache)
-            .await
-            .unwrap();
+        let next =
+            crate::runtime::provider::cache_generation::CacheGeneration::begin(&fixture.cache)
+                .await
+                .unwrap();
         next.prepare_commit().unwrap();
         next.commit().unwrap();
         assert!(
@@ -5603,9 +5605,10 @@ mod tests {
         assert!(prepared.verify_sources().await.is_err());
         std::fs::write(&leaf, leaf_source).unwrap();
         prepared.verify_sources().await.unwrap();
-        let next = super::super::provider::cache_generation::CacheGeneration::begin(&fixture.cache)
-            .await
-            .unwrap();
+        let next =
+            crate::runtime::provider::cache_generation::CacheGeneration::begin(&fixture.cache)
+                .await
+                .unwrap();
         next.prepare_commit().unwrap();
         next.commit().unwrap();
         assert!(prepared.verify_sources().await.is_err());
@@ -5743,9 +5746,10 @@ mod tests {
         verify_cached_profile_section_graph_sources(&prepared)
             .await
             .unwrap();
-        let next = super::super::provider::cache_generation::CacheGeneration::begin(&fixture.cache)
-            .await
-            .unwrap();
+        let next =
+            crate::runtime::provider::cache_generation::CacheGeneration::begin(&fixture.cache)
+                .await
+                .unwrap();
         next.prepare_commit().unwrap();
         next.commit().unwrap();
         assert!(
@@ -5883,7 +5887,7 @@ mod tests {
         let source = "#!MANAGED-CONFIG https://profiles.example.test/managed\n[General]\nloglevel = info\n[Proxy]\n#!include Original.conf\n[Rule]\nFINAL,One\n";
         std::fs::write(&fixture.path, source).unwrap();
         let modules = fixture.root.join("modules");
-        let catalog = super::super::modules::ModuleCatalog::at(&modules);
+        let catalog = crate::runtime::modules::ModuleCatalog::at(&modules);
         catalog
             .install(
                 "Mock",
@@ -6424,7 +6428,7 @@ mod tests {
         )
         .unwrap();
         let modules = fixture.root.join("modules");
-        let catalog = super::super::modules::ModuleCatalog::at(&modules);
+        let catalog = crate::runtime::modules::ModuleCatalog::at(&modules);
         catalog
             .install(
                 "Mock",
@@ -6505,7 +6509,7 @@ mod tests {
 
     #[tokio::test]
     async fn publication_verification_accepts_reload_generation_but_guards_old_sources() {
-        use super::super::provider::cache_generation::CacheGeneration;
+        use crate::runtime::provider::cache_generation::CacheGeneration;
 
         let fixture = Fixture::new();
         let initial = CacheGeneration::begin(&fixture.cache).await.unwrap();
@@ -6627,9 +6631,10 @@ mod tests {
         verify_cached_profile_unlink(&plan, Some(identity))
             .await
             .unwrap();
-        let next = super::super::provider::cache_generation::CacheGeneration::begin(&fixture.cache)
-            .await
-            .unwrap();
+        let next =
+            crate::runtime::provider::cache_generation::CacheGeneration::begin(&fixture.cache)
+                .await
+                .unwrap();
         next.prepare_commit().unwrap();
         next.commit().unwrap();
         verify_cached_profile_unlink_publication(&plan, identity)
@@ -6665,7 +6670,7 @@ mod tests {
         .unwrap();
         std::fs::write(&fixture.upstream, "[General]\nloglevel = info\n").unwrap();
         let modules = fixture.root.join("modules");
-        let catalog = super::super::modules::ModuleCatalog::at(&modules);
+        let catalog = crate::runtime::modules::ModuleCatalog::at(&modules);
         catalog
             .install(
                 "Mock",

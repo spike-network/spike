@@ -49,7 +49,7 @@ pub struct NamedTunnelSourceDraft {
     pub changes: Vec<ProfileValueChange>,
     pub declarations: Vec<ProfileEntryValueChange>,
     #[serde(default)]
-    pub blocks: Vec<super::WireGuardBlockChange>,
+    pub blocks: Vec<crate::runtime::WireGuardBlockChange>,
 }
 
 #[derive(Deserialize)]
@@ -86,7 +86,7 @@ pub fn plan_copied_named_tunnel_graph_edit(
     plan_copied_named_tunnel_graph_edit_with_modules(draft, graph, &BTreeSet::new())
 }
 
-pub(super) fn plan_copied_named_tunnel_graph_edit_with_modules(
+pub(in crate::runtime) fn plan_copied_named_tunnel_graph_edit_with_modules(
     draft: NamedTunnelProxyDraft,
     graph: profile::LinkedSectionGraphPlan,
     module_documents: &BTreeSet<PathBuf>,
@@ -158,7 +158,7 @@ pub fn plan_named_tunnel_proxy_edit(
     plan_named_tunnel_proxy_edit_with_seed(draft, None)
 }
 
-pub(super) fn plan_named_tunnel_proxy_edit_with_seed(
+pub(in crate::runtime) fn plan_named_tunnel_proxy_edit_with_seed(
     draft: NamedTunnelProxyDraft,
     seed: Option<PolicyFileEdit>,
 ) -> Result<NamedTunnelProxyEditPlan> {
@@ -288,7 +288,7 @@ fn plan_named_tunnel_proxy_edit_with_creation(
             .find(|document| document.path == tunnel.path)
             .ok_or_else(|| anyhow!("Tunnel source is missing from the draft"))?;
         document.source = if section == "WireGuard" && module_documents.contains(&tunnel.path) {
-            super::outbound::wireguard::editor::update_wireguard_editor_module_draft(
+            crate::runtime::outbound::wireguard::editor::update_wireguard_editor_module_draft(
                 &document.source,
                 &name,
                 &tunnel.changes,
@@ -296,7 +296,7 @@ fn plan_named_tunnel_proxy_edit_with_creation(
                 &tunnel.blocks,
             )?
         } else if section == "WireGuard" {
-            super::update_wireguard_editor_draft(
+            crate::runtime::update_wireguard_editor_draft(
                 &document.source,
                 &name,
                 &tunnel.changes,
@@ -306,7 +306,7 @@ fn plan_named_tunnel_proxy_edit_with_creation(
             )?
         } else {
             ensure!(tunnel.blocks.is_empty(), "Block edits require WireGuard");
-            super::update_tailscale_editor_source(
+            crate::runtime::update_tailscale_editor_source(
                 &document.source,
                 &name,
                 &tunnel.changes,

@@ -231,7 +231,7 @@ fn collect_resources(
                     }
                 }
                 ("Script" | "Scripting", Entry::Named { body, .. }) => {
-                    if let Some(source) = super::inspect_script_declaration(body)?.source {
+                    if let Some(source) = crate::runtime::inspect_script_declaration(body)?.source {
                         add_root_resource(base, &source, paths, relocating)?;
                     }
                 }
@@ -239,9 +239,9 @@ fn collect_resources(
             }
         }
     }
-    for path in
-        super::http_inspect::map_local::MapLocalRules::local_files(profile, base, relocating)?
-    {
+    for path in crate::runtime::http_inspect::map_local::MapLocalRules::local_files(
+        profile, base, relocating,
+    )? {
         ensure!(
             !relocating || !path.is_absolute() || path.starts_with(base),
             "Map Local resource is outside the profile directory"
@@ -261,7 +261,7 @@ fn add_set(
     relocating: bool,
 ) -> Result<()> {
     let (paths, sets) = output;
-    if super::provider::remote_cache::looks_like_url(reference)
+    if crate::runtime::provider::remote_cache::looks_like_url(reference)
         || profile::BUILTIN_RULESETS
             .iter()
             .any(|builtin| builtin.eq_ignore_ascii_case(reference))
@@ -296,7 +296,7 @@ fn add_root_resource(
     paths: &mut BTreeSet<PathBuf>,
     relocating: bool,
 ) -> Result<()> {
-    if super::provider::remote_cache::looks_like_url(reference) {
+    if crate::runtime::provider::remote_cache::looks_like_url(reference) {
         return Ok(());
     }
     ensure!(
@@ -307,7 +307,7 @@ fn add_root_resource(
     Ok(())
 }
 
-pub(super) struct LocalProfileDependencies {
+pub(in crate::runtime) struct LocalProfileDependencies {
     pub paths: BTreeSet<PathBuf>,
     pub documents: BTreeMap<PathBuf, Vec<u8>>,
     pub configurations: BTreeSet<PathBuf>,
@@ -316,7 +316,9 @@ pub(super) struct LocalProfileDependencies {
 /// Discover local dependencies without relocation restrictions or remote reads.
 /// Binary assets are referenced by path; only configuration and nested rulesets
 /// need content snapshots because changing them can change the dependency graph.
-pub(super) fn local_profile_dependencies(path: &Path) -> Result<LocalProfileDependencies> {
+pub(in crate::runtime) fn local_profile_dependencies(
+    path: &Path,
+) -> Result<LocalProfileDependencies> {
     let options = ParseOptions::default();
     let first = profile::parse_file(path, &options)?;
     let (merged, modules) = profile::profile_local_module_import(first.clone(), path, &options)?;
@@ -352,7 +354,7 @@ pub(super) fn local_profile_dependencies(path: &Path) -> Result<LocalProfileDepe
 /// supplied local projection contributes resources; remote entries must not be
 /// included in that projection. Named resources use the complete namespace.
 /// The caller must bind both profiles to the snapshots and recheck dependencies.
-pub(super) fn resolved_local_profile_dependencies(
+pub(in crate::runtime) fn resolved_local_profile_dependencies(
     path: &Path,
     namespace: &Profile,
     local_projection: &Profile,
@@ -461,11 +463,11 @@ fn portable_path(base: &Path, path: &Path) -> Result<PathBuf> {
     Ok(normalized)
 }
 
-pub(super) fn read_file(path: &Path) -> Result<Vec<u8>> {
+pub(in crate::runtime) fn read_file(path: &Path) -> Result<Vec<u8>> {
     read_file_with_limit(path, MAX_FILE_BYTES)
 }
 
-pub(super) fn read_rule_resource_file(path: &Path) -> Result<Vec<u8>> {
+pub(in crate::runtime) fn read_rule_resource_file(path: &Path) -> Result<Vec<u8>> {
     read_file_with_limit(
         path,
         crate::profile::DEFAULT_MAX_RULESET_SOURCE_BYTES as u64,

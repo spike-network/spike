@@ -134,7 +134,7 @@ pub fn verify_profile_source_edit(
     Ok(())
 }
 
-pub(super) fn recheck_targets(targets: &[ProfileSourceTarget]) -> Result<()> {
+pub(in crate::runtime) fn recheck_targets(targets: &[ProfileSourceTarget]) -> Result<()> {
     for source in targets {
         ensure!(
             source.path.canonicalize().ok().as_ref() == Some(&source.target),

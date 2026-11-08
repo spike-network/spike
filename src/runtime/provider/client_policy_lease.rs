@@ -11,7 +11,7 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use super::file_lease::FileLease;
-use crate::runtime::profile_file_management::{file_identity, path_identity};
+use crate::runtime::editor::profile_file_management::{file_identity, path_identity};
 
 const STORE: &str = ".spike-client-policies-v1";
 const LOCK: &str = "readers.lock";

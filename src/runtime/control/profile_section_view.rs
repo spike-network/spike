@@ -15,7 +15,7 @@ impl ControlPlane {
         expected_binding: Option<&str>,
         request: &crate::runtime::LocalRuleResourceSnapshotRequest,
     ) -> Result<crate::runtime::LocalRuleResourceSnapshotDocument> {
-        use crate::runtime::domain_set_editor::{
+        use crate::runtime::editor::domain_set_editor::{
             bound_local_remote_reference, follow_snapshot_rule_resource,
         };
         let _guard = self.reload_lock.lock().await;
@@ -100,7 +100,7 @@ impl ControlPlane {
             snapshot.revision == expected_revision,
             "Loaded configuration changed; reload the sources"
         );
-        crate::runtime::domain_set_editor::read_snapshot_rule_resource(
+        crate::runtime::editor::domain_set_editor::read_snapshot_rule_resource(
             &snapshot.profile,
             request,
             |value| {
@@ -124,7 +124,7 @@ impl ControlPlane {
         expected_binding: &str,
         request: &crate::runtime::RuleResourceViewRequest,
     ) -> Result<crate::runtime::RuleResourceDocument> {
-        crate::runtime::profile_section_preview::read_cached_rule_resource(
+        crate::runtime::editor::profile_section_preview::read_cached_rule_resource(
             profile_path,
             &self.directories.cache_dir,
             Some(&self.directories.state_dir.join("modules")),
@@ -166,7 +166,7 @@ impl ControlPlane {
         section: &str,
         expected_binding: Option<&str>,
     ) -> Result<Value> {
-        crate::runtime::profile_section_preview::read_cached_named_section_names(
+        crate::runtime::editor::profile_section_preview::read_cached_named_section_names(
             profile_path,
             &self.directories.cache_dir,
             Some(&self.directories.state_dir.join("modules")),
@@ -214,7 +214,7 @@ impl ControlPlane {
         source_id: &str,
         expected_binding: &str,
     ) -> Result<Value> {
-        crate::runtime::profile_section_preview::read_cached_source_document(
+        crate::runtime::editor::profile_section_preview::read_cached_source_document(
             profile_path,
             &self.directories.cache_dir,
             Some(&self.directories.state_dir.join("modules")),
@@ -232,7 +232,7 @@ impl ControlPlane {
         arg: Option<&str>,
         expected_binding: Option<&str>,
     ) -> Result<Value> {
-        crate::runtime::profile_section_preview::read_cached_section_view(
+        crate::runtime::editor::profile_section_preview::read_cached_section_view(
             profile_path,
             &self.directories.cache_dir,
             Some(&self.directories.state_dir.join("modules")),

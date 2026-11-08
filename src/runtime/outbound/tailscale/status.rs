@@ -181,7 +181,7 @@ mod tests {
     #[cfg(unix)]
     #[tokio::test]
     async fn silent_successful_up_requires_an_independent_running_confirmation() {
-        use crate::runtime::editor_storage::tests::Fixture;
+        use crate::runtime::editor::editor_storage::tests::Fixture;
         use std::os::unix::fs::PermissionsExt;
         let fixture = Fixture::new();
         let cli = fixture.parent.join("mock-cli");

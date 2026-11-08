@@ -866,8 +866,8 @@ impl EditorTailscaleAuthorizationTasks {
         control: Arc<ControlPlane>,
         owner: &str,
         id: &str,
-        node: crate::runtime::profile_section_preview::EditorProxySaveDraft,
-        keystore: Option<crate::runtime::profile_section_preview::EditorKeystoreDraft>,
+        node: crate::runtime::editor::profile_section_preview::EditorProxySaveDraft,
+        keystore: Option<crate::runtime::editor::profile_section_preview::EditorKeystoreDraft>,
         acknowledge_shared_references: bool,
     ) -> Result<super::EditorTailscaleSavePreview> {
         ensure!(
@@ -923,8 +923,8 @@ impl EditorTailscaleAuthorizationTasks {
         control: Arc<ControlPlane>,
         owner: &str,
         id: &str,
-        node: crate::runtime::named_tunnel_proxy_sources::BoundNamedTunnelProxyDraft,
-        keystore: Option<crate::runtime::profile_section_preview::EditorKeystoreDraft>,
+        node: crate::runtime::editor::named_tunnel_proxy_sources::BoundNamedTunnelProxyDraft,
+        keystore: Option<crate::runtime::editor::profile_section_preview::EditorKeystoreDraft>,
         acknowledge_shared_references: bool,
     ) -> Result<super::EditorTailscaleCopySavePreview> {
         ensure!(
@@ -1935,8 +1935,8 @@ impl ControlPlane {
         self: &Arc<Self>,
         owner: &str,
         id: &str,
-        node: crate::runtime::named_tunnel_proxy_sources::BoundNamedTunnelProxyDraft,
-        keystore: Option<crate::runtime::profile_section_preview::EditorKeystoreDraft>,
+        node: crate::runtime::editor::named_tunnel_proxy_sources::BoundNamedTunnelProxyDraft,
+        keystore: Option<crate::runtime::editor::profile_section_preview::EditorKeystoreDraft>,
         acknowledge_shared_references: bool,
     ) -> Result<super::EditorTailscaleCopySavePreview> {
         self.editor_authorizations
@@ -2000,8 +2000,8 @@ impl ControlPlane {
         self: &Arc<Self>,
         owner: &str,
         id: &str,
-        node: crate::runtime::profile_section_preview::EditorProxySaveDraft,
-        keystore: Option<crate::runtime::profile_section_preview::EditorKeystoreDraft>,
+        node: crate::runtime::editor::profile_section_preview::EditorProxySaveDraft,
+        keystore: Option<crate::runtime::editor::profile_section_preview::EditorKeystoreDraft>,
         acknowledge_shared_references: bool,
     ) -> Result<super::EditorTailscaleSavePreview> {
         self.editor_authorizations

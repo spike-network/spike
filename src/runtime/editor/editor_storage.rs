@@ -1,6 +1,6 @@
 //! Explicit ownership of private storage for an unsaved-node test session.
 
-use super::RuntimeDirectories;
+use crate::runtime::RuntimeDirectories;
 use anyhow::{Context, Result, ensure};
 use cap_std::fs::Dir;
 #[cfg(unix)]
@@ -10,7 +10,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 #[cfg(windows)]
-pub(super) mod windows;
+pub(in crate::runtime) mod windows;
 #[cfg(windows)]
 use windows::open_directory;
 
@@ -319,7 +319,7 @@ impl ProxyEditorStorage {
 
 impl ProxyEditorStorageLease {
     pub(crate) fn open_tailscale_identity(&self, identity: &str) -> Result<Dir> {
-        use super::private_fs::{self, Inspect as _, PrivateOpen as _};
+        use crate::runtime::private_fs::{self, Inspect as _, PrivateOpen as _};
         self.verify()?;
         ensure!(
             identity.len() == 32 && identity.bytes().all(|byte| byte.is_ascii_hexdigit()),
@@ -375,7 +375,7 @@ impl ProxyEditorStorageLease {
 }
 
 #[cfg(all(test, unix))]
-pub(super) mod tests {
+pub(in crate::runtime) mod tests {
     use super::*;
     use std::os::unix::fs::{DirBuilderExt as _, PermissionsExt as _, symlink};
 
