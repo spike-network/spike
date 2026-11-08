@@ -3,11 +3,11 @@
 use super::http_client::{self, ScriptHttpRequest};
 use super::parse::{ScriptBody, ScriptDefinition, ScriptKind};
 use super::store::ScriptStore;
-use crate::runtime::control::events::RuntimeEventLog;
 use crate::runtime::dns::DnsResolver;
 use crate::runtime::geoip::GeoDb;
 use crate::runtime::group::PolicyEngine;
 use crate::runtime::network;
+use crate::runtime::observability::events::RuntimeEventLog;
 use crate::runtime::router::{OutboundMode, RequestMeta, Router};
 use anyhow::{Context, Result, bail};
 use base64::Engine as _;
@@ -192,7 +192,7 @@ struct ScriptDeps {
     engine: Option<Arc<PolicyEngine>>,
     dns: Option<Arc<DnsResolver>>,
     geoip: Option<Arc<GeoDb>>,
-    control_plane: Option<Weak<crate::runtime::control::ControlPlane>>,
+    control_plane: Option<Weak<dyn crate::runtime::control_hooks::ControlHooks>>,
     editor: Option<EditorScriptDeps>,
     runtime: Option<RuntimeScriptDeps>,
 }
@@ -232,6 +232,20 @@ impl std::fmt::Debug for ScriptRuntime {
             .field("scripts", &self.scripts.len())
             .field("generation", &self.generation)
             .finish()
+    }
+}
+
+impl crate::runtime::http_api::editor::EditorScripts for ScriptRuntime {
+    fn has_scripts(&self) -> bool {
+        !self.scripts.is_empty()
+    }
+
+    fn enabled(&self) -> bool {
+        ScriptRuntime::enabled(self)
+    }
+
+    fn set_enabled(&self, enabled: bool) {
+        ScriptRuntime::set_enabled(self, enabled);
     }
 }
 
@@ -295,7 +309,7 @@ impl ScriptRuntime {
         dns: Arc<DnsResolver>,
         geoip: Arc<GeoDb>,
         events: Arc<RuntimeEventLog>,
-        control_plane: Option<Weak<crate::runtime::control::ControlPlane>>,
+        control_plane: Option<Weak<dyn crate::runtime::control_hooks::ControlHooks>>,
     ) {
         *self.deps.lock().unwrap_or_else(|error| error.into_inner()) = ScriptDeps {
             events: Some(events),
@@ -691,7 +705,7 @@ fn run_session(
                         bail!("$httpAPI requires the async runtime");
                     };
                     if let Some(editor) = &deps.editor {
-                        let context = crate::runtime::control::editor::EditorControlContext {
+                        let context = crate::runtime::http_api::editor::EditorHttpApi {
                             router: deps
                                 .router
                                 .as_deref()
@@ -729,9 +743,9 @@ fn run_session(
                     let Some(plane) = deps.control_plane.as_ref().and_then(Weak::upgrade) else {
                         bail!("$httpAPI is unavailable before the control plane is ready");
                     };
-                    let response = handle.block_on(plane.call_surge_http_api(
-                        &request.method,
-                        &request.path,
+                    let response = handle.block_on(plane.call_http_api(
+                        request.method,
+                        request.path,
                         request.body,
                     ))?;
                     invoke(&ctx, id, &serde_json::json!([response]))?;
@@ -939,7 +953,7 @@ fn bind_host(
     editor_logs: Option<Arc<Mutex<super::editor::EditorLogs>>>,
     editor: bool,
     allow_notification: bool,
-    control_plane: Option<Weak<crate::runtime::control::ControlPlane>>,
+    control_plane: Option<Weak<dyn crate::runtime::control_hooks::ControlHooks>>,
 ) -> Result<()> {
     let globals = ctx.globals();
     globals

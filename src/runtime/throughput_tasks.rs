@@ -4,9 +4,9 @@ use crate::profile::{
     MAX_THROUGHPUT_CONCURRENCY, MAX_THROUGHPUT_DURATION, MAX_THROUGHPUT_TRANSFER_BYTES,
     TestingConfig,
 };
-use crate::runtime::control::events::RuntimeEventLog;
 use crate::runtime::dns::DnsResolver;
 use crate::runtime::group::{HttpForwardMetadata, PolicyEngine};
+use crate::runtime::observability::events::RuntimeEventLog;
 use crate::runtime::outbound::ResolvedAddresses;
 use crate::runtime::{
     CONTROL_THROUGHPUT_TEST_SCHEMA_VERSION, ControlThroughputDirection,

@@ -22,7 +22,7 @@ impl Snapshot {
     pub(super) fn capture(
         physical: Option<crate::runtime::outbound::InterfaceBinding>,
     ) -> Option<Self> {
-        let routes = parse_routes(&crate::runtime::network_change::macos_route_dump().ok()?)?;
+        let routes = parse_routes(&crate::runtime::network::macos_route::macos_route_dump().ok()?)?;
         // Use the runtime's capture outlet after TUN routes replace the default,
         // rather than inferring a default route or consulting another runtime.
         let physical = physical?;
@@ -118,7 +118,7 @@ fn address(bytes: &[u8], v4: bool) -> Option<IpAddr> {
 }
 
 fn parse_routes(mut dump: &[u8]) -> Option<Vec<Route>> {
-    use crate::runtime::network_change::macos_route_sockaddr;
+    use crate::runtime::network::macos_route::macos_route_sockaddr;
     let mut routes = Vec::new();
     while !dump.is_empty() {
         let length = usize::from(u16::from_ne_bytes(dump.get(..2)?.try_into().ok()?));

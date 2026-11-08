@@ -1533,7 +1533,7 @@ impl PolicyEngine {
         format!(
             "{:p}:wake={}:p={}:{}@{policy_generation}:u={}:{}@{underlying_generation}",
             Arc::as_ptr(self),
-            crate::runtime::network_change::transport_wake_epoch(),
+            crate::runtime::network::transport_wake_epoch(),
             policy.len(),
             policy,
             underlying.len(),

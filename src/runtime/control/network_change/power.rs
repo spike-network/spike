@@ -1,9 +1,9 @@
 //! System sleep/wake notifications are independent of route and display changes.
 
-use super::{ControlPlane, TRANSPORT_WAKE_EPOCH};
+use super::ControlPlane;
 use crate::runtime::group::PolicyEngine;
+use crate::runtime::network::retire_transport_wake_epoch;
 use anyhow::{Result, bail};
-use std::sync::atomic::Ordering;
 use std::sync::{Arc, Weak};
 use tokio::sync::watch;
 
@@ -49,12 +49,12 @@ impl Callback {
                 cutoff: self.plane.conn_log.sleep_connection_cutoff(),
                 // Retire before acknowledging sleep so an early reconnect
                 // cannot reuse a pre-sleep transport before the wake callback.
-                epoch: TRANSPORT_WAKE_EPOCH.fetch_add(1, Ordering::AcqRel),
+                epoch: retire_transport_wake_epoch(),
                 engine: Arc::downgrade(&self.plane.current().engine),
             }
         });
         if let Some(sleep) = wake {
-            let retired_epoch = TRANSPORT_WAKE_EPOCH.fetch_add(1, Ordering::AcqRel);
+            let retired_epoch = retire_transport_wake_epoch();
             self.wake.send_replace(Some(WakeRecord {
                 sleep,
                 retired_epoch,

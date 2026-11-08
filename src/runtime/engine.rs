@@ -7,13 +7,13 @@ use crate::runtime::capture::tproxy::{TproxyListeners, TproxyPlanReport, current
 use crate::runtime::capture::tproxy_udp::TproxyUdpRuntime;
 use crate::runtime::capture::tun_tcp::{TunAcceptedConnection, TunTcpRuntime};
 use crate::runtime::capture::tun_udp::TunUdpRuntime;
-use crate::runtime::control::events::{RuntimeEventLayer, RuntimeEventLog};
-use crate::runtime::control::readiness::RuntimeReadiness;
 use crate::runtime::control::{
     self, ControlPlane, DashboardAssets, ReloadRuntimeConfig, TransparentControl,
 };
 use crate::runtime::inbound;
 use crate::runtime::listen::{ListenerOverrides, ListenerSecurityConfig};
+use crate::runtime::observability::events::{RuntimeEventLayer, RuntimeEventLog};
+use crate::runtime::observability::readiness::RuntimeReadiness;
 use crate::runtime::snapshot::{self, RuntimeSnapshot};
 use crate::runtime::stats::{ConnectionLog, format_error_chain};
 use crate::runtime::{
@@ -1195,7 +1195,7 @@ async fn run_with_shutdown_source(
     let network_change_task = {
         let plane_network = Arc::clone(&plane);
         tokio::spawn(async move {
-            if let Err(error) = crate::runtime::network_change::run(plane_network).await {
+            if let Err(error) = crate::runtime::control::network_change::run(plane_network).await {
                 error!(%error, "network change listener exited");
             }
         })
@@ -1406,7 +1406,7 @@ async fn run_with_shutdown_source(
     readiness.mark_serving();
     shutdown_source.mark_running(Arc::clone(&plane));
     plane.queue_script_event("engine-started", serde_json::json!({}));
-    let script_task = tokio::spawn(crate::runtime::script::run_script_scheduler(Arc::clone(
+    let script_task = tokio::spawn(crate::runtime::control::run_script_scheduler(Arc::clone(
         &plane,
     )));
     if let Err(error) = systemd.ready() {

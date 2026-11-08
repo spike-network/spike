@@ -7,10 +7,34 @@ use std::time::{Duration, Instant};
 mod outlet;
 pub use outlet::NetworkUnavailable;
 
+#[cfg(target_os = "macos")]
+pub(crate) mod macos_route;
 #[cfg(any(windows, test))]
 pub(crate) mod windows;
 
 const CACHE_TTL: Duration = Duration::from_secs(5);
+
+/// Advanced across host sleep and wake so transports opened before the sleep
+/// are retired instead of reused.
+#[cfg(any(target_os = "macos", windows))]
+static TRANSPORT_WAKE_EPOCH: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+pub(crate) fn transport_wake_epoch() -> u64 {
+    #[cfg(any(target_os = "macos", windows))]
+    {
+        TRANSPORT_WAKE_EPOCH.load(std::sync::atomic::Ordering::Acquire)
+    }
+    #[cfg(not(any(target_os = "macos", windows)))]
+    {
+        0
+    }
+}
+
+/// Retire every transport tagged with the current epoch, returning that epoch.
+#[cfg(any(target_os = "macos", windows))]
+pub(crate) fn retire_transport_wake_epoch() -> u64 {
+    TRANSPORT_WAKE_EPOCH.fetch_add(1, std::sync::atomic::Ordering::AcqRel)
+}
 
 pub(crate) use crate::profile::{
     SubnetExpression as NetworkExpression, SubnetNetwork as NetworkSnapshot,

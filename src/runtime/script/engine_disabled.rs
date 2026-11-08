@@ -4,10 +4,10 @@
 
 use super::parse::{ScriptDefinition, ScriptKind};
 use super::store::ScriptStore;
-use crate::runtime::control::events::RuntimeEventLog;
 use crate::runtime::dns::DnsResolver;
 use crate::runtime::geoip::GeoDb;
 use crate::runtime::group::PolicyEngine;
+use crate::runtime::observability::events::RuntimeEventLog;
 use crate::runtime::router::{RequestMeta, Router};
 use anyhow::{Result, bail};
 use serde_json::Value;
@@ -101,7 +101,7 @@ impl ScriptRuntime {
         _dns: Arc<DnsResolver>,
         _geoip: Arc<GeoDb>,
         _events: Arc<RuntimeEventLog>,
-        _control_plane: Option<Weak<crate::runtime::control::ControlPlane>>,
+        _control_plane: Option<Weak<dyn crate::runtime::control_hooks::ControlHooks>>,
     ) {
     }
 

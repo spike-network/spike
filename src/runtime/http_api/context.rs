@@ -1,12 +1,17 @@
 use crate::runtime::dns::DnsResolver;
 use crate::runtime::group::PolicyEngine;
+use crate::runtime::policy::PolicyTable;
 use crate::runtime::router::{OutboundMode, Router};
 use anyhow::{Context, Result};
 use futures_util::stream::{self, StreamExt};
 use serde_json::Value;
 use std::sync::Arc;
+use std::time::Duration;
 
-pub(super) fn geoip_lookup(
+const POLICY_STATUS_TIMEOUT: Duration = Duration::from_secs(2);
+const POLICY_STATUS_CONCURRENCY: usize = 4;
+
+pub(crate) fn geoip_lookup(
     database: &crate::runtime::geoip::GeoDb,
     ip: std::net::IpAddr,
 ) -> crate::runtime::ControlGeoIpLookup {
@@ -27,7 +32,7 @@ pub(super) fn geoip_lookup(
     }
 }
 
-pub(super) fn surge_geoip_lookup(
+pub(crate) fn surge_geoip_lookup(
     database: &crate::runtime::geoip::GeoDb,
     ip: &str,
 ) -> Result<Value> {
@@ -45,7 +50,7 @@ pub(super) fn surge_geoip_lookup(
     }))
 }
 
-pub(super) async fn test_context_policies(
+pub(crate) async fn test_context_policies(
     engine: &Arc<PolicyEngine>,
     dns: &Arc<DnsResolver>,
     body: &Value,
@@ -78,7 +83,7 @@ pub(super) async fn test_context_policies(
     }
 }
 
-pub(super) fn group_probe_results(
+pub(crate) fn group_probe_results(
     results: Vec<crate::runtime::group::GroupProbeResult>,
 ) -> Vec<crate::runtime::ControlGroupTestResult> {
     results
@@ -102,7 +107,7 @@ pub(super) fn group_probe_results(
 /// also lists the leaves loaded from `policy-path` sources with their group.
 /// A leaf's identifier is the unique name it is registered under, which
 /// `$httpClient` accepts as its `policy`.
-pub(super) async fn policies_http_api_value(
+pub(crate) async fn policies_http_api_value(
     engine: &PolicyEngine,
     include_external: bool,
 ) -> Value {
@@ -126,11 +131,11 @@ pub(super) async fn policies_http_api_value(
 }
 
 /// Whether an HTTP API flag such as `include_external` is set.
-pub(super) fn http_api_flag(value: Option<String>) -> bool {
+pub(crate) fn http_api_flag(value: Option<String>) -> bool {
     value.is_some_and(|value| matches!(value.as_str(), "true" | "1"))
 }
 
-pub(super) async fn list_context_policies(
+pub(crate) async fn list_context_policies(
     engine: &PolicyEngine,
 ) -> Vec<crate::runtime::ControlPolicy> {
     let engine_scope = format!("{engine:p}");
@@ -174,20 +179,20 @@ pub(super) async fn list_context_policies(
                         underlying.as_deref().unwrap_or("DIRECT")
                     );
                     let tailscale = match tailscale {
-                        Some(config) => Some(super::control_tailscale_status(
+                        Some(config) => Some(control_tailscale_status(
                             crate::runtime::outbound::tailscale::runtime_status(
                                 &scope,
                                 &config,
                                 &directories,
                                 chained,
-                                super::POLICY_STATUS_TIMEOUT,
+                                POLICY_STATUS_TIMEOUT,
                             )
                             .await,
                         )),
                         None => None,
                     };
                     let wireguard = wireguard.map(|config| {
-                        super::control_wireguard_status(
+                        control_wireguard_status(
                             crate::runtime::outbound::wireguard::runtime_status(
                                 &scope, &config, ecn, chained,
                             ),
@@ -204,7 +209,7 @@ pub(super) async fn list_context_policies(
                 }
             },
         )
-        .buffer_unordered(super::POLICY_STATUS_CONCURRENCY)
+        .buffer_unordered(POLICY_STATUS_CONCURRENCY)
         .collect::<Vec<_>>()
         .await;
     policies.sort_by(|left, right| {
@@ -216,7 +221,7 @@ pub(super) async fn list_context_policies(
     policies
 }
 
-pub(super) fn group_test_results_value(groups: Vec<crate::runtime::ControlGroup>) -> Value {
+pub(crate) fn group_test_results_value(groups: Vec<crate::runtime::ControlGroup>) -> Value {
     let mut results = serde_json::Map::new();
     for group in groups {
         let mut members = serde_json::Map::new();
@@ -244,7 +249,7 @@ pub(super) fn group_test_results_value(groups: Vec<crate::runtime::ControlGroup>
     serde_json::json!({ "results": results })
 }
 
-pub(super) async fn dns_cache_value(dns: &DnsResolver) -> Value {
+pub(crate) async fn dns_cache_value(dns: &DnsResolver) -> Value {
     let entries = dns.dump_cache(256).await;
     let records = dns.dump_records(4096).await;
     serde_json::json!({
@@ -257,7 +262,7 @@ pub(super) async fn dns_cache_value(dns: &DnsResolver) -> Value {
     })
 }
 
-pub(super) fn apply_outbound_request(
+pub(crate) fn apply_outbound_request(
     router: &Router,
     engine: &PolicyEngine,
     request: crate::runtime::ControlOutboundRequest,
@@ -292,7 +297,7 @@ pub(super) fn apply_outbound_request(
     })
 }
 
-pub(super) async fn list_context_groups(
+pub(crate) async fn list_context_groups(
     engine: &PolicyEngine,
 ) -> Vec<crate::runtime::ControlGroup> {
     let table = engine.table();
@@ -313,7 +318,7 @@ pub(super) async fn list_context_groups(
             .members
             .iter()
             .map(|member| {
-                super::control_group_member_info(
+                control_group_member_info(
                     table,
                     member,
                     probe_snapshots.get(member),
@@ -336,6 +341,107 @@ pub(super) async fn list_context_groups(
         });
     }
     out
+}
+
+fn control_wireguard_status(
+    status: crate::runtime::outbound::wireguard::WireGuardRuntimeStatus,
+) -> crate::runtime::ControlWireGuardStatus {
+    crate::runtime::ControlWireGuardStatus {
+        state: status.state,
+        transport: status.transport,
+        local_addresses: status.local_addresses,
+        dns_servers: status.dns_servers,
+        active_tcp: status.active_tcp,
+        active_udp: status.active_udp,
+        peers: status
+            .peers
+            .into_iter()
+            .map(|peer| crate::runtime::ControlWireGuardPeerStatus {
+                endpoint: peer.endpoint,
+                transport: peer.transport,
+                transport_endpoint: peer.transport_endpoint,
+                allowed_ip_routes: peer.allowed_ip_routes,
+                handshake_state: peer.handshake_state,
+                last_handshake_age_ms: peer.last_handshake_age_ms,
+                error: peer.error,
+            })
+            .collect(),
+        error: status.error,
+    }
+}
+
+fn control_tailscale_status(
+    status: crate::runtime::outbound::tailscale::TailscaleRuntimeStatus,
+) -> crate::runtime::ControlTailscaleStatus {
+    crate::runtime::ControlTailscaleStatus {
+        state: status.state,
+        backend_state: status.backend_state,
+        control_host: status.control_host,
+        configured_hostname: status.configured_hostname,
+        hostname: status.hostname,
+        dns_name: status.dns_name,
+        addresses: status.addresses,
+        active_connections: status.active_connections,
+        transport: status.transport,
+        exit_node_selector: status.exit_node_selector,
+        selected_exit_node: status.selected_exit_node,
+        home_derp: status.home_derp,
+        magic_dns_suffix: status.magic_dns_suffix,
+        dns_servers: status.dns_servers,
+        health_issues: status.health_issues,
+        peers: status
+            .peers
+            .into_iter()
+            .map(|peer| crate::runtime::ControlTailscalePeerStatus {
+                name: peer.name,
+                addresses: peer.addresses,
+                online: peer.online,
+                active: peer.active,
+                path: peer.path,
+                endpoint: peer.endpoint,
+                relay: peer.relay,
+                last_handshake: peer.last_handshake,
+                exit_node_candidate: peer.exit_node_candidate,
+            })
+            .collect(),
+        error: status.error,
+    }
+}
+
+/// Resolve a group member name to protocol metadata for UI labels.
+fn control_group_member_info(
+    table: &PolicyTable,
+    member: &str,
+    last_test: Option<&crate::runtime::group::GroupProbeSnapshot>,
+    last_udp_test: Option<&crate::runtime::group::GroupUdpProbeSnapshot>,
+) -> crate::runtime::ControlGroupMemberInfo {
+    let (member_type, udp) = if member.eq_ignore_ascii_case("DIRECT") {
+        ("direct", true)
+    } else if crate::runtime::reject::RejectPolicy::from_name(member).is_some() {
+        ("reject", false)
+    } else if let Some(leaf) = table.find_leaf(member) {
+        (leaf.outbound.kind(), leaf.outbound.udp_capable())
+    } else if let Some(group) = table.find_group(member) {
+        (
+            group.kind.as_str(),
+            // Nested groups may resolve to UDP-capable leaves; keep the label
+            // conservative and omit UDP unless every expanded leaf is known.
+            false,
+        )
+    } else {
+        ("unknown", false)
+    };
+    crate::runtime::ControlGroupMemberInfo {
+        name: member.to_string(),
+        r#type: member_type.into(),
+        udp,
+        last_test_ok: last_test.map(|snapshot| snapshot.ok),
+        last_test_ms: last_test.and_then(|snapshot| snapshot.latency_ms),
+        last_test_at_unix_ms: last_test.map(|snapshot| snapshot.checked_at_unix_ms),
+        last_udp_test_ok: last_udp_test.map(|snapshot| snapshot.ok),
+        last_udp_test_ms: last_udp_test.and_then(|snapshot| snapshot.latency_ms),
+        last_udp_test_at_unix_ms: last_udp_test.map(|snapshot| snapshot.checked_at_unix_ms),
+    }
 }
 
 #[cfg(test)]

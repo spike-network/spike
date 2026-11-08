@@ -1722,8 +1722,8 @@ async fn separate_route_samples_project_to_the_correct_direct_member_slots() {
 #[tokio::test]
 async fn queued_probe_task_retains_paths_for_same_leaf_distinct_routes() {
     use crate::runtime::ControlGroupTestTaskStatus;
-    use crate::runtime::control::events::RuntimeEventLog;
     use crate::runtime::group_test_tasks::GroupTestTaskManager;
+    use crate::runtime::observability::events::RuntimeEventLog;
 
     let origin = ProbeServer::origin(false).await;
     let leaf = ProbeServer::socks().await;

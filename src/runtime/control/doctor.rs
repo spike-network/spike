@@ -1422,7 +1422,7 @@ fn check_api(profile: &Profile, plan: &ListenPlan, checks: &mut Vec<DoctorCheck>
             ]),
         );
     } else if profile_general_key_is_truthy(profile, "http-api-tls") {
-        match crate::runtime::control::tls::control_tls_config(profile, address) {
+        match crate::runtime::snapshot::control_tls::control_tls_config(profile, address) {
             Ok(Some(_)) => checks.push(
                 DoctorCheck::new(
                     "api.security",

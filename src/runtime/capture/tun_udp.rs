@@ -6,7 +6,7 @@ use crate::runtime::capture::udp_session_table::{
     CLOSED_SESSION_PRUNE_INTERVAL, TransparentUdpCapture, TransparentUdpFlow,
     TransparentUdpSessionTable,
 };
-use crate::runtime::control::readiness::RuntimeComponentGuard;
+use crate::runtime::observability::readiness::RuntimeComponentGuard;
 use crate::runtime::snapshot::RuntimeSnapshot;
 use crate::runtime::stats::ConnectionLog;
 use anyhow::{Context, Result};

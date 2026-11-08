@@ -766,7 +766,7 @@ pub(crate) async fn open_udp_session(
         return Err(crate::runtime::reject::RejectError::new(*reject).into());
     }
     let suppress_smart_failure = Arc::new(AtomicBool::new(false));
-    let wake_epoch = crate::runtime::network_change::transport_wake_epoch();
+    let wake_epoch = crate::runtime::network::transport_wake_epoch();
     let mut datagram = open_leaf_datagram(
         &engine,
         &leaf_name,
@@ -801,7 +801,7 @@ pub(crate) async fn open_udp_session(
     }
     // Register before checking the epoch: a wake after this check is covered
     // by the connection cutoff, and a wake during dial/admission is caught here.
-    if wake_epoch != crate::runtime::network_change::transport_wake_epoch() {
+    if wake_epoch != crate::runtime::network::transport_wake_epoch() {
         suppress_smart_failure.store(true, Ordering::Release);
         conn_log.cancel_for_system_wake(cid).await;
         bail!(crate::runtime::stats::CONNECTION_SYSTEM_WAKE_ERROR);

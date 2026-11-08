@@ -36,11 +36,12 @@ pub(crate) async fn load_snapshot(
     runtime_metrics: &Arc<crate::runtime::stats::RuntimeMetrics>,
     retain_profile_documents: bool,
 ) -> Result<Arc<RuntimeSnapshot>> {
-    if let Err(error) = crate::runtime::control::recover_interrupted_managed_update(
-        profile_path,
-        &directories.cache_dir,
-    )
-    .await
+    if let Err(error) =
+        crate::runtime::provider::managed_profile::recover_interrupted_managed_update(
+            profile_path,
+            &directories.cache_dir,
+        )
+        .await
     {
         warn!(error = %error, "managed profile recovery failed");
     }
@@ -492,7 +493,7 @@ async fn load_snapshot_inner(
         if candidate.api_tls
             && let Some(address) = candidate.api_addr()
         {
-            crate::runtime::control::tls::control_tls_config(&profile, address)
+            crate::runtime::snapshot::control_tls::control_tls_config(&profile, address)
                 .context("validate candidate control API TLS")?;
         }
     }
@@ -505,7 +506,7 @@ async fn load_snapshot_inner(
                 .plan(&profile);
             match (plan.api_tls, plan.api_addr()) {
                 (true, Some(address)) => {
-                    crate::runtime::control::tls::control_tls_config(&profile, address)
+                    crate::runtime::snapshot::control_tls::control_tls_config(&profile, address)
                         .context("configure control API TLS")?
                 }
                 (true, None) => None,
@@ -878,7 +879,7 @@ async fn load_snapshot_inner(
             Arc::clone(&engine),
             Arc::clone(&dns),
             Arc::clone(&geoip),
-            crate::runtime::control::events::RuntimeEventLog::new(256),
+            crate::runtime::observability::events::RuntimeEventLog::new(256),
             None,
         );
     }

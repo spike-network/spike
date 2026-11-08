@@ -1052,7 +1052,7 @@ pub(crate) fn parse_duration_secs(v: &str) -> Option<Duration> {
 mod tests {
     use super::*;
     use crate::profile::{ParseOptions, parse_str};
-    use crate::runtime::control::events::{RuntimeEventLayer, RuntimeEventLog};
+    use crate::runtime::observability::events::{RuntimeEventLayer, RuntimeEventLog};
     use crate::runtime::outbound::{BlockQuicMode, Outbound};
     use crate::runtime::policy::LeafPolicy;
     use tracing_subscriber::layer::SubscriberExt;

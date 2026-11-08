@@ -1,7 +1,7 @@
 //! Transactional reuse of data-plane TCP listeners across reloads.
 
 use crate::profile::PortForwardingConfig;
-use crate::runtime::control::readiness::RuntimeReadiness;
+use crate::runtime::observability::readiness::RuntimeReadiness;
 use anyhow::{Context, Result};
 use std::collections::BTreeMap;
 use std::net::SocketAddr;
@@ -289,7 +289,7 @@ fn spawn_data_listener(
     config: DataListenerConfig,
     sem: Arc<Semaphore>,
     accepted_tx: mpsc::UnboundedSender<AcceptedConnection>,
-    readiness_guard: crate::runtime::control::readiness::RuntimeComponentGuard,
+    readiness_guard: crate::runtime::observability::readiness::RuntimeComponentGuard,
 ) -> LiveDataListener {
     let config = Arc::new(Mutex::new(config));
     let config_for_task = Arc::clone(&config);
@@ -350,7 +350,7 @@ fn spawn_mtproto_listener(
     listener: TcpListener,
     sem: Arc<Semaphore>,
     accepted_tx: mpsc::UnboundedSender<AcceptedConnection>,
-    readiness_guard: crate::runtime::control::readiness::RuntimeComponentGuard,
+    readiness_guard: crate::runtime::observability::readiness::RuntimeComponentGuard,
 ) -> JoinHandle<()> {
     tokio::spawn(async move {
         let _readiness_guard = readiness_guard;
@@ -396,7 +396,7 @@ fn spawn_forward_listener(
     config: PortForwardingConfig,
     sem: Arc<Semaphore>,
     accepted_tx: mpsc::UnboundedSender<PortForwardAcceptedConnection>,
-    readiness_guard: crate::runtime::control::readiness::RuntimeComponentGuard,
+    readiness_guard: crate::runtime::observability::readiness::RuntimeComponentGuard,
 ) -> LiveForward {
     let config = Arc::new(Mutex::new(config));
     let config_for_task = Arc::clone(&config);
@@ -450,7 +450,7 @@ fn spawn_forward_listener(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::runtime::control::readiness::RuntimeReadiness;
+    use crate::runtime::observability::readiness::RuntimeReadiness;
     use std::net::Ipv4Addr;
     use tokio::sync::Semaphore;
 

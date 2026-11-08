@@ -7,6 +7,31 @@ use std::time::{Duration, SystemTime};
 use tokio::sync::Notify;
 use tracing::{error, info, warn};
 
+/// Deliver queued script events and fire cron scripts for the active runtime.
+pub(crate) async fn run_script_scheduler(plane: Arc<ControlPlane>) {
+    let mut events = plane.take_script_events();
+    let mut interval = tokio::time::interval(Duration::from_millis(500));
+    interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    let mut last_slot = crate::runtime::script::current_cron_slot(SystemTime::now());
+    loop {
+        tokio::select! {
+            event = events.recv() => {
+                let Some(event) = event else { return; };
+                event.snapshot.scripts.fire_event(event.name, event.data).await;
+            }
+            _ = interval.tick() => {
+                let now = SystemTime::now();
+                let slot = crate::runtime::script::current_cron_slot(now);
+                if slot != last_slot {
+                    last_slot = slot;
+                    let snapshot = plane.current();
+                    snapshot.scripts.fire_due_crons(now).await;
+                }
+            }
+        }
+    }
+}
+
 impl ControlPlane {
     /// Host wake hint, not a forced refresh or a reset of retry state.
     #[doc(hidden)]

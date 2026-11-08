@@ -340,31 +340,8 @@ impl ScriptRuntime {
     }
 }
 
-pub(crate) async fn run_script_scheduler(plane: Arc<crate::runtime::control::ControlPlane>) {
-    let mut events = plane.take_script_events();
-    let mut interval = tokio::time::interval(Duration::from_millis(500));
-    interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-    let mut last_slot = current_cron_slot(SystemTime::now());
-    loop {
-        tokio::select! {
-            event = events.recv() => {
-                let Some(event) = event else { return; };
-                event.snapshot.scripts.fire_event(event.name, event.data).await;
-            }
-            _ = interval.tick() => {
-                let now = SystemTime::now();
-                let slot = current_cron_slot(now);
-                if slot != last_slot {
-                    last_slot = slot;
-                    let snapshot = plane.current();
-                    snapshot.scripts.fire_due_crons(now).await;
-                }
-            }
-        }
-    }
-}
-
-fn current_cron_slot(now: SystemTime) -> u64 {
+/// Whole-second slot that `fire_due_crons` evaluates at most once.
+pub(crate) fn current_cron_slot(now: SystemTime) -> u64 {
     now.duration_since(SystemTime::UNIX_EPOCH)
         .map(|value| value.as_secs())
         .unwrap_or(0)

@@ -2,7 +2,6 @@ use super::*;
 
 /// Extended control API.
 const MAX_CONTROL_HEADER_BYTES: usize = 32 * 1024;
-pub(super) const MAX_CONTROL_BODY_BYTES: usize = 1024 * 1024;
 const CONTROL_READ_TIMEOUT: Duration = Duration::from_secs(10);
 pub(super) const DEFAULT_CONTROL_EVENT_LIMIT: usize = 200;
 pub(super) const MAX_CONTROL_EVENT_LIMIT: usize = 1_000;
@@ -824,10 +823,6 @@ fn coded_control_error(
     control_json(status, value)
 }
 
-pub(super) fn control_error_value(error: impl Into<String>) -> Value {
-    serde_json::json!({ "ok": false, "error": error.into() })
-}
-
 pub(super) fn reload_activation_failure(
     cause: anyhow::Error,
     rollback: Vec<anyhow::Error>,
@@ -853,75 +848,6 @@ pub(super) fn surge_unsupported_value(error: impl Into<String>) -> Value {
 
 fn parse_json_value(body: &[u8]) -> std::result::Result<serde_json::Value, &'static str> {
     serde_json::from_slice(body).map_err(|_| "invalid JSON body")
-}
-
-#[cfg_attr(not(feature = "scripting"), allow(dead_code))]
-pub(super) fn split_http_api_path(path: &str) -> (&str, Option<&str>) {
-    match path.split_once('?') {
-        Some((path, query)) => (path, Some(query)),
-        None => (path, None),
-    }
-}
-
-#[cfg_attr(not(feature = "scripting"), allow(dead_code))]
-pub(super) fn normalize_surge_http_api_route(route: &str) -> &str {
-    route
-        .strip_prefix("/v1")
-        .filter(|suffix| suffix.is_empty() || suffix.starts_with('/'))
-        .unwrap_or(route)
-}
-
-pub(super) fn parse_http_api_query(query: Option<&str>) -> BTreeMap<String, String> {
-    query
-        .unwrap_or_default()
-        .split('&')
-        .filter_map(|part| {
-            let (key, value) = part.split_once('=')?;
-            Some((decode_query_component(key), decode_query_component(value)))
-        })
-        .collect()
-}
-
-fn decode_query_component(value: &str) -> String {
-    let mut out = Vec::with_capacity(value.len());
-    let bytes = value.as_bytes();
-    let mut index = 0;
-    while index < bytes.len() {
-        match bytes[index] {
-            b'+' => {
-                out.push(b' ');
-                index += 1;
-            }
-            b'%' if index + 2 < bytes.len() => {
-                let high = (bytes[index + 1] as char).to_digit(16);
-                let low = (bytes[index + 2] as char).to_digit(16);
-                if let (Some(high), Some(low)) = (high, low) {
-                    out.push(((high << 4) | low) as u8);
-                    index += 3;
-                } else {
-                    out.push(bytes[index]);
-                    index += 1;
-                }
-            }
-            byte => {
-                out.push(byte);
-                index += 1;
-            }
-        }
-    }
-    String::from_utf8_lossy(&out).into_owned()
-}
-
-#[cfg_attr(not(feature = "scripting"), allow(dead_code))]
-pub(super) fn http_api_param(
-    body: &Value,
-    query: &BTreeMap<String, String>,
-    key: &str,
-) -> Option<String> {
-    query
-        .get(key)
-        .cloned()
-        .or_else(|| body.get(key)?.as_str().map(str::to_owned))
 }
 
 fn query_param<'a>(query: &'a str, key: &str) -> Option<&'a str> {
@@ -2293,7 +2219,7 @@ fn sse_event(event: &crate::runtime::ControlEvent, mode: ControlStreamMode) -> O
                 .data(serde_json::to_string(event).ok()?),
         ),
         ControlStreamMode::Logs => {
-            let entry = crate::runtime::control::events::control_log_entry_from_event(event)?;
+            let entry = crate::runtime::observability::events::control_log_entry_from_event(event)?;
             Some(
                 SseEvent::default()
                     .event("log")
@@ -2958,25 +2884,6 @@ async fn control_throughput_test_cancel(
     }
 }
 
-pub(super) fn spike_outbound_mode(mode: crate::runtime::router::OutboundMode) -> &'static str {
-    match mode {
-        crate::runtime::router::OutboundMode::Direct => "direct",
-        crate::runtime::router::OutboundMode::Global => "proxy",
-        crate::runtime::router::OutboundMode::Rule => "rule",
-    }
-}
-
-pub(super) fn parse_spike_outbound_mode(
-    value: &str,
-) -> Option<crate::runtime::router::OutboundMode> {
-    match value.trim().to_ascii_lowercase().as_str() {
-        "direct" => Some(crate::runtime::router::OutboundMode::Direct),
-        "proxy" | "global" => Some(crate::runtime::router::OutboundMode::Global),
-        "rule" => Some(crate::runtime::router::OutboundMode::Rule),
-        _ => None,
-    }
-}
-
 fn spike_feature_enabled(state: &ControlApiState, name: &str) -> Option<bool> {
     let snap = state.plane.current();
     match name {
@@ -3122,7 +3029,8 @@ async fn spike_policies(
     RawQuery(query): RawQuery,
 ) -> Response {
     let query = parse_http_api_query(query.as_deref());
-    let include_external = super::context::http_api_flag(query.get("include_external").cloned());
+    let include_external =
+        crate::runtime::http_api::context::http_api_flag(query.get("include_external").cloned());
     control_json(
         StatusCode::OK,
         state.plane.policies_http_api(include_external).await,

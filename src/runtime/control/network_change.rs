@@ -7,22 +7,10 @@ use std::sync::Arc;
 mod power;
 #[cfg(windows)]
 mod windows;
+#[cfg(target_os = "macos")]
+use crate::runtime::network::macos_route::{macos_route_dump, macos_route_sockaddr};
 #[cfg(windows)]
 use windows::current_path_fingerprint;
-
-#[cfg(any(target_os = "macos", windows))]
-static TRANSPORT_WAKE_EPOCH: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-
-pub(crate) fn transport_wake_epoch() -> u64 {
-    #[cfg(any(target_os = "macos", windows))]
-    {
-        TRANSPORT_WAKE_EPOCH.load(std::sync::atomic::Ordering::Acquire)
-    }
-    #[cfg(not(any(target_os = "macos", windows)))]
-    {
-        0
-    }
-}
 
 #[cfg(any(target_os = "linux", target_os = "macos", windows))]
 use std::collections::HashSet;
@@ -849,35 +837,6 @@ fn macos_route_is_default(message: &[u8]) -> bool {
 }
 
 #[cfg(target_os = "macos")]
-pub(crate) fn macos_route_sockaddr(message: &[u8], addrs: i32, wanted: usize) -> Option<&[u8]> {
-    let mut offset = std::mem::size_of::<libc::rt_msghdr>();
-    for index in 0..libc::RTAX_MAX as usize {
-        if addrs & (1_i32 << index) == 0 {
-            continue;
-        }
-        let declared = usize::from(*message.get(offset)?);
-        let occupied = macos_sockaddr_aligned_len(declared);
-        let end = offset.checked_add(occupied)?;
-        let sockaddr = message.get(offset..end)?;
-        if index == wanted {
-            return Some(sockaddr);
-        }
-        offset = end;
-    }
-    None
-}
-
-#[cfg(target_os = "macos")]
-fn macos_sockaddr_aligned_len(length: usize) -> usize {
-    let alignment = std::mem::size_of::<libc::c_long>();
-    if length == 0 {
-        alignment
-    } else {
-        length.saturating_add(alignment - 1) & !(alignment - 1)
-    }
-}
-
-#[cfg(target_os = "macos")]
 fn macos_sockaddr_is_unspecified(sockaddr: &[u8]) -> bool {
     let declared = usize::from(sockaddr.first().copied().unwrap_or_default());
     let family = i32::from(sockaddr.get(1).copied().unwrap_or_default());
@@ -969,58 +928,6 @@ fn current_path_fingerprint() -> std::io::Result<NetworkPathFingerprint> {
     ))
 }
 
-#[cfg(target_os = "macos")]
-pub(crate) fn macos_route_dump() -> std::io::Result<Vec<u8>> {
-    let mut mib = [
-        libc::CTL_NET,
-        libc::PF_ROUTE,
-        0,
-        libc::AF_UNSPEC,
-        libc::NET_RT_DUMP,
-        0,
-    ];
-    for _ in 0..3 {
-        let mut length = 0usize;
-        if unsafe {
-            libc::sysctl(
-                mib.as_mut_ptr(),
-                mib.len() as libc::c_uint,
-                std::ptr::null_mut(),
-                &mut length,
-                std::ptr::null_mut(),
-                0,
-            )
-        } < 0
-        {
-            return Err(std::io::Error::last_os_error());
-        }
-        let mut dump = vec![0_u8; length.saturating_add(4096)];
-        let mut received = dump.len();
-        if unsafe {
-            libc::sysctl(
-                mib.as_mut_ptr(),
-                mib.len() as libc::c_uint,
-                dump.as_mut_ptr().cast(),
-                &mut received,
-                std::ptr::null_mut(),
-                0,
-            )
-        } == 0
-        {
-            dump.truncate(received);
-            return Ok(dump);
-        }
-        let error = std::io::Error::last_os_error();
-        if error.raw_os_error() != Some(libc::ENOMEM) {
-            return Err(error);
-        }
-    }
-    Err(std::io::Error::new(
-        std::io::ErrorKind::OutOfMemory,
-        "macOS route table changed while capturing a fingerprint",
-    ))
-}
-
 #[cfg(windows)]
 pub(crate) async fn run(plane: Arc<ControlPlane>) -> anyhow::Result<()> {
     let routes = async {
@@ -1108,7 +1015,8 @@ mod macos_tests {
 
         let header_length = std::mem::size_of::<libc::rt_msghdr>();
         let sockaddr_length = std::mem::size_of::<libc::sockaddr_in>();
-        let aligned_length = super::macos_sockaddr_aligned_len(sockaddr_length);
+        let aligned_length =
+            crate::runtime::network::macos_route::macos_sockaddr_aligned_len(sockaddr_length);
         let mut message = vec![0_u8; header_length + aligned_length * 2];
         let length = message.len() as u16;
         message[..2].copy_from_slice(&length.to_ne_bytes());

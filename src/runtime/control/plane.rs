@@ -1415,24 +1415,6 @@ impl ControlPlane {
             .expect("script scheduler starts once")
     }
 
-    #[cfg(feature = "scripting")]
-    pub(crate) fn post_script_notification(&self, data: Value) {
-        self.events.publish("script.notification", &data);
-        self.queue_script_event("notification", data);
-    }
-
-    pub(crate) fn post_rule_notification(&self, body: &str, rule: &str) {
-        let data = serde_json::json!({
-            "title": "Rule matched",
-            "subtitle": "",
-            "body": body,
-            "identifier": format!("spike-rule-{:032x}", rand::random::<u128>()),
-            "rule": Self::display_control_rule(rule),
-        });
-        self.events.publish("rule.notification", &data);
-        self.queue_script_event("notification", data);
-    }
-
     pub(super) fn active_profile_path(&self) -> PathBuf {
         self.active_profile
             .lock()
@@ -1682,11 +1664,9 @@ impl ControlPlane {
                 }
             }
             ("GET", "/policies") => {
-                let include_external = super::context::http_api_flag(http_api_param(
-                    &body,
-                    &query,
-                    "include_external",
-                ));
+                let include_external = crate::runtime::http_api::context::http_api_flag(
+                    http_api_param(&body, &query, "include_external"),
+                );
                 Ok(self.policies_http_api(include_external).await)
             }
             ("GET", "/policies/detail") => {
@@ -2050,7 +2030,7 @@ impl ControlPlane {
 
     pub(super) async fn surge_policy_group_test_results(&self) -> Value {
         let groups = self.list_groups().await;
-        super::context::group_test_results_value(groups.groups)
+        crate::runtime::http_api::context::group_test_results_value(groups.groups)
     }
 
     pub(super) async fn surge_policy_group_test(&self, group: &str) -> Value {
@@ -2222,8 +2202,11 @@ impl ControlPlane {
         request: crate::runtime::ControlOutboundRequest,
     ) -> Result<crate::runtime::ControlOutbound> {
         let snapshot = self.state.load();
-        let response =
-            super::context::apply_outbound_request(&snapshot.router, &snapshot.engine, request)?;
+        let response = crate::runtime::http_api::context::apply_outbound_request(
+            &snapshot.router,
+            &snapshot.engine,
+            request,
+        )?;
         self.events.publish("outbound.changed", &response);
         Ok(response)
     }
@@ -2731,11 +2714,12 @@ impl ControlPlane {
         let gateway_config = self.transparent.gateway_config();
         let same_profile = current_stores.is_profile(&profile_path).await;
         if !same_profile
-            && let Err(error) = super::recover_interrupted_managed_update(
-                &profile_path,
-                &self.directories.cache_dir,
-            )
-            .await
+            && let Err(error) =
+                crate::runtime::provider::managed_profile::recover_interrupted_managed_update(
+                    &profile_path,
+                    &self.directories.cache_dir,
+                )
+                .await
         {
             warn!(error = %error, "managed profile recovery failed");
         }
@@ -3358,7 +3342,7 @@ impl ControlPlane {
 
     pub async fn list_groups(&self) -> crate::runtime::ControlGroups {
         let snap = self.state.load_full();
-        let out = super::context::list_context_groups(&snap.engine).await;
+        let out = crate::runtime::http_api::context::list_context_groups(&snap.engine).await;
         crate::runtime::ControlGroups {
             schema_version: crate::runtime::CONTROL_GROUP_SCHEMA_VERSION,
             ok: true,
@@ -3375,12 +3359,13 @@ impl ControlPlane {
 
     pub(crate) async fn policies_http_api(&self, include_external: bool) -> Value {
         let snap = self.state.load_full();
-        super::context::policies_http_api_value(&snap.engine, include_external).await
+        crate::runtime::http_api::context::policies_http_api_value(&snap.engine, include_external)
+            .await
     }
 
     pub async fn list_policies(&self) -> crate::runtime::ControlPolicies {
         let snap = self.state.load_full();
-        let policies = super::context::list_context_policies(&snap.engine).await;
+        let policies = crate::runtime::http_api::context::list_context_policies(&snap.engine).await;
         crate::runtime::ControlPolicies {
             schema_version: crate::runtime::CONTROL_POLICIES_SCHEMA_VERSION,
             ok: true,
@@ -3405,7 +3390,7 @@ impl ControlPlane {
             .engine
             .test_group(&group, member, Some(Arc::clone(&snap.dns)))
             .await?;
-        let results = super::context::group_probe_results(results);
+        let results = crate::runtime::http_api::context::group_probe_results(results);
         let test = crate::runtime::ControlGroupTest {
             schema_version: crate::runtime::CONTROL_GROUP_SCHEMA_VERSION,
             ok: results.iter().all(|result| result.ok),
@@ -3419,7 +3404,10 @@ impl ControlPlane {
 
     pub(crate) async fn test_policies_http_api(&self, body: &Value) -> Result<Value> {
         let snap = self.current();
-        Ok(super::context::test_context_policies(&snap.engine, &snap.dns, body).await)
+        Ok(
+            crate::runtime::http_api::context::test_context_policies(&snap.engine, &snap.dns, body)
+                .await,
+        )
     }
 
     pub(crate) async fn test_policy_udp_http_api(&self, body: &Value) -> Result<Value> {
@@ -3778,12 +3766,12 @@ impl ControlPlane {
 
     pub fn geoip_lookup(&self, ip: std::net::IpAddr) -> crate::runtime::ControlGeoIpLookup {
         let snap = self.state.load();
-        super::context::geoip_lookup(&snap.geoip, ip)
+        crate::runtime::http_api::context::geoip_lookup(&snap.geoip, ip)
     }
 
     pub(crate) fn surge_geoip_lookup(&self, ip: &str) -> Result<Value> {
         let snap = self.state.load();
-        super::context::surge_geoip_lookup(&snap.geoip, ip)
+        crate::runtime::http_api::context::surge_geoip_lookup(&snap.geoip, ip)
     }
 
     pub async fn virtual_ip_lookup(
@@ -3820,7 +3808,7 @@ impl ControlPlane {
     /// Bounded DNS cache and record dump served by `GET /dns/cache`.
     pub async fn dns_cache(&self) -> Value {
         let snapshot = self.current();
-        super::context::dns_cache_value(&snapshot.dns).await
+        crate::runtime::http_api::context::dns_cache_value(&snapshot.dns).await
     }
 
     /// Milliseconds a probe query takes through the active resolver.
@@ -4779,6 +4767,36 @@ fn processes_view(
         ok: true,
         sequence: snapshot.sequence,
         processes,
+    }
+}
+
+impl crate::runtime::control_hooks::ControlHooks for ControlPlane {
+    fn post_rule_notification(&self, body: &str, rule: &str) {
+        let data = serde_json::json!({
+            "title": "Rule matched",
+            "subtitle": "",
+            "body": body,
+            "identifier": format!("spike-rule-{:032x}", rand::random::<u128>()),
+            "rule": Self::display_control_rule(rule),
+        });
+        self.events.publish("rule.notification", &data);
+        self.queue_script_event("notification", data);
+    }
+
+    #[cfg(feature = "scripting")]
+    fn post_script_notification(&self, data: Value) {
+        self.events.publish("script.notification", &data);
+        self.queue_script_event("notification", data);
+    }
+
+    #[cfg(feature = "scripting")]
+    fn call_http_api(
+        self: Arc<Self>,
+        method: String,
+        path: String,
+        body: Value,
+    ) -> crate::runtime::control_hooks::HttpApiFuture {
+        Box::pin(async move { self.call_surge_http_api(&method, &path, body).await })
     }
 }
 

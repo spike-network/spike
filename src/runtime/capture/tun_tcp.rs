@@ -4,7 +4,7 @@
 use crate::profile::IpRewriteRules;
 #[cfg(any(target_os = "linux", target_os = "macos", windows))]
 use crate::runtime::capture::tun::TunPacketFraming;
-use crate::runtime::control::readiness::RuntimeComponentGuard;
+use crate::runtime::observability::readiness::RuntimeComponentGuard;
 use crate::runtime::snapshot::RuntimeSnapshot;
 use crate::runtime::stats::RuntimeMetrics;
 use crate::runtime::{TunDevice, TunDeviceConfig};

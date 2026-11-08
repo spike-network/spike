@@ -119,7 +119,8 @@ pub struct Router {
     compiled: CompiledRules,
     rule_hits: Arc<Vec<AtomicU64>>,
     script_runtime: Arc<RwLock<Option<Arc<crate::runtime::script::ScriptRuntime>>>>,
-    notification_plane: Arc<RwLock<Option<std::sync::Weak<crate::runtime::ControlPlane>>>>,
+    notification_plane:
+        Arc<RwLock<Option<std::sync::Weak<dyn crate::runtime::control_hooks::ControlHooks>>>>,
     outbound: Arc<RwLock<OutboundState>>,
     dynamic_routes: Arc<RwLock<BTreeMap<String, OwnedDynamicPolicyRoutes>>>,
     temporary_rules: Arc<ArcSwap<TemporaryRuleState>>,
@@ -496,7 +497,7 @@ impl Router {
 
     pub(crate) fn attach_notification_plane(
         &self,
-        plane: Option<std::sync::Weak<crate::runtime::ControlPlane>>,
+        plane: Option<std::sync::Weak<dyn crate::runtime::control_hooks::ControlHooks>>,
     ) {
         *self
             .notification_plane

@@ -1,6 +1,7 @@
 //! Snapshot state shared by the data plane and control plane.
 
 mod builder;
+pub(crate) mod control_tls;
 mod facts;
 mod network;
 

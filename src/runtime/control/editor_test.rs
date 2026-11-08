@@ -880,7 +880,7 @@ mod tests {
                 None,
             )
             .unwrap();
-            let readiness = super::super::readiness::RuntimeReadiness::new(0, 0);
+            let readiness = crate::runtime::observability::readiness::RuntimeReadiness::new(0, 0);
             let (listeners, _, _) = crate::runtime::live_listeners::LiveListenerSet::new(
                 Arc::new(tokio::sync::Semaphore::new(1)),
                 Arc::clone(&readiness),
@@ -894,7 +894,7 @@ mod tests {
                 crate::runtime::stats::ConnectionLog::new_inner(16, None, metrics),
                 self.directories.clone(),
                 stores,
-                super::super::events::RuntimeEventLog::new(16),
+                crate::runtime::observability::events::RuntimeEventLog::new(16),
                 super::super::TransparentControl::new(None, None, None, reload),
                 readiness,
                 listeners,

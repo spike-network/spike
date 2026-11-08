@@ -1,5 +1,5 @@
 use super::*;
-use crate::runtime::control::events::{RuntimeEventLayer, RuntimeEventLog};
+use crate::runtime::observability::events::{RuntimeEventLayer, RuntimeEventLog};
 use std::{path::PathBuf, sync::atomic::AtomicU64};
 use tracing_subscriber::prelude::*;
 

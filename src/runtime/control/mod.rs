@@ -3,13 +3,11 @@
 mod api;
 pub(crate) mod client;
 pub(crate) mod compat;
-mod context;
 mod dashboard;
 pub(crate) mod doctor;
-#[cfg(feature = "scripting")]
-pub(crate) mod editor;
 mod editor_test;
 pub(crate) mod effective;
+pub(crate) mod network_change;
 pub use editor_test::EditorTestInputs;
 pub use editor_test::{
     EditorDraftConfiguration, EditorDraftDependencies, EditorDraftTestRequest,
@@ -28,7 +26,6 @@ pub use editor_test::{
     EditorTailscaleSavePreview, EditorTailscaleSaveRejection,
 };
 mod encryption_benchmark;
-pub(crate) mod events;
 mod external_resources;
 mod module_source;
 mod module_tasks;
@@ -38,40 +35,43 @@ mod profile_section_view;
 pub(crate) use profile_section_view::{
     loaded_section_view, named_section_inventory, source_document_view,
 };
-pub(crate) mod readiness;
 mod reload;
 mod scheduler;
 mod security_ban;
 pub(crate) mod socket;
-pub(crate) mod tls;
 
 use reload::{invalid_reload_preview, reload_changes};
 #[cfg(test)]
 use scheduler::{GROUP_RUNTIME_PERSIST_INTERVAL, group_runtime_persist_due};
 
+use crate::runtime::http_api::{
+    MAX_CONTROL_BODY_BYTES, control_error_value, http_api_param, normalize_surge_http_api_route,
+    parse_http_api_query, parse_spike_outbound_mode, spike_outbound_mode, split_http_api_path,
+};
 pub use api::serve_control_api;
 #[cfg(unix)]
 pub use api::serve_control_api_unix;
 use api::{
-    DEFAULT_CONTROL_EVENT_LIMIT, MAX_CONTROL_BODY_BYTES, MAX_CONTROL_EVENT_LIMIT,
-    control_error_value, http_api_param, normalize_surge_http_api_route, parse_http_api_query,
-    parse_spike_outbound_mode, reload_activation_failure, spike_outbound_mode, split_http_api_path,
+    DEFAULT_CONTROL_EVENT_LIMIT, MAX_CONTROL_EVENT_LIMIT, reload_activation_failure,
     surge_unsupported_value,
 };
 pub use dashboard::DashboardAssets;
 pub(crate) use scheduler::{
     run_group_runtime_scheduler, run_managed_profile_scheduler, run_provider_refresh_scheduler,
+    run_script_scheduler,
 };
 
 use crate::profile::ParseOptions;
 use crate::runtime::capture::gateway::GatewayRuntimeConfig;
 use crate::runtime::capture::linux_tproxy::LinuxTproxyManager;
 use crate::runtime::capture::route_manager::TunRouteManager;
-use crate::runtime::control::events::RuntimeEventLog;
-use crate::runtime::control::readiness::{ComponentCounts, RuntimePhase, RuntimeReadiness};
 use crate::runtime::group_test_tasks::GroupTestTaskManager;
 use crate::runtime::listen::{ListenPlan, ListenerOverrides, ListenerSecurityConfig};
-use crate::runtime::policy::PolicyTable;
+use crate::runtime::observability::events::RuntimeEventLog;
+use crate::runtime::observability::readiness::{ComponentCounts, RuntimePhase, RuntimeReadiness};
+use crate::runtime::provider::managed_profile::{
+    ManagedProfileCandidate, managed_rollback_path, remove_stale_managed_candidates,
+};
 use crate::runtime::provider::refresh::{
     ExternalProvider, ProviderRefreshPlan, ProviderRefreshState, list_external_providers,
 };
@@ -110,8 +110,6 @@ use tower_http::limit::RequestBodyLimitLayer;
 use tower_http::timeout::RequestBodyTimeoutLayer;
 use tracing::{info, warn};
 
-const POLICY_STATUS_TIMEOUT: Duration = Duration::from_secs(2);
-const POLICY_STATUS_CONCURRENCY: usize = 4;
 const PROVIDER_REFRESH_CONCURRENCY: usize = 10;
 const MAX_PROVIDER_REFRESH_TASKS: usize = 32;
 
@@ -201,7 +199,9 @@ impl StartupSettings {
         let control_tls = plan
             .api_addr()
             .filter(|_| plan.api_tls)
-            .map(|address| crate::runtime::control::tls::control_tls_fingerprint(profile, address))
+            .map(|address| {
+                crate::runtime::snapshot::control_tls::control_tls_fingerprint(profile, address)
+            })
             .transpose()?;
         Ok(Self {
             data_listeners,
@@ -402,107 +402,6 @@ pub(super) enum TemporaryRuleChange {
     Clear,
 }
 
-fn control_wireguard_status(
-    status: crate::runtime::outbound::wireguard::WireGuardRuntimeStatus,
-) -> crate::runtime::ControlWireGuardStatus {
-    crate::runtime::ControlWireGuardStatus {
-        state: status.state,
-        transport: status.transport,
-        local_addresses: status.local_addresses,
-        dns_servers: status.dns_servers,
-        active_tcp: status.active_tcp,
-        active_udp: status.active_udp,
-        peers: status
-            .peers
-            .into_iter()
-            .map(|peer| crate::runtime::ControlWireGuardPeerStatus {
-                endpoint: peer.endpoint,
-                transport: peer.transport,
-                transport_endpoint: peer.transport_endpoint,
-                allowed_ip_routes: peer.allowed_ip_routes,
-                handshake_state: peer.handshake_state,
-                last_handshake_age_ms: peer.last_handshake_age_ms,
-                error: peer.error,
-            })
-            .collect(),
-        error: status.error,
-    }
-}
-
-fn control_tailscale_status(
-    status: crate::runtime::outbound::tailscale::TailscaleRuntimeStatus,
-) -> crate::runtime::ControlTailscaleStatus {
-    crate::runtime::ControlTailscaleStatus {
-        state: status.state,
-        backend_state: status.backend_state,
-        control_host: status.control_host,
-        configured_hostname: status.configured_hostname,
-        hostname: status.hostname,
-        dns_name: status.dns_name,
-        addresses: status.addresses,
-        active_connections: status.active_connections,
-        transport: status.transport,
-        exit_node_selector: status.exit_node_selector,
-        selected_exit_node: status.selected_exit_node,
-        home_derp: status.home_derp,
-        magic_dns_suffix: status.magic_dns_suffix,
-        dns_servers: status.dns_servers,
-        health_issues: status.health_issues,
-        peers: status
-            .peers
-            .into_iter()
-            .map(|peer| crate::runtime::ControlTailscalePeerStatus {
-                name: peer.name,
-                addresses: peer.addresses,
-                online: peer.online,
-                active: peer.active,
-                path: peer.path,
-                endpoint: peer.endpoint,
-                relay: peer.relay,
-                last_handshake: peer.last_handshake,
-                exit_node_candidate: peer.exit_node_candidate,
-            })
-            .collect(),
-        error: status.error,
-    }
-}
-
-/// Resolve a group member name to protocol metadata for UI labels.
-fn control_group_member_info(
-    table: &PolicyTable,
-    member: &str,
-    last_test: Option<&crate::runtime::group::GroupProbeSnapshot>,
-    last_udp_test: Option<&crate::runtime::group::GroupUdpProbeSnapshot>,
-) -> crate::runtime::ControlGroupMemberInfo {
-    let (member_type, udp) = if member.eq_ignore_ascii_case("DIRECT") {
-        ("direct", true)
-    } else if crate::runtime::reject::RejectPolicy::from_name(member).is_some() {
-        ("reject", false)
-    } else if let Some(leaf) = table.find_leaf(member) {
-        (leaf.outbound.kind(), leaf.outbound.udp_capable())
-    } else if let Some(group) = table.find_group(member) {
-        (
-            group.kind.as_str(),
-            // Nested groups may resolve to UDP-capable leaves; keep the label
-            // conservative and omit UDP unless every expanded leaf is known.
-            false,
-        )
-    } else {
-        ("unknown", false)
-    };
-    crate::runtime::ControlGroupMemberInfo {
-        name: member.to_string(),
-        r#type: member_type.into(),
-        udp,
-        last_test_ok: last_test.map(|snapshot| snapshot.ok),
-        last_test_ms: last_test.and_then(|snapshot| snapshot.latency_ms),
-        last_test_at_unix_ms: last_test.map(|snapshot| snapshot.checked_at_unix_ms),
-        last_udp_test_ok: last_udp_test.map(|snapshot| snapshot.ok),
-        last_udp_test_ms: last_udp_test.and_then(|snapshot| snapshot.latency_ms),
-        last_udp_test_at_unix_ms: last_udp_test.map(|snapshot| snapshot.checked_at_unix_ms),
-    }
-}
-
 fn control_latency_histogram(
     snapshot: crate::runtime::stats::LatencyHistogramSnapshot,
 ) -> crate::runtime::ControlLatencyHistogram {
@@ -600,7 +499,7 @@ fn control_provider_source(source: String) -> String {
 
 fn readiness_report(
     revision: u64,
-    runtime: crate::runtime::control::readiness::RuntimeReadinessSnapshot,
+    runtime: crate::runtime::observability::readiness::RuntimeReadinessSnapshot,
     providers: &crate::runtime::ControlProviders,
 ) -> crate::runtime::ControlReadiness {
     use crate::runtime::ControlReadinessStatus::{Degraded, NotReady, Ready};
@@ -674,94 +573,6 @@ fn component_readiness_check(
         expected: Some(counts.expected),
         active: Some(counts.active),
     }
-}
-
-struct ManagedProfileCandidate {
-    path: PathBuf,
-}
-
-impl ManagedProfileCandidate {
-    fn new(base_dir: &Path) -> Self {
-        Self {
-            path: base_dir.join(format!(
-                ".managed-profile-candidate-{}-{:016x}.conf",
-                std::process::id(),
-                rand::random::<u64>()
-            )),
-        }
-    }
-}
-
-impl Drop for ManagedProfileCandidate {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_file(&self.path);
-    }
-}
-
-const MANAGED_CANDIDATE_PREFIX: &str = ".managed-profile-candidate-";
-
-/// Candidates left by a process that died during validation.
-fn remove_stale_managed_candidates(base_dir: &Path) {
-    let _ = crate::atomic_file::cleanup_stale_temps(base_dir, MANAGED_CANDIDATE_PREFIX, ".conf");
-}
-
-/// Previous profile text kept while a downloaded managed profile is being
-/// activated, so a crash between the root write and activation can be undone.
-fn managed_rollback_path(dest: &Path) -> PathBuf {
-    let name = dest
-        .file_name()
-        .and_then(|name| name.to_str())
-        .unwrap_or("profile.conf");
-    dest.with_file_name(format!(".{name}.managed-rollback"))
-}
-
-/// Finish a managed update interrupted by a crash. The update counts as
-/// activated only when the published cache holds the same text as the root
-/// file; otherwise the previous text is restored.
-pub(crate) async fn recover_interrupted_managed_update(
-    profile_path: &Path,
-    cache_dir: &Path,
-) -> Result<()> {
-    if let Some(base_dir) = profile_path.parent() {
-        remove_stale_managed_candidates(base_dir);
-    }
-    let journal = managed_rollback_path(profile_path);
-    let previous = match std::fs::read_to_string(&journal) {
-        Ok(previous) => previous,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
-        Err(error) => {
-            return Err(error).with_context(|| format!("read {}", journal.display()));
-        }
-    };
-    let current = std::fs::read(profile_path).ok();
-    let activated = match (
-        &current,
-        crate::profile::ManagedConfig::from_profile_text(&previous),
-    ) {
-        (Some(current), Ok(managed)) => {
-            let lease = crate::runtime::provider::cache_generation::CacheRead::open(cache_dir)
-                .await
-                .context("open published cache")?;
-            let published = crate::runtime::provider::remote_cache::cache_file(
-                &lease.root,
-                "managed-profile",
-                &managed.url,
-            );
-            std::fs::read(published).is_ok_and(|published| &published == current)
-        }
-        _ => false,
-    };
-    if activated {
-        tracing::info!(path = %profile_path.display(), "managed profile update was activated before exit");
-    } else {
-        crate::profile::ManagedConfig::replace_profile_text(profile_path, &previous)
-            .with_context(|| format!("restore {}", profile_path.display()))?;
-        tracing::warn!(
-            path = %profile_path.display(),
-            "restored the previous managed profile after an interrupted update"
-        );
-    }
-    std::fs::remove_file(&journal).with_context(|| format!("remove {}", journal.display()))
 }
 
 impl ControlPlane {
@@ -936,9 +747,11 @@ impl ControlPlane {
 
 fn bind_script_runtime(
     snap: &RuntimeSnapshot,
-    events: &Arc<crate::runtime::control::events::RuntimeEventLog>,
+    events: &Arc<crate::runtime::observability::events::RuntimeEventLog>,
     control_plane: Option<Weak<ControlPlane>>,
 ) {
+    let control_plane =
+        control_plane.map(|plane| plane as Weak<dyn crate::runtime::control_hooks::ControlHooks>);
     snap.router.attach_notification_plane(control_plane.clone());
     snap.scripts.attach(
         Arc::clone(&snap.router),
@@ -957,162 +770,6 @@ fn activate_mtproto_runtime(snap: &RuntimeSnapshot) {
             Arc::clone(&snap.engine),
             Arc::clone(&snap.geoip),
         );
-    }
-}
-
-#[cfg(test)]
-mod managed_profile_candidate_tests {
-    use super::ManagedProfileCandidate;
-    use crate::profile::ManagedConfig;
-
-    const SOURCE: &str =
-        "#!MANAGED-CONFIG https://profiles.example.test/managed\n[Rule]\nFINAL,DIRECT\n";
-
-    #[test]
-    fn completed_managed_candidate_is_removed_without_touching_neighbor_files() {
-        let candidate = ManagedProfileCandidate::new(&std::env::temp_dir());
-        let neighbor = ManagedProfileCandidate::new(&std::env::temp_dir());
-        let path = candidate.path.clone();
-        assert!(ManagedConfig::apply_downloaded_text(&candidate.path, SOURCE).unwrap());
-        assert!(ManagedConfig::apply_downloaded_text(&neighbor.path, SOURCE).unwrap());
-        drop(candidate);
-        assert!(!path.exists());
-        assert_eq!(std::fs::read_to_string(&neighbor.path).unwrap(), SOURCE);
-    }
-
-    #[test]
-    fn rejected_managed_candidate_leaves_no_file() {
-        let candidate = ManagedProfileCandidate::new(&std::env::temp_dir());
-        let path = candidate.path.clone();
-        assert!(
-            ManagedConfig::apply_downloaded_text(&candidate.path, "#!MANAGED-CONFIG invalid\n")
-                .is_err()
-        );
-        drop(candidate);
-        assert!(!path.exists());
-    }
-
-    #[tokio::test]
-    async fn cancelled_managed_candidate_validation_removes_staged_file() {
-        let candidate = ManagedProfileCandidate::new(&std::env::temp_dir());
-        let path = candidate.path.clone();
-        let (ready, staged) = tokio::sync::oneshot::channel();
-        let task = tokio::spawn(async move {
-            assert!(ManagedConfig::apply_downloaded_text(&candidate.path, SOURCE).unwrap());
-            ready.send(()).unwrap();
-            std::future::pending::<()>().await;
-            drop(candidate);
-        });
-        staged.await.unwrap();
-        assert_eq!(std::fs::read_to_string(&path).unwrap(), SOURCE);
-        task.abort();
-        assert!(task.await.unwrap_err().is_cancelled());
-        assert!(!path.exists());
-    }
-
-    fn recovery_fixture(
-        name: &str,
-    ) -> (std::path::PathBuf, std::path::PathBuf, std::path::PathBuf) {
-        let root = std::env::temp_dir().join(format!(
-            "spike-managed-recovery-{name}-{}-{:016x}",
-            std::process::id(),
-            rand::random::<u64>()
-        ));
-        let profiles = root.join("profiles");
-        std::fs::create_dir_all(&profiles).unwrap();
-        (
-            root.clone(),
-            profiles.join("managed.conf"),
-            root.join("cache"),
-        )
-    }
-
-    const UPDATED: &str =
-        "#!MANAGED-CONFIG https://profiles.example.test/managed\n[Rule]\nFINAL,REJECT\n";
-
-    #[tokio::test]
-    async fn interrupted_update_without_published_cache_restores_previous_text() {
-        let (root, profile, cache) = recovery_fixture("restore");
-        std::fs::write(&profile, UPDATED).unwrap();
-        let journal = super::managed_rollback_path(&profile);
-        std::fs::write(&journal, SOURCE).unwrap();
-
-        super::recover_interrupted_managed_update(&profile, &cache)
-            .await
-            .unwrap();
-
-        assert_eq!(std::fs::read_to_string(&profile).unwrap(), SOURCE);
-        assert!(!journal.exists());
-        std::fs::remove_dir_all(root).unwrap();
-    }
-
-    #[tokio::test]
-    async fn interrupted_update_with_published_cache_keeps_new_text() {
-        let (root, profile, cache) = recovery_fixture("keep");
-        std::fs::write(&profile, UPDATED).unwrap();
-        let journal = super::managed_rollback_path(&profile);
-        std::fs::write(&journal, SOURCE).unwrap();
-        let published = crate::runtime::provider::remote_cache::cache_file(
-            &cache,
-            "managed-profile",
-            "https://profiles.example.test/managed",
-        );
-        std::fs::create_dir_all(published.parent().unwrap()).unwrap();
-        std::fs::write(&published, UPDATED).unwrap();
-
-        super::recover_interrupted_managed_update(&profile, &cache)
-            .await
-            .unwrap();
-
-        assert_eq!(std::fs::read_to_string(&profile).unwrap(), UPDATED);
-        assert!(!journal.exists());
-        std::fs::remove_dir_all(root).unwrap();
-    }
-
-    #[tokio::test]
-    async fn recovery_removes_only_stale_candidates() {
-        let (root, profile, cache) = recovery_fixture("candidates");
-        std::fs::write(&profile, SOURCE).unwrap();
-        let base = profile.parent().unwrap();
-        let stale = base.join(".managed-profile-candidate-1-0000000000000001.conf");
-        let fresh = base.join(".managed-profile-candidate-1-0000000000000002.conf");
-        let unrelated = base.join("other.conf");
-        for path in [&stale, &fresh, &unrelated] {
-            std::fs::write(path, SOURCE).unwrap();
-        }
-        std::fs::File::options()
-            .write(true)
-            .open(&stale)
-            .unwrap()
-            .set_modified(std::time::SystemTime::now() - std::time::Duration::from_secs(2 * 86_400))
-            .unwrap();
-
-        super::recover_interrupted_managed_update(&profile, &cache)
-            .await
-            .unwrap();
-
-        assert!(!stale.exists());
-        assert!(fresh.exists());
-        assert!(unrelated.exists());
-        assert_eq!(std::fs::read_to_string(&profile).unwrap(), SOURCE);
-        std::fs::remove_dir_all(root).unwrap();
-    }
-
-    #[test]
-    fn failed_managed_candidate_validation_removes_written_file() {
-        let candidate = ManagedProfileCandidate::new(&std::env::temp_dir());
-        let path = candidate.path.clone();
-        let malformed = "#!MANAGED-CONFIG https://profiles.example.test/managed\n[Rule\n";
-        assert!(ManagedConfig::apply_downloaded_text(&candidate.path, malformed).unwrap());
-        assert!(
-            crate::profile::parse_str(
-                &std::fs::read_to_string(&candidate.path).unwrap(),
-                &crate::profile::ParseOptions::default(),
-            )
-            .is_err()
-        );
-        drop(candidate);
-        assert!(!path.exists());
     }
 }
 

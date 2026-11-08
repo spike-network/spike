@@ -24,8 +24,10 @@ mod etc_hosts;
 mod general;
 mod geoip;
 pub use geoip::BundledGeodata;
+pub(crate) mod control_hooks;
 mod group;
 mod group_test_tasks;
+pub(crate) mod http_api;
 mod http_capture;
 mod http_inspect;
 mod inbound;
@@ -35,8 +37,8 @@ pub(crate) mod live_listeners;
 mod metered;
 pub(crate) mod modules;
 mod network;
+pub(crate) mod observability;
 pub use network::NetworkUnavailable;
-mod network_change;
 mod ssid_setting;
 pub use editor::editor_network::EditorNetworkRevision;
 mod outbound;
@@ -74,11 +76,11 @@ pub fn ensure_rustls_provider() {
 pub mod bench {
     pub use crate::runtime::capture::tun_tcp::bench as tun;
     pub use crate::runtime::capture::udp_session_bench as transparent_udp;
-    pub use crate::runtime::control::events::bench as event_log;
     pub use crate::runtime::dns::cache_bench as dns_cache;
     pub use crate::runtime::dns::endpoint_bench as endpoint_dns;
     #[cfg(target_os = "linux")]
     pub use crate::runtime::inbound::relay_bench as direct_relay;
+    pub use crate::runtime::observability::events::bench as event_log;
     pub use crate::runtime::outbound::snell::bench as snell;
     pub use crate::runtime::outbound::ss::bench as ss;
     pub use crate::runtime::outbound::vmess::bench as vmess;

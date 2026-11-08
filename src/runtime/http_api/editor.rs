@@ -1,4 +1,4 @@
-//! Control operations confined to an unsaved-node test's private context.
+//! `$httpAPI` routes confined to an isolated editor runtime.
 
 use super::context::{
     apply_outbound_request, dns_cache_value, group_probe_results, group_test_results_value,
@@ -8,27 +8,33 @@ use super::{
     MAX_CONTROL_BODY_BYTES, control_error_value, http_api_param, normalize_surge_http_api_route,
     parse_http_api_query, parse_spike_outbound_mode, spike_outbound_mode, split_http_api_path,
 };
-use crate::runtime::control::events::RuntimeEventLog;
 use crate::runtime::dns::DnsResolver;
 use crate::runtime::group::PolicyEngine;
+use crate::runtime::observability::events::RuntimeEventLog;
 use crate::runtime::router::{OutboundMode, Router};
-use crate::runtime::script::ScriptRuntime;
 use anyhow::{Context, Result, bail};
 use serde_json::Value;
 use std::sync::Arc;
 use tokio::sync::Mutex;
 
-pub(crate) struct EditorControlContext<'a> {
+/// Script switches the editor API toggles, implemented by the script runtime.
+pub(crate) trait EditorScripts {
+    fn has_scripts(&self) -> bool;
+    fn enabled(&self) -> bool;
+    fn set_enabled(&self, enabled: bool);
+}
+
+pub(crate) struct EditorHttpApi<'a> {
     pub router: &'a Router,
     pub engine: &'a Arc<PolicyEngine>,
     pub dns: &'a Arc<DnsResolver>,
     pub geoip: &'a crate::runtime::geoip::GeoDb,
-    pub scripts: &'a ScriptRuntime,
+    pub scripts: &'a dyn EditorScripts,
     pub events: &'a RuntimeEventLog,
     pub outbound_lock: &'a Mutex<()>,
 }
 
-impl EditorControlContext<'_> {
+impl EditorHttpApi<'_> {
     pub(crate) async fn call(&self, method: &str, path: &str, body: Value) -> Result<Value> {
         self.dns
             .scope_proxy_editor_connectors(self.dispatch(method, path, body))
@@ -242,7 +248,7 @@ impl EditorControlContext<'_> {
                     let Some(enabled) = body.get("enabled").and_then(Value::as_bool) else {
                         return Ok(control_error_value("enabled must be a boolean"));
                     };
-                    if enabled && self.scripts.definitions().is_empty() {
+                    if enabled && !self.scripts.has_scripts() {
                         return Ok(control_error_value(
                             "no scripts are configured in the editor context",
                         ));
@@ -253,7 +259,7 @@ impl EditorControlContext<'_> {
                         serde_json::json!({ "name": "scripting", "enabled": enabled }),
                     );
                 }
-                let enabled = self.scripts.enabled() && !self.scripts.definitions().is_empty();
+                let enabled = self.scripts.enabled() && self.scripts.has_scripts();
                 Ok(serde_json::json!({ "enabled": enabled }))
             }
             _ => bail!("unsupported editor $httpAPI route {method} {route}"),

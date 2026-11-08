@@ -4149,7 +4149,7 @@ async fn system_wake_keeps_manual_overrides_and_retires_only_old_transport_prefi
     engine.select_member("Auto", "REJECT").await.unwrap();
     engine.mark_alive("Auto", "DIRECT", Some(20)).await;
     let scope = engine.reusable_transport_scope("DIRECT", None);
-    let epoch = crate::runtime::network_change::transport_wake_epoch();
+    let epoch = crate::runtime::network::transport_wake_epoch();
     assert!(scope.starts_with(&format!("{:p}:wake={epoch}:", Arc::as_ptr(&engine))));
     engine.clear_retired_wake_transports(epoch.wrapping_sub(1));
     engine.invalidate_after_system_wake().await;

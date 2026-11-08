@@ -25,7 +25,7 @@ pub(crate) struct EditorNetworkTracker {
 
 impl EditorNetworkTracker {
     pub(crate) fn capture(&self) -> Result<EditorNetworkRevision> {
-        self.capture_with_wake(crate::runtime::network_change::transport_wake_epoch())
+        self.capture_with_wake(crate::runtime::network::transport_wake_epoch())
     }
 
     fn capture_with_wake(&self, wake_epoch: u64) -> Result<EditorNetworkRevision> {
@@ -43,10 +43,7 @@ impl EditorNetworkTracker {
     }
 
     pub(crate) fn verify(&self, expected: &EditorNetworkRevision) -> Result<()> {
-        self.verify_with_wake(
-            expected,
-            crate::runtime::network_change::transport_wake_epoch(),
-        )
+        self.verify_with_wake(expected, crate::runtime::network::transport_wake_epoch())
     }
 
     fn verify_with_wake(&self, expected: &EditorNetworkRevision, wake_epoch: u64) -> Result<()> {
