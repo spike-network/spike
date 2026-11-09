@@ -4043,7 +4043,7 @@ fn print_control_policies(policies: &ControlPolicies) {
             );
         } else if let Some(status) = &policy.tailscale {
             println!(
-                "{}  type={}  udp={}  underlying={}  state={}  transport={}  active={}  peers={}{}",
+                "{}  type={}  udp={}  underlying={}  state={}  transport={}  active={}  peers={}{}{}",
                 policy.name,
                 policy.r#type,
                 policy.udp,
@@ -4052,6 +4052,11 @@ fn print_control_policies(policies: &ControlPolicies) {
                 status.transport,
                 status.active_connections,
                 status.peers.len(),
+                status
+                    .auth_warning
+                    .as_deref()
+                    .map(|warning| format!("  auth-key={warning}"))
+                    .unwrap_or_default(),
                 status
                     .error
                     .as_deref()

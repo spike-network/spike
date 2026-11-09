@@ -5399,6 +5399,13 @@
           },
           "type": "array"
         },
+        "auth_warning": {
+          "description": "`rejected` or `expired` when the control server refused the configured\nauth key. It stays set until the node registers again.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
         "backend_state": {
           "type": [
             "string",

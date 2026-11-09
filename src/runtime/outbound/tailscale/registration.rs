@@ -5,6 +5,7 @@ use super::{ChildExitCleanup, ManagedChild};
 use anyhow::{Result, anyhow, ensure};
 use reqwest::Url;
 use serde::Deserialize;
+use std::fmt;
 use std::process::{ExitStatus, Stdio};
 use tokio::io::{AsyncRead, AsyncReadExt};
 use tokio::process::Command;
@@ -43,11 +44,65 @@ struct Output {
     error: String,
 }
 
+/// The control server's verdict on a configured auth key. Only the verdict
+/// is kept; the CLI text that carried it may echo key material.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum AuthKeyProblem {
+    Rejected,
+    Expired,
+}
+
+impl AuthKeyProblem {
+    pub(crate) fn as_str(self) -> &'static str {
+        match self {
+            Self::Rejected => "rejected",
+            Self::Expired => "expired",
+        }
+    }
+
+    /// Classify one backend error message from `up`.
+    fn classify(message: &str) -> Option<Self> {
+        let message = message.to_ascii_lowercase();
+        if !message.contains("key") {
+            return None;
+        }
+        if message.contains("expired") {
+            return Some(Self::Expired);
+        }
+        [
+            "invalid",
+            "not valid",
+            "not found",
+            "does not exist",
+            "revoked",
+            "already used",
+        ]
+        .iter()
+        .any(|reason| message.contains(reason))
+        .then_some(Self::Rejected)
+    }
+}
+
+impl fmt::Display for AuthKeyProblem {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str(match self {
+            Self::Rejected => "Tailscale auth key was rejected",
+            Self::Expired => "Tailscale auth key has expired",
+        })
+    }
+}
+
+impl std::error::Error for AuthKeyProblem {}
+
 fn progress(output: Output) -> Result<Progress> {
-    ensure!(
-        output.error.is_empty(),
-        "Tailscale registration backend failed"
-    );
+    if !output.error.is_empty() {
+        return Err(match AuthKeyProblem::classify(&output.error) {
+            Some(problem) => {
+                anyhow::Error::new(problem).context("Tailscale registration backend failed")
+            }
+            None => anyhow!("Tailscale registration backend failed"),
+        });
+    }
     let auth_url = if output.auth_url.is_empty() {
         None
     } else {
@@ -172,30 +227,36 @@ async fn read_progress(
     }
 }
 
-async fn discard_stderr(mut reader: impl AsyncRead + Unpin) -> Result<()> {
+/// Drain stderr, keeping only whether a backend error judged the auth key.
+/// v1.102.2 reports control-server errors as `backend error: ...` before exit.
+async fn scan_stderr(mut reader: impl AsyncRead + Unpin) -> Result<Option<AuthKeyProblem>> {
+    let mut output = Vec::new();
     let mut chunk = [0_u8; 4096];
-    let mut total = 0;
     loop {
         let read = reader
             .read(&mut chunk)
             .await
             .map_err(|_| anyhow!("Read Tailscale registration diagnostics failed"))?;
-        total += read;
         ensure!(
-            total <= MAX_STDERR_BYTES,
+            output.len() + read <= MAX_STDERR_BYTES,
             "Tailscale registration diagnostics exceed their limit"
         );
+        output.extend_from_slice(&chunk[..read]);
         if read == 0 {
-            return Ok(());
+            break;
         }
     }
+    Ok(output.split(|byte| *byte == b'\n').find_map(|line| {
+        let line = String::from_utf8_lossy(line);
+        AuthKeyProblem::classify(line.trim().strip_prefix("backend error:")?)
+    }))
 }
 
 pub(super) async fn run(
     command: &mut Command,
     cleanups: Vec<ChildExitCleanup>,
     observe: impl FnMut(Progress) -> Result<()>,
-) -> Result<ExitStatus> {
+) -> Result<(ExitStatus, Option<AuthKeyProblem>)> {
     command
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
@@ -209,16 +270,16 @@ pub(super) async fn run(
         .stderr
         .take()
         .ok_or_else(|| anyhow!("Missing Tailscale registration stderr"))?;
-    let (status, (), ()) = tokio::try_join!(
+    let (status, (), auth_key_problem) = tokio::try_join!(
         child.wait(),
         async {
             read_progress(stdout, observe)
                 .await
                 .map_err(std::io::Error::other)
         },
-        async { discard_stderr(stderr).await.map_err(std::io::Error::other) },
+        async { scan_stderr(stderr).await.map_err(std::io::Error::other) },
     )?;
-    Ok(status)
+    Ok((status, auth_key_problem))
 }
 
 #[cfg(test)]
@@ -294,6 +355,47 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn classifies_auth_key_backend_errors_without_keeping_their_text() {
+        let stderr =
+            "Warning: mock-secret\nbackend error: invalid key: API key mock-secret not valid\n";
+        assert_eq!(
+            scan_stderr(stderr.as_bytes()).await.unwrap(),
+            Some(AuthKeyProblem::Rejected)
+        );
+        for (message, expected) in [
+            (
+                "backend error: authkey expired",
+                Some(AuthKeyProblem::Expired),
+            ),
+            (
+                "backend error: AuthKey not found",
+                Some(AuthKeyProblem::Rejected),
+            ),
+            (
+                "backend error: authkey already used",
+                Some(AuthKeyProblem::Rejected),
+            ),
+            ("backend error: register request: http 500", None),
+            ("invalid key: mock-secret", None),
+        ] {
+            assert_eq!(scan_stderr(message.as_bytes()).await.unwrap(), expected);
+        }
+
+        let error = read_progress(
+            &b"{\"BackendState\":\"NeedsLogin\",\"Error\":\"invalid key: mock-secret\"}"[..],
+            |_| Ok(()),
+        )
+        .await
+        .err()
+        .unwrap();
+        assert_eq!(
+            error.downcast_ref::<AuthKeyProblem>(),
+            Some(&AuthKeyProblem::Rejected)
+        );
+        assert!(!format!("{error:#}").contains("mock-secret"));
+    }
+
+    #[tokio::test]
     async fn authorization_address_survives_running_initial_snapshot() {
         // Official up.go uses the pre-login status for BrowseToURL events.
         let input = WAITING.replace("NeedsLogin", "Running");
@@ -348,7 +450,7 @@ mod tests {
                 .is_err()
         );
         assert!(
-            discard_stderr(&vec![b'x'; MAX_STDERR_BYTES + 1][..])
+            scan_stderr(&vec![b'x'; MAX_STDERR_BYTES + 1][..])
                 .await
                 .is_err()
         );
@@ -365,11 +467,12 @@ mod tests {
                 .env("SPIKE_MOCK_PROGRESS", WAITING)
                 .env("SPIKE_MOCK_DONE", RUNNING);
             let mut states = Vec::new();
-            let status = run(&mut command, Vec::new(), |event| {
+            let (status, auth_key_problem) = run(&mut command, Vec::new(), |event| {
                 states.push(event.state);
                 Ok(())
             }).await.unwrap();
             assert!(status.success());
+            assert_eq!(auth_key_problem, None);
             assert!(states == [BackendState::NeedsLogin, BackendState::Running]);
         }).await;
         context

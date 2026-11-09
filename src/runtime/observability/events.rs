@@ -484,7 +484,7 @@ fn classify_event(kind: &str, data: &Value) -> EventMetadata {
         "group" => "group",
         "dns" => "dns",
         "network" => "network",
-        "outbound" => "outbound",
+        "outbound" | "tailscale" => "outbound",
         "device" => "device",
         "capture" => "capture",
         "script" => "script",
@@ -493,7 +493,7 @@ fn classify_event(kind: &str, data: &Value) -> EventMetadata {
     };
     let severity = if kind.contains("failed") || kind.contains("error") {
         "error"
-    } else if kind.contains("fallback") || kind.contains("cancel") {
+    } else if kind.contains("fallback") || kind.contains("cancel") || kind.contains("warning") {
         "warning"
     } else {
         "info"
@@ -544,6 +544,14 @@ fn classify_event(kind: &str, data: &Value) -> EventMetadata {
             "Outbound mode fell back to rule routing",
             Some(("overview", "Open overview")),
         ),
+        "tailscale.auth-warning" => (
+            "Tailscale auth key needs attention",
+            Some(("config", "Open config")),
+        ),
+        "tailscale.authorized" => (
+            "Tailscale node authorized",
+            Some(("overview", "Open overview")),
+        ),
         "device.override-changed" => (
             "LAN device override changed",
             Some(("connections", "Open connections")),
@@ -579,6 +587,13 @@ mod metadata_tests {
         let log = classify_event("log", &serde_json::json!({ "level": "warn" }));
         assert_eq!(log.category, "log");
         assert_eq!(log.severity, "warning");
+
+        let auth = classify_event("tailscale.auth-warning", &Value::Null);
+        assert_eq!(auth.category, "outbound");
+        assert_eq!(auth.severity, "warning");
+        assert_eq!(auth.summary, "Tailscale auth key needs attention");
+        let authorized = classify_event("tailscale.authorized", &Value::Null);
+        assert_eq!(authorized.severity, "info");
     }
 }
 

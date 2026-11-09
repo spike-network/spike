@@ -220,6 +220,68 @@ mod tests {
 
     #[cfg(unix)]
     #[tokio::test]
+    async fn rejected_auth_key_is_reported_without_the_cli_text() {
+        use crate::runtime::editor_storage::tests::Fixture;
+        use std::os::unix::fs::PermissionsExt;
+        let fixture = Fixture::new();
+        let cli = fixture.parent.join("mock-cli");
+        let profile = crate::profile::parse_str(
+            "[Tailscale mock]\nauth-key = mock-secret\ncontrol-url = https://control.example.test\n",
+            &Default::default(),
+        )
+        .unwrap();
+        let config = super::super::config_from_profile(&profile, "mock").unwrap();
+        let binaries = Binaries {
+            tailscale: cli.clone().into_os_string(),
+            tailscaled: fixture.parent.join("unused-daemon").into_os_string(),
+        };
+        let context = crate::runtime::dns::ConnectorDnsContext::new(None);
+        context
+            .scope(async {
+                for (message, expected) in [
+                    (
+                        "invalid key: API key mock-secret not valid",
+                        Some(super::super::registration::AuthKeyProblem::Rejected),
+                    ),
+                    (
+                        "authkey expired",
+                        Some(super::super::registration::AuthKeyProblem::Expired),
+                    ),
+                    ("register request: http 500: mock-secret", None),
+                ] {
+                    std::fs::write(
+                        &cli,
+                        format!("#!/bin/sh\necho 'backend error: {message}' >&2\nexit 1\n"),
+                    )
+                    .unwrap();
+                    std::fs::set_permissions(&cli, std::fs::Permissions::from_mode(0o700)).unwrap();
+                    let error = super::super::configure_daemon(
+                        &binaries,
+                        &config,
+                        &fixture.parent.join("mock.sock"),
+                        &fixture.active.state_dir,
+                        Duration::from_secs(2),
+                        |_| Ok(()),
+                    )
+                    .await
+                    .unwrap_err();
+                    assert_eq!(
+                        error.downcast_ref::<super::super::registration::AuthKeyProblem>(),
+                        expected.as_ref()
+                    );
+                    assert!(!format!("{error:#}").contains("mock-secret"));
+                }
+            })
+            .await;
+        context
+            .children
+            .close_and_wait(Duration::from_secs(2))
+            .await
+            .unwrap();
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
     async fn pending_query_cancellation_acknowledges_child_exit() {
         let context = crate::runtime::dns::ConnectorDnsContext::new(None);
         context

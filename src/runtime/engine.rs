@@ -1087,6 +1087,12 @@ async fn run_with_shutdown_source(
             }
         })
     };
+    let tailscale_auth_warning_task = tokio::spawn(
+        crate::runtime::outbound::tailscale::auth_warning::publish_events(
+            opts.directories.state_dir.clone(),
+            Arc::clone(&events),
+        ),
+    );
     let traffic_rate_task = {
         let metrics = conn_log.runtime_metrics();
         tokio::spawn(crate::runtime::stats::run_traffic_rate_sampler(metrics))
@@ -1435,6 +1441,7 @@ async fn run_with_shutdown_source(
         script_task,
         network_change_task,
         traffic_rate_task,
+        tailscale_auth_warning_task,
         signal_reload_task,
     ];
     if let Some(task) = profile_watch_task {

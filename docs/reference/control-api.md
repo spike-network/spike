@@ -1650,3 +1650,22 @@ retained replay follows on the same connection. A live broadcast lag also emits
 `gap`, with `resume_after` for reconnecting. Neither is a successful full-history
 recovery. Clients should make missing history visible and resynchronize relevant
 runtime/task snapshots.
+
+## Tailscale auth key warnings
+
+When the control server refuses a configured `auth-key`, the policy's
+`tailscale.auth_warning` in `GET /v1/policies` details is `rejected` or `expired`,
+and `spike policy list` prints it. The warning is kept for the node (state directory
+and identity) across failed retries and profile reloads, and is cleared only when
+that node registers and reaches Running again. Changing the auth key selects a
+different node, which starts without a warning. The warning lives in the running
+process; a restart forgets it until the next registration attempt.
+
+Each change emits one event: `tailscale.auth-warning` (severity `warning`, data
+`{section, problem}`) when a warning is set or its verdict changes, and
+`tailscale.authorized` (`{section}`) when it clears. A runtime whose state
+directory already holds warnings publishes them once when it starts. The same
+transitions are written to the log, so they appear in the Logbook. The CLI's
+error text is never stored or published, because it can echo key material; only
+the verdict is kept. A registration failure that does not identify the auth key
+leaves no warning.

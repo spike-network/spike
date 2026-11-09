@@ -513,6 +513,10 @@ pub struct ControlTailscaleStatus {
     pub peers: Vec<ControlTailscalePeerStatus>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
+    /// `rejected` or `expired` when the control server refused the configured
+    /// auth key. It stays set until the node registers again.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub auth_warning: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

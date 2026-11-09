@@ -405,6 +405,7 @@ fn control_tailscale_status(
             })
             .collect(),
         error: status.error,
+        auth_warning: status.auth_warning,
     }
 }
 

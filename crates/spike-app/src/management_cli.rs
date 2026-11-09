@@ -640,6 +640,9 @@ pub(super) fn run_proxy_runtime_status(
                 if let Some(error) = status.error {
                     println!("  error: {error}");
                 }
+                if let Some(warning) = status.auth_warning {
+                    println!("  auth key: {warning}");
+                }
                 for peer in status.peers {
                     println!(
                         "  peer: {}\t{}\t{}",

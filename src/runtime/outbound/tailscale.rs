@@ -31,6 +31,7 @@ use tokio::process::{Child, Command};
 use tokio::task::JoinHandle;
 use tracing::{debug, warn};
 
+pub(crate) mod auth_warning;
 pub(crate) mod authorization;
 mod daemon;
 mod daemon_output;
@@ -925,6 +926,8 @@ pub(crate) struct TailscaleRuntimeStatus {
     pub health_issues: usize,
     pub peers: Vec<TailscalePeerStatus>,
     pub error: Option<String>,
+    /// `rejected` or `expired` until the node registers again.
+    pub auth_warning: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1016,8 +1019,15 @@ impl TailscaleSession {
                 error = %format!("{error:#}"),
                 "Tailscale session configuration failed"
             );
+            if let Some(problem) = error
+                .chain()
+                .find_map(|cause| cause.downcast_ref::<registration::AuthKeyProblem>())
+            {
+                auth_warning::record(directories, config, *problem);
+            }
             return Err(error);
         }
+        auth_warning::clear(directories, config);
         let daemon::StartedDaemon {
             mut child,
             runtime_socket,
@@ -1899,10 +1909,25 @@ fn configured_runtime_status(
         health_issues: 0,
         peers: Vec::new(),
         error: None,
+        auth_warning: None,
     }
 }
 
 pub(crate) async fn runtime_status(
+    scope: &str,
+    config: &TailscaleConfig,
+    directories: &RuntimeDirectories,
+    chained_transport: bool,
+    timeout: Duration,
+) -> TailscaleRuntimeStatus {
+    let mut report =
+        session_runtime_status(scope, config, directories, chained_transport, timeout).await;
+    report.auth_warning =
+        auth_warning::current(directories, config).map(|problem| problem.as_str().to_string());
+    report
+}
+
+async fn session_runtime_status(
     scope: &str,
     config: &TailscaleConfig,
     directories: &RuntimeDirectories,
@@ -2388,7 +2413,7 @@ async fn register_daemon(
         .map(AuthKeyFile::defer_cleanup)
         .into_iter()
         .collect();
-    let status = tokio::time::timeout(
+    let (status, auth_key_problem) = tokio::time::timeout(
         command_timeout + Duration::from_secs(1),
         registration::run(&mut command, cleanups, observe),
     )
@@ -2405,6 +2430,10 @@ async fn register_daemon(
             bail!(
                 "Tailscale interactive-login state is not authorized; complete login with the same state directory or use auth-key"
             );
+        }
+        if let Some(problem) = auth_key_problem.filter(|_| config.auth_key.is_some()) {
+            return Err(anyhow::Error::new(problem)
+                .context(format!("Tailscale registration failed with {status}")));
         }
         bail!("Tailscale registration failed with {status}");
     }
@@ -3119,7 +3148,7 @@ mod tests {
                 command
                     .args(["-c", "test -r \"$SPIKE_MOCK_AUTH_FILE\""])
                     .env("SPIKE_MOCK_AUTH_FILE", &auth.path);
-                let status =
+                let (status, _) =
                     registration::run(&mut command, vec![auth.defer_cleanup()], |_| Ok(()))
                         .await
                         .unwrap();
