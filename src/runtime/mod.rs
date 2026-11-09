@@ -8,11 +8,13 @@ mod adaptive_quic;
 mod auth;
 mod capture;
 pub(crate) mod client_metadata;
+pub(crate) mod compat;
 mod control;
 mod device;
 mod directories;
 pub mod editor;
 mod editor_storage;
+pub(crate) mod effective_config;
 #[doc(hidden)]
 pub use editor_storage::{ProxyEditorStorage, ProxyEditorStorageLease};
 mod dns;
@@ -123,6 +125,11 @@ pub use capture::{
     CapturePlanIssue, CapturePlanReport, CaptureRecoveryReport, CaptureRecoveryStatus,
     recover_linux_capture,
 };
+pub use compat::{
+    COMPAT_REPORT_SCHEMA_VERSION, CapabilityCategory, CapabilityFinding, CapabilityInventoryEntry,
+    CapabilityStatus, CapabilitySummary, CompatReport, capability_inventory, capability_registry,
+    compat_report,
+};
 pub use control::client::{
     CONTROL_API_INFO_SCHEMA_VERSION, CONTROL_API_MIN_VERSION, CONTROL_API_VERSION,
     CONTROL_API_VERSION_HEADER, CONTROL_CONNECTION_SCHEMA_VERSION, CONTROL_DEVICE_SCHEMA_VERSION,
@@ -173,20 +180,9 @@ pub use control::client::{
     ControlTrafficTotals, ControlVirtualIpEntry, ControlVirtualIpLookup,
     ControlVirtualIpLookupRequest, ControlWireGuardPeerStatus, ControlWireGuardStatus,
 };
-pub use control::compat::{
-    COMPAT_REPORT_SCHEMA_VERSION, CapabilityCategory, CapabilityFinding, CapabilityInventoryEntry,
-    CapabilityStatus, CapabilitySummary, CompatReport, capability_inventory, capability_registry,
-    compat_report,
-};
 pub use control::doctor::{
     DOCTOR_SCHEMA_VERSION, DoctorCheck, DoctorOptions, DoctorReport, DoctorStatus, DoctorSummary,
     doctor,
-};
-pub use control::effective::{
-    EFFECTIVE_CONFIG_SCHEMA_VERSION, EffectiveConfig, EffectiveConfigOptions, EffectiveDirectories,
-    EffectiveDns, EffectiveEncryptedDns, EffectiveGroup, EffectiveListener, EffectiveOutbound,
-    EffectivePolicyProvider, EffectiveProviders, EffectiveRule, EffectiveRuleProvider,
-    EffectiveRuntime, EffectiveSmartPriority, effective_config,
 };
 pub use control::socket::{
     ControlSocketConfig, DEFAULT_CONTROL_SOCKET_MODE, DEFAULT_CONTROL_SOCKET_NAME,
@@ -238,6 +234,12 @@ pub use editor::mtproto_editor::{
 };
 pub use editor::tailscale_editor::{
     update_tailscale_editor_source, validate_tailscale_editor_file,
+};
+pub use effective_config::{
+    EFFECTIVE_CONFIG_SCHEMA_VERSION, EffectiveConfig, EffectiveConfigOptions, EffectiveDirectories,
+    EffectiveDns, EffectiveEncryptedDns, EffectiveGroup, EffectiveListener, EffectiveOutbound,
+    EffectivePolicyProvider, EffectiveProviders, EffectiveRule, EffectiveRuleProvider,
+    EffectiveRuntime, EffectiveSmartPriority, effective_config,
 };
 pub use engine::{
     LogFormat, RunOptions, RuntimeControl, TunDescriptor, run, run_embedded,

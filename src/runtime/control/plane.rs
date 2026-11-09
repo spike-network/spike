@@ -3981,9 +3981,7 @@ impl ControlPlane {
         tokio::task::spawn_blocking(move || {
             let text = std::fs::read_to_string(&path)
                 .with_context(|| format!("read {}", path.display()))?;
-            Ok(crate::runtime::control::effective::redact_profile_text(
-                &text,
-            ))
+            Ok(crate::runtime::effective_config::redact_profile_text(&text))
         })
         .await
         .context("profile export blocking task failed")?

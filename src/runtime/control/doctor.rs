@@ -4,7 +4,7 @@ use crate::profile::{Entry, ParseOptions, Profile, ValidateOptions, parse_str, v
 use crate::runtime::ProxyAuth;
 use crate::runtime::capture::gateway::parse_reverse_path_filter_mode;
 use crate::runtime::capture::{CaptureIpv6Mode, CapturePlanReport};
-use crate::runtime::control::compat::compat_report;
+use crate::runtime::compat::compat_report;
 use crate::runtime::directories::{RuntimeDirectories, probe_writable_directory};
 use crate::runtime::dns::{DnsConfig, EncryptedUpstream};
 use crate::runtime::general::GeneralSettings;

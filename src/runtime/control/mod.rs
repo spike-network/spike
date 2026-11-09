@@ -2,11 +2,9 @@
 
 mod api;
 pub(crate) mod client;
-pub(crate) mod compat;
 mod dashboard;
 pub(crate) mod doctor;
 mod editor_test;
-pub(crate) mod effective;
 pub(crate) mod network_change;
 pub use editor_test::EditorTestInputs;
 pub use editor_test::{

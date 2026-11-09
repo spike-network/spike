@@ -2594,7 +2594,7 @@ enabled = true
 
         let report = compat_report(&profile, Path::new("compat-fixture.conf"));
         let actual = serde_json::to_string_pretty(&report).unwrap();
-        let expected = include_str!("../../../testdata/snapshots/compat-report.json").trim();
+        let expected = include_str!("../../testdata/snapshots/compat-report.json").trim();
         assert_eq!(actual, expected);
     }
 
@@ -2682,7 +2682,7 @@ enabled = true
 
     #[test]
     fn snell_ech_capabilities_remain_experimental_and_fixed_tls_options_are_visible() {
-        let config = include_str!("../../../testdata/mock-snell-ech-config.txt").trim();
+        let config = include_str!("../../testdata/mock-snell-ech-config.txt").trim();
         let profile = parse_str(
             &format!(
                 "[Proxy]\nMock = snell, example.test, 443, psk=mock-secret, version=4, obfs=ech-tls, obfs-host=front.example.test, ech-config={config}, skip-cert-verify=true, udp-relay=false, sni=ignored.example.test, alpn=mock-alpn\n"
@@ -3633,7 +3633,7 @@ mod anytls_cdn_contract_tests {
     #[test]
     fn anytls_cdn_raw_contract_is_active_without_claiming_reference_interop() {
         let raw = include_str!(
-            "../../../crates/spike-profile/src/profile/proxy_schema/anytls-raw-provider.txt"
+            "../../crates/spike-profile/src/profile/proxy_schema/anytls-raw-provider.txt"
         );
         let profile = parse_str(&format!("[Proxy]\n{raw}"), &ParseOptions::default()).unwrap();
         let findings = capability_registry(&profile);

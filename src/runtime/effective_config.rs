@@ -4,7 +4,7 @@ use crate::profile::{
     BUILTIN_RULESETS, Entry, ExpandOptions, Profile, Severity, expand_profile_rules,
     parse_group_body, parse_proxy_body, parse_rule_line,
 };
-use crate::runtime::control::compat::{CapabilityCategory, CapabilityStatus, capability_registry};
+use crate::runtime::compat::{CapabilityCategory, CapabilityStatus, capability_registry};
 use crate::runtime::dns::{DnsConfig, EncryptedUpstream};
 use crate::runtime::general::{GeneralSettings, HostList, LogLevel, SkipPattern};
 use crate::runtime::listen::{ListenPlan, ListenerOverrides};
@@ -1213,7 +1213,7 @@ mod tests {
             folder.trim_matches('"'),
             "<workspace>/testdata/fixtures/synthetic/",
         );
-        let expected = include_str!("../../../testdata/snapshots/effective-config.json").trim();
+        let expected = include_str!("../../testdata/snapshots/effective-config.json").trim();
         assert_eq!(normalized, expected);
     }
 }
@@ -1225,7 +1225,7 @@ mod anytls_cdn_contract_tests {
     #[test]
     fn anytls_cdn_effective_preserves_carrier_and_redacts_credentials() {
         let raw = include_str!(
-            "../../../crates/spike-profile/src/profile/proxy_schema/anytls-raw-provider.txt"
+            "../../crates/spike-profile/src/profile/proxy_schema/anytls-raw-provider.txt"
         );
         let profile = parse_str(&format!("[Proxy]\n{raw}"), &ParseOptions::default()).unwrap();
         let outbounds = effective_outbounds(&profile).unwrap();
