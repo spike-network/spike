@@ -411,28 +411,6 @@ impl GlobalBlockQuicMode {
             _ => None,
         }
     }
-
-    pub(crate) fn action(self, leaf: &crate::runtime::policy::LeafPolicy) -> QuicAction {
-        use crate::runtime::outbound::{BlockQuicMode, Outbound};
-        match self {
-            Self::All => QuicAction::Block,
-            Self::AlwaysAllow => QuicAction::Allow,
-            Self::AllProxy if !matches!(leaf.outbound, Outbound::Direct | Outbound::Reject(_)) => {
-                QuicAction::Block
-            }
-            Self::AllProxy => QuicAction::Allow,
-            Self::PerPolicy => match leaf.block_quic {
-                BlockQuicMode::On => QuicAction::Block,
-                BlockQuicMode::Off => QuicAction::Allow,
-                BlockQuicMode::Adaptive => QuicAction::Adaptive,
-                BlockQuicMode::Auto if leaf.outbound.quic_forwarding_suitable() => {
-                    QuicAction::Allow
-                }
-                BlockQuicMode::Auto if leaf.outbound.udp_capable() => QuicAction::Adaptive,
-                BlockQuicMode::Auto => QuicAction::Block,
-            },
-        }
-    }
 }
 
 /// What the transparent UDP path does with a QUIC flow.
@@ -641,18 +619,6 @@ impl GeneralSettings {
 }
 
 impl GeneralSettings {
-    pub(crate) fn transparent_udp_quic_action(
-        &self,
-        protocol: &str,
-        leaf: &crate::runtime::policy::LeafPolicy,
-    ) -> QuicAction {
-        if protocol.eq_ignore_ascii_case("QUIC") {
-            self.block_quic.action(leaf)
-        } else {
-            QuicAction::Allow
-        }
-    }
-
     pub fn from_profile(profile: &Profile) -> Self {
         let mut s = Self::default();
         let Some(section) = profile.first_section("General") else {
@@ -1053,8 +1019,6 @@ mod tests {
     use super::*;
     use crate::profile::{ParseOptions, parse_str};
     use crate::runtime::observability::events::{RuntimeEventLayer, RuntimeEventLog};
-    use crate::runtime::outbound::{BlockQuicMode, Outbound};
-    use crate::runtime::policy::LeafPolicy;
     use tracing_subscriber::layer::SubscriberExt;
 
     #[test]
@@ -1448,83 +1412,6 @@ mod tests {
             GeneralSettings::from_profile(&direct_profile).udp_policy_not_supported_behaviour,
             UdpPolicyNotSupportedBehaviour::Direct
         );
-    }
-
-    #[test]
-    fn quic_blocking_obeys_global_and_policy_modes() {
-        let mut direct = LeafPolicy::from(Outbound::Direct);
-        let mut proxy = LeafPolicy::from(Outbound::Http {
-            server: "proxy.example.test".into(),
-            port: 8080,
-            username: None,
-            password: None,
-            tls: false,
-            sni: None,
-            skip_cert_verify: false,
-            server_cert_fingerprint_sha256: None,
-            alpn: Vec::new(),
-            client_identity: None,
-            server_cert_verify_name: None,
-            always_use_connect: false,
-            headers: None,
-        });
-
-        let mut relay = LeafPolicy::from(Outbound::Socks5 {
-            server: "relay.example.test".into(),
-            port: 1080,
-            username: None,
-            password: None,
-            tls: false,
-            sni: None,
-            skip_cert_verify: false,
-            server_cert_fingerprint_sha256: None,
-            alpn: Vec::new(),
-            client_identity: None,
-            server_cert_verify_name: None,
-            udp_relay: true,
-        });
-
-        let per_policy = GlobalBlockQuicMode::PerPolicy;
-        assert_eq!(per_policy.action(&direct), QuicAction::Allow);
-        assert_eq!(per_policy.action(&proxy), QuicAction::Block);
-        assert_eq!(per_policy.action(&relay), QuicAction::Adaptive);
-        assert_eq!(
-            GlobalBlockQuicMode::AllProxy.action(&proxy),
-            QuicAction::Block
-        );
-        assert_eq!(
-            GlobalBlockQuicMode::AllProxy.action(&direct),
-            QuicAction::Allow
-        );
-        assert_eq!(GlobalBlockQuicMode::All.action(&direct), QuicAction::Block);
-        assert_eq!(
-            GlobalBlockQuicMode::AlwaysAllow.action(&proxy),
-            QuicAction::Allow
-        );
-
-        let settings = GeneralSettings {
-            block_quic: GlobalBlockQuicMode::All,
-            ..GeneralSettings::default()
-        };
-        assert_eq!(
-            settings.transparent_udp_quic_action("QUIC", &direct),
-            QuicAction::Block
-        );
-        for protocol in ["UDP", "STUN"] {
-            assert_eq!(
-                settings.transparent_udp_quic_action(protocol, &direct),
-                QuicAction::Allow
-            );
-        }
-
-        proxy.block_quic = BlockQuicMode::Off;
-        assert_eq!(per_policy.action(&proxy), QuicAction::Allow);
-        direct.block_quic = BlockQuicMode::On;
-        assert_eq!(per_policy.action(&direct), QuicAction::Block);
-        direct.block_quic = BlockQuicMode::Adaptive;
-        assert_eq!(per_policy.action(&direct), QuicAction::Adaptive);
-        relay.block_quic = BlockQuicMode::parse(" Adaptive ").unwrap();
-        assert_eq!(per_policy.action(&relay), QuicAction::Adaptive);
     }
 
     #[test]

@@ -2342,3 +2342,81 @@ Automatic = fallback, Adaptive
     let error = PolicyTable::from_profile(&profile).unwrap_err();
     assert!(error.to_string().contains("automatic testing group"));
 }
+
+#[test]
+fn quic_blocking_obeys_global_and_policy_modes() {
+    use crate::runtime::outbound::BlockQuicMode;
+
+    let mut direct = LeafPolicy::from(Outbound::Direct);
+    let mut proxy = LeafPolicy::from(Outbound::Http {
+        server: "proxy.example.test".into(),
+        port: 8080,
+        username: None,
+        password: None,
+        tls: false,
+        sni: None,
+        skip_cert_verify: false,
+        server_cert_fingerprint_sha256: None,
+        alpn: Vec::new(),
+        client_identity: None,
+        server_cert_verify_name: None,
+        always_use_connect: false,
+        headers: None,
+    });
+
+    let mut relay = LeafPolicy::from(Outbound::Socks5 {
+        server: "relay.example.test".into(),
+        port: 1080,
+        username: None,
+        password: None,
+        tls: false,
+        sni: None,
+        skip_cert_verify: false,
+        server_cert_fingerprint_sha256: None,
+        alpn: Vec::new(),
+        client_identity: None,
+        server_cert_verify_name: None,
+        udp_relay: true,
+    });
+
+    let per_policy = GlobalBlockQuicMode::PerPolicy;
+    assert_eq!(direct.quic_action(per_policy), QuicAction::Allow);
+    assert_eq!(proxy.quic_action(per_policy), QuicAction::Block);
+    assert_eq!(relay.quic_action(per_policy), QuicAction::Adaptive);
+    assert_eq!(
+        proxy.quic_action(GlobalBlockQuicMode::AllProxy),
+        QuicAction::Block
+    );
+    assert_eq!(
+        direct.quic_action(GlobalBlockQuicMode::AllProxy),
+        QuicAction::Allow
+    );
+    assert_eq!(
+        direct.quic_action(GlobalBlockQuicMode::All),
+        QuicAction::Block
+    );
+    assert_eq!(
+        proxy.quic_action(GlobalBlockQuicMode::AlwaysAllow),
+        QuicAction::Allow
+    );
+
+    assert_eq!(
+        direct.transparent_udp_quic_action(GlobalBlockQuicMode::All, "QUIC"),
+        QuicAction::Block
+    );
+    for protocol in ["UDP", "STUN"] {
+        assert_eq!(
+            direct.transparent_udp_quic_action(GlobalBlockQuicMode::All, protocol),
+            QuicAction::Allow
+        );
+    }
+
+    proxy.block_quic = BlockQuicMode::Off;
+    assert_eq!(proxy.quic_action(per_policy), QuicAction::Allow);
+    direct.block_quic = BlockQuicMode::On;
+    assert_eq!(direct.quic_action(per_policy), QuicAction::Block);
+    direct.block_quic = BlockQuicMode::Adaptive;
+    assert_eq!(direct.quic_action(per_policy), QuicAction::Adaptive);
+    relay.block_quic = BlockQuicMode::parse(" Adaptive ").unwrap();
+    assert_eq!(relay.quic_action(per_policy), QuicAction::Adaptive);
+}

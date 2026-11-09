@@ -690,9 +690,9 @@ async fn establish_session(
             .await?;
         return Ok(EstablishOutcome::Blocked);
     }
-    match snapshot
-        .general
-        .transparent_udp_quic_action(protocol, &resolved.leaf)
+    match resolved
+        .leaf
+        .transparent_udp_quic_action(snapshot.general.block_quic, protocol)
     {
         crate::runtime::general::QuicAction::Allow => {}
         crate::runtime::general::QuicAction::Block => {

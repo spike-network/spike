@@ -3,7 +3,7 @@
 use crate::profile::{
     BUILTIN_POLICIES, Entry, Profile, is_builtin_reject_policy, parse_group_body, parse_proxy_body,
 };
-use crate::runtime::general::UdpProbeTarget;
+use crate::runtime::general::{GlobalBlockQuicMode, QuicAction, UdpProbeTarget};
 use crate::runtime::network::NetworkExpression;
 use crate::runtime::outbound::Outbound;
 use crate::runtime::outbound::shadow_tls::{ShadowTlsConfig, ShadowTlsVersion};
@@ -312,6 +312,44 @@ impl LeafPolicy {
             .with_ip_version(self.ip_version)
             .with_socket_settings(self.tfo, self.tos)
             .with_ecn(self.ecn)
+    }
+
+    /// What the transparent UDP path does with a QUIC flow to this leaf.
+    pub(crate) fn quic_action(&self, mode: GlobalBlockQuicMode) -> QuicAction {
+        use crate::runtime::outbound::BlockQuicMode;
+        match mode {
+            GlobalBlockQuicMode::All => QuicAction::Block,
+            GlobalBlockQuicMode::AlwaysAllow => QuicAction::Allow,
+            GlobalBlockQuicMode::AllProxy
+                if !matches!(self.outbound, Outbound::Direct | Outbound::Reject(_)) =>
+            {
+                QuicAction::Block
+            }
+            GlobalBlockQuicMode::AllProxy => QuicAction::Allow,
+            GlobalBlockQuicMode::PerPolicy => match self.block_quic {
+                BlockQuicMode::On => QuicAction::Block,
+                BlockQuicMode::Off => QuicAction::Allow,
+                BlockQuicMode::Adaptive => QuicAction::Adaptive,
+                BlockQuicMode::Auto if self.outbound.quic_forwarding_suitable() => {
+                    QuicAction::Allow
+                }
+                BlockQuicMode::Auto if self.outbound.udp_capable() => QuicAction::Adaptive,
+                BlockQuicMode::Auto => QuicAction::Block,
+            },
+        }
+    }
+
+    /// Only flows sniffed as QUIC are subject to `block-quic`.
+    pub(crate) fn transparent_udp_quic_action(
+        &self,
+        mode: GlobalBlockQuicMode,
+        protocol: &str,
+    ) -> QuicAction {
+        if protocol.eq_ignore_ascii_case("QUIC") {
+            self.quic_action(mode)
+        } else {
+            QuicAction::Allow
+        }
     }
 }
 
