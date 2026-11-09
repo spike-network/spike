@@ -302,6 +302,11 @@ enum RuntimeRequest {
     Profiles,
     Providers,
     Modules,
+    ModuleDetail {
+        name: String,
+        #[serde(default)]
+        source: Option<String>,
+    },
     ModuleSource {
         file: String,
         profile_path: String,
@@ -794,6 +799,9 @@ impl SpikeRuntime {
                 serde_json::to_value(plane.list_providers()).context("serialize external resources")
             }
             RuntimeRequest::Modules => plane.list_modules(),
+            RuntimeRequest::ModuleDetail { name, source } => {
+                plane.module_detail(&name, source.as_deref())
+            }
             RuntimeRequest::ModuleSource { file, profile_path } => {
                 plane
                     .read_module_source(&json!({"file":file,"profile_path":profile_path}))
@@ -3737,6 +3745,23 @@ mod tests {
         std::fs::write(modules.join("index.json"),r#"{"modules":[{"name":"Example","url":"https://modules.example.test/example.sgmodule","file":"Example.sgmodule","enabled":false}]}"#).unwrap();
         let inventory = runtime.request(RuntimeRequest::Modules).unwrap();
         assert_eq!(inventory["modules"][0]["display_name"], "Example Module");
+        assert_eq!(inventory["modules"][0]["type"], "remote");
+        assert_eq!(
+            inventory["modules"][0]["sections"][0]["lines"],
+            json!(["DOMAIN,default.example.test,REJECT"])
+        );
+        let detail = runtime
+            .request(
+                serde_json::from_value(json!({"command":"module_detail","name":"Example"}))
+                    .unwrap(),
+            )
+            .unwrap();
+        assert!(
+            detail["module"]["text"]
+                .as_str()
+                .unwrap()
+                .starts_with("#!name=Example Module\n")
+        );
         assert_eq!(
             inventory["modules"][0]["arguments_description"],
             "Choose a hostname"

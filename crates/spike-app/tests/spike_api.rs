@@ -1095,6 +1095,20 @@ fn local_module_instances_are_transactional_and_persist_without_profile_edits() 
         "succeeded"
     );
     assert_eq!(std::fs::read_to_string(&module).unwrap(), edited);
+    let entry = read_native(&client, &runtime, "modules")["modules"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|entry| entry["file"] == "Local.sgmodule")
+        .unwrap()
+        .clone();
+    assert_eq!(
+        entry["sections"],
+        serde_json::json!([{"name": "Rule", "lines": [
+            "DOMAIN,updated.example.test,REJECT",
+            "DOMAIN,second.example.test,REJECT",
+        ]}])
+    );
     assert_eq!(
         submit(
             &runtime,

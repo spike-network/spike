@@ -361,6 +361,7 @@ fn native_control_routes() -> AxumRouter<ControlApiState> {
         )
         .route("/module-updates/{id}", get(control_module_update_task))
         .route("/modules/source", post(control_module_source))
+        .route("/modules/detail", get(control_module_detail))
 }
 
 fn surge_compat_routes() -> AxumRouter<ControlApiState> {
@@ -478,6 +479,10 @@ fn surge_compat_routes() -> AxumRouter<ControlApiState> {
             .route(
                 &format!("{prefix}/modules"),
                 get(control_modules).post(control_modules_update),
+            )
+            .route(
+                &format!("{prefix}/modules/detail"),
+                get(control_module_detail),
             )
             .route(&format!("{prefix}/scripting"), get(control_scripts))
             .route(
@@ -2441,6 +2446,23 @@ async fn control_modules(State(state): State<ControlApiState>) -> Response {
         control_json(StatusCode::BAD_REQUEST, value)
     } else {
         control_json(StatusCode::OK, value)
+    }
+}
+
+async fn control_module_detail(
+    State(state): State<ControlApiState>,
+    RawQuery(query): RawQuery,
+) -> Response {
+    let query = parse_http_api_query(query.as_deref());
+    let Some(name) = query.get("name").filter(|name| !name.is_empty()) else {
+        return control_error(StatusCode::BAD_REQUEST, "name is required");
+    };
+    match state
+        .plane
+        .module_detail(name, query.get("source").map(String::as_str))
+    {
+        Ok(value) => control_json(StatusCode::OK, value),
+        Err(error) => control_error(StatusCode::NOT_FOUND, format!("{error:#}")),
     }
 }
 

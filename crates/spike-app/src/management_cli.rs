@@ -185,6 +185,15 @@ pub(super) fn run_managed_profile(
 pub(super) enum ModuleCmd {
     /// List available and enabled modules
     List(QueryArgs),
+    /// Show one module's headers, arguments, loaded sections and source text
+    Show {
+        name: String,
+        /// Pick `installed` or `local` when both kinds share the name
+        #[arg(long, value_parser = ["installed", "local"])]
+        source: Option<String>,
+        #[command(flatten)]
+        query: QueryArgs,
+    },
     /// Enable one or more modules
     Enable(ModuleChangeArgs),
     /// Disable one or more modules
@@ -1258,6 +1267,57 @@ fn join_strings(value: &Value) -> String {
         .unwrap_or_else(|| "-".into())
 }
 
+fn describe_module(module: &Value) -> String {
+    let mut lines = vec![format!(
+        "{} ({}, {})",
+        module["name"].as_str().unwrap_or("?"),
+        module["type"].as_str().unwrap_or("?"),
+        if module["effective_enabled"] == true {
+            "on"
+        } else {
+            "off"
+        }
+    )];
+    for header in module["headers"].as_array().into_iter().flatten() {
+        lines.push(format!(
+            "#!{}={}",
+            header["key"].as_str().unwrap_or(""),
+            header["value"].as_str().unwrap_or("")
+        ));
+    }
+    if let Some(names) = module["argument_names"]
+        .as_array()
+        .filter(|names| !names.is_empty())
+    {
+        lines.push(format!(
+            "arguments: {}",
+            join_strings(&Value::from(names.clone()))
+        ));
+    }
+    if let Some(modified) = module["modified_unix"].as_u64() {
+        lines.push(format!("modified: {modified}"));
+    }
+    if let Some(error) = module["load_error"].as_str() {
+        lines.push(format!("load error: {error}"));
+    }
+    for section in module["sections"].as_array().into_iter().flatten() {
+        lines.push(format!("[{}]", section["name"].as_str().unwrap_or("")));
+        lines.extend(
+            section["lines"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(Value::as_str)
+                .map(|line| format!("  {line}")),
+        );
+    }
+    if let Some(text) = module["text"].as_str() {
+        lines.push("--- source ---".into());
+        lines.push(text.trim_end().into());
+    }
+    lines.join("\n")
+}
+
 fn urlencoding_query(value: &str) -> String {
     value
         .bytes()
@@ -1615,6 +1675,23 @@ pub(super) fn run_module(command: ModuleCmd, runtime_dir: &Path) -> Result<ExitC
                     },
                 )
             },
+        ),
+        ModuleCmd::Show {
+            name,
+            source,
+            query,
+        } => run_value(
+            query,
+            runtime_dir,
+            |client| {
+                let mut path = format!("modules/detail?name={}", urlencoding_query(&name));
+                if let Some(source) = source {
+                    path.push_str("&source=");
+                    path.push_str(&source);
+                }
+                client.get_json(&path)
+            },
+            |value| describe_module(&value["module"]),
         ),
         ModuleCmd::Enable(args) => change_modules(args, runtime_dir, true),
         ModuleCmd::Disable(args) => change_modules(args, runtime_dir, false),

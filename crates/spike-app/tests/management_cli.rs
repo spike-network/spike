@@ -143,6 +143,40 @@ fn module_enable_uses_a_namespaced_task_and_boolean_changes() {
     assert!(requests[1].starts_with("POST /spike/module-updates HTTP/1.1"));
 }
 
+#[test]
+fn module_show_encodes_the_name_and_prints_loaded_sections_and_source() {
+    let api = MockApi::start(vec![
+        serde_json::json!({
+            "ok": true,
+            "module": {
+                "name": "Mock Ads",
+                "type": "local",
+                "effective_enabled": true,
+                "headers": [{"key": "name", "value": "Mock Ads"}],
+                "argument_names": ["host"],
+                "modified_unix": 1,
+                "sections": [{"name": "Rule", "lines": ["DOMAIN,mock.example.test,REJECT"]}],
+                "text": "#!name=Mock Ads\n[Rule]\nDOMAIN,{{{host}}},REJECT\n"
+            }
+        })
+        .to_string(),
+    ]);
+    let output = run(&[
+        "module", "show", "Mock Ads", "--source", "local", "--url", &api.url,
+    ]);
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(stdout.starts_with("Mock Ads (local, on)\n#!name=Mock Ads\narguments: host\n"));
+    assert!(stdout.contains("[Rule]\n  DOMAIN,mock.example.test,REJECT\n--- source ---\n"));
+    assert!(stdout.contains("DOMAIN,{{{host}}},REJECT"));
+    let request = api.finish().remove(0);
+    assert!(request.starts_with("GET /spike/modules/detail?name=Mock%20Ads&source=local HTTP/1.1"));
+}
+
 fn run(args: &[&str]) -> std::process::Output {
     Command::new(env!("CARGO_BIN_EXE_spike"))
         .args(args)

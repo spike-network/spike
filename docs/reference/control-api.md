@@ -1064,6 +1064,25 @@ profile tree. `declarations_inspected: false` indicates that the active profile'
 declarations could not be resolved, so a UI must not present its module state as
 authoritative.
 
+Every entry also reports `type` (`remote` for installed modules, `local` for
+local files), `headers` (each `#!key=value` header in source order, repeated keys
+included), `argument_names` in declaration order, and `modified_unix` (source
+modification time in seconds, or null). Each entry is then loaded the way the
+runtime loads it, with defaults, then stored instance arguments, then the
+active profile's declaration arguments. `sections` lists each section's
+`name` and its expanded non-comment `lines`; a source that cannot be read or
+loaded reports `load_error` instead. Requirement and platform conditions are
+not evaluated for this view.
+
+`GET /spike/modules/detail?name=Example` (and `/v1/modules/detail` on the
+compatibility prefixes) returns `{"ok":true,"module":{...}}` with the same
+entry plus the unexpanded source `text`. Add `source=installed` or
+`source=local` when an installed and a local module share the name; otherwise
+the installed entry is returned first. A missing name returns `400`, an
+unknown module `404`. `features.module_detail = 1` advertises the endpoint and
+the embedded `module_detail` command, which takes `name` and optional `source`.
+`spike module show <name> [--source installed|local]` prints the same details.
+
 `{"source":"local","file":"Feature.sgmodule","enabled":true}` enables a
 local module independently of the profile text. Optional `arguments` replaces
 its complete override map in the same transaction; an arguments-only update is

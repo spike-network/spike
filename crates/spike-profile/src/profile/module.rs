@@ -47,6 +47,16 @@ pub struct ModuleSourceInfo {
     pub system: Option<String>,
     pub requirement: Option<String>,
     pub arguments: BTreeMap<String, String>,
+    /// Argument names in declaration order.
+    pub argument_names: Vec<String>,
+    /// Every `#!` header field in source order, repeated keys included.
+    pub headers: Vec<ModuleHeaderField>,
+}
+
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+pub struct ModuleHeaderField {
+    pub key: String,
+    pub value: String,
 }
 
 /// Inspect metadata without expanding includes, loading resources, or evaluating requirements.
@@ -78,6 +88,15 @@ pub fn inspect_module_source(source: &str) -> Result<ModuleSourceInfo, ParseErro
         system: value("system"),
         requirement: value("requirement"),
         arguments: module_default_arguments(&profile.meta)?,
+        argument_names: module_argument_names(&profile.meta)?,
+        headers: profile
+            .meta
+            .iter()
+            .map(|item| ModuleHeaderField {
+                key: item.key.clone(),
+                value: item.value.clone(),
+            })
+            .collect(),
     })
 }
 
@@ -799,6 +818,26 @@ fn module_default_arguments(meta: &[Meta]) -> Result<BTreeMap<String, String>, P
         }
     }
     Ok(arguments)
+}
+
+fn module_argument_names(meta: &[Meta]) -> Result<Vec<String>, ParseError> {
+    let mut names = Vec::new();
+    for item in meta {
+        if item.key.eq_ignore_ascii_case("arguments") {
+            let query = is_query_argument_list(&item.value);
+            for pair in item
+                .value
+                .split(if query { '&' } else { ',' })
+                .filter(|value| !value.trim().is_empty())
+            {
+                let (key, _) = parse_default_argument(pair, query, item.file.as_ref(), item.line)?;
+                if !names.contains(&key) {
+                    names.push(key);
+                }
+            }
+        }
+    }
+    Ok(names)
 }
 
 fn is_query_argument_list(value: &str) -> bool {
@@ -1698,6 +1737,23 @@ mod tests {
         assert_eq!(info.requirement.as_deref(), Some("CORE_VERSION>=99999"));
         assert_eq!(info.arguments["value"], "one,two=three");
         assert_eq!(info.arguments["empty"], "");
+        assert_eq!(info.argument_names, ["host", "value", "empty"]);
+        assert_eq!(
+            info.headers
+                .iter()
+                .map(|field| (field.key.as_str(), field.value.as_str()))
+                .collect::<Vec<_>>(),
+            [
+                ("name", "Example"),
+                ("desc", "Mock module"),
+                ("system", "ios"),
+                ("requirement", "CORE_VERSION>=99999"),
+                (
+                    "arguments",
+                    "host=ads.example.test&value=one%2Ctwo%3Dthree&empty="
+                ),
+            ]
+        );
         let conditional = "#!requirement = CORE_VERSION>=99999\n#!REQUIREMENT CORE_VERSION>=1\n[Script]\n#!REQUIREMENT CORE_VERSION>=99999 Example = true\n";
         let parsed = parse_str(conditional, &ParseOptions::default()).unwrap();
         assert_eq!(parsed.meta.len(), 1);

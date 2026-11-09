@@ -153,7 +153,7 @@ pub(crate) fn local_module_inventory(
             .and_then(|stem| stem.to_str())
             .unwrap_or(&file);
         result.push(serde_json::json!({
-            "name": name, "file": file, "source_path": path, "url": "", "source": "local",
+            "name": name, "file": file, "source_path": path, "url": "", "source": "local", "type": "local",
             "enabled": instance.enabled, "effective_enabled": instance.enabled || declared,
             "profile_declared": declared, "source_error": info.is_err(),
             "display_name": info.as_ref().ok().and_then(|info| info.name.as_ref()),
@@ -162,6 +162,8 @@ pub(crate) fn local_module_inventory(
             "system": info.as_ref().ok().and_then(|info| info.system.as_ref()),
             "requirement": info.as_ref().ok().and_then(|info| info.requirement.as_ref()),
             "argument_defaults": info.as_ref().ok().map(|info| &info.arguments).cloned().unwrap_or_default(),
+            "argument_names": info.as_ref().ok().map(|info| &info.argument_names).cloned().unwrap_or_default(),
+            "headers": info.as_ref().ok().map(|info| &info.headers).cloned().unwrap_or_default(),
             "arguments": instance.arguments,
         }));
     }
@@ -201,6 +203,13 @@ mod tests {
             modules[1]["argument_defaults"]["host"],
             "default.example.test"
         );
+        assert_eq!(modules[1]["type"], "local");
+        assert_eq!(modules[1]["argument_names"], serde_json::json!(["host"]));
+        assert_eq!(
+            modules[1]["headers"][0],
+            serde_json::json!({"key": "name", "value": "Example Module"})
+        );
+        assert_eq!(modules[0]["headers"], serde_json::json!([]));
         std::fs::remove_dir_all(root).unwrap();
     }
 

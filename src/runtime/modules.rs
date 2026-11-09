@@ -13,7 +13,7 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 
 const INDEX_NAME: &str = "index.json";
-const MAX_MODULE_BYTES: usize = 1024 * 1024;
+pub(crate) const MAX_MODULE_BYTES: usize = 1024 * 1024;
 const MAX_LOCAL_INSTANCES: usize = 256;
 const MAX_INDEX_BYTES: usize = 2 * 1024 * 1024;
 
@@ -475,6 +475,62 @@ pub(crate) fn read_module_text(path: &Path, max_bytes: usize) -> Result<String> 
     Ok(text)
 }
 
+/// Load-time details of one module source: its modification time and the
+/// lines each section contributes once expanded with `arguments`, or the load
+/// error.
+pub(crate) fn module_details(
+    path: &Path,
+    arguments: &BTreeMap<String, String>,
+) -> serde_json::Map<String, serde_json::Value> {
+    let mut details = serde_json::Map::new();
+    let modified = std::fs::metadata(path)
+        .and_then(|metadata| metadata.modified())
+        .ok()
+        .and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok())
+        .map(|elapsed| elapsed.as_secs());
+    details.insert("modified_unix".into(), serde_json::json!(modified));
+    let text = read_module_text(path, MAX_MODULE_BYTES);
+    let loaded = text
+        .as_ref()
+        .map_err(|error| format!("{error:#}"))
+        .and_then(|text| {
+            crate::profile::parse_module_source_with_arguments(
+                text,
+                path,
+                &Default::default(),
+                arguments,
+            )
+            .map_err(|error| error.to_string())
+        });
+    match loaded {
+        Ok(module) => {
+            let sections = module
+                .sections
+                .iter()
+                .map(|section| {
+                    let lines = section
+                        .entries
+                        .iter()
+                        .filter_map(|entry| match entry {
+                            Entry::KeyValue { raw, .. }
+                            | Entry::Named { raw, .. }
+                            | Entry::List { raw, .. }
+                            | Entry::Include { raw, .. } => Some(raw.as_str()),
+                            Entry::Comment { .. } => None,
+                        })
+                        .collect::<Vec<_>>();
+                    serde_json::json!({ "name": section.raw_name, "lines": lines })
+                })
+                .collect::<Vec<_>>();
+            details.insert("sections".into(), sections.into());
+        }
+        Err(error) => {
+            details.insert("load_error".into(), error.into());
+        }
+    }
+    details
+}
+
 impl ModuleCatalogStage {
     pub(crate) fn catalog(&self) -> &ModuleCatalog {
         &self.candidate
@@ -663,6 +719,41 @@ fn sanitize_module_name(name: &str) -> Result<String> {
 mod tests {
     use super::*;
     use crate::profile::{ParseOptions, parse_str};
+
+    #[test]
+    fn details_report_expanded_section_lines_or_the_load_error() {
+        let directory = std::env::temp_dir().join(format!(
+            "spike-module-details-{}-{:016x}",
+            std::process::id(),
+            rand::random::<u64>()
+        ));
+        std::fs::create_dir_all(&directory).unwrap();
+        let path = directory.join("Example.sgmodule");
+        std::fs::write(
+            &path,
+            "#!name=Example\n#!arguments=host:default.example.test\n[Rule]\n# note\nDOMAIN,{{{host}}},REJECT\n[General]\nloglevel = info\n",
+        )
+        .unwrap();
+        let arguments = BTreeMap::from([("host".into(), "mock.example.test".into())]);
+        let details = module_details(&path, &arguments);
+        assert!(details["modified_unix"].as_u64().is_some());
+        assert_eq!(
+            details["sections"],
+            serde_json::json!([
+                {"name": "Rule", "lines": ["DOMAIN,mock.example.test,REJECT"]},
+                {"name": "General", "lines": ["loglevel = info"]},
+            ])
+        );
+        assert!(!details.contains_key("load_error"));
+        std::fs::write(&path, "[Rule\n").unwrap();
+        let details = module_details(&path, &BTreeMap::new());
+        assert!(details["load_error"].as_str().is_some());
+        assert!(!details.contains_key("sections"));
+        let details = module_details(&directory.join("Missing.sgmodule"), &BTreeMap::new());
+        assert_eq!(details["modified_unix"], serde_json::Value::Null);
+        assert!(details["load_error"].as_str().is_some());
+        std::fs::remove_dir_all(directory).unwrap();
+    }
 
     #[test]
     fn argument_overrides_persist_across_updates_and_rollback_with_catalog_state() {

@@ -146,7 +146,7 @@ pub use mitm::MitmProfileSettings;
 pub use mitm_editor::{MITM_EDITOR_KEYS, MitmEditorKeySpec, MitmEditorValueKind};
 #[doc(hidden)]
 pub use module::{
-    ModuleInstanceArguments, ModuleResolvedDeclaration, ModuleResolvedSource,
+    ModuleHeaderField, ModuleInstanceArguments, ModuleResolvedDeclaration, ModuleResolvedSource,
     ModuleSourceArguments, ModuleSourceInfo, ModuleSourceOverrides, apply_module_layer,
     apply_profile_modules_with_arguments, apply_profile_modules_with_installs,
     apply_profile_modules_with_planned_sources, apply_profile_modules_with_source_arguments,

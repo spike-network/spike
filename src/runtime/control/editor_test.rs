@@ -2173,6 +2173,39 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn module_inventory_reports_lines_loaded_with_declaration_arguments() {
+        let fixture = Fixture::new();
+        let module = fixture.root.join("Overrides.sgmodule");
+        let module_text = "#!name=Overrides\n#!arguments=host:default.example.test\n[Rule]\nDOMAIN,{{{host}}},REJECT\n";
+        std::fs::write(&module, module_text).unwrap();
+        std::fs::write(
+            &fixture.active,
+            "[General]\ndns-server = 192.0.2.53\n[Module]\n\
+            Overrides = Overrides.sgmodule,host=module.example.test\n[Rule]\nFINAL,DIRECT\n",
+        )
+        .unwrap();
+        let plane = fixture.plane_with_default_listener(false).await;
+        let listing = plane.list_modules().unwrap();
+        let entry = listing["modules"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|module| module["name"] == "Overrides")
+            .unwrap();
+        assert_eq!(entry["type"], "local");
+        assert_eq!(entry["argument_names"], serde_json::json!(["host"]));
+        assert_eq!(
+            entry["sections"],
+            serde_json::json!([{"name": "Rule", "lines": ["DOMAIN,module.example.test,REJECT"]}])
+        );
+        assert!(entry.get("text").is_none());
+        let detail = plane.module_detail("Overrides", Some("local")).unwrap();
+        assert_eq!(detail["module"]["text"], module_text);
+        assert!(plane.module_detail("Overrides", Some("installed")).is_err());
+        assert!(plane.module_detail("Missing", None).is_err());
+    }
+
+    #[tokio::test]
     async fn geodata_status_reads_active_metadata_without_refreshing() {
         let fixture = Fixture::new();
         std::fs::write(&fixture.active, "[General]\ndns-server = 192.0.2.53\ngeoip-maxmind-url = https://country.example.test/database.mmdb\ndisable-geoip-db-auto-update = true\n[Rule]\nFINAL,DIRECT\n").unwrap();

@@ -4103,6 +4103,40 @@ impl ControlPlane {
         self.list_modules_with_import_candidate(None)
     }
 
+    /// One module's inventory entry plus its source text. `source` selects
+    /// `installed` or `local` when both kinds share the name.
+    pub fn module_detail(&self, name: &str, source: Option<&str>) -> Result<Value> {
+        let listing = self.list_modules()?;
+        let entry = listing["modules"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .find(|module| {
+                module["name"] == name && source.is_none_or(|source| module["source"] == source)
+            })
+            .cloned()
+            .with_context(|| format!("module `{name}` was not found"))?;
+        let path = match entry["source"].as_str() {
+            Some("installed") => entry["file"]
+                .as_str()
+                .map(|file| {
+                    self.module_catalog()
+                        .map(|catalog| catalog.root().join(file))
+                })
+                .transpose()?,
+            _ => entry["source_path"].as_str().map(PathBuf::from),
+        }
+        .context("module source is unavailable")?;
+        let text = crate::runtime::modules::read_module_text(
+            &path,
+            crate::runtime::modules::MAX_MODULE_BYTES,
+        )
+        .ok();
+        let mut entry = entry;
+        entry["text"] = text.into();
+        Ok(serde_json::json!({ "ok": true, "module": entry }))
+    }
+
     pub(super) fn list_modules_with_import_candidate(
         &self,
         import_candidate: Option<&Path>,
@@ -4119,7 +4153,7 @@ impl ControlPlane {
             },
         )
         .and_then(|profile| {
-            crate::profile::resolve_profile_module_sources(
+            crate::profile::resolve_profile_module_sources_with_arguments(
                 &profile,
                 &profile_path,
                 &Default::default(),
@@ -4128,12 +4162,46 @@ impl ControlPlane {
         });
         let declarations_inspected = declarations.is_ok();
         let declarations = declarations.unwrap_or_default();
-        let local = crate::runtime::modules::local_module_inventory(
+        let declared_sources = declarations
+            .iter()
+            .map(|declaration| declaration.source.clone())
+            .collect::<Vec<_>>();
+        let declared_arguments = |name: Option<&str>, path: &Path| {
+            let canonical = path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
+            declarations
+                .iter()
+                .find(|declaration| {
+                    name.is_none_or(|name| declaration.source.name == name)
+                        && declaration
+                            .source
+                            .path
+                            .canonicalize()
+                            .unwrap_or_else(|_| declaration.source.path.clone())
+                            == canonical
+                })
+                .map(|declaration| declaration.arguments.clone())
+                .unwrap_or_default()
+        };
+        let mut local = crate::runtime::modules::local_module_inventory(
             &profile_path,
             &catalog,
-            &declarations,
+            &declared_sources,
             import_candidate,
         )?;
+        for module in &mut local {
+            let Some(path) = module["source_path"].as_str().map(PathBuf::from) else {
+                continue;
+            };
+            let mut arguments =
+                serde_json::from_value::<std::collections::BTreeMap<String, String>>(
+                    module["arguments"].clone(),
+                )
+                .unwrap_or_default();
+            arguments.extend(declared_arguments(None, &path));
+            if let Some(object) = module.as_object_mut() {
+                object.extend(crate::runtime::modules::module_details(&path, &arguments));
+            }
+        }
         let profile_declared = profile_names
             .iter()
             .cloned()
@@ -4156,15 +4224,20 @@ impl ControlPlane {
             .into_iter()
             .map(|module| -> Result<Value> {
                 let info = catalog.source_info_for(&module)?;
-                let declared_installed = declarations.iter().any(|source| {
-                    source.name == module.name && source.path == catalog.root().join(&module.file)
+                let path = catalog.root().join(&module.file);
+                let declared_installed = declarations.iter().any(|declaration| {
+                    declaration.source.name == module.name && declaration.source.path == path
                 });
+                let mut arguments = module.arguments.clone();
+                arguments.extend(declared_arguments(Some(&module.name), &path));
                 let shadowed = profile_declared.contains(&module.name) && !declared_installed;
-                Ok(serde_json::json!({
+                let mut entry = serde_json::json!({
                     "name": module.name,
+                    "file": module.file,
                     "url": module.url,
                     "enabled": module.enabled,
                     "source": "installed",
+                    "type": "remote",
                     "profile_declared": declared_installed,
                     "shadowed": shadowed,
                     "effective_enabled": !shadowed && (module.enabled || declared_installed),
@@ -4174,8 +4247,14 @@ impl ControlPlane {
                     "system": info.system,
                     "requirement": info.requirement,
                     "argument_defaults": info.arguments,
+                    "argument_names": info.argument_names,
+                    "headers": info.headers,
                     "arguments": module.arguments,
-                }))
+                });
+                if let Some(object) = entry.as_object_mut() {
+                    object.extend(crate::runtime::modules::module_details(&path, &arguments));
+                }
+                Ok(entry)
             })
             .collect::<Result<Vec<_>>>()?;
         for module in &local {
