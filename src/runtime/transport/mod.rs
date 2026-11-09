@@ -11,7 +11,7 @@ pub(crate) mod datagram {
 
 pub(crate) mod socket {
     #[allow(unused_imports)]
-    pub(crate) use crate::runtime::outbound::EcnUdpSocket;
+    pub(crate) use spike_quic::ecn_udp::EcnUdpSocket;
     #[cfg(test)]
     pub(crate) use spike_transport::interleave_address_families;
     #[allow(unused_imports)]

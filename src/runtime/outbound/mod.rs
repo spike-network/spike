@@ -4,7 +4,6 @@ pub(crate) mod anytls;
 pub(crate) mod brutal;
 pub(crate) mod child_lifecycle;
 pub(crate) mod connect_udp;
-pub(crate) mod ecn_udp;
 pub(crate) mod external;
 pub(crate) mod h2_connect;
 pub(crate) mod h3_connect;
@@ -51,8 +50,6 @@ use std::sync::Arc;
 use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::lookup_host;
-
-pub(crate) use ecn_udp::EcnUdpSocket;
 
 // Resolution happens before the final DIRECT leaf sees `DialOptions`. Retain
 // one complete dial budget per address family so disabling IPv6 later does not
