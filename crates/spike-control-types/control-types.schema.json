@@ -2554,6 +2554,17 @@
             "null"
           ]
         },
+        "source": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ControlRuleSource"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Where the matched profile rule comes from; absent for temporary and\ndefault matches."
+        },
         "temporary_rule_id": {
           "format": "uint64",
           "minimum": 0,
@@ -4677,6 +4688,78 @@
       "required": [
         "port",
         "iterations"
+      ],
+      "type": "object"
+    },
+    "ControlRuleSetMatch": {
+      "description": "The entry that matched inside one RULE-SET or DOMAIN-SET.",
+      "properties": {
+        "entry": {
+          "description": "The set line as written, without the inherited policy.",
+          "type": "string"
+        },
+        "line": {
+          "description": "Line of `entry` inside the set.",
+          "format": "uint",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "source": {
+          "description": "Set reference: built-in name, URL, inline `[Ruleset]` name, or path.",
+          "type": "string"
+        },
+        "type": {
+          "description": "`RULE-SET` or `DOMAIN-SET`.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "type",
+        "source",
+        "entry"
+      ],
+      "type": "object"
+    },
+    "ControlRuleSource": {
+      "description": "The `[Rule]` line that produced a matched rule.",
+      "properties": {
+        "file": {
+          "description": "Profile or include file holding the line, when known.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "kind": {
+          "description": "`profile` for the profile or its includes, `module` for a module.",
+          "type": "string"
+        },
+        "line": {
+          "format": "uint",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "module": {
+          "description": "Module instance name when `kind` is `module`.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "sets": {
+          "description": "RULE-SET / DOMAIN-SET entries that led to the match, innermost first.",
+          "items": {
+            "$ref": "#/$defs/ControlRuleSetMatch"
+          },
+          "type": "array"
+        }
+      },
+      "required": [
+        "kind",
+        "line"
       ],
       "type": "object"
     },

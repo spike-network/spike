@@ -1994,6 +1994,44 @@ pub struct ControlMatchedRule {
     pub value: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub resolved_ip: Option<IpAddr>,
+    /// Where the matched profile rule comes from; absent for temporary and
+    /// default matches.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source: Option<ControlRuleSource>,
+}
+
+/// The `[Rule]` line that produced a matched rule.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+pub struct ControlRuleSource {
+    /// `profile` for the profile or its includes, `module` for a module.
+    pub kind: String,
+    /// Module instance name when `kind` is `module`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub module: Option<String>,
+    /// Profile or include file holding the line, when known.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub file: Option<String>,
+    pub line: usize,
+    /// RULE-SET / DOMAIN-SET entries that led to the match, innermost first.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub sets: Vec<ControlRuleSetMatch>,
+}
+
+/// The entry that matched inside one RULE-SET or DOMAIN-SET.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+pub struct ControlRuleSetMatch {
+    /// `RULE-SET` or `DOMAIN-SET`.
+    #[serde(rename = "type")]
+    pub set_type: String,
+    /// Set reference: built-in name, URL, inline `[Ruleset]` name, or path.
+    pub source: String,
+    /// Line of `entry` inside the set.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub line: Option<usize>,
+    /// The set line as written, without the inherited policy.
+    pub entry: String,
 }
 
 /// One policy-group decision made while previewing the current route.

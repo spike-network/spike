@@ -3311,7 +3311,15 @@ async fn control_rule_match(
         .router
         .match_detail_async(&mut meta, Some(&snap.dns), Some(&snap.geoip))
         .await;
-    control_json(StatusCode::OK, detail)
+    let source = snap.router.rule_source(&detail);
+    let mut body = serde_json::to_value(&detail).unwrap_or_default();
+    if let (Some(object), Some(source)) = (body.as_object_mut(), source) {
+        object.insert(
+            "source".into(),
+            serde_json::to_value(source).unwrap_or_default(),
+        );
+    }
+    control_json(StatusCode::OK, body)
 }
 
 static RULE_BENCHMARK_GATE: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(1);

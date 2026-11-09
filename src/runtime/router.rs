@@ -330,6 +330,7 @@ impl Router {
         let mut compiled =
             CompiledRules::from_expanded_rules(report.rules, resources::collect_scripts(profile));
         compiled.declarations = report.declarations;
+        compiled.set_scopes = report.set_scopes;
         for declaration in &compiled.declarations {
             if let Some(notification) = notification::RuleNotification::from_rule(&declaration.rule)
             {
@@ -447,6 +448,70 @@ impl Router {
                 .map(|counter| counter.load(Ordering::Relaxed))
                 .fold(0u64, u64::saturating_add);
             (declaration, hits)
+        })
+    }
+
+    /// Where a matched profile rule comes from. Computed on demand for
+    /// diagnostics; matching itself never pays for it.
+    pub(crate) fn rule_source(
+        &self,
+        detail: &MatchDetail,
+    ) -> Option<crate::runtime::ControlRuleSource> {
+        if detail.temporary_rule_id.is_some() {
+            return None;
+        }
+        let index = detail.rule_index?;
+        let rule = self.compiled.rules.get(index)?;
+        let declaration = self
+            .compiled
+            .declarations
+            .iter()
+            .find(|declaration| declaration.rules.contains(&index))?;
+        let mut scopes = self
+            .compiled
+            .set_scopes
+            .iter()
+            .filter(|scope| scope.rules.contains(&index))
+            .collect::<Vec<_>>();
+        scopes.sort_by_key(|scope| std::cmp::Reverse(scope.depth));
+        let policy = declaration.rule.policy.as_deref().unwrap_or_default();
+        let sets = scopes
+            .iter()
+            .enumerate()
+            .map(|(position, scope)| {
+                let (line, entry) = match position.checked_sub(1).map(|inner| scopes[inner]) {
+                    None => (
+                        rule.line.map(|line| line as usize),
+                        set_entry_text(&scope.rtype, &rule.raw, policy),
+                    ),
+                    Some(inner) => (
+                        Some(inner.line),
+                        format!("{},{}", inner.rtype, inner.source),
+                    ),
+                };
+                crate::runtime::ControlRuleSetMatch {
+                    set_type: scope.rtype.to_ascii_uppercase(),
+                    source: scope.source.clone(),
+                    line,
+                    entry,
+                }
+            })
+            .collect();
+        Some(crate::runtime::ControlRuleSource {
+            kind: if declaration.module.is_some() {
+                "module"
+            } else {
+                "profile"
+            }
+            .into(),
+            module: declaration.module.clone(),
+            file: declaration
+                .file
+                .as_ref()
+                .filter(|_| declaration.module.is_none())
+                .map(|file| file.display().to_string()),
+            line: declaration.line,
+            sets,
         })
     }
 
@@ -869,6 +934,22 @@ impl Router {
             resolved_ip: ip.map(|address| address.to_string()),
             resolved_addresses,
         })
+    }
+}
+
+/// The set file line a concrete member rule was expanded from.
+fn set_entry_text(set_type: &str, raw: &str, policy: &str) -> String {
+    let body = raw
+        .strip_suffix(policy)
+        .and_then(|body| body.strip_suffix(','))
+        .unwrap_or(raw);
+    if !set_type.eq_ignore_ascii_case("DOMAIN-SET") {
+        return body.to_owned();
+    }
+    match body.split_once(',') {
+        Some((kind, value)) if kind.eq_ignore_ascii_case("DOMAIN-SUFFIX") => format!(".{value}"),
+        Some((_, value)) => value.to_owned(),
+        None => body.to_owned(),
     }
 }
 

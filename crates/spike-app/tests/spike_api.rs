@@ -1308,6 +1308,20 @@ fn http_api_separates_spike_native_and_surge_compat_routes() {
     );
     assert_eq!(outbound, serde_json::json!({ "mode": "rule" }));
 
+    let matched = response_json(
+        client
+            .get(format!(
+                "{}/spike/rules/match?host=final.example.test",
+                runtime.base_url
+            ))
+            .header("X-Key", CONTROL_PASSWORD)
+            .send()
+            .unwrap(),
+    );
+    assert_eq!(matched["source"]["kind"], "profile");
+    assert_eq!(matched["source"]["line"], 15);
+    assert!(matched["source"].get("sets").is_none());
+
     let global = response_json(
         post_json(
             &client,

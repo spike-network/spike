@@ -159,6 +159,24 @@ pub struct ExpandedRuleDeclaration {
     pub rule: ParsedRule,
     pub line: usize,
     pub file: Option<PathBuf>,
+    /// Module instance that added the declaration.
+    pub module: Option<String>,
+    pub rules: std::ops::Range<usize>,
+}
+
+/// One expanded RULE-SET / DOMAIN-SET reference and the contiguous concrete
+/// rules it produced, nested references included.
+#[derive(Debug, Clone)]
+pub struct ExpandedSetScope {
+    /// `RULE-SET` or `DOMAIN-SET`, as written.
+    pub rtype: String,
+    /// Reference value: built-in name, URL, inline name, or local path.
+    pub source: String,
+    /// Line of the reference: in the profile for top-level references,
+    /// otherwise inside the enclosing set.
+    pub line: usize,
+    /// Nesting depth; top-level references are 0.
+    pub depth: usize,
     pub rules: std::ops::Range<usize>,
 }
 
@@ -167,6 +185,8 @@ pub struct ExpandReport {
     pub rules: Vec<ExpandedRule>,
     /// Parsed `[Rule]` declarations in order; empty for single set references.
     pub declarations: Vec<ExpandedRuleDeclaration>,
+    /// Expanded set references, inner references before the set containing them.
+    pub set_scopes: Vec<ExpandedSetScope>,
     pub diagnostics: Vec<Diagnostic>,
     /// Remote set refs not fetched.
     pub remote_refs: Vec<String>,
@@ -329,6 +349,7 @@ pub fn expand_profile_rules(profile: &Profile, options: &ExpandOptions) -> Expan
                 rule: parsed,
                 line: *line,
                 file: file.clone(),
+                module: entry.module().map(str::to_owned),
                 rules: start..report.rules.len(),
             });
         }
@@ -457,6 +478,7 @@ fn expand_one(
             }
         }
         propagate_set_extended_matching(&mut report.rules[expanded_start..]);
+        record_set_scope(report, &rule.rtype, &ref_name, line, depth, expanded_start);
         return;
     }
 
@@ -560,6 +582,7 @@ fn expand_one(
             }
             stack.remove(&key);
             propagate_set_extended_matching(&mut report.rules[expanded_start..]);
+            record_set_scope(report, &rule.rtype, &ref_name, line, depth, expanded_start);
             report.diagnostics.push(Diagnostic {
                 severity: Severity::Info,
                 message: format!("{} remote expanded: {ref_name}", rule.rtype),
@@ -666,6 +689,7 @@ fn expand_one(
         }
         stack.remove(&key);
         propagate_set_extended_matching(&mut report.rules[expanded_start..]);
+        record_set_scope(report, &rule.rtype, &ref_name, line, depth, expanded_start);
         return;
     }
 
@@ -798,6 +822,26 @@ fn expand_one(
     }
     stack.remove(&canon_key);
     propagate_set_extended_matching(&mut report.rules[expanded_start..]);
+    record_set_scope(report, &rule.rtype, &ref_name, line, depth, expanded_start);
+}
+
+fn record_set_scope(
+    report: &mut ExpandReport,
+    rtype: &str,
+    source: &str,
+    line: usize,
+    depth: usize,
+    start: usize,
+) {
+    if start < report.rules.len() {
+        report.set_scopes.push(ExpandedSetScope {
+            rtype: rtype.to_owned(),
+            source: source.to_owned(),
+            line,
+            depth,
+            rules: start..report.rules.len(),
+        });
+    }
 }
 
 fn record_source_reference(

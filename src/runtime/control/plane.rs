@@ -907,6 +907,7 @@ impl ControlPlane {
             .engine
             .explain_policy(&detail.policy, &host, &protocol)
             .await;
+        let source = snap.router.rule_source(&detail);
         let matched_rule = crate::runtime::ControlMatchedRule {
             id: if let Some(id) = detail.temporary_rule_id {
                 format!("{}#{id}", detail.rule_type)
@@ -921,6 +922,7 @@ impl ControlPlane {
             temporary_rule_id: detail.temporary_rule_id,
             value: detail.rule_value,
             resolved_ip: detail.resolved_ip.and_then(|ip| ip.parse().ok()),
+            source,
         };
         Ok(crate::runtime::ControlRouteExplanation {
             schema_version: crate::runtime::CONTROL_ROUTE_EXPLAIN_SCHEMA_VERSION,

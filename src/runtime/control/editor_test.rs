@@ -2206,6 +2206,100 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn route_explanation_reports_rule_source_and_set_entries_innermost_first() {
+        let fixture = Fixture::new();
+        std::fs::write(
+            fixture.root.join("Blocks.sgmodule"),
+            "#!name=Blocks\n[Rule]\nDOMAIN,module.example.test,REJECT\n",
+        )
+        .unwrap();
+        std::fs::write(
+            fixture.root.join("outer.list"),
+            "# outer\nRULE-SET,inner.list\nDOMAIN,outer.example.test\n",
+        )
+        .unwrap();
+        std::fs::write(
+            fixture.root.join("inner.list"),
+            "# inner\nDOMAIN-SET,hosts.txt\n",
+        )
+        .unwrap();
+        std::fs::write(
+            fixture.root.join("hosts.txt"),
+            "# hosts\n\n.deep.example.test\n",
+        )
+        .unwrap();
+        std::fs::write(
+            &fixture.active,
+            "[General]\ndns-server = 192.0.2.53\n[Module]\nBlocks = Blocks.sgmodule\n\
+            [Rule]\nDOMAIN,profile.example.test,DIRECT\nRULE-SET,outer.list,REJECT\n\
+            RULE-SET,Inline,DIRECT\nFINAL,DIRECT\n[Ruleset Inline]\nDOMAIN,inline.example.test\n",
+        )
+        .unwrap();
+        let plane = fixture.plane().await;
+        let explain = |host: &str| {
+            let request = serde_json::from_value(serde_json::json!({
+                "host": host, "port": 443, "protocol": "TCP"
+            }))
+            .unwrap();
+            let plane = plane.clone();
+            async move { plane.explain_route(request).await.unwrap().matched_rule }
+        };
+        let active = fixture.active.display().to_string();
+
+        let source = explain("profile.example.test").await.source.unwrap();
+        assert_eq!(source.kind, "profile");
+        assert_eq!(source.file.as_deref(), Some(active.as_str()));
+        assert_eq!(source.line, 6);
+        assert!(source.sets.is_empty());
+
+        let source = explain("module.example.test").await.source.unwrap();
+        assert_eq!(source.kind, "module");
+        assert_eq!(source.module.as_deref(), Some("Blocks"));
+        assert_eq!(source.file, None);
+        assert_eq!(source.line, 3);
+
+        let source = explain("a.deep.example.test").await.source.unwrap();
+        assert_eq!((source.kind.as_str(), source.line), ("profile", 7));
+        let sets = source
+            .sets
+            .iter()
+            .map(|set| {
+                (
+                    set.set_type.as_str(),
+                    set.source.as_str(),
+                    set.line,
+                    set.entry.as_str(),
+                )
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(
+            sets,
+            [
+                ("DOMAIN-SET", "hosts.txt", Some(3), ".deep.example.test"),
+                ("RULE-SET", "inner.list", Some(2), "DOMAIN-SET,hosts.txt"),
+                ("RULE-SET", "outer.list", Some(2), "RULE-SET,inner.list"),
+            ]
+        );
+
+        let source = explain("outer.example.test").await.source.unwrap();
+        assert_eq!(source.sets.len(), 1);
+        assert_eq!(source.sets[0].line, Some(3));
+        assert_eq!(source.sets[0].entry, "DOMAIN,outer.example.test");
+
+        let source = explain("inline.example.test").await.source.unwrap();
+        assert_eq!(source.line, 8);
+        assert_eq!(source.sets[0].source, "Inline");
+        assert_eq!(source.sets[0].entry, "DOMAIN,inline.example.test");
+
+        assert!(
+            explain("final.example.test")
+                .await
+                .source
+                .is_some_and(|source| source.sets.is_empty())
+        );
+    }
+
+    #[tokio::test]
     async fn geodata_status_reads_active_metadata_without_refreshing() {
         let fixture = Fixture::new();
         std::fs::write(&fixture.active, "[General]\ndns-server = 192.0.2.53\ngeoip-maxmind-url = https://country.example.test/database.mmdb\ndisable-geoip-db-auto-update = true\n[Rule]\nFINAL,DIRECT\n").unwrap();

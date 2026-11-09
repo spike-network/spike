@@ -864,6 +864,22 @@ rule-usage entry shape. Counts are observational and do not change matching.
 router and returns the same view. This view has no HTTP endpoint;
 `/spike/rules/usage` keeps its per-concrete-rule pagination.
 
+## Matched rule source
+
+`GET /spike/rules/match` and `POST /spike/rules/explain` (as
+`matched_rule.source`) report where the matched profile rule comes from. `kind`
+is `profile`, with the profile `file` when known, or `module`, with the `module`
+instance that added the rule; `line` is the declaration's line in that file.
+When the declaration is a RULE-SET or DOMAIN-SET, `sets` lists the set
+references that led to the concrete rule, innermost first. Each element has the
+set `type`, its `source` as written in the referencing line, the `line` inside
+that set and the `entry` written there: the matched set line for the innermost
+set (a DOMAIN-SET entry keeps its leading `.`), and the nested reference for the
+outer ones. `sets` is omitted for plain rules. Temporary rules and the default
+policy report no source. The source is computed only for these diagnostics and
+does not affect matching. `spike rule match` prints it as `rule-source:` and
+`set:` lines.
+
 ## Process activity
 
 The embedded FFI command `processes` groups the live and bounded recent

@@ -3588,6 +3588,23 @@ fn print_control_route_explanation(explanation: &ControlRouteExplanation) {
             .unwrap_or_default(),
         single_line(&explanation.rule_policy)
     );
+    if let Some(source) = &explanation.matched_rule.source {
+        let origin = match (&source.module, &source.file) {
+            (Some(module), _) => format!("module {}", single_line(module)),
+            (None, Some(file)) => single_line(file),
+            (None, None) => "profile".into(),
+        };
+        println!("rule-source: {origin}:{}", source.line);
+        for set in &source.sets {
+            println!(
+                "set: {} {}{} matched {}",
+                set.set_type,
+                single_line(&set.source),
+                set.line.map(|line| format!(":{line}")).unwrap_or_default(),
+                single_line(&set.entry)
+            );
+        }
+    }
     for group in &explanation.resolution.groups {
         println!(
             "group: {} [{}; {}; {}] -> {}",

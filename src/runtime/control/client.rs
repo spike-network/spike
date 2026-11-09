@@ -45,14 +45,15 @@ pub use spike_control_types::{
     ControlReload, ControlReloadChange, ControlReloadClassification, ControlReloadIssue,
     ControlReloadPreview, ControlRouteContext, ControlRouteExplainRequest, ControlRouteExplanation,
     ControlRouteGroupStep, ControlRouteResolution, ControlRuleDeclaration, ControlRuleDeclarations,
-    ControlRuleUsage, ControlRuleUsageEntry, ControlSessionPoolMetrics, ControlSmartGroup,
-    ControlSmartMember, ControlSmartTcpRetransmissionMetrics, ControlStatusPayload,
-    ControlTailscalePeerStatus, ControlTailscaleStatus, ControlThroughputDirection,
-    ControlThroughputTestRequest, ControlThroughputTestStatus, ControlThroughputTestTask,
-    ControlThroughputTestTasks, ControlTrafficHistoryBucket, ControlTrafficMetrics,
-    ControlTrafficOverview, ControlTrafficPeriod, ControlTrafficRank, ControlTrafficRankings,
-    ControlTrafficTotals, ControlVirtualIpEntry, ControlVirtualIpLookup,
-    ControlVirtualIpLookupRequest, ControlWireGuardPeerStatus, ControlWireGuardStatus,
+    ControlRuleSetMatch, ControlRuleSource, ControlRuleUsage, ControlRuleUsageEntry,
+    ControlSessionPoolMetrics, ControlSmartGroup, ControlSmartMember,
+    ControlSmartTcpRetransmissionMetrics, ControlStatusPayload, ControlTailscalePeerStatus,
+    ControlTailscaleStatus, ControlThroughputDirection, ControlThroughputTestRequest,
+    ControlThroughputTestStatus, ControlThroughputTestTask, ControlThroughputTestTasks,
+    ControlTrafficHistoryBucket, ControlTrafficMetrics, ControlTrafficOverview,
+    ControlTrafficPeriod, ControlTrafficRank, ControlTrafficRankings, ControlTrafficTotals,
+    ControlVirtualIpEntry, ControlVirtualIpLookup, ControlVirtualIpLookupRequest,
+    ControlWireGuardPeerStatus, ControlWireGuardStatus,
 };
 
 /// Legacy runtime status keeps its existing gateway field type.

@@ -2,7 +2,8 @@
 //! No resource loading, DNS lookup, or script execution happens here.
 
 use crate::profile::{
-    ExpandedRule, ExpandedRuleDeclaration, ParsedRule, parse_rule_line, split_rule_csv,
+    ExpandedRule, ExpandedRuleDeclaration, ExpandedSetScope, ParsedRule, parse_rule_line,
+    split_rule_csv,
 };
 use crate::runtime::domain_pattern::DomainWildcardPattern;
 use crate::runtime::network::NetworkExpression;
@@ -17,6 +18,8 @@ pub(super) struct CompiledRules {
     pub(super) rules: Vec<CompiledMatchRule>,
     /// Profile `[Rule]` declarations spanning contiguous ranges of `rules`.
     pub(super) declarations: Vec<ExpandedRuleDeclaration>,
+    /// Expanded set references spanning contiguous ranges of `rules`.
+    pub(super) set_scopes: Vec<ExpandedSetScope>,
     /// Extracted `pre-matching` rules, kept in original declaration order.
     pub(super) pre_matching_rules: Vec<usize>,
     /// Address-dependent rules that cannot use the plain CIDR index.
@@ -51,10 +54,16 @@ impl CompiledRules {
             .into_iter()
             .enumerate()
             .map(
-                |(idx, ExpandedRule { rule, origin, .. })| CompiledMatchRule {
+                |(
+                    idx,
+                    ExpandedRule {
+                        rule, origin, line, ..
+                    },
+                )| CompiledMatchRule {
                     rule_type: rule.rtype.clone(),
                     raw: rule.raw.clone(),
                     origin,
+                    line: line.and_then(|line| u32::try_from(line).ok()),
                     value: rule.value.clone(),
                     pre_matching: has_flag(&rule.flags, "pre-matching"),
                     always_capture: rule
@@ -135,6 +144,7 @@ impl CompiledRules {
         Self {
             rules,
             declarations: Vec::new(),
+            set_scopes: Vec::new(),
             pre_matching_rules,
             address_dependent_unindexed_rules,
             scripts,
@@ -308,6 +318,8 @@ pub(super) struct CompiledMatchRule {
     pub(super) rule_type: String,
     pub(super) raw: String,
     pub(super) origin: String,
+    /// Source line: in the innermost set for set members, else in the profile.
+    pub(super) line: Option<u32>,
     pub(super) value: Option<String>,
     pub(super) pre_matching: bool,
     pub(super) always_capture: Option<String>,
