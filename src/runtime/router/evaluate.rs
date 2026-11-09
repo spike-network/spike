@@ -1,8 +1,8 @@
 //! Ordered rule evaluation, including lazy DNS and script coordination.
 
 use super::compiled::{
-    CompiledMatchRule, MatchCond, MatchRule, rule_depends_on_destination_ip, rule_policy,
-    rule_type_name,
+    CompiledMatchRule, MatchCond, MatchRule, logical_child_texts, rule_depends_on_destination_ip,
+    rule_policy, rule_type_name,
 };
 use super::{MatchDetail, OutboundMode, RequestMeta, Router, TemporaryRuleState};
 use crate::runtime::dns::DnsResolver;
@@ -335,6 +335,9 @@ pub(super) struct MatchCtx<'a> {
     /// expensive and several rules may probe the same address per match.
     geo_country: std::cell::RefCell<Option<Option<String>>>,
     geo_asn: std::cell::RefCell<Option<Option<u32>>>,
+    /// OR conditions that matched, keyed by their children's address, with
+    /// the index of the child that matched. Empty unless an OR matches.
+    or_choices: std::cell::RefCell<Vec<(usize, usize)>>,
 }
 
 impl<'a> MatchCtx<'a> {
@@ -357,6 +360,7 @@ impl<'a> MatchCtx<'a> {
             host,
             geo_country: std::cell::RefCell::new(None),
             geo_asn: std::cell::RefCell::new(None),
+            or_choices: std::cell::RefCell::new(Vec::new()),
         }
     }
 
@@ -372,6 +376,7 @@ impl<'a> MatchCtx<'a> {
             // Different address: cached lookups no longer apply.
             geo_country: std::cell::RefCell::new(None),
             geo_asn: std::cell::RefCell::new(None),
+            or_choices: std::cell::RefCell::new(Vec::new()),
         }
     }
 
@@ -562,9 +567,14 @@ impl<'a> MatchCtx<'a> {
 
     fn or_state(&self, children: &[MatchCond]) -> MatchState {
         let mut needs_resolve = false;
-        for child in children {
+        for (index, child) in children.iter().enumerate() {
             match self.cond_state(child) {
-                MatchState::Matched => return MatchState::Matched,
+                MatchState::Matched => {
+                    self.or_choices
+                        .borrow_mut()
+                        .push((children.as_ptr() as usize, index));
+                    return MatchState::Matched;
+                }
                 MatchState::NotMatched => {}
                 MatchState::NeedsResolve => needs_resolve = true,
             }
@@ -622,6 +632,61 @@ impl<'a> MatchCtx<'a> {
 
     fn rule(&self, r: &MatchRule) -> bool {
         self.rule_state(r) == MatchState::Matched
+    }
+
+    /// Sub-rules of a matched logical rule that took part in the match:
+    /// every AND child and the OR child that matched, expanded through nested
+    /// AND/OR. A NOT is listed as itself, never the branch it negates.
+    fn matched_sub_rules(&self, r: &MatchRule, value: &str) -> Vec<String> {
+        let mut matched = Vec::new();
+        match r {
+            MatchRule::And { children, .. } => {
+                self.matched_children(children, value, false, &mut matched)
+            }
+            MatchRule::Or { children, .. } => {
+                self.matched_children(children, value, true, &mut matched)
+            }
+            _ => {}
+        }
+        matched
+    }
+
+    fn matched_children(
+        &self,
+        children: &[MatchCond],
+        value: &str,
+        any: bool,
+        matched: &mut Vec<String>,
+    ) {
+        let texts = logical_child_texts(value);
+        if !any {
+            for (child, text) in children.iter().zip(&texts) {
+                self.matched_cond(child, text, matched);
+            }
+            return;
+        }
+        let key = children.as_ptr() as usize;
+        let chosen = self
+            .or_choices
+            .borrow()
+            .iter()
+            .rev()
+            .find(|(choice, _)| *choice == key)
+            .map(|(_, index)| *index);
+        if let Some((child, text)) =
+            chosen.and_then(|index| children.get(index).zip(texts.get(index)))
+        {
+            self.matched_cond(child, text, matched);
+        }
+    }
+
+    fn matched_cond(&self, cond: &MatchCond, text: &str, matched: &mut Vec<String>) {
+        let value = || text.split_once(',').map_or("", |(_, value)| value.trim());
+        match cond {
+            MatchCond::And { children } => self.matched_children(children, value(), false, matched),
+            MatchCond::Or { children } => self.matched_children(children, value(), true, matched),
+            _ => matched.push(text.to_owned()),
+        }
     }
 
     fn rule_without_deferred_resolution(&self, r: &MatchRule) -> bool {
@@ -1244,6 +1309,12 @@ impl Router {
             return None;
         }
         let policy = rule_policy(rule)?.to_owned();
+        let matched_sub_rules = match (rule, compiled.value.as_deref()) {
+            (MatchRule::And { .. } | MatchRule::Or { .. }, Some(value)) => {
+                ctx.matched_sub_rules(rule, value)
+            }
+            _ => Vec::new(),
+        };
         Some(MatchDetail {
             policy,
             always_capture: compiled.always_capture.clone(),
@@ -1253,6 +1324,7 @@ impl Router {
             notification: compiled.notification.clone(),
             rule_type: rule_type_name(rule).into(),
             rule_value: compiled.value.clone(),
+            matched_sub_rules,
             resolved_ip: ctx.ip.map(|i| i.to_string()),
             resolved_addresses: resolved_addresses.clone(),
         })
@@ -1268,6 +1340,7 @@ impl Router {
             notification: None,
             rule_type: "DEFAULT".into(),
             rule_value: None,
+            matched_sub_rules: Vec::new(),
             resolved_ip: ip.map(|i| i.to_string()),
             resolved_addresses,
         }

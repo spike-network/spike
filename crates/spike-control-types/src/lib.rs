@@ -1655,6 +1655,9 @@ pub struct ControlConnectionDecisionTrace {
     /// Operand captured from the matched rule, not a lookup in the current profile.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub rule_value: Option<String>,
+    /// Sub-rules of a matched AND/OR rule that took part in the match.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub matched_sub_rules: Vec<String>,
     pub rule_policy: String,
     pub pre_matching: bool,
     pub dns: ControlConnectionDnsDecision,

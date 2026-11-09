@@ -797,6 +797,7 @@ async fn establish_session(
             group,
             rule: route.rule,
             rule_value: route.rule_value,
+            matched_sub_rules: route.matched_sub_rules,
             leaf_name: resolved.leaf_name,
             leaf: resolved.leaf,
             smart_group: resolved.smart_group,

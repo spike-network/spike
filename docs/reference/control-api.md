@@ -941,6 +941,14 @@ It is retained across profile reloads, including for completed records. Older
 servers and operand-free rules may omit this field; clients should not resolve
 historical rule identifiers against the current profile.
 
+For a matched AND or OR rule, optional `decision_trace.matched_sub_rules` lists
+the sub-rules that took part in the match, as written: every AND child and the
+OR child that matched, expanded through nested AND/OR. A NOT is listed as
+itself; the branch it negates did not match and is never listed, nor are OR
+alternatives that did not match. The connection timeline adds a `Sub-rule
+matched` note for the first eight and counts the rest. `/spike/rules/match`
+returns the same list.
+
 `decision_trace.route` names the node the current group selections lead to as
 soon as the rule matches, before the outbound dial starts; once the dial
 connects it is replaced with the route the connection actually took. The

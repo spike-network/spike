@@ -20,6 +20,7 @@ async fn connection_timeline_survives_completion_and_json_roundtrip() {
         crate::runtime::ControlConnectionDecisionTrace {
             rule: "FINAL".into(),
             rule_value: None,
+            matched_sub_rules: vec!["DOMAIN,example.test".into(), "PROTOCOL,TCP".into()],
             rule_policy: "DIRECT".into(),
             pre_matching: false,
             dns: crate::runtime::ControlConnectionDnsDecision {
@@ -34,6 +35,19 @@ async fn connection_timeline_survives_completion_and_json_roundtrip() {
     )
     .await;
     let before = log.snapshot().await;
+    let sub_rules = before.1[0]
+        .timeline
+        .iter()
+        .filter(|event| event.message.starts_with("Sub-rule"))
+        .map(|event| event.message.as_str())
+        .collect::<Vec<_>>();
+    assert_eq!(
+        sub_rules,
+        [
+            "Sub-rule matched: DOMAIN,example.test",
+            "Sub-rule matched: PROTOCOL,TCP"
+        ]
+    );
     log.record_resolved_route(
         id,
         ResolvedRouteIdentity {

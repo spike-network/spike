@@ -415,6 +415,7 @@ pub(crate) struct UdpSessionRoute {
     pub group: String,
     pub rule: String,
     pub rule_value: Option<String>,
+    pub matched_sub_rules: Vec<String>,
     pub leaf_name: String,
     pub leaf: LeafPolicy,
     pub smart_group: Option<String>,

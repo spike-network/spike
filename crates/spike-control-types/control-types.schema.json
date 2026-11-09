@@ -246,6 +246,13 @@
         "dns": {
           "$ref": "#/$defs/ControlConnectionDnsDecision"
         },
+        "matched_sub_rules": {
+          "description": "Sub-rules of a matched AND/OR rule that took part in the match.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
         "pre_matching": {
           "type": "boolean"
         },

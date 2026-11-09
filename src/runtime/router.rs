@@ -218,6 +218,9 @@ pub struct MatchDetail {
     notification: Option<Arc<notification::RuleNotification>>,
     pub rule_type: String,
     pub rule_value: Option<String>,
+    /// Sub-rules of a matched AND/OR rule that took part in the match.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub matched_sub_rules: Vec<String>,
     pub resolved_ip: Option<String>,
     /// Full authoritative result used internally by DIRECT dialing. The
     /// public control schema retains `resolved_ip` for compatibility.
@@ -789,6 +792,7 @@ impl Router {
             notification: None,
             rule_type: "DYNAMIC-POLICY".into(),
             rule_value: None,
+            matched_sub_rules: Vec::new(),
             resolved_ip: ip.map(|address| address.to_string()),
             resolved_addresses,
         })
@@ -931,6 +935,7 @@ impl Router {
             notification: None,
             rule_type: "OUTBOUND-MODE".into(),
             rule_value: Some(state.mode.as_str().into()),
+            matched_sub_rules: Vec::new(),
             resolved_ip: ip.map(|address| address.to_string()),
             resolved_addresses,
         })

@@ -1709,6 +1709,33 @@ impl ConnectionLog {
                 None,
                 None,
             );
+            // The trace keeps every sub-rule; the bounded timeline names the first few.
+            const MAX_SUB_RULE_EVENTS: usize = 8;
+            for sub_rule in trace.matched_sub_rules.iter().take(MAX_SUB_RULE_EVENTS) {
+                push_connection_event(
+                    view,
+                    elapsed_us,
+                    "Rule",
+                    format!("Sub-rule matched: {sub_rule}"),
+                    None,
+                    None,
+                );
+            }
+            if let Some(more) = trace
+                .matched_sub_rules
+                .len()
+                .checked_sub(MAX_SUB_RULE_EVENTS)
+                .filter(|more| *more > 0)
+            {
+                push_connection_event(
+                    view,
+                    elapsed_us,
+                    "Rule",
+                    format!("Sub-rules matched: {more} more"),
+                    None,
+                    None,
+                );
+            }
             push_connection_event(
                 view,
                 elapsed_us,
@@ -2212,6 +2239,7 @@ pub mod bench {
             crate::runtime::ControlConnectionDecisionTrace {
                 rule: "DOMAIN-SUFFIX,example.test".into(),
                 rule_value: Some("example.test".into()),
+                matched_sub_rules: Vec::new(),
                 rule_policy: "Proxy".into(),
                 pre_matching: false,
                 dns: crate::runtime::ControlConnectionDnsDecision {

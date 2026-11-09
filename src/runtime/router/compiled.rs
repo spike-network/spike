@@ -920,6 +920,20 @@ fn parse_logical_list(value: &str, inherited: InheritedModifiers) -> Vec<MatchCo
         .collect()
 }
 
+/// Source text of each condition `parse_logical_list` compiles from `value`,
+/// in the same order and without its surrounding parentheses.
+pub(super) fn logical_child_texts(value: &str) -> Vec<String> {
+    let s = strip_outer_parens(value.trim());
+    if s.starts_with('(') {
+        split_paren_groups(s)
+            .iter()
+            .map(|item| strip_outer_parens(item).to_owned())
+            .collect()
+    } else {
+        vec![s.to_string()]
+    }
+}
+
 fn strip_outer_parens(s: &str) -> &str {
     let t = s.trim();
     if t.starts_with('(') && t.ends_with(')') {

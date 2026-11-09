@@ -3544,3 +3544,50 @@ fn glob_matching_agrees_with_the_character_vector_reference() {
         }
     }
 }
+
+#[test]
+fn logical_rules_report_only_sub_rules_of_the_matching_branch() {
+    let profile = crate::profile::parse_str(
+        "[Rule]\n\
+         AND,((DOMAIN-SUFFIX,example.test),(NOT,((PROTOCOL,UDP))),(OR,((DOMAIN,miss.example.test),(DOMAIN-KEYWORD,hit)))),REJECT\n\
+         OR,((DOMAIN,first.example.test),(AND,((DOMAIN,second.example.test),(PROTOCOL,TCP)))),DIRECT\n\
+         NOT,((DOMAIN,other.example.test)),DIRECT\n\
+         FINAL,DIRECT\n",
+        &Default::default(),
+    )
+    .unwrap();
+    let router = Router::from_profile(&profile, Default::default());
+    let matched = |host: &str| {
+        let detail = router.match_detail(
+            &RequestMeta {
+                host: host.into(),
+                protocol: Some("TCP".into()),
+                ..Default::default()
+            },
+            None,
+        );
+        (detail.rule_type, detail.matched_sub_rules)
+    };
+    assert_eq!(
+        matched("hit.example.test"),
+        (
+            "AND".into(),
+            vec![
+                "DOMAIN-SUFFIX,example.test".to_owned(),
+                "NOT,((PROTOCOL,UDP))".into(),
+                "DOMAIN-KEYWORD,hit".into(),
+            ]
+        )
+    );
+    assert_eq!(
+        matched("second.example.test"),
+        (
+            "OR".into(),
+            vec![
+                "DOMAIN,second.example.test".to_owned(),
+                "PROTOCOL,TCP".into()
+            ]
+        )
+    );
+    assert_eq!(matched("plain.example.test"), ("NOT".into(), Vec::new()));
+}

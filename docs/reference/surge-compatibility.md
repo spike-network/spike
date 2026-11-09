@@ -633,7 +633,7 @@ TCP、HTTP forward 与 Core 管理的 UDP connector 共享该作用域，异步�
 | `SUBNET` | ✅ 生效 | 与 subnet group 共用 SSID/BSSID/router/type/MCCMNC/bare expression 引擎；Linux 自动读取默认路由与 interface 类型，SSID/BSSID/蜂窝类型和 carrier 可通过 `SPIKE_SSID`、`SPIKE_BSSID`、`SPIKE_NETWORK_TYPE`、`SPIKE_MCCMNC` 注入。Windows 自动读取 Wi-Fi 出口的 SSID/BSSID（受定位权限限制）。Linux 无法像移动平台一样自行取得全部 Wi-Fi/蜂窝元数据，需由宿主注入，属平台限制 |
 | `SCRIPT` | ✅ 生效 | 执行同名 JavaScript，`$done({matched})` 决定是否命中；常量 true/false 与 `spike-eval:` 仍可用。`$httpAPI` 在运行时 control plane 已绑定时可用；脚本失败视为不命中 |
 | `RULE-SET`, `DOMAIN-SET` | ✅ 生效 | 支持 inline、本地文件、远程 HTTP(S) 缓存加载及内建 `SYSTEM` / `LAN` 展开；普通启动/reload 对已有缓存立即构造 snapshot，过期项随后由后台事务刷新，冷缓存仍在激活前同步获取；远程资源默认每 86400 秒后台刷新，引用行可用 `update-interval` 覆盖。`LAN` 完整生效，`SYSTEM` 受下述入站元数据限制。`/spike/rules/match`、`/spike/rules/explain` 与 `spike rule match` 返回命中规则的来源（Profile 文件和行，或添加它的模块），并按最内层优先列出各级 set 中命中的条目 |
-| `AND`, `OR`, `NOT` | ✅ 生效 | 按声明顺序短路求值；只有现有元数据无法决定结果且仍依赖目标 IP 时才触发 DNS。子条件自身的 `no-resolve` 生效，RULE-SET 引用行强制的修饰符会递归进入嵌套逻辑条件 |
+| `AND`, `OR`, `NOT` | ✅ 生效 | 按声明顺序短路求值；只有现有元数据无法决定结果且仍依赖目标 IP 时才触发 DNS。子条件自身的 `no-resolve` 生效，RULE-SET 引用行强制的修饰符会递归进入嵌套逻辑条件。请求备注只列出实际参与命中的子规则（AND 全部子条件、OR 命中的那一项，NOT 只列自身），不列未命中分支 |
 | `FINAL` | ✅ 生效 | 最后一个启用的 FINAL 是有效兜底，之前的 FINAL 不截断后续规则；DNS 求值失败会立即停止普通规则扫描，仅 `dns-failed` 能让有效 FINAL policy 接管，且该标记不会把 FINAL 限制为仅 DNS 失败时匹配 |
 <!-- capability-inventory:rule:end -->
 

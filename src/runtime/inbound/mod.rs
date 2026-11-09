@@ -45,6 +45,7 @@ pub(crate) struct ResolvedPolicy {
     pub always_capture: Option<String>,
     pub rule: String,
     pub rule_value: Option<String>,
+    pub matched_sub_rules: Vec<String>,
     pub pre_matching_reject: bool,
     /// Complete resolution state from rule matching. `Resolved([])` means the
     /// configured resolver failed and DIRECT must not retry through system DNS.
@@ -79,6 +80,7 @@ fn resolved_policy_from_detail(
         },
         resolved_addresses,
         rule_value: detail.rule_value,
+        matched_sub_rules: detail.matched_sub_rules,
         pre_matching_reject: pre_matching,
         policy: detail.policy,
         always_capture: detail.always_capture,
@@ -137,6 +139,7 @@ pub(crate) async fn resolve_policy_meta_with_metadata(
             always_capture: None,
             rule: "CELLULAR-MODE".into(),
             rule_value: None,
+            matched_sub_rules: Vec::new(),
             pre_matching_reject: false,
             resolved_addresses: ResolvedAddresses::deferred(Arc::clone(dns)),
             proxy_target: None,
@@ -171,6 +174,7 @@ async fn resolve_policy_meta_inner(
             always_capture: None,
             rule: "SKIP-PROXY".into(),
             rule_value: None,
+            matched_sub_rules: Vec::new(),
             pre_matching_reject: false,
             resolved_addresses: ResolvedAddresses::deferred(Arc::clone(dns)),
             proxy_target: None,
@@ -259,6 +263,7 @@ pub(crate) async fn record_data_plane_request(
             crate::runtime::ControlConnectionDecisionTrace {
                 rule: route.rule.clone(),
                 rule_value: route.rule_value.clone(),
+                matched_sub_rules: route.matched_sub_rules.clone(),
                 rule_policy: route.policy.clone(),
                 pre_matching: route.pre_matching_reject,
                 dns: connection_dns_decision(target_host, &route.resolved_addresses),
