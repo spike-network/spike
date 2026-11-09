@@ -2076,6 +2076,141 @@ async fn wireguard_native_and_policy_transports_keep_engine_wire_accounting() {
 }
 
 #[tokio::test]
+async fn reload_keeps_unchanged_wireguard_session_and_moves_its_transport() {
+    use boringtun::noise::{Tunn, TunnResult};
+    use boringtun::x25519::{PublicKey, StaticSecret};
+
+    struct ScopeCleanup(Vec<String>);
+    impl Drop for ScopeCleanup {
+        fn drop(&mut self) {
+            for prefix in &self.0 {
+                crate::runtime::outbound::wireguard::clear_session_scopes(prefix);
+            }
+        }
+    }
+
+    tokio::time::timeout(Duration::from_secs(10), async {
+        let server = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let endpoint = server.local_addr().unwrap();
+        let private = StaticSecret::from([5; 32]);
+        let public = PublicKey::from(&private);
+        let peer_private = StaticSecret::from([6; 32]);
+        let peer_public = PublicKey::from(&peer_private);
+        let encode = |bytes: &[u8]| {
+            base64::Engine::encode(&base64::engine::general_purpose::STANDARD, bytes)
+        };
+        let profile = |other_port: u16, leaf_option: &str| {
+            format!(
+                "[WireGuard Mock]\nprivate-key = {}\nself-ip = 192.0.2.2\n\
+                 peer = (public-key = {}, allowed-ips = 192.0.2.0/24, endpoint = {endpoint})\n\
+                 [Proxy]\nRelay = direct\nOther = socks5, 127.0.0.1, {other_port}\n\
+                 Leaf = wireguard, section-name=Mock, underlying-proxy=Relay{leaf_option}\n",
+                encode(&private.to_bytes()),
+                encode(peer_public.as_bytes()),
+            )
+        };
+        // The peer answers the handshake and reports where each tunnel
+        // packet came from.
+        let (sources_tx, mut sources) = tokio::sync::mpsc::unbounded_channel();
+        let responder = tokio::spawn(async move {
+            let mut tunnel = Tunn::new(peer_private, public, None, None, 7, None);
+            let mut received = vec![0; 2048];
+            let mut output = vec![0; 2048];
+            loop {
+                let (length, source) = server.recv_from(&mut received).await.unwrap();
+                let mut packet = &received[..length];
+                loop {
+                    match tunnel.decapsulate(Some(source.ip()), packet, &mut output) {
+                        TunnResult::WriteToNetwork(reply) => {
+                            server.send_to(reply, source).await.unwrap();
+                            packet = &[];
+                        }
+                        TunnResult::WriteToTunnelV4(..) => {
+                            let _ = sources_tx.send(source);
+                            break;
+                        }
+                        _ => break,
+                    }
+                }
+            }
+        });
+        let leaf_config = |engine: &Arc<PolicyEngine>| match &engine.table().leaves["Leaf"].outbound
+        {
+            Outbound::WireGuard(config) => Arc::clone(config),
+            _ => unreachable!(),
+        };
+        let reused = async |engine: &Arc<PolicyEngine>| {
+            let options = engine.dial_options();
+            crate::runtime::outbound::wireguard::session_reused(
+                engine.reusable_transport_scope("Leaf", Some("Relay")),
+                leaf_config(engine),
+                options.physical_identity(),
+                options.ecn,
+                None,
+                || async { anyhow::bail!("session rebuilt") },
+            )
+            .await
+        };
+        let send = async |engine: &Arc<PolicyEngine>, payload: &[u8]| {
+            let mut datagram = open_policy_datagram(
+                engine,
+                "Leaf",
+                "192.0.2.9",
+                Vec::new(),
+                Duration::from_secs(2),
+                engine.dial_options(),
+                None,
+            )
+            .await
+            .unwrap();
+            datagram
+                .send("192.0.2.9".into(), 5353, payload.to_vec())
+                .await
+                .unwrap();
+            datagram
+        };
+
+        let first = engine_from_profile(&profile(1080, ""));
+        let unrelated = engine_from_profile(&profile(1081, ""));
+        let edited = engine_from_profile(&profile(1080, ", test-timeout=3"));
+        let _cleanup = ScopeCleanup(
+            [&first, &unrelated, &edited]
+                .map(|engine| format!("{:p}:", Arc::as_ptr(engine)))
+                .to_vec(),
+        );
+        let _first_datagram = send(&first, b"one").await;
+        let original = sources.recv().await.unwrap();
+        let session = reused(&first).await.unwrap();
+
+        let resolver = DnsResolver::new(crate::runtime::dns::DnsConfig::default());
+        unrelated.adopt_tunnel_sessions(&first, &resolver);
+        edited.adopt_tunnel_sessions(&first, &resolver);
+        assert!(Arc::ptr_eq(&reused(&unrelated).await.unwrap(), &session));
+        let error = reused(&edited).await.err().unwrap();
+        assert!(error.to_string().contains("session rebuilt"), "{error:#}");
+
+        unrelated.activate_adopted_sessions(&resolver);
+        first.retire();
+        assert!(Arc::ptr_eq(&reused(&unrelated).await.unwrap(), &session));
+        // The kept tunnel now reaches the peer through the new engine's
+        // underlying policy, without another handshake.
+        let mut datagrams = Vec::new();
+        let moved = loop {
+            datagrams.push(send(&unrelated, b"two").await);
+            let source = sources.recv().await.unwrap();
+            if source != original {
+                break source;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        };
+        assert_eq!(moved.ip(), original.ip());
+        responder.abort();
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
 async fn native_snell_qpm_counts_wire_bytes_across_socket_replacement() {
     tokio::time::timeout(Duration::from_secs(5), async {
         assert_snell_qpm_wire_traffic(Ipv4Addr::LOCALHOST.into(), false).await;

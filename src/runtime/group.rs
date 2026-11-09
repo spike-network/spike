@@ -6,6 +6,7 @@ mod history;
 mod probe;
 mod projection;
 mod selection;
+mod session_adoption;
 mod state;
 mod stun;
 mod udp;

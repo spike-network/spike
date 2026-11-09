@@ -774,6 +774,9 @@ async fn load_snapshot_inner(
         )
     };
     if options.activate_runtime_state {
+        if let Some(previous) = options.remote_policy {
+            engine.adopt_tunnel_sessions(&previous.engine, &dns);
+        }
         engine.warm_dynamic_policy_routes(Arc::clone(&dns)).await;
     }
     // Apply and persist selections only after every fallible snapshot dependency

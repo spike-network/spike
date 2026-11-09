@@ -39,16 +39,7 @@ impl HistoryIdentities {
         routes: impl Iterator<Item = &'a ProbeRouteIdentity>,
     ) -> Self {
         let mut leaves = HashMap::new();
-        let settings = table
-            .groups
-            .values()
-            .map(|group| {
-                (
-                    policy_identity_key(&group.name),
-                    digest(&group_settings(group)),
-                )
-            })
-            .collect::<HashMap<_, _>>();
+        let settings = group_settings_index(table);
         let mut cached = HashMap::<Context, Option<Arc<ConfigurationIdentity>>>::new();
         let mut identity = |name: &str, underlying: Option<&str>| {
             let context = effective_context(
@@ -176,6 +167,43 @@ impl BoundHistoryIdentities<'_> {
             Some(fingerprint) == previous.member(&previous_group.name, previous_member)
         })
     }
+}
+
+/// Identity of each policy line together with its effective underlying
+/// chain, without group selections.
+pub(super) fn transport_fingerprints(
+    table: &PolicyTable,
+    options: outbound::DialOptions,
+    policies: &[&str],
+) -> Vec<Option<Fingerprint>> {
+    let settings = group_settings_index(table);
+    let mut leaves = HashMap::new();
+    policies
+        .iter()
+        .map(|policy| {
+            graph_fingerprint(
+                table,
+                options,
+                &mut leaves,
+                &settings,
+                (policy_identity_key(policy), None),
+            )
+            .map(|identity| identity.fingerprint)
+        })
+        .collect()
+}
+
+fn group_settings_index(table: &PolicyTable) -> HashMap<String, Fingerprint> {
+    table
+        .groups
+        .values()
+        .map(|group| {
+            (
+                policy_identity_key(&group.name),
+                digest(&group_settings(group)),
+            )
+        })
+        .collect()
 }
 
 fn graph_fingerprint(
@@ -457,6 +485,49 @@ mod dial_identity_tests {
                 assert_ne!(dial_options(overridden), original);
                 assert_eq!(dial_options(overridden.with_tfo_override(None)), original);
             }
+        }
+    }
+}
+
+#[cfg(test)]
+mod transport_fingerprint_tests {
+    use super::*;
+    use crate::profile::{ParseOptions, parse_str};
+
+    fn fingerprint(other: &str, leaf: &str, hop: &str, relay: &str) -> Option<Fingerprint> {
+        let profile = parse_str(
+            &format!(
+                "[WireGuard Mock]\n\
+                 private-key = AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE=\n\
+                 self-ip = 192.0.2.2\n\
+                 peer = (public-key = AgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgI=, allowed-ips = 192.0.2.0/24, endpoint = 203.0.113.2:51820)\n\
+                 [Proxy]\n\
+                 Other = socks5, 127.0.0.1, {other}\n\
+                 Hop = socks5, 127.0.0.1, {hop}, udp-relay=true\n\
+                 Leaf = wireguard, section-name=Mock, underlying-proxy=Relay{leaf}\n\
+                 [Proxy Group]\n\
+                 Relay = select, Hop{relay}\n"
+            ),
+            &ParseOptions::default(),
+        )
+        .unwrap();
+        let table = PolicyTable::from_profile(&profile).unwrap();
+        transport_fingerprints(&table, outbound::DialOptions::default(), &["Leaf"])
+            .pop()
+            .flatten()
+    }
+
+    #[test]
+    fn transport_fingerprint_follows_the_policy_line_and_its_underlying_chain() {
+        let original = fingerprint("1080", "", "1090", "");
+        assert!(original.is_some());
+        assert_eq!(fingerprint("1081", "", "1090", ""), original);
+        for edited in [
+            fingerprint("1080", ", test-timeout=3", "1090", ""),
+            fingerprint("1080", "", "1091", ""),
+            fingerprint("1080", "", "1090", ", Other"),
+        ] {
+            assert_ne!(edited, original);
         }
     }
 }

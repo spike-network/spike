@@ -86,6 +86,10 @@ pub struct PolicyEngine {
     >,
     /// Cancelled once a newer runtime snapshot replaces this engine.
     retired: tokio_util::sync::CancellationToken,
+    /// Tunnel sessions taken over from the engine this one replaces,
+    /// bound to this engine when its snapshot becomes active.
+    pub(in crate::runtime::group) adopted_sessions:
+        StdMutex<Vec<super::session_adoption::AdoptedSession>>,
 }
 
 pub(crate) async fn with_dial_deadline<T>(
@@ -278,6 +282,7 @@ impl PolicyEngine {
             runtime_geoip: StdMutex::new(None),
             peer_inbound: tokio::sync::watch::Sender::new(None),
             retired: tokio_util::sync::CancellationToken::new(),
+            adopted_sessions: StdMutex::new(Vec::new()),
         })
     }
 
@@ -952,11 +957,7 @@ impl PolicyEngine {
         self: &Arc<Self>,
         policy: &str,
     ) -> Option<crate::runtime::outbound::tailscale::UnderlyingDial> {
-        let router = self
-            .runtime_router
-            .lock()
-            .ok()
-            .and_then(|router| router.clone())?;
+        let router = self.runtime_router_handle()?;
         let geoip = self
             .runtime_geoip
             .lock()
@@ -1009,6 +1010,56 @@ impl PolicyEngine {
         }))
     }
 
+    /// Dial a Tailscale session's DERP and control connections through
+    /// `underlying`.
+    pub(crate) fn tailscale_underlying_dial(
+        self: &Arc<Self>,
+        underlying: String,
+        chain: Vec<String>,
+        probe_resolver: Option<Arc<DnsResolver>>,
+    ) -> crate::runtime::outbound::tailscale::UnderlyingDial {
+        let engine = Arc::downgrade(self);
+        Arc::new(move |host: String, port: u16| {
+            let engine = engine.clone();
+            let underlying = underlying.clone();
+            let chain = chain.clone();
+            let probe_resolver = probe_resolver.clone();
+            Box::pin(async move {
+                let engine = engine
+                    .upgrade()
+                    .context("Tailscale policy engine stopped")?;
+                engine
+                    .dial_chained(&underlying, &host, port, chain, probe_resolver)
+                    .await
+            })
+                as std::pin::Pin<
+                    Box<dyn std::future::Future<Output = Result<AnyStream>> + Send + 'static>,
+                >
+        })
+    }
+
+    /// Pool scope of a Tailscale session started before traffic arrives.
+    pub(in crate::runtime::group) fn tailscale_warm_scope(
+        self: &Arc<Self>,
+        policy: &str,
+        underlying: Option<&str>,
+    ) -> String {
+        format!(
+            "{:p}:{policy}:{}",
+            Arc::as_ptr(self),
+            underlying.unwrap_or("DIRECT")
+        )
+    }
+
+    pub(in crate::runtime::group) fn runtime_router_handle(
+        &self,
+    ) -> Option<std::sync::Weak<crate::runtime::router::Router>> {
+        self.runtime_router
+            .lock()
+            .ok()
+            .and_then(|router| router.clone())
+    }
+
     pub(crate) fn tailscale_route_sink(
         &self,
         policy: &str,
@@ -1017,11 +1068,7 @@ impl PolicyEngine {
         if !config.auto_add_magic_dns_rule() {
             return None;
         }
-        let router = self
-            .runtime_router
-            .lock()
-            .ok()
-            .and_then(|router| router.clone())?;
+        let router = self.runtime_router_handle()?;
         Some(crate::runtime::outbound::tailscale::DynamicRouteSink::new(
             router, policy,
         ))
@@ -1084,40 +1131,13 @@ impl PolicyEngine {
                 .as_deref()
                 .filter(|underlying| !underlying.eq_ignore_ascii_case("DIRECT"))
                 .map(str::to_string);
-            let scope = format!(
-                "{:p}:{policy}:{}",
-                Arc::as_ptr(self),
-                underlying.as_deref().unwrap_or("DIRECT")
-            );
+            let scope = self.tailscale_warm_scope(policy, underlying.as_deref());
             let underlying_dial = underlying.map(|underlying| {
-                let engine = Arc::downgrade(self);
-                let probe_resolver = Arc::clone(&probe_resolver);
-                Arc::new(move |host: String, port: u16| {
-                    let engine = engine.clone();
-                    let underlying = underlying.clone();
-                    let probe_resolver = Arc::clone(&probe_resolver);
-                    Box::pin(async move {
-                        let engine = engine
-                            .upgrade()
-                            .context("Tailscale policy engine stopped")?;
-                        engine
-                            .dial_chained(
-                                &underlying,
-                                &host,
-                                port,
-                                Vec::new(),
-                                Some(probe_resolver),
-                            )
-                            .await
-                    })
-                        as std::pin::Pin<
-                            Box<
-                                dyn std::future::Future<Output = Result<AnyStream>>
-                                    + Send
-                                    + 'static,
-                            >,
-                        >
-                }) as crate::runtime::outbound::tailscale::UnderlyingDial
+                self.tailscale_underlying_dial(
+                    underlying,
+                    Vec::new(),
+                    Some(Arc::clone(&probe_resolver)),
+                )
             });
             if let Err(error) = self
                 .metrics
@@ -3730,30 +3750,11 @@ impl PolicyEngine {
                 .map(str::to_string);
             let scope = self.reusable_transport_scope(policy, underlying.as_deref());
             let underlying_dial = underlying.map(|underlying| {
-                let engine = Arc::downgrade(self);
-                let chain = chain.clone();
-                let probe_resolver = dial_context.probe_resolver.clone();
-                Arc::new(move |host: String, port: u16| {
-                    let engine = engine.clone();
-                    let underlying = underlying.clone();
-                    let chain = chain.clone();
-                    let probe_resolver = probe_resolver.clone();
-                    Box::pin(async move {
-                        let engine = engine
-                            .upgrade()
-                            .context("Tailscale policy engine stopped")?;
-                        engine
-                            .dial_chained(&underlying, &host, port, chain, probe_resolver)
-                            .await
-                    })
-                        as std::pin::Pin<
-                            Box<
-                                dyn std::future::Future<Output = Result<AnyStream>>
-                                    + Send
-                                    + 'static,
-                            >,
-                        >
-                }) as crate::runtime::outbound::tailscale::UnderlyingDial
+                self.tailscale_underlying_dial(
+                    underlying,
+                    chain.clone(),
+                    dial_context.probe_resolver.clone(),
+                )
             });
             let route_chain = chain.clone();
             return finish_outbound_route(

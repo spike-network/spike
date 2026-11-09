@@ -1050,6 +1050,8 @@ enum PeerOutgoing {
     Packet(Vec<u8>),
     /// The peer's tunnel authenticated a packet from this address.
     Learn(SocketAddr),
+    /// Carry later datagrams over a reopened underlying-policy transport.
+    Transport(Box<PolicyDatagram>),
 }
 
 enum DriverCommand {
@@ -1069,7 +1071,7 @@ async fn run_direct_peer(
     peer: usize,
     config: WireGuardPeerConfig,
     mut socket: Arc<UdpSocket>,
-    resolver: Option<Arc<DnsResolver>>,
+    resolver: EndpointResolver,
     mut outgoing: mpsc::Receiver<PeerOutgoing>,
     incoming: mpsc::Sender<PeerEvent>,
     runtime: Arc<Mutex<WireGuardSessionRuntime>>,
@@ -1124,6 +1126,7 @@ async fn run_direct_peer(
                 }
             }
             _ = refresh.tick(), if refresh_enabled => {
+                let resolver = resolver.load_full();
                 match resolve_endpoint_addresses(&config, resolver.as_deref(), true).await {
                     Ok(addresses) => {
                         let current = socket.peer_addr().ok();
@@ -1254,8 +1257,14 @@ async fn run_policy_peer(
                 let Some(packet) = packet else {
                     return;
                 };
-                let PeerOutgoing::Packet(packet) = packet else {
-                    continue;
+                let packet = match packet {
+                    PeerOutgoing::Packet(packet) => packet,
+                    PeerOutgoing::Transport(replacement) => {
+                        datagram = *replacement;
+                        tracing::debug!(peer, "replaced WireGuard underlying transport");
+                        continue;
+                    }
+                    PeerOutgoing::Learn(_) => continue,
                 };
                 if let Err(error) = datagram
                     .send(endpoint_host.clone(), endpoint_port, packet)
@@ -1868,7 +1877,13 @@ pub(crate) struct WireGuardSession {
     driver_task: JoinHandle<()>,
     peer_tasks: Vec<JoinHandle<()>>,
     inbound_tasks: Option<inbound::PeerInboundTasks>,
+    /// Resolver for refreshing direct peer endpoints.
+    endpoint_resolver: EndpointResolver,
+    /// Peers carried by an underlying policy, with their task's queue.
+    underlying_peers: Vec<(usize, mpsc::Sender<PeerOutgoing>)>,
 }
+
+type EndpointResolver = Arc<arc_swap::ArcSwapOption<DnsResolver>>;
 
 impl fmt::Debug for WireGuardSession {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -1983,6 +1998,8 @@ impl WireGuardSession {
         let mut peer_senders = Vec::with_capacity(transports.len());
         let mut peer_tasks = Vec::with_capacity(transports.len() + 1);
         let mut listen_endpoint = None;
+        let endpoint_resolver = EndpointResolver::default();
+        let mut underlying_peers = Vec::new();
         for (index, transport) in transports.into_iter().enumerate() {
             let (sender, receiver) = mpsc::channel(NETWORK_PACKET_QUEUE);
             peer_senders.push(sender);
@@ -1994,29 +2011,37 @@ impl WireGuardSession {
                     socket,
                     resolver,
                     metrics,
-                } => crate::runtime::dns::spawn_connector_task(
-                    crate::runtime::dns::inherit_connector_dns(run_direct_peer(
-                        index,
-                        config.peers[index].clone(),
-                        socket,
-                        resolver,
-                        receiver,
-                        events,
-                        Arc::clone(&runtime),
-                        metrics,
-                    )),
-                ),
-                PeerTransport::Policy(datagram) => crate::runtime::dns::spawn_connector_task(
-                    crate::runtime::dns::inherit_connector_dns(run_policy_peer(
-                        index,
-                        endpoint_host,
-                        endpoint_port,
-                        datagram,
-                        receiver,
-                        events,
-                        Arc::clone(&runtime),
-                    )),
-                ),
+                } => {
+                    if resolver.is_some() {
+                        endpoint_resolver.store(resolver);
+                    }
+                    crate::runtime::dns::spawn_connector_task(
+                        crate::runtime::dns::inherit_connector_dns(run_direct_peer(
+                            index,
+                            config.peers[index].clone(),
+                            socket,
+                            Arc::clone(&endpoint_resolver),
+                            receiver,
+                            events,
+                            Arc::clone(&runtime),
+                            metrics,
+                        )),
+                    )
+                }
+                PeerTransport::Policy(datagram) => {
+                    underlying_peers.push((index, peer_senders[index].clone()));
+                    crate::runtime::dns::spawn_connector_task(
+                        crate::runtime::dns::inherit_connector_dns(run_policy_peer(
+                            index,
+                            endpoint_host,
+                            endpoint_port,
+                            datagram,
+                            receiver,
+                            events,
+                            Arc::clone(&runtime),
+                        )),
+                    )
+                }
                 PeerTransport::Listen {
                     endpoint,
                     address,
@@ -2092,7 +2117,41 @@ impl WireGuardSession {
             driver_task,
             peer_tasks,
             inbound_tasks,
+            endpoint_resolver,
+            underlying_peers,
         }))
+    }
+
+    /// Resolve later endpoint refreshes with `resolver`.
+    pub(crate) fn rebind_endpoint_resolver(&self, resolver: Option<Arc<DnsResolver>>) {
+        if resolver.is_some() {
+            self.endpoint_resolver.store(resolver);
+        }
+    }
+
+    /// Indices of the peers carried by an underlying policy.
+    pub(crate) fn underlying_peers(&self) -> impl Iterator<Item = usize> + '_ {
+        self.underlying_peers.iter().map(|(peer, _)| *peer)
+    }
+
+    /// Carry `peer` over `datagram` from now on. The tunnel keeps its keys,
+    /// so the peer sees only an endpoint change.
+    pub(crate) async fn replace_underlying_transport(
+        &self,
+        peer: usize,
+        datagram: PolicyDatagram,
+    ) -> bool {
+        let Some((_, sender)) = self
+            .underlying_peers
+            .iter()
+            .find(|(candidate, _)| *candidate == peer)
+        else {
+            return false;
+        };
+        sender
+            .send(PeerOutgoing::Transport(Box::new(datagram)))
+            .await
+            .is_ok()
     }
 
     fn is_healthy(&self) -> bool {
@@ -2535,6 +2594,64 @@ where
     })
     .await
     .context("WireGuard native probe exceeded initialization and probe budget")?
+}
+
+/// A session shared with a replacement engine.
+pub(crate) struct SessionAdoption {
+    session: Arc<WireGuardSession>,
+    key: PoolKey,
+}
+
+impl SessionAdoption {
+    pub(crate) fn session(&self) -> &Arc<WireGuardSession> {
+        &self.session
+    }
+
+    /// Pool the session under `scope` too, unless a healthy session holds it.
+    pub(crate) fn alias(&self, scope: String) {
+        let key = PoolKey {
+            scope,
+            ..self.key.clone()
+        };
+        let mut pool = session_pool().lock().unwrap();
+        if pool.get(&key).is_some_and(|current| current.is_healthy()) {
+            return;
+        }
+        pool.insert(key, Arc::clone(&self.session));
+        sync_pool_metrics(&pool);
+    }
+}
+
+/// Share the healthy session pooled under `previous_scope` under `scope`
+/// as well, when its section, physical dial and ECN mode are unchanged.
+pub(crate) fn adopt_session(
+    previous_scope: String,
+    scope: String,
+    config: &WireGuardConfig,
+    physical_dial: super::PhysicalDialIdentity,
+    ecn: EcnMode,
+) -> Option<SessionAdoption> {
+    let key = |scope| PoolKey {
+        scope,
+        identity_digest: config.identity_digest,
+        physical_dial,
+        ecn,
+    };
+    let mut pool = session_pool().lock().unwrap();
+    let session = pool
+        .get(&key(previous_scope))
+        .filter(|session| session.is_healthy())
+        .cloned()?;
+    let scope = key(scope);
+    if pool.get(&scope).is_some_and(|current| current.is_healthy()) {
+        return None;
+    }
+    pool.insert(scope.clone(), Arc::clone(&session));
+    sync_pool_metrics(&pool);
+    Some(SessionAdoption {
+        session,
+        key: scope,
+    })
 }
 
 pub(crate) fn clear_session_scopes(prefix: &str) {
@@ -3220,7 +3337,7 @@ mod tests {
             0,
             config,
             socket,
-            Some(resolver),
+            Arc::new(arc_swap::ArcSwapOption::from(Some(resolver))),
             outgoing,
             incoming,
             Arc::clone(&runtime),

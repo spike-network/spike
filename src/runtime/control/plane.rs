@@ -3053,6 +3053,7 @@ impl ControlPlane {
             {
                 warn!(%error, "discarding temporary rules incompatible with reloaded profile");
             }
+            snap.engine.activate_adopted_sessions(&snap.dns);
             let previous = self.state.swap(snap);
             let active = self.state.load_full();
             activate_mtproto_runtime(&active);

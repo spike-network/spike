@@ -82,41 +82,68 @@ struct PolicyTransportDials {
 
 #[derive(Debug)]
 pub(crate) struct DynamicRouteSink {
-    router: Weak<crate::runtime::router::Router>,
+    router: Mutex<Weak<crate::runtime::router::Router>>,
     policy: String,
     owner: u64,
+    /// Routes last published, so a new router can receive them at once.
+    published: Mutex<Option<crate::runtime::router::DynamicPolicyRoutes>>,
 }
 
 impl Clone for DynamicRouteSink {
     fn clone(&self) -> Self {
-        Self {
-            router: self.router.clone(),
-            policy: self.policy.clone(),
-            owner: rand::random(),
-        }
+        Self::new(self.current_router(), &self.policy)
     }
 }
 
 impl DynamicRouteSink {
     pub(crate) fn new(router: Weak<crate::runtime::router::Router>, policy: &str) -> Self {
         Self {
-            router,
+            router: Mutex::new(router),
             policy: policy.to_string(),
             owner: rand::random(),
+            published: Mutex::new(None),
         }
     }
 
+    fn current_router(&self) -> Weak<crate::runtime::router::Router> {
+        self.router
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone()
+    }
+
     fn replace(&self, routes: crate::runtime::router::DynamicPolicyRoutes) -> bool {
-        let Some(router) = self.router.upgrade() else {
+        let Some(router) = self.current_router().upgrade() else {
             return false;
         };
+        *self
+            .published
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(routes.clone());
         router.replace_dynamic_policy_routes(&self.policy, self.owner, routes);
         true
     }
 
     fn clear(&self) {
-        if let Some(router) = self.router.upgrade() {
+        if let Some(router) = self.current_router().upgrade() {
             router.clear_dynamic_policy_routes(&self.policy, self.owner);
+        }
+    }
+
+    /// Publish to `router` from now on, starting with the routes already
+    /// known. The previous router is being replaced and keeps its copy.
+    fn retarget(&self, router: Weak<crate::runtime::router::Router>) {
+        *self
+            .router
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = router;
+        let published = self
+            .published
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone();
+        if let Some(routes) = published {
+            self.replace(routes);
         }
     }
 }
@@ -677,7 +704,16 @@ fn resolve_binary(variable: &str, fallback: &str) -> Result<OsString> {
 
 struct PolicyHttpProxy {
     address: SocketAddr,
+    dials: Arc<RwLock<ProxyDials>>,
+    /// Whether DERP and control connections use policy dials rather than
+    /// the direct dial.
+    routed: (bool, bool),
     task: JoinHandle<()>,
+}
+
+struct ProxyDials {
+    derp: UnderlyingDial,
+    control: UnderlyingDial,
 }
 
 fn direct_transport_dial(dial_options: super::DialOptions) -> UnderlyingDial {
@@ -693,6 +729,26 @@ fn direct_transport_dial(dial_options: super::DialOptions) -> UnderlyingDial {
 }
 
 impl PolicyHttpProxy {
+    /// Start a proxy when either connection kind routes through a policy.
+    async fn for_transport(
+        transport: PolicyTransportDials,
+        direct_dial: UnderlyingDial,
+        control_host: String,
+    ) -> Result<Option<Self>> {
+        let routed = (transport.derp.is_some(), transport.control.is_some());
+        if routed == (false, false) {
+            return Ok(None);
+        }
+        let mut proxy = Self::start(
+            transport.derp.unwrap_or_else(|| Arc::clone(&direct_dial)),
+            transport.control.unwrap_or(direct_dial),
+            control_host,
+        )
+        .await?;
+        proxy.routed = routed;
+        Ok(Some(proxy))
+    }
+
     async fn start(
         derp_dial: UnderlyingDial,
         control_dial: UnderlyingDial,
@@ -704,6 +760,11 @@ impl PolicyHttpProxy {
         let address = listener
             .local_addr()
             .context("read Tailscale policy proxy address")?;
+        let dials = Arc::new(RwLock::new(ProxyDials {
+            derp: derp_dial,
+            control: control_dial,
+        }));
+        let accept_dials = Arc::clone(&dials);
         let task = crate::runtime::dns::spawn_connector_task(async move {
             loop {
                 let (stream, peer) = match listener.accept().await {
@@ -713,8 +774,12 @@ impl PolicyHttpProxy {
                         return;
                     }
                 };
-                let derp_dial = Arc::clone(&derp_dial);
-                let control_dial = Arc::clone(&control_dial);
+                let (derp_dial, control_dial) = {
+                    let dials = accept_dials
+                        .read()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner());
+                    (Arc::clone(&dials.derp), Arc::clone(&dials.control))
+                };
                 let control_host = control_host.clone();
                 crate::runtime::dns::spawn_connector_task(async move {
                     if let Err(error) = serve_policy_proxy_connection(
@@ -730,7 +795,31 @@ impl PolicyHttpProxy {
                 });
             }
         });
-        Ok(Self { address, task })
+        Ok(Self {
+            address,
+            dials,
+            routed: (true, true),
+            task,
+        })
+    }
+
+    /// Whether `transport` routes the same connection kinds as this proxy.
+    fn accepts(&self, transport: &PolicyTransportDials) -> bool {
+        self.routed == (transport.derp.is_some(), transport.control.is_some())
+    }
+
+    /// Route later connections through `transport`; established ones stay.
+    fn rebind(&self, transport: PolicyTransportDials) {
+        let mut dials = self
+            .dials
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Some(derp) = transport.derp {
+            dials.derp = derp;
+        }
+        if let Some(control) = transport.control {
+            dials.control = control;
+        }
     }
 }
 
@@ -2283,6 +2372,101 @@ pub(crate) fn clear_session_scopes(prefix: &str) {
     sync_pool_metrics(&pool);
 }
 
+/// A session shared with a replacement engine, waiting to be bound to it.
+pub(crate) struct SessionRebinding {
+    session: Arc<TailscaleSession>,
+    key: PoolKey,
+    transport: PolicyTransportDials,
+    router: Option<Weak<crate::runtime::router::Router>>,
+}
+
+impl SessionRebinding {
+    /// Pool the session under `scope` too, unless a live session holds it.
+    pub(crate) fn alias(&self, scope: String) {
+        let key = PoolKey {
+            scope,
+            ..self.key.clone()
+        };
+        let mut pool = session_pool()
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if pool.get(&key).is_some_and(|current| !current.is_closed()) {
+            return;
+        }
+        pool.insert(key, Arc::clone(&self.session));
+        sync_pool_metrics(&pool);
+    }
+
+    /// Route the session's control and DERP connections, and its MagicDNS
+    /// routes, through the replacement engine.
+    pub(crate) fn apply(self) {
+        if let Some(proxy) = self.session._policy_proxy.as_ref() {
+            proxy.rebind(self.transport);
+        }
+        if let (Some(sink), Some(router)) = (self.session._dynamic_route_sink.as_ref(), self.router)
+        {
+            sink.retarget(router);
+        }
+    }
+}
+
+/// Share the running session pooled under `previous_scope` under `scope`
+/// as well, when its section, directories, binaries and physical dial are
+/// unchanged and the new transport routes the same connection kinds.
+#[allow(clippy::too_many_arguments)] // mirrors the pool identity of session_reused
+pub(crate) fn adopt_session(
+    previous_scope: String,
+    scope: String,
+    config: &TailscaleConfig,
+    directories: &RuntimeDirectories,
+    dial_options: super::DialOptions,
+    underlying_dial: Option<UnderlyingDial>,
+    router: Option<Weak<crate::runtime::router::Router>>,
+    control_dial: Option<UnderlyingDial>,
+) -> Option<SessionRebinding> {
+    let binaries = Binaries::resolve().ok()?;
+    let key = |scope| PoolKey {
+        scope,
+        config_digest: config.config_digest,
+        state_dir: directories.state_dir.clone(),
+        runtime_dir: directories.runtime_dir.clone(),
+        tailscaled: binaries.tailscaled.clone(),
+        tailscale: binaries.tailscale.clone(),
+        ecn: dial_options.ecn,
+        physical_dial: dial_options.physical_identity(),
+    };
+    let transport = PolicyTransportDials {
+        derp: underlying_dial,
+        control: control_dial,
+    };
+    let mut pool = session_pool()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let session = pool
+        .get(&key(previous_scope))
+        .filter(|session| !session.is_closed())
+        .cloned()?;
+    let transport_matches = session._policy_proxy.as_ref().map_or(
+        transport.derp.is_none() && transport.control.is_none(),
+        |proxy| proxy.accepts(&transport),
+    );
+    if !transport_matches || session._dynamic_route_sink.is_some() != router.is_some() {
+        return None;
+    }
+    let scope = key(scope);
+    if pool.get(&scope).is_some_and(|current| !current.is_closed()) {
+        return None;
+    }
+    pool.insert(scope.clone(), Arc::clone(&session));
+    sync_pool_metrics(&pool);
+    Some(SessionRebinding {
+        session,
+        key: scope,
+        transport,
+        router,
+    })
+}
+
 pub(crate) fn shutdown_sessions() {
     session_pool()
         .lock()
@@ -3764,6 +3948,109 @@ mod tests {
         assert_eq!(derp_calls.load(Ordering::Acquire), 1);
         control_task.await.unwrap();
         derp_task.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn policy_http_proxy_rebinds_only_routed_dials() {
+        let listener = || async {
+            let listener = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
+                .await
+                .unwrap();
+            let address = listener.local_addr().unwrap();
+            (address, tokio::spawn(echo_once(listener)))
+        };
+        let counted = |address: SocketAddr, calls: &Arc<AtomicUsize>| -> UnderlyingDial {
+            let calls = Arc::clone(calls);
+            Arc::new(move |_host, _port| {
+                calls.fetch_add(1, Ordering::AcqRel);
+                Box::pin(async move { Ok(AnyStream::new(TcpStream::connect(address).await?)) })
+            })
+        };
+        let (direct_address, direct_task) = listener().await;
+        let (first_address, first_task) = listener().await;
+        let (second_address, second_task) = listener().await;
+        let direct_calls = Arc::new(AtomicUsize::new(0));
+        let first_calls = Arc::new(AtomicUsize::new(0));
+        let second_calls = Arc::new(AtomicUsize::new(0));
+        let proxy = PolicyHttpProxy::for_transport(
+            PolicyTransportDials {
+                derp: Some(counted(first_address, &first_calls)),
+                control: None,
+            },
+            counted(direct_address, &direct_calls),
+            "control.example.test".to_string(),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        let derp_only = PolicyTransportDials {
+            derp: Some(counted(second_address, &second_calls)),
+            control: None,
+        };
+        assert!(proxy.accepts(&derp_only));
+        assert!(!proxy.accepts(&PolicyTransportDials {
+            derp: Some(counted(second_address, &second_calls)),
+            control: Some(counted(second_address, &second_calls)),
+        }));
+        assert!(!proxy.accepts(&PolicyTransportDials {
+            derp: None,
+            control: None,
+        }));
+        assert_proxy_echo(proxy.address, "derp.example.test:443", b"before").await;
+        proxy.rebind(derp_only);
+        assert_proxy_echo(proxy.address, "derp.example.test:443", b"after").await;
+        assert_proxy_echo(proxy.address, "control.example.test:443", b"direct").await;
+        assert_eq!(first_calls.load(Ordering::Acquire), 1);
+        assert_eq!(second_calls.load(Ordering::Acquire), 1);
+        assert_eq!(direct_calls.load(Ordering::Acquire), 1);
+        for task in [direct_task, first_task, second_task] {
+            task.await.unwrap();
+        }
+        assert!(
+            PolicyHttpProxy::for_transport(
+                PolicyTransportDials {
+                    derp: None,
+                    control: None,
+                },
+                counted(direct_address, &direct_calls),
+                "control.example.test".to_string(),
+            )
+            .await
+            .unwrap()
+            .is_none()
+        );
+    }
+
+    #[test]
+    fn dynamic_route_sink_moves_published_routes_to_a_new_router() {
+        use crate::runtime::router::{DynamicPolicyRoutes, RequestMeta, Router};
+        let router = || {
+            let profile = crate::profile::parse_str(
+                "[Rule]\nFINAL,REJECT\n",
+                &crate::profile::ParseOptions::default(),
+            )
+            .unwrap();
+            Arc::new(Router::from_profile(&profile, PathBuf::from(".")))
+        };
+        let peer = RequestMeta {
+            host: "peer.tailnet.example.test".into(),
+            port: 443,
+            ..Default::default()
+        };
+        let previous = router();
+        let current = router();
+        let sink = DynamicRouteSink::new(Arc::downgrade(&previous), "Tailnet");
+        assert!(sink.replace(DynamicPolicyRoutes {
+            domain_suffixes: vec!["tailnet.example.test".into()],
+            addresses: vec!["100.64.0.9".parse().unwrap()],
+        }));
+        assert_eq!(current.match_policy(&peer), "REJECT");
+
+        sink.retarget(Arc::downgrade(&current));
+        assert_eq!(current.match_policy(&peer), "Tailnet");
+        assert_eq!(previous.match_policy(&peer), "Tailnet");
+        drop(sink);
+        assert_eq!(current.match_policy(&peer), "REJECT");
     }
 
     async fn echo_once(listener: TcpListener) {

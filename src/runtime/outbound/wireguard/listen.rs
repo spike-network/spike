@@ -308,6 +308,7 @@ pub(super) async fn run_listen_peer(
                     status.error = None;
                 }
             }
+            PeerOutgoing::Transport(_) => {}
             PeerOutgoing::Packet(packet) => {
                 let Some(destination) = address else {
                     tracing::trace!(peer, "WireGuard peer has no address yet");

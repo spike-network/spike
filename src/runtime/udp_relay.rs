@@ -1197,31 +1197,7 @@ async fn open_leaf_datagram_inner(
             .map(str::to_string);
         let scope = engine.reusable_transport_scope(leaf_name, underlying.as_deref());
         let underlying_dial = underlying.map(|underlying| {
-            let engine = Arc::downgrade(engine);
-            let chain = chain.clone();
-            let probe_resolver = resolvers.probe.clone();
-            Arc::new(move |host: String, port: u16| {
-                let engine = engine.clone();
-                let underlying = underlying.clone();
-                let chain = chain.clone();
-                let probe_resolver = probe_resolver.clone();
-                Box::pin(async move {
-                    let engine = engine
-                        .upgrade()
-                        .context("Tailscale policy engine stopped")?;
-                    engine
-                        .dial_chained(&underlying, &host, port, chain, probe_resolver)
-                        .await
-                })
-                    as std::pin::Pin<
-                        Box<
-                            dyn std::future::Future<
-                                    Output = Result<crate::runtime::stream::AnyStream>,
-                                > + Send
-                                + 'static,
-                        >,
-                    >
-            }) as crate::runtime::outbound::tailscale::UnderlyingDial
+            engine.tailscale_underlying_dial(underlying, chain.clone(), resolvers.probe.clone())
         });
         Some(
             crate::runtime::outbound::tailscale::session_reused(
