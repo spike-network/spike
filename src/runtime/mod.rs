@@ -242,8 +242,7 @@ pub use effective_config::{
     EffectiveRuntime, EffectiveSmartPriority, effective_config,
 };
 pub use engine::{
-    LogFormat, RunOptions, RuntimeControl, TunDescriptor, run, run_embedded,
-    run_with_dashboard_assets,
+    RunOptions, RuntimeControl, TunDescriptor, run, run_embedded, run_with_dashboard_assets,
 };
 pub use general::{
     ControllerAccess, GeneralSettings, LogLevel, SkipPattern, UdpPolicyNotSupportedBehaviour,
@@ -266,6 +265,7 @@ pub use limits::{
     MAX_CONFIGURED_TIMEOUT, RuntimeLimits,
 };
 pub use listen::{ListenPlan, UnsafeListenerConfiguration};
+pub use observability::subscriber::LogFormat;
 pub use outbound::wireguard::editor::{
     WireGuardBlockChange, WireGuardPeerEditorDefinition, parse_wireguard_editor_peers,
     serialize_wireguard_editor_peers, update_wireguard_editor_blocks,

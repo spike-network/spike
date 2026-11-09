@@ -2168,7 +2168,7 @@ impl ControlPlane {
             .reload(tracing_subscriber::EnvFilter::new(level.env_filter()))
         {
             Ok(()) => {
-                crate::runtime::engine::set_runtime_log_verbose(
+                crate::runtime::observability::subscriber::set_runtime_log_verbose(
                     level == crate::runtime::general::LogLevel::Verbose,
                 );
                 serde_json::json!({ "ok": true, "level": level.env_filter() })
@@ -3027,7 +3027,7 @@ impl ControlPlane {
                 match self.log_filter.reload(tracing_subscriber::EnvFilter::new(
                     snap.general.loglevel.env_filter(),
                 )) {
-                    Ok(()) => crate::runtime::engine::set_runtime_log_verbose(
+                    Ok(()) => crate::runtime::observability::subscriber::set_runtime_log_verbose(
                         snap.general.loglevel == crate::runtime::general::LogLevel::Verbose,
                     ),
                     Err(error) => {
