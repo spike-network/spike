@@ -76,7 +76,7 @@ pub(super) fn check_ipv4_forwarding(
     ensure!(tun.is_some(), "Windows gateway requires a TUN interface");
     check_interfaces(
         interfaces,
-        crate::runtime::embedded_tun::WINDOWS_TUN_ADAPTER,
+        crate::runtime::network::WINDOWS_TUN_ADAPTER,
         |name| {
             let alias: Vec<u16> = name.encode_utf16().chain(Some(0)).collect();
             let mut row: MIB_IPINTERFACE_ROW = unsafe { std::mem::zeroed() };

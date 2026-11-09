@@ -6,14 +6,11 @@ use crate::runtime::RuntimeDirectories;
 use crate::runtime::capture::{CapturePlanReport, tun::TunDeviceConfig};
 use crate::runtime::dns::{DnsConfig, DnsHijackRule};
 use crate::runtime::general::GeneralSettings;
+use crate::runtime::network::WINDOWS_TUN_ADAPTER;
 use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::path::Path;
-
-/// Alias of the adapter the Windows service creates. It is never a physical
-/// outlet, even when a stale route still points at it.
-pub const WINDOWS_TUN_ADAPTER: &str = "Spike";
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]

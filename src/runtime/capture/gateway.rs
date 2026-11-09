@@ -670,7 +670,7 @@ fn validate_interface(interface: &str) -> Result<()> {
             "gateway interface `{interface}` contains unsupported characters"
         );
         ensure!(
-            !interface.eq_ignore_ascii_case(crate::runtime::embedded_tun::WINDOWS_TUN_ADAPTER),
+            !interface.eq_ignore_ascii_case(crate::runtime::network::WINDOWS_TUN_ADAPTER),
             "gateway interface is reserved for local transparent capture"
         );
     }

@@ -12,6 +12,10 @@ pub(crate) mod macos_route;
 #[cfg(any(windows, test))]
 pub(crate) mod windows;
 
+/// Alias of the adapter the Windows service creates. It is never a physical
+/// outlet, even when a stale route still points at it.
+pub const WINDOWS_TUN_ADAPTER: &str = "Spike";
+
 const CACHE_TTL: Duration = Duration::from_secs(5);
 
 /// Advanced across host sleep and wake so transports opened before the sleep
@@ -439,7 +443,7 @@ fn default_routes() -> (Vec<IpAddr>, Option<String>) {
 pub(crate) fn default_route_interface() -> anyhow::Result<String> {
     outlet::windows_physical_outlet(
         windows::default_routes_checked(),
-        crate::runtime::WINDOWS_TUN_ADAPTER,
+        WINDOWS_TUN_ADAPTER,
         windows::is_tunnel,
     )
 }
