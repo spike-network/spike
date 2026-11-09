@@ -1,4 +1,4 @@
-use spike_core::runtime::{ControlApiClient, ControlClientError};
+use spike_control_client::{ControlApiClient, ControlClientError};
 use std::io::{Read, Write};
 use std::net::TcpListener;
 use std::time::Duration;

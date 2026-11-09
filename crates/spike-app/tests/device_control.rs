@@ -1,6 +1,6 @@
 //! End-to-end contract for persistent gateway device-name overrides.
 
-use spike_core::runtime::{ControlApiClient, ControlAuth};
+use spike_control_client::{ControlApiClient, ControlAuth};
 use std::net::{Ipv4Addr, SocketAddr, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};

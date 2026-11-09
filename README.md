@@ -107,10 +107,10 @@ errors as success; unsupported or unreadable checks have an explicit status retr
 `spike-control-client` provides the blocking HTTP/Unix-socket client without
 depending on core or profile parsing. Test them independently with
 `cargo test -p spike-control-types -p spike-control-client`. Existing
-`spike_core::runtime` client and DTO exports remain supported; core therefore
-still depends on the client for compatibility. Its legacy status keeps the
-runtime `GatewayPlan`, while the standalone client returns `ControlGatewayPlan`
-with the same JSON fields and no runtime compilation methods.
+`spike_core::runtime` DTO exports remain supported, and their legacy status keeps
+the runtime `GatewayPlan`. Core does not depend on the client; Rust callers use
+`spike-control-client`, whose status returns `ControlGatewayPlan` with the same
+JSON fields and no runtime compilation methods.
 
 Clients outside Rust should derive or check their decoders against
 `crates/spike-control-types/control-types.schema.json`, a JSON Schema (draft

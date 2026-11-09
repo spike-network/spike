@@ -1,8 +1,4 @@
-use spike_core::runtime::{
-    ControlApiClient, ControlAuth, ControlClientError, ControlStatus, GatewayConfig, GatewayPlan,
-    OutboundMode,
-};
-use std::time::Duration;
+use spike_core::runtime::{ControlStatus, GatewayConfig, GatewayPlan, OutboundMode};
 
 fn legacy_status(gateway: Option<GatewayPlan>) -> ControlStatus {
     ControlStatus {
@@ -38,21 +34,7 @@ fn legacy_status(gateway: Option<GatewayPlan>) -> ControlStatus {
 }
 
 #[test]
-fn legacy_client_constructors_and_method_references_keep_their_types() {
-    type Constructor =
-        fn(&str, Option<ControlAuth>, Duration) -> Result<ControlApiClient, ControlClientError>;
-    let _: Constructor = ControlApiClient::new;
-    let _: fn(&ControlApiClient) -> Result<ControlStatus, ControlClientError> =
-        ControlApiClient::status;
-    #[cfg(unix)]
-    {
-        type UnixConstructor = fn(
-            &std::path::Path,
-            Option<ControlAuth>,
-            Duration,
-        ) -> Result<ControlApiClient, ControlClientError>;
-        let _: UnixConstructor = ControlApiClient::new_unix_socket;
-    }
+fn legacy_wire_type_reexports_keep_their_types() {
     let _: spike_control_types::OutboundMode = OutboundMode::Rule;
 }
 

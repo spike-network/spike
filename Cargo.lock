@@ -4231,7 +4231,6 @@ dependencies = [
  "smoltcp",
  "socket2",
  "spike-anytls",
- "spike-control-client",
  "spike-control-types",
  "spike-fs",
  "spike-profile",

@@ -1,11 +1,9 @@
-//! Compatibility exports for the extracted Control API contracts and client.
+//! Compatibility exports for the extracted Control API contracts.
 //!
 //! Runtime callers intentionally keep these paths while the wire contracts
-//! and blocking transport live in independent workspace packages.
+//! live in an independent workspace package. The blocking client is only
+//! available from `spike-control-client`.
 
-pub use spike_control_client::{
-    ControlApiClientImpl, ControlAuth, ControlClientError, ControlFailureKind,
-};
 pub use spike_control_types::{
     CONTROL_API_INFO_SCHEMA_VERSION, CONTROL_API_MIN_VERSION, CONTROL_API_RUNTIME_HEADER,
     CONTROL_API_VERSION, CONTROL_API_VERSION_HEADER, CONTROL_CONNECTION_SCHEMA_VERSION,
@@ -56,9 +54,6 @@ pub use spike_control_types::{
     ControlTrafficTotals, ControlVirtualIpEntry, ControlVirtualIpLookup,
     ControlVirtualIpLookupRequest, ControlWireGuardPeerStatus, ControlWireGuardStatus,
 };
-
-/// Legacy runtime client specializes status decoding with the runtime gateway plan.
-pub type ControlApiClient = ControlApiClientImpl<crate::runtime::GatewayPlan>;
 
 /// Legacy runtime status keeps its existing gateway field type.
 pub type ControlStatus = ControlStatusPayload<crate::runtime::GatewayPlan>;
