@@ -109,6 +109,39 @@ impl ControlPlane {
         self.submit_provider_request(request, false, true)
     }
 
+    /// Re-downloads the remote rule sets and scripts an installed module
+    /// references, so installing a module again from its URL also renews
+    /// its resources. Resources fetched while the install activated (at or
+    /// after `installed_at`) are skipped. Runs in the background: a failed
+    /// download is reported on the resource and never undoes the install.
+    pub(super) fn refresh_module_resources(self: &Arc<Self>, module: &str, installed_at: u64) {
+        let ids: Vec<_> = self
+            .external_provider_inventory(&self.current())
+            .into_iter()
+            .filter(|provider| {
+                provider.source_kind == "remote"
+                    && matches!(provider.type_name.as_str(), "ruleset" | "script")
+                    && provider
+                        .references
+                        .iter()
+                        .any(|reference| reference.from_module.as_deref() == Some(module))
+                    && provider
+                        .last_updated_unix
+                        .is_none_or(|updated| updated < installed_at)
+            })
+            .map(|provider| provider.id)
+            .collect();
+        if ids.is_empty() {
+            return;
+        }
+        if let Err(error) = self.start_provider_refresh_request(Request {
+            id: None,
+            ids: Some(ids),
+        }) {
+            tracing::warn!(module, error = %error, "module resource refresh was not started");
+        }
+    }
+
     fn submit_provider_request(
         self: &Arc<Self>,
         request: Request,

@@ -4075,7 +4075,7 @@ impl ControlPlane {
         }
     }
 
-    pub(crate) async fn surge_modules_update(&self, body: &Value) -> Result<Value> {
+    pub(crate) async fn surge_modules_update(self: &Arc<Self>, body: &Value) -> Result<Value> {
         let _guard = self.module_updates.gate.lock().await;
         match self.update_modules(body, None).await {
             Ok(value) => Ok(value),
@@ -4283,7 +4283,7 @@ impl ControlPlane {
     }
 
     pub(super) async fn update_modules(
-        &self,
+        self: &Arc<Self>,
         body: &Value,
         expected_profile: Option<&Path>,
     ) -> Result<Value> {
@@ -4396,16 +4396,24 @@ impl ControlPlane {
                     .map_err(|error| anyhow::anyhow!(error))?;
             }
             let text = self.fetch_module_text(&url).await?;
-            return self
-                .commit_module_update(expected_profile, move |catalog| {
-                    catalog.install(&name, &url, text.as_bytes())?;
+            let started = unix_time_millis() / 1000;
+            let mut installed = None;
+            let result = self
+                .commit_module_update(expected_profile, |catalog| {
+                    installed = Some(catalog.install(&name, &url, text.as_bytes())?.name);
                     if let Some(arguments) = arguments {
                         catalog.set_arguments(&name, arguments)?;
                     }
                     catalog.set_enabled(&name, enabled)?;
                     Ok(())
                 })
-                .await;
+                .await?;
+            if result.get("error").is_none()
+                && let Some(installed) = installed
+            {
+                self.refresh_module_resources(&installed, started);
+            }
+            return Ok(result);
         }
         if let Some(arguments) = body.get("arguments") {
             let name = body

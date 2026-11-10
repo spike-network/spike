@@ -26,6 +26,7 @@ struct ProviderResponse {
     script_body: Vec<u8>,
     country_body: Vec<u8>,
     asn_body: Vec<u8>,
+    module_body: Vec<u8>,
 }
 
 struct ProviderServer {
@@ -56,6 +57,7 @@ impl ProviderServer {
             country_body: include_bytes!("../../../testdata/fixtures/GeoLite2-Country-Test.mmdb")
                 .to_vec(),
             asn_body: include_bytes!("../../../testdata/fixtures/GeoLite2-ASN-Test.mmdb").to_vec(),
+            module_body: Vec::new(),
         }));
         let policy_requests = Arc::new(AtomicU64::new(0));
         let rules_requests = Arc::new(AtomicU64::new(0));
@@ -140,6 +142,11 @@ impl ProviderServer {
                             (
                                 "200 OK",
                                 thread_response.lock().unwrap().country_body.clone(),
+                            )
+                        } else if path == "/module.sgmodule" {
+                            (
+                                "200 OK",
+                                thread_response.lock().unwrap().module_body.clone(),
                             )
                         } else if path == "/asn.mmdb" {
                             thread_asn_requests.fetch_add(1, Ordering::Relaxed);
@@ -2355,5 +2362,63 @@ fn ordinary_reload_activates_stale_rules_before_background_refresh() {
         &runtime,
         |status| status["provider_refresh"]["successes_total"].as_u64() >= Some(1),
         "background ruleset refresh completion",
+    );
+}
+
+#[test]
+fn reinstalling_a_module_by_url_redownloads_its_remote_resources() {
+    let _test_guard = lock_provider_refresh_test();
+    let server = ProviderServer::start("Node-A");
+    server.response.lock().unwrap().module_body = format!(
+        "#!name=Mock module\n[Rule]\nRULE-SET,{},REJECT,update-interval=86400\n\
+         [Script]\nmock-script = type=cron,cronexp=\"0 3 * * *\",script-path={}\n",
+        server.url("/rules"),
+        server.url("/script.js")
+    )
+    .into_bytes();
+    let runtime = RunningSpike::start_with_profile(format!(
+        "[General]\nloglevel=error\nhttp-api={CONTROL_PASSWORD}@127.0.0.1:1\n[Rule]\nFINAL,DIRECT\n"
+    ));
+    let install = || {
+        let installed = runtime.compatible_json(
+            reqwest::Method::POST,
+            "/v1/modules",
+            serde_json::json!({"name": "Mock", "url": server.url("/module.sgmodule")}),
+        );
+        assert_eq!(installed["ok"], true, "{installed}");
+    };
+    let wait = |counter: &AtomicU64, at_least: u64, what: &str| {
+        for _ in 0..240 {
+            if counter.load(Ordering::Relaxed) >= at_least {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(25));
+        }
+        panic!("timed out waiting for {what}");
+    };
+
+    install();
+    wait(&server.rules_requests, 1, "the first rule set download");
+    wait(&server.script_requests, 1, "the script download");
+    // A first install downloads while it activates and adds no refresh.
+    std::thread::sleep(Duration::from_millis(300));
+    let rules = server.rules_requests.load(Ordering::Relaxed);
+    let scripts = server.script_requests.load(Ordering::Relaxed);
+    std::thread::sleep(Duration::from_millis(300));
+    assert_eq!(server.rules_requests.load(Ordering::Relaxed), rules);
+    assert_eq!(server.script_requests.load(Ordering::Relaxed), scripts);
+
+    // Cache timestamps have one-second resolution.
+    std::thread::sleep(Duration::from_millis(1100));
+    install();
+    wait(
+        &server.rules_requests,
+        rules + 1,
+        "the rule set download after reinstall",
+    );
+    wait(
+        &server.script_requests,
+        scripts + 1,
+        "the script download after reinstall",
     );
 }
