@@ -147,3 +147,65 @@ async fn saturated_stream_set_keeps_the_connection_driver_active() {
     server.abort();
     client.abort();
 }
+
+#[tokio::test]
+async fn aborted_request_bodies_return_their_connection_window() {
+    let (client_io, server_io) = duplex(1024 * 1024);
+    let server = tokio::spawn(async move {
+        let mut connection = h2::server::handshake(server_io).await.unwrap();
+        serve_mitm_h2_streams(&mut connection, |request, mut respond| async move {
+            let aborted = request.uri().path() == "/abort";
+            let mut body = request.into_body();
+            if aborted {
+                // Read without releasing capacity until the client resets the
+                // stream; the reset alone must return the connection window.
+                while let Some(Ok(_)) = body.data().await {}
+                return;
+            }
+            super::discard_h2_body(&mut body).await.unwrap();
+            super::send_h2_response(&mut respond, 200, &[], b"mock-ok".to_vec())
+                .await
+                .unwrap();
+        })
+        .await
+        .unwrap();
+    });
+
+    let (mut sender, connection) = h2::client::handshake(client_io).await.unwrap();
+    let client = tokio::spawn(async move { connection.await.unwrap() });
+    let request = |path: &str| {
+        Request::builder()
+            .method("POST")
+            .uri(format!("https://example.test{path}"))
+            .body(())
+            .unwrap()
+    };
+    tokio::time::timeout(Duration::from_secs(2), async move {
+        // Together the aborted bodies exceed the default 64 KiB connection window.
+        for _ in 0..4 {
+            sender = sender.ready().await.unwrap();
+            let (response, mut send) = sender.send_request(request("/abort"), false).unwrap();
+            let mut data = Bytes::from(vec![0; 40 * 1024]);
+            while !data.is_empty() {
+                send.reserve_capacity(data.len());
+                let capacity = std::future::poll_fn(|context| send.poll_capacity(context))
+                    .await
+                    .unwrap()
+                    .unwrap();
+                let chunk = data.split_to(capacity.min(data.len()));
+                send.send_data(chunk, false).unwrap();
+            }
+            send.send_reset(h2::Reason::CANCEL);
+            drop(response);
+        }
+        sender = sender.ready().await.unwrap();
+        let (response, mut send) = sender.send_request(request("/final"), false).unwrap();
+        send_body(&mut send, Bytes::from(vec![0; 40 * 1024])).await;
+        assert_eq!(response.await.unwrap().status(), 200);
+    })
+    .await
+    .expect("aborted HTTP/2 streams kept their connection window");
+
+    server.abort();
+    client.abort();
+}
