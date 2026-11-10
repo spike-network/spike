@@ -865,10 +865,50 @@ fn host_list_strings(list: &HostList) -> Vec<String> {
 }
 
 pub(crate) fn redact_profile_text(text: &str) -> String {
+    let mut general = false;
     text.lines()
-        .map(redact_profile_line)
+        .map(|line| {
+            let trimmed = line.trim();
+            if let Some(name) = trimmed
+                .strip_prefix('[')
+                .and_then(|rest| rest.strip_suffix(']'))
+            {
+                general = name.trim().eq_ignore_ascii_case("General");
+            }
+            general
+                .then(|| redact_general_credentials(line))
+                .flatten()
+                .unwrap_or_else(|| redact_profile_line(line))
+        })
         .collect::<Vec<_>>()
         .join("\n")
+}
+
+/// Masks the credential of a `[General]` key that carries one. Listen
+/// addresses stay readable; a trailing comment is dropped because it may
+/// repeat the credential.
+fn redact_general_credentials(line: &str) -> Option<String> {
+    let code = crate::profile::strip_inline_comment(line).0.trim_end();
+    let eq = code.find('=')?;
+    let value = &code[eq + 1..];
+    let prefix = &code[..eq + 1 + value.len() - value.trim_start().len()];
+    let value = value.trim_start();
+    let masked = match code[..eq].trim().to_ascii_lowercase().as_str() {
+        "http-api" | "external-controller-access" | "http-listen" | "socks5-listen" => value
+            .split(',')
+            .map(|entry| match entry.rfind('@') {
+                Some(at) => {
+                    let lead = &entry[..entry.len() - entry.trim_start().len()];
+                    format!("{lead}{REDACTED}{}", &entry[at..])
+                }
+                None => entry.to_owned(),
+            })
+            .collect::<Vec<_>>()
+            .join(","),
+        "wifi-access-http-auth" if !value.is_empty() => REDACTED.to_owned(),
+        _ => return None,
+    };
+    Some(format!("{prefix}{masked}"))
 }
 
 fn redact_profile_line(line: &str) -> String {
@@ -887,12 +927,6 @@ fn redact_profile_line(line: &str) -> String {
     }
     if remote_cache::looks_like_url(line) || line.to_ascii_lowercase().contains("managed-config") {
         return remote_cache::redact_remote_url(&redacted);
-    }
-    if line.to_ascii_lowercase().contains("http-api")
-        && let Some(at) = redacted.find('@')
-        && let Some(eq) = redacted[..at].rfind('=')
-    {
-        return format!("{}<redacted>{}", &redacted[..=eq], &redacted[at..]);
     }
     redacted
 }
@@ -1058,6 +1092,40 @@ mod tests {
             shared
                 .iter()
                 .all(|listener| listener.authentication == "basic")
+        );
+    }
+
+    #[test]
+    fn profile_text_masks_general_credentials_and_keeps_addresses() {
+        let text = "[General]\n\
+            http-api = mock-secret@127.0.0.1:6170 # mock-secret\n\
+            external-controller-access=mock-secret@0.0.0.0:6171\n\
+            http-listen = mock-user:mock-pass@0.0.0.0:18080, 127.0.0.1:18081,mock-secret@[::]:18082\n\
+            socks5-listen = 127.0.0.1:18083 // local only\n\
+            wifi-access-http-auth = mock-user:mock-pass\n\
+            loglevel = notify # kept\n\
+            [Proxy]\n\
+            http-api-node = http, 192.0.2.1, 8080, username=mock-user, password=mock-pass\n\
+            [Rule]\n\
+            FINAL,DIRECT";
+        let redacted = redact_profile_text(text);
+        assert!(!redacted.contains("mock-secret"), "{redacted}");
+        assert!(!redacted.contains("mock-pass"), "{redacted}");
+        assert_eq!(
+            redacted.lines().collect::<Vec<_>>()[1..6],
+            [
+                "http-api = <redacted>@127.0.0.1:6170",
+                "external-controller-access=<redacted>@0.0.0.0:6171",
+                "http-listen = <redacted>@0.0.0.0:18080, 127.0.0.1:18081,<redacted>@[::]:18082",
+                "socks5-listen = 127.0.0.1:18083",
+                "wifi-access-http-auth = <redacted>",
+            ]
+        );
+        assert!(redacted.contains("loglevel = notify # kept"));
+        assert!(redacted.contains("username=mock-user, password=<redacted>"));
+        assert_eq!(
+            redact_profile_text("[Proxy]\nhttp-listen = mock-secret@example.test"),
+            "[Proxy]\nhttp-listen = mock-secret@example.test"
         );
     }
 

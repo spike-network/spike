@@ -285,6 +285,7 @@ for timing boundaries and coverage.
 - TLS certificate verification is enabled by default.
 - Remote resources enforce SSRF, redirect, timeout, and size boundaries; public origins require HTTPS except for rule and policy lists.
 - Credentials, private keys, authentication headers, and sensitive remote URL components are redacted from effective configuration, API output, and normal logs.
+- Profile exports and the effective profile diff mask the `[General]` control API keys (`http-api`, `external-controller-access`), listener credentials (`http-listen`, `socks5-listen`), and `wifi-access-http-auth`; listen addresses stay readable and trailing comments on those lines are dropped.
 - Reload builds a complete candidate snapshot before switching; a failed candidate leaves the active snapshot serving traffic.
 - TUN routes, nftables state, sockets, temporary files, and child processes are owner-scoped and cleaned up transactionally where the platform permits.
 - `DIRECT` fallback is never used to hide an unknown policy, invalid chain, authentication failure, or unsupported UDP composition.

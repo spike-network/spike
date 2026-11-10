@@ -1855,7 +1855,8 @@ fn http_api_separates_spike_native_and_surge_compat_routes() {
     );
     let text = current["profile"].as_str().unwrap();
     assert!(text.contains("[Proxy]"));
-    assert!(!text.contains(CONTROL_PASSWORD) || text.contains("<redacted>"));
+    assert!(!text.contains(CONTROL_PASSWORD), "{text}");
+    assert!(text.contains("http-api = <redacted>@127.0.0.1:"), "{text}");
 
     let switched = response_json(
         post_json(

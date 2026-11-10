@@ -4698,8 +4698,13 @@ fn profile_comparison(
     before: &crate::profile::Profile,
     after: &crate::profile::Profile,
 ) -> (Vec<Value>, String) {
-    let before = profile_lines(before).join("\n");
-    let after = profile_lines(after).join("\n");
+    // Both sides go through the export redaction: unchanged context lines
+    // and module-added lines can carry credentials too.
+    let redact = |profile| {
+        crate::runtime::effective_config::redact_profile_text(&profile_lines(profile).join("\n"))
+    };
+    let before = redact(before);
+    let after = redact(after);
     if before == after {
         return (Vec::new(), String::new());
     }
@@ -5045,6 +5050,30 @@ mod profile_diff_tests {
         assert!(diff.starts_with("--- original\n+++ effective\n"));
         assert!(diff.contains("@@"));
         assert!(diff.contains("-DOMAIN,a.test,DIRECT"));
+    }
+
+    #[test]
+    fn redacts_credentials_in_changes_and_context() {
+        let before = profile(
+            "[General]\nhttp-api = mock-secret@127.0.0.1:6170\n[Proxy]\nnode = http, 192.0.2.1, 8080, password=mock-pass\n[Rule]\nFINAL,DIRECT\n",
+        );
+        let after = profile(
+            "[General]\nhttp-api = mock-secret@127.0.0.1:6170\nhttp-listen = mock-user:mock-pass@127.0.0.1:18080\n[Proxy]\nnode = http, 192.0.2.1, 8080, password=mock-pass\n[Rule]\nFINAL,DIRECT\n",
+        );
+        let (changes, diff) = profile_comparison(&before, &after);
+        assert_eq!(changes.len(), 1);
+        assert_eq!(
+            changes[0]["text"],
+            "http-listen = <redacted>@127.0.0.1:18080"
+        );
+        assert!(
+            diff.contains(" http-api = <redacted>@127.0.0.1:6170"),
+            "{diff}"
+        );
+        assert!(
+            !diff.contains("mock-secret") && !diff.contains("mock-pass"),
+            "{diff}"
+        );
     }
 
     #[test]
