@@ -491,7 +491,8 @@ enum Commands {
     Summary(management_cli::QueryArgs),
     /// Show active routing, group selections, and feature settings
     Environment(management_cli::QueryArgs),
-    /// Change active environment settings (key=value; applied sequentially)
+    /// Change active environment settings (key=value). Every key is checked
+    /// first, then the changes are applied in order
     Set(management_cli::SetArgs),
     /// Compare the original profile with the effective profile
     #[command(name = "profile-diff")]

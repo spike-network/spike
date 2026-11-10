@@ -417,6 +417,8 @@ fn environment_aggregates_live_routing_groups_and_features() {
 #[test]
 fn set_applies_validated_environment_changes_through_native_routes() {
     let api = MockApi::start(vec![
+        r#"{"schema_version":1,"ok":true,"revision":7,"groups":[{"name":"Proxy","kind":"select","members":["Node"],"selected":"Node"}]}"#.into(),
+        r#"{"schema_version":1,"ok":true,"features":[{"name":"rewrite","label":"Rewrite","enabled":false,"mutable":true,"available":true}]}"#.into(),
         r#"{"schema_version":1,"ok":true,"mode":"global","global_policy":"Proxy"}"#.into(),
         r#"{"schema_version":1,"ok":true,"revision":3,"group":"Proxy","member":"Node","override_active":true}"#.into(),
         r#"{"ok":true,"name":"rewrite","enabled":true}"#.into(),
@@ -441,16 +443,18 @@ fn set_applies_validated_environment_changes_through_native_routes() {
     assert_eq!(result["applied"][0]["key"], "outbound.mode");
     assert_eq!(result["applied"][1]["value"], "Proxy");
     let requests = api.finish();
-    assert!(requests[0].starts_with("PUT /spike/outbound HTTP/1.1"));
+    assert!(requests[0].starts_with("GET /spike/groups HTTP/1.1"));
+    assert!(requests[1].starts_with("GET /spike/features HTTP/1.1"));
+    assert!(requests[2].starts_with("PUT /spike/outbound HTTP/1.1"));
     let outbound_body: Value =
-        serde_json::from_str(requests[0].split_once("\r\n\r\n").unwrap().1).unwrap();
+        serde_json::from_str(requests[2].split_once("\r\n\r\n").unwrap().1).unwrap();
     assert_eq!(outbound_body["mode"], "global");
     assert_eq!(outbound_body["policy"], "Proxy");
-    assert!(requests[1].starts_with("POST /spike/select HTTP/1.1"));
+    assert!(requests[3].starts_with("POST /spike/select HTTP/1.1"));
     let selection_body: Value =
-        serde_json::from_str(requests[1].split_once("\r\n\r\n").unwrap().1).unwrap();
+        serde_json::from_str(requests[3].split_once("\r\n\r\n").unwrap().1).unwrap();
     assert_eq!(selection_body["retest_active"], false);
-    assert!(requests[2].starts_with("POST /spike/features HTTP/1.1"));
+    assert!(requests[4].starts_with("POST /spike/features HTTP/1.1"));
 
     let invalid = run(&[
         "set",
@@ -466,6 +470,8 @@ fn set_applies_validated_environment_changes_through_native_routes() {
 #[test]
 fn set_reports_partial_application_when_a_later_change_fails() {
     let api = MockApi::start(vec![
+        r#"{"schema_version":1,"ok":true,"revision":7,"groups":[{"name":"Proxy","kind":"select","members":["Node"],"selected":"Node"}]}"#.into(),
+        r#"{"schema_version":1,"ok":true,"features":[{"name":"rewrite","label":"Rewrite","enabled":false,"mutable":true,"available":true}]}"#.into(),
         r#"{"schema_version":1,"ok":true,"revision":3,"group":"Proxy","member":"Node","override_active":true}"#.into(),
         r#"{"ok":false,"name":"rewrite","enabled":false}"#.into(),
     ]);
@@ -482,7 +488,7 @@ fn set_reports_partial_application_when_a_later_change_fails() {
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(stderr.contains("1 setting(s) were applied"), "{stderr}");
     assert!(stderr.contains("not atomic"), "{stderr}");
-    assert_eq!(api.finish().len(), 2);
+    assert_eq!(api.finish().len(), 4);
 
     let duplicate = run(&[
         "set",
@@ -493,6 +499,43 @@ fn set_reports_partial_application_when_a_later_change_fails() {
     ]);
     assert!(!duplicate.status.success());
     assert!(String::from_utf8_lossy(&duplicate.stderr).contains("specified more than once"));
+}
+
+#[test]
+fn set_rejects_unassignable_key_paths_before_applying_anything() {
+    let api = MockApi::start(vec![
+        r#"{"schema_version":1,"ok":true,"revision":7,"groups":[{"name":"Proxy","kind":"select","members":["Node"],"selected":"Node"}]}"#.into(),
+        r#"{"schema_version":1,"ok":true,"features":[{"name":"rewrite","label":"Rewrite","enabled":true,"mutable":true,"available":true},{"name":"enhanced_mode","label":"Enhanced Mode","enabled":false,"mutable":false,"available":true}]}"#.into(),
+    ]);
+    let output = run(&[
+        "set",
+        "outbound.mode=rule",
+        "group_selection.proxy=Node",
+        "group_selection.Missing=Node",
+        "features.rewrite=off",
+        "features.enhanced-mode=on",
+        "features.mock_feature=on",
+        "--url",
+        &api.url,
+    ]);
+    assert!(!output.status.success());
+    assert!(output.stdout.is_empty());
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains("no settings were applied"), "{stderr}");
+    assert!(
+        stderr.contains("group_selection.Missing (unknown policy group)"),
+        "{stderr}"
+    );
+    assert!(stderr.contains("(not changeable)"), "{stderr}");
+    assert!(
+        stderr.contains("features.mock_feature (unknown feature)"),
+        "{stderr}"
+    );
+    assert!(!stderr.contains("group_selection.proxy "), "{stderr}");
+    assert!(!stderr.contains("features.rewrite "), "{stderr}");
+    let requests = api.finish();
+    assert_eq!(requests.len(), 2);
+    assert!(requests.iter().all(|request| request.starts_with("GET ")));
 }
 
 #[test]

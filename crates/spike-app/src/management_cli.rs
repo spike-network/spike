@@ -1006,7 +1006,10 @@ fn parse_set_change(assignment: &str) -> Result<SetChange> {
             "ScriptingEnabled" => Some("scripting"),
             _ => None,
         });
-        let Some(feature) = feature.filter(|name| !name.is_empty()) else {
+        let Some(feature) = feature
+            .filter(|name| !name.is_empty())
+            .map(canonical_feature_name)
+        else {
             anyhow::bail!("unsupported environment setting: {key}");
         };
         let enabled = match value.to_ascii_lowercase().as_str() {
@@ -1017,12 +1020,53 @@ fn parse_set_change(assignment: &str) -> Result<SetChange> {
         (
             format!("features.{feature}"),
             SetAction::Feature {
-                name: feature.to_owned(),
+                name: feature,
                 enabled,
             },
         )
     };
     Ok(SetChange { key, action })
+}
+
+/// Checks every key path against the running engine before anything is
+/// applied: the policy group must exist and the feature must be one the
+/// engine reports as mutable. Values are left to the routes that apply them.
+fn unassignable_settings(
+    client: &ControlApiClient,
+    changes: &[SetChange],
+) -> Result<Vec<String>, ControlClientError> {
+    let wants = |group: bool| {
+        changes.iter().any(|change| match change.action {
+            SetAction::GroupSelection { .. } => group,
+            SetAction::Feature { .. } => !group,
+            _ => false,
+        })
+    };
+    let groups = wants(true).then(|| client.groups()).transpose()?;
+    let features = wants(false)
+        .then(|| client.get_json::<ControlFeatures>("features"))
+        .transpose()?;
+    Ok(changes
+        .iter()
+        .filter_map(|change| match &change.action {
+            SetAction::GroupSelection { group, .. } => groups
+                .as_ref()?
+                .groups
+                .iter()
+                .all(|known| known.name != *group && !known.name.eq_ignore_ascii_case(group))
+                .then(|| format!("{} (unknown policy group)", change.key)),
+            SetAction::Feature { name, .. } => {
+                match features.as_ref()?.features.iter().find(|f| f.name == *name) {
+                    None => Some(format!("{} (unknown feature)", change.key)),
+                    Some(feature) if !feature.mutable => {
+                        Some(format!("{} (not changeable)", change.key))
+                    }
+                    Some(_) => None,
+                }
+            }
+            _ => None,
+        })
+        .collect())
 }
 
 pub(super) fn run_set(args: SetArgs, runtime_dir: &Path) -> Result<ExitCode> {
@@ -1042,6 +1086,14 @@ pub(super) fn run_set(args: SetArgs, runtime_dir: &Path) -> Result<ExitCode> {
         Ok(client) => client,
         Err(error) => return Ok(report_control_error(error)),
     };
+    match unassignable_settings(&client, &changes) {
+        Ok(rejected) if rejected.is_empty() => {}
+        Ok(rejected) => anyhow::bail!(
+            "no settings were applied; cannot assign {}",
+            rejected.join(", ")
+        ),
+        Err(error) => return Ok(report_control_error(error)),
+    }
     let mode = changes.iter().find_map(|change| match change.action {
         SetAction::Mode(mode) => Some(mode),
         _ => None,
