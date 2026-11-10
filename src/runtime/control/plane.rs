@@ -1990,9 +1990,7 @@ impl ControlPlane {
                 enabled
             }
             "enhanced_mode" | "packet_capture" => {
-                bail!(
-                    "feature `{name}` is controlled by the macOS application, not the embedded runtime"
-                )
+                bail!("feature `{name}` is controlled by the macOS application, not the engine")
             }
             _ => bail!("unsupported feature `{name}`"),
         };
@@ -2265,7 +2263,7 @@ impl ControlPlane {
         self.transparent.gateway_config.store(config.map(Arc::new));
         if let Err(error) = self.reload_snapshot_locked(false, false, true).await {
             self.transparent.gateway_config.store(previous);
-            return Err(error.context("apply embedded TUN gateway configuration"));
+            return Err(error.context("apply engine TUN gateway configuration"));
         }
         // A freshly attached plan must describe the active profile; otherwise
         // the host would restart Enhanced Mode with the same stale plan forever.

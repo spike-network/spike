@@ -37,7 +37,7 @@ impl EmbeddedRuntime {
     /// [`EmbeddedRuntime::wait_ready`] before sending requests.
     pub fn create(config_json: &str) -> Result<Self> {
         let config: EmbeddedConfig =
-            serde_json::from_str(config_json).context("parse embedded runtime configuration")?;
+            serde_json::from_str(config_json).context("parse engine configuration")?;
         Ok(Self {
             runtime: SpikeRuntime::start(config)?,
         })
@@ -154,6 +154,15 @@ mod tests {
 
     fn parse(envelope: &str) -> Value {
         serde_json::from_str(envelope).unwrap()
+    }
+
+    #[test]
+    fn invalid_engine_configuration_uses_engine_terminology() {
+        let error = match EmbeddedRuntime::create("{") {
+            Ok(_) => panic!("invalid engine configuration was accepted"),
+            Err(error) => error,
+        };
+        assert_eq!(error.to_string(), "parse engine configuration");
     }
 
     #[test]

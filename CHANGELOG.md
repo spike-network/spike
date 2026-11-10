@@ -213,6 +213,9 @@ in the compatibility, protocol maturity, interoperability, and performance docum
 
 ### Fixed
 
+- Host startup, readiness and shutdown errors refer to the engine consistently,
+  while retaining the underlying failure details.
+
 - Proxy endpoint dials honor the active profile's ordered Host mappings and
   per-domain DNS servers instead of bypassing them through system DNS. Endpoint
   resolution retains snapshot isolation, address-family and interface constraints.

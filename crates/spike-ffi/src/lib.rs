@@ -679,7 +679,7 @@ impl SpikeRuntime {
             .enable_all()
             .thread_name("spike-runtime")
             .build()
-            .context("create embedded async runtime")?;
+            .context("create engine executor")?;
         let executor = runtime.handle().clone();
         let control = match (descriptor, plan) {
             (Some(descriptor), Some(plan)) => RuntimeControl::with_helper_tun(descriptor, plan),
@@ -696,7 +696,7 @@ impl SpikeRuntime {
                 let _exit: std::sync::mpsc::Sender<()> = exit;
                 let _ = host_executor.block_on(run_embedded(options, None, runtime_control));
             })
-            .context("start embedded runtime thread")?;
+            .context("start engine thread")?;
         Ok(Self {
             control,
             executor,
@@ -718,7 +718,7 @@ impl SpikeRuntime {
                 })
                 .with_context(|| {
                     format!(
-                        "embedded runtime did not become ready within {} ms",
+                        "engine did not become ready within {} ms",
                         timeout.as_millis()
                     )
                 })??,
@@ -732,9 +732,7 @@ impl SpikeRuntime {
     }
 
     fn plane(&self) -> Result<Arc<ControlPlane>> {
-        self.control
-            .control_plane()
-            .context("embedded runtime is not ready")
+        self.control.control_plane().context("engine is not ready")
     }
 
     /// Runs one request as its own task. A shutdown releases the caller with
@@ -748,7 +746,7 @@ impl SpikeRuntime {
                 biased;
                 result = task => result.context("runtime request task failed")?,
                 () = self.control.shutdown_requested() => {
-                    anyhow::bail!("embedded runtime is stopping")
+                    anyhow::bail!("engine is stopping")
                 }
             }
         })
@@ -1509,7 +1507,7 @@ pub unsafe extern "C" fn spike_runtime_create_with_tun(
         // SAFETY: required by this function's C contract.
         let config_json = unsafe { parse_c_string(config_json, "config_json") }?;
         let mut config: EmbeddedConfig =
-            serde_json::from_str(config_json).context("parse embedded runtime configuration")?;
+            serde_json::from_str(config_json).context("parse engine configuration")?;
         config.tun_descriptor = Some(descriptor);
         SpikeRuntime::start(config)
     })();
@@ -1631,7 +1629,7 @@ pub unsafe extern "C" fn spike_runtime_create(
         // SAFETY: Required by this function's public contract.
         let config_json = unsafe { parse_c_string(config_json, "config_json") }?;
         let config: EmbeddedConfig =
-            serde_json::from_str(config_json).context("parse embedded runtime configuration")?;
+            serde_json::from_str(config_json).context("parse engine configuration")?;
         SpikeRuntime::start(config)
     })();
     match result {

@@ -284,7 +284,7 @@ impl RuntimeControl {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .clone()
-            .context("this embedded runtime does not support hot TUN attachment")?;
+            .context("this engine does not support hot TUN attachment")?;
         let (reply, result) = oneshot::channel();
         sender
             .send(DynamicTunRequest::Attach {
@@ -293,10 +293,10 @@ impl RuntimeControl {
                 raw_ip,
                 reply,
             })
-            .map_err(|_| anyhow::anyhow!("embedded TUN manager stopped"))?;
+            .map_err(|_| anyhow::anyhow!("engine TUN manager stopped"))?;
         result
             .await
-            .context("embedded TUN manager closed without a reply")?
+            .context("engine TUN manager closed without a reply")?
     }
 
     #[cfg(any(target_os = "macos", windows))]
@@ -308,14 +308,14 @@ impl RuntimeControl {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .clone()
-            .context("this embedded runtime does not support hot TUN detachment")?;
+            .context("this engine does not support hot TUN detachment")?;
         let (reply, result) = oneshot::channel();
         sender
             .send(DynamicTunRequest::Detach { reply })
-            .map_err(|_| anyhow::anyhow!("embedded TUN manager stopped"))?;
+            .map_err(|_| anyhow::anyhow!("engine TUN manager stopped"))?;
         result
             .await
-            .context("embedded TUN manager closed without a reply")?
+            .context("engine TUN manager closed without a reply")?
     }
 
     pub fn shutdown(&self) {
@@ -359,10 +359,10 @@ impl RuntimeControl {
                     RuntimeLifecycleState::Starting => {}
                     RuntimeLifecycleState::Running(plane) => return Ok(Arc::clone(plane)),
                     RuntimeLifecycleState::Stopped(Some(error)) => {
-                        anyhow::bail!("embedded runtime failed to start: {error}")
+                        anyhow::bail!("engine failed to start: {error}")
                     }
                     RuntimeLifecycleState::Stopped(None) => {
-                        anyhow::bail!("embedded runtime stopped before becoming ready")
+                        anyhow::bail!("engine stopped before becoming ready")
                     }
                 }
             }
@@ -1393,9 +1393,9 @@ async fn run_with_shutdown_source(
             stop.cancel();
         }
         if let Some(task) = dynamic_tun_task
-            && let Err(error) = task.await.context("join embedded TUN manager")?
+            && let Err(error) = task.await.context("join engine TUN manager")?
         {
-            warn!(%error, "embedded TUN manager failed during shutdown");
+            warn!(%error, "engine TUN manager failed during shutdown");
         }
     }
     if let Err(error) = systemd.stopping() {
@@ -3307,8 +3307,19 @@ mod tests {
             Ok(_) => panic!("runtime unexpectedly became ready"),
             Err(error) => error,
         };
-        assert!(error.to_string().contains("fixture failure"));
+        assert_eq!(error.to_string(), "engine failed to start: fixture failure");
         assert!(control.control_plane().is_none());
+    }
+
+    #[tokio::test]
+    async fn stopped_engine_reports_readiness_without_implementation_terms() {
+        let control = RuntimeControl::new();
+        control.mark_stopped(None);
+        let error = match control.wait_until_ready().await {
+            Ok(_) => panic!("stopped engine unexpectedly became ready"),
+            Err(error) => error,
+        };
+        assert_eq!(error.to_string(), "engine stopped before becoming ready");
     }
 
     #[tokio::test]
