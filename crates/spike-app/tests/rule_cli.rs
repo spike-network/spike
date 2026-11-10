@@ -661,6 +661,21 @@ fn temporary_rule_controls_real_mixed_proxy_connections() {
     assert_eq!(after_direct["rules"][0]["id"], "TEMP-DOMAIN#1");
     assert_eq!(after_direct["rules"][0]["hits"], 1);
     assert_eq!(after_direct["rules"][4]["hits"], 1);
+    let usage = Command::new(env!("CARGO_BIN_EXE_spike"))
+        .args(["dump", "policy-usage", "--json", "--url", &runtime.base_url])
+        .args(["--bearer", CONTROL_PASSWORD])
+        .output()
+        .unwrap();
+    assert!(usage.status.success(), "{}", stderr(&usage));
+    let usage: Value = serde_json::from_slice(&usage.stdout).unwrap();
+    let labels: Vec<_> = usage["policies"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|policy| policy["label"].as_str().unwrap())
+        .collect();
+    assert!(labels.contains(&"DIRECT"), "{usage}");
+    assert!(labels.contains(&"REJECT"), "{usage}");
     assert!(
         runtime.rule_usage(true)["rules"]
             .as_array()

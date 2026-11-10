@@ -305,6 +305,8 @@ pub(super) enum DumpCmd {
         #[command(flatten)]
         query: QueryArgs,
     },
+    /// Show bytes carried by each entry policy since the engine started
+    PolicyUsage(QueryArgs),
     /// Inspect an active virtual IP lease by address or domain
     VirtualIp {
         target: String,
@@ -349,6 +351,31 @@ pub(super) fn run_dump(command: DumpCmd, runtime_dir: &Path) -> Result<ExitCode>
                     "temporary_rule_entries: {}",
                     performance.temporary_rule_entries
                 );
+            }
+            Ok(ExitCode::SUCCESS)
+        }
+        DumpCmd::PolicyUsage(query) => {
+            let client = match query.client.into_client(runtime_dir) {
+                Ok(client) => client,
+                Err(error) => return Ok(report_control_error(error)),
+            };
+            let policies = match client.metrics() {
+                Ok(metrics) => metrics.policy_traffic_totals,
+                Err(error) => return Ok(report_control_error(error)),
+            };
+            if raw_requested(query.json) {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&serde_json::json!({ "policies": policies }))?
+                );
+            } else {
+                println!("upload_bytes\tdownload_bytes\tpolicy");
+                for policy in policies {
+                    println!(
+                        "{}\t{}\t{}",
+                        policy.upload_bytes, policy.download_bytes, policy.label
+                    );
+                }
             }
             Ok(ExitCode::SUCCESS)
         }
