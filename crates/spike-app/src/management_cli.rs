@@ -65,6 +65,17 @@ pub(super) enum ProfileCmd {
         #[command(flatten)]
         query: QueryArgs,
     },
+    /// Print or replace one section in the local file that holds it
+    Section {
+        /// Profile file; a section whose body is one local #!include is edited there
+        #[arg(short = 'f', long = "file")]
+        file: PathBuf,
+        /// Section name, for example "Rule" or "WireGuard office"
+        section: String,
+        /// Replace the section body with this file's text ("-" reads stdin)
+        #[arg(long, value_name = "FILE")]
+        replace: Option<PathBuf>,
+    },
 }
 
 #[derive(Subcommand, Debug)]
@@ -1892,8 +1903,74 @@ pub(super) fn run_version(
     Ok(ExitCode::SUCCESS)
 }
 
+fn run_profile_section(file: &Path, section: &str, replace: Option<&Path>) -> Result<ExitCode> {
+    use spike_core::profile::{locate_profile_section, plan_profile_section_replacement};
+    let Some(replace) = replace else {
+        return Ok(match locate_profile_section(file, section) {
+            Ok(located) => match located.body {
+                Some(body) => {
+                    eprintln!("# {}", located.path.display());
+                    print!("{body}");
+                    ExitCode::SUCCESS
+                }
+                None => {
+                    eprintln!("section not found: [{section}]");
+                    ExitCode::FAILURE
+                }
+            },
+            Err(error) => {
+                eprintln!("{error}");
+                ExitCode::FAILURE
+            }
+        });
+    };
+    let body = if replace == Path::new("-") {
+        let mut body = String::new();
+        std::io::Read::read_to_string(&mut std::io::stdin(), &mut body)?;
+        body
+    } else {
+        std::fs::read_to_string(replace)
+            .with_context(|| format!("cannot read {}", replace.display()))?
+    };
+    let plan = match plan_profile_section_replacement(file, section, &body) {
+        Ok(plan) => plan,
+        Err(error) => {
+            eprintln!("{error}");
+            return Ok(ExitCode::FAILURE);
+        }
+    };
+    write_replacing(&plan.path, &plan.text)?;
+    println!("updated {}", plan.path.display());
+    Ok(ExitCode::SUCCESS)
+}
+
+/// Replace `path` through a sibling temporary file, keeping its permissions.
+fn write_replacing(path: &Path, text: &str) -> Result<()> {
+    let path = &path
+        .canonicalize()
+        .with_context(|| format!("cannot open {}", path.display()))?;
+    let name = path
+        .file_name()
+        .context("profile path has no file name")?
+        .to_string_lossy();
+    let temporary = path.with_file_name(format!(".{name}.{}.tmp", std::process::id()));
+    let permissions = std::fs::metadata(path)?.permissions();
+    let written = std::fs::write(&temporary, text)
+        .and_then(|()| std::fs::set_permissions(&temporary, permissions))
+        .and_then(|()| std::fs::rename(&temporary, path));
+    if written.is_err() {
+        let _ = std::fs::remove_file(&temporary);
+    }
+    written.with_context(|| format!("cannot write {}", path.display()))
+}
+
 pub(super) fn run_profile(command: ProfileCmd, runtime_dir: &Path) -> Result<ExitCode> {
     match command {
+        ProfileCmd::Section {
+            file,
+            section,
+            replace,
+        } => run_profile_section(&file, &section, replace.as_deref()),
         ProfileCmd::List(query) => run_value(
             query,
             runtime_dir,

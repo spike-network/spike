@@ -154,6 +154,7 @@ CI 会逐项比较 schema、capability registry 与本文的 General key / group
 | `#`、`;`、`//` 整行注释 | ✅ 生效 | 解析时忽略；`parse --keep-comments` 可保留 section 内注释 |
 | 行尾注释 | ✅ 生效 | 分隔符前必须有空白，避免截断 `http://` 等值 |
 | section 内本地 `#!include` | ✅ 生效 | 展开同名 section；限制在主配置目录树内，检查缺失文件、循环和最大深度 |
+| 单 section 读取/替换（CLI） | ✅ 生效 | `spike-cli profile section -f <profile> <SECTION> [--replace FILE\|-]` 在本机文件上操作：section 正文只有一条本地 `#!include` 时进入被包含文件（可多级），只改写持有该 section 的文件，其余文件不变；缺失的 section 追加到该文件；混合条目与 include、多个或远程 include、同文件重复 section、托管配置均拒绝替换。替换前以新文本解析完整 Profile，保留换行风格与 section 间空行，经临时文件原子替换；写入后需 `spike-cli reload` 生效 |
 | section 内远程 `#!include http(s)://…` | ✅ 生效 | 安全下载并只遍历/合并同名 section；远程嵌套相对父 URL 解析，不读取本地文件；检查循环、深度、文档数和总大小 |
 | `[Ruleset *]` / `[WireGuard *]` / `[Tailscale *]` 分离引用 | ✅ 生效（Core） | include-only 通配段按引用顺序导入所有同类命名段，不导入无关段；保留定义文件、行号及 entry 来源。导入名称之间或与主配置已有声明冲突时加载失败；普通 include 的同名合并不变。远程嵌套、cache-only 和刷新沿用已有资源边界，本地物理来源目录可按具体名称遍历通配引用。共享远程文档三类段的强制刷新/仅缓存读取回归确认新值与本地独立段不互相覆盖；Mac 已有编辑/删除写回及本地共享嵌套依赖回归，完整多语言界面和远程关联更新验收仍待完成 |
 | 顶层 `#!name=`、`#!desc=`、`#!system=`、`#!arguments=` 等 Module 元数据 | 🟡 部分生效 | 本地 module overlay 保留元数据；`#!arguments=name:default,name2` 在 overlay 前替换 `{{{name}}}`，缺省默认值为空；legacy query-string 加 `%name%` 同样接受。新语法默认值不做 percent 解码，可含冒号；`#!arguments-desc` 通过模块列表返回。运行时按构建平台求值 `#!system`；`#!requirement` 不求值 |

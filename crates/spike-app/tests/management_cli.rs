@@ -912,6 +912,64 @@ fn policy_avoid_commands_use_the_avoidance_route() {
 }
 
 #[test]
+fn profile_section_reads_and_replaces_the_file_holding_the_section() {
+    let root = std::env::temp_dir().join(format!("mock-profile-section-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    std::fs::create_dir_all(&root).unwrap();
+    let main = root.join("main.conf");
+    let proxies = root.join("proxies.conf");
+    let main_text = "[Proxy]\n#!include proxies.conf\n\n[Rule]\nFINAL,DIRECT\n";
+    std::fs::write(&main, main_text).unwrap();
+    std::fs::write(&proxies, "[Proxy]\nA = direct\n").unwrap();
+    let main_arg = main.to_str().unwrap();
+
+    let output = run(&["profile", "section", "-f", main_arg, "proxy"]);
+    assert!(output.status.success());
+    assert_eq!(String::from_utf8_lossy(&output.stdout), "A = direct\n");
+
+    let body = root.join("body.txt");
+    std::fs::write(&body, "B = direct\n").unwrap();
+    let output = run(&[
+        "profile",
+        "section",
+        "-f",
+        main_arg,
+        "Proxy",
+        "--replace",
+        body.to_str().unwrap(),
+    ]);
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(
+        std::fs::read_to_string(&proxies).unwrap(),
+        "[Proxy]\nB = direct\n"
+    );
+    assert_eq!(std::fs::read_to_string(&main).unwrap(), main_text);
+
+    std::fs::write(&body, "[Rule]\nFINAL,DIRECT\n").unwrap();
+    let output = run(&[
+        "profile",
+        "section",
+        "-f",
+        main_arg,
+        "Proxy",
+        "--replace",
+        body.to_str().unwrap(),
+    ]);
+    assert_eq!(output.status.code(), Some(1));
+    assert_eq!(
+        std::fs::read_to_string(&proxies).unwrap(),
+        "[Proxy]\nB = direct\n"
+    );
+    let output = run(&["profile", "section", "-f", main_arg, "Host"]);
+    assert_eq!(output.status.code(), Some(1));
+    std::fs::remove_dir_all(&root).unwrap();
+}
+
+#[test]
 fn capture_filter_command_merges_flags_into_the_current_filter() {
     let status = |mode: &str, keywords: &str| {
         format!(

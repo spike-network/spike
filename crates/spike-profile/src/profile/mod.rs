@@ -42,6 +42,7 @@ mod ruleset;
 mod ruleset_editor;
 mod ruleset_resource_editor;
 mod script_editor;
+mod section_source;
 mod snell_server_editor;
 mod source_catalog;
 mod ssid_setting;
@@ -232,6 +233,10 @@ pub use script_editor::{
     ScriptProfileEntry, ScriptSourceDefinition, add_script_profile_entry,
     delete_script_profile_entry, move_script_profile_entry, script_profile_entries,
     serialize_script_source_definition, update_script_profile_entry,
+};
+pub use section_source::{
+    ProfileSectionReplacement, ProfileSectionSource, locate_profile_section,
+    plan_profile_section_replacement, replace_section_text,
 };
 pub use snell_server_editor::{
     snell_server_editor_fields, update_snell_server_editor_source,
