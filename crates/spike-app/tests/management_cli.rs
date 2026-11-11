@@ -177,6 +177,36 @@ fn module_show_encodes_the_name_and_prints_loaded_sections_and_source() {
     assert!(request.starts_with("GET /spike/modules/detail?name=Mock%20Ads&source=local HTTP/1.1"));
 }
 
+#[test]
+fn module_list_prints_source_type_state_and_description() {
+    let api = MockApi::start(vec![
+        serde_json::json!({
+            "ok": true,
+            "enabled": ["Mock Ads"],
+            "available": ["Mock Ads", "Mock Remote"],
+            "modules": [
+                {"name": "Mock Ads", "source": "local", "type": "local",
+                 "effective_enabled": true, "description": "Blocks mock ads"},
+                {"name": "Mock Remote", "source": "installed", "type": "remote",
+                 "effective_enabled": false, "shadowed": true, "load_error": "mock"}
+            ]
+        })
+        .to_string(),
+    ]);
+    let output = run(&["module", "list", "--url", &api.url]);
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&output.stdout),
+        "[on]  Mock Ads (local, local) - Blocks mock ads\n\
+         [off] Mock Remote (installed, remote) [shadowed] [error]\n"
+    );
+    assert!(api.finish()[0].starts_with("GET /spike/modules HTTP/1.1"));
+}
+
 fn run(args: &[&str]) -> std::process::Output {
     Command::new(env!("CARGO_BIN_EXE_spike"))
         .args(args)

@@ -1609,6 +1609,35 @@ fn join_strings(value: &Value) -> String {
         .unwrap_or_else(|| "-".into())
 }
 
+fn describe_module_line(module: &Value) -> String {
+    let mut line = format!(
+        "{} {} ({}, {})",
+        if module["effective_enabled"] == true {
+            "[on] "
+        } else {
+            "[off]"
+        },
+        module["name"].as_str().unwrap_or("?"),
+        module["source"].as_str().unwrap_or("?"),
+        module["type"].as_str().unwrap_or("?"),
+    );
+    if module["shadowed"] == true {
+        line.push_str(" [shadowed]");
+    }
+    if module["load_error"].is_string() {
+        line.push_str(" [error]");
+    }
+    if let Some(description) = module["description"]
+        .as_str()
+        .map(str::trim)
+        .filter(|text| !text.is_empty())
+    {
+        line.push_str(" - ");
+        line.push_str(description);
+    }
+    line
+}
+
 fn describe_module(module: &Value) -> String {
     let mut lines = vec![format!(
         "{} ({}, {})",
@@ -2065,6 +2094,13 @@ pub(super) fn run_module(command: ModuleCmd, runtime_dir: &Path) -> Result<ExitC
             runtime_dir,
             |client| client.get_json("modules"),
             |value| {
+                if let Some(modules) = value["modules"].as_array() {
+                    return modules
+                        .iter()
+                        .map(describe_module_line)
+                        .collect::<Vec<_>>()
+                        .join("\n");
+                }
                 let enabled = value["enabled"].as_array();
                 value["available"].as_array().map_or_else(
                     || value.to_string(),
