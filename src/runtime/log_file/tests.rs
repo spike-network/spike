@@ -177,6 +177,36 @@ fn cap_tracks_verbose_and_marker_is_written_once_then_permanently_stops() {
 }
 
 #[test]
+fn profile_size_limit_overrides_both_caps_and_survives_install() {
+    let root = Temp::new();
+    let files = RuntimeLogFiles::default();
+    files.set_size_limit(Some(1));
+    files.install_at(Some(&root.0), true, now(), Caps::default());
+    let half = "x".repeat(600 * 1024);
+    files.write("debug", "mock", &format!("kept {half}"), &BTreeMap::new());
+    files.write(
+        "debug",
+        "mock",
+        &format!("exceeds {half}"),
+        &BTreeMap::new(),
+    );
+    let text = root.text();
+    assert!(text.contains("kept") && !text.contains("exceeds"));
+    assert!(text.ends_with(LIMIT_MARKER));
+
+    let restored = Temp::new();
+    let files = RuntimeLogFiles::default();
+    files.install_at(Some(&restored.0), false, now(), Caps::default());
+    files.set_size_limit(Some(1));
+    files.set_size_limit(None);
+    files.write("info", "mock", &format!("one {half}"), &BTreeMap::new());
+    files.write("info", "mock", &format!("two {half}"), &BTreeMap::new());
+    let text = restored.text();
+    assert!(text.contains("one") && text.contains("two"));
+    assert!(!text.contains(LIMIT_MARKER));
+}
+
+#[test]
 fn runtime_replacement_reuses_first_file_and_matches_filtered_redacted_events() {
     let root = Temp::new();
     let other = root.0.join("other");

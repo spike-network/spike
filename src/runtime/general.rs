@@ -449,6 +449,8 @@ impl std::fmt::Display for UdpPolicyNotSupportedBehaviour {
 #[derive(Debug, Clone)]
 pub struct GeneralSettings {
     pub loglevel: LogLevel,
+    /// `log-file-size-limit` in MB; `None` keeps the built-in caps.
+    pub log_file_size_limit_mb: Option<u64>,
     /// Whether `skip-proxy` bypasses rule matching and goes DIRECT.
     /// Disabled only by the explicit runtime CLI override.
     pub skip_proxy_enabled: bool,
@@ -543,6 +545,7 @@ impl Default for GeneralSettings {
     fn default() -> Self {
         Self {
             loglevel: LogLevel::Info,
+            log_file_size_limit_mb: None,
             skip_proxy_enabled: true,
             skip_proxy: Vec::new(),
             exclude_simple_hostnames: false,
@@ -637,6 +640,13 @@ impl GeneralSettings {
                         warn!(value = %v, "unknown [General] loglevel; using info");
                     }
                 }
+                "log-file-size-limit" => match v.parse::<u64>() {
+                    Ok(mb) if mb > 0 => s.log_file_size_limit_mb = Some(mb),
+                    _ => warn!(
+                        value = %v,
+                        "invalid [General] log-file-size-limit; using the built-in limit"
+                    ),
+                },
                 "skip-proxy" => {
                     s.skip_proxy = parse_skip_proxy_list(v);
                 }
@@ -1118,6 +1128,26 @@ mod tests {
         let g = GeneralSettings::from_profile(&p);
         assert_eq!(g.loglevel, LogLevel::Warning);
         assert_eq!(g.loglevel.env_filter(), "warn");
+    }
+
+    #[test]
+    fn log_file_size_limit_accepts_only_positive_megabytes() {
+        let limit = |text: &str| {
+            let p = parse_str(
+                &format!("[General]\n{text}\n[Rule]\nFINAL,DIRECT\n"),
+                &ParseOptions {
+                    expand_includes: false,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+            GeneralSettings::from_profile(&p).log_file_size_limit_mb
+        };
+        assert_eq!(limit("log-file-size-limit = 50"), Some(50));
+        assert_eq!(limit("loglevel = info"), None);
+        for invalid in ["0", "-5", "ten", "1.5"] {
+            assert_eq!(limit(&format!("log-file-size-limit = {invalid}")), None);
+        }
     }
 
     #[test]

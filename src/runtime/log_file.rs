@@ -9,7 +9,7 @@ use std::{
     path::Path,
     sync::{
         Arc, Mutex, OnceLock,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
     },
     time::{Duration, SystemTime},
 };
@@ -35,6 +35,8 @@ impl Default for Caps {
 pub(crate) struct RuntimeLogFiles {
     sink: ArcSwapOption<RuntimeLogFile>,
     initialized: OnceLock<()>,
+    /// Profile override in bytes; zero keeps the built-in caps.
+    size_limit: AtomicU64,
 }
 
 impl RuntimeLogFiles {
@@ -59,6 +61,8 @@ impl RuntimeLogFiles {
                     }
                     Err(_) => RuntimeLogFile::disabled(caps),
                 };
+                sink.size_limit
+                    .store(self.size_limit.load(Ordering::Relaxed), Ordering::Relaxed);
                 self.sink.store(Some(Arc::new(sink)));
             });
         }
@@ -69,6 +73,15 @@ impl RuntimeLogFiles {
     pub(crate) fn set_verbose(&self, verbose: bool) {
         if let Some(sink) = self.sink.load_full() {
             sink.verbose.store(verbose, Ordering::Relaxed);
+        }
+    }
+
+    /// Override both caps with `megabytes`, or restore the built-in caps.
+    pub(crate) fn set_size_limit(&self, megabytes: Option<u64>) {
+        let bytes = megabytes.map_or(0, |mb| mb.saturating_mul(1024 * 1024));
+        self.size_limit.store(bytes, Ordering::Relaxed);
+        if let Some(sink) = self.sink.load_full() {
+            sink.size_limit.store(bytes, Ordering::Relaxed);
         }
     }
 
@@ -89,6 +102,7 @@ struct RuntimeLogFile {
     state: Mutex<Option<(File, u64)>>,
     verbose: AtomicBool,
     caps: Caps,
+    size_limit: AtomicU64,
 }
 
 impl RuntimeLogFile {
@@ -97,6 +111,7 @@ impl RuntimeLogFile {
             state: Mutex::new(None),
             verbose: AtomicBool::new(false),
             caps,
+            size_limit: AtomicU64::new(0),
         }
     }
 
@@ -154,7 +169,10 @@ impl RuntimeLogFile {
             line.push_str(&format!(" {key}={value}"));
         }
         line.push('\n');
-        let cap = if self.verbose.load(Ordering::Relaxed) {
+        let limit = self.size_limit.load(Ordering::Relaxed);
+        let cap = if limit > 0 {
+            limit
+        } else if self.verbose.load(Ordering::Relaxed) {
             self.caps.verbose
         } else {
             self.caps.normal

@@ -124,6 +124,7 @@ const fn registered(name: &'static str, status: CapabilityStatus) -> CapabilityR
 
 const GENERAL_CAPABILITIES: &[CapabilityRegistration] = &[
     registered("loglevel", CapabilityStatus::Active),
+    registered("log-file-size-limit", CapabilityStatus::Active),
     registered("ipv6", CapabilityStatus::Active),
     registered("ipv6-vif", CapabilityStatus::Active),
     registered("dns-server", CapabilityStatus::Active),
@@ -1153,6 +1154,10 @@ fn general_key_classification(name: &str) -> Classification {
         "loglevel" => classified(
             CapabilityStatus::Active,
             "sets the logging filter when the process starts",
+        ),
+        "log-file-size-limit" => classified(
+            CapabilityStatus::Active,
+            "caps the runtime log file in MB for every log level; applied at start and on reload",
         ),
         "ipv6" => classified(
             CapabilityStatus::Active,

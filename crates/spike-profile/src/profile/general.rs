@@ -50,6 +50,11 @@ pub static GENERAL_KEYS: &[GeneralKeySpec] = &[
         platform: GeneralPlatform::All,
     },
     GeneralKeySpec {
+        name: "log-file-size-limit",
+        kind: GeneralValueKind::Integer,
+        platform: GeneralPlatform::All,
+    },
+    GeneralKeySpec {
         name: "ipv6",
         kind: GeneralValueKind::Bool,
         platform: GeneralPlatform::All,

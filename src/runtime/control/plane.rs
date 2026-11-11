@@ -3023,6 +3023,9 @@ impl ControlPlane {
                     ));
                 }
             };
+            crate::runtime::observability::subscriber::set_runtime_log_size_limit(
+                snap.general.log_file_size_limit_mb,
+            );
             if self.profile_log_reload {
                 match self.log_filter.reload(tracing_subscriber::EnvFilter::new(
                     snap.general.loglevel.env_filter(),

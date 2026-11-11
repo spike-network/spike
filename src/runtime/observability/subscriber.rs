@@ -132,6 +132,13 @@ pub(crate) fn set_runtime_log_verbose(verbose: bool) {
     }
 }
 
+/// Apply `[General] log-file-size-limit` (MB) to the runtime log file.
+pub(crate) fn set_runtime_log_size_limit(megabytes: Option<u64>) {
+    if let Some(runtime) = RUNTIME_TRACING.get() {
+        runtime.files.set_size_limit(megabytes);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

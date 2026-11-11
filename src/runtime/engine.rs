@@ -740,6 +740,9 @@ async fn run_with_shutdown_source(
         opts.log_directory.as_deref(),
     );
     let _tracing_events = RuntimeTracingEvents::bind(Arc::clone(&events));
+    crate::runtime::observability::subscriber::set_runtime_log_size_limit(
+        snap.general.log_file_size_limit_mb,
+    );
     crate::runtime::limits::maximize_open_file_limit();
     info!(
         profile_loglevel = ?snap.general.loglevel,
