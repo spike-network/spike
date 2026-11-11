@@ -293,6 +293,10 @@ enum RuntimeRequest {
     SystemProxyBypass,
     Groups,
     Policies,
+    PolicyAvoidance,
+    UpdatePolicyAvoidance {
+        request: spike_core::runtime::ControlPolicyAvoidanceRequest,
+    },
     Panels,
     RefreshPanel {
         name: String,
@@ -786,6 +790,12 @@ impl SpikeRuntime {
             }
             RuntimeRequest::Policies => serde_json::to_value(plane.list_policies().await)
                 .context("serialize policy catalog"),
+            RuntimeRequest::PolicyAvoidance => serde_json::to_value(plane.avoided_policies().await)
+                .context("serialize policy avoidance"),
+            RuntimeRequest::UpdatePolicyAvoidance { request } => {
+                serde_json::to_value(plane.update_policy_avoidance(&request).await?)
+                    .context("serialize policy avoidance")
+            }
             RuntimeRequest::Panels => Ok(plane.panels()),
             RuntimeRequest::RefreshPanel { name, trigger } => {
                 plane.refresh_panel(&name, trigger).await
@@ -4440,6 +4450,23 @@ mod tests {
             )
             .is_err()
         );
+    }
+
+    #[test]
+    fn policy_avoidance_requests_parse() {
+        let query: RuntimeRequest = serde_json::from_str(r#"{"command":"policy_avoidance"}"#)
+            .expect("avoidance query parses");
+        assert!(matches!(query, RuntimeRequest::PolicyAvoidance));
+        let update: RuntimeRequest = serde_json::from_str(
+            r#"{"command":"update_policy_avoidance","request":{"action":"add","policies":["Proxy A"]}}"#,
+        )
+        .expect("avoidance update parses");
+        assert!(matches!(
+            update,
+            RuntimeRequest::UpdatePolicyAvoidance { request }
+                if request.action == spike_core::runtime::ControlPolicyAvoidanceAction::Add
+                    && request.policies == ["Proxy A"]
+        ));
     }
 
     #[test]
