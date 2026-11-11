@@ -16,6 +16,41 @@ pub struct MitmProfileSettings {
     pub ca_p12: Option<String>,
     pub ca_passphrase: Option<String>,
     pub ca_keystore_name: Option<String>,
+    /// Raw `hostname:keystore-item, ...` list; see
+    /// [`parse_mitm_server_certificates`].
+    pub server_certificates: Option<String>,
+}
+
+/// One `hostname:keystore-item` pair from `server-certificates`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MitmServerCertificate {
+    pub hostname: String,
+    pub item: String,
+}
+
+/// Parses `server-certificates = <hostname>:<keystore item>, ...`. The
+/// hostname may be a wildcard pattern; the first `:` ends it.
+pub fn parse_mitm_server_certificates(value: &str) -> Result<Vec<MitmServerCertificate>, String> {
+    value
+        .split(',')
+        .map(str::trim)
+        .filter(|token| !token.is_empty())
+        .map(|token| {
+            let (hostname, item) = token
+                .split_once(':')
+                .map(|(hostname, item)| (hostname.trim(), item.trim()))
+                .filter(|(hostname, item)| !hostname.is_empty() && !item.is_empty())
+                .ok_or_else(|| {
+                    format!(
+                        "[MITM] server-certificates entry `{token}` must be hostname:keystore-item"
+                    )
+                })?;
+            Ok(MitmServerCertificate {
+                hostname: hostname.trim_end_matches('.').to_ascii_lowercase(),
+                item: item.to_string(),
+            })
+        })
+        .collect()
 }
 
 impl MitmProfileSettings {
@@ -32,6 +67,7 @@ impl MitmProfileSettings {
             ca_p12: None,
             ca_passphrase: None,
             ca_keystore_name: None,
+            server_certificates: None,
         };
         for entry in &section.entries {
             let Entry::KeyValue { key, value, .. } = entry else {
@@ -50,6 +86,7 @@ impl MitmProfileSettings {
                 "ca-p12" => settings.ca_p12 = Some(value.clone()),
                 "ca-passphrase" => settings.ca_passphrase = Some(value.clone()),
                 "ca-keystore-name" => settings.ca_keystore_name = Some(value.clone()),
+                "server-certificates" => settings.server_certificates = Some(value.clone()),
                 _ => {}
             }
         }
@@ -69,6 +106,30 @@ fn boolean(value: &str) -> Option<bool> {
 mod tests {
     use super::*;
     use crate::profile::{ParseOptions, parse_str};
+
+    #[test]
+    fn server_certificates_parse_host_item_pairs() {
+        assert_eq!(
+            parse_mitm_server_certificates(" API.example.test.:Leaf One , *.example.test:wild,")
+                .unwrap(),
+            vec![
+                MitmServerCertificate {
+                    hostname: "api.example.test".into(),
+                    item: "Leaf One".into(),
+                },
+                MitmServerCertificate {
+                    hostname: "*.example.test".into(),
+                    item: "wild".into(),
+                },
+            ]
+        );
+        for invalid in ["example.test", ":item", "example.test:"] {
+            assert!(
+                parse_mitm_server_certificates(invalid).is_err(),
+                "{invalid}"
+            );
+        }
+    }
 
     #[test]
     fn extraction_keeps_first_section_last_values_defaults_and_conditions() {

@@ -68,6 +68,11 @@ pub const MITM_EDITOR_KEYS: &[MitmEditorKeySpec] = &[
         kind: MitmEditorValueKind::String,
         sensitive: false,
     },
+    MitmEditorKeySpec {
+        key: "server-certificates",
+        kind: MitmEditorValueKind::String,
+        sensitive: false,
+    },
 ];
 
 pub(super) fn check_mitm_editor_value(key: &str, value: &str) -> Result<(), String> {

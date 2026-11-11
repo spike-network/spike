@@ -112,6 +112,49 @@ pub(super) fn rename_keystore_source(
                     )
                     .map_err(|_| "Keystore reference edit would change MITM annotations")?
                 }
+                Entry::KeyValue {
+                    key,
+                    value,
+                    requirement,
+                    ..
+                } if section.name == "MITM" && key.eq_ignore_ascii_case("server-certificates") => {
+                    let entries = super::parse_mitm_server_certificates(value)
+                        .map_err(|_| "unable to inspect MITM Keystore references")?;
+                    if entries
+                        .iter()
+                        .any(|entry| entry.item.eq_ignore_ascii_case(old))
+                    {
+                        if name.contains(',') {
+                            return Err(
+                                "Keystore name cannot be used in server-certificates".into()
+                            );
+                        }
+                        let updated = value
+                            .split(',')
+                            .map(|token| match token.split_once(':') {
+                                Some((hostname, item)) if item.trim().eq_ignore_ascii_case(old) => {
+                                    let leading = &item[..item.len() - item.trim_start().len()];
+                                    let trailing = &item[item.trim_end().len()..];
+                                    format!("{hostname}:{leading}{name}{trailing}")
+                                }
+                                _ => token.to_string(),
+                            })
+                            .collect::<Vec<_>>()
+                            .join(",");
+                        result.references_changed += 1;
+                        super::policy_rename::replace_line_value(
+                            "MITM",
+                            raw,
+                            value,
+                            &updated,
+                            Some(key),
+                            requirement.as_deref(),
+                        )
+                        .map_err(|_| "Keystore reference edit would change MITM annotations")?
+                    } else {
+                        raw.clone()
+                    }
+                }
                 _ => raw.clone(),
             };
             bytes = bytes

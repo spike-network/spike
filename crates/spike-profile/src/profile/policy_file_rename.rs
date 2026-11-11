@@ -1054,7 +1054,7 @@ mod tests {
     #[test]
     fn keystore_rename_updates_only_used_static_references_without_writes() {
         let fixture = Fixture::new();
-        let root_source = "[Keystore]\r\n#!include Keys.dconf\r\n[Proxy]\r\nTls = https, tls.example.test, 443, client-cert=Key, password=Key # Key note\r\nShell = ssh, ssh.example.test, 22, private-key=Key\r\nTunnel = wireguard, section-name=Key, private-key=Key\r\n[MITM]\r\nca-keystore-name = Key # keep Key\r\n";
+        let root_source = "[Keystore]\r\n#!include Keys.dconf\r\n[Proxy]\r\nTls = https, tls.example.test, 443, client-cert=Key, password=Key # Key note\r\nShell = ssh, ssh.example.test, 22, private-key=Key\r\nTunnel = wireguard, section-name=Key, private-key=Key\r\n[MITM]\r\nca-keystore-name = Key # keep Key\r\nserver-certificates = a.example.test: key , b.example.test:Other\r\n";
         let root = fixture.write("Example.conf", root_source);
         let key_source = "[Keystore]\r\nKey = type=p12, base64=bW9jaw==, password=mock-pass # keep\r\nKey = type=p12, base64=bW9jaw==, password=mock-pass\r\n[Proxy]\r\nUnused = https, unused.example.test, 443, client-cert=Key\r\n";
         let key = fixture.write("Keys.dconf", key_source);
@@ -1067,7 +1067,7 @@ mod tests {
         )
         .unwrap();
         assert_eq!(plan.declarations_changed, 2);
-        assert_eq!(plan.references_changed, 3);
+        assert_eq!(plan.references_changed, 4);
         for document in &plan.documents {
             assert_eq!(
                 std::fs::read_to_string(&document.path).unwrap(),
@@ -1113,6 +1113,9 @@ mod tests {
                         .source
                         .contains("ca-keystore-name = New Key # keep Key\r\n")
                 );
+                assert!(document.source.contains(
+                    "server-certificates = a.example.test: New Key , b.example.test:Other\r\n"
+                ));
             }
         }
     }

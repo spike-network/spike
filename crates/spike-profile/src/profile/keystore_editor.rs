@@ -115,6 +115,16 @@ pub fn keystore_reference_changes(
                 {
                     inspect("MITM", "ca-keystore-name", value, true);
                 }
+                Entry::KeyValue { key, value, .. }
+                    if section.name == "MITM"
+                        && key.eq_ignore_ascii_case("server-certificates") =>
+                {
+                    let entries = super::parse_mitm_server_certificates(value)
+                        .map_err(|_| "Keystore references cannot be completely inspected")?;
+                    for entry in entries {
+                        inspect("MITM", "server-certificates", &entry.item, true);
+                    }
+                }
                 _ => {}
             }
         }
@@ -566,13 +576,30 @@ pub fn keystore_reference_errors(profile: &Profile) -> Vec<String> {
             }
         }
     }
-    if let Some(item) = super::MitmProfileSettings::from_profile(profile)
-        .and_then(|settings| settings.ca_keystore_name)
+    let settings = super::MitmProfileSettings::from_profile(profile);
+    if let Some(item) = settings
+        .as_ref()
+        .and_then(|settings| settings.ca_keystore_name.as_ref())
         && resolve_mitm_keystore_material(profile, item.trim()).is_err()
     {
         errors.push(
             "MITM ca-keystore-name references an undefined or incompatible Keystore item".into(),
         );
+    }
+    if let Some(value) = settings.and_then(|settings| settings.server_certificates) {
+        match super::parse_mitm_server_certificates(&value) {
+            Ok(entries) => {
+                for entry in entries {
+                    if resolve_mitm_keystore_material(profile, &entry.item).is_err() {
+                        errors.push(format!(
+                            "MITM server-certificates for `{}` references an undefined or incompatible Keystore item",
+                            entry.hostname
+                        ));
+                    }
+                }
+            }
+            Err(error) => errors.push(error),
+        }
     }
     errors
 }

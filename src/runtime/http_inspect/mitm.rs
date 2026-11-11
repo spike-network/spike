@@ -68,7 +68,15 @@ pub(crate) struct MitmRuntime {
     auto_quic_block: bool,
     issuer: Issuer<'static, KeyPair>,
     ca_certificate: CertificateDer<'static>,
+    server_certificates: Vec<MitmServerCertificate>,
     leaves: Mutex<LeafCache>,
+}
+
+/// A user-supplied certificate served instead of a minted leaf.
+struct MitmServerCertificate {
+    hostname: DomainWildcardPattern,
+    chain: Vec<CertificateDer<'static>>,
+    key: PrivateKeyDer<'static>,
 }
 
 /// One host's leaf. Connections that race to a new host share the mint.
@@ -368,6 +376,7 @@ impl MitmRuntime {
         let material = load_mitm_ca_material(profile)
             .context("[MITM] hostname is set but no usable CA certificate is configured")?;
         let (issuer, ca_certificate) = issuer_from_material(&material)?;
+        let server_certificates = load_server_certificates(profile, &settings)?;
         Ok(Some(Arc::new(Self {
             hostname,
             hostname_disabled: settings
@@ -381,6 +390,7 @@ impl MitmRuntime {
             auto_quic_block: settings.auto_quic_block,
             issuer,
             ca_certificate,
+            server_certificates,
             leaves: Mutex::new(LeafCache::default()),
         })))
     }
@@ -456,8 +466,24 @@ impl MitmRuntime {
         Ok(Arc::clone(config))
     }
 
+    /// A configured `server-certificates` identity for the host, or a leaf
+    /// minted by the MITM CA.
+    fn server_identity(
+        &self,
+        host: &str,
+    ) -> Result<(Vec<CertificateDer<'static>>, PrivateKeyDer<'static>)> {
+        match self
+            .server_certificates
+            .iter()
+            .find(|certificate| certificate.hostname.is_match(host))
+        {
+            Some(certificate) => Ok((certificate.chain.clone(), certificate.key.clone_key())),
+            None => self.mint_leaf(host),
+        }
+    }
+
     fn mint_server_config(&self, host: &str) -> Result<ServerConfig> {
-        let (chain, private_key) = self.mint_leaf(host)?;
+        let (chain, private_key) = self.server_identity(host)?;
         let mut config =
             ServerConfig::builder_with_provider(Arc::new(rustls::crypto::ring::default_provider()))
                 .with_protocol_versions(&[&rustls::version::TLS13, &rustls::version::TLS12])?
@@ -597,6 +623,73 @@ pub fn inspect_mitm_ca(material: &MitmCaMaterial) -> Result<MitmCaCertificate> {
         not_before: validity.not_before.timestamp(),
         not_after: validity.not_after.timestamp(),
     })
+}
+
+/// Loads every `server-certificates` entry up front so a missing item or an
+/// unusable archive fails the profile instead of a later handshake.
+fn load_server_certificates(
+    profile: &Profile,
+    settings: &MitmProfileSettings,
+) -> Result<Vec<MitmServerCertificate>> {
+    let Some(value) = settings.server_certificates.as_deref() else {
+        return Ok(Vec::new());
+    };
+    crate::profile::parse_mitm_server_certificates(value)
+        .map_err(anyhow::Error::msg)?
+        .into_iter()
+        .map(|entry| {
+            let context = || {
+                format!(
+                    "[MITM] server-certificates for `{}` needs a usable PKCS#12 Keystore item",
+                    entry.hostname
+                )
+            };
+            let (encoded, password) =
+                crate::profile::resolve_mitm_keystore_material(profile, &entry.item)
+                    .map_err(anyhow::Error::msg)
+                    .with_context(context)?;
+            let (chain, key) = server_identity_from_material(&MitmCaMaterial { encoded, password })
+                .with_context(context)?;
+            // Reject a key that does not belong to the leaf now, not per handshake.
+            ServerConfig::builder_with_provider(Arc::new(rustls::crypto::ring::default_provider()))
+                .with_protocol_versions(&[&rustls::version::TLS13, &rustls::version::TLS12])?
+                .with_no_client_auth()
+                .with_single_cert(chain.clone(), key.clone_key())
+                .with_context(context)?;
+            Ok(MitmServerCertificate {
+                hostname: DomainWildcardPattern::new(&entry.hostname),
+                chain,
+                key,
+            })
+        })
+        .collect()
+}
+
+fn server_identity_from_material(
+    material: &MitmCaMaterial,
+) -> Result<(Vec<CertificateDer<'static>>, PrivateKeyDer<'static>)> {
+    let bytes = base64::engine::general_purpose::STANDARD
+        .decode(material.encoded.trim())
+        .context("base64 data is invalid")?;
+    let keystore = KeyStore::from_pkcs12(&bytes, &material.password, Pkcs12ImportPolicy::Strict)
+        .context("PKCS#12 data or passphrase is invalid")?;
+    let mut chains = keystore.entries().filter_map(|(_, entry)| match entry {
+        KeyStoreEntry::PrivateKeyChain(chain) => Some(chain),
+        _ => None,
+    });
+    let chain = chains.next().context("PKCS#12 contains no private key")?;
+    ensure!(
+        chains.next().is_none(),
+        "PKCS#12 contains multiple private keys"
+    );
+    ensure!(!chain.certs().is_empty(), "PKCS#12 contains no certificate");
+    let certificates = chain
+        .certs()
+        .iter()
+        .map(|certificate| CertificateDer::from(certificate.as_der().to_vec()))
+        .collect();
+    let key = PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(chain.key().as_der().to_vec()));
+    Ok((certificates, key))
 }
 
 fn keystore_source(profile: &Profile, name: &str) -> Result<MitmCaMaterial> {
@@ -759,6 +852,66 @@ pub(crate) mod tests {
         )
         .unwrap();
         MitmRuntime::from_profile(&profile).unwrap().unwrap()
+    }
+
+    fn leaf_p12(host: &str) -> (String, Vec<u8>) {
+        let key = KeyPair::generate().unwrap();
+        let certificate = CertificateParams::new(vec![host.to_string()])
+            .unwrap()
+            .self_signed(&key)
+            .unwrap();
+        let chain = p12_keystore::PrivateKeyChain::new(
+            "leaf",
+            p12_keystore::PrivateKey::from_der(&key.serialize_der()).unwrap(),
+            [p12_keystore::Certificate::from_der(certificate.der()).unwrap()],
+        );
+        let mut store = KeyStore::new();
+        store.add_entry("leaf", KeyStoreEntry::PrivateKeyChain(chain));
+        (
+            base64::engine::general_purpose::STANDARD
+                .encode(store.writer("mock-pass").write().unwrap()),
+            certificate.der().to_vec(),
+        )
+    }
+
+    #[tokio::test]
+    async fn server_certificates_replace_minted_leaves_for_listed_hosts() {
+        let ca = test_p12();
+        let (leaf, leaf_der) = leaf_p12("pinned.example.test");
+        let profile = |server_certificates: &str| {
+            crate::profile::parse_str(
+                &format!(
+                    "[MITM]\nhostname = *.example.test\nca-p12 = {ca}\nca-passphrase = mock-secret\n\
+                     server-certificates = {server_certificates}\n\
+                     [Keystore]\nPinned Leaf = type=p12, base64={leaf}, password=mock-pass\n"
+                ),
+                &crate::profile::ParseOptions::default(),
+            )
+            .unwrap()
+        };
+        let runtime = MitmRuntime::from_profile(&profile("PINNED.example.test:pinned leaf"))
+            .unwrap()
+            .unwrap();
+        let (chain, _) = runtime.server_identity("pinned.example.test").unwrap();
+        assert_eq!(chain, vec![CertificateDer::from(leaf_der.clone())]);
+        let (minted, _) = runtime.server_identity("other.example.test").unwrap();
+        assert_eq!(minted.len(), 2);
+        assert_eq!(minted[1], runtime.ca_certificate);
+        runtime.server_config("pinned.example.test").await.unwrap();
+
+        let wildcard = MitmRuntime::from_profile(&profile("*.example.test:Pinned Leaf"))
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            wildcard.server_identity("any.example.test").unwrap().0[0].as_ref(),
+            leaf_der.as_slice()
+        );
+        for invalid in ["pinned.example.test:Missing", "pinned.example.test"] {
+            assert!(
+                MitmRuntime::from_profile(&profile(invalid)).is_err(),
+                "{invalid}"
+            );
+        }
     }
 
     #[test]

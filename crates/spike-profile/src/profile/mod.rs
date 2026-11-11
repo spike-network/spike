@@ -143,7 +143,7 @@ pub use linked_graph::{
 };
 pub use linked_materialization::materialize_linked_profile_section;
 pub use managed::ManagedConfig;
-pub use mitm::MitmProfileSettings;
+pub use mitm::{MitmProfileSettings, MitmServerCertificate, parse_mitm_server_certificates};
 pub use mitm_editor::{MITM_EDITOR_KEYS, MitmEditorKeySpec, MitmEditorValueKind};
 #[doc(hidden)]
 pub use module::{
