@@ -1131,7 +1131,8 @@ unknown module `404`. `features.module_detail = 1` advertises the endpoint and
 the embedded `module_detail` command, which takes `name` and optional `source`.
 `spike module show <name> [--source installed|local]` prints the same details.
 `spike module list` prints one line per module from `modules`: effective state,
-name, source, type, `[shadowed]` or `[error]` markers, and the description.
+name, source, type, `[shadowed]`, the `#!version` header, `modified_unix`, the
+loaded line count per section (or the load error), and the description.
 
 `{"source":"local","file":"Feature.sgmodule","enabled":true}` enables a
 local module independently of the profile text. Optional `arguments` replaces

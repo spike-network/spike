@@ -186,7 +186,9 @@ fn module_list_prints_source_type_state_and_description() {
             "available": ["Mock Ads", "Mock Remote"],
             "modules": [
                 {"name": "Mock Ads", "source": "local", "type": "local",
-                 "effective_enabled": true, "description": "Blocks mock ads"},
+                 "effective_enabled": true, "description": "Blocks mock ads",
+                 "headers": [{"key": "version", "value": "2"}], "modified_unix": 7,
+                 "sections": [{"name": "Rule", "lines": ["a", "b"]}, {"name": "Host", "lines": ["c"]}]},
                 {"name": "Mock Remote", "source": "installed", "type": "remote",
                  "effective_enabled": false, "shadowed": true, "load_error": "mock"}
             ]
@@ -201,8 +203,8 @@ fn module_list_prints_source_type_state_and_description() {
     );
     assert_eq!(
         String::from_utf8_lossy(&output.stdout),
-        "[on]  Mock Ads (local, local) - Blocks mock ads\n\
-         [off] Mock Remote (installed, remote) [shadowed] [error]\n"
+        "[on]  Mock Ads (local, local) version=2 modified=7 sections=Rule:2,Host:1 - Blocks mock ads\n\
+         [off] Mock Remote (installed, remote) [shadowed] error=mock\n"
     );
     assert!(api.finish()[0].starts_with("GET /spike/modules HTTP/1.1"));
 }

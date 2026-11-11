@@ -1624,8 +1624,37 @@ fn describe_module_line(module: &Value) -> String {
     if module["shadowed"] == true {
         line.push_str(" [shadowed]");
     }
-    if module["load_error"].is_string() {
-        line.push_str(" [error]");
+    if let Some(version) = module["headers"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .find(|header| header["key"].as_str() == Some("version"))
+        .and_then(|header| header["value"].as_str())
+    {
+        line.push_str(" version=");
+        line.push_str(version);
+    }
+    if let Some(modified) = module["modified_unix"].as_u64() {
+        line.push_str(&format!(" modified={modified}"));
+    }
+    if let Some(error) = module["load_error"].as_str() {
+        line.push_str(" error=");
+        line.push_str(error);
+    } else if let Some(sections) = module["sections"].as_array() {
+        let counts = sections
+            .iter()
+            .map(|section| {
+                format!(
+                    "{}:{}",
+                    section["name"].as_str().unwrap_or("?"),
+                    section["lines"].as_array().map_or(0, Vec::len)
+                )
+            })
+            .collect::<Vec<_>>();
+        if !counts.is_empty() {
+            line.push_str(" sections=");
+            line.push_str(&counts.join(","));
+        }
     }
     if let Some(description) = module["description"]
         .as_str()
