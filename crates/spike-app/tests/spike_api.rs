@@ -2051,3 +2051,28 @@ fn http_api_separates_spike_native_and_surge_compat_routes() {
         );
     }
 }
+
+#[test]
+fn traffic_stat_records_route_reports_each_period_and_rejects_unknown_ones() {
+    let runtime = RunningSpike::start();
+    let client = Client::builder()
+        .timeout(Duration::from_secs(10))
+        .build()
+        .unwrap();
+    for period in ["today", "this-month", "last-month"] {
+        let records = read_native(&client, &runtime, &format!("traffic-stat-records/{period}"));
+        assert_eq!(records["schema_version"], 1);
+        assert_eq!(records["ok"], true);
+        assert_eq!(records["period"], period);
+        assert!(records["records"].is_array());
+    }
+    let unknown = client
+        .get(format!(
+            "{}/spike/traffic-stat-records/yesterday",
+            runtime.base_url
+        ))
+        .header("X-Key", CONTROL_PASSWORD)
+        .send()
+        .unwrap();
+    assert_eq!(unknown.status(), reqwest::StatusCode::BAD_REQUEST);
+}

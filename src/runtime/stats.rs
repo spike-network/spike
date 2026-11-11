@@ -70,6 +70,9 @@ const MAX_TRAFFIC_HISTORY_BUCKETS: usize = 24 * 60;
 const MAX_TRAFFIC_RANK_KEYS: usize = 512;
 const MAX_TRAFFIC_RANK_RESULTS: usize = 12;
 const MAX_POLICY_TRAFFIC_KEYS: usize = 4096;
+const MAX_TRAFFIC_STAT_RECORDS: usize = 4096;
+
+type TrafficStatRecords = BTreeMap<String, BTreeMap<String, TrafficRankValue>>;
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 struct TrafficRankValue {
@@ -100,6 +103,14 @@ struct PersistedTrafficHistory {
     domains: BTreeMap<String, TrafficRankValue>,
     #[serde(default)]
     policies: BTreeMap<String, TrafficRankValue>,
+    #[serde(default)]
+    today_records: TrafficStatRecords,
+    #[serde(default)]
+    month_records: TrafficStatRecords,
+    #[serde(default)]
+    last_month_started_at_unix: u64,
+    #[serde(default)]
+    last_month_records: TrafficStatRecords,
     #[serde(skip)]
     last_runtime_upload: u64,
     #[serde(skip)]
@@ -123,6 +134,10 @@ impl Default for PersistedTrafficHistory {
             devices: BTreeMap::new(),
             domains: BTreeMap::new(),
             policies: BTreeMap::new(),
+            today_records: BTreeMap::new(),
+            month_records: BTreeMap::new(),
+            last_month_started_at_unix: 0,
+            last_month_records: BTreeMap::new(),
             last_runtime_upload: 0,
             last_runtime_download: 0,
         }
@@ -238,7 +253,77 @@ impl TrafficHistory {
         add_rank(&mut state.devices, device, upload, download);
         add_rank(&mut state.domains, &connection.host, upload, download);
         add_rank(&mut state.policies, policy, upload, download);
+        add_stat_record(
+            &mut state.today_records,
+            &connection.host,
+            policy,
+            upload,
+            download,
+        );
+        add_stat_record(
+            &mut state.month_records,
+            &connection.host,
+            policy,
+            upload,
+            download,
+        );
         self.dirty.store(true, Ordering::Release);
+    }
+
+    fn stat_records(
+        &self,
+        period: crate::runtime::ControlTrafficStatPeriod,
+        now_unix_ms: u64,
+    ) -> crate::runtime::ControlTrafficStatRecords {
+        use crate::runtime::ControlTrafficStatPeriod;
+        let (day_start, week_start, month_start) = traffic_period_starts(now_unix_ms / 1_000);
+        let mut state = self
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        roll_traffic_periods(&mut state, day_start, week_start, month_start);
+        let (started_at_unix, records) = match period {
+            ControlTrafficStatPeriod::Today => (state.day_started_at_unix, &state.today_records),
+            ControlTrafficStatPeriod::ThisMonth => {
+                (state.month_started_at_unix, &state.month_records)
+            }
+            ControlTrafficStatPeriod::LastMonth => (
+                if state.last_month_started_at_unix == 0 {
+                    previous_month_start(month_start)
+                } else {
+                    state.last_month_started_at_unix
+                },
+                &state.last_month_records,
+            ),
+        };
+        let mut records = records
+            .iter()
+            .flat_map(|(host, policies)| {
+                policies.iter().map(move |(policy, value)| {
+                    crate::runtime::ControlTrafficStatRecord {
+                        host: host.clone(),
+                        policy: policy.clone(),
+                        upload_bytes: value.upload_bytes,
+                        download_bytes: value.download_bytes,
+                    }
+                })
+            })
+            .collect::<Vec<_>>();
+        records.sort_by(|left, right| {
+            right
+                .upload_bytes
+                .saturating_add(right.download_bytes)
+                .cmp(&left.upload_bytes.saturating_add(left.download_bytes))
+                .then_with(|| left.host.cmp(&right.host))
+                .then_with(|| left.policy.cmp(&right.policy))
+        });
+        crate::runtime::ControlTrafficStatRecords {
+            schema_version: crate::runtime::CONTROL_TRAFFIC_STAT_RECORDS_SCHEMA_VERSION,
+            ok: true,
+            period,
+            started_at_unix,
+            records,
+        }
     }
 
     fn snapshot(&self, session: TrafficMetricsSnapshot) -> crate::runtime::ControlTrafficOverview {
@@ -350,6 +435,7 @@ fn roll_traffic_periods(
         state.devices.clear();
         state.domains.clear();
         state.policies.clear();
+        state.today_records.clear();
     }
     if state.week_started_at_unix != week_start {
         state.week = TrafficRankValue::default();
@@ -365,9 +451,62 @@ fn roll_traffic_periods(
         state.week_started_at_unix = week_start;
     }
     if state.month_started_at_unix != month_start {
+        let previous = std::mem::take(&mut state.month_records);
+        if state.month_started_at_unix != 0
+            && state.month_started_at_unix == previous_month_start(month_start)
+        {
+            state.last_month_started_at_unix = state.month_started_at_unix;
+            state.last_month_records = previous;
+        } else {
+            state.last_month_started_at_unix = 0;
+            state.last_month_records.clear();
+        }
         state.month_started_at_unix = month_start;
         state.month = TrafficRankValue::default();
     }
+}
+
+fn previous_month_start(month_start: u64) -> u64 {
+    if month_start == 0 {
+        return 0;
+    }
+    traffic_period_starts(month_start - 1).2
+}
+
+fn add_stat_record(
+    records: &mut TrafficStatRecords,
+    host: &str,
+    policy: &str,
+    upload: u64,
+    download: u64,
+) {
+    let host = host.trim();
+    let host = if host.is_empty() { "Unknown" } else { host };
+    let policy = policy.trim();
+    let policy = if policy.is_empty() { "Unknown" } else { policy };
+    let known = records
+        .get(host)
+        .is_some_and(|policies| policies.contains_key(policy));
+    let (host, policy) =
+        if known || records.values().map(BTreeMap::len).sum::<usize>() < MAX_TRAFFIC_STAT_RECORDS {
+            (host, policy)
+        } else if records
+            .get("Other")
+            .is_some_and(|policies| policies.contains_key(policy))
+        {
+            ("Other", policy)
+        } else {
+            ("Other", "Other")
+        };
+    add_traffic(
+        records
+            .entry(host.to_string())
+            .or_default()
+            .entry(policy.to_string())
+            .or_default(),
+        upload,
+        download,
+    );
 }
 
 fn add_traffic(value: &mut TrafficRankValue, upload: u64, download: u64) {
@@ -729,6 +868,14 @@ impl RuntimeMetrics {
 
     pub(crate) fn traffic_overview(&self) -> crate::runtime::ControlTrafficOverview {
         self.traffic_history.snapshot(self.traffic_snapshot())
+    }
+
+    pub(crate) fn traffic_stat_records(
+        &self,
+        period: crate::runtime::ControlTrafficStatPeriod,
+    ) -> crate::runtime::ControlTrafficStatRecords {
+        self.traffic_history
+            .stat_records(period, unix_time_millis())
     }
 
     fn record_finished_connection(&self, connection: &ControlConnection) {
@@ -3152,6 +3299,107 @@ mod auth_tests {
         assert_eq!(overview.direct.download_bytes, 160);
         assert_eq!(overview.rankings.domains[0].label, "direct.example");
         std::fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
+    fn traffic_stat_records_merge_by_host_and_policy_and_roll_months() {
+        use crate::runtime::ControlTrafficStatPeriod;
+        use chrono::TimeZone;
+
+        let at = |month: u32, day: u32| {
+            chrono::Local
+                .with_ymd_and_hms(2024, month, day, 12, 0, 0)
+                .single()
+                .unwrap()
+                .timestamp_millis() as u64
+        };
+        let observe = |history: &TrafficHistory, now: u64| {
+            history.observe_totals(TrafficMetricsSnapshot {
+                sampled_at_unix_ms: now,
+                ..TrafficMetricsSnapshot::default()
+            });
+        };
+        let history = TrafficHistory::default();
+        observe(&history, at(1, 30));
+        history.record_connection(&traffic_connection(1, "DIRECT", "a.example.test", 1, 2));
+        observe(&history, at(1, 31));
+        history.record_connection(&traffic_connection(2, "DIRECT", "a.example.test", 10, 20));
+        history.record_connection(&traffic_connection(3, "Proxy", "a.example.test", 300, 0));
+        history.record_connection(&traffic_connection(4, "DIRECT", "b.example.test", 0, 0));
+
+        let today = history.stat_records(ControlTrafficStatPeriod::Today, at(1, 31));
+        assert_eq!(
+            today.started_at_unix,
+            traffic_period_starts(at(1, 31) / 1_000).0
+        );
+        assert_eq!(
+            today
+                .records
+                .iter()
+                .map(|record| (
+                    record.host.as_str(),
+                    record.policy.as_str(),
+                    record.upload_bytes,
+                    record.download_bytes
+                ))
+                .collect::<Vec<_>>(),
+            vec![
+                ("a.example.test", "Proxy", 300, 0),
+                ("a.example.test", "DIRECT", 10, 20),
+            ]
+        );
+        let month = history.stat_records(ControlTrafficStatPeriod::ThisMonth, at(1, 31));
+        assert_eq!(month.records[1].upload_bytes, 11);
+        assert_eq!(month.records[1].download_bytes, 22);
+        assert!(
+            history
+                .stat_records(ControlTrafficStatPeriod::LastMonth, at(1, 31))
+                .records
+                .is_empty()
+        );
+
+        let last = history.stat_records(ControlTrafficStatPeriod::LastMonth, at(2, 1));
+        assert_eq!(
+            last.started_at_unix,
+            traffic_period_starts(at(1, 31) / 1_000).2
+        );
+        assert_eq!(last.records.len(), 2);
+        assert!(
+            history
+                .stat_records(ControlTrafficStatPeriod::ThisMonth, at(2, 1))
+                .records
+                .is_empty()
+        );
+
+        let skipped = history.stat_records(ControlTrafficStatPeriod::LastMonth, at(4, 1));
+        assert!(
+            skipped.records.is_empty(),
+            "a gap month must not report stale records"
+        );
+        assert_eq!(
+            skipped.started_at_unix,
+            traffic_period_starts(at(3, 1) / 1_000).2
+        );
+    }
+
+    #[test]
+    fn traffic_stat_records_stay_bounded() {
+        let mut records = TrafficStatRecords::new();
+        for index in 0..MAX_TRAFFIC_STAT_RECORDS + 10 {
+            add_stat_record(
+                &mut records,
+                &format!("h{index}.example.test"),
+                "DIRECT",
+                1,
+                1,
+            );
+        }
+        add_stat_record(&mut records, "late.example.test", "Proxy", 1, 1);
+        assert_eq!(
+            records.values().map(BTreeMap::len).sum::<usize>(),
+            MAX_TRAFFIC_STAT_RECORDS + 1
+        );
+        assert_eq!(records["Other"]["Other"].upload_bytes, 11);
     }
 
     #[test]

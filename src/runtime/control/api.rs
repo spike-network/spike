@@ -327,6 +327,10 @@ fn native_control_routes() -> AxumRouter<ControlApiState> {
         .route("/logbook", get(control_logbook))
         .route("/benchmarks/encryption", post(control_encryption_benchmark))
         .route("/traffic-overview", get(control_traffic_overview))
+        .route(
+            "/traffic-stat-records/{period}",
+            get(control_traffic_stat_records),
+        )
         .route("/providers", get(control_providers))
         .route("/providers/refresh", post(control_provider_refresh))
         .route("/provider-refreshes", post(control_provider_refresh_start))
@@ -1405,6 +1409,19 @@ async fn control_metrics_json(State(state): State<ControlApiState>) -> Response 
 
 async fn control_traffic_overview(State(state): State<ControlApiState>) -> Response {
     control_json(StatusCode::OK, state.plane.traffic_overview())
+}
+
+async fn control_traffic_stat_records(
+    State(state): State<ControlApiState>,
+    AxumPath(period): AxumPath<String>,
+) -> Response {
+    let Some(period) = crate::runtime::ControlTrafficStatPeriod::parse(&period) else {
+        return control_error(
+            StatusCode::BAD_REQUEST,
+            "traffic stat period must be today, this-month, or last-month",
+        );
+    };
+    control_json(StatusCode::OK, state.plane.traffic_stat_records(period))
 }
 
 async fn control_metrics_prometheus(State(state): State<ControlApiState>) -> Response {

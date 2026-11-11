@@ -491,6 +491,23 @@ impl<G> ControlApiClientImpl<G> {
         Ok(overview)
     }
 
+    pub fn traffic_stat_records(
+        &self,
+        period: ControlTrafficStatPeriod,
+    ) -> Result<ControlTrafficStatRecords, ControlClientError> {
+        let records: ControlTrafficStatRecords =
+            self.get_json(&format!("traffic-stat-records/{}", period.as_str()))?;
+        if records.schema_version != CONTROL_TRAFFIC_STAT_RECORDS_SCHEMA_VERSION
+            || !records.ok
+            || records.period != period
+        {
+            return Err(ControlClientError::InvalidStatus(
+                "traffic stat records response invariants are invalid".into(),
+            ));
+        }
+        Ok(records)
+    }
+
     pub fn reload(&self) -> Result<ControlReload, ControlClientError> {
         let reload: ControlReload = self.post_json("reload")?;
         validate_reload(&reload)?;

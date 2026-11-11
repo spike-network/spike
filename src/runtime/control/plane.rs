@@ -1151,6 +1151,13 @@ impl ControlPlane {
         self.conn_log.runtime_metrics().traffic_overview()
     }
 
+    pub fn traffic_stat_records(
+        &self,
+        period: crate::runtime::ControlTrafficStatPeriod,
+    ) -> crate::runtime::ControlTrafficStatRecords {
+        self.conn_log.runtime_metrics().traffic_stat_records(period)
+    }
+
     pub async fn performance(&self) -> crate::runtime::ControlPerformance {
         let snap = self.state.load_full();
         let connections = self.conn_log.metrics().await;

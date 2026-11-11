@@ -120,6 +120,7 @@ pub const CONTROL_EVENT_SCHEMA_VERSION: u32 = 2;
 pub const CONTROL_LOG_SCHEMA_VERSION: u32 = 1;
 pub const CONTROL_METRICS_SCHEMA_VERSION: u32 = 1;
 pub const CONTROL_TRAFFIC_OVERVIEW_SCHEMA_VERSION: u32 = 1;
+pub const CONTROL_TRAFFIC_STAT_RECORDS_SCHEMA_VERSION: u32 = 1;
 pub const CONTROL_PROVIDER_REFRESH_SCHEMA_VERSION: u32 = 1;
 pub const CONTROL_PROVIDER_REFRESH_TASK_SCHEMA_VERSION: u32 = 3;
 pub const CONTROL_PROVIDERS_SCHEMA_VERSION: u32 = 1;
@@ -900,6 +901,53 @@ pub struct ControlTrafficOverview {
     pub proxied: ControlTrafficTotals,
     pub history: Vec<ControlTrafficHistoryBucket>,
     pub rankings: ControlTrafficRankings,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[serde(rename_all = "kebab-case")]
+pub enum ControlTrafficStatPeriod {
+    Today,
+    ThisMonth,
+    LastMonth,
+}
+
+impl ControlTrafficStatPeriod {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Today => "today",
+            Self::ThisMonth => "this-month",
+            Self::LastMonth => "last-month",
+        }
+    }
+
+    pub fn parse(value: &str) -> Option<Self> {
+        match value {
+            "today" => Some(Self::Today),
+            "this-month" => Some(Self::ThisMonth),
+            "last-month" => Some(Self::LastMonth),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+pub struct ControlTrafficStatRecord {
+    pub host: String,
+    pub policy: String,
+    pub upload_bytes: u64,
+    pub download_bytes: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+pub struct ControlTrafficStatRecords {
+    pub schema_version: u32,
+    pub ok: bool,
+    pub period: ControlTrafficStatPeriod,
+    pub started_at_unix: u64,
+    pub records: Vec<ControlTrafficStatRecord>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

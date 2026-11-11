@@ -5965,6 +5965,75 @@
       ],
       "type": "object"
     },
+    "ControlTrafficStatPeriod": {
+      "enum": [
+        "today",
+        "this-month",
+        "last-month"
+      ],
+      "type": "string"
+    },
+    "ControlTrafficStatRecord": {
+      "properties": {
+        "download_bytes": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "host": {
+          "type": "string"
+        },
+        "policy": {
+          "type": "string"
+        },
+        "upload_bytes": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "host",
+        "policy",
+        "upload_bytes",
+        "download_bytes"
+      ],
+      "type": "object"
+    },
+    "ControlTrafficStatRecords": {
+      "properties": {
+        "ok": {
+          "type": "boolean"
+        },
+        "period": {
+          "$ref": "#/$defs/ControlTrafficStatPeriod"
+        },
+        "records": {
+          "items": {
+            "$ref": "#/$defs/ControlTrafficStatRecord"
+          },
+          "type": "array"
+        },
+        "schema_version": {
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "started_at_unix": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "schema_version",
+        "ok",
+        "period",
+        "started_at_unix",
+        "records"
+      ],
+      "type": "object"
+    },
     "ControlTrafficTotals": {
       "properties": {
         "download_bytes": {

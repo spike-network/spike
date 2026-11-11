@@ -325,6 +325,30 @@ pub(super) enum DumpCmd {
         #[command(flatten)]
         query: QueryArgs,
     },
+    /// Show one period's finished-connection traffic merged by host and policy
+    TrafficStatRecords {
+        #[arg(value_enum)]
+        period: TrafficStatPeriodArg,
+        #[command(flatten)]
+        query: QueryArgs,
+    },
+}
+
+#[derive(clap::ValueEnum, Clone, Copy, Debug)]
+pub(super) enum TrafficStatPeriodArg {
+    Today,
+    ThisMonth,
+    LastMonth,
+}
+
+impl From<TrafficStatPeriodArg> for spike_control_types::ControlTrafficStatPeriod {
+    fn from(period: TrafficStatPeriodArg) -> Self {
+        match period {
+            TrafficStatPeriodArg::Today => Self::Today,
+            TrafficStatPeriodArg::ThisMonth => Self::ThisMonth,
+            TrafficStatPeriodArg::LastMonth => Self::LastMonth,
+        }
+    }
 }
 
 pub(super) fn run_dump(command: DumpCmd, runtime_dir: &Path) -> Result<ExitCode> {
@@ -436,6 +460,30 @@ pub(super) fn run_dump(command: DumpCmd, runtime_dir: &Path) -> Result<ExitCode>
                             entry.domain, entry.address, entry.expires_in_ms
                         );
                     }
+                }
+            }
+            Ok(ExitCode::SUCCESS)
+        }
+        DumpCmd::TrafficStatRecords { period, query } => {
+            let client = match query.client.into_client(runtime_dir) {
+                Ok(client) => client,
+                Err(error) => return Ok(report_control_error(error)),
+            };
+            let records = match client.traffic_stat_records(period.into()) {
+                Ok(records) => records,
+                Err(error) => return Ok(report_control_error(error)),
+            };
+            if raw_requested(query.json) {
+                println!("{}", serde_json::to_string_pretty(&records)?);
+            } else {
+                println!("period: {}", records.period.as_str());
+                println!("started_at_unix: {}", records.started_at_unix);
+                println!("upload_bytes\tdownload_bytes\tpolicy\thost");
+                for record in records.records {
+                    println!(
+                        "{}\t{}\t{}\t{}",
+                        record.upload_bytes, record.download_bytes, record.policy, record.host
+                    );
                 }
             }
             Ok(ExitCode::SUCCESS)

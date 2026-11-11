@@ -1922,3 +1922,44 @@ fn dump_performance_reports_runtime_counters_without_guessing_missing_memory() {
     let request = api.finish().remove(0);
     assert!(request.starts_with("GET /spike/performance HTTP/1.1"));
 }
+
+#[test]
+fn dump_traffic_stat_records_requests_one_period_and_rejects_mismatched_answers() {
+    let api = MockApi::start(vec![
+        r#"{"schema_version":1,"ok":true,"period":"this-month","started_at_unix":1706745600,"records":[{"host":"a.example.test","policy":"DIRECT","upload_bytes":10,"download_bytes":20}]}"#.into(),
+        r#"{"schema_version":1,"ok":true,"period":"today","started_at_unix":1706745600,"records":[]}"#.into(),
+    ]);
+    let output = run(&[
+        "dump",
+        "traffic-stat-records",
+        "this-month",
+        "--url",
+        &api.url,
+    ]);
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(stdout.contains("period: this-month"), "{stdout}");
+    assert!(
+        stdout.contains("10\t20\tDIRECT\ta.example.test"),
+        "{stdout}"
+    );
+
+    let mismatched = run(&[
+        "dump",
+        "traffic-stat-records",
+        "last-month",
+        "--url",
+        &api.url,
+    ]);
+    assert!(!mismatched.status.success());
+    let requests = api.finish();
+    assert!(requests[0].starts_with("GET /spike/traffic-stat-records/this-month HTTP/1.1"));
+    assert!(requests[1].starts_with("GET /spike/traffic-stat-records/last-month HTTP/1.1"));
+
+    let invalid = run(&["dump", "traffic-stat-records", "yesterday"]);
+    assert!(!invalid.status.success());
+}

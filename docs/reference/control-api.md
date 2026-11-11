@@ -263,6 +263,20 @@ or rankings. They are not derived from `/spike/traffic-overview`. Counter values
 saturate rather than wrap. The compatible metrics endpoint below uses the same
 policy values; per-interface accounting is not yet implemented.
 
+## Traffic stat records
+
+`GET /spike/traffic-stat-records/{period}` accepts `today`, `this-month`, or
+`last-month` and returns `{schema_version: 1, ok, period, started_at_unix,
+records}`. Each record is `{host, policy, upload_bytes, download_bytes}` for
+finished connections in that period, merged by host and rule-matched entry
+policy and sorted by total bytes descending. An unknown period returns 400.
+Each period keeps at most 4096 host/policy pairs; later new pairs aggregate into
+`Other`. Records persist with the traffic history. A new day clears `today`; a
+new month moves `this-month` into `last-month` only when the months are
+adjacent, otherwise `last-month` is empty. Records are not split by outbound
+interface. `spike-cli dump traffic-stat-records <period> [--json]` prints the
+same data.
+
 ## IP rewrite counters
 
 `features.ip_rewrite_metrics = 1` advertises the additive `ip_rewrite` object in

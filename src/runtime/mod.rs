@@ -292,6 +292,10 @@ pub use script::{
     validate_script_source_syntax,
 };
 pub use spike_control_types::{
+    CONTROL_TRAFFIC_STAT_RECORDS_SCHEMA_VERSION, ControlTrafficStatPeriod,
+    ControlTrafficStatRecord, ControlTrafficStatRecords,
+};
+pub use spike_control_types::{
     ControlModuleUpdateRequest, ControlModuleUpdateStatus, ControlModuleUpdateTask,
     ControlModuleUpdateTasks,
 };
