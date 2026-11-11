@@ -336,6 +336,19 @@ pub(super) struct GroupRuntimeState {
     pub(super) smart_cursor: HashMap<String, AtomicU64>,
     /// Last connector selected successfully by each smart group.
     pub(super) smart_last_selected: HashMap<String, String>,
+    /// Canonical policy names automatic groups skip while another member is
+    /// usable. Runtime-only: cleared on restart, kept across reloads.
+    pub(super) avoided: BTreeSet<String>,
+    /// Folded names of every policy matching `avoided`, including policies
+    /// derived from an avoided base through a group underlying.
+    pub(super) avoided_members: HashSet<String>,
+}
+
+impl GroupRuntimeState {
+    pub(super) fn is_avoided(&self, member: &str) -> bool {
+        !self.avoided_members.is_empty()
+            && self.avoided_members.contains(&member.to_ascii_lowercase())
+    }
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -455,6 +468,8 @@ impl GroupRuntimeState {
                 .map(|(key, cursor)| (key.clone(), AtomicU64::new(cursor.load(Ordering::Relaxed))))
                 .collect(),
             smart_last_selected: self.smart_last_selected.clone(),
+            avoided: self.avoided.clone(),
+            avoided_members: self.avoided_members.clone(),
         }
     }
 

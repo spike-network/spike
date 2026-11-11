@@ -198,6 +198,8 @@ impl PolicyEngine {
         {
             return Ok(selected.clone());
         }
+        let view = avoidance_view(group, state);
+        let group: &GroupDef = &view;
 
         if let Some(preferred) = preferred {
             match group.kind {

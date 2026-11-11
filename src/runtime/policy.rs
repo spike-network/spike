@@ -80,6 +80,14 @@ impl GroupKind {
         true
     }
 
+    /// Automatic kinds choose a member themselves, so they honor avoidance.
+    pub(crate) fn honors_avoidance(self) -> bool {
+        matches!(
+            self,
+            Self::UrlTest | Self::Fallback | Self::LoadBalance | Self::Smart
+        )
+    }
+
     pub(crate) fn supports_manual_override(self) -> bool {
         matches!(
             self,

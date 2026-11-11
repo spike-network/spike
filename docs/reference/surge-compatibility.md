@@ -603,6 +603,7 @@ TCP、HTTP forward 与 Core 管理的 UDP connector 共享该作用域，异步�
 | smart `interval` | 🟠 仅解析 | **条件性无效**：smart 固定每 5 分钟复测，配置值不生效 |
 | smart `policy-priority` | ✅ 生效 | 按配置顺序应用首个匹配的 `REGEX:FACTOR`；与 `policy-regex-filter` 共用 fancy-regex 语义：默认区分大小写、支持 look-around、Unicode `\\x{…}` 与内联 `(?i)`。factor 必须为有限正数，`0`、负数、非有限数和无效正则会在 check/启动阶段拒绝；单值最多 64 KiB、256 条规则，单条 regex 最多 4 KiB |
 | smart 成员/嵌套约束 | ✅ 生效 | `DIRECT` / `REJECT*` 与显式 group 成员按 Smart 语义静默忽略，未知名称仍作为配置错误；可通过 `include-other-group` 导入其他组的叶子成员；smart 也不能作为 `url-test`、`fallback`、`load-balance` 的显式成员 |
+| 回避策略（Avoid） | ✅ 生效 | 运行时标记，不写入 Profile：`url-test`、`fallback`、`load-balance`、`smart` 在仍有其他可用成员时跳过被回避的策略，没有其他可用成员时仍会使用它；回避某个策略也覆盖其派生成员 `Name (via Relay)`。`select` / `subnet` 组、手工 override 和规则直接引用不受影响。集合在 reload 后保留仍存在的策略名，core 重启后清空；通过 `GET`/`POST /spike/policies/avoided` 与 `spike-cli policy avoid list\|add\|remove\|clear` 管理，组成员的 `member_info.avoided` 标出受影响成员 |
 | `hidden` | ✅ 生效 | Control API 按 Profile 顺序返回全部组并携带 `hidden` 标志；内嵌 UI 默认过滤隐藏组，用户可通过 “Show all groups” 显示全部 |
 | `category` | ✅ 生效 | 作为纯展示元数据保留并通过 Control API 的 group `category` 字段公开；Mac 状态栏与 Windows 托盘、策略页按配置顺序展示可见策略组，category 子菜单放在该分类首个策略组的位置，分类内部保留配置顺序；不影响路由、选择或测速语义 |
 | `no-alert`, `icon-url` | 🟠 仅解析 | **产品形态不适用**：不产生客户端通知或图标，不影响 CLI/API 运行时 |

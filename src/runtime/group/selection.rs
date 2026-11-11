@@ -149,6 +149,48 @@ pub(super) fn subnet_group_member_for(
         .or_else(|| group.default_member.clone())
 }
 
+/// The members an automatic group may choose from while avoidance applies.
+/// Avoided members drop out only when another member is still usable; with
+/// nothing else left the group keeps its full membership.
+pub(super) fn avoidance_view<'a>(
+    group: &'a GroupDef,
+    state: &GroupRuntimeState,
+) -> Cow<'a, GroupDef> {
+    if state.avoided_members.is_empty() || !group.kind.honors_avoidance() {
+        return Cow::Borrowed(group);
+    }
+    let (avoided, kept): (Vec<&String>, Vec<&String>) = group
+        .members
+        .iter()
+        .partition(|member| state.is_avoided(member));
+    if avoided.is_empty()
+        || !kept
+            .iter()
+            .any(|member| group_member_is_available(group, state, member))
+    {
+        return Cow::Borrowed(group);
+    }
+    let mut view = group.clone();
+    view.members = kept.into_iter().cloned().collect();
+    Cow::Owned(view)
+}
+
+/// Move usable, non-avoided members ahead of everything else while keeping
+/// the relative order, so avoided members remain a last resort for dialing.
+pub(super) fn prefer_unavoided(
+    group: &GroupDef,
+    state: &GroupRuntimeState,
+    order: Vec<String>,
+) -> Vec<String> {
+    if !matches!(avoidance_view(group, state), Cow::Owned(_)) {
+        return order;
+    }
+    let (preferred, rest): (Vec<String>, Vec<String>) = order.into_iter().partition(|member| {
+        !state.is_avoided(member) && group_member_is_available(group, state, member)
+    });
+    preferred.into_iter().chain(rest).collect()
+}
+
 pub(super) fn group_member_is_available(
     group: &GroupDef,
     state: &GroupRuntimeState,

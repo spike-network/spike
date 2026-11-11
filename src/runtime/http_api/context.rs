@@ -314,16 +314,19 @@ pub(crate) async fn list_context_groups(
         let smart = engine.smart_group_report(g).await;
         let probe_snapshots = engine.group_probe_snapshots(g).await;
         let udp_probe_snapshots = engine.group_udp_probe_snapshots(g).await;
+        let avoided = engine.group_avoided_members(g).await;
         let member_info = g
             .members
             .iter()
             .map(|member| {
-                control_group_member_info(
+                let mut info = control_group_member_info(
                     table,
                     member,
                     probe_snapshots.get(member),
                     udp_probe_snapshots.get(member),
-                )
+                );
+                info.avoided = avoided.contains(member);
+                info
             })
             .collect();
         out.push(crate::runtime::ControlGroup {
@@ -442,6 +445,7 @@ fn control_group_member_info(
         last_udp_test_ok: last_udp_test.map(|snapshot| snapshot.ok),
         last_udp_test_ms: last_udp_test.and_then(|snapshot| snapshot.latency_ms),
         last_udp_test_at_unix_ms: last_udp_test.map(|snapshot| snapshot.checked_at_unix_ms),
+        avoided: false,
     }
 }
 

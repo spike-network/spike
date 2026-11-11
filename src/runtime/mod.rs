@@ -248,7 +248,7 @@ pub use engine::{
 pub use general::{
     ControllerAccess, GeneralSettings, LogLevel, SkipPattern, UdpPolicyNotSupportedBehaviour,
 };
-pub use group::PolicyEngine;
+pub use group::{PolicyAvoidanceAction, PolicyEngine};
 pub use http_inspect::editor::{
     RewriteEditorEntry, edit_rewrite_editor_entry, rewrite_editor_entries,
     validate_rewrite_editor_body,

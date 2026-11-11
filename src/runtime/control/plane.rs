@@ -3341,6 +3341,45 @@ impl ControlPlane {
         Ok(selection)
     }
 
+    pub async fn avoided_policies(&self) -> spike_control_types::ControlPolicyAvoidance {
+        let snap = self.state.load_full();
+        spike_control_types::ControlPolicyAvoidance {
+            schema_version: crate::runtime::CONTROL_GROUP_SCHEMA_VERSION,
+            ok: true,
+            revision: snap.revision,
+            policies: snap.engine.avoided_policies().await,
+        }
+    }
+
+    pub async fn update_policy_avoidance(
+        &self,
+        request: &spike_control_types::ControlPolicyAvoidanceRequest,
+    ) -> Result<spike_control_types::ControlPolicyAvoidance> {
+        use spike_control_types::ControlPolicyAvoidanceAction as Wire;
+        let action = match request.action {
+            Wire::Add => crate::runtime::PolicyAvoidanceAction::Add,
+            Wire::Remove => crate::runtime::PolicyAvoidanceAction::Remove,
+            Wire::Clear => crate::runtime::PolicyAvoidanceAction::Clear,
+        };
+        if action != crate::runtime::PolicyAvoidanceAction::Clear && request.policies.is_empty() {
+            anyhow::bail!("policies must name at least one policy");
+        }
+        let _selection_guard = self.selection_lock.lock().await;
+        let snap = self.state.load_full();
+        let policies = snap
+            .engine
+            .update_policy_avoidance(action, &request.policies)
+            .await?;
+        let avoidance = spike_control_types::ControlPolicyAvoidance {
+            schema_version: crate::runtime::CONTROL_GROUP_SCHEMA_VERSION,
+            ok: true,
+            revision: snap.revision,
+            policies,
+        };
+        self.events.publish("policy.avoidance_changed", &avoidance);
+        Ok(avoidance)
+    }
+
     pub async fn list_groups(&self) -> crate::runtime::ControlGroups {
         let snap = self.state.load_full();
         let out = crate::runtime::http_api::context::list_context_groups(&snap.engine).await;

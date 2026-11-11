@@ -877,6 +877,41 @@ fn proxy_runtime_status_reports_protocol_state_and_rejects_plain_policies() {
 }
 
 #[test]
+fn policy_avoid_commands_use_the_avoidance_route() {
+    let response = r#"{"schema_version":1,"ok":true,"revision":3,"policies":["A"]}"#;
+    let api = MockApi::start(vec![response.into()]);
+    let output = run(&["policy", "avoid", "add", "A", "--url", &api.url]);
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(String::from_utf8_lossy(&output.stdout), "A\n");
+    let request = &api.finish()[0];
+    assert!(request.starts_with("POST /spike/policies/avoided HTTP/1.1"));
+    let body: Value = serde_json::from_str(request.split("\r\n\r\n").nth(1).unwrap()).unwrap();
+    assert_eq!(
+        body,
+        serde_json::json!({"action": "add", "policies": ["A"]})
+    );
+
+    let api = MockApi::start(vec![response.into()]);
+    let output = run(&["policy", "avoid", "--raw", "--url", &api.url]);
+    assert!(output.status.success());
+    let avoidance: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(avoidance["policies"], serde_json::json!(["A"]));
+    assert!(api.finish()[0].starts_with("GET /spike/policies/avoided HTTP/1.1"));
+
+    for args in [
+        &["policy", "avoid", "add"][..],
+        &["policy", "avoid", "clear", "A"][..],
+    ] {
+        let output = run(&[args, &["--url", "http://127.0.0.1:9"]].concat());
+        assert_eq!(output.status.code(), Some(2), "{args:?}");
+    }
+}
+
+#[test]
 fn device_commands_use_validated_inventory_and_override_routes() {
     let response = r#"{"schema_version":1,"ok":true,"revision":4,"devices":[{"mac_address":"AA:BB:CC:DD:EE:FF","name":"Laptop","source":"override"}]}"#;
     let api = MockApi::start(vec![response.into()]);

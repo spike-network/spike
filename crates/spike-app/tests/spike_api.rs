@@ -1260,6 +1260,52 @@ fn network_diagnostic_routes_return_structured_results() {
 }
 
 #[test]
+fn policy_avoidance_route_validates_and_reports_the_runtime_set() {
+    let runtime = RunningSpike::start();
+    let client = Client::builder()
+        .timeout(Duration::from_secs(10))
+        .build()
+        .unwrap();
+    let update = |body: Value| {
+        post_json(
+            &client,
+            format!("{}/spike/policies/avoided", runtime.base_url),
+            body,
+        )
+        .header("X-Key", CONTROL_PASSWORD)
+        .send()
+        .unwrap()
+    };
+
+    assert_eq!(
+        read_native(&client, &runtime, "policies/avoided")["policies"],
+        serde_json::json!([])
+    );
+    let added = response_json(update(
+        serde_json::json!({"action": "add", "policies": ["a"]}),
+    ));
+    assert_eq!(added["policies"], serde_json::json!(["A"]));
+    for body in [
+        serde_json::json!({"action": "add", "policies": ["B", "Missing"]}),
+        serde_json::json!({"action": "add", "policies": []}),
+        serde_json::json!({"action": "toggle", "policies": ["B"]}),
+    ] {
+        assert_eq!(
+            update(body.clone()).status(),
+            reqwest::StatusCode::BAD_REQUEST,
+            "{body}"
+        );
+    }
+    assert_eq!(
+        read_native(&client, &runtime, "policies/avoided")["policies"],
+        serde_json::json!(["A"]),
+        "a rejected request changes nothing"
+    );
+    let cleared = response_json(update(serde_json::json!({"action": "clear"})));
+    assert_eq!(cleared["policies"], serde_json::json!([]));
+}
+
+#[test]
 fn http_api_separates_spike_native_and_surge_compat_routes() {
     let runtime = RunningSpike::start();
     let client = Client::builder()

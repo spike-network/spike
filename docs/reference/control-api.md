@@ -1510,6 +1510,28 @@ without submitting a reload or restart.
 hidden groups and fold visible groups sharing a non-empty category into one
 category entry. Neither field changes routing or selection behavior.
 
+## Policy avoidance
+
+`GET /spike/policies/avoided` returns the policies automatic groups currently
+avoid, as sorted canonical names in `policies`. `POST /spike/policies/avoided`
+changes the set with `{"action": "add" | "remove" | "clear", "policies": [...]}`
+and returns the resulting set. `add` and `remove` need at least one name; an
+unknown name rejects the whole request with `400` and changes nothing. Each
+change publishes a `policy.avoidance_changed` event.
+
+`url-test`, `fallback`, `load-balance` and `smart` groups skip an avoided member
+while any other member is usable, and still use it when nothing else is left.
+Avoiding a policy also covers its derived `Name (via Relay)` members. `select`
+and `subnet` groups, manual overrides and direct rule references are unaffected.
+Established TCP connections keep their route; UDP sessions follow the new choice
+when they revalidate. Dialing, UDP sessions,
+`GET /spike/groups` selections and route explanations follow the same choice;
+the affected members carry `"avoided": true` in that group's `member_info`.
+
+The set is runtime state. A reload keeps names that still exist; restarting the
+core clears it. `spike-cli policy avoid [list|add|remove|clear] [POLICY...]`
+wraps both routes.
+
 ## Group probe results
 
 The embedded Policies toolbar offers **Test matching groups**. It snapshots the

@@ -5,6 +5,7 @@ use std::net::Ipv4Addr;
 use std::path::PathBuf;
 use tokio::net::TcpListener;
 
+mod avoidance;
 mod history;
 mod probe_paths;
 mod projection;

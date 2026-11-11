@@ -11,8 +11,8 @@ mod state;
 mod stun;
 mod udp;
 
-pub use engine::PolicyEngine;
 pub(crate) use engine::with_dial_deadline;
+pub use engine::{PolicyAvoidanceAction, PolicyEngine};
 
 use crate::runtime::dns::DnsResolver;
 use crate::runtime::general::UdpPolicyNotSupportedBehaviour;
@@ -59,10 +59,11 @@ use projection::{ProbeProjection, ProjectionPlan};
 #[cfg(test)]
 use selection::subnet_group_member_for;
 use selection::{
-    group_accepts_probe_score, group_member_is_available, smart_order, subnet_group_member,
-    url_test_first, url_test_order,
+    avoidance_view, group_accepts_probe_score, group_member_is_available, prefer_unavoided,
+    smart_order, subnet_group_member, url_test_first, url_test_order,
 };
 use state::*;
+use std::borrow::Cow;
 use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
 use std::io;
 use std::net::{IpAddr, SocketAddr};

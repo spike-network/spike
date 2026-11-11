@@ -1142,6 +1142,10 @@ pub struct ControlGroupMemberInfo {
     /// Wall-clock time of the most recent UDP relay probe.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_udp_test_at_unix_ms: Option<u64>,
+    /// The member is marked avoided; this automatic group skips it while
+    /// another member is usable.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub avoided: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -1252,6 +1256,37 @@ pub struct ControlGroupSelection {
     pub override_active: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub active_retest: Option<ControlActiveRetest>,
+}
+
+/// Policies automatic groups skip while another member is usable. The set is
+/// runtime-only: it survives reloads and clears when the core restarts.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+pub struct ControlPolicyAvoidance {
+    pub schema_version: u32,
+    pub ok: bool,
+    pub revision: u64,
+    /// Canonical policy names, sorted.
+    pub policies: Vec<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[serde(rename_all = "lowercase")]
+pub enum ControlPolicyAvoidanceAction {
+    Add,
+    Remove,
+    Clear,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[serde(deny_unknown_fields)]
+pub struct ControlPolicyAvoidanceRequest {
+    pub action: ControlPolicyAvoidanceAction,
+    /// Policy names for `add` and `remove`; ignored by `clear`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub policies: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

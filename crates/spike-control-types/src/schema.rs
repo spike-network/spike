@@ -91,6 +91,8 @@ wire_types![
     ControlSmartMember,
     ControlActiveRetest,
     ControlGroupSelection,
+    ControlPolicyAvoidance,
+    ControlPolicyAvoidanceRequest,
     ControlGroupTestResult,
     ControlGroupTest,
     ControlGroupTestTaskStatus,

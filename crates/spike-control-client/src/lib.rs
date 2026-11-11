@@ -645,6 +645,21 @@ impl<G> ControlApiClientImpl<G> {
         Ok(groups)
     }
 
+    pub fn avoided_policies(&self) -> Result<ControlPolicyAvoidance, ControlClientError> {
+        let avoidance: ControlPolicyAvoidance = self.get_json("policies/avoided")?;
+        validate_group_payload(avoidance.schema_version, avoidance.ok, "policy avoidance")?;
+        Ok(avoidance)
+    }
+
+    pub fn update_policy_avoidance(
+        &self,
+        request: &ControlPolicyAvoidanceRequest,
+    ) -> Result<ControlPolicyAvoidance, ControlClientError> {
+        let avoidance: ControlPolicyAvoidance = self.post_json_body("policies/avoided", request)?;
+        validate_group_payload(avoidance.schema_version, avoidance.ok, "policy avoidance")?;
+        Ok(avoidance)
+    }
+
     pub fn select_group(
         &self,
         group: &str,

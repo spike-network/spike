@@ -6,8 +6,9 @@ use spike_control_client::{ControlApiClient, ControlAuth, ControlClientError, Co
 use spike_control_types::{
     ControlConnectionKill, ControlConnections, ControlDnsFlush, ControlDnsQuery,
     ControlGroupSelection, ControlGroupTest, ControlGroups, ControlOutbound,
-    ControlOutboundRequest, ControlPolicies, ControlReload, ControlReloadPreview,
-    ControlRouteExplainRequest, ControlRouteExplanation, ControlStatus, ControlThroughputDirection,
+    ControlOutboundRequest, ControlPolicies, ControlPolicyAvoidanceAction,
+    ControlPolicyAvoidanceRequest, ControlReload, ControlReloadPreview, ControlRouteExplainRequest,
+    ControlRouteExplanation, ControlStatus, ControlThroughputDirection,
     ControlThroughputTestRequest, ControlThroughputTestStatus, ControlThroughputTestTask,
 };
 use spike_core::profile::{ParseOptions, Profile, Severity, ValidateOptions, validate};
@@ -1503,6 +1504,27 @@ enum PolicyCmd {
         #[arg(long)]
         json: bool,
     },
+    /// Show or change the policies automatic groups avoid while another member
+    /// is usable; the set clears when the core restarts
+    Avoid {
+        #[arg(value_enum, default_value = "list")]
+        action: PolicyAvoidArg,
+        /// Policy names for `add` and `remove`
+        #[arg(value_name = "POLICY")]
+        policies: Vec<String>,
+        #[command(flatten)]
+        client: ControlClientArgs,
+        #[arg(long)]
+        json: bool,
+    },
+}
+
+#[derive(Clone, Copy, Debug, ValueEnum)]
+enum PolicyAvoidArg {
+    List,
+    Add,
+    Remove,
+    Clear,
 }
 
 #[derive(Clone, Copy, Debug, ValueEnum)]
@@ -2449,6 +2471,59 @@ fn run_policy_command(command: PolicyCmd, directories: &RuntimeDirectories) -> R
             }
             Err(error) => Ok(report_control_error(error)),
         },
+        PolicyCmd::Avoid {
+            action,
+            policies,
+            client,
+            json,
+        } => {
+            let action = match action {
+                PolicyAvoidArg::List => None,
+                PolicyAvoidArg::Add => Some(ControlPolicyAvoidanceAction::Add),
+                PolicyAvoidArg::Remove => Some(ControlPolicyAvoidanceAction::Remove),
+                PolicyAvoidArg::Clear => Some(ControlPolicyAvoidanceAction::Clear),
+            };
+            let needs_names = matches!(
+                action,
+                Some(ControlPolicyAvoidanceAction::Add | ControlPolicyAvoidanceAction::Remove)
+            );
+            if needs_names == policies.is_empty() {
+                eprintln!(
+                    "error: {}",
+                    if needs_names {
+                        "add and remove need at least one POLICY"
+                    } else {
+                        "list and clear take no POLICY"
+                    }
+                );
+                return Ok(ExitCode::from(2));
+            }
+            match client
+                .into_client(&directories.runtime_dir)
+                .and_then(|client| match action {
+                    None => client.avoided_policies(),
+                    Some(action) => {
+                        client.update_policy_avoidance(&ControlPolicyAvoidanceRequest {
+                            action,
+                            policies,
+                        })
+                    }
+                }) {
+                Ok(avoidance) => {
+                    if raw_requested(json) {
+                        println!("{}", serde_json::to_string_pretty(&avoidance)?);
+                    } else if avoidance.policies.is_empty() {
+                        println!("no avoided policies");
+                    } else {
+                        for policy in &avoidance.policies {
+                            println!("{policy}");
+                        }
+                    }
+                    Ok(ExitCode::SUCCESS)
+                }
+                Err(error) => Ok(report_control_error(error)),
+            }
+        }
     }
 }
 

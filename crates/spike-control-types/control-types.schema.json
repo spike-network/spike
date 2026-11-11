@@ -1284,6 +1284,10 @@
     "ControlGroupMemberInfo": {
       "description": "Per-member protocol metadata for group cards (UI labels like `Trojan / UDP`).",
       "properties": {
+        "avoided": {
+          "description": "The member is marked avoided; this automatic group skips it while\nanother member is usable.",
+          "type": "boolean"
+        },
         "last_test_at_unix_ms": {
           "description": "Wall-clock time of the most recent explicit probe.",
           "format": "uint64",
@@ -3271,6 +3275,65 @@
         "name",
         "type",
         "udp"
+      ],
+      "type": "object"
+    },
+    "ControlPolicyAvoidance": {
+      "description": "Policies automatic groups skip while another member is usable. The set is\nruntime-only: it survives reloads and clears when the core restarts.",
+      "properties": {
+        "ok": {
+          "type": "boolean"
+        },
+        "policies": {
+          "description": "Canonical policy names, sorted.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "revision": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "schema_version": {
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "schema_version",
+        "ok",
+        "revision",
+        "policies"
+      ],
+      "type": "object"
+    },
+    "ControlPolicyAvoidanceAction": {
+      "enum": [
+        "add",
+        "remove",
+        "clear"
+      ],
+      "type": "string"
+    },
+    "ControlPolicyAvoidanceRequest": {
+      "additionalProperties": false,
+      "properties": {
+        "action": {
+          "$ref": "#/$defs/ControlPolicyAvoidanceAction"
+        },
+        "policies": {
+          "description": "Policy names for `add` and `remove`; ignored by `clear`.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        }
+      },
+      "required": [
+        "action"
       ],
       "type": "object"
     },

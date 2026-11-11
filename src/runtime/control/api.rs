@@ -240,6 +240,10 @@ fn native_control_routes() -> AxumRouter<ControlApiState> {
             post(control_network_test_v4_router),
         )
         .route("/policies/test-all", post(control_policies_test_all))
+        .route(
+            "/policies/avoided",
+            get(control_policy_avoidance).post(control_policy_avoidance_update),
+        )
         .route("/outbound", get(control_outbound).put(control_outbound_set))
         .route("/outbound/global", put(control_global_policy_set))
         .route("/connections", get(control_connections))
@@ -2245,6 +2249,27 @@ async fn control_connection_kill(
     match state.plane.terminate_connection(id).await {
         Ok(kill) => control_json(StatusCode::OK, kill),
         Err(error) => control_error(StatusCode::NOT_FOUND, format!("{error:#}")),
+    }
+}
+
+async fn control_policy_avoidance(State(state): State<ControlApiState>) -> Response {
+    control_json(StatusCode::OK, state.plane.avoided_policies().await)
+}
+
+async fn control_policy_avoidance_update(
+    State(state): State<ControlApiState>,
+    body: Bytes,
+) -> Response {
+    let request =
+        match serde_json::from_slice::<spike_control_types::ControlPolicyAvoidanceRequest>(&body) {
+            Ok(request) => request,
+            Err(error) => {
+                return control_error(StatusCode::BAD_REQUEST, format!("invalid request: {error}"));
+            }
+        };
+    match state.plane.update_policy_avoidance(&request).await {
+        Ok(avoidance) => control_json(StatusCode::OK, avoidance),
+        Err(error) => control_error(StatusCode::BAD_REQUEST, format!("{error:#}")),
     }
 }
 

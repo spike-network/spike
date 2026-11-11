@@ -42,6 +42,14 @@ fn active_route_retest_decision(
     }
 }
 
+/// How a request changes the set of policies automatic groups avoid.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum PolicyAvoidanceAction {
+    Add,
+    Remove,
+    Clear,
+}
+
 pub struct PolicyEngine {
     pub(in crate::runtime::group) table: PolicyTable,
     pub(in crate::runtime::group) history: history::HistoryIdentities,
@@ -450,6 +458,13 @@ impl PolicyEngine {
                 }
             }
         }
+
+        state.avoided = previous_state
+            .avoided
+            .iter()
+            .filter_map(|policy| self.table.canonical_policy_name(policy))
+            .collect();
+        self.rebuild_avoided_members(&mut state);
 
         sticky_affinities.sort_unstable_by(|left, right| {
             left.0.cmp(&right.0).then_with(|| left.1.cmp(&right.1))
@@ -1345,6 +1360,8 @@ impl PolicyEngine {
         {
             return None;
         }
+        let view = avoidance_view(group, state);
+        let group: &GroupDef = &view;
         let valid = |member: &&String| {
             self.table
                 .validate_group_member_underlying(&group.name, member)
@@ -1587,6 +1604,101 @@ impl PolicyEngine {
     }
 
     /// Manually select a configured member for a group.
+    /// Policies automatic groups currently avoid, in canonical spelling.
+    pub async fn avoided_policies(&self) -> Vec<String> {
+        self.state.read().await.avoided.iter().cloned().collect()
+    }
+
+    /// Change the avoided policy set and return the resulting list. Unknown
+    /// names reject the whole request so a typo never half-applies.
+    pub async fn update_policy_avoidance(
+        &self,
+        action: PolicyAvoidanceAction,
+        policies: &[String],
+    ) -> Result<Vec<String>> {
+        let names = policies
+            .iter()
+            .map(|policy| {
+                self.table
+                    .canonical_policy_name(policy)
+                    .with_context(|| format!("unknown policy `{policy}`"))
+            })
+            .collect::<Result<Vec<_>>>()?;
+        let _finalization = self.probe_finalization_gate.write().await;
+        let mut state = self.state.write().await;
+        let mut avoided = state.avoided.clone();
+        match action {
+            PolicyAvoidanceAction::Add => avoided.extend(names),
+            PolicyAvoidanceAction::Remove => {
+                for name in &names {
+                    avoided.remove(name);
+                }
+            }
+            PolicyAvoidanceAction::Clear => avoided.clear(),
+        }
+        if avoided != state.avoided {
+            let affected = self
+                .table
+                .groups
+                .values()
+                .filter(|group| group.kind.honors_avoidance())
+                .map(|group| group.name.clone())
+                .collect::<Vec<_>>();
+            let previous_choices = affected
+                .iter()
+                .map(|group| self.stable_automatic_probe_choice(group, &state))
+                .collect::<Vec<_>>();
+            let previous_members = std::mem::take(&mut state.avoided_members);
+            state.avoided = avoided;
+            self.rebuild_avoided_members(&mut state);
+            for (group, previous) in affected.iter().zip(previous_choices) {
+                let touches = self.table.find_group(group).is_some_and(|group| {
+                    group.members.iter().any(|member| {
+                        let member = member.to_ascii_lowercase();
+                        previous_members.contains(&member)
+                            || state.avoided_members.contains(&member)
+                    })
+                });
+                if touches {
+                    self.invalidate_changed_automatic_underlying(group, previous, &mut state);
+                    self.bump_policy_generation(group);
+                }
+            }
+        }
+        Ok(state.avoided.iter().cloned().collect())
+    }
+
+    /// Members of an automatic group that are marked avoided.
+    pub(crate) async fn group_avoided_members(&self, group: &GroupDef) -> HashSet<String> {
+        if !group.kind.honors_avoidance() {
+            return HashSet::new();
+        }
+        let state = self.state.read().await;
+        group
+            .members
+            .iter()
+            .filter(|member| state.is_avoided(member))
+            .cloned()
+            .collect()
+    }
+
+    fn rebuild_avoided_members(&self, state: &mut GroupRuntimeState) {
+        state.avoided_members.clear();
+        if state.avoided.is_empty() {
+            return;
+        }
+        for name in self.table.leaves.keys().chain(self.table.groups.keys()) {
+            let avoided = state.avoided.contains(name)
+                || self
+                    .table
+                    .derived_leaf(name)
+                    .is_some_and(|derived| state.avoided.contains(&derived.base));
+            if avoided {
+                state.avoided_members.insert(name.to_ascii_lowercase());
+            }
+        }
+    }
+
     pub async fn select_member(&self, group: &str, member: &str) -> Result<(String, String)> {
         let (group, member) = self.canonical_selection(group, member)?;
         let _finalization = self.probe_finalization_gate.write().await;
@@ -1691,10 +1803,15 @@ impl PolicyEngine {
             });
         }
         let st = self.state.read().await;
+        let view = avoidance_view(g, &st);
+        let avoiding = matches!(view, Cow::Owned(_));
+        let g: &GroupDef = &view;
+        let kept = |member: &String| !avoiding || !st.is_avoided(member);
         let first_usable = || {
             g.default_member
                 .iter()
                 .chain(&g.members)
+                .filter(|member| kept(member))
                 .find(|member| {
                     self.table
                         .validate_group_member_underlying(&g.name, member)
@@ -1727,11 +1844,16 @@ impl PolicyEngine {
                 basis: "network_condition",
             },
             GroupKind::UrlTest => {
-                let winner = st.url_test_winner.get(&g.name).cloned().filter(|member| {
-                    self.table
-                        .validate_group_member_underlying(&g.name, member)
-                        .is_ok()
-                });
+                let winner = st
+                    .url_test_winner
+                    .get(&g.name)
+                    .cloned()
+                    .filter(kept)
+                    .filter(|member| {
+                        self.table
+                            .validate_group_member_underlying(&g.name, member)
+                            .is_ok()
+                    });
                 GroupSelectionSnapshot {
                     selected: winner.clone().or_else(first_usable),
                     basis: if winner.is_some() {
@@ -1746,6 +1868,7 @@ impl PolicyEngine {
                     .smart_last_selected
                     .get(&g.name)
                     .cloned()
+                    .filter(kept)
                     .filter(|member| {
                         self.table
                             .validate_group_member_underlying(&g.name, member)
@@ -2002,6 +2125,8 @@ impl PolicyEngine {
         {
             return Ok((selected.clone(), "manual_override"));
         }
+        let view = avoidance_view(group, state);
+        let group: &GroupDef = &view;
         match group.kind {
             GroupKind::Select | GroupKind::Other => {
                 if let Some(selected) = state.selected.get(&group.name) {
@@ -4461,7 +4586,7 @@ impl PolicyEngine {
         if advance_cursor && let Some(cursor) = state.smart_cursor.get(&group.name) {
             cursor.fetch_add(1, Ordering::Relaxed);
         }
-        order
+        prefer_unavoided(group, &state, order)
     }
 
     pub(in crate::runtime::group) async fn smart_backup_delay(
@@ -5037,6 +5162,7 @@ impl PolicyEngine {
         let available_count = alive.len();
         // Prefer known-alive in list order, then retry dead
         alive.extend(dead);
+        let mut alive = prefer_unavoided(group, &st, alive);
         if alive.is_empty()
             && let Some(d) = &group.default_member
         {
@@ -5101,7 +5227,7 @@ impl PolicyEngine {
         group: &GroupDef,
     ) -> Vec<String> {
         let state = self.state.read().await;
-        url_test_order(group, &state)
+        prefer_unavoided(group, &state, url_test_order(group, &state))
     }
 
     pub(in crate::runtime::group) async fn pick_load_balance(
@@ -5109,6 +5235,8 @@ impl PolicyEngine {
         group: &GroupDef,
         host: &str,
     ) -> Result<String> {
+        let view = avoidance_view(group, &*self.state.read().await);
+        let group: &GroupDef = &view;
         let alive = self.alive_members(group).await;
         let pool = if alive.is_empty() {
             group.members.clone()

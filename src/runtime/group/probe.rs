@@ -641,6 +641,9 @@ fn current_probe_choice(group: &GroupDef, state: &GroupRuntimeState) -> Option<S
     if let Some(selected) = state.selected.get(&group.name) {
         return Some(selected.clone());
     }
+    let view = avoidance_view(group, state);
+    let avoiding = matches!(view, Cow::Owned(_));
+    let group: &GroupDef = &view;
     match group.kind {
         GroupKind::Select | GroupKind::Other => group
             .default_member
@@ -663,6 +666,7 @@ fn current_probe_choice(group: &GroupDef, state: &GroupRuntimeState) -> Option<S
         GroupKind::Smart => state
             .smart_last_selected
             .get(&group.name)
+            .filter(|member| !avoiding || !state.is_avoided(member))
             .cloned()
             .or_else(|| group.members.first().cloned())
             .or_else(|| group.default_member.clone()),
