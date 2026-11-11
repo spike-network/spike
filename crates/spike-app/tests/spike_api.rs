@@ -1260,6 +1260,50 @@ fn network_diagnostic_routes_return_structured_results() {
 }
 
 #[test]
+fn http_capture_edit_route_changes_one_filter_and_rejects_invalid_edits() {
+    let runtime = RunningSpike::start();
+    let client = Client::builder()
+        .timeout(Duration::from_secs(10))
+        .build()
+        .unwrap();
+    let edit = |body: Value| {
+        post_json(
+            &client,
+            format!("{}/spike/http-capture/edit", runtime.base_url),
+            body,
+        )
+        .header("X-Key", CONTROL_PASSWORD)
+        .send()
+        .unwrap()
+    };
+    let filter = serde_json::json!({
+        "hide_crash_reporters": false,
+        "hide_udp": true,
+        "only_http": true,
+        "hide_apple": false,
+        "mode": "include",
+        "keywords": ["example.test"],
+    });
+    let edited = response_json(edit(
+        serde_json::json!({"setting": "capture_filter", "filter": filter}),
+    ));
+    assert_eq!(edited["settings"]["capture_filter"], filter);
+    assert_eq!(edited["settings"]["enabled"], false);
+    assert_eq!(
+        edited["settings"]["memory_filter"]["mode"], "none",
+        "the other filter is untouched"
+    );
+    assert_eq!(
+        edit(serde_json::json!({"setting": "unknown"})).status(),
+        reqwest::StatusCode::BAD_REQUEST
+    );
+    assert_eq!(
+        read_native(&client, &runtime, "http-capture")["settings"]["capture_filter"],
+        filter
+    );
+}
+
+#[test]
 fn policy_avoidance_route_validates_and_reports_the_runtime_set() {
     let runtime = RunningSpike::start();
     let client = Client::builder()

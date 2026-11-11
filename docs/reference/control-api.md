@@ -988,14 +988,24 @@ control one bounded session through these authenticated routes:
   the detail route.
 - `GET /spike/http-capture/records/{id}` returns one authorized detail record,
   loading captured bodies from disk and encoding them as base64.
+- `POST /spike/http-capture/edit` edits one setting and returns the status.
 
-The private embedded command `edit_http_capture` edits one setting through an
-`edit` object tagged by `setting`: `memory_filter` or `capture_filter` with a
-`filter`, or `auto_mitm_hostnames` with `hostnames`. Core applies the edit under
-the capture state lock and preserves session enablement, limits, counters and
-stop metadata. Editing a filter does not restart a stopped capture. Existing
-filter and hostname bounds still apply; a rejected edit leaves settings intact.
-This command does not change the HTTP routes or the complete replacement API.
+`POST /spike/http-capture/edit` and the private embedded command
+`edit_http_capture` take the same `edit` object, tagged by `setting`:
+`memory_filter` or `capture_filter` with a `filter`, or `auto_mitm_hostnames`
+with `hostnames`. Core applies the edit under the capture state lock and
+preserves session enablement, limits, counters and stop metadata. Editing a
+filter does not restart a stopped capture. Existing filter and hostname bounds
+still apply; a rejected edit returns HTTP 400 and leaves settings intact. The
+complete replacement `PUT` is unchanged.
+
+`spike-cli capture status|start|stop|clear` reads, toggles or clears the
+session; `start` and `stop` keep every other setting. `spike-cli capture records
+[--after ID] [--limit N]` lists summaries. `spike-cli capture filter` prints the
+capture filter, and with `--mode`, `--keyword` (repeatable), `--clear-keywords`,
+`--hide-udp`, `--only-http`, `--hide-apple` or `--hide-crash-reporters` it
+changes only those fields through the edit route; `--memory` targets the
+display filter instead.
 
 Each record may contain `capture_session` when a matching rule supplied
 `always-capture=<session-name>`, and `error` when processing terminated without

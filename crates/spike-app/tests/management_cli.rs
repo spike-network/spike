@@ -912,6 +912,67 @@ fn policy_avoid_commands_use_the_avoidance_route() {
 }
 
 #[test]
+fn capture_filter_command_merges_flags_into_the_current_filter() {
+    let status = |mode: &str, keywords: &str| {
+        format!(
+            r#"{{"schema_version":1,"ok":true,"captured_requests":0,"captured_bytes":0,"settings":{{"enabled":true,"capture_bodies":true,"auto_mitm":true,"time_limit_seconds":600,"size_limit_bytes":1024,"request_limit":10,"memory_summary_limit":5,"capture_filter":{{"hide_crash_reporters":true,"hide_udp":true,"only_http":false,"hide_apple":false,"mode":"{mode}","keywords":[{keywords}]}}}}}}"#
+        )
+    };
+    let api = MockApi::start(vec![
+        status("none", ""),
+        status("include", r#""example.test""#),
+    ]);
+    let output = run(&[
+        "capture",
+        "filter",
+        "--mode",
+        "include",
+        "--keyword",
+        "example.test",
+        "--url",
+        &api.url,
+    ]);
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        stdout.contains("mode: include\nkeywords: example.test\n"),
+        "{stdout}"
+    );
+    let requests = api.finish();
+    assert!(requests[0].starts_with("GET /spike/http-capture HTTP/1.1"));
+    assert!(requests[1].starts_with("POST /spike/http-capture/edit HTTP/1.1"));
+    let body: Value = serde_json::from_str(requests[1].split("\r\n\r\n").nth(1).unwrap()).unwrap();
+    assert_eq!(body["setting"], "capture_filter");
+    assert_eq!(body["filter"]["mode"], "include");
+    assert_eq!(
+        body["filter"]["keywords"],
+        serde_json::json!(["example.test"])
+    );
+    assert_eq!(
+        body["filter"]["hide_udp"], true,
+        "unchanged fields are kept"
+    );
+
+    let api = MockApi::start(vec![status("none", ""), status("none", "")]);
+    let output = run(&["capture", "stop", "--url", &api.url]);
+    assert!(output.status.success());
+    let requests = api.finish();
+    assert!(requests[1].starts_with("PUT /spike/http-capture HTTP/1.1"));
+    let body: Value = serde_json::from_str(requests[1].split("\r\n\r\n").nth(1).unwrap()).unwrap();
+    assert_eq!(body["enabled"], false);
+    assert_eq!(body["capture_filter"]["hide_udp"], true);
+
+    let api = MockApi::start(vec![status("none", "")]);
+    let output = run(&["capture", "filter", "--url", &api.url]);
+    assert!(output.status.success());
+    assert_eq!(api.finish().len(), 1, "no flags only reads the filter");
+}
+
+#[test]
 fn device_commands_use_validated_inventory_and_override_routes() {
     let response = r#"{"schema_version":1,"ok":true,"revision":4,"devices":[{"mac_address":"AA:BB:CC:DD:EE:FF","name":"Laptop","source":"override"}]}"#;
     let api = MockApi::start(vec![response.into()]);

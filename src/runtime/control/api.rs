@@ -254,6 +254,7 @@ fn native_control_routes() -> AxumRouter<ControlApiState> {
                 .put(control_http_capture_configure)
                 .delete(control_http_capture_clear),
         )
+        .route("/http-capture/edit", post(control_http_capture_edit))
         .route("/http-capture/records", get(control_http_capture_records))
         .route(
             "/http-capture/records/{id}",
@@ -1975,6 +1976,16 @@ async fn control_http_capture_configure(
         }
     };
     match state.plane.configure_http_capture(settings).await {
+        Ok(status) => control_json(StatusCode::OK, status),
+        Err(error) => control_error(StatusCode::BAD_REQUEST, format!("{error:#}")),
+    }
+}
+
+async fn control_http_capture_edit(State(state): State<ControlApiState>, body: Bytes) -> Response {
+    let Ok(edit) = serde_json::from_slice::<crate::runtime::ControlHttpCaptureEdit>(&body) else {
+        return control_error(StatusCode::BAD_REQUEST, "invalid HTTP capture edit JSON");
+    };
+    match state.plane.edit_http_capture(edit).await {
         Ok(status) => control_json(StatusCode::OK, status),
         Err(error) => control_error(StatusCode::BAD_REQUEST, format!("{error:#}")),
     }

@@ -870,6 +870,47 @@ impl<G> ControlApiClientImpl<G> {
         Ok(connections)
     }
 
+    pub fn http_capture_status(&self) -> Result<ControlHttpCaptureStatus, ControlClientError> {
+        validate_http_capture_status(self.get_json("http-capture")?)
+    }
+
+    pub fn configure_http_capture(
+        &self,
+        settings: &ControlHttpCaptureSettings,
+    ) -> Result<ControlHttpCaptureStatus, ControlClientError> {
+        validate_http_capture_status(self.put_json_body("http-capture", settings)?)
+    }
+
+    pub fn edit_http_capture(
+        &self,
+        edit: &ControlHttpCaptureEdit,
+    ) -> Result<ControlHttpCaptureStatus, ControlClientError> {
+        validate_http_capture_status(self.post_json_body("http-capture/edit", edit)?)
+    }
+
+    pub fn clear_http_capture(&self) -> Result<ControlHttpCaptureStatus, ControlClientError> {
+        validate_http_capture_status(self.delete_json("http-capture")?)
+    }
+
+    /// Recent summaries, or a forward page when `after` is given.
+    pub fn http_capture_records(
+        &self,
+        after: Option<u64>,
+        limit: usize,
+    ) -> Result<ControlHttpCaptureRecords, ControlClientError> {
+        let path = match after {
+            Some(after) => format!("http-capture/records?after={after}&limit={limit}"),
+            None => "http-capture/records".into(),
+        };
+        let records: ControlHttpCaptureRecords = self.get_json(&path)?;
+        if records.schema_version != CONTROL_HTTP_CAPTURE_SCHEMA_VERSION || !records.ok {
+            return Err(ControlClientError::InvalidConnection(
+                "HTTP capture records response is incompatible".into(),
+            ));
+        }
+        Ok(records)
+    }
+
     pub fn devices(&self) -> Result<ControlDevices, ControlClientError> {
         let devices: ControlDevices = self.get_json("devices")?;
         validate_devices(&devices)?;
@@ -1265,6 +1306,17 @@ fn validate_reload(reload: &ControlReload) -> Result<(), ControlClientError> {
         ));
     }
     Ok(())
+}
+
+fn validate_http_capture_status(
+    status: ControlHttpCaptureStatus,
+) -> Result<ControlHttpCaptureStatus, ControlClientError> {
+    if status.schema_version != CONTROL_HTTP_CAPTURE_SCHEMA_VERSION || !status.ok {
+        return Err(ControlClientError::InvalidConnection(
+            "HTTP capture status response is incompatible".into(),
+        ));
+    }
+    Ok(status)
 }
 
 fn validate_devices(devices: &ControlDevices) -> Result<(), ControlClientError> {

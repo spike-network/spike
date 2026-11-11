@@ -6,7 +6,8 @@ use clap::{Args, Subcommand};
 use serde_json::{Value, json};
 use spike_control_client::{ControlApiClient, ControlClientError};
 use spike_control_types::{
-    ControlApiInfo, ControlFeatures, ControlHttpProbeRequest, ControlLogs,
+    ControlApiInfo, ControlFeatures, ControlHttpCaptureEdit, ControlHttpCaptureFilter,
+    ControlHttpCaptureFilterMode, ControlHttpCaptureStatus, ControlHttpProbeRequest, ControlLogs,
     ControlModuleUpdateRequest, ControlModuleUpdateStatus, ControlModuleUpdateTask,
     ControlModuleUpdateTasks, ControlOutboundRequest, ControlProviderRefreshRequest,
     ControlProviderRefreshTaskStatus, ControlRuleMatchingBenchmarkRequest, ControlStatus,
@@ -536,6 +537,206 @@ pub(super) struct ProxyRuntimeStatusArgs {
     name: Option<String>,
     #[command(flatten)]
     query: QueryArgs,
+}
+
+#[derive(Subcommand, Debug)]
+pub(super) enum CaptureCmd {
+    /// Show HTTP capture settings and counters
+    Status(QueryArgs),
+    /// Start a capture session with the current settings
+    Start(QueryArgs),
+    /// Stop the current capture session
+    Stop(QueryArgs),
+    /// Remove captured records and body files
+    Clear(QueryArgs),
+    /// List captured request summaries
+    Records {
+        /// Page forward from this record ID (0 starts at the oldest)
+        #[arg(long)]
+        after: Option<u64>,
+        #[arg(long, default_value_t = 200, value_parser = clap::value_parser!(u64).range(1..=500))]
+        limit: u64,
+        #[command(flatten)]
+        query: QueryArgs,
+    },
+    /// Show or edit the capture filter (or the display filter with --memory)
+    Filter(CaptureFilterArgs),
+}
+
+#[derive(Args, Debug)]
+pub(super) struct CaptureFilterArgs {
+    /// Edit the display filter instead of the capture filter
+    #[arg(long)]
+    memory: bool,
+    #[arg(long, value_enum)]
+    mode: Option<CaptureFilterModeArg>,
+    /// Keyword for the wildcard, include or exclude mode; repeat to set several
+    #[arg(long = "keyword", value_name = "KEYWORD")]
+    keywords: Vec<String>,
+    /// Remove every keyword
+    #[arg(long, conflicts_with = "keywords")]
+    clear_keywords: bool,
+    #[arg(long, value_name = "BOOL")]
+    hide_crash_reporters: Option<bool>,
+    #[arg(long, value_name = "BOOL")]
+    hide_udp: Option<bool>,
+    #[arg(long, value_name = "BOOL")]
+    only_http: Option<bool>,
+    #[arg(long, value_name = "BOOL")]
+    hide_apple: Option<bool>,
+    #[command(flatten)]
+    query: QueryArgs,
+}
+
+#[derive(clap::ValueEnum, Clone, Copy, Debug)]
+enum CaptureFilterModeArg {
+    None,
+    Wildcard,
+    Include,
+    Exclude,
+}
+
+impl From<CaptureFilterModeArg> for ControlHttpCaptureFilterMode {
+    fn from(mode: CaptureFilterModeArg) -> Self {
+        match mode {
+            CaptureFilterModeArg::None => Self::None,
+            CaptureFilterModeArg::Wildcard => Self::Wildcard,
+            CaptureFilterModeArg::Include => Self::Include,
+            CaptureFilterModeArg::Exclude => Self::Exclude,
+        }
+    }
+}
+
+impl CaptureFilterArgs {
+    /// Apply the requested changes; `false` when nothing was requested.
+    fn apply(&self, filter: &mut ControlHttpCaptureFilter) -> bool {
+        let mut changed = false;
+        let mut set = |field: &mut bool, value: Option<bool>| {
+            if let Some(value) = value {
+                *field = value;
+                changed = true;
+            }
+        };
+        set(&mut filter.hide_crash_reporters, self.hide_crash_reporters);
+        set(&mut filter.hide_udp, self.hide_udp);
+        set(&mut filter.only_http, self.only_http);
+        set(&mut filter.hide_apple, self.hide_apple);
+        if let Some(mode) = self.mode {
+            filter.mode = mode.into();
+            changed = true;
+        }
+        if self.clear_keywords {
+            filter.keywords.clear();
+            changed = true;
+        } else if !self.keywords.is_empty() {
+            filter.keywords = self.keywords.clone();
+            changed = true;
+        }
+        changed
+    }
+}
+
+fn print_capture_filter(filter: &ControlHttpCaptureFilter) {
+    let mode = match filter.mode {
+        ControlHttpCaptureFilterMode::None => "none",
+        ControlHttpCaptureFilterMode::Wildcard => "wildcard",
+        ControlHttpCaptureFilterMode::Include => "include",
+        ControlHttpCaptureFilterMode::Exclude => "exclude",
+    };
+    println!("mode: {mode}");
+    println!("keywords: {}", filter.keywords.join(", "));
+    println!("hide_crash_reporters: {}", filter.hide_crash_reporters);
+    println!("hide_udp: {}", filter.hide_udp);
+    println!("only_http: {}", filter.only_http);
+    println!("hide_apple: {}", filter.hide_apple);
+}
+
+fn print_capture_status(status: &ControlHttpCaptureStatus) {
+    println!("enabled: {}", status.settings.enabled);
+    println!("requests: {}", status.captured_requests);
+    println!("bytes: {}", status.captured_bytes);
+    if let Some(reason) = &status.stop_reason {
+        println!("stop_reason: {reason}");
+    }
+}
+
+pub(super) fn run_capture(command: CaptureCmd, runtime_dir: &Path) -> Result<ExitCode> {
+    let query = match &command {
+        CaptureCmd::Status(query)
+        | CaptureCmd::Start(query)
+        | CaptureCmd::Stop(query)
+        | CaptureCmd::Clear(query)
+        | CaptureCmd::Records { query, .. } => query,
+        CaptureCmd::Filter(args) => &args.query,
+    };
+    let json = raw_requested(query.json);
+    let client = match query.client.clone().into_client(runtime_dir) {
+        Ok(client) => client,
+        Err(error) => return Ok(report_control_error(error)),
+    };
+    let result = match &command {
+        CaptureCmd::Records { after, limit, .. } => {
+            let records = match client.http_capture_records(*after, *limit as usize) {
+                Ok(records) => records,
+                Err(error) => return Ok(report_control_error(error)),
+            };
+            if json {
+                println!("{}", serde_json::to_string_pretty(&records)?);
+            } else if records.records.is_empty() {
+                println!("no captured requests");
+            } else {
+                println!("id\tstatus\tmethod\turl");
+                for record in &records.records {
+                    let status = record
+                        .status_code
+                        .map_or_else(|| "-".to_owned(), |code| code.to_string());
+                    println!("{}\t{status}\t{}\t{}", record.id, record.method, record.url);
+                }
+            }
+            return Ok(ExitCode::SUCCESS);
+        }
+        CaptureCmd::Status(_) => client.http_capture_status(),
+        CaptureCmd::Clear(_) => client.clear_http_capture(),
+        CaptureCmd::Start(_) | CaptureCmd::Stop(_) => {
+            let enabled = matches!(command, CaptureCmd::Start(_));
+            client.http_capture_status().and_then(|status| {
+                let mut settings = status.settings;
+                settings.enabled = enabled;
+                client.configure_http_capture(&settings)
+            })
+        }
+        CaptureCmd::Filter(args) => client.http_capture_status().and_then(|status| {
+            let mut filter = if args.memory {
+                status.settings.memory_filter.clone()
+            } else {
+                status.settings.capture_filter.clone()
+            };
+            if !args.apply(&mut filter) {
+                return Ok(status);
+            }
+            client.edit_http_capture(&if args.memory {
+                ControlHttpCaptureEdit::MemoryFilter { filter }
+            } else {
+                ControlHttpCaptureEdit::CaptureFilter { filter }
+            })
+        }),
+    };
+    let status = match result {
+        Ok(status) => status,
+        Err(error) => return Ok(report_control_error(error)),
+    };
+    if json {
+        println!("{}", serde_json::to_string_pretty(&status)?);
+    } else if let CaptureCmd::Filter(args) = &command {
+        print_capture_filter(if args.memory {
+            &status.settings.memory_filter
+        } else {
+            &status.settings.capture_filter
+        });
+    } else {
+        print_capture_status(&status);
+    }
+    Ok(ExitCode::SUCCESS)
 }
 
 #[derive(Subcommand, Debug)]
