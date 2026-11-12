@@ -294,6 +294,9 @@ enum RuntimeRequest {
     Groups,
     Policies,
     PolicyAvoidance,
+    AddTemporaryRule {
+        rule: String,
+    },
     UpdatePolicyAvoidance {
         request: spike_core::runtime::ControlPolicyAvoidanceRequest,
     },
@@ -792,6 +795,9 @@ impl SpikeRuntime {
                 .context("serialize policy catalog"),
             RuntimeRequest::PolicyAvoidance => serde_json::to_value(plane.avoided_policies().await)
                 .context("serialize policy avoidance"),
+            RuntimeRequest::AddTemporaryRule { rule } => {
+                Ok(serde_json::json!({ "id": plane.add_temporary_rule(rule).await? }))
+            }
             RuntimeRequest::UpdatePolicyAvoidance { request } => {
                 serde_json::to_value(plane.update_policy_avoidance(&request).await?)
                     .context("serialize policy avoidance")
@@ -4457,6 +4463,14 @@ mod tests {
         let query: RuntimeRequest = serde_json::from_str(r#"{"command":"policy_avoidance"}"#)
             .expect("avoidance query parses");
         assert!(matches!(query, RuntimeRequest::PolicyAvoidance));
+        let temporary: RuntimeRequest = serde_json::from_str(
+            r#"{"command":"add_temporary_rule","rule":"DOMAIN-SUFFIX,example.test,DIRECT"}"#,
+        )
+        .expect("temporary rule add parses");
+        assert!(matches!(
+            temporary,
+            RuntimeRequest::AddTemporaryRule { rule } if rule == "DOMAIN-SUFFIX,example.test,DIRECT"
+        ));
         let update: RuntimeRequest = serde_json::from_str(
             r#"{"command":"update_policy_avoidance","request":{"action":"add","policies":["Proxy A"]}}"#,
         )

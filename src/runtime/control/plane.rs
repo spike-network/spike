@@ -783,6 +783,17 @@ impl ControlPlane {
         self.state.load().router.temporary_rules()
     }
 
+    /// Adds one temporary rule and returns its identifier.
+    pub async fn add_temporary_rule(&self, rule: String) -> Result<u64> {
+        let entries = self
+            .change_temporary_rules(TemporaryRuleChange::Add(rule))
+            .await?;
+        entries
+            .last()
+            .map(|entry| entry.id)
+            .context("temporary rule was not added")
+    }
+
     pub(super) async fn change_temporary_rules(
         &self,
         change: TemporaryRuleChange,

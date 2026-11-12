@@ -189,12 +189,14 @@ char *spike_tun_prepare(const char *config_json);
  * ruleset_entries {source,name} reads ordered physical members without policy.
  * serialize_ruleset {definition:{rule_type,value,modifiers}} validates member fields.
  * edit_ruleset_entry {source,name,mutation:{operation,...}} supports add/update/delete/move;
- * line mutations require expected_raw_line, and add accepts before_line plus expected_raw_line.
+ * line mutations require expected_raw_line, and add accepts before_line plus expected_raw_line
+ * and an optional single-line comment kept as a trailing `// comment` (profile rulesets only).
  * validate_ruleset_file {path,name,installed_dir?} validates local/installed sources without fetching.
  * serialize_rule {definition} returns {body} with rule syntax/value validation.
  * update_rule_entry {source,line,expected_raw_line,definition}, delete_rule_entry
  * {source,line,expected_raw_line}, move_rule_entry {source,line,expected_raw_line,direction}
- * and add_rule_entry {source,definition,before_line?,expected_raw_line?} return {source}.
+ * and add_rule_entry {source,definition,before_line?,expected_raw_line?,comment?} return {source};
+ * comment is kept as a trailing `// comment` on the inserted rule.
  * Moves stay within one section; inserts default to before FINAL. Complete-profile
  * policy references must be checked by the caller before writing these source edits.
  * update_general_entry_values {source,changes:[{line,expected_raw_line,value}]}
@@ -588,6 +590,9 @@ char *spike_runtime_wait_ready_timeout(SpikeRuntime *runtime, uint64_t timeout_m
  * probes using the existing policy tester. The result is an array of
  * ControlGroupTestResult records (member,ok,latency_ms,error,...), in request
  * order. No profile settings or permanent test URL is changed. */
+/* add_temporary_rule {rule} adds one validated rule line ahead of profile rules
+ * and returns {id}. Temporary rules stay in memory across profile reloads and are
+ * never written to the profile. */
 char *spike_runtime_request(SpikeRuntime *runtime, const char *request_json);
 /* Module runtime commands: modules, module_source {file,profile_path},
  * installed_module_source {name,profile_path}, module_update_tasks,

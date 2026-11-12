@@ -1130,6 +1130,40 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn add_temporary_rule_returns_its_id_and_routes_ahead_of_profile_rules() {
+        let fixture = Fixture::new();
+        std::fs::write(
+            &fixture.active,
+            "[Rule]\nDOMAIN-SUFFIX,example.test,REJECT\nFINAL,DIRECT\n",
+        )
+        .unwrap();
+        let plane = fixture.plane_with_default_listener(false).await;
+        let id = plane
+            .add_temporary_rule("DOMAIN-SUFFIX,example.test,DIRECT,extended-matching".into())
+            .await
+            .unwrap();
+        assert_eq!(
+            plane.temporary_rules().last().map(|entry| entry.id),
+            Some(id)
+        );
+        let request = crate::runtime::router::RequestMeta {
+            host: "www.example.test".into(),
+            ..Default::default()
+        };
+        assert_eq!(
+            plane.state.load_full().router.match_policy(&request),
+            "DIRECT"
+        );
+        assert!(
+            plane
+                .add_temporary_rule("DOMAIN,example.test,Missing".into())
+                .await
+                .is_err()
+        );
+        assert_eq!(plane.temporary_rules().len(), 1);
+    }
+
+    #[tokio::test]
     async fn network_context_switch_rebinds_rules_groups_and_temporary_rules_together() {
         let fixture = Fixture::new();
         let source = "[General]\ndns-server=192.0.2.53\n[Proxy Group]\nNetwork=subnet,default=REJECT,SSID:Mock-A=DIRECT\nChoice=select,DIRECT,REJECT\n[SSID Setting]\nSSID:Mock-A dns-server=192.0.2.54\nSSID:Mock-B dns-server=192.0.2.55\n[Rule]\nSUBNET,SSID:Mock-A,DIRECT\nFINAL,Network\n";
