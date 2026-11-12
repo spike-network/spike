@@ -284,9 +284,11 @@ pub fn add_rule_profile_entry(
     source: &str,
     definition: &RuleDefinition,
     before: Option<(usize, &str)>,
+    comment: Option<&str>,
 ) -> Result<String, String> {
     super::validate_profile_source_edit(source, source)?;
-    let body = serialize_rule_definition(definition)?;
+    let body =
+        super::editor::with_inline_comment(&serialize_rule_definition(definition)?, comment)?;
     let entries = rule_profile_entries(source)?;
     let entry = if let Some((line, raw)) = before {
         Some(selected(&entries, line, raw)?)
@@ -494,18 +496,35 @@ mod tests {
         assert!(
             update_rule_profile_entry(source, entries[0].line, "changed", &definition).is_err()
         );
-        let added = add_rule_profile_entry(source, &definition, None).unwrap();
+        let added = add_rule_profile_entry(source, &definition, None, None).unwrap();
         assert!(added.contains("DOMAIN,example.test,REJECT\r\nFINAL,DIRECT"));
+        let noted =
+            add_rule_profile_entry(source, &definition, None, Some(" note #!MACOS-ONLY ")).unwrap();
+        assert!(noted.contains("DOMAIN,example.test,REJECT // note #!MACOS-ONLY\r\nFINAL,DIRECT"));
+        let noted_entries = rule_profile_entries(&noted).unwrap();
+        assert!(
+            noted_entries
+                .iter()
+                .any(|entry| entry.body == "DOMAIN,example.test,REJECT"
+                    && entry.requirement.is_none()
+                    && entry.definition.as_ref() == Some(&definition))
+        );
+        assert!(add_rule_profile_entry(source, &definition, None, Some("a\nb")).is_err());
         assert!(added.ends_with("[Host]\r\nlocal.example.test = 192.0.2.1"));
         let deleted =
             delete_rule_profile_entry(source, entries[0].line, &entries[0].raw_line).unwrap();
         assert_eq!(deleted, source.replace(&entries[0].raw_line, ""));
         assert!(
-            add_rule_profile_entry(source, &definition, Some((entries[0].line, "changed")))
-                .is_err()
+            add_rule_profile_entry(
+                source,
+                &definition,
+                Some((entries[0].line, "changed")),
+                None
+            )
+            .is_err()
         );
         let managed = format!("#!MANAGED-CONFIG https://config.example.test/profile\r\n{source}");
-        assert!(add_rule_profile_entry(&managed, &definition, None).is_err());
+        assert!(add_rule_profile_entry(&managed, &definition, None, None).is_err());
     }
 
     #[test]

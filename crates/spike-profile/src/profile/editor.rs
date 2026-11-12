@@ -611,6 +611,22 @@ pub fn serialize_proxy_definition(definition: &ProxyDefinition) -> Result<String
     Ok(body)
 }
 
+/// Appends a ` // note` inline comment to a serialized list declaration body.
+pub(super) fn with_inline_comment(body: &str, comment: Option<&str>) -> Result<String, String> {
+    let Some(comment) = comment.map(str::trim).filter(|comment| !comment.is_empty()) else {
+        return Ok(body.to_string());
+    };
+    if comment.contains(['\r', '\n', '\0']) {
+        return Err("comments must be single-line text".into());
+    }
+    let line = format!("{body} // {comment}");
+    let (code, note) = super::strip_inline_comment(&line);
+    if code != body || note != Some(&line[body.len() + 1..]) {
+        return Err("comment cannot be kept after this declaration".into());
+    }
+    Ok(line)
+}
+
 pub fn encode_token(value: &str) -> Result<String, String> {
     if value.contains(['\r', '\n', '\0']) {
         return Err("proxy fields must be single-line text without NUL bytes".into());

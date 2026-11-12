@@ -144,7 +144,11 @@ pub fn edit_ruleset_resource_entry(
             definition,
             before_line,
             expected_raw_line,
+            comment,
         } => {
+            if comment.is_some_and(|comment| !comment.trim().is_empty()) {
+                return Err("ruleset files do not keep inline comments".into());
+            }
             let body = serialize_ruleset_definition(&definition)?;
             let index = match (before_line, expected_raw_line) {
                 (Some(line), Some(raw)) => {
@@ -362,6 +366,7 @@ mod tests {
                 definition: parse_ruleset_definition("DOMAIN,c.example.test").unwrap(),
                 before_line: Some(3),
                 expected_raw_line: Some(disabled[0].raw_line.clone()),
+                comment: None,
             },
         )
         .unwrap();

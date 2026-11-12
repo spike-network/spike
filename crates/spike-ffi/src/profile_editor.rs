@@ -831,6 +831,8 @@ enum Request {
         definition: spike_core::profile::RuleDefinition,
         before_line: Option<usize>,
         expected_raw_line: Option<String>,
+        #[serde(default)]
+        comment: Option<String>,
     },
     DeleteRuleEntry {
         source: String,
@@ -2124,13 +2126,14 @@ pub(super) fn request(source: &str) -> Result<Value> {
             definition,
             before_line,
             expected_raw_line,
+            comment,
         } => {
             ensure!(
                 before_line.is_some() == expected_raw_line.is_some(),
                 "rule insertion requires both anchor line and raw line"
             );
             Ok(
-                json!({ "source": spike_core::profile::add_rule_profile_entry(&source, &definition, before_line.zip(expected_raw_line.as_deref())).map_err(|error| anyhow!(error))? }),
+                json!({ "source": spike_core::profile::add_rule_profile_entry(&source, &definition, before_line.zip(expected_raw_line.as_deref()), comment.as_deref()).map_err(|error| anyhow!(error))? }),
             )
         }
         Request::DeleteRuleEntry {

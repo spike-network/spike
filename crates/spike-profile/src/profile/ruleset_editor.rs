@@ -31,6 +31,9 @@ pub enum RulesetProfileMutation {
         definition: RulesetDefinition,
         before_line: Option<usize>,
         expected_raw_line: Option<String>,
+        /// Inline note kept after the declaration; profile rulesets only.
+        #[serde(default)]
+        comment: Option<String>,
     },
     Update {
         line: usize,
@@ -402,8 +405,12 @@ pub fn edit_ruleset_profile_entry(
             definition,
             before_line,
             expected_raw_line,
+            comment,
         } => {
-            let body = serialize_ruleset_definition(definition)?;
+            let body = super::editor::with_inline_comment(
+                &serialize_ruleset_definition(definition)?,
+                comment.as_deref(),
+            )?;
             let newline = if source.contains("\r\n") {
                 "\r\n"
             } else {
@@ -610,6 +617,7 @@ mod tests {
                 definition,
                 before_line: None,
                 expected_raw_line: None,
+                comment: None,
             },
         )
         .unwrap();
@@ -620,6 +628,19 @@ mod tests {
                 "DOMAIN,changed.example.test\r\n[Ruleset Second]"
             )
         );
+        let noted = edit_ruleset_profile_entry(
+            source,
+            "Second",
+            &RulesetProfileMutation::Add {
+                definition: parse_ruleset_definition("DOMAIN,noted.example.test").unwrap(),
+                before_line: None,
+                expected_raw_line: None,
+                comment: Some(" from browser ".into()),
+            },
+        )
+        .unwrap();
+        assert!(noted.contains("DOMAIN,noted.example.test // from browser\r\n[Rule]"));
+        assert_eq!(ruleset_profile_entries(&noted, "Second").unwrap().len(), 2);
         let deleted = edit_ruleset_profile_entry(
             source,
             "First",
@@ -711,6 +732,7 @@ mod tests {
                 definition,
                 before_line: None,
                 expected_raw_line: None,
+                comment: None,
             },
         )
         .unwrap();
