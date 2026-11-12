@@ -55,7 +55,7 @@ where
 {
     assert!(raw::supported(&a) && raw::supported(&b));
     if matches!(mode, Mode::Copy) {
-        return super::super::relay_copy(a, b).await;
+        return super::super::relay_copy(a, b, None).await;
     }
     let pipes = prepare_with(&a, &b, || {
         if matches!(mode, Mode::PipeFailure) {
@@ -65,8 +65,8 @@ where
         }
     });
     match pipes {
-        Some(pipes) => super::super::finish_relay_tasks(tasks_with(a, b, pipes, calls)).await,
-        None => super::super::relay_copy(a, b).await,
+        Some(pipes) => super::super::finish_relay_tasks(tasks_with(a, b, pipes, calls, None)).await,
+        None => super::super::relay_copy(a, b, None).await,
     }
 }
 
@@ -414,4 +414,40 @@ async fn peer_reset_keeps_expected_disconnect_classification_and_stops_the_other
             .unwrap(),
         0
     );
+}
+
+#[tokio::test]
+async fn first_upload_sees_the_replayed_prefix_or_peeked_socket_bytes_once() {
+    for prefix in [&b""[..], b"GET / HTTP/1.1\r\n"] {
+        let (mut peer, client) = pair().await;
+        let (remote, mut origin) = pair().await;
+        let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let sink = Arc::clone(&seen);
+        let observer: FirstUpload = Box::new(move |chunk: &[u8]| {
+            sink.lock().unwrap().push(chunk.to_vec());
+        });
+        let client = PrefixedStream::new(client, prefix.to_vec());
+        let pipes = prepare(&client, &remote).expect("raw sockets splice");
+        let relay = tokio::spawn(super::super::finish_relay_tasks(tasks(
+            client,
+            remote,
+            pipes,
+            Some(observer),
+        )));
+        peer.write_all(b"\x16\x03\x01payload").await.unwrap();
+        peer.shutdown().await.unwrap();
+        let mut received = Vec::new();
+        origin.read_to_end(&mut received).await.unwrap();
+        assert_eq!(received, [prefix, b"\x16\x03\x01payload"].concat());
+        origin.shutdown().await.unwrap();
+        relay.await.unwrap().unwrap();
+        let seen = seen.lock().unwrap();
+        assert_eq!(seen.len(), 1);
+        let expected = if prefix.is_empty() {
+            &b"\x16\x03\x01payload"[..]
+        } else {
+            prefix
+        };
+        assert!(expected.starts_with(&seen[0]), "{:?}", seen[0]);
+    }
 }

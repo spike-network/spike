@@ -1,5 +1,6 @@
 //! HTTP proxy (CONNECT + absolute-form requests).
 
+mod first_upload;
 #[cfg(test)]
 mod h2_tests;
 mod origin_pool;
@@ -22,6 +23,7 @@ use crate::runtime::stats::{ConnectionLog, format_error_chain};
 use crate::runtime::stream::AnyStream;
 use anyhow::{Context, Result, bail};
 use bytes::Bytes;
+pub(crate) use first_upload::{FirstUpload, record_protocol};
 use futures_util::{StreamExt, stream};
 use http_body_util::{BodyExt, Full, StreamBody, combinators::UnsyncBoxBody};
 use hyper::body::Frame;
@@ -432,6 +434,8 @@ Content-Length: 0\r\nConnection: close\r\n\r\n",
                     || ctx.http_capture.auto_mitm_enabled_for(&host).await);
             if intercept {
                 info!(%peer, %host, port, id = cid, "HTTP CONNECT MITM");
+                // Only a TLS client can complete the interception handshake.
+                conn_log.set_protocol(cid, "HTTPS").await;
                 let result = connection
                     .run(mitm_connect_session(
                         &ctx,
@@ -478,12 +482,15 @@ Content-Length: 0\r\nConnection: close\r\n\r\n",
                                 .await?;
                             // Once the handshake is complete, non-recording read-ahead
                             // is an identity prefix, not an HTTP inspection adapter.
+                            let first_upload = Some(record_protocol(&conn_log, cid));
                             #[cfg(target_os = "linux")]
                             let client = match client.into_relay_prefix() {
-                                Ok(client) => return relay(client, remote).await,
+                                Ok(client) => {
+                                    return relay_observing(client, remote, first_upload).await;
+                                }
                                 Err(client) => client,
                             };
-                            relay(client, remote).await
+                            relay_observing(client, remote, first_upload).await
                         })
                         .await;
                     let killed = connection.kill_requested();
@@ -2322,14 +2329,27 @@ where
     A: AsyncRead + AsyncWrite + Unpin + Send + 'static,
     B: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
-    #[cfg(target_os = "linux")]
-    if let Some(pipes) = splice::prepare(&a, &b) {
-        return finish_relay_tasks(splice::tasks(a, b, pipes)).await;
-    }
-    relay_copy(a, b).await
+    relay_observing(a, b, None).await
 }
 
-async fn relay_copy<A, B>(a: A, b: B) -> Result<()>
+/// [`relay`] that also shows the first client-to-remote chunk to `first_upload`.
+pub(crate) async fn relay_observing<A, B>(
+    a: A,
+    b: B,
+    first_upload: Option<FirstUpload>,
+) -> Result<()>
+where
+    A: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+    B: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+{
+    #[cfg(target_os = "linux")]
+    if let Some(pipes) = splice::prepare(&a, &b) {
+        return finish_relay_tasks(splice::tasks(a, b, pipes, first_upload)).await;
+    }
+    relay_copy(a, b, first_upload).await
+}
+
+async fn relay_copy<A, B>(a: A, b: B, first_upload: Option<FirstUpload>) -> Result<()>
 where
     A: AsyncRead + AsyncWrite + Unpin + Send + 'static,
     B: AsyncRead + AsyncWrite + Unpin + Send + 'static,
@@ -2339,7 +2359,8 @@ where
     // the server only flushes once request bytes flow), and copy_bidirectional
     // polls both directions from one task, so a blocked read would starve the
     // write side and deadlock request/response exchange.
-    let (mut a_read, mut a_write) = tokio::io::split(a);
+    let (a_read, mut a_write) = tokio::io::split(a);
+    let mut a_read = first_upload::ObserveFirst::new(a_read, first_upload);
     let (mut b_read, mut b_write) = tokio::io::split(b);
     tracing::debug!("relay: spawning two copy tasks");
     let client_to_remote =

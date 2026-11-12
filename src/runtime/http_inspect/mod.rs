@@ -24,7 +24,9 @@ pub(crate) use map_local::read_editor_map_local_binding;
 pub(crate) use mitm::MitmRuntime;
 #[cfg(test)]
 pub(crate) use mitm::tests::sample_runtime as sample_mitm_runtime;
-pub(crate) use peek::{InspectHint, PrefixedStream, http_request_url, peek_inspect_hint};
+pub(crate) use peek::{
+    InspectHint, PrefixedStream, http_request_url, peek_inspect_hint, prefix_protocol,
+};
 #[cfg(test)]
 pub(crate) use quic_sni::test_packets as quic_test_packets;
 pub(crate) use quic_sni::{QuicHello, QuicHelloAssembler};

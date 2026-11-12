@@ -921,6 +921,14 @@ find every listed ID locally, for example after the memory filter widened,
 should request the full list again. The embedded runtime accepts the same
 cursor as `{"command":"connections","recent_after":"<cursor>"}`.
 
+For TCP, the optional `protocol` field is `HTTPS`, `HTTP` or `TCP`, taken from
+the first bytes the client sends. Transparent flows record it when they are
+sniffed. HTTP CONNECT and SOCKS5 tunnels record it when the first client data
+passes through, without waiting for it and without changing routing, so it is
+absent until the client speaks. Their `http.method` stays `CONNECT`, and
+clients should show `protocol` in place of it once it is known. Intercepted
+CONNECT tunnels are `HTTPS`.
+
 The optional `protocol` field also carries first-datagram `STUN` or `QUIC`
 classification for transparent and SOCKS5 UDP sessions, matching the protocol
 used by routing. Ordinary UDP omits it; clients fall back to the transport kind.

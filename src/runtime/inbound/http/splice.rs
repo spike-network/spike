@@ -4,6 +4,7 @@ mod raw;
 mod socket;
 #[cfg(test)]
 mod tests;
+use super::FirstUpload;
 use raw::{Endpoint, Prefix, RawIo};
 use socket::SocketIo;
 use std::{
@@ -89,14 +90,20 @@ impl Calls for Kernel {
     }
 }
 
-pub(super) fn tasks<A: Any + Send, B: Any + Send>(a: A, b: B, pipes: Pipes) -> super::RelayTasks {
-    tasks_with(a, b, pipes, Kernel)
+pub(super) fn tasks<A: Any + Send, B: Any + Send>(
+    a: A,
+    b: B,
+    pipes: Pipes,
+    first_upload: Option<FirstUpload>,
+) -> super::RelayTasks {
+    tasks_with(a, b, pipes, Kernel, first_upload)
 }
 fn tasks_with<A: Any + Send, B: Any + Send, C: Calls>(
     a: A,
     b: B,
     pipes: Pipes,
     calls: C,
+    first_upload: Option<FirstUpload>,
 ) -> super::RelayTasks {
     let a = Endpoint::new(a);
     let b = Endpoint::new(b);
@@ -106,8 +113,9 @@ fn tasks_with<A: Any + Send, B: Any + Send, C: Calls>(
         a.prefix,
         pipes.upload,
         calls.clone(),
+        first_upload,
     );
-    let download = direction(b.io, a.io, b.prefix, pipes.download, calls);
+    let download = direction(b.io, a.io, b.prefix, pipes.download, calls, None);
     super::RelayTasks {
         client_to_remote: tokio::spawn(upload),
         remote_to_client: tokio::spawn(download),
@@ -127,18 +135,30 @@ async fn direction<C: Calls>(
     prefixes: Vec<Prefix>,
     pipe: Pipe,
     calls: C,
+    mut first_upload: Option<FirstUpload>,
 ) -> io::Result<()> {
     let mut read = SocketIo(source.clone());
     let mut write = SocketIo(target.clone());
     // Previously consumed bytes precede kernel data. Only observers outside the
     // prefix layer see replayed reads; physical meters must not count them twice.
     for prefix in prefixes {
+        if let Some(observe) = first_upload.take_if(|_| !prefix.bytes.is_empty()) {
+            observe(&prefix.bytes);
+        }
         for chunk in prefix.bytes.chunks(super::INITIAL_RELAY_BUFFER_SIZE) {
             source.replayed(prefix.depth, chunk.len());
             write
                 .write_all(chunk)
                 .await
                 .map_err(|e| super::relay_io_error("write", e))?;
+        }
+    }
+    if let Some(observe) = first_upload {
+        // The splice loop waits for readability anyway; a non-consuming peek
+        // once data is there leaves the zero-copy path and its timing intact.
+        let mut head = [0_u8; 16];
+        if let Ok(count @ 1..) = source.socket().peek(&mut head).await {
+            observe(&head[..count]);
         }
     }
     loop {

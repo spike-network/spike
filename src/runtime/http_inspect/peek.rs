@@ -57,6 +57,18 @@ impl InspectHint {
     }
 }
 
+/// The [`InspectHint::protocol`] label for a flow that starts with `prefix`,
+/// without waiting for a complete ClientHello or HTTP head.
+pub(crate) fn prefix_protocol(prefix: &[u8]) -> &'static str {
+    if prefix.first() == Some(&TLS_HANDSHAKE) {
+        "HTTPS"
+    } else if looks_like_http(prefix) {
+        "HTTP"
+    } else {
+        "TCP"
+    }
+}
+
 /// Stream that replays a previously peeked prefix, then the inner I/O.
 pub(crate) struct PrefixedStream<S> {
     inner: S,

@@ -2717,3 +2717,106 @@ async fn decrypted_https_requests_match_url_and_user_agent_rules() {
         assert!(response.contains(expected), "{path} {agent}: {response}");
     }
 }
+
+#[tokio::test]
+async fn connect_tunnel_records_the_protocol_of_its_first_client_bytes() {
+    use crate::runtime::snapshot::{RuntimeStores, load_snapshot};
+    use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+
+    let fixture = ResponseRewriteFixture(std::env::temp_dir().join(format!(
+        "spike-connect-protocol-{:032x}",
+        rand::random::<u128>()
+    )));
+    let directories = crate::runtime::RuntimeDirectories {
+        cache_dir: fixture.0.join("cache"),
+        state_dir: fixture.0.join("state"),
+        runtime_dir: fixture.0.join("run"),
+    };
+    directories.prepare().unwrap();
+    let profile = fixture.0.join("Profile.conf");
+    std::fs::write(
+        &profile,
+        "[General]\ndns-server=192.0.2.53\n[Rule]\nFINAL,DIRECT\n",
+    )
+    .unwrap();
+    let stores = RuntimeStores::open(&profile, &directories.state_dir).await;
+    let snapshot = load_snapshot(
+        &profile,
+        Vec::new(),
+        &stores,
+        &directories,
+        &Default::default(),
+        None,
+        &crate::runtime::listen::ListenerSecurityConfig::new(Default::default(), false),
+        None,
+        false,
+        None,
+        &crate::runtime::stats::RuntimeMetrics::new(),
+        false,
+    )
+    .await
+    .unwrap();
+    let ctx = InboundCtx {
+        router: Arc::clone(&snapshot.router),
+        general: Arc::clone(&snapshot.general),
+        dns: Arc::clone(&snapshot.dns),
+        geoip: Arc::clone(&snapshot.geoip),
+        proxy_auth: None,
+        in_port: 0,
+        activity: ConnectionActivity::channel().0,
+        udp_session_idle_timeout: std::time::Duration::from_secs(60),
+        http_inspect: Arc::clone(&snapshot.http_inspect),
+        http_capture: Arc::new(crate::runtime::http_capture::HttpCaptureStore::new(
+            fixture.0.join("capture"),
+        )),
+        process: Default::default(),
+    };
+    let origin = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = origin.local_addr().unwrap();
+    let origin = tokio::spawn(async move {
+        let (mut stream, _) = origin.accept().await.unwrap();
+        let mut hello = [0; 5];
+        stream.read_exact(&mut hello).await.unwrap();
+        stream.write_all(b"reply").await.unwrap();
+        hello
+    });
+    let conn_log = ConnectionLog::new(16);
+    let (mut client, server) = tokio::io::duplex(1 << 16);
+    let handler = tokio::spawn(handle_http(
+        server,
+        "127.0.0.1:1000".parse().unwrap(),
+        &[],
+        ctx,
+        Arc::clone(&snapshot.engine),
+        Arc::clone(&conn_log),
+    ));
+    client
+        .write_all(format!("CONNECT {address} HTTP/1.1\r\nHost: {address}\r\n\r\n").as_bytes())
+        .await
+        .unwrap();
+    let mut established = [0; 39];
+    client.read_exact(&mut established).await.unwrap();
+    assert_eq!(&established, b"HTTP/1.1 200 Connection Established\r\n\r\n");
+    let (_, live, _) = conn_log.snapshot().await;
+    assert_eq!(live[0].protocol, None);
+    assert_eq!(live[0].http.as_ref().unwrap().method, "CONNECT");
+
+    client.write_all(b"\x16\x03\x01\x00\x01").await.unwrap();
+    assert_eq!(origin.await.unwrap(), *b"\x16\x03\x01\x00\x01");
+    let mut reply = [0; 5];
+    client.read_exact(&mut reply).await.unwrap();
+    assert_eq!(&reply, b"reply");
+    let mut live = Vec::new();
+    for _ in 0..100 {
+        live = conn_log.snapshot().await.1;
+        if live[0].protocol.is_some() {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    assert_eq!(live[0].protocol.as_deref(), Some("HTTPS"));
+    assert_eq!(live[0].http.as_ref().unwrap().method, "CONNECT");
+
+    drop(client);
+    let _ = tokio::time::timeout(std::time::Duration::from_secs(2), handler).await;
+}

@@ -69,7 +69,7 @@ pub async fn transfer(bytes: u64, force_copy: bool) -> Result<()> {
         Ok::<_, std::io::Error>(received)
     });
     if force_copy {
-        relay_copy(client, remote).await?;
+        relay_copy(client, remote, None).await?;
     } else {
         relay(client, remote).await?;
     }
