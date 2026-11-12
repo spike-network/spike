@@ -1534,6 +1534,7 @@ impl ConnectionLog {
                     client: None,
                     http: None,
                     protocol: None,
+                    application: None,
                     decision_trace: None,
                     timeline: vec![spike_control_types::ControlConnectionEvent {
                         elapsed_us: 0,
@@ -1627,6 +1628,29 @@ impl ConnectionLog {
         if let Some(connection) = state.live.get_mut(&id) {
             Arc::make_mut(&mut connection.view).http =
                 Some(crate::runtime::ControlConnectionHttp { method, url });
+            state.sequence = state.sequence.saturating_add(1);
+        }
+    }
+
+    /// Records what a flow's first bytes revealed. A known application is kept.
+    pub(crate) async fn record_first_bytes(
+        &self,
+        id: u64,
+        protocol: Option<&'static str>,
+        application: Option<&'static str>,
+    ) {
+        if protocol.is_none() && application.is_none() {
+            return;
+        }
+        let mut state = self.state.write().await;
+        if let Some(connection) = state.live.get_mut(&id) {
+            let view = Arc::make_mut(&mut connection.view);
+            if let Some(protocol) = protocol {
+                view.protocol = Some(protocol.into());
+            }
+            if let Some(application) = application {
+                view.application.get_or_insert_with(|| application.into());
+            }
             state.sequence = state.sequence.saturating_add(1);
         }
     }
@@ -3518,6 +3542,7 @@ mod auth_tests {
             }),
             http: None,
             protocol: None,
+            application: None,
             decision_trace: None,
             timeline: Vec::new(),
         }

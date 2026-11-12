@@ -2719,7 +2719,7 @@ async fn decrypted_https_requests_match_url_and_user_agent_rules() {
 }
 
 #[tokio::test]
-async fn connect_tunnel_records_the_protocol_of_its_first_client_bytes() {
+async fn connect_tunnel_records_the_protocol_and_application_of_its_first_bytes() {
     use crate::runtime::snapshot::{RuntimeStores, load_snapshot};
     use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 
@@ -2775,9 +2775,9 @@ async fn connect_tunnel_records_the_protocol_of_its_first_client_bytes() {
     let address = origin.local_addr().unwrap();
     let origin = tokio::spawn(async move {
         let (mut stream, _) = origin.accept().await.unwrap();
-        let mut hello = [0; 5];
+        stream.write_all(b"SSH-2.0-mock-server\r\n").await.unwrap();
+        let mut hello = [0; 14];
         stream.read_exact(&mut hello).await.unwrap();
-        stream.write_all(b"reply").await.unwrap();
         hello
     });
     let conn_log = ConnectionLog::new(16);
@@ -2801,11 +2801,11 @@ async fn connect_tunnel_records_the_protocol_of_its_first_client_bytes() {
     assert_eq!(live[0].protocol, None);
     assert_eq!(live[0].http.as_ref().unwrap().method, "CONNECT");
 
-    client.write_all(b"\x16\x03\x01\x00\x01").await.unwrap();
-    assert_eq!(origin.await.unwrap(), *b"\x16\x03\x01\x00\x01");
-    let mut reply = [0; 5];
-    client.read_exact(&mut reply).await.unwrap();
-    assert_eq!(&reply, b"reply");
+    let mut banner = [0; 21];
+    client.read_exact(&mut banner).await.unwrap();
+    assert_eq!(&banner, b"SSH-2.0-mock-server\r\n");
+    client.write_all(b"SSH-2.0-mock\r\n").await.unwrap();
+    assert_eq!(origin.await.unwrap(), *b"SSH-2.0-mock\r\n");
     let mut live = Vec::new();
     for _ in 0..100 {
         live = conn_log.snapshot().await.1;
@@ -2814,7 +2814,8 @@ async fn connect_tunnel_records_the_protocol_of_its_first_client_bytes() {
         }
         tokio::time::sleep(std::time::Duration::from_millis(10)).await;
     }
-    assert_eq!(live[0].protocol.as_deref(), Some("HTTPS"));
+    assert_eq!(live[0].protocol.as_deref(), Some("TCP"));
+    assert_eq!(live[0].application.as_deref(), Some("SSH"));
     assert_eq!(live[0].http.as_ref().unwrap().method, "CONNECT");
 
     drop(client);

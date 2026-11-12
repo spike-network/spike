@@ -1,6 +1,6 @@
 //! HTTP proxy (CONNECT + absolute-form requests).
 
-mod first_upload;
+mod first_chunk;
 #[cfg(test)]
 mod h2_tests;
 mod origin_pool;
@@ -23,7 +23,9 @@ use crate::runtime::stats::{ConnectionLog, format_error_chain};
 use crate::runtime::stream::AnyStream;
 use anyhow::{Context, Result, bail};
 use bytes::Bytes;
-pub(crate) use first_upload::{FirstUpload, record_protocol};
+#[cfg(target_os = "linux")]
+use first_chunk::FirstChunk;
+pub(crate) use first_chunk::RelayObservers;
 use futures_util::{StreamExt, stream};
 use http_body_util::{BodyExt, Full, StreamBody, combinators::UnsyncBoxBody};
 use hyper::body::Frame;
@@ -482,15 +484,15 @@ Content-Length: 0\r\nConnection: close\r\n\r\n",
                                 .await?;
                             // Once the handshake is complete, non-recording read-ahead
                             // is an identity prefix, not an HTTP inspection adapter.
-                            let first_upload = Some(record_protocol(&conn_log, cid));
+                            let observers = RelayObservers::record(&conn_log, cid, true);
                             #[cfg(target_os = "linux")]
                             let client = match client.into_relay_prefix() {
                                 Ok(client) => {
-                                    return relay_observing(client, remote, first_upload).await;
+                                    return relay_observing(client, remote, observers).await;
                                 }
                                 Err(client) => client,
                             };
-                            relay_observing(client, remote, first_upload).await
+                            relay_observing(client, remote, observers).await
                         })
                         .await;
                     let killed = connection.kill_requested();
@@ -2223,6 +2225,9 @@ fn escape_html(value: &str) -> String {
 /// Copy one direction until EOF, then signal EOF on the write side so the
 /// peer observes a clean shutdown instead of hanging on an open connection.
 const INITIAL_RELAY_BUFFER_SIZE: usize = 8 * 1024;
+/// Bytes the splice relay peeks for first-chunk observers; enough for a banner line.
+#[cfg(target_os = "linux")]
+const FIRST_CHUNK_PEEK: usize = 512;
 const MAX_RELAY_BUFFER_SIZE: usize = 32 * 1024;
 const RELAY_TASK_ABORT_GRACE: std::time::Duration = std::time::Duration::from_millis(25);
 const SNELL_HALF_CLOSE_GRACE: std::time::Duration = std::time::Duration::from_millis(25);
@@ -2329,27 +2334,23 @@ where
     A: AsyncRead + AsyncWrite + Unpin + Send + 'static,
     B: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
-    relay_observing(a, b, None).await
+    relay_observing(a, b, RelayObservers::default()).await
 }
 
-/// [`relay`] that also shows the first client-to-remote chunk to `first_upload`.
-pub(crate) async fn relay_observing<A, B>(
-    a: A,
-    b: B,
-    first_upload: Option<FirstUpload>,
-) -> Result<()>
+/// [`relay`] that also shows the first chunk in each direction to `observers`.
+pub(crate) async fn relay_observing<A, B>(a: A, b: B, observers: RelayObservers) -> Result<()>
 where
     A: AsyncRead + AsyncWrite + Unpin + Send + 'static,
     B: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
     #[cfg(target_os = "linux")]
     if let Some(pipes) = splice::prepare(&a, &b) {
-        return finish_relay_tasks(splice::tasks(a, b, pipes, first_upload)).await;
+        return finish_relay_tasks(splice::tasks(a, b, pipes, observers)).await;
     }
-    relay_copy(a, b, first_upload).await
+    relay_copy(a, b, observers).await
 }
 
-async fn relay_copy<A, B>(a: A, b: B, first_upload: Option<FirstUpload>) -> Result<()>
+async fn relay_copy<A, B>(a: A, b: B, observers: RelayObservers) -> Result<()>
 where
     A: AsyncRead + AsyncWrite + Unpin + Send + 'static,
     B: AsyncRead + AsyncWrite + Unpin + Send + 'static,
@@ -2360,8 +2361,9 @@ where
     // polls both directions from one task, so a blocked read would starve the
     // write side and deadlock request/response exchange.
     let (a_read, mut a_write) = tokio::io::split(a);
-    let mut a_read = first_upload::ObserveFirst::new(a_read, first_upload);
-    let (mut b_read, mut b_write) = tokio::io::split(b);
+    let mut a_read = first_chunk::ObserveFirst::new(a_read, observers.upload);
+    let (b_read, mut b_write) = tokio::io::split(b);
+    let mut b_read = first_chunk::ObserveFirst::new(b_read, observers.download);
     tracing::debug!("relay: spawning two copy tasks");
     let client_to_remote =
         tokio::spawn(async move { copy_then_shutdown(&mut a_read, &mut b_write).await });

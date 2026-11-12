@@ -1532,6 +1532,11 @@ pub struct ControlConnection {
     /// Unclassified UDP sessions omit this field.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub protocol: Option<String>,
+    /// Application protocol recognized from the first bytes either side sends,
+    /// such as `SSH` or `IMAP`, for display only. Rules match `protocol`; flows
+    /// without an exact signature omit this field.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub application: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub decision_trace: Option<ControlConnectionDecisionTrace>,
     /// Bounded lifecycle observations, in monotonic elapsed-time order.

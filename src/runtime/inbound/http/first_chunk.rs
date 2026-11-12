@@ -1,33 +1,60 @@
-//! Passive look at the first bytes a client sends through an established tunnel.
+//! Passive look at the first bytes each side sends through an established relay.
 
-use crate::runtime::http_inspect::prefix_protocol;
+use crate::runtime::http_inspect::{client_application, prefix_protocol, server_application};
 use crate::runtime::stats::ConnectionLog;
 use std::pin::Pin;
 use std::sync::Arc;
 use std::task::{Context, Poll};
 use tokio::io::{AsyncRead, ReadBuf};
 
-/// Called once with the first non-empty client chunk. It runs on the relay task,
-/// so it must not block; the chunk is forwarded unchanged.
-pub(crate) type FirstUpload = Box<dyn FnOnce(&[u8]) + Send>;
+/// Called once with the first non-empty chunk in one direction. It runs on the
+/// relay task, so it must not block; the chunk is forwarded unchanged.
+pub(crate) type FirstChunk = Box<dyn FnOnce(&[u8]) + Send>;
 
-/// Records the tunnel's protocol (`HTTPS`, `HTTP` or `TCP`) from its first chunk.
-pub(crate) fn record_protocol(conn_log: &Arc<ConnectionLog>, id: u64) -> FirstUpload {
-    let conn_log = Arc::clone(conn_log);
-    Box::new(move |chunk| {
-        let protocol = prefix_protocol(chunk);
-        tokio::spawn(async move { conn_log.set_protocol(id, protocol).await });
-    })
+/// Observers for the first chunk in each direction of a relay.
+#[derive(Default)]
+pub(crate) struct RelayObservers {
+    pub(crate) upload: Option<FirstChunk>,
+    pub(crate) download: Option<FirstChunk>,
 }
 
-/// Reader that shows its first non-empty read to a [`FirstUpload`] observer.
+impl RelayObservers {
+    /// Records the application either side reveals and, for proxy tunnels whose
+    /// protocol is still unknown, the `HTTPS`, `HTTP` or `TCP` client protocol.
+    pub(crate) fn record(conn_log: &Arc<ConnectionLog>, id: u64, protocol: bool) -> Self {
+        let upload_log = Arc::clone(conn_log);
+        let download_log = Arc::clone(conn_log);
+        Self {
+            upload: Some(Box::new(move |chunk| {
+                let protocol = protocol.then(|| prefix_protocol(chunk));
+                let application = client_application(chunk);
+                tokio::spawn(async move {
+                    upload_log
+                        .record_first_bytes(id, protocol, application)
+                        .await;
+                });
+            })),
+            download: Some(Box::new(move |chunk| {
+                if let Some(application) = server_application(chunk) {
+                    tokio::spawn(async move {
+                        download_log
+                            .record_first_bytes(id, None, Some(application))
+                            .await;
+                    });
+                }
+            })),
+        }
+    }
+}
+
+/// Reader that shows its first non-empty read to a [`FirstChunk`] observer.
 pub(super) struct ObserveFirst<R> {
     inner: R,
-    observer: Option<FirstUpload>,
+    observer: Option<FirstChunk>,
 }
 
 impl<R> ObserveFirst<R> {
-    pub(super) fn new(inner: R, observer: Option<FirstUpload>) -> Self {
+    pub(super) fn new(inner: R, observer: Option<FirstChunk>) -> Self {
         Self { inner, observer }
     }
 }
@@ -58,10 +85,10 @@ mod tests {
     use std::sync::Mutex;
     use tokio::io::AsyncReadExt;
 
-    fn capture() -> (Arc<Mutex<Vec<Vec<u8>>>>, FirstUpload) {
+    fn capture() -> (Arc<Mutex<Vec<Vec<u8>>>>, FirstChunk) {
         let seen = Arc::new(Mutex::new(Vec::new()));
         let sink = Arc::clone(&seen);
-        let observer: FirstUpload = Box::new(move |chunk: &[u8]| {
+        let observer: FirstChunk = Box::new(move |chunk: &[u8]| {
             sink.lock().unwrap().push(chunk.to_vec());
         });
         (seen, observer)

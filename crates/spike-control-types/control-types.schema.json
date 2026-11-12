@@ -106,6 +106,13 @@
     },
     "ControlConnection": {
       "properties": {
+        "application": {
+          "description": "Application protocol recognized from the first bytes either side sends,\nsuch as `SSH` or `IMAP`, for display only. Rules match `protocol`; flows\nwithout an exact signature omit this field.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
         "client": {
           "anyOf": [
             {

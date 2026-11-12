@@ -8,7 +8,9 @@ pub mod relay_bench {
     pub use super::http::relay_bench::*;
 }
 
-pub(crate) use http::{accepts_request_head, relay, run_inspect_session};
+pub(crate) use http::{
+    RelayObservers, accepts_request_head, relay, relay_observing, run_inspect_session,
+};
 pub use mixed::handle_connection;
 
 use crate::runtime::ProxyAuth;

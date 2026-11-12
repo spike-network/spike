@@ -4,7 +4,7 @@ mod raw;
 mod socket;
 #[cfg(test)]
 mod tests;
-use super::FirstUpload;
+use super::{FirstChunk, RelayObservers};
 use raw::{Endpoint, Prefix, RawIo};
 use socket::SocketIo;
 use std::{
@@ -94,16 +94,16 @@ pub(super) fn tasks<A: Any + Send, B: Any + Send>(
     a: A,
     b: B,
     pipes: Pipes,
-    first_upload: Option<FirstUpload>,
+    observers: RelayObservers,
 ) -> super::RelayTasks {
-    tasks_with(a, b, pipes, Kernel, first_upload)
+    tasks_with(a, b, pipes, Kernel, observers)
 }
 fn tasks_with<A: Any + Send, B: Any + Send, C: Calls>(
     a: A,
     b: B,
     pipes: Pipes,
     calls: C,
-    first_upload: Option<FirstUpload>,
+    observers: RelayObservers,
 ) -> super::RelayTasks {
     let a = Endpoint::new(a);
     let b = Endpoint::new(b);
@@ -113,9 +113,16 @@ fn tasks_with<A: Any + Send, B: Any + Send, C: Calls>(
         a.prefix,
         pipes.upload,
         calls.clone(),
-        first_upload,
+        observers.upload,
     );
-    let download = direction(b.io, a.io, b.prefix, pipes.download, calls, None);
+    let download = direction(
+        b.io,
+        a.io,
+        b.prefix,
+        pipes.download,
+        calls,
+        observers.download,
+    );
     super::RelayTasks {
         client_to_remote: tokio::spawn(upload),
         remote_to_client: tokio::spawn(download),
@@ -135,14 +142,14 @@ async fn direction<C: Calls>(
     prefixes: Vec<Prefix>,
     pipe: Pipe,
     calls: C,
-    mut first_upload: Option<FirstUpload>,
+    mut first_chunk: Option<FirstChunk>,
 ) -> io::Result<()> {
     let mut read = SocketIo(source.clone());
     let mut write = SocketIo(target.clone());
     // Previously consumed bytes precede kernel data. Only observers outside the
     // prefix layer see replayed reads; physical meters must not count them twice.
     for prefix in prefixes {
-        if let Some(observe) = first_upload.take_if(|_| !prefix.bytes.is_empty()) {
+        if let Some(observe) = first_chunk.take_if(|_| !prefix.bytes.is_empty()) {
             observe(&prefix.bytes);
         }
         for chunk in prefix.bytes.chunks(super::INITIAL_RELAY_BUFFER_SIZE) {
@@ -153,10 +160,10 @@ async fn direction<C: Calls>(
                 .map_err(|e| super::relay_io_error("write", e))?;
         }
     }
-    if let Some(observe) = first_upload {
+    if let Some(observe) = first_chunk {
         // The splice loop waits for readability anyway; a non-consuming peek
         // once data is there leaves the zero-copy path and its timing intact.
-        let mut head = [0_u8; 16];
+        let mut head = [0_u8; super::FIRST_CHUNK_PEEK];
         if let Ok(count @ 1..) = source.socket().peek(&mut head).await {
             observe(&head[..count]);
         }

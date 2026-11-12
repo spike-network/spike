@@ -1,5 +1,6 @@
 //! Bounded HTTP inspection: MITM, URL Rewrite, and Header Rewrite.
 
+pub(crate) mod application;
 pub(crate) mod body;
 pub(crate) mod content_coding;
 pub(crate) mod editor;
@@ -18,6 +19,7 @@ use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
+pub(crate) use application::{client_application, server_application};
 pub(crate) use body::{BodyDirection, BodyRewriteRules};
 pub(crate) use map_local::MapLocalRules;
 pub(crate) use map_local::read_editor_map_local_binding;

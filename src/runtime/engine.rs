@@ -2616,8 +2616,9 @@ where
                 activity.clone(),
             );
             let remote = inbound::ActivityStream::remote(remote, activity);
+            let observers = inbound::RelayObservers::record(&conn_log, connection_id, false);
             inbound::enforce_idle_timeout(
-                inbound::relay(client, remote),
+                inbound::relay_observing(client, remote, observers),
                 activity_receiver,
                 tcp_idle_timeout,
             )

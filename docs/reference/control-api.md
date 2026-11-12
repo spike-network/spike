@@ -929,6 +929,15 @@ absent until the client speaks. Their `http.method` stays `CONNECT`, and
 clients should show `protocol` in place of it once it is known. Intercepted
 CONNECT tunnels are `HTTPS`.
 
+The optional `application` field names the application protocol of a relayed
+TCP flow when the first chunk either side sends carries an exact signature:
+`SSH`, `HTTP/2`, `BitTorrent`, `XMPP`, `PostgreSQL`, `RDP`, `MQTT` and `Redis`
+from the client, or `SSH`, `VNC`, `IMAP`, `POP3`, `SMTP`, `FTP` and `MySQL` from
+the server. It is display only: rules match `protocol`, and flows without a
+recognized signature, including encrypted ones, omit it. Like `protocol`, it
+appears once the bytes pass through. Clients should prefer it over `protocol`
+and a `CONNECT` method when it is present.
+
 The optional `protocol` field also carries first-datagram `STUN` or `QUIC`
 classification for transparent and SOCKS5 UDP sessions, matching the protocol
 used by routing. Ordinary UDP omits it; clients fall back to the transport kind.

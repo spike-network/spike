@@ -2,7 +2,7 @@
 
 use crate::runtime::group::PolicyEngine;
 use crate::runtime::http_inspect::{InspectAction, PrefixedStream, peek_inspect_hint};
-use crate::runtime::inbound::http::{record_protocol, relay_observing, run_inspect_session};
+use crate::runtime::inbound::http::{RelayObservers, relay_observing, run_inspect_session};
 use crate::runtime::inbound::{
     ActivityStream, InboundCtx, base_meta, log_outbound_connected, outbound_route_snapshot,
     record_data_plane_fallback_chain, record_data_plane_request,
@@ -135,12 +135,11 @@ where
                         socks_reply(&mut client, 0x00).await?;
                         let hint = peek_inspect_hint(&mut client).await;
                         // A peek that timed out before any byte leaves it to the relay.
-                        let first_upload = if hint.prefix().is_empty() {
-                            Some(record_protocol(&conn_log, cid))
-                        } else {
+                        let sniffed = !hint.prefix().is_empty();
+                        if sniffed {
                             conn_log.set_protocol(cid, hint.protocol()).await;
-                            None
-                        };
+                        }
+                        let observers = RelayObservers::record(&conn_log, cid, !sniffed);
                         let mut action = ctx.http_inspect.peeked_action(
                             &ctx.general,
                             peer.ip(),
@@ -181,7 +180,7 @@ where
                         info!(%peer, %host, port, id = cid, "SOCKS5 CONNECT");
                         let remote = ActivityStream::remote(remote, ctx.activity.clone());
                         let client = PrefixedStream::new(client, hint.into_prefix());
-                        relay_observing(client, remote, first_upload).await
+                        relay_observing(client, remote, observers).await
                     })
                     .await;
                 let killed = connection.kill_requested();
@@ -220,8 +219,8 @@ where
                     let result = connection
                         .run(async {
                             socks_reply(&mut client, 0x00).await?;
-                            let first_upload = Some(record_protocol(&conn_log, cid));
-                            relay_observing(client, remote, first_upload).await
+                            let observers = RelayObservers::record(&conn_log, cid, true);
+                            relay_observing(client, remote, observers).await
                         })
                         .await;
                     let killed = connection.kill_requested();
