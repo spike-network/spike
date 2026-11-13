@@ -9,8 +9,8 @@ publish = false
 
 [dependencies]
 anyhow = "1"
-base64 = "0.22"
-fancy-regex = "0.19"
+base64 = "0.23"
+fancy-regex = "0.20"
 http = "1"
 ipnet = "2"
 rand = "0.10"

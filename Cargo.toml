@@ -101,7 +101,7 @@ spike-quic = { path = "crates/spike-quic" }
 anyhow = "1"
 cap-std = "4.0.3"
 axum = "0.8.9"
-base64 = "0.22"
+base64 = "0.23"
 percent-encoding = "2"
 futures-util = "0.3"
 serde = { version = "1", features = ["derive"] }
@@ -149,7 +149,7 @@ hex = "0.4"
 flate2 = "1"
 # HTTP content-coding removal before body rewrites and scripts
 brotli-decompressor = "5"
-zstd = { version = "0.13", default-features = false }
+zstd = { version = "0.14", default-features = false }
 tar = { version = "0.4", default-features = false }
 reqwest = { version = "0.13", default-features = false, features = [
   "rustls-no-provider",
@@ -189,16 +189,16 @@ hyper-util = { version = "0.1", features = [
   "client-legacy", "http1", "http2", "service", "tokio",
 ] }
 http-body-util = "0.1"
-maxminddb = "0.30"
+maxminddb = "0.33"
 p12-keystore = "0.3.1"
 x509-parser = { version = "0.18", default-features = false }
 arc-swap = "1"
 notify = "8"
 regex = "1"
 regex-syntax = "0.8"
-fancy-regex = "0.19"
+fancy-regex = "0.20"
 rquickjs = { version = "0.9", default-features = false, optional = true }
-croner = "2"
+croner = "4"
 chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
 jaq-core = { version = "3", optional = true }
 jaq-json = { version = "2", optional = true }
@@ -224,7 +224,7 @@ ts_netstack_smoltcp = { package = "geiserx_ts_netstack_smoltcp", version = "0.43
 ] }
 
 [target.'cfg(target_os = "macos")'.dependencies]
-mach2 = "0.4.3"
+mach2 = "0.7"
 
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.61.2", features = [
@@ -249,7 +249,7 @@ windows-sys = { version = "0.61.2", features = [
 ] }
 
 [dev-dependencies]
-brotli = "8"
+brotli = "9"
 criterion = "0.8"
 spike-snell = { path = "crates/spike-snell", features = ["test-support"] }
 spike-anytls = { path = "crates/spike-anytls", features = ["test-support"] }

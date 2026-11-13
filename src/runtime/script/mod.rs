@@ -348,7 +348,7 @@ pub(crate) fn current_cron_slot(now: SystemTime) -> u64 {
 }
 
 fn cron_is_due(expr: &str, now: SystemTime) -> bool {
-    let Ok(schedule) = croner::Cron::new(expr).parse() else {
+    let Ok(schedule) = parse::parse_cron(expr) else {
         debug!(expr, "invalid cron expression");
         return false;
     };
@@ -1054,5 +1054,17 @@ mod tests {
             .to_string();
         assert!(error.contains("script_text is required"), "{error}");
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn cron_schedules_are_five_fields_and_keep_the_step_shorthand() {
+        // 2026-01-01T00:10:00Z
+        let at =
+            |seconds: u64| std::time::UNIX_EPOCH + Duration::from_secs(1_767_225_600 + seconds);
+        assert!(cron_is_due("*/5 * * * *", at(600)));
+        assert!(cron_is_due("0/10 * * * *", at(600)));
+        assert!(!cron_is_due("0/10 * * * *", at(660)));
+        assert!(!cron_is_due("0 */5 * * * *", at(600)));
+        assert!(parse::parse_cron("not a schedule").is_err());
     }
 }

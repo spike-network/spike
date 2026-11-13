@@ -57,9 +57,7 @@ pub fn inspect_script_declaration(raw: &str) -> Result<ScriptEditorInspection> {
     }
     let options = parse_script_options(raw)?;
     if let Some(expression) = &options.cronexp {
-        croner::Cron::new(expression)
-            .parse()
-            .map_err(|_| anyhow::anyhow!("invalid cron expression"))?;
+        parse_cron(expression).map_err(|_| anyhow::anyhow!("invalid cron expression"))?;
     }
     let source = options.params.get("script-path").cloned();
     if source.as_ref().is_some_and(|path| path.trim().is_empty())
@@ -155,6 +153,15 @@ pub fn serialize_script_editor_definition(definition: &ScriptEditorDefinition) -
         bail!("script fields cannot introduce comments or conditions");
     }
     Ok(body)
+}
+
+/// Five-field cron, still accepting the `0/10` step shorthand older parsers allowed.
+pub(super) fn parse_cron(expression: &str) -> Result<croner::Cron, croner::errors::CronError> {
+    croner::parser::CronParser::builder()
+        .seconds(croner::parser::Seconds::Disallowed)
+        .sloppy_ranges(true)
+        .build()
+        .parse(expression)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
