@@ -23,5 +23,5 @@ tokio = { version = "1", features = ["rt-multi-thread", "sync", "time"] }
 
 [dev-dependencies]
 base64 = "0.23"
-p12-keystore = "0.3.1"
+p12-keystore = "0.4"
 rcgen = { version = "0.14", default-features = false, features = ["ring", "crypto"] }

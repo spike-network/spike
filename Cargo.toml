@@ -190,7 +190,7 @@ hyper-util = { version = "0.1", features = [
 ] }
 http-body-util = "0.1"
 maxminddb = "0.33"
-p12-keystore = "0.3.1"
+p12-keystore = "0.4"
 x509-parser = { version = "0.18", default-features = false }
 arc-swap = "1"
 notify = "8"

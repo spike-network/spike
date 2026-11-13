@@ -4,8 +4,7 @@
 //! keystream = BLAKE2b-256(PSK || salt), repeated as needed.
 
 use anyhow::{Result, bail};
-use blake2::Blake2bVar;
-use blake2::digest::{Update, VariableOutput};
+use blake2::{Blake2b256, Digest};
 use rand::Rng;
 
 const SALT_LEN: usize = 8;
@@ -18,7 +17,7 @@ pub fn obfuscate(psk: &[u8], plaintext: &[u8]) -> Result<Vec<u8>> {
     }
     let mut salt = [0u8; SALT_LEN];
     rand::rng().fill_bytes(&mut salt);
-    let key = keystream(psk, &salt)?;
+    let key = keystream(psk, &salt);
     let mut out = Vec::with_capacity(SALT_LEN + plaintext.len());
     out.extend_from_slice(&salt);
     for (i, b) in plaintext.iter().enumerate() {
@@ -40,22 +39,19 @@ pub fn deobfuscate(psk: &[u8], packet: &[u8], out: &mut [u8]) -> Result<usize> {
     if out.len() < body.len() {
         bail!("salamander output buffer too small");
     }
-    let key = keystream(psk, salt)?;
+    let key = keystream(psk, salt);
     for (i, b) in body.iter().enumerate() {
         out[i] = b ^ key[i % KEY_LEN];
     }
     Ok(body.len())
 }
 
-fn keystream(psk: &[u8], salt: &[u8]) -> Result<[u8; KEY_LEN]> {
-    let mut hasher = Blake2bVar::new(KEY_LEN).map_err(|e| anyhow::anyhow!("{e}"))?;
-    hasher.update(psk);
-    hasher.update(salt);
-    let mut key = [0u8; KEY_LEN];
-    hasher
-        .finalize_variable(&mut key)
-        .map_err(|e| anyhow::anyhow!("{e}"))?;
-    Ok(key)
+fn keystream(psk: &[u8], salt: &[u8]) -> [u8; KEY_LEN] {
+    Blake2b256::new()
+        .chain_update(psk)
+        .chain_update(salt)
+        .finalize()
+        .into()
 }
 
 #[cfg(test)]
@@ -72,5 +68,16 @@ mod tests {
         let n = deobfuscate(psk, &wire, &mut out).unwrap();
         assert_eq!(n, msg.len());
         assert_eq!(&out[..], msg.as_slice());
+    }
+
+    #[test]
+    fn keystream_is_blake2b_256_of_psk_then_salt() {
+        let salt: Vec<u8> = (0..8).collect();
+        let key = keystream(b"mock-secret", &salt);
+        let hex: String = key.iter().map(|byte| format!("{byte:02x}")).collect();
+        assert_eq!(
+            hex,
+            "d446faca1f5a1e07b8f52925504cc6e4bcaa9ef1952b444b96424a014b8bfced"
+        );
     }
 }
