@@ -1,7 +1,7 @@
 use super::{ControlClientArgs, raw_requested, report_control_error};
-use anyhow::Result;
 #[cfg(target_os = "macos")]
-use anyhow::{Context, ensure};
+use anyhow::ensure;
+use anyhow::{Context, Result};
 use clap::{Args, Subcommand};
 use serde_json::{Value, json};
 use spike_control_client::{ControlApiClient, ControlClientError};
@@ -14,7 +14,7 @@ use spike_control_types::{
     ControlTrafficOverview, OutboundMode,
 };
 use std::collections::{BTreeMap, BTreeSet};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -22,7 +22,6 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use std::{
     io::{BufRead, BufReader, Write},
     os::unix::net::UnixStream,
-    path::PathBuf,
 };
 
 type JsonRequest = Box<dyn FnOnce(&ControlApiClient) -> Result<Value, ControlClientError>>;
