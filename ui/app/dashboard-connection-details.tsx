@@ -10,8 +10,20 @@ const phaseNames: Record<string, string> = {
   active: "Active",
 };
 
-export function ConnectionDetails({ connection, live }: { connection: Connection; live: boolean }) {
-  const [expanded, setExpanded] = useState(false);
+export function ConnectionDetails({
+  connection,
+  live,
+  expanded: savedExpanded,
+  onExpandedChange,
+}: {
+  connection: Connection;
+  live: boolean;
+  expanded?: boolean;
+  onExpandedChange?: (expanded: boolean) => void;
+}) {
+  const [localExpanded, setLocalExpanded] = useState(false);
+  const expanded = savedExpanded ?? localExpanded;
+  const setExpanded = onExpandedChange ?? setLocalExpanded;
   const process = connection.process;
   const steps = connection.decision_trace?.route.group_steps ?? [];
   const timeline = connection.timeline ?? [];
@@ -27,11 +39,15 @@ export function ConnectionDetails({ connection, live }: { connection: Connection
       ? Math.max(0, connection.duration_ms * 1000 - established.elapsed_us)
       : undefined;
   return (
-    <details
-      className="connection-details"
-      onToggle={(event) => setExpanded(event.currentTarget.open)}
-    >
-      <summary>Connection details</summary>
+    <details className="connection-details" open={expanded}>
+      <summary
+        onClick={(event) => {
+          event.preventDefault();
+          setExpanded(!expanded);
+        }}
+      >
+        Connection details
+      </summary>
       {expanded && (
         <div>
           <dl>

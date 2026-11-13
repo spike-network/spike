@@ -213,6 +213,10 @@ in the compatibility, protocol maturity, interoperability, and performance docum
 
 ### Fixed
 
+- Web connection details and routing disclosures keep their expansion across
+  refreshes, filtering and transitions from live sessions to recent history.
+  Expired connections release their saved disclosure state.
+
 - Host startup, readiness and shutdown errors refer to the engine consistently,
   while retaining the underlying failure details.
 

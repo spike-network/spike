@@ -1,10 +1,12 @@
-import { useMemo, useState } from "react";
+import { useEffect, useMemo, useState } from "react";
 import { Message } from "./i18n";
 import { type Connection, type Overview } from "@/lib/spike-api";
 import { duration } from "@/lib/duration";
 import { formatMemberType } from "./dashboard-model";
 import { connectionFailureReason } from "./connection-presentation";
 import { ConnectionDetails } from "./dashboard-connection-details";
+
+type Expansion = { details?: boolean; route?: boolean };
 
 export function ConnectionsView({
   connections,
@@ -17,6 +19,17 @@ export function ConnectionsView({
 }) {
   const [query, setQuery] = useState("");
   const [state, setState] = useState("all");
+  const [expansion, setExpansion] = useState<Record<number, Expansion>>({});
+  useEffect(() => {
+    const ids = new Set([...connections.live, ...connections.recent].map((item) => item.id));
+    setExpansion((previous) => {
+      const kept = Object.entries(previous).filter(([id]) => ids.has(Number(id)));
+      return kept.length === Object.keys(previous).length ? previous : Object.fromEntries(kept);
+    });
+  }, [connections]);
+  const changeExpansion = (id: number, kind: keyof Expansion, open: boolean) => {
+    setExpansion((previous) => ({ ...previous, [id]: { ...previous[id], [kind]: open } }));
+  };
   const visible = useMemo(() => {
     const keyword = query.trim().toLocaleLowerCase();
     const matches = (item: Connection) =>
@@ -87,8 +100,16 @@ export function ConnectionsView({
         busy={busy}
         onKill={onKill}
         title="Live sessions"
+        expansion={expansion}
+        onExpansionChange={changeExpansion}
       />
-      <ConnectionTable connections={visible.recent} liveIds={new Set()} title="Recent history" />
+      <ConnectionTable
+        connections={visible.recent}
+        liveIds={new Set()}
+        title="Recent history"
+        expansion={expansion}
+        onExpansionChange={changeExpansion}
+      />
     </div>
   );
 }
@@ -100,6 +121,8 @@ export function ConnectionTable({
   onKill,
   title = "Latest connections",
   compact = false,
+  expansion,
+  onExpansionChange,
 }: {
   connections: Connection[];
   liveIds: Set<number>;
@@ -107,6 +130,8 @@ export function ConnectionTable({
   onKill?: (id: number) => Promise<void>;
   title?: string;
   compact?: boolean;
+  expansion?: Record<number, Expansion>;
+  onExpansionChange?: (id: number, kind: keyof Expansion, open: boolean) => void;
 }) {
   return (
     <section className="panel table-panel">
@@ -139,22 +164,43 @@ export function ConnectionTable({
               const live = liveIds.has(item.id);
               const failure = !live && !item.ok ? connectionFailureReason(item.error) : "";
               return (
-                <tr key={`${live ? "live" : "recent"}-${item.id}`}>
+                <tr key={item.id}>
                   <td className="mono">#{item.id}</td>
                   <td>
                     <strong>
                       {item.host}:{item.port}
                     </strong>
                     <small>{item.peer}</small>
-                    {!compact && <ConnectionDetails connection={item} live={live} />}
+                    {!compact && (
+                      <ConnectionDetails
+                        connection={item}
+                        live={live}
+                        expanded={expansion ? (expansion[item.id]?.details ?? false) : undefined}
+                        onExpandedChange={
+                          onExpansionChange
+                            ? (open) => onExpansionChange(item.id, "details", open)
+                            : undefined
+                        }
+                      />
+                    )}
                   </td>
                   <td>
                     <span className="policy-pill" data-i18n-ignore>
                       {item.policy}
                     </span>
                     {item.decision_trace && (
-                      <details>
-                        <summary className="mono subtle">
+                      <details open={expansion ? (expansion[item.id]?.route ?? false) : undefined}>
+                        <summary
+                          className="mono subtle"
+                          onClick={
+                            onExpansionChange
+                              ? (event) => {
+                                  event.preventDefault();
+                                  onExpansionChange(item.id, "route", !expansion?.[item.id]?.route);
+                                }
+                              : undefined
+                          }
+                        >
                           {item.decision_trace.route.policy_chain.join(" → ")}
                         </summary>
                         <small className="mono">
