@@ -814,12 +814,18 @@ impl<'a> MatchCtx<'a> {
     }
 }
 
-pub(super) fn normalize_host(host: &str) -> String {
-    host.trim()
+/// Borrows when the trimmed host is already lowercase, the common case.
+pub(super) fn normalize_host(host: &str) -> std::borrow::Cow<'_, str> {
+    let trimmed = host
+        .trim()
         .trim_start_matches('[')
         .trim_end_matches(']')
-        .trim_end_matches('.')
-        .to_ascii_lowercase()
+        .trim_end_matches('.');
+    if trimmed.bytes().any(|byte| byte.is_ascii_uppercase()) {
+        trimmed.to_ascii_lowercase().into()
+    } else {
+        trimmed.into()
+    }
 }
 
 impl Router {
@@ -874,7 +880,8 @@ impl Router {
         dns: Option<&DnsResolver>,
         geoip: Option<&GeoDb>,
     ) -> MatchDetail {
-        let host_cmp = normalize_host(&meta.host);
+        // `meta` is rewritten below, so the comparison host cannot borrow it.
+        let host_cmp = normalize_host(&meta.host).into_owned();
         if meta.ip.is_none() {
             meta.ip = host_cmp.parse().ok();
         }
