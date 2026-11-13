@@ -206,7 +206,7 @@ jaq-std = { version = "3", optional = true }
 if-addrs = "0.15"
 libc = "0.2"
 socket2 = { version = "0.6", features = ["all"] }
-smoltcp = { version = "0.13.1", default-features = false, features = [
+smoltcp = { version = "0.14", default-features = false, features = [
   "std",
   "async",
   "medium-ip",
@@ -219,7 +219,7 @@ russh = { version = "0.65", default-features = false, features = [
   "ring",
   "rsa",
 ] }
-ts_netstack_smoltcp = { package = "geiserx_ts_netstack_smoltcp", version = "0.43.3", features = [
+ts_netstack_smoltcp = { package = "geiserx_ts_netstack_smoltcp", version = "0.58", features = [
   "tokio",
 ] }
 
