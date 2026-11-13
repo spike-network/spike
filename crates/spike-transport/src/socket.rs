@@ -4,11 +4,10 @@ use super::tcp_retransmission;
 use crate::TcpConnection;
 use anyhow::{Context, Result, bail};
 use futures_util::stream::{FuturesUnordered, StreamExt};
-use std::collections::{HashSet, VecDeque};
+use std::collections::HashSet;
 #[cfg(unix)]
 use std::ffi::CString;
 use std::future::Future;
-use std::hash::Hash;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::num::NonZeroU32;
 #[cfg(test)]
@@ -1076,7 +1075,7 @@ pub fn interleave_families_limited<T, F>(
     total_limit: usize,
 ) -> Vec<T>
 where
-    T: Copy + Eq + Hash,
+    T: Copy + Eq,
     F: Fn(&T) -> bool,
 {
     if family_limit == 0 || total_limit == 0 {
@@ -1086,10 +1085,10 @@ where
     // Keep at most `family_limit` entries from either family while scanning.
     // This preserves the resolver's first-family preference and intra-family
     // order without letting a long run of one family hide the other behind the
-    // final total cap.
-    let mut seen = HashSet::with_capacity(family_limit.saturating_mul(2));
-    let mut ipv4 = VecDeque::new();
-    let mut ipv6 = VecDeque::new();
+    // final total cap. Equal values share a family, so a bounded scan of that
+    // family's queue deduplicates without a hash set.
+    let mut ipv4 = Vec::new();
+    let mut ipv6 = Vec::new();
     let mut first_is_ipv6 = None;
     for value in values {
         let queue = if is_ipv6(&value) {
@@ -1097,28 +1096,35 @@ where
         } else {
             &mut ipv4
         };
-        if queue.len() >= family_limit || !seen.insert(value) {
+        if queue.len() >= family_limit || queue.contains(&value) {
             continue;
         }
         first_is_ipv6.get_or_insert_with(|| is_ipv6(&value));
-        queue.push_back(value);
+        queue.push(value);
         if ipv4.len() == family_limit && ipv6.len() == family_limit {
             break;
         }
     }
 
-    let mut use_ipv6 = first_is_ipv6.unwrap_or(false);
-    let mut ordered = Vec::with_capacity(total_limit.min(ipv4.len() + ipv6.len()));
-    while ordered.len() < total_limit && (!ipv4.is_empty() || !ipv6.is_empty()) {
-        let candidate = if use_ipv6 {
-            ipv6.pop_front().or_else(|| ipv4.pop_front())
-        } else {
-            ipv4.pop_front().or_else(|| ipv6.pop_front())
+    // A single family needs no interleaving; reuse its queue.
+    if ipv4.is_empty() || ipv6.is_empty() {
+        let mut only = if ipv4.is_empty() { ipv6 } else { ipv4 };
+        only.truncate(total_limit);
+        return only;
+    }
+    let (first, second) = if first_is_ipv6 == Some(true) {
+        (ipv6, ipv4)
+    } else {
+        (ipv4, ipv6)
+    };
+    let mut ordered = Vec::with_capacity(total_limit.min(first.len() + second.len()));
+    let (mut first, mut second) = (first.into_iter(), second.into_iter());
+    while ordered.len() < total_limit {
+        let Some(candidate) = first.next().or_else(|| second.next()) else {
+            break;
         };
-        if let Some(candidate) = candidate {
-            ordered.push(candidate);
-        }
-        use_ipv6 = !use_ipv6;
+        ordered.push(candidate);
+        std::mem::swap(&mut first, &mut second);
     }
     ordered
 }
@@ -1721,6 +1727,42 @@ mod tests {
                 "192.0.2.2:443".parse().unwrap(),
             ]
         );
+    }
+
+    #[test]
+    fn family_ordering_dedups_caps_and_drains_the_longer_family() {
+        let ip = |text: &str| text.parse::<std::net::IpAddr>().unwrap();
+        let order = |values: &[&str], family: usize, total: usize| {
+            interleave_families_limited(
+                values.iter().map(|v| ip(v)),
+                |a| a.is_ipv6(),
+                family,
+                total,
+            )
+        };
+        assert_eq!(
+            order(&["192.0.2.1", "192.0.2.1", "192.0.2.2", "192.0.2.3"], 32, 2),
+            [ip("192.0.2.1"), ip("192.0.2.2")]
+        );
+        assert_eq!(
+            order(
+                &["192.0.2.1", "2001:db8::1", "192.0.2.2", "192.0.2.3"],
+                32,
+                32
+            ),
+            [
+                ip("192.0.2.1"),
+                ip("2001:db8::1"),
+                ip("192.0.2.2"),
+                ip("192.0.2.3")
+            ]
+        );
+        assert_eq!(
+            order(&["2001:db8::1", "2001:db8::2"], 1, 32),
+            [ip("2001:db8::1")]
+        );
+        assert!(order(&[], 32, 32).is_empty());
+        assert!(order(&["192.0.2.1"], 0, 32).is_empty());
     }
 
     #[tokio::test]
