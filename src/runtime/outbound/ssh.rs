@@ -136,8 +136,17 @@ impl client::Handler for HostKeyVerifier {
 
     async fn check_server_key(
         &mut self,
-        server_public_key: &russh::keys::PublicKey,
+        server_key: &russh::keys::PublicKeyOrCertificate,
     ) -> std::result::Result<bool, Self::Error> {
+        // Certificate host key algorithms are never advertised, so a
+        // certificate here is unexpected and has no trusted authority.
+        let russh::keys::PublicKeyOrCertificate::PublicKey {
+            key: server_public_key,
+            ..
+        } = server_key
+        else {
+            return Ok(false);
+        };
         if self.allowed.is_empty() {
             if !self.warned_unpinned {
                 warn!(

@@ -215,7 +215,7 @@ smoltcp = { version = "0.13.1", default-features = false, features = [
   "socket-tcp",
   "socket-tcp-cubic",
 ] }
-russh = { version = "0.62.5", default-features = false, features = [
+russh = { version = "0.65", default-features = false, features = [
   "ring",
   "rsa",
 ] }

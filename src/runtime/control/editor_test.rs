@@ -9183,11 +9183,11 @@ mod tests {
             async fn auth_publickey(
                 &mut self,
                 user: &str,
-                key: &russh::keys::PublicKey,
+                key: russh::server::VerifiedPublicKey<'_>,
             ) -> std::result::Result<russh::server::Auth, Self::Error> {
                 self.authentications.fetch_add(1, Ordering::SeqCst);
                 assert_eq!(user, "mock-user");
-                Ok(if self.client_key.as_ref() == Some(key) {
+                Ok(if self.client_key.as_ref() == Some(key.public_key) {
                     russh::server::Auth::Accept
                 } else {
                     russh::server::Auth::reject()
