@@ -1244,22 +1244,23 @@ fn validate_module_sections(
 }
 
 fn is_supported_module_section(section: &Section) -> bool {
-    if section.name.eq_ignore_ascii_case("General")
-        || section.name.eq_ignore_ascii_case("MITM")
-        || section.name.eq_ignore_ascii_case("WireGuard")
-        || section.name.eq_ignore_ascii_case("Ruleset")
-        || section.name.eq_ignore_ascii_case("Rule")
-        || section.name.eq_ignore_ascii_case("Script")
-        || section.name.eq_ignore_ascii_case("URL Rewrite")
-        || section.name.eq_ignore_ascii_case("IP Rewrite")
-        || section.name.eq_ignore_ascii_case("Header Rewrite")
-        || section.name.eq_ignore_ascii_case("Host")
-        || section.name.eq_ignore_ascii_case("Panel")
+    const SECTIONS: [&str; 11] = [
+        "General",
+        "MITM",
+        "WireGuard",
+        "Ruleset",
+        "Rule",
+        "Script",
+        "URL Rewrite",
+        "IP Rewrite",
+        "Header Rewrite",
+        "Host",
+        "Panel",
+    ];
+    SECTIONS
+        .iter()
+        .any(|name| section.name.eq_ignore_ascii_case(name))
         || is_whole_section_replacement(section)
-    {
-        return true;
-    }
-    false
 }
 
 fn matches_internal_rule_policy(policy: &str) -> bool {

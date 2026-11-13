@@ -35,7 +35,7 @@ Spike 的目标不是复刻桌面应用。托盘、菜单栏、移动客户端�
 
 ## 快速开始
 
-构建需要 Rust 1.99.0 和 Node.js 26。内嵌 dashboard 由 `build.rs` 编译。
+构建需要 Rust 1.100.0 和 Node.js 26。内嵌 dashboard 由 `build.rs` 编译。
 
 ```bash
 cargo build --locked --release

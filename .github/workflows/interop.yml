@@ -28,10 +28,10 @@ jobs:
       - name: Install Rust toolchain
         run: |
           . scripts/ci-ensure-rustup.sh
-          rustup toolchain install 1.99.0 --profile minimal
+          rustup toolchain install 1.100.0 --profile minimal
 
       - name: Select Rust toolchain
-        run: rustup default 1.99.0
+        run: rustup default 1.100.0
 
       - name: Prepare shared Cargo target
         uses: ./.github/actions/prepare-interop-cargo
@@ -93,10 +93,10 @@ jobs:
       - name: Install Rust toolchain
         run: |
           . scripts/ci-ensure-rustup.sh
-          rustup toolchain install 1.99.0 --profile minimal
+          rustup toolchain install 1.100.0 --profile minimal
 
       - name: Select Rust toolchain
-        run: rustup default 1.99.0
+        run: rustup default 1.100.0
 
       - name: Prepare shared Cargo target
         uses: ./.github/actions/prepare-interop-cargo
@@ -155,10 +155,10 @@ jobs:
       - name: Install Rust toolchain
         run: |
           . scripts/ci-ensure-rustup.sh
-          rustup toolchain install 1.99.0 --profile minimal
+          rustup toolchain install 1.100.0 --profile minimal
 
       - name: Select Rust toolchain
-        run: rustup default 1.99.0
+        run: rustup default 1.100.0
 
       - name: Prepare shared Cargo target
         uses: ./.github/actions/prepare-interop-cargo
@@ -211,10 +211,10 @@ jobs:
       - name: Install Rust toolchain
         run: |
           . scripts/ci-ensure-rustup.sh
-          rustup toolchain install 1.99.0 --profile minimal
+          rustup toolchain install 1.100.0 --profile minimal
 
       - name: Select Rust toolchain
-        run: rustup default 1.99.0
+        run: rustup default 1.100.0
 
       - name: Prepare shared Cargo target
         uses: ./.github/actions/prepare-interop-cargo
@@ -267,10 +267,10 @@ jobs:
       - name: Install Rust toolchain
         run: |
           . scripts/ci-ensure-rustup.sh
-          rustup toolchain install 1.99.0 --profile minimal
+          rustup toolchain install 1.100.0 --profile minimal
 
       - name: Select Rust toolchain
-        run: rustup default 1.99.0
+        run: rustup default 1.100.0
 
       - name: Prepare shared Cargo target
         uses: ./.github/actions/prepare-interop-cargo
@@ -328,10 +328,10 @@ jobs:
       - name: Install Rust toolchain
         run: |
           . scripts/ci-ensure-rustup.sh
-          rustup toolchain install 1.99.0 --profile minimal
+          rustup toolchain install 1.100.0 --profile minimal
 
       - name: Select Rust toolchain
-        run: rustup default 1.99.0
+        run: rustup default 1.100.0
 
       - name: Prepare shared Cargo target
         uses: ./.github/actions/prepare-interop-cargo
@@ -417,10 +417,10 @@ jobs:
       - name: Install Rust toolchain
         run: |
           . scripts/ci-ensure-rustup.sh
-          rustup toolchain install 1.99.0 --profile minimal
+          rustup toolchain install 1.100.0 --profile minimal
 
       - name: Select Rust toolchain
-        run: rustup default 1.99.0
+        run: rustup default 1.100.0
 
       - name: Prepare shared Cargo target
         uses: ./.github/actions/prepare-interop-cargo
@@ -473,10 +473,10 @@ jobs:
       - name: Install Rust toolchain
         run: |
           . scripts/ci-ensure-rustup.sh
-          rustup toolchain install 1.99.0 --profile minimal
+          rustup toolchain install 1.100.0 --profile minimal
 
       - name: Select Rust toolchain
-        run: rustup default 1.99.0
+        run: rustup default 1.100.0
 
       - name: Prepare shared Cargo target
         uses: ./.github/actions/prepare-interop-cargo
@@ -539,10 +539,10 @@ jobs:
       - name: Install Rust toolchain
         run: |
           . scripts/ci-ensure-rustup.sh
-          rustup toolchain install 1.99.0 --profile minimal
+          rustup toolchain install 1.100.0 --profile minimal
 
       - name: Select Rust toolchain
-        run: rustup default 1.99.0
+        run: rustup default 1.100.0
 
       - name: Prepare shared Cargo target
         uses: ./.github/actions/prepare-interop-cargo
@@ -618,10 +618,10 @@ jobs:
       - name: Install Rust toolchain
         run: |
           . scripts/ci-ensure-rustup.sh
-          rustup toolchain install 1.99.0 --profile minimal
+          rustup toolchain install 1.100.0 --profile minimal
 
       - name: Select Rust toolchain
-        run: rustup default 1.99.0
+        run: rustup default 1.100.0
 
       - name: Prepare shared Cargo target
         uses: ./.github/actions/prepare-interop-cargo
@@ -699,10 +699,10 @@ jobs:
       - name: Install Rust toolchain
         run: |
           . scripts/ci-ensure-rustup.sh
-          rustup toolchain install 1.99.0 --profile minimal
+          rustup toolchain install 1.100.0 --profile minimal
 
       - name: Select Rust toolchain
-        run: rustup default 1.99.0
+        run: rustup default 1.100.0
 
       - name: Prepare shared Cargo target
         uses: ./.github/actions/prepare-interop-cargo
@@ -791,10 +791,10 @@ jobs:
       - name: Install Rust toolchain
         run: |
           . scripts/ci-ensure-rustup.sh
-          rustup toolchain install 1.99.0 --profile minimal
+          rustup toolchain install 1.100.0 --profile minimal
 
       - name: Select Rust toolchain
-        run: rustup default 1.99.0
+        run: rustup default 1.100.0
 
       - name: Prepare shared Cargo target
         uses: ./.github/actions/prepare-interop-cargo
@@ -848,10 +848,10 @@ jobs:
       - name: Install Rust toolchain
         run: |
           . scripts/ci-ensure-rustup.sh
-          rustup toolchain install 1.99.0 --profile minimal
+          rustup toolchain install 1.100.0 --profile minimal
 
       - name: Select Rust toolchain
-        run: rustup default 1.99.0
+        run: rustup default 1.100.0
 
       - name: Prepare shared Cargo target
         uses: ./.github/actions/prepare-interop-cargo
@@ -911,10 +911,10 @@ jobs:
       - name: Install Rust toolchain
         run: |
           . scripts/ci-ensure-rustup.sh
-          rustup toolchain install 1.99.0 --profile minimal
+          rustup toolchain install 1.100.0 --profile minimal
 
       - name: Select Rust toolchain
-        run: rustup default 1.99.0
+        run: rustup default 1.100.0
 
       - name: Prepare shared Cargo target
         uses: ./.github/actions/prepare-interop-cargo
@@ -968,10 +968,10 @@ jobs:
       - name: Install Rust toolchain
         run: |
           . scripts/ci-ensure-rustup.sh
-          rustup toolchain install 1.99.0 --profile minimal
+          rustup toolchain install 1.100.0 --profile minimal
 
       - name: Select Rust toolchain
-        run: rustup default 1.99.0
+        run: rustup default 1.100.0
 
       - name: Prepare shared Cargo target
         uses: ./.github/actions/prepare-interop-cargo
@@ -1024,10 +1024,10 @@ jobs:
       - name: Install Rust toolchain
         run: |
           . scripts/ci-ensure-rustup.sh
-          rustup toolchain install 1.99.0 --profile minimal
+          rustup toolchain install 1.100.0 --profile minimal
 
       - name: Select Rust toolchain
-        run: rustup default 1.99.0
+        run: rustup default 1.100.0
 
       - name: Prepare shared Cargo target
         uses: ./.github/actions/prepare-interop-cargo
@@ -1080,10 +1080,10 @@ jobs:
       - name: Install Rust toolchain
         run: |
           . scripts/ci-ensure-rustup.sh
-          rustup toolchain install 1.99.0 --profile minimal
+          rustup toolchain install 1.100.0 --profile minimal
 
       - name: Select Rust toolchain
-        run: rustup default 1.99.0
+        run: rustup default 1.100.0
 
       - name: Prepare shared Cargo target
         uses: ./.github/actions/prepare-interop-cargo
@@ -1164,10 +1164,10 @@ jobs:
       - name: Install Rust toolchain
         run: |
           . scripts/ci-ensure-rustup.sh
-          rustup toolchain install 1.99.0 --profile minimal
+          rustup toolchain install 1.100.0 --profile minimal
 
       - name: Select Rust toolchain
-        run: rustup default 1.99.0
+        run: rustup default 1.100.0
 
       - name: Prepare shared Cargo target
         uses: ./.github/actions/prepare-interop-cargo
