@@ -915,13 +915,16 @@ fn bind_binary(ctx: &Ctx<'_>) -> Result<()> {
 }
 
 fn base64_encode<'js>(ctx: Ctx<'js>, bytes: TypedArray<'js, u8>) -> rquickjs::Result<String> {
-    let Some(bytes) = bytes.as_bytes() else {
+    // SAFETY: no JavaScript runs while the borrowed bytes are encoded.
+    let Some(encoded) = (unsafe { bytes.as_bytes() })
+        .map(|bytes| base64::engine::general_purpose::STANDARD.encode(bytes))
+    else {
         return Err(Exception::throw_type(
             &ctx,
             "binary body buffer is detached",
         ));
     };
-    Ok(base64::engine::general_purpose::STANDARD.encode(bytes))
+    Ok(encoded)
 }
 
 fn base64_decode<'js>(ctx: Ctx<'js>, encoded: String) -> rquickjs::Result<TypedArray<'js, u8>> {
