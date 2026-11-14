@@ -1461,7 +1461,7 @@ async fn open_leaf_datagram_inner(
         preferred_source_port,
         metrics: engine.runtime_metrics(),
         outbound: leaf.outbound,
-        shadow_tls: leaf.shadow_tls,
+        shadow_tls: leaf.shadow_tls.map(|config| *config),
         underlying: prepared,
         reuse_scope: engine.reusable_transport_scope(leaf_name, leaf.underlying.as_deref()),
         idle_timeout,

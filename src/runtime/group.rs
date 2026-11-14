@@ -223,11 +223,10 @@ fn policy_generation_index(table: &PolicyTable) -> PolicyGenerationIndex {
     let mut generations = HashMap::new();
     let mut group_dependents: HashMap<String, Vec<String>> = HashMap::new();
     let mut underlying_dependents: HashMap<String, Vec<String>> = HashMap::new();
+    // Readers treat a missing dependents entry as none, so only policies
+    // that something depends on get one.
     for name in table.leaves.keys().chain(table.groups.keys()) {
-        let key = policy_identity_key(name);
-        generations.insert(key.clone(), AtomicU64::new(1));
-        group_dependents.entry(key.clone()).or_default();
-        underlying_dependents.entry(key).or_default();
+        generations.insert(policy_identity_key(name), AtomicU64::new(1));
     }
 
     for group in table.groups.values() {

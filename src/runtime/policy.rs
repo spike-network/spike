@@ -281,7 +281,7 @@ pub struct LeafPolicy {
     pub ecn: crate::runtime::outbound::EcnMode,
     pub block_quic: crate::runtime::outbound::BlockQuicMode,
     /// Optional ShadowTLS v2/v3 camouflage layer around this TCP policy.
-    pub shadow_tls: Option<ShadowTlsConfig>,
+    pub shadow_tls: Option<Box<ShadowTlsConfig>>,
     /// Dial the proxy server via this policy name first (Surge `underlying-proxy`).
     pub underlying: Option<String>,
     /// Optional per-policy probe URL (`test-url`).
@@ -1923,7 +1923,7 @@ fn leaf_from_proxy_body_with_keystore(
         tos,
         ecn,
         block_quic,
-        shadow_tls,
+        shadow_tls: shadow_tls.map(Box::new),
         underlying,
         test_url,
         test_timeout,
