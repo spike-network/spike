@@ -5,7 +5,24 @@ use std::future::Future;
 use std::hash::Hash;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 use tokio::sync::{Notify, OnceCell, Semaphore};
+
+/// How often an otherwise quiet proxy session pings its server.
+pub const LIVENESS_KEEP_ALIVE_INTERVAL: Duration = Duration::from_secs(1);
+/// How long a session (or a handshake) may go without hearing from the
+/// server before it is treated as dead. QUIC raises this to three probe
+/// timeouts on slow paths, so a high-latency server is not cut off early.
+pub const LIVENESS_IDLE_TIMEOUT: Duration = Duration::from_secs(3);
+
+/// Apply the shared dead-server detection to a proxy session transport.
+pub fn apply_liveness(transport: &mut quinn::TransportConfig) {
+    transport.keep_alive_interval(Some(LIVENESS_KEEP_ALIVE_INTERVAL));
+    // The idle timeout is carried in milliseconds.
+    transport.max_idle_timeout(Some(quinn::IdleTimeout::from(quinn::VarInt::from_u32(
+        LIVENESS_IDLE_TIMEOUT.as_millis() as u32,
+    ))));
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SessionPoolSnapshot {

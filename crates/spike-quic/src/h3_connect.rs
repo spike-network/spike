@@ -60,8 +60,6 @@ const DATAGRAM_FLOW_CHANNEL_CAPACITY: usize = 64;
 const SETTINGS_POLL_INTERVAL: Duration = Duration::from_millis(10);
 const SETTINGS_WAIT_LIMIT: Duration = Duration::from_secs(2);
 const POOLED_OPEN_TIMEOUT: Duration = Duration::from_secs(1);
-const SESSION_KEEP_ALIVE_INTERVAL: Duration = Duration::from_secs(10);
-const SESSION_IDLE_TIMEOUT: Duration = Duration::from_secs(60);
 #[cfg(not(test))]
 const SURPLUS_SESSION_IDLE_TIMEOUT: Duration = Duration::from_secs(5);
 #[cfg(test)]
@@ -1236,12 +1234,7 @@ fn make_client_config(
         .map_err(|error| anyhow::anyhow!("HTTP/3 TLS config: {error}"))?;
     let mut client = quinn::ClientConfig::new(Arc::new(quic_tls));
     let mut transport = quinn::TransportConfig::default();
-    transport.keep_alive_interval(Some(SESSION_KEEP_ALIVE_INTERVAL));
-    transport.max_idle_timeout(Some(
-        SESSION_IDLE_TIMEOUT
-            .try_into()
-            .context("HTTP/3 session idle timeout is out of range")?,
-    ));
+    crate::session::apply_liveness(&mut transport);
     if policy_transport {
         transport
             .initial_mtu(POLICY_QUIC_MTU)

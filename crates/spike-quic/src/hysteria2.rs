@@ -1168,11 +1168,12 @@ fn make_client_config(
     let quic_tls = QuicClientConfig::try_from((*tls).clone())
         .map_err(|e| anyhow::anyhow!("quic tls config: {e}"))?;
     let mut client = ClientConfig::new(Arc::new(quic_tls));
+    let mut transport = quinn::TransportConfig::default();
+    crate::session::apply_liveness(&mut transport);
     if let Some(bps) = upload_bps {
-        let mut transport = quinn::TransportConfig::default();
         transport.congestion_controller_factory(Arc::new(crate::brutal::BrutalFactory { bps }));
-        client.transport_config(Arc::new(transport));
     }
+    client.transport_config(Arc::new(transport));
     Ok(client)
 }
 
@@ -1418,6 +1419,28 @@ impl AsyncWrite for Hy2Stream {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn a_silent_server_fails_the_handshake_after_three_seconds() {
+        let silent = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        let mut endpoint = quinn::Endpoint::client("127.0.0.1:0".parse().unwrap()).unwrap();
+        endpoint.set_default_client_config(
+            make_client_config(true, None, &[], None, false, None, None).unwrap(),
+        );
+        let started = std::time::Instant::now();
+        let error = endpoint
+            .connect(silent.local_addr().unwrap(), "example.test")
+            .unwrap()
+            .await
+            .unwrap_err();
+        let elapsed = started.elapsed();
+        assert!(matches!(error, quinn::ConnectionError::TimedOut), "{error}");
+        assert!(
+            elapsed >= std::time::Duration::from_millis(2_500)
+                && elapsed < std::time::Duration::from_millis(3_700),
+            "{elapsed:?}"
+        );
+    }
 
     #[test]
     fn varint_roundtrip_small() {

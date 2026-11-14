@@ -23,7 +23,6 @@ use std::pin::Pin;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Mutex, Weak};
 use std::task::{Context as TaskContext, Poll};
-use std::time::Duration;
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::sync::mpsc;
 use tracing::debug;
@@ -45,10 +44,6 @@ const MAX_CACHED_SESSIONS: usize = 128;
 const POLICY_QUIC_MTU: u16 = 1200;
 const UDP_REPLY_QUEUE_CAPACITY: usize = 64;
 const UDP_DISSOCIATE_QUEUE_CAPACITY: usize = 256;
-// TUIC v5 has no CONNECT acknowledgement, so transport liveness must expire a
-// cached session after a server or network restart.
-const SESSION_KEEP_ALIVE_INTERVAL: Duration = Duration::from_secs(1);
-const SESSION_IDLE_TIMEOUT: Duration = Duration::from_secs(5);
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct TuicConfig {
@@ -966,12 +961,9 @@ fn make_client_config(
         QuicClientConfig::try_from((*tls).clone()).map_err(|e| anyhow::anyhow!("{e}"))?;
     let mut config = ClientConfig::new(Arc::new(quic_tls));
     let mut transport = quinn::TransportConfig::default();
-    transport.keep_alive_interval(Some(SESSION_KEEP_ALIVE_INTERVAL));
-    transport.max_idle_timeout(Some(
-        SESSION_IDLE_TIMEOUT
-            .try_into()
-            .context("TUIC session idle timeout is out of range")?,
-    ));
+    // TUIC v5 has no CONNECT acknowledgement, so transport liveness must
+    // expire a cached session after a server or network restart.
+    crate::session::apply_liveness(&mut transport);
     if policy_transport {
         // The abstract socket cannot discover the physical path after the
         // lower policy adds its own envelope, so advertise and retain QUIC's
