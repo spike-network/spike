@@ -570,7 +570,7 @@ hijack-dns 的实际 UDP/TCP 监听 socket 现计入物理网卡统计，明确�
 TCP、HTTP forward 与 Core 管理的 UDP connector 共享该作用域，异步传输 worker 继承
 原快照；reload 后的新请求不会借用另一个快照的解析器。WireGuard 定期重解析也遵循
 `[Host]`，但不复用旧正响应。`dns-follow-interface` 下的显式 Host DNS 保持物理接口绑定；
-无 Host 覆盖时仍使用原有接口系统 DNS 视图。已有 underlying 传输不重复在本地解析后级
+无 Host 覆盖时，已配置加密 DNS 则经该接口查询加密上游（含其 bootstrap），否则使用接口系统 DNS 视图。已有 underlying 传输不重复在本地解析后级
 节点域名；加密 DNS 自身的 bootstrap 继续使用原有独立视图，不能重新进入父解析链。
 仅携带 DialOptions、没有配置快照的独立 connector 保留原有受保护系统解析路径。
 

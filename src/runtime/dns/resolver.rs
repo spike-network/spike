@@ -1072,7 +1072,10 @@ impl DnsResolver {
             return Ok(self.resolve_proxy_server(host).await);
         }
         let normalized = normalize_name(host);
+        // Encrypted upstreams are queried over the bound interface by the
+        // scoped resolver below; only plain setups use the system servers.
         if let Some(binding) = binding
+            && !self.encrypted_dns_enabled()
             && matches!(self.host_lookup(host), HostLookup::None { name } if name == normalized)
             && domain_servers_for(&self.cfg.domain_servers, host).is_none()
         {

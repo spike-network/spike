@@ -1807,6 +1807,55 @@ async fn diagnostic_interface_bootstraps_doh_hostname_on_same_interface() {
 
 #[tokio::test]
 #[cfg(any(target_os = "macos", target_os = "linux"))]
+async fn interface_following_proxy_endpoints_use_encrypted_dns_on_that_interface() {
+    #[cfg(target_os = "macos")]
+    let interface = "lo0";
+    #[cfg(target_os = "linux")]
+    let interface = "lo";
+
+    let doh = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = doh.local_addr().unwrap().port();
+    let server = tokio::spawn(async move {
+        let (mut stream, _) = doh.accept().await.unwrap();
+        let query = read_http_request(&mut stream).await;
+        assert_eq!(
+            parse_dns_question(&query).unwrap().name,
+            "proxy.example.test"
+        );
+        let response = a_response(&query, Ipv4Addr::new(203, 0, 113, 46));
+        stream
+            .write_all(
+                format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/dns-message\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    response.len()
+                )
+                .as_bytes(),
+            )
+            .await
+            .unwrap();
+        stream.write_all(&response).await.unwrap();
+    });
+    let resolver = DnsResolver::new(DnsConfig {
+        encrypted: vec![EncryptedUpstream::Doh {
+            url: format!("http://127.0.0.1:{port}/dns-query"),
+        }],
+        encrypted_configured: true,
+        use_system_resolvers: false,
+        read_etc_hosts: false,
+        ..Default::default()
+    });
+    let binding = crate::runtime::outbound::InterfaceBinding::new(interface, false, true).unwrap();
+
+    let addresses = resolver
+        .resolve_proxy_endpoint("proxy.example.test", false, Some(binding), None)
+        .await
+        .unwrap();
+    assert_eq!(addresses, vec!["203.0.113.46".parse::<IpAddr>().unwrap()]);
+    server.await.unwrap();
+}
+
+#[tokio::test]
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 async fn diagnostic_interface_keeps_configured_doh_and_rejects_missing_interface() {
     #[cfg(target_os = "macos")]
     let interface = "lo0";

@@ -1590,7 +1590,7 @@ fn proxy_parameter_classification(
         ),
         "dns-follow-interface" => classified(
             CapabilityStatus::Active,
-            "binds proxy endpoint DNS queries to the policy interface",
+            "binds proxy endpoint DNS queries, including configured encrypted DNS, to the policy interface",
         ),
         "ip-version" if proxy_param_nonempty(proxy, "underlying-proxy") => classified(
             CapabilityStatus::Active,
