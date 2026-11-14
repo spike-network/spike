@@ -3422,6 +3422,50 @@ Adaptive = smart, Bad, Good, timeout=1
 }
 
 #[tokio::test]
+async fn smart_tcp_fails_over_from_an_unreachable_ipv6_only_member() {
+    let target = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+    let target_port = target.local_addr().unwrap().port();
+    // A literal IPv6 server with IPv6 disabled, a refused IPv6 loopback, and a
+    // name restricted to IPv6 all fail at once and must hand over to `Good`.
+    for (general, bad) in [
+        ("ipv6 = false", "::1, 1"),
+        ("ipv6 = true", "::1, 1"),
+        ("ipv6 = true", "localhost, 1, ip-version=v6-only"),
+    ] {
+        let (proxy_port, proxy_task) = start_http_connect_proxy().await;
+        let engine = engine_from_profile(&format!(
+            r#"
+[General]
+{general}
+[Proxy]
+Bad = http, {bad}
+Good = http, 127.0.0.1, {proxy_port}
+[Proxy Group]
+Adaptive = smart, Bad, Good, timeout=1
+"#
+        ));
+        suppress_background_probe(&engine, "Adaptive").await;
+        let stream = engine
+            .dial("Adaptive", "127.0.0.1", target_port)
+            .await
+            .unwrap_or_else(|error| panic!("{general}, {bad}: {error:#}"));
+        assert_eq!(
+            stream.outbound_route().unwrap().node(),
+            "Good",
+            "{general}, {bad}"
+        );
+        let group = engine.table().find_group("Adaptive").unwrap();
+        assert_eq!(
+            engine.smart_dial_order(group, "127.0.0.1", "TCP").await,
+            ["Good", "Bad"],
+            "{general}, {bad}"
+        );
+        drop(stream);
+        proxy_task.abort();
+    }
+}
+
+#[tokio::test]
 async fn smart_http_forward_falls_back_and_observes_response() {
     let (proxy_port, proxy_task) = start_http_forward_proxy().await;
     let engine = engine_from_profile(&format!(
