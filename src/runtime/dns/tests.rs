@@ -2601,6 +2601,48 @@ async fn pooled_doh_outbound_stall_redials_a_fresh_connection() {
 }
 
 #[tokio::test]
+async fn dot_server_closing_the_connection_fails_the_query_without_waiting() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let acceptor = dot_test_acceptor();
+    let server = tokio::spawn(async move {
+        // The pooled connection is closed after reading the reused query,
+        // and so is the reconnection, without either being answered.
+        let (stream, _) = listener.accept().await.unwrap();
+        let mut stream = acceptor.accept(stream).await.unwrap();
+        let first = read_dot_query(&mut stream).await;
+        write_dot_response(&mut stream, &first).await;
+        read_dot_query(&mut stream).await;
+        drop(stream);
+        let (retry, _) = listener.accept().await.unwrap();
+        let mut retry = acceptor.accept(retry).await.unwrap();
+        read_dot_query(&mut retry).await;
+        retry.shutdown().await.ok();
+    });
+
+    let pool = DotPool::default();
+    let first = build_query("first.test", 1).unwrap();
+    query_dot(&pool, address, "dot.test", &first, true)
+        .await
+        .unwrap();
+    let second = build_query("second.test", 1).unwrap();
+    let started = Instant::now();
+    let result = tokio::time::timeout(
+        Duration::from_secs(4),
+        query_dot(&pool, address, "dot.test", &second, true),
+    )
+    .await
+    .expect("a closed DoT connection waited for the query timeout");
+    assert!(result.is_err());
+    assert!(
+        started.elapsed() < Duration::from_secs(1),
+        "{:?}",
+        started.elapsed()
+    );
+    server.await.unwrap();
+}
+
+#[tokio::test]
 async fn dropping_dot_pool_closes_its_idle_connections() {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = listener.local_addr().unwrap();
