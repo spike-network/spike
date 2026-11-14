@@ -174,6 +174,10 @@ pub struct TailscaleConfig {
     pub(in crate::runtime) identity_digest: [u8; 32],
     config_digest: [u8; 32],
     pub(in crate::runtime) registered_identity: Option<Arc<registry::RegisteredIdentity>>,
+    /// The policy line binds an interface: control and DERP connections use
+    /// it, so peer traffic is relayed over DERP. The binding itself is part of
+    /// the session's physical dial identity.
+    pub(in crate::runtime) bound_interface: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -230,6 +234,7 @@ impl TailscaleConfig {
             identity_digest: _,
             config_digest: _,
             registered_identity,
+            bound_interface: _,
         } = self;
         let exit_node = match exit_node {
             ExitNodeSelector::None => serde_json::json!(["none"]),
@@ -477,6 +482,7 @@ pub(crate) fn config_from_profile(
         identity_digest,
         registered_identity: None,
         config_digest,
+        bound_interface: false,
     }))
 }
 
@@ -729,14 +735,17 @@ fn direct_transport_dial(dial_options: super::DialOptions) -> UnderlyingDial {
 }
 
 impl PolicyHttpProxy {
-    /// Start a proxy when either connection kind routes through a policy.
+    /// Start a proxy when either connection kind routes through a policy, or
+    /// when `bound` direct connections must leave through the policy's
+    /// interface, which the daemon's own sockets cannot do.
     async fn for_transport(
         transport: PolicyTransportDials,
         direct_dial: UnderlyingDial,
         control_host: String,
+        bound: bool,
     ) -> Result<Option<Self>> {
         let routed = (transport.derp.is_some(), transport.control.is_some());
-        if routed == (false, false) {
+        if routed == (false, false) && !bound {
             return Ok(None);
         }
         let mut proxy = Self::start(
@@ -1985,7 +1994,7 @@ fn configured_runtime_status(
         dns_name: None,
         addresses: Vec::new(),
         active_connections: 0,
-        transport: if config.derp_only || chained_transport {
+        transport: if config.derp_only || config.bound_interface || chained_transport {
             "derp_only".into()
         } else {
             "direct_or_relay".into()
@@ -3979,6 +3988,7 @@ mod tests {
             },
             counted(direct_address, &direct_calls),
             "control.example.test".to_string(),
+            false,
         )
         .await
         .unwrap()
@@ -4014,11 +4024,47 @@ mod tests {
                 },
                 counted(direct_address, &direct_calls),
                 "control.example.test".to_string(),
+                false,
             )
             .await
             .unwrap()
             .is_none()
         );
+
+        // A bound policy sends both kinds through its interface-bound direct dial.
+        let (derp_address, derp_task) = listener().await;
+        let (control_address, control_task) = listener().await;
+        let bound_calls = Arc::new(AtomicUsize::new(0));
+        let addresses = [derp_address, control_address];
+        let bound_dial: UnderlyingDial = {
+            let calls = Arc::clone(&bound_calls);
+            Arc::new(move |_host, _port| {
+                let address = addresses[calls.fetch_add(1, Ordering::AcqRel)];
+                Box::pin(async move { Ok(AnyStream::new(TcpStream::connect(address).await?)) })
+            })
+        };
+        let bound = PolicyHttpProxy::for_transport(
+            PolicyTransportDials {
+                derp: None,
+                control: None,
+            },
+            bound_dial,
+            "control.example.test".to_string(),
+            true,
+        )
+        .await
+        .unwrap()
+        .expect("a bound policy routes through the proxy");
+        assert!(bound.accepts(&PolicyTransportDials {
+            derp: None,
+            control: None,
+        }));
+        assert_proxy_echo(bound.address, "derp.example.test:443", b"bound-derp").await;
+        assert_proxy_echo(bound.address, "control.example.test:443", b"bound-control").await;
+        assert_eq!(bound_calls.load(Ordering::Acquire), 2);
+        for task in [derp_task, control_task] {
+            task.await.unwrap();
+        }
     }
 
     #[test]

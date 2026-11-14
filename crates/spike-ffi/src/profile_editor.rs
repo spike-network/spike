@@ -7938,13 +7938,8 @@ mod tests {
             for key in ["section-name", "underlying-proxy", "ecn", "test-url"] {
                 assert!(fields.contains(&json!(key)));
             }
-            for key in [
-                "username",
-                "password",
-                "interface",
-                "client-cert",
-                "shadow-tls-password",
-            ] {
+            assert_eq!(fields.contains(&json!("interface")), name == "tailscale");
+            for key in ["username", "password", "client-cert", "shadow-tls-password"] {
                 assert!(!fields.contains(&json!(key)));
             }
             assert_eq!(entry["advanced_editor_parameters"], json!([]));

@@ -1893,8 +1893,11 @@ fn leaf_from_proxy_body_with_keystore(
         .map(|value| crate::runtime::outbound::BlockQuicMode::parse(&value))
         .transpose()?
         .unwrap_or_default();
-    let outbound = outbound_from_parsed(&p, keystore, profile)?;
-    if interface.is_some() && matches!(outbound, Outbound::WireGuard(_) | Outbound::Tailscale(_)) {
+    let mut outbound = outbound_from_parsed(&p, keystore, profile)?;
+    if let (Some(_), Outbound::Tailscale(config)) = (interface, &mut outbound) {
+        Arc::make_mut(config).bound_interface = true;
+    }
+    if interface.is_some() && matches!(outbound, Outbound::WireGuard(_)) {
         bail!(
             "interface binding is not supported by {} policies",
             p.type_name

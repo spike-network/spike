@@ -58,8 +58,13 @@ impl StartedDaemon {
             .host()
             .to_string();
         let direct_dial = direct_transport_dial(dial_options);
-        let policy_proxy =
-            PolicyHttpProxy::for_transport(transport_dials, direct_dial, control_host).await?;
+        let policy_proxy = PolicyHttpProxy::for_transport(
+            transport_dials,
+            direct_dial,
+            control_host,
+            config.bound_interface,
+        )
+        .await?;
         let state_path = state_directory.join("tailscaled.state");
         let mut command = Command::new(&binaries.tailscaled);
         command

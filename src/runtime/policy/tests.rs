@@ -1470,6 +1470,44 @@ fn invalid_per_policy_probe_timeout_is_rejected() {
 }
 
 #[test]
+fn tailscale_binds_its_own_interface_while_wireguard_still_rejects_one() {
+    let options = ParseOptions {
+        expand_includes: false,
+        ..Default::default()
+    };
+    let profile = parse_str(
+        "[Proxy]\nTailnet = tailscale, section-name=mock-tailnet, interface=en0, dns-follow-interface=true\nPlain = tailscale, section-name=mock-tailnet\n[Tailscale mock-tailnet]\nauth-key=mock-secret\n",
+        &options,
+    )
+    .unwrap();
+    let table = PolicyTable::from_profile(&profile).unwrap();
+    let bound = table.find_leaf("Tailnet").unwrap();
+    let Outbound::Tailscale(config) = &bound.outbound else {
+        panic!("expected a Tailscale leaf");
+    };
+    assert!(config.bound_interface);
+    let binding = bound.interface.unwrap();
+    assert_eq!(binding.name(), "en0");
+    assert!(binding.dns_follow());
+    let Outbound::Tailscale(plain) = &table.find_leaf("Plain").unwrap().outbound else {
+        panic!("expected a Tailscale leaf");
+    };
+    assert!(!plain.bound_interface);
+
+    let profile = parse_str(
+        "[Proxy]\nTunnel = wireguard, section-name=mock-tunnel, interface=en0\n\
+         [WireGuard mock-tunnel]\n\
+         private-key=AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE=\n\
+         self-ip=192.0.2.2\n\
+         peer=(public-key=AgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgI=, allowed-ips=192.0.2.0/24, endpoint=203.0.113.2:51820)\n",
+        &options,
+    )
+    .unwrap();
+    let error = PolicyTable::from_profile(&profile).err().unwrap();
+    assert!(format!("{error:#}").contains("not supported by wireguard"));
+}
+
+#[test]
 fn layer3_test_url_accepts_http_and_https_and_rejects_invalid_urls() {
     for (url, accepted) in [
         ("http://probe.example.test/", true),

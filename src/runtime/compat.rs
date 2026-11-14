@@ -1568,9 +1568,13 @@ fn proxy_parameter_classification(
             CapabilityStatus::ParseOnly,
             "legacy group url is ignored; use per-policy test-url or General proxy-test-url",
         ),
-        "interface" if matches!(proxy_type, "wireguard" | "tailscale") => classified(
+        "interface" if proxy_type == "wireguard" => classified(
             CapabilityStatus::Unsupported,
             "userspace layer-3 policies do not bind their transport to a host interface",
+        ),
+        "interface" if proxy_type == "tailscale" => classified(
+            CapabilityStatus::Active,
+            "routes control and DERP connections through the interface; peer traffic is relayed over DERP",
         ),
         "interface" => classified(
             CapabilityStatus::Active,

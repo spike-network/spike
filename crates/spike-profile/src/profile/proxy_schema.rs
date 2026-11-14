@@ -260,7 +260,7 @@ pub fn proxy_editor_parameters(name: &str) -> Option<(Vec<&'static str>, Vec<&'s
             advanced.push(key);
             continue;
         }
-        if matches!(schema.name, "wireguard" | "tailscale")
+        if schema.name == "wireguard"
             && matches!(
                 key,
                 "interface" | "allow-other-interface" | "dns-follow-interface"
@@ -2065,12 +2065,18 @@ AnonymousH2 = h2-connect, 192.0.2.1, 443\n\
             ] {
                 assert!(fields.contains(&key));
             }
+            // Tailscale relays over DERP through its own interface; WireGuard
+            // does not bind one.
+            for key in ["interface", "allow-other-interface", "dns-follow-interface"] {
+                assert_eq!(
+                    fields.contains(&key),
+                    protocol == "tailscale",
+                    "{protocol} {key}"
+                );
+            }
             for key in [
                 "username",
                 "password",
-                "interface",
-                "allow-other-interface",
-                "dns-follow-interface",
                 "client-cert",
                 "sni",
                 "shadow-tls-password",
