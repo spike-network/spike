@@ -26,6 +26,13 @@ macro_rules! fields {
     ($($field:ident),* $(,)?) => { json!({$(stringify!($field): $field),*}) };
 }
 
+fn with_http_upgrade(mut material: serde_json::Value, http_upgrade: bool) -> serde_json::Value {
+    if http_upgrade && let Some(fields) = material.get_mut(1).and_then(|f| f.as_object_mut()) {
+        fields.insert("ws_http_upgrade".into(), json!(true));
+    }
+    material
+}
+
 impl Outbound {
     /// None means identity could not be encoded; callers must discard history.
     /// Exhaustive field patterns deliberately require review for new parameters.
@@ -166,9 +173,10 @@ impl Outbound {
                 ws,
                 ws_path,
                 ws_headers,
+                ws_http_upgrade,
             } => {
                 let client_identity = tls_identity(client_identity);
-                json!([
+                let material = json!([
                     "trojan",
                     fields!(
                         server,
@@ -184,7 +192,10 @@ impl Outbound {
                         ws_path,
                         ws_headers
                     )
-                ])
+                ]);
+                // Only an enabled carrier joins the identity, so existing
+                // WebSocket and plain-TLS history stays valid.
+                with_http_upgrade(material, *ws_http_upgrade)
             }
             Self::Snell {
                 server,
@@ -378,13 +389,14 @@ impl Outbound {
                 ws,
                 ws_path,
                 ws_headers,
+                ws_http_upgrade,
             } => {
                 let security = match security {
                     VmessSecurity::Aes128Gcm => "aes128gcm",
                     VmessSecurity::Chacha20Poly1305 => "chacha20poly1305",
                 };
                 let client_identity = tls_identity(client_identity);
-                json!([
+                let material = json!([
                     "vmess",
                     fields!(
                         server,
@@ -403,7 +415,10 @@ impl Outbound {
                         ws_path,
                         ws_headers
                     )
-                ])
+                ]);
+                // Only an enabled carrier joins the identity, so existing
+                // WebSocket and plain-TLS history stays valid.
+                with_http_upgrade(material, *ws_http_upgrade)
             }
             Self::Tuic {
                 server,

@@ -583,6 +583,7 @@ pub enum Outbound {
         ws: bool,
         ws_path: Option<String>,
         ws_headers: Option<String>,
+        ws_http_upgrade: bool,
     },
     Snell {
         server: String,
@@ -691,6 +692,7 @@ pub enum Outbound {
         ws: bool,
         ws_path: Option<String>,
         ws_headers: Option<String>,
+        ws_http_upgrade: bool,
     },
     Tuic {
         server: String,
@@ -1068,6 +1070,7 @@ pub async fn dial_with_transport(
             ws,
             ws_path,
             ws_headers,
+            ws_http_upgrade,
         } => {
             if let Some(t) = transport {
                 let (server_name, _) =
@@ -1089,12 +1092,13 @@ pub async fn dial_with_transport(
                     let path = ws_path.as_deref().unwrap_or("/");
                     let headers =
                         crate::runtime::outbound::ws::parse_ws_headers(ws_headers.as_deref())?;
-                    stream = crate::runtime::outbound::ws::upgrade_websocket(
+                    stream = crate::runtime::outbound::ws::upgrade_transport(
                         stream,
                         server_name,
                         *port,
                         path,
                         &headers,
+                        *ws_http_upgrade,
                     )
                     .await?;
                 }
@@ -1113,6 +1117,7 @@ pub async fn dial_with_transport(
                     *ws,
                     ws_path.as_deref(),
                     ws_headers.as_deref(),
+                    *ws_http_upgrade,
                     target_host,
                     target_port,
                     opts,
@@ -1443,6 +1448,7 @@ pub async fn dial_with_transport(
             ws,
             ws_path,
             ws_headers,
+            ws_http_upgrade,
         } => {
             if let Some(mut t) = transport {
                 if *tls {
@@ -1465,12 +1471,13 @@ pub async fn dial_with_transport(
                         crate::runtime::outbound::ws::parse_ws_headers(ws_headers.as_deref())?;
                     let (websocket_host, _) =
                         crate::runtime::transport::tls::resolve_sni(server, sni.as_deref());
-                    t = crate::runtime::outbound::ws::upgrade_websocket(
+                    t = crate::runtime::outbound::ws::upgrade_transport(
                         t,
                         websocket_host,
                         *port,
                         path,
                         &headers,
+                        *ws_http_upgrade,
                     )
                     .await?;
                 }
@@ -1492,6 +1499,7 @@ pub async fn dial_with_transport(
                     *ws,
                     ws_path.as_deref(),
                     ws_headers.as_deref(),
+                    *ws_http_upgrade,
                     target_host,
                     target_port,
                     opts,
@@ -2233,6 +2241,7 @@ mod parse_tests {
                 ws: false,
                 ws_path: None,
                 ws_headers: None,
+                ws_http_upgrade: false,
             },
             Outbound::AnyTls {
                 server: "proxy.example".into(),
@@ -2264,6 +2273,7 @@ mod parse_tests {
                 ws: false,
                 ws_path: None,
                 ws_headers: None,
+                ws_http_upgrade: false,
             },
             Outbound::H2Connect {
                 server: "proxy.example".into(),

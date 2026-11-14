@@ -29,6 +29,7 @@ pub async fn dial_vmess(
     ws: bool,
     ws_path: Option<&str>,
     ws_headers: Option<&str>,
+    ws_http_upgrade: bool,
     target_host: &str,
     target_port: u16,
     opts: crate::runtime::outbound::DialOptions,
@@ -50,6 +51,7 @@ pub async fn dial_vmess(
         ws,
         ws_path,
         ws_headers,
+        ws_http_upgrade,
     )
     .await?;
     spike_vmess::dial_vmess_over(stream, uuid, security, target_host, target_port, legacy).await
@@ -75,6 +77,7 @@ pub async fn dial_vmess_udp(
     ws: bool,
     ws_path: Option<&str>,
     ws_headers: Option<&str>,
+    ws_http_upgrade: bool,
     target_host: &str,
     target_port: u16,
     opts: crate::runtime::outbound::DialOptions,
@@ -96,6 +99,7 @@ pub async fn dial_vmess_udp(
         ws,
         ws_path,
         ws_headers,
+        ws_http_upgrade,
     )
     .await?;
     spike_vmess::dial_vmess_udp_over(stream, uuid, security, target_host, target_port, legacy).await
@@ -123,6 +127,7 @@ pub async fn dial_vmess_udp_over(
     ws: bool,
     ws_path: Option<&str>,
     ws_headers: Option<&str>,
+    ws_http_upgrade: bool,
     target_host: &str,
     target_port: u16,
 ) -> Result<AnyStream> {
@@ -140,6 +145,7 @@ pub async fn dial_vmess_udp_over(
         ws,
         ws_path,
         ws_headers,
+        ws_http_upgrade,
     )
     .await?;
     spike_vmess::dial_vmess_udp_over(stream, uuid, security, target_host, target_port, legacy).await
@@ -160,6 +166,7 @@ async fn wrap_vmess_transport(
     ws: bool,
     ws_path: Option<&str>,
     ws_headers: Option<&str>,
+    ws_http_upgrade: bool,
 ) -> Result<AnyStream> {
     if use_tls {
         stream = crate::runtime::transport::tls::wrap_tls_stream_proxy_configured_with_identity(
@@ -179,10 +186,16 @@ async fn wrap_vmess_transport(
         let path = ws_path.unwrap_or("/");
         let headers = crate::runtime::outbound::ws::parse_ws_headers(ws_headers)?;
         let (host, _) = crate::runtime::transport::tls::resolve_sni(server, sni);
-        stream =
-            crate::runtime::outbound::ws::upgrade_websocket(stream, host, port, path, &headers)
-                .await
-                .context("vmess websocket upgrade")?;
+        stream = crate::runtime::outbound::ws::upgrade_transport(
+            stream,
+            host,
+            port,
+            path,
+            &headers,
+            ws_http_upgrade,
+        )
+        .await
+        .context("vmess websocket upgrade")?;
     }
     Ok(stream)
 }
@@ -212,6 +225,7 @@ mod tests {
             false,
             None,
             None,
+            false,
             "origin.test",
             53,
         )

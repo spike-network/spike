@@ -342,6 +342,7 @@ const PROXY_PARAMETER_CAPABILITIES: &[CapabilityRegistration] = &[
     registered("ws", CapabilityStatus::Active),
     registered("ws-path", CapabilityStatus::Active),
     registered("ws-headers", CapabilityStatus::Active),
+    registered("ws-http-upgrade", CapabilityStatus::Active),
     registered("vmess-aead", CapabilityStatus::Partial),
     registered("tls", CapabilityStatus::Active),
     registered("h3", CapabilityStatus::Active),
@@ -1867,7 +1868,7 @@ fn proxy_parameter_classification(
                 )
             }
         }
-        "ws-path" | "ws-headers" => {
+        "ws-path" | "ws-headers" | "ws-http-upgrade" => {
             if proxy_param_truthy(proxy, "ws") {
                 classified(
                     CapabilityStatus::Active,
@@ -3012,8 +3013,8 @@ enabled = true
              SsNoObfs = ss, proxy.example, 8388, encrypt-method=aes-128-gcm, password=secret, obfs-host=unused.example, obfs-uri=/unused\n\
              SsTlsObfs = ss, proxy.example, 8388, encrypt-method=aes-128-gcm, password=secret, obfs=tls, obfs-host=tls.example, obfs-uri=/unused\n\
              SsHttpObfs = ss, proxy.example, 8388, encrypt-method=aes-128-gcm, password=secret, obfs=http, obfs-host=http.example, obfs-uri=/active\n\
-             Trojan = trojan, proxy.example, 443, password=secret, udp-relay=true, ws-path=/unused, ws-headers=Host:unused.example\n\
-             TrojanWs = trojan, proxy.example, 443, password=secret, ws=true, ws-path=/active, ws-headers=Host:active.example\n\
+             Trojan = trojan, proxy.example, 443, password=secret, udp-relay=true, ws-path=/unused, ws-headers=Host:unused.example, ws-http-upgrade=true\n\
+             TrojanWs = trojan, proxy.example, 443, password=secret, ws=true, ws-path=/active, ws-headers=Host:active.example, ws-http-upgrade=true\n\
              Snell = snell, proxy.example, 443, psk=secret, version=4, obfs=http, udp-port=444\n\
              Vmess = vmess, proxy.example, 443, username=0233d11c-15a4-47d3-ade3-48ffca0ce119, encrypt-method=auto, vmess-aead=true\n\
              VmessPlain = vmess, proxy.example, 443, username=0233d11c-15a4-47d3-ade3-48ffca0ce119, skip-cert-verify=true, server-cert-fingerprint-sha256=0000000000000000000000000000000000000000000000000000000000000000, alpn=h2, ws-path=/unused, ws-headers=Host:unused.example\n\
@@ -3146,6 +3147,7 @@ enabled = true
             ("ws-headers", "VmessPlain"),
             ("ws-path", "Trojan"),
             ("ws-headers", "Trojan"),
+            ("ws-http-upgrade", "Trojan"),
             ("obfs-host", "SsNoObfs"),
             ("obfs-uri", "SsNoObfs"),
             ("obfs-uri", "SsTlsObfs"),
@@ -3174,6 +3176,7 @@ enabled = true
             ("ws-headers", "VmessWs"),
             ("ws-path", "TrojanWs"),
             ("ws-headers", "TrojanWs"),
+            ("ws-http-upgrade", "TrojanWs"),
             ("obfs-host", "SsTlsObfs"),
             ("obfs-host", "SsHttpObfs"),
             ("obfs-uri", "SsHttpObfs"),

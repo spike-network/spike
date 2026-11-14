@@ -34,6 +34,7 @@ pub async fn dial_trojan(
     ws: bool,
     ws_path: Option<&str>,
     ws_headers: Option<&str>,
+    ws_http_upgrade: bool,
     target_host: &str,
     target_port: u16,
     opts: crate::runtime::outbound::DialOptions,
@@ -57,12 +58,13 @@ pub async fn dial_trojan(
     if ws {
         let path = ws_path.unwrap_or("/");
         let headers = crate::runtime::outbound::ws::parse_ws_headers(ws_headers)?;
-        stream = crate::runtime::outbound::ws::upgrade_websocket(
+        stream = crate::runtime::outbound::ws::upgrade_transport(
             stream,
             server_name,
             port,
             path,
             &headers,
+            ws_http_upgrade,
         )
         .await
         .context("trojan websocket upgrade")?;
@@ -85,6 +87,7 @@ pub async fn open_udp_tunnel(
     ws: bool,
     ws_path: Option<&str>,
     ws_headers: Option<&str>,
+    ws_http_upgrade: bool,
     opts: crate::runtime::outbound::DialOptions,
 ) -> Result<AnyStream> {
     let tcp = crate::runtime::outbound::tcp_connect(server, port, opts)
@@ -104,6 +107,7 @@ pub async fn open_udp_tunnel(
         ws,
         ws_path,
         ws_headers,
+        ws_http_upgrade,
     )
     .await
 }
@@ -128,6 +132,7 @@ pub async fn open_udp_tunnel_over(
     ws: bool,
     ws_path: Option<&str>,
     ws_headers: Option<&str>,
+    ws_http_upgrade: bool,
 ) -> Result<AnyStream> {
     let (server_name, _) = resolve_sni(server, sni);
     let mut stream = wrap_tls_stream_proxy_configured_with_identity(
@@ -144,12 +149,13 @@ pub async fn open_udp_tunnel_over(
     if ws {
         let path = ws_path.unwrap_or("/");
         let headers = crate::runtime::outbound::ws::parse_ws_headers(ws_headers)?;
-        stream = crate::runtime::outbound::ws::upgrade_websocket(
+        stream = crate::runtime::outbound::ws::upgrade_transport(
             stream,
             server_name,
             port,
             path,
             &headers,
+            ws_http_upgrade,
         )
         .await
         .context("trojan-udp websocket upgrade")?;
@@ -173,6 +179,7 @@ pub async fn udp_exchange(
     ws: bool,
     ws_path: Option<&str>,
     ws_headers: Option<&str>,
+    ws_http_upgrade: bool,
     target_host: &str,
     target_port: u16,
     payload: &[u8],
@@ -191,6 +198,7 @@ pub async fn udp_exchange(
         ws,
         ws_path,
         ws_headers,
+        ws_http_upgrade,
         opts,
     )
     .await?;

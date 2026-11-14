@@ -2235,6 +2235,7 @@ fn outbound_from_parsed(
                 ws,
                 ws_path: param_str(p, "ws-path"),
                 ws_headers: param_str(p, "ws-headers"),
+                ws_http_upgrade: ws && param_bool(p, &["ws-http-upgrade"]),
             })
         }
         "snell" => {
@@ -2551,6 +2552,7 @@ fn outbound_from_parsed(
                 ws,
                 ws_path: param_str(p, "ws-path"),
                 ws_headers: param_str(p, "ws-headers"),
+                ws_http_upgrade: ws && param_bool(p, &["ws-http-upgrade"]),
             })
         }
         "tuic" | "tuic-v5" => {

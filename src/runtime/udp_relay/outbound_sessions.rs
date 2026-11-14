@@ -174,6 +174,7 @@ async fn run_outbound_session_transport(
             ws,
             ws_path,
             ws_headers,
+            ws_http_upgrade,
         } => {
             let transport = match underlying {
                 PreparedUnderlying::None => None,
@@ -208,6 +209,7 @@ async fn run_outbound_session_transport(
                 ws,
                 ws_path.as_deref(),
                 ws_headers.as_deref(),
+                ws_http_upgrade,
                 transport,
                 opts,
                 rx,
@@ -583,6 +585,7 @@ async fn run_outbound_session_transport(
             ws,
             ws_path,
             ws_headers,
+            ws_http_upgrade,
         } => {
             let transport = match underlying {
                 PreparedUnderlying::None => None,
@@ -610,6 +613,7 @@ async fn run_outbound_session_transport(
                 ws,
                 ws_path.as_deref(),
                 ws_headers.as_deref(),
+                ws_http_upgrade,
                 shadow_tls,
                 transport,
                 opts,
@@ -921,6 +925,7 @@ struct VmessUdpDial {
     ws: bool,
     ws_path: Option<String>,
     ws_headers: Option<String>,
+    ws_http_upgrade: bool,
     shadow_tls: Option<ShadowTlsConfig>,
     transport: Option<StreamUnderlying>,
     opts: DialOptions,
@@ -945,6 +950,7 @@ async fn session_vmess(
     ws: bool,
     ws_path: Option<&str>,
     ws_headers: Option<&str>,
+    ws_http_upgrade: bool,
     shadow_tls: Option<ShadowTlsConfig>,
     transport: Option<StreamUnderlying>,
     opts: DialOptions,
@@ -967,6 +973,7 @@ async fn session_vmess(
         ws,
         ws_path: ws_path.map(str::to_string),
         ws_headers: ws_headers.map(str::to_string),
+        ws_http_upgrade,
         shadow_tls,
         transport,
         opts,
@@ -1070,6 +1077,7 @@ async fn vmess_udp_flow(
             dial.ws,
             dial.ws_path.as_deref(),
             dial.ws_headers.as_deref(),
+            dial.ws_http_upgrade,
             &destination.0,
             destination.1,
         )
@@ -1091,6 +1099,7 @@ async fn vmess_udp_flow(
             dial.ws,
             dial.ws_path.as_deref(),
             dial.ws_headers.as_deref(),
+            dial.ws_http_upgrade,
             &destination.0,
             destination.1,
             dial.opts,
@@ -2423,6 +2432,7 @@ async fn session_trojan(
     ws: bool,
     ws_path: Option<&str>,
     ws_headers: Option<&str>,
+    ws_http_upgrade: bool,
     transport: Option<AnyStream>,
     opts: DialOptions,
     mut rx: mpsc::Receiver<UdpSessionPacket>,
@@ -2444,6 +2454,7 @@ async fn session_trojan(
                 ws,
                 ws_path,
                 ws_headers,
+                ws_http_upgrade,
             )
             .await?
         }
@@ -2461,6 +2472,7 @@ async fn session_trojan(
                 ws,
                 ws_path,
                 ws_headers,
+                ws_http_upgrade,
                 opts,
             )
             .await?

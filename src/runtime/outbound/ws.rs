@@ -15,22 +15,72 @@ const MAX_FRAME_SIZE: usize = 16 * 1024 * 1024; // 16 MiB
 const WRITE_FRAME_SIZE: usize = 16 * 1024;
 const WS_GUID: &str = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
 
+/// The `ws=true` carrier. With `http_upgrade` (`ws-http-upgrade=true`) the
+/// same Upgrade handshake is followed by raw bytes instead of WebSocket frames.
+pub async fn upgrade_transport(
+    stream: AnyStream,
+    host: &str,
+    port: u16,
+    path: &str,
+    headers: &[[String; 2]],
+    http_upgrade: bool,
+) -> Result<AnyStream> {
+    if http_upgrade {
+        let (stream, leftover) = handshake(stream, host, port, path, headers, None).await?;
+        Ok(if leftover.is_empty() {
+            stream
+        } else {
+            AnyStream::new(crate::runtime::http_inspect::PrefixedStream::new(
+                stream, leftover,
+            ))
+        })
+    } else {
+        upgrade_websocket(stream, host, port, path, headers).await
+    }
+}
+
 /// Perform HTTP Upgrade and return a stream that speaks WebSocket binary frames.
 pub async fn upgrade_websocket(
-    mut stream: AnyStream,
+    stream: AnyStream,
     host: &str,
     port: u16,
     path: &str,
     headers: &[[String; 2]],
 ) -> Result<AnyStream> {
+    let mut key = [0u8; 16];
+    rand::rng().fill_bytes(&mut key);
+    let key_b64 = b64_std(&key);
+    let (stream, leftover) = handshake(stream, host, port, path, headers, Some(&key_b64)).await?;
+    // Leftover bytes (normally none) are the first WebSocket frames.
+    Ok(AnyStream::new(WsStream {
+        inner: stream,
+        pending: leftover,
+        pending_pos: 0,
+        read_frame: None,
+        read_control: Vec::new(),
+        read_closed: false,
+        write_pending: Vec::new(),
+        close_sent: false,
+        fragmented: false,
+        control_flush_pending: false,
+    }))
+}
+
+/// Send the Upgrade request and validate the 101 response. A WebSocket
+/// handshake carries `websocket_key`; HTTPUpgrade omits the key and accept.
+async fn handshake(
+    mut stream: AnyStream,
+    host: &str,
+    port: u16,
+    path: &str,
+    headers: &[[String; 2]],
+    websocket_key: Option<&str>,
+) -> Result<(AnyStream, Vec<u8>)> {
     let path = if path.is_empty() { "/" } else { path };
     if !path.starts_with('/') || path.parse::<http::uri::PathAndQuery>().is_err() {
         bail!("Invalid WebSocket handshake path");
     }
     crate::profile::serialize_websocket_headers(headers).map_err(anyhow::Error::msg)?;
-    let mut key = [0u8; 16];
-    rand::rng().fill_bytes(&mut key);
-    let key_b64 = b64_std(&key);
 
     let default_host = if port == 80 || port == 443 {
         host.to_string()
@@ -49,10 +99,13 @@ pub async fn upgrade_websocket(
         "GET {path} HTTP/1.1\r\n\
 Host: {host_hdr}\r\n\
 Upgrade: websocket\r\n\
-Connection: Upgrade\r\n\
-Sec-WebSocket-Key: {key_b64}\r\n\
-Sec-WebSocket-Version: 13\r\n"
+Connection: Upgrade\r\n"
     );
+    if let Some(key) = websocket_key {
+        req.push_str("Sec-WebSocket-Key: ");
+        req.push_str(key);
+        req.push_str("\r\nSec-WebSocket-Version: 13\r\n");
+    }
     for [k, v] in headers {
         if k.eq_ignore_ascii_case("host") {
             continue;
@@ -84,7 +137,9 @@ Sec-WebSocket-Version: 13\r\n"
             if status_line.split_whitespace().take(2).collect::<Vec<_>>() != ["HTTP/1.1", "101"] {
                 bail!("websocket upgrade rejected");
             }
-            validate_accept_header(header, &key_b64)?;
+            if let Some(key) = websocket_key {
+                validate_accept_header(header, key)?;
+            }
             for (name, token) in [("Upgrade", "websocket"), ("Connection", "upgrade")] {
                 if !header.lines().skip(1).any(|line| {
                     line.split_once(':').is_some_and(|(key, value)| {
@@ -97,20 +152,8 @@ Sec-WebSocket-Version: 13\r\n"
                     bail!("websocket missing upgrade response header");
                 }
             }
-            // leftover body (should be empty normally) becomes pending WS data
             let leftover = acc[idx..].to_vec();
-            return Ok(AnyStream::new(WsStream {
-                inner: stream,
-                pending: leftover,
-                pending_pos: 0,
-                read_frame: None,
-                read_control: Vec::new(),
-                read_closed: false,
-                write_pending: Vec::new(),
-                close_sent: false,
-                fragmented: false,
-                control_flush_pending: false,
-            }));
+            return Ok((stream, leftover));
         }
         if acc.len() > 64 * 1024 {
             bail!("websocket handshake headers too large");
@@ -631,6 +674,69 @@ mod tests {
         .unwrap()
         .unwrap();
         server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn http_upgrade_relays_raw_bytes_after_a_keyless_handshake() {
+        let (client, mut server) = tokio::io::duplex(4096);
+        let peer = tokio::spawn(async move {
+            let mut request = Vec::new();
+            while !request.ends_with(b"\r\n\r\n") {
+                request.push(server.read_u8().await.unwrap());
+            }
+            let request = String::from_utf8(request).unwrap();
+            assert!(request.starts_with("GET /up HTTP/1.1\r\nHost: example.test\r\n"));
+            assert!(request.contains("Upgrade: websocket\r\nConnection: Upgrade\r\n"));
+            assert!(!request.contains("Sec-WebSocket"));
+            // The first payload bytes may share a segment with the response.
+            server
+                .write_all(b"HTTP/1.1 101 Switching Protocols\r\nConnection: upgrade\r\nUpgrade: websocket\r\n\r\nearly")
+                .await
+                .unwrap();
+            let mut echoed = [0u8; 5];
+            server.read_exact(&mut echoed).await.unwrap();
+            assert_eq!(&echoed, b"hello");
+        });
+        let mut stream = upgrade_transport(
+            AnyStream::new(client),
+            "example.test",
+            443,
+            "/up",
+            &[],
+            true,
+        )
+        .await
+        .unwrap();
+        let mut early = [0u8; 5];
+        stream.read_exact(&mut early).await.unwrap();
+        assert_eq!(&early, b"early");
+        stream.write_all(b"hello").await.unwrap();
+        stream.flush().await.unwrap();
+        peer.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn http_upgrade_rejects_a_non_upgrade_response() {
+        let (client, mut server) = tokio::io::duplex(4096);
+        tokio::spawn(async move {
+            let mut request = [0u8; 256];
+            let _ = server.read(&mut request).await;
+            let _ = server
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n")
+                .await;
+        });
+        let error = upgrade_transport(
+            AnyStream::new(client),
+            "example.test",
+            443,
+            "/up",
+            &[],
+            true,
+        )
+        .await
+        .err()
+        .unwrap();
+        assert!(error.to_string().contains("upgrade rejected"), "{error}");
     }
 
     #[tokio::test]
