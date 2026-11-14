@@ -340,9 +340,9 @@ impl CaptureDnsContext {
             socket.connect(server).await?;
             let traffic = spike_transport::UdpTrafficContext::capture();
             let socket = traffic.meter(&socket);
-            socket.send(query).await?;
             let mut response = vec![0_u8; MAX_DNS_MESSAGE_SIZE];
-            let length = socket.recv(&mut response).await?;
+            let length =
+                super::hijack::udp_send_awaiting_reply(&socket, query, &mut response).await?;
             response.truncate(length);
             if validate_dns_response_for_relay(query, &response, true)? {
                 // Unlike reconstructing a SocketAddr from server.ip(), this

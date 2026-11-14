@@ -1160,9 +1160,8 @@ pub(crate) async fn udp_exchange_on_interface(
         socket.connect(server).await?;
         let traffic = spike_transport::UdpTrafficContext::capture();
         let socket = traffic.meter(&socket);
-        socket.send(query).await?;
         let mut response = vec![0_u8; MAX_DNS_MESSAGE_SIZE];
-        let length = socket.recv(&mut response).await?;
+        let length = udp_send_awaiting_reply(&socket, query, &mut response).await?;
         response.truncate(length);
         if validate_dns_response_message(query, &response, true)? {
             let stream = spike_transport::connect_candidates(
@@ -1330,6 +1329,36 @@ mod udp_bind_address_tests {
     }
 }
 
+/// Offsets from the first send at which an unanswered UDP query goes out
+/// again. The caller's `QUERY_TIMEOUT` ends the exchange one second after the
+/// last resend.
+const UDP_RESEND_AT: [Duration; 3] = [
+    Duration::from_secs(1),
+    Duration::from_secs(2),
+    Duration::from_secs(4),
+];
+
+/// Send `query` and wait for one datagram, repeating the send on the
+/// [`UDP_RESEND_AT`] schedule while nothing has arrived. Every copy carries
+/// the same ID, so whichever answer comes first is accepted.
+pub(crate) async fn udp_send_awaiting_reply(
+    socket: &spike_transport::MeteredUdpSocket<'_>,
+    query: &[u8],
+    response: &mut [u8],
+) -> std::io::Result<usize> {
+    socket.send(query).await?;
+    let started = tokio::time::Instant::now();
+    for offset in UDP_RESEND_AT {
+        match tokio::time::timeout_at(started + offset, socket.recv(response)).await {
+            Ok(received) => return received,
+            Err(_) => {
+                socket.send(query).await?;
+            }
+        }
+    }
+    socket.recv(response).await
+}
+
 pub(crate) async fn udp_exchange(
     server: SocketAddr,
     query: &[u8],
@@ -1341,9 +1370,8 @@ pub(crate) async fn udp_exchange(
         sock.connect(server).await?;
         let traffic = spike_transport::UdpTrafficContext::capture();
         let sock = traffic.meter(&sock);
-        sock.send(query).await?;
         let mut buf = [0_u8; 1500];
-        let length = sock.recv(&mut buf).await?;
+        let length = udp_send_awaiting_reply(&sock, query, &mut buf).await?;
         let response = &buf[..length];
         if validate_dns_response_message(query, response, true)? {
             return tcp_exchange(server, query, qtype, tfo_override).await;
@@ -1364,9 +1392,8 @@ pub(crate) async fn udp_exchange_message(
         socket.connect(server).await?;
         let traffic = spike_transport::UdpTrafficContext::capture();
         let socket = traffic.meter(&socket);
-        socket.send(query).await?;
         let mut response = vec![0_u8; MAX_DNS_MESSAGE_SIZE];
-        let length = socket.recv(&mut response).await?;
+        let length = udp_send_awaiting_reply(&socket, query, &mut response).await?;
         response.truncate(length);
         if validate_dns_response_for_relay(query, &response, true)? {
             return tcp_exchange_message(server, query, tfo_override).await;
@@ -1849,5 +1876,46 @@ mod editor_endpoint_tests {
             .await
             .unwrap();
         INTERFACE_ENDPOINTS.clear();
+    }
+}
+
+#[cfg(test)]
+mod udp_resend_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn unanswered_udp_queries_are_resent_until_one_is_answered() {
+        let upstream = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let server = upstream.local_addr().unwrap();
+        let query = build_query("resend.example.test", 1).unwrap();
+        let expected = query.clone();
+        let peer = tokio::spawn(async move {
+            let mut buffer = [0_u8; 512];
+            let mut arrivals = Vec::new();
+            // Drop the first two copies and answer the resend at two seconds.
+            for _ in 0..3 {
+                let (length, source) = upstream.recv_from(&mut buffer).await.unwrap();
+                assert_eq!(&buffer[..length], expected.as_slice());
+                arrivals.push((tokio::time::Instant::now(), source));
+            }
+            let question = parse_dns_question(&expected).unwrap();
+            let response = address_response(&expected, &question, [192, 0, 2, 20]).unwrap();
+            upstream.send_to(&response, arrivals[2].1).await.unwrap();
+            arrivals
+        });
+        let response = udp_exchange_message(server, &query, None).await.unwrap();
+        let arrivals = peer.await.unwrap();
+        assert_eq!(
+            parse_answers(&response, 1).unwrap().ips,
+            vec!["192.0.2.20".parse::<IpAddr>().unwrap()]
+        );
+        let first = arrivals[0].0;
+        let offsets: Vec<_> = arrivals
+            .iter()
+            .map(|(at, _)| at.duration_since(first))
+            .collect();
+        assert!(offsets[1] >= Duration::from_millis(900), "{offsets:?}");
+        assert!(offsets[2] >= Duration::from_millis(1900), "{offsets:?}");
+        assert!(offsets[2] < Duration::from_millis(3500), "{offsets:?}");
     }
 }
