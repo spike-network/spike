@@ -22,6 +22,7 @@ const TCP_ECHO_PORT: u16 = 18_080;
 const UDP_ECHO_PORT: u16 = 18_081;
 const EXIT_TARGET: &str = "203.0.113.10";
 const PEER_NAME: &str = "reference-peer";
+const SPIKE_NAME: &str = "spike-reference";
 const PEER_MAGIC_DNS: &str = "reference-peer.tailnet.example.test";
 
 struct TestFiles {
@@ -278,7 +279,9 @@ impl SpikeProcess {
             SocketAddr::from((Ipv4Addr::LOCALHOST, self.http_port)),
             SocketAddr::from((Ipv4Addr::LOCALHOST, self.socks_port)),
         ] {
-            for _ in 0..240 {
+            // Startup waits for registration, which takes longer on emulated
+            // runners.
+            for _ in 0..1_200 {
                 if TcpStream::connect(address).await.is_ok() {
                     break;
                 }
@@ -372,12 +375,26 @@ async fn tailscale_tcp_udp_magic_dns_auth_and_restart_interoperate() {
     start_echo_servers(&peer).unwrap();
     let binaries = ExtractedBinaries::extract(&tailscale_image, &files.binaries).unwrap();
 
-    let profile = files.profile("reference", &spike_key, control_port);
+    let profile = files.profile_with_options(
+        "reference",
+        &spike_key,
+        control_port,
+        "advertise-exit-node = true\n",
+    );
     let spike = SpikeProcess::start(&profile, &files, &binaries, true).await;
     assert_tcp_round_trip(spike.http_port, &peer_ip, "tailnet IPv4").await;
     assert_tcp_round_trip(spike.http_port, PEER_MAGIC_DNS, "MagicDNS").await;
     start_udp_echo_server(&peer, UDP_ECHO_PORT).unwrap();
     assert_udp_round_trip(spike.socks_port, &peer_ip, UDP_ECHO_PORT).await;
+    approve_exit_routes(&headscale, SPIKE_NAME).unwrap();
+    // `headscale` is a Docker alias that only the peer's own resolver knows.
+    // Once Spike is the exit node, the peer's queries are answered by the
+    // resolver on Spike's side, which returns a real NXDOMAIN for it.
+    use_exit_node(&peer, "").unwrap();
+    assert_peer_lookup(&peer, "headscale", PeerLookup::Answer).await;
+    use_exit_node(&peer, SPIKE_NAME).unwrap();
+    assert_peer_lookup(&peer, "headscale", PeerLookup::NxDomain).await;
+    use_exit_node(&peer, "").unwrap();
     drop(spike);
 
     let restarted = SpikeProcess::start(&profile, &files, &binaries, true).await;
@@ -672,6 +689,75 @@ fn approve_exit_routes(headscale: &DockerService, peer_name: &str) -> Result<()>
         "0.0.0.0/0,::/0",
     ])?;
     ensure_success("approve Headscale exit routes", &output)
+}
+
+/// Routes the reference peer through `exit_node` (empty clears it) and lets
+/// it use tailnet DNS, so its queries go to the exit node's resolver.
+fn use_exit_node(peer: &DockerService, exit_node: &str) -> Result<()> {
+    let selection = format!("--exit-node={exit_node}");
+    let mut last = None;
+    for _ in 0..100 {
+        let output = docker_output([
+            "exec",
+            peer.container_id(),
+            "tailscale",
+            "set",
+            "--accept-dns=true",
+            selection.as_str(),
+        ])?;
+        if output.status.success() {
+            return Ok(());
+        }
+        last = Some(output);
+        std::thread::sleep(Duration::from_millis(200));
+    }
+    ensure_success("select the reference peer exit node", &last.unwrap())
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PeerLookup {
+    Answer,
+    NxDomain,
+}
+
+/// Resolves `name` through the reference peer's tailnet resolver until the
+/// outcome is `expected`; DNS configuration reaches the peer asynchronously.
+async fn assert_peer_lookup(peer: &DockerService, name: &str, expected: PeerLookup) {
+    let mut last = String::new();
+    for _ in 0..120 {
+        let output = docker_output([
+            "exec",
+            peer.container_id(),
+            "nslookup",
+            name,
+            "100.100.100.100",
+        ])
+        .unwrap();
+        last = format!(
+            "{}{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let answered = output.status.success() && last.contains("Address:");
+        let outcome = if answered
+            && last
+                .lines()
+                .filter(|line| line.starts_with("Address:"))
+                .count()
+                > 1
+        {
+            Some(PeerLookup::Answer)
+        } else if last.contains("NXDOMAIN") {
+            Some(PeerLookup::NxDomain)
+        } else {
+            None
+        };
+        if outcome == Some(expected) {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(500)).await;
+    }
+    panic!("peer lookup of {name} did not end in {expected:?}: {last}");
 }
 
 fn headscale_node_count(headscale: &DockerService, name: &str) -> Result<usize> {
