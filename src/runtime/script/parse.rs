@@ -1,5 +1,6 @@
 //! Parse `[Script]` / `[Scripting]` declarations.
 
+use crate::runtime::url_pattern::UrlPattern;
 use anyhow::{Context, Result, bail};
 use regex::Regex;
 use serde::{Deserialize, Serialize};
@@ -266,7 +267,7 @@ pub(crate) struct ScriptDefinition {
     pub engine: ScriptEnginePref,
     #[allow(dead_code)]
     pub debug: bool,
-    pub pattern: Option<Regex>,
+    pub pattern: Option<UrlPattern>,
     pub requires_body: bool,
     pub max_size: usize,
     pub binary_body_mode: bool,
@@ -513,7 +514,7 @@ struct ParsedScriptOptions {
     cronexp: Option<String>,
     event_name: Option<String>,
     update_interval: Duration,
-    pattern: Option<Regex>,
+    pattern: Option<UrlPattern>,
 }
 
 fn parse_script_options(raw: &str) -> Result<ParsedScriptOptions> {
@@ -543,7 +544,7 @@ fn parse_script_options(raw: &str) -> Result<ParsedScriptOptions> {
         .map(String::as_str)
         .filter(|_| matches!(kind, ScriptKind::HttpRequest | ScriptKind::HttpResponse)))
     {
-        Some(pattern) => Some(compile_regex(pattern)?),
+        Some(pattern) => Some(UrlPattern::new(compile_regex(pattern)?)),
         None if matches!(kind, ScriptKind::HttpRequest | ScriptKind::HttpResponse) => {
             bail!("http-request/http-response scripts require pattern")
         }

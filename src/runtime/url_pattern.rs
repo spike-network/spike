@@ -1,0 +1,146 @@
+//! URL patterns with a literal-host prefilter.
+//!
+//! Large modules carry many URL patterns of the form `^https?://host/...`.
+//! When every match of a pattern must start with `scheme://host` followed by
+//! `/` or `:`, requests to other hosts are rejected by a string comparison
+//! before the regular expression runs, so its lazy automaton is never built
+//! for unrelated traffic.
+
+use regex::Regex;
+use regex_syntax::hir::Look;
+use regex_syntax::hir::literal::{ExtractKind, Extractor};
+use std::ops::Deref;
+
+#[derive(Debug, Clone)]
+pub(crate) struct UrlPattern {
+    regex: Regex,
+    /// Lowercase hosts one of which every matching URL must carry, or `None`
+    /// when the pattern does not pin its host.
+    hosts: Option<Box<[Box<str>]>>,
+}
+
+impl UrlPattern {
+    pub(crate) fn new(regex: Regex) -> Self {
+        let hosts = literal_hosts(regex.as_str());
+        Self { regex, hosts }
+    }
+
+    /// Same result as [`Regex::is_match`], skipping the regex for URLs whose
+    /// host cannot match.
+    pub(crate) fn is_match(&self, url: &str) -> bool {
+        self.host_may_match(url) && self.regex.is_match(url)
+    }
+
+    fn host_may_match(&self, url: &str) -> bool {
+        let Some(hosts) = &self.hosts else {
+            return true;
+        };
+        let Some((_, rest)) = url.split_once("://") else {
+            return false;
+        };
+        let host = &rest[..rest.find(['/', ':', '?', '#']).unwrap_or(rest.len())];
+        // Unicode case folding (for example the Kelvin sign) can make a
+        // case-insensitive pattern match non-ASCII text; leave those to the
+        // regex.
+        !host.is_ascii() || hosts.iter().any(|known| known.eq_ignore_ascii_case(host))
+    }
+}
+
+impl Deref for UrlPattern {
+    type Target = Regex;
+
+    fn deref(&self) -> &Regex {
+        &self.regex
+    }
+}
+
+fn literal_hosts(pattern: &str) -> Option<Box<[Box<str>]>> {
+    // Parsed case-sensitively: the prefilter compares hosts ignoring ASCII
+    // case, which covers patterns compiled or flagged case-insensitive.
+    let hir = regex_syntax::Parser::new().parse(pattern).ok()?;
+    if !hir.properties().look_set_prefix().contains(Look::Start) {
+        return None;
+    }
+    let mut extractor = Extractor::new();
+    extractor.kind(ExtractKind::Prefix);
+    let prefixes = extractor.extract(&hir);
+    let literals = prefixes.literals()?;
+    if literals.is_empty() {
+        return None;
+    }
+    let mut hosts: Vec<Box<str>> = Vec::with_capacity(literals.len());
+    for literal in literals {
+        let text = std::str::from_utf8(literal.as_bytes()).ok()?;
+        let (_, rest) = text.split_once("://")?;
+        let host = &rest[..rest.find(['/', ':'])?];
+        if host.is_empty()
+            || !host
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'.'))
+        {
+            return None;
+        }
+        let host = host.to_ascii_lowercase().into_boxed_str();
+        if !hosts.contains(&host) {
+            hosts.push(host);
+        }
+    }
+    Some(hosts.into_boxed_slice())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn pattern(text: &str) -> UrlPattern {
+        UrlPattern::new(Regex::new(text).unwrap())
+    }
+
+    #[test]
+    fn host_prefixed_patterns_skip_other_hosts() {
+        let rule = pattern(r"^https?://api\.example\.test/v1/");
+        assert_eq!(
+            rule.hosts.as_deref().map(|hosts| hosts.len()),
+            Some(1),
+            "{rule:?}"
+        );
+        assert!(rule.is_match("https://api.example.test/v1/items"));
+        assert!(rule.is_match("http://api.example.test/v1/items"));
+        assert!(!rule.is_match("https://other.example.test/v1/items"));
+        assert!(!rule.is_match("https://api.example.test.evil.test/v1/"));
+
+        let alternatives = pattern(r"^https://(a|b)\.example\.test(:\d+)?/");
+        assert_eq!(alternatives.hosts.as_deref().map(<[_]>::len), Some(2));
+        assert!(alternatives.is_match("https://b.example.test:8443/x"));
+        assert!(!alternatives.is_match("https://c.example.test/x"));
+        let branches = pattern(r"^https://api\.example\.test/|^http://other\.test/");
+        assert_eq!(branches.hosts.as_deref().map(<[_]>::len), Some(2));
+        assert!(branches.is_match("http://other.test/"));
+    }
+
+    #[test]
+    fn patterns_without_a_pinned_host_use_the_regex() {
+        for text in [
+            r"https://api\.example\.test/",
+            r"^https://api\.example\.test/|http://other\.test/",
+            r"^https://.*\.example\.test/",
+            r"^https://api\.example\.test",
+            r"^https://api.example.test/",
+            r"^https://[a-z]+\.example\.test/",
+            r"(?m)^https://api\.example\.test/",
+            r"^.*",
+        ] {
+            assert!(pattern(text).hosts.is_none(), "{text}");
+        }
+        let anywhere = pattern(r"https://api\.example\.test/");
+        assert!(anywhere.is_match("https://other.test/?next=https://api.example.test/"));
+    }
+
+    #[test]
+    fn case_insensitive_patterns_still_match_folded_hosts() {
+        let rule = pattern(r"(?i)^https://kit\.example\.test/");
+        assert!(rule.is_match("HTTPS://KIT.EXAMPLE.TEST/"));
+        assert!(rule.is_match("https://\u{212a}it.example.test/"));
+        assert!(!rule.is_match("https://kat.example.test/"));
+    }
+}

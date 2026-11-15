@@ -1,9 +1,9 @@
 //! `[Map Local]` mock responses for the HTTP engine.
 
 use crate::profile::{Entry, Profile};
+use crate::runtime::url_pattern::UrlPattern;
 use anyhow::{Context, Result, bail};
 use base64::Engine as _;
-use regex::Regex;
 use std::path::{Path, PathBuf};
 
 const MAX_REGEX_SIZE: usize = 64 * 1024;
@@ -37,7 +37,7 @@ enum MapLocalData {
 
 #[derive(Debug, Clone)]
 struct MapLocalRule {
-    url_pattern: Regex,
+    url_pattern: UrlPattern,
     data: MapLocalData,
     status: u16,
     headers: Vec<(String, String)>,
@@ -457,7 +457,8 @@ fn parse_map_local(line: &str, base_dir: &Path, confined: bool) -> Result<MapLoc
         .size_limit(MAX_REGEX_SIZE)
         .dfa_size_limit(MAX_REGEX_SIZE)
         .build()
-        .with_context(|| format!("invalid Map Local URL pattern `{}`", tokens[0]))?;
+        .with_context(|| format!("invalid Map Local URL pattern `{}`", tokens[0]))
+        .map(UrlPattern::new)?;
     let mut data_type = "file";
     let mut data = None;
     let mut status = 200u16;

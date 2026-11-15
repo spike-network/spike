@@ -1,6 +1,7 @@
 //! URL Rewrite and Header Rewrite parse + apply.
 
 use crate::profile::{Entry, Profile};
+use crate::runtime::url_pattern::UrlPattern;
 use anyhow::{Context, Result, bail};
 use regex::Regex;
 use std::fmt;
@@ -17,7 +18,7 @@ pub(crate) enum UrlRewriteKind {
 
 #[derive(Debug, Clone)]
 pub(crate) struct UrlRewriteRule {
-    pub pattern: Regex,
+    pub pattern: UrlPattern,
     pub replacement: String,
     pub kind: UrlRewriteKind,
 }
@@ -51,7 +52,7 @@ pub(crate) enum HeaderAction {
 #[derive(Debug, Clone)]
 pub(crate) struct HeaderRewriteRule {
     pub direction: HeaderDirection,
-    pub url_pattern: Regex,
+    pub url_pattern: UrlPattern,
     pub action: HeaderAction,
 }
 
@@ -175,7 +176,7 @@ pub(super) fn parse_url_rewrite(line: &str) -> Result<UrlRewriteRule> {
         bail!("URL rewrite requires a pattern and replacement: `{line}`");
     }
     Ok(UrlRewriteRule {
-        pattern: compile_regex(tokens[0])?,
+        pattern: UrlPattern::new(compile_regex(tokens[0])?),
         replacement: tokens[1..replacement_end].join(" "),
         kind,
     })
@@ -194,7 +195,7 @@ pub(super) fn parse_header_rewrite(line: &str) -> Result<HeaderRewriteRule> {
     if rest.len() < 3 {
         bail!("header rewrite requires a URL pattern, action, and header name: `{line}`");
     }
-    let url_pattern = compile_regex(rest[0])?;
+    let url_pattern = UrlPattern::new(compile_regex(rest[0])?);
     let action_name = rest[1];
     let header_name = rest[2].to_string();
     if header_name.is_empty() {

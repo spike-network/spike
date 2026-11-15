@@ -1,6 +1,7 @@
 //! Bounded `[Body Rewrite]` regex transforms.
 
 use crate::profile::{Entry, Profile};
+use crate::runtime::url_pattern::UrlPattern;
 use anyhow::{Context, Result, bail};
 use regex::Regex;
 
@@ -60,7 +61,7 @@ impl std::fmt::Debug for CompiledJq {
 #[derive(Debug, Clone)]
 pub(crate) struct BodyRewriteRule {
     pub direction: BodyDirection,
-    pub url_pattern: Regex,
+    pub url_pattern: UrlPattern,
     pub kind: BodyRewriteKind,
 }
 
@@ -347,7 +348,7 @@ pub(super) fn parse_body_rewrite(line: &str) -> Result<BodyRewriteRule> {
     if rest.is_empty() {
         bail!("body rewrite is missing a URL pattern: `{line}`");
     }
-    let url_pattern = compile_body_regex(&rest[0])?;
+    let url_pattern = UrlPattern::new(compile_body_regex(&rest[0])?);
     let kind = if kind_jq {
         #[cfg(not(feature = "jq-rewrite"))]
         {
