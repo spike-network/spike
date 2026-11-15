@@ -1260,6 +1260,9 @@ enum Request {
         definition: GroupDefinition,
     },
     ProxySchema {},
+    ImportShareLinks {
+        text: String,
+    },
     ProxyEditorPresentation {
         definition: ProxyDefinition,
     },
@@ -3504,6 +3507,9 @@ pub(super) fn request(source: &str) -> Result<Value> {
         } => Ok(json!({
             "source": update_group_profile_entry(&source, line, &expected_raw_line, &definition)
                 .map_err(|error| anyhow!(error))?,
+        })),
+        Request::ImportShareLinks { text } => Ok(json!({
+            "imports": spike_core::runtime::import_share_links(&text),
         })),
         Request::ProxySchema {} => Ok(json!({
             "types": PROXY_TYPES.iter().map(|schema| {
@@ -7638,6 +7644,33 @@ mod tests {
             updated["source"],
             source.replace("select, DIRECT", "select, DIRECT, REJECT")
         );
+    }
+
+    #[test]
+    fn imports_share_links_and_reports_links_the_runtime_refuses() {
+        let text = "vless://00000000-0000-4000-8000-000000000001@proxy.example.test:443?security=tls&type=httpupgrade&path=%2Fup#Mock\n\
+            vless://not-a-valid-id-because-it-is-much-too-long@192.0.2.1:443#Bad\n\
+            hysteria2://mock-pass@192.0.2.1:443\n";
+        let response =
+            request(&json!({"command":"import_share_links","text":text}).to_string()).unwrap();
+        let imports = response["imports"].as_array().unwrap();
+        assert_eq!(imports.len(), 3);
+        assert_eq!(imports[0]["line"], 1);
+        assert_eq!(imports[0]["proxy"]["name"], "Mock");
+        assert_eq!(
+            imports[0]["proxy"]["definition"],
+            "vless, proxy.example.test, 443, username=00000000-0000-4000-8000-000000000001, ws=true, ws-path=/up, ws-http-upgrade=true, tls=true"
+        );
+        assert!(imports[0].get("error").is_none());
+        assert!(imports[1]["error"].as_str().unwrap().contains("user id"));
+        assert!(imports[1].get("proxy").is_none());
+        assert!(
+            imports[2]["error"]
+                .as_str()
+                .unwrap()
+                .contains("not supported")
+        );
+        assert!(request(r#"{"command":"import_share_links"}"#).is_err());
     }
 
     #[test]

@@ -275,6 +275,7 @@ pub use outbound::wireguard::editor::{
     validate_wireguard_editor_source,
 };
 pub use policy::import_keystore_file;
+pub use policy::import_share_links;
 pub use policy::{GroupDef, GroupKind, PolicyPathReport, PolicyTable};
 pub use provider::policy_path::PolicyPathLoadOptions;
 pub use provider::remote_cache::{display_remote_resource, redact_remote_url};

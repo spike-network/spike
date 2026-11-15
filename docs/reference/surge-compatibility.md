@@ -350,6 +350,8 @@ Profile 库的 `copy_wireguard_profile_fragment` 在内存中复制指定命名�
 
 Proxy type 的整体成熟度、TCP/UDP 组合与 reference interop 证据见[协议成熟度](protocol-maturity.md)。以下项目容易因“参数能解析”而误判，`check --compat` 会按实际值分类：
 
+私有 `import_share_links` 编辑接口把逐行粘贴的 `ss://`（SIP002、明文 userinfo 与旧式整段 Base64，及 simple-obfs 插件）、`vmess://`（Base64 JSON 与 URI 形式）、`trojan://` 和 `vless://` 分享链接转换为 `名称 = 定义` 的节点行；整段 Base64 订阅正文也可直接粘贴。`type=ws` 映射为 `ws=true`，`type=httpupgrade` 映射为 `ws=true, ws-http-upgrade=true`，`host` 写入 `ws-headers=Host:…`，`security=tls` 的 `sni`、`alpn` 与 `allowInsecure` 分别映射为对应 TLS 参数。每条结果都再经运行时解析复核：gRPC、XHTTP、mKCP 等传输，VLESS `flow`、REALITY 与非 `none` 的 encryption，以及其他 SS 插件会按行报出原因，不会生成丢失语义的节点。该接口只返回转换结果，不写入配置文件。
+
 私有 `proxy_schema` 编辑接口为已核对的 HTTP / HTTPS / VMess 返回 `editor_parameters` 与 `advanced_editor_parameters`。HTTP 主表单不补 TLS 字段，HTTPS / VMess 保留 TLS 编辑入口，VMess 只补 username ID、不补未使用的 password；ShadowTLS 在更多设置中可编辑。已有声明（包括重复、未知与不适用字段）仍由编辑器保留并显示，不通过字段清单删除。其他协议暂返回空元数据并使用既有表单；这些字段仅控制展示，不改变 parser、校验、兼容状态或运行时能力。
 
 SOCKS5 / SOCKS5-TLS / Trojan / AnyTLS 的字段清单也按协议文档与运行时消费核对：SOCKS5 系列补可选用户名与密码，TLS 字段仅在 SOCKS5-TLS 展示；Trojan / AnyTLS 只补密码凭证且保留 TLS 设置。Trojan 不补运行时未消费的 `udp-relay`，UDP 自动可用；AnyTLS 提供 `reuse`、`udp-relay` 及显式 CDN 扩展字段（见下文）。SOCKS5-TLS 不补未消费的 `skip-server-cert-verify` 别名，保留有效的 `skip-cert-verify`。

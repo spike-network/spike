@@ -1931,6 +1931,21 @@ fn leaf_from_proxy_body_with_keystore(
     })
 }
 
+/// Imports share links and keeps only the definitions the dialers accept, so
+/// a link the runtime would refuse is reported instead of saved.
+pub fn import_share_links(text: &str) -> Vec<crate::profile::ShareLinkImport> {
+    let mut imports = crate::profile::import_share_links(text);
+    for import in &mut imports {
+        if let Some(proxy) = &import.proxy
+            && let Err(error) = outbound_from_proxy_body(&proxy.definition)
+        {
+            import.error = Some(format!("{error:#}"));
+            import.proxy = None;
+        }
+    }
+    imports
+}
+
 /// Back-compat helper used by tests.
 pub fn outbound_from_proxy_body(body: &str) -> Result<Outbound> {
     Ok(leaf_from_proxy_body(body)?.outbound)

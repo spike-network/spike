@@ -2503,3 +2503,26 @@ fn quic_blocking_obeys_global_and_policy_modes() {
     relay.block_quic = BlockQuicMode::parse(" Adaptive ").unwrap();
     assert_eq!(relay.quic_action(per_policy), QuicAction::Adaptive);
 }
+
+#[test]
+fn imported_share_links_build_runtime_outbounds() {
+    let text = "ss://YWVzLTEyOC1nY206bW9jay1wYXNz@192.0.2.1:8388#SS\n\
+        trojan://mock-pass@proxy.example.test:443?type=httpupgrade&path=%2Fup&sni=cover.example.test#Trojan\n\
+        vmess://00000000-0000-4000-8000-000000000001@proxy.example.test:443?security=tls&type=httpupgrade#VMess\n\
+        vless://00000000-0000-4000-8000-000000000001@[2001:db8::1]:80?type=ws&host=cover.example.test#VLESS\n";
+    let imports = crate::runtime::import_share_links(text);
+    assert_eq!(imports.len(), 4);
+    for import in &imports {
+        let proxy = import
+            .proxy
+            .as_ref()
+            .unwrap_or_else(|| panic!("{import:?}"));
+        outbound_from_proxy_body(&proxy.definition).unwrap();
+    }
+    match outbound_from_proxy_body(&imports[1].proxy.as_ref().unwrap().definition).unwrap() {
+        Outbound::Trojan {
+            ws_http_upgrade, ..
+        } => assert!(ws_http_upgrade),
+        _ => panic!("expected trojan"),
+    }
+}

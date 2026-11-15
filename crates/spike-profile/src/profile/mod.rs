@@ -43,6 +43,7 @@ mod ruleset_editor;
 mod ruleset_resource_editor;
 mod script_editor;
 mod section_source;
+mod share_link;
 mod snell_server_editor;
 mod source_catalog;
 mod ssid_setting;
@@ -238,6 +239,7 @@ pub use section_source::{
     ProfileSectionReplacement, ProfileSectionSource, locate_profile_section,
     plan_profile_section_replacement, replace_section_text,
 };
+pub use share_link::{ImportedProxy, ShareLinkImport, import_share_link, import_share_links};
 pub use snell_server_editor::{
     snell_server_editor_fields, update_snell_server_editor_source,
     validate_snell_server_editor_file, validate_snell_server_editor_profile,
