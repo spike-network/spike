@@ -468,7 +468,7 @@ fn vless(link: &str) -> Result<ImportedProxy, String> {
         .get("security")
         .is_some_and(|s| s.eq_ignore_ascii_case("reality"))
     {
-        if !matches!(parsed.get("type"), None | Some("tcp")) {
+        if !matches!(parsed.get("type"), None | Some("" | "tcp" | "raw")) {
             return Err("REALITY requires the TCP transport".into());
         }
         if parsed.flag("allowInsecure") || parsed.flag("insecure") {
@@ -492,10 +492,9 @@ fn vless(link: &str) -> Result<ImportedProxy, String> {
         definition.param("sni", name)?;
         definition.param("reality-public-key", key)?;
         definition.param("reality-short-id", parsed.get("sid").unwrap_or(""))?;
+        // The fingerprint fixes ALPN to h2,http/1.1, and the reference
+        // client ignores a link's alpn for REALITY, so it is not carried over.
         definition.param("client-fingerprint", fp)?;
-        if let Some(alpn) = parsed.get("alpn") {
-            definition.param("alpn", alpn)?;
-        }
     } else {
         transport_and_security(&parsed, &mut definition, true)?;
     }
@@ -530,6 +529,12 @@ mod tests {
         let parsed = crate::profile::parse_proxy_body(&omitted.definition).unwrap();
         assert_eq!(parsed.params["reality-short-id"], "");
         assert_eq!(parsed.params["client-fingerprint"], "chrome");
+        let raw = import(&format!(
+            "vless://{ID}@192.0.2.1:443?security=reality&type=raw&sni=cover.example.test&pbk={key}&alpn=h2"
+        ));
+        let parsed = crate::profile::parse_proxy_body(&raw.definition).unwrap();
+        assert!(!parsed.params.contains_key("alpn"));
+        assert!(rejected(&format!("vless://{ID}@192.0.2.1:443?security=reality&type=ws&sni=cover.example.test&pbk={key}")).contains("TCP"));
     }
 
     fn import(link: &str) -> ImportedProxy {

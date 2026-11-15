@@ -12,7 +12,8 @@ Mock Reality = vless, 192.0.2.1, 443, username=mock-user, sni=cover.example.test
 `reality-public-key` 接受 32 字节 base64url 公钥（可带一个末尾 `=`）；
 `reality-short-id` 接受 0–16 位偶数位十六进制，省略时为全零。
 `vless://` 分享链接中的 `security=reality`、`pbk`、`sid`、`fp`、`sni`
-映射到这些 Profile 字段。编辑 schema 与兼容报告也提供这些字段。
+映射到这些 Profile 字段；`type` 可省略或为 `tcp` / `raw`，链接中的 `alpn` 不带入，
+由 Chrome 指纹固定为 `h2,http/1.1`。编辑 schema 与兼容报告也提供这些字段。
 effective config 会遮盖 short-id 和用户 ID。
 
 `client-fingerprint` 默认为 `chrome`；`chrome133`、`chrome-133` 是相同别名。
