@@ -36,6 +36,23 @@ Criterion 的 `router_gateway_rules` 同样覆盖三档规模和三种匹配路�
 
 Router 在构建 snapshot 时为普通 `DOMAIN`/`DOMAIN-SUFFIX` 与 `IP-CIDR`/`IP-CIDR6` 建立索引，并把最早的 domain、CIDR 和非索引候选按原始 rule index 合并。需要 DNS 的 CIDR 仍在其声明位置才触发解析；解析前跳过的 `no-resolve` 规则不会在得到地址后倒序生效。逻辑规则、GEOIP/IP-ASN、metadata matcher 与 FINAL 保留在有序候选列表，因此首条命中语义不变。构建时间、输入大小和 RSS 由上述基线持续报告。
 
+### 大量内联规则的驻留内存
+
+2026-11-16，macOS / Apple M5 Max，release，计数分配器统计存活堆字节。样本为 140,000 条
+内联 `DOMAIN-SUFFIX,mock-N.example.test,DIRECT` 加 `FINAL`，只解析 profile 并构建 Router。
+
+| 部分 | 之前 | 之后 |
+| --- | ---: | ---: |
+| 解析后的 profile | 53,868 KiB | 34,783 KiB |
+| Router 合计 | 161,986 KiB | 84,996 KiB |
+| 其中 `[Rule]` 声明 | 67,930 KiB | 15,750 KiB |
+| 其中编译规则数组 | 53,248 KiB | 28,437 KiB |
+
+profile 各 section 的条目和 profile section 列表在解析结束时释放增长余量；编译规则数组
+与展开记录原地 collect 后会沿用较大的源分配，现在构建完成即收缩。诊断用的 `[Rule]` 声明
+只保留原始行，按需重新解析出类型、值和策略，同一文件路径与模块名在声明间共享。规则命中、
+声明命中汇总和规则来源的输出不变。
+
 ## 双栈路由与策略查找
 
 Criterion 另外覆盖两类容易被单地址规则基线遗漏的路径：

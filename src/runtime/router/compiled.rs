@@ -10,6 +10,9 @@ use crate::runtime::network::NetworkExpression;
 use regex::Regex;
 use std::collections::HashMap;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+use std::ops::Range;
+use std::path::Path;
+use std::sync::Arc;
 use tracing::debug;
 
 /// Ordered rules and indexes built together before a router becomes visible.
@@ -17,7 +20,7 @@ use tracing::debug;
 pub(super) struct CompiledRules {
     pub(super) rules: Vec<CompiledMatchRule>,
     /// Profile `[Rule]` declarations spanning contiguous ranges of `rules`.
-    pub(super) declarations: Vec<ExpandedRuleDeclaration>,
+    pub(super) declarations: Vec<RuleDeclaration>,
     /// Expanded set references spanning contiguous ranges of `rules`.
     pub(super) set_scopes: Vec<ExpandedSetScope>,
     /// Extracted `pre-matching` rules, kept in original declaration order.
@@ -40,6 +43,58 @@ pub(super) struct CompiledRules {
     pub(super) unindexed_rules: Vec<usize>,
     /// Whether any rule can observe process metadata while matching.
     pub(super) observes_process: bool,
+}
+
+/// A `[Rule]` declaration kept for diagnostics after compilation.
+///
+/// Only the source line is retained and parsed again on demand, and file and
+/// module names are shared between declarations, so a large inline rule list
+/// is not held a second time next to its compiled rules.
+#[derive(Debug, Clone)]
+pub(crate) struct RuleDeclaration {
+    pub(crate) raw: Box<str>,
+    pub(crate) line: usize,
+    pub(crate) file: Option<Arc<Path>>,
+    pub(crate) module: Option<Arc<str>>,
+    pub(crate) rules: Range<usize>,
+}
+
+impl RuleDeclaration {
+    /// Compact every declaration, sharing repeated file and module names.
+    pub(super) fn compact_all(declarations: Vec<ExpandedRuleDeclaration>) -> Vec<Self> {
+        let mut files: HashMap<std::path::PathBuf, Arc<Path>> = HashMap::new();
+        let mut modules: HashMap<String, Arc<str>> = HashMap::new();
+        let mut compact = declarations
+            .into_iter()
+            .map(|declaration| Self {
+                raw: declaration.rule.raw.into_boxed_str(),
+                line: declaration.line,
+                file: declaration.file.map(|file| {
+                    Arc::clone(
+                        files
+                            .entry(file)
+                            .or_insert_with_key(|file| Arc::from(file.as_path())),
+                    )
+                }),
+                module: declaration.module.map(|module| {
+                    Arc::clone(
+                        modules
+                            .entry(module)
+                            .or_insert_with_key(|module| Arc::from(module.as_str())),
+                    )
+                }),
+                rules: declaration.rules,
+            })
+            .collect::<Vec<_>>();
+        // The in-place collect keeps the larger source allocation.
+        compact.shrink_to_fit();
+        compact
+    }
+
+    /// The declaration's rule, parsed again from its source line.
+    pub(crate) fn rule(&self) -> Option<ParsedRule> {
+        parse_rule_line(&self.raw).ok()
+    }
 }
 
 impl CompiledRules {
@@ -84,6 +139,9 @@ impl CompiledRules {
                 },
             )
             .collect();
+        // The in-place collect keeps the larger source allocation.
+        let mut rules = rules;
+        rules.shrink_to_fit();
         let pre_matching_rules = rules
             .iter()
             .enumerate()
@@ -131,6 +189,7 @@ impl CompiledRules {
                 _ => {}
             }
         }
+        domain_exact.shrink_to_fit();
         let unindexed_rules = rules
             .iter()
             .enumerate()

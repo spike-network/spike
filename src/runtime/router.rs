@@ -332,9 +332,7 @@ impl Router {
     fn from_expand_report(report: crate::profile::ExpandReport, profile: &Profile) -> Self {
         let mut compiled =
             CompiledRules::from_expanded_rules(report.rules, resources::collect_scripts(profile));
-        compiled.declarations = report.declarations;
-        compiled.set_scopes = report.set_scopes;
-        for declaration in &compiled.declarations {
+        for declaration in &report.declarations {
             if let Some(notification) = notification::RuleNotification::from_rule(&declaration.rule)
             {
                 for rule in &mut compiled.rules[declaration.rules.clone()] {
@@ -342,6 +340,9 @@ impl Router {
                 }
             }
         }
+        compiled.declarations = compiled::RuleDeclaration::compact_all(report.declarations);
+        compiled.set_scopes = report.set_scopes;
+        compiled.set_scopes.shrink_to_fit();
         Self::from_compiled(compiled)
     }
 
@@ -444,7 +445,7 @@ impl Router {
     /// Profile `[Rule]` declarations with hits summed over their concrete rules.
     pub(crate) fn rule_declaration_usage(
         &self,
-    ) -> impl Iterator<Item = (&crate::profile::ExpandedRuleDeclaration, u64)> {
+    ) -> impl Iterator<Item = (&compiled::RuleDeclaration, u64)> {
         self.compiled.declarations.iter().map(|declaration| {
             let hits = self.rule_hits[declaration.rules.clone()]
                 .iter()
@@ -477,7 +478,11 @@ impl Router {
             .filter(|scope| scope.rules.contains(&index))
             .collect::<Vec<_>>();
         scopes.sort_by_key(|scope| std::cmp::Reverse(scope.depth));
-        let policy = declaration.rule.policy.as_deref().unwrap_or_default();
+        let declared = declaration.rule();
+        let policy = declared
+            .as_ref()
+            .and_then(|rule| rule.policy.as_deref())
+            .unwrap_or_default();
         let sets = scopes
             .iter()
             .enumerate()
@@ -507,7 +512,7 @@ impl Router {
                 "profile"
             }
             .into(),
-            module: declaration.module.clone(),
+            module: declaration.module.as_deref().map(str::to_owned),
             file: declaration
                 .file
                 .as_ref()

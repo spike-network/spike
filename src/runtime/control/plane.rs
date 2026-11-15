@@ -1217,24 +1217,31 @@ impl ControlPlane {
         let rules = snap
             .router
             .rule_declaration_usage()
-            .map(
-                |(declaration, hits)| crate::runtime::ControlRuleDeclaration {
-                    rule: Self::display_control_rule(&declaration.rule.raw),
-                    rule_type: declaration.rule.rtype.clone(),
-                    value: declaration.rule.value.as_deref().map(display_value),
-                    policy: declaration.rule.policy.clone(),
+            .map(|(declaration, hits)| {
+                let rule = declaration.rule();
+                crate::runtime::ControlRuleDeclaration {
+                    rule: Self::display_control_rule(&declaration.raw),
+                    rule_type: rule
+                        .as_ref()
+                        .map(|rule| rule.rtype.clone())
+                        .unwrap_or_default(),
+                    value: rule
+                        .as_ref()
+                        .and_then(|rule| rule.value.as_deref())
+                        .map(display_value),
+                    policy: rule.and_then(|rule| rule.policy),
                     line: declaration.line,
                     file: declaration
                         .file
                         .as_ref()
                         .map(|path| path.display().to_string()),
-                    modifiers: crate::profile::parse_rule_definition(&declaration.rule.raw)
+                    modifiers: crate::profile::parse_rule_definition(&declaration.raw)
                         .map(|definition| definition.modifiers)
                         .unwrap_or_default(),
                     expanded_rules: declaration.rules.len(),
                     hits,
-                },
-            )
+                }
+            })
             .collect();
         crate::runtime::ControlRuleDeclarations {
             schema_version: crate::runtime::CONTROL_RULE_DECLARATIONS_SCHEMA_VERSION,

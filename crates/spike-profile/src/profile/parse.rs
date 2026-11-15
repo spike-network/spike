@@ -450,6 +450,12 @@ impl Context {
             }
         }
 
+        // Entries are pushed one at a time; drop the growth slack, which is
+        // large for profiles with many inline rules.
+        for section in &mut profile.sections {
+            section.entries.shrink_to_fit();
+        }
+        profile.sections.shrink_to_fit();
         profile.expanded_includes = self.expanded.clone();
         profile.include_requirements = self.include_requirements.clone();
         Ok(profile)
@@ -1021,6 +1027,20 @@ mod tests {
         ));
         fs::write(&path, contents).unwrap();
         path
+    }
+
+    #[test]
+    fn parsed_sections_keep_no_entry_growth_slack() {
+        let mut text = String::from("[Rule]\n");
+        for index in 0..1_000 {
+            text.push_str(&format!("DOMAIN-SUFFIX,mock-{index}.example.test,DIRECT\n"));
+        }
+        text.push_str("FINAL,DIRECT\n");
+        let profile = parse_str(&text, &ParseOptions::default()).unwrap();
+        assert_eq!(profile.sections.capacity(), profile.sections.len());
+        let rules = profile.sections_named("Rule").next().unwrap();
+        assert_eq!(rules.entries.len(), 1_001);
+        assert_eq!(rules.entries.capacity(), rules.entries.len());
     }
 
     #[test]

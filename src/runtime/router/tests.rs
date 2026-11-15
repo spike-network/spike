@@ -366,6 +366,29 @@ fn rule_usage_counts_only_recorded_decisions_and_tracks_temporary_rule_identity(
 }
 
 #[test]
+fn compiled_rules_keep_no_growth_slack() {
+    let mut text = String::from("[Rule]\n");
+    for index in 0..1_000 {
+        text.push_str(&format!("DOMAIN-SUFFIX,mock-{index}.example.test,DIRECT\n"));
+    }
+    text.push_str("FINAL,DIRECT\n");
+    let profile = parse_str(&text, &ParseOptions::default()).unwrap();
+    let router = Router::from_profile(&profile, PathBuf::from("."));
+    let compiled = &router.compiled;
+    assert_eq!(compiled.rules.len(), 1_001);
+    assert_eq!(compiled.rules.capacity(), compiled.rules.len());
+    assert_eq!(compiled.declarations.len(), 1_001);
+    assert_eq!(
+        compiled.declarations.capacity(),
+        compiled.declarations.len()
+    );
+    assert_eq!(
+        compiled.declarations[3].rule().unwrap().value.as_deref(),
+        Some("mock-3.example.test")
+    );
+}
+
+#[test]
 fn rule_declaration_usage_sums_hits_across_expanded_sets() {
     let profile = parse_str(
         "[Rule]\nDOMAIN,a.example.test,REJECT\nRULE-SET,Local,DIRECT\nFINAL,DIRECT\n[Ruleset Local]\nDOMAIN,b.example.test\nDOMAIN,c.example.test\n",
@@ -393,7 +416,7 @@ fn rule_declaration_usage_sums_hits_across_expanded_sets() {
         .rule_declaration_usage()
         .map(|(declaration, hits)| {
             (
-                declaration.rule.rtype.clone(),
+                declaration.rule().unwrap().rtype,
                 declaration.line,
                 declaration.rules.len(),
                 hits,
