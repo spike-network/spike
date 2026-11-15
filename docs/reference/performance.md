@@ -476,20 +476,25 @@ cargo bench --locked --features bench-internals --bench tun_driver -- upload
 ```
 
 2026-11-16，macOS / Apple M5 Max，同机串行；基线把加宽后的接收 buffer 设回 16 KiB，其余不变。
-Criterion 为估计中位数，`tun_driver` 各运行一轮：
+Criterion 为估计中位数；两个 `tun_driver` 二进制交替各运行三轮，取中位数，CPU 为整个进程（含
+客户端线程与建立空闲流）的 user+sys 时间除以传输量：
 
 | 场景 | 16 KiB | 256 KiB |
 |---|---:|---:|
 | `tun_tcp_upload_rtt/20ms` | 793 KiB/s | 8.11 MiB/s |
 | `tun_tcp_transfer/upload` | 683.5 µs | 552.2 µs |
 | `tun_tcp_transfer/download` | 511.1 µs | 481.2 µs |
-| `tun_driver` upload，0 条空闲流（MB/s） | 425.3 | 1,254.2 |
-| `tun_driver` upload，1,024 条空闲流（MB/s） | 379.1 | 631.1 |
-| `tun_driver` upload，4,096 条空闲流（MB/s） | 416.1 | 617.2 |
+| `tun_driver` upload，0 条空闲流（MB/s） | 617.9 | 1,244.9 |
+| `tun_driver` upload，1,024 条空闲流（MB/s） | 620.4 | 618.1 |
+| `tun_driver` upload，4,096 条空闲流（MB/s） | 619.2 | 613.9 |
+| `tun_driver` upload CPU（ms / 100 MB） | 239.3 | 231.2 |
 
 20 ms RTT 时 16 KiB 窗口每个往返最多在途 16 KiB，上传约 0.8 MiB/s；加宽后约 10 倍。无延迟时
 窗口不再频繁关闭，客户端每 MiB 等待窗口更新的次数减少，上传每字节耗时下降约 19%。下载
-方向受发送 buffer 限制，差异在噪声范围内。
+方向受发送 buffer 限制，差异在噪声范围内。`tun_driver` 的空闲流先于活动流建立，前 256 条已
+用满 64 MiB 预算，活动流拿到 16 KiB，所以有空闲流时没有变化；这也是长连接很多时新连接的实际
+情形。每字节 CPU 下降约 3%，在三轮波动范围内，不能算作 CPU 改进。预算不可省：macOS 上新分配
+的 256 KiB 零页是惰性的，但释放后再分配会立刻占用物理内存，4,096 条流约 1 GiB。
 
 ## 透明 UDP 会话表
 
