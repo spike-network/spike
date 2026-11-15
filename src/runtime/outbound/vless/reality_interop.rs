@@ -109,12 +109,12 @@ async fn tcp_roundtrip(config: &VlessConfig, port: u16, preconnected: bool) {
     stream.shutdown().await.unwrap();
 }
 
-async fn run_reference() {
-    let binary = std::env::var_os("SPIKE_INTEROP_XRAY_BINARY")
-        .expect("set SPIKE_INTEROP_XRAY_BINARY to a verified Xray v26.11.9 binary");
-    let version = Command::new(&binary).arg("version").output().unwrap();
-    assert!(version.status.success());
-    assert!(String::from_utf8_lossy(&version.stdout).contains("Xray 26.11.9"));
+async fn run_reference(variable: &str, version: &str) {
+    let binary = std::env::var_os(variable)
+        .unwrap_or_else(|| panic!("set {variable} to a verified Xray v{version} binary"));
+    let output = Command::new(&binary).arg("version").output().unwrap();
+    assert!(output.status.success());
+    assert!(String::from_utf8_lossy(&output.stdout).contains(&format!("Xray {version}")));
     let (_cover, cover_port) = fixture().await;
     let (_tcp, tcp_port) = tcp_echo().await;
     let (_udp, udp_port) = udp_echo().await;
@@ -127,7 +127,8 @@ async fn run_reference() {
         "inbounds": [{"listen": "127.0.0.1", "port": port, "protocol": "vless",
             "settings": {"clients": [{"id": ID}], "decryption": "none"},
             "streamSettings": {"network": "raw", "security": "reality", "realitySettings": {
-                "target": format!("127.0.0.1:{cover_port}"), "serverNames": ["cover.example.test"],
+                // `dest` is the spelling every release accepts.
+                "dest": format!("127.0.0.1:{cover_port}"), "serverNames": ["cover.example.test"],
                 "privateKey": URL_SAFE_NO_PAD.encode([7; 32]), "shortIds": ["0102"]
             }}}],
         "outbounds": [{"protocol": "freedom", "settings": {"finalRules": [
@@ -214,7 +215,22 @@ async fn run_reference() {
 #[tokio::test]
 #[ignore = "requires opt-in SPIKE_INTEROP_XRAY_BINARY, pinned Xray v26.11.9"]
 async fn reality_xray_local_tcp_udp_and_wrong_key() {
-    tokio::time::timeout(Duration::from_secs(30), run_reference())
-        .await
-        .expect("local reference test timed out");
+    tokio::time::timeout(
+        Duration::from_secs(30),
+        run_reference("SPIKE_INTEROP_XRAY_BINARY", "26.11.9"),
+    )
+    .await
+    .expect("local reference test timed out");
+}
+
+// A release older than 25.5.16, for servers that were never upgraded.
+#[tokio::test]
+#[ignore = "requires opt-in SPIKE_INTEROP_XRAY_LEGACY_BINARY, pinned Xray v25.4.30"]
+async fn reality_legacy_xray_local_tcp_udp_and_wrong_key() {
+    tokio::time::timeout(
+        Duration::from_secs(30),
+        run_reference("SPIKE_INTEROP_XRAY_LEGACY_BINARY", "25.4.30"),
+    )
+    .await
+    .expect("local reference test timed out");
 }

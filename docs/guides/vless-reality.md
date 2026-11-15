@@ -79,6 +79,21 @@ SPIKE_INTEROP_XRAY_BINARY=/path/to/xray \
 | macOS arm64 / `Xray-macos-arm64-v8a.zip` | `233f0c66681cd0726f81a6b2b6ed6a5710869e312047b522e46ed53035bebd26` |
 | Linux x86_64 / `Xray-linux-64.zip` | `b651f7e1d9966ee2c1b1ee1bf8b52c72771824d3065dce96bbc8bcc19ed95f82` |
 
+早于 25.5.16 的服务端另有 opt-in 测试，要求 **Xray v25.4.30** 二进制，覆盖范围相同：
+
+```sh
+SPIKE_INTEROP_XRAY_LEGACY_BINARY=/path/to/xray \
+  cargo test -p spike-core --lib \
+  runtime::outbound::vless::reality_interop::reality_legacy_xray_local_tcp_udp_and_wrong_key \
+  -- --ignored --exact
+```
+
+| 平台 / 发布包（v25.4.30） | SHA-256 |
+|---|---|
+| macOS arm64 / `Xray-macos-arm64-v8a.zip` | `db5e1eba81e282d93395a6ab322f2179a25ce84fdf71274e05c0e3f8d2ff1be1` |
+| Linux x86_64 / `Xray-linux-64.zip` | `09fad7b189dbbb9d9c732c02dd148e00b7e123f743124e6d8c946a5a4009264a` |
+
+本地已用 macOS arm64 发布包验证两个版本。
 手动触发的 interop workflow harness job 使用固定 Linux 发布包执行同一测试；
 本地已验证 macOS arm64 reference，未在本任务中运行远程 CI。
 测试只启动本机 loopback cover TLS、TCP/UDP echo 和 reference 进程，结束后清理。
