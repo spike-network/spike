@@ -277,7 +277,7 @@ const PROXY_CAPABILITIES: &[CapabilityRegistration] = &[
     registered("ss", CapabilityStatus::Active),
     registered("snell", CapabilityStatus::Active),
     registered("vmess", CapabilityStatus::Active),
-    registered("vless", CapabilityStatus::Active),
+    registered("vless", CapabilityStatus::Partial),
     registered("trojan", CapabilityStatus::Active),
     registered("tuic", CapabilityStatus::Active),
     registered("tuic-v5", CapabilityStatus::Active),
@@ -1466,7 +1466,7 @@ fn proxy_type_classification(name: &str) -> Classification {
             "AEAD and legacy TCP/UDP, TLS, WebSocket, chaining, recovery, and impaired-network paths are qualified",
         ),
         "vless" => classified(
-            CapabilityStatus::Active,
+            CapabilityStatus::Partial,
             "TCP and per-destination UDP over plain TCP, TLS, WebSocket, HTTPUpgrade and chaining are covered by local wire tests; Vision, REALITY, gRPC and XHTTP are rejected",
         ),
         "snell" => classified(
