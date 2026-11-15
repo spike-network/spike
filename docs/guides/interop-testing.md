@@ -1,5 +1,17 @@
 # Protocol interoperability testing
 
+## Local VLESS REALITY reference
+
+[VLESS REALITY](vless-reality.md#验证边界) documents the pinned Xray `v26.11.9`
+binary hashes and opt-in test command. The test creates loopback-only cover TLS
+and TCP/UDP echo endpoints, allows only loopback reference egress, checks direct
+and preconnected streams, and rejects incorrect public keys and short IDs.
+Default unit tests additionally verify the exact Chrome 133 ClientHello and
+authentication AAD, hybrid KEM agreement, certificate rejection and cancellation.
+The manual interop workflow's harness job downloads the SHA-256-pinned Linux
+reference and runs this case; it is not part of ordinary tests and is not a
+long-duration or public-endpoint qualification.
+
 ## Local AnyTLS CDN contract checks
 
 `cargo test -p spike-profile anytls` checks the two-line mixed raw provider fixture

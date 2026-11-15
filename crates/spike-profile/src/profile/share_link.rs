@@ -464,7 +464,41 @@ fn vless(link: &str) -> Result<ImportedProxy, String> {
     }
     let mut definition = Definition::new("vless", &parsed.host, parsed.port)?;
     definition.param("username", &parsed.user)?;
-    transport_and_security(&parsed, &mut definition, true)?;
+    if parsed
+        .get("security")
+        .is_some_and(|s| s.eq_ignore_ascii_case("reality"))
+    {
+        if !matches!(parsed.get("type"), None | Some("tcp")) {
+            return Err("REALITY requires the TCP transport".into());
+        }
+        if parsed.flag("allowInsecure") || parsed.flag("insecure") {
+            return Err("REALITY cannot disable server authentication".into());
+        }
+        let name = parsed
+            .get("sni")
+            .or_else(|| parsed.get("serverName"))
+            .ok_or("REALITY requires sni")?;
+        let key = parsed
+            .get("pbk")
+            .ok_or("REALITY requires a public key (pbk)")?;
+        let fp = parsed.get("fp").unwrap_or("chrome");
+        if !matches!(
+            fp.to_ascii_lowercase().as_str(),
+            "chrome" | "chrome133" | "chrome-133"
+        ) {
+            return Err("REALITY supports only the Chrome 133 fingerprint".into());
+        }
+        definition.param("tls", "true")?;
+        definition.param("sni", name)?;
+        definition.param("reality-public-key", key)?;
+        definition.param("reality-short-id", parsed.get("sid").unwrap_or(""))?;
+        definition.param("client-fingerprint", fp)?;
+        if let Some(alpn) = parsed.get("alpn") {
+            definition.param("alpn", alpn)?;
+        }
+    } else {
+        transport_and_security(&parsed, &mut definition, true)?;
+    }
     Ok(definition.finish(&parsed.name, &parsed.host, parsed.port))
 }
 
@@ -473,6 +507,30 @@ mod tests {
     use super::*;
 
     const ID: &str = "00000000-0000-4000-8000-000000000001";
+
+    #[test]
+    fn reality_links_keep_authentication_and_chrome_profile() {
+        let key = "CQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQk";
+        let proxy = import(&format!(
+            "vless://{ID}@192.0.2.1:443?security=reality&sni=cover.example.test&pbk={key}&sid=0102&fp=chrome"
+        ));
+        for expected in [
+            "tls=true",
+            "sni=cover.example.test",
+            &format!("reality-public-key={key}"),
+            "reality-short-id=0102",
+            "client-fingerprint=chrome",
+        ] {
+            assert!(proxy.definition.contains(expected));
+        }
+        assert!(rejected(&format!("vless://{ID}@192.0.2.1:443?security=reality&sni=cover.example.test&pbk={key}&fp=firefox")).contains("fingerprint"));
+        let omitted = import(&format!(
+            "vless://{ID}@192.0.2.1:443?security=reality&sni=cover.example.test&pbk={key}"
+        ));
+        let parsed = crate::profile::parse_proxy_body(&omitted.definition).unwrap();
+        assert_eq!(parsed.params["reality-short-id"], "");
+        assert_eq!(parsed.params["client-fingerprint"], "chrome");
+    }
 
     fn import(link: &str) -> ImportedProxy {
         import_share_link(link).unwrap_or_else(|error| panic!("{link}: {error}"))

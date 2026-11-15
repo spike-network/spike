@@ -375,6 +375,7 @@ impl Outbound {
             }
             Self::Vless(config) => {
                 let crate::runtime::outbound::vless::VlessConfig {
+                    reality,
                     server,
                     port,
                     id,
@@ -391,10 +392,12 @@ impl Outbound {
                     ws_http_upgrade,
                 } = config.as_ref();
                 let id = hex::encode(id);
+                let reality = reality.as_ref().map(|config| config.history_key());
                 let client_identity = tls_identity(client_identity);
                 json!([
                     "vless",
                     fields!(
+                        reality,
                         server,
                         port,
                         id,

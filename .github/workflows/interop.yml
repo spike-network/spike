@@ -45,6 +45,23 @@ jobs:
           docker_harness_allocates_ports_captures_logs_and_cleans_up
           -- --ignored --exact --nocapture
 
+      - name: Run REALITY TCP and UDP loopback reference
+        shell: bash
+        run: |
+          reference_dir="$(mktemp -d)"
+          trap 'rm -rf "${reference_dir}"' EXIT
+          curl --fail --location --silent --show-error \
+            https://github.com/XTLS/Xray-core/releases/download/v26.11.9/Xray-linux-64.zip \
+            --output "${reference_dir}/xray.zip"
+          printf '%s  %s\n' \
+            b651f7e1d9966ee2c1b1ee1bf8b52c72771824d3065dce96bbc8bcc19ed95f82 \
+            "${reference_dir}/xray.zip" | sha256sum --check -
+          unzip -q "${reference_dir}/xray.zip" -d "${reference_dir}/bin"
+          SPIKE_INTEROP_XRAY_BINARY="${reference_dir}/bin/xray" \
+            cargo test --package spike-core --all-features --lib \
+            runtime::outbound::vless::reality_interop::reality_xray_local_tcp_udp_and_wrong_key \
+            -- --ignored --exact --nocapture
+
       - name: Validate standard-proxy suite without Docker startup
         run: cargo test --package spike-app --all-features --test interop_standard_proxy
 

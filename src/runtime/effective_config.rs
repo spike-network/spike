@@ -919,6 +919,7 @@ fn redact_profile_line(line: &str) -> String {
         "psk=",
         "token=",
         "uuid=",
+        "reality-short-id=",
         "private-key=",
         "secret=",
         "authorization=",
@@ -965,6 +966,7 @@ fn is_sensitive_key(key: &str) -> bool {
         || key.contains("private-key")
         || key.contains("secret")
         || key == "uuid"
+        || key == "reality-short-id"
         || key.contains("headers")
         || key.contains("authorization")
         || key.contains("cookie")
@@ -1166,6 +1168,7 @@ mod tests {
             "token",
             "private-key",
             "uuid",
+            "reality-short-id",
             "ws-headers",
             "args",
         ] {
@@ -1178,6 +1181,10 @@ mod tests {
         assert_eq!(
             redact_parameter("ws-path", "/socket?token=top-secret"),
             REDACTED
+        );
+        assert_eq!(
+            redact_profile_text("[Proxy]\nMock = vless, 192.0.2.1, 443, reality-short-id=0102"),
+            "[Proxy]\nMock = vless, 192.0.2.1, 443, reality-short-id=<redacted>"
         );
     }
 

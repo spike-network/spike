@@ -1,0 +1,81 @@
+# VLESS REALITY
+
+REALITY 是可选的 VLESS TCP 传输层。它使用服务端 X25519 公钥认证，
+不使用普通站点证书作为认证回退。普通 VLESS TCP、TLS 与 WebSocket 保持原行为。
+
+```ini
+[Proxy]
+Mock Reality = vless, 192.0.2.1, 443, username=mock-user, sni=cover.example.test, reality-public-key=CQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQk, reality-short-id=0102, client-fingerprint=chrome
+```
+
+以上公钥与用户 ID 仅用于演示，必须替换为自己服务器的配置。
+`reality-public-key` 接受 32 字节 base64url 公钥（可带一个末尾 `=`）；
+`reality-short-id` 接受 0–16 位偶数位十六进制，省略时为全零。
+`vless://` 分享链接中的 `security=reality`、`pbk`、`sid`、`fp`、`sni`
+映射到这些 Profile 字段。编辑 schema 与兼容报告也提供这些字段。
+effective config 会遮盖 short-id 和用户 ID。
+
+`client-fingerprint` 默认为 `chrome`；`chrome133`、`chrome-133` 是相同别名。
+当前实现冻结 [uTLS 的 HelloChrome_133](https://github.com/refraction-networking/utls/blob/master/u_parrots.go)
+线格式：GREASE、随机扩展顺序、X25519MLKEM768 与共享其 X25519 分量的第二份 key share、
+ALPN `h2,http/1.1`、ALPS、Brotli 证书压缩及 GREASE ECH。
+这是指定版本的握手仿真，不是完整浏览器网络栈，也不是真 ECH。
+会话恢复和 0-RTT 关闭，每次连接产生新随机数、密钥和认证 session-id。
+认证 session-id 使用精确发送的 ClientHello（session-id 清零）作为 AES-GCM AAD；
+服务端合成 Ed25519 证书的 HMAC 以及 TLS CertificateVerify 均必须通过。
+握手超时为 15 秒；取消、失败和密钥交换销毁时回收待认证密钥，待处理表最多 2048 项。
+
+只支持 REALITY over TCP、TLS 1.3；VLESS TCP 与按目标的 UDP-over-TCP 使用同一认证层。
+直接拨号与已有 underlying stream 共用握手函数；本层也仍可承载后续 stream 协议。
+XTLS Vision、gRPC、XHTTP、其他浏览器指纹与 REALITY WebSocket 不支持并明确拒绝。
+`sni` 必须为 DNS 名；`tls=false`、普通 TLS 跳过证书校验、pin、独立证书验证名、
+客户端证书均不能与 REALITY 组合。ALPN 可省略；显式设置时只允许 `h2,http/1.1`。
+不匹配的服务器、公钥和认证证书均失败，不提供普通 PKI 回退或明文回退。
+
+## TLS 依赖维护
+
+Cargo 固定使用 rustls **0.23.46** 的
+[ClientHello hook 补丁 b49ce79c](https://github.com/maxeliseyev/rustls/commit/b49ce79c79c48c3934281bb4254e61afff8546cb)。
+该补丁暴露 opt-in ClientHello 重写和 session-id 认证 hook，重写后的报文同时进入 TLS transcript。
+只有 REALITY 设置这两个 hook；普通 TLS、QUIC、ECH 路径不设置。
+默认 CryptoProvider 仍为 ring；`aws-lc-rs` 仅在 REALITY 的混合密钥交换中调用 ML-KEM 原语，
+没有启用其 rustls provider，也没有切换全局 provider。
+升级 rustls 时必须同步审查 hook 的 transcript、HRR 和默认空 hook 路径，并重跑下述回归。
+Core 作为 path dependency 嵌入其他 Cargo workspace 时，Cargo 不继承依赖仓库的
+`[patch.crates-io]`；调用方的 workspace 根清单和锁文件也必须使用同一 rustls pin。
+本次改动仅在 Core 仓库，未修改其他客户端仓库的构建清单。
+协议认证参考 [Xray REALITY 实现](https://github.com/XTLS/Xray-core/blob/main/transport/internet/reality/reality.go)。
+
+## 验证边界
+
+默认离线单测使用容量 64 字节的内存双工流，验证真实 ClientHello 字段与认证 AAD、
+混合密钥交换、完整认证 TLS 往返、普通证书拒绝、密钥取消清理及超时。
+不会访问公网或使用真实节点。
+
+```sh
+cargo test -p spike-transport reality --lib
+cargo test -p spike-profile reality --lib
+```
+
+固定外部 reference 的 opt-in 测试要求自行取得并验证 **Xray v26.11.9** 二进制：
+
+```sh
+SPIKE_INTEROP_XRAY_BINARY=/path/to/xray \
+  cargo test -p spike-core --lib \
+  runtime::outbound::vless::reality_interop::reality_xray_local_tcp_udp_and_wrong_key \
+  -- --ignored --exact
+```
+
+固定官方发布包清单（v26.11.9）：
+
+| 平台 / 发布包 | SHA-256 |
+|---|---|
+| macOS arm64 / `Xray-macos-arm64-v8a.zip` | `233f0c66681cd0726f81a6b2b6ed6a5710869e312047b522e46ed53035bebd26` |
+| Linux x86_64 / `Xray-linux-64.zip` | `b651f7e1d9966ee2c1b1ee1bf8b52c72771824d3065dce96bbc8bcc19ed95f82` |
+
+手动触发的 interop workflow harness job 使用固定 Linux 发布包执行同一测试；
+本地已验证 macOS arm64 reference，未在本任务中运行远程 CI。
+测试只启动本机 loopback cover TLS、TCP/UDP echo 和 reference 进程，结束后清理。
+覆盖直接/预连接 stream 的 TCP 与 UDP、多个 TLS record、错误公钥和 short-id 拒绝；
+不证明真实节点、公共 cover 站点、完整多级 underlying 选路、长时间 soak 或跨平台运行时互操作。
+协议状态保持 **Experimental**。

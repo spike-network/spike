@@ -74,6 +74,7 @@ fn param_enum_values(key: &str) -> Option<&'static [&'static str]> {
     match key.to_ascii_lowercase().as_str() {
         "ip-version" => Some(&["dual", "v4-only", "v6-only", "prefer-v4", "prefer-v6"]),
         "ecn" => Some(&["auto", "on", "off", "true", "false"]),
+        "client-fingerprint" => Some(&["chrome", "chrome133", "chrome-133"]),
         "block-quic" => Some(&["auto", "on", "off", "adaptive"]),
         "obfs" => Some(&["http", "tls"]),
         "encrypt-method" => Some(&[
@@ -549,6 +550,9 @@ pub static PROXY_TYPES: &[ProxyTypeSchema] = &[
             "ws-http-upgrade",
             "encryption",
             "tls",
+            "reality-public-key",
+            "reality-short-id",
+            "client-fingerprint",
         ],
         supports_udp_flag: false,
     },
@@ -1301,6 +1305,85 @@ fn validate_one_proxy(
     }
 
     // Validate handshake fields without exposing their configured values.
+    if schema.name == "vless" {
+        let params: std::collections::BTreeMap<_, _> = parsed
+            .params
+            .iter()
+            .map(|(key, value)| (key.to_ascii_lowercase(), value.as_str()))
+            .collect();
+        let enabled = |value: &&str| {
+            matches!(
+                value.trim().to_ascii_lowercase().as_str(),
+                "true" | "1" | "yes" | "on"
+            )
+        };
+        if let Some(key) = params.get("reality-public-key") {
+            use base64::Engine as _;
+            let decoded =
+                base64::engine::general_purpose::URL_SAFE_NO_PAD.decode(key.trim_end_matches('='));
+            if !(key.len() == 43 || key.len() == 44 && key.ends_with('='))
+                || !matches!(decoded, Ok(ref bytes) if bytes.len() == 32 && bytes.iter().any(|v| *v != 0))
+            {
+                diags.push(err(format!(
+                    "proxy `{name}`: REALITY requires a 32-byte base64url public key"
+                )));
+            }
+            if params.get("sni").is_none_or(|v| {
+                v.is_empty()
+                    || v.eq_ignore_ascii_case("off")
+                    || v.parse::<std::net::IpAddr>().is_ok()
+            }) {
+                diags.push(err(format!(
+                    "proxy `{name}`: REALITY requires a DNS server name in sni"
+                )));
+            }
+            if params.get("reality-short-id").is_some_and(|v| {
+                v.len() > 16
+                    || !v.len().is_multiple_of(2)
+                    || !v.bytes().all(|b| b.is_ascii_hexdigit())
+            }) {
+                diags.push(err(format!("proxy `{name}`: REALITY short id must contain at most 16 even hexadecimal digits")));
+            }
+            if params.get("ws").is_some_and(enabled)
+                || params.get("tls").is_some_and(|v| !enabled(v))
+            {
+                diags.push(err(format!(
+                    "proxy `{name}`: REALITY requires TLS over TCP without WebSocket"
+                )));
+            }
+            if ["skip-cert-verify", "skip-server-cert-verify"]
+                .iter()
+                .any(|k| params.get(*k).is_some_and(enabled))
+                || [
+                    "server-cert-fingerprint-sha256",
+                    "server-cert-verify-name",
+                    "client-cert",
+                ]
+                .iter()
+                .any(|k| params.contains_key(*k))
+            {
+                diags.push(err(format!("proxy `{name}`: REALITY cannot be combined with ordinary TLS verification options")));
+            }
+            if params.get("alpn").is_some_and(|value| {
+                value
+                    .split([',', ';', '|'])
+                    .map(str::trim)
+                    .filter(|v| !v.is_empty())
+                    .collect::<Vec<_>>()
+                    != ["h2", "http/1.1"]
+            }) {
+                diags.push(err(format!(
+                    "proxy `{name}`: REALITY Chrome requires alpn=h2,http/1.1"
+                )));
+            }
+        } else if params.contains_key("reality-short-id")
+            || params.contains_key("client-fingerprint")
+        {
+            diags.push(err(format!(
+                "proxy `{name}`: REALITY parameters require reality-public-key"
+            )));
+        }
+    }
     if matches!(schema.name, "trojan" | "vmess" | "vless") {
         for (key, value) in &parsed.params {
             if key.eq_ignore_ascii_case("ws-headers")
@@ -1490,6 +1573,50 @@ mod ech_tests;
 mod tests {
     use super::*;
     use crate::profile::parse::{ParseOptions, parse_str};
+
+    #[test]
+    fn reality_schema_validates_authentication_and_editor_choices() {
+        let base = "Mock = vless, 192.0.2.1, 443, username=mock-user, sni=cover.example.test, reality-public-key=CQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQk";
+        for suffix in [
+            "",
+            ", tls=YES, ws=off, reality-short-id=0102, client-fingerprint=chrome133, alpn=h2|http/1.1",
+        ] {
+            let profile = parse_str(
+                &format!("[Proxy]\n{base}{suffix}\n"),
+                &ParseOptions::default(),
+            )
+            .unwrap();
+            let diagnostics = validate_proxies(&profile, false, true);
+            assert!(diagnostics.is_empty(), "{diagnostics:?}");
+        }
+        for suffix in [
+            ", reality-short-id=1",
+            ", reality-short-id=mock-secret",
+            ", tls=false",
+            ", ws=true",
+            ", alpn=h2",
+            ", skip-cert-verify=true",
+            ", client-cert=mock-secret",
+            ", client-fingerprint=firefox",
+        ] {
+            let profile = parse_str(
+                &format!("[Proxy]\n{base}{suffix}\n"),
+                &ParseOptions::default(),
+            )
+            .unwrap();
+            let diagnostics = validate_proxies(&profile, false, true);
+            assert!(!diagnostics.is_empty(), "{suffix}");
+            assert!(
+                diagnostics
+                    .iter()
+                    .all(|d| !d.message.contains("mock-secret"))
+            );
+        }
+        assert_eq!(
+            proxy_parameter_choices("client-fingerprint"),
+            Some(&["chrome", "chrome133", "chrome-133"][..])
+        );
+    }
 
     #[test]
     fn parse_http_positional() {

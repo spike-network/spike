@@ -347,6 +347,9 @@ const PROXY_PARAMETER_CAPABILITIES: &[CapabilityRegistration] = &[
     registered("vmess-aead", CapabilityStatus::Partial),
     registered("encryption", CapabilityStatus::Partial),
     registered("tls", CapabilityStatus::Active),
+    registered("reality-public-key", CapabilityStatus::Active),
+    registered("reality-short-id", CapabilityStatus::Active),
+    registered("client-fingerprint", CapabilityStatus::Partial),
     registered("h3", CapabilityStatus::Active),
     registered("token", CapabilityStatus::Active),
     registered("port-hopping", CapabilityStatus::Active),
@@ -1467,7 +1470,7 @@ fn proxy_type_classification(name: &str) -> Classification {
         ),
         "vless" => classified(
             CapabilityStatus::Partial,
-            "TCP and per-destination UDP over plain TCP, TLS, WebSocket, HTTPUpgrade and chaining are covered by local wire tests; Vision, REALITY, gRPC and XHTTP are rejected",
+            "TCP and per-destination UDP support plain TCP, TLS, WebSocket, HTTPUpgrade and chaining; REALITY uses authenticated TLS 1.3 and a frozen Chrome 133 ClientHello; Vision, gRPC and XHTTP are rejected",
         ),
         "snell" => classified(
             CapabilityStatus::Active,
@@ -1957,6 +1960,27 @@ fn proxy_parameter_classification(
                 )
             }
         }
+        "reality-public-key" | "reality-short-id" if proxy_type == "vless" => classified(
+            CapabilityStatus::Active,
+            "authenticates REALITY TLS; ordinary TLS certificate fallback is rejected",
+        ),
+        "client-fingerprint" if proxy_type == "vless" => classified(
+            if proxy_param(proxy, "reality-public-key").is_some()
+                && matches!(
+                    value.to_ascii_lowercase().as_str(),
+                    "chrome" | "chrome133" | "chrome-133"
+                )
+            {
+                CapabilityStatus::Active
+            } else {
+                CapabilityStatus::Unsupported
+            },
+            "REALITY supports the frozen Chrome 133 ClientHello profile",
+        ),
+        "reality-public-key" | "reality-short-id" | "client-fingerprint" => classified(
+            CapabilityStatus::Unsupported,
+            "REALITY authentication parameters require a VLESS policy",
+        ),
         "encryption" => {
             if value.trim().eq_ignore_ascii_case("none") {
                 classified(
@@ -3067,6 +3091,28 @@ enabled = true
                 parameter,
                 "VlessVision",
                 CapabilityStatus::Unsupported,
+            );
+        }
+    }
+
+    #[test]
+    fn reality_authentication_parameters_are_active() {
+        let profile = parse_str(
+            "[Proxy]\nMock = vless, 192.0.2.1, 443, username=mock-user, sni=cover.example.test, reality-public-key=CQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQk, reality-short-id=0102, client-fingerprint=chrome\n",
+            &ParseOptions::default(),
+        ).unwrap();
+        let findings = capability_registry(&profile);
+        for parameter in [
+            "reality-public-key",
+            "reality-short-id",
+            "client-fingerprint",
+        ] {
+            assert_subject_finding_status(
+                &findings,
+                CapabilityCategory::ProxyParameter,
+                parameter,
+                "Mock",
+                CapabilityStatus::Active,
             );
         }
     }

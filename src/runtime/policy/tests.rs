@@ -2,6 +2,52 @@ use super::*;
 use crate::profile::{ParseOptions, parse_str};
 
 #[test]
+fn vless_reality_requires_complete_authentication_and_preserves_plain_tls() {
+    let key = "CQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQk";
+    let plain = "vless, proxy.example.test, 443, username=mock-user, sni=cover.example.test";
+    let body = format!(
+        "{plain}, reality-public-key={key}, reality-short-id=0102, client-fingerprint=chrome"
+    );
+    let fingerprint = outbound_from_proxy_body(&body)
+        .unwrap()
+        .history_fingerprint();
+    for changed in [
+        body.replace("0102", "0103"),
+        body.replace("cover.example.test", "other.example.test"),
+        body.replace(key, "E75P6uryBMf9M1j8nAByGIHRdCeBKCJ-xnTzf3_pe20"),
+        plain.to_owned(),
+    ] {
+        assert_ne!(
+            fingerprint,
+            outbound_from_proxy_body(&changed)
+                .unwrap()
+                .history_fingerprint()
+        );
+    }
+    let Outbound::Vless(config) = outbound_from_proxy_body(&body).unwrap() else {
+        panic!("expected VLESS")
+    };
+    assert!(config.reality.is_some());
+    let Outbound::Vless(config) = outbound_from_proxy_body(plain).unwrap() else {
+        panic!("expected VLESS")
+    };
+    assert!(config.reality.is_none());
+    assert!(config.tls);
+    for invalid in [
+        body.replace(key, "bad"),
+        body.replace("0102", "xyz"),
+        body.replace("=chrome", "=firefox"),
+        format!("{body}, ws=true"),
+        format!("{body}, skip-cert-verify=true"),
+        format!("{body}, tls=false"),
+        format!("{body}, flow=xtls-rprx-vision"),
+        format!("{plain}, reality-short-id=0102"),
+    ] {
+        assert!(outbound_from_proxy_body(&invalid).is_err());
+    }
+}
+
+#[test]
 fn snell_ech_policy_validates_before_dial_and_honors_existing_certificate_options() {
     let config = include_str!("../../../testdata/mock-snell-ech-config.txt").trim();
     let body = format!(
@@ -511,10 +557,7 @@ fn vless_parses_its_transports_and_rejects_unimplemented_features() {
     }
     for (extra, expected) in [
         ("flow=xtls-rprx-vision", "`flow` is not supported"),
-        (
-            "reality-public-key=mock-secret",
-            "`reality-public-key` is not supported",
-        ),
+        ("reality-public-key=mock-secret", "REALITY requires sni"),
         ("grpc=true", "`grpc` is not supported"),
         ("encryption=mlkem768x25519plus", "encryption"),
     ] {

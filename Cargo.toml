@@ -250,6 +250,7 @@ windows-sys = { version = "0.61.2", features = [
 
 [dev-dependencies]
 brotli = "9"
+tempfile = "3"
 criterion = "0.8"
 spike-snell = { path = "crates/spike-snell", features = ["test-support"] }
 spike-anytls = { path = "crates/spike-anytls", features = ["test-support"] }
@@ -258,6 +259,9 @@ spike-transport = { path = "crates/spike-transport", features = ["test-support"]
 tokio = { version = "1", features = ["test-util"] }
 
 [patch.crates-io]
+# TLS 0.23.46 with opt-in ClientHello shaping and session-id hooks. Ordinary
+# connections leave both hooks unset and retain the existing ring provider.
+rustls = { git = "https://github.com/maxeliseyev/rustls", rev = "b49ce79c79c48c3934281bb4254e61afff8546cb" }
 russh-util = { path = "vendor/russh-util" }
 # h3 0.0.8 incorrectly emits :scheme and :path for ordinary CONNECT. Pin the
 # upstream RFC 9114 fix until it is included in a crates.io release.

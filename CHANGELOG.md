@@ -7,6 +7,13 @@ in the compatibility, protocol maturity, interoperability, and performance docum
 
 ### Added
 
+- Experimental VLESS REALITY over TCP, with authenticated TLS 1.3 and a
+  frozen Chrome 133 ClientHello, including hybrid ML-KEM/X25519 key shares.
+  Share links preserve REALITY authentication fields. TCP and UDP tunnels
+  use the same transport, directly or over a preconnected underlying stream;
+  invalid authentication never falls back to ordinary TLS. XTLS Vision and
+  other browser fingerprints remain unsupported.
+
 - AnyTLS supports an opt-in `obfs=wss-tls` CDN carrier: verified outer TLS
   with HTTP/1.1 WebSocket, then the existing inner TLS and AnyTLS protocol.
   `obfs-host` preserves the CDN identity independently of the dial IP;

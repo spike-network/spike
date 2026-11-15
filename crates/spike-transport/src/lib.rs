@@ -7,6 +7,7 @@
 mod datagram;
 pub mod ech;
 mod hpke;
+pub mod reality;
 #[cfg(any(target_os = "linux", windows, test))]
 mod route_cache;
 #[cfg(target_os = "linux")]

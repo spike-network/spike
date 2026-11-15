@@ -25,6 +25,7 @@ const COMMAND_UDP: u8 = 2;
 /// A `vless` proxy line.
 #[derive(Debug, Clone)]
 pub struct VlessConfig {
+    pub reality: Option<spike_transport::reality::RealityConfig>,
     pub server: String,
     pub port: u16,
     pub id: [u8; 16],
@@ -106,7 +107,9 @@ pub(crate) async fn wrap_transport(
     config: &VlessConfig,
     mut stream: AnyStream,
 ) -> Result<AnyStream> {
-    if config.tls {
+    if let Some(reality) = &config.reality {
+        stream = AnyStream::new(spike_transport::reality::connect(stream, reality).await?);
+    } else if config.tls {
         stream = crate::runtime::transport::tls::wrap_tls_stream_proxy_configured_with_identity(
             stream,
             &config.server,
@@ -326,6 +329,10 @@ impl AsyncWrite for VlessStream {
         Pin::new(&mut self.get_mut().inner).poll_shutdown(cx)
     }
 }
+
+#[cfg(test)]
+#[path = "vless/reality_interop.rs"]
+mod reality_interop;
 
 #[cfg(test)]
 mod tests {

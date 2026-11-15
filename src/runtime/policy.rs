@@ -2574,15 +2574,7 @@ fn outbound_from_parsed(
             })
         }
         "vless" => {
-            for name in [
-                "flow",
-                "reality-public-key",
-                "reality-short-id",
-                "grpc",
-                "grpc-service-name",
-                "xhttp",
-                "xhttp-path",
-            ] {
+            for name in ["flow", "grpc", "grpc-service-name", "xhttp", "xhttp-path"] {
                 if param_str(p, name).is_some_and(|value| !value.is_empty() && value != "false") {
                     bail!("vless `{name}` is not supported yet");
                 }
@@ -2596,8 +2588,40 @@ fn outbound_from_parsed(
                 .or_else(|| param_str(p, "uuid"))
                 .ok_or_else(|| anyhow::anyhow!("vless missing username (uuid)"))?;
             let ws = param_bool(p, &["ws"]);
+            let reality = if let Some(key) = param_str(p, "reality-public-key") {
+                anyhow::ensure!(!ws, "REALITY does not support WebSocket carriers");
+                anyhow::ensure!(
+                    !param_bool(p, &["skip-cert-verify", "skip-server-cert-verify"])
+                        && tls_fingerprint(p)?.is_none()
+                        && client_identity.is_none()
+                        && param_str(p, "server-cert-verify-name").is_none(),
+                    "REALITY cannot be combined with ordinary TLS verification options"
+                );
+                anyhow::ensure!(
+                    param_str(p, "tls").is_none() || param_bool(p, &["tls"]),
+                    "REALITY requires TLS"
+                );
+                anyhow::ensure!(
+                    tls_alpn(p).is_empty() || tls_alpn(p) == ["h2", "http/1.1"],
+                    "REALITY Chrome requires alpn=h2,http/1.1"
+                );
+                Some(spike_transport::reality::RealityConfig::new(
+                    &param_str(p, "sni").context("REALITY requires sni")?,
+                    &key,
+                    &param_str(p, "reality-short-id").unwrap_or_default(),
+                    &param_str(p, "client-fingerprint").unwrap_or_else(|| "chrome".into()),
+                )?)
+            } else {
+                anyhow::ensure!(
+                    param_str(p, "reality-short-id").is_none()
+                        && param_str(p, "client-fingerprint").is_none(),
+                    "REALITY parameters require reality-public-key"
+                );
+                None
+            };
             Ok(Outbound::Vless(Box::new(
                 crate::runtime::outbound::vless::VlessConfig {
+                    reality,
                     server: p
                         .server
                         .clone()
