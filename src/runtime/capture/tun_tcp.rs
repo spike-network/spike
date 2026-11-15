@@ -31,6 +31,15 @@ use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc, oneshot};
 use tokio::task::JoinHandle;
 
 const TCP_BUFFER_SIZE: usize = 16 * 1024;
+/// Receive buffer, and so the largest window offered to the client, for flows
+/// within the wide receive budget. A client's upload is capped at one window
+/// per round trip: 16 KiB at 50 ms is about 2.6 Mbit/s, 256 KiB about
+/// 42 Mbit/s. This matters for devices that use this host as their gateway
+/// over Wi-Fi or a tunnel.
+const TCP_WIDE_RECEIVE_BUFFER_SIZE: usize = 256 * 1024;
+/// Bytes all wide receive buffers may hold together. Flows opened past it use
+/// `TCP_BUFFER_SIZE` until earlier flows close.
+const TCP_WIDE_RECEIVE_BUDGET: usize = 64 * 1024 * 1024;
 const TCP_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(30);
 /// How long a flow closed for writing may wait for the peer to finish after
 /// its owner is gone.
@@ -1624,6 +1633,8 @@ struct FlowRecord {
     timer: Option<SmolInstant>,
     /// Whether the flow waits in the stack's ready queue.
     queued: bool,
+    /// Whether the receive buffer counts against the wide receive budget.
+    wide_receive: bool,
 }
 
 impl FlowRecord {
@@ -1663,6 +1674,8 @@ struct StackState {
     timers: BTreeSet<(SmolInstant, FlowKey)>,
     /// Flows holding a linger deadline.
     lingering: usize,
+    /// Bytes held by open flows' wide receive buffers.
+    wide_receive_bytes: usize,
     started: Instant,
 }
 
@@ -1707,6 +1720,7 @@ impl StackState {
             ready: VecDeque::new(),
             timers: BTreeSet::new(),
             lingering: 0,
+            wide_receive_bytes: 0,
             started: Instant::now(),
         })
     }
@@ -1717,7 +1731,14 @@ impl StackState {
     }
 
     fn add_listener(&mut self, flow: FlowKey, permit: OwnedSemaphorePermit) -> Result<()> {
-        let rx_buffer = tcp::SocketBuffer::new(vec![0; TCP_BUFFER_SIZE]);
+        let wide_receive =
+            self.wide_receive_bytes + TCP_WIDE_RECEIVE_BUFFER_SIZE <= TCP_WIDE_RECEIVE_BUDGET;
+        let rx_size = if wide_receive {
+            TCP_WIDE_RECEIVE_BUFFER_SIZE
+        } else {
+            TCP_BUFFER_SIZE
+        };
+        let rx_buffer = tcp::SocketBuffer::new(vec![0; rx_size]);
         let tx_buffer = tcp::SocketBuffer::new(vec![0; TCP_BUFFER_SIZE]);
         let mut socket = tcp::Socket::new(rx_buffer, tx_buffer);
         socket.set_nagle_enabled(false);
@@ -1745,8 +1766,12 @@ impl StackState {
                 linger_deadline: None,
                 timer: Some(handshake_deadline),
                 queued: false,
+                wide_receive,
             },
         );
+        if wide_receive {
+            self.wide_receive_bytes += TCP_WIDE_RECEIVE_BUFFER_SIZE;
+        }
         Ok(())
     }
 
@@ -1826,6 +1851,7 @@ impl StackState {
                 ready,
                 timers,
                 lingering,
+                wide_receive_bytes,
                 ..
             } = self;
             if device.tx.len() >= MAX_DEVICE_PACKET_QUEUE {
@@ -1893,6 +1919,9 @@ impl StackState {
                 }
                 if record.linger_deadline.is_some() {
                     *lingering -= 1;
+                }
+                if record.wide_receive {
+                    *wide_receive_bytes -= TCP_WIDE_RECEIVE_BUFFER_SIZE;
                 }
                 flows.remove(&flow);
                 continue;
@@ -4858,6 +4887,45 @@ mod tests {
     }
 
     #[test]
+    fn receive_window_widens_within_a_bounded_budget() {
+        let shared = Arc::new(SharedStack::new(&TunDeviceConfig::default()).unwrap());
+        let wide = TCP_WIDE_RECEIVE_BUDGET / TCP_WIDE_RECEIVE_BUFFER_SIZE;
+        let semaphore = Arc::new(Semaphore::new(wide + 1));
+        let flow = |port: u16| FlowKey {
+            source: SocketAddr::from(([192, 0, 2, 10], port)),
+            destination: "198.18.0.2:443".parse().unwrap(),
+        };
+        let mut state = shared.lock().unwrap();
+        for port in 0..=wide as u16 {
+            let permit = Arc::clone(&semaphore).try_acquire_owned().unwrap();
+            state.add_listener(flow(40_000 + port), permit).unwrap();
+        }
+        let capacity = |state: &StackState, port: u16| {
+            state.flows[&flow(40_000 + port)].socket().recv_capacity()
+        };
+        assert_eq!(capacity(&state, 0), TCP_WIDE_RECEIVE_BUFFER_SIZE);
+        assert_eq!(capacity(&state, wide as u16), TCP_BUFFER_SIZE);
+        assert_eq!(state.wide_receive_bytes, TCP_WIDE_RECEIVE_BUDGET);
+
+        // A closed flow returns its share to the budget.
+        let first = state.flows.get_mut(&flow(40_000)).unwrap();
+        first.owner_dropped = true;
+        first.abort_after_egress = true;
+        let StackState { flows, ready, .. } = &mut *state;
+        flows
+            .get_mut(&flow(40_000))
+            .unwrap()
+            .schedule(flow(40_000), ready);
+        let now = state.now();
+        state.poll_egress(&shared, now);
+        assert!(!state.flows.contains_key(&flow(40_000)));
+        assert_eq!(
+            state.wide_receive_bytes,
+            TCP_WIDE_RECEIVE_BUDGET - TCP_WIDE_RECEIVE_BUFFER_SIZE
+        );
+    }
+
+    #[test]
     fn dropped_stream_releases_its_flow_on_the_next_poll() {
         let shared = Arc::new(SharedStack::new(&TunDeviceConfig::default()).unwrap());
         let semaphore = Arc::new(Semaphore::new(1));
@@ -4889,6 +4957,18 @@ mod tests {
         seq_number: u32,
         ack_number: Option<u32>,
     ) -> Vec<u8> {
+        tcp_segment_with_window_scale(source, destination, control, seq_number, ack_number, None)
+    }
+
+    /// An IPv4 TCP segment with valid checksums offering `window_scale`.
+    fn tcp_segment_with_window_scale(
+        source: SocketAddrV4,
+        destination: SocketAddrV4,
+        control: TcpControl,
+        seq_number: u32,
+        ack_number: Option<u32>,
+        window_scale: Option<u8>,
+    ) -> Vec<u8> {
         use smoltcp::phy::ChecksumCapabilities;
         use smoltcp::wire::{IpProtocol, Ipv4Packet, Ipv4Repr, TcpPacket, TcpRepr, TcpSeqNumber};
 
@@ -4899,7 +4979,7 @@ mod tests {
             seq_number: TcpSeqNumber(seq_number as i32),
             ack_number: ack_number.map(|ack| TcpSeqNumber(ack as i32)),
             window_len: 64_240,
-            window_scale: None,
+            window_scale,
             max_seg_size: None,
             sack_permitted: false,
             sack_ranges: [None; 3],
@@ -5082,6 +5162,39 @@ mod tests {
         let (connection, _) = stack.connect(client, destination);
 
         assert_eq!(connection.source, SocketAddr::V4(client));
+    }
+
+    #[test]
+    fn handshake_offers_a_scaled_receive_window() {
+        use smoltcp::phy::ChecksumCapabilities;
+        use smoltcp::wire::TcpRepr;
+
+        let mut stack = CapturedTcp::new(1);
+        let destination: SocketAddrV4 = "198.18.0.2:443".parse().unwrap();
+        let client: SocketAddrV4 = "192.0.2.20:40000".parse().unwrap();
+        let (_, sent) = stack.deliver(tcp_segment_with_window_scale(
+            client,
+            destination,
+            TcpControl::Syn,
+            1_000,
+            None,
+            Some(7),
+        ));
+
+        let (_, syn_ack) = tcp_segments(&sent)
+            .find(|(_, tcp)| tcp.syn() && tcp.ack())
+            .expect("handshake must be answered");
+        let syn_ack = TcpRepr::parse(
+            &syn_ack,
+            &IpAddress::Ipv4(*destination.ip()),
+            &IpAddress::Ipv4(*client.ip()),
+            &ChecksumCapabilities::ignored(),
+        )
+        .unwrap();
+        let scale = syn_ack
+            .window_scale
+            .expect("window scaling must be offered");
+        assert!(usize::from(syn_ack.window_len) << scale > 64 * 1024);
     }
 
     #[test]
