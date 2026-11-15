@@ -2017,14 +2017,22 @@ async fn response_body_rewrite_decodes_chunked_and_compressed_bodies() {
     ];
     for (framing, body) in cases {
         let head = format!("HTTP/1.1 200 Mock\r\nX-Step: original\r\n{framing}\r\n");
+        let was_chunked = framing.contains("chunked");
         let (output, _) = forward_rewritten_h1(&ctx, &head, &body).await;
         let (head, body) = split_head(&output);
         assert!(head.contains("X-Step: second\r\n"), "{head}");
-        assert!(head.contains("Content-Length: 5\r\n"), "{head}");
         let lower = head.to_ascii_lowercase();
         assert!(!lower.contains("content-encoding"), "{head}");
-        assert!(!lower.contains("transfer-encoding"), "{head}");
-        assert_eq!(body, b"final");
+        if was_chunked {
+            // The origin's trailers survive the buffered rewrite.
+            assert!(head.contains("Transfer-Encoding: chunked\r\n"), "{head}");
+            assert!(!lower.contains("content-length"), "{head}");
+            assert_eq!(body, b"5\r\nfinal\r\n0\r\nX-Mock-Trailer: yes\r\n\r\n");
+        } else {
+            assert!(head.contains("Content-Length: 5\r\n"), "{head}");
+            assert!(!lower.contains("transfer-encoding"), "{head}");
+            assert_eq!(body, b"final");
+        }
     }
 }
 
@@ -2062,12 +2070,10 @@ async fn h2_origin_response_body_rewrite_decodes_compressed_bodies() {
             request.push(origin_peer.read_u8().await.unwrap());
         }
         let body = gzip_body(b"original");
-        let head = format!(
-            "HTTP/1.1 200 Mock\r\nContent-Encoding: gzip\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
-            body.len()
-        );
+        let head = "HTTP/1.1 200 Mock\r\nContent-Encoding: gzip\r\nTransfer-Encoding: chunked\r\n\
+                    Trailer: X-Mock-Trailer\r\nConnection: close\r\n\r\n";
         origin_peer.write_all(head.as_bytes()).await.unwrap();
-        origin_peer.write_all(&body).await.unwrap();
+        origin_peer.write_all(&chunked(&[&body])).await.unwrap();
         origin_peer.shutdown().await.unwrap();
     });
     let (mut origin_sender, connection) =
@@ -2081,6 +2087,7 @@ async fn h2_origin_response_body_rewrite_decodes_compressed_bodies() {
         .send_request(
             http::Request::get("/check")
                 .header("Host", "response.example.test")
+                .header("TE", "trailers")
                 .body(Empty::<Bytes>::new())
                 .unwrap(),
         )
@@ -2127,6 +2134,9 @@ async fn h2_origin_response_body_rewrite_decodes_compressed_bodies() {
         body.flow_control().release_capacity(chunk.len()).unwrap();
     }
     assert_eq!(received, b"final");
+    // Buffering the body for the rewrite keeps the origin's trailers.
+    let trailers = body.trailers().await.unwrap().unwrap();
+    assert_eq!(trailers["x-mock-trailer"], "yes");
     drop(sender);
     drop(driver);
     server.await.unwrap();
@@ -2297,7 +2307,12 @@ async fn response_script_receives_decoded_chunked_gzip_body() {
         !head.to_ascii_lowercase().contains("content-encoding"),
         "{head}"
     );
-    assert_eq!(body, b"final-script");
+    // The script replaced the body; the origin's trailers still follow it.
+    assert!(head.contains("Transfer-Encoding: chunked\r\n"), "{head}");
+    assert_eq!(
+        body,
+        b"c\r\nfinal-script\r\n0\r\nX-Mock-Trailer: yes\r\n\r\n"
+    );
 }
 
 #[tokio::test]

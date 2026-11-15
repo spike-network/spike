@@ -1204,14 +1204,18 @@ where
         )
         .await?
         {
-            Some(BufferedResponseBody::Inspectable(body)) => (Some((body, true)), None),
-            Some(BufferedResponseBody::Passthrough(body)) => (Some((body, false)), None),
+            Some(BufferedResponseBody::Inspectable(body, trailers)) => {
+                (Some((body, trailers, true)), None)
+            }
+            Some(BufferedResponseBody::Passthrough(body, trailers)) => {
+                (Some((body, trailers, false)), None)
+            }
             Some(BufferedResponseBody::Overflow { prefix, next_chunk }) => {
                 (None, Some((prefix, next_chunk)))
             }
             None => (None, None),
         };
-        if let Some((rewritten, inspectable)) = buffered {
+        if let Some((rewritten, trailers, inspectable)) = buffered {
             let rewritten = if inspectable && response_script_needs_body {
                 apply_response_script(ctx, request_url.unwrap_or(""), &mut response, rewritten)
                     .await?
@@ -1223,6 +1227,11 @@ where
                 request_allows_persistence(request_version, request_headers) && self_delimited;
             let origin_keep_alive =
                 options.preserve_origin && self_delimited && response_allows_persistence(&response);
+            // Trailers need chunked framing, which HTTP/1.0 clients cannot read.
+            let send_trailers = !trailers.is_empty() && request_version == "HTTP/1.1";
+            if send_trailers {
+                response.set_chunked();
+            }
             complete_captured_response(options.capture.as_ref(), &response).await;
             client
                 .write_all(
@@ -1230,7 +1239,21 @@ where
                         .as_bytes(),
                 )
                 .await?;
-            client.write_all(&rewritten).await?;
+            if send_trailers {
+                if !rewritten.is_empty() {
+                    client
+                        .write_all(format!("{:x}\r\n", rewritten.len()).as_bytes())
+                        .await?;
+                    client.write_all(&rewritten).await?;
+                    client.write_all(b"\r\n").await?;
+                }
+                client.write_all(b"0\r\n").await?;
+                client
+                    .write_all(serialize_trailers(&trailers).as_bytes())
+                    .await?;
+            } else {
+                client.write_all(&rewritten).await?;
+            }
             client.flush().await?;
             if let Some((capture, id)) = options.capture.as_ref() {
                 let budget = capture.body_budget().await;
@@ -1807,11 +1830,9 @@ where
         let size = read_chunk_size(client).await?;
         remote.write_all(format!("{size:x}\r\n").as_bytes()).await?;
         if size == 0 {
-            for trailer in read_chunk_trailers(client).await? {
-                remote.write_all(&trailer).await?;
-                remote.write_all(b"\r\n").await?;
-            }
-            remote.write_all(b"\r\n").await?;
+            remote
+                .write_all(serialize_trailers(&read_chunk_trailers(client).await?).as_bytes())
+                .await?;
             return Ok(());
         }
         forward_chunk_data(client, remote, size, capture.as_deref_mut()).await?;
@@ -1837,8 +1858,21 @@ where
     u64::from_str_radix(size_text, 16).context("chunk size out of range")
 }
 
-/// Reads the validated trailer lines after the last chunk, without their CRLF.
-async fn read_chunk_trailers<S>(client: &mut BufferedStream<S>) -> Result<Vec<Vec<u8>>>
+/// The trailer section after the last-chunk line, including the final CRLF.
+fn serialize_trailers(trailers: &[HeaderField]) -> String {
+    let mut text = String::new();
+    for field in trailers {
+        text.push_str(&field.name);
+        text.push_str(": ");
+        text.push_str(&field.value);
+        text.push_str("\r\n");
+    }
+    text.push_str("\r\n");
+    text
+}
+
+/// Reads and validates the trailer fields after the last chunk.
+async fn read_chunk_trailers<S>(client: &mut BufferedStream<S>) -> Result<Vec<HeaderField>>
 where
     S: AsyncRead + Unpin,
 {
@@ -1867,7 +1901,7 @@ where
         ) {
             bail!("prohibited chunk trailer `{}`", field.name);
         }
-        trailers.push(trailer);
+        trailers.push(field);
     }
 }
 
@@ -1913,15 +1947,13 @@ where
 }
 
 enum ChunkedBody {
-    Complete(Vec<u8>),
+    /// The body and its trailer fields.
+    Complete(Vec<u8>, Vec<HeaderField>),
     /// The data read so far, and the size of the next chunk whose data is still unread.
-    Overflow {
-        prefix: Vec<u8>,
-        next_chunk: u64,
-    },
+    Overflow { prefix: Vec<u8>, next_chunk: u64 },
 }
 
-/// Reads a chunked body into memory, dropping trailers, unless it exceeds `limit`.
+/// Reads a chunked body and its trailers into memory, unless it exceeds `limit`.
 async fn read_chunked_body_limited<S>(
     client: &mut BufferedStream<S>,
     limit: usize,
@@ -1933,8 +1965,8 @@ where
     loop {
         let size = read_chunk_size(client).await?;
         if size == 0 {
-            read_chunk_trailers(client).await?;
-            return Ok(ChunkedBody::Complete(body));
+            let trailers = read_chunk_trailers(client).await?;
+            return Ok(ChunkedBody::Complete(body, trailers));
         }
         if (body.len() as u64).saturating_add(size) > limit as u64 {
             return Ok(ChunkedBody::Overflow {
@@ -3059,20 +3091,21 @@ where
     }
     client.start_recording();
     let body = match headers.body {
-        RequestBodyKind::None => Ok(ChunkedBody::Complete(Vec::new())),
+        RequestBodyKind::None => Ok(ChunkedBody::Complete(Vec::new(), Vec::new())),
         RequestBodyKind::ContentLength(length) => {
             let mut body = vec![0u8; usize::try_from(length).context("request body too large")?];
             client
                 .read_exact(&mut body)
                 .await
-                .map(|_| ChunkedBody::Complete(body))
+                .map(|_| ChunkedBody::Complete(body, Vec::new()))
                 .map_err(Into::into)
         }
         RequestBodyKind::Chunked => read_chunked_body_limited(client, limit).await,
     };
     let raw = client.stop_recording();
     let mut body = match body? {
-        ChunkedBody::Complete(body) => body,
+        // A rewritten request is re-sent with Content-Length, without trailers.
+        ChunkedBody::Complete(body, _) => body,
         ChunkedBody::Overflow { .. } => {
             client.unread(raw);
             return exceeded();
@@ -3157,10 +3190,12 @@ async fn record_captured_request_body(
 }
 
 enum BufferedResponseBody {
-    /// Decoded body after Body Rewrite; a `requires-body` script may replace it.
-    Inspectable(Vec<u8>),
-    /// Complete body whose content coding could not be removed; sent unchanged.
-    Passthrough(Vec<u8>),
+    /// Decoded body after Body Rewrite, and the origin's trailers; a
+    /// `requires-body` script may replace either.
+    Inspectable(Vec<u8>, Vec<HeaderField>),
+    /// Complete body whose content coding could not be removed, and its
+    /// trailers; sent unchanged.
+    Passthrough(Vec<u8>, Vec<HeaderField>),
     /// Chunked body that exceeded the limit; the rest is streamed unchanged.
     Overflow { prefix: Vec<u8>, next_chunk: u64 },
 }
@@ -3190,18 +3225,18 @@ where
         Some(script) => script.max_size,
         None => RESPONSE_REWRITE_BODY,
     };
-    let raw = match response.body {
-        ResponseBodyKind::None => Vec::new(),
+    let (raw, trailers) = match response.body {
+        ResponseBodyKind::None => (Vec::new(), Vec::new()),
         ResponseBodyKind::ContentLength(length) => {
             if length > limit as u64 {
                 return Ok(None);
             }
             let mut body = vec![0u8; usize::try_from(length).context("response body too large")?];
             remote.read_exact(&mut body).await?;
-            body
+            (body, Vec::new())
         }
         ResponseBodyKind::Chunked => match read_chunked_body_limited(remote, limit).await? {
-            ChunkedBody::Complete(body) => body,
+            ChunkedBody::Complete(body, trailers) => (body, trailers),
             ChunkedBody::Overflow { prefix, next_chunk } => {
                 return Ok(Some(BufferedResponseBody::Overflow { prefix, next_chunk }));
             }
@@ -3218,7 +3253,7 @@ where
             }
             None => {
                 response.set_content_length(raw.len() as u64);
-                return Ok(Some(BufferedResponseBody::Passthrough(raw)));
+                return Ok(Some(BufferedResponseBody::Passthrough(raw, trailers)));
             }
         }
     } else {
@@ -3230,7 +3265,7 @@ where
             .apply(BodyDirection::Response, url, &mut body);
     }
     response.set_content_length(body.len() as u64);
-    Ok(Some(BufferedResponseBody::Inspectable(body)))
+    Ok(Some(BufferedResponseBody::Inspectable(body, trailers)))
 }
 
 fn decode_content_codings(fields: &[HeaderField], body: &[u8], limit: usize) -> Option<Vec<u8>> {
@@ -3244,6 +3279,18 @@ fn decode_content_codings(fields: &[HeaderField], body: &[u8], limit: usize) -> 
 }
 
 impl ParsedResponseHead {
+    fn set_chunked(&mut self) {
+        self.body = ResponseBodyKind::Chunked;
+        self.fields.retain(|field| {
+            !field.name.eq_ignore_ascii_case("content-length")
+                && !field.name.eq_ignore_ascii_case("transfer-encoding")
+        });
+        self.fields.push(HeaderField {
+            name: "Transfer-Encoding".into(),
+            value: "chunked".into(),
+        });
+    }
+
     fn pairs(&self) -> Vec<(String, String)> {
         self.fields
             .iter()
@@ -3985,7 +4032,7 @@ async fn forward_mitm_h2_origin_response_inner(
     };
     if let Some(limit) = buffer_limit {
         match collect_hyper_body_limited(&mut origin_body, limit).await? {
-            LimitedBody::Complete(mut body) => {
+            LimitedBody::Complete(mut body, trailers) => {
                 let inspectable = !encoded
                     || match decode_content_codings(&response.fields, &body, limit) {
                         Some(decoded) => {
@@ -4023,7 +4070,14 @@ async fn forward_mitm_h2_origin_response_inner(
                         )
                         .await;
                 }
-                send_h2_response(respond, response.status, &response.fields, body).await
+                send_h2_response_with_trailers(
+                    respond,
+                    response.status,
+                    &response.fields,
+                    body,
+                    &trailers,
+                )
+                .await
             }
             LimitedBody::Overflow(prefix) => {
                 if let Some(id) = capture_id {
@@ -4174,7 +4228,8 @@ fn response_body_kind(headers: &http::HeaderMap) -> ResponseBodyKind {
 }
 
 enum LimitedBody {
-    Complete(Vec<u8>),
+    /// The body and its trailer fields.
+    Complete(Vec<u8>, Vec<HeaderField>),
     Overflow(Vec<u8>),
 }
 
@@ -4183,6 +4238,7 @@ async fn collect_hyper_body_limited(
     limit: usize,
 ) -> Result<LimitedBody> {
     let mut collected = Vec::new();
+    let mut trailers = Vec::new();
     while let Some(frame) = body.frame().await {
         let frame = frame.context("MITM origin response body incomplete")?;
         if let Some(data) = frame.data_ref() {
@@ -4190,9 +4246,11 @@ async fn collect_hyper_body_limited(
             if collected.len() > limit {
                 return Ok(LimitedBody::Overflow(collected));
             }
+        } else if let Some(fields) = frame.trailers_ref() {
+            trailers.extend(response_fields(fields));
         }
     }
-    Ok(LimitedBody::Complete(collected))
+    Ok(LimitedBody::Complete(collected, trailers))
 }
 
 fn h2_request_url(
@@ -4348,11 +4406,42 @@ async fn send_h2_response(
     fields: &[HeaderField],
     body: Vec<u8>,
 ) -> Result<()> {
-    let mut send = start_h2_response(respond, status, fields, body.is_empty())?;
+    send_h2_response_with_trailers(respond, status, fields, body, &[]).await
+}
+
+async fn send_h2_response_with_trailers(
+    respond: &mut h2::server::SendResponse<bytes::Bytes>,
+    status: u16,
+    fields: &[HeaderField],
+    body: Vec<u8>,
+    trailers: &[HeaderField],
+) -> Result<()> {
+    let trailer_map = h2_trailer_map(trailers)?;
+    let ends_with_body = trailer_map.is_none();
+    let mut send = start_h2_response(respond, status, fields, body.is_empty() && ends_with_body)?;
     if !body.is_empty() {
-        send_h2_bytes(&mut send, Bytes::from(body), true).await?;
+        send_h2_bytes(&mut send, Bytes::from(body), ends_with_body).await?;
+    }
+    if let Some(trailers) = trailer_map {
+        send.send_trailers(trailers)
+            .context("MITM HTTP/2 send trailers")?;
     }
     Ok(())
+}
+
+fn h2_trailer_map(trailers: &[HeaderField]) -> Result<Option<http::HeaderMap>> {
+    if trailers.is_empty() {
+        return Ok(None);
+    }
+    let mut map = http::HeaderMap::with_capacity(trailers.len());
+    for field in trailers {
+        let name = http::HeaderName::from_bytes(field.name.as_bytes())
+            .with_context(|| format!("invalid HTTP/2 trailer name `{}`", field.name))?;
+        let value = http::HeaderValue::from_str(&field.value)
+            .with_context(|| format!("invalid HTTP/2 trailer value for `{}`", field.name))?;
+        map.append(name, value);
+    }
+    Ok(Some(map))
 }
 
 fn start_h2_response(
