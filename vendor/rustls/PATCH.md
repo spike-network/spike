@@ -53,6 +53,8 @@ python3 scripts/check-rustls-patch.py --crate /path/to/rustls-0.23.46.crate
 ```
 
 Without `--crate`, it looks in Cargo's local registry cache. It never downloads.
+The CI workflow fetches the archive named in UPSTREAM.json and runs the same
+check, so vendored changes outside the saved patch fail before the build.
 After reviewing an intentional source change, regenerate the artifact with
 `--write-patch`, inspect it, then rerun the checker without that flag.
 `patch -p1 < client-hello.patch` reproduces the changes in the retained baseline.

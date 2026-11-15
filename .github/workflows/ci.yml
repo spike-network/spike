@@ -47,6 +47,14 @@ jobs:
       - name: Check formatting
         run: cargo fmt --all -- --check
 
+      - name: Verify the vendored rustls patch
+        shell: bash
+        run: |
+          crate="${RUNNER_TEMP:?}/rustls-upstream.crate"
+          url="$(jq -er '.archive_url' vendor/rustls/UPSTREAM.json)"
+          curl --fail --silent --show-error --location --retry 3 --output "${crate}" "${url}"
+          python3 -I scripts/check-rustls-patch.py --crate "${crate}"
+
       - name: Run Clippy
         run: cargo clippy --workspace --all-targets --all-features -- -D warnings
 
