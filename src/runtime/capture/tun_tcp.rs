@@ -3121,6 +3121,12 @@ pub mod bench {
         server: Option<TunAcceptedConnection>,
         payload: Vec<u8>,
         sink: Vec<u8>,
+        /// Latency added to each packet in both directions.
+        one_way_delay: Duration,
+        /// Client packets in flight to the TUN stack, with their arrival time.
+        uplink: VecDeque<(Instant, Vec<u8>)>,
+        /// TUN stack packets in flight to the client, with their arrival time.
+        downlink: VecDeque<(Instant, Vec<u8>)>,
     }
 
     #[cfg(any(target_os = "linux", target_os = "macos"))]
@@ -3225,6 +3231,12 @@ pub mod bench {
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     impl TunTcpLoopback {
         pub fn new() -> Self {
+            Self::with_one_way_delay(Duration::ZERO)
+        }
+
+        /// A loopback whose packets take `delay` to cross in each direction,
+        /// as for a gateway client on a high-latency link.
+        pub fn with_one_way_delay(delay: Duration) -> Self {
             let config = TunDeviceConfig::default();
             let mtu = config.mtu as usize;
             #[cfg(target_os = "macos")]
@@ -3289,6 +3301,9 @@ pub mod bench {
                 server: None,
                 payload: vec![0xA5; 64 * 1024],
                 sink: vec![0; 64 * 1024],
+                one_way_delay: delay,
+                uplink: VecDeque::new(),
+                downlink: VecDeque::new(),
             };
             let deadline = Instant::now() + Duration::from_secs(5);
             while fixture.server.is_none() {
@@ -3392,7 +3407,19 @@ pub mod bench {
             let now = self.client_now();
             self.client
                 .poll(now, &mut self.client_device, &mut self.client_sockets);
-            while let Some(packet) = self.client_device.tx.pop_front() {
+            let arrival = Instant::now() + self.one_way_delay;
+            self.uplink.extend(
+                self.client_device
+                    .tx
+                    .drain(..)
+                    .map(|packet| (arrival, packet)),
+            );
+            while self
+                .uplink
+                .front()
+                .is_some_and(|(arrival, _)| *arrival <= Instant::now())
+            {
+                let (_, packet) = self.uplink.pop_front().expect("due packet");
                 // Model the kernel: the packet lands in the driver's reused read buffer.
                 let (header, header_len) = self.framing.header(&packet).expect("frame header");
                 let len = header_len + packet.len();
@@ -3425,15 +3452,24 @@ pub mod bench {
                 self.server = Some(connection);
             }
             let mut state = self.shared.lock().expect("lock TUN loopback stack");
+            let arrival = Instant::now() + self.one_way_delay;
             while let Some(packet) = state.device.tx.pop_front() {
                 // Model the kernel: it gathers the header and packet and copies them out.
                 self.framing.header(&packet).expect("TUN egress frame");
                 let mut buffer = pooled(&self.client_device.pool, packet.len());
                 buffer.copy_from_slice(&packet);
-                self.client_device.rx.push_back(buffer);
+                self.downlink.push_back((arrival, buffer));
                 state.device.recycle(packet);
             }
             drop(state);
+            while self
+                .downlink
+                .front()
+                .is_some_and(|(arrival, _)| *arrival <= Instant::now())
+            {
+                let (_, packet) = self.downlink.pop_front().expect("due packet");
+                self.client_device.rx.push_back(packet);
+            }
             let now = self.client_now();
             self.client
                 .poll(now, &mut self.client_device, &mut self.client_sockets);

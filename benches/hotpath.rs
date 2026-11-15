@@ -8,6 +8,7 @@ use spike_core::runtime::bench::{
     transparent_udp, tun, udp_direct, vmess,
 };
 use std::hint::black_box;
+use std::time::Duration;
 
 const FRAMES: usize = 64;
 
@@ -269,6 +270,21 @@ fn tun_tcp_transfer(c: &mut Criterion) {
     group.finish();
 }
 
+/// Upload from a client 20 ms away, as a gateway device on a slow link.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn tun_tcp_upload_rtt(c: &mut Criterion) {
+    const BYTES: usize = 1024 * 1024;
+    let mut group = c.benchmark_group("tun_tcp_upload_rtt");
+    group.throughput(Throughput::Bytes(BYTES as u64));
+    group.sample_size(10);
+    let mut fixture = tun::TunTcpLoopback::with_one_way_delay(Duration::from_millis(10));
+    group.bench_function("20ms", |b| b.iter(|| black_box(fixture.upload(BYTES))));
+    group.finish();
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+fn tun_tcp_upload_rtt(_: &mut Criterion) {}
+
 /// The loopback fixture needs a Unix socket pair.
 #[cfg(not(any(target_os = "linux", target_os = "macos")))]
 fn tun_tcp_transfer(_: &mut Criterion) {}
@@ -454,6 +470,7 @@ criterion_group!(
     connection_log_snapshot,
     tun_flow_transitions,
     tun_tcp_transfer,
+    tun_tcp_upload_rtt,
     tun_udp_reply,
     transparent_udp_packet,
     udp_direct_session,
