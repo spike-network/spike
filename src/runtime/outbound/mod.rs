@@ -24,6 +24,7 @@ pub(crate) mod tailscale;
 pub(crate) use crate::runtime::transport::tcp_retransmission;
 pub(crate) mod trojan;
 pub(crate) mod tuic;
+pub(crate) mod vless;
 pub(crate) mod vmess;
 pub(crate) mod wireguard;
 mod ws;
@@ -711,6 +712,8 @@ pub enum Outbound {
     Ssh(ssh::SshConfig),
     WireGuard(Arc<wireguard::WireGuardConfig>),
     Tailscale(Arc<tailscale::TailscaleConfig>),
+    /// Boxed so the enum stays small in large policy tables.
+    Vless(Box<vless::VlessConfig>),
     External(Arc<external::ExternalConfig>),
 }
 
@@ -732,6 +735,7 @@ impl Outbound {
             Self::Hysteria2 { .. } => "hysteria2",
             Self::Tuic { .. } => "tuic",
             Self::Vmess { .. } => "vmess",
+            Self::Vless(_) => "vless",
             Self::H2Connect {
                 trust_tunnel: true, ..
             } => "trust-tunnel",
@@ -763,6 +767,7 @@ impl Outbound {
                 ..
             } => Some((server.as_str(), *port)),
             Outbound::Ssh(config) => Some((config.server.as_str(), config.port)),
+            Outbound::Vless(config) => Some((config.server.as_str(), config.port)),
             Outbound::WireGuard(_) | Outbound::Tailscale(_) | Outbound::External(_) => None,
             Outbound::H2Connect { h3: true, .. }
             | Outbound::Masque { .. }
@@ -817,6 +822,7 @@ impl Outbound {
             Self::Trojan { .. }
             | Self::SnellV6 { .. }
             | Self::Vmess { .. }
+            | Self::Vless(_)
             | Self::Hysteria2 { .. }
             | Self::Tuic { .. } => true,
         }
@@ -1506,6 +1512,10 @@ pub async fn dial_with_transport(
                 )
                 .await
             }
+        }
+        Outbound::Vless(config) => {
+            let stream = vless::connect(config, transport, opts).await?;
+            vless::dial_over(stream, &config.id, target_host, target_port).await
         }
         value @ Outbound::Tuic { .. } => {
             if transport.is_some() {

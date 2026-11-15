@@ -1432,6 +1432,16 @@ async fn open_leaf_datagram_inner(
                 reuse_scope: engine.reusable_transport_scope(leaf_name, Some(underlying)),
                 datagram: None,
             }),
+            Outbound::Vless(config) => PreparedUnderlying::Stream(StreamUnderlying {
+                engine: Arc::clone(engine),
+                policy: underlying.to_string(),
+                server: config.server.clone(),
+                port: config.port,
+                chain,
+                probe_resolver: resolvers.probe.clone(),
+                reuse_scope: engine.reusable_transport_scope(leaf_name, Some(underlying)),
+                datagram: None,
+            }),
             Outbound::Vmess { server, port, .. }
             | Outbound::AnyTls { server, port, .. }
             | Outbound::H2Connect { server, port, .. } => {

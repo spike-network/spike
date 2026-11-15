@@ -277,6 +277,7 @@ const PROXY_CAPABILITIES: &[CapabilityRegistration] = &[
     registered("ss", CapabilityStatus::Active),
     registered("snell", CapabilityStatus::Active),
     registered("vmess", CapabilityStatus::Active),
+    registered("vless", CapabilityStatus::Active),
     registered("trojan", CapabilityStatus::Active),
     registered("tuic", CapabilityStatus::Active),
     registered("tuic-v5", CapabilityStatus::Active),
@@ -344,6 +345,7 @@ const PROXY_PARAMETER_CAPABILITIES: &[CapabilityRegistration] = &[
     registered("ws-headers", CapabilityStatus::Active),
     registered("ws-http-upgrade", CapabilityStatus::Active),
     registered("vmess-aead", CapabilityStatus::Partial),
+    registered("encryption", CapabilityStatus::Partial),
     registered("tls", CapabilityStatus::Active),
     registered("h3", CapabilityStatus::Active),
     registered("token", CapabilityStatus::Active),
@@ -1463,6 +1465,10 @@ fn proxy_type_classification(name: &str) -> Classification {
             CapabilityStatus::Active,
             "AEAD and legacy TCP/UDP, TLS, WebSocket, chaining, recovery, and impaired-network paths are qualified",
         ),
+        "vless" => classified(
+            CapabilityStatus::Active,
+            "TCP and per-destination UDP over plain TCP, TLS, WebSocket, HTTPUpgrade and chaining are covered by local wire tests; Vision, REALITY, gRPC and XHTTP are rejected",
+        ),
         "snell" => classified(
             CapabilityStatus::Active,
             "v1-v6 TCP, v3-v6 UDP, obfuscation, reuse, chaining, recovery, and impaired-network paths are qualified",
@@ -1764,6 +1770,7 @@ fn proxy_parameter_classification(
                     | "socks5"
                     | "socks5-tls"
                     | "vmess"
+                    | "vless"
                     | "trust-tunnel"
                     | "tuic-v5"
                     | "ssh"
@@ -1950,6 +1957,19 @@ fn proxy_parameter_classification(
                 )
             }
         }
+        "encryption" => {
+            if value.trim().eq_ignore_ascii_case("none") {
+                classified(
+                    CapabilityStatus::Active,
+                    "keeps the plain VLESS request the dialer implements",
+                )
+            } else {
+                classified(
+                    CapabilityStatus::Unsupported,
+                    "VLESS Encryption is not implemented; only none is accepted",
+                )
+            }
+        }
         "vmess-aead" => match value.trim().to_ascii_lowercase().as_str() {
             "true" | "1" | "yes" | "on" => classified(
                 CapabilityStatus::Active,
@@ -2093,7 +2113,7 @@ fn proxy_uses_tls_parameter(proxy: &crate::profile::ParsedProxy, name: &str) -> 
     if name == "skip-server-cert-verify" && proxy_type == "socks5-tls" {
         return false;
     }
-    if proxy_type == "vmess" {
+    if matches!(proxy_type, "vmess" | "vless") {
         return name == "sni"
             || proxy_param(proxy, "sni").is_some()
             || proxy_param_truthy(proxy, "tls");
@@ -3002,6 +3022,53 @@ enabled = true
                 .iter()
                 .any(|finding| finding.reason.contains("disables automatic refresh"))
         );
+    }
+
+    #[test]
+    fn vless_reports_its_transports_and_rejects_unimplemented_features() {
+        let profile = parse_str(
+            "[Proxy]\n\
+             Vless = vless, proxy.example.test, 443, username=00000000-0000-4000-8000-000000000001, sni=cover.example.test, ws=true, ws-path=/up, ws-http-upgrade=true, encryption=none\n\
+             VlessPlain = vless, proxy.example.test, 80, uuid=00000000-0000-4000-8000-000000000001, alpn=h2, ws-path=/unused\n\
+             VlessVision = vless, proxy.example.test, 443, username=00000000-0000-4000-8000-000000000001, tls=true, flow=xtls-rprx-vision, encryption=mlkem768x25519plus\n",
+            &ParseOptions::default(),
+        )
+        .unwrap();
+        let findings = capability_registry(&profile);
+        for (parameter, subject) in [
+            ("username", "Vless"),
+            ("sni", "Vless"),
+            ("ws-path", "Vless"),
+            ("ws-http-upgrade", "Vless"),
+            ("encryption", "Vless"),
+            ("uuid", "VlessPlain"),
+        ] {
+            assert_subject_finding_status(
+                &findings,
+                CapabilityCategory::ProxyParameter,
+                parameter,
+                subject,
+                CapabilityStatus::Active,
+            );
+        }
+        for parameter in ["alpn", "ws-path"] {
+            assert_subject_finding_status(
+                &findings,
+                CapabilityCategory::ProxyParameter,
+                parameter,
+                "VlessPlain",
+                CapabilityStatus::ParseOnly,
+            );
+        }
+        for parameter in ["flow", "encryption"] {
+            assert_subject_finding_status(
+                &findings,
+                CapabilityCategory::ProxyParameter,
+                parameter,
+                "VlessVision",
+                CapabilityStatus::Unsupported,
+            );
+        }
     }
 
     #[test]

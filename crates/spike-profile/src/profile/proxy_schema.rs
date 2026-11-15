@@ -203,6 +203,7 @@ pub fn proxy_editor_parameters(name: &str) -> Option<(Vec<&'static str>, Vec<&'s
             | "wireguard"
             | "tailscale"
             | "vmess"
+            | "vless"
             | "socks5"
             | "socks5-tls"
             | "trojan"
@@ -530,6 +531,23 @@ pub static PROXY_TYPES: &[ProxyTypeSchema] = &[
             "ws-http-upgrade",
             "encrypt-method",
             "vmess-aead",
+            "tls",
+        ],
+        supports_udp_flag: false,
+    },
+    ProxyTypeSchema {
+        // The user id is also accepted as `uuid`, so neither key is required.
+        name: "vless",
+        layout: ProxyLayout::ServerPort,
+        required_params: &[],
+        optional_params: &[
+            "username",
+            "uuid",
+            "ws",
+            "ws-path",
+            "ws-headers",
+            "ws-http-upgrade",
+            "encryption",
             "tls",
         ],
         supports_udp_flag: false,
@@ -1283,7 +1301,7 @@ fn validate_one_proxy(
     }
 
     // Validate handshake fields without exposing their configured values.
-    if matches!(schema.name, "trojan" | "vmess") {
+    if matches!(schema.name, "trojan" | "vmess" | "vless") {
         for (key, value) in &parsed.params {
             if key.eq_ignore_ascii_case("ws-headers")
                 && let Err(message) = super::parse_websocket_headers(value)
@@ -1777,6 +1795,13 @@ AnonymousH2 = h2-connect, 192.0.2.1, 443\n\
         let (vmess, _) = proxy_editor_parameters("vmess").unwrap();
         assert!(vmess.contains(&"username") && !vmess.contains(&"password"));
         assert!(vmess.contains(&"tls") && vmess.contains(&"ws-headers"));
+        let (vless, _) = proxy_editor_parameters("vless").unwrap();
+        assert!(vless.contains(&"username") && !vless.contains(&"password"));
+        assert!(vless.contains(&"tls") && vless.contains(&"ws-http-upgrade"));
+        assert_eq!(
+            proxy_editor_parameter_choices("vless", "ws-http-upgrade"),
+            Some(&["true", "false"][..])
+        );
         assert!(proxy_editor_parameters("unknown-protocol").is_none());
     }
 

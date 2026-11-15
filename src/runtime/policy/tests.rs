@@ -484,6 +484,51 @@ fn vmess_parsed() {
 }
 
 #[test]
+fn vless_parses_its_transports_and_rejects_unimplemented_features() {
+    let id = "00000000-0000-4000-8000-000000000001";
+    match outbound_from_proxy_body(&format!(
+        "vless, proxy.example.test, 443, username={id}, sni=cover.example.test, ws=true, ws-path=/up, ws-http-upgrade=true, encryption=none"
+    ))
+    .unwrap()
+    {
+        Outbound::Vless(config) => {
+            assert_eq!(config.server, "proxy.example.test");
+            assert_eq!(config.port, 443);
+            assert_eq!(config.id[15], 1);
+            assert!(config.tls && config.ws && config.ws_http_upgrade);
+            assert_eq!(config.ws_path.as_deref(), Some("/up"));
+        }
+        _ => panic!("expected vless"),
+    }
+    // `uuid` names the user too; HTTPUpgrade only applies on top of ws.
+    match outbound_from_proxy_body(&format!(
+        "vless, 192.0.2.1, 80, uuid={id}, ws-http-upgrade=true"
+    ))
+    .unwrap()
+    {
+        Outbound::Vless(config) => assert!(!config.tls && !config.ws && !config.ws_http_upgrade),
+        _ => panic!("expected vless"),
+    }
+    for (extra, expected) in [
+        ("flow=xtls-rprx-vision", "`flow` is not supported"),
+        (
+            "reality-public-key=mock-secret",
+            "`reality-public-key` is not supported",
+        ),
+        ("grpc=true", "`grpc` is not supported"),
+        ("encryption=mlkem768x25519plus", "encryption"),
+    ] {
+        let error =
+            outbound_from_proxy_body(&format!("vless, 192.0.2.1, 443, username={id}, {extra}"))
+                .unwrap_err()
+                .to_string();
+        assert!(error.contains(expected), "{extra}: {error}");
+    }
+    assert!(outbound_from_proxy_body("vless, 192.0.2.1, 443").is_err());
+    assert!(outbound_from_proxy_body("vless, 192.0.2.1, 443, username=").is_err());
+}
+
+#[test]
 fn vmess_websocket_does_not_imply_tls_and_aead_is_opt_in() {
     match outbound_from_proxy_body(
             "vmess, 1.2.3.4, 80, username=0233d11c-15a4-47d3-ade3-48ffca0ce119, ws=true, vmess-aead=true",

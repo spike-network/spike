@@ -373,6 +373,45 @@ impl Outbound {
                     )
                 ])
             }
+            Self::Vless(config) => {
+                let crate::runtime::outbound::vless::VlessConfig {
+                    server,
+                    port,
+                    id,
+                    tls,
+                    sni,
+                    skip_cert_verify,
+                    server_cert_fingerprint_sha256,
+                    alpn,
+                    client_identity,
+                    server_cert_verify_name,
+                    ws,
+                    ws_path,
+                    ws_headers,
+                    ws_http_upgrade,
+                } = config.as_ref();
+                let id = hex::encode(id);
+                let client_identity = tls_identity(client_identity);
+                json!([
+                    "vless",
+                    fields!(
+                        server,
+                        port,
+                        id,
+                        tls,
+                        sni,
+                        skip_cert_verify,
+                        server_cert_fingerprint_sha256,
+                        alpn,
+                        client_identity,
+                        server_cert_verify_name,
+                        ws,
+                        ws_path,
+                        ws_headers,
+                        ws_http_upgrade
+                    )
+                ])
+            }
             Self::Vmess {
                 server,
                 port,

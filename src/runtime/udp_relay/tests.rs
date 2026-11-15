@@ -3611,3 +3611,96 @@ async fn slow_session_open_does_not_hold_other_association_traffic() {
     stores.fake_ip.prepare_retirement().await.commit();
     let _ = std::fs::remove_dir_all(&root);
 }
+
+#[tokio::test]
+async fn vless_session_opens_one_framed_tunnel_per_destination() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let server = tokio::spawn(async move {
+        let mut tunnels = Vec::new();
+        for _ in 0..2 {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            tunnels.push(tokio::spawn(async move {
+                // Version, id, empty addons, UDP command, port, domain.
+                let mut fixed = [0u8; 22];
+                stream.read_exact(&mut fixed).await.unwrap();
+                assert_eq!((fixed[0], fixed[16], fixed[17], fixed[18]), (0, 1, 0, 2));
+                let target_port = u16::from_be_bytes([fixed[19], fixed[20]]);
+                assert_eq!(fixed[21], 2);
+                let mut name = vec![0u8; usize::from(stream.read_u8().await.unwrap())];
+                stream.read_exact(&mut name).await.unwrap();
+                stream.write_all(&[0, 0]).await.unwrap();
+                let mut payload = vec![0u8; usize::from(stream.read_u16().await.unwrap())];
+                stream.read_exact(&mut payload).await.unwrap();
+                let reply = format!(
+                    "{}:{target_port}:{}",
+                    String::from_utf8(name).unwrap(),
+                    String::from_utf8(payload).unwrap()
+                );
+                stream.write_u16(reply.len() as u16).await.unwrap();
+                stream.write_all(reply.as_bytes()).await.unwrap();
+                let mut rest = Vec::new();
+                stream.read_to_end(&mut rest).await.unwrap();
+            }));
+        }
+        for tunnel in tunnels {
+            tunnel.await.unwrap();
+        }
+    });
+    let Outbound::Vless(config) = crate::runtime::policy::outbound_from_proxy_body(&format!(
+        "vless, 127.0.0.1, {port}, username=00000000-0000-0000-0000-000000000001"
+    ))
+    .unwrap() else {
+        panic!("expected vless");
+    };
+    let (reply_tx, mut reply_rx) = mpsc::channel(8);
+    let (sender, receiver) = mpsc::channel(8);
+    let session = tokio::spawn(session_vless(
+        UdpReplySink::Channel(reply_tx),
+        Arc::from(config),
+        None,
+        None,
+        DialOptions::default(),
+        receiver,
+        Duration::from_secs(5),
+    ));
+    for (host, port) in [("one.example.test", 53), ("two.example.test", 443)] {
+        sender
+            .send((host.into(), port, b"ping".to_vec()))
+            .await
+            .unwrap();
+    }
+    let mut replies = Vec::new();
+    for _ in 0..2 {
+        let (host, port, payload) = tokio::time::timeout(Duration::from_secs(5), reply_rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        replies.push((host, port, String::from_utf8(payload).unwrap()));
+    }
+    replies.sort();
+    assert_eq!(
+        replies,
+        [
+            (
+                "one.example.test".into(),
+                53,
+                "one.example.test:53:ping".into()
+            ),
+            (
+                "two.example.test".into(),
+                443,
+                "two.example.test:443:ping".into()
+            ),
+        ]
+    );
+    drop(sender);
+    tokio::time::timeout(Duration::from_secs(5), session)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    server.await.unwrap();
+}

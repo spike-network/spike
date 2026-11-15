@@ -2103,7 +2103,7 @@ fn outbound_from_parsed(
     let uses_tls = match t.as_str() {
         "https" | "socks5-tls" | "trojan" | "anytls" | "hysteria2" | "tuic" | "tuic-v5"
         | "h2-connect" | "trust-tunnel" | "masque" => true,
-        "vmess" => param_str(p, "sni").is_some() || param_bool(p, &["tls"]),
+        "vmess" | "vless" => param_str(p, "sni").is_some() || param_bool(p, &["tls"]),
         _ => false,
     };
     let client_identity = match param_str(p, "client-cert") {
@@ -2557,6 +2557,54 @@ fn outbound_from_parsed(
                 ws_headers: param_str(p, "ws-headers"),
                 ws_http_upgrade: ws && param_bool(p, &["ws-http-upgrade"]),
             })
+        }
+        "vless" => {
+            for name in [
+                "flow",
+                "reality-public-key",
+                "reality-short-id",
+                "grpc",
+                "grpc-service-name",
+                "xhttp",
+                "xhttp-path",
+            ] {
+                if param_str(p, name).is_some_and(|value| !value.is_empty() && value != "false") {
+                    bail!("vless `{name}` is not supported yet");
+                }
+            }
+            if let Some(encryption) = param_str(p, "encryption")
+                && !encryption.eq_ignore_ascii_case("none")
+            {
+                bail!("vless encryption `{encryption}` is not supported; use none");
+            }
+            let user = param_str(p, "username")
+                .or_else(|| param_str(p, "uuid"))
+                .ok_or_else(|| anyhow::anyhow!("vless missing username (uuid)"))?;
+            let ws = param_bool(p, &["ws"]);
+            Ok(Outbound::Vless(Box::new(
+                crate::runtime::outbound::vless::VlessConfig {
+                    server: p
+                        .server
+                        .clone()
+                        .ok_or_else(|| anyhow::anyhow!("missing server"))?,
+                    port: p.port.ok_or_else(|| anyhow::anyhow!("missing port"))?,
+                    id: crate::runtime::outbound::vless::parse_user_id(&user)?,
+                    tls: uses_tls,
+                    sni: param_str(p, "sni"),
+                    skip_cert_verify: param_bool(
+                        p,
+                        &["skip-cert-verify", "skip-server-cert-verify"],
+                    ),
+                    server_cert_fingerprint_sha256: tls_fingerprint(p)?,
+                    alpn: tls_alpn(p),
+                    client_identity: client_identity.clone(),
+                    server_cert_verify_name: param_str(p, "server-cert-verify-name"),
+                    ws,
+                    ws_path: param_str(p, "ws-path"),
+                    ws_headers: param_str(p, "ws-headers"),
+                    ws_http_upgrade: ws && param_bool(p, &["ws-http-upgrade"]),
+                },
+            )))
         }
         "tuic" | "tuic-v5" => {
             let is_v5 = t == "tuic-v5";

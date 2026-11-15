@@ -622,6 +622,27 @@ async fn run_outbound_session_transport(
             )
             .await
         }
+        Outbound::Vless(config) => {
+            let transport = match underlying {
+                PreparedUnderlying::None => None,
+                PreparedUnderlying::Stream(underlying) => Some(underlying),
+                PreparedUnderlying::Datagram(_)
+                | PreparedUnderlying::DatagramDial(_)
+                | PreparedUnderlying::Socks5 { .. } => {
+                    bail!("invalid datagram transport prepared for VLESS")
+                }
+            };
+            session_vless(
+                reply_sink,
+                Arc::from(config),
+                shadow_tls,
+                transport,
+                opts,
+                rx,
+                idle_timeout,
+            )
+            .await
+        }
         Outbound::WireGuard(_) => {
             let session = wireguard_session
                 .context("WireGuard UDP session was not prepared by the policy engine")?;
@@ -954,7 +975,7 @@ async fn session_vmess(
     shadow_tls: Option<ShadowTlsConfig>,
     transport: Option<StreamUnderlying>,
     opts: DialOptions,
-    mut rx: mpsc::Receiver<UdpSessionPacket>,
+    rx: mpsc::Receiver<UdpSessionPacket>,
     idle_timeout: Duration,
 ) -> Result<()> {
     let dial = VmessUdpDial {
@@ -978,6 +999,33 @@ async fn session_vmess(
         transport,
         opts,
     };
+    run_destination_flows(
+        "VMess",
+        MAX_VMESS_UDP_FLOWS_PER_SESSION,
+        reply_sink,
+        rx,
+        idle_timeout,
+        move |destination, flow_rx, replies| {
+            vmess_udp_flow(dial.clone(), destination, flow_rx, replies)
+        },
+    )
+    .await
+}
+
+/// Multiplexes one policy session over a tunnel per destination, which
+/// protocols without in-band addressing (VMess, VLESS) need for UDP.
+async fn run_destination_flows<F, Fut>(
+    label: &'static str,
+    limit: usize,
+    reply_sink: UdpReplySink,
+    mut rx: mpsc::Receiver<UdpSessionPacket>,
+    idle_timeout: Duration,
+    open_flow: F,
+) -> Result<()>
+where
+    F: Fn((String, u16), mpsc::Receiver<Vec<u8>>, mpsc::Sender<UdpSessionPacket>) -> Fut,
+    Fut: std::future::Future<Output = Result<()>> + Send + 'static,
+{
     let mut destinations: HashMap<(String, u16), mpsc::Sender<Vec<u8>>> = HashMap::new();
     let mut flows = tokio::task::JoinSet::new();
     let (flow_reply_tx, mut flow_reply_rx) = mpsc::channel::<UdpSessionPacket>(256);
@@ -991,18 +1039,16 @@ async fn session_vmess(
                 let sender = match destinations.get(&key) {
                     Some(sender) => sender.clone(),
                     None => {
-                        if destinations.len() >= MAX_VMESS_UDP_FLOWS_PER_SESSION {
+                        if destinations.len() >= limit {
                             break Err(anyhow::anyhow!(
-                                "VMess UDP destination limit ({MAX_VMESS_UDP_FLOWS_PER_SESSION}) reached"
+                                "{label} UDP destination limit ({limit}) reached"
                             ));
                         }
                         let (flow_tx, flow_rx) = mpsc::channel(8);
                         let flow_key = key.clone();
-                        let flow_dial = dial.clone();
-                        let replies = flow_reply_tx.clone();
+                        let flow = open_flow(key.clone(), flow_rx, flow_reply_tx.clone());
                         crate::runtime::dns::spawn_connector_task_in(&mut flows, async move {
-                            let result = vmess_udp_flow(flow_dial, flow_key.clone(), flow_rx, replies).await;
-                            (flow_key, result)
+                            (flow_key, flow.await)
                         });
                         destinations.insert(key.clone(), flow_tx.clone());
                         flow_tx
@@ -1014,7 +1060,7 @@ async fn session_vmess(
             }
             reply = flow_reply_rx.recv() => {
                 let Some((host, port, payload)) = reply else {
-                    break Err(anyhow::anyhow!("VMess UDP reply channel closed"));
+                    break Err(anyhow::anyhow!("{label} UDP reply channel closed"));
                 };
                 if let Err(error) = reply_sink.send_owned(host, port, payload).await {
                     break Err(error);
@@ -1027,12 +1073,12 @@ async fn session_vmess(
                     }
                     Some(Ok((key, Err(error)))) => {
                         destinations.remove(&key);
-                        debug!(host = %key.0, port = key.1, %error, "VMess UDP flow closed");
+                        debug!(host = %key.0, port = key.1, %error, "{label} UDP flow closed");
                     }
                     Some(Err(error)) => break Err(anyhow::anyhow!(
-                        "VMess UDP flow task failed: {error}"
+                        "{label} UDP flow task failed: {error}"
                     )),
-                    None => break Err(anyhow::anyhow!("VMess UDP flow set stopped")),
+                    None => break Err(anyhow::anyhow!("{label} UDP flow set stopped")),
                 }
             }
             _ = idle.restart() => {
@@ -1043,6 +1089,92 @@ async fn session_vmess(
     flows.abort_all();
     while flows.join_next().await.is_some() {}
     result
+}
+
+/// Per-destination VLESS UDP (CMD=0x02) tunnels multiplexed on one policy session.
+pub(super) async fn session_vless(
+    reply_sink: UdpReplySink,
+    config: Arc<crate::runtime::outbound::vless::VlessConfig>,
+    shadow_tls: Option<ShadowTlsConfig>,
+    transport: Option<StreamUnderlying>,
+    opts: DialOptions,
+    rx: mpsc::Receiver<UdpSessionPacket>,
+    idle_timeout: Duration,
+) -> Result<()> {
+    run_destination_flows(
+        "VLESS",
+        MAX_VMESS_UDP_FLOWS_PER_SESSION,
+        reply_sink,
+        rx,
+        idle_timeout,
+        move |destination, flow_rx, replies| {
+            vless_udp_flow(
+                Arc::clone(&config),
+                shadow_tls.clone(),
+                transport.clone(),
+                opts,
+                destination,
+                flow_rx,
+                replies,
+            )
+        },
+    )
+    .await
+}
+
+async fn vless_udp_flow(
+    config: Arc<crate::runtime::outbound::vless::VlessConfig>,
+    shadow_tls: Option<ShadowTlsConfig>,
+    transport: Option<StreamUnderlying>,
+    opts: DialOptions,
+    destination: (String, u16),
+    mut rx: mpsc::Receiver<Vec<u8>>,
+    replies: mpsc::Sender<UdpSessionPacket>,
+) -> Result<()> {
+    use crate::runtime::outbound::vless;
+
+    let carrier = if transport.is_some() || shadow_tls.is_some() {
+        Some(
+            dial_shadowable_stream(
+                transport.as_ref(),
+                &config.server,
+                config.port,
+                shadow_tls.as_ref(),
+                opts,
+            )
+            .await?,
+        )
+    } else {
+        None
+    };
+    let stream = vless::connect(&config, carrier, opts).await?;
+    let tunnel = vless::open_udp_over(stream, &config.id, &destination.0, destination.1).await?;
+    let (mut reader, mut writer) = tokio::io::split(tunnel);
+    // Reading runs on its own so a half-received frame is never cancelled.
+    let read = async {
+        while let Some(payload) = vless::read_udp_frame(&mut reader)
+            .await
+            .context("read VLESS UDP datagram")?
+        {
+            replies
+                .send((destination.0.clone(), destination.1, payload))
+                .await
+                .map_err(|_| anyhow::anyhow!("VLESS UDP reply receiver closed"))?;
+        }
+        Err::<(), _>(anyhow::anyhow!("VLESS UDP tunnel closed"))
+    };
+    let write = async {
+        while let Some(payload) = rx.recv().await {
+            vless::write_udp_frame(&mut writer, &payload)
+                .await
+                .context("write VLESS UDP datagram")?;
+        }
+        Ok::<(), anyhow::Error>(())
+    };
+    tokio::select! {
+        result = read => result,
+        result = write => result,
+    }
 }
 
 async fn vmess_udp_flow(
