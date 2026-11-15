@@ -3,6 +3,8 @@
 //! HelloChrome_133. No ordinary-certificate fallback yields a usable stream.
 
 mod chrome;
+#[cfg(test)]
+mod hook_tests;
 mod key_share;
 #[cfg(test)]
 mod tests;

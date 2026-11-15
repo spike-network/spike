@@ -34,16 +34,21 @@ XTLS Vision、gRPC、XHTTP、其他浏览器指纹与 REALITY WebSocket 不支�
 
 ## TLS 依赖维护
 
-Cargo 固定使用 rustls **0.23.46** 的
-[ClientHello hook 补丁 b49ce79c](https://github.com/maxeliseyev/rustls/commit/b49ce79c79c48c3934281bb4254e61afff8546cb)。
-该补丁暴露 opt-in ClientHello 重写和 session-id 认证 hook，重写后的报文同时进入 TLS transcript。
+Cargo 使用仓库内维护的 [rustls 最小补丁](../../vendor/rustls/PATCH.md)，
+以官方 crates.io **0.23.46** 发布包为基线，原包 SHA-256、发布 commit 和完整差异均随仓库保存。
+该补丁暴露 opt-in ClientHello 重写和 session-id 认证 hook，重写后的报文同时进入 TLS transcript；
+hook 拒绝、输出格式错误或修改随机数 / SNI / ALPN / 真实 key share 时直接终止握手，不回退原始报文。
 只有 REALITY 设置这两个 hook；普通 TLS、QUIC、ECH 路径不设置。
+官方证书解析和校验保持不变，不接受额外的未知证书扩展。
 默认 CryptoProvider 仍为 ring；`aws-lc-rs` 仅在 REALITY 的混合密钥交换中调用 ML-KEM 原语，
 没有启用其 rustls provider，也没有切换全局 provider。
 升级 rustls 时必须同步审查 hook 的 transcript、HRR 和默认空 hook 路径，并重跑下述回归。
 Core 作为 path dependency 嵌入其他 Cargo workspace 时，Cargo 不继承依赖仓库的
-`[patch.crates-io]`；调用方的 workspace 根清单和锁文件也必须使用同一 rustls pin。
+`[patch.crates-io]`；调用方的 workspace 根清单必须将 `rustls` 指向 `vendor/rustls`
+（相对于该 workspace），并同步锁文件。
 本次改动仅在 Core 仓库，未修改其他客户端仓库的构建清单。
+补丁来源和可重现性可离线核对：`python3 scripts/check-rustls-patch.py`，
+或用 `--crate /path/to/rustls-0.23.46.crate` 指定官方发布包。
 协议认证参考 [Xray REALITY 实现](https://github.com/XTLS/Xray-core/blob/main/transport/internet/reality/reality.go)。
 
 ## 验证边界

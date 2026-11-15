@@ -1,0 +1,4 @@
+# Preserve the official package's byte-for-byte baseline on Windows too.
+* text eol=lf
+# Unified-diff context lines retain their mandatory single-space prefix.
+client-hello.patch -whitespace

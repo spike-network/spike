@@ -7,6 +7,11 @@ in the compatibility, protocol maturity, interoperability, and performance docum
 
 ### Added
 
+- The REALITY TLS dependency is maintained locally from the checksum-verified
+  official rustls 0.23.46 package. A reproducible minimal patch and offline
+  provenance checker replace the external fork dependency; invalid ClientHello
+  hooks fail closed and official certificate-extension parsing is retained.
+
 - Experimental VLESS REALITY over TCP, with authenticated TLS 1.3 and a
   frozen Chrome 133 ClientHello, including hybrid ML-KEM/X25519 key shares.
   Share links preserve REALITY authentication fields. TCP and UDP tunnels

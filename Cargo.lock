@@ -3760,7 +3760,6 @@ dependencies = [
 [[package]]
 name = "rustls"
 version = "0.23.46"
-source = "git+https://github.com/maxeliseyev/rustls?rev=b49ce79c79c48c3934281bb4254e61afff8546cb#b49ce79c79c48c3934281bb4254e61afff8546cb"
 dependencies = [
  "log",
  "once_cell",

@@ -1,0 +1,330 @@
+--- a/Cargo.toml
++++ b/Cargo.toml
+@@ -101,16 +101,6 @@
+ name = "rustls"
+ path = "src/lib.rs"
+ 
+-[[example]]
+-name = "test_ca"
+-path = "examples/internal/test_ca.rs"
+-
+-[[bench]]
+-name = "benchmarks"
+-path = "benches/benchmarks.rs"
+-harness = false
+-required-features = ["ring"]
+-
+ [dependencies.aws-lc-rs]
+ version = "1.18"
+ optional = true
+--- a/src/client/builder.rs
++++ b/src/client/builder.rs
+@@ -186,6 +186,8 @@
+             cert_decompressors: compress::default_cert_decompressors().to_vec(),
+             ech_mode: self.state.client_ech_mode,
+             send_ticket_request: None,
++            session_id_hook: None,
++            client_hello_rewriter: None,
+         }
+     }
+ }
+--- a/src/client/client_conn.rs
++++ b/src/client/client_conn.rs
+@@ -130,6 +130,34 @@
+ 
+     /// Return true if any certificates at all are available.
+     fn has_certs(&self) -> bool;
++}
++
++/// Supplies an authenticated legacy session id for the initial ClientHello.
++///
++/// This opt-in hook runs after any ClientHello rewrite. `raw_client_hello`
++/// includes the handshake header and has a zeroed 32-byte session id. The
++/// public key belongs to the active key exchange. Returning `None` aborts
++/// the handshake. HelloRetryRequest reuses the first authenticated id.
++pub trait ClientHelloSessionIdHook: fmt::Debug + Send + Sync {
++    /// Return the session id, or reject construction without sending a hello.
++    fn session_id(
++        &self,
++        client_random: &[u8; 32],
++        key_share_public: Option<&[u8]>,
++        raw_client_hello: &[u8],
++    ) -> Option<[u8; 32]>;
++}
++
++/// Customizes the encoded ClientHello for a TLS fingerprint.
++///
++/// `raw_client_hello` includes its handshake header; `retry` identifies the
++/// hello following HelloRetryRequest. Preserve random, session id, SNI, ALPN
++/// and real key shares. Additional GREASE key shares are allowed. Returning
++/// `None` or malformed bytes aborts the handshake; there is no native-hello
++/// fallback. The replacement is used both on the wire and in the transcript.
++pub trait ClientHelloRewriter: fmt::Debug + Send + Sync {
++    /// Return a replacement, or reject construction.
++    fn rewrite(&self, raw_client_hello: &[u8], retry: bool) -> Option<Vec<u8>>;
+ }
+ 
+ /// Common configuration for (typically) all connections made by a program.
+@@ -288,6 +316,14 @@
+     /// How to offer Encrypted Client Hello (ECH). The default is to not offer ECH.
+     pub(super) ech_mode: Option<EchMode>,
+ 
++    /// Optional authenticated session-id hook. Defaults to `None`.
++    /// Requires stream TLS 1.3 without ECH or resumption.
++    pub session_id_hook: Option<Arc<dyn ClientHelloSessionIdHook>>,
++
++    /// Optional ClientHello rewriter, applied before the session-id hook.
++    /// Defaults to `None`; requires stream TLS 1.3 without ECH or resumption.
++    pub client_hello_rewriter: Option<Arc<dyn ClientHelloRewriter>>,
++
+     /// Request a specific number of TLS 1.3 session tickets via [RFC 9149].
+     ///
+     /// Set to `None` to disable sending the extension (the default).
+--- /dev/null
++++ b/src/client/hello.rs
+@@ -0,0 +1,154 @@
++//! Local, opt-in ClientHello customization. Stock certificate parsing is untouched.
++use alloc::vec::Vec;
++
++use super::client_conn::{ClientHelloRewriter, ClientHelloSessionIdHook};
++use crate::enums::{CipherSuite, HandshakeType};
++use crate::error::Error;
++use crate::msgs::codec::{Codec, Reader, u24};
++use crate::msgs::enums::ExtensionType;
++use crate::msgs::handshake::{ClientHelloPayload, SessionId};
++
++pub(super) struct CustomHello {
++    pub(super) encoded: Vec<u8>,
++    pub(super) session_id: SessionId,
++    pub(super) cipher_suites: Vec<CipherSuite>,
++    pub(super) extensions: Vec<ExtensionType>,
++}
++
++fn invalid() -> Error {
++    Error::General("ClientHello customization rejected".into())
++}
++
++fn parse(raw: &[u8]) -> Result<(ClientHelloPayload, Vec<ExtensionType>), Error> {
++    if raw.len() > usize::from(u16::MAX) {
++        return Err(invalid());
++    }
++    let mut input = Reader::init(raw);
++    if HandshakeType::read(&mut input)? != HandshakeType::ClientHello {
++        return Err(invalid());
++    }
++    let len = u24::read(&mut input)?.0 as usize;
++    let mut body = input.sub(len)?;
++    input.expect_empty("custom ClientHello")?;
++    let hello = ClientHelloPayload::read(&mut body)?;
++
++    // The upstream decoder validates known extension bodies. Retain unknown
++    // extension types as well, so replies are checked against the actual wire.
++    let offset = 4
++        + 2
++        + 32
++        + 1
++        + hello.session_id.as_ref().len()
++        + 2
++        + 2 * hello.cipher_suites.len()
++        + 1
++        + hello.compression_methods.len();
++    let mut input = Reader::init(raw.get(offset..).ok_or_else(invalid)?);
++    let len = usize::from(u16::read(&mut input)?);
++    let mut body = input.sub(len)?;
++    input.expect_empty("custom ClientHello extensions")?;
++    let mut extensions = Vec::new();
++    while body.any_left() {
++        let kind = ExtensionType::read(&mut body)?;
++        let len = usize::from(u16::read(&mut body)?);
++        body.sub(len)?;
++        if extensions.contains(&kind) {
++            return Err(invalid());
++        }
++        extensions.push(kind);
++    }
++    Ok((hello, extensions))
++}
++
++pub(super) fn customize(
++    original: &[u8],
++    rewriter: Option<&dyn ClientHelloRewriter>,
++    authenticator: Option<&dyn ClientHelloSessionIdHook>,
++    key_share_public: Option<&[u8]>,
++    retry: bool,
++) -> Result<CustomHello, Error> {
++    let (before, _) = parse(original)?;
++    let mut encoded = match rewriter {
++        Some(hook) => hook
++            .rewrite(original, retry)
++            .ok_or_else(invalid)?,
++        None => original.to_vec(),
++    };
++    let (mut after, extensions) = parse(&encoded)?;
++    if before.client_version != after.client_version
++        || before.random.0 != after.random.0
++        || before.session_id != after.session_id
++        || before.compression_methods != after.compression_methods
++        || before
++            .server_name
++            .as_ref()
++            .map(Codec::get_encoding)
++            != after
++                .server_name
++                .as_ref()
++                .map(Codec::get_encoding)
++        || before
++            .protocols
++            .as_ref()
++            .map(Codec::get_encoding)
++            != after
++                .protocols
++                .as_ref()
++                .map(Codec::get_encoding)
++        || after.preshared_key_offer.is_some()
++        || after.early_data_request.is_some()
++        || after.has_keyshare_extension_with_duplicates()
++    {
++        return Err(invalid());
++    }
++    let original_shares = before
++        .key_shares
++        .as_deref()
++        .unwrap_or_default();
++    let shares = after
++        .key_shares
++        .as_deref()
++        .unwrap_or_default();
++    for share in original_shares {
++        if !shares
++            .iter()
++            .any(|s| s.group == share.group && s.payload.0 == share.payload.0)
++        {
++            return Err(invalid());
++        }
++    }
++    for share in shares {
++        let id = u16::from(share.group);
++        let grease = id & 0x0f0f == 0x0a0a && id >> 8 == id & 255;
++        if !grease
++            && !original_shares
++                .iter()
++                .any(|s| s.group == share.group)
++        {
++            return Err(invalid());
++        }
++    }
++    if let Some(hook) = authenticator.filter(|_| !retry) {
++        if after.session_id.as_ref().len() != 32 {
++            return Err(invalid());
++        }
++        encoded
++            .get_mut(39..71)
++            .ok_or_else(invalid)?
++            .fill(0);
++        let chosen = hook
++            .session_id(&after.random.0, key_share_public, &encoded)
++            .ok_or_else(invalid)?;
++        encoded[39..71].copy_from_slice(&chosen);
++        let mut sid = Vec::with_capacity(33);
++        sid.push(32);
++        sid.extend_from_slice(&chosen);
++        after.session_id = SessionId::read_bytes(&sid)?;
++    }
++    Ok(CustomHello {
++        encoded,
++        session_id: after.session_id,
++        cipher_suites: after.cipher_suites,
++        extensions,
++    })
++}
+--- a/src/client/hs.rs
++++ b/src/client/hs.rs
+@@ -27,6 +27,7 @@
+ use crate::hash_hs::HandshakeHashBuffer;
+ use crate::log::{debug, trace};
+ use crate::msgs::base::Payload;
++use crate::msgs::codec::Codec;
+ use crate::msgs::enums::{Compression, ExtensionType};
+ use crate::msgs::handshake::{
+     CertificateStatusRequest, ClientExtensions, ClientExtensionsInput, ClientHelloPayload,
+@@ -448,6 +449,43 @@
+ 
+     let mut chp = HandshakeMessagePayload(HandshakePayload::ClientHello(chp_payload));
+ 
++    let custom_encoding =
++        if config.client_hello_rewriter.is_some() || config.session_id_hook.is_some() {
++            if ech_state.is_some()
++                || tls13_session.is_some()
++                || cx.common.is_quic()
++                || config.supports_version(ProtocolVersion::TLSv1_2, cx.common.protocol)
++            {
++                return Err(Error::General(
++                    "ClientHello hooks require non-resumed stream TLS 1.3 without ECH".into(),
++                ));
++            }
++            let custom = super::hello::customize(
++                &chp.get_encoding(),
++                config.client_hello_rewriter.as_deref(),
++                config.session_id_hook.as_deref(),
++                key_share
++                    .as_ref()
++                    .map(|share| share.pub_key()),
++                retryreq.is_some(),
++            )?;
++            if custom
++                .extensions
++                .contains(&ExtensionType::EncryptedClientHello)
++            {
++                cx.data.ech_status = EchStatus::Grease;
++            }
++            input.hello.sent_extensions = custom.extensions;
++            input.hello.offered_cipher_suites = custom.cipher_suites;
++            input.session_id = custom.session_id;
++            if let HandshakePayload::ClientHello(payload) = &mut chp.0 {
++                payload.session_id = custom.session_id;
++            }
++            Some(custom.encoded)
++        } else {
++            None
++        };
++
+     let tls13_early_data_key_schedule = match (ech_state.as_mut(), tls13_session) {
+         // If we're performing ECH and resuming, then the PSK binder will have been dealt with
+         // separately, and we need to take the early_data_key_schedule computed for the inner hello.
+@@ -480,7 +518,13 @@
+             // (retryreq == None means we're in the "initial ClientHello" case)
+             None => ProtocolVersion::TLSv1_0,
+         },
+-        payload: MessagePayload::handshake(chp),
++        payload: match custom_encoding {
++            Some(encoded) => MessagePayload::Handshake {
++                parsed: chp,
++                encoded: Payload::new(encoded),
++            },
++            None => MessagePayload::handshake(chp),
++        },
+     };
+ 
+     if retryreq.is_some() {
+--- a/src/lib.rs
++++ b/src/lib.rs
+@@ -585,6 +585,7 @@
+     mod common;
+     mod ech;
+     pub(super) mod handy;
++    mod hello;
+     mod hs;
+     #[cfg(test)]
+     mod test;
+@@ -594,8 +595,9 @@
+ 
+     pub use builder::WantsClientCert;
+     pub use client_conn::{
+-        ClientConfig, ClientConnectionData, ClientSessionStore, EarlyDataError, ResolvesClientCert,
+-        Resumption, TicketRequest, Tls12Resumption, UnbufferedClientConnection,
++        ClientConfig, ClientConnectionData, ClientHelloRewriter, ClientHelloSessionIdHook,
++        ClientSessionStore, EarlyDataError, ResolvesClientCert, Resumption, TicketRequest,
++        Tls12Resumption, UnbufferedClientConnection,
+     };
+     #[cfg(feature = "std")]
+     pub use client_conn::{ClientConnection, WriteEarlyData};
