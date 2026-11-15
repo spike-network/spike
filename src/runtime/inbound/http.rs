@@ -1192,9 +1192,14 @@ where
             .as_ref()
             .is_some_and(|script| script.requires_body);
         if response_script.is_some() && !response_script_needs_body {
-            let _ =
-                apply_response_script(ctx, request_url.unwrap_or(""), &mut response, Vec::new())
-                    .await?;
+            let _ = apply_response_script(
+                ctx,
+                request_url.unwrap_or(""),
+                &mut response,
+                Vec::new(),
+                &mut Vec::new(),
+            )
+            .await?;
         }
         let (buffered, mut chunked_prefix) = match take_rewritten_response_body(
             ctx,
@@ -1215,10 +1220,16 @@ where
             }
             None => (None, None),
         };
-        if let Some((rewritten, trailers, inspectable)) = buffered {
+        if let Some((rewritten, mut trailers, inspectable)) = buffered {
             let rewritten = if inspectable && response_script_needs_body {
-                apply_response_script(ctx, request_url.unwrap_or(""), &mut response, rewritten)
-                    .await?
+                apply_response_script(
+                    ctx,
+                    request_url.unwrap_or(""),
+                    &mut response,
+                    rewritten,
+                    &mut trailers,
+                )
+                .await?
             } else {
                 rewritten
             };
@@ -1871,6 +1882,29 @@ fn serialize_trailers(trailers: &[HeaderField]) -> String {
     text
 }
 
+/// Checks a trailer field from the origin or a script: a valid field that does
+/// not carry framing or routing information.
+fn validated_trailer(name: String, value: String) -> Result<HeaderField> {
+    if !is_http_token(&name) {
+        bail!("invalid HTTP trailer name");
+    }
+    if matches!(
+        name.to_ascii_lowercase().as_str(),
+        "content-length" | "transfer-encoding" | "host" | "connection" | "proxy-connection"
+    ) {
+        bail!("prohibited chunk trailer `{name}`");
+    }
+    check_header_value(&value)?;
+    Ok(HeaderField { name, value })
+}
+
+fn field_pairs(fields: &[HeaderField]) -> Vec<(String, String)> {
+    fields
+        .iter()
+        .map(|field| (field.name.clone(), field.value.clone()))
+        .collect()
+}
+
 /// Reads and validates the trailer fields after the last chunk.
 async fn read_chunk_trailers<S>(client: &mut BufferedStream<S>) -> Result<Vec<HeaderField>>
 where
@@ -1895,13 +1929,7 @@ where
         }
         let trailer_text = std::str::from_utf8(&trailer).context("chunk trailer is not UTF-8")?;
         let field = parse_header_field(trailer_text)?;
-        if matches!(
-            field.name.to_ascii_lowercase().as_str(),
-            "content-length" | "transfer-encoding" | "host" | "connection" | "proxy-connection"
-        ) {
-            bail!("prohibited chunk trailer `{}`", field.name);
-        }
-        trailers.push(field);
+        trailers.push(validated_trailer(field.name, field.value)?);
     }
 }
 
@@ -3354,14 +3382,17 @@ async fn apply_request_script(
     Ok(None)
 }
 
+/// Runs the response script on a buffered body. A `requires-body` script also
+/// reads `$response.trailers`, and returned trailers replace `trailers`.
 async fn apply_response_script(
     ctx: Option<&InboundCtx>,
     url: &str,
     response: &mut ParsedResponseHead,
     body: Vec<u8>,
+    trailers: &mut Vec<HeaderField>,
 ) -> Result<Vec<u8>> {
     Ok(
-        apply_response_script_optional(ctx, url, response, Some(body))
+        apply_response_script_optional(ctx, url, response, Some(body), Some(trailers))
             .await?
             .unwrap_or_default(),
     )
@@ -3372,6 +3403,7 @@ async fn apply_response_script_optional(
     url: &str,
     response: &mut ParsedResponseHead,
     body: Option<Vec<u8>>,
+    mut trailers: Option<&mut Vec<HeaderField>>,
 ) -> Result<Option<Vec<u8>>> {
     let Some(ctx) = ctx else {
         return Ok(body);
@@ -3380,7 +3412,16 @@ async fn apply_response_script_optional(
         return Ok(body);
     };
     let Some(result) = runtime
-        .run_http_response(url, response.status, &response.pairs(), body.as_deref())
+        .run_http_response(
+            url,
+            response.status,
+            &response.pairs(),
+            body.as_deref(),
+            &trailers
+                .as_deref()
+                .map(|trailers| field_pairs(trailers))
+                .unwrap_or_default(),
+        )
         .await?
     else {
         return Ok(body);
@@ -3397,6 +3438,13 @@ async fn apply_response_script_optional(
             .into_iter()
             .map(|(name, value)| HeaderField { name, value })
             .collect();
+    }
+    if let (Some(trailers), Some(replacement)) = (trailers.as_deref_mut(), result.trailers) {
+        *trailers = replacement
+            .into_iter()
+            .map(|(name, value)| validated_trailer(name, value))
+            .collect::<Result<_>>()
+            .context("http-response script returned invalid trailers")?;
     }
     if let Some(body) = result.body {
         response.set_content_length(body.len() as u64);
@@ -3994,7 +4042,8 @@ async fn forward_mitm_h2_origin_response_inner(
         .as_ref()
         .is_some_and(|script| !script.requires_body)
         && let Some(body) =
-            apply_response_script_optional(Some(ctx), request_url, &mut response, None).await?
+            apply_response_script_optional(Some(ctx), request_url, &mut response, None, None)
+                .await?
     {
         if let Some(id) = capture_id {
             ctx.http_capture
@@ -4032,7 +4081,7 @@ async fn forward_mitm_h2_origin_response_inner(
     };
     if let Some(limit) = buffer_limit {
         match collect_hyper_body_limited(&mut origin_body, limit).await? {
-            LimitedBody::Complete(mut body, trailers) => {
+            LimitedBody::Complete(mut body, mut trailers) => {
                 let inspectable = !encoded
                     || match decode_content_codings(&response.fields, &body, limit) {
                         Some(decoded) => {
@@ -4050,8 +4099,14 @@ async fn forward_mitm_h2_origin_response_inner(
                         .apply(BodyDirection::Response, request_url, &mut body);
                 }
                 if inspectable && script_wants {
-                    body =
-                        apply_response_script(Some(ctx), request_url, &mut response, body).await?;
+                    body = apply_response_script(
+                        Some(ctx),
+                        request_url,
+                        &mut response,
+                        body,
+                        &mut trailers,
+                    )
+                    .await?;
                 } else {
                     response.set_content_length(body.len() as u64);
                 }

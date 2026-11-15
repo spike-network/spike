@@ -868,7 +868,12 @@ async fn response_rewrite_context(with_script: bool) -> (ResponseRewriteFixture,
             if ($response.headers[step] !== "second" || $response.body !== "final") {
                 throw new Error("response rewrite order mismatch");
             }
-            $done({body: "final-script", headers: {...$response.headers, "X-Script": "yes"}});
+            const result = {body: "final-script", headers: {...$response.headers, "X-Script": "yes"}};
+            const trailer = Object.keys($response.trailers).find(name => name.toLowerCase() === "x-mock-trailer");
+            if (trailer) {
+                result.trailers = {"X-Script-Trailer": "saw-" + $response.trailers[trailer]};
+            }
+            $done(result);
         "#).unwrap();
         source.push_str(&format!(
             "[Script]\nResponse = type=http-response,pattern=^http://response.example.test/,script-path={},requires-body=true\n",
@@ -2307,11 +2312,11 @@ async fn response_script_receives_decoded_chunked_gzip_body() {
         !head.to_ascii_lowercase().contains("content-encoding"),
         "{head}"
     );
-    // The script replaced the body; the origin's trailers still follow it.
+    // The script read `$response.trailers` and replaced the trailer section.
     assert!(head.contains("Transfer-Encoding: chunked\r\n"), "{head}");
     assert_eq!(
         body,
-        b"c\r\nfinal-script\r\n0\r\nX-Mock-Trailer: yes\r\n\r\n"
+        b"c\r\nfinal-script\r\n0\r\nX-Script-Trailer: saw-yes\r\n\r\n"
     );
 }
 

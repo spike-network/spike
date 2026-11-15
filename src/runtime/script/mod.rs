@@ -68,6 +68,9 @@ pub(crate) struct HttpScriptResponseResult {
     pub status: Option<u16>,
     pub headers: Option<Vec<(String, String)>>,
     pub body: Option<Vec<u8>>,
+    /// Replacement trailer section; only `requires-body` scripts see and set
+    /// trailers.
+    pub trailers: Option<Vec<(String, String)>>,
     pub abort: bool,
 }
 
@@ -193,6 +196,7 @@ impl ScriptRuntime {
         status: u16,
         headers: &[(String, String)],
         body: Option<&[u8]>,
+        trailers: &[(String, String)],
     ) -> Result<Option<HttpScriptResponseResult>> {
         let Some(script) = self.first_matching(ScriptKind::HttpResponse, url) else {
             return Ok(None);
@@ -202,15 +206,24 @@ impl ScriptRuntime {
             debug!(script = %script.name, error, "Failed to load script");
             return Ok(None);
         }
+        let mut response = http_response_object(
+            status,
+            headers,
+            body,
+            script.full_header_mode,
+            script.binary_body_mode,
+        );
+        if script.requires_body
+            && let Value::Object(object) = &mut response
+        {
+            object.insert(
+                "trailers".into(),
+                encode_headers(trailers, script.full_header_mode),
+            );
+        }
         let input = ScriptInput {
             request: Some(serde_json::json!({ "url": url, "id": next_request_id() })),
-            response: Some(http_response_object(
-                status,
-                headers,
-                body,
-                script.full_header_mode,
-                script.binary_body_mode,
-            )),
+            response: Some(response),
             ..ScriptInput::default()
         };
         let output = self.evaluate(script, input).await?;
@@ -481,6 +494,11 @@ fn parse_http_response_result(
         headers: value.get("headers").map(decode_headers).transpose()?,
         body: if script.requires_body {
             value.get("body").map(decode_body).transpose()?
+        } else {
+            None
+        },
+        trailers: if script.requires_body {
+            value.get("trailers").map(decode_headers).transpose()?
         } else {
             None
         },
@@ -778,7 +796,7 @@ mod tests {
         );
         assert!(
             runtime
-                .run_http_response("http://mock.example.test/post", 200, &[], Some(b"hi"))
+                .run_http_response("http://mock.example.test/post", 200, &[], Some(b"hi"), &[])
                 .await
                 .unwrap()
                 .is_none()
@@ -811,6 +829,82 @@ mod tests {
             )
             .await
             .is_err()
+        );
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn requires_body_response_scripts_read_and_replace_trailers() {
+        let dir = std::env::temp_dir().join(format!(
+            "spike-script-trailers-{:032x}",
+            rand::random::<u128>()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join("trailers.js"),
+            "$done({trailers: {'grpc-status': '0', 'X-Seen': String($response.trailers['grpc-message'])}});\n",
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join("headers.js"),
+            "$done({headers: {'X-Seen': String($response.trailers)}, trailers: {'X-Ignored': '1'}});\n",
+        )
+        .unwrap();
+        let profile = parse_str(
+            &format!(
+                "[Script]\n\
+                 body = type=http-response,pattern=^https://body\\.example\\.test/,script-path={0}/trailers.js,requires-body=true\n\
+                 head = type=http-response,pattern=^https://head\\.example\\.test/,script-path={0}/headers.js\n",
+                dir.display()
+            ),
+            &ParseOptions::default(),
+        )
+        .unwrap();
+        let store = ScriptStore::open(&dir).unwrap();
+        let runtime = ScriptRuntime::load(
+            &profile,
+            &dir,
+            store,
+            &RemoteCacheOptions {
+                cache_writes: false,
+                allow_stale_on_error: false,
+                ..RemoteCacheOptions::default()
+            },
+            &RemoteFetchPolicy::default(),
+            1,
+        )
+        .await
+        .unwrap();
+        let origin = [("grpc-message".to_string(), "mock".to_string())];
+        let result = runtime
+            .run_http_response(
+                "https://body.example.test/rpc",
+                200,
+                &[],
+                Some(b""),
+                &origin,
+            )
+            .await
+            .unwrap()
+            .unwrap();
+        let mut trailers = result.trailers.unwrap();
+        trailers.sort();
+        assert_eq!(
+            trailers,
+            [
+                ("X-Seen".to_string(), "mock".to_string()),
+                ("grpc-status".to_string(), "0".to_string())
+            ]
+        );
+        let result = runtime
+            .run_http_response("https://head.example.test/rpc", 200, &[], None, &origin)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(result.trailers.is_none());
+        assert_eq!(
+            result.headers.unwrap(),
+            [("X-Seen".to_string(), "undefined".to_string())]
         );
         let _ = std::fs::remove_dir_all(dir);
     }
@@ -861,7 +955,13 @@ mod tests {
             .map(|index| (index % 251) as u8)
             .collect();
         let result = runtime
-            .run_http_response("https://media.example.test/full", 200, &[], Some(&body))
+            .run_http_response(
+                "https://media.example.test/full",
+                200,
+                &[],
+                Some(&body),
+                &[],
+            )
             .await
             .unwrap()
             .unwrap();
@@ -870,7 +970,13 @@ mod tests {
         assert!(result.body.as_deref() == Some(expected.as_slice()));
 
         let result = runtime
-            .run_http_response("https://media.example.test/view", 200, &[], Some(&body))
+            .run_http_response(
+                "https://media.example.test/view",
+                200,
+                &[],
+                Some(&body),
+                &[],
+            )
             .await
             .unwrap()
             .unwrap();
