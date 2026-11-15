@@ -3403,7 +3403,7 @@ async fn apply_response_script_optional(
     url: &str,
     response: &mut ParsedResponseHead,
     body: Option<Vec<u8>>,
-    mut trailers: Option<&mut Vec<HeaderField>>,
+    trailers: Option<&mut Vec<HeaderField>>,
 ) -> Result<Option<Vec<u8>>> {
     let Some(ctx) = ctx else {
         return Ok(body);
@@ -3439,7 +3439,7 @@ async fn apply_response_script_optional(
             .map(|(name, value)| HeaderField { name, value })
             .collect();
     }
-    if let (Some(trailers), Some(replacement)) = (trailers.as_deref_mut(), result.trailers) {
+    if let (Some(trailers), Some(replacement)) = (trailers, result.trailers) {
         *trailers = replacement
             .into_iter()
             .map(|(name, value)| validated_trailer(name, value))
