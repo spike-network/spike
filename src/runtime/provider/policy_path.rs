@@ -52,18 +52,50 @@ pub struct ExternalProxy {
     pub body: String,
 }
 
-/// Parse policy-path text into proxy definitions.
-pub fn parse_policy_list(text: &str) -> Vec<ExternalProxy> {
-    // Full profile with [Proxy]?
-    if (text.contains("[Proxy]") || text.contains("[proxy]"))
-        && let Ok(profile) = parse_str(
-            text,
+/// Returns only the `[Proxy]` sections of a complete profile, so other
+/// sections (often large rule sets) are neither parsed nor kept in memory.
+fn proxy_sections(text: &str) -> Option<String> {
+    if !(text.contains("[Proxy]") || text.contains("[proxy]")) {
+        return None;
+    }
+    let mut out = String::new();
+    let mut inside = false;
+    for line in text.lines() {
+        let trimmed = line.trim();
+        if trimmed.starts_with('[') && trimmed.ends_with(']') {
+            inside = trimmed[1..trimmed.len() - 1]
+                .trim()
+                .eq_ignore_ascii_case("proxy");
+            if !inside {
+                continue;
+            }
+        }
+        if inside {
+            out.push_str(line);
+            out.push('\n');
+        }
+    }
+    (!out.is_empty()).then_some(out)
+}
+
+fn parse_proxy_sections(
+    text: &str,
+) -> Option<Result<crate::profile::Profile, crate::profile::ParseError>> {
+    proxy_sections(text).map(|sections| {
+        parse_str(
+            &sections,
             &ParseOptions {
                 expand_includes: false,
                 ..Default::default()
             },
         )
-    {
+    })
+}
+
+/// Parse policy-path text into proxy definitions.
+pub fn parse_policy_list(text: &str) -> Vec<ExternalProxy> {
+    // Full profile with [Proxy]?
+    if let Some(Ok(profile)) = parse_proxy_sections(text) {
         let mut out = Vec::new();
         for section in profile.sections_named("Proxy") {
             for entry in &section.entries {
@@ -114,14 +146,8 @@ pub fn parse_policy_list(text: &str) -> Vec<ExternalProxy> {
 /// interpreted as a policy list. Blank and comment-only lists are valid empty
 /// providers; arbitrary response bodies must not silently become empty lists.
 pub(crate) fn policy_list_is_malformed(text: &str) -> bool {
-    if text.contains("[Proxy]") || text.contains("[proxy]") {
-        let Ok(profile) = parse_str(
-            text,
-            &ParseOptions {
-                expand_includes: false,
-                ..Default::default()
-            },
-        ) else {
+    if let Some(profile) = parse_proxy_sections(text) {
+        let Ok(profile) = profile else {
             return true;
         };
         return profile.sections_named("Proxy").any(|section| {
@@ -407,6 +433,25 @@ mod tests {
         );
         assert_eq!(std::fs::read(&path).unwrap(), content.as_bytes());
         assert!(!fixture.0.join("cache").exists());
+    }
+
+    #[test]
+    fn complete_profile_reads_only_proxy_sections() {
+        let text = "[General]\nloglevel = notify\n\n[Proxy]\nNode A = http, 192.0.2.10, 8080\n\
+                    [Rule]\nTHIS IS NOT A RULE\n[ proxy ]\nNode B = socks5, 192.0.2.11, 1080\n\
+                    [URL Rewrite]\n^http://example.test/ http://example.test/x 302\n";
+        let section = proxy_sections(text).unwrap();
+        assert!(!section.contains("[Rule]"));
+        assert!(!section.contains("loglevel"));
+        assert!(!policy_list_is_malformed(text));
+        let names = parse_policy_list(text)
+            .into_iter()
+            .map(|proxy| proxy.name)
+            .collect::<Vec<_>>();
+        assert_eq!(names, ["Node A", "Node B"]);
+        assert!(policy_list_is_malformed(
+            "[Rule]\nFINAL,DIRECT\n[Proxy]\nnot a proxy line\n"
+        ));
     }
 
     #[test]
