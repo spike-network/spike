@@ -2529,6 +2529,37 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn reload_clears_a_fixed_policy_group_warning() {
+        let fixture = Fixture::new();
+        std::fs::write(
+            &fixture.active,
+            "[General]\nmixed-port=0\n[Proxy Group]\nLocal = select, policy-path=Local.list\n[Rule]\nFINAL,DIRECT\n",
+        )
+        .unwrap();
+        let list = fixture.root.join("Local.list");
+        std::fs::write(&list, "LocalNode = http, local.example.test, 8080\n").unwrap();
+        let plane = fixture.plane().await;
+        std::fs::write(&list, "not a policy line\n").unwrap();
+        plane.reload().await.unwrap();
+        let error = |plane: &ControlPlane| {
+            plane
+                .list_providers()
+                .providers
+                .into_iter()
+                .find(|row| row.type_name == "policy-group")
+                .unwrap()
+                .last_refresh_error
+        };
+        assert_eq!(
+            error(&plane).as_deref(),
+            Some("Provider returned a malformed policy list.")
+        );
+        std::fs::write(&list, "LocalNode = http, local.example.test, 8080\n").unwrap();
+        plane.reload().await.unwrap();
+        assert_eq!(error(&plane), None);
+    }
+
+    #[tokio::test]
     async fn unpublished_resource_loads_do_not_clear_active_errors() {
         use crate::runtime::provider::{
             cache_generation::CacheGeneration, refresh::ProviderLoadOutcome,
