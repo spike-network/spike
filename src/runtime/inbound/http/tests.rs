@@ -2300,6 +2300,62 @@ async fn h2_request_body_overflow_streams_the_buffered_prefix_first() {
     drop(driver);
 }
 
+#[tokio::test]
+async fn captures_record_response_trailers_for_streamed_and_buffered_bodies() {
+    let (_fixture, ctx) = response_rewrite_context(false).await;
+    let capture = &ctx.http_capture;
+    // The first URL streams the body; the second is buffered by Body Rewrite.
+    for url in [
+        "http://plain.example.test/check",
+        "http://response.example.test/check",
+    ] {
+        let id = capture
+            .begin(crate::runtime::http_capture::HttpCaptureBegin {
+                capture_session: None,
+                connection_id: None,
+                method: "GET".into(),
+                url: url.into(),
+                request_headers: Vec::new(),
+                policy: None,
+                process: None,
+                client: None,
+            })
+            .await
+            .unwrap();
+        let mut upstream = b"HTTP/1.1 200 Mock\r\nTransfer-Encoding: chunked\r\n\r\n".to_vec();
+        upstream.extend_from_slice(&chunked(&[b"original"]));
+        let mut remote = BufferedStream::new(Cursor::new(Vec::<u8>::new()), &upstream);
+        let (client_stream, mut reader) = tokio::io::duplex(4096);
+        let mut client = BufferedStream::new(client_stream, &[]);
+        forward_http_response(
+            &mut remote,
+            &mut client,
+            "GET",
+            "HTTP/1.1",
+            &parse_request_headers(&[]).unwrap(),
+            ForwardResponseOptions {
+                request_url: Some(url),
+                ctx: Some(&ctx),
+                preserve_origin: true,
+                capture: Some((Arc::clone(capture), id)),
+            },
+        )
+        .await
+        .unwrap();
+        drop(client);
+        let mut output = String::new();
+        reader.read_to_string(&mut output).await.unwrap();
+        assert!(
+            output.ends_with("0\r\nX-Mock-Trailer: yes\r\n\r\n"),
+            "{output}"
+        );
+        let record = capture.record(id).await.unwrap();
+        assert_eq!(record.response_trailers.len(), 1, "{url}");
+        assert_eq!(record.response_trailers[0].name, "X-Mock-Trailer");
+        assert_eq!(record.response_trailers[0].value, "yes");
+    }
+}
+
 #[cfg(feature = "scripting")]
 #[tokio::test]
 async fn response_script_receives_decoded_chunked_gzip_body() {

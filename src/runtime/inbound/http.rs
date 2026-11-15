@@ -1262,6 +1262,7 @@ where
                 client
                     .write_all(serialize_trailers(&trailers).as_bytes())
                     .await?;
+                capture_response_trailers(options.capture.as_ref(), &trailers).await;
             } else {
                 client.write_all(&rewritten).await?;
             }
@@ -1326,19 +1327,24 @@ where
                     }
                 }
             }
-            ResponseBodyKind::Chunked => match chunked_prefix.take() {
-                Some((prefix, next_chunk)) => {
-                    resume_chunked_body_captured(
-                        remote,
-                        client,
-                        &prefix,
-                        next_chunk,
-                        captured.as_mut(),
-                    )
-                    .await?
-                }
-                None => forward_chunked_body_captured(remote, client, captured.as_mut()).await?,
-            },
+            ResponseBodyKind::Chunked => {
+                let trailers = match chunked_prefix.take() {
+                    Some((prefix, next_chunk)) => {
+                        resume_chunked_body_captured(
+                            remote,
+                            client,
+                            &prefix,
+                            next_chunk,
+                            captured.as_mut(),
+                        )
+                        .await?
+                    }
+                    None => {
+                        forward_chunked_body_captured(remote, client, captured.as_mut()).await?
+                    }
+                };
+                capture_response_trailers(options.capture.as_ref(), &trailers).await;
+            }
             ResponseBodyKind::UntilEof => {
                 if let Some(captured) = captured.as_mut() {
                     forward_until_eof_captured(remote, client, captured).await?;
@@ -1355,6 +1361,19 @@ where
             downstream_keep_alive,
             origin_keep_alive,
         });
+    }
+}
+
+async fn capture_response_trailers(
+    capture: Option<&(Arc<crate::runtime::http_capture::HttpCaptureStore>, u64)>,
+    trailers: &[HeaderField],
+) {
+    if let Some((store, id)) = capture
+        && !trailers.is_empty()
+    {
+        store
+            .record_response_trailers(*id, capture_headers(trailers))
+            .await;
     }
 }
 
@@ -1825,14 +1844,17 @@ where
     S: AsyncRead + Unpin,
     W: AsyncWrite + Unpin,
 {
-    forward_chunked_body_captured(client, remote, None).await
+    forward_chunked_body_captured(client, remote, None)
+        .await
+        .map(drop)
 }
 
+/// Forwards a chunked body and returns the trailer fields that ended it.
 async fn forward_chunked_body_captured<S, W>(
     client: &mut BufferedStream<S>,
     remote: &mut W,
     mut capture: Option<&mut crate::runtime::http_capture::HttpCaptureBodyWriter>,
-) -> Result<()>
+) -> Result<Vec<HeaderField>>
 where
     S: AsyncRead + Unpin,
     W: AsyncWrite + Unpin,
@@ -1841,10 +1863,11 @@ where
         let size = read_chunk_size(client).await?;
         remote.write_all(format!("{size:x}\r\n").as_bytes()).await?;
         if size == 0 {
+            let trailers = read_chunk_trailers(client).await?;
             remote
-                .write_all(serialize_trailers(&read_chunk_trailers(client).await?).as_bytes())
+                .write_all(serialize_trailers(&trailers).as_bytes())
                 .await?;
-            return Ok(());
+            return Ok(trailers);
         }
         forward_chunk_data(client, remote, size, capture.as_deref_mut()).await?;
         remote.write_all(b"\r\n").await?;
@@ -2016,7 +2039,7 @@ async fn resume_chunked_body_captured<S, W>(
     prefix: &[u8],
     next_chunk: u64,
     mut capture: Option<&mut crate::runtime::http_capture::HttpCaptureBodyWriter>,
-) -> Result<()>
+) -> Result<Vec<HeaderField>>
 where
     S: AsyncRead + Unpin,
     W: AsyncWrite + Unpin,
@@ -4132,7 +4155,15 @@ async fn forward_mitm_h2_origin_response_inner(
                     body,
                     &trailers,
                 )
-                .await
+                .await?;
+                if let Some(id) = capture_id {
+                    capture_response_trailers(
+                        Some(&(Arc::clone(&ctx.http_capture), id)),
+                        &trailers,
+                    )
+                    .await;
+                }
+                Ok(())
             }
             LimitedBody::Overflow(prefix) => {
                 if let Some(id) = capture_id {
@@ -4558,6 +4589,7 @@ async fn send_h2_streaming_response(
         } else if let Some(trailers) = frame.trailers_ref() {
             send.send_trailers(trailers.clone())
                 .context("MITM HTTP/2 send trailers")?;
+            capture_response_trailers(capture.as_ref(), &response_fields(trailers)).await;
             record_captured_response_body(capture, captured).await;
             return Ok(());
         }

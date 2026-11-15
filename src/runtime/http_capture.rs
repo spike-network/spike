@@ -317,6 +317,7 @@ impl HttpCaptureStore {
             error: None,
             request_headers: begin.request_headers,
             response_headers: Vec::new(),
+            response_trailers: Vec::new(),
             request_body_bytes: 0,
             response_body_bytes: 0,
             request_body_base64: None,
@@ -355,6 +356,34 @@ impl HttpCaptureStore {
         record.completed_unix_ms = Some(now);
         record.status_code = Some(status_code);
         record.response_headers = response_headers;
+        let record = record.clone();
+        state.captured_bytes = state.captured_bytes.saturating_add(bytes);
+        state.sequence = state.sequence.saturating_add(1);
+        if state.captured_bytes >= state.settings.size_limit_bytes {
+            stop(&mut state, now, "size_limit");
+        }
+        drop(state);
+        self.persist_record(&record).await;
+    }
+
+    pub(crate) async fn record_response_trailers(
+        &self,
+        id: u64,
+        trailers: Vec<ControlHttpCaptureHeader>,
+    ) {
+        if trailers.is_empty() {
+            return;
+        }
+        let now = unix_time_millis();
+        let mut state = self.state.write().await;
+        let bytes = trailers
+            .iter()
+            .map(|header| header.name.len().saturating_add(header.value.len()) as u64)
+            .sum::<u64>();
+        let Some(record) = state.records.iter_mut().find(|record| record.id == id) else {
+            return;
+        };
+        record.response_trailers = trailers;
         let record = record.clone();
         state.captured_bytes = state.captured_bytes.saturating_add(bytes);
         state.sequence = state.sequence.saturating_add(1);

@@ -1697,6 +1697,9 @@ pub struct ControlHttpCaptureRecord {
     pub error: Option<String>,
     pub request_headers: Vec<ControlHttpCaptureHeader>,
     pub response_headers: Vec<ControlHttpCaptureHeader>,
+    /// Trailer fields that followed the response body, as sent to the client.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub response_trailers: Vec<ControlHttpCaptureHeader>,
     pub request_body_bytes: u64,
     pub response_body_bytes: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]

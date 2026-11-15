@@ -1973,6 +1973,13 @@
           },
           "type": "array"
         },
+        "response_trailers": {
+          "description": "Trailer fields that followed the response body, as sent to the client.",
+          "items": {
+            "$ref": "#/$defs/ControlHttpCaptureHeader"
+          },
+          "type": "array"
+        },
         "started_unix_ms": {
           "format": "uint64",
           "minimum": 0,
