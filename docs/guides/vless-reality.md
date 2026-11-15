@@ -93,7 +93,7 @@ SPIKE_INTEROP_XRAY_LEGACY_BINARY=/path/to/xray \
 | macOS arm64 / `Xray-macos-arm64-v8a.zip` | `db5e1eba81e282d93395a6ab322f2179a25ce84fdf71274e05c0e3f8d2ff1be1` |
 | Linux x86_64 / `Xray-linux-64.zip` | `09fad7b189dbbb9d9c732c02dd148e00b7e123f743124e6d8c946a5a4009264a` |
 
-本地已用 macOS arm64 发布包验证两个版本。
+本地已用 macOS arm64 发布包验证两个版本；v25.4.30 另用固定的 Linux x86_64 发布包在 Linux x86_64 容器内验证（`--network none`，仅 loopback）。
 手动触发的 interop workflow harness job 使用固定 Linux 发布包执行同一测试；
 本地已验证 macOS arm64 reference，未在本任务中运行远程 CI。
 测试只启动本机 loopback cover TLS、TCP/UDP echo 和 reference 进程，结束后清理。
