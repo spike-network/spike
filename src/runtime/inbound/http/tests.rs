@@ -2821,3 +2821,36 @@ async fn connect_tunnel_records_the_protocol_and_application_of_its_first_bytes(
     drop(client);
     let _ = tokio::time::timeout(std::time::Duration::from_secs(2), handler).await;
 }
+
+#[test]
+fn folded_header_lines_join_the_previous_field() {
+    let headers = parse_request_headers(&[
+        "Host: origin.example.test",
+        "X-Long: first",
+        " second",
+        "\t  third  ",
+        "X-Empty:",
+        " tail",
+    ])
+    .unwrap();
+    let value = |name: &str| {
+        headers
+            .fields
+            .iter()
+            .find(|field| field.name == name)
+            .map(|field| field.value.as_str())
+    };
+    assert_eq!(value("X-Long"), Some("first second third"));
+    assert_eq!(value("X-Empty"), Some("tail"));
+    assert_eq!(headers.fields.len(), 3);
+    assert!(parse_request_headers(&[" orphan", "Host: origin.example.test"]).is_err());
+    assert!(parse_request_headers(&["X-Long: first", " bad\u{7f}"]).is_err());
+
+    let response = parse_response_head(
+        b"HTTP/1.1 200 OK\r\nX-Note: one\r\n two\r\nContent-Length: 0\r\n\r\n",
+        "GET",
+    )
+    .unwrap();
+    assert_eq!(response.fields[0].value, "one two");
+    assert_eq!(response.body, ResponseBodyKind::ContentLength(0));
+}

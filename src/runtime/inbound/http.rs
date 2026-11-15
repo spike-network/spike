@@ -966,12 +966,7 @@ fn parse_response_head(bytes: &[u8], request_method: &str) -> Result<ParsedRespo
     if header_lines.len() > 256 {
         bail!("too many HTTP response headers");
     }
-    let mut fields = Vec::new();
-    for line in header_lines {
-        if !line.is_empty() {
-            fields.push(parse_header_field(line)?);
-        }
-    }
+    let fields = parse_header_fields(&header_lines)?;
 
     let content_lengths: Vec<&str> = fields
         .iter()
@@ -1386,13 +1381,7 @@ fn parse_request_headers(lines: &[&str]) -> Result<ParsedRequestHeaders> {
     if lines.len() > 256 {
         bail!("too many HTTP headers");
     }
-    let mut fields = Vec::new();
-    for line in lines {
-        if line.is_empty() {
-            continue;
-        }
-        fields.push(parse_header_field(line)?);
-    }
+    let fields = parse_header_fields(lines)?;
 
     let content_lengths: Vec<&str> = fields
         .iter()
@@ -1488,6 +1477,44 @@ fn parse_request_headers(lines: &[&str]) -> Result<ParsedRequestHeaders> {
     })
 }
 
+/// Parses a header block, joining obsolete folded continuation lines onto the
+/// previous field with a single space. Heads are always re-serialized from
+/// the parsed fields, so the fold never reaches the other side.
+fn parse_header_fields(lines: &[&str]) -> Result<Vec<HeaderField>> {
+    let mut fields: Vec<HeaderField> = Vec::new();
+    for line in lines {
+        if line.is_empty() {
+            continue;
+        }
+        if line.starts_with([' ', '\t']) {
+            let field = fields
+                .last_mut()
+                .context("folded HTTP header continuation without a field")?;
+            let continuation = line.trim_matches([' ', '\t']);
+            check_header_value(continuation)?;
+            if !continuation.is_empty() {
+                if !field.value.is_empty() {
+                    field.value.push(' ');
+                }
+                field.value.push_str(continuation);
+            }
+            continue;
+        }
+        fields.push(parse_header_field(line)?);
+    }
+    Ok(fields)
+}
+
+fn check_header_value(value: &str) -> Result<()> {
+    if value
+        .bytes()
+        .any(|byte| (byte < b' ' && byte != b'\t') || byte == 0x7f)
+    {
+        bail!("invalid control byte in HTTP header value");
+    }
+    Ok(())
+}
+
 fn parse_header_field(line: &str) -> Result<HeaderField> {
     if line.starts_with([' ', '\t']) {
         bail!("obsolete folded HTTP header");
@@ -1497,12 +1524,7 @@ fn parse_header_field(line: &str) -> Result<HeaderField> {
         bail!("invalid HTTP header name");
     }
     let value = raw_value.trim().to_string();
-    if value
-        .bytes()
-        .any(|byte| (byte < b' ' && byte != b'\t') || byte == 0x7f)
-    {
-        bail!("invalid control byte in HTTP header value");
-    }
+    check_header_value(&value)?;
     Ok(HeaderField {
         name: name.to_string(),
         value,
