@@ -307,6 +307,25 @@ impl ControlPlane {
         self.handle_network_change_inner("system-wake", true).await;
     }
 
+    /// Reports that the virtual network interface stopped accepting packets
+    /// and enhanced-mode capture was turned off as a result.
+    #[cfg_attr(not(any(target_os = "macos", windows)), allow(dead_code))]
+    pub(crate) fn report_tun_stopped(&self, cause: Option<&anyhow::Error>) {
+        let error = cause.map(|error| format!("{error:#}"));
+        warn!(
+            error = error.as_deref().unwrap_or("unknown"),
+            "virtual network interface stopped accepting packets; enhanced mode was turned off. {}",
+            crate::runtime::engine::TUN_STOPPED_RECOVERY
+        );
+        self.events.publish(
+            "capture.tun-stopped",
+            serde_json::json!({
+                "error": error,
+                "recovery": crate::runtime::engine::TUN_STOPPED_RECOVERY,
+            }),
+        );
+    }
+
     #[cfg(any(target_os = "linux", target_os = "macos", windows, test))]
     async fn handle_network_change_inner(&self, source: &str, system_wake: bool) {
         #[cfg(target_os = "macos")]

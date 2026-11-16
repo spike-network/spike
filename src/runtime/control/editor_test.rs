@@ -2946,6 +2946,32 @@ mod tests {
         .unwrap();
     }
 
+    #[tokio::test]
+    async fn tun_stopped_report_publishes_the_driver_error_and_recovery() {
+        let fixture = Fixture::new();
+        std::fs::write(&fixture.active, "[Rule]\nFINAL,DIRECT\n").unwrap();
+        let plane = fixture.plane().await;
+        let cause = anyhow::anyhow!("No buffer space available").context("write macOS TUN packet");
+        plane.report_tun_stopped(Some(&cause));
+        plane.report_tun_stopped(None);
+        let events = plane
+            .events
+            .snapshot(0, 10, Some("capture.tun-stopped"))
+            .events;
+        assert_eq!(events.len(), 2);
+        assert_eq!(
+            events[0].data["error"],
+            "write macOS TUN packet: No buffer space available"
+        );
+        assert!(events[1].data["error"].is_null());
+        for event in &events {
+            assert_eq!(
+                event.data["recovery"],
+                crate::runtime::engine::TUN_STOPPED_RECOVERY
+            );
+        }
+    }
+
     async fn independent_plane(
         fixture: &Fixture,
         address: std::net::SocketAddr,

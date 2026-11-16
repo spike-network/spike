@@ -116,6 +116,10 @@ struct DrainStats {
     forced_by: Option<ShutdownSignal>,
 }
 
+/// Recovery guidance shown when the virtual network interface stops
+/// accepting packets.
+pub(crate) const TUN_STOPPED_RECOVERY: &str =
+    "Turn enhanced mode off and on again; if it keeps happening, restart Spike.";
 const INTERACTIVE_SHUTDOWN_DEADLINE: Duration = Duration::from_secs(2);
 const SHUTDOWN_IDLE_THRESHOLD: Duration = Duration::from_secs(1);
 
@@ -1328,7 +1332,11 @@ async fn run_with_shutdown_source(
             }
             accepted = receive_tun_connection(&mut tun_runtime) => {
                 let Some(accepted) = accepted else {
-                    anyhow::bail!("TUN driver stopped unexpectedly");
+                    let cause = match tun_runtime.take() {
+                        Some(runtime) => runtime.shutdown().await.err(),
+                        None => None,
+                    };
+                    return Err(tun_stopped_error(cause));
                 };
                 track_tun_connection(
                     &mut connection_tasks,
@@ -1628,9 +1636,13 @@ async fn run_dynamic_tun_manager(
             },
             accepted = receive_tun_connection(&mut tcp) => {
                 let Some(accepted) = accepted else {
-                    warn!("hot TUN driver stopped unexpectedly");
                     let _ = plane.set_embedded_tun_gateway(None).await;
+                    let cause = match tcp.take() {
+                        Some(runtime) => runtime.shutdown().await.err(),
+                        None => None,
+                    };
                     let _ = stop_dynamic_tun(&mut tcp, &mut udp, &readiness).await;
+                    plane.report_tun_stopped(cause.as_ref());
                     dns_registration = None;
                     connections.abort_all();
                     while connections.join_next().await.is_some() {}
@@ -1829,6 +1841,14 @@ async fn receive_explicit_connection(
         accepted.recv().await
     } else {
         std::future::pending().await
+    }
+}
+
+fn tun_stopped_error(cause: Option<anyhow::Error>) -> anyhow::Error {
+    let message = "virtual network interface stopped accepting packets; restart Spike to recover";
+    match cause {
+        Some(cause) => cause.context(message),
+        None => anyhow::anyhow!(message),
     }
 }
 
@@ -3030,6 +3050,20 @@ impl WatchedContents {
 mod tests {
     use super::*;
     use std::sync::atomic::{AtomicBool, Ordering};
+
+    #[test]
+    fn tun_stopped_error_keeps_the_driver_cause_and_says_how_to_recover() {
+        let error = tun_stopped_error(Some(anyhow::anyhow!("write Linux TUN packet")));
+        assert_eq!(
+            format!("{error:#}"),
+            "virtual network interface stopped accepting packets; restart Spike to recover: \
+             write Linux TUN packet"
+        );
+        assert_eq!(
+            tun_stopped_error(None).to_string(),
+            "virtual network interface stopped accepting packets; restart Spike to recover"
+        );
+    }
 
     #[test]
     fn sniffed_transparent_requests_drive_protocol_and_extended_rules() {

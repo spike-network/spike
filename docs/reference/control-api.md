@@ -223,6 +223,13 @@ Wi-Fi authorization action and permission status, without a startup prompt or
 coordinate collection. Permission changes refresh identity. Real OS
 grant/revocation and Wi-Fi transition acceptance remain pending.
 
+When the virtual network interface keeps rejecting packet writes after its
+bounded retries, Core stops enhanced-mode capture, logs a warning with recovery
+guidance, and publishes `capture.tun-stopped` with `error` (the driver error, or
+null) and `recovery` (turn enhanced mode off and on again, then restart Spike if
+it recurs). A TUN capture configured at startup instead stops the runtime with an
+error that says to restart Spike.
+
 `suspend_requested` and `tfo_behaviour` are requested configuration, not evidence
 of completed host suspension or SYN-data negotiation. Core applies TFO overrides
 to new owned TCP connections in the documented transport scope. Captured DNS
