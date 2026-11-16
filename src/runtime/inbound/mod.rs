@@ -413,6 +413,7 @@ pub(crate) struct ConnectionActivity {
     sender: watch::Sender<Instant>,
     connection_marker: Arc<ArcSwapOption<ConnectionActivityMarker>>,
     pending_upload_bytes: Arc<std::sync::atomic::AtomicU64>,
+    pending_modified: Arc<std::sync::atomic::AtomicBool>,
     connection_id: Arc<std::sync::atomic::AtomicU64>,
     epoch: Instant,
     last_activity_us: Arc<std::sync::atomic::AtomicU64>,
@@ -450,6 +451,7 @@ impl ConnectionActivity {
                 sender,
                 connection_marker: Arc::new(ArcSwapOption::empty()),
                 pending_upload_bytes: Arc::new(std::sync::atomic::AtomicU64::new(0)),
+                pending_modified: Arc::new(std::sync::atomic::AtomicBool::new(false)),
                 connection_id: Arc::new(std::sync::atomic::AtomicU64::new(0)),
                 epoch,
                 last_activity_us: Arc::clone(&last_activity_us),
@@ -467,12 +469,15 @@ impl ConnectionActivity {
         marker.mark();
         self.connection_marker.store(Some(Arc::new(marker)));
         self.flush_pending_upload_bytes();
+        self.flush_pending_modified();
         self.connection_id
             .store(connection_id, std::sync::atomic::Ordering::Release);
     }
 
     pub(crate) fn clear_binding(&self) {
         self.connection_marker.store(None);
+        self.pending_modified
+            .store(false, std::sync::atomic::Ordering::Relaxed);
         self.connection_id
             .store(0, std::sync::atomic::Ordering::Release);
     }
@@ -536,6 +541,28 @@ impl ConnectionActivity {
             |current| Some(current.saturating_add(bytes)),
         );
         self.flush_pending_upload_bytes();
+    }
+
+    /// Marks the bound connection as modified by a rewrite, map-local rule or
+    /// script. A change made before the connection exists is kept until
+    /// `bind`.
+    pub(crate) fn mark_modified(&self) {
+        self.pending_modified
+            .store(true, std::sync::atomic::Ordering::Release);
+        self.flush_pending_modified();
+    }
+
+    fn flush_pending_modified(&self) {
+        let marker = self.connection_marker.load();
+        let Some(marker) = marker.as_ref() else {
+            return;
+        };
+        if self
+            .pending_modified
+            .swap(false, std::sync::atomic::Ordering::AcqRel)
+        {
+            marker.mark_modified();
+        }
     }
 
     fn flush_pending_upload_bytes(&self) {

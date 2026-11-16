@@ -1038,6 +1038,7 @@ struct ConnectionCounters {
     upload_bytes: CacheLineCounter,
     download_bytes: CacheLineCounter,
     first_remote_byte_recorded: std::sync::atomic::AtomicBool,
+    modified: std::sync::atomic::AtomicBool,
 }
 
 impl ConnectionActivityMarker {
@@ -1048,6 +1049,7 @@ impl ConnectionActivityMarker {
                 upload_bytes: CacheLineCounter::default(),
                 download_bytes: CacheLineCounter::default(),
                 first_remote_byte_recorded: std::sync::atomic::AtomicBool::new(false),
+                modified: std::sync::atomic::AtomicBool::new(false),
             }),
             started: Instant::now(),
             runtime_metrics,
@@ -1099,6 +1101,16 @@ impl ConnectionActivityMarker {
                 .first_remote_byte
                 .observe(self.started.elapsed());
         }
+    }
+
+    /// Records that a rewrite, map-local rule or script changed traffic on
+    /// this connection.
+    pub(crate) fn mark_modified(&self) {
+        self.counters.modified.store(true, Ordering::Relaxed);
+    }
+
+    fn modified(&self) -> bool {
+        self.counters.modified.load(Ordering::Relaxed)
     }
 
     fn bytes(&self) -> (u64, u64) {
@@ -1253,6 +1265,7 @@ struct LiveConnectionSnapshot {
     view: Arc<ControlConnection>,
     duration_ms: u128,
     kill_requested: bool,
+    modified: bool,
     upload_bytes: u64,
     download_bytes: u64,
 }
@@ -1284,6 +1297,7 @@ impl LiveConnectionSnapshot {
         let mut record = (*self.view).clone();
         record.duration_ms = Some(self.duration_ms);
         record.kill_requested = self.kill_requested;
+        record.modified |= self.modified;
         record.upload_bytes = self.upload_bytes;
         record.download_bytes = self.download_bytes;
         record
@@ -1528,6 +1542,7 @@ impl ConnectionLog {
                     started_unix_ms,
                     duration_ms: None,
                     kill_requested: false,
+                    modified: false,
                     upload_bytes: 0,
                     download_bytes: 0,
                     process: None,
@@ -1746,6 +1761,7 @@ impl ConnectionLog {
                 ConnectionCancellation::Control | ConnectionCancellation::PolicyChanged
             );
             (record.upload_bytes, record.download_bytes) = connection.activity.bytes();
+            record.modified |= connection.activity.modified();
             add_traffic(
                 state
                     .finished_policy_traffic
@@ -2201,6 +2217,7 @@ fn snapshot_live_connections(state: &ConnectionState) -> Vec<LiveConnectionSnaps
                     connection.cancellation_reason,
                     ConnectionCancellation::Control | ConnectionCancellation::PolicyChanged
                 ),
+                modified: connection.activity.modified(),
                 upload_bytes,
                 download_bytes,
             }
@@ -3524,6 +3541,7 @@ mod auth_tests {
             started_unix_ms: 1,
             duration_ms: Some(10),
             kill_requested: false,
+            modified: false,
             upload_bytes,
             download_bytes,
             process: Some(crate::runtime::ControlProcessMetadata {

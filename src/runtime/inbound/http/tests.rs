@@ -926,6 +926,79 @@ async fn response_rewrite_context(with_script: bool) -> (ResponseRewriteFixture,
 }
 
 #[tokio::test]
+async fn header_rewrites_mark_only_the_changed_connection_as_modified() {
+    let (_fixture, ctx) = response_rewrite_context(false).await;
+    let log = ConnectionLog::new(16);
+    let mut modified = Vec::new();
+    for url in [
+        "http://response.example.test/check",
+        "http://other.example.test/check",
+    ] {
+        let connection = log
+            .start(
+                "127.0.0.1:1000".into(),
+                "example.test".into(),
+                80,
+                "DIRECT".into(),
+                "http",
+            )
+            .await;
+        ctx.activity
+            .bind(connection.id(), connection.activity_marker());
+        let mut response = ParsedResponseHead {
+            status_line: "HTTP/1.1 200 OK".into(),
+            status: 200,
+            fields: vec![HeaderField {
+                name: "X-Step".into(),
+                value: "original".into(),
+            }],
+            body: ResponseBodyKind::None,
+            upgrade_protocols: Vec::new(),
+            connection_tokens: HashSet::new(),
+        };
+        apply_response_rewrites(Some(&ctx), url, &mut response).unwrap();
+        ctx.activity.clear_binding();
+        modified.push(connection.id());
+    }
+    let (_, live, _) = log.snapshot().await;
+    let flag = |id: u64| live.iter().find(|c| c.id == id).unwrap().modified;
+    assert!(flag(modified[0]));
+    assert!(!flag(modified[1]));
+
+    log.finish(modified[0], true, None).await;
+    let (_, _, recent) = log.snapshot().await;
+    assert!(recent.iter().any(|c| c.id == modified[0] && c.modified));
+}
+
+#[tokio::test]
+async fn a_change_before_the_connection_starts_is_kept_until_bind() {
+    let log = ConnectionLog::new(16);
+    let (activity, _receiver) = ConnectionActivity::channel();
+    let mut ids = Vec::new();
+    for mark in [true, false] {
+        if mark {
+            activity.mark_modified();
+        }
+        let connection = log
+            .start(
+                "127.0.0.1:1000".into(),
+                "example.test".into(),
+                80,
+                "DIRECT".into(),
+                "http",
+            )
+            .await;
+        activity.bind(connection.id(), connection.activity_marker());
+        activity.clear_binding();
+        ids.push(connection.id());
+    }
+    let (_, live, _) = log.snapshot().await;
+    let flag = |id: u64| live.iter().find(|c| c.id == id).unwrap().modified;
+    assert!(flag(ids[0]));
+    assert!(!flag(ids[1]));
+}
+
+#[tokio::test]
 async fn response_rewrites_capture_final_headers_and_body_without_consuming_next_response() {
     use base64::Engine as _;
 

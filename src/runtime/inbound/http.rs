@@ -3004,6 +3004,7 @@ where
     let Some(mapped) = ctx.http_inspect.map_local.resolve(url).await? else {
         return Ok(false);
     };
+    ctx.activity.mark_modified();
     let capture_id = ctx
         .http_capture
         .begin(crate::runtime::http_capture::HttpCaptureBegin {
@@ -3173,10 +3174,14 @@ where
             .retain(|field| !field.name.eq_ignore_ascii_case("content-encoding"));
         body = decoded;
     }
-    if rewrite_wants && body.len() <= REQUEST_REWRITE_BODY {
-        ctx.http_inspect
+    if rewrite_wants
+        && body.len() <= REQUEST_REWRITE_BODY
+        && ctx
+            .http_inspect
             .body
-            .apply(BodyDirection::Request, url, &mut body);
+            .apply(BodyDirection::Request, url, &mut body)
+    {
+        ctx.activity.mark_modified();
     }
     headers.set_content_length(body.len() as u64);
     Ok(Some(body))
@@ -3310,10 +3315,14 @@ where
     } else {
         raw
     };
-    if rewrite_wants && body.len() <= RESPONSE_REWRITE_BODY {
-        ctx.http_inspect
+    if rewrite_wants
+        && body.len() <= RESPONSE_REWRITE_BODY
+        && ctx
+            .http_inspect
             .body
-            .apply(BodyDirection::Response, url, &mut body);
+            .apply(BodyDirection::Response, url, &mut body)
+    {
+        ctx.activity.mark_modified();
     }
     response.set_content_length(body.len() as u64);
     Ok(Some(BufferedResponseBody::Inspectable(body, trailers)))
@@ -3383,9 +3392,11 @@ async fn apply_request_script(
         return Err(EarlyHttpResponse::reject().into());
     }
     if let Some(response) = result.response {
+        ctx.activity.mark_modified();
         return Ok(Some(response));
     }
     if result.url != *target {
+        ctx.activity.mark_modified();
         let (host, port, _) = parse_absolute_url(&result.url, headers.upgrade_requested)?;
         let implicit = if result.url.starts_with("https://") {
             443
@@ -3395,10 +3406,14 @@ async fn apply_request_script(
         headers.set_or_replace_host(&host, port, implicit);
         *target = result.url;
     }
-    if !result.headers.is_empty() {
+    if !result.headers.is_empty() && result.headers != pairs {
+        ctx.activity.mark_modified();
         headers.set_pairs(result.headers);
     }
     if let Some(next_body) = result.body {
+        if body.as_deref() != Some(next_body.as_slice()) {
+            ctx.activity.mark_modified();
+        }
         headers.set_content_length(next_body.len() as u64);
         *body = Some(next_body);
     }
@@ -3452,11 +3467,17 @@ async fn apply_response_script_optional(
     if result.abort {
         bail!("http-response script aborted the connection");
     }
-    if let Some(status) = result.status {
+    if let Some(status) = result.status
+        && status != response.status
+    {
+        ctx.activity.mark_modified();
         response.status = status;
         response.status_line = format!("HTTP/1.1 {status}");
     }
     if let Some(headers) = result.headers {
+        if headers != response.pairs() {
+            ctx.activity.mark_modified();
+        }
         response.fields = headers
             .into_iter()
             .map(|(name, value)| HeaderField { name, value })
@@ -3469,9 +3490,12 @@ async fn apply_response_script_optional(
             .collect::<Result<_>>()
             .context("http-response script returned invalid trailers")?;
     }
-    if let Some(body) = result.body {
-        response.set_content_length(body.len() as u64);
-        return Ok(Some(body));
+    if let Some(next_body) = result.body {
+        if body.as_deref() != Some(next_body.as_slice()) {
+            ctx.activity.mark_modified();
+        }
+        response.set_content_length(next_body.len() as u64);
+        return Ok(Some(next_body));
     }
     Ok(body)
 }
@@ -3491,11 +3515,15 @@ fn apply_plaintext_rewrites(
     if !ctx.http_inspect.enabled() {
         return Ok(());
     }
-    let mut fields = headers.pairs();
+    let original = headers.pairs();
+    let mut fields = original.clone();
     ctx.http_inspect
         .rewrite
         .apply_request_headers(target, &mut fields)?;
-    headers.set_pairs(fields);
+    if fields != original {
+        ctx.activity.mark_modified();
+        headers.set_pairs(fields);
+    }
     match ctx
         .http_inspect
         .rewrite
@@ -3504,6 +3532,7 @@ fn apply_plaintext_rewrites(
         UrlRewriteOutcome::Unchanged => Ok(()),
         UrlRewriteOutcome::Reject => Err(EarlyHttpResponse::reject().into()),
         UrlRewriteOutcome::Redirect { status, location } => {
+            ctx.activity.mark_modified();
             Err(EarlyHttpResponse::redirect(status, location).into())
         }
         UrlRewriteOutcome::Header { url } => {
@@ -3511,6 +3540,7 @@ fn apply_plaintext_rewrites(
             let implicit = if url.starts_with("https://") { 443 } else { 80 };
             headers.set_or_replace_host(&host, port, implicit);
             *target = url;
+            ctx.activity.mark_modified();
             Ok(())
         }
     }
@@ -3527,18 +3557,22 @@ fn apply_response_rewrites(
     if ctx.http_inspect.rewrite.headers.is_empty() {
         return Ok(());
     }
-    let mut fields = response
+    let original: Vec<_> = response
         .fields
         .iter()
         .map(|field| (field.name.clone(), field.value.clone()))
         .collect();
+    let mut fields = original.clone();
     ctx.http_inspect
         .rewrite
         .apply_response_headers(url, &mut fields)?;
-    response.fields = fields
-        .into_iter()
-        .map(|(name, value)| HeaderField { name, value })
-        .collect();
+    if fields != original {
+        ctx.activity.mark_modified();
+        response.fields = fields
+            .into_iter()
+            .map(|(name, value)| HeaderField { name, value })
+            .collect();
+    }
     Ok(())
 }
 
@@ -3845,6 +3879,7 @@ async fn handle_h2_stream(
         }
     }
     if let Some(mapped) = ctx.http_inspect.map_local.resolve(&request_url).await? {
+        ctx.activity.mark_modified();
         let capture_id = ctx
             .http_capture
             .begin(crate::runtime::http_capture::HttpCaptureBegin {

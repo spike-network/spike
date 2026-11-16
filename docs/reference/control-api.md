@@ -952,6 +952,11 @@ Route refreshes retain the flow's classification. SOCKS5 sessions share transpor
 across destinations with the same policy and detected protocol, not across
 different protocol labels. Session capacity limits remain unchanged.
 
+`modified` is `true` once a header, URL or body rewrite, a map-local rule, or an
+`http-request` / `http-response` script changed a request or response the
+connection carried, including a redirect or mock response; it is omitted
+otherwise. A rule that matches but leaves the message unchanged does not set it.
+
 ### Connection timelines
 
 Connection snapshots optionally include `timeline`, with at most 64 observations

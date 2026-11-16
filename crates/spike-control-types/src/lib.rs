@@ -1517,6 +1517,10 @@ pub struct ControlConnection {
     pub duration_ms: Option<u128>,
     #[serde(default, skip_serializing_if = "is_false")]
     pub kill_requested: bool,
+    /// True once a rewrite, map-local rule or script changed a request or
+    /// response carried by this connection.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub modified: bool,
     #[serde(default)]
     pub upload_bytes: u64,
     #[serde(default)]
