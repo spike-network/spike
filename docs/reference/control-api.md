@@ -854,8 +854,9 @@ The private runtime FFI request `prefetch_profile_includes` takes an absolute
 downloads its remote includes through the active policy. It publishes them in a
 new cache generation that keeps every existing cache entry, so cached views and
 validation of that inactive profile work before it is activated. It does not
-switch or reload the active profile. A failed download publishes nothing and
-returns a fixed message without include URLs.
+switch or reload the active profile. It returns `prefetched: false` without
+touching the cache when the profile has no remote includes. A failed download
+publishes nothing and returns a fixed message without include URLs.
 
 Embedded snapshots also retain the original remote include documents, bounded
 by the loader's 128-document and 32 MiB limits. Ordinary CLI snapshots and

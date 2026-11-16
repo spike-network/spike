@@ -1074,8 +1074,8 @@ impl SpikeRuntime {
                     .context("serialize profile URL install plan")
             }
             RuntimeRequest::PrefetchProfileIncludes { path } => {
-                plane.prefetch_profile_includes(&path).await?;
-                Ok(json!({ "prefetched": true }))
+                let prefetched = plane.prefetch_profile_includes(&path).await?;
+                Ok(json!({ "prefetched": prefetched }))
             }
             RuntimeRequest::SwitchProfile {
                 name,
@@ -3476,6 +3476,16 @@ mod tests {
             |path: PathBuf| runtime.request(RuntimeRequest::PrefetchProfileIncludes { path });
         assert!(prefetch(PathBuf::from("Imported.conf")).is_err());
         assert!(prefetch(root.join("Missing.conf")).is_err());
+        let generations = || {
+            std::fs::read_dir(root.join("cache/remote-generations"))
+                .map_or(0, |entries| entries.count())
+        };
+        let before = generations();
+        assert_eq!(
+            prefetch(root.join("profile.conf")).unwrap()["prefetched"],
+            false
+        );
+        assert_eq!(generations(), before);
         assert_eq!(prefetch(imported.clone()).unwrap()["prefetched"], true);
         let checked = validate().unwrap();
         assert_eq!(checked["summary"]["proxies"], 1);

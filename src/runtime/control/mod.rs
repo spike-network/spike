@@ -625,7 +625,7 @@ impl ControlPlane {
     /// Downloads the remote includes of an installed profile through the
     /// active policy and publishes them with the existing cache entries, so an
     /// imported profile can be inspected and edited before it is activated.
-    pub async fn prefetch_profile_includes(&self, path: &Path) -> Result<()> {
+    pub async fn prefetch_profile_includes(&self, path: &Path) -> Result<bool> {
         ensure!(
             path.is_absolute()
                 && path
@@ -634,6 +634,12 @@ impl ControlPlane {
                 && path.is_file(),
             "profile is unavailable"
         );
+        let options = crate::profile::ParseOptions::default();
+        if !crate::runtime::provider::remote_include::has_remote_includes(path, &options)
+            .map_err(|_| anyhow!("profile is invalid"))?
+        {
+            return Ok(false);
+        }
         let snap = self.state.load_full();
         let generation = Arc::new(
             crate::runtime::provider::cache_generation::CacheGeneration::begin(
@@ -653,7 +659,7 @@ impl ControlPlane {
         // Loader errors can contain include URLs, which may carry credentials.
         crate::runtime::provider::remote_include::load_profile_documents(
             path,
-            &crate::profile::ParseOptions::default(),
+            &options,
             generation.directory(),
             false,
             true,
@@ -674,7 +680,8 @@ impl ControlPlane {
             prepared.prepare_commit()
         })
         .await??;
-        generation.commit()
+        generation.commit()?;
+        Ok(true)
     }
 
     pub(crate) async fn refresh_managed_profile(&self, force: bool) -> Result<bool> {

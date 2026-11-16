@@ -540,6 +540,15 @@ fn apply_loaded_modules_kind(
     Ok(profile)
 }
 
+/// Whether loading `path` would fetch remote include documents.
+pub(crate) fn has_remote_includes(path: &Path, options: &ParseOptions) -> Result<bool> {
+    let discovered =
+        parse_file(path, options).with_context(|| format!("parse {}", path.display()))?;
+    Ok(include_references(&discovered)
+        .iter()
+        .any(|include| remote_cache::looks_like_url(&include.path)))
+}
+
 fn include_references(profile: &Profile) -> Vec<IncludeReference> {
     profile
         .sections
