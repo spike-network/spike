@@ -1067,6 +1067,14 @@ impl PolicyTable {
                     }
                     let mut added = 0usize;
                     for ext in list {
+                        // Subscriptions often restate built-in policies such as
+                        // `DIRECT = direct`; those stay built-in, not members.
+                        if BUILTIN_POLICIES
+                            .iter()
+                            .any(|builtin| builtin.eq_ignore_ascii_case(ext.name.trim()))
+                        {
+                            continue;
+                        }
                         if !name_matches_filter(&ext.name, gdef.policy_regex_filter.as_deref()) {
                             continue;
                         }

@@ -2345,6 +2345,44 @@ Provider = select, policy-path=policy-path/nodes.list
     table.validate_compiled_policy_names().unwrap();
 }
 
+#[tokio::test]
+async fn policy_path_skips_entries_that_restate_builtin_policies() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(
+        dir.path().join("sub.conf"),
+        "[Proxy]\nDIRECT = direct\nreject = reject\nNode = http, 192.0.2.1, 80\n",
+    )
+    .unwrap();
+    let profile = parse_str(
+        "[Proxy Group]\nProvider = select, policy-path=sub.conf\n",
+        &ParseOptions {
+            expand_includes: false,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let mut table = PolicyTable::from_profile(&profile).unwrap();
+    let report = table
+        .load_policy_paths(
+            &profile,
+            crate::runtime::provider::policy_path::PolicyPathLoadOptions {
+                base_dir: dir.path().to_path_buf(),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+
+    assert!(report.ok());
+    assert_eq!(table.find_group("Provider").unwrap().members, ["Node"]);
+    assert_eq!(
+        table.external_leaves(),
+        [("Node".to_owned(), "Provider".to_owned())]
+    );
+    assert!(table.find_leaf("Provider/DIRECT").is_none());
+    table.validate_compiled_policy_names().unwrap();
+}
+
 #[test]
 fn include_other_group_preserves_separately_declared_group_member() {
     let profile = parse_str(
