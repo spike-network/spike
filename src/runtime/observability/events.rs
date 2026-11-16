@@ -491,13 +491,14 @@ fn classify_event(kind: &str, data: &Value) -> EventMetadata {
         "rule" => "rule",
         _ => "runtime",
     };
-    let severity = if kind.contains("failed") || kind.contains("error") {
-        "error"
-    } else if kind.contains("fallback") || kind.contains("cancel") || kind.contains("warning") {
-        "warning"
-    } else {
-        "info"
-    };
+    let severity =
+        if kind.contains("failed") || kind.contains("error") || kind == "capture.tun-stopped" {
+            "error"
+        } else if kind.contains("fallback") || kind.contains("cancel") || kind.contains("warning") {
+            "warning"
+        } else {
+            "info"
+        };
     let (summary, action) = match kind {
         "runtime.reloaded" => (
             "Runtime configuration reloaded",
@@ -560,6 +561,10 @@ fn classify_event(kind: &str, data: &Value) -> EventMetadata {
             "Runtime feature changed",
             Some(("overview", "Open overview")),
         ),
+        "capture.tun-stopped" => (
+            "Virtual network interface stopped accepting packets",
+            Some(("overview", "Open overview")),
+        ),
         "script.log" | "script.logbook" => ("Script log entry", Some(("logs", "Open logs"))),
         "script.notification" => ("Script notification", None),
         "rule.notification" => ("Rule matched", Some(("config", "Open config"))),
@@ -594,6 +599,14 @@ mod metadata_tests {
         assert_eq!(auth.summary, "Tailscale auth key needs attention");
         let authorized = classify_event("tailscale.authorized", &Value::Null);
         assert_eq!(authorized.severity, "info");
+
+        let stopped = classify_event("capture.tun-stopped", &Value::Null);
+        assert_eq!(stopped.category, "capture");
+        assert_eq!(stopped.severity, "error");
+        assert_eq!(
+            stopped.summary,
+            "Virtual network interface stopped accepting packets"
+        );
     }
 }
 
