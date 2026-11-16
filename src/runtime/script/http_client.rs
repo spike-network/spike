@@ -41,6 +41,8 @@ pub(crate) struct ScriptHttpResponse {
     pub error: Option<String>,
     pub status: u16,
     pub headers: Value,
+    /// Trailer section, shaped like `headers`; empty when the response had none.
+    pub trailers: Value,
     pub data: Value,
 }
 
@@ -58,6 +60,7 @@ pub(crate) async fn execute(
             error: Some(format!("{error:#}")),
             status: 0,
             headers: Value::Null,
+            trailers: Value::Null,
             data: Value::Null,
         },
     }
@@ -173,38 +176,54 @@ async fn exchange(
             .await
             .with_context(|| format!("dial $httpClient via `{policy}`"))?
     };
-    let stream = if https {
-        crate::runtime::transport::tls::wrap_tls_stream_proxy_configured(
+    // gRPC endpoints only speak HTTP/2, so HTTPS offers it ahead of HTTP/1.1.
+    let (stream, http2) = if https {
+        let (stream, negotiated) = crate::runtime::transport::tls::wrap_tls_stream_negotiated(
             stream,
             host,
             Some(host),
             request.insecure,
-            None,
-            &["http/1.1".into()],
-            None,
+            &["h2".into(), "http/1.1".into()],
         )
-        .await?
+        .await?;
+        (stream, negotiated.as_deref() == Some(b"h2"))
     } else {
-        stream
+        (stream, false)
     };
     let path = match url.query() {
         Some(query) => format!("{}?{query}", url.path()),
         None => url.path().to_string(),
     };
-    let host_header = if (https && port == 443) || (!https && port == 80) {
+    let mut host_header = if (https && port == 443) || (!https && port == 80) {
         authority_host.to_string()
     } else {
         format!("{authority_host}:{port}")
     };
+    if http2
+        && let Some((_, value)) = request
+            .headers
+            .iter()
+            .find(|(name, _)| name.eq_ignore_ascii_case("host"))
+    {
+        host_header = value.clone();
+    }
+    let path = if path.is_empty() { "/" } else { path.as_str() };
     let method = request
         .method
         .parse::<Method>()
         .with_context(|| format!("invalid HTTP method `{}`", request.method))?;
-    let mut builder = Request::builder()
-        .method(method)
-        .uri(if path.is_empty() { "/" } else { path.as_str() })
-        .header(hyper::header::HOST, host_header)
-        .header(hyper::header::CONNECTION, "close");
+    let mut builder = if http2 {
+        Request::builder()
+            .method(method)
+            .version(hyper::Version::HTTP_2)
+            .uri(format!("https://{host_header}{path}"))
+    } else {
+        Request::builder()
+            .method(method)
+            .uri(path)
+            .header(hyper::header::HOST, host_header)
+            .header(hyper::header::CONNECTION, "close")
+    };
     if !request
         .headers
         .iter()
@@ -216,6 +235,9 @@ async fn exchange(
         );
     }
     for (name, value) in &request.headers {
+        if http2 && is_connection_specific(name) {
+            continue;
+        }
         builder = builder.header(name.as_str(), value.as_str());
     }
     if let Some(authorization) = authorization {
@@ -236,16 +258,34 @@ async fn exchange(
     let request_msg = builder
         .body(Full::new(Bytes::from(body)))
         .context("build $httpClient request")?;
-    let (mut sender, connection) = hyper::client::conn::http1::handshake(TokioIo::new(stream))
+    let (response, _connection) = if http2 {
+        let (mut sender, connection) = hyper::client::conn::http2::handshake(
+            hyper_util::rt::TokioExecutor::new(),
+            TokioIo::new(stream),
+        )
         .await
-        .context("$httpClient HTTP handshake")?;
-    let _connection = AbortOnDrop(crate::runtime::dns::spawn_connector_task(async move {
-        let _ = connection.await;
-    }));
-    let response = sender
-        .send_request(request_msg)
-        .await
-        .context("$httpClient response")?;
+        .context("$httpClient HTTP/2 handshake")?;
+        let connection = AbortOnDrop(crate::runtime::dns::spawn_connector_task(async move {
+            let _ = connection.await;
+        }));
+        let response = sender
+            .send_request(request_msg)
+            .await
+            .context("$httpClient response")?;
+        (response, connection)
+    } else {
+        let (mut sender, connection) = hyper::client::conn::http1::handshake(TokioIo::new(stream))
+            .await
+            .context("$httpClient HTTP handshake")?;
+        let connection = AbortOnDrop(crate::runtime::dns::spawn_connector_task(async move {
+            let _ = connection.await;
+        }));
+        let response = sender
+            .send_request(request_msg)
+            .await
+            .context("$httpClient response")?;
+        (response, connection)
+    };
     let status = response.status().as_u16();
     let header_map = response.headers().clone();
     let body_limit = if request.binary_mode {
@@ -254,14 +294,22 @@ async fn exchange(
         MAX_BODY
     };
     let mut body = Vec::new();
+    let mut trailers = hyper::HeaderMap::new();
     let mut incoming = response.into_body();
     while let Some(frame) = incoming.frame().await {
         let frame = frame.context("$httpClient body")?;
-        if let Some(data) = frame.data_ref() {
-            if body.len().saturating_add(data.len()) > body_limit {
-                bail!("$httpClient response exceeds {body_limit} bytes");
+        match frame.into_data() {
+            Ok(data) => {
+                if body.len().saturating_add(data.len()) > body_limit {
+                    bail!("$httpClient response exceeds {body_limit} bytes");
+                }
+                body.extend_from_slice(&data);
             }
-            body.extend_from_slice(data);
+            Err(frame) => {
+                if let Ok(section) = frame.into_trailers() {
+                    trailers.extend(section);
+                }
+            }
         }
     }
     let body = if request.method.eq_ignore_ascii_case("HEAD") || matches!(status, 204 | 304) {
@@ -273,8 +321,23 @@ async fn exchange(
         error: None,
         status,
         headers: encode_headers(&header_map, request.full_header_mode),
+        trailers: encode_headers(&trailers, request.full_header_mode),
         data: encode_body(&body, request.binary_mode),
     })
+}
+
+/// Fields HTTP/2 forbids (RFC 9113 section 8.2.2); the authority comes from the URL or `Host`.
+fn is_connection_specific(name: &str) -> bool {
+    [
+        "connection",
+        "host",
+        "keep-alive",
+        "proxy-connection",
+        "transfer-encoding",
+        "upgrade",
+    ]
+    .iter()
+    .any(|field| name.eq_ignore_ascii_case(field))
 }
 
 fn prepare_url(

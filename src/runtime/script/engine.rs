@@ -690,7 +690,11 @@ fn run_session(
                     ));
                     let args = serde_json::json!([
                         response.error,
-                        { "status": response.status, "headers": response.headers },
+                        {
+                            "status": response.status,
+                            "headers": response.headers,
+                            "trailers": response.trailers
+                        },
                         response.data
                     ]);
                     invoke(&ctx, id, &args)?;
@@ -2196,7 +2200,7 @@ mod permit_tests {
         let url =
             serde_json::to_string(&format!("http://{}/", listener.local_addr().unwrap())).unwrap();
         let code = format!(
-            "$httpClient.get({url}, function(e,r,d) {{$done({{error:e||null,status:r.status,data:d}});}});"
+            "$httpClient.get({url}, function(e,r,d) {{$done({{error:e||null,status:r.status,trailers:r&&r.trailers,data:d}});}});"
         );
         harness.engine.select_member("Pick", "B").await.unwrap();
         let rejected = harness.evaluate(code.clone()).await.unwrap();
@@ -2218,7 +2222,8 @@ mod permit_tests {
             }
             stream
                 .write_all(
-                    b"HTTP/1.1 200 OK\r\nContent-Length: 9\r\nConnection: close\r\n\r\nmock-body",
+                    b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n\
+                      9\r\nmock-body\r\n0\r\ngrpc-status: 0\r\n\r\n",
                 )
                 .await
                 .unwrap();
@@ -2227,6 +2232,7 @@ mod permit_tests {
         assert!(response.value["error"].is_null());
         assert_eq!(response.value["status"], 200);
         assert_eq!(response.value["data"], "mock-body");
+        assert_eq!(response.value["trailers"]["grpc-status"], "0");
         assert_eq!(
             harness.source.current_selection("Pick").await.as_deref(),
             Some("A")

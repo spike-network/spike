@@ -141,3 +141,117 @@ async fn compressed_responses_decode_or_return_callback_error_without_body() {
     headers.insert(hyper::header::CONTENT_ENCODING, "gzip".parse().unwrap());
     assert!(decode_response_body(&headers, &gzip, 8).is_err());
 }
+
+#[tokio::test]
+async fn chunked_http1_trailers_reach_the_script() {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let server = tokio::spawn(async move {
+        let (mut stream, _) = listener.accept().await.unwrap();
+        let mut received = Vec::new();
+        while !received.ends_with(b"\r\n\r\n") {
+            received.push(stream.read_u8().await.unwrap());
+        }
+        stream
+            .write_all(
+                b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nTrailer: grpc-status\r\n\r\n\
+                  9\r\nmock-body\r\n0\r\ngrpc-status: 0\r\n\r\n",
+            )
+            .await
+            .unwrap();
+    });
+    let engine = Arc::new(PolicyEngine::new(
+        crate::runtime::policy::PolicyTable::from_profile(
+            &crate::profile::parse_str("[Rule]\nFINAL,DIRECT\n", &Default::default()).unwrap(),
+        )
+        .unwrap(),
+    ));
+    let response = execute(
+        request(format!("http://127.0.0.1:{port}/")),
+        None,
+        Some(&engine),
+        None,
+        None,
+    )
+    .await;
+    server.await.unwrap();
+    assert!(response.error.is_none(), "{:?}", response.error);
+    assert_eq!(response.data, "mock-body");
+    assert_eq!(response.trailers, serde_json::json!({"grpc-status": "0"}));
+}
+
+#[tokio::test]
+async fn https_negotiates_http2_and_returns_grpc_trailers() {
+    use http_body_util::StreamBody;
+    use hyper::body::Frame;
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let certified = rcgen::generate_simple_self_signed(vec!["grpc.example.test".into()]).unwrap();
+    let mut tls = rustls::ServerConfig::builder_with_provider(Arc::new(
+        rustls::crypto::ring::default_provider(),
+    ))
+    .with_safe_default_protocol_versions()
+    .unwrap()
+    .with_no_client_auth()
+    .with_single_cert(
+        vec![certified.cert.der().clone()],
+        rustls_pki_types::PrivatePkcs8KeyDer::from(certified.signing_key.serialize_der()).into(),
+    )
+    .unwrap();
+    tls.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
+    let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(tls));
+    let server = tokio::spawn(async move {
+        let (stream, _) = listener.accept().await.unwrap();
+        let stream = acceptor.accept(stream).await.unwrap();
+        let service =
+            hyper::service::service_fn(|request: Request<hyper::body::Incoming>| async move {
+                assert_eq!(request.version(), hyper::Version::HTTP_2);
+                assert_eq!(request.uri().path(), "/mock.Service/Call");
+                assert_eq!(request.headers()["te"], "trailers");
+                let body = request.into_body().collect().await.unwrap().to_bytes();
+                assert_eq!(&body[..], b"\0\0\0\0\0");
+                let mut trailers = hyper::HeaderMap::new();
+                trailers.insert("grpc-status", "7".parse().unwrap());
+                trailers.insert("grpc-message", "mock-denied".parse().unwrap());
+                let frames: Vec<Result<Frame<Bytes>, std::convert::Infallible>> =
+                    vec![Ok(Frame::data(Bytes::new())), Ok(Frame::trailers(trailers))];
+                Ok::<_, std::convert::Infallible>(
+                    hyper::Response::builder()
+                        .header("content-type", "application/grpc")
+                        .body(StreamBody::new(futures_util::stream::iter(frames)))
+                        .unwrap(),
+                )
+            });
+        let _ = hyper::server::conn::http2::Builder::new(hyper_util::rt::TokioExecutor::new())
+            .serve_connection(TokioIo::new(stream), service)
+            .await;
+    });
+    let engine = Arc::new(PolicyEngine::new(
+        crate::runtime::policy::PolicyTable::from_profile(
+            &crate::profile::parse_str("[Rule]\nFINAL,DIRECT\n", &Default::default()).unwrap(),
+        )
+        .unwrap(),
+    ));
+    let mut req = request(format!("https://127.0.0.1:{port}/mock.Service/Call"));
+    req.method = "POST".into();
+    req.insecure = true;
+    req.headers = vec![
+        ("content-type".into(), "application/grpc".into()),
+        ("te".into(), "trailers".into()),
+        ("connection".into(), "keep-alive".into()),
+    ];
+    req.body = Some(vec![0; 5]);
+    req.full_header_mode = true;
+    let response = execute(req, None, Some(&engine), None, None).await;
+    assert!(response.error.is_none(), "{:?}", response.error);
+    assert_eq!(response.status, 200);
+    assert_eq!(
+        response.trailers,
+        serde_json::json!([
+            {"field": "grpc-status", "value": "7"},
+            {"field": "grpc-message", "value": "mock-denied"}
+        ])
+    );
+    server.abort();
+}
