@@ -849,6 +849,14 @@ The private runtime FFI counterpart `read_cached_profile_section_view` accepts
 the owning runtime's cache and installed-module directories. It can preview an
 inactive configuration and does not switch or reload the active profile.
 
+The private runtime FFI request `prefetch_profile_includes` takes an absolute
+`.conf` `path`, normally a profile the native client has just imported, and
+downloads its remote includes through the active policy. It publishes them in a
+new cache generation that keeps every existing cache entry, so cached views and
+validation of that inactive profile work before it is activated. It does not
+switch or reload the active profile. A failed download publishes nothing and
+returns a fixed message without include URLs.
+
 Embedded snapshots also retain the original remote include documents, bounded
 by the loader's 128-document and 32 MiB limits. Ordinary CLI snapshots and
 validation candidates do not retain this extra copy. Retained documents have no

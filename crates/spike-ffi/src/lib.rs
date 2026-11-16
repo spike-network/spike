@@ -464,6 +464,9 @@ enum RuntimeRequest {
         url: String,
         directory: PathBuf,
     },
+    PrefetchProfileIncludes {
+        path: PathBuf,
+    },
     SwitchProfile {
         name: String,
         expected_profile: Option<PathBuf>,
@@ -1069,6 +1072,10 @@ impl SpikeRuntime {
             RuntimeRequest::PlanProfileUrlInstall { url, directory } => {
                 serde_json::to_value(plane.plan_profile_url_install(&url, &directory).await?)
                     .context("serialize profile URL install plan")
+            }
+            RuntimeRequest::PrefetchProfileIncludes { path } => {
+                plane.prefetch_profile_includes(&path).await?;
+                Ok(json!({ "prefetched": true }))
             }
             RuntimeRequest::SwitchProfile {
                 name,
@@ -3427,6 +3434,70 @@ mod tests {
         runtime
             .request(serde_json::from_value(json!({"command":"reload"})).unwrap())
             .unwrap();
+        runtime.control.shutdown();
+        runtime.join();
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn embedded_runtime_prefetches_the_remote_includes_of_an_imported_profile() {
+        let (runtime, root, _) = start_test_runtime();
+        let server = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let url = format!(
+            "http://127.0.0.1:{}/Proxies.dconf?token=mock-secret",
+            server.local_addr().unwrap().port()
+        );
+        std::thread::spawn(move || {
+            for mut stream in server.incoming().flatten() {
+                let mut request = [0_u8; 2048];
+                let _ = stream.read(&mut request);
+                let text = "[Proxy]\nOne = direct\n";
+                let _ = write!(
+                    stream,
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{text}",
+                    text.len()
+                );
+            }
+        });
+        let imported = root.join("Imported.conf");
+        std::fs::write(
+            &imported,
+            format!("[Proxy]\n#!include {url}\n[Rule]\nFINAL,One\n"),
+        )
+        .unwrap();
+        let validate = || {
+            crate::profile_editor::request(
+                &json!({"command": "validate_cached_document", "path": imported, "cache_dir": root.join("cache")})
+                    .to_string(),
+            )
+        };
+        assert!(validate().is_err());
+        let prefetch =
+            |path: PathBuf| runtime.request(RuntimeRequest::PrefetchProfileIncludes { path });
+        assert!(prefetch(PathBuf::from("Imported.conf")).is_err());
+        assert!(prefetch(root.join("Missing.conf")).is_err());
+        assert_eq!(prefetch(imported.clone()).unwrap()["prefetched"], true);
+        let checked = validate().unwrap();
+        assert_eq!(checked["summary"]["proxies"], 1);
+        // The active profile keeps running from the cache it was built with.
+        assert!(
+            runtime
+                .request(RuntimeRequest::Reload {
+                    expected_profile: None
+                })
+                .is_ok()
+        );
+
+        std::fs::write(
+            &imported,
+            "[Proxy]\n#!include http://127.0.0.1:9/Missing.dconf?token=mock-secret\n[Rule]\nFINAL,DIRECT\n",
+        )
+        .unwrap();
+        let error = prefetch(imported.clone()).unwrap_err().to_string();
+        assert!(
+            !error.contains("mock-secret") && !error.contains("127.0.0.1"),
+            "{error}"
+        );
         runtime.control.shutdown();
         runtime.join();
         std::fs::remove_dir_all(root).unwrap();

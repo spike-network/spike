@@ -622,6 +622,61 @@ impl ControlPlane {
         crate::runtime::editor::profile_import::plan_downloaded_profile(url, &text, directory)
     }
 
+    /// Downloads the remote includes of an installed profile through the
+    /// active policy and publishes them with the existing cache entries, so an
+    /// imported profile can be inspected and edited before it is activated.
+    pub async fn prefetch_profile_includes(&self, path: &Path) -> Result<()> {
+        ensure!(
+            path.is_absolute()
+                && path
+                    .extension()
+                    .is_some_and(|ext| ext.eq_ignore_ascii_case("conf"))
+                && path.is_file(),
+            "profile is unavailable"
+        );
+        let snap = self.state.load_full();
+        let generation = Arc::new(
+            crate::runtime::provider::cache_generation::CacheGeneration::begin(
+                &self.directories.cache_dir,
+            )
+            .await?,
+        );
+        let mut policy = crate::runtime::provider::remote_cache::RemoteFetchPolicy::active(
+            Arc::clone(&snap.router),
+            Arc::clone(&snap.engine),
+            Arc::clone(&snap.geoip),
+        );
+        policy.require_cache_writes = true;
+        policy.pinned_cache = true;
+        policy.cache_generation = Some(Arc::clone(&generation));
+        let installed = self.directories.state_dir.join("modules");
+        // Loader errors can contain include URLs, which may carry credentials.
+        crate::runtime::provider::remote_include::load_profile_documents(
+            path,
+            &crate::profile::ParseOptions::default(),
+            generation.directory(),
+            false,
+            true,
+            &policy,
+            Some(installed.as_path()),
+            None,
+            false,
+            false,
+            false,
+        )
+        .await
+        .map_err(|_| {
+            anyhow!("Remote includes could not be downloaded; activate the profile to retry")
+        })?;
+        let prepared = Arc::clone(&generation);
+        tokio::task::spawn_blocking(move || {
+            prepared.verify_source()?;
+            prepared.prepare_commit()
+        })
+        .await??;
+        generation.commit()
+    }
+
     pub(crate) async fn refresh_managed_profile(&self, force: bool) -> Result<bool> {
         let snap = self.state.load_full();
         let Some(managed) = crate::profile::ManagedConfig::from_profile(&snap.profile)? else {

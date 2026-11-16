@@ -677,6 +677,26 @@ mod tests {
     }
 
     #[test]
+    fn import_keeps_remote_includes_for_the_runtime_to_fetch() {
+        let fixture = Fixture::new();
+        let source = b"[Proxy]\n#!include https://config.example.test/proxies.dconf\n[Proxy Group]\nAuto = select, DIRECT\n#!include https://config.example.test/groups.dconf\n[Rule]\nFINAL,DIRECT\n";
+        let root = fixture.write("Example.conf", source);
+        let plan = plan_profile_import(&root).unwrap();
+        assert_eq!(plan.files.len(), 1);
+        assert_eq!(plan.files[0].relative_path, Path::new("Example.conf"));
+    }
+
+    #[test]
+    fn downloaded_profile_keeps_remote_includes_for_the_runtime_to_fetch() {
+        let fixture = Fixture::new();
+        let text = "[Proxy]\n#!include https://config.example.test/proxies.dconf\n[Proxy Group]\nAuto = select, DIRECT\n[Rule]\nFINAL,DIRECT\n";
+        let plan =
+            plan_downloaded_profile("https://config.example.test/Main.conf", text, &fixture.0)
+                .unwrap();
+        assert_eq!(plan.main_file, Path::new("Main.conf"));
+    }
+
+    #[test]
     fn import_collects_legacy_script_paths_using_the_runtime_declaration_parser() {
         let fixture = Fixture::new();
         let root = fixture.write(
