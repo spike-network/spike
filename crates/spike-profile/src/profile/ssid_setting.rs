@@ -138,28 +138,112 @@ impl SsidSettings {
 }
 
 pub(super) fn validate_ssid_settings(profile: &Profile) -> Vec<Diagnostic> {
-    profile
+    let mut diagnostics = Vec::new();
+    let mut suspending = 0usize;
+    for entry in profile
         .sections_named("SSID Setting")
         .flat_map(|section| &section.entries)
-        .filter_map(|entry| {
-            let Entry::List { value, .. } = entry else {
-                return None;
-            };
-            SsidSetting::parse(value).err().map(|message| Diagnostic {
+    {
+        // Commented-out and disabled lines are not list entries.
+        let Entry::List { value, .. } = entry else {
+            continue;
+        };
+        match SsidSetting::parse(value) {
+            Ok(setting) => suspending += usize::from(setting.overrides.suspend == Some(true)),
+            Err(message) => diagnostics.push(Diagnostic {
                 severity: Severity::Error,
                 message,
                 line: Some(entry.line()),
                 file: entry.file().cloned(),
                 section: Some("SSID Setting".into()),
-            })
-        })
-        .collect()
+            }),
+        }
+    }
+    if suspending > 0
+        && let Some((line, file)) = include_all_networks_line(profile)
+    {
+        let entries = if suspending == 1 { "entry" } else { "entries" };
+        diagnostics.push(Diagnostic {
+            severity: Severity::Warning,
+            message: format!(
+                "include-all-networks=true while {suspending} [SSID Setting] {entries} \
+                 set suspend=true; the system may block traffic on those networks \
+                 while capture is suspended. Remove suspend=true or turn off \
+                 include-all-networks"
+            ),
+            line: Some(line),
+            file,
+            section: Some("General".into()),
+        });
+    }
+    diagnostics
+}
+
+/// Line of an effective `include-all-networks = true`, if any.
+fn include_all_networks_line(profile: &Profile) -> Option<(usize, Option<std::path::PathBuf>)> {
+    let entry = profile
+        .first_section("General")?
+        .entries
+        .iter()
+        .rev()
+        .find(|entry| {
+            matches!(entry, Entry::KeyValue { key, .. }
+                if key.eq_ignore_ascii_case("include-all-networks"))
+        })?;
+    let Entry::KeyValue { value, .. } = entry else {
+        return None;
+    };
+    matches!(
+        value.trim().to_ascii_lowercase().as_str(),
+        "true" | "yes" | "on" | "1"
+    )
+    .then(|| (entry.line(), entry.file().cloned()))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::profile::{ParseOptions, SubnetNetworkType, ValidateOptions, parse_str, validate};
+
+    fn suspend_warnings(text: &str) -> Vec<String> {
+        let profile = parse_str(text, &ParseOptions::default()).unwrap();
+        validate(&profile, &ValidateOptions::default())
+            .diagnostics
+            .into_iter()
+            .filter(|d| d.message.starts_with("include-all-networks=true"))
+            .map(|d| d.message)
+            .collect()
+    }
+
+    #[test]
+    fn include_all_networks_warning_counts_only_active_suspend_settings() {
+        let warnings = suspend_warnings(
+            "[General]\ninclude-all-networks = true\n[SSID Setting]\n\
+             SSID:Mock-A suspend=true\n# SSID:Mock-B suspend=true\n\
+             // SSID:Mock-C suspend=true\nSSID:Mock-D suspend=false\n\
+             SSID:Mock-E dns-server=192.0.2.53\n",
+        );
+        assert_eq!(warnings.len(), 1);
+        assert!(
+            warnings[0].contains(" 1 [SSID Setting] entry "),
+            "{warnings:?}"
+        );
+
+        assert!(
+            suspend_warnings(
+                "[General]\ninclude-all-networks = true\n[SSID Setting]\n\
+                 # SSID:Mock-A suspend=true\nSSID:Mock-B suspend=false\n"
+            )
+            .is_empty()
+        );
+        assert!(
+            suspend_warnings(
+                "[General]\ninclude-all-networks = true\ninclude-all-networks = false\n\
+                 [SSID Setting]\nSSID:Mock-A suspend=true\n"
+            )
+            .is_empty()
+        );
+    }
 
     fn wifi() -> SubnetNetwork {
         SubnetNetwork {
