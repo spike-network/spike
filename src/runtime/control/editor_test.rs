@@ -1433,6 +1433,89 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn reload_reads_edited_local_sets_and_retries_failed_local_resources() {
+        let fixture = Fixture::new();
+        let write = |name: &str, body: &str| std::fs::write(fixture.root.join(name), body).unwrap();
+        write("local.list", "DOMAIN,a.example.test\n");
+        write("hosts.txt", ".b.example.test\n");
+        write("members.list", "A = http, 192.0.2.1, 80\n");
+        std::fs::write(
+            &fixture.active,
+            "[Proxy Group]\nPP = select, policy-path=members.list\n\
+            [Rule]\nRULE-SET,local.list,REJECT\nDOMAIN-SET,hosts.txt,REJECT\nFINAL,DIRECT\n",
+        )
+        .unwrap();
+        let plane = fixture.plane().await;
+        let kind = |host: &str| {
+            let request = serde_json::from_value(serde_json::json!({
+                "host": host, "port": 443, "protocol": "TCP"
+            }))
+            .unwrap();
+            let plane = plane.clone();
+            async move {
+                plane
+                    .explain_route(request)
+                    .await
+                    .unwrap()
+                    .matched_rule
+                    .kind
+            }
+        };
+        let members = || plane.current().engine.table().groups["PP"].members.clone();
+        assert_eq!(kind("a.example.test").await, "DOMAIN");
+        assert_eq!(kind("x.b.example.test").await, "DOMAIN-SUFFIX");
+        assert_eq!(members(), ["A"]);
+
+        write("local.list", "DOMAIN,c.example.test\n");
+        write("hosts.txt", ".d.example.test\n");
+        write("members.list", "B = http, 192.0.2.2, 80\n");
+        let reload = plane.reload().await.unwrap();
+        assert_eq!(
+            reload.classification,
+            crate::runtime::ControlReloadClassification::HotApply
+        );
+        let mut fields: Vec<_> = reload
+            .hot_applied
+            .iter()
+            .map(|c| c.field.as_str())
+            .collect();
+        fields.sort_unstable();
+        assert_eq!(fields, ["snapshot.groups", "snapshot.rules"]);
+        assert_eq!(
+            plane.reload().await.unwrap().classification,
+            crate::runtime::ControlReloadClassification::NoChange
+        );
+        // A comment in a set file changes line numbers but no rule.
+        write("local.list", "# note\nDOMAIN,c.example.test\n");
+        assert_eq!(
+            plane.reload().await.unwrap().classification,
+            crate::runtime::ControlReloadClassification::NoChange
+        );
+        assert_eq!(kind("a.example.test").await, "FINAL");
+        assert_eq!(kind("c.example.test").await, "DOMAIN");
+        assert_eq!(kind("x.b.example.test").await, "FINAL");
+        assert_eq!(kind("x.d.example.test").await, "DOMAIN-SUFFIX");
+        assert_eq!(members(), ["B"]);
+
+        // A missing local set fails the reload; the next reload reads it again.
+        let revision = plane.current().revision;
+        std::fs::remove_file(fixture.root.join("local.list")).unwrap();
+        assert!(plane.reload().await.is_err());
+        assert_eq!(plane.current().revision, revision);
+        write("local.list", "DOMAIN,e.example.test\n");
+        plane.reload().await.unwrap();
+        assert_eq!(kind("e.example.test").await, "DOMAIN");
+
+        // A missing policy-path file empties the group until it is back.
+        std::fs::remove_file(fixture.root.join("members.list")).unwrap();
+        plane.reload().await.unwrap();
+        assert!(members().is_empty());
+        write("members.list", "C = http, 192.0.2.3, 80\n");
+        plane.reload().await.unwrap();
+        assert_eq!(members(), ["C"]);
+    }
+
+    #[tokio::test]
     #[cfg(feature = "scripting")]
     async fn invalid_panel_reference_rejects_reload_without_replacing_cached_content() {
         use crate::runtime::panel::PanelTrigger::Button;

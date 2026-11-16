@@ -1376,8 +1376,14 @@ dependencies, and sources referenced only by `[Host]`. Inline named and built-in
 sets do not create external-resource rows. This metadata comes from the loaded
 expansion, not a separate parse when the API is read. Local files have no automatic
 download interval (`update_interval_seconds = 0`); an explicit refresh rereads
-them as part of a validated reload. A missing local dependency rejects activation
-and leaves the previous runtime active, without rewriting the local file.
+them as part of a validated reload. Every reload rereads local rule sets, domain
+sets, and `policy-path` files, so an edit takes effect without changing the
+profile. The reload result lists such an edit under `snapshot.rules` or
+`snapshot.groups` in `hot_applied`; a reload whose files are unchanged, or whose
+set edits only add comments, reports `no_change`. A missing local set rejects
+activation and leaves the previous runtime active, without rewriting the local
+file; the next reload reads it again. A missing local `policy-path` file leaves
+its group empty until a later reload finds the file.
 
 Rule-resource rows also expose an optional `references` array. Each element pairs
 `type` (`ruleset` or `domainset`) with `from_module` (the enabled module instance

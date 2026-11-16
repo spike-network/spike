@@ -38,9 +38,28 @@ pub(super) fn reload_facts<'a>(
         ("snapshot.runtime", "runtime"),
     ] {
         let value = normalize_reload_value(key, &effective[key]);
+        let mut semantic = blake3::Hasher::new();
+        semantic.update(&serde_json::to_vec(&value)?);
+        // Set and policy-path contents are read from files the profile only
+        // references, so they are not part of the effective configuration.
+        match field {
+            "snapshot.rules" => {
+                semantic.update(snapshot.router.rules_content_binding().as_bytes());
+            }
+            "snapshot.groups" => {
+                semantic.update(
+                    snapshot
+                        .engine
+                        .table()
+                        .policy_path_content_binding()
+                        .as_bytes(),
+                );
+            }
+            _ => {}
+        }
         categories.push(ReloadCategoryFacts {
             field,
-            semantic: blake3::hash(&serde_json::to_vec(&value)?),
+            semantic: semantic.finalize(),
             raw: raw_reload_category_fingerprint(field, &snapshot.profile),
             summary: reload_value_summary(&value),
         });

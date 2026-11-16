@@ -723,6 +723,22 @@ impl Router {
         self.compiled.rules.len()
     }
 
+    /// Hash of the expanded rule list, including members read from rule and
+    /// domain sets. Source line numbers are excluded so comment-only edits to
+    /// a set file do not count as a rule change.
+    pub(crate) fn rules_content_binding(&self) -> blake3::Hash {
+        let mut hash = blake3::Hasher::new();
+        hash.update(b"spike-reload-rules-v1");
+        hash.update(&(self.compiled.rules.len() as u64).to_le_bytes());
+        for rule in &self.compiled.rules {
+            for field in [&rule.rule_type, &rule.origin, &rule.raw] {
+                hash.update(&(field.len() as u64).to_le_bytes());
+                hash.update(field.as_bytes());
+            }
+        }
+        hash.finalize()
+    }
+
     pub(crate) fn replace_dynamic_policy_routes(
         &self,
         policy: &str,
