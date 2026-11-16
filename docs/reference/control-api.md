@@ -1383,7 +1383,10 @@ profile. The reload result lists such an edit under `snapshot.rules` or
 set edits only add comments, reports `no_change`. A missing local set rejects
 activation and leaves the previous runtime active, without rewriting the local
 file; the next reload reads it again. A missing local `policy-path` file leaves
-its group empty until a later reload finds the file.
+its group empty until a later reload finds the file. The automatic profile watcher
+reloads only when a watched file's bytes change: touching a file, changing its
+attributes, or rewriting it with identical content does not reload or publish
+`runtime.reloaded`.
 
 Rule-resource rows also expose an optional `references` array. Each element pairs
 `type` (`ruleset` or `domainset`) with `from_module` (the enabled module instance

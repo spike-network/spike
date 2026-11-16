@@ -25,7 +25,7 @@ use crate::runtime::{
 };
 use anyhow::{Context, Result, ensure};
 use arc_swap::ArcSwap;
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap};
 use std::future::Future;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
@@ -38,7 +38,7 @@ use tokio::sync::OwnedSemaphorePermit;
 use tokio::sync::{mpsc, oneshot};
 use tokio::task::JoinSet;
 use tokio_util::sync::CancellationToken;
-use tracing::{Instrument, error, info, warn};
+use tracing::{Instrument, debug, error, info, warn};
 
 mod wireguard_peer;
 
@@ -2936,19 +2936,28 @@ async fn watch_profile(path: PathBuf, plane: Arc<ControlPlane>) -> Result<()> {
         "watching profile for changes"
     );
 
+    let mut contents = WatchedContents::default();
+    contents.observe([watch_paths.target.as_path()]);
     let mut last = std::time::Instant::now() - Duration::from_secs(10);
     while let Some(ev) = rx.recv().await {
+        // Attribute-only changes (touch, chmod, extended attributes) leave
+        // the configuration as it was.
         if !matches!(
             ev.kind,
             EventKind::Modify(_) | EventKind::Create(_) | EventKind::Remove(_)
+        ) || matches!(
+            ev.kind,
+            EventKind::Modify(notify::event::ModifyKind::Metadata(_))
         ) {
             continue;
         }
-        let relevant = ev
+        let paths: Vec<&Path> = ev
             .paths
             .iter()
-            .any(|path| watch_paths.is_relevant_path(path));
-        if !relevant {
+            .map(PathBuf::as_path)
+            .filter(|path| watch_paths.is_relevant_path(path))
+            .collect();
+        if paths.is_empty() {
             continue;
         }
         // debounce
@@ -2974,12 +2983,47 @@ async fn watch_profile(path: PathBuf, plane: Arc<ControlPlane>) -> Result<()> {
                 tracing::warn!(%error, "could not refresh profile symlink target watch");
             }
         }
-        info!("profile change detected — reloading");
-        if let Err(e) = plane.reload().await {
-            error!(error = %e, "auto-reload failed");
+        if !contents.observe(paths.iter().copied().chain([watch_paths.target.as_path()])) {
+            debug!("profile files rewritten without content changes");
+            continue;
+        }
+        match plane.reload().await {
+            Ok(reload)
+                if reload.classification
+                    == crate::runtime::ControlReloadClassification::NoChange =>
+            {
+                debug!("profile files changed without configuration changes");
+            }
+            Ok(reload) => info!(
+                classification = ?reload.classification,
+                "profile change detected — reloaded"
+            ),
+            Err(e) => error!(error = %e, "auto-reload failed"),
         }
     }
     Ok(())
+}
+
+/// Content hashes of the files the profile watcher has seen, so a write that
+/// leaves a file byte-for-byte unchanged does not trigger a reload.
+#[derive(Default)]
+struct WatchedContents(HashMap<PathBuf, Option<blake3::Hash>>);
+
+impl WatchedContents {
+    /// Record the current content of `paths`. Returns whether any of them
+    /// differs from what was recorded before; a path seen for the first time
+    /// counts as changed.
+    fn observe<'a>(&mut self, paths: impl IntoIterator<Item = &'a Path>) -> bool {
+        let mut changed = false;
+        for path in paths {
+            let current = std::fs::read(path).ok().map(|bytes| blake3::hash(&bytes));
+            match self.0.insert(path.to_path_buf(), current) {
+                Some(previous) if previous == current => {}
+                _ => changed = true,
+            }
+        }
+        changed
+    }
 }
 
 #[cfg(test)]
@@ -3109,6 +3153,32 @@ mod tests {
         fn drop(&mut self) {
             let _ = std::fs::remove_dir_all(&self.0);
         }
+    }
+
+    #[test]
+    fn profile_watcher_ignores_rewrites_with_identical_content() {
+        let dir = tempfile::tempdir().unwrap();
+        let profile = dir.path().join("Active.conf");
+        let list = dir.path().join("local.list");
+        std::fs::write(&profile, "[Rule]\nFINAL,DIRECT\n").unwrap();
+        let mut contents = WatchedContents::default();
+        assert!(contents.observe([profile.as_path()]));
+
+        std::fs::write(&profile, "[Rule]\nFINAL,DIRECT\n").unwrap();
+        assert!(!contents.observe([profile.as_path()]));
+        std::fs::write(&profile, "[Rule]\nFINAL,REJECT\n").unwrap();
+        assert!(contents.observe([profile.as_path()]));
+
+        // A file seen for the first time, then rewritten unchanged.
+        std::fs::write(&list, "DOMAIN,a.example.test\n").unwrap();
+        assert!(contents.observe([list.as_path(), profile.as_path()]));
+        std::fs::write(&list, "DOMAIN,a.example.test\n").unwrap();
+        assert!(!contents.observe([list.as_path(), profile.as_path()]));
+        // Removing and recreating a file are both changes.
+        std::fs::remove_file(&list).unwrap();
+        assert!(contents.observe([list.as_path()]));
+        std::fs::write(&list, "DOMAIN,a.example.test\n").unwrap();
+        assert!(contents.observe([list.as_path()]));
     }
 
     #[cfg(unix)]
