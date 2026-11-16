@@ -3816,6 +3816,145 @@ mod tests {
         drop(session);
     }
 
+    fn peer_tcp_segment(
+        destination: std::net::SocketAddrV4,
+        control: smoltcp::wire::TcpControl,
+        seq: u32,
+        ack: Option<u32>,
+    ) -> Vec<u8> {
+        use smoltcp::phy::ChecksumCapabilities;
+        use smoltcp::wire::{IpAddress, IpProtocol, Ipv4Packet, Ipv4Repr, TcpPacket, TcpRepr};
+        let source = Ipv4Addr::new(192, 0, 2, 1);
+        let tcp = TcpRepr {
+            src_port: 40_000,
+            dst_port: destination.port(),
+            control,
+            seq_number: smoltcp::wire::TcpSeqNumber(seq as i32),
+            ack_number: ack.map(|ack| smoltcp::wire::TcpSeqNumber(ack as i32)),
+            window_len: 64_240,
+            window_scale: None,
+            max_seg_size: None,
+            sack_permitted: false,
+            sack_ranges: [None; 3],
+            timestamp: None,
+            payload: &[],
+        };
+        let ip = Ipv4Repr {
+            src_addr: source,
+            dst_addr: *destination.ip(),
+            next_header: IpProtocol::Tcp,
+            payload_len: tcp.buffer_len(),
+            hop_limit: 64,
+        };
+        let checksums = ChecksumCapabilities::default();
+        let mut packet = vec![0; ip.buffer_len() + tcp.buffer_len()];
+        ip.emit(&mut Ipv4Packet::new_unchecked(&mut packet), &checksums);
+        tcp.emit(
+            &mut TcpPacket::new_unchecked(&mut packet[ip.buffer_len()..]),
+            &IpAddress::Ipv4(source),
+            &IpAddress::Ipv4(*destination.ip()),
+            &checksums,
+        );
+        packet
+    }
+
+    #[tokio::test]
+    async fn peer_access_accepts_tcp_dns_to_the_session_address() {
+        use smoltcp::wire::{Ipv4Packet, TcpControl, TcpPacket};
+        let server_socket = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+        let endpoint = server_socket.local_addr().unwrap();
+        let client_private = x25519::StaticSecret::from([3_u8; 32]);
+        let client_public = x25519::PublicKey::from(&client_private);
+        let server_private = x25519::StaticSecret::from([4_u8; 32]);
+        let server_public = x25519::PublicKey::from(&server_private);
+        let source = profile(&format!(
+            "private-key = {}\n\
+             self-ip = 192.0.2.2\n\
+             allow-peer-access = true\n\
+             peer = (public-key = {}, allowed-ips = 192.0.2.0/24, endpoint = {endpoint})",
+            base64::engine::general_purpose::STANDARD.encode(client_private.to_bytes()),
+            base64::engine::general_purpose::STANDARD.encode(server_public.as_bytes()),
+        ));
+        let config = config_from_profile(&source, "test").unwrap();
+        let dns: std::net::SocketAddrV4 = "192.0.2.2:53".parse().unwrap();
+
+        let server = tokio::spawn(async move {
+            let mut tunnel = Tunn::new(server_private, client_public, None, None, 78, None);
+            let mut received = vec![0_u8; 2048];
+            let mut output = vec![0_u8; 2048];
+            let (length, client) = server_socket.recv_from(&mut received).await.unwrap();
+            let TunnResult::WriteToNetwork(response) =
+                tunnel.decapsulate(Some(client.ip()), &received[..length], &mut output)
+            else {
+                panic!("expected a handshake response");
+            };
+            server_socket.send_to(response, client).await.unwrap();
+            let (length, _) = server_socket.recv_from(&mut received).await.unwrap();
+            let _ = tunnel.decapsulate(Some(client.ip()), &received[..length], &mut output);
+            let syn = peer_tcp_segment(dns, TcpControl::Syn, 1_000, None);
+            let TunnResult::WriteToNetwork(data) = tunnel.encapsulate(&syn, &mut output) else {
+                panic!("expected an encrypted SYN");
+            };
+            server_socket.send_to(data, client).await.unwrap();
+            let syn_ack_seq = loop {
+                let (length, _) = tokio::time::timeout(
+                    Duration::from_secs(5),
+                    server_socket.recv_from(&mut received),
+                )
+                .await
+                .expect("the session address must answer the SYN")
+                .unwrap();
+                if let TunnResult::WriteToTunnelV4(packet, _) =
+                    tunnel.decapsulate(Some(client.ip()), &received[..length], &mut output)
+                {
+                    let ip = Ipv4Packet::new_checked(&*packet).unwrap();
+                    let tcp = TcpPacket::new_checked(ip.payload()).unwrap();
+                    assert!(!tcp.rst(), "the session address reset TCP DNS");
+                    if tcp.syn() && tcp.ack() {
+                        assert_eq!(tcp.src_port(), 53);
+                        break tcp.seq_number().0 as u32;
+                    }
+                }
+            };
+            let ack = peer_tcp_segment(
+                dns,
+                TcpControl::None,
+                1_001,
+                Some(syn_ack_seq.wrapping_add(1)),
+            );
+            let TunnResult::WriteToNetwork(data) = tunnel.encapsulate(&ack, &mut output) else {
+                panic!("expected an encrypted ACK");
+            };
+            server_socket.send_to(data, client).await.unwrap();
+            (server_socket, tunnel)
+        });
+
+        let (attached, inbound_io) = tokio::sync::oneshot::channel();
+        let handler: Arc<dyn PeerInboundHandler> =
+            Arc::new(CaptureInbound(std::sync::Mutex::new(Some(attached))));
+        let (_slot, slot) = tokio::sync::watch::channel(Some(handler));
+        let metrics = RuntimeMetrics::new();
+        let transports = prepare_direct_transports(&config, None, metrics)
+            .await
+            .unwrap();
+        let session = WireGuardSession::start(config, transports, EcnMode::Off, Some(slot))
+            .await
+            .unwrap();
+        session.native_probe(Duration::from_secs(2)).await.unwrap();
+        let mut io = tokio::time::timeout(Duration::from_secs(5), inbound_io)
+            .await
+            .unwrap()
+            .unwrap();
+        let _peer = server.await.unwrap();
+        let connection = tokio::time::timeout(Duration::from_secs(5), io.tcp.recv())
+            .await
+            .expect("TCP DNS to the session address must reach the peer handler")
+            .unwrap();
+        assert_eq!(connection.source, "192.0.2.1:40000".parse().unwrap());
+        assert_eq!(connection.destination, SocketAddr::V4(dns));
+        drop(session);
+    }
+
     #[test]
     fn packet_diagnostics_decode_wireguard_header_fields() {
         let mut packet = vec![0_u8; 16];
