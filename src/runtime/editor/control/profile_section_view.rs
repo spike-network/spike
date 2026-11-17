@@ -1,4 +1,4 @@
-use super::ControlPlane;
+use super::EditorControl;
 use crate::runtime::editor::profile_section_view::{
     loaded_section_view, named_section_inventory, source_document_view,
 };
@@ -7,7 +7,7 @@ use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::path::Path;
 
-impl ControlPlane {
+impl EditorControl {
     pub async fn read_profile_local_rule_resource(
         &self,
         expected_profile: &Path,
@@ -18,11 +18,11 @@ impl ControlPlane {
         use crate::runtime::editor::domain_set_editor::{
             bound_local_remote_reference, follow_snapshot_rule_resource,
         };
-        let _guard = self.reload_lock.lock().await;
-        let snapshot = self.state.load_full();
+        let _guard = self.plane.editor_reload_guard().await;
+        let snapshot = self.plane.editor_loaded_snapshot();
         let expected_profile = expected_profile.canonicalize()?;
         ensure!(
-            self.active_profile_path().canonicalize()? == expected_profile
+            self.plane.active_profile_path().canonicalize()? == expected_profile
                 && snapshot.profile_path.canonicalize()? == expected_profile
                 && request.navigation.declaration.path.canonicalize()? == expected_profile,
             "Active configuration changed; retry the operation"
@@ -32,7 +32,8 @@ impl ControlPlane {
             "Loaded configuration changed; reload the sources"
         );
         let mut navigation = request.navigation.clone();
-        navigation.declaration.installed_dir = Some(self.directories.state_dir.join("modules"));
+        navigation.declaration.installed_dir =
+            Some(self.plane.editor_directories().state_dir.join("modules"));
         let request = crate::runtime::LocalRuleResourceSnapshotRequest {
             navigation,
             selections: request.selections.clone(),
@@ -85,14 +86,14 @@ impl ControlPlane {
         expected_revision: u64,
         request: &crate::runtime::RuleResourceViewRequest,
     ) -> Result<crate::runtime::RuleResourceDocument> {
-        let _guard = self.reload_lock.lock().await;
-        let snapshot = self.state.load_full();
+        let _guard = self.plane.editor_reload_guard().await;
+        let snapshot = self.plane.editor_loaded_snapshot();
         ensure!(
             request.source_path.is_none(),
             "Loaded rule resources require a snapshot source selection"
         );
         ensure!(
-            self.active_profile_path() == expected_profile
+            self.plane.active_profile_path() == expected_profile
                 && snapshot.profile_path == expected_profile,
             "Active configuration changed; retry the operation"
         );
@@ -126,8 +127,8 @@ impl ControlPlane {
     ) -> Result<crate::runtime::RuleResourceDocument> {
         crate::runtime::editor::profile_section_preview::read_cached_rule_resource(
             profile_path,
-            &self.directories.cache_dir,
-            Some(&self.directories.state_dir.join("modules")),
+            &self.plane.editor_directories().cache_dir,
+            Some(&self.plane.editor_directories().state_dir.join("modules")),
             expected_binding,
             request,
         )
@@ -140,10 +141,10 @@ impl ControlPlane {
         expected_revision: Option<u64>,
         section: &str,
     ) -> Result<Value> {
-        let _guard = self.reload_lock.lock().await;
-        let snapshot = self.state.load_full();
+        let _guard = self.plane.editor_reload_guard().await;
+        let snapshot = self.plane.editor_loaded_snapshot();
         ensure!(
-            self.active_profile_path() == expected_profile
+            self.plane.active_profile_path() == expected_profile
                 && snapshot.profile_path == expected_profile,
             "Active configuration changed; retry the operation"
         );
@@ -168,8 +169,8 @@ impl ControlPlane {
     ) -> Result<Value> {
         crate::runtime::editor::profile_section_preview::read_cached_named_section_names(
             profile_path,
-            &self.directories.cache_dir,
-            Some(&self.directories.state_dir.join("modules")),
+            &self.plane.editor_directories().cache_dir,
+            Some(&self.plane.editor_directories().state_dir.join("modules")),
             section,
             expected_binding,
         )
@@ -184,10 +185,10 @@ impl ControlPlane {
         arg: Option<&str>,
         source_id: &str,
     ) -> Result<Value> {
-        let _guard = self.reload_lock.lock().await;
-        let snapshot = self.state.load_full();
+        let _guard = self.plane.editor_reload_guard().await;
+        let snapshot = self.plane.editor_loaded_snapshot();
         ensure!(
-            self.active_profile_path() == expected_profile
+            self.plane.active_profile_path() == expected_profile
                 && snapshot.profile_path == expected_profile,
             "Active configuration changed; retry the operation"
         );
@@ -216,8 +217,8 @@ impl ControlPlane {
     ) -> Result<Value> {
         crate::runtime::editor::profile_section_preview::read_cached_source_document(
             profile_path,
-            &self.directories.cache_dir,
-            Some(&self.directories.state_dir.join("modules")),
+            &self.plane.editor_directories().cache_dir,
+            Some(&self.plane.editor_directories().state_dir.join("modules")),
             section,
             arg,
             source_id,
@@ -234,8 +235,8 @@ impl ControlPlane {
     ) -> Result<Value> {
         crate::runtime::editor::profile_section_preview::read_cached_section_view(
             profile_path,
-            &self.directories.cache_dir,
-            Some(&self.directories.state_dir.join("modules")),
+            &self.plane.editor_directories().cache_dir,
+            Some(&self.plane.editor_directories().state_dir.join("modules")),
             section,
             arg,
             expected_binding,
@@ -252,10 +253,10 @@ impl ControlPlane {
         section: &str,
         arg: Option<&str>,
     ) -> Result<Value> {
-        let _guard = self.reload_lock.lock().await;
-        let snapshot = self.state.load_full();
+        let _guard = self.plane.editor_reload_guard().await;
+        let snapshot = self.plane.editor_loaded_snapshot();
         ensure!(
-            self.active_profile_path() == expected_profile
+            self.plane.active_profile_path() == expected_profile
                 && snapshot.profile_path == expected_profile,
             "Active configuration changed; retry the operation"
         );

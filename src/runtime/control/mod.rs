@@ -31,7 +31,6 @@ mod module_source;
 mod module_tasks;
 mod performance;
 mod platform;
-mod profile_section_view;
 mod reload;
 mod scheduler;
 mod security_ban;

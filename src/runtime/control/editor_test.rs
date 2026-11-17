@@ -723,6 +723,7 @@ impl ControlPlane {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::runtime::EditorControl;
     use crate::runtime::ProviderRefreshRequestError;
     use crate::runtime::snapshot::{RuntimeStores, SnapshotLoadOptions, load_snapshot_at_revision};
     use std::path::PathBuf;
@@ -3392,7 +3393,7 @@ mod tests {
         };
         assert_eq!(route(&previous, "old.example.test"), "REJECT");
         assert_eq!(route(&previous, "new.example.test"), "DIRECT");
-        let old_cached = plane
+        let old_cached = EditorControl::new(&plane)
             .read_cached_profile_section_view(&fixture.active, "Ruleset", Some("Remote"), None)
             .await
             .unwrap();
@@ -3407,7 +3408,7 @@ mod tests {
         assert_eq!(route(&published, "new.example.test"), "REJECT");
         let mut views = Vec::new();
         for section in ["Ruleset", "WireGuard", "Tailscale"] {
-            let view = plane
+            let view = EditorControl::new(&plane)
                 .read_profile_section_view(
                     &fixture.active,
                     Some(published.revision),
@@ -3416,7 +3417,7 @@ mod tests {
                 )
                 .await
                 .unwrap();
-            let cached = plane
+            let cached = EditorControl::new(&plane)
                 .read_cached_profile_section_view(&fixture.active, section, Some("Remote"), None)
                 .await
                 .unwrap();
@@ -3432,7 +3433,7 @@ mod tests {
                 assert!(!text.contains("mtu=1280"));
             }
             assert!(
-                plane
+                EditorControl::new(&plane)
                     .read_profile_section_view(
                         &fixture.active,
                         Some(previous.revision),
@@ -3445,7 +3446,7 @@ mod tests {
             views.push((section, view, cached));
         }
         assert!(
-            plane
+            EditorControl::new(&plane)
                 .read_cached_profile_section_view(
                     &fixture.active,
                     "Ruleset",
@@ -3465,7 +3466,7 @@ mod tests {
         assert!(Arc::ptr_eq(&plane.current(), &published));
         for (section, view, cached) in views {
             assert_eq!(
-                plane
+                EditorControl::new(&plane)
                     .read_profile_section_view(
                         &fixture.active,
                         Some(published.revision),
@@ -3477,7 +3478,7 @@ mod tests {
                 view
             );
             assert_eq!(
-                plane
+                EditorControl::new(&plane)
                     .read_cached_profile_section_view(
                         &fixture.active,
                         section,
@@ -3540,7 +3541,7 @@ mod tests {
                 }),
             "REJECT"
         );
-        let view = plane
+        let view = EditorControl::new(&plane)
             .read_profile_section_view(
                 &fixture.edited,
                 Some(published.revision),
@@ -3555,7 +3556,7 @@ mod tests {
         );
         assert_eq!(std::fs::read_to_string(&fixture.edited).unwrap(), source);
         for section in ["WireGuard", "Tailscale"] {
-            let view = plane
+            let view = EditorControl::new(&plane)
                 .read_profile_section_view(
                     &fixture.edited,
                     Some(published.revision),

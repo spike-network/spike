@@ -4,6 +4,7 @@
 //! runtime state but are not part of the data plane, and data-plane modules do
 //! not depend on them.
 
+pub mod control;
 pub(super) mod domain_set_editor;
 pub(super) mod general_service_preview;
 pub(super) mod mtproto_editor;

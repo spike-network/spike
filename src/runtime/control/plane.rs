@@ -511,6 +511,25 @@ impl ControlPlane {
         Ok(Some((previous_name, next_name, changed)))
     }
 
+    /// Directories owned by this plane, for the editor layer.
+    #[doc(hidden)]
+    pub fn editor_directories(&self) -> &crate::runtime::RuntimeDirectories {
+        &self.directories
+    }
+
+    /// The loaded snapshot, for the editor layer.
+    #[doc(hidden)]
+    pub fn editor_loaded_snapshot(&self) -> Arc<crate::runtime::snapshot::RuntimeSnapshot> {
+        self.state.load_full()
+    }
+
+    /// Serialises editor reads against reloads; hold it while comparing
+    /// the loaded snapshot with the active profile.
+    #[doc(hidden)]
+    pub async fn editor_reload_guard(&self) -> tokio::sync::MutexGuard<'_, ()> {
+        self.reload_lock.lock().await
+    }
+
     /// Typed slots for state owned by layers built on the control plane.
     #[doc(hidden)]
     pub fn extensions(&self) -> &super::extensions::ControlExtensions {
@@ -1466,7 +1485,9 @@ impl ControlPlane {
             .expect("script scheduler starts once")
     }
 
-    pub(super) fn active_profile_path(&self) -> PathBuf {
+    /// Profile path the plane currently treats as active.
+    #[doc(hidden)]
+    pub fn active_profile_path(&self) -> PathBuf {
         self.active_profile
             .lock()
             .unwrap_or_else(|error| error.into_inner())

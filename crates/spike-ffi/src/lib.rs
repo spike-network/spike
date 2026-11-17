@@ -12,10 +12,10 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use spike_core::runtime::{
     ControlHttpCaptureSettings, ControlOutboundRequest, ControlPlane, ControlRouteExplainRequest,
-    ControlThroughputTestRequest, DirectoryOverrides, GatewayConfig, LinuxRouteConfig, LogFormat,
-    OutboundMode, ProviderRefreshRequestError, ProviderRefreshTaskNotFound, RunOptions,
-    RuntimeControl, RuntimeDirectories, RuntimeLimits, TunDeviceConfig,
-    UnsafeListenerConfiguration, run_embedded,
+    ControlThroughputTestRequest, DirectoryOverrides, EditorControl, GatewayConfig,
+    LinuxRouteConfig, LogFormat, OutboundMode, ProviderRefreshRequestError,
+    ProviderRefreshTaskNotFound, RunOptions, RuntimeControl, RuntimeDirectories, RuntimeLimits,
+    TunDeviceConfig, UnsafeListenerConfiguration, run_embedded,
 };
 use std::ffi::{CStr, CString, c_char};
 #[cfg(unix)]
@@ -1211,7 +1211,7 @@ impl SpikeRuntime {
                 section,
                 arg,
             } => {
-                plane
+                EditorControl::new(&plane)
                     .read_profile_section_view(
                         &profile_path,
                         expected_revision,
@@ -1225,7 +1225,7 @@ impl SpikeRuntime {
                 expected_revision,
                 section,
             } => {
-                plane
+                EditorControl::new(&plane)
                     .read_profile_named_section_names(&profile_path, expected_revision, &section)
                     .await
             }
@@ -1234,7 +1234,7 @@ impl SpikeRuntime {
                 section,
                 expected_binding,
             } => {
-                plane
+                EditorControl::new(&plane)
                     .read_cached_profile_named_section_names(
                         &profile_path,
                         &section,
@@ -1248,7 +1248,7 @@ impl SpikeRuntime {
                 arg,
                 expected_binding,
             } => {
-                plane
+                EditorControl::new(&plane)
                     .read_cached_profile_section_view(
                         &profile_path,
                         &section,
@@ -1267,7 +1267,7 @@ impl SpikeRuntime {
                 arg,
                 source_id,
             } => {
-                plane
+                EditorControl::new(&plane)
                     .read_profile_source_document(
                         &profile_path,
                         expected_revision,
@@ -1282,7 +1282,7 @@ impl SpikeRuntime {
                 expected_revision,
                 declaration,
             } => serde_json::to_value(
-                plane
+                EditorControl::new(&plane)
                     .read_profile_rule_resource(&profile_path, expected_revision, &declaration)
                     .await?,
             )
@@ -1293,7 +1293,7 @@ impl SpikeRuntime {
                 expected_binding,
                 resource,
             } => serde_json::to_value(
-                plane
+                EditorControl::new(&plane)
                     .read_profile_local_rule_resource(
                         &profile_path,
                         expected_revision,
@@ -1308,7 +1308,7 @@ impl SpikeRuntime {
                 expected_binding,
                 declaration,
             } => serde_json::to_value(
-                plane
+                EditorControl::new(&plane)
                     .read_cached_profile_rule_resource(
                         &profile_path,
                         &expected_binding,
@@ -1324,7 +1324,7 @@ impl SpikeRuntime {
                 source_id,
                 expected_binding,
             } => {
-                plane
+                EditorControl::new(&plane)
                     .read_cached_profile_source_document(
                         &profile_path,
                         &section,

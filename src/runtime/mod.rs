@@ -44,6 +44,7 @@ pub(crate) mod observability;
 pub use network::{NetworkUnavailable, WINDOWS_TUN_ADAPTER};
 mod ssid_setting;
 pub use control::editor_network::EditorNetworkRevision;
+pub use editor::control::EditorControl;
 mod outbound;
 mod panel;
 pub mod profile_import;
