@@ -3785,6 +3785,56 @@ async fn nat_type_test_uses_policy_udp_and_keeps_unsupported_classification_unkn
 }
 
 #[tokio::test]
+async fn nat_type_test_reports_a_rejected_http_upgrade_promptly() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let listener = TcpListener::bind("127.0.0.1:19471").await.unwrap();
+    let server = tokio::spawn(async move {
+        let mut requests = 0usize;
+        loop {
+            let Ok((mut stream, _)) = listener.accept().await else {
+                return requests;
+            };
+            requests += 1;
+            let mut request = Vec::new();
+            let mut buffer = [0u8; 1024];
+            while !request.windows(4).any(|window| window == b"\r\n\r\n") {
+                match stream.read(&mut buffer).await {
+                    Ok(0) | Err(_) => break,
+                    Ok(count) => request.extend_from_slice(&buffer[..count]),
+                }
+            }
+            assert!(request.starts_with(b"GET /up HTTP/1.1\r\n"));
+            let _ = stream
+                .write_all(
+                    b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                )
+                .await;
+        }
+    });
+    let engine = engine_from_profile(
+        "[General]\ntest-timeout=5\n[Proxy]\nV = vless, 127.0.0.1, 19471, username=00000000-0000-4000-8000-000000000001, ws=true, ws-path=/up, ws-http-upgrade=true, encryption=none\n[Proxy Group]\nG=select,V\n",
+    );
+    let started = Instant::now();
+    let (leaf, result) = engine
+        .test_policy_nat_type("G", "192.0.2.10", 19472, None)
+        .await
+        .unwrap();
+    let elapsed = started.elapsed();
+    assert_eq!(leaf, "V");
+    assert!(
+        elapsed < Duration::from_secs(4),
+        "rejected HTTPUpgrade must fail fast, took {elapsed:?}"
+    );
+    let error = result
+        .error
+        .expect("rejected HTTPUpgrade must report an error");
+    assert!(error.contains("403"), "{error}");
+    assert!(result.mapped_address.is_none());
+    server.abort();
+}
+
+#[tokio::test]
 async fn nat_type_test_classifies_rfc5780_responses_before_mapping_probes() {
     fn response(
         request: &[u8],

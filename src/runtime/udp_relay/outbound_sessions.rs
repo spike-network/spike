@@ -1014,6 +1014,23 @@ async fn session_vmess(
 
 /// Multiplexes one policy session over a tunnel per destination, which
 /// protocols without in-band addressing (VMess, VLESS) need for UDP.
+/// Marks a per-destination flow that failed while opening its carrier
+/// (dial, TLS, WebSocket/HTTPUpgrade or protocol handshake), as opposed to
+/// closing after it was established.
+#[derive(Debug)]
+struct UdpFlowOpenFailed;
+
+impl std::fmt::Display for UdpFlowOpenFailed {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("could not open the UDP tunnel")
+    }
+}
+
+/// Tag an error from a flow's open phase so the session can surface it.
+fn flow_open_failed(error: anyhow::Error) -> anyhow::Error {
+    error.context(UdpFlowOpenFailed)
+}
+
 async fn run_destination_flows<F, Fut>(
     label: &'static str,
     limit: usize,
@@ -1031,6 +1048,10 @@ where
     let (flow_reply_tx, mut flow_reply_rx) = mpsc::channel::<UdpSessionPacket>(256);
 
     let mut idle = IdleTimer::new(idle_timeout);
+    // Until a reply proves the carrier works, an open failure means the
+    // server (or its transport) rejected the session; ending the session
+    // reports that error to the consumer instead of a silent receive timeout.
+    let mut delivered_reply = false;
     let result = loop {
         tokio::select! {
             msg = rx.recv() => {
@@ -1062,6 +1083,7 @@ where
                 let Some((host, port, payload)) = reply else {
                     break Err(anyhow::anyhow!("{label} UDP reply channel closed"));
                 };
+                delivered_reply = true;
                 if let Err(error) = reply_sink.send_owned(host, port, payload).await {
                     break Err(error);
                 }
@@ -1070,6 +1092,15 @@ where
                 match completed {
                     Some(Ok((key, Ok(())))) => {
                         destinations.remove(&key);
+                    }
+                    Some(Ok((key, Err(error))))
+                        if !delivered_reply
+                            && error.downcast_ref::<UdpFlowOpenFailed>().is_some() =>
+                    {
+                        break Err(error.context(format!(
+                            "{label} UDP flow to {}:{}",
+                            key.0, key.1
+                        )));
                     }
                     Some(Ok((key, Err(error)))) => {
                         destinations.remove(&key);
@@ -1133,22 +1164,26 @@ async fn vless_udp_flow(
 ) -> Result<()> {
     use crate::runtime::outbound::vless;
 
-    let carrier = if transport.is_some() || shadow_tls.is_some() {
-        Some(
-            dial_shadowable_stream(
-                transport.as_ref(),
-                &config.server,
-                config.port,
-                shadow_tls.as_ref(),
-                opts,
+    let tunnel = async {
+        let carrier = if transport.is_some() || shadow_tls.is_some() {
+            Some(
+                dial_shadowable_stream(
+                    transport.as_ref(),
+                    &config.server,
+                    config.port,
+                    shadow_tls.as_ref(),
+                    opts,
+                )
+                .await?,
             )
-            .await?,
-        )
-    } else {
-        None
-    };
-    let stream = vless::connect(&config, carrier, opts).await?;
-    let tunnel = vless::open_udp_over(stream, &config.id, &destination.0, destination.1).await?;
+        } else {
+            None
+        };
+        let stream = vless::connect(&config, carrier, opts).await?;
+        vless::open_udp_over(stream, &config.id, &destination.0, destination.1).await
+    }
+    .await
+    .map_err(flow_open_failed)?;
     let (mut reader, mut writer) = tokio::io::split(tunnel);
     // Reading runs on its own so a half-received frame is never cancelled.
     let read = async {
@@ -1183,61 +1218,65 @@ async fn vmess_udp_flow(
     rx: mpsc::Receiver<Vec<u8>>,
     replies: mpsc::Sender<UdpSessionPacket>,
 ) -> Result<()> {
-    let tunnel = if dial.transport.is_some() || dial.shadow_tls.is_some() {
-        let stream = dial_shadowable_stream(
-            dial.transport.as_ref(),
-            &dial.server,
-            dial.sport,
-            dial.shadow_tls.as_ref(),
-            dial.opts,
-        )
-        .await?;
-        crate::runtime::outbound::vmess::dial_vmess_udp_over(
-            stream,
-            &dial.server,
-            dial.sport,
-            &dial.uuid,
-            dial.security,
-            dial.use_tls,
-            dial.sni.as_deref(),
-            dial.skip_cert_verify,
-            dial.server_cert_fingerprint_sha256,
-            &dial.alpn,
-            dial.verify_name.as_deref(),
-            dial.client_identity.as_ref(),
-            dial.legacy,
-            dial.ws,
-            dial.ws_path.as_deref(),
-            dial.ws_headers.as_deref(),
-            dial.ws_http_upgrade,
-            &destination.0,
-            destination.1,
-        )
-        .await?
-    } else {
-        crate::runtime::outbound::vmess::dial_vmess_udp(
-            &dial.server,
-            dial.sport,
-            &dial.uuid,
-            dial.security,
-            dial.use_tls,
-            dial.sni.as_deref(),
-            dial.skip_cert_verify,
-            dial.server_cert_fingerprint_sha256,
-            &dial.alpn,
-            dial.verify_name.as_deref(),
-            dial.client_identity.as_ref(),
-            dial.legacy,
-            dial.ws,
-            dial.ws_path.as_deref(),
-            dial.ws_headers.as_deref(),
-            dial.ws_http_upgrade,
-            &destination.0,
-            destination.1,
-            dial.opts,
-        )
-        .await?
-    };
+    let tunnel = async {
+        Ok::<AnyStream, anyhow::Error>(if dial.transport.is_some() || dial.shadow_tls.is_some() {
+            let stream = dial_shadowable_stream(
+                dial.transport.as_ref(),
+                &dial.server,
+                dial.sport,
+                dial.shadow_tls.as_ref(),
+                dial.opts,
+            )
+            .await?;
+            crate::runtime::outbound::vmess::dial_vmess_udp_over(
+                stream,
+                &dial.server,
+                dial.sport,
+                &dial.uuid,
+                dial.security,
+                dial.use_tls,
+                dial.sni.as_deref(),
+                dial.skip_cert_verify,
+                dial.server_cert_fingerprint_sha256,
+                &dial.alpn,
+                dial.verify_name.as_deref(),
+                dial.client_identity.as_ref(),
+                dial.legacy,
+                dial.ws,
+                dial.ws_path.as_deref(),
+                dial.ws_headers.as_deref(),
+                dial.ws_http_upgrade,
+                &destination.0,
+                destination.1,
+            )
+            .await?
+        } else {
+            crate::runtime::outbound::vmess::dial_vmess_udp(
+                &dial.server,
+                dial.sport,
+                &dial.uuid,
+                dial.security,
+                dial.use_tls,
+                dial.sni.as_deref(),
+                dial.skip_cert_verify,
+                dial.server_cert_fingerprint_sha256,
+                &dial.alpn,
+                dial.verify_name.as_deref(),
+                dial.client_identity.as_ref(),
+                dial.legacy,
+                dial.ws,
+                dial.ws_path.as_deref(),
+                dial.ws_headers.as_deref(),
+                dial.ws_http_upgrade,
+                &destination.0,
+                destination.1,
+                dial.opts,
+            )
+            .await?
+        })
+    }
+    .await
+    .map_err(flow_open_failed)?;
     drive_vmess_udp_tunnel(tunnel, destination, rx, replies).await
 }
 

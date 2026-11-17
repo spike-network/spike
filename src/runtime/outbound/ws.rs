@@ -14,6 +14,9 @@ use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
 const MAX_FRAME_SIZE: usize = 16 * 1024 * 1024; // 16 MiB
 const WRITE_FRAME_SIZE: usize = 16 * 1024;
 const WS_GUID: &str = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
+/// Upper bound for the Upgrade request/response exchange, so a server that
+/// accepts TCP but never answers fails visibly instead of stalling the dial.
+const HANDSHAKE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
 
 /// The `ws=true` carrier. With `http_upgrade` (`ws-http-upgrade=true`) the
 /// same Upgrade handshake is followed by raw bytes instead of WebSocket frames.
@@ -26,7 +29,7 @@ pub async fn upgrade_transport(
     http_upgrade: bool,
 ) -> Result<AnyStream> {
     if http_upgrade {
-        let (stream, leftover) = handshake(stream, host, port, path, headers, None).await?;
+        let (stream, leftover) = bounded_handshake(stream, host, port, path, headers, None).await?;
         Ok(if leftover.is_empty() {
             stream
         } else {
@@ -50,7 +53,8 @@ pub async fn upgrade_websocket(
     let mut key = [0u8; 16];
     rand::rng().fill_bytes(&mut key);
     let key_b64 = b64_std(&key);
-    let (stream, leftover) = handshake(stream, host, port, path, headers, Some(&key_b64)).await?;
+    let (stream, leftover) =
+        bounded_handshake(stream, host, port, path, headers, Some(&key_b64)).await?;
     // Leftover bytes (normally none) are the first WebSocket frames.
     Ok(AnyStream::new(WsStream {
         inner: stream,
@@ -64,6 +68,32 @@ pub async fn upgrade_websocket(
         fragmented: false,
         control_flush_pending: false,
     }))
+}
+
+async fn bounded_handshake(
+    stream: AnyStream,
+    host: &str,
+    port: u16,
+    path: &str,
+    headers: &[[String; 2]],
+    websocket_key: Option<&str>,
+) -> Result<(AnyStream, Vec<u8>)> {
+    let kind = if websocket_key.is_some() {
+        "WebSocket"
+    } else {
+        "HTTPUpgrade"
+    };
+    tokio::time::timeout(
+        HANDSHAKE_TIMEOUT,
+        handshake(stream, host, port, path, headers, websocket_key),
+    )
+    .await
+    .map_err(|_| {
+        anyhow::anyhow!(
+            "{kind} handshake with {host}:{port} timed out after {}s",
+            HANDSHAKE_TIMEOUT.as_secs()
+        )
+    })?
 }
 
 /// Send the Upgrade request and validate the 101 response. A WebSocket
