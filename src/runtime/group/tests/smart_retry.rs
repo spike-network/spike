@@ -342,3 +342,123 @@ async fn cold_tcp_candidates_can_reach_a_third_backup_and_close_losers() {
 async fn cold_http_candidates_can_reach_a_third_backup_and_close_losers() {
     hanging_candidates_reach_a_third_backup(true).await;
 }
+
+fn scored_state(group: &GroupDef, scores: &[(&str, f64)]) -> GroupRuntimeState {
+    let mut state = GroupRuntimeState::default();
+    for (member, delay) in scores {
+        state.health.insert(
+            health_key(&group.name, member),
+            MemberHealth {
+                decision: DecisionHealth {
+                    first_data_delay_ms: Some(*delay),
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+        );
+    }
+    state
+}
+
+#[test]
+fn destination_records_are_kept_per_member() {
+    let engine = engine_from_profile(
+        "[Proxy]\nmock-a=http,192.0.2.1,443\nmock-b=http,192.0.2.2,443\n\
+         mock-c=http,192.0.2.3,443\n[Proxy Group]\nmock-group=smart,mock-a,mock-b,mock-c\n",
+    );
+    let group = engine.table().find_group("mock-group").unwrap();
+    let mut state = scored_state(
+        group,
+        &[("mock-a", 20.0), ("mock-b", 30.0), ("mock-c", 40.0)],
+    );
+    let site = smart_site_key(&group.name, "example.test", "TCP");
+    let now = Instant::now();
+    for member in ["mock-a", "mock-b"] {
+        state.insert_smart_site(site.clone(), smart_site_record(member, false, None, now));
+    }
+    state.insert_smart_site(
+        site.clone(),
+        smart_site_record("mock-c", true, Some(40), now),
+    );
+    assert_eq!(state.smart_sites.len(), 3);
+    for cursor in 0..20 {
+        let order = smart_order(group, "example.test", "TCP", &state, now, cursor).0;
+        // Both near members failed here and leave the first tier; the
+        // successful record keeps its member first.
+        assert_eq!(order[0], "mock-c");
+    }
+}
+
+#[test]
+fn sticky_margin_widens_with_successful_records_until_most_are_covered() {
+    let engine = engine_from_profile(
+        "[Proxy]\nmock-a=http,192.0.2.1,443\nmock-b=http,192.0.2.2,443\n\
+         mock-c=http,192.0.2.3,443\nmock-d=http,192.0.2.4,443\n\
+         [Proxy Group]\nmock-group=smart,mock-a,mock-b,mock-c,mock-d\n",
+    );
+    let group = engine.table().find_group("mock-group").unwrap();
+    let mut state = scored_state(
+        group,
+        &[
+            ("mock-a", 20.0),
+            ("mock-b", 200.0),
+            ("mock-c", 300.0),
+            ("mock-d", 400.0),
+        ],
+    );
+    let site = smart_site_key(&group.name, "example.test", "TCP");
+    let now = Instant::now();
+    let first = |state: &GroupRuntimeState| {
+        smart_order(group, "example.test", "TCP", state, now, 0).0[0].clone()
+    };
+    // One record: 140 ms exceeds the best score by more than 40 + 50 ms.
+    state.insert_smart_site(
+        site.clone(),
+        smart_site_record("mock-b", true, Some(140), now),
+    );
+    assert_eq!(first(&state), "mock-a");
+    // Two records widen the margin to 40 × 4 + 50 ms.
+    state.insert_smart_site(
+        site.clone(),
+        smart_site_record("mock-c", true, Some(300), now),
+    );
+    assert_eq!(first(&state), "mock-b");
+    // Once records cover at least 70% of the candidates the margin is not
+    // checked, so even a slow fastest record stays first.
+    for (member, delay) in [("mock-b", 1_000), ("mock-c", 2_000), ("mock-d", 3_000)] {
+        state.insert_smart_site(
+            site.clone(),
+            smart_site_record(member, true, Some(delay), now),
+        );
+    }
+    assert_eq!(first(&state), "mock-b");
+}
+
+#[tokio::test]
+async fn backup_interval_uses_the_fastest_record_only_for_its_member() {
+    let engine = selection_fixture();
+    let group = engine.table().find_group("mock-group").unwrap().clone();
+    {
+        let mut state = engine.state.write().await;
+        let site = smart_site_key(&group.name, "example.test", "TCP");
+        for (member, delay) in [("mock-fast", 40), ("mock-unknown", 20)] {
+            state.insert_smart_site(
+                site.clone(),
+                smart_site_record(member, true, Some(delay), Instant::now()),
+            );
+        }
+    }
+    assert_eq!(
+        engine
+            .smart_backup_delay(&group, "mock-unknown", "example.test")
+            .await,
+        Duration::from_millis(30)
+    );
+    // A slower record of another member does not set the interval.
+    assert_eq!(
+        engine
+            .smart_backup_delay(&group, "mock-fast", "example.test")
+            .await,
+        Duration::from_millis(500)
+    );
+}

@@ -430,7 +430,10 @@ impl PolicyEngine {
                 }
                 let previous_prefix = format!("{}\0", previous_group.name.to_ascii_lowercase());
                 for (key, record) in &previous_state.smart_sites {
-                    let Some(rest) = key.strip_prefix(&previous_prefix) else {
+                    let Some((rest, _)) = key
+                        .strip_prefix(&previous_prefix)
+                        .and_then(|rest| rest.rsplit_once('\0'))
+                    else {
                         continue;
                     };
                     let Some(member) = configured_group_member(group, &record.member) else {
@@ -713,8 +716,8 @@ impl PolicyEngine {
                     .smart_sites
                     .iter()
                     .filter_map(|(key, record)| {
-                        let rest = key.strip_prefix(&group_prefix)?;
-                        let (protocol, host) = rest.split_once('\0')?;
+                        let (site, _) = key.strip_prefix(&group_prefix)?.rsplit_once('\0')?;
+                        let (protocol, host) = site.split_once('\0')?;
                         if now.duration_since(record.recorded_at) >= SMART_SITE_TTL {
                             return None;
                         }
@@ -4611,15 +4614,19 @@ impl PolicyEngine {
         target_host: &str,
     ) -> Duration {
         let state = self.state.read().await;
-        let site_delay = state
-            .smart_sites
-            .get(&smart_site_key(&group.name, target_host, "TCP"))
-            .filter(|record| {
-                record.success
-                    && record.member.eq_ignore_ascii_case(primary)
-                    && record.recorded_at.elapsed() < SMART_SITE_TTL
-            })
-            .and_then(|record| record.delay_ms.map(|delay| delay as f64));
+        // The fastest successful record is the destination's preferred member;
+        // its delay sets the interval only when that member is dialled first.
+        let site_key = smart_site_key(&group.name, target_host, "TCP");
+        let now = Instant::now();
+        let site_delay = group
+            .members
+            .iter()
+            .filter_map(|member| state.smart_site(&site_key, member, now))
+            .filter(|record| record.success)
+            .filter_map(|record| record.delay_ms.map(|delay| (record, delay)))
+            .min_by_key(|(_, delay)| *delay)
+            .filter(|(record, _)| record.member.eq_ignore_ascii_case(primary))
+            .map(|(_, delay)| delay as f64);
         let primary_delay = state
             .health
             .get(&health_key(&group.name, primary))

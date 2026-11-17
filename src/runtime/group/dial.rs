@@ -135,6 +135,12 @@ pub(super) fn smart_site_key(group: &str, target_host: &str, protocol: &str) -> 
     )
 }
 
+/// Destination records are kept per member, so one destination can hold a
+/// failed observation for one member and successful ones for others.
+pub(super) fn smart_site_member_key(site_key: &str, member: &str) -> String {
+    format!("{site_key}\0{}", member.to_ascii_lowercase())
+}
+
 pub(super) fn ewma(previous: Option<f64>, sample: f64, alpha: f64) -> f64 {
     previous.map_or(sample, |previous| previous * (1.0 - alpha) + sample * alpha)
 }

@@ -611,11 +611,15 @@ async fn underlying_manual_switch_clears_only_dependent_affinity() {
     engine.select_member("Transport", "B").await.unwrap();
     let state = engine.state.read().await;
     assert_eq!(state.smart_sites.len(), 1);
-    assert!(state.smart_sites.contains_key(&smart_site_key(
-        "KeptSmart",
-        "target.example.test",
-        "TCP"
-    )));
+    assert!(
+        state
+            .smart_site(
+                &smart_site_key("KeptSmart", "target.example.test", "TCP"),
+                "Leaf",
+                Instant::now()
+            )
+            .is_some()
+    );
     assert_eq!(state.smart_sites_by_age.len(), 1);
     assert_eq!(state.sticky.len(), 1);
     assert!(
@@ -914,13 +918,26 @@ async fn smart_site_history_is_filtered_by_member_identity() {
             next.inherit_compatible_group_state(&previous).await;
         }
         let state = next.state.read().await;
-        assert!(!state.smart_sites.contains_key(&smart_site_key(
-            "Group",
-            "changed.example.test",
-            "TCP"
-        )));
+        let now = Instant::now();
+        assert!(
+            state
+                .smart_site(
+                    &smart_site_key("Group", "changed.example.test", "TCP"),
+                    "Leaf",
+                    now
+                )
+                .is_none()
+        );
+        assert_eq!(state.smart_sites.len(), 1);
         assert_eq!(
-            state.smart_sites[&smart_site_key("Group", "kept.example.test", "TCP")].member,
+            state
+                .smart_site(
+                    &smart_site_key("Group", "kept.example.test", "TCP"),
+                    "Other",
+                    now
+                )
+                .unwrap()
+                .member,
             "Other"
         );
         assert!(!state.last_eval.contains_key("Group"));

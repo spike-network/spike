@@ -225,9 +225,12 @@ in the compatibility, protocol maturity, interoperability, and performance docum
 
 ### Fixed
 
-- Smart groups try healthy candidates before unscored or failed members, shuffle
-  each retry tier, and keep failed members behind healthy alternatives after
-  cooldown. Cold connectors start a backup after 500 ms, with further backups on
+- Smart groups try members near the best score first and leave members whose
+  latest availability test failed for last; connection failures lower a
+  member's score instead. Each retry tier is shuffled. Destination records are
+  kept per member: a failed record moves a near member out of the first tier,
+  and the fastest successful record stays first within a margin that widens
+  with the number of records. Cold connectors start a backup after 500 ms, with further backups on
   bounded exponential intervals; TCP and HTTP share this behavior. Winning dials
   abort abandoned attempts without waiting for them. Manual overrides remain
   strict.

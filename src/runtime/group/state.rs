@@ -491,7 +491,9 @@ impl GroupRuntimeState {
             .unwrap_or(0)
     }
 
-    pub(super) fn insert_smart_site(&mut self, key: String, record: SmartSiteRecord) {
+    /// Stores `record` as `record.member`'s observation for `site_key`.
+    pub(super) fn insert_smart_site(&mut self, site_key: String, record: SmartSiteRecord) {
+        let key = smart_site_member_key(&site_key, &record.member);
         let recorded_at = record.recorded_at;
         if let Some(previous) = self.smart_sites.insert(key.clone(), record) {
             let removed = self
@@ -512,6 +514,17 @@ impl GroupRuntimeState {
                 "smart site age index contained a stale key"
             );
         }
+    }
+
+    pub(super) fn smart_site(
+        &self,
+        site_key: &str,
+        member: &str,
+        now: Instant,
+    ) -> Option<&SmartSiteRecord> {
+        self.smart_sites
+            .get(&smart_site_member_key(site_key, member))
+            .filter(|record| now.duration_since(record.recorded_at) < SMART_SITE_TTL)
     }
 
     pub(super) fn prune_expired_smart_sites_if_due(&mut self, now: Instant) {

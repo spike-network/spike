@@ -18,8 +18,16 @@ raise its score and are recorded against the destination. Failed candidates
 remain available after earlier candidates fail, and a successful observation can
 recover them.
 
-Recent destination feedback can promote a successful candidate or demote a
-candidate that failed for that destination. A changed underlying transport still
+Each member keeps its own recent record for each destination and protocol. A
+member with a failed record for the destination leaves the first tier for the
+second. The member with the fastest successful record is moved to the front
+of the order. While successful records exist for fewer than 70% of the
+candidates, that move also requires the record's delay, multiplied by the
+member's priority, to stay within `best score + (40 × n² + 50) × best-member
+priority` milliseconds, where `n` is the number of successful records. The
+backup interval below uses that record only when its member is dialled first.
+
+A changed underlying transport still
 invalidates its dependent observations: old measurements must not be presented
 as facts about a new route. Such newly unknown members join the second tier.
 

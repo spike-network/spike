@@ -266,19 +266,34 @@ pub(super) fn smart_order(
         })
     };
 
+    // Each member keeps its own record for this destination. Failed records
+    // demote near members; the fastest successful record may stay first.
     let site_key = smart_site_key(&group.name, target_host, protocol);
-    let site = state
-        .smart_sites
-        .get(&site_key)
-        .filter(|record| now.duration_since(record.recorded_at) < SMART_SITE_TTL);
+    let records = candidates
+        .iter()
+        .filter_map(|candidate| {
+            state
+                .smart_site(&site_key, &candidate.member, now)
+                .map(|record| (candidate, record))
+        })
+        .collect::<Vec<_>>();
+    let site_failed = |member: &str| {
+        records
+            .iter()
+            .any(|(candidate, record)| !record.success && candidate.member == member)
+    };
+    let successes = records.iter().filter(|(_, record)| record.success).count();
+    let sticky = records
+        .iter()
+        .filter(|(_, record)| record.success)
+        .filter_map(|(candidate, record)| record.delay_ms.map(|delay| (*candidate, delay)))
+        .min_by_key(|(_, delay)| *delay);
     let mut preferred = Vec::new();
     let mut other = Vec::new();
     let mut failed = Vec::new();
     for candidate in &candidates {
         if near_member(candidate) {
-            if site.is_some_and(|record| {
-                !record.success && record.member.eq_ignore_ascii_case(&candidate.member)
-            }) {
+            if site_failed(&candidate.member) {
                 other.push(candidate.member.clone());
             } else {
                 preferred.push(candidate.member.clone());
@@ -300,17 +315,19 @@ pub(super) fn smart_order(
     for member in preferred.into_iter().chain(other).chain(failed) {
         push_unique_member(&mut order, &mut ordered_members, member);
     }
-    if let Some(site) = site.filter(|record| record.success)
-        && let Some(candidate) = candidates.iter().find(|candidate| {
-            !candidate.failed && candidate.member.eq_ignore_ascii_case(&site.member)
-        })
-        && best.is_none_or(|(score, priority)| {
-            site.delay_ms
-                .is_some_and(|delay| delay as f64 * candidate.priority <= score + 90.0 * priority)
-        })
+    // While successful records cover less than 70% of the candidates, the
+    // sticky member must stay within a margin that widens with each record.
+    if let Some((candidate, delay)) = sticky
+        && !candidate.failed
+        && (order.len() as f64 * 0.7 <= successes as f64
+            || best.is_none_or(|(score, priority)| {
+                let records = successes as f64;
+                delay as f64 * candidate.priority
+                    <= score + (40.0 * records * records + 50.0) * priority
+            }))
         && let Some(index) = order
             .iter()
-            .position(|member| member.eq_ignore_ascii_case(&site.member))
+            .position(|member| member.eq_ignore_ascii_case(&candidate.member))
     {
         order.swap(0, index);
     }

@@ -3002,15 +3002,27 @@ fn smart_site_cache_evicts_only_oldest_records() {
 
     assert_eq!(state.smart_sites.len(), MAX_SMART_SITE_RECORDS);
     assert_eq!(state.smart_sites_by_age.len(), MAX_SMART_SITE_RECORDS);
-    assert!(!state.smart_sites.contains_key("adaptive\0TCP\0site-0"));
-    assert!(state.smart_sites.contains_key("adaptive\0TCP\0site-1"));
-    assert!(state.smart_sites.contains_key("adaptive\0TCP\0site-10000"));
+    assert!(
+        !state
+            .smart_sites
+            .contains_key(&smart_site_member_key("adaptive\0TCP\0site-0", "A"))
+    );
+    assert!(
+        state
+            .smart_sites
+            .contains_key(&smart_site_member_key("adaptive\0TCP\0site-1", "A"))
+    );
+    assert!(
+        state
+            .smart_sites
+            .contains_key(&smart_site_member_key("adaptive\0TCP\0site-10000", "A"))
+    );
 
     let refreshed_key = "adaptive\0TCP\0site-1".to_string();
     state.insert_smart_site(
         refreshed_key.clone(),
         smart_site_record(
-            "B",
+            "A",
             true,
             Some(20_001),
             started_at + Duration::from_millis(20_001),
@@ -3028,9 +3040,21 @@ fn smart_site_cache_evicts_only_oldest_records() {
 
     assert_eq!(state.smart_sites.len(), MAX_SMART_SITE_RECORDS);
     assert_eq!(state.smart_sites_by_age.len(), MAX_SMART_SITE_RECORDS);
-    assert!(state.smart_sites.contains_key(&refreshed_key));
-    assert!(!state.smart_sites.contains_key("adaptive\0TCP\0site-2"));
-    assert!(state.smart_sites.contains_key("adaptive\0TCP\0site-new"));
+    assert!(
+        state
+            .smart_sites
+            .contains_key(&smart_site_member_key(&refreshed_key, "A"))
+    );
+    assert!(
+        !state
+            .smart_sites
+            .contains_key(&smart_site_member_key("adaptive\0TCP\0site-2", "A"))
+    );
+    assert!(
+        state
+            .smart_sites
+            .contains_key(&smart_site_member_key("adaptive\0TCP\0site-new", "A"))
+    );
 }
 
 #[test]
@@ -3056,13 +3080,21 @@ fn smart_site_expiry_cleanup_is_interval_throttled() {
     );
 
     state.prune_expired_smart_sites_if_due(now);
-    assert!(!state.smart_sites.contains_key("adaptive\0TCP\0expired"));
+    assert!(
+        !state
+            .smart_sites
+            .contains_key(&smart_site_member_key("adaptive\0TCP\0expired", "A"))
+    );
     assert!(
         state
             .smart_sites
-            .contains_key("adaptive\0TCP\0boundary-fresh")
+            .contains_key(&smart_site_member_key("adaptive\0TCP\0boundary-fresh", "B"))
     );
-    assert!(state.smart_sites.contains_key("adaptive\0TCP\0fresh"));
+    assert!(
+        state
+            .smart_sites
+            .contains_key(&smart_site_member_key("adaptive\0TCP\0fresh", "B"))
+    );
 
     state.insert_smart_site(
         "adaptive\0TCP\0late-expired".to_string(),
@@ -3074,16 +3106,20 @@ fn smart_site_expiry_cleanup_is_interval_throttled() {
     assert!(
         state
             .smart_sites
-            .contains_key("adaptive\0TCP\0late-expired")
+            .contains_key(&smart_site_member_key("adaptive\0TCP\0late-expired", "A"))
     );
 
     state.prune_expired_smart_sites_if_due(now + SMART_SITE_CLEANUP_INTERVAL);
     assert!(
         !state
             .smart_sites
-            .contains_key("adaptive\0TCP\0late-expired")
+            .contains_key(&smart_site_member_key("adaptive\0TCP\0late-expired", "A"))
     );
-    assert!(state.smart_sites.contains_key("adaptive\0TCP\0fresh"));
+    assert!(
+        state
+            .smart_sites
+            .contains_key(&smart_site_member_key("adaptive\0TCP\0fresh", "B"))
+    );
     assert_eq!(state.smart_sites.len(), state.smart_sites_by_age.len());
 }
 
