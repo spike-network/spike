@@ -1,7 +1,7 @@
 //! Bounded native-editor tasks with retained cleanup authority.
 
 use super::{
-    ControlPlane, EditorDraftTestSession, EditorDraftTestSource, EditorProtocolProbeResult,
+    EditorControl, EditorDraftTestSession, EditorDraftTestSource, EditorProtocolProbeResult,
 };
 use crate::profile::ProxyDefinition;
 use crate::runtime::ProxyEditorStorage;
@@ -66,7 +66,7 @@ struct State {
     entries: VecDeque<Entry>,
 }
 
-pub(in crate::runtime::control) struct EditorDraftTestTasks {
+pub(in crate::runtime::editor::control) struct EditorDraftTestTasks {
     state: Arc<Mutex<State>>,
     temporary_storage: Mutex<Option<ProxyEditorStorage>>,
     active: Arc<Semaphore>,
@@ -142,11 +142,11 @@ impl EditorDraftTestTasks {
 
     pub(super) fn start(
         &self,
-        control: Arc<ControlPlane>,
+        control: EditorControl,
         parent: &Path,
         request: EditorDraftTestRequest,
     ) -> Result<EditorDraftTestTask> {
-        let directories = control.directories.clone();
+        let directories = control.plane.editor_directories().clone();
         self.start_with_storage(control, request, || {
             ProxyEditorStorage::create(parent, &directories)
         })
@@ -154,10 +154,10 @@ impl EditorDraftTestTasks {
 
     fn start_in_temporary_storage(
         &self,
-        control: Arc<ControlPlane>,
+        control: EditorControl,
         request: EditorDraftTestRequest,
     ) -> Result<EditorDraftTestTask> {
-        let directories = control.directories.clone();
+        let directories = control.plane.editor_directories().clone();
         self.start_with_storage(control, request, || {
             let mut storage = self
                 .temporary_storage
@@ -173,7 +173,7 @@ impl EditorDraftTestTasks {
 
     fn start_with_storage(
         &self,
-        control: Arc<ControlPlane>,
+        control: EditorControl,
         request: EditorDraftTestRequest,
         create_storage: impl FnOnce() -> Result<ProxyEditorStorage>,
     ) -> Result<EditorDraftTestTask> {
@@ -207,7 +207,7 @@ impl EditorDraftTestTasks {
             tokio::runtime::Handle::try_current().context("Editor test executor unavailable")?;
         let mut state = self.state.lock().unwrap_or_else(|error| error.into_inner());
         ensure!(
-            !state.closed && !control.stop_token.is_cancelled(),
+            !state.closed && !control.plane.editor_stop_token().is_cancelled(),
             "Editor tests are stopping"
         );
         let permit = Arc::clone(&self.active)
@@ -286,7 +286,7 @@ impl EditorDraftTestTasks {
                 entry.view.error = Some("Editor test cleanup is required".into());
             } else {
                 entry.permit.take();
-                if cancel.is_cancelled() || control.stop_token.is_cancelled() {
+                if cancel.is_cancelled() || control.plane.editor_stop_token().is_cancelled() {
                     entry.view.status = EditorDraftTestTaskStatus::Cancelled;
                 } else {
                     match outcome {
@@ -483,45 +483,50 @@ impl Drop for EditorDraftTestTasks {
     }
 }
 
-impl ControlPlane {
+impl EditorControl {
     #[doc(hidden)]
     pub fn start_editor_protocol_test_in_temporary_storage(
-        self: &Arc<Self>,
+        &self,
         request: EditorDraftTestRequest,
     ) -> Result<EditorDraftTestTask> {
-        self.extensions()
+        self.plane
+            .extensions()
             .get_or_init::<EditorDraftTestTasks>()
-            .start_in_temporary_storage(Arc::clone(self), request)
+            .start_in_temporary_storage(self.clone(), request)
     }
 
     #[doc(hidden)]
     pub fn start_editor_protocol_test(
-        self: &Arc<Self>,
+        &self,
         parent: &Path,
         request: EditorDraftTestRequest,
     ) -> Result<EditorDraftTestTask> {
-        self.extensions()
+        self.plane
+            .extensions()
             .get_or_init::<EditorDraftTestTasks>()
-            .start(Arc::clone(self), parent, request)
+            .start(self.clone(), parent, request)
     }
 
     #[doc(hidden)]
     pub fn editor_protocol_test(&self, id: &str) -> Option<EditorDraftTestTask> {
-        self.extensions()
+        self.plane
+            .extensions()
             .get_or_init::<EditorDraftTestTasks>()
             .get(id)
     }
 
     #[doc(hidden)]
     pub fn cancel_editor_protocol_test(&self, id: &str) -> Option<EditorDraftTestTask> {
-        self.extensions()
+        self.plane
+            .extensions()
             .get_or_init::<EditorDraftTestTasks>()
             .cancel(id)
     }
 
     #[doc(hidden)]
     pub async fn retry_editor_test_cleanup(&self, id: &str) -> Result<EditorDraftTestTask> {
-        self.extensions()
+        self.plane
+            .extensions()
             .get_or_init::<EditorDraftTestTasks>()
             .retry_cleanup(id)
             .await

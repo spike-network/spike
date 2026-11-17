@@ -1,12 +1,12 @@
 //! Source and runtime bindings for unsaved editor tests.
 
-use super::editor_network::EditorNetworkTracker;
-use super::{ControlPlane, RuntimeSnapshot};
+use super::EditorControl;
 use crate::profile::Profile;
+use crate::runtime::ControlPlane;
 use crate::runtime::editor::profile_section_preview::EditorTestSources;
+use crate::runtime::snapshot::RuntimeSnapshot;
 use crate::runtime::{EditorNetworkRevision, RuntimeDirectories};
 use anyhow::{Result, ensure};
-use arc_swap::ArcSwap;
 use std::path::Path;
 use std::sync::{Arc, Weak};
 
@@ -126,25 +126,51 @@ impl EditorDraftConfiguration {
     }
 }
 
+/// Runtime state an editor test binds to: the loaded snapshot, the network
+/// version and the directories. Production uses the control plane.
+trait EditorRuntimeView {
+    fn capture_network(&self) -> Result<EditorNetworkRevision>;
+    fn verify_network(&self, expected: &EditorNetworkRevision) -> Result<()>;
+    fn loaded_snapshot(&self) -> Arc<RuntimeSnapshot>;
+    fn directories(&self) -> &RuntimeDirectories;
+}
+
+impl EditorRuntimeView for ControlPlane {
+    fn capture_network(&self) -> Result<EditorNetworkRevision> {
+        self.read_editor_network_revision()
+    }
+
+    fn verify_network(&self, expected: &EditorNetworkRevision) -> Result<()> {
+        self.verify_editor_network_revision(expected)
+    }
+
+    fn loaded_snapshot(&self) -> Arc<RuntimeSnapshot> {
+        self.editor_loaded_snapshot()
+    }
+
+    fn directories(&self) -> &RuntimeDirectories {
+        self.editor_directories()
+    }
+}
+
 impl EditorTestInputs {
     async fn load(
-        state: &ArcSwap<RuntimeSnapshot>,
-        network: &EditorNetworkTracker,
-        directories: &RuntimeDirectories,
+        view: &(impl EditorRuntimeView + ?Sized),
         path: &Path,
         expected_binding: Option<&str>,
         expected_revision: u64,
     ) -> Result<Self> {
         // Capture before reading any network-dependent runtime inputs. Keep no
         // strong reference across source loading, so reload can retire its graph.
-        let network_revision = network.capture()?;
-        let snapshot = state.load_full();
+        let network_revision = view.capture_network()?;
+        let snapshot = view.loaded_snapshot();
         ensure!(
             snapshot.revision == expected_revision,
             "Configuration runtime changed; reload the editor"
         );
         let runtime = Arc::downgrade(&snapshot);
         drop(snapshot);
+        let directories = view.directories();
         let sources = EditorTestSources::load(
             path,
             &directories.cache_dir,
@@ -158,34 +184,29 @@ impl EditorTestInputs {
             revision: expected_revision,
             network: network_revision,
         };
-        inputs.verify_runtime(state, network)?;
+        inputs.verify_runtime(view)?;
         Ok(inputs)
     }
 
     fn verify_runtime(
         &self,
-        state: &ArcSwap<RuntimeSnapshot>,
-        network: &EditorNetworkTracker,
+        view: &(impl EditorRuntimeView + ?Sized),
     ) -> Result<Arc<RuntimeSnapshot>> {
-        network.verify(&self.network)?;
-        let snapshot = state.load_full();
+        view.verify_network(&self.network)?;
+        let snapshot = view.loaded_snapshot();
         ensure!(
             Weak::ptr_eq(&self.runtime, &Arc::downgrade(&snapshot))
                 && self.revision == snapshot.revision,
             "Configuration runtime changed; retry the test"
         );
-        network.verify(&self.network)?;
+        view.verify_network(&self.network)?;
         Ok(snapshot)
     }
 
-    async fn verify(
-        &self,
-        state: &ArcSwap<RuntimeSnapshot>,
-        network: &EditorNetworkTracker,
-    ) -> Result<()> {
-        self.verify_runtime(state, network)?;
+    async fn verify(&self, view: &(impl EditorRuntimeView + ?Sized)) -> Result<()> {
+        self.verify_runtime(view)?;
         self.sources.verify().await?;
-        self.verify_runtime(state, network)?;
+        self.verify_runtime(view)?;
         Ok(())
     }
 
@@ -202,18 +223,19 @@ impl EditorTestInputs {
     }
 }
 
-impl ControlPlane {
+impl EditorControl {
     #[doc(hidden)]
     pub async fn discard_unpublished_editor_tailscale_publication(
-        self: &Arc<Self>,
+        &self,
         id: String,
     ) -> Result<bool> {
         let admission = self
+            .plane
             .extensions()
             .get_or_init::<authorization_tasks::EditorTailscaleAuthorizationTasks>()
             .reserve_recovery()?;
-        let root = self.directories.state_dir.clone();
-        let cancel = self.stop_token.clone();
+        let root = self.plane.editor_directories().state_dir.clone();
+        let cancel = self.plane.editor_stop_token().clone();
         tokio::task::spawn_blocking(move || {
             let _admission = admission;
             crate::runtime::editor::tailscale_publication::recovery::discard_unpublished(
@@ -225,9 +247,9 @@ impl ControlPlane {
     }
 
     #[doc(hidden)]
-    pub async fn inspect_editor_tailscale_pending_count(self: &Arc<Self>) -> Result<usize> {
-        let root = self.directories.state_dir.clone();
-        let cancel = self.stop_token.clone();
+    pub async fn inspect_editor_tailscale_pending_count(&self) -> Result<usize> {
+        let root = self.plane.editor_directories().state_dir.clone();
+        let cancel = self.plane.editor_stop_token().clone();
         tokio::task::spawn_blocking(move || {
             crate::runtime::outbound::tailscale::staging::inspect_pending_count(&root, &cancel)
         })
@@ -237,10 +259,10 @@ impl ControlPlane {
 
     #[doc(hidden)]
     pub async fn inspect_editor_tailscale_publications(
-        self: &Arc<Self>,
+        &self,
     ) -> Result<Vec<EditorTailscaleJournalInspection>> {
-        let root = self.directories.state_dir.clone();
-        let cancel = self.stop_token.clone();
+        let root = self.plane.editor_directories().state_dir.clone();
+        let cancel = self.plane.editor_stop_token().clone();
         tokio::task::spawn_blocking(move || {
             crate::runtime::editor::tailscale_publication::recovery::inspect_all(&root, &cancel)
         })
@@ -331,7 +353,7 @@ impl ControlPlane {
         storage.verify()?;
         storage
             .directories()
-            .validate_editor_isolation(&self.directories)?;
+            .validate_editor_isolation(self.plane.editor_directories())?;
         let path = inputs.sources.path().canonicalize().map_err(|_| {
             anyhow::anyhow!("Editor configuration is unavailable; reload the sources")
         })?;
@@ -339,7 +361,7 @@ impl ControlPlane {
         let script_binding = crate::runtime::script::read_editor_script_binding(
             inputs.profile(),
             path.parent().unwrap_or_else(|| Path::new(".")),
-            &self.directories.cache_dir,
+            &self.plane.editor_directories().cache_dir,
         )
         .await?;
         self.verify_editor_test_inputs(&inputs).await?;
@@ -347,27 +369,27 @@ impl ControlPlane {
             crate::runtime::provider::policy_path::read_editor_policy_path_binding(
                 inputs.profile(),
                 path.parent().unwrap_or_else(|| Path::new(".")),
-                &self.directories.cache_dir,
+                &self.plane.editor_directories().cache_dir,
             )
             .await?;
         self.verify_editor_test_inputs(&inputs).await?;
         let ruleset_binding = crate::runtime::router::read_editor_ruleset_binding(
             inputs.profile(),
             path.parent().unwrap_or_else(|| Path::new(".")),
-            &self.directories.cache_dir,
+            &self.plane.editor_directories().cache_dir,
         )
         .await?;
         self.verify_editor_test_inputs(&inputs).await?;
         let geoip_binding = crate::runtime::geoip::read_editor_geoip_binding(
-            &self.directories.cache_dir,
-            &self.bundled_geodata,
+            &self.plane.editor_directories().cache_dir,
+            self.plane.editor_bundled_geodata(),
         )
         .await?;
         self.verify_editor_test_inputs(&inputs).await?;
         let map_local_binding = crate::runtime::http_inspect::read_editor_map_local_binding(
             inputs.profile(),
             path.parent().unwrap_or_else(|| Path::new(".")),
-            &self.directories.cache_dir,
+            &self.plane.editor_directories().cache_dir,
         )
         .await?;
         self.verify_editor_test_inputs(&inputs).await?;
@@ -385,8 +407,12 @@ impl ControlPlane {
             &stores,
             storage.directories(),
             SnapshotLoadOptions {
-                bundled_geodata: Some(&self.bundled_geodata),
-                ..SnapshotLoadOptions::for_editor(&self.directories, &security, &metrics)
+                bundled_geodata: Some(self.plane.editor_bundled_geodata()),
+                ..SnapshotLoadOptions::for_editor(
+                    self.plane.editor_directories(),
+                    &security,
+                    &metrics,
+                )
             },
             definition,
             &physical,
@@ -435,7 +461,7 @@ impl ControlPlane {
             crate::runtime::script::read_editor_script_binding(
                 inputs.profile(),
                 path.parent().unwrap_or_else(|| Path::new(".")),
-                &self.directories.cache_dir,
+                &self.plane.editor_directories().cache_dir,
             )
             .await?
                 == script_binding,
@@ -446,7 +472,7 @@ impl ControlPlane {
             crate::runtime::provider::policy_path::read_editor_policy_path_binding(
                 inputs.profile(),
                 path.parent().unwrap_or_else(|| Path::new(".")),
-                &self.directories.cache_dir,
+                &self.plane.editor_directories().cache_dir,
             )
             .await?
                 == policy_path_binding,
@@ -457,7 +483,7 @@ impl ControlPlane {
             crate::runtime::router::read_editor_ruleset_binding(
                 inputs.profile(),
                 path.parent().unwrap_or_else(|| Path::new(".")),
-                &self.directories.cache_dir,
+                &self.plane.editor_directories().cache_dir,
             )
             .await?
                 == ruleset_binding,
@@ -466,8 +492,8 @@ impl ControlPlane {
         self.verify_editor_test_inputs(&inputs).await?;
         ensure!(
             crate::runtime::geoip::read_editor_geoip_binding(
-                &self.directories.cache_dir,
-                &self.bundled_geodata
+                &self.plane.editor_directories().cache_dir,
+                self.plane.editor_bundled_geodata()
             )
             .await?
                 == geoip_binding,
@@ -478,7 +504,7 @@ impl ControlPlane {
             crate::runtime::http_inspect::read_editor_map_local_binding(
                 inputs.profile(),
                 path.parent().unwrap_or_else(|| Path::new(".")),
-                &self.directories.cache_dir,
+                &self.plane.editor_directories().cache_dir,
             )
             .await?
                 == map_local_binding,
@@ -512,7 +538,7 @@ impl ControlPlane {
         path: &Path,
         engine: &crate::runtime::group::PolicyEngine,
     ) -> Result<()> {
-        let stores = self.current_stores();
+        let stores = self.plane.current_stores();
         let runtime = self.read_editor_test_runtime_snapshot(inputs)?;
         ensure!(
             stores.is_profile(&runtime.profile_path).await,
@@ -525,8 +551,14 @@ impl ControlPlane {
         } else {
             drop(runtime);
             let (selection, health) = tokio::join!(
-                crate::runtime::state::SelectionStore::open(path, &self.directories.state_dir),
-                crate::runtime::state::GroupRuntimeStore::open(path, &self.directories.state_dir)
+                crate::runtime::state::SelectionStore::open(
+                    path,
+                    &self.plane.editor_directories().state_dir
+                ),
+                crate::runtime::state::GroupRuntimeStore::open(
+                    path,
+                    &self.plane.editor_directories().state_dir
+                )
             );
             ensure!(
                 selection.take_load_warning().is_none() && health.take_load_warning().is_none(),
@@ -541,7 +573,7 @@ impl ControlPlane {
         }
         self.verify_editor_test_inputs(inputs).await?;
         ensure!(
-            Arc::ptr_eq(&stores, &self.current_stores()),
+            Arc::ptr_eq(&stores, &self.plane.current_stores()),
             "Editor decision source changed; retry after reload"
         );
         Ok(())
@@ -586,7 +618,7 @@ impl ControlPlane {
                     .profile_path
                     .parent()
                     .unwrap_or_else(|| Path::new(".")),
-                &self.directories.cache_dir,
+                &self.plane.editor_directories().cache_dir,
             )
             .await?
                 == draft.script_binding,
@@ -602,7 +634,7 @@ impl ControlPlane {
                     .profile_path
                     .parent()
                     .unwrap_or_else(|| Path::new(".")),
-                &self.directories.cache_dir,
+                &self.plane.editor_directories().cache_dir,
             )
             .await?
                 == draft.policy_path_binding,
@@ -617,7 +649,7 @@ impl ControlPlane {
                     .profile_path
                     .parent()
                     .unwrap_or_else(|| Path::new(".")),
-                &self.directories.cache_dir,
+                &self.plane.editor_directories().cache_dir,
             )
             .await?
                 == draft.ruleset_binding,
@@ -626,8 +658,8 @@ impl ControlPlane {
         verify_sources().await?;
         ensure!(
             crate::runtime::geoip::read_editor_geoip_binding(
-                &self.directories.cache_dir,
-                &self.bundled_geodata
+                &self.plane.editor_directories().cache_dir,
+                self.plane.editor_bundled_geodata()
             )
             .await?
                 == draft.geoip_binding,
@@ -642,7 +674,7 @@ impl ControlPlane {
                     .profile_path
                     .parent()
                     .unwrap_or_else(|| Path::new(".")),
-                &self.directories.cache_dir,
+                &self.plane.editor_directories().cache_dir,
             )
             .await?
                 == draft.map_local_binding,
@@ -668,9 +700,7 @@ impl ControlPlane {
     ) -> Result<EditorTestInputs> {
         self.ensure_editor_test_runtime_open()?;
         let inputs = EditorTestInputs::load(
-            &self.state,
-            &self.editor_network,
-            &self.directories,
+            self.plane.as_ref(),
             path,
             expected_binding,
             expected_revision,
@@ -685,7 +715,7 @@ impl ControlPlane {
     #[doc(hidden)]
     pub async fn verify_editor_test_inputs(&self, inputs: &EditorTestInputs) -> Result<()> {
         self.ensure_editor_test_runtime_open()?;
-        inputs.verify(&self.state, &self.editor_network).await?;
+        inputs.verify(self.plane.as_ref()).await?;
         self.ensure_editor_test_runtime_open()?;
         Ok(())
     }
@@ -699,17 +729,14 @@ impl ControlPlane {
         inputs: &EditorTestInputs,
     ) -> Result<Arc<RuntimeSnapshot>> {
         self.ensure_editor_test_runtime_open()?;
-        let snapshot = inputs.verify_runtime(&self.state, &self.editor_network)?;
+        let snapshot = inputs.verify_runtime(self.plane.as_ref())?;
         self.ensure_editor_test_runtime_open()?;
         Ok(snapshot)
     }
 
     fn ensure_editor_test_runtime_open(&self) -> Result<()> {
         ensure!(
-            !self.stop_token.is_cancelled()
-                && !self
-                    .stop_requested
-                    .load(std::sync::atomic::Ordering::Acquire),
+            !self.plane.editor_runtime_stopping(),
             "Configuration runtime is stopping; retry after restart"
         );
         ensure!(
@@ -723,6 +750,68 @@ impl ControlPlane {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::runtime::control::editor_network::EditorNetworkTracker;
+    use arc_swap::ArcSwap;
+
+    struct StateView<'a> {
+        state: &'a ArcSwap<RuntimeSnapshot>,
+        network: &'a EditorNetworkTracker,
+        directories: &'a RuntimeDirectories,
+    }
+
+    impl EditorRuntimeView for StateView<'_> {
+        fn capture_network(&self) -> Result<EditorNetworkRevision> {
+            self.network.capture()
+        }
+
+        fn verify_network(&self, expected: &EditorNetworkRevision) -> Result<()> {
+            self.network.verify(expected)
+        }
+
+        fn loaded_snapshot(&self) -> Arc<RuntimeSnapshot> {
+            self.state.load_full()
+        }
+
+        fn directories(&self) -> &RuntimeDirectories {
+            self.directories
+        }
+    }
+
+    impl EditorTestInputs {
+        async fn load_from(
+            state: &ArcSwap<RuntimeSnapshot>,
+            network: &EditorNetworkTracker,
+            directories: &RuntimeDirectories,
+            path: &Path,
+            expected_binding: Option<&str>,
+            expected_revision: u64,
+        ) -> Result<Self> {
+            let view = StateView {
+                state,
+                network,
+                directories,
+            };
+            Self::load(&view, path, expected_binding, expected_revision).await
+        }
+
+        async fn verify_from(
+            &self,
+            state: &ArcSwap<RuntimeSnapshot>,
+            network: &EditorNetworkTracker,
+        ) -> Result<()> {
+            let dirs = RuntimeDirectories {
+                cache_dir: PathBuf::new(),
+                state_dir: PathBuf::new(),
+                runtime_dir: PathBuf::new(),
+            };
+            let view = StateView {
+                state,
+                network,
+                directories: &dirs,
+            };
+            self.verify(&view).await
+        }
+    }
     use crate::runtime::EditorControl;
     use crate::runtime::ProviderRefreshRequestError;
     use crate::runtime::snapshot::{RuntimeStores, SnapshotLoadOptions, load_snapshot_at_revision};
@@ -876,7 +965,7 @@ mod tests {
                     ..Default::default()
                 },
             );
-            let reload = super::super::ReloadRuntimeConfig::new(
+            let reload = crate::runtime::control::ReloadRuntimeConfig::new(
                 &plan,
                 &snapshot.profile,
                 effective,
@@ -899,7 +988,7 @@ mod tests {
                 self.directories.clone(),
                 stores,
                 crate::runtime::observability::events::RuntimeEventLog::new(16),
-                super::super::TransparentControl::new(None, None, None, reload),
+                crate::runtime::control::TransparentControl::new(None, None, None, reload),
                 readiness,
                 listeners,
                 log_filter,
@@ -1178,7 +1267,7 @@ mod tests {
             .await
             .unwrap();
         plane
-            .change_temporary_rules(super::super::TemporaryRuleChange::Add(
+            .change_temporary_rules(crate::runtime::control::TemporaryRuleChange::Add(
                 "SUBNET,SSID:Mock-B,REJECT".into(),
             ))
             .await
@@ -1741,23 +1830,23 @@ mod tests {
         assert!(retained.geoip.asn_database_info().is_some());
         plane.reload().await.unwrap();
         assert_eq!(plane.current().geoip.bundled(), &bundled);
-        let inputs = plane
+        let inputs = EditorControl::new(&plane)
             .read_editor_test_inputs(&fixture.edited, None, plane.current().revision)
             .await
             .unwrap();
         let mut storage = draft_storage(&fixture);
         let definition = crate::profile::parse_proxy_definition("direct").unwrap();
-        let draft = plane
+        let draft = EditorControl::new(&plane)
             .build_editor_draft_configuration(inputs, &definition, storage.lease().unwrap())
             .await
             .unwrap();
-        plane
+        EditorControl::new(&plane)
             .verify_editor_draft_configuration(&draft)
             .await
             .unwrap();
         std::fs::write(&country, &asn_bytes).unwrap();
         assert!(
-            plane
+            EditorControl::new(&plane)
                 .verify_editor_draft_configuration(&draft)
                 .await
                 .is_err()
@@ -1771,7 +1860,7 @@ mod tests {
             "GeoLite2-Country"
         );
         std::fs::write(&country, &country_bytes).unwrap();
-        plane
+        EditorControl::new(&plane)
             .verify_editor_draft_configuration(&draft)
             .await
             .unwrap();
@@ -1781,7 +1870,7 @@ mod tests {
         )
         .unwrap();
         assert!(
-            plane
+            EditorControl::new(&plane)
                 .verify_editor_draft_configuration(&draft)
                 .await
                 .is_err()
@@ -2628,7 +2717,7 @@ mod tests {
         let plane = fixture.plane().await;
         std::fs::write(&list, "not a policy line\n").unwrap();
         plane.reload().await.unwrap();
-        let error = |plane: &ControlPlane| {
+        let error = |plane: &Arc<ControlPlane>| {
             plane
                 .list_providers()
                 .providers
@@ -3236,7 +3325,7 @@ mod tests {
         use crate::runtime::{
             ControlProviderRefreshState as Phase, ControlProviderRefreshTaskStatus as Status,
         };
-        let count = super::super::PROVIDER_REFRESH_CONCURRENCY + 1;
+        let count = crate::runtime::control::PROVIDER_REFRESH_CONCURRENCY + 1;
         let (address, requests, gates, server) =
             serve_independent_rules(vec!["DOMAIN,new.example.test\n".into(); count]).await;
         let fixture = Fixture::new();
@@ -4240,7 +4329,7 @@ mod tests {
         .unwrap();
         let candidate = fixture.snapshot(8).await;
         let enabled = candidate.scripts.enabled();
-        let plan = super::super::reload::SnapshotActivationPlan::new(
+        let plan = crate::runtime::control::reload::SnapshotActivationPlan::new(
             &current,
             &candidate,
             &plane.transparent.reload_config,
@@ -4248,7 +4337,7 @@ mod tests {
         .unwrap();
         plan.verify(&current, &candidate, &plane.transparent.reload_config)
             .unwrap();
-        let expected = super::super::reload::reload_changes(
+        let expected = crate::runtime::control::reload::reload_changes(
             &current,
             &candidate,
             &plane.transparent.reload_config,
@@ -4307,12 +4396,18 @@ mod tests {
         let current = plane.state.load_full();
         let candidate = fixture.snapshot(8).await;
         let config = &plane.transparent.reload_config;
-        let plan = super::super::reload::SnapshotActivationPlan::new(&current, &candidate, config)
-            .unwrap();
+        let plan = crate::runtime::control::reload::SnapshotActivationPlan::new(
+            &current, &candidate, config,
+        )
+        .unwrap();
         let wrong_revision = fixture.snapshot(9).await;
         assert!(
-            super::super::reload::SnapshotActivationPlan::new(&current, &wrong_revision, config)
-                .is_err()
+            crate::runtime::control::reload::SnapshotActivationPlan::new(
+                &current,
+                &wrong_revision,
+                config
+            )
+            .is_err()
         );
         assert!(plan.verify(&current, &wrong_revision, config).is_err());
         let startup = config.startup.lock().unwrap().clone();
@@ -4345,14 +4440,17 @@ mod tests {
         .unwrap();
         let candidate = fixture.snapshot(8).await;
         let config = &plane.transparent.reload_config;
-        let plan = super::super::reload::SnapshotActivationPlan::new(&current, &candidate, config)
-            .unwrap();
+        let plan = crate::runtime::control::reload::SnapshotActivationPlan::new(
+            &current, &candidate, config,
+        )
+        .unwrap();
         let startup = config.startup.lock().unwrap().clone();
         assert!(startup.control_auth.is_some());
         config.startup.lock().unwrap().control_auth = Some(blake3::hash(b"mock-other"));
-        let observed =
-            super::super::reload::SnapshotActivationPlan::new(&current, &candidate, config)
-                .unwrap();
+        let observed = crate::runtime::control::reload::SnapshotActivationPlan::new(
+            &current, &candidate, config,
+        )
+        .unwrap();
         assert_eq!(
             serde_json::to_value(&plan.reload.restart_required).unwrap(),
             serde_json::to_value(&observed.reload.restart_required).unwrap(),
@@ -4380,8 +4478,10 @@ mod tests {
         .unwrap();
         let candidate = fixture.snapshot(8).await;
         let config = &plane.transparent.reload_config;
-        let plan = super::super::reload::SnapshotActivationPlan::new(&current, &candidate, config)
-            .unwrap();
+        let plan = crate::runtime::control::reload::SnapshotActivationPlan::new(
+            &current, &candidate, config,
+        )
+        .unwrap();
         assert!(
             plan.reload
                 .hot_applied
@@ -4394,9 +4494,10 @@ mod tests {
         assert!(!changes.contains("mock-candidate"));
         let startup = config.startup.lock().unwrap().clone();
         config.startup.lock().unwrap().http_listener_auth[0].1 = blake3::hash(b"mock-other");
-        let observed =
-            super::super::reload::SnapshotActivationPlan::new(&current, &candidate, config)
-                .unwrap();
+        let observed = crate::runtime::control::reload::SnapshotActivationPlan::new(
+            &current, &candidate, config,
+        )
+        .unwrap();
         assert_eq!(
             changes,
             serde_json::to_string(&observed.reload.hot_applied).unwrap()
@@ -4503,7 +4604,7 @@ mod tests {
     #[cfg(unix)]
     async fn owned_session(
         fixture: &Fixture,
-        plane: &ControlPlane,
+        plane: &Arc<ControlPlane>,
     ) -> (EditorDraftTestSession, PathBuf, Weak<RuntimeSnapshot>) {
         let storage = draft_storage(fixture);
         let lease = storage.lease().unwrap();
@@ -4513,11 +4614,11 @@ mod tests {
             .parent()
             .unwrap()
             .to_path_buf();
-        let inputs = plane
+        let inputs = EditorControl::new(plane)
             .read_editor_test_inputs(&fixture.edited, None, 7)
             .await
             .unwrap();
-        let draft = plane
+        let draft = EditorControl::new(plane)
             .build_editor_draft_configuration(
                 inputs,
                 &crate::profile::parse_proxy_definition("direct").unwrap(),
@@ -4532,7 +4633,7 @@ mod tests {
     #[cfg(unix)]
     async fn authorization_session(
         fixture: &Fixture,
-        plane: &ControlPlane,
+        plane: &Arc<ControlPlane>,
         up: &str,
     ) -> (
         EditorTailscaleAuthorizationSession,
@@ -4569,11 +4670,11 @@ mod tests {
             .parent()
             .unwrap()
             .to_path_buf();
-        let inputs = plane
+        let inputs = EditorControl::new(plane)
             .read_editor_test_inputs(&fixture.edited, None, 7)
             .await
             .unwrap();
-        let draft = plane
+        let draft = EditorControl::new(plane)
             .build_editor_draft_configuration(
                 inputs,
                 &crate::profile::parse_proxy_definition("tailscale,section-name=mock-tailnet")
@@ -4593,19 +4694,23 @@ mod tests {
     async fn staging_identity_task_rejects_unowned_or_closed_requests_without_creating_storage() {
         let fixture = Fixture::new();
         let plane = fixture.plane().await;
-        let owner = plane.create_editor_tailscale_authorization_owner().unwrap();
-        let other = plane.create_editor_tailscale_authorization_owner().unwrap();
+        let owner = EditorControl::new(&plane)
+            .create_editor_tailscale_authorization_owner()
+            .unwrap();
+        let other = EditorControl::new(&plane)
+            .create_editor_tailscale_authorization_owner()
+            .unwrap();
         for candidate in [&owner, &other, "mock-unknown-owner"] {
             assert!(
-                plane
+                EditorControl::new(&plane)
                     .stage_editor_tailscale_identity(candidate, "mock-unknown-task")
                     .await
                     .is_err()
             );
         }
-        plane.close_editor_tailscale_authorization_owner(&owner);
+        EditorControl::new(&plane).close_editor_tailscale_authorization_owner(&owner);
         assert!(
-            plane
+            EditorControl::new(&plane)
                 .stage_editor_tailscale_identity(&owner, "mock-unknown-task")
                 .await
                 .is_err()
@@ -4624,7 +4729,7 @@ mod tests {
                 .join("tailscale/registry-v1")
                 .exists()
         );
-        plane.close_editor_tailscale_authorization_owner(&other);
+        EditorControl::new(&plane).close_editor_tailscale_authorization_owner(&other);
     }
 
     #[cfg(unix)]
@@ -4632,7 +4737,9 @@ mod tests {
     async fn save_preview_rejects_unowned_or_closed_requests_without_creating_storage() {
         let fixture = Fixture::new();
         let plane = fixture.plane().await;
-        let owner = plane.create_editor_tailscale_authorization_owner().unwrap();
+        let owner = EditorControl::new(&plane)
+            .create_editor_tailscale_authorization_owner()
+            .unwrap();
         let draft =
             || crate::runtime::editor::profile_section_preview::EditorProxySaveDraft::Proxy {
                 proxy_path: fixture.edited.clone(),
@@ -4644,7 +4751,7 @@ mod tests {
             };
         for candidate in [&owner, "mock-unknown-owner"] {
             assert!(
-                plane
+                EditorControl::new(&plane)
                     .prepare_editor_tailscale_save_preview(
                         candidate,
                         "mock-unknown-task",
@@ -4656,9 +4763,9 @@ mod tests {
                     .is_err()
             );
         }
-        plane.close_editor_tailscale_authorization_owner(&owner);
+        EditorControl::new(&plane).close_editor_tailscale_authorization_owner(&owner);
         assert!(
-            plane
+            EditorControl::new(&plane)
                 .prepare_editor_tailscale_save_preview(
                     &owner,
                     "mock-unknown-task",
@@ -4679,10 +4786,12 @@ mod tests {
     async fn prepared_publication_rejects_unowned_or_closed_requests_without_creating_storage() {
         let fixture = Fixture::new();
         let plane = fixture.plane().await;
-        let owner = plane.create_editor_tailscale_authorization_owner().unwrap();
+        let owner = EditorControl::new(&plane)
+            .create_editor_tailscale_authorization_owner()
+            .unwrap();
         for candidate in [&owner, "mock-unknown-owner"] {
             assert!(
-                plane
+                EditorControl::new(&plane)
                     .prepare_editor_tailscale_publication(
                         candidate,
                         "mock-unknown-task",
@@ -4692,9 +4801,9 @@ mod tests {
                     .is_err()
             );
         }
-        plane.close_editor_tailscale_authorization_owner(&owner);
+        EditorControl::new(&plane).close_editor_tailscale_authorization_owner(&owner);
         assert!(
-            plane
+            EditorControl::new(&plane)
                 .prepare_editor_tailscale_publication(&owner, "mock-unknown-task", &"1".repeat(32),)
                 .await
                 .is_err()
@@ -4714,10 +4823,12 @@ mod tests {
      {
         let fixture = Fixture::new();
         let plane = fixture.plane().await;
-        let owner = plane.create_editor_tailscale_authorization_owner().unwrap();
+        let owner = EditorControl::new(&plane)
+            .create_editor_tailscale_authorization_owner()
+            .unwrap();
         for request_owner in [&owner, "mock-unknown-owner"] {
             assert!(
-                plane
+                EditorControl::new(&plane)
                     .commit_editor_tailscale_current_save(
                         request_owner,
                         "mock-unknown-task",
@@ -4730,7 +4841,7 @@ mod tests {
                     .is_err()
             );
             assert!(
-                plane
+                EditorControl::new(&plane)
                     .decide_editor_tailscale_current_activation(
                         request_owner,
                         "mock-unknown-task",
@@ -4743,9 +4854,9 @@ mod tests {
                     .is_err()
             );
         }
-        plane.close_editor_tailscale_authorization_owner(&owner);
+        EditorControl::new(&plane).close_editor_tailscale_authorization_owner(&owner);
         assert!(
-            plane
+            EditorControl::new(&plane)
                 .commit_editor_tailscale_current_save(
                     &owner,
                     "mock-unknown-task",
@@ -4758,7 +4869,7 @@ mod tests {
                 .is_err()
         );
         assert!(
-            plane
+            EditorControl::new(&plane)
                 .decide_editor_tailscale_current_activation(
                     &owner,
                     "mock-unknown-task",
@@ -4784,7 +4895,7 @@ mod tests {
     #[cfg(unix)]
     async fn authorization_save_drafts(
         fixture: &Fixture,
-        plane: &ControlPlane,
+        plane: &Arc<ControlPlane>,
         with_keystore: bool,
     ) -> (
         crate::runtime::editor::profile_section_preview::EditorProxySaveDraft,
@@ -4802,7 +4913,7 @@ mod tests {
             .unwrap()
             .remove(0);
         let definition = entry.definition.unwrap();
-        let inputs = plane
+        let inputs = EditorControl::new(plane)
             .read_editor_test_inputs(&fixture.edited, None, 7)
             .await
             .unwrap();
@@ -4947,13 +5058,13 @@ mod tests {
             copy_graph: Some(graph),
         });
         let available_permits = tasks.available_permits();
-        let task = tasks.start(Arc::clone(&plane), request).unwrap();
+        let task = tasks.start(EditorControl::new(&plane), request).unwrap();
         wait_authorization_task(&tasks, &owner, &task.id, Status::Authorized).await;
         tasks
-            .stage_identity(Arc::clone(&plane), &owner, &task.id)
+            .stage_identity(EditorControl::new(&plane), &owner, &task.id)
             .await
             .unwrap();
-        let preview = plane
+        let preview = EditorControl::new(&plane)
             .prepare_editor_tailscale_copy_save_preview(&owner, &task.id, draft, None, false)
             .await
             .unwrap();
@@ -4991,7 +5102,7 @@ mod tests {
             .filter(|document| document.original != document.source)
             .map(|document| stage(&document.path, &document.original, "restore"))
             .collect::<Vec<_>>();
-        let (publication, receipt) = plane
+        let (publication, receipt) = EditorControl::new(&plane)
             .prepare_editor_tailscale_copy_files(
                 &owner,
                 &task.id,
@@ -5000,7 +5111,7 @@ mod tests {
             )
             .await
             .unwrap();
-        let token = plane
+        let token = EditorControl::new(&plane)
             .begin_editor_tailscale_copy_file_publication(
                 &owner,
                 &task.id,
@@ -5015,23 +5126,29 @@ mod tests {
         }
         let ids = (&preview.id[..], &publication[..], &token[..]);
         tasks
-            .publish_registration(Arc::clone(&plane), &owner, &task.id, ids)
+            .publish_registration(EditorControl::new(&plane), &owner, &task.id, ids)
             .await
             .unwrap();
         tasks
-            .prepare_candidate_runtime(Arc::clone(&plane), &owner, &task.id, ids)
+            .prepare_candidate_runtime(EditorControl::new(&plane), &owner, &task.id, ids)
             .await
             .unwrap();
         let intent = tasks
-            .prepare_runtime_commit(Arc::clone(&plane), &owner, &task.id, ids)
+            .prepare_runtime_commit(EditorControl::new(&plane), &owner, &task.id, ids)
             .await
             .unwrap();
         tasks
-            .prepare_production_runtime(Arc::clone(&plane), &owner, &task.id, ids, &intent)
+            .prepare_production_runtime(EditorControl::new(&plane), &owner, &task.id, ids, &intent)
             .await
             .unwrap();
         tasks
-            .exchange_registration_selection(Arc::clone(&plane), &owner, &task.id, ids, &intent)
+            .exchange_registration_selection(
+                EditorControl::new(&plane),
+                &owner,
+                &task.id,
+                ids,
+                &intent,
+            )
             .await
             .unwrap();
         let completed = Arc::new(tokio::sync::Notify::new());
@@ -5062,7 +5179,7 @@ mod tests {
             intent.clone(),
         ];
         let mut worker = tokio::spawn(async move {
-            worker_plane
+            EditorControl::new(&worker_plane)
                 .commit_editor_tailscale_current_save(
                     &worker_owner,
                     &worker_task,
@@ -5258,27 +5375,34 @@ mod tests {
             std::fs::write(&fixture.edited, &production_source).unwrap();
             let original = plane.state.load_full();
             let original_stores = plane.current_stores();
-            let task = tasks.start(Arc::clone(&plane), request).unwrap();
+            let task = tasks.start(EditorControl::new(&plane), request).unwrap();
             wait_authorization_task(&tasks, &owner, &task.id, Status::Authorized).await;
             let storage_root = tasks.storage_root(&task.id);
             tasks
-                .stage_identity(Arc::clone(&plane), &owner, &task.id)
+                .stage_identity(EditorControl::new(&plane), &owner, &task.id)
                 .await
                 .unwrap();
             let (node, keystore) = authorization_save_drafts(&fixture, &plane, false).await;
             let preview = tasks
-                .prepare_save_preview(Arc::clone(&plane), &owner, &task.id, node, keystore, false)
+                .prepare_save_preview(
+                    EditorControl::new(&plane),
+                    &owner,
+                    &task.id,
+                    node,
+                    keystore,
+                    false,
+                )
                 .await
                 .unwrap();
             let journal = tasks
-                .prepare_publication(Arc::clone(&plane), &owner, &task.id, &preview.id)
+                .prepare_publication(EditorControl::new(&plane), &owner, &task.id, &preview.id)
                 .await
                 .unwrap();
             let candidates = stage_contents(preview.plan(), false);
             let restores = stage_contents(preview.plan(), true);
             let sealed = tasks
                 .seal_candidate_files(
-                    Arc::clone(&plane),
+                    EditorControl::new(&plane),
                     &owner,
                     &task.id,
                     &preview.id,
@@ -5289,7 +5413,7 @@ mod tests {
                 .unwrap();
             let restored = tasks
                 .seal_restore_files(
-                    Arc::clone(&plane),
+                    EditorControl::new(&plane),
                     &owner,
                     &task.id,
                     &preview.id,
@@ -5305,11 +5429,11 @@ mod tests {
                 &restored.id[..],
             );
             tasks
-                .checkpoint_files(Arc::clone(&plane), &owner, &task.id, ids)
+                .checkpoint_files(EditorControl::new(&plane), &owner, &task.id, ids)
                 .await
                 .unwrap();
             let token = tasks
-                .begin_file_publication(Arc::clone(&plane), &owner, &task.id, ids)
+                .begin_file_publication(EditorControl::new(&plane), &owner, &task.id, ids)
                 .await
                 .unwrap();
             for file in &candidates {
@@ -5317,19 +5441,25 @@ mod tests {
             }
             let ids = (&preview.id[..], &journal.id[..], &token[..]);
             tasks
-                .publish_registration(Arc::clone(&plane), &owner, &task.id, ids)
+                .publish_registration(EditorControl::new(&plane), &owner, &task.id, ids)
                 .await
                 .unwrap();
             tasks
-                .prepare_candidate_runtime(Arc::clone(&plane), &owner, &task.id, ids)
+                .prepare_candidate_runtime(EditorControl::new(&plane), &owner, &task.id, ids)
                 .await
                 .unwrap();
             let intent = tasks
-                .prepare_runtime_commit(Arc::clone(&plane), &owner, &task.id, ids)
+                .prepare_runtime_commit(EditorControl::new(&plane), &owner, &task.id, ids)
                 .await
                 .unwrap();
             let production = tasks
-                .prepare_production_runtime(Arc::clone(&plane), &owner, &task.id, ids, &intent)
+                .prepare_production_runtime(
+                    EditorControl::new(&plane),
+                    &owner,
+                    &task.id,
+                    ids,
+                    &intent,
+                )
                 .await;
             if interrupted == "unsafe-listener" {
                 let error = production.err().unwrap();
@@ -5365,12 +5495,18 @@ mod tests {
             }
             production.unwrap();
             tasks
-                .exchange_registration_selection(Arc::clone(&plane), &owner, &task.id, ids, &intent)
+                .exchange_registration_selection(
+                    EditorControl::new(&plane),
+                    &owner,
+                    &task.id,
+                    ids,
+                    &intent,
+                )
                 .await
                 .unwrap();
             assert!(
                 tasks
-                    .commit_save_only(Arc::clone(&plane), &owner, &task.id, ids, &intent)
+                    .commit_save_only(EditorControl::new(&plane), &owner, &task.id, ids, &intent)
                     .await
                     .is_err()
             );
@@ -5406,7 +5542,7 @@ mod tests {
                 intent.clone(),
             ];
             let mut worker = tokio::spawn(async move {
-                worker_plane
+                EditorControl::new(&worker_plane)
                     .commit_editor_tailscale_current_save(
                         &worker_owner,
                         &worker_task,
@@ -5758,11 +5894,11 @@ mod tests {
         }
         let original = std::fs::read(&fixture.edited).unwrap();
         let original_revision = plane.state.load().revision;
-        let task = tasks.start(Arc::clone(&plane), request).unwrap();
+        let task = tasks.start(EditorControl::new(&plane), request).unwrap();
         wait_authorization_task(&tasks, &owner, &task.id, Status::Authorized).await;
         let root = tasks.storage_root(&task.id);
         let staged = tasks
-            .stage_identity(Arc::clone(&plane), &owner, &task.id)
+            .stage_identity(EditorControl::new(&plane), &owner, &task.id)
             .await
             .unwrap();
         let (node, keystore) = authorization_save_drafts(&fixture, &plane, with_keystore).await;
@@ -5794,7 +5930,7 @@ mod tests {
             assert!(
                 tasks
                     .prepare_save_preview(
-                        Arc::clone(&plane),
+                        EditorControl::new(&plane),
                         &owner,
                         &task.id,
                         invalid,
@@ -5813,7 +5949,7 @@ mod tests {
         assert!(
             tasks
                 .prepare_save_preview(
-                    Arc::clone(&plane),
+                    EditorControl::new(&plane),
                     &other,
                     &task.id,
                     serde_json::from_slice(&serialized_node).unwrap(),
@@ -5824,7 +5960,14 @@ mod tests {
                 .is_err()
         );
         let preview = tasks
-            .prepare_save_preview(Arc::clone(&plane), &owner, &task.id, node, keystore, false)
+            .prepare_save_preview(
+                EditorControl::new(&plane),
+                &owner,
+                &task.id,
+                node,
+                keystore,
+                false,
+            )
             .await
             .unwrap();
         let edited_document = preview
@@ -5849,7 +5992,12 @@ mod tests {
         for (candidate_owner, preview_id) in [(&other, &preview.id), (&owner, &"0".repeat(32))] {
             assert!(
                 tasks
-                    .prepare_publication(Arc::clone(&plane), candidate_owner, &task.id, preview_id)
+                    .prepare_publication(
+                        EditorControl::new(&plane),
+                        candidate_owner,
+                        &task.id,
+                        preview_id
+                    )
                     .await
                     .is_err()
             );
@@ -5860,12 +6008,12 @@ mod tests {
                 .is_empty()
         );
         let journal = tasks
-            .prepare_publication(Arc::clone(&plane), &owner, &task.id, &preview.id)
+            .prepare_publication(EditorControl::new(&plane), &owner, &task.id, &preview.id)
             .await
             .unwrap();
         assert_eq!(
             tasks
-                .prepare_publication(Arc::clone(&plane), &owner, &task.id, &preview.id)
+                .prepare_publication(EditorControl::new(&plane), &owner, &task.id, &preview.id)
                 .await
                 .unwrap()
                 .id,
@@ -5874,7 +6022,7 @@ mod tests {
         assert!(
             tasks
                 .prepare_save_preview(
-                    Arc::clone(&plane),
+                    EditorControl::new(&plane),
                     &owner,
                     &task.id,
                     serde_json::from_slice(&serialized_node).unwrap(),
@@ -5920,7 +6068,7 @@ mod tests {
             assert!(
                 tasks
                     .seal_candidate_files(
-                        Arc::clone(&plane),
+                        EditorControl::new(&plane),
                         candidate_owner,
                         &task.id,
                         preview_id,
@@ -5933,7 +6081,7 @@ mod tests {
         }
         let file_receipt = tasks
             .seal_candidate_files(
-                Arc::clone(&plane),
+                EditorControl::new(&plane),
                 &owner,
                 &task.id,
                 &preview.id,
@@ -5980,7 +6128,7 @@ mod tests {
                 assert!(
                     tasks
                         .seal_restore_files(
-                            Arc::clone(&plane),
+                            EditorControl::new(&plane),
                             request_owner,
                             &task.id,
                             request_preview,
@@ -5993,7 +6141,7 @@ mod tests {
             }
             let receipt = tasks
                 .seal_restore_files(
-                    Arc::clone(&plane),
+                    EditorControl::new(&plane),
                     &owner,
                     &task.id,
                     &preview.id,
@@ -6006,7 +6154,7 @@ mod tests {
                 receipt.id,
                 tasks
                     .seal_restore_files(
-                        Arc::clone(&plane),
+                        EditorControl::new(&plane),
                         &owner,
                         &task.id,
                         &preview.id,
@@ -6038,13 +6186,13 @@ mod tests {
             );
             assert!(
                 tasks
-                    .begin_file_publication(Arc::clone(&plane), &owner, &task.id, ids)
+                    .begin_file_publication(EditorControl::new(&plane), &owner, &task.id, ids)
                     .await
                     .is_err()
             );
             assert!(
                 tasks
-                    .checkpoint_files(Arc::clone(&plane), &other, &task.id, ids)
+                    .checkpoint_files(EditorControl::new(&plane), &other, &task.id, ids)
                     .await
                     .is_err()
             );
@@ -6077,7 +6225,7 @@ mod tests {
                 assert!(
                     tasks
                         .begin_file_publication(
-                            Arc::clone(&plane),
+                            EditorControl::new(&plane),
                             &owner,
                             &task.id,
                             (&invalid.0, &invalid.1, &invalid.2, &invalid.3)
@@ -6088,7 +6236,7 @@ mod tests {
                 assert!(
                     tasks
                         .checkpoint_files(
-                            Arc::clone(&plane),
+                            EditorControl::new(&plane),
                             &owner,
                             &task.id,
                             (&invalid.0, &invalid.1, &invalid.2, &invalid.3)
@@ -6099,7 +6247,7 @@ mod tests {
             }
             assert_eq!(
                 tasks
-                    .checkpoint_files(Arc::clone(&plane), &owner, &task.id, ids)
+                    .checkpoint_files(EditorControl::new(&plane), &owner, &task.id, ids)
                     .await
                     .unwrap()
                     .id,
@@ -6107,7 +6255,7 @@ mod tests {
             );
             assert_eq!(
                 tasks
-                    .checkpoint_files(Arc::clone(&plane), &owner, &task.id, ids)
+                    .checkpoint_files(EditorControl::new(&plane), &owner, &task.id, ids)
                     .await
                     .unwrap()
                     .id,
@@ -6117,7 +6265,7 @@ mod tests {
         assert_eq!(
             tasks
                 .seal_candidate_files(
-                    Arc::clone(&plane),
+                    EditorControl::new(&plane),
                     &owner,
                     &task.id,
                     &preview.id,
@@ -6134,7 +6282,7 @@ mod tests {
         assert!(
             tasks
                 .seal_candidate_files(
-                    Arc::clone(&plane),
+                    EditorControl::new(&plane),
                     &owner,
                     &task.id,
                     &preview.id,
@@ -6180,25 +6328,25 @@ mod tests {
                 );
                 assert!(
                     tasks
-                        .begin_file_publication(Arc::clone(&plane), &other, &task.id, ids)
+                        .begin_file_publication(EditorControl::new(&plane), &other, &task.id, ids)
                         .await
                         .is_err()
                 );
                 let token = tasks
-                    .begin_file_publication(Arc::clone(&plane), &owner, &task.id, ids)
+                    .begin_file_publication(EditorControl::new(&plane), &owner, &task.id, ids)
                     .await
                     .unwrap();
                 assert_eq!(token.len(), 32);
                 assert_eq!(
                     tasks
-                        .begin_file_publication(Arc::clone(&plane), &owner, &task.id, ids)
+                        .begin_file_publication(EditorControl::new(&plane), &owner, &task.id, ids)
                         .await
                         .unwrap(),
                     token
                 );
                 assert!(
                     tasks
-                        .checkpoint_files(Arc::clone(&plane), &owner, &task.id, ids)
+                        .checkpoint_files(EditorControl::new(&plane), &owner, &task.id, ids)
                         .await
                         .is_err()
                 );
@@ -6214,7 +6362,7 @@ mod tests {
                             assert_eq!(
                                 tasks
                                     .begin_file_publication(
-                                        Arc::clone(&plane),
+                                        EditorControl::new(&plane),
                                         &owner,
                                         &task.id,
                                         ids
@@ -6235,7 +6383,12 @@ mod tests {
                     );
                     assert_eq!(
                         tasks
-                            .begin_file_publication(Arc::clone(&plane), &owner, &task.id, ids)
+                            .begin_file_publication(
+                                EditorControl::new(&plane),
+                                &owner,
+                                &task.id,
+                                ids
+                            )
                             .await
                             .unwrap(),
                         token
@@ -6247,7 +6400,7 @@ mod tests {
                 file_receipt.verify_published(false).await.unwrap();
                 assert_eq!(
                     tasks
-                        .begin_file_publication(Arc::clone(&plane), &owner, &task.id, ids)
+                        .begin_file_publication(EditorControl::new(&plane), &owner, &task.id, ids)
                         .await
                         .unwrap(),
                     token
@@ -6266,7 +6419,7 @@ mod tests {
                     assert!(
                         tasks
                             .prepare_candidate_runtime(
-                                Arc::clone(&plane),
+                                EditorControl::new(&plane),
                                 &owner,
                                 &task.id,
                                 registration_ids
@@ -6277,7 +6430,7 @@ mod tests {
                     assert!(
                         tasks
                             .publish_registration(
-                                Arc::clone(&plane),
+                                EditorControl::new(&plane),
                                 &other,
                                 &task.id,
                                 registration_ids
@@ -6289,7 +6442,7 @@ mod tests {
                         assert_eq!(
                             tasks
                                 .publish_registration(
-                                    Arc::clone(&plane),
+                                    EditorControl::new(&plane),
                                     &owner,
                                     &task.id,
                                     registration_ids
@@ -6304,7 +6457,7 @@ mod tests {
                         assert!(
                             tasks
                                 .prepare_runtime_commit(
-                                    Arc::clone(&plane),
+                                    EditorControl::new(&plane),
                                     &owner,
                                     &task.id,
                                     registration_ids
@@ -6315,7 +6468,7 @@ mod tests {
                         assert!(
                             tasks
                                 .prepare_candidate_runtime(
-                                    Arc::clone(&plane),
+                                    EditorControl::new(&plane),
                                     &other,
                                     &task.id,
                                     registration_ids
@@ -6326,7 +6479,7 @@ mod tests {
                         assert!(
                             tasks
                                 .prepare_candidate_runtime(
-                                    Arc::clone(&plane),
+                                    EditorControl::new(&plane),
                                     &owner,
                                     &task.id,
                                     (&preview.id, &journal.id, &"2".repeat(32))
@@ -6352,7 +6505,7 @@ mod tests {
                             let caller = tokio::spawn(async move {
                                 worker_tasks
                                     .prepare_candidate_runtime(
-                                        worker_plane,
+                                        EditorControl::new(&worker_plane),
                                         &worker_owner,
                                         &worker_task,
                                         (&ids.0, &ids.1, &ids.2),
@@ -6368,7 +6521,7 @@ mod tests {
                             assert!(
                                 tasks
                                     .prepare_candidate_runtime(
-                                        Arc::clone(&plane),
+                                        EditorControl::new(&plane),
                                         &owner,
                                         &task.id,
                                         registration_ids,
@@ -6425,7 +6578,7 @@ mod tests {
                             assert_eq!(
                                 tasks
                                     .prepare_candidate_runtime(
-                                        Arc::clone(&plane),
+                                        EditorControl::new(&plane),
                                         &owner,
                                         &task.id,
                                         registration_ids
@@ -6475,7 +6628,7 @@ mod tests {
                             assert!(
                                 tasks
                                     .prepare_production_runtime(
-                                        Arc::clone(&plane),
+                                        EditorControl::new(&plane),
                                         &owner,
                                         &task.id,
                                         registration_ids,
@@ -6487,7 +6640,7 @@ mod tests {
                             assert!(
                                 tasks
                                     .prepare_runtime_commit(
-                                        Arc::clone(&plane),
+                                        EditorControl::new(&plane),
                                         &other,
                                         &task.id,
                                         registration_ids
@@ -6498,7 +6651,7 @@ mod tests {
                             assert!(
                                 tasks
                                     .prepare_runtime_commit(
-                                        Arc::clone(&plane),
+                                        EditorControl::new(&plane),
                                         &owner,
                                         &task.id,
                                         (&preview.id, &journal.id, &"2".repeat(32))
@@ -6508,7 +6661,7 @@ mod tests {
                             );
                             let intent = tasks
                                 .prepare_runtime_commit(
-                                    Arc::clone(&plane),
+                                    EditorControl::new(&plane),
                                     &owner,
                                     &task.id,
                                     registration_ids,
@@ -6519,7 +6672,7 @@ mod tests {
                             assert_eq!(
                                 tasks
                                     .prepare_runtime_commit(
-                                        Arc::clone(&plane),
+                                        EditorControl::new(&plane),
                                         &owner,
                                         &task.id,
                                         registration_ids
@@ -6542,7 +6695,7 @@ mod tests {
                             assert!(
                                 tasks
                                     .exchange_registration_selection(
-                                        Arc::clone(&plane),
+                                        EditorControl::new(&plane),
                                         &owner,
                                         &task.id,
                                         registration_ids,
@@ -6584,7 +6737,7 @@ mod tests {
                                 assert!(
                                     tasks
                                         .prepare_production_runtime(
-                                            Arc::clone(&plane),
+                                            EditorControl::new(&plane),
                                             &other,
                                             &task.id,
                                             registration_ids,
@@ -6596,7 +6749,7 @@ mod tests {
                                 assert!(
                                     tasks
                                         .prepare_production_runtime(
-                                            Arc::clone(&plane),
+                                            EditorControl::new(&plane),
                                             &owner,
                                             &task.id,
                                             registration_ids,
@@ -6625,7 +6778,7 @@ mod tests {
                                 let caller = tokio::spawn(async move {
                                     worker_tasks
                                         .prepare_production_runtime(
-                                            worker_plane,
+                                            EditorControl::new(&worker_plane),
                                             &worker_owner,
                                             &worker_task,
                                             (&ids.0, &ids.1, &ids.2),
@@ -6642,7 +6795,7 @@ mod tests {
                                 assert!(
                                     tasks
                                         .prepare_candidate_runtime(
-                                            Arc::clone(&plane),
+                                            EditorControl::new(&plane),
                                             &owner,
                                             &task.id,
                                             registration_ids
@@ -6668,7 +6821,7 @@ mod tests {
                                     assert_eq!(
                                         tasks
                                             .prepare_production_runtime(
-                                                Arc::clone(&plane),
+                                                EditorControl::new(&plane),
                                                 &owner,
                                                 &task.id,
                                                 registration_ids,
@@ -6732,7 +6885,7 @@ mod tests {
                                         assert!(
                                             tasks
                                                 .exchange_registration_selection(
-                                                    Arc::clone(&plane),
+                                                    EditorControl::new(&plane),
                                                     request_owner,
                                                     &task.id,
                                                     registration_ids,
@@ -6746,7 +6899,7 @@ mod tests {
                                         assert_eq!(
                                             tasks
                                                 .exchange_registration_selection(
-                                                    Arc::clone(&plane),
+                                                    EditorControl::new(&plane),
                                                     &owner,
                                                     &task.id,
                                                     registration_ids,
@@ -6793,7 +6946,7 @@ mod tests {
                                         assert!(
                                             tasks
                                                 .decide_current_activation(
-                                                    Arc::clone(&plane),
+                                                    EditorControl::new(&plane),
                                                     &owner,
                                                     &task.id,
                                                     registration_ids,
@@ -6809,7 +6962,7 @@ mod tests {
                                             assert!(
                                                 tasks
                                                     .commit_save_only(
-                                                        Arc::clone(&plane),
+                                                        EditorControl::new(&plane),
                                                         request_owner,
                                                         &task.id,
                                                         registration_ids,
@@ -6827,7 +6980,7 @@ mod tests {
                                         assert_eq!(
                                             tasks
                                                 .commit_save_only(
-                                                    Arc::clone(&plane),
+                                                    EditorControl::new(&plane),
                                                     &owner,
                                                     &task.id,
                                                     registration_ids,
@@ -7061,7 +7214,12 @@ mod tests {
             "stop" => {
                 plane.stop_token.cancel();
                 wait_authorization_task(&tasks, &owner, &task.id, Status::Cancelled).await;
-                assert!(plane.inspect_editor_tailscale_publications().await.is_err());
+                assert!(
+                    EditorControl::new(&plane)
+                        .inspect_editor_tailscale_publications()
+                        .await
+                        .is_err()
+                );
             }
             "candidate" => {
                 std::fs::write(&candidate_files[0].path, b"mock-external-candidate").unwrap();
@@ -7147,7 +7305,7 @@ mod tests {
             assert!(
                 tasks
                     .checkpoint_files(
-                        Arc::clone(&plane),
+                        EditorControl::new(&plane),
                         &owner,
                         &task.id,
                         (&preview.id, &journal.id, &file_receipt.id, &restore.id)
@@ -7171,7 +7329,7 @@ mod tests {
         assert!(
             tasks
                 .seal_candidate_files(
-                    Arc::clone(&plane),
+                    EditorControl::new(&plane),
                     &owner,
                     &task.id,
                     &preview.id,
@@ -7232,19 +7390,19 @@ mod tests {
             let other = tasks.create_owner().unwrap();
             let task = tasks
                 .start(
-                    Arc::clone(&plane),
+                    EditorControl::new(&plane),
                     authorization_request(&fixture, &plane, &owner, "touch \"$0.approved\"").await,
                 )
                 .unwrap();
             wait_authorization_task(&tasks, &owner, &task.id, Status::Authorized).await;
             let root = tasks.storage_root(&task.id);
             let staged = tasks
-                .stage_identity(Arc::clone(&plane), &owner, &task.id)
+                .stage_identity(EditorControl::new(&plane), &owner, &task.id)
                 .await
                 .unwrap();
             assert_eq!(
                 tasks
-                    .stage_identity(Arc::clone(&plane), &owner, &task.id)
+                    .stage_identity(EditorControl::new(&plane), &owner, &task.id)
                     .await
                     .unwrap()
                     .id,
@@ -7252,7 +7410,7 @@ mod tests {
             );
             assert!(
                 tasks
-                    .stage_identity(Arc::clone(&plane), &other, &task.id)
+                    .stage_identity(EditorControl::new(&plane), &other, &task.id)
                     .await
                     .is_err()
             );
@@ -7312,7 +7470,7 @@ mod tests {
         let mut observed = false;
         session
             .authorize_until(
-                &plane,
+                &EditorControl::new(&plane),
                 &CancellationToken::new(),
                 tokio::time::Instant::now() + std::time::Duration::from_secs(60),
                 |progress| {
@@ -7381,7 +7539,7 @@ mod tests {
         let mut waiting = 0;
         session
             .authorize_until(
-                &plane,
+                &EditorControl::new(&plane),
                 &CancellationToken::new(),
                 tokio::time::Instant::now() + std::time::Duration::from_secs(60),
                 |progress| {
@@ -7420,7 +7578,7 @@ mod tests {
             let mut observed = false;
             let error = session
                 .authorize_until(
-                    &plane,
+                    &EditorControl::new(&plane),
                     &cancellation,
                     tokio::time::Instant::now() + std::time::Duration::from_secs(60),
                     |progress| {
@@ -7481,7 +7639,8 @@ mod tests {
         let mut sent = Some(sent);
         let cancellation = CancellationToken::new();
         {
-            let operation = session.authorize(&plane, &cancellation, |progress| {
+            let editor_control = EditorControl::new(&plane);
+            let operation = session.authorize(&editor_control, &cancellation, |progress| {
                 if progress.auth_url.is_some() {
                     sent.take().unwrap().send(()).unwrap();
                 }
@@ -7501,7 +7660,7 @@ mod tests {
     #[cfg(unix)]
     async fn authorization_request(
         fixture: &Fixture,
-        plane: &ControlPlane,
+        plane: &Arc<ControlPlane>,
         owner: &str,
         up: &str,
     ) -> EditorTailscaleAuthorizationRequest {
@@ -7567,7 +7726,7 @@ mod tests {
         let third_owner = tasks.create_owner().unwrap();
         let first = tasks
             .start(
-                Arc::clone(&plane),
+                EditorControl::new(&plane),
                 authorization_request(&fixture, &plane, &owner, up).await,
             )
             .unwrap();
@@ -7585,10 +7744,10 @@ mod tests {
         let mut duplicate = authorization_request(&second, &plane, &wrong, up).await;
         duplicate.path = fixture.edited.clone();
         duplicate.source_path = fixture.edited.clone();
-        assert!(tasks.start(Arc::clone(&plane), duplicate).is_err());
+        assert!(tasks.start(EditorControl::new(&plane), duplicate).is_err());
         let second_task = tasks
             .start(
-                Arc::clone(&plane),
+                EditorControl::new(&plane),
                 authorization_request(&second, &plane, &wrong, up).await,
             )
             .unwrap();
@@ -7596,7 +7755,7 @@ mod tests {
         assert!(
             tasks
                 .start(
-                    Arc::clone(&plane),
+                    EditorControl::new(&plane),
                     authorization_request(&third, &plane, &third_owner, up).await
                 )
                 .is_err()
@@ -7639,7 +7798,7 @@ mod tests {
             let owner = tasks.create_owner().unwrap();
             let task = tasks
                 .start(
-                    Arc::clone(&plane),
+                    EditorControl::new(&plane),
                     authorization_request(&fixture, &plane, &owner, "touch \"$0.approved\"").await,
                 )
                 .unwrap();
@@ -7711,7 +7870,7 @@ mod tests {
         for _ in 0..3 {
             let task = tasks
                 .start(
-                    Arc::clone(&plane),
+                    EditorControl::new(&plane),
                     authorization_request(&fixture, &plane, &owner, up).await,
                 )
                 .unwrap();
@@ -7763,7 +7922,7 @@ mod tests {
                 "stale" => request.expected_binding = Some("mock-stale".into()),
                 _ => unreachable!(),
             }
-            let task = tasks.start(Arc::clone(&plane), request).unwrap();
+            let task = tasks.start(EditorControl::new(&plane), request).unwrap();
             let view = wait_authorization_task(&tasks, &owner, &task.id, Status::Failed).await;
             assert!(view.auth_url.is_none());
             assert!(!fixture.root.join("mock-daemon.started").exists());
@@ -7787,14 +7946,14 @@ mod tests {
         let owner = &owners[0];
         let request = authorization_request(&fixture, &plane, owner,
             "printf '%s' '{\"BackendState\":\"NeedsLogin\",\"AuthURL\":\"https://login.example.test/mock-secret\"}'\nexec sleep 30").await;
-        let task = tasks.start(Arc::clone(&plane), request).unwrap();
+        let task = tasks.start(EditorControl::new(&plane), request).unwrap();
         wait_authorization_task(&tasks, owner, &task.id, Status::WaitingForUser).await;
         tasks.close_owner(owner);
         assert!(tasks.get(owner, &task.id).unwrap().auth_url.is_none());
         assert!(tasks.create_owner().is_ok());
         wait_authorization_task(&tasks, owner, &task.id, Status::Cancelled).await;
         let late = authorization_request(&fixture, &plane, owner, "exit 0").await;
-        assert!(tasks.start(Arc::clone(&plane), late).is_err());
+        assert!(tasks.start(EditorControl::new(&plane), late).is_err());
         assert!(!fixture.root.join("mock-daemon.started").exists());
         tasks
             .shutdown(std::time::Duration::from_secs(5))
@@ -7812,7 +7971,7 @@ mod tests {
         let owner = tasks.create_owner().unwrap();
         let request =
             authorization_request(&fixture, &plane, &owner, "touch \"$0.approved\"").await;
-        let task = tasks.start(Arc::clone(&plane), request).unwrap();
+        let task = tasks.start(EditorControl::new(&plane), request).unwrap();
         wait_authorization_task(&tasks, &owner, &task.id, Status::Authorized).await;
         let root = tasks.storage_root(&task.id);
         let text = std::fs::read_to_string(&fixture.edited).unwrap();
@@ -7836,7 +7995,7 @@ mod tests {
             let owner = tasks.create_owner().unwrap();
             let request =
                 authorization_request(&fixture, &plane, &owner, "touch \"$0.approved\"").await;
-            let task = tasks.start(Arc::clone(&plane), request).unwrap();
+            let task = tasks.start(EditorControl::new(&plane), request).unwrap();
             wait_authorization_task(&tasks, &owner, &task.id, Status::Authorized).await;
             let root = tasks.storage_root(&task.id);
             let directory = std::fs::read_dir(root.join("state/tailscale"))
@@ -7870,7 +8029,11 @@ mod tests {
         let (mut session, root, _, _) = authorization_session(&fixture, &plane,
             "touch \"$0.approved\"\nfind \"$(dirname \"$0\")/drafts\" -name tailscaled.state -delete").await;
         let result = session
-            .authorize(&plane, &CancellationToken::new(), |_| Ok(()))
+            .authorize(
+                &EditorControl::new(&plane),
+                &CancellationToken::new(),
+                |_| Ok(()),
+            )
             .await;
         assert!(result.is_err() && !session.is_authorized());
         assert!(!root.exists());
@@ -7883,11 +8046,15 @@ mod tests {
         let fixture = Fixture::new();
         let second = Fixture::new();
         let plane = fixture.plane().await;
-        let owner = plane.create_editor_tailscale_authorization_owner().unwrap();
-        let other = plane.create_editor_tailscale_authorization_owner().unwrap();
-        let pending = plane.start_editor_tailscale_authorization(authorization_request(&fixture, &plane, &owner,
+        let owner = EditorControl::new(&plane)
+            .create_editor_tailscale_authorization_owner()
+            .unwrap();
+        let other = EditorControl::new(&plane)
+            .create_editor_tailscale_authorization_owner()
+            .unwrap();
+        let pending = EditorControl::new(&plane).start_editor_tailscale_authorization(authorization_request(&fixture, &plane, &owner,
             "printf '%s' '{\"BackendState\":\"NeedsLogin\",\"AuthURL\":\"https://login.example.test/mock-secret\"}'\nexec sleep 30").await).unwrap();
-        let approved = plane
+        let approved = EditorControl::new(&plane)
             .start_editor_tailscale_authorization(
                 authorization_request(&second, &plane, &other, "touch \"$0.approved\"").await,
             )
@@ -7925,7 +8092,9 @@ mod tests {
             .unwrap();
         assert!(!first_root.exists() && !second_root.exists());
         for (owner, id) in [(&owner, &pending.id), (&other, &approved.id)] {
-            let view = plane.editor_tailscale_authorization(owner, id).unwrap();
+            let view = EditorControl::new(&plane)
+                .editor_tailscale_authorization(owner, id)
+                .unwrap();
             assert_eq!(view.task.status, Status::Cancelled);
             assert!(view.auth_url.is_none());
         }
@@ -7945,11 +8114,11 @@ mod tests {
                 .parent()
                 .unwrap()
                 .to_path_buf();
-            let inputs = plane
+            let inputs = EditorControl::new(&plane)
                 .read_editor_test_inputs(&fixture.edited, None, 7)
                 .await
                 .unwrap();
-            let draft = plane
+            let draft = EditorControl::new(&plane)
                 .build_editor_draft_configuration(
                     inputs,
                     &crate::profile::parse_proxy_definition("direct").unwrap(),
@@ -8166,7 +8335,7 @@ mod tests {
         let definition = format!(
             "https,127.0.0.1,{port},skip-cert-verify=true,client-cert=Client Identity,test-url=http://probe.example.test/"
         );
-        let baseline = plane
+        let baseline = EditorControl::new(&plane)
             .start_editor_protocol_test_in_temporary_storage(task_request(&fixture, &definition))
             .unwrap();
         let baseline = wait_editor_task(
@@ -8179,7 +8348,7 @@ mod tests {
         .await;
         assert!(!baseline.result.unwrap().ok);
         let mut request = task_request(&fixture, &definition);
-        let inputs = plane
+        let inputs = EditorControl::new(&plane)
             .read_editor_test_inputs(&fixture.edited, None, 7)
             .await
             .unwrap();
@@ -8208,7 +8377,7 @@ mod tests {
                 ],
             },
         );
-        let tested = plane
+        let tested = EditorControl::new(&plane)
             .start_editor_protocol_test_in_temporary_storage(request)
             .unwrap();
         let tested = wait_editor_task(
@@ -8271,7 +8440,7 @@ mod tests {
                 }],
             )
             .await;
-            let inputs = plane
+            let inputs = EditorControl::new(&plane)
                 .read_editor_test_inputs(&request.path, request.expected_binding.as_deref(), 7)
                 .await
                 .unwrap();
@@ -8310,7 +8479,7 @@ mod tests {
                 .parent()
                 .unwrap()
                 .to_path_buf();
-            let draft = plane
+            let draft = EditorControl::new(&plane)
                 .build_editor_draft_configuration_with_dependency_drafts(
                     inputs,
                     &request.definition,
@@ -8386,7 +8555,7 @@ mod tests {
                 }],
             )
             .await;
-            let inputs = plane
+            let inputs = EditorControl::new(&plane)
                 .read_editor_test_inputs(&request.path, request.expected_binding.as_deref(), 7)
                 .await
                 .unwrap();
@@ -8412,7 +8581,7 @@ mod tests {
             }
             let before = std::fs::read(&fixture.edited).unwrap();
             let mut storage = draft_storage(&fixture);
-            let error = plane
+            let error = EditorControl::new(&plane)
                 .build_editor_draft_configuration_with_dependencies(
                     inputs,
                     &request.definition,
@@ -8459,7 +8628,7 @@ mod tests {
                 },
             );
             assert!(
-                plane
+                EditorControl::new(&plane)
                     .start_editor_protocol_test_in_temporary_storage(request)
                     .is_err()
             );
@@ -8490,7 +8659,7 @@ mod tests {
             }],
         )
         .await;
-        let error = plane
+        let error = EditorControl::new(&plane)
             .start_editor_protocol_test_in_temporary_storage(request)
             .unwrap_err();
         assert!(error.to_string().contains("4 MiB"));
@@ -8531,7 +8700,7 @@ mod tests {
             }],
         )
         .await;
-        let task = plane
+        let task = EditorControl::new(&plane)
             .start_editor_protocol_test_in_temporary_storage(request)
             .unwrap();
         let mut packet = [0; 2048];
@@ -8545,7 +8714,9 @@ mod tests {
                 received = saved.recv_from(&mut saved_packet) => panic!("saved peer received a probe: {received:?}"),
             }
         }).await.unwrap();
-        plane.cancel_editor_protocol_test(&task.id).unwrap();
+        EditorControl::new(&plane)
+            .cancel_editor_protocol_test(&task.id)
+            .unwrap();
         let cancelled = wait_editor_task(
             &plane
                 .extensions()
@@ -8624,7 +8795,7 @@ mod tests {
             ],
         )
         .await;
-        let task = plane
+        let task = EditorControl::new(&plane)
             .start_editor_protocol_test_in_temporary_storage(request)
             .unwrap();
         let root = plane
@@ -8722,7 +8893,7 @@ mod tests {
                 .temporary_storage_root()
                 .is_none()
         );
-        let first = plane
+        let first = EditorControl::new(&plane)
             .start_editor_protocol_test_in_temporary_storage(task_request(&fixture, "reject"))
             .unwrap();
         let root = plane
@@ -8740,7 +8911,7 @@ mod tests {
         .await;
         assert!(root.is_dir());
         assert_eq!(std::fs::read_dir(root.join("runtime")).unwrap().count(), 0);
-        let second = plane
+        let second = EditorControl::new(&plane)
             .start_editor_protocol_test_in_temporary_storage(task_request(&fixture, "reject"))
             .unwrap();
         assert_eq!(
@@ -8751,7 +8922,9 @@ mod tests {
                 .unwrap(),
             root
         );
-        plane.cancel_editor_protocol_test(&second.id).unwrap();
+        EditorControl::new(&plane)
+            .cancel_editor_protocol_test(&second.id)
+            .unwrap();
         wait_editor_task(
             &plane
                 .extensions()
@@ -8804,13 +8977,13 @@ mod tests {
                 worker.unwrap();
             }
         });
-        let first = plane
+        let first = EditorControl::new(&plane)
             .start_editor_protocol_test(&parent, task_request(&fixture, &definition))
             .unwrap();
-        let second = plane
+        let second = EditorControl::new(&plane)
             .start_editor_protocol_test(&parent, task_request(&fixture, &definition))
             .unwrap();
-        let error = plane
+        let error = EditorControl::new(&plane)
             .start_editor_protocol_test(&parent, task_request(&fixture, &definition))
             .unwrap_err();
         assert!(error.to_string().contains("concurrency limit"));
@@ -8822,7 +8995,10 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(
-            plane.cancel_editor_protocol_test(&first.id).unwrap().status,
+            EditorControl::new(&plane)
+                .cancel_editor_protocol_test(&first.id)
+                .unwrap()
+                .status,
             EditorDraftTestTaskStatus::Cancelling
         );
         let cancelled = wait_editor_task(
@@ -8840,17 +9016,24 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(
-            plane.editor_protocol_test(&second.id).unwrap().status,
+            EditorControl::new(&plane)
+                .editor_protocol_test(&second.id)
+                .unwrap()
+                .status,
             EditorDraftTestTaskStatus::Cancelled
         );
         assert!(
-            plane
+            EditorControl::new(&plane)
                 .start_editor_protocol_test(&parent, task_request(&fixture, "reject"))
                 .unwrap_err()
                 .to_string()
                 .contains("stopping")
         );
-        assert!(plane.cancel_editor_protocol_test("unknown").is_none());
+        assert!(
+            EditorControl::new(&plane)
+                .cancel_editor_protocol_test("unknown")
+                .is_none()
+        );
         assert_eq!(std::fs::read_dir(&parent).unwrap().count(), 0);
         server.await.unwrap();
     }
@@ -8878,7 +9061,7 @@ mod tests {
         });
         let task = manager
             .start(
-                Arc::clone(&plane),
+                EditorControl::new(&plane),
                 &parent,
                 task_request(&fixture, &definition),
             )
@@ -8902,7 +9085,7 @@ mod tests {
         assert!(
             manager
                 .start(
-                    Arc::clone(&plane),
+                    EditorControl::new(&plane),
                     &parent,
                     task_request(&fixture, "reject")
                 )
@@ -8920,7 +9103,7 @@ mod tests {
         assert!(!root.exists());
         let next = manager
             .start(
-                Arc::clone(&plane),
+                EditorControl::new(&plane),
                 &parent,
                 task_request(&fixture, "reject"),
             )
@@ -8943,7 +9126,7 @@ mod tests {
         let manager = tasks::EditorDraftTestTasks::new(1, 2);
         let interrupted = manager
             .start(
-                Arc::clone(&plane),
+                EditorControl::new(&plane),
                 &parent,
                 task_request(&fixture, "reject"),
             )
@@ -8958,7 +9141,7 @@ mod tests {
         assert!(
             manager
                 .start(
-                    Arc::clone(&plane),
+                    EditorControl::new(&plane),
                     &parent,
                     task_request(&fixture, "reject")
                 )
@@ -8982,7 +9165,7 @@ mod tests {
         for _ in 0..3 {
             let task = manager
                 .start(
-                    Arc::clone(&plane),
+                    EditorControl::new(&plane),
                     &parent,
                     task_request(&fixture, "reject"),
                 )
@@ -8998,7 +9181,9 @@ mod tests {
         tokio::time::pause();
         let mut request = task_request(&fixture, "reject");
         request.timeout = std::time::Duration::from_secs(1);
-        let expired = manager.start(Arc::clone(&plane), &parent, request).unwrap();
+        let expired = manager
+            .start(EditorControl::new(&plane), &parent, request)
+            .unwrap();
         // A current-thread worker cannot run before this explicit clock advance.
         tokio::time::advance(std::time::Duration::from_secs(2)).await;
         tokio::time::resume();
@@ -9033,7 +9218,7 @@ mod tests {
         });
         let task = manager
             .start(
-                Arc::clone(&plane),
+                EditorControl::new(&plane),
                 &parent,
                 task_request(&fixture, &definition),
             )
@@ -9115,8 +9300,9 @@ mod tests {
                 assert_eq!(stream.read(&mut [0]).await.unwrap(), 0);
             });
             tokio::time::pause();
+            let editor_control = EditorControl::new(&plane);
             let mut running = Box::pin(session.test_protocol_from_source(
-                &plane,
+                &editor_control,
                 EditorDraftTestSource {
                     path: &fixture.edited,
                     expected_binding: None,
@@ -9180,7 +9366,7 @@ mod tests {
         ] {
             let error = session
                 .test_protocol_from_source(
-                    &plane,
+                    &EditorControl::new(&plane),
                     EditorDraftTestSource {
                         path: &fixture.edited,
                         expected_binding: None,
@@ -9204,7 +9390,7 @@ mod tests {
         });
         let result = session
             .test_protocol_from_source(
-                &plane,
+                &EditorControl::new(&plane),
                 EditorDraftTestSource {
                     path: &fixture.edited,
                     expected_binding: None,
@@ -9224,7 +9410,7 @@ mod tests {
     #[cfg(unix)]
     async fn prepared_protocol_session(
         fixture: &Fixture,
-        plane: &ControlPlane,
+        plane: &Arc<ControlPlane>,
         definition: &str,
     ) -> (EditorDraftTestSession, PathBuf) {
         let storage = draft_storage(fixture);
@@ -9239,7 +9425,7 @@ mod tests {
         let mut session = EditorDraftTestSession::unprepared(storage);
         session
             .prepare_from_source(
-                plane,
+                &EditorControl::new(plane),
                 EditorDraftTestSource {
                     path: &fixture.edited,
                     expected_binding: None,
@@ -9280,8 +9466,12 @@ mod tests {
             }
         });
         let cancellation = tokio_util::sync::CancellationToken::new();
-        let running =
-            session.run_protocol(&plane, std::time::Duration::from_secs(3), &cancellation);
+        let editor_control = EditorControl::new(&plane);
+        let running = session.run_protocol(
+            &editor_control,
+            std::time::Duration::from_secs(3),
+            &cancellation,
+        );
         fn assert_send<T: Send>(_: &T) {}
         assert_send(&running);
         let result = running.await.unwrap();
@@ -9341,9 +9531,10 @@ mod tests {
                 }
             };
             let (result, ()) = tokio::time::timeout(std::time::Duration::from_secs(15), async {
+                let editor_control = EditorControl::new(&plane);
                 tokio::join!(
                     session.run_protocol(
-                        &plane,
+                        &editor_control,
                         std::time::Duration::from_secs(if mode == 3 { 10 } else { 1 }),
                         &cancellation
                     ),
@@ -9374,7 +9565,7 @@ mod tests {
         let (mut session, root) = prepared_protocol_session(&fixture, &plane, "reject").await;
         let result = session
             .run_protocol(
-                &plane,
+                &EditorControl::new(&plane),
                 std::time::Duration::from_secs(3),
                 &tokio_util::sync::CancellationToken::new(),
             )
@@ -9536,7 +9727,7 @@ mod tests {
                 "ssh,127.0.0.1,{},username=mock-user,{auth},server-fingerprint={fingerprint},test-url=http://probe.example.test/check",
                 endpoint.local_addr().unwrap().port()
             );
-            let inputs = plane
+            let inputs = EditorControl::new(&plane)
                 .read_editor_test_inputs(&fixture.edited, None, 7)
                 .await
                 .unwrap();
@@ -9608,9 +9799,10 @@ mod tests {
             });
             let cancellation = tokio_util::sync::CancellationToken::new();
             let definition = crate::profile::parse_proxy_definition(&definition).unwrap();
+            let editor_control = EditorControl::new(&plane);
             let result = tokio::select! {
                 result = draft.test_protocol_from_source_until(
-                    &plane,
+                    &editor_control,
                     EditorDraftTestSource {
                         path: &fixture.edited,
                         expected_binding: Some(inputs.source_binding()),
@@ -9800,7 +9992,7 @@ mod tests {
             let plane = fixture.plane().await;
             let active = plane.state.load_full();
             let groups = active.engine.group_runtime_state().await;
-            let inputs = plane
+            let inputs = EditorControl::new(&plane)
                 .read_editor_test_inputs(&fixture.edited, None, 7)
                 .await
                 .unwrap();
@@ -9850,7 +10042,7 @@ mod tests {
             tokio::select! {
                 result = async {
                     session.test_protocol_from_source_until(
-                        &plane, EditorDraftTestSource { path: &fixture.edited, expected_binding: Some(inputs.source_binding()), expected_revision: 7 },
+                        &EditorControl::new(&plane), EditorDraftTestSource { path: &fixture.edited, expected_binding: Some(inputs.source_binding()), expected_revision: 7 },
                         &definition, dependencies, tokio::time::Instant::now() + std::time::Duration::from_secs(5), &cancellation,
                     ).await
                 } => result,
@@ -9908,8 +10100,13 @@ mod tests {
             }
         };
         let (result, ()) = tokio::time::timeout(std::time::Duration::from_secs(8), async {
+            let editor_control = EditorControl::new(&plane);
             tokio::join!(
-                session.run_protocol(&plane, std::time::Duration::from_secs(5), &cancellation),
+                session.run_protocol(
+                    &editor_control,
+                    std::time::Duration::from_secs(5),
+                    &cancellation
+                ),
                 observing
             )
         })
@@ -10025,8 +10222,11 @@ mod tests {
             let health_bytes = std::fs::read(&health_path).unwrap();
             let active_before = runtime.engine.group_runtime_state().await;
             let mut storage = draft_storage(&fixture);
-            let inputs = plane.read_editor_test_inputs(path, None, 7).await.unwrap();
-            let draft = plane
+            let inputs = EditorControl::new(&plane)
+                .read_editor_test_inputs(path, None, 7)
+                .await
+                .unwrap();
+            let draft = EditorControl::new(&plane)
                 .build_editor_draft_configuration(
                     inputs,
                     &crate::profile::parse_proxy_definition(
@@ -10147,11 +10347,11 @@ mod tests {
             .path();
         std::fs::write(&path, "{mock-secret}").unwrap();
         let mut storage = draft_storage(&fixture);
-        let inputs = plane
+        let inputs = EditorControl::new(&plane)
             .read_editor_test_inputs(&fixture.edited, None, 7)
             .await
             .unwrap();
-        let error = plane
+        let error = EditorControl::new(&plane)
             .build_editor_draft_configuration(
                 inputs,
                 &crate::profile::parse_proxy_definition("direct").unwrap(),
@@ -10193,7 +10393,7 @@ mod tests {
             assert!(
                 session
                     .prepare_from_source(
-                        &plane,
+                        &EditorControl::new(&plane),
                         EditorDraftTestSource {
                             path: &fixture.edited,
                             expected_binding: None,
@@ -10209,7 +10409,7 @@ mod tests {
         }
         session
             .prepare_from_source(
-                &plane,
+                &EditorControl::new(&plane),
                 EditorDraftTestSource {
                     path: &fixture.edited,
                     expected_binding: None,
@@ -10237,7 +10437,7 @@ mod tests {
         assert_eq!(
             session
                 .run_http(
-                    &plane,
+                    &EditorControl::new(&plane),
                     &url,
                     std::time::Duration::from_secs(3),
                     &cancellation
@@ -10290,8 +10490,9 @@ mod tests {
                     let _ = resume.recv();
                 });
                 ready.await.unwrap();
+                let editor_control = EditorControl::new(&plane);
                 let mut preparing = Box::pin(session.prepare_from_source(
-                    &plane,
+                    &editor_control,
                     EditorDraftTestSource {
                         path: &fixture.edited,
                         expected_binding: None,
@@ -10360,7 +10561,7 @@ mod tests {
             ).unwrap();
             let error = session
                 .prepare_from_source(
-                    &plane,
+                    &EditorControl::new(&plane),
                     EditorDraftTestSource {
                         path: &fixture.edited,
                         expected_binding: None,
@@ -10402,7 +10603,7 @@ mod tests {
         ] {
             assert!(
                 session
-                    .run_http(&plane, &url, invalid, &cancellation)
+                    .run_http(&EditorControl::new(&plane), &url, invalid, &cancellation)
                     .await
                     .is_err()
             );
@@ -10410,7 +10611,7 @@ mod tests {
         }
         let result = session
             .run_http(
-                &plane,
+                &EditorControl::new(&plane),
                 &url,
                 std::time::Duration::from_secs(3),
                 &cancellation,
@@ -10425,7 +10626,7 @@ mod tests {
         assert!(
             session
                 .run_http(
-                    &plane,
+                    &EditorControl::new(&plane),
                     &url,
                     std::time::Duration::from_secs(3),
                     &cancellation
@@ -10472,9 +10673,10 @@ mod tests {
                 }
             };
             let (result, ()) = tokio::time::timeout(std::time::Duration::from_secs(4), async {
+                let editor_control = EditorControl::new(&plane);
                 tokio::join!(
                     session.run_http(
-                        &plane,
+                        &editor_control,
                         &url,
                         std::time::Duration::from_secs(1),
                         &cancellation
@@ -10521,8 +10723,9 @@ mod tests {
         });
         let cancellation = tokio_util::sync::CancellationToken::new();
         {
+            let editor_control = EditorControl::new(&plane);
             let operation = session.run_http(
-                &plane,
+                &editor_control,
                 &url,
                 std::time::Duration::from_secs(3),
                 &cancellation,
@@ -10539,7 +10742,7 @@ mod tests {
         assert!(
             session
                 .run_http(
-                    &plane,
+                    &EditorControl::new(&plane),
                     &url,
                     std::time::Duration::from_secs(3),
                     &cancellation
@@ -10591,9 +10794,10 @@ mod tests {
         };
         let cancellation = tokio_util::sync::CancellationToken::new();
         let (result, ()) = tokio::time::timeout(std::time::Duration::from_secs(4), async {
+            let editor_control = EditorControl::new(&plane);
             tokio::join!(
                 session.run_http(
-                    &plane,
+                    &editor_control,
                     &url,
                     std::time::Duration::from_secs(3),
                     &cancellation
@@ -10623,11 +10827,11 @@ mod tests {
             .parent()
             .unwrap()
             .to_path_buf();
-        let inputs = plane
+        let inputs = EditorControl::new(&plane)
             .read_editor_test_inputs(&fixture.edited, None, 7)
             .await
             .unwrap();
-        let draft = plane
+        let draft = EditorControl::new(&plane)
             .build_editor_draft_configuration(
                 inputs,
                 &crate::profile::parse_proxy_definition("direct").unwrap(),
@@ -10653,7 +10857,7 @@ mod tests {
         });
         let error = session
             .run_http(
-                &plane,
+                &EditorControl::new(&plane),
                 &url,
                 std::time::Duration::from_secs(3),
                 &tokio_util::sync::CancellationToken::new(),
@@ -10686,11 +10890,11 @@ mod tests {
             .parent()
             .unwrap()
             .to_path_buf();
-        let inputs = plane
+        let inputs = EditorControl::new(&plane)
             .read_editor_test_inputs(&fixture.edited, None, 7)
             .await
             .unwrap();
-        let draft = plane
+        let draft = EditorControl::new(&plane)
             .build_editor_draft_configuration(
                 inputs,
                 &crate::profile::parse_proxy_definition("direct").unwrap(),
@@ -10746,11 +10950,11 @@ mod tests {
             .parent()
             .unwrap()
             .to_path_buf();
-        let inputs = plane
+        let inputs = EditorControl::new(&plane)
             .read_editor_test_inputs(&fixture.edited, None, 7)
             .await
             .unwrap();
-        let draft = plane
+        let draft = EditorControl::new(&plane)
             .build_editor_draft_configuration(
                 inputs,
                 &crate::profile::parse_proxy_definition("direct").unwrap(),
@@ -10905,7 +11109,7 @@ mod tests {
                 }],
                 steps: Vec::new(),
             });
-            let inputs = plane
+            let inputs = EditorControl::new(&plane)
                 .read_editor_test_inputs(
                     &fixture.edited,
                     Some(&prepared.sources.namespace_binding),
@@ -10928,7 +11132,7 @@ mod tests {
                 )
                 .await
                 .unwrap();
-            let configuration = plane
+            let configuration = EditorControl::new(&plane)
                 .build_editor_draft_configuration_with_dependency_drafts(
                     inputs,
                     &prepared.definition,
@@ -10944,7 +11148,7 @@ mod tests {
                 )
                 .await
                 .unwrap();
-            plane
+            EditorControl::new(&plane)
                 .verify_editor_draft_configuration(&configuration)
                 .await
                 .unwrap();
@@ -11006,25 +11210,25 @@ mod tests {
             );
             std::fs::write(&copied_leaf, "# foreign\n").unwrap();
             assert!(
-                plane
+                EditorControl::new(&plane)
                     .verify_editor_draft_configuration(&configuration)
                     .await
                     .is_err()
             );
             std::fs::remove_file(&copied_leaf).unwrap();
-            plane
+            EditorControl::new(&plane)
                 .verify_editor_draft_configuration(&configuration)
                 .await
                 .unwrap();
             std::fs::write(&keys, format!("{key_source}# foreign\n")).unwrap();
             assert!(
-                plane
+                EditorControl::new(&plane)
                     .verify_editor_draft_configuration(&configuration)
                     .await
                     .is_err()
             );
             std::fs::write(&keys, key_source).unwrap();
-            plane
+            EditorControl::new(&plane)
                 .verify_editor_draft_configuration(&configuration)
                 .await
                 .unwrap();
@@ -11059,7 +11263,7 @@ mod tests {
         let plane = fixture.plane().await;
         let original = "[Proxy]\nOriginal = http, saved.example.test, 8000\n__spike_editor_draft_0 = direct\n[Proxy Group]\nDependency = select, __spike_editor_draft_0\n[Rule]\nFINAL,Original\n";
         std::fs::write(&fixture.edited, original).unwrap();
-        let inputs = plane
+        let inputs = EditorControl::new(&plane)
             .read_editor_test_inputs(&fixture.edited, None, 7)
             .await
             .unwrap();
@@ -11067,11 +11271,11 @@ mod tests {
             "http, draft.example.test, 8080, username=mock-user, password=mock-pass, underlying-proxy=Dependency",
         ).unwrap();
         let mut storage = draft_storage(&fixture);
-        let draft = plane
+        let draft = EditorControl::new(&plane)
             .build_editor_draft_configuration(inputs, &definition, storage.lease().unwrap())
             .await
             .unwrap();
-        plane
+        EditorControl::new(&plane)
             .verify_editor_draft_configuration(&draft)
             .await
             .unwrap();
@@ -11126,7 +11330,7 @@ mod tests {
         let dns = Arc::downgrade(&draft.snapshot.dns);
         std::fs::write(&fixture.edited, "[Rule]\nFINAL,DIRECT\n").unwrap();
         assert!(
-            plane
+            EditorControl::new(&plane)
                 .verify_editor_draft_configuration(&draft)
                 .await
                 .is_err()
@@ -11142,14 +11346,14 @@ mod tests {
     async fn editor_draft_graph_retains_its_own_storage_until_last_dependency_release() {
         let fixture = Fixture::new();
         let plane = fixture.plane().await;
-        let inputs = plane
+        let inputs = EditorControl::new(&plane)
             .read_editor_test_inputs(&fixture.edited, None, 7)
             .await
             .unwrap();
         let definition = crate::profile::parse_proxy_definition("direct").unwrap();
         let mut storage = draft_storage(&fixture);
         let mut foreign = draft_storage(&fixture);
-        let draft = plane
+        let draft = EditorControl::new(&plane)
             .build_editor_draft_configuration(inputs, &definition, storage.lease().unwrap())
             .await
             .unwrap();
@@ -11207,11 +11411,11 @@ mod tests {
         ))
         .unwrap();
         let mut storage = draft_storage(&fixture);
-        let inputs = plane
+        let inputs = EditorControl::new(&plane)
             .read_editor_test_inputs(&fixture.edited, None, 7)
             .await
             .unwrap();
-        let draft = plane
+        let draft = EditorControl::new(&plane)
             .build_editor_draft_configuration(inputs, &definition, storage.lease().unwrap())
             .await
             .unwrap();
@@ -11345,12 +11549,12 @@ mod tests {
         let first = crate::runtime::outbound::InterfaceBinding::new("mock0", false, true).unwrap();
         let next = crate::runtime::outbound::InterfaceBinding::new("mock1", false, true).unwrap();
         source.engine.update_capture_interface(Some(first));
-        let inputs = plane
+        let inputs = EditorControl::new(&plane)
             .read_editor_test_inputs(&fixture.edited, None, 7)
             .await
             .unwrap();
         let mut storage = draft_storage(&fixture);
-        let draft = plane
+        let draft = EditorControl::new(&plane)
             .build_editor_draft_configuration(
                 inputs,
                 &crate::profile::parse_proxy_definition("direct").unwrap(),
@@ -11359,7 +11563,7 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(draft.snapshot.engine.dial_options().interface, Some(first));
-        plane
+        EditorControl::new(&plane)
             .verify_editor_draft_configuration(&draft)
             .await
             .unwrap();
@@ -11367,14 +11571,14 @@ mod tests {
         // must detect an observed runtime mutation with the same revision.
         source.engine.update_capture_interface(Some(next));
         assert!(
-            plane
+            EditorControl::new(&plane)
                 .verify_editor_draft_configuration(&draft)
                 .await
                 .is_err()
         );
         assert_eq!(draft.snapshot.engine.dial_options().interface, Some(first));
         source.engine.update_capture_interface(Some(first));
-        plane
+        EditorControl::new(&plane)
             .verify_editor_draft_configuration(&draft)
             .await
             .unwrap();
@@ -11392,11 +11596,11 @@ mod tests {
             "http, draft.example.test, 8080, password=mock-secret, underlying-proxy=Missing",
         )
         .unwrap();
-        let inputs = plane
+        let inputs = EditorControl::new(&plane)
             .read_editor_test_inputs(&fixture.edited, None, 7)
             .await
             .unwrap();
-        let error = plane
+        let error = EditorControl::new(&plane)
             .build_editor_draft_configuration(inputs, &invalid, storage.lease().unwrap())
             .await
             .err()
@@ -11405,28 +11609,28 @@ mod tests {
         assert!(!error.contains("mock-secret"));
         assert!(!error.contains("draft.example.test"));
         let valid = crate::profile::parse_proxy_definition("direct").unwrap();
-        let old = plane
+        let old = EditorControl::new(&plane)
             .read_editor_test_inputs(&fixture.edited, None, 7)
             .await
             .unwrap();
         plane.state.store(fixture.snapshot(7).await);
         assert!(
-            plane
+            EditorControl::new(&plane)
                 .build_editor_draft_configuration(old, &valid, storage.lease().unwrap())
                 .await
                 .is_err()
         );
-        let current = plane
+        let current = EditorControl::new(&plane)
             .read_editor_test_inputs(&fixture.edited, None, 7)
             .await
             .unwrap();
-        let draft = plane
+        let draft = EditorControl::new(&plane)
             .build_editor_draft_configuration(current, &valid, storage.lease().unwrap())
             .await
             .unwrap();
         plane.stop_token.cancel();
         assert!(
-            plane
+            EditorControl::new(&plane)
                 .verify_editor_draft_configuration(&draft)
                 .await
                 .is_err()
@@ -11458,36 +11662,36 @@ mod tests {
             "[Proxy]\nDraft = reject\n[Script]\nLocal = type=generic,script-path=Local.js\nRemote = type=generic,script-path={url}\n[Rule]\nFINAL,Draft\n"
         );
         std::fs::write(&fixture.edited, &original).unwrap();
-        let inputs = plane
+        let inputs = EditorControl::new(&plane)
             .read_editor_test_inputs(&fixture.edited, None, 7)
             .await
             .unwrap();
         let mut storage = draft_storage(&fixture);
         let definition = crate::profile::parse_proxy_definition("direct").unwrap();
-        let draft = plane
+        let draft = EditorControl::new(&plane)
             .build_editor_draft_configuration(inputs, &definition, storage.lease().unwrap())
             .await
             .unwrap();
         let captured = draft.snapshot.scripts.source_content_binding();
-        plane
+        EditorControl::new(&plane)
             .verify_editor_draft_configuration(&draft)
             .await
             .unwrap();
         std::fs::write(&local, " true \n").unwrap();
         assert!(
-            plane
+            EditorControl::new(&plane)
                 .verify_editor_draft_configuration(&draft)
                 .await
                 .is_err()
         );
         std::fs::write(&local, "true\n").unwrap();
-        plane
+        EditorControl::new(&plane)
             .verify_editor_draft_configuration(&draft)
             .await
             .unwrap();
         std::fs::write(&remote, "$done({changed: true});\n").unwrap();
         assert!(
-            plane
+            EditorControl::new(&plane)
                 .verify_editor_draft_configuration(&draft)
                 .await
                 .is_err()
@@ -11495,7 +11699,7 @@ mod tests {
         assert_eq!(draft.snapshot.scripts.source_content_binding(), captured);
         assert_eq!(std::fs::read_to_string(&fixture.edited).unwrap(), original);
         std::fs::remove_file(&remote).unwrap();
-        let error = plane
+        let error = EditorControl::new(&plane)
             .verify_editor_draft_configuration(&draft)
             .await
             .err()
@@ -11537,7 +11741,7 @@ mod tests {
             "[Proxy Group]\nLocal = select, policy-path=Local.list\nRemote = select, policy-path={url}\n[Rule]\nFINAL,Local\n"
         );
         std::fs::write(&fixture.edited, &original).unwrap();
-        let inputs = plane
+        let inputs = EditorControl::new(&plane)
             .read_editor_test_inputs(&fixture.edited, None, 7)
             .await
             .unwrap();
@@ -11546,13 +11750,13 @@ mod tests {
             "http, draft.example.test, 8082, underlying-proxy=Remote",
         )
         .unwrap();
-        let draft = plane
+        let draft = EditorControl::new(&plane)
             .build_editor_draft_configuration(inputs, &definition, storage.lease().unwrap())
             .await
             .unwrap();
         let captured = draft.snapshot.engine.table().policy_path_content_binding();
         for _ in 0..3 {
-            plane
+            EditorControl::new(&plane)
                 .verify_editor_draft_configuration(&draft)
                 .await
                 .unwrap();
@@ -11563,19 +11767,19 @@ mod tests {
         // A raw text change counts even when it leaves parsed endpoints unchanged.
         std::fs::write(&local, format!("{local_text}\n")).unwrap();
         assert!(
-            plane
+            EditorControl::new(&plane)
                 .verify_editor_draft_configuration(&draft)
                 .await
                 .is_err()
         );
         std::fs::write(&local, local_text).unwrap();
-        plane
+        EditorControl::new(&plane)
             .verify_editor_draft_configuration(&draft)
             .await
             .unwrap();
         std::fs::write(&remote, "RemoteNode = http, changed.example.test, 8083\n").unwrap();
         assert!(
-            plane
+            EditorControl::new(&plane)
                 .verify_editor_draft_configuration(&draft)
                 .await
                 .is_err()
@@ -11595,7 +11799,7 @@ mod tests {
             crate::runtime::outbound::Outbound::Http { port: 8081, .. }
         ));
         std::fs::remove_file(&remote).unwrap();
-        let error = plane
+        let error = EditorControl::new(&plane)
             .verify_editor_draft_configuration(&draft)
             .await
             .err()
@@ -11644,18 +11848,18 @@ mod tests {
             "[Host]\nDOMAIN-SET:Host.list = 192.0.2.5\n[Rule]\nRULE-SET,Root.list,REJECT\nRULE-SET,{url},REJECT\nFINAL,DIRECT\n"
         );
         std::fs::write(&fixture.edited, &original).unwrap();
-        let inputs = plane
+        let inputs = EditorControl::new(&plane)
             .read_editor_test_inputs(&fixture.edited, None, 7)
             .await
             .unwrap();
         let mut storage = draft_storage(&fixture);
         let definition = crate::profile::parse_proxy_definition("direct").unwrap();
-        let draft = plane
+        let draft = EditorControl::new(&plane)
             .build_editor_draft_configuration(inputs, &definition, storage.lease().unwrap())
             .await
             .unwrap();
         let captured = draft.snapshot.ruleset_content_binding;
-        plane
+        EditorControl::new(&plane)
             .verify_editor_draft_configuration(&draft)
             .await
             .unwrap();
@@ -11666,20 +11870,20 @@ mod tests {
         ] {
             std::fs::write(path, format!("{original_text}\n")).unwrap();
             assert!(
-                plane
+                EditorControl::new(&plane)
                     .verify_editor_draft_configuration(&draft)
                     .await
                     .is_err()
             );
             assert_eq!(draft.snapshot.ruleset_content_binding, captured);
             std::fs::write(path, original_text).unwrap();
-            plane
+            EditorControl::new(&plane)
                 .verify_editor_draft_configuration(&draft)
                 .await
                 .unwrap();
         }
         std::fs::remove_file(&remote).unwrap();
-        let error = plane
+        let error = EditorControl::new(&plane)
             .verify_editor_draft_configuration(&draft)
             .await
             .err()
@@ -11753,17 +11957,17 @@ mod tests {
             "[General]\ngeoip-maxmind-url = {url}\nasn-maxmind-url = {url}\n[Rule]\nFINAL,DIRECT\n"
         );
         std::fs::write(&fixture.edited, &original).unwrap();
-        let inputs = plane
+        let inputs = EditorControl::new(&plane)
             .read_editor_test_inputs(&fixture.edited, None, 7)
             .await
             .unwrap();
         let mut storage = draft_storage(&fixture);
         let definition = crate::profile::parse_proxy_definition("direct").unwrap();
-        let draft = plane
+        let draft = EditorControl::new(&plane)
             .build_editor_draft_configuration(inputs, &definition, storage.lease().unwrap())
             .await
             .unwrap();
-        plane
+        EditorControl::new(&plane)
             .verify_editor_draft_configuration(&draft)
             .await
             .unwrap();
@@ -11771,7 +11975,7 @@ mod tests {
         assert!(!Arc::ptr_eq(&draft.snapshot.geoip, &plane.current().geoip));
         std::fs::write(&country, &asn_bytes).unwrap();
         assert!(
-            plane
+            EditorControl::new(&plane)
                 .verify_editor_draft_configuration(&draft)
                 .await
                 .is_err()
@@ -11785,13 +11989,13 @@ mod tests {
             "GeoLite2-Country"
         );
         std::fs::write(&country, &country_bytes).unwrap();
-        plane
+        EditorControl::new(&plane)
             .verify_editor_draft_configuration(&draft)
             .await
             .unwrap();
         std::fs::write(&asn, &country_bytes).unwrap();
         assert!(
-            plane
+            EditorControl::new(&plane)
                 .verify_editor_draft_configuration(&draft)
                 .await
                 .is_err()
@@ -11805,7 +12009,7 @@ mod tests {
             "GeoLite2-ASN"
         );
         std::fs::write(&asn, b"invalid MMDB mock-secret").unwrap();
-        let error = plane
+        let error = EditorControl::new(&plane)
             .verify_editor_draft_configuration(&draft)
             .await
             .err()
@@ -11815,13 +12019,13 @@ mod tests {
         assert!(!error.contains(&asn.display().to_string()));
         std::fs::remove_file(&asn).unwrap();
         assert!(
-            plane
+            EditorControl::new(&plane)
                 .verify_editor_draft_configuration(&draft)
                 .await
                 .is_err()
         );
         std::fs::write(&asn, &asn_bytes).unwrap();
-        plane
+        EditorControl::new(&plane)
             .verify_editor_draft_configuration(&draft)
             .await
             .unwrap();
@@ -12218,17 +12422,17 @@ mod tests {
             "[Map Local]\n^http://mock.example.test/local data=Local.bin\n^http://mock.example.test/remote data={url}\n[Rule]\nFINAL,DIRECT\n"
         );
         std::fs::write(&fixture.edited, &original).unwrap();
-        let inputs = plane
+        let inputs = EditorControl::new(&plane)
             .read_editor_test_inputs(&fixture.edited, None, 7)
             .await
             .unwrap();
         let mut storage = draft_storage(&fixture);
         let definition = crate::profile::parse_proxy_definition("direct").unwrap();
-        let draft = plane
+        let draft = EditorControl::new(&plane)
             .build_editor_draft_configuration(inputs, &definition, storage.lease().unwrap())
             .await
             .unwrap();
-        plane
+        EditorControl::new(&plane)
             .verify_editor_draft_configuration(&draft)
             .await
             .unwrap();
@@ -12245,7 +12449,7 @@ mod tests {
         ] {
             std::fs::write(path, b"changed").unwrap();
             assert!(
-                plane
+                EditorControl::new(&plane)
                     .verify_editor_draft_configuration(&draft)
                     .await
                     .is_err()
@@ -12269,13 +12473,13 @@ mod tests {
                 captured
             );
             std::fs::write(path, body).unwrap();
-            plane
+            EditorControl::new(&plane)
                 .verify_editor_draft_configuration(&draft)
                 .await
                 .unwrap();
         }
         std::fs::remove_file(&remote).unwrap();
-        let error = plane
+        let error = EditorControl::new(&plane)
             .verify_editor_draft_configuration(&draft)
             .await
             .err()
@@ -12298,42 +12502,61 @@ mod tests {
     async fn editor_inputs_control_plane_checks_sources_snapshot_and_shutdown() {
         let fixture = Fixture::new();
         let plane = fixture.plane().await;
-        let inputs = plane
+        let inputs = EditorControl::new(&plane)
             .read_editor_test_inputs(&fixture.edited, None, 7)
             .await
             .unwrap();
-        plane.verify_editor_test_inputs(&inputs).await.unwrap();
+        EditorControl::new(&plane)
+            .verify_editor_test_inputs(&inputs)
+            .await
+            .unwrap();
         assert!(Arc::ptr_eq(
-            &plane.read_editor_test_runtime_snapshot(&inputs).unwrap(),
+            &EditorControl::new(&plane)
+                .read_editor_test_runtime_snapshot(&inputs)
+                .unwrap(),
             &plane.current()
         ));
         std::fs::write(&fixture.edited, "[Rule]\nFINAL,DIRECT\n").unwrap();
-        assert!(plane.verify_editor_test_inputs(&inputs).await.is_err());
-        let current = plane
+        assert!(
+            EditorControl::new(&plane)
+                .verify_editor_test_inputs(&inputs)
+                .await
+                .is_err()
+        );
+        let current = EditorControl::new(&plane)
             .read_editor_test_inputs(&fixture.edited, None, 7)
             .await
             .unwrap();
         plane.state.store(fixture.snapshot(7).await);
-        assert!(plane.verify_editor_test_inputs(&current).await.is_err());
-        assert!(plane.read_editor_test_runtime_snapshot(&current).is_err());
-        let after_reload = plane
+        assert!(
+            EditorControl::new(&plane)
+                .verify_editor_test_inputs(&current)
+                .await
+                .is_err()
+        );
+        assert!(
+            EditorControl::new(&plane)
+                .read_editor_test_runtime_snapshot(&current)
+                .is_err()
+        );
+        let after_reload = EditorControl::new(&plane)
             .read_editor_test_inputs(&fixture.edited, None, 7)
             .await
             .unwrap();
         plane.stop_token.cancel();
         assert!(
-            plane
+            EditorControl::new(&plane)
                 .verify_editor_test_inputs(&after_reload)
                 .await
                 .is_err()
         );
         assert!(
-            plane
+            EditorControl::new(&plane)
                 .read_editor_test_runtime_snapshot(&after_reload)
                 .is_err()
         );
         assert!(
-            plane
+            EditorControl::new(&plane)
                 .read_editor_test_inputs(&fixture.edited, None, 7)
                 .await
                 .is_err()
@@ -12347,7 +12570,7 @@ mod tests {
         let weak = Arc::downgrade(&snapshot);
         let state = ArcSwap::from(snapshot);
         let network = EditorNetworkTracker::default();
-        let inputs = EditorTestInputs::load(
+        let inputs = EditorTestInputs::load_from(
             &state,
             &network,
             &fixture.directories,
@@ -12363,13 +12586,13 @@ mod tests {
             serde_json::to_value(inputs.profile()).unwrap(),
             serde_json::to_value(state.load().profile.as_ref()).unwrap()
         );
-        inputs.verify(&state, &network).await.unwrap();
+        inputs.verify_from(&state, &network).await.unwrap();
         std::fs::write(
             &fixture.edited,
             "[Proxy]\nDraft = direct\n[Rule]\nFINAL,Draft\n",
         )
         .unwrap();
-        assert!(inputs.verify(&state, &network).await.is_err());
+        assert!(inputs.verify_from(&state, &network).await.is_err());
         drop(state);
         assert!(weak.upgrade().is_none());
     }
@@ -12380,7 +12603,7 @@ mod tests {
         let state = ArcSwap::from(fixture.snapshot(7).await);
         let network = EditorNetworkTracker::default();
         assert!(
-            EditorTestInputs::load(
+            EditorTestInputs::load_from(
                 &state,
                 &network,
                 &fixture.directories,
@@ -12391,7 +12614,7 @@ mod tests {
             .await
             .is_err()
         );
-        let inputs = EditorTestInputs::load(
+        let inputs = EditorTestInputs::load_from(
             &state,
             &network,
             &fixture.directories,
@@ -12402,11 +12625,11 @@ mod tests {
         .await
         .unwrap();
         let foreign_network = EditorNetworkTracker::default();
-        assert!(inputs.verify(&state, &foreign_network).await.is_err());
+        assert!(inputs.verify_from(&state, &foreign_network).await.is_err());
         let retired = inputs.runtime.clone();
         state.store(fixture.snapshot(7).await);
         assert!(retired.upgrade().is_none());
-        assert!(inputs.verify(&state, &network).await.is_err());
+        assert!(inputs.verify_from(&state, &network).await.is_err());
     }
 
     #[tokio::test]
@@ -12414,7 +12637,7 @@ mod tests {
         let fixture = Fixture::new();
         let state = ArcSwap::from(fixture.snapshot(7).await);
         let network = EditorNetworkTracker::default();
-        let inputs = EditorTestInputs::load(
+        let inputs = EditorTestInputs::load_from(
             &state,
             &network,
             &fixture.directories,
@@ -12425,9 +12648,9 @@ mod tests {
         .await
         .unwrap();
         let change = network.begin_change();
-        assert!(inputs.verify(&state, &network).await.is_err());
+        assert!(inputs.verify_from(&state, &network).await.is_err());
         assert!(
-            EditorTestInputs::load(
+            EditorTestInputs::load_from(
                 &state,
                 &network,
                 &fixture.directories,
@@ -12439,8 +12662,8 @@ mod tests {
             .is_err()
         );
         drop(change);
-        assert!(inputs.verify(&state, &network).await.is_err());
-        let current = EditorTestInputs::load(
+        assert!(inputs.verify_from(&state, &network).await.is_err());
+        let current = EditorTestInputs::load_from(
             &state,
             &network,
             &fixture.directories,
@@ -12450,7 +12673,7 @@ mod tests {
         )
         .await
         .unwrap();
-        current.verify(&state, &network).await.unwrap();
+        current.verify_from(&state, &network).await.unwrap();
     }
 
     #[test]
@@ -12475,7 +12698,7 @@ mod tests {
                     let _ = resume.recv();
                 });
                 ready.await.unwrap();
-                let mut loading = Box::pin(EditorTestInputs::load(
+                let mut loading = Box::pin(EditorTestInputs::load_from(
                     &state,
                     &network,
                     &fixture.directories,

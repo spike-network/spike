@@ -1,7 +1,7 @@
 //! Window-bound login tasks. URLs never enter retained terminal summaries.
 
 use super::{
-    ControlPlane, EditorTailscaleAuthorizationRequest, EditorTailscaleAuthorizationSession,
+    EditorControl, EditorTailscaleAuthorizationRequest, EditorTailscaleAuthorizationSession,
     EditorTailscaleAuthorizationStage,
 };
 use crate::runtime::ProxyEditorStorage;
@@ -119,7 +119,7 @@ impl Drop for RecoveryGuard {
     }
 }
 
-pub(in crate::runtime::control) struct EditorTailscaleAuthorizationTasks {
+pub(in crate::runtime::editor::control) struct EditorTailscaleAuthorizationTasks {
     state: Arc<Mutex<State>>,
     storage: Mutex<Option<ProxyEditorStorage>>,
     active: Arc<Semaphore>,
@@ -204,7 +204,7 @@ impl Default for EditorTailscaleAuthorizationTasks {
 impl EditorTailscaleAuthorizationTasks {
     pub(super) async fn prepare_candidate_runtime(
         &self,
-        control: Arc<ControlPlane>,
+        control: EditorControl,
         owner: &str,
         id: &str,
         ids: (&str, &str, &str),
@@ -215,7 +215,7 @@ impl EditorTailscaleAuthorizationTasks {
 
     pub(super) async fn prepare_production_runtime(
         &self,
-        control: Arc<ControlPlane>,
+        control: EditorControl,
         owner: &str,
         id: &str,
         ids: (&str, &str, &str),
@@ -228,7 +228,7 @@ impl EditorTailscaleAuthorizationTasks {
 
     async fn prepare_runtime_candidate(
         &self,
-        control: Arc<ControlPlane>,
+        control: EditorControl,
         owner: &str,
         id: &str,
         ids: (&str, &str, &str),
@@ -277,7 +277,7 @@ impl EditorTailscaleAuthorizationTasks {
             },
         };
         let ids = (preview.to_owned(), publication.to_owned(), token.to_owned());
-        let worker_control = Arc::clone(&control);
+        let worker_control = control.clone();
         let worker_cancel = cancel.clone();
         // A dropped request stops waiting, not construction ownership. Retirement
         // must acquire this same session lock after the worker has acknowledged exit.
@@ -287,7 +287,7 @@ impl EditorTailscaleAuthorizationTasks {
                 let mut session = tokio::select! {
                     biased;
                     _ = worker_cancel.cancelled() => return Err(anyhow::anyhow!("Candidate construction cancelled")),
-                    _ = worker_control.stop_token.cancelled() => return Err(anyhow::anyhow!("Authorization runtime is stopping")),
+                    _ = worker_control.plane.editor_stop_token().cancelled() => return Err(anyhow::anyhow!("Authorization runtime is stopping")),
                     _ = tokio::time::sleep_until(deadline) => return Err(anyhow::anyhow!("Candidate construction expired")),
                     session = session.lock() => session,
                 };
@@ -313,7 +313,7 @@ impl EditorTailscaleAuthorizationTasks {
         tokio::select! {
             biased;
             _ = cancel.cancelled() => Err(anyhow::anyhow!("Candidate construction cancelled")),
-            _ = control.stop_token.cancelled() => Err(anyhow::anyhow!("Authorization runtime is stopping")),
+            _ = control.plane.editor_stop_token().cancelled() => Err(anyhow::anyhow!("Authorization runtime is stopping")),
             _ = tokio::time::sleep_until(deadline) => Err(anyhow::anyhow!("Candidate construction expired")),
             result = worker => result.map_err(|_| anyhow::anyhow!("Candidate construction worker interrupted"))?,
         }
@@ -321,7 +321,7 @@ impl EditorTailscaleAuthorizationTasks {
 
     pub(super) async fn publish_registration(
         &self,
-        control: Arc<ControlPlane>,
+        control: EditorControl,
         owner: &str,
         id: &str,
         ids: (&str, &str, &str),
@@ -334,7 +334,7 @@ impl EditorTailscaleAuthorizationTasks {
             "Registration receipt ID is invalid"
         );
         let owned = [preview.to_owned(), publication.to_owned(), token.to_owned()];
-        let state_root = control.directories.state_dir.clone();
+        let state_root = control.plane.editor_directories().state_dir.clone();
         let id = self
             .with_prepared_session(control, owner, id, preview, move |session| {
                 session.publish_registration(&state_root, &owned[0], &owned[1], &owned[2])
@@ -345,7 +345,7 @@ impl EditorTailscaleAuthorizationTasks {
 
     pub(super) async fn exchange_registration_selection(
         &self,
-        control: Arc<ControlPlane>,
+        control: EditorControl,
         owner: &str,
         id: &str,
         ids: (&str, &str, &str),
@@ -364,7 +364,7 @@ impl EditorTailscaleAuthorizationTasks {
             token.to_owned(),
             intent.to_owned(),
         ];
-        let worker_control = Arc::clone(&control);
+        let worker_control = control.clone();
         self.with_prepared_session_checked(control, owner, id, preview, move |session, check| {
             session.exchange_registration_selection(
                 &worker_control,
@@ -380,7 +380,7 @@ impl EditorTailscaleAuthorizationTasks {
 
     pub(super) async fn commit_current(
         &self,
-        control: Arc<ControlPlane>,
+        control: EditorControl,
         owner: &str,
         id: &str,
         ids: (&str, &str, &str),
@@ -399,7 +399,7 @@ impl EditorTailscaleAuthorizationTasks {
             token.to_owned(),
             intent.to_owned(),
         ];
-        let worker_control = Arc::clone(&control);
+        let worker_control = control.clone();
         let runtime = tokio::runtime::Handle::current();
         self.with_prepared_session_operation(
             control,
@@ -408,8 +408,8 @@ impl EditorTailscaleAuthorizationTasks {
             preview,
             false,
             move |session, check| {
-                let _reload_guard = worker_control.reload_lock.blocking_lock();
-                let _device_guard = worker_control.device_lock.blocking_lock();
+                let _reload_guard = worker_control.plane.editor_reload_guard_blocking();
+                let _device_guard = worker_control.plane.editor_device_guard_blocking();
                 runtime.block_on(session.commit_current(
                     &worker_control,
                     &owned[0],
@@ -425,7 +425,7 @@ impl EditorTailscaleAuthorizationTasks {
 
     pub(super) async fn decide_current_activation(
         &self,
-        control: Arc<ControlPlane>,
+        control: EditorControl,
         owner: &str,
         id: &str,
         ids: (&str, &str, &str),
@@ -444,7 +444,7 @@ impl EditorTailscaleAuthorizationTasks {
             token.to_owned(),
             intent.to_owned(),
         ];
-        let worker_control = Arc::clone(&control);
+        let worker_control = control.clone();
         self.with_prepared_session_operation(
             control,
             owner,
@@ -452,8 +452,8 @@ impl EditorTailscaleAuthorizationTasks {
             preview,
             false,
             move |session, check| {
-                let _reload_guard = worker_control.reload_lock.blocking_lock();
-                let _device_guard = worker_control.device_lock.blocking_lock();
+                let _reload_guard = worker_control.plane.editor_reload_guard_blocking();
+                let _device_guard = worker_control.plane.editor_device_guard_blocking();
                 session.decide_current_activation(
                     &worker_control,
                     &owned[0],
@@ -469,7 +469,7 @@ impl EditorTailscaleAuthorizationTasks {
 
     pub(super) async fn commit_save_only(
         &self,
-        control: Arc<ControlPlane>,
+        control: EditorControl,
         owner: &str,
         id: &str,
         ids: (&str, &str, &str),
@@ -488,7 +488,7 @@ impl EditorTailscaleAuthorizationTasks {
             token.to_owned(),
             intent.to_owned(),
         ];
-        let worker_control = Arc::clone(&control);
+        let worker_control = control.clone();
         self.with_prepared_session_operation(
             control,
             owner,
@@ -496,7 +496,7 @@ impl EditorTailscaleAuthorizationTasks {
             preview,
             false,
             move |session, check| {
-                let _reload_guard = worker_control.reload_lock.blocking_lock();
+                let _reload_guard = worker_control.plane.editor_reload_guard_blocking();
                 session.commit_save_only(
                     &worker_control,
                     &owned[0],
@@ -512,7 +512,7 @@ impl EditorTailscaleAuthorizationTasks {
 
     pub(super) async fn prepare_runtime_commit(
         &self,
-        control: Arc<ControlPlane>,
+        control: EditorControl,
         owner: &str,
         id: &str,
         ids: (&str, &str, &str),
@@ -525,7 +525,7 @@ impl EditorTailscaleAuthorizationTasks {
             "Runtime commit receipt ID is invalid"
         );
         let owned = [preview.to_owned(), publication.to_owned(), token.to_owned()];
-        let state_root = control.directories.state_dir.clone();
+        let state_root = control.plane.editor_directories().state_dir.clone();
         self.with_prepared_session(control, owner, id, preview, move |session| {
             session.prepare_runtime_commit(&state_root, &owned[0], &owned[1], &owned[2])
         })
@@ -533,7 +533,7 @@ impl EditorTailscaleAuthorizationTasks {
     }
     pub(super) async fn begin_file_publication(
         &self,
-        control: Arc<ControlPlane>,
+        control: EditorControl,
         owner: &str,
         id: &str,
         ids: (&str, &str, &str, &str),
@@ -559,7 +559,7 @@ impl EditorTailscaleAuthorizationTasks {
 
     pub(super) async fn seal_candidate_files(
         &self,
-        control: Arc<ControlPlane>,
+        control: EditorControl,
         owner: &str,
         id: &str,
         preview_id: &str,
@@ -578,7 +578,7 @@ impl EditorTailscaleAuthorizationTasks {
 
     pub(super) async fn seal_restore_files(
         &self,
-        control: Arc<ControlPlane>,
+        control: EditorControl,
         owner: &str,
         id: &str,
         preview_id: &str,
@@ -597,7 +597,7 @@ impl EditorTailscaleAuthorizationTasks {
 
     async fn seal_files<T: Send + 'static>(
         &self,
-        control: Arc<ControlPlane>,
+        control: EditorControl,
         owner: &str,
         id: &str,
         request: (&str, &str, Vec<super::EditorTailscaleCandidateFile>),
@@ -627,7 +627,7 @@ impl EditorTailscaleAuthorizationTasks {
 
     pub(super) async fn checkpoint_files(
         &self,
-        control: Arc<ControlPlane>,
+        control: EditorControl,
         owner: &str,
         id: &str,
         ids: (&str, &str, &str, &str),
@@ -655,7 +655,7 @@ impl EditorTailscaleAuthorizationTasks {
 
     async fn with_prepared_session<T: Send + 'static>(
         &self,
-        control: Arc<ControlPlane>,
+        control: EditorControl,
         owner: &str,
         id: &str,
         preview_id: &str,
@@ -669,7 +669,7 @@ impl EditorTailscaleAuthorizationTasks {
 
     async fn with_prepared_session_checked<T: Send + 'static>(
         &self,
-        control: Arc<ControlPlane>,
+        control: EditorControl,
         owner: &str,
         id: &str,
         preview_id: &str,
@@ -686,7 +686,7 @@ impl EditorTailscaleAuthorizationTasks {
 
     async fn with_prepared_session_operation<T: Send + 'static>(
         &self,
-        control: Arc<ControlPlane>,
+        control: EditorControl,
         owner: &str,
         id: &str,
         preview_id: &str,
@@ -724,7 +724,7 @@ impl EditorTailscaleAuthorizationTasks {
             tokio::select! {
                 biased;
                 _ = cancel.cancelled() => Err(anyhow::anyhow!("File sealing cancelled")),
-                _ = control.stop_token.cancelled() => Err(anyhow::anyhow!("Authorization runtime is stopping")),
+                _ = control.plane.editor_stop_token().cancelled() => Err(anyhow::anyhow!("Authorization runtime is stopping")),
                 _ = tokio::time::sleep_until(deadline) => Err(anyhow::anyhow!("File sealing expired")),
                 result = async {
                     let session = session.lock().await;
@@ -735,14 +735,14 @@ impl EditorTailscaleAuthorizationTasks {
         };
         verify().await?;
         let worker_session = Arc::clone(&session);
-        let worker_control = Arc::clone(&control);
+        let worker_control = control.clone();
         let worker_cancel = cancel.clone();
         let worker = tokio::task::spawn_blocking(move || {
             let mut session = worker_session.blocking_lock();
             let check = || {
                 ensure!(
                     !worker_cancel.is_cancelled()
-                        && !worker_control.stop_token.is_cancelled()
+                        && !worker_control.plane.editor_stop_token().is_cancelled()
                         && tokio::time::Instant::now() < deadline,
                     "File sealing expired or cancelled"
                 );
@@ -754,7 +754,7 @@ impl EditorTailscaleAuthorizationTasks {
         let receipt = tokio::select! {
             biased;
             _ = cancel.cancelled() => return Err(anyhow::anyhow!("File sealing cancelled")),
-            _ = control.stop_token.cancelled() => return Err(anyhow::anyhow!("Authorization runtime is stopping")),
+            _ = control.plane.editor_stop_token().cancelled() => return Err(anyhow::anyhow!("Authorization runtime is stopping")),
             _ = tokio::time::sleep_until(deadline) => return Err(anyhow::anyhow!("File sealing expired")),
             result = worker => result.map_err(|_| anyhow::anyhow!("File sealing worker interrupted"))??,
         };
@@ -766,7 +766,7 @@ impl EditorTailscaleAuthorizationTasks {
 
     pub(super) async fn prepare_publication(
         &self,
-        control: Arc<ControlPlane>,
+        control: EditorControl,
         owner: &str,
         id: &str,
         preview_id: &str,
@@ -777,7 +777,7 @@ impl EditorTailscaleAuthorizationTasks {
 
     async fn prepare_publication_with_copy_checkpoint(
         &self,
-        control: Arc<ControlPlane>,
+        control: EditorControl,
         owner: &str,
         id: &str,
         preview_id: &str,
@@ -809,7 +809,7 @@ impl EditorTailscaleAuthorizationTasks {
             tokio::select! {
                 biased;
                 _ = cancel.cancelled() => Err(anyhow::anyhow!("Identity publication cancelled")),
-                _ = control.stop_token.cancelled() => Err(anyhow::anyhow!("Authorization runtime is stopping")),
+                _ = control.plane.editor_stop_token().cancelled() => Err(anyhow::anyhow!("Authorization runtime is stopping")),
                 _ = tokio::time::sleep_until(deadline) => Err(anyhow::anyhow!("Identity publication expired")),
                 result = async {
                     let session = session.lock().await;
@@ -827,7 +827,7 @@ impl EditorTailscaleAuthorizationTasks {
             tokio::select! {
                 biased;
                 _ = cancel.cancelled() => return Err(anyhow::anyhow!("Identity publication cancelled")),
-                _ = control.stop_token.cancelled() => return Err(anyhow::anyhow!("Authorization runtime is stopping")),
+                _ = control.plane.editor_stop_token().cancelled() => return Err(anyhow::anyhow!("Authorization runtime is stopping")),
                 _ = tokio::time::sleep_until(deadline) => return Err(anyhow::anyhow!("Identity publication expired")),
                 result = async {
                     let mut session = session.lock().await;
@@ -837,23 +837,26 @@ impl EditorTailscaleAuthorizationTasks {
             }
         }
         let worker_session = Arc::clone(&session);
-        let worker_control = Arc::clone(&control);
+        let worker_control = control.clone();
         let worker_cancel = cancel.clone();
         let preview = preview_id.to_owned();
         let worker = tokio::task::spawn_blocking(move || {
             let mut session = worker_session.blocking_lock();
             ensure!(
                 !worker_cancel.is_cancelled()
-                    && !worker_control.stop_token.is_cancelled()
+                    && !worker_control.plane.editor_stop_token().is_cancelled()
                     && tokio::time::Instant::now() < deadline,
                 "Identity publication expired or cancelled"
             );
-            session.prepare_publication(&worker_control.directories.state_dir, &preview)
+            session.prepare_publication(
+                &worker_control.plane.editor_directories().state_dir,
+                &preview,
+            )
         });
         let prepared = tokio::select! {
             biased;
             _ = cancel.cancelled() => return Err(anyhow::anyhow!("Identity publication cancelled")),
-            _ = control.stop_token.cancelled() => return Err(anyhow::anyhow!("Authorization runtime is stopping")),
+            _ = control.plane.editor_stop_token().cancelled() => return Err(anyhow::anyhow!("Authorization runtime is stopping")),
             _ = tokio::time::sleep_until(deadline) => return Err(anyhow::anyhow!("Identity publication expired")),
             result = worker => result.map_err(|_| anyhow::anyhow!("Identity publication worker interrupted"))??,
         };
@@ -863,7 +866,7 @@ impl EditorTailscaleAuthorizationTasks {
 
     pub(super) async fn prepare_save_preview(
         &self,
-        control: Arc<ControlPlane>,
+        control: EditorControl,
         owner: &str,
         id: &str,
         node: crate::runtime::editor::profile_section_preview::EditorProxySaveDraft,
@@ -912,7 +915,7 @@ impl EditorTailscaleAuthorizationTasks {
         tokio::select! {
             biased;
             _ = cancel.cancelled() => Err(anyhow::anyhow!("Identity save preview cancelled")),
-            _ = control.stop_token.cancelled() => Err(anyhow::anyhow!("Authorization runtime is stopping")),
+            _ = control.plane.editor_stop_token().cancelled() => Err(anyhow::anyhow!("Authorization runtime is stopping")),
             _ = tokio::time::sleep_until(deadline) => Err(anyhow::anyhow!("Identity save preview expired")),
             result = operation => result,
         }
@@ -920,7 +923,7 @@ impl EditorTailscaleAuthorizationTasks {
 
     async fn prepare_copy_save_preview(
         &self,
-        control: Arc<ControlPlane>,
+        control: EditorControl,
         owner: &str,
         id: &str,
         node: crate::runtime::editor::named_tunnel_proxy_sources::BoundNamedTunnelProxyDraft,
@@ -969,7 +972,7 @@ impl EditorTailscaleAuthorizationTasks {
         tokio::select! {
             biased;
             _ = cancel.cancelled() => Err(anyhow::anyhow!("Identity save preview cancelled")),
-            _ = control.stop_token.cancelled() => Err(anyhow::anyhow!("Authorization runtime is stopping")),
+            _ = control.plane.editor_stop_token().cancelled() => Err(anyhow::anyhow!("Authorization runtime is stopping")),
             _ = tokio::time::sleep_until(deadline) => Err(anyhow::anyhow!("Identity save preview expired")),
             result = operation => result,
         }
@@ -1036,7 +1039,7 @@ impl EditorTailscaleAuthorizationTasks {
 
     pub(super) fn start(
         &self,
-        control: Arc<ControlPlane>,
+        control: EditorControl,
         request: EditorTailscaleAuthorizationRequest,
     ) -> Result<EditorTailscaleAuthorizationTask> {
         let deadline = tokio::time::Instant::now() + self.lifetime;
@@ -1086,7 +1089,7 @@ impl EditorTailscaleAuthorizationTasks {
             tokio::runtime::Handle::try_current().context("Authorization executor unavailable")?;
         let mut state = self.state.lock().unwrap_or_else(|error| error.into_inner());
         ensure!(
-            !state.closed && !control.stop_token.is_cancelled(),
+            !state.closed && !control.plane.editor_stop_token().is_cancelled(),
             "Editor authorization is stopping"
         );
         ensure!(
@@ -1121,11 +1124,13 @@ impl EditorTailscaleAuthorizationTasks {
                 .lock()
                 .unwrap_or_else(|error| error.into_inner());
             if namespace.is_none() {
-                *namespace = Some(ProxyEditorStorage::create_temporary(&control.directories)?);
+                *namespace = Some(ProxyEditorStorage::create_temporary(
+                    control.plane.editor_directories(),
+                )?);
             }
             ProxyEditorStorage::create_child(
                 namespace.as_ref().expect("owned namespace").lease()?,
-                &control.directories,
+                control.plane.editor_directories(),
             )?
         };
         #[cfg(test)]
@@ -1194,7 +1199,7 @@ impl EditorTailscaleAuthorizationTasks {
                             }
                             ensure!(
                                 !cancel.is_cancelled()
-                                    && !control.stop_token.is_cancelled()
+                                    && !control.plane.editor_stop_token().is_cancelled()
                                     && !closed,
                                 "Authorization cancelled"
                             );
@@ -1236,7 +1241,7 @@ impl EditorTailscaleAuthorizationTasks {
                         .find(|entry| entry.task.id == id)
                         .expect("owned authorization");
                     entry.url = None;
-                    if !cancel.is_cancelled() && !control.stop_token.is_cancelled() {
+                    if !cancel.is_cancelled() && !control.plane.editor_stop_token().is_cancelled() {
                         entry.task.status = EditorTailscaleAuthorizationTaskStatus::Authorized;
                     }
                 }
@@ -1246,7 +1251,7 @@ impl EditorTailscaleAuthorizationTasks {
                     tokio::select! {
                         biased;
                         _ = cancel.cancelled() => break,
-                        _ = control.stop_token.cancelled() => break,
+                        _ = control.plane.editor_stop_token().cancelled() => break,
                         _ = tokio::time::sleep_until(deadline) => break,
                         _ = tokio::time::sleep(Duration::from_millis(250)) => {
                             let verification = async {
@@ -1256,7 +1261,7 @@ impl EditorTailscaleAuthorizationTasks {
                             let verified = tokio::select! {
                                 biased;
                                 _ = cancel.cancelled() => false,
-                                _ = control.stop_token.cancelled() => false,
+                                _ = control.plane.editor_stop_token().cancelled() => false,
                                 _ = tokio::time::sleep_until(deadline) => false,
                                 result = verification => result.is_ok(),
                             };
@@ -1294,7 +1299,7 @@ impl EditorTailscaleAuthorizationTasks {
                 EditorTailscaleAuthorizationTaskStatus::SavedCleanupRequired
             } else if !cleaned {
                 EditorTailscaleAuthorizationTaskStatus::CleanupRequired
-            } else if cancel.is_cancelled() || control.stop_token.is_cancelled() {
+            } else if cancel.is_cancelled() || control.plane.editor_stop_token().is_cancelled() {
                 EditorTailscaleAuthorizationTaskStatus::Cancelled
             } else if tokio::time::Instant::now() >= deadline {
                 EditorTailscaleAuthorizationTaskStatus::Expired
@@ -1312,7 +1317,7 @@ impl EditorTailscaleAuthorizationTasks {
 
     pub(super) async fn stage_identity(
         &self,
-        control: Arc<ControlPlane>,
+        control: EditorControl,
         owner: &str,
         id: &str,
     ) -> Result<EditorStagedTailscaleIdentity> {
@@ -1342,7 +1347,7 @@ impl EditorTailscaleAuthorizationTasks {
             tokio::select! {
                 biased;
                 _ = cancel.cancelled() => Err(anyhow::anyhow!("Authorization staging cancelled")),
-                _ = control.stop_token.cancelled() => Err(anyhow::anyhow!("Authorization runtime is stopping")),
+                _ = control.plane.editor_stop_token().cancelled() => Err(anyhow::anyhow!("Authorization runtime is stopping")),
                 _ = tokio::time::sleep_until(deadline) => Err(anyhow::anyhow!("Authorization staging expired")),
                 result = async {
                     session.lock().await.verify_authorized_until(&control, &cancel, deadline).await
@@ -1351,7 +1356,7 @@ impl EditorTailscaleAuthorizationTasks {
         };
         verify().await?;
         let staging_session = Arc::clone(&session);
-        let staging_control = Arc::clone(&control);
+        let staging_control = control.clone();
         let staging_cancel = cancel.clone();
         // The blocking worker retains the same session owner. Dropping this
         // request cannot detach its file from cancellation and cleanup ownership.
@@ -1359,16 +1364,16 @@ impl EditorTailscaleAuthorizationTasks {
             let mut session = staging_session.blocking_lock();
             ensure!(
                 !staging_cancel.is_cancelled()
-                    && !staging_control.stop_token.is_cancelled()
+                    && !staging_control.plane.editor_stop_token().is_cancelled()
                     && tokio::time::Instant::now() < deadline,
                 "Authorization staging expired or cancelled"
             );
-            session.stage_identity(&staging_control.directories.state_dir)
+            session.stage_identity(&staging_control.plane.editor_directories().state_dir)
         });
         let staged = tokio::select! {
             biased;
             _ = cancel.cancelled() => return Err(anyhow::anyhow!("Authorization staging cancelled")),
-            _ = control.stop_token.cancelled() => return Err(anyhow::anyhow!("Authorization runtime is stopping")),
+            _ = control.plane.editor_stop_token().cancelled() => return Err(anyhow::anyhow!("Authorization runtime is stopping")),
             _ = tokio::time::sleep_until(deadline) => return Err(anyhow::anyhow!("Authorization staging expired")),
             result = worker => result.map_err(|_| anyhow::anyhow!("Authorization staging worker interrupted"))??,
         };
@@ -1597,13 +1602,13 @@ impl Drop for EditorTailscaleAuthorizationTasks {
     }
 }
 
-impl ControlPlane {
+impl EditorControl {
     /// Commits the current profile's identity and uniquely owned runtime graph.
     /// Once decided, the original worker retains ownership if the caller leaves.
     #[doc(hidden)]
     #[allow(clippy::too_many_arguments)]
     pub async fn commit_editor_tailscale_current_save(
-        self: &Arc<Self>,
+        &self,
         owner: &str,
         id: &str,
         preview_id: &str,
@@ -1611,10 +1616,11 @@ impl ControlPlane {
         token: &str,
         intent: &str,
     ) -> Result<String> {
-        self.extensions()
+        self.plane
+            .extensions()
             .get_or_init::<EditorTailscaleAuthorizationTasks>()
             .commit_current(
-                Arc::clone(self),
+                self.clone(),
                 owner,
                 id,
                 (preview_id, publication_id, token),
@@ -1628,7 +1634,7 @@ impl ControlPlane {
     #[doc(hidden)]
     #[allow(clippy::too_many_arguments)]
     pub async fn decide_editor_tailscale_current_activation(
-        self: &Arc<Self>,
+        &self,
         owner: &str,
         id: &str,
         preview_id: &str,
@@ -1636,10 +1642,11 @@ impl ControlPlane {
         token: &str,
         intent: &str,
     ) -> Result<String> {
-        self.extensions()
+        self.plane
+            .extensions()
             .get_or_init::<EditorTailscaleAuthorizationTasks>()
             .decide_current_activation(
-                Arc::clone(self),
+                self.clone(),
                 owner,
                 id,
                 (preview_id, publication_id, token),
@@ -1651,7 +1658,7 @@ impl ControlPlane {
     #[doc(hidden)]
     #[allow(clippy::too_many_arguments)]
     pub async fn commit_editor_tailscale_inactive_save(
-        self: &Arc<Self>,
+        &self,
         owner: &str,
         id: &str,
         preview_id: &str,
@@ -1659,10 +1666,11 @@ impl ControlPlane {
         token: &str,
         intent: &str,
     ) -> Result<String> {
-        self.extensions()
+        self.plane
+            .extensions()
             .get_or_init::<EditorTailscaleAuthorizationTasks>()
             .commit_save_only(
-                Arc::clone(self),
+                self.clone(),
                 owner,
                 id,
                 (preview_id, publication_id, token),
@@ -1674,7 +1682,7 @@ impl ControlPlane {
     #[doc(hidden)]
     #[allow(clippy::too_many_arguments)]
     pub async fn exchange_editor_tailscale_registration_selection(
-        self: &Arc<Self>,
+        &self,
         owner: &str,
         id: &str,
         preview_id: &str,
@@ -1682,10 +1690,11 @@ impl ControlPlane {
         token: &str,
         intent: &str,
     ) -> Result<String> {
-        self.extensions()
+        self.plane
+            .extensions()
             .get_or_init::<EditorTailscaleAuthorizationTasks>()
             .exchange_registration_selection(
-                Arc::clone(self),
+                self.clone(),
                 owner,
                 id,
                 (preview_id, publication_id, token),
@@ -1698,7 +1707,7 @@ impl ControlPlane {
     #[doc(hidden)]
     #[allow(clippy::too_many_arguments)]
     pub async fn prepare_editor_tailscale_production_runtime(
-        self: &Arc<Self>,
+        &self,
         owner: &str,
         id: &str,
         preview_id: &str,
@@ -1706,10 +1715,11 @@ impl ControlPlane {
         token: &str,
         intent: &str,
     ) -> Result<EditorPreparedTailscalePublication> {
-        self.extensions()
+        self.plane
+            .extensions()
             .get_or_init::<EditorTailscaleAuthorizationTasks>()
             .prepare_production_runtime(
-                Arc::clone(self),
+                self.clone(),
                 owner,
                 id,
                 (preview_id, publication_id, token),
@@ -1721,66 +1731,54 @@ impl ControlPlane {
     /// Durable preparation only, not permission to switch registry or runtime.
     #[doc(hidden)]
     pub async fn prepare_editor_tailscale_runtime_commit(
-        self: &Arc<Self>,
+        &self,
         owner: &str,
         id: &str,
         preview_id: &str,
         publication_id: &str,
         token: &str,
     ) -> Result<String> {
-        self.extensions()
+        self.plane
+            .extensions()
             .get_or_init::<EditorTailscaleAuthorizationTasks>()
-            .prepare_runtime_commit(
-                Arc::clone(self),
-                owner,
-                id,
-                (preview_id, publication_id, token),
-            )
+            .prepare_runtime_commit(self.clone(), owner, id, (preview_id, publication_id, token))
             .await
     }
 
     #[doc(hidden)]
     pub async fn prepare_editor_tailscale_candidate_runtime(
-        self: &Arc<Self>,
+        &self,
         owner: &str,
         id: &str,
         preview_id: &str,
         publication_id: &str,
         token: &str,
     ) -> Result<EditorPreparedTailscalePublication> {
-        self.extensions()
+        self.plane
+            .extensions()
             .get_or_init::<EditorTailscaleAuthorizationTasks>()
-            .prepare_candidate_runtime(
-                Arc::clone(self),
-                owner,
-                id,
-                (preview_id, publication_id, token),
-            )
+            .prepare_candidate_runtime(self.clone(), owner, id, (preview_id, publication_id, token))
             .await
     }
 
     #[doc(hidden)]
     pub async fn publish_editor_tailscale_registration(
-        self: &Arc<Self>,
+        &self,
         owner: &str,
         id: &str,
         preview_id: &str,
         publication_id: &str,
         token: &str,
     ) -> Result<EditorPreparedTailscalePublication> {
-        self.extensions()
+        self.plane
+            .extensions()
             .get_or_init::<EditorTailscaleAuthorizationTasks>()
-            .publish_registration(
-                Arc::clone(self),
-                owner,
-                id,
-                (preview_id, publication_id, token),
-            )
+            .publish_registration(self.clone(), owner, id, (preview_id, publication_id, token))
             .await
     }
     #[doc(hidden)]
     pub async fn begin_editor_tailscale_file_publication(
-        self: &Arc<Self>,
+        &self,
         owner: &str,
         id: &str,
         preview_id: &str,
@@ -1788,10 +1786,11 @@ impl ControlPlane {
         candidate_id: &str,
         restore_id: &str,
     ) -> Result<String> {
-        self.extensions()
+        self.plane
+            .extensions()
             .get_or_init::<EditorTailscaleAuthorizationTasks>()
             .begin_file_publication(
-                Arc::clone(self),
+                self.clone(),
                 owner,
                 id,
                 (preview_id, publication_id, candidate_id, restore_id),
@@ -1801,7 +1800,7 @@ impl ControlPlane {
 
     #[doc(hidden)]
     pub async fn checkpoint_editor_tailscale_publication_files(
-        self: &Arc<Self>,
+        &self,
         owner: &str,
         id: &str,
         preview_id: &str,
@@ -1809,10 +1808,11 @@ impl ControlPlane {
         candidate_id: &str,
         restore_id: &str,
     ) -> Result<EditorPreparedTailscalePublication> {
-        self.extensions()
+        self.plane
+            .extensions()
             .get_or_init::<EditorTailscaleAuthorizationTasks>()
             .checkpoint_files(
-                Arc::clone(self),
+                self.clone(),
                 owner,
                 id,
                 (preview_id, publication_id, candidate_id, restore_id),
@@ -1822,73 +1822,63 @@ impl ControlPlane {
 
     #[doc(hidden)]
     pub async fn seal_editor_tailscale_restore_files(
-        self: &Arc<Self>,
+        &self,
         owner: &str,
         id: &str,
         preview_id: &str,
         publication_id: &str,
         files: Vec<super::EditorTailscaleCandidateFile>,
     ) -> Result<super::EditorTailscaleRestoreReceipt> {
-        self.extensions()
+        self.plane
+            .extensions()
             .get_or_init::<EditorTailscaleAuthorizationTasks>()
-            .seal_restore_files(
-                Arc::clone(self),
-                owner,
-                id,
-                preview_id,
-                publication_id,
-                files,
-            )
+            .seal_restore_files(self.clone(), owner, id, preview_id, publication_id, files)
             .await
     }
 
     #[doc(hidden)]
     pub async fn seal_editor_tailscale_candidate_files(
-        self: &Arc<Self>,
+        &self,
         owner: &str,
         id: &str,
         preview_id: &str,
         publication_id: &str,
         files: Vec<super::EditorTailscaleCandidateFile>,
     ) -> Result<super::EditorTailscaleFileReceipt> {
-        self.extensions()
+        self.plane
+            .extensions()
             .get_or_init::<EditorTailscaleAuthorizationTasks>()
-            .seal_candidate_files(
-                Arc::clone(self),
-                owner,
-                id,
-                preview_id,
-                publication_id,
-                files,
-            )
+            .seal_candidate_files(self.clone(), owner, id, preview_id, publication_id, files)
             .await
     }
 
     #[doc(hidden)]
     pub async fn prepare_editor_tailscale_publication(
-        self: &Arc<Self>,
+        &self,
         owner: &str,
         id: &str,
         preview_id: &str,
     ) -> Result<EditorPreparedTailscalePublication> {
-        self.extensions()
+        self.plane
+            .extensions()
             .get_or_init::<EditorTailscaleAuthorizationTasks>()
-            .prepare_publication(Arc::clone(self), owner, id, preview_id)
+            .prepare_publication(self.clone(), owner, id, preview_id)
             .await
     }
 
     #[doc(hidden)]
     pub async fn prepare_editor_tailscale_copy_publication(
-        self: &Arc<Self>,
+        &self,
         owner: &str,
         id: &str,
         checkpoint: super::EditorTailscaleCopyCreationCheckpoint,
     ) -> Result<EditorPreparedTailscalePublication> {
         let preview = checkpoint.preview_id().to_owned();
-        self.extensions()
+        self.plane
+            .extensions()
             .get_or_init::<EditorTailscaleAuthorizationTasks>()
             .prepare_publication_with_copy_checkpoint(
-                Arc::clone(self),
+                self.clone(),
                 owner,
                 id,
                 &preview,
@@ -1899,7 +1889,7 @@ impl ControlPlane {
 
     #[doc(hidden)]
     pub async fn checkpoint_editor_tailscale_copy_publication_files(
-        self: &Arc<Self>,
+        &self,
         owner: &str,
         id: &str,
         publication: &str,
@@ -1909,9 +1899,10 @@ impl ControlPlane {
         let preview = receipt.preview_id().to_owned();
         let publication = publication.to_owned();
         let id = self
+            .plane
             .extensions()
             .get_or_init::<EditorTailscaleAuthorizationTasks>()
-            .with_prepared_session(Arc::clone(self), owner, id, &preview, move |session| {
+            .with_prepared_session(self.clone(), owner, id, &preview, move |session| {
                 session.checkpoint_copy_files(&publication, receipt)
             })
             .await?;
@@ -1920,7 +1911,7 @@ impl ControlPlane {
 
     #[doc(hidden)]
     pub async fn begin_editor_tailscale_copy_file_publication(
-        self: &Arc<Self>,
+        &self,
         owner: &str,
         id: &str,
         preview: &str,
@@ -1938,9 +1929,10 @@ impl ControlPlane {
             publication.to_owned(),
             receipt.to_owned(),
         ];
-        self.extensions()
+        self.plane
+            .extensions()
             .get_or_init::<EditorTailscaleAuthorizationTasks>()
-            .with_prepared_session(Arc::clone(self), owner, id, preview, move |session| {
+            .with_prepared_session(self.clone(), owner, id, preview, move |session| {
                 session.begin_copy_file_publication(&ids[0], &ids[1], &ids[2])
             })
             .await
@@ -1948,17 +1940,18 @@ impl ControlPlane {
 
     #[doc(hidden)]
     pub async fn prepare_editor_tailscale_copy_save_preview(
-        self: &Arc<Self>,
+        &self,
         owner: &str,
         id: &str,
         node: crate::runtime::editor::named_tunnel_proxy_sources::BoundNamedTunnelProxyDraft,
         keystore: Option<crate::runtime::editor::profile_section_preview::EditorKeystoreDraft>,
         acknowledge_shared_references: bool,
     ) -> Result<super::EditorTailscaleCopySavePreview> {
-        self.extensions()
+        self.plane
+            .extensions()
             .get_or_init::<EditorTailscaleAuthorizationTasks>()
             .prepare_copy_save_preview(
-                Arc::clone(self),
+                self.clone(),
                 owner,
                 id,
                 node,
@@ -1970,7 +1963,7 @@ impl ControlPlane {
 
     #[doc(hidden)]
     pub async fn prepare_editor_tailscale_copy_files(
-        self: &Arc<Self>,
+        &self,
         owner: &str,
         id: &str,
         preview: &str,
@@ -1999,11 +1992,12 @@ impl ControlPlane {
                 && serde_json::to_vec(&files.2)?.len() <= 1024 * 1024,
             "File request exceeds the input limit"
         );
-        let state_root = self.directories.state_dir.clone();
+        let state_root = self.plane.editor_directories().state_dir.clone();
         let owned_preview = preview.to_owned();
-        self.extensions()
+        self.plane
+            .extensions()
             .get_or_init::<EditorTailscaleAuthorizationTasks>()
-            .with_prepared_session(Arc::clone(self), owner, id, preview, move |session| {
+            .with_prepared_session(self.clone(), owner, id, preview, move |session| {
                 tokio::runtime::Handle::current().block_on(session.prepare_copy_files(
                     &state_root,
                     &owned_preview,
@@ -2015,17 +2009,18 @@ impl ControlPlane {
 
     #[doc(hidden)]
     pub async fn prepare_editor_tailscale_save_preview(
-        self: &Arc<Self>,
+        &self,
         owner: &str,
         id: &str,
         node: crate::runtime::editor::profile_section_preview::EditorProxySaveDraft,
         keystore: Option<crate::runtime::editor::profile_section_preview::EditorKeystoreDraft>,
         acknowledge_shared_references: bool,
     ) -> Result<super::EditorTailscaleSavePreview> {
-        self.extensions()
+        self.plane
+            .extensions()
             .get_or_init::<EditorTailscaleAuthorizationTasks>()
             .prepare_save_preview(
-                Arc::clone(self),
+                self.clone(),
                 owner,
                 id,
                 node,
@@ -2037,23 +2032,25 @@ impl ControlPlane {
 
     #[doc(hidden)]
     pub async fn stage_editor_tailscale_identity(
-        self: &Arc<Self>,
+        &self,
         owner: &str,
         id: &str,
     ) -> Result<EditorStagedTailscaleIdentity> {
-        self.extensions()
+        self.plane
+            .extensions()
             .get_or_init::<EditorTailscaleAuthorizationTasks>()
-            .stage_identity(Arc::clone(self), owner, id)
+            .stage_identity(self.clone(), owner, id)
             .await
     }
 
     #[doc(hidden)]
     pub fn create_editor_tailscale_authorization_owner(&self) -> Result<String> {
         ensure!(
-            !self.stop_token.is_cancelled(),
+            !self.plane.editor_stop_token().is_cancelled(),
             "Editor authorization is stopping"
         );
-        self.extensions()
+        self.plane
+            .extensions()
             .get_or_init::<EditorTailscaleAuthorizationTasks>()
             .create_owner()
     }
@@ -2062,18 +2059,20 @@ impl ControlPlane {
         &self,
         owner: &str,
     ) -> Vec<EditorTailscaleAuthorizationTask> {
-        self.extensions()
+        self.plane
+            .extensions()
             .get_or_init::<EditorTailscaleAuthorizationTasks>()
             .close_owner(owner)
     }
     #[doc(hidden)]
     pub fn start_editor_tailscale_authorization(
-        self: &Arc<Self>,
+        &self,
         request: EditorTailscaleAuthorizationRequest,
     ) -> Result<EditorTailscaleAuthorizationTask> {
-        self.extensions()
+        self.plane
+            .extensions()
             .get_or_init::<EditorTailscaleAuthorizationTasks>()
-            .start(Arc::clone(self), request)
+            .start(self.clone(), request)
     }
     #[doc(hidden)]
     pub fn editor_tailscale_authorization(
@@ -2081,7 +2080,8 @@ impl ControlPlane {
         owner: &str,
         id: &str,
     ) -> Option<EditorTailscaleAuthorizationTaskView> {
-        self.extensions()
+        self.plane
+            .extensions()
             .get_or_init::<EditorTailscaleAuthorizationTasks>()
             .get(owner, id)
     }
@@ -2091,7 +2091,8 @@ impl ControlPlane {
         owner: &str,
         id: &str,
     ) -> Option<EditorTailscaleAuthorizationTask> {
-        self.extensions()
+        self.plane
+            .extensions()
             .get_or_init::<EditorTailscaleAuthorizationTasks>()
             .cancel(owner, id)
     }
@@ -2101,7 +2102,8 @@ impl ControlPlane {
         owner: &str,
         id: &str,
     ) -> Result<EditorTailscaleAuthorizationTask> {
-        self.extensions()
+        self.plane
+            .extensions()
             .get_or_init::<EditorTailscaleAuthorizationTasks>()
             .retry_cleanup(owner, id)
             .await
