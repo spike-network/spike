@@ -79,6 +79,9 @@ pub(crate) struct MockHttpResponse {
     pub status: u16,
     pub headers: Vec<(String, String)>,
     pub body: Vec<u8>,
+    /// Trailer section sent after the body to HTTP/2 clients, for example
+    /// `grpc-status` and `grpc-message`.
+    pub trailers: Vec<(String, String)>,
 }
 
 #[derive(Debug, Clone)]
@@ -519,6 +522,11 @@ fn parse_mock_response(value: &Value) -> Result<MockHttpResponse> {
             .map(decode_body)
             .transpose()?
             .unwrap_or_default(),
+        trailers: value
+            .get("trailers")
+            .map(decode_headers)
+            .transpose()?
+            .unwrap_or_default(),
     })
 }
 
@@ -747,6 +755,65 @@ mod tests {
             .unwrap()
             .unwrap();
         assert_eq!(result.body.as_deref(), Some(b"got:hello".as_slice()));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn http_request_script_mock_response_keeps_its_trailers() {
+        let dir = std::env::temp_dir().join(format!(
+            "spike-script-mock-trailers-{}",
+            SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join("req.js"),
+            "$done({response: {status: 200, headers: {'content-type': 'application/grpc'}, \
+             body: '', trailers: {'grpc-status': '12', 'grpc-message': 'mock'}}});\n",
+        )
+        .unwrap();
+        let profile = parse_str(
+            &format!(
+                "[Script]\n\
+                 rewrite = type=http-request,pattern=^https://mock\\.example\\.test/,script-path={}/req.js\n",
+                dir.display()
+            ),
+            &ParseOptions::default(),
+        )
+        .unwrap();
+        let store = ScriptStore::open(&dir).unwrap();
+        let runtime = ScriptRuntime::load(
+            &profile,
+            &dir,
+            store,
+            &RemoteCacheOptions {
+                cache_writes: false,
+                allow_stale_on_error: false,
+                ..RemoteCacheOptions::default()
+            },
+            &RemoteFetchPolicy::default(),
+            1,
+        )
+        .await
+        .unwrap();
+        let result = runtime
+            .run_http_request("https://mock.example.test/svc/Method", "POST", &[], None)
+            .await
+            .unwrap()
+            .unwrap();
+        let response = result.response.expect("mock response");
+        assert_eq!(response.status, 200);
+        let mut trailers = response.trailers;
+        trailers.sort();
+        assert_eq!(
+            trailers,
+            vec![
+                ("grpc-message".to_string(), "mock".to_string()),
+                ("grpc-status".to_string(), "12".to_string()),
+            ]
+        );
         let _ = std::fs::remove_dir_all(dir);
     }
 

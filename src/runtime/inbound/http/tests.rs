@@ -64,6 +64,66 @@ async fn mapped_h2_head_preserves_representation_length_without_body() {
 }
 
 #[tokio::test]
+async fn h2_script_mock_sends_grpc_trailers() {
+    for body in [Vec::new(), b"\0\0\0\0\0".to_vec()] {
+        let (client_io, server_io) = tokio::io::duplex(16 * 1024);
+        let mock_body = body.clone();
+        let server = tokio::spawn(async move {
+            let mut connection = h2::server::Builder::new()
+                .handshake::<_, Bytes>(server_io)
+                .await
+                .unwrap();
+            let mut mock_body = Some(mock_body);
+            serve_mitm_h2_streams(&mut connection, move |_, mut respond| {
+                let body = mock_body.take().unwrap();
+                async move {
+                    let mapped = crate::runtime::script::MockHttpResponse {
+                        status: 200,
+                        headers: vec![("content-type".into(), "application/grpc".into())],
+                        body,
+                        trailers: vec![
+                            ("grpc-status".into(), "12".into()),
+                            ("grpc-message".into(), "mock".into()),
+                        ],
+                    };
+                    send_h2_mock(&mut respond, mapped).await.unwrap();
+                }
+            })
+            .await
+            .unwrap();
+        });
+        let (mut sender, connection) = h2::client::handshake(client_io).await.unwrap();
+        let driver = AbortOnDrop(tokio::spawn(async move {
+            let _ = connection.await;
+        }));
+        let request = http::Request::post("https://mock.example.test/svc/Method")
+            .body(())
+            .unwrap();
+        let (response, _) = sender.send_request(request, true).unwrap();
+        let response = tokio::time::timeout(std::time::Duration::from_secs(5), response)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(response.status(), 200);
+        assert_eq!(response.headers()["content-type"], "application/grpc");
+        let mut stream = response.into_body();
+        let mut received = Vec::new();
+        while let Some(chunk) = stream.data().await {
+            let chunk = chunk.unwrap();
+            received.extend_from_slice(&chunk);
+            stream.flow_control().release_capacity(chunk.len()).unwrap();
+        }
+        assert_eq!(received, body);
+        let trailers = stream.trailers().await.unwrap().expect("trailers");
+        assert_eq!(trailers["grpc-status"], "12");
+        assert_eq!(trailers["grpc-message"], "mock");
+        drop(sender);
+        drop(driver);
+        server.await.unwrap();
+    }
+}
+
+#[tokio::test]
 async fn mitm_h2_streams_are_processed_concurrently() {
     let (client_io, server_io) = tokio::io::duplex(256 * 1024);
     let release = Arc::new(tokio::sync::Notify::new());

@@ -2870,7 +2870,7 @@ async fn capture_mock_response(
             value: response.body.len().to_string(),
         });
     }
-    capture_synthetic_response(
+    let id = capture_synthetic_response(
         store,
         method,
         url,
@@ -2881,6 +2881,21 @@ async fn capture_mock_response(
         &response.body,
     )
     .await;
+    if let Some(id) = id {
+        store
+            .record_response_trailers(
+                id,
+                response
+                    .trailers
+                    .iter()
+                    .map(|(name, value)| crate::runtime::ControlHttpCaptureHeader {
+                        name: name.clone(),
+                        value: value.clone(),
+                    })
+                    .collect(),
+            )
+            .await;
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2893,8 +2908,8 @@ async fn capture_synthetic_response(
     status: u16,
     response_headers: Vec<crate::runtime::ControlHttpCaptureHeader>,
     response_body: &[u8],
-) {
-    let Some(id) = store
+) -> Option<u64> {
+    let id = store
         .begin(crate::runtime::http_capture::HttpCaptureBegin {
             capture_session: None,
             connection_id: None,
@@ -2905,10 +2920,7 @@ async fn capture_synthetic_response(
             process: None,
             client: None,
         })
-        .await
-    else {
-        return;
-    };
+        .await?;
     if let Some(body) = request_body {
         let budget = store.body_budget().await;
         let stored = body.len().min(budget);
@@ -2929,6 +2941,7 @@ async fn capture_synthetic_response(
             )
             .await;
     }
+    Some(id)
 }
 
 fn mock_http_bytes(mapped: &crate::runtime::script::MockHttpResponse) -> Vec<u8> {
@@ -3821,20 +3834,7 @@ async fn handle_h2_stream(
                 &mapped,
             )
             .await;
-            send_h2_response(
-                &mut respond,
-                mapped.status,
-                &mapped
-                    .headers
-                    .iter()
-                    .map(|(name, value)| HeaderField {
-                        name: name.clone(),
-                        value: value.clone(),
-                    })
-                    .collect::<Vec<_>>(),
-                mapped.body,
-            )
-            .await?;
+            send_h2_mock(&mut respond, mapped).await?;
             return Ok(());
         }
         Ok(None) => {}
@@ -4494,6 +4494,31 @@ async fn send_h2_mapped(
         mapped.status,
         &fields,
         mapped.body_for_method(method).to_vec(),
+    )
+    .await
+}
+
+/// Sends a script mock response, including its trailer section, which lets a
+/// gRPC mock return `grpc-status` / `grpc-message`.
+async fn send_h2_mock(
+    respond: &mut h2::server::SendResponse<bytes::Bytes>,
+    mapped: crate::runtime::script::MockHttpResponse,
+) -> Result<()> {
+    let fields = |pairs: &[(String, String)]| {
+        pairs
+            .iter()
+            .map(|(name, value)| HeaderField {
+                name: name.clone(),
+                value: value.clone(),
+            })
+            .collect::<Vec<_>>()
+    };
+    send_h2_response_with_trailers(
+        respond,
+        mapped.status,
+        &fields(&mapped.headers),
+        mapped.body,
+        &fields(&mapped.trailers),
     )
     .await
 }
