@@ -19,12 +19,12 @@ pub struct EditorNetworkRevision {
 }
 
 #[derive(Default)]
-pub(crate) struct EditorNetworkTracker {
+pub struct EditorNetworkTracker {
     state: Arc<Mutex<State>>,
 }
 
 impl EditorNetworkTracker {
-    pub(crate) fn capture(&self) -> Result<EditorNetworkRevision> {
+    pub fn capture(&self) -> Result<EditorNetworkRevision> {
         self.capture_with_wake(crate::runtime::network::transport_wake_epoch())
     }
 
@@ -42,7 +42,7 @@ impl EditorNetworkTracker {
         })
     }
 
-    pub(crate) fn verify(&self, expected: &EditorNetworkRevision) -> Result<()> {
+    pub fn verify(&self, expected: &EditorNetworkRevision) -> Result<()> {
         self.verify_with_wake(expected, crate::runtime::network::transport_wake_epoch())
     }
 
@@ -64,7 +64,7 @@ impl EditorNetworkTracker {
         Ok(())
     }
 
-    pub(crate) fn begin_change(&self) -> ChangeGuard<'_> {
+    pub fn begin_change(&self) -> ChangeGuard<'_> {
         let mut state = self.state.lock().unwrap_or_else(|error| error.into_inner());
         match state.generation.checked_add(1) {
             Some(next) => state.generation = next,
@@ -87,7 +87,7 @@ impl EditorNetworkTracker {
     }
 }
 
-pub(crate) struct ChangeGuard<'a> {
+pub struct ChangeGuard<'a> {
     tracker: &'a EditorNetworkTracker,
     registered: bool,
 }

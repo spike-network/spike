@@ -139,7 +139,7 @@ impl PolicyEngine {
 
     /// Bind ownership before a source-built private graph can admit workers.
     /// A lease for another private graph must never authorize this engine.
-    pub(crate) fn bind_editor_storage(
+    pub fn bind_editor_storage(
         &self,
         storage: crate::runtime::ProxyEditorStorageLease,
     ) -> Result<()> {
@@ -153,7 +153,7 @@ impl PolicyEngine {
             .map_err(|_| anyhow::anyhow!("Editor storage already configured"))
     }
 
-    pub(crate) fn editor_storage_lease(&self) -> Option<&crate::runtime::ProxyEditorStorageLease> {
+    pub fn editor_storage_lease(&self) -> Option<&crate::runtime::ProxyEditorStorageLease> {
         self.editor_storage.get()
     }
 
@@ -308,7 +308,7 @@ impl PolicyEngine {
 
     /// Freeze current dependency decisions without presentation samples or
     /// shared mutable state, then filter them against the edited policy table.
-    pub(crate) async fn inherit_compatible_editor_state(&self, previous: &PolicyEngine) {
+    pub async fn inherit_compatible_editor_state(&self, previous: &PolicyEngine) {
         let previous_state = previous.state.read().await.fork_for_editor();
         for (group, member) in &previous_state.selected {
             // Obsolete manual choices are handled as during ordinary reload.
@@ -489,7 +489,7 @@ impl PolicyEngine {
         self.mark_group_runtime_dirty();
     }
 
-    pub(crate) async fn restore_group_runtime_state(&self, persisted: &PersistedGroupRuntimeState) {
+    pub async fn restore_group_runtime_state(&self, persisted: &PersistedGroupRuntimeState) {
         let now = Instant::now();
         let now_unix_ms = unix_time_ms();
         let mut state = self.state.write().await;
@@ -645,7 +645,7 @@ impl PolicyEngine {
         self.mark_group_runtime_dirty();
     }
 
-    pub(crate) async fn group_runtime_state(&self) -> PersistedGroupRuntimeState {
+    pub async fn group_runtime_state(&self) -> PersistedGroupRuntimeState {
         let now = Instant::now();
         let now_unix_ms = unix_time_ms();
         let state = self.state.read().await;
@@ -806,7 +806,7 @@ impl PolicyEngine {
         }
     }
 
-    pub(crate) async fn group_probe_snapshots(
+    pub async fn group_probe_snapshots(
         &self,
         group: &GroupDef,
     ) -> HashMap<String, GroupProbeSnapshot> {
@@ -1092,10 +1092,7 @@ impl PolicyEngine {
     /// Start policies which must discover dynamic routes before traffic is
     /// matched, or which accept connections from tailnet or WireGuard peers.
     /// Other Tailscale and WireGuard policies remain lazy.
-    pub(crate) async fn warm_dynamic_policy_routes(
-        self: &Arc<Self>,
-        probe_resolver: Arc<DnsResolver>,
-    ) {
+    pub async fn warm_dynamic_policy_routes(self: &Arc<Self>, probe_resolver: Arc<DnsResolver>) {
         for (policy, leaf) in &self.table.leaves {
             if let Outbound::WireGuard(config) = &leaf.outbound {
                 if !config.peer_access() || self.table.derived_leaf(policy).is_some() {
@@ -1181,17 +1178,17 @@ impl PolicyEngine {
         &self.table
     }
 
-    pub(crate) fn dial_options(&self) -> outbound::DialOptions {
+    pub fn dial_options(&self) -> outbound::DialOptions {
         self.dial_opts
             .with_interface(self.capture_interface.load().as_deref().copied())
     }
 
     #[cfg(any(target_os = "macos", windows, test))]
-    pub(crate) fn update_capture_interface(&self, interface: Option<outbound::InterfaceBinding>) {
+    pub fn update_capture_interface(&self, interface: Option<outbound::InterfaceBinding>) {
         self.capture_interface.store(interface.map(Arc::new));
     }
 
-    pub(crate) fn runtime_directories(&self) -> &crate::runtime::RuntimeDirectories {
+    pub fn runtime_directories(&self) -> &crate::runtime::RuntimeDirectories {
         &self.directories
     }
 
@@ -2349,7 +2346,7 @@ impl PolicyEngine {
     /// "Test all" (e.g. Netflix → SG → FCLD/OIXC/…) measures the same leaves
     /// that appear on child group panels. Leaves on the current selection
     /// path are probed first so the active choice reports soonest.
-    pub(crate) async fn test_group(
+    pub async fn test_group(
         self: &Arc<Self>,
         group: &str,
         member: Option<&str>,
@@ -2394,7 +2391,7 @@ impl PolicyEngine {
         Ok(results)
     }
 
-    pub(crate) fn prepare_editor_tailscale_authorization(
+    pub fn prepare_editor_tailscale_authorization(
         self: &Arc<Self>,
         name: &str,
         resolver: Arc<DnsResolver>,
@@ -2453,7 +2450,7 @@ impl PolicyEngine {
     }
 
     /// Use the ordinary protocol probe for one private editor leaf.
-    pub(crate) async fn test_editor_leaf(
+    pub async fn test_editor_leaf(
         self: &Arc<Self>,
         name: &str,
         resolver: Arc<DnsResolver>,

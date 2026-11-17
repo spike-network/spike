@@ -12,11 +12,12 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use spike_core::runtime::{
     ControlHttpCaptureSettings, ControlOutboundRequest, ControlPlane, ControlRouteExplainRequest,
-    ControlThroughputTestRequest, DirectoryOverrides, EditorControl, GatewayConfig,
-    LinuxRouteConfig, LogFormat, OutboundMode, ProviderRefreshRequestError,
-    ProviderRefreshTaskNotFound, RunOptions, RuntimeControl, RuntimeDirectories, RuntimeLimits,
-    TunDeviceConfig, UnsafeListenerConfiguration, run_embedded,
+    ControlThroughputTestRequest, DirectoryOverrides, GatewayConfig, LinuxRouteConfig, LogFormat,
+    OutboundMode, ProviderRefreshRequestError, ProviderRefreshTaskNotFound, RunOptions,
+    RuntimeControl, RuntimeDirectories, RuntimeLimits, TunDeviceConfig,
+    UnsafeListenerConfiguration, run_embedded,
 };
+use spike_editor::EditorControl;
 use std::ffi::{CStr, CString, c_char};
 #[cfg(unix)]
 use std::os::fd::BorrowedFd;
@@ -42,14 +43,13 @@ pub struct EditorAuthorizationRequest {
     definition: spike_core::profile::ProxyDefinition,
     #[serde(default)]
     named_tunnel_draft:
-        Option<spike_core::runtime::editor::named_tunnel_proxy_sources::BoundNamedTunnelProxyDraft>,
+        Option<spike_editor::named_tunnel_proxy_sources::BoundNamedTunnelProxyDraft>,
     #[serde(default)]
     named_tunnel_copy_origin: Option<String>,
     #[serde(default)]
     named_tunnel_copy_graph: Option<u64>,
     #[serde(default)]
-    keystore_draft:
-        Option<spike_core::runtime::editor::profile_section_preview::EditorKeystoreDraft>,
+    keystore_draft: Option<spike_editor::profile_section_preview::EditorKeystoreDraft>,
 }
 
 impl std::fmt::Debug for EditorAuthorizationRequest {
@@ -62,7 +62,7 @@ impl std::fmt::Debug for EditorAuthorizationRequest {
 }
 
 impl EditorAuthorizationRequest {
-    fn into_core(self) -> Result<spike_core::runtime::EditorTailscaleAuthorizationRequest> {
+    fn into_core(self) -> Result<spike_editor::EditorTailscaleAuthorizationRequest> {
         anyhow::ensure!(
             self.named_tunnel_copy_origin.is_none() || self.named_tunnel_draft.is_some(),
             "Copied authorization tunnel requires a dependency draft"
@@ -76,7 +76,7 @@ impl EditorAuthorizationRequest {
             .named_tunnel_copy_graph
             .map(profile_editor::named_tunnel_copy_sources)
             .transpose()?;
-        Ok(spike_core::runtime::EditorTailscaleAuthorizationRequest {
+        Ok(spike_editor::EditorTailscaleAuthorizationRequest {
             owner: self.owner,
             path: self.path,
             source_path: self.source_path,
@@ -84,7 +84,7 @@ impl EditorAuthorizationRequest {
             expected_revision: self.expected_revision,
             definition: self.definition,
             named_tunnel_draft: self.named_tunnel_draft.map(|draft| {
-                spike_core::runtime::editor::named_tunnel_proxy_sources::EditorNamedTunnelDraft {
+                spike_editor::named_tunnel_proxy_sources::EditorNamedTunnelDraft {
                     draft,
                     original_name: self.named_tunnel_copy_origin,
                     copy_graph,
@@ -95,11 +95,9 @@ impl EditorAuthorizationRequest {
     }
 }
 
-fn editor_authorization_view(
-    view: spike_core::runtime::EditorTailscaleAuthorizationTaskView,
-) -> Value {
+fn editor_authorization_view(view: spike_editor::EditorTailscaleAuthorizationTaskView) -> Value {
     let auth_url = (view.task.status
-        == spike_core::runtime::EditorTailscaleAuthorizationTaskStatus::WaitingForUser)
+        == spike_editor::EditorTailscaleAuthorizationTaskStatus::WaitingForUser)
         .then_some(view.auth_url)
         .flatten();
     json!({
@@ -225,14 +223,13 @@ pub struct EditorDraftProbeRequest {
     definition: spike_core::profile::ProxyDefinition,
     #[serde(default)]
     named_tunnel_draft:
-        Option<spike_core::runtime::editor::named_tunnel_proxy_sources::BoundNamedTunnelProxyDraft>,
+        Option<spike_editor::named_tunnel_proxy_sources::BoundNamedTunnelProxyDraft>,
     #[serde(default)]
     named_tunnel_copy_origin: Option<String>,
     #[serde(default)]
     named_tunnel_copy_graph: Option<u64>,
     #[serde(default)]
-    keystore_draft:
-        Option<spike_core::runtime::editor::profile_section_preview::EditorKeystoreDraft>,
+    keystore_draft: Option<spike_editor::profile_section_preview::EditorKeystoreDraft>,
     timeout_ms: u64,
 }
 
@@ -247,7 +244,7 @@ impl std::fmt::Debug for EditorDraftProbeRequest {
 }
 
 impl EditorDraftProbeRequest {
-    fn into_core(self) -> Result<spike_core::runtime::EditorDraftTestRequest> {
+    fn into_core(self) -> Result<spike_editor::EditorDraftTestRequest> {
         anyhow::ensure!(
             self.named_tunnel_copy_origin.is_none() || self.named_tunnel_draft.is_some(),
             "Copied tunnel test requires a dependency draft"
@@ -261,13 +258,13 @@ impl EditorDraftProbeRequest {
             .named_tunnel_copy_graph
             .map(profile_editor::named_tunnel_copy_sources)
             .transpose()?;
-        Ok(spike_core::runtime::EditorDraftTestRequest {
+        Ok(spike_editor::EditorDraftTestRequest {
             path: self.path,
             expected_binding: self.expected_binding,
             expected_revision: self.expected_revision,
             definition: self.definition,
             named_tunnel_draft: self.named_tunnel_draft.map(|draft| {
-                spike_core::runtime::editor::named_tunnel_proxy_sources::EditorNamedTunnelDraft {
+                spike_editor::named_tunnel_proxy_sources::EditorNamedTunnelDraft {
                     draft,
                     original_name: self.named_tunnel_copy_origin,
                     copy_graph,
@@ -576,18 +573,18 @@ pub enum RuntimeRequest {
     ReadProfileRuleResource {
         profile_path: PathBuf,
         expected_revision: u64,
-        declaration: spike_core::runtime::RuleResourceViewRequest,
+        declaration: spike_editor::RuleResourceViewRequest,
     },
     ReadProfileLocalRuleResource {
         profile_path: PathBuf,
         expected_revision: u64,
         expected_binding: Option<String>,
-        resource: spike_core::runtime::LocalRuleResourceSnapshotRequest,
+        resource: spike_editor::LocalRuleResourceSnapshotRequest,
     },
     ReadCachedProfileRuleResource {
         profile_path: PathBuf,
         expected_binding: String,
-        declaration: spike_core::runtime::RuleResourceViewRequest,
+        declaration: spike_editor::RuleResourceViewRequest,
     },
     ReadCachedProfileSourceDocument {
         profile_path: PathBuf,
@@ -2194,7 +2191,7 @@ mod tests {
             pending,
             RuntimeRequest::InspectEditorTailscalePendingCount
         ));
-        use spike_core::runtime::{
+        use spike_editor::{
             EditorTailscaleJournalInspection, EditorTailscaleJournalState as State,
         };
 
@@ -2399,7 +2396,7 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn editor_authorization_query_withholds_url_outside_waiting_state() {
-        use spike_core::runtime::{
+        use spike_editor::{
             EditorTailscaleAuthorizationTask as Task,
             EditorTailscaleAuthorizationTaskStatus as Status,
             EditorTailscaleAuthorizationTaskView as View,

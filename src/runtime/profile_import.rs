@@ -5,8 +5,7 @@ use crate::profile::{self, Entry, ParseOptions, Profile};
 use anyhow::{Context, Result, anyhow, bail, ensure};
 use base64::Engine as _;
 use serde::Serialize;
-use spike_profile_files::read::MAX_FILE_BYTES;
-pub(in crate::runtime) use spike_profile_files::read::{read_file, read_rule_resource_file};
+use spike_profile_files::read::{MAX_FILE_BYTES, read_file};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Component, Path, PathBuf};
 
@@ -307,7 +306,7 @@ fn add_root_resource(
     Ok(())
 }
 
-pub(in crate::runtime) struct LocalProfileDependencies {
+pub struct LocalProfileDependencies {
     pub paths: BTreeSet<PathBuf>,
     pub documents: BTreeMap<PathBuf, Vec<u8>>,
     pub configurations: BTreeSet<PathBuf>,
@@ -316,9 +315,7 @@ pub(in crate::runtime) struct LocalProfileDependencies {
 /// Discover local dependencies without relocation restrictions or remote reads.
 /// Binary assets are referenced by path; only configuration and nested rulesets
 /// need content snapshots because changing them can change the dependency graph.
-pub(in crate::runtime) fn local_profile_dependencies(
-    path: &Path,
-) -> Result<LocalProfileDependencies> {
+pub fn local_profile_dependencies(path: &Path) -> Result<LocalProfileDependencies> {
     let options = ParseOptions::default();
     let first = profile::parse_file(path, &options)?;
     let (merged, modules) = profile::profile_local_module_import(first.clone(), path, &options)?;
@@ -354,7 +351,7 @@ pub(in crate::runtime) fn local_profile_dependencies(
 /// supplied local projection contributes resources; remote entries must not be
 /// included in that projection. Named resources use the complete namespace.
 /// The caller must bind both profiles to the snapshots and recheck dependencies.
-pub(in crate::runtime) fn resolved_local_profile_dependencies(
+pub fn resolved_local_profile_dependencies(
     path: &Path,
     namespace: &Profile,
     local_projection: &Profile,

@@ -44,12 +44,12 @@ struct MapLocalRule {
 }
 
 #[derive(Debug, Clone, Default)]
-pub(crate) struct MapLocalRules {
+pub struct MapLocalRules {
     rules: Vec<MapLocalRule>,
 }
 
 #[derive(Debug)]
-pub(crate) struct MappedResponse {
+pub struct MappedResponse {
     pub status: u16,
     pub headers: Vec<(String, String)>,
     pub body: Vec<u8>,
@@ -279,7 +279,7 @@ impl MapLocalRules {
         Ok(())
     }
 
-    pub(crate) fn editor_content_binding(&self) -> Result<blake3::Hash> {
+    pub fn editor_content_binding(&self) -> Result<blake3::Hash> {
         let mut hash = blake3::Hasher::new();
         hash.update(b"spike-editor-mappings-v1");
         hash.update(&(self.rules.len() as u64).to_le_bytes());
@@ -321,11 +321,11 @@ impl MapLocalRules {
         Ok(hash.finalize())
     }
 
-    pub(crate) fn is_empty(&self) -> bool {
+    pub fn is_empty(&self) -> bool {
         self.rules.is_empty()
     }
 
-    pub(crate) async fn resolve(&self, url: &str) -> Result<Option<MappedResponse>> {
+    pub async fn resolve(&self, url: &str) -> Result<Option<MappedResponse>> {
         for rule in &self.rules {
             if !rule.url_pattern.is_match(url) {
                 continue;
@@ -368,7 +368,7 @@ fn read_bounded_file(path: &Path, root: Option<&Path>) -> Result<(PathBuf, Vec<u
     Ok((canonical, body))
 }
 
-pub(crate) async fn read_editor_map_local_binding(
+pub async fn read_editor_map_local_binding(
     profile: &Profile,
     base_dir: &Path,
     cache_root: &Path,
@@ -562,7 +562,7 @@ fn parse_mapped_headers(raw: &str) -> Result<Vec<(String, String)>> {
     Ok(headers)
 }
 
-pub(crate) fn tokenize_map_local(line: &str) -> Vec<String> {
+pub fn tokenize_map_local(line: &str) -> Vec<String> {
     let mut tokens = Vec::new();
     let mut current = String::new();
     let mut chars = line.chars().peekable();

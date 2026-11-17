@@ -27,9 +27,7 @@ use spike_core::profile::{
 pub(super) fn named_tunnel_copy_sources(
     id: u64,
 ) -> Result<
-    std::sync::Arc<
-        spike_core::runtime::editor::profile_unlink_transaction::CachedNamedTunnelCopyGraphSources,
-    >,
+    std::sync::Arc<spike_editor::profile_unlink_transaction::CachedNamedTunnelCopyGraphSources>,
 > {
     named_tunnel_copy::sources(id)
 }
@@ -93,7 +91,7 @@ enum Request {
         cache_dir: std::path::PathBuf,
         installed_dir: Option<std::path::PathBuf>,
         expected_binding: String,
-        keystore: Box<spike_core::runtime::editor::profile_section_preview::EditorKeystoreDraft>,
+        keystore: Box<spike_editor::profile_section_preview::EditorKeystoreDraft>,
         since_step: usize,
         values: Vec<Option<String>>,
     },
@@ -102,7 +100,7 @@ enum Request {
         cache_dir: std::path::PathBuf,
         installed_dir: Option<std::path::PathBuf>,
         expected_binding: String,
-        keystore: Box<spike_core::runtime::editor::profile_section_preview::EditorKeystoreDraft>,
+        keystore: Box<spike_editor::profile_section_preview::EditorKeystoreDraft>,
     },
     PlanEditorKeystoreDraftRename {
         path: std::path::PathBuf,
@@ -113,34 +111,29 @@ enum Request {
         line: usize,
         expected_raw_line: String,
         name: String,
-        keystore:
-            Option<Box<spike_core::runtime::editor::profile_section_preview::EditorKeystoreDraft>>,
+        keystore: Option<Box<spike_editor::profile_section_preview::EditorKeystoreDraft>>,
     },
     PreviewEditorKeystoreDraft {
         path: std::path::PathBuf,
         cache_dir: std::path::PathBuf,
         installed_dir: Option<std::path::PathBuf>,
         expected_binding: Option<String>,
-        keystore:
-            Option<Box<spike_core::runtime::editor::profile_section_preview::EditorKeystoreDraft>>,
+        keystore: Option<Box<spike_editor::profile_section_preview::EditorKeystoreDraft>>,
     },
     PlanEditorProxyKeystoreEdit {
         path: std::path::PathBuf,
         cache_dir: std::path::PathBuf,
         installed_dir: Option<std::path::PathBuf>,
         expected_binding: String,
-        node: Box<spike_core::runtime::editor::profile_section_preview::EditorProxySaveDraft>,
-        keystore: Box<spike_core::runtime::editor::profile_section_preview::EditorKeystoreDraft>,
+        node: Box<spike_editor::profile_section_preview::EditorProxySaveDraft>,
+        keystore: Box<spike_editor::profile_section_preview::EditorKeystoreDraft>,
         #[serde(default)]
         acknowledge_shared_references: bool,
     },
     VerifyEditorProxyKeystoreEdit {
-        plan:
-            Box<spike_core::runtime::editor::profile_section_preview::EditorProxyKeystoreEditPlan>,
-        published:
-            Option<Vec<spike_core::runtime::editor::profile_source_edit::PublishedProfileSource>>,
-        restored:
-            Option<Vec<spike_core::runtime::editor::profile_source_edit::PublishedProfileSource>>,
+        plan: Box<spike_editor::profile_section_preview::EditorProxyKeystoreEditPlan>,
+        published: Option<Vec<spike_editor::profile_source_edit::PublishedProfileSource>>,
+        restored: Option<Vec<spike_editor::profile_source_edit::PublishedProfileSource>>,
         #[serde(default)]
         runtime_reloaded: bool,
     },
@@ -184,33 +177,26 @@ enum Request {
         id: u64,
         proxy_path: std::path::PathBuf,
         definition: spike_core::profile::ProxyDefinition,
-        restored: Vec<spike_core::runtime::editor::profile_source_edit::PublishedProfileSource>,
+        restored: Vec<spike_editor::profile_source_edit::PublishedProfileSource>,
         #[serde(default)]
         cache_handoff: bool,
     },
     PrepareCachedNamedTunnelCopySave {
         id: u64,
-        draft: Box<
-            spike_core::runtime::editor::named_tunnel_proxy_sources::BoundNamedTunnelProxyDraft,
-        >,
-        keystore:
-            Option<Box<spike_core::runtime::editor::profile_section_preview::EditorKeystoreDraft>>,
+        draft: Box<spike_editor::named_tunnel_proxy_sources::BoundNamedTunnelProxyDraft>,
+        keystore: Option<Box<spike_editor::profile_section_preview::EditorKeystoreDraft>>,
         #[serde(default)]
         acknowledge_shared_keystore: bool,
     },
     PreviewCachedNamedTunnelCopyKeystore {
         id: u64,
-        draft: Box<
-            spike_core::runtime::editor::named_tunnel_proxy_sources::BoundNamedTunnelProxyDraft,
-        >,
-        keystore: Box<spike_core::runtime::editor::profile_section_preview::EditorKeystoreDraft>,
+        draft: Box<spike_editor::named_tunnel_proxy_sources::BoundNamedTunnelProxyDraft>,
+        keystore: Box<spike_editor::profile_section_preview::EditorKeystoreDraft>,
     },
     VerifyCachedNamedTunnelCopySave {
         id: u64,
-        published:
-            Option<Vec<spike_core::runtime::editor::profile_source_edit::PublishedProfileSource>>,
-        restored:
-            Option<Vec<spike_core::runtime::editor::profile_source_edit::PublishedProfileSource>>,
+        published: Option<Vec<spike_editor::profile_source_edit::PublishedProfileSource>>,
+        restored: Option<Vec<spike_editor::profile_source_edit::PublishedProfileSource>>,
         #[serde(default)]
         cache_handoff: bool,
     },
@@ -226,10 +212,8 @@ enum Request {
     },
     VerifyCachedProfileSectionGraph {
         id: u64,
-        published:
-            Option<Vec<spike_core::runtime::editor::profile_source_edit::PublishedProfileSource>>,
-        restored:
-            Option<Vec<spike_core::runtime::editor::profile_source_edit::PublishedProfileSource>>,
+        published: Option<Vec<spike_editor::profile_source_edit::PublishedProfileSource>>,
+        restored: Option<Vec<spike_editor::profile_source_edit::PublishedProfileSource>>,
         #[serde(default)]
         cache_handoff: bool,
     },
@@ -247,30 +231,26 @@ enum Request {
     },
     VerifyCachedProfileGraphCopy {
         id: u64,
-        published:
-            Option<Vec<spike_core::runtime::editor::profile_source_edit::PublishedProfileSource>>,
-        restored:
-            Option<Vec<spike_core::runtime::editor::profile_source_edit::PublishedProfileSource>>,
+        published: Option<Vec<spike_editor::profile_source_edit::PublishedProfileSource>>,
+        restored: Option<Vec<spike_editor::profile_source_edit::PublishedProfileSource>>,
     },
     ReleaseCachedProfileGraphCopy {
         id: u64,
     },
     PrepareCachedManagedProfileGraph {
-        request:
-            spike_core::runtime::editor::profile_unlink_transaction::CachedManagedLinkedCopyRequest,
+        request: spike_editor::profile_unlink_transaction::CachedManagedLinkedCopyRequest,
         target: std::path::PathBuf,
     },
     CommitCachedManagedProfileGraph {
         id: u64,
-        published: Vec<spike_core::runtime::editor::profile_source_edit::PublishedProfileSource>,
+        published: Vec<spike_editor::profile_source_edit::PublishedProfileSource>,
         checkpoint: Option<std::path::PathBuf>,
     },
     #[cfg(any(unix, windows))]
     SaveCachedManagedProfileGraphCheckpoint {
         id: u64,
         path: std::path::PathBuf,
-        published:
-            Option<Vec<spike_core::runtime::editor::profile_source_edit::PublishedProfileSource>>,
+        published: Option<Vec<spike_editor::profile_source_edit::PublishedProfileSource>>,
         #[serde(default)]
         creating: bool,
         #[serde(default)]
@@ -291,10 +271,8 @@ enum Request {
     },
     VerifyCachedManagedProfileGraph {
         id: u64,
-        published:
-            Option<Vec<spike_core::runtime::editor::profile_source_edit::PublishedProfileSource>>,
-        restored:
-            Option<Vec<spike_core::runtime::editor::profile_source_edit::PublishedProfileSource>>,
+        published: Option<Vec<spike_editor::profile_source_edit::PublishedProfileSource>>,
+        restored: Option<Vec<spike_editor::profile_source_edit::PublishedProfileSource>>,
     },
     #[cfg(any(unix, windows))]
     VerifyCachedManagedProfileGraphRollback {
@@ -304,11 +282,11 @@ enum Request {
         id: u64,
     },
     VerifyCachedProfileUnlink {
-        plan: spike_core::runtime::editor::profile_unlink_transaction::CachedProfileUnlinkPlan,
+        plan: spike_editor::profile_unlink_transaction::CachedProfileUnlinkPlan,
         published_identity: Option<[u64; 2]>,
     },
     VerifyCachedProfileUnlinkPublication {
-        plan: spike_core::runtime::editor::profile_unlink_transaction::CachedProfileUnlinkPlan,
+        plan: spike_editor::profile_unlink_transaction::CachedProfileUnlinkPlan,
         published_identity: [u64; 2],
     },
     PrepareCopiedNamedTunnelProxy {
@@ -320,8 +298,7 @@ enum Request {
     },
     PlanBoundCopiedNamedTunnelProxyEdit {
         original_name: String,
-        request:
-            spike_core::runtime::editor::named_tunnel_proxy_sources::BoundNamedTunnelProxyDraft,
+        request: spike_editor::named_tunnel_proxy_sources::BoundNamedTunnelProxyDraft,
     },
     PrepareNewNamedTunnelProxy {
         path: std::path::PathBuf,
@@ -331,11 +308,8 @@ enum Request {
         definition: ProxyDefinition,
     },
     RebindCachedNamedTunnelProxySourcesAfterRollback {
-        envelope:
-            spike_core::runtime::editor::profile_section_preview::CachedNamedTunnelProxyEditPlan,
-        restored: Vec<
-            spike_core::runtime::editor::named_tunnel_proxy_sources::PublishedNamedTunnelSource,
-        >,
+        envelope: spike_editor::profile_section_preview::CachedNamedTunnelProxyEditPlan,
+        restored: Vec<spike_editor::named_tunnel_proxy_sources::PublishedNamedTunnelSource>,
         proxy_path: std::path::PathBuf,
         definition: ProxyDefinition,
         expected_binding: String,
@@ -353,24 +327,18 @@ enum Request {
     PlanCachedNamedTunnelProxyEdit {
         cache_dir: std::path::PathBuf,
         expected_namespace_binding: String,
-        request:
-            spike_core::runtime::editor::named_tunnel_proxy_sources::BoundNamedTunnelProxyDraft,
+        request: spike_editor::named_tunnel_proxy_sources::BoundNamedTunnelProxyDraft,
     },
     PlanCachedCopiedNamedTunnelProxyEdit {
         cache_dir: std::path::PathBuf,
         expected_namespace_binding: String,
         original_name: String,
-        request:
-            spike_core::runtime::editor::named_tunnel_proxy_sources::BoundNamedTunnelProxyDraft,
+        request: spike_editor::named_tunnel_proxy_sources::BoundNamedTunnelProxyDraft,
     },
     VerifyCachedNamedTunnelProxyEdit {
-        envelope:
-            spike_core::runtime::editor::profile_section_preview::CachedNamedTunnelProxyEditPlan,
-        published: Option<
-            Vec<
-                spike_core::runtime::editor::named_tunnel_proxy_sources::PublishedNamedTunnelSource,
-            >,
-        >,
+        envelope: spike_editor::profile_section_preview::CachedNamedTunnelProxyEditPlan,
+        published:
+            Option<Vec<spike_editor::named_tunnel_proxy_sources::PublishedNamedTunnelSource>>,
     },
     CachedNamedTunnelProxyContext {
         path: std::path::PathBuf,
@@ -380,11 +348,8 @@ enum Request {
         expected_binding: Option<String>,
     },
     VerifyCachedNamedTunnelProxyEditPublication {
-        envelope:
-            spike_core::runtime::editor::profile_section_preview::CachedNamedTunnelProxyEditPlan,
-        published: Vec<
-            spike_core::runtime::editor::named_tunnel_proxy_sources::PublishedNamedTunnelSource,
-        >,
+        envelope: spike_editor::profile_section_preview::CachedNamedTunnelProxyEditPlan,
+        published: Vec<spike_editor::named_tunnel_proxy_sources::PublishedNamedTunnelSource>,
     },
     NamedTunnelProxySources {
         profile_path: std::path::PathBuf,
@@ -394,33 +359,25 @@ enum Request {
     },
     PlanBoundNamedTunnelProxyEdit {
         #[serde(flatten)]
-        request:
-            spike_core::runtime::editor::named_tunnel_proxy_sources::BoundNamedTunnelProxyDraft,
+        request: spike_editor::named_tunnel_proxy_sources::BoundNamedTunnelProxyDraft,
     },
     VerifyNamedTunnelProxyEditSources {
-        plan:
-            spike_core::runtime::editor::named_tunnel_proxy_sources::BoundNamedTunnelProxyEditPlan,
-        published: Option<
-            Vec<
-                spike_core::runtime::editor::named_tunnel_proxy_sources::PublishedNamedTunnelSource,
-            >,
-        >,
+        plan: spike_editor::named_tunnel_proxy_sources::BoundNamedTunnelProxyEditPlan,
+        published:
+            Option<Vec<spike_editor::named_tunnel_proxy_sources::PublishedNamedTunnelSource>>,
     },
     RebindNamedTunnelProxySourcesAfterRollback {
         profile_path: std::path::PathBuf,
         proxy_path: std::path::PathBuf,
         definition: ProxyDefinition,
         installed_dir: Option<std::path::PathBuf>,
-        plan:
-            spike_core::runtime::editor::named_tunnel_proxy_sources::BoundNamedTunnelProxyEditPlan,
-        restored: Vec<
-            spike_core::runtime::editor::named_tunnel_proxy_sources::PublishedNamedTunnelSource,
-        >,
+        plan: spike_editor::named_tunnel_proxy_sources::BoundNamedTunnelProxyEditPlan,
+        restored: Vec<spike_editor::named_tunnel_proxy_sources::PublishedNamedTunnelSource>,
         expected_binding: String,
     },
     PlanNamedTunnelProxyEdit {
         #[serde(flatten)]
-        request: spike_core::runtime::editor::named_tunnel_proxy_editor::NamedTunnelProxyDraft,
+        request: spike_editor::named_tunnel_proxy_editor::NamedTunnelProxyDraft,
     },
     CachedNamedSectionNames {
         path: std::path::PathBuf,
@@ -642,11 +599,11 @@ enum Request {
     },
     ReadDomainSetResource {
         #[serde(flatten)]
-        request: spike_core::runtime::DomainSetReadRequest,
+        request: spike_editor::DomainSetReadRequest,
     },
     PlanDomainSetResourceEdit {
         #[serde(flatten)]
-        request: spike_core::runtime::DomainSetEditRequest,
+        request: spike_editor::DomainSetEditRequest,
     },
     RulesetResourceEntries {
         source: String,
@@ -666,27 +623,27 @@ enum Request {
     },
     ReadRuleResource {
         #[serde(flatten)]
-        request: spike_core::runtime::RuleResourceReadRequest,
+        request: spike_editor::RuleResourceReadRequest,
     },
     PlanRuleResourceEdit {
         #[serde(flatten)]
-        request: spike_core::runtime::RuleResourceEditRequest,
+        request: spike_editor::RuleResourceEditRequest,
     },
     ReadNestedRuleResource {
         #[serde(flatten)]
-        request: spike_core::runtime::NestedRuleResourceReadRequest,
+        request: spike_editor::NestedRuleResourceReadRequest,
     },
     PlanNestedRuleResourceEdit {
         #[serde(flatten)]
-        request: spike_core::runtime::NestedRuleResourceEditRequest,
+        request: spike_editor::NestedRuleResourceEditRequest,
     },
     ReadRuleResourceSources {
         #[serde(flatten)]
-        request: spike_core::runtime::RuleResourceSourceRequest,
+        request: spike_editor::RuleResourceSourceRequest,
     },
     PlanRuleResourceSourceEdit {
         #[serde(flatten)]
-        request: spike_core::runtime::RuleResourceSourceEditRequest,
+        request: spike_editor::RuleResourceSourceEditRequest,
     },
     PlanScriptSourceEdit {
         path: std::path::PathBuf,
@@ -860,7 +817,7 @@ enum Request {
     MigrateGeneralProxyListeners {
         source: String,
         mixed_port_override: Option<u16>,
-        startup_overrides: Option<spike_core::runtime::GeneralProxyListenerOverrides>,
+        startup_overrides: Option<spike_editor::GeneralProxyListenerOverrides>,
     },
     UpdateGeneralValues {
         source: String,
@@ -873,12 +830,12 @@ enum Request {
     GeneralProxyRemoteAccess {
         source: String,
         mixed_port_override: Option<u16>,
-        startup_overrides: Option<spike_core::runtime::GeneralProxyListenerOverrides>,
+        startup_overrides: Option<spike_editor::GeneralProxyListenerOverrides>,
     },
     SetGeneralProxyRemoteAccess {
         source: String,
         mixed_port_override: Option<u16>,
-        startup_overrides: Option<spike_core::runtime::GeneralProxyListenerOverrides>,
+        startup_overrides: Option<spike_editor::GeneralProxyListenerOverrides>,
         enabled: bool,
     },
     ParseControllerAccess {
@@ -979,12 +936,10 @@ enum Request {
         expected_binding: String,
     },
     PrepareCachedManagedLinkedCopy {
-        request:
-            spike_core::runtime::editor::profile_unlink_transaction::CachedManagedLinkedCopyRequest,
+        request: spike_editor::profile_unlink_transaction::CachedManagedLinkedCopyRequest,
     },
     InitializeBoundManagedLinkedDocument {
-        request:
-            spike_core::runtime::editor::profile_unlink_transaction::CachedManagedLinkedCopyRequest,
+        request: spike_editor::profile_unlink_transaction::CachedManagedLinkedCopyRequest,
         candidate_path: std::path::PathBuf,
         candidate_identity: [u64; 2],
     },
@@ -1057,32 +1012,32 @@ enum Request {
         cache_dir: std::path::PathBuf,
         installed_dir: Option<std::path::PathBuf>,
         expected_binding: String,
-        declaration: spike_core::runtime::RuleResourceViewRequest,
+        declaration: spike_editor::RuleResourceViewRequest,
     },
     CachedLocalRuleResource {
         cache_dir: std::path::PathBuf,
         installed_dir: Option<std::path::PathBuf>,
         expected_binding: Option<String>,
         namespace_binding: Option<String>,
-        resource: spike_core::runtime::LocalRuleResourceSnapshotRequest,
+        resource: spike_editor::LocalRuleResourceSnapshotRequest,
     },
     CachedEditableRuleResource {
         cache_dir: std::path::PathBuf,
         installed_dir: Option<std::path::PathBuf>,
         expected_binding: Option<String>,
-        request: spike_core::runtime::NestedRuleResourceReadRequest,
+        request: spike_editor::NestedRuleResourceReadRequest,
     },
     CachedRuleResourceSources {
         cache_dir: std::path::PathBuf,
         installed_dir: Option<std::path::PathBuf>,
         expected_binding: String,
-        request: spike_core::runtime::RuleResourceSourceRequest,
+        request: spike_editor::RuleResourceSourceRequest,
     },
     PlanCachedRuleResourceEdit {
         cache_dir: std::path::PathBuf,
         installed_dir: Option<std::path::PathBuf>,
         expected_binding: String,
-        request: spike_core::runtime::NestedRuleResourceEditRequest,
+        request: spike_editor::NestedRuleResourceEditRequest,
     },
     ValidateCachedRuleResourceChanges {
         path: std::path::PathBuf,
@@ -1101,7 +1056,7 @@ enum Request {
         protected_paths: Vec<std::path::PathBuf>,
     },
     ValidateProfileTrashPlan {
-        plan: spike_core::runtime::editor::profile_file_management::ProfileTrashPlan,
+        plan: spike_editor::profile_file_management::ProfileTrashPlan,
         protected_paths: Vec<std::path::PathBuf>,
     },
     PlanProfileRename {
@@ -1111,25 +1066,25 @@ enum Request {
         protected_paths: Vec<std::path::PathBuf>,
     },
     ValidateProfileRenamePlan {
-        plan: spike_core::runtime::editor::profile_rename::ProfileRenamePlan,
+        plan: spike_editor::profile_rename::ProfileRenamePlan,
         protected_paths: Vec<std::path::PathBuf>,
     },
     PlanCachedProfileRename {
         cache_dir: std::path::PathBuf,
         installed_dir: Option<std::path::PathBuf>,
         #[serde(flatten)]
-        request: spike_core::runtime::editor::profile_section_preview::CachedProfileRenameRequest,
+        request: spike_editor::profile_section_preview::CachedProfileRenameRequest,
     },
     ValidateCachedProfileRenamePlan {
         cache_dir: std::path::PathBuf,
         installed_dir: Option<std::path::PathBuf>,
-        plan: spike_core::runtime::editor::profile_section_preview::CachedProfileRenamePlan,
+        plan: spike_editor::profile_section_preview::CachedProfileRenamePlan,
         protected_paths: Vec<std::path::PathBuf>,
     },
     ValidateCachedProfileRenameResult {
         cache_dir: std::path::PathBuf,
         installed_dir: Option<std::path::PathBuf>,
-        plan: spike_core::runtime::editor::profile_section_preview::CachedProfileRenamePlan,
+        plan: spike_editor::profile_section_preview::CachedProfileRenamePlan,
         identities: std::collections::BTreeMap<std::path::PathBuf, Option<[u64; 2]>>,
     },
     InspectUnusedTailscaleIdentities {
@@ -1170,13 +1125,13 @@ enum Request {
         cache_dir: std::path::PathBuf,
         installed_dir: Option<std::path::PathBuf>,
         #[serde(flatten)]
-        request: spike_core::runtime::editor::profile_section_preview::CachedEntryRenameRequest,
+        request: spike_editor::profile_section_preview::CachedEntryRenameRequest,
     },
     PlanCachedFilePolicyDelete {
         cache_dir: std::path::PathBuf,
         installed_dir: Option<std::path::PathBuf>,
         #[serde(flatten)]
-        request: spike_core::runtime::editor::profile_section_preview::CachedEntryDeleteRequest,
+        request: spike_editor::profile_section_preview::CachedEntryDeleteRequest,
     },
     PlanFilePolicyDelete {
         path: String,
@@ -1458,10 +1413,10 @@ pub(super) fn request(source: &str) -> Result<Value> {
             json!({"source": spike_core::profile::edit_domain_set_entry(&source, mutation).map_err(|error| anyhow!(error))?}),
         ),
         Request::ReadDomainSetResource { request } => Ok(serde_json::to_value(
-            spike_core::runtime::read_domain_set_resource(request)?,
+            spike_editor::read_domain_set_resource(request)?,
         )?),
         Request::PlanDomainSetResourceEdit { request } => Ok(serde_json::to_value(
-            spike_core::runtime::plan_domain_set_resource_edit(request)?,
+            spike_editor::plan_domain_set_resource_edit(request)?,
         )?),
         Request::RulesetResourceEntries { source } => Ok(
             json!({"entries": spike_core::profile::ruleset_resource_entries(&source).map_err(|error| anyhow!(error))?}),
@@ -1481,22 +1436,22 @@ pub(super) fn request(source: &str) -> Result<Value> {
             json!({"source": spike_core::profile::set_ruleset_resource_entry_enabled(&source, line, &expected_raw_line, enabled).map_err(|error| anyhow!(error))?}),
         ),
         Request::ReadRuleResource { request } => Ok(serde_json::to_value(
-            spike_core::runtime::read_rule_resource(request)?,
+            spike_editor::read_rule_resource(request)?,
         )?),
         Request::PlanRuleResourceEdit { request } => Ok(serde_json::to_value(
-            spike_core::runtime::plan_rule_resource_edit(request)?,
+            spike_editor::plan_rule_resource_edit(request)?,
         )?),
         Request::ReadNestedRuleResource { request } => Ok(serde_json::to_value(
-            spike_core::runtime::read_nested_rule_resource(request)?,
+            spike_editor::read_nested_rule_resource(request)?,
         )?),
         Request::PlanNestedRuleResourceEdit { request } => Ok(serde_json::to_value(
-            spike_core::runtime::plan_nested_rule_resource_edit(request)?,
+            spike_editor::plan_nested_rule_resource_edit(request)?,
         )?),
         Request::ReadRuleResourceSources { request } => Ok(serde_json::to_value(
-            spike_core::runtime::read_rule_resource_sources(request)?,
+            spike_editor::read_rule_resource_sources(request)?,
         )?),
         Request::PlanRuleResourceSourceEdit { request } => Ok(serde_json::to_value(
-            spike_core::runtime::plan_rule_resource_source_edit(request)?,
+            spike_editor::plan_rule_resource_source_edit(request)?,
         )?),
         Request::ImportKeystoreFile {
             path,
@@ -1681,10 +1636,10 @@ pub(super) fn request(source: &str) -> Result<Value> {
             declarations,
             fragment,
         } => Ok(json!({
-            "source": spike_core::runtime::update_tailscale_editor_source(&source, &name, &changes, &declarations, fragment)?
+            "source": spike_editor::update_tailscale_editor_source(&source, &name, &changes, &declarations, fragment)?
         })),
         Request::ValidateTailscaleFile { path, name } => {
-            spike_core::runtime::validate_tailscale_editor_file(
+            spike_editor::validate_tailscale_editor_file(
                 std::path::Path::new(&path),
                 &name,
             )?;
@@ -1791,7 +1746,7 @@ pub(super) fn request(source: &str) -> Result<Value> {
             Ok(json!({"valid": true}))
         }
         Request::MtprotoSchema {} => Ok(json!({
-            "fields": spike_core::runtime::MTPROTO_EDITOR_FIELDS
+            "fields": spike_editor::MTPROTO_EDITOR_FIELDS
         })),
         Request::MtprotoEntries { source } => Ok(json!({
             "entries": spike_core::profile::mtproto_profile_entries(&source)
@@ -1803,12 +1758,12 @@ pub(super) fn request(source: &str) -> Result<Value> {
             declarations,
             fragment,
         } => Ok(json!({
-            "source": spike_core::runtime::update_mtproto_editor_source(
+            "source": spike_editor::update_mtproto_editor_source(
                 &source, &changes, &declarations, fragment
             )?
         })),
         Request::ValidateMtprotoFile { path } => {
-            spike_core::runtime::validate_mtproto_editor_file(std::path::Path::new(&path))?;
+            spike_editor::validate_mtproto_editor_file(std::path::Path::new(&path))?;
             Ok(json!({"valid": true}))
         }
         Request::WireguardSchema {} => Ok(json!({
@@ -2172,19 +2127,19 @@ pub(super) fn request(source: &str) -> Result<Value> {
         Request::MigrateGeneralProxyListeners { source, mixed_port_override, startup_overrides } => {
             let mut overrides = startup_overrides.unwrap_or_default();
             overrides.mixed_port = overrides.mixed_port.or(mixed_port_override);
-            let source = spike_core::runtime::migrate_general_proxy_listeners_with_overrides_for_editor(&source, &overrides)
+            let source = spike_editor::migrate_general_proxy_listeners_with_overrides_for_editor(&source, &overrides)
                 .map_err(|error| anyhow!(error))?;
             Ok(json!({ "source": source }))
         }
         Request::GeneralProxyRemoteAccess { source, mixed_port_override, startup_overrides } => {
             let mut overrides = startup_overrides.unwrap_or_default();
             overrides.mixed_port = overrides.mixed_port.or(mixed_port_override);
-            Ok(serde_json::to_value(spike_core::runtime::preview_general_proxy_remote_access_with_overrides_for_editor(&source, &overrides).map_err(|error| anyhow!(error))?)?)
+            Ok(serde_json::to_value(spike_editor::preview_general_proxy_remote_access_with_overrides_for_editor(&source, &overrides).map_err(|error| anyhow!(error))?)?)
         },
         Request::SetGeneralProxyRemoteAccess { source, mixed_port_override, startup_overrides, enabled } => {
             let mut overrides = startup_overrides.unwrap_or_default();
             overrides.mixed_port = overrides.mixed_port.or(mixed_port_override);
-            Ok(json!({"source": spike_core::runtime::set_general_proxy_remote_access_with_overrides_for_editor(&source, &overrides, enabled).map_err(|error| anyhow!(error))?}))
+            Ok(json!({"source": spike_editor::set_general_proxy_remote_access_with_overrides_for_editor(&source, &overrides, enabled).map_err(|error| anyhow!(error))?}))
         },
         Request::UpdateGeneralValues { source, changes } => {
             let source =
@@ -2230,7 +2185,7 @@ pub(super) fn request(source: &str) -> Result<Value> {
         Request::GeneralServicePreview { source } => {
             let profile = parse_str(&source, &ParseOptions { expand_includes: false, ..Default::default() })
                 .map_err(|_| anyhow!("Service settings could not be previewed"))?;
-            Ok(serde_json::to_value(spike_core::runtime::preview_general_services(&profile))?)
+            Ok(serde_json::to_value(spike_editor::preview_general_services(&profile))?)
         }
         Request::GeneralSchema {} => {
             use spike_core::runtime::{CapabilityCategory, capability_inventory};
@@ -2512,7 +2467,7 @@ pub(super) fn request(source: &str) -> Result<Value> {
             installed_dir,
             request,
         } => cached_editor_request(move || async move {
-            spike_core::runtime::editor::profile_section_preview::plan_cached_file_entry_rename(
+            spike_editor::profile_section_preview::plan_cached_file_entry_rename(
                 &cache_dir,
                 installed_dir.as_deref(),
                 &request,
@@ -2524,7 +2479,7 @@ pub(super) fn request(source: &str) -> Result<Value> {
             installed_dir,
             request,
         } => cached_editor_request(move || async move {
-            spike_core::runtime::editor::profile_section_preview::plan_cached_file_policy_delete(
+            spike_editor::profile_section_preview::plan_cached_file_policy_delete(
                 &cache_dir,
                 installed_dir.as_deref(),
                 &request,
@@ -2553,7 +2508,7 @@ pub(super) fn request(source: &str) -> Result<Value> {
             path,
             protected_paths,
         } => Ok(serde_json::to_value(
-            spike_core::runtime::editor::profile_file_management::plan_profile_trash(
+            spike_editor::profile_file_management::plan_profile_trash(
                 &directory,
                 &path,
                 &protected_paths,
@@ -2563,14 +2518,14 @@ pub(super) fn request(source: &str) -> Result<Value> {
             plan,
             protected_paths,
         } => {
-            spike_core::runtime::editor::profile_file_management::validate_profile_trash_plan(
+            spike_editor::profile_file_management::validate_profile_trash_plan(
                 &plan,
                 &protected_paths,
             )?;
             Ok(json!({"valid": true}))
         }
         Request::PlanProfileImport { path } => Ok(serde_json::to_value(
-            spike_core::runtime::editor::profile_import::plan_profile_import(&path)?,
+            spike_core::runtime::profile_import::plan_profile_import(&path)?,
         )?),
         Request::PlanProfileRename {
             directory,
@@ -2578,7 +2533,7 @@ pub(super) fn request(source: &str) -> Result<Value> {
             name,
             protected_paths,
         } => Ok(serde_json::to_value(
-            spike_core::runtime::editor::profile_rename::plan_profile_rename(
+            spike_editor::profile_rename::plan_profile_rename(
                 &directory,
                 &path,
                 &name,
@@ -2589,7 +2544,7 @@ pub(super) fn request(source: &str) -> Result<Value> {
             plan,
             protected_paths,
         } => {
-            spike_core::runtime::editor::profile_rename::validate_profile_rename_plan(
+            spike_editor::profile_rename::validate_profile_rename_plan(
                 &plan,
                 &protected_paths,
             )?;
@@ -2601,7 +2556,7 @@ pub(super) fn request(source: &str) -> Result<Value> {
             request,
         } => cached_editor_request(move || async move {
             Ok(serde_json::to_value(
-                spike_core::runtime::editor::profile_section_preview::plan_cached_profile_rename(
+                spike_editor::profile_section_preview::plan_cached_profile_rename(
                     &cache_dir,
                     installed_dir.as_deref(),
                     &request,
@@ -2615,7 +2570,7 @@ pub(super) fn request(source: &str) -> Result<Value> {
             plan,
             protected_paths,
         } => cached_editor_request(move || async move {
-            spike_core::runtime::editor::profile_section_preview::validate_cached_profile_rename_plan(
+            spike_editor::profile_section_preview::validate_cached_profile_rename_plan(
                 &cache_dir,
                 installed_dir.as_deref(),
                 &plan,
@@ -2630,7 +2585,7 @@ pub(super) fn request(source: &str) -> Result<Value> {
             plan,
             identities,
         } => cached_editor_request(move || async move {
-            spike_core::runtime::editor::profile_section_preview::validate_cached_profile_rename_result(
+            spike_editor::profile_section_preview::validate_cached_profile_rename_result(
                 &cache_dir,
                 installed_dir.as_deref(),
                 &plan,
@@ -2646,7 +2601,7 @@ pub(super) fn request(source: &str) -> Result<Value> {
             profiles,
         } => cached_editor_request(move || async move {
             Ok(serde_json::to_value(
-                spike_core::runtime::editor::tailscale_identities::inspect_unused_tailscale_identities(
+                spike_editor::tailscale_identities::inspect_unused_tailscale_identities(
                     &state_dir,
                     &cache_dir,
                     installed_dir.as_deref(),
@@ -2663,7 +2618,7 @@ pub(super) fn request(source: &str) -> Result<Value> {
             plan,
         } => cached_editor_request(move || async move {
             Ok(serde_json::to_value(
-                spike_core::runtime::editor::tailscale_identities::reclaim_unused_tailscale_identities(
+                spike_editor::tailscale_identities::reclaim_unused_tailscale_identities(
                     &state_dir,
                     &cache_dir,
                     installed_dir.as_deref(),
@@ -2681,7 +2636,7 @@ pub(super) fn request(source: &str) -> Result<Value> {
             to,
         } => cached_editor_request(move || async move {
             let count =
-                spike_core::runtime::editor::tailscale_identities::link_renamed_tailscale_identities(
+                spike_editor::tailscale_identities::link_renamed_tailscale_identities(
                     &state_dir,
                     &cache_dir,
                     installed_dir.as_deref(),
@@ -2699,7 +2654,7 @@ pub(super) fn request(source: &str) -> Result<Value> {
             dropped,
         } => cached_editor_request(move || async move {
             let count =
-                spike_core::runtime::editor::tailscale_identities::unlink_renamed_tailscale_identities(
+                spike_editor::tailscale_identities::unlink_renamed_tailscale_identities(
                     &state_dir,
                     &cache_dir,
                     installed_dir.as_deref(),
@@ -2750,7 +2705,7 @@ pub(super) fn request(source: &str) -> Result<Value> {
             definition,
             installed_dir,
         } => Ok(serde_json::to_value(
-            spike_core::runtime::editor::named_tunnel_proxy_sources::read_named_tunnel_proxy_sources(
+            spike_editor::named_tunnel_proxy_sources::read_named_tunnel_proxy_sources(
                 &profile_path,
                 &proxy_path,
                 &definition,
@@ -2760,29 +2715,29 @@ pub(super) fn request(source: &str) -> Result<Value> {
         Request::RebindCachedNamedTunnelProxySourcesAfterRollback { envelope, restored, proxy_path, definition, expected_binding, runtime_reloaded } =>
             cached_editor_request(move || async move {
                 let result = if runtime_reloaded {
-                    spike_core::runtime::editor::profile_section_preview::rebind_cached_named_tunnel_proxy_sources_after_runtime_rollback(
+                    spike_editor::profile_section_preview::rebind_cached_named_tunnel_proxy_sources_after_runtime_rollback(
                         &envelope, &restored, &proxy_path, &definition, &expected_binding).await?
                 } else {
-                    spike_core::runtime::editor::profile_section_preview::rebind_cached_named_tunnel_proxy_sources_after_rollback(
+                    spike_editor::profile_section_preview::rebind_cached_named_tunnel_proxy_sources_after_rollback(
                         &envelope, &restored, &proxy_path, &definition, &expected_binding).await?
                 };
                 Ok(serde_json::to_value(result)?)
             }),
         Request::CachedNamedTunnelProxySources { path, proxy_path, cache_dir, installed_dir, definition, expected_binding } =>
             cached_editor_request(move || async move {
-                Ok(serde_json::to_value(spike_core::runtime::editor::profile_section_preview::read_cached_named_tunnel_proxy_sources(
+                Ok(serde_json::to_value(spike_editor::profile_section_preview::read_cached_named_tunnel_proxy_sources(
                     &path, &proxy_path, &cache_dir, installed_dir.as_deref(), &definition, expected_binding.as_deref(),
                 ).await?)?)
             }),
         Request::PlanCachedProfileUnlink { path, cache_dir, installed_dir, section, expected_binding } =>
             cached_editor_request(move || async move {
-                Ok(serde_json::to_value(spike_core::runtime::editor::profile_unlink_transaction::plan_cached_profile_unlink(
+                Ok(serde_json::to_value(spike_editor::profile_unlink_transaction::plan_cached_profile_unlink(
                     &path, &cache_dir, installed_dir.as_deref(), &section, expected_binding.as_deref(),
                 ).await?)?)
             }),
         Request::PrepareCachedProfileSectionUnlink { path, cache_dir, installed_dir, section, expected_binding } =>
             cached_editor_request(move || async move {
-                use spike_core::runtime::editor::profile_unlink_transaction as graph;
+                use spike_editor::profile_unlink_transaction as graph;
                 match graph::prepare_cached_profile_section_unlink(&path, &cache_dir, installed_dir.as_deref(), &section, expected_binding.as_deref()).await? {
                     graph::CachedProfileSectionUnlinkPreparation::Inline(plan) => Ok(json!({"kind":"inline","inline":plan})),
                     graph::CachedProfileSectionUnlinkPreparation::Graph(plan) => Ok(json!({"kind":"graph","graph":section_graph::retain(*plan)?})),
@@ -2790,7 +2745,7 @@ pub(super) fn request(source: &str) -> Result<Value> {
             }),
         Request::PrepareCachedProfileSectionGraph { path, cache_dir, installed_dir, section, expected_binding } =>
             cached_editor_request(move || async move {
-                section_graph::retain(spike_core::runtime::editor::profile_unlink_transaction::prepare_cached_profile_section_graph(
+                section_graph::retain(spike_editor::profile_unlink_transaction::prepare_cached_profile_section_graph(
                     &path, &cache_dir, installed_dir.as_deref(), &section, expected_binding.as_deref(),
                 ).await?)
             }),
@@ -2799,7 +2754,7 @@ pub(super) fn request(source: &str) -> Result<Value> {
             ensure!(!cache_handoff || published.is_some(), "Cache handoff requires published identities");
             let prepared = section_graph::get(id)?;
             cached_editor_request(move || async move {
-                use spike_core::runtime::editor::profile_unlink_transaction as graph;
+                use spike_editor::profile_unlink_transaction as graph;
                 if let Some(restored) = restored {
                     graph::verify_section_graph_restoration(&prepared, &restored).await
                 } else if let Some(published) = published {
@@ -2814,7 +2769,7 @@ pub(super) fn request(source: &str) -> Result<Value> {
         Request::ReleaseCachedProfileSectionGraph { id } => section_graph::release(id),
         Request::PrepareCachedNamedTunnelCopyGraph { path, cache_dir, installed_dir, section, new_name, expected_binding } =>
             cached_editor_request(move || async move {
-                named_tunnel_copy::retain(spike_core::runtime::editor::profile_unlink_transaction::prepare_cached_named_tunnel_copy_graph_sources(
+                named_tunnel_copy::retain(spike_editor::profile_unlink_transaction::prepare_cached_named_tunnel_copy_graph_sources(
                     &path, &cache_dir, installed_dir.as_deref(), &section, &new_name, expected_binding.as_deref(),
                 ).await?)
             }),
@@ -2838,7 +2793,7 @@ pub(super) fn request(source: &str) -> Result<Value> {
         },
         Request::PrepareNamedTunnelProxyCopy { path, proxy_path, cache_dir, installed_dir, definition } =>
             cached_editor_request(move || async move {
-                use spike_core::runtime::editor::profile_unlink_transaction::{NamedTunnelProxyCopyDraft, prepare_named_tunnel_proxy_copy};
+                use spike_editor::profile_unlink_transaction::{NamedTunnelProxyCopyDraft, prepare_named_tunnel_proxy_copy};
                 match prepare_named_tunnel_proxy_copy(&path, &proxy_path, &cache_dir, installed_dir.as_deref(), definition).await? {
                     NamedTunnelProxyCopyDraft::Inline(draft) => Ok(json!({"kind":"inline","draft":draft})),
                     NamedTunnelProxyCopyDraft::Graph(draft) => {
@@ -2850,7 +2805,7 @@ pub(super) fn request(source: &str) -> Result<Value> {
             }),
         Request::PrepareCopiedNamedTunnelProxyGraph { path, proxy_path, cache_dir, installed_dir, definition } =>
             cached_editor_request(move || async move {
-                let draft = spike_core::runtime::editor::profile_unlink_transaction::prepare_copied_named_tunnel_proxy_graph(
+                let draft = spike_editor::profile_unlink_transaction::prepare_copied_named_tunnel_proxy_graph(
                     &path, &proxy_path, &cache_dir, installed_dir.as_deref(), definition,
                 ).await?;
                 let mut result = json!({"definition":draft.definition,"sources":draft.sources});
@@ -2861,7 +2816,7 @@ pub(super) fn request(source: &str) -> Result<Value> {
             ensure!(published.is_none() || restored.is_none(), "Copied tunnel save phase is ambiguous");
             let prepared = named_tunnel_copy::save(id)?;
             cached_editor_request(move || async move {
-                use spike_core::runtime::editor::profile_source_edit::ProfileSourceEditPhase;
+                use spike_editor::profile_source_edit::ProfileSourceEditPhase;
                 let phase = if let Some(restored) = &restored {
                     ProfileSourceEditPhase::Restored(restored)
                 } else if let Some(published) = &published {
@@ -2884,7 +2839,7 @@ pub(super) fn request(source: &str) -> Result<Value> {
         Request::ReleaseCachedNamedTunnelCopy { id } => named_tunnel_copy::release(id),
         Request::PrepareCachedProfileGraphCopy { path, target, cache_dir, installed_dir, expected_binding, sections } =>
             cached_editor_request(move || async move {
-                graph_copy::retain(spike_core::runtime::editor::profile_unlink_transaction::prepare_cached_linked_graph_copy(
+                graph_copy::retain(spike_editor::profile_unlink_transaction::prepare_cached_linked_graph_copy(
                     &path, &target, &cache_dir, installed_dir.as_deref(), &sections, expected_binding.as_deref(),
                 ).await?)
             }),
@@ -2892,7 +2847,7 @@ pub(super) fn request(source: &str) -> Result<Value> {
             ensure!(published.is_none() || restored.is_none(), "Graph copy phase is ambiguous");
             let prepared = graph_copy::get(id)?;
             cached_editor_request(move || async move {
-                use spike_core::runtime::editor::profile_source_edit::ProfileSourceEditPhase;
+                use spike_editor::profile_source_edit::ProfileSourceEditPhase;
                 let phase = if let Some(ref restored) = restored {
                     ProfileSourceEditPhase::Restored(restored)
                 } else if let Some(ref published) = published {
@@ -2900,13 +2855,13 @@ pub(super) fn request(source: &str) -> Result<Value> {
                 } else {
                     ProfileSourceEditPhase::Original
                 };
-                let binding = spike_core::runtime::editor::profile_unlink_transaction::verify_cached_profile_graph_copy(&prepared, phase).await?;
+                let binding = spike_editor::profile_unlink_transaction::verify_cached_profile_graph_copy(&prepared, phase).await?;
                 Ok(json!({"valid":true,"binding":binding}))
             })
         },
         Request::ReleaseCachedProfileGraphCopy { id } => graph_copy::release(id),
         Request::PrepareCachedManagedProfileGraph { request, target } => cached_editor_request(move || async move {
-            managed_graph::retain(spike_core::runtime::editor::profile_unlink_transaction::prepare_cached_managed_profile_graph(&request, &target).await?)
+            managed_graph::retain(spike_editor::profile_unlink_transaction::prepare_cached_managed_profile_graph(&request, &target).await?)
         }),
         Request::CommitCachedManagedProfileGraph { id, published, checkpoint } => {
             let prepared = managed_graph::get(id)?;
@@ -2923,7 +2878,7 @@ pub(super) fn request(source: &str) -> Result<Value> {
         #[cfg(any(unix, windows))]
         Request::BeginCachedManagedProfileGraphCheckpointRollback {path, kind, restoring} =>
             cached_editor_request(move || async move {
-                spike_core::runtime::editor::profile_unlink_transaction::begin_managed_graph_checkpoint_rollback(&path, kind, &restoring)?;
+                spike_editor::profile_unlink_transaction::begin_managed_graph_checkpoint_rollback(&path, kind, &restoring)?;
                 managed_graph::restore(&restoring, managed_graph::CheckpointKind::Restoring).await
             }),
         #[cfg(any(unix, windows))]
@@ -2935,7 +2890,7 @@ pub(super) fn request(source: &str) -> Result<Value> {
             ensure!(published.is_none() || restored.is_none(), "Managed graph phase is ambiguous");
             let prepared = managed_graph::get(id)?;
             cached_editor_request(move || async move {
-                use spike_core::runtime::editor::profile_source_edit::ProfileSourceEditPhase;
+                use spike_editor::profile_source_edit::ProfileSourceEditPhase;
                 let phase = if let Some(ref restored) = restored { ProfileSourceEditPhase::Restored(restored) }
                     else if let Some(ref published) = published { ProfileSourceEditPhase::Published(published) }
                     else { ProfileSourceEditPhase::Original };
@@ -2945,104 +2900,104 @@ pub(super) fn request(source: &str) -> Result<Value> {
         Request::ReleaseCachedManagedProfileGraph { id } => managed_graph::release(id),
         Request::VerifyCachedProfileUnlink { plan, published_identity } =>
             cached_editor_request(move || async move {
-                spike_core::runtime::editor::profile_unlink_transaction::verify_cached_profile_unlink(
+                spike_editor::profile_unlink_transaction::verify_cached_profile_unlink(
                     &plan, published_identity,
                 ).await
             }),
         Request::VerifyCachedProfileUnlinkPublication { plan, published_identity } =>
             cached_editor_request(move || async move {
-                spike_core::runtime::editor::profile_unlink_transaction::verify_cached_profile_unlink_publication(
+                spike_editor::profile_unlink_transaction::verify_cached_profile_unlink_publication(
                     &plan, published_identity,
                 ).await
             }),
         Request::ResolveEditorKeystoreDraftSelections {path, cache_dir, installed_dir, expected_binding, keystore, since_step, values} =>
             cached_editor_request(move || async move {
-                let sources = spike_core::runtime::editor::profile_section_preview::EditorTestSources::load(&path, &cache_dir, installed_dir.as_deref(), Some(&expected_binding)).await?;
+                let sources = spike_editor::profile_section_preview::EditorTestSources::load(&path, &cache_dir, installed_dir.as_deref(), Some(&expected_binding)).await?;
                 Ok(json!({"values": sources.resolve_keystore_draft_selections(&keystore, since_step, values).await?}))
             }),
         Request::ReadEditorKeystoreDraft {path, cache_dir, installed_dir, expected_binding, keystore} =>
             cached_editor_request(move || async move {
-                let sources = spike_core::runtime::editor::profile_section_preview::EditorTestSources::load(&path, &cache_dir, installed_dir.as_deref(), Some(&expected_binding)).await?;
+                let sources = spike_editor::profile_section_preview::EditorTestSources::load(&path, &cache_dir, installed_dir.as_deref(), Some(&expected_binding)).await?;
                 sources.read_keystore_draft(&keystore).await
             }),
         Request::PlanEditorKeystoreDraftRename {path, cache_dir, installed_dir, expected_binding, source_path, line, expected_raw_line, name, keystore} =>
             cached_editor_request(move || async move {
                 if let Some(keystore) = keystore {
-                    let sources = spike_core::runtime::editor::profile_section_preview::EditorTestSources::load(&path, &cache_dir, installed_dir.as_deref(), Some(&expected_binding)).await?;
+                    let sources = spike_editor::profile_section_preview::EditorTestSources::load(&path, &cache_dir, installed_dir.as_deref(), Some(&expected_binding)).await?;
                     let mut result = serde_json::to_value(sources.plan_keystore_draft_rename(&keystore, &source_path, line, &expected_raw_line, &name).await?)?;
                     result["namespace_binding"] = sources.binding().into();
                     ensure!(serde_json::to_vec(&result)?.len() <= 60 * 1024 * 1024, "Keystore draft rename result exceeds the size limit");
                     Ok(result)
                 } else {
-                    spike_core::runtime::editor::profile_section_preview::plan_cached_file_entry_rename(&cache_dir, installed_dir.as_deref(),
-                        &spike_core::runtime::editor::profile_section_preview::CachedEntryRenameRequest {
+                    spike_editor::profile_section_preview::plan_cached_file_entry_rename(&cache_dir, installed_dir.as_deref(),
+                        &spike_editor::profile_section_preview::CachedEntryRenameRequest {
                             path, source_path, line, expected_raw_line, name, keystore: true, expected_binding: Some(expected_binding),
                         }).await
                 }
             }),
         Request::PreviewEditorKeystoreDraft {path, cache_dir, installed_dir, expected_binding, keystore} =>
             cached_editor_request(move || async move {
-                let sources = spike_core::runtime::editor::profile_section_preview::EditorTestSources::load(&path, &cache_dir, installed_dir.as_deref(), expected_binding.as_deref()).await?;
+                let sources = spike_editor::profile_section_preview::EditorTestSources::load(&path, &cache_dir, installed_dir.as_deref(), expected_binding.as_deref()).await?;
                 sources.preview_keystore_draft(keystore.as_deref()).await
             }),
         Request::PlanEditorProxyKeystoreEdit {path, cache_dir, installed_dir, expected_binding, node, keystore, acknowledge_shared_references} =>
             cached_editor_request(move || async move {
-                let sources = spike_core::runtime::editor::profile_section_preview::EditorTestSources::load(&path, &cache_dir, installed_dir.as_deref(), Some(&expected_binding)).await?;
+                let sources = spike_editor::profile_section_preview::EditorTestSources::load(&path, &cache_dir, installed_dir.as_deref(), Some(&expected_binding)).await?;
                 Ok(serde_json::to_value(sources.plan_proxy_keystore_edit(*node, &keystore, acknowledge_shared_references).await?)?)
             }),
         Request::VerifyEditorProxyKeystoreEdit {plan, published, restored, runtime_reloaded} =>
             cached_editor_request(move || async move {
-                use spike_core::runtime::editor::profile_source_edit::ProfileSourceEditPhase;
+                use spike_editor::profile_source_edit::ProfileSourceEditPhase;
                 ensure!(!(published.is_some() && restored.is_some()), "Publication and restoration records are mutually exclusive");
                 let phase = if let Some(restored) = &restored {
                     ProfileSourceEditPhase::Restored(restored)
                 } else if let Some(published) = &published {
                     ProfileSourceEditPhase::Published(published)
                 } else { ProfileSourceEditPhase::Original };
-                spike_core::runtime::editor::profile_section_preview::verify_editor_proxy_keystore_edit(&plan, phase, runtime_reloaded).await
+                spike_editor::profile_section_preview::verify_editor_proxy_keystore_edit(&plan, phase, runtime_reloaded).await
             }),
         Request::PlanCachedNamedTunnelProxyEdit { cache_dir, expected_namespace_binding, request } =>
             cached_editor_request(move || async move {
-                Ok(serde_json::to_value(spike_core::runtime::editor::profile_section_preview::plan_cached_named_tunnel_proxy_edit(
+                Ok(serde_json::to_value(spike_editor::profile_section_preview::plan_cached_named_tunnel_proxy_edit(
                     &cache_dir, &expected_namespace_binding, request,
                 ).await?)?)
             }),
         Request::PlanCachedCopiedNamedTunnelProxyEdit { cache_dir, expected_namespace_binding, original_name, request } =>
             cached_editor_request(move || async move {
-                Ok(serde_json::to_value(spike_core::runtime::editor::profile_section_preview::plan_cached_copied_named_tunnel_proxy_edit(
+                Ok(serde_json::to_value(spike_editor::profile_section_preview::plan_cached_copied_named_tunnel_proxy_edit(
                     &cache_dir, &expected_namespace_binding, request, &original_name,
                 ).await?)?)
             }),
         Request::VerifyCachedNamedTunnelProxyEdit { envelope, published } =>
             cached_editor_request(move || async move {
-                spike_core::runtime::editor::profile_section_preview::verify_cached_named_tunnel_proxy_edit(
+                spike_editor::profile_section_preview::verify_cached_named_tunnel_proxy_edit(
                     &envelope, published.as_deref(),
                 ).await
             }),
         Request::CachedNamedTunnelProxyContext { path, cache_dir, installed_dir, definition, expected_binding } =>
             cached_editor_request(move || async move {
-                spike_core::runtime::editor::profile_section_preview::read_cached_named_tunnel_proxy_context(
+                spike_editor::profile_section_preview::read_cached_named_tunnel_proxy_context(
                     &path, &cache_dir, installed_dir.as_deref(), &definition, expected_binding.as_deref(),
                 ).await
             }),
         Request::VerifyCachedNamedTunnelProxyEditPublication { envelope, published } =>
             cached_editor_request(move || async move {
-                spike_core::runtime::editor::profile_section_preview::verify_cached_named_tunnel_proxy_edit_publication(
+                spike_editor::profile_section_preview::verify_cached_named_tunnel_proxy_edit_publication(
                     &envelope, &published).await
             }),
         Request::PlanBoundCopiedNamedTunnelProxyEdit { original_name, request } => Ok(serde_json::to_value(
-            spike_core::runtime::editor::named_tunnel_proxy_sources::plan_bound_copied_named_tunnel_proxy_edit(request, &original_name)?,
+            spike_editor::named_tunnel_proxy_sources::plan_bound_copied_named_tunnel_proxy_edit(request, &original_name)?,
         )?),
         Request::PlanBoundNamedTunnelProxyEdit { request } => Ok(serde_json::to_value(
-            spike_core::runtime::editor::named_tunnel_proxy_sources::plan_bound_named_tunnel_proxy_edit(
+            spike_editor::named_tunnel_proxy_sources::plan_bound_named_tunnel_proxy_edit(
                 request,
             )?,
         )?),
         Request::PlanNamedTunnelProxyEdit { request } => Ok(serde_json::to_value(
-            spike_core::runtime::editor::named_tunnel_proxy_editor::plan_named_tunnel_proxy_edit(request)?,
+            spike_editor::named_tunnel_proxy_editor::plan_named_tunnel_proxy_edit(request)?,
         )?),
         Request::VerifyNamedTunnelProxyEditSources { plan, published } => {
-            spike_core::runtime::editor::named_tunnel_proxy_sources::verify_named_tunnel_proxy_edit_sources(
+            spike_editor::named_tunnel_proxy_sources::verify_named_tunnel_proxy_edit_sources(
                 &plan, published.as_deref(),
             )?;
             Ok(json!({"valid": true}))
@@ -3056,7 +3011,7 @@ pub(super) fn request(source: &str) -> Result<Value> {
             restored,
             expected_binding,
         } => Ok(serde_json::to_value(
-            spike_core::runtime::editor::named_tunnel_proxy_sources::rebind_named_tunnel_proxy_sources_after_rollback(
+            spike_editor::named_tunnel_proxy_sources::rebind_named_tunnel_proxy_sources_after_rollback(
                 &profile_path, &proxy_path, &definition, installed_dir.as_deref(), &plan, &restored, &expected_binding,
             )?,
         )?),
@@ -3072,7 +3027,7 @@ pub(super) fn request(source: &str) -> Result<Value> {
             arg,
             expected_binding,
         } => cached_editor_request(move || async move {
-            spike_core::runtime::editor::profile_section_preview::read_cached_section_view(
+            spike_editor::profile_section_preview::read_cached_section_view(
                 &path,
                 &cache_dir,
                 installed_dir.as_deref(),
@@ -3090,7 +3045,7 @@ pub(super) fn request(source: &str) -> Result<Value> {
             declaration,
         } => cached_editor_request(move || async move {
             serde_json::to_value(
-                spike_core::runtime::editor::profile_section_preview::read_cached_rule_resource(
+                spike_editor::profile_section_preview::read_cached_rule_resource(
                     &path,
                     &cache_dir,
                     installed_dir.as_deref(),
@@ -3109,7 +3064,7 @@ pub(super) fn request(source: &str) -> Result<Value> {
             resource,
         } => cached_editor_request(move || async move {
             serde_json::to_value(
-                spike_core::runtime::editor::profile_section_preview::read_cached_resolved_local_rule_resource(
+                spike_editor::profile_section_preview::read_cached_resolved_local_rule_resource(
                     &cache_dir,
                     installed_dir.as_deref(),
                     expected_binding.as_deref(),
@@ -3127,7 +3082,7 @@ pub(super) fn request(source: &str) -> Result<Value> {
             mut request,
         } => cached_editor_request(move || async move {
             request.declaration.installed_dir.clone_from(&installed_dir);
-            spike_core::runtime::editor::profile_section_preview::read_cached_editable_rule_resource(
+            spike_editor::profile_section_preview::read_cached_editable_rule_resource(
                 &cache_dir,
                 installed_dir.as_deref(),
                 expected_binding.as_deref(),
@@ -3142,7 +3097,7 @@ pub(super) fn request(source: &str) -> Result<Value> {
             mut request,
         } => cached_editor_request(move || async move {
             request.declaration.installed_dir.clone_from(&installed_dir);
-            spike_core::runtime::editor::profile_section_preview::read_cached_rule_resource_sources(
+            spike_editor::profile_section_preview::read_cached_rule_resource_sources(
                 &cache_dir,
                 installed_dir.as_deref(),
                 &expected_binding,
@@ -3161,7 +3116,7 @@ pub(super) fn request(source: &str) -> Result<Value> {
                 .declaration
                 .installed_dir
                 .clone_from(&installed_dir);
-            spike_core::runtime::editor::profile_section_preview::plan_cached_rule_resource_edit(
+            spike_editor::profile_section_preview::plan_cached_rule_resource_edit(
                 &cache_dir,
                 installed_dir.as_deref(),
                 &expected_binding,
@@ -3178,7 +3133,7 @@ pub(super) fn request(source: &str) -> Result<Value> {
             ruleset_name,
         } => {
             cached_editor_request(move || async move {
-                spike_core::runtime::editor::profile_section_preview::validate_cached_rule_resource_changes(&path, &cache_dir, installed_dir.as_deref(), &environment_binding, &documents, ruleset_name.as_deref()).await?;
+                spike_editor::profile_section_preview::validate_cached_rule_resource_changes(&path, &cache_dir, installed_dir.as_deref(), &environment_binding, &documents, ruleset_name.as_deref()).await?;
                 Ok(json!({"valid": true}))
             })
         }
@@ -3191,7 +3146,7 @@ pub(super) fn request(source: &str) -> Result<Value> {
             source_id,
             expected_binding,
         } => cached_editor_request(move || async move {
-            spike_core::runtime::editor::profile_section_preview::read_cached_source_document(
+            spike_editor::profile_section_preview::read_cached_source_document(
                 &path,
                 &cache_dir,
                 installed_dir.as_deref(),
@@ -3204,13 +3159,13 @@ pub(super) fn request(source: &str) -> Result<Value> {
         }),
         Request::PrepareCopiedNamedTunnelProxy { path, proxy_path, cache_dir, installed_dir, definition } =>
             cached_editor_request(move || async move {
-                Ok(serde_json::to_value(spike_core::runtime::editor::named_tunnel_proxy_sources::prepare_copied_named_tunnel_proxy(
+                Ok(serde_json::to_value(spike_editor::named_tunnel_proxy_sources::prepare_copied_named_tunnel_proxy(
                     &path, &proxy_path, &cache_dir, installed_dir.as_deref(), definition,
                 ).await?)?)
             }),
         Request::PrepareNewNamedTunnelProxy { path, proxy_path, cache_dir, installed_dir, definition } =>
             cached_editor_request(move || async move {
-                Ok(serde_json::to_value(spike_core::runtime::editor::profile_section_preview::prepare_new_named_tunnel_proxy(
+                Ok(serde_json::to_value(spike_editor::profile_section_preview::prepare_new_named_tunnel_proxy(
                     &path, &proxy_path, &cache_dir, installed_dir.as_deref(), definition,
                 ).await?)?)
             }),
@@ -3221,7 +3176,7 @@ pub(super) fn request(source: &str) -> Result<Value> {
             section,
             expected_binding,
         } => cached_editor_request(move || async move {
-            spike_core::runtime::editor::profile_section_preview::read_cached_named_section_names(
+            spike_editor::profile_section_preview::read_cached_named_section_names(
                 &path,
                 &cache_dir,
                 installed_dir.as_deref(),
@@ -3250,7 +3205,7 @@ pub(super) fn request(source: &str) -> Result<Value> {
             cache_dir,
             installed_dir,
         } => cached_editor_request(move || async move {
-            spike_core::runtime::editor::profile_section_preview::initialize_managed_linked_document(
+            spike_editor::profile_section_preview::initialize_managed_linked_document(
                 &original_path,
                 &original_source,
                 &candidate_path,
@@ -3262,10 +3217,10 @@ pub(super) fn request(source: &str) -> Result<Value> {
             .await
         }),
         Request::PrepareCachedManagedLinkedCopy { request } => cached_editor_request(move || async move {
-            Box::pin(spike_core::runtime::editor::profile_unlink_transaction::prepare_cached_managed_linked_copy(&request)).await
+            Box::pin(spike_editor::profile_unlink_transaction::prepare_cached_managed_linked_copy(&request)).await
         }),
         Request::InitializeBoundManagedLinkedDocument { request, candidate_path, candidate_identity } => cached_editor_request(move || async move {
-            Box::pin(spike_core::runtime::editor::profile_unlink_transaction::initialize_bound_managed_linked_document(
+            Box::pin(spike_editor::profile_unlink_transaction::initialize_bound_managed_linked_document(
                 &request, &candidate_path, candidate_identity,
             )).await
         }),
@@ -3276,7 +3231,7 @@ pub(super) fn request(source: &str) -> Result<Value> {
             sections,
             expected_binding,
         } => cached_editor_request(move || async move {
-            Box::pin(spike_core::runtime::editor::profile_unlink_transaction::prepare_cached_linked_copy(
+            Box::pin(spike_editor::profile_unlink_transaction::prepare_cached_linked_copy(
                 &path,
                 &cache_dir,
                 installed_dir.as_deref(),
@@ -3286,7 +3241,7 @@ pub(super) fn request(source: &str) -> Result<Value> {
             .await
         }),
         Request::RuleResourceErrorIds { path, cache_dir, installed_dir } => cached_editor_request(move || async move {
-            spike_core::runtime::editor::profile_section_preview::rule_resource_error_ids(
+            spike_editor::profile_section_preview::rule_resource_error_ids(
                 &path, &cache_dir, installed_dir.as_deref(),
             ).await
         }),
@@ -3296,7 +3251,7 @@ pub(super) fn request(source: &str) -> Result<Value> {
             installed_dir,
             expected_binding,
         } => cached_editor_request(move || async move {
-            spike_core::runtime::editor::profile_section_preview::validate_cached_document(
+            spike_editor::profile_section_preview::validate_cached_document(
                 &path,
                 &cache_dir,
                 installed_dir.as_deref(),
@@ -3312,7 +3267,7 @@ pub(super) fn request(source: &str) -> Result<Value> {
             expected_guard,
             allowed_error_ids,
         } => cached_editor_request(move || async move {
-            spike_core::runtime::editor::profile_section_preview::validate_cached_document_edit(
+            spike_editor::profile_section_preview::validate_cached_document_edit(
                 &path,
                 &cache_dir,
                 installed_dir.as_deref(),
@@ -3330,7 +3285,7 @@ pub(super) fn request(source: &str) -> Result<Value> {
             arg,
             expected_binding,
         } => cached_editor_request(move || async move {
-            spike_core::runtime::editor::profile_section_preview::validate_cached_section(
+            spike_editor::profile_section_preview::validate_cached_section(
                 &path,
                 &cache_dir,
                 installed_dir.as_deref(),
@@ -3343,13 +3298,13 @@ pub(super) fn request(source: &str) -> Result<Value> {
         Request::FileEditorNamespaceInfo {
             path,
             installed_dir,
-        } => spike_core::runtime::editor::profile_section_preview::file_editor_namespace_info(
+        } => spike_editor::profile_section_preview::file_editor_namespace_info(
             &path,
             installed_dir.as_deref(),
         ),
         Request::FileErrors { path } => {
             let profile = spike_core::profile::parse_file(&path, &ParseOptions::default())?;
-            let errors = spike_core::runtime::editor::profile_section_preview::document_errors(&profile);
+            let errors = spike_editor::profile_section_preview::document_errors(&profile);
             Ok(json!({ "errors": errors }))
         }
         Request::DocumentInfo { source } => {

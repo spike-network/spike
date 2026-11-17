@@ -181,7 +181,7 @@ pub(crate) struct ScriptInput {
 }
 
 #[derive(Debug, Clone, Default)]
-pub(crate) struct ScriptOutput {
+pub struct ScriptOutput {
     pub value: Value,
 }
 
@@ -213,7 +213,7 @@ struct EditorScriptDeps {
 }
 
 #[derive(Clone)]
-pub(crate) struct ScriptRuntime {
+pub struct ScriptRuntime {
     scripts: Arc<Vec<super::parse::ScriptDefinition>>,
     store: Arc<ScriptStore>,
     deps: Arc<Mutex<ScriptDeps>>,
@@ -250,11 +250,11 @@ impl crate::runtime::http_api::editor::EditorScripts for ScriptRuntime {
 }
 
 impl ScriptRuntime {
-    pub(crate) fn persistent_store(&self) -> &Arc<ScriptStore> {
+    pub fn persistent_store(&self) -> &Arc<ScriptStore> {
         &self.store
     }
 
-    pub(crate) fn source_content_binding(&self) -> blake3::Hash {
+    pub fn source_content_binding(&self) -> blake3::Hash {
         super::source_binding::loaded_script_binding(self.scripts.as_slice())
     }
 
@@ -408,11 +408,11 @@ impl ScriptRuntime {
         self.capture_enabled.store(enabled, Ordering::Relaxed);
     }
 
-    pub(crate) fn enabled(&self) -> bool {
+    pub fn enabled(&self) -> bool {
         self.enabled.load(Ordering::Relaxed)
     }
 
-    pub(crate) fn set_enabled(&self, enabled: bool) {
+    pub fn set_enabled(&self, enabled: bool) {
         self.enabled.store(enabled, Ordering::Relaxed);
     }
 

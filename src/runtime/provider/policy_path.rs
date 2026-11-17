@@ -301,7 +301,7 @@ pub(crate) async fn load_policy_path_text_with_policy(
 
 /// Cache-only observations through the same loader and compiler as the draft.
 /// Keep the generation pinned across both reads; no runtime is constructed.
-pub(crate) async fn read_editor_policy_path_binding(
+pub async fn read_editor_policy_path_binding(
     profile: &crate::profile::Profile,
     base_dir: &std::path::Path,
     cache_root: &std::path::Path,

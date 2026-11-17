@@ -88,7 +88,7 @@ use tower_http::limit::RequestBodyLimitLayer;
 use tower_http::timeout::RequestBodyTimeoutLayer;
 use tracing::{info, warn};
 
-pub(crate) const PROVIDER_REFRESH_CONCURRENCY: usize = 10;
+pub const PROVIDER_REFRESH_CONCURRENCY: usize = 10;
 const MAX_PROVIDER_REFRESH_TASKS: usize = 32;
 
 fn unix_time_millis() -> u64 {
@@ -98,12 +98,12 @@ fn unix_time_millis() -> u64 {
         .unwrap_or(0)
 }
 
-pub(crate) struct TransparentControl {
+pub struct TransparentControl {
     routes: Option<Arc<StdMutex<TunRouteManager>>>,
     tproxy: Option<Arc<StdMutex<LinuxTproxyManager>>>,
-    pub(crate) gateway_config: ArcSwapOption<GatewayRuntimeConfig>,
+    pub gateway_config: ArcSwapOption<GatewayRuntimeConfig>,
     gateway_error: StdMutex<Option<String>>,
-    pub(crate) reload_config: ReloadRuntimeConfig,
+    pub reload_config: ReloadRuntimeConfig,
 }
 
 async fn run_blocking_manager<T, F>(
@@ -126,16 +126,16 @@ where
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct StartupSettings {
-    pub(crate) data_listeners: Vec<String>,
+pub struct StartupSettings {
+    pub data_listeners: Vec<String>,
     pub(crate) mtproto_listener: Option<String>,
     pub(crate) port_forwarding: Vec<crate::profile::PortForwardingConfig>,
     pub(crate) control_tcp: Option<String>,
-    pub(crate) control_auth: Option<blake3::Hash>,
+    pub control_auth: Option<blake3::Hash>,
     pub(crate) control_tls: Option<blake3::Hash>,
     pub(crate) control_dashboard: bool,
     pub(crate) wifi_http_auth: Option<blake3::Hash>,
-    pub(crate) http_listener_auth: Vec<(std::net::SocketAddr, blake3::Hash)>,
+    pub http_listener_auth: Vec<(std::net::SocketAddr, blake3::Hash)>,
 }
 
 impl StartupSettings {
@@ -205,16 +205,16 @@ impl StartupSettings {
 }
 
 pub struct ReloadRuntimeConfig {
-    pub(crate) effective: crate::runtime::EffectiveConfigOptions,
-    pub(crate) disable_skip_proxy: bool,
-    pub(crate) transparent_hijack_port: Option<u16>,
-    pub(crate) startup: StdMutex<StartupSettings>,
-    pub(crate) candidate_listener_security: ListenerSecurityConfig,
-    pub(crate) active_listener_security: ListenerSecurityConfig,
+    pub effective: crate::runtime::EffectiveConfigOptions,
+    pub disable_skip_proxy: bool,
+    pub transparent_hijack_port: Option<u16>,
+    pub startup: StdMutex<StartupSettings>,
+    pub candidate_listener_security: ListenerSecurityConfig,
+    pub active_listener_security: ListenerSecurityConfig,
 }
 
 impl ReloadRuntimeConfig {
-    pub(crate) fn new(
+    pub fn new(
         plan: &ListenPlan,
         profile: &crate::profile::Profile,
         effective: crate::runtime::EffectiveConfigOptions,
@@ -276,7 +276,7 @@ impl ReloadRuntimeConfig {
 }
 
 impl TransparentControl {
-    pub(crate) fn new(
+    pub fn new(
         routes: Option<Arc<StdMutex<TunRouteManager>>>,
         tproxy: Option<Arc<StdMutex<LinuxTproxyManager>>>,
         gateway_config: Option<GatewayRuntimeConfig>,
@@ -298,51 +298,51 @@ impl TransparentControl {
 
 /// Handle shared by accept loops and control API.
 pub struct ControlPlane {
-    pub(crate) state: Arc<ArcSwap<RuntimeSnapshot>>,
-    pub(crate) conn_log: Arc<ConnectionLog>,
+    pub state: Arc<ArcSwap<RuntimeSnapshot>>,
+    pub conn_log: Arc<ConnectionLog>,
     pub(crate) profile_path: PathBuf,
-    pub(crate) active_profile: StdMutex<PathBuf>,
+    pub active_profile: StdMutex<PathBuf>,
     directories: crate::runtime::RuntimeDirectories,
-    pub(crate) bundled_geodata: crate::runtime::BundledGeodata,
+    pub bundled_geodata: crate::runtime::BundledGeodata,
     stores: ArcSwap<RuntimeStores>,
-    pub(crate) events: Arc<RuntimeEventLog>,
+    pub events: Arc<RuntimeEventLog>,
     group_tests: Arc<GroupTestTaskManager>,
     extensions: extensions::ControlExtensions,
     throughput_tests: Arc<ThroughputTaskManager>,
     started_at: Instant,
     started_at_unix: u64,
-    pub(crate) provider_refresh_state: ProviderRefreshState,
-    pub(crate) provider_items: crate::runtime::provider::refresh::ProviderItemStates,
+    pub provider_refresh_state: ProviderRefreshState,
+    pub provider_items: crate::runtime::provider::refresh::ProviderItemStates,
     provider_refresh_notify: tokio::sync::Notify,
     resource_resume_notify: tokio::sync::Notify,
     provider_refresh_engine: plane::resource_refresh::RefreshEngine,
     provider_refresh_tasks: StdMutex<BTreeMap<u64, crate::runtime::ControlProviderRefreshTask>>,
     provider_refresh_task_ids: AtomicU64,
     module_updates: module_tasks::ModuleUpdates,
-    pub(crate) security_bans: StdMutex<security_ban::SecurityBanTracker>,
-    pub(crate) reload_lock: tokio::sync::Mutex<()>,
+    pub security_bans: StdMutex<security_ban::SecurityBanTracker>,
+    pub reload_lock: tokio::sync::Mutex<()>,
     outbound_lock: tokio::sync::Mutex<()>,
-    pub(crate) selection_lock: tokio::sync::Mutex<()>,
-    pub(crate) device_lock: tokio::sync::Mutex<()>,
-    pub(crate) transparent: TransparentControl,
-    pub(crate) readiness: Arc<RuntimeReadiness>,
-    pub(crate) listeners: tokio::sync::Mutex<crate::runtime::live_listeners::LiveListenerSet>,
+    pub selection_lock: tokio::sync::Mutex<()>,
+    pub device_lock: tokio::sync::Mutex<()>,
+    pub transparent: TransparentControl,
+    pub readiness: Arc<RuntimeReadiness>,
+    pub listeners: tokio::sync::Mutex<crate::runtime::live_listeners::LiveListenerSet>,
     log_filter: tracing_subscriber::reload::Handle<
         tracing_subscriber::EnvFilter,
         tracing_subscriber::Registry,
     >,
     profile_log_reload: bool,
     network_change_events: AtomicU64,
-    pub(crate) host_network_provided: AtomicBool,
-    pub(crate) editor_network: editor_network::EditorNetworkTracker,
+    pub host_network_provided: AtomicBool,
+    pub editor_network: editor_network::EditorNetworkTracker,
     last_network_change: StdMutex<Option<(u64, String)>>,
     script_control_plane: StdMutex<Option<Weak<ControlPlane>>>,
     script_event_sender: tokio::sync::mpsc::Sender<crate::runtime::script::ScriptEvent>,
-    pub(crate) script_event_receiver:
+    pub script_event_receiver:
         StdMutex<Option<tokio::sync::mpsc::Receiver<crate::runtime::script::ScriptEvent>>>,
     managed_notify: tokio::sync::Notify,
     stop_requested: AtomicBool,
-    pub(crate) stop_token: tokio_util::sync::CancellationToken,
+    pub stop_token: tokio_util::sync::CancellationToken,
     embedded_host: bool,
     host_features: StdMutex<Option<HostFeatureStates>>,
     host_feature_requests:
@@ -372,7 +372,7 @@ impl Drop for PendingHostFeatureRequest<'_> {
     }
 }
 
-pub(crate) enum TemporaryRuleChange {
+pub enum TemporaryRuleChange {
     Add(String),
     Replace(u64, String),
     Remove(u64),
@@ -666,7 +666,7 @@ impl ControlPlane {
         Ok(true)
     }
 
-    pub(crate) async fn refresh_managed_profile(&self, force: bool) -> Result<bool> {
+    pub async fn refresh_managed_profile(&self, force: bool) -> Result<bool> {
         let snap = self.state.load_full();
         let Some(managed) = crate::profile::ManagedConfig::from_profile(&snap.profile)? else {
             return Ok(false);
@@ -717,7 +717,7 @@ impl ControlPlane {
             .await
     }
 
-    pub(crate) async fn apply_managed_profile_download_locked(
+    pub async fn apply_managed_profile_download_locked(
         &self,
         dest: &Path,
         url: &str,

@@ -34,7 +34,7 @@ struct EventState {
 }
 
 #[derive(Debug)]
-pub(crate) struct RuntimeEventLog {
+pub struct RuntimeEventLog {
     namespace: String,
     state: Mutex<EventState>,
     sender: broadcast::Sender<Arc<ControlEvent>>,
@@ -42,7 +42,7 @@ pub(crate) struct RuntimeEventLog {
 }
 
 impl RuntimeEventLog {
-    pub(crate) fn new(max_recent: usize) -> Arc<Self> {
+    pub fn new(max_recent: usize) -> Arc<Self> {
         let max_recent = max_recent.max(64);
         let (sender, _) = broadcast::channel(max_recent.min(4096));
         Arc::new(Self {
@@ -129,7 +129,7 @@ impl RuntimeEventLog {
         );
     }
 
-    pub(crate) fn snapshot(&self, after: u64, limit: usize, kind: Option<&str>) -> ControlEvents {
+    pub fn snapshot(&self, after: u64, limit: usize, kind: Option<&str>) -> ControlEvents {
         self.snapshot_filtered(after, limit, kind, None, None)
     }
 
@@ -375,7 +375,7 @@ impl RuntimeEventLog {
         }
     }
 
-    pub(crate) fn subscribe(&self) -> broadcast::Receiver<Arc<ControlEvent>> {
+    pub fn subscribe(&self) -> broadcast::Receiver<Arc<ControlEvent>> {
         self.sender.subscribe()
     }
 

@@ -9,7 +9,7 @@ use std::path::Path;
 
 const MAX_STATE_BYTES: u64 = 16 * 1024 * 1024;
 
-pub(crate) fn inspect_pending_count(
+pub fn inspect_pending_count(
     state_root: &Path,
     cancel: &tokio_util::sync::CancellationToken,
 ) -> Result<usize> {
@@ -80,14 +80,14 @@ pub(crate) fn inspect_pending_count(
 
 #[derive(serde::Serialize, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
-pub(in crate::runtime) struct StagedIdentityGuard {
-    pub(in crate::runtime) id: String,
-    pub(in crate::runtime) inode: [u64; 2],
-    pub(in crate::runtime) length: u64,
-    pub(in crate::runtime) sha256: String,
+pub struct StagedIdentityGuard {
+    pub id: String,
+    pub inode: [u64; 2],
+    pub length: u64,
+    pub sha256: String,
 }
 
-pub(crate) struct StagedIdentity {
+pub struct StagedIdentity {
     anchors: Vec<Anchor>,
     id: String,
     name: String,
@@ -100,10 +100,7 @@ pub(crate) struct StagedIdentity {
 }
 
 impl StagedIdentity {
-    pub(in crate::runtime) fn publication_guard(
-        &self,
-        state_root: &Path,
-    ) -> Result<StagedIdentityGuard> {
+    pub fn publication_guard(&self, state_root: &Path) -> Result<StagedIdentityGuard> {
         self.anchors
             .first()
             .expect("staging root")
@@ -124,7 +121,7 @@ impl StagedIdentity {
         })
     }
 
-    pub(crate) fn create(state_root: &Path) -> Result<Self> {
+    pub fn create(state_root: &Path) -> Result<Self> {
         let file = std::fs::OpenOptions::new()
             .read(true)
             .directory()
@@ -185,7 +182,7 @@ impl StagedIdentity {
         })
     }
 
-    pub(crate) fn populate(&mut self, source: &AuthorizedIdentity) -> Result<()> {
+    pub fn populate(&mut self, source: &AuthorizedIdentity) -> Result<()> {
         ensure!(
             !self.cleaned && !self.complete && self.length == 0,
             "Identity staging already used"
@@ -216,7 +213,7 @@ impl StagedIdentity {
         Ok(())
     }
 
-    pub(crate) fn id(&self) -> Result<&str> {
+    pub fn id(&self) -> Result<&str> {
         ensure!(
             self.complete && !self.cleaned,
             "Staged identity is not ready"
@@ -225,7 +222,7 @@ impl StagedIdentity {
         Ok(&self.id)
     }
 
-    pub(crate) fn is_ready(&self) -> bool {
+    pub fn is_ready(&self) -> bool {
         self.complete && !self.cleaned
     }
 
@@ -256,7 +253,7 @@ impl StagedIdentity {
         Ok(bytes)
     }
 
-    pub(crate) fn verify_file(&self) -> Result<()> {
+    pub fn verify_file(&self) -> Result<()> {
         ensure!(!self.cleaned, "Staged identity has been retired");
         for anchor in &self.anchors {
             anchor.verify()?;
@@ -319,7 +316,7 @@ impl StagedIdentity {
         Ok(())
     }
 
-    pub(crate) fn discard(&mut self) -> Result<()> {
+    pub fn discard(&mut self) -> Result<()> {
         if self.cleaned {
             return Ok(());
         }
@@ -335,15 +332,48 @@ impl StagedIdentity {
     }
 }
 
+#[cfg(all(unix, any(test, feature = "test-support")))]
+pub mod fixtures {
+    use super::*;
+    use crate::runtime::ProxyEditorStorage;
+    use std::os::unix::fs::PermissionsExt;
+    use std::path::Path;
+
+    /// Owner profile shared by publication tests on both sides of the editor.
+    pub const PUBLICATION_PROFILE: &str = "[Proxy]\nLocal = tailscale,section-name=mock-tailnet\n[Keystore]\nSaved = type=openssh-private-key,base64=bW9jaw==\n[Tailscale mock-tailnet]\ninteractive-login=true\ncontrol-url=https://control.example.test\nhostname=mock-before\n[Rule]\nFINAL,DIRECT\n";
+
+    pub fn stage_identity(
+        storage: &ProxyEditorStorage,
+        state_root: &Path,
+        owner: &Path,
+        profile: &crate::profile::Profile,
+        section: &str,
+    ) -> (AuthorizedIdentity, StagedIdentity) {
+        let config =
+            crate::runtime::outbound::tailscale::config_from_profile(profile, section).unwrap();
+        let lease = storage.lease().unwrap();
+        let directory = lease.directories().state_dir.join("tailscale").join(
+            crate::runtime::outbound::tailscale::hex_prefix(&config.identity_digest, 32),
+        );
+        crate::runtime::directories::ensure_private_directory(&directory).unwrap();
+        let state = directory.join("tailscaled.state");
+        std::fs::write(&state, b"mock-private-state").unwrap();
+        std::fs::set_permissions(&state, std::fs::Permissions::from_mode(0o600)).unwrap();
+        let identity = AuthorizedIdentity::capture(owner, &config, lease).unwrap();
+        let mut staged = StagedIdentity::create(state_root).unwrap();
+        staged.populate(&identity).unwrap();
+        (identity, staged)
+    }
+}
+
 #[cfg(all(test, unix))]
 pub(crate) mod tests {
     use super::*;
     use crate::runtime::{ProxyEditorStorage, editor_storage::tests::Fixture};
     use std::os::unix::fs::{PermissionsExt, symlink};
-    use std::path::{Path, PathBuf};
+    use std::path::PathBuf;
 
-    /// Owner profile shared by publication tests on both sides of the editor.
-    pub(crate) const PUBLICATION_PROFILE: &str = "[Proxy]\nLocal = tailscale,section-name=mock-tailnet\n[Keystore]\nSaved = type=openssh-private-key,base64=bW9jaw==\n[Tailscale mock-tailnet]\ninteractive-login=true\ncontrol-url=https://control.example.test\nhostname=mock-before\n[Rule]\nFINAL,DIRECT\n";
+    pub(crate) use super::fixtures::{PUBLICATION_PROFILE, stage_identity};
 
     /// Owner profile, storage and an authorized identity staged for publication.
     pub(crate) fn staged_fixture(
@@ -371,29 +401,6 @@ pub(crate) mod tests {
             "mock-tailnet",
         );
         (storage, identity, staged, owner, PUBLICATION_PROFILE.into())
-    }
-
-    pub(crate) fn stage_identity(
-        storage: &ProxyEditorStorage,
-        state_root: &Path,
-        owner: &Path,
-        profile: &crate::profile::Profile,
-        section: &str,
-    ) -> (AuthorizedIdentity, StagedIdentity) {
-        let config =
-            crate::runtime::outbound::tailscale::config_from_profile(profile, section).unwrap();
-        let lease = storage.lease().unwrap();
-        let directory = lease.directories().state_dir.join("tailscale").join(
-            crate::runtime::outbound::tailscale::hex_prefix(&config.identity_digest, 32),
-        );
-        crate::runtime::directories::ensure_private_directory(&directory).unwrap();
-        let state = directory.join("tailscaled.state");
-        std::fs::write(&state, b"mock-private-state").unwrap();
-        std::fs::set_permissions(&state, std::fs::Permissions::from_mode(0o600)).unwrap();
-        let identity = AuthorizedIdentity::capture(owner, &config, lease).unwrap();
-        let mut staged = StagedIdentity::create(state_root).unwrap();
-        staged.populate(&identity).unwrap();
-        (identity, staged)
     }
 
     #[test]

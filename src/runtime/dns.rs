@@ -33,9 +33,11 @@ mod transports;
 pub(crate) use capture::{CaptureDnsContext, CaptureDnsRegistration, active_capture_dns};
 pub(crate) use connector_context::{ConnectorDnsContext, inherit as inherit_connector_dns};
 pub(crate) use editor_tasks::ConnectorExecutor;
-#[cfg(any(feature = "scripting", test))]
-pub(crate) use editor_tasks::spawn_blocking as spawn_connector_blocking;
-pub(crate) use editor_tasks::{spawn as spawn_connector_task, spawn_in as spawn_connector_task_in};
+pub(crate) use editor_tasks::spawn as spawn_connector_task;
+#[cfg(any(feature = "scripting", test, feature = "test-support"))]
+pub use editor_tasks::spawn_blocking as spawn_connector_blocking;
+pub use editor_tasks::spawn_in as spawn_connector_task_in;
+pub use hijack::spawn_hijack_servers;
 pub(crate) use hijack::*;
 pub(crate) use transports::*;
 
@@ -57,7 +59,7 @@ pub use config::{
 #[allow(unused_imports)] // Preserve crate-local paths used by sibling runtime modules.
 pub(crate) use config::{DnsHijackRule, HostMapping, has_wildcard_hijack_binds};
 pub use resolver::DnsResolver;
-pub(crate) use resolver::EditorPhysicalNetwork;
+pub use resolver::EditorPhysicalNetwork;
 
 pub(crate) struct DnsUpstreamProbe {
     pub server: String,
@@ -138,7 +140,7 @@ pub(crate) struct DnsCacheToken {
     epoch: u64,
 }
 
-pub(crate) struct DnsQueryDiagnostic {
+pub struct DnsQueryDiagnostic {
     pub name: String,
     pub source: String,
     pub cached: bool,

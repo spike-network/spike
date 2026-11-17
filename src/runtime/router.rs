@@ -44,7 +44,7 @@ impl LoadedRulesetSources {
     }
 }
 
-pub(crate) async fn read_editor_ruleset_binding(
+pub async fn read_editor_ruleset_binding(
     profile: &Profile,
     base_dir: &std::path::Path,
     cache_root: &std::path::Path,
@@ -128,7 +128,7 @@ pub struct Router {
 }
 
 #[derive(Debug, Clone, serde::Serialize)]
-pub(crate) struct TemporaryRuleEntry {
+pub struct TemporaryRuleEntry {
     pub id: u64,
     pub rule: String,
 }
@@ -201,7 +201,7 @@ pub struct RequestMeta {
     pub network_ssid: Option<String>,
     /// Optional per-request network snapshot. Normal inbounds use the cached
     /// host snapshot; tests and future gateway metadata sources can override it.
-    pub(crate) network: Option<crate::runtime::network::NetworkSnapshot>,
+    pub network: Option<crate::runtime::network::NetworkSnapshot>,
 }
 
 #[derive(Debug, Clone, serde::Serialize)]
@@ -422,7 +422,7 @@ impl Router {
         self.temporary_rules.load().entries.clone()
     }
 
-    pub(crate) fn temporary_rule_count(&self) -> usize {
+    pub fn temporary_rule_count(&self) -> usize {
         self.temporary_rules.load().entries.len()
     }
 
@@ -443,7 +443,7 @@ impl Router {
     }
 
     /// Profile `[Rule]` declarations with hits summed over their concrete rules.
-    pub(crate) fn rule_declaration_usage(
+    pub fn rule_declaration_usage(
         &self,
     ) -> impl Iterator<Item = (&compiled::RuleDeclaration, u64)> {
         self.compiled.declarations.iter().map(|declaration| {
@@ -535,7 +535,7 @@ impl Router {
         }
     }
 
-    pub(crate) fn record_rule_use(&self, detail: &MatchDetail) {
+    pub fn record_rule_use(&self, detail: &MatchDetail) {
         if let Some(hits) = &detail.temporary_rule_hits {
             hits.fetch_add(1, Ordering::Relaxed);
         } else if detail.temporary_rule_id.is_none()
@@ -636,7 +636,7 @@ impl Router {
         self.replace_temporary_rules(previous.entries.clone(), previous.next_id, profile)
     }
 
-    pub(crate) fn replace_temporary_rules(
+    pub fn replace_temporary_rules(
         &self,
         entries: Vec<TemporaryRuleEntry>,
         next_id: u64,
@@ -869,7 +869,7 @@ impl Router {
         Ok(fork)
     }
 
-    pub(crate) fn network_ssid(&self) -> Option<String> {
+    pub fn network_ssid(&self) -> Option<String> {
         self.network_context
             .as_ref()
             .map_or_else(crate::runtime::network::launch_ssid, |network| {
@@ -898,7 +898,7 @@ impl Router {
     }
 
     /// Atomically replace the process-wide outbound mode.
-    pub(crate) fn set_outbound_mode(&self, mode: OutboundMode, global_policy: Option<String>) {
+    pub fn set_outbound_mode(&self, mode: OutboundMode, global_policy: Option<String>) {
         *self
             .outbound
             .write()

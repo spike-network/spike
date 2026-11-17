@@ -4378,6 +4378,41 @@ dependencies = [
 ]
 
 [[package]]
+name = "spike-editor"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "arc-swap",
+ "base64 0.23.1",
+ "blake3",
+ "boringtun",
+ "cap-std",
+ "futures-util",
+ "hex",
+ "libc",
+ "p12-keystore",
+ "rand",
+ "rcgen",
+ "reqwest",
+ "russh",
+ "rustls",
+ "serde",
+ "serde_json",
+ "sha2",
+ "spike-core",
+ "spike-fs",
+ "spike-profile-files",
+ "spike-snell",
+ "spike-transport",
+ "tempfile",
+ "tokio",
+ "tokio-rustls",
+ "tokio-util",
+ "tracing-subscriber",
+ "windows-sys 0.61.2",
+]
+
+[[package]]
 name = "spike-ffi"
 version = "0.1.0"
 dependencies = [
@@ -4388,6 +4423,7 @@ dependencies = [
  "serde",
  "serde_json",
  "spike-core",
+ "spike-editor",
  "tokio",
 ]
 

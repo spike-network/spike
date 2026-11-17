@@ -1,6 +1,6 @@
 //! Core adapter for Snell v6 reuse.
 
-pub(crate) mod reuse;
+pub mod reuse;
 
 pub use spike_snell::v6::Mode;
 

@@ -3,7 +3,7 @@ use super::*;
 
 /// Frozen runtime networking inputs, without the active graph or its policy
 /// configuration. Absence of helper DNS is also part of this binding.
-pub(crate) struct EditorPhysicalNetwork {
+pub struct EditorPhysicalNetwork {
     network_context: Option<Arc<crate::profile::SubnetNetwork>>,
     interface: Option<crate::runtime::outbound::InterfaceBinding>,
     capture: Option<Arc<CaptureDnsContext>>,
@@ -34,11 +34,7 @@ impl EditorPhysicalNetwork {
         Ok(())
     }
 
-    pub(crate) fn verify_source(
-        &self,
-        dns: &DnsResolver,
-        engine: &Arc<PolicyEngine>,
-    ) -> Result<()> {
+    pub fn verify_source(&self, dns: &DnsResolver, engine: &Arc<PolicyEngine>) -> Result<()> {
         let outbound = dns
             .outbound
             .as_ref()
@@ -219,7 +215,7 @@ fn dns_upstream_probe_result<T>(
 }
 
 impl DnsResolver {
-    pub(crate) fn capture_editor_physical_network(
+    pub fn capture_editor_physical_network(
         &self,
         engine: &Arc<PolicyEngine>,
     ) -> Result<EditorPhysicalNetwork> {
@@ -244,7 +240,7 @@ impl DnsResolver {
 
     /// Configure the source-built resolver in place, preserving its router,
     /// Host mappings and weak script bindings. No operation is started here.
-    pub(crate) fn configure_source_editor_connectors(&self) -> Result<()> {
+    pub fn configure_source_editor_connectors(&self) -> Result<()> {
         let storage = self
             .outbound
             .as_ref()
@@ -261,7 +257,7 @@ impl DnsResolver {
 
     /// Stop admission synchronously when a root owner is abandoned. This does
     /// not acknowledge worker exit or authorize storage cleanup.
-    pub(crate) fn close_proxy_editor_admission(&self) -> Result<()> {
+    pub fn close_proxy_editor_admission(&self) -> Result<()> {
         let context = self
             .editor_connector_dns
             .get()
@@ -1216,7 +1212,7 @@ impl DnsResolver {
         }
     }
 
-    pub(crate) async fn query_diagnostic(
+    pub async fn query_diagnostic(
         &self,
         name: &str,
         qtype: u16,

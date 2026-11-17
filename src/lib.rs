@@ -6,6 +6,8 @@
 
 pub use spike_profile::profile;
 pub mod runtime;
+#[doc(hidden)]
+pub use runtime::editor_support;
 
 pub(crate) use spike_profile::atomic_file;
 

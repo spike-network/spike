@@ -473,7 +473,7 @@ pub(crate) async fn process_reused(
     Ok(process)
 }
 
-pub(crate) async fn dial_reused(
+pub async fn dial_reused(
     scope: String,
     config: Arc<ExternalConfig>,
     directories: &RuntimeDirectories,

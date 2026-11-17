@@ -1,27 +1,27 @@
 //! Identity side of the publication journal: provisional registrations and the
 //! permits a committed journal hands to the registry. The profile files the
-//! journal publishes are handled by `runtime::editor::tailscale_publication`.
+//! journal publishes are handled by `spike_editor::tailscale_publication`.
 
 use super::registry::Anchor;
 use crate::runtime::private_fs::{self, Inspect as _, InspectAt as _, PrivateOpen as _, Stat};
 use anyhow::{Result, anyhow, ensure};
 use std::io::Read;
 
-pub(crate) const MAX_JOURNAL_BYTES: usize = 1024 * 1024;
+pub const MAX_JOURNAL_BYTES: usize = 1024 * 1024;
 
 pub(crate) mod registration;
 
-pub(crate) struct CommittedIdentityPermit {
-    pub(in crate::runtime) journal: SelectionExchangePermit,
+pub struct CommittedIdentityPermit {
+    pub journal: SelectionExchangePermit,
 }
 
-pub(crate) struct SelectionExchangePermit {
-    pub(in crate::runtime) owner: std::sync::Weak<()>,
-    pub(in crate::runtime) anchors: Vec<Anchor>,
-    pub(in crate::runtime) name: String,
-    pub(in crate::runtime) inode: (u64, u64),
-    pub(in crate::runtime) bytes: Vec<u8>,
-    pub(in crate::runtime) registration: registration::RegistrationGuard,
+pub struct SelectionExchangePermit {
+    pub owner: std::sync::Weak<()>,
+    pub anchors: Vec<Anchor>,
+    pub name: String,
+    pub inode: (u64, u64),
+    pub bytes: Vec<u8>,
+    pub registration: registration::RegistrationGuard,
 }
 
 impl SelectionExchangePermit {
@@ -45,7 +45,7 @@ impl SelectionExchangePermit {
 }
 
 impl CommittedIdentityPermit {
-    pub(in crate::runtime) fn verify_journal(&self) -> Result<()> {
+    pub fn verify_journal(&self) -> Result<()> {
         let journal = &self.journal;
         let _owner = journal
             .owner
@@ -66,7 +66,7 @@ impl CommittedIdentityPermit {
 }
 
 /// Confirm the journal file still holds exactly the bytes its owner wrote.
-pub(crate) fn verify_journal_snapshot(
+pub fn verify_journal_snapshot(
     anchors: &[Anchor],
     name: &str,
     inode: (u64, u64),

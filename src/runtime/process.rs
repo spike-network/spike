@@ -114,7 +114,7 @@ pub fn set_socket_owner_lookup(lookup: Option<SocketOwnerLookup>) {
 }
 
 #[derive(Debug, Clone, Default)]
-pub(crate) struct ProcessMetadata {
+pub struct ProcessMetadata {
     pub pid: Option<u32>,
     pub uid: Option<u32>,
     pub name: Option<String>,

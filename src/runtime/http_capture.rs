@@ -35,7 +35,7 @@ struct HttpCaptureState {
 }
 
 #[derive(Debug)]
-pub(crate) struct HttpCaptureStore {
+pub struct HttpCaptureStore {
     next_id: AtomicU64,
     storage_path: PathBuf,
     state: RwLock<HttpCaptureState>,
@@ -144,7 +144,7 @@ impl HttpCaptureBodyWriter {
 }
 
 impl HttpCaptureStore {
-    pub(crate) fn new(storage_path: PathBuf) -> Self {
+    pub fn new(storage_path: PathBuf) -> Self {
         if let Err(error) = std::fs::remove_dir_all(&storage_path)
             && error.kind() != std::io::ErrorKind::NotFound
         {
@@ -161,7 +161,7 @@ impl HttpCaptureStore {
         }
     }
 
-    pub(crate) async fn configure(
+    pub async fn configure(
         &self,
         settings: ControlHttpCaptureSettings,
     ) -> Result<ControlHttpCaptureStatus> {
@@ -229,7 +229,7 @@ impl HttpCaptureStore {
         status
     }
 
-    pub(crate) async fn records(&self) -> ControlHttpCaptureRecords {
+    pub async fn records(&self) -> ControlHttpCaptureRecords {
         let now = unix_time_millis();
         let mut state = self.state.write().await;
         expire(&mut state, now);
@@ -270,7 +270,7 @@ impl HttpCaptureStore {
         }
     }
 
-    pub(crate) async fn record(&self, id: u64) -> Option<ControlHttpCaptureRecord> {
+    pub async fn record(&self, id: u64) -> Option<ControlHttpCaptureRecord> {
         let mut record = {
             let state = self.state.read().await;
             state.records.iter().find(|record| record.id == id).cloned()

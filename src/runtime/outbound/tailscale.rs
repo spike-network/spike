@@ -40,16 +40,12 @@ mod orphan;
 pub(crate) mod publication;
 mod registration;
 pub(in crate::runtime) mod registry;
-pub(crate) use registry::maintenance;
 pub(crate) mod staging;
 mod status;
 
 #[cfg(all(test, target_os = "macos"))]
 #[path = "tailscale/traffic_tests.rs"]
 mod traffic_tests;
-
-#[cfg(all(test, unix))]
-pub(crate) use registry::tests::install_fixture as install_mock_registered_identity;
 
 const DEFAULT_CONTROL_URL: &str = "https://controlplane.tailscale.com";
 const DEFAULT_MTU: u16 = 1280;
@@ -171,9 +167,9 @@ pub struct TailscaleConfig {
     allow_peer_access: bool,
     advertise_exit_node: bool,
     advertise_routes: Vec<String>,
-    pub(in crate::runtime) identity_digest: [u8; 32],
+    pub identity_digest: [u8; 32],
     config_digest: [u8; 32],
-    pub(in crate::runtime) registered_identity: Option<Arc<registry::RegisteredIdentity>>,
+    pub registered_identity: Option<Arc<registry::RegisteredIdentity>>,
     /// The policy line binds an interface: control and DERP connections use
     /// it, so peer traffic is relayed over DERP. The binding itself is part of
     /// the session's physical dial identity.
@@ -214,7 +210,7 @@ impl fmt::Debug for TailscaleConfig {
 }
 
 impl TailscaleConfig {
-    pub(crate) fn history_fingerprint(&self) -> [u8; 32] {
+    pub fn history_fingerprint(&self) -> [u8; 32] {
         let Self {
             section_name,
             auth_key,
@@ -292,11 +288,7 @@ impl TailscaleConfig {
         self.exit_node == ExitNodeSelector::None
     }
 
-    pub(crate) fn with_registered_identity(
-        &self,
-        owner: &Path,
-        state_root: &Path,
-    ) -> Result<Arc<Self>> {
+    pub fn with_registered_identity(&self, owner: &Path, state_root: &Path) -> Result<Arc<Self>> {
         let mut config = self.clone();
         ensure!(
             config.registered_identity.is_none(),
@@ -329,10 +321,7 @@ impl TailscaleConfig {
         Ok(())
     }
 
-    pub(in crate::runtime) fn state_directory(
-        &self,
-        directories: &RuntimeDirectories,
-    ) -> Result<PathBuf> {
+    pub fn state_directory(&self, directories: &RuntimeDirectories) -> Result<PathBuf> {
         if let Some(identity) = &self.registered_identity {
             return identity.state_directory(&directories.state_dir);
         }
@@ -346,10 +335,7 @@ impl TailscaleConfig {
 }
 
 /// Compile one Surge `[Tailscale name]` section into a runtime configuration.
-pub(crate) fn config_from_profile(
-    profile: &Profile,
-    section_name: &str,
-) -> Result<Arc<TailscaleConfig>> {
+pub fn config_from_profile(profile: &Profile, section_name: &str) -> Result<Arc<TailscaleConfig>> {
     let section = profile
         .sections_named("Tailscale")
         .find(|section| section.arg.as_deref() == Some(section_name))
@@ -3212,7 +3198,7 @@ fn remove_runtime_socket(_path: &Path) -> io::Result<()> {
     Ok(())
 }
 
-pub(in crate::runtime) fn hex_prefix(bytes: &[u8], characters: usize) -> String {
+pub fn hex_prefix(bytes: &[u8], characters: usize) -> String {
     let encoded = hex::encode(bytes);
     encoded[..characters.min(encoded.len())].to_string()
 }

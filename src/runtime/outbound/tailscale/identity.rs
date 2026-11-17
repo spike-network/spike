@@ -56,7 +56,7 @@ impl IdentityScope {
 }
 
 /// Holds no exportable state bytes, paths, URL or serializable identity receipt.
-pub(crate) struct AuthorizedIdentity {
+pub struct AuthorizedIdentity {
     scope: IdentityScope,
     directory: String,
     storage: ProxyEditorStorageLease,
@@ -71,7 +71,7 @@ struct IdentityFingerprint {
 }
 
 impl AuthorizedIdentity {
-    pub(crate) fn scope_digest(&self) -> [u8; 32] {
+    pub fn scope_digest(&self) -> [u8; 32] {
         self.scope.0
     }
 
@@ -85,7 +85,7 @@ impl AuthorizedIdentity {
         Ok(bytes)
     }
 
-    pub(in crate::runtime) fn capture(
+    pub fn capture(
         owner: &Path,
         config: &TailscaleConfig,
         storage: ProxyEditorStorageLease,

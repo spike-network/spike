@@ -118,7 +118,7 @@ struct DrainStats {
 
 /// Recovery guidance shown when the virtual network interface stops
 /// accepting packets.
-pub(crate) const TUN_STOPPED_RECOVERY: &str =
+pub const TUN_STOPPED_RECOVERY: &str =
     "Turn enhanced mode off and on again; if it keeps happening, restart Spike.";
 const INTERACTIVE_SHUTDOWN_DEADLINE: Duration = Duration::from_secs(2);
 const SHUTDOWN_IDLE_THRESHOLD: Duration = Duration::from_secs(1);

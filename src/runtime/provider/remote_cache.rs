@@ -161,11 +161,11 @@ fn remote_fetch_flight(key: &RemoteFetchFlightKey) -> Arc<RemoteFetchFlight> {
 /// Cold startup has no complete policy graph yet, so it uses Spike's DIRECT
 /// outbound as an explicit bootstrap policy instead of a separate HTTP stack.
 #[derive(Clone, Default)]
-pub(crate) struct RemoteFetchPolicy {
+pub struct RemoteFetchPolicy {
     routing: Option<RemotePolicyRouting>,
     metrics: Option<Arc<crate::runtime::stats::RuntimeMetrics>>,
     pub(crate) require_cache_writes: bool,
-    pub(crate) pinned_cache: bool,
+    pub pinned_cache: bool,
     pub(crate) cache_generation: Option<Arc<CacheGeneration>>,
     /// Network-setting TFO override for bootstrap DIRECT dials. A live runtime
     /// dials through its engine, which already carries the override.
@@ -326,7 +326,7 @@ pub fn display_remote_resource(raw: &str) -> String {
     raw.to_string()
 }
 
-pub(crate) fn cache_file(cache_dir: &Path, namespace: &str, url: &str) -> PathBuf {
+pub fn cache_file(cache_dir: &Path, namespace: &str, url: &str) -> PathBuf {
     let mut h = Sha256::new();
     h.update(url.as_bytes());
     let hex = hex::encode(h.finalize());
@@ -369,7 +369,7 @@ pub async fn load_text(
     .await
 }
 
-pub(crate) async fn load_text_with_policy(
+pub async fn load_text_with_policy(
     path_or_url: &str,
     base_dir: &Path,
     namespace: &str,
@@ -1620,11 +1620,7 @@ fn regular_file_age(path: &Path) -> Option<Duration> {
         .ok()
 }
 
-pub(crate) fn read_bounded_bytes(
-    path: &Path,
-    max_bytes: usize,
-    reject_symlink: bool,
-) -> Result<Vec<u8>> {
+pub fn read_bounded_bytes(path: &Path, max_bytes: usize, reject_symlink: bool) -> Result<Vec<u8>> {
     if reject_symlink {
         let metadata =
             fs::symlink_metadata(path).with_context(|| format!("inspect {}", path.display()))?;
@@ -1674,7 +1670,7 @@ fn read_bounded_text(path: &Path, max_bytes: usize, reject_symlink: bool) -> Res
     String::from_utf8(bytes).with_context(|| format!("{} is not UTF-8", path.display()))
 }
 
-pub(crate) fn write_cache_atomic(path: &Path, contents: &[u8]) -> Result<()> {
+pub fn write_cache_atomic(path: &Path, contents: &[u8]) -> Result<()> {
     let parent = path.parent().context("cache path has no parent")?;
     let name = path
         .file_name()

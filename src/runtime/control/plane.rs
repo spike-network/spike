@@ -23,16 +23,16 @@ struct FetchedProvider {
 }
 
 /// Outcome of a background refresh of the resources that were due.
-pub(crate) struct DueProviderRefresh {
+pub struct DueProviderRefresh {
     /// Present when at least one resource was refreshed and activated.
-    pub(crate) reload: Option<crate::runtime::ControlReload>,
+    pub reload: Option<crate::runtime::ControlReload>,
     /// Resources that kept their previous cache because the fetch failed.
-    pub(crate) failures: Vec<String>,
+    pub failures: Vec<String>,
 }
 
 impl ControlPlane {
     #[allow(clippy::too_many_arguments)]
-    pub(crate) fn new(
+    pub fn new(
         state: Arc<ArcSwap<RuntimeSnapshot>>,
         conn_log: Arc<ConnectionLog>,
         directories: crate::runtime::RuntimeDirectories,
@@ -290,7 +290,7 @@ impl ControlPlane {
         not(any(target_os = "linux", target_os = "macos", windows)),
         allow(dead_code)
     )]
-    pub(crate) async fn handle_network_change(&self, source: &str) {
+    pub async fn handle_network_change(&self, source: &str) {
         self.handle_network_change_inner(source, false).await;
     }
 
@@ -310,7 +310,7 @@ impl ControlPlane {
     /// Reports that the virtual network interface stopped accepting packets
     /// and enhanced-mode capture was turned off as a result.
     #[cfg_attr(not(any(target_os = "macos", windows)), allow(dead_code))]
-    pub(crate) fn report_tun_stopped(&self, cause: Option<&anyhow::Error>) {
+    pub fn report_tun_stopped(&self, cause: Option<&anyhow::Error>) {
         let error = cause.map(|error| format!("{error:#}"));
         warn!(
             error = error.as_deref().unwrap_or("unknown"),
@@ -627,7 +627,7 @@ impl ControlPlane {
         self.editor_network.verify(expected)
     }
 
-    pub(crate) fn network_change_status(&self) -> crate::runtime::ControlNetworkChange {
+    pub fn network_change_status(&self) -> crate::runtime::ControlNetworkChange {
         let last = self
             .last_network_change
             .lock()
@@ -894,7 +894,7 @@ impl ControlPlane {
         self.throughput_tests.cancel(id)
     }
 
-    pub(crate) fn temporary_rules(&self) -> Vec<crate::runtime::router::TemporaryRuleEntry> {
+    pub fn temporary_rules(&self) -> Vec<crate::runtime::router::TemporaryRuleEntry> {
         self.state.load().router.temporary_rules()
     }
 
@@ -909,7 +909,7 @@ impl ControlPlane {
             .context("temporary rule was not added")
     }
 
-    pub(crate) async fn change_temporary_rules(
+    pub async fn change_temporary_rules(
         &self,
         change: TemporaryRuleChange,
     ) -> Result<Vec<crate::runtime::router::TemporaryRuleEntry>> {
@@ -1257,7 +1257,7 @@ impl ControlPlane {
         }
     }
 
-    pub(crate) async fn surge_metrics(&self) -> String {
+    pub async fn surge_metrics(&self) -> String {
         let metrics = self.metrics().await;
         let active_bans = self
             .security_bans
@@ -1488,7 +1488,7 @@ impl ControlPlane {
         self.state.load()
     }
 
-    pub(crate) fn attach_current_runtime(self: &Arc<Self>) {
+    pub fn attach_current_runtime(self: &Arc<Self>) {
         let weak = Arc::downgrade(self);
         *self
             .script_control_plane
@@ -1547,7 +1547,7 @@ impl ControlPlane {
         }
     }
 
-    pub(crate) fn take_script_events(
+    pub fn take_script_events(
         &self,
     ) -> tokio::sync::mpsc::Receiver<crate::runtime::script::ScriptEvent> {
         self.script_event_receiver
@@ -1729,7 +1729,7 @@ impl ControlPlane {
     }
 
     #[cfg_attr(not(feature = "scripting"), allow(dead_code))]
-    pub(crate) async fn call_surge_http_api(
+    pub async fn call_surge_http_api(
         self: &Arc<Self>,
         method: &str,
         path: &str,
@@ -2383,7 +2383,7 @@ impl ControlPlane {
     }
 
     #[cfg(any(target_os = "macos", windows))]
-    pub(crate) async fn set_embedded_tun_gateway(
+    pub async fn set_embedded_tun_gateway(
         &self,
         config: Option<GatewayRuntimeConfig>,
     ) -> Result<()> {
@@ -2702,8 +2702,8 @@ impl ControlPlane {
         )
     }
 
-    #[cfg(test)]
-    pub(crate) async fn refresh_providers(
+    #[cfg(any(test, feature = "test-support"))]
+    pub async fn refresh_providers(
         &self,
         force_refresh: bool,
         progress: Option<&crate::runtime::provider::refresh::ProviderRefreshProgress>,
@@ -2712,8 +2712,8 @@ impl ControlPlane {
             .await
     }
 
-    #[cfg(test)]
-    async fn reload_snapshot_with_progress(
+    #[cfg(any(test, feature = "test-support"))]
+    pub async fn reload_snapshot_with_progress(
         &self,
         scheduled_provider_refresh: bool,
         force_provider_refresh: bool,
@@ -2732,7 +2732,7 @@ impl ControlPlane {
         .await
     }
 
-    pub(crate) async fn reload_snapshot_locked(
+    pub async fn reload_snapshot_locked(
         &self,
         scheduled_provider_refresh: bool,
         force_provider_refresh: bool,
@@ -2798,7 +2798,7 @@ impl ControlPlane {
         .await
     }
 
-    pub(crate) async fn reload_managed_profile_locked(
+    pub async fn reload_managed_profile_locked(
         &self,
         profile_path: &Path,
         url: &str,
@@ -2941,7 +2941,7 @@ impl ControlPlane {
     }
 
     // Callers retain the reload and device locks through preparation and activation.
-    pub(crate) async fn activate_prepared_snapshot_locked(
+    pub async fn activate_prepared_snapshot_locked(
         &self,
         current: Arc<RuntimeSnapshot>,
         snap: Arc<RuntimeSnapshot>,
@@ -3295,7 +3295,7 @@ impl ControlPlane {
         errors
     }
 
-    pub(crate) async fn validate_profile_candidate_locked(
+    pub async fn validate_profile_candidate_locked(
         &self,
         profile_path: &Path,
         installed_modules_dir: Option<&Path>,
@@ -3364,7 +3364,7 @@ impl ControlPlane {
         Ok(())
     }
 
-    pub(crate) fn provider_refresh_status(&self) -> crate::runtime::ControlProviderRefresh {
+    pub fn provider_refresh_status(&self) -> crate::runtime::ControlProviderRefresh {
         let mut status = self.provider_refresh_state.snapshot();
         status.refreshing |= self
             .external_provider_inventory(&self.current())

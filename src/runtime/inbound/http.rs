@@ -3572,7 +3572,7 @@ where
     mitm_tls_session(ctx, engine, client, &[], peer, host, port).await
 }
 
-pub(crate) async fn run_inspect_session<S>(
+pub async fn run_inspect_session<S>(
     ctx: &InboundCtx,
     engine: &Arc<PolicyEngine>,
     client: S,

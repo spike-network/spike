@@ -91,42 +91,40 @@ pub(crate) async fn load_snapshot(
 }
 
 #[derive(Clone, Copy)]
-pub(in crate::runtime) struct SnapshotLoadOptions<'a> {
-    pub(in crate::runtime) gateway_config: Option<&'a GatewayRuntimeConfig>,
-    pub(in crate::runtime) listener_security: Option<&'a ListenerSecurityConfig>,
-    pub(in crate::runtime) candidate_listener_security: Option<&'a ListenerSecurityConfig>,
-    pub(in crate::runtime) mtproto_port: Option<u16>,
-    pub(in crate::runtime) disable_skip_proxy: bool,
-    pub(in crate::runtime) transparent_hijack_port: Option<u16>,
-    pub(in crate::runtime) allow_stale_on_error: bool,
-    pub(in crate::runtime) force_provider_refresh: bool,
-    pub(in crate::runtime) policy_path_cache_only: bool,
-    pub(in crate::runtime) remote_cache_only: bool,
-    pub(in crate::runtime) remote_cache_writes: bool,
+pub struct SnapshotLoadOptions<'a> {
+    pub gateway_config: Option<&'a GatewayRuntimeConfig>,
+    pub listener_security: Option<&'a ListenerSecurityConfig>,
+    pub candidate_listener_security: Option<&'a ListenerSecurityConfig>,
+    pub mtproto_port: Option<u16>,
+    pub disable_skip_proxy: bool,
+    pub transparent_hijack_port: Option<u16>,
+    pub allow_stale_on_error: bool,
+    pub force_provider_refresh: bool,
+    pub policy_path_cache_only: bool,
+    pub remote_cache_only: bool,
+    pub remote_cache_writes: bool,
     /// Editor construction reads dependencies here while runtime state remains
     /// in isolated `directories`. Only cache-only, non-activating builds qualify.
-    pub(in crate::runtime) editor_source_directories:
-        Option<&'a crate::runtime::RuntimeDirectories>,
-    pub(in crate::runtime) retain_profile_documents: bool,
-    pub(in crate::runtime) refresh_geoip: bool,
-    pub(in crate::runtime) cache_generation: Option<&'a Arc<CacheGeneration>>,
-    pub(in crate::runtime) provider_refresh_progress: Option<&'a ProviderRefreshProgress>,
-    pub(in crate::runtime) require_complete_policy_paths: bool,
-    pub(in crate::runtime) activate_runtime_state: bool,
-    pub(in crate::runtime) activate_selection_state: bool,
-    pub(in crate::runtime) remote_policy: Option<&'a RuntimeSnapshot>,
-    pub(in crate::runtime) reuse_geoip: Option<&'a Arc<GeoDb>>,
-    pub(in crate::runtime) reuse_script_store: Option<&'a Arc<crate::runtime::script::ScriptStore>>,
-    pub(in crate::runtime) bundled_geodata: Option<&'a geoip::BundledGeodata>,
-    pub(in crate::runtime) installed_modules_dir: Option<&'a Path>,
-    pub(in crate::runtime) module_source_overrides:
-        Option<&'a crate::profile::ModuleSourceOverrides>,
-    pub(in crate::runtime) runtime_metrics: &'a Arc<crate::runtime::stats::RuntimeMetrics>,
-    pub(in crate::runtime) network: Option<&'a crate::profile::SubnetNetwork>,
+    pub editor_source_directories: Option<&'a crate::runtime::RuntimeDirectories>,
+    pub retain_profile_documents: bool,
+    pub refresh_geoip: bool,
+    pub cache_generation: Option<&'a Arc<CacheGeneration>>,
+    pub provider_refresh_progress: Option<&'a ProviderRefreshProgress>,
+    pub require_complete_policy_paths: bool,
+    pub activate_runtime_state: bool,
+    pub activate_selection_state: bool,
+    pub remote_policy: Option<&'a RuntimeSnapshot>,
+    pub reuse_geoip: Option<&'a Arc<GeoDb>>,
+    pub reuse_script_store: Option<&'a Arc<crate::runtime::script::ScriptStore>>,
+    pub bundled_geodata: Option<&'a geoip::BundledGeodata>,
+    pub installed_modules_dir: Option<&'a Path>,
+    pub module_source_overrides: Option<&'a crate::profile::ModuleSourceOverrides>,
+    pub runtime_metrics: &'a Arc<crate::runtime::stats::RuntimeMetrics>,
+    pub network: Option<&'a crate::profile::SubnetNetwork>,
 }
 
 impl<'a> SnapshotLoadOptions<'a> {
-    pub(in crate::runtime) fn for_editor(
+    pub fn for_editor(
         source: &'a crate::runtime::RuntimeDirectories,
         security: &'a ListenerSecurityConfig,
         metrics: &'a Arc<crate::runtime::stats::RuntimeMetrics>,
@@ -164,7 +162,7 @@ impl<'a> SnapshotLoadOptions<'a> {
 }
 
 #[allow(clippy::too_many_arguments)]
-pub(in crate::runtime) async fn load_snapshot_at_revision(
+pub async fn load_snapshot_at_revision(
     profile_path: &Path,
     selects: Vec<(String, String)>,
     revision: u64,
@@ -196,7 +194,7 @@ pub(in crate::runtime) async fn load_snapshot_at_revision(
 }
 
 #[allow(clippy::too_many_arguments)]
-pub(in crate::runtime) async fn load_editor_snapshot_with_draft(
+pub async fn load_editor_snapshot_with_draft(
     profile_path: &Path,
     revision: u64,
     stores: &RuntimeStores,
@@ -231,7 +229,7 @@ pub(in crate::runtime) async fn load_editor_snapshot_with_draft(
 }
 
 #[allow(clippy::too_many_arguments)]
-pub(in crate::runtime) async fn load_editor_publication_snapshot(
+pub async fn load_editor_publication_snapshot(
     profile_path: &Path,
     revision: u64,
     stores: &RuntimeStores,
@@ -266,7 +264,7 @@ pub(in crate::runtime) async fn load_editor_publication_snapshot(
 }
 
 #[allow(clippy::too_many_arguments)]
-pub(in crate::runtime) async fn load_publication_runtime_snapshot(
+pub async fn load_publication_runtime_snapshot(
     profile_path: &Path,
     revision: u64,
     stores: &RuntimeStores,
@@ -2276,7 +2274,7 @@ mod tests {
         std::fs::write(&path, text).unwrap();
         let profile = parse_str(text, &ParseOptions::default()).unwrap();
         let baseline = tailscale::config_from_profile(&profile, "mock-tailnet").unwrap();
-        tailscale::install_mock_registered_identity(
+        tailscale::registry::fixtures::install_fixture(
             &path,
             &baseline,
             &source.state_dir,

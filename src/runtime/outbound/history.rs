@@ -36,7 +36,7 @@ fn with_http_upgrade(mut material: serde_json::Value, http_upgrade: bool) -> ser
 impl Outbound {
     /// None means identity could not be encoded; callers must discard history.
     /// Exhaustive field patterns deliberately require review for new parameters.
-    pub(crate) fn history_fingerprint(&self) -> Option<[u8; 32]> {
+    pub fn history_fingerprint(&self) -> Option<[u8; 32]> {
         let material = match self {
             Self::Direct => json!("direct"),
             Self::Reject(policy) => json!(["reject", policy.name()]),

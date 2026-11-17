@@ -769,7 +769,7 @@ impl RuntimeMetrics {
         }
     }
 
-    pub(crate) fn interface_traffic_snapshot(&self) -> InterfaceTrafficSnapshot {
+    pub fn interface_traffic_snapshot(&self) -> InterfaceTrafficSnapshot {
         self.interface_traffic.snapshot()
     }
 
@@ -796,7 +796,7 @@ impl RuntimeMetrics {
         }
     }
 
-    pub(crate) fn new() -> Arc<Self> {
+    pub fn new() -> Arc<Self> {
         Arc::new(Self::default())
     }
 
@@ -1023,7 +1023,7 @@ enum ConnectionCancellation {
 }
 
 #[derive(Debug, Clone)]
-pub(crate) struct ConnectionActivityMarker {
+pub struct ConnectionActivityMarker {
     counters: Arc<ConnectionCounters>,
     started: Instant,
     runtime_metrics: Arc<RuntimeMetrics>,
@@ -1076,13 +1076,13 @@ impl ConnectionActivityMarker {
         )
     }
 
-    pub(crate) fn add_upload_bytes(&self, bytes: usize) {
+    pub fn add_upload_bytes(&self, bytes: usize) {
         let bytes = u64::try_from(bytes).unwrap_or(u64::MAX);
         self.runtime_metrics.add_upload_bytes(bytes);
         saturating_atomic_add(&self.counters.upload_bytes.0, bytes);
     }
 
-    pub(crate) fn add_download_bytes(&self, bytes: usize) {
+    pub fn add_download_bytes(&self, bytes: usize) {
         let bytes = u64::try_from(bytes).unwrap_or(u64::MAX);
         self.runtime_metrics.add_download_bytes(bytes);
         saturating_atomic_add(&self.counters.download_bytes.0, bytes);
@@ -1130,7 +1130,7 @@ fn monotonic_millis() -> u64 {
         .min(u64::MAX as u128) as u64
 }
 
-pub(crate) struct TrackedConnection {
+pub struct TrackedConnection {
     id: u64,
     cancellation: watch::Receiver<ConnectionCancellation>,
     activity: ConnectionActivityMarker,
@@ -1140,7 +1140,7 @@ pub(crate) struct TrackedConnection {
 }
 
 impl TrackedConnection {
-    pub(crate) fn id(&self) -> u64 {
+    pub fn id(&self) -> u64 {
         self.id
     }
 
@@ -1152,7 +1152,7 @@ impl TrackedConnection {
         *self.cancellation.borrow() == ConnectionCancellation::SystemWake
     }
 
-    pub(crate) fn activity_marker(&self) -> ConnectionActivityMarker {
+    pub fn activity_marker(&self) -> ConnectionActivityMarker {
         self.activity.clone()
     }
 
@@ -1349,7 +1349,7 @@ pub(crate) struct ConnectionMetricsSnapshot {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum KillConnectionStatus {
+pub enum KillConnectionStatus {
     Requested,
     AlreadyRequested,
     NotFound,
@@ -1445,8 +1445,8 @@ impl ConnectionLog {
         Self::new_inner_with_capture(max_recent, Some(events), runtime_metrics, capture_path)
     }
 
-    #[cfg(any(test, feature = "bench-internals"))]
-    pub(crate) fn new_inner(
+    #[cfg(any(test, feature = "bench-internals", feature = "test-support"))]
+    pub fn new_inner(
         max_recent: usize,
         events: Option<Arc<RuntimeEventLog>>,
         runtime_metrics: Arc<RuntimeMetrics>,
@@ -1492,7 +1492,7 @@ impl ConnectionLog {
         Arc::clone(&self.http_capture)
     }
 
-    pub(crate) fn runtime_metrics(&self) -> Arc<RuntimeMetrics> {
+    pub fn runtime_metrics(&self) -> Arc<RuntimeMetrics> {
         Arc::clone(&self.runtime_metrics)
     }
 

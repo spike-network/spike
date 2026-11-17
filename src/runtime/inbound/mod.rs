@@ -8,9 +8,8 @@ pub mod relay_bench {
     pub use super::http::relay_bench::*;
 }
 
-pub(crate) use http::{
-    RelayObservers, accepts_request_head, relay, relay_observing, run_inspect_session,
-};
+pub use http::run_inspect_session;
+pub(crate) use http::{RelayObservers, accepts_request_head, relay, relay_observing};
 pub use mixed::handle_connection;
 
 use crate::runtime::ProxyAuth;
@@ -41,7 +40,7 @@ use tokio::sync::watch;
 use tokio::time::Instant;
 
 /// Resolve policy with full request context.
-pub(crate) struct ResolvedPolicy {
+pub struct ResolvedPolicy {
     pub evaluation_duration: Option<Duration>,
     pub policy: String,
     pub always_capture: Option<String>,
@@ -93,7 +92,7 @@ fn resolved_policy_from_detail(
 }
 
 #[cfg_attr(not(feature = "scripting"), allow(dead_code))]
-pub(crate) async fn resolve_policy_meta(
+pub async fn resolve_policy_meta(
     general: &GeneralSettings,
     router: &Router,
     dns: &Arc<DnsResolver>,
@@ -360,7 +359,7 @@ pub(crate) fn base_meta(
 
 /// Shared context for inbound handlers.
 #[derive(Clone)]
-pub(crate) struct InboundCtx {
+pub struct InboundCtx {
     pub router: Arc<Router>,
     pub general: Arc<GeneralSettings>,
     pub dns: Arc<DnsResolver>,
@@ -409,7 +408,7 @@ impl InboundCtx {
 }
 
 #[derive(Clone)]
-pub(crate) struct ConnectionActivity {
+pub struct ConnectionActivity {
     sender: watch::Sender<Instant>,
     connection_marker: Arc<ArcSwapOption<ConnectionActivityMarker>>,
     pending_upload_bytes: Arc<std::sync::atomic::AtomicU64>,
@@ -426,7 +425,7 @@ const MARK_THROTTLE_US: u64 = 100_000;
 
 /// Accurate idle signal: exact last-activity timestamp plus a (throttled)
 /// watch used purely as a wakeup.
-pub(crate) struct IdleSignal {
+pub struct IdleSignal {
     receiver: watch::Receiver<Instant>,
     epoch: Instant,
     last_activity_us: Arc<std::sync::atomic::AtomicU64>,
@@ -442,7 +441,7 @@ impl IdleSignal {
 }
 
 impl ConnectionActivity {
-    pub(crate) fn channel() -> (Self, IdleSignal) {
+    pub fn channel() -> (Self, IdleSignal) {
         let epoch = Instant::now();
         let (sender, receiver) = watch::channel(epoch);
         let last_activity_us = Arc::new(std::sync::atomic::AtomicU64::new(0));

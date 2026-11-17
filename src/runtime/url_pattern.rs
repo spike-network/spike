@@ -12,7 +12,7 @@ use regex_syntax::hir::literal::{ExtractKind, Extractor};
 use std::ops::Deref;
 
 #[derive(Debug, Clone)]
-pub(crate) struct UrlPattern {
+pub struct UrlPattern {
     regex: Regex,
     /// Lowercase hosts one of which every matching URL must carry, or `None`
     /// when the pattern does not pin its host.

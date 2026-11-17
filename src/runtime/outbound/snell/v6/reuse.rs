@@ -270,8 +270,8 @@ fn sync_pool_metrics(pool: &V6ReusePool) {
     );
 }
 
-#[cfg(test)]
-pub(crate) fn ready_session_count(
+#[cfg(any(test, feature = "test-support"))]
+pub fn ready_session_count(
     client: &SnellV6Client,
     scope: &str,
     server: &str,
@@ -722,9 +722,9 @@ async fn open_on_transport(
 /// `store_scope` maps the fresh transport's actual route chain to the
 /// scope the new session is stored under (`None` keeps the lookup scope),
 /// so a selection race cannot pool a session under the wrong hop path.
-#[cfg(test)]
+#[cfg(any(test, feature = "test-support"))]
 #[allow(clippy::too_many_arguments)] // test helper preserves concise protocol fixtures
-pub(crate) async fn dial_reused<F, Fut, S>(
+pub async fn dial_reused<F, Fut, S>(
     client: SnellV6Client,
     scope: &str,
     server: &str,

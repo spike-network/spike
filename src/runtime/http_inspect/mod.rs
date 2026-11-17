@@ -20,9 +20,9 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 pub(crate) use application::{client_application, server_application};
-pub(crate) use body::{BodyDirection, BodyRewriteRules};
+pub use body::{BodyDirection, BodyRewriteRules};
 pub(crate) use map_local::MapLocalRules;
-pub(crate) use map_local::read_editor_map_local_binding;
+pub use map_local::read_editor_map_local_binding;
 pub(crate) use mitm::MitmRuntime;
 #[cfg(test)]
 pub(crate) use mitm::tests::sample_runtime as sample_mitm_runtime;
@@ -32,10 +32,10 @@ pub(crate) use peek::{
 #[cfg(test)]
 pub(crate) use quic_sni::test_packets as quic_test_packets;
 pub(crate) use quic_sni::{QuicHello, QuicHelloAssembler};
-pub(crate) use rewrite::{RewriteRules, UrlRewriteOutcome};
+pub use rewrite::{RewriteRules, UrlRewriteOutcome};
 
 #[derive(Clone, Default)]
-pub(crate) struct HttpInspectConfig {
+pub struct HttpInspectConfig {
     pub rewrite: RewriteRules,
     pub body: BodyRewriteRules,
     pub map_local: MapLocalRules,
@@ -44,7 +44,7 @@ pub(crate) struct HttpInspectConfig {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) enum InspectAction {
+pub enum InspectAction {
     None,
     MitmTls { host: String },
     InspectHttp { host: String },

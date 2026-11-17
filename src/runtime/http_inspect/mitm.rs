@@ -59,7 +59,7 @@ enum ClientSourceMatcher {
     Cidr { addr: IpAddr, prefix: u8 },
 }
 
-pub(crate) struct MitmRuntime {
+pub struct MitmRuntime {
     hostname: MitmHostList,
     hostname_disabled: MitmHostList,
     client_source: ClientSourceList,

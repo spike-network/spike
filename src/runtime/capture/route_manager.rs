@@ -11,7 +11,7 @@ use anyhow::Context;
 use anyhow::Result;
 use std::path::Path;
 
-pub(crate) enum TunRouteManager {
+pub enum TunRouteManager {
     #[cfg(target_os = "linux")]
     Linux(LinuxRouteManager),
     #[cfg(target_os = "macos")]

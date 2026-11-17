@@ -1,6 +1,6 @@
 use anyhow::{Result, anyhow, ensure};
 use serde_json::{Value, json};
-use spike_core::runtime::editor::profile_unlink_transaction::CachedProfileGraphCopyPreparation;
+use spike_editor::profile_unlink_transaction::CachedProfileGraphCopyPreparation;
 use std::collections::BTreeMap;
 use std::sync::{Arc, LazyLock, Mutex};
 

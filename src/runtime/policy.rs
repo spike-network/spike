@@ -938,7 +938,7 @@ impl PolicyTable {
         &self.external_leaves
     }
 
-    pub(crate) fn policy_path_content_binding(&self) -> blake3::Hash {
+    pub fn policy_path_content_binding(&self) -> blake3::Hash {
         self.policy_path_binding
     }
 
@@ -1971,8 +1971,8 @@ pub(crate) fn outbound_from_proxy_body_with_profile(
     Ok(leaf_from_proxy_body_with_keystore(body, &keystore, Some(profile))?.outbound)
 }
 
-#[cfg(test)]
-pub(crate) fn test_client_pkcs12(password: &str) -> String {
+#[cfg(any(test, feature = "test-support"))]
+pub fn test_client_pkcs12(password: &str) -> String {
     use base64::Engine as _;
 
     let certified = rcgen::generate_simple_self_signed(vec!["client.example.test".into()]).unwrap();

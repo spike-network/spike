@@ -119,11 +119,11 @@ impl ModuleCatalog {
         Ok(self.load_index()?.modules)
     }
 
-    pub(crate) fn local_instances(&self) -> Result<BTreeMap<PathBuf, LocalModuleInstance>> {
+    pub fn local_instances(&self) -> Result<BTreeMap<PathBuf, LocalModuleInstance>> {
         Ok(self.load_index()?.local_instances)
     }
 
-    pub(crate) fn set_local_instance(
+    pub fn set_local_instance(
         &self,
         path: &Path,
         enabled: Option<bool>,
@@ -152,7 +152,7 @@ impl ModuleCatalog {
         self.store_index(&index)
     }
 
-    pub(crate) fn merge_enabled_local_into_profile(
+    pub fn merge_enabled_local_into_profile(
         &self,
         profile: &mut Profile,
         profile_path: &Path,
@@ -231,7 +231,7 @@ impl ModuleCatalog {
         Ok(())
     }
 
-    pub(crate) fn local_arguments(&self) -> Result<crate::profile::ModuleSourceArguments> {
+    pub fn local_arguments(&self) -> Result<crate::profile::ModuleSourceArguments> {
         Ok(self
             .local_instances()?
             .into_iter()
@@ -348,7 +348,7 @@ impl ModuleCatalog {
         crate::profile::inspect_module_source(&text).map_err(|error| anyhow::anyhow!(error))
     }
 
-    pub(crate) fn instance_arguments(&self) -> Result<crate::profile::ModuleInstanceArguments> {
+    pub fn instance_arguments(&self) -> Result<crate::profile::ModuleInstanceArguments> {
         let mut arguments = BTreeMap::new();
         for module in self.list()? {
             crate::profile::validate_module_argument_overrides(&module.arguments)

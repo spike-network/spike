@@ -36,7 +36,7 @@ use arc_swap::ArcSwapOption;
 use dial::*;
 pub(crate) use probe::HTTP_PROBE_USER_AGENT;
 pub(crate) use probe::ProbeTarget;
-pub(crate) use probe::http_probe_once;
+pub use probe::http_probe_once;
 pub(crate) use probe::probe_leaves_pooled;
 pub(crate) use probe::selection_first;
 pub(crate) use probe::validate_probe_url;
@@ -154,7 +154,7 @@ pub(crate) struct UdpGroupChoice {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct GroupProbeResult {
+pub struct GroupProbeResult {
     pub member: String,
     pub paths: Vec<Vec<String>>,
     pub underlying: Option<String>,
@@ -165,14 +165,14 @@ pub(crate) struct GroupProbeResult {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct GroupProbeSnapshot {
+pub struct GroupProbeSnapshot {
     pub ok: bool,
     pub latency_ms: Option<u64>,
     pub checked_at_unix_ms: u64,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct GroupUdpProbeResult {
+pub struct GroupUdpProbeResult {
     pub ok: bool,
     pub latency_ms: Option<u64>,
     pub error: Option<String>,

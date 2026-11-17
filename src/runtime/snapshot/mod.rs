@@ -5,13 +5,14 @@ pub(crate) mod control_tls;
 mod facts;
 mod network;
 
-pub(super) use builder::load_editor_publication_snapshot;
-pub(super) use builder::load_editor_snapshot_with_draft;
-pub(super) use builder::load_publication_runtime_snapshot;
+pub use builder::load_editor_publication_snapshot;
+pub use builder::load_editor_snapshot_with_draft;
+pub use builder::load_publication_runtime_snapshot;
 
+pub use builder::SnapshotLoadOptions;
+pub use builder::load_snapshot_at_revision;
 pub(super) use builder::{
-    SnapshotLoadOptions, apply_group_selections, load_snapshot, load_snapshot_at_revision,
-    log_selection_warning_entries, log_selection_warnings,
+    apply_group_selections, load_snapshot, log_selection_warning_entries, log_selection_warnings,
 };
 
 use crate::runtime::capture::gateway::GatewayRuntimePolicy;
@@ -34,13 +35,12 @@ pub struct RuntimeSnapshot {
     pub profile: Arc<crate::profile::Profile>,
     pub(crate) ruleset_resources: Vec<crate::profile::RemoteRuleset>,
     pub(crate) ruleset_source_references: crate::profile::RulesetSourceReferences,
-    pub(crate) ruleset_content_binding: blake3::Hash,
-    pub(crate) remote_profile_documents:
-        crate::runtime::provider::remote_include::RemoteProfileDocuments,
-    pub(crate) remote_rule_documents: Option<std::collections::HashMap<String, String>>,
+    pub ruleset_content_binding: blake3::Hash,
+    pub remote_profile_documents: crate::runtime::provider::remote_include::RemoteProfileDocuments,
+    pub remote_rule_documents: Option<std::collections::HashMap<String, String>>,
     pub general: Arc<GeneralSettings>,
     pub(crate) network_setting: Option<crate::runtime::ssid_setting::ResolvedNetworkSetting>,
-    pub(crate) network_context: Option<Arc<crate::profile::SubnetNetwork>>,
+    pub network_context: Option<Arc<crate::profile::SubnetNetwork>>,
     pub router: Arc<Router>,
     pub engine: Arc<PolicyEngine>,
     pub dns: Arc<DnsResolver>,
@@ -58,12 +58,12 @@ pub struct RuntimeSnapshot {
     pub(crate) port_forwarding: Arc<[crate::profile::PortForwardingConfig]>,
     pub(crate) control_tls: Option<Arc<rustls::ServerConfig>>,
     pub(crate) selection_warnings: Vec<SelectionWarning>,
-    pub(crate) provider_refresh: ProviderRefreshPlan,
+    pub provider_refresh: ProviderRefreshPlan,
     pub(crate) testing: crate::profile::TestingConfig,
-    pub(crate) http_inspect: Arc<crate::runtime::http_inspect::HttpInspectConfig>,
+    pub http_inspect: Arc<crate::runtime::http_inspect::HttpInspectConfig>,
     pub(crate) ip_rewrite: Arc<crate::profile::IpRewriteRules>,
-    pub(crate) scripts: Arc<crate::runtime::script::ScriptRuntime>,
-    pub(crate) panels: crate::runtime::panel::Panels,
+    pub scripts: Arc<crate::runtime::script::ScriptRuntime>,
+    pub panels: crate::runtime::panel::Panels,
     reload_facts: std::sync::OnceLock<facts::ReloadFacts>,
 }
 
@@ -78,15 +78,15 @@ pub(crate) struct SelectionWarning {
 #[derive(Clone)]
 pub struct RuntimeStores {
     /// Capture the identity at open time; a profile alias may later be retargeted.
-    pub(super) profile: PathBuf,
-    pub(super) selection: Arc<SelectionStore>,
-    pub(super) group_runtime: Arc<GroupRuntimeStore>,
-    pub(super) fake_ip: Arc<FakeIpStore>,
-    pub(super) device: Arc<DeviceStore>,
+    pub profile: PathBuf,
+    pub selection: Arc<SelectionStore>,
+    pub group_runtime: Arc<GroupRuntimeStore>,
+    pub fake_ip: Arc<FakeIpStore>,
+    pub device: Arc<DeviceStore>,
 }
 
 impl RuntimeStores {
-    pub(crate) async fn is_profile(&self, profile: &Path) -> bool {
+    pub async fn is_profile(&self, profile: &Path) -> bool {
         tokio::fs::canonicalize(profile)
             .await
             .is_ok_and(|candidate| self.profile == candidate)
@@ -96,11 +96,11 @@ impl RuntimeStores {
         Self::open_with_activity(profile, state_root, true).await
     }
 
-    pub(crate) async fn open_for_reload(profile: &Path, state_root: &Path) -> Self {
+    pub async fn open_for_reload(profile: &Path, state_root: &Path) -> Self {
         Self::open_with_activity(profile, state_root, false).await
     }
 
-    pub(crate) async fn open_for_editor(profile: &Path, state_root: &Path) -> Self {
+    pub async fn open_for_editor(profile: &Path, state_root: &Path) -> Self {
         let identity = tokio::fs::canonicalize(profile)
             .await
             .unwrap_or_else(|_| profile.to_path_buf());
@@ -153,7 +153,7 @@ impl RuntimeSnapshot {
             .is_some_and(|gateway| gateway.capture_restart_required())
     }
 
-    pub(crate) async fn prepare_remote_cache(&self) -> anyhow::Result<()> {
+    pub async fn prepare_remote_cache(&self) -> anyhow::Result<()> {
         if let Some(generation) = &self.cache_generation {
             let generation = Arc::clone(generation);
             tokio::task::spawn_blocking(move || generation.prepare_commit()).await??;

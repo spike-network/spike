@@ -95,12 +95,12 @@ fn rename_selection(directory: &Anchor, source: &str, target: &str, exchange: bo
 }
 
 impl Registration {
-    pub(in crate::runtime) fn fence_save_rollback(&mut self) -> Result<()> {
+    pub fn fence_save_rollback(&mut self) -> Result<()> {
         self.verify_exchanged()?;
         self.save_decided = true;
         Ok(())
     }
-    pub(in crate::runtime) fn verify_exchanged(&self) -> Result<()> {
+    pub fn verify_exchanged(&self) -> Result<()> {
         ensure!(
             self.selection_exchanged
                 .load(std::sync::atomic::Ordering::Acquire)
@@ -113,7 +113,7 @@ impl Registration {
         self.verify()
     }
 
-    pub(in crate::runtime) fn finalize_committed_identity(
+    pub fn finalize_committed_identity(
         &mut self,
         permit: &super::super::CommittedIdentityPermit,
         handoff: &PreviousSelectionHandoff,
@@ -180,7 +180,7 @@ impl Registration {
         permit.verify_journal()
     }
 
-    pub(in crate::runtime) fn exchange_selection(
+    pub fn exchange_selection(
         &mut self,
         permit: &super::super::SelectionExchangePermit,
         handoff: &PreviousSelectionHandoff,

@@ -153,7 +153,7 @@ trait TproxyOps: Send + Sync {
     fn delete_route(&self, resources: &ManagedTproxyResources) -> Result<()>;
 }
 
-pub(crate) struct LinuxTproxyManager {
+pub struct LinuxTproxyManager {
     profile_path: PathBuf,
     state_path: PathBuf,
     namespace_inode: u64,

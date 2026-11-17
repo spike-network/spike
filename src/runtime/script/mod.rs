@@ -12,7 +12,7 @@ mod http_client;
 mod parse;
 mod source_binding;
 mod source_editor;
-pub(crate) use source_binding::read_editor_script_binding;
+pub use source_binding::read_editor_script_binding;
 #[cfg_attr(not(feature = "scripting"), allow(dead_code))]
 mod store;
 
@@ -44,7 +44,7 @@ pub use source_editor::{
 };
 pub(crate) use store::ScriptStore;
 
-pub(crate) struct ScriptEvent {
+pub struct ScriptEvent {
     pub name: &'static str,
     pub data: Value,
     // Keep the committed revision's dependencies alive until its event finishes.
@@ -253,7 +253,7 @@ impl ScriptRuntime {
         parse_dns_result(&output.value)
     }
 
-    pub(crate) async fn evaluate_text(
+    pub async fn evaluate_text(
         &self,
         source: &str,
         mock_type: &str,

@@ -171,7 +171,7 @@ impl ProxyEditorStorage {
         Self::create_at(parent, active, None)
     }
 
-    pub(crate) fn create_temporary(active: &RuntimeDirectories) -> Result<Self> {
+    pub fn create_temporary(active: &RuntimeDirectories) -> Result<Self> {
         Self::create_in_temporary_parent(&std::env::temp_dir(), active)
     }
 
@@ -200,7 +200,7 @@ impl ProxyEditorStorage {
         Self::create_at(parent, active, None)
     }
 
-    pub(crate) fn create_child(
+    pub fn create_child(
         parent_lease: ProxyEditorStorageLease,
         active: &RuntimeDirectories,
     ) -> Result<Self> {
@@ -278,7 +278,7 @@ impl ProxyEditorStorage {
         Ok(ProxyEditorStorageLease(Arc::clone(storage)))
     }
 
-    pub(crate) fn verify_lease(&self, lease: &ProxyEditorStorageLease) -> Result<()> {
+    pub fn verify_lease(&self, lease: &ProxyEditorStorageLease) -> Result<()> {
         let current = self.lease()?;
         lease.verify()?;
         ensure!(
@@ -369,23 +369,24 @@ impl ProxyEditorStorageLease {
         self.0.verify(false)
     }
 
-    pub(crate) fn mark_failed(&self) {
+    pub fn mark_failed(&self) {
         self.0.failed.store(true, Ordering::Release);
     }
 }
 
-#[cfg(all(test, unix))]
-pub(in crate::runtime) mod tests {
+#[cfg(all(unix, any(test, feature = "test-support")))]
+pub mod fixtures {
     use super::*;
-    use std::os::unix::fs::{DirBuilderExt as _, PermissionsExt as _, symlink};
+    use std::os::unix::fs::DirBuilderExt as _;
 
-    pub(crate) struct Fixture {
-        pub(crate) parent: PathBuf,
-        pub(crate) active: RuntimeDirectories,
+    /// Temporary runtime directories for storage tests.
+    pub struct Fixture {
+        pub parent: PathBuf,
+        pub active: RuntimeDirectories,
     }
 
     impl Fixture {
-        pub(crate) fn new() -> Self {
+        pub fn new() -> Self {
             // Keep real Unix-socket fixtures below macOS's sockaddr path limit.
             let path = Path::new("/tmp").join(format!("se-test-{:016x}", rand::random::<u64>()));
             std::fs::DirBuilder::new()
@@ -403,11 +404,25 @@ pub(in crate::runtime) mod tests {
         }
     }
 
+    impl Default for Fixture {
+        fn default() -> Self {
+            Self::new()
+        }
+    }
+
     impl Drop for Fixture {
         fn drop(&mut self) {
             std::fs::remove_dir_all(&self.parent).unwrap();
         }
     }
+}
+
+#[cfg(all(test, unix))]
+pub(in crate::runtime) mod tests {
+    use super::*;
+    use std::os::unix::fs::{DirBuilderExt as _, PermissionsExt as _, symlink};
+
+    pub(crate) use super::fixtures::Fixture;
 
     #[test]
     fn editor_temporary_namespace_keeps_children_private_and_retains_parent_ownership() {

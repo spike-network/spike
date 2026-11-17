@@ -12,8 +12,9 @@ pub(crate) mod compat;
 mod control;
 mod device;
 mod directories;
-pub mod editor;
 mod editor_storage;
+#[doc(hidden)]
+pub mod editor_support;
 pub(crate) mod effective_config;
 #[doc(hidden)]
 pub use editor_storage::{ProxyEditorStorage, ProxyEditorStorageLease};
@@ -44,7 +45,6 @@ pub(crate) mod observability;
 pub use network::{NetworkUnavailable, WINDOWS_TUN_ADAPTER};
 mod ssid_setting;
 pub use control::editor_network::EditorNetworkRevision;
-pub use editor::control::EditorControl;
 mod outbound;
 mod panel;
 pub mod profile_import;
@@ -196,49 +196,6 @@ pub use control::{
 };
 pub use directories::{DirectoryOverrides, RuntimeDirectories};
 pub use dns::{dns_script_names, inspect_host_mapping};
-pub use editor::control::EditorTestInputs;
-pub use editor::control::{
-    EditorDraftConfiguration, EditorDraftDependencies, EditorDraftTestRequest,
-    EditorDraftTestSession, EditorDraftTestSource, EditorDraftTestTask, EditorDraftTestTaskStatus,
-    EditorHttpProbeResult, EditorProtocolProbeResult, EditorUdpProbeResult,
-};
-pub use editor::control::{
-    EditorPreparedTailscalePublication, EditorStagedTailscaleIdentity,
-    EditorTailscaleAuthorizationProgress, EditorTailscaleAuthorizationRequest,
-    EditorTailscaleAuthorizationSession, EditorTailscaleAuthorizationStage,
-    EditorTailscaleAuthorizationTask, EditorTailscaleAuthorizationTaskStatus,
-    EditorTailscaleAuthorizationTaskView, EditorTailscaleCandidateFile,
-    EditorTailscaleCopyCreationCheckpoint, EditorTailscaleCopyCreationReceipt,
-    EditorTailscaleCopyFileReceipt, EditorTailscaleCopySavePreview, EditorTailscaleFileReceipt,
-    EditorTailscaleJournalInspection, EditorTailscaleJournalState, EditorTailscaleRestoreReceipt,
-    EditorTailscaleSavePreview, EditorTailscaleSaveRejection,
-};
-pub use editor::domain_set_editor::{
-    DomainSetDocument, DomainSetEditPlan, DomainSetEditRequest, DomainSetReadRequest,
-    LocalRuleResourceSnapshotDocument, LocalRuleResourceSnapshotRequest,
-    NestedRuleResourceDocument, NestedRuleResourceEditRequest, NestedRuleResourceReadRequest,
-    RuleResourceDocument, RuleResourceEditRequest, RuleResourceReadRequest, RuleResourceSelection,
-    RuleResourceSourceEditRequest, RuleResourceSourceRequest, RuleResourceSources,
-    RuleResourceViewRequest, plan_domain_set_resource_edit, plan_nested_rule_resource_edit,
-    plan_rule_resource_edit, plan_rule_resource_source_edit, read_domain_set_resource,
-    read_nested_rule_resource, read_rule_resource, read_rule_resource_sources,
-};
-pub use editor::general_service_preview::{
-    GeneralProxyListenerOverrides, GeneralProxyRemoteAccess,
-    GeneralProxyRemoteAccessUnavailableReason, GeneralServiceNotice, GeneralServicePreview,
-    GeneralServicePreviewState, migrate_general_proxy_listeners_for_editor,
-    migrate_general_proxy_listeners_with_overrides_for_editor,
-    preview_general_proxy_remote_access_for_editor,
-    preview_general_proxy_remote_access_with_overrides_for_editor, preview_general_services,
-    set_general_proxy_remote_access_for_editor,
-    set_general_proxy_remote_access_with_overrides_for_editor,
-};
-pub use editor::mtproto_editor::{
-    MTPROTO_EDITOR_FIELDS, update_mtproto_editor_source, validate_mtproto_editor_file,
-};
-pub use editor::tailscale_editor::{
-    update_tailscale_editor_source, validate_tailscale_editor_file,
-};
 pub use effective_config::{
     EFFECTIVE_CONFIG_SCHEMA_VERSION, EffectiveConfig, EffectiveConfigOptions, EffectiveDirectories,
     EffectiveDns, EffectiveEncryptedDns, EffectiveGroup, EffectiveListener, EffectiveOutbound,

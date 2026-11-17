@@ -591,7 +591,7 @@ fn ensure_command_success(output: &Output, context: &str) -> Result<()> {
     )
 }
 
-pub(crate) struct MacosRouteManager {
+pub struct MacosRouteManager {
     profile_path: PathBuf,
     state_path: PathBuf,
     effective_uid: u32,

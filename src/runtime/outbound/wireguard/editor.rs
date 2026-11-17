@@ -133,7 +133,7 @@ fn validate_wireguard_editor_source_impl(source: &str, name: &str, complete: boo
     validate_wireguard_editor_fields(&parsed, name, complete)
 }
 
-pub(crate) fn validate_wireguard_editor_fields(
+pub fn validate_wireguard_editor_fields(
     parsed: &profile::Profile,
     name: &str,
     complete: bool,
@@ -237,10 +237,7 @@ pub fn validate_wireguard_editor_file(path: &std::path::Path, name: &str) -> Res
     validate_wireguard_editor_profile(&profile, name)
 }
 
-pub(crate) fn validate_wireguard_editor_profile(
-    profile: &profile::Profile,
-    name: &str,
-) -> Result<()> {
+pub fn validate_wireguard_editor_profile(profile: &profile::Profile, name: &str) -> Result<()> {
     config_from_profile(profile, name).map_err(|_| anyhow!(
         "WireGuard requires one private key, a local tunnel address and at least one peer; DNS servers need a matching address family and peer route"
     ))?;
@@ -285,7 +282,7 @@ pub fn update_wireguard_editor_draft(
     update_wireguard_editor_draft_impl(source, name, changes, declarations, blocks, fragment, false)
 }
 
-pub(crate) fn update_wireguard_editor_module_draft(
+pub fn update_wireguard_editor_module_draft(
     source: &str,
     name: &str,
     changes: &[ProfileValueChange],

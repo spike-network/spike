@@ -1,6 +1,6 @@
 //! Guarded provisional registry publication. No activation or crash adoption.
 
-pub(in crate::runtime) use super::super::registry::PreviousSelectionHandoff;
+pub use super::super::registry::PreviousSelectionHandoff;
 use super::super::{
     registry::{Anchor, Record},
     staging::StagedIdentity,
@@ -20,7 +20,7 @@ mod selection;
 /// Compile authority only. Runtime state access still requires committed publication.
 /// The weak lifetime fence cannot keep the transaction or its writer lock alive.
 #[derive(Clone)]
-pub(crate) struct PreparedIdentityBinding {
+pub struct PreparedIdentityBinding {
     lifetime: Weak<()>,
     exchanged: Weak<std::sync::atomic::AtomicBool>,
     guard: RegistrationGuard,
@@ -28,7 +28,7 @@ pub(crate) struct PreparedIdentityBinding {
 }
 
 impl PreparedIdentityBinding {
-    pub(crate) fn verify(&self, state_root: &Path) -> Result<()> {
+    pub fn verify(&self, state_root: &Path) -> Result<()> {
         let _live = self
             .lifetime
             .upgrade()
@@ -56,7 +56,7 @@ impl PreparedIdentityBinding {
         )
     }
 
-    pub(crate) fn bind(
+    pub fn bind(
         &self,
         owner: &Path,
         config: &super::super::TailscaleConfig,
@@ -76,22 +76,16 @@ impl PreparedIdentityBinding {
 
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub(in crate::runtime) struct FileGuard {
-    pub(in crate::runtime) inode: [u64; 2],
-    pub(in crate::runtime) length: u64,
-    pub(in crate::runtime) sha256: String,
+pub struct FileGuard {
+    pub inode: [u64; 2],
+    pub length: u64,
+    pub sha256: String,
 }
 
-#[cfg(all(test, unix))]
-pub(crate) mod tests {
-    use super::*;
-    use crate::runtime::editor_storage::tests::Fixture;
-    use crate::runtime::outbound::tailscale::staging::tests::staged_fixture;
-    use crate::runtime::outbound::tailscale::{config_from_profile, registry};
-    use std::os::unix::fs::{MetadataExt as _, PermissionsExt};
-
-    pub(crate) fn assert_unadmitted(
-        config: &super::super::super::TailscaleConfig,
+#[cfg(all(unix, any(test, feature = "test-support")))]
+pub mod fixtures {
+    pub fn assert_unadmitted(
+        config: &crate::runtime::outbound::tailscale::TailscaleConfig,
         directories: &crate::runtime::RuntimeDirectories,
     ) {
         assert!(config.state_directory(directories).is_err());
@@ -104,6 +98,15 @@ pub(crate) mod tests {
                 .is_err()
         );
     }
+}
+
+#[cfg(all(test, unix))]
+pub(crate) mod tests {
+    use super::*;
+    use crate::runtime::editor_storage::tests::Fixture;
+    use crate::runtime::outbound::tailscale::staging::tests::staged_fixture;
+    use crate::runtime::outbound::tailscale::{config_from_profile, registry};
+    use std::os::unix::fs::{MetadataExt as _, PermissionsExt};
 
     fn private_write(path: &Path, bytes: &[u8]) {
         std::fs::write(path, bytes).unwrap();
@@ -744,17 +747,17 @@ pub(crate) mod tests {
 
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub(in crate::runtime) struct RegistrationGuard {
-    pub(in crate::runtime) transaction: String,
-    pub(in crate::runtime) storage_inode: [u64; 2],
-    pub(in crate::runtime) scope: String,
-    pub(in crate::runtime) identity: String,
-    pub(in crate::runtime) directory_inode: [u64; 2],
-    pub(in crate::runtime) directory_mode: u32,
-    pub(in crate::runtime) state: FileGuard,
-    pub(in crate::runtime) marker: FileGuard,
-    pub(in crate::runtime) candidate: FileGuard,
-    pub(in crate::runtime) previous: Option<FileGuard>,
+pub struct RegistrationGuard {
+    pub transaction: String,
+    pub storage_inode: [u64; 2],
+    pub scope: String,
+    pub identity: String,
+    pub directory_inode: [u64; 2],
+    pub directory_mode: u32,
+    pub state: FileGuard,
+    pub marker: FileGuard,
+    pub candidate: FileGuard,
+    pub previous: Option<FileGuard>,
 }
 
 struct File {
@@ -930,7 +933,7 @@ fn child(parent: &Anchor, name: &str, exclusive: bool) -> Result<Anchor> {
 
 /// Only a live journal owner may prepare a candidate; public selection is untouched.
 /// Drop releases locks but never removes unacknowledged artifacts.
-pub(crate) struct Registration {
+pub struct Registration {
     lifetime: Arc<()>,
     anchors: Vec<Anchor>,
     lock: cap_std::fs::File,
@@ -952,7 +955,7 @@ pub(crate) struct Registration {
 }
 
 impl Registration {
-    pub(in crate::runtime) fn prepare_previous_runtime_handoff(
+    pub fn prepare_previous_runtime_handoff(
         &self,
     ) -> Result<super::super::registry::PreviousSelectionHandoff> {
         ensure!(
@@ -968,7 +971,7 @@ impl Registration {
         Ok(handoff)
     }
 
-    pub(crate) fn prepare_runtime_binding(
+    pub fn prepare_runtime_binding(
         &self,
         owner: &Path,
         config: &super::super::TailscaleConfig,
@@ -1015,10 +1018,10 @@ impl Registration {
         })
     }
 
-    pub(crate) fn is_ready(&self) -> bool {
+    pub fn is_ready(&self) -> bool {
         self.ready && !self.cleaned
     }
-    pub(crate) fn create(state_root: &Path, scope: &str, transaction: &str) -> Result<Self> {
+    pub fn create(state_root: &Path, scope: &str, transaction: &str) -> Result<Self> {
         ensure!(
             hex(scope, 64) && hex(transaction, 32),
             "Registration binding is invalid"
@@ -1087,7 +1090,7 @@ impl Registration {
         })
     }
 
-    pub(crate) fn populate(&mut self, staged: &StagedIdentity) -> Result<()> {
+    pub fn populate(&mut self, staged: &StagedIdentity) -> Result<()> {
         ensure!(
             !self.ready && self.state.is_none() && !self.cleaned,
             "Registration already prepared"
@@ -1122,7 +1125,7 @@ impl Registration {
         Ok(())
     }
 
-    pub(crate) fn verify(&self) -> Result<()> {
+    pub fn verify(&self) -> Result<()> {
         ensure!(!self.cleaned, "Registration was retired");
         for anchor in &self.anchors {
             anchor.verify()?;
@@ -1165,7 +1168,7 @@ impl Registration {
         Ok(())
     }
 
-    pub(in crate::runtime) fn checkpoint(&self) -> Result<RegistrationGuard> {
+    pub fn checkpoint(&self) -> Result<RegistrationGuard> {
         ensure!(
             self.ready && !self.published && !self.restored,
             "Registration is not prepared"
@@ -1194,7 +1197,7 @@ impl Registration {
         })
     }
 
-    pub(in crate::runtime) fn verify_checkpoint(&self, expected: &RegistrationGuard) -> Result<()> {
+    pub fn verify_checkpoint(&self, expected: &RegistrationGuard) -> Result<()> {
         ensure!(
             self.ready && !self.restored && self.guard()? == *expected,
             "Registration checkpoint changed"
@@ -1220,7 +1223,7 @@ impl Registration {
         Ok(())
     }
 
-    pub(in crate::runtime) fn publish(&mut self) -> Result<()> {
+    pub fn publish(&mut self) -> Result<()> {
         ensure!(
             self.ready && !self.restored,
             "Registration cannot be published"
@@ -1233,7 +1236,7 @@ impl Registration {
         self.verify()
     }
 
-    pub(crate) fn rollback(&mut self) -> Result<()> {
+    pub fn rollback(&mut self) -> Result<()> {
         ensure!(!self.save_decided, "Saved identity cannot be rolled back");
         if !self.published {
             self.verify_previous()?;
@@ -1255,7 +1258,7 @@ impl Registration {
         self.verify()
     }
 
-    pub(crate) fn discard(&mut self) -> Result<()> {
+    pub fn discard(&mut self) -> Result<()> {
         ensure!(!self.save_decided, "Saved identity cannot be discarded");
         if self.cleaned {
             return Ok(());

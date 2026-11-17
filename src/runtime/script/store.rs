@@ -14,7 +14,7 @@ const MAX_ENTRIES: usize = 4_096;
 const MAX_FILE_BYTES: usize = 8 * 1024 * 1024;
 
 #[derive(Debug)]
-pub(crate) struct ScriptStore {
+pub struct ScriptStore {
     path: Option<PathBuf>,
     state: Mutex<BTreeMap<String, String>>,
 }
@@ -76,7 +76,7 @@ impl ScriptStore {
             .cloned()
     }
 
-    pub(crate) fn write(&self, key: &str, value: Option<&str>) -> Result<bool> {
+    pub fn write(&self, key: &str, value: Option<&str>) -> Result<bool> {
         if key.is_empty() || key.contains(['/', '\\', '\0']) {
             bail!("persistent store key must be a plain name");
         }

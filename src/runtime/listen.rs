@@ -51,7 +51,7 @@ pub struct ListenerSecurityConfig {
 }
 
 #[derive(Clone, Default)]
-pub(crate) struct ListenerOverrides {
+pub struct ListenerOverrides {
     pub host: Option<String>,
     pub mixed_port: Option<u16>,
     pub disable_default_mixed_listener: bool,
@@ -75,7 +75,7 @@ enum ListenerSecurityPlan {
 }
 
 impl ListenerSecurityConfig {
-    pub(crate) fn new(overrides: ListenerOverrides, shared_proxy_auth: bool) -> Self {
+    pub fn new(overrides: ListenerOverrides, shared_proxy_auth: bool) -> Self {
         Self {
             plan: ListenerSecurityPlan::Dynamic(overrides),
             shared_proxy_auth,
@@ -194,10 +194,7 @@ impl ListenPlan {
         )
     }
 
-    pub(crate) fn from_profile_and_startup(
-        profile: &Profile,
-        overrides: &ListenerOverrides,
-    ) -> Self {
+    pub fn from_profile_and_startup(profile: &Profile, overrides: &ListenerOverrides) -> Self {
         let general = GeneralSettings::from_profile(profile);
         let mut mixed = None;
         let mut http = None;
@@ -562,7 +559,7 @@ impl ListenPlan {
             .ensure_safe()
     }
 
-    pub(crate) fn validate_data_addresses(&self) -> Result<()> {
+    pub fn validate_data_addresses(&self) -> Result<()> {
         for (kind, error) in [
             ("http", self.http_listen_error),
             ("socks", self.socks_listen_error),
@@ -666,36 +663,6 @@ mod tests {
                     after.security_report(false, false)
                 );
             }
-        }
-    }
-
-    #[test]
-    fn editor_migration_preserves_startup_mixed_listener_address() {
-        for interface in ["127.0.0.2", "0.0.0.0", "::1", "::", "127.0.0.1"] {
-            let source = format!("[General]\ninterface={interface}\nport=18080\n");
-            let migrated =
-                crate::runtime::migrate_general_proxy_listeners_for_editor(&source, Some(18081))
-                    .unwrap();
-            assert_eq!(migrated == source, interface != "127.0.0.1");
-            let original = parse_str(&source, &ParseOptions::default()).unwrap();
-            let updated = parse_str(&migrated, &ParseOptions::default()).unwrap();
-            let before = ListenPlan::from_profile_and_overrides(
-                &original,
-                None,
-                Some(18081),
-                None,
-                None,
-                None,
-            );
-            let after = ListenPlan::from_profile_and_overrides(
-                &updated,
-                None,
-                Some(18081),
-                None,
-                None,
-                None,
-            );
-            assert_eq!(before.data_addrs(), after.data_addrs());
         }
     }
 

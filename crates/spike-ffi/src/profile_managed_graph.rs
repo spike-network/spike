@@ -1,7 +1,7 @@
 use anyhow::{Result, anyhow, ensure};
 use serde_json::{Value, json};
-use spike_core::runtime::editor::profile_source_edit::ProfileSourceEditPhase;
-use spike_core::runtime::editor::profile_unlink_transaction::{
+use spike_editor::profile_source_edit::ProfileSourceEditPhase;
+use spike_editor::profile_unlink_transaction::{
     self as graph, CachedManagedProfileGraphPreparation, ManagedLinkedCacheReceipt,
 };
 use std::collections::BTreeMap;
@@ -139,7 +139,7 @@ pub(super) fn release(id: u64) -> Result<Value> {
 impl Preparation {
     pub(super) async fn commit(
         &mut self,
-        published: &[spike_core::runtime::editor::profile_source_edit::PublishedProfileSource],
+        published: &[spike_editor::profile_source_edit::PublishedProfileSource],
         checkpoint: Option<&Path>,
     ) -> Result<Value> {
         ensure!(
@@ -198,9 +198,7 @@ impl Preparation {
     pub(super) async fn save_checkpoint(
         &mut self,
         path: &Path,
-        published: Option<
-            &[spike_core::runtime::editor::profile_source_edit::PublishedProfileSource],
-        >,
+        published: Option<&[spike_editor::profile_source_edit::PublishedProfileSource]>,
         creating: bool,
         publishing: bool,
         restoring: bool,

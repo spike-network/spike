@@ -28,13 +28,13 @@ const INITIAL_RETRY_CEILING: Duration = Duration::from_secs(30);
 const MAX_RETRY_BACKOFF: Duration = Duration::from_secs(30 * 60);
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub(crate) struct ProviderRefreshPlan {
+pub struct ProviderRefreshPlan {
     pub(crate) policy_providers: usize,
     pub(crate) ruleset_providers: usize,
     pub(crate) include_providers: usize,
     pub(crate) script_providers: usize,
     pub(crate) geoip_provider: bool,
-    pub(crate) next_refresh_after: Option<Duration>,
+    pub next_refresh_after: Option<Duration>,
     pub(crate) interval: Option<Duration>,
 }
 
@@ -227,7 +227,7 @@ struct RefreshStateInner {
 }
 
 #[derive(Debug)]
-pub(crate) struct ProviderRefreshState {
+pub struct ProviderRefreshState {
     inner: Mutex<RefreshStateInner>,
 }
 
@@ -290,7 +290,7 @@ impl ProviderRefreshState {
         state.consecutive_failures = 0;
     }
 
-    pub(crate) fn record_failure(&self) -> u32 {
+    pub fn record_failure(&self) -> u32 {
         let mut state = self.lock();
         state.refreshing = false;
         state.last_result = Some("error".to_string());
@@ -340,7 +340,7 @@ pub(crate) fn scheduled_delay(plan: ProviderRefreshPlan) -> Option<Duration> {
 /// The snapshot activated by a successful refresh plans from the cache view it
 /// published, so wait for the earliest remaining resource. The floor keeps a
 /// resource that is still reported due from re-running the refresh in a loop.
-pub(crate) fn scheduled_delay_after_success(plan: ProviderRefreshPlan) -> Option<Duration> {
+pub fn scheduled_delay_after_success(plan: ProviderRefreshPlan) -> Option<Duration> {
     let floor = normalize_interval(plan.interval?).min(INITIAL_RETRY_CEILING);
     Some(scheduled_delay(plan)?.max(floor))
 }
@@ -379,35 +379,35 @@ fn unix_now() -> u64 {
 
 /// Latest refresh outcome of one external resource, keyed by provider ID.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub(crate) struct ProviderItemState {
+pub struct ProviderItemState {
     pub(crate) refreshing: bool,
     pub(crate) refresh_state: crate::runtime::ControlProviderRefreshState,
     pub(crate) last_successful_activation_unix_ms: Option<u64>,
     pub(crate) last_attempt_unix: Option<u64>,
-    pub(crate) last_error: Option<String>,
+    pub last_error: Option<String>,
 }
 
 #[derive(Debug, Default)]
-pub(crate) struct ProviderItemStates {
+pub struct ProviderItemStates {
     inner: Mutex<std::collections::HashMap<String, ProviderItemState>>,
 }
 
 #[derive(Debug, Clone)]
-pub(crate) struct ProviderLoadOutcome {
-    pub(crate) kind: String,
-    pub(crate) source: String,
-    pub(crate) error: Option<String>,
+pub struct ProviderLoadOutcome {
+    pub kind: String,
+    pub source: String,
+    pub error: Option<String>,
 }
 
 /// Candidate-owned results: cache hits do not clear errors, and successes are
 /// published only with the snapshot that actually activates their contents.
 #[derive(Debug, Default)]
-pub(crate) struct ProviderLoadOutcomes {
+pub struct ProviderLoadOutcomes {
     inner: Mutex<BTreeMap<(String, String), Option<String>>>,
 }
 
 impl ProviderLoadOutcomes {
-    pub(crate) fn record(&self, kind: &str, source: &str, error: Option<String>) {
+    pub fn record(&self, kind: &str, source: &str, error: Option<String>) {
         self.inner.lock().unwrap_or_else(|e| e.into_inner()).insert(
             (kind.into(), source.into()),
             error.map(bounded_provider_refresh_item_error),
@@ -425,7 +425,7 @@ impl ProviderLoadOutcomes {
 
     // Draining prevents a network-context activation from replaying results of
     // its reused cache generation and clearing a more recent refresh error.
-    pub(crate) fn take(&self) -> Vec<ProviderLoadOutcome> {
+    pub fn take(&self) -> Vec<ProviderLoadOutcome> {
         std::mem::take(&mut *self.inner.lock().unwrap_or_else(|e| e.into_inner()))
             .into_iter()
             .map(|((kind, source), error)| ProviderLoadOutcome {
@@ -438,7 +438,7 @@ impl ProviderLoadOutcomes {
 }
 
 impl ProviderItemStates {
-    pub(crate) fn phase(&self, id: &str, phase: crate::runtime::ControlProviderRefreshState) {
+    pub fn phase(&self, id: &str, phase: crate::runtime::ControlProviderRefreshState) {
         let mut states = self.lock();
         let state = states.entry(id.into()).or_default();
         state.refresh_state = phase;
@@ -462,7 +462,7 @@ impl ProviderItemStates {
             .retain(|id, state| state.refreshing || ids.contains(id));
     }
 
-    pub(crate) fn finish(&self, id: &str, error: Option<String>) {
+    pub fn finish(&self, id: &str, error: Option<String>) {
         let mut states = self.lock();
         let state = states.entry(id.to_owned()).or_default();
         Self::finish_state(state, error);
@@ -489,7 +489,7 @@ impl ProviderItemStates {
         state.last_error = error.map(bounded_provider_refresh_item_error);
     }
 
-    pub(crate) fn get(&self, id: &str) -> ProviderItemState {
+    pub fn get(&self, id: &str) -> ProviderItemState {
         self.lock().get(id).cloned().unwrap_or_default()
     }
 
@@ -858,7 +858,7 @@ fn due_external_providers_at(
         .collect()
 }
 
-pub(crate) fn provider_id(kind: &str, key: &str, source: &str) -> String {
+pub fn provider_id(kind: &str, key: &str, source: &str) -> String {
     let mut hasher = Sha256::new();
     hasher.update(kind.as_bytes());
     hasher.update([0]);

@@ -139,7 +139,7 @@ where
     spike_transport::tasks::spawn(future)
 }
 
-pub(crate) fn spawn_in<F>(set: &mut JoinSet<F::Output>, future: F) -> AbortHandle
+pub fn spawn_in<F>(set: &mut JoinSet<F::Output>, future: F) -> AbortHandle
 where
     F: Future + Send + 'static,
     F::Output: Send + 'static,
@@ -166,8 +166,8 @@ where
     }
 }
 
-#[cfg(any(feature = "scripting", test))]
-pub(crate) fn spawn_blocking<T, F>(task: F) -> Result<JoinHandle<T>>
+#[cfg(any(feature = "scripting", test, feature = "test-support"))]
+pub fn spawn_blocking<T, F>(task: F) -> Result<JoinHandle<T>>
 where
     T: Send + 'static,
     F: FnOnce() -> T + Send + 'static,

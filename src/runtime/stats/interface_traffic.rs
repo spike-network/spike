@@ -16,7 +16,7 @@ pub(super) struct InterfaceTraffic {
 }
 
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
-pub(crate) struct InterfaceTrafficSnapshot {
+pub struct InterfaceTrafficSnapshot {
     pub interfaces: Vec<(String, PhysicalTrafficSnapshot)>,
     pub unattributed: PhysicalTrafficSnapshot,
     pub udp_unattributed: PhysicalTrafficSnapshot,

@@ -2,7 +2,7 @@
 
 use anyhow::{Result, anyhow, ensure};
 use serde_json::{Value, json};
-use spike_core::runtime::editor::profile_unlink_transaction::{
+use spike_editor::profile_unlink_transaction::{
     CachedNamedTunnelCopyGraphSources, PreparedNamedTunnelCopySave,
 };
 use std::collections::BTreeMap;

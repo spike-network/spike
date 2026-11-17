@@ -51,7 +51,7 @@ pub(super) struct CompiledRules {
 /// module names are shared between declarations, so a large inline rule list
 /// is not held a second time next to its compiled rules.
 #[derive(Debug, Clone)]
-pub(crate) struct RuleDeclaration {
+pub struct RuleDeclaration {
     pub(crate) raw: Box<str>,
     pub(crate) line: usize,
     pub(crate) file: Option<Arc<Path>>,

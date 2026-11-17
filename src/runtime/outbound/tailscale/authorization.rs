@@ -25,7 +25,7 @@ pub struct EditorTailscaleAuthorizationProgress {
     pub auth_url: Option<reqwest::Url>,
 }
 
-pub(crate) struct DraftAuthorization {
+pub struct DraftAuthorization {
     config: Arc<TailscaleConfig>,
     binaries: Binaries,
     directories: RuntimeDirectories,
@@ -35,7 +35,7 @@ pub(crate) struct DraftAuthorization {
 }
 
 impl DraftAuthorization {
-    pub(crate) fn prepare_runtime_binding(
+    pub fn prepare_runtime_binding(
         &self,
         registration: &super::publication::registration::Registration,
         owner: &std::path::Path,
@@ -44,7 +44,7 @@ impl DraftAuthorization {
         registration.prepare_runtime_binding(owner, &self.config, state_root)
     }
 
-    pub(crate) fn verify_save_identity(
+    pub fn verify_save_identity(
         &self,
         owner: &std::path::Path,
         candidate: &crate::profile::Profile,
@@ -63,7 +63,7 @@ impl DraftAuthorization {
         identity.verify(owner, &config)
     }
 
-    pub(crate) fn capture_identity(
+    pub fn capture_identity(
         &self,
         owner: &std::path::Path,
         storage: crate::runtime::ProxyEditorStorageLease,
@@ -72,7 +72,7 @@ impl DraftAuthorization {
         super::identity::AuthorizedIdentity::capture(owner, &self.config, storage)
     }
 
-    pub(crate) fn verify_identity(
+    pub fn verify_identity(
         &self,
         owner: &std::path::Path,
         identity: &super::identity::AuthorizedIdentity,
@@ -105,7 +105,7 @@ impl DraftAuthorization {
         })
     }
 
-    pub(crate) async fn authorize(
+    pub async fn authorize(
         &mut self,
         deadline: tokio::time::Instant,
         mut observe: impl FnMut(EditorTailscaleAuthorizationProgress) -> Result<()>,
@@ -191,7 +191,7 @@ impl DraftAuthorization {
     }
 
     /// Interrupted retirement retains the daemon and can be retried.
-    pub(crate) async fn retire(&mut self, timeout: Duration) -> Result<()> {
+    pub async fn retire(&mut self, timeout: Duration) -> Result<()> {
         if let Some(daemon) = self.daemon.as_mut() {
             tokio::time::timeout(timeout, async {
                 if daemon.child.try_wait()?.is_none() {
@@ -208,8 +208,8 @@ impl DraftAuthorization {
     }
 
     /// An idle login over mock binaries, for identity checks without a daemon.
-    #[cfg(test)]
-    pub(crate) fn mock(config: Arc<TailscaleConfig>, directories: RuntimeDirectories) -> Self {
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn mock(config: Arc<TailscaleConfig>, directories: RuntimeDirectories) -> Self {
         Self {
             config,
             binaries: Binaries {
@@ -223,8 +223,8 @@ impl DraftAuthorization {
         }
     }
 
-    #[cfg(test)]
-    pub(crate) fn set_test_binaries(&mut self, daemon: &std::path::Path, cli: &std::path::Path) {
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn set_test_binaries(&mut self, daemon: &std::path::Path, cli: &std::path::Path) {
         self.binaries = Binaries {
             tailscaled: daemon.into(),
             tailscale: cli.into(),

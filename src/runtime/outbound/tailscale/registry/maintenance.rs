@@ -14,7 +14,7 @@ use std::io::{self, Write};
 use std::path::Path;
 
 /// Registry scope name of `owner`, which need not exist yet.
-pub(crate) fn scope_name(owner: &Path, config: &TailscaleConfig) -> Result<String> {
+pub fn scope_name(owner: &Path, config: &TailscaleConfig) -> Result<String> {
     let owner = match owner.canonicalize() {
         Ok(owner) => owner,
         Err(error) if error.kind() == io::ErrorKind::NotFound => {
@@ -34,7 +34,7 @@ pub(crate) fn scope_name(owner: &Path, config: &TailscaleConfig) -> Result<Strin
 }
 
 /// Whether any registry record or registered identity exists.
-pub(crate) fn populated(state_root: &Path) -> Result<bool> {
+pub fn populated(state_root: &Path) -> Result<bool> {
     let Some((_, tail, registry)) = open(state_root)? else {
         return Ok(false);
     };
@@ -50,10 +50,10 @@ pub(crate) fn populated(state_root: &Path) -> Result<bool> {
 }
 
 #[derive(Debug, PartialEq, Eq)]
-pub(crate) struct Unused {
-    pub(crate) identities: usize,
-    pub(crate) records: usize,
-    pub(crate) plan: String,
+pub struct Unused {
+    pub identities: usize,
+    pub records: usize,
+    pub plan: String,
 }
 
 struct Plan {
@@ -94,7 +94,7 @@ impl Plan {
 }
 
 /// Counts identities and records no scope in `referenced` can select.
-pub(crate) fn inspect_unused(state_root: &Path, referenced: &BTreeSet<String>) -> Result<Unused> {
+pub fn inspect_unused(state_root: &Path, referenced: &BTreeSet<String>) -> Result<Unused> {
     let Some(maintenance) = Maintenance::lock(state_root)? else {
         return Ok(Plan::empty().summary());
     };
@@ -102,7 +102,7 @@ pub(crate) fn inspect_unused(state_root: &Path, referenced: &BTreeSet<String>) -
 }
 
 /// Removes exactly the unused set `plan` was inspected for.
-pub(crate) fn reclaim_unused(
+pub fn reclaim_unused(
     state_root: &Path,
     referenced: &BTreeSet<String>,
     plan: &str,
@@ -136,7 +136,7 @@ pub(crate) fn reclaim_unused(
 }
 
 /// Selects each `(from, to)` source identity under its destination scope too.
-pub(crate) fn link(state_root: &Path, pairs: &[(String, String)]) -> Result<usize> {
+pub fn link(state_root: &Path, pairs: &[(String, String)]) -> Result<usize> {
     let Some(maintenance) = Maintenance::lock(state_root)? else {
         return Ok(0);
     };
@@ -176,7 +176,7 @@ pub(crate) fn link(state_root: &Path, pairs: &[(String, String)]) -> Result<usiz
 }
 
 /// Removes each `(keep, drop)` alias whose identity `keep` still selects.
-pub(crate) fn unlink(state_root: &Path, pairs: &[(String, String)]) -> Result<usize> {
+pub fn unlink(state_root: &Path, pairs: &[(String, String)]) -> Result<usize> {
     let Some(maintenance) = Maintenance::lock(state_root)? else {
         return Ok(0);
     };

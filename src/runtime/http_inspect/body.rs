@@ -9,7 +9,7 @@ const MAX_REGEX_SIZE: usize = 64 * 1024;
 const MAX_REPLACEMENT: usize = 64 * 1024;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum BodyDirection {
+pub enum BodyDirection {
     Request,
     Response,
 }
@@ -26,13 +26,13 @@ impl BodyDirection {
 }
 
 #[derive(Debug, Clone)]
-pub(crate) struct BodyReplace {
+pub struct BodyReplace {
     pub pattern: Regex,
     pub replacement: String,
 }
 
 #[derive(Debug, Clone)]
-pub(crate) enum BodyRewriteKind {
+pub enum BodyRewriteKind {
     Regex {
         replacements: Vec<BodyReplace>,
     },
@@ -47,9 +47,7 @@ pub(crate) enum BodyRewriteKind {
 /// validation and requests skip the standard library compile.
 #[cfg(feature = "jq-rewrite")]
 #[derive(Clone)]
-pub(crate) struct CompiledJq(
-    std::sync::Arc<jaq_core::Filter<jaq_core::data::JustLut<jaq_json::Val>>>,
-);
+pub struct CompiledJq(std::sync::Arc<jaq_core::Filter<jaq_core::data::JustLut<jaq_json::Val>>>);
 
 #[cfg(feature = "jq-rewrite")]
 impl std::fmt::Debug for CompiledJq {
@@ -59,14 +57,14 @@ impl std::fmt::Debug for CompiledJq {
 }
 
 #[derive(Debug, Clone)]
-pub(crate) struct BodyRewriteRule {
+pub struct BodyRewriteRule {
     pub direction: BodyDirection,
     pub url_pattern: UrlPattern,
     pub kind: BodyRewriteKind,
 }
 
 #[derive(Debug, Clone, Default)]
-pub(crate) struct BodyRewriteRules {
+pub struct BodyRewriteRules {
     pub rules: Vec<BodyRewriteRule>,
 }
 
@@ -97,7 +95,7 @@ impl BodyRewriteRules {
             .any(|rule| rule.direction == direction && rule.url_pattern.is_match(url))
     }
 
-    pub(crate) fn apply(&self, direction: BodyDirection, url: &str, body: &mut Vec<u8>) -> bool {
+    pub fn apply(&self, direction: BodyDirection, url: &str, body: &mut Vec<u8>) -> bool {
         let Ok(text) = std::str::from_utf8(body) else {
             return false;
         };

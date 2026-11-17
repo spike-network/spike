@@ -53,7 +53,7 @@ pub struct GatewayRuntimeConfig {
 
 impl GatewayRuntimeConfig {
     #[cfg(any(target_os = "macos", windows))]
-    pub(crate) fn managed_gateway_enabled(&self) -> bool {
+    pub fn managed_gateway_enabled(&self) -> bool {
         self.managed_enabled
             .as_ref()
             .is_some_and(|enabled| enabled.load(Ordering::Acquire))
@@ -66,7 +66,7 @@ impl GatewayRuntimeConfig {
     }
 
     #[cfg(any(target_os = "macos", windows))]
-    pub(crate) fn enable_managed_gateway(&self) {
+    pub fn enable_managed_gateway(&self) {
         if let Some(enabled) = &self.managed_enabled {
             enabled.store(true, Ordering::Release);
         }
@@ -92,10 +92,7 @@ impl GatewayRuntimeConfig {
         Ok(next)
     }
 
-    pub(crate) fn new(
-        policy: GatewayConfig,
-        trusted_local_ips: impl IntoIterator<Item = IpAddr>,
-    ) -> Self {
+    pub fn new(policy: GatewayConfig, trusted_local_ips: impl IntoIterator<Item = IpAddr>) -> Self {
         Self {
             policy,
             trusted_local_ips: trusted_local_ips.into_iter().collect(),
@@ -120,10 +117,7 @@ impl GatewayRuntimeConfig {
         self
     }
 
-    pub(crate) fn with_helper_tun_plan(
-        mut self,
-        plan: Option<crate::runtime::EmbeddedTunPlan>,
-    ) -> Self {
+    pub fn with_helper_tun_plan(mut self, plan: Option<crate::runtime::EmbeddedTunPlan>) -> Self {
         if plan.is_some() && self.managed_enabled.is_none() {
             self.managed_enabled = Some(Arc::new(AtomicBool::new(self.policy.is_configured())));
         }

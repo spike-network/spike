@@ -159,11 +159,11 @@ impl GeoDb {
         }))
     }
 
-    pub(crate) fn editor_source_binding(&self) -> Option<blake3::Hash> {
+    pub fn editor_source_binding(&self) -> Option<blake3::Hash> {
         self.editor_source_binding
     }
 
-    pub(crate) fn bundled(&self) -> &BundledGeodata {
+    pub fn bundled(&self) -> &BundledGeodata {
         &self.bundled
     }
 
@@ -363,7 +363,7 @@ pub(crate) async fn load_editor_geoip(
     Ok(GeoDb::with_bundled(database, bundled))
 }
 
-pub(crate) async fn read_editor_geoip_binding(
+pub async fn read_editor_geoip_binding(
     cache_root: &Path,
     bundled: &BundledGeodata,
 ) -> Result<blake3::Hash> {

@@ -51,7 +51,7 @@ impl ControlPlane {
         self.record_provider_load_outcomes(snapshot, snapshot.take_provider_load_outcomes(), false);
     }
 
-    pub(crate) fn record_provider_load_outcomes(
+    pub fn record_provider_load_outcomes(
         &self,
         snapshot: &RuntimeSnapshot,
         outcomes: Vec<ProviderLoadOutcome>,

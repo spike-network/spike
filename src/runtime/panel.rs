@@ -26,7 +26,7 @@ impl PanelTrigger {
 }
 
 #[derive(Serialize)]
-pub(crate) struct PanelView {
+pub struct PanelView {
     name: String,
     #[serde(flatten)]
     content: PanelContent,
@@ -81,7 +81,7 @@ impl Panel {
     }
 }
 
-pub(crate) struct Panels {
+pub struct Panels {
     entries: Vec<Panel>,
     script_binding: blake3::Hash,
 }
@@ -150,7 +150,7 @@ impl Panels {
         })
     }
 
-    pub(crate) fn views(&self) -> Vec<PanelView> {
+    pub fn views(&self) -> Vec<PanelView> {
         self.entries.iter().map(Panel::view).collect()
     }
 

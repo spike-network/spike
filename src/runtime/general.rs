@@ -1001,7 +1001,7 @@ fn parse_skip_proxy_list(v: &str) -> Vec<SkipPattern> {
 }
 
 /// Shared helpers for duration/bool parsing used by later General options.
-pub(crate) fn parse_bool(v: &str) -> Option<bool> {
+pub fn parse_bool(v: &str) -> Option<bool> {
     match v.trim().to_ascii_lowercase().as_str() {
         "true" | "yes" | "on" | "1" => Some(true),
         "false" | "no" | "off" | "0" => Some(false),

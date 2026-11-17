@@ -822,7 +822,7 @@ pub(super) async fn probe_policy_without_group(
     .await
 }
 
-pub(crate) async fn http_probe_once(
+pub async fn http_probe_once(
     engine: &Arc<PolicyEngine>,
     policy: &str,
     url: &str,

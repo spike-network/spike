@@ -3,12 +3,9 @@
 use anyhow::{Result, anyhow, ensure};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use spike_core::runtime::editor::profile_section_preview::{
-    EditorKeystoreDraft, EditorProxySaveDraft,
-};
-use spike_core::runtime::{
-    ControlPlane, EditorControl, EditorTailscaleCandidateFile, EditorTailscaleSaveRejection,
-};
+use spike_core::runtime::ControlPlane;
+use spike_editor::profile_section_preview::{EditorKeystoreDraft, EditorProxySaveDraft};
+use spike_editor::{EditorControl, EditorTailscaleCandidateFile, EditorTailscaleSaveRejection};
 use std::sync::Arc;
 
 #[derive(Serialize, Deserialize)]
@@ -33,9 +30,7 @@ enum Operation {
     PrepareCopyPreview {
         owner: String,
         id: String,
-        node: Box<
-            spike_core::runtime::editor::named_tunnel_proxy_sources::BoundNamedTunnelProxyDraft,
-        >,
+        node: Box<spike_editor::named_tunnel_proxy_sources::BoundNamedTunnelProxyDraft>,
         keystore: Option<EditorKeystoreDraft>,
         acknowledge_shared_references: bool,
     },

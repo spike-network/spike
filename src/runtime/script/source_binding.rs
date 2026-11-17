@@ -47,7 +47,7 @@ pub(super) fn loaded_script_binding(scripts: &[ScriptDefinition]) -> blake3::Has
     hash.finalize()
 }
 
-pub(crate) async fn read_editor_script_binding(
+pub async fn read_editor_script_binding(
     profile: &Profile,
     base_dir: &Path,
     cache_root: &Path,

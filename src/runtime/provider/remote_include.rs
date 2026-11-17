@@ -54,13 +54,13 @@ struct LoadedDocument {
 }
 
 #[derive(Clone, PartialEq, Eq)]
-pub(crate) struct RetainedRemoteDocument {
-    pub(crate) text: Arc<str>,
+pub struct RetainedRemoteDocument {
+    pub text: Arc<str>,
     sections: Vec<(String, Option<String>)>,
 }
 
 impl RetainedRemoteDocument {
-    pub(crate) fn contains_section(&self, section: &str, arg: Option<&str>) -> bool {
+    pub fn contains_section(&self, section: &str, arg: Option<&str>) -> bool {
         self.sections.iter().any(|(name, argument)| {
             IncludeSection {
                 name: name.to_ascii_lowercase(),
@@ -74,19 +74,19 @@ impl RetainedRemoteDocument {
     }
 }
 
-pub(crate) type RemoteProfileDocuments = BTreeMap<String, RetainedRemoteDocument>;
+pub type RemoteProfileDocuments = BTreeMap<String, RetainedRemoteDocument>;
 
 #[derive(Clone)]
-pub(crate) struct RemoteIncludeResource {
-    pub(crate) url: String,
+pub struct RemoteIncludeResource {
+    pub url: String,
     pub(crate) update_interval: Duration,
 }
 
 #[derive(Clone)]
-pub(crate) struct ProfileWithDocuments {
-    pub(crate) profile: Profile,
-    pub(crate) remote_documents: RemoteProfileDocuments,
-    pub(crate) remote_resources: Vec<RemoteIncludeResource>,
+pub struct ProfileWithDocuments {
+    pub profile: Profile,
+    pub remote_documents: RemoteProfileDocuments,
+    pub remote_resources: Vec<RemoteIncludeResource>,
 }
 
 /// Parse a Profile and expand local plus safely fetched remote includes.
@@ -175,7 +175,7 @@ pub(crate) async fn load_profile_with_module_sources(
 }
 
 #[allow(clippy::too_many_arguments)]
-pub(crate) async fn load_profile_documents(
+pub async fn load_profile_documents(
     path: &Path,
     options: &ParseOptions,
     cache_root: &Path,
@@ -473,7 +473,7 @@ pub(crate) async fn load_profile_documents(
     })
 }
 
-pub(crate) fn apply_loaded_modules(
+pub fn apply_loaded_modules(
     profile: Profile,
     path: &Path,
     options: &ParseOptions,
@@ -490,7 +490,7 @@ pub(crate) fn apply_loaded_modules(
     )
 }
 
-pub(crate) fn apply_planned_modules(
+pub fn apply_planned_modules(
     profile: Profile,
     path: &Path,
     options: &ParseOptions,

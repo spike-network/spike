@@ -85,7 +85,7 @@ pub struct MtprotoConfig {
 }
 
 impl MtprotoConfig {
-    pub(crate) fn from_profile_with_port(
+    pub fn from_profile_with_port(
         profile: &Profile,
         port_override: Option<u16>,
     ) -> Result<Option<Self>> {

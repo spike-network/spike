@@ -29,7 +29,7 @@ impl RelocationBinding {
     }
 }
 
-pub(in crate::runtime) struct PreviousSelectionHandoff {
+pub struct PreviousSelectionHandoff {
     relocation: Arc<Relocation>,
     bindings: Vec<Arc<RegisteredIdentity>>,
 }
@@ -202,7 +202,7 @@ impl PreviousSelectionHandoff {
         Ok(result)
     }
 
-    pub(in crate::runtime) fn verify(&self) -> Result<()> {
+    pub fn verify(&self) -> Result<()> {
         let _owner = if self
             .relocation
             .committed
@@ -262,8 +262,8 @@ impl PreviousSelectionHandoff {
         Ok(())
     }
 
-    #[cfg(test)]
-    pub(in crate::runtime) fn binding_count(&self) -> usize {
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn binding_count(&self) -> usize {
         self.bindings.len()
     }
 }

@@ -49,7 +49,7 @@ impl EncryptedUpstream {
 #[derive(Debug, Clone)]
 pub struct DnsConfig {
     pub(crate) network_context: Option<Arc<crate::profile::SubnetNetwork>>,
-    pub(crate) tfo_override: Option<bool>,
+    pub tfo_override: Option<bool>,
     /// Set only on an isolated CLI diagnostic resolver.
     pub(crate) diagnostic_interface: Option<crate::runtime::outbound::InterfaceBinding>,
     /// Resolver state captured before the helper redirects the host's DNS.

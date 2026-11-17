@@ -266,7 +266,7 @@ mod pending_write_tests {
 /// means the configured resolver was consulted and failed, so DIRECT must not
 /// leak the hostname to the system resolver as a fallback.
 #[derive(Clone, Default)]
-pub(crate) enum ResolvedAddresses {
+pub enum ResolvedAddresses {
     #[default]
     Unresolved,
     Deferred(Arc<DnsResolver>),

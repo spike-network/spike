@@ -354,10 +354,7 @@ impl fmt::Display for DnsServer {
 }
 
 /// Compile one Surge `[WireGuard name]` section into a runtime configuration.
-pub(crate) fn config_from_profile(
-    profile: &Profile,
-    section_name: &str,
-) -> Result<Arc<WireGuardConfig>> {
+pub fn config_from_profile(profile: &Profile, section_name: &str) -> Result<Arc<WireGuardConfig>> {
     let section = profile
         .sections_named("WireGuard")
         .find(|section| section.arg.as_deref() == Some(section_name))

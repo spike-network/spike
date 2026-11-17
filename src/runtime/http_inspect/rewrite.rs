@@ -9,7 +9,7 @@ use std::fmt;
 const MAX_REGEX_SIZE: usize = 64 * 1024;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum UrlRewriteKind {
+pub enum UrlRewriteKind {
     Header,
     Redirect302,
     Redirect307,
@@ -17,20 +17,20 @@ pub(crate) enum UrlRewriteKind {
 }
 
 #[derive(Debug, Clone)]
-pub(crate) struct UrlRewriteRule {
+pub struct UrlRewriteRule {
     pub pattern: UrlPattern,
     pub replacement: String,
     pub kind: UrlRewriteKind,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum HeaderDirection {
+pub enum HeaderDirection {
     Request,
     Response,
 }
 
 #[derive(Debug, Clone)]
-pub(crate) enum HeaderAction {
+pub enum HeaderAction {
     Add {
         name: String,
         value: String,
@@ -50,20 +50,20 @@ pub(crate) enum HeaderAction {
 }
 
 #[derive(Debug, Clone)]
-pub(crate) struct HeaderRewriteRule {
+pub struct HeaderRewriteRule {
     pub direction: HeaderDirection,
     pub url_pattern: UrlPattern,
     pub action: HeaderAction,
 }
 
 #[derive(Debug, Clone, Default)]
-pub(crate) struct RewriteRules {
+pub struct RewriteRules {
     pub url: Vec<UrlRewriteRule>,
     pub headers: Vec<HeaderRewriteRule>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) enum UrlRewriteOutcome {
+pub enum UrlRewriteOutcome {
     Unchanged,
     Header { url: String },
     Redirect { status: u16, location: String },
@@ -98,7 +98,7 @@ impl RewriteRules {
         Ok(rules)
     }
 
-    pub(crate) fn apply_request_headers(
+    pub fn apply_request_headers(
         &self,
         url: &str,
         fields: &mut Vec<(String, String)>,
@@ -106,7 +106,7 @@ impl RewriteRules {
         apply_header_rewrites(&self.headers, HeaderDirection::Request, url, fields)
     }
 
-    pub(crate) fn apply_response_headers(
+    pub fn apply_response_headers(
         &self,
         url: &str,
         fields: &mut Vec<(String, String)>,
@@ -114,7 +114,7 @@ impl RewriteRules {
         apply_header_rewrites(&self.headers, HeaderDirection::Response, url, fields)
     }
 
-    pub(crate) fn apply_url_rewrite(
+    pub fn apply_url_rewrite(
         &self,
         url: &str,
         host_header: Option<&str>,

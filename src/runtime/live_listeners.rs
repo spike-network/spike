@@ -11,7 +11,7 @@ use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc};
 use tokio::task::JoinHandle;
 use tracing::{error, info, warn};
 
-pub(crate) struct AcceptedConnection {
+pub struct AcceptedConnection {
     pub socket: TcpStream,
     pub peer: SocketAddr,
     pub kind: String,
@@ -19,7 +19,7 @@ pub(crate) struct AcceptedConnection {
     pub permit: OwnedSemaphorePermit,
 }
 
-pub(crate) struct PortForwardAcceptedConnection {
+pub struct PortForwardAcceptedConnection {
     pub socket: TcpStream,
     pub peer: SocketAddr,
     pub config: PortForwardingConfig,
@@ -42,7 +42,7 @@ struct LiveForward {
     task: JoinHandle<()>,
 }
 
-pub(crate) struct LiveListenerSet {
+pub struct LiveListenerSet {
     data: BTreeMap<SocketAddr, LiveDataListener>,
     mtproto: Option<(SocketAddr, JoinHandle<()>)>,
     forwards: BTreeMap<SocketAddr, LiveForward>,
@@ -54,7 +54,7 @@ pub(crate) struct LiveListenerSet {
 }
 
 impl LiveListenerSet {
-    pub(crate) fn new(
+    pub fn new(
         conn_sem: Arc<Semaphore>,
         readiness: Arc<RuntimeReadiness>,
     ) -> (
@@ -80,8 +80,8 @@ impl LiveListenerSet {
         )
     }
 
-    #[cfg(test)]
-    pub(crate) async fn reconcile(
+    #[cfg(any(test, feature = "test-support"))]
+    pub async fn reconcile(
         &mut self,
         data: Vec<(SocketAddr, &str)>,
         mtproto: Option<SocketAddr>,
@@ -259,7 +259,7 @@ impl LiveListenerSet {
 
     /// Abort accept loops and drop the sockets so the ports stop accepting
     /// before established connections are drained.
-    pub(crate) async fn stop_accepting(&mut self) {
+    pub async fn stop_accepting(&mut self) {
         self.stopped = true;
         let mut tasks = Vec::new();
         for (address, slot) in std::mem::take(&mut self.data) {

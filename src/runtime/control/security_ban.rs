@@ -18,7 +18,7 @@ struct FailureState {
 }
 
 #[derive(Default)]
-pub(crate) struct SecurityBanTracker {
+pub struct SecurityBanTracker {
     sources: BTreeMap<IpAddr, FailureState>,
 }
 
@@ -42,7 +42,7 @@ impl SecurityBanTracker {
     }
 
     /// Returns true when this failure starts a ban or the bounded table is full.
-    pub(crate) fn record_failure(&mut self, address: IpAddr, now: Instant) -> bool {
+    pub fn record_failure(&mut self, address: IpAddr, now: Instant) -> bool {
         self.prune_source(address, now);
         if !self.sources.contains_key(&address) && self.sources.len() >= MAX_SOURCES {
             self.prune(now);
@@ -71,7 +71,7 @@ impl SecurityBanTracker {
         self.sources.remove(&address);
     }
 
-    pub(crate) fn clear_all(&mut self) -> usize {
+    pub fn clear_all(&mut self) -> usize {
         let count = self.sources.len();
         self.sources.clear();
         count

@@ -8,20 +8,20 @@ const PHASE_SERVING: u8 = 1;
 const PHASE_SHUTTING_DOWN: u8 = 2;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum RuntimePhase {
+pub enum RuntimePhase {
     Starting,
     Serving,
     ShuttingDown,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) struct ComponentCounts {
+pub struct ComponentCounts {
     pub expected: usize,
     pub active: usize,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) struct RuntimeReadinessSnapshot {
+pub struct RuntimeReadinessSnapshot {
     pub phase: RuntimePhase,
     pub listeners: ComponentCounts,
     pub capture: ComponentCounts,
@@ -55,14 +55,14 @@ impl ComponentCounter {
 
 /// Shared state read by `/ready` and updated by long-lived runtime tasks.
 #[derive(Debug)]
-pub(crate) struct RuntimeReadiness {
+pub struct RuntimeReadiness {
     phase: AtomicU8,
     listeners: Arc<ComponentCounter>,
     capture: Arc<ComponentCounter>,
 }
 
 impl RuntimeReadiness {
-    pub(crate) fn new(expected_listeners: usize, expected_capture: usize) -> Arc<Self> {
+    pub fn new(expected_listeners: usize, expected_capture: usize) -> Arc<Self> {
         Arc::new(Self {
             phase: AtomicU8::new(PHASE_STARTING),
             listeners: Arc::new(ComponentCounter::new(expected_listeners)),
@@ -94,7 +94,7 @@ impl RuntimeReadiness {
         self.phase.store(PHASE_SHUTTING_DOWN, Ordering::Release);
     }
 
-    pub(crate) fn snapshot(&self) -> RuntimeReadinessSnapshot {
+    pub fn snapshot(&self) -> RuntimeReadinessSnapshot {
         let phase = match self.phase.load(Ordering::Acquire) {
             PHASE_SERVING => RuntimePhase::Serving,
             PHASE_SHUTTING_DOWN => RuntimePhase::ShuttingDown,

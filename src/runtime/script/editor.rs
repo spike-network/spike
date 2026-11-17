@@ -37,6 +37,7 @@ pub struct ScriptEditorEvaluationResult {
 }
 
 #[derive(Debug, Default)]
+#[cfg_attr(not(feature = "scripting"), allow(dead_code))]
 pub(crate) struct EditorLogs {
     messages: Vec<String>,
     bytes: usize,
@@ -44,6 +45,7 @@ pub(crate) struct EditorLogs {
 }
 
 impl EditorLogs {
+    #[cfg_attr(not(feature = "scripting"), allow(dead_code))]
     pub(super) fn push(&mut self, message: &str) {
         if self.messages.len() >= 128 || self.bytes >= 64 * 1024 {
             self.truncated = true;

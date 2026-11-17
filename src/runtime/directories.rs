@@ -20,7 +20,7 @@ pub struct RuntimeDirectories {
 impl RuntimeDirectories {
     /// The session owner must retain these directories until scoped children
     /// have exited. Validation is not a filesystem lease against later changes.
-    pub(crate) fn validate_editor_isolation(&self, active: &Self) -> Result<()> {
+    pub fn validate_editor_isolation(&self, active: &Self) -> Result<()> {
         fn roots(directories: &RuntimeDirectories) -> Result<Vec<PathBuf>> {
             [
                 &directories.cache_dir,
@@ -87,7 +87,7 @@ impl RuntimeDirectories {
         })
     }
 
-    pub(crate) fn prepare(&self) -> Result<()> {
+    pub fn prepare(&self) -> Result<()> {
         probe_writable_directory(&self.cache_dir)
             .with_context(|| format!("prepare cache directory {}", self.cache_dir.display()))?;
         probe_writable_directory(&self.state_dir)
@@ -197,7 +197,7 @@ fn fallback_root() -> PathBuf {
     std::env::temp_dir().join(format!("spike-{}", &digest[..16]))
 }
 
-pub(crate) use spike_state::directory::ensure_private_directory;
+pub use spike_state::directory::ensure_private_directory;
 
 pub(crate) fn probe_writable_directory(path: &Path) -> Result<()> {
     ensure_private_directory(path)?;

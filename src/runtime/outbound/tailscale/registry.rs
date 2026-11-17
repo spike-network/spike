@@ -15,8 +15,8 @@ const MAX_RECORD_BYTES: u64 = 1024;
 const MAX_STATE_BYTES: u64 = 16 * 1024 * 1024;
 
 pub(in crate::runtime) mod handoff;
-pub(crate) mod maintenance;
-pub(in crate::runtime) use handoff::PreviousSelectionHandoff;
+pub mod maintenance;
+pub use handoff::PreviousSelectionHandoff;
 
 #[derive(Deserialize, serde::Serialize)]
 #[serde(deny_unknown_fields)]
@@ -26,14 +26,14 @@ pub(super) struct Record {
     pub(super) identity: String,
 }
 
-pub(in crate::runtime) struct Anchor {
+pub struct Anchor {
     path: PathBuf,
-    pub(in crate::runtime) dir: Dir,
+    pub dir: Dir,
     inode: (u64, u64),
 }
 
 impl Anchor {
-    pub(in crate::runtime) fn from_file(path: PathBuf, file: cap_std::fs::File) -> Result<Self> {
+    pub fn from_file(path: PathBuf, file: cap_std::fs::File) -> Result<Self> {
         let metadata = file
             .stat()
             .map_err(|_| anyhow!("Identity directory unavailable"))?;
@@ -45,7 +45,7 @@ impl Anchor {
         })
     }
 
-    pub(in crate::runtime) fn child(&self, name: &str) -> Result<Option<Self>> {
+    pub fn child(&self, name: &str) -> Result<Option<Self>> {
         match self.dir.open_with(name, &directory_options()) {
             Ok(file) => Self::from_file(self.path.join(name), file).map(Some),
             Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
@@ -53,7 +53,7 @@ impl Anchor {
         }
     }
 
-    pub(in crate::runtime) fn verify(&self) -> Result<()> {
+    pub fn verify(&self) -> Result<()> {
         let file = std::fs::OpenOptions::new()
             .read(true)
             .directory()
@@ -68,14 +68,14 @@ impl Anchor {
         Ok(())
     }
 
-    pub(in crate::runtime) fn sync(&self) -> Result<()> {
+    pub fn sync(&self) -> Result<()> {
         self.verify()?;
         private_fs::sync_directory(&self.dir)
             .map_err(|_| anyhow!("Sync identity directory failed"))?;
         self.verify()
     }
 
-    pub(in crate::runtime) fn try_clone(&self) -> Result<Self> {
+    pub fn try_clone(&self) -> Result<Self> {
         self.verify()?;
         Ok(Self {
             path: self.path.clone(),
@@ -96,7 +96,7 @@ impl Anchor {
 }
 
 /// Takes the registry writer lock shared by publication and maintenance.
-pub(in crate::runtime) fn lock_writer(registry: &Anchor) -> Result<cap_std::fs::File> {
+pub fn lock_writer(registry: &Anchor) -> Result<cap_std::fs::File> {
     let lock = registry.dir.open_with(
         "spike-publication.lock",
         cap_std::fs::OpenOptions::new()
@@ -132,7 +132,7 @@ pub(super) fn exchange_name(scope: &str) -> String {
     format!(".{scope}.exchange")
 }
 
-pub(in crate::runtime) fn exchange_settled(registry: &Anchor, scope: &str) -> bool {
+pub fn exchange_settled(registry: &Anchor, scope: &str) -> bool {
     registry
         .dir
         .stat_at(exchange_name(scope))
@@ -147,7 +147,7 @@ pub(in crate::runtime) fn exchange_settled(registry: &Anchor, scope: &str) -> bo
 /// layout; once one is missing the transient name takes its place, completing
 /// the exchange (or its rollback).
 #[cfg(windows)]
-pub(in crate::runtime) fn settle_exchange(registry: &Anchor, scope: &str) -> Result<()> {
+pub fn settle_exchange(registry: &Anchor, scope: &str) -> Result<()> {
     let entry = |name: &str| match registry.dir.stat_at(name) {
         Ok(metadata) => Ok(Some(metadata)),
         Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
@@ -279,7 +279,7 @@ fn valid_hex(value: &str, length: usize) -> bool {
 }
 
 /// Metadata only. Neither identity state nor its path is exposed to clients.
-pub(in crate::runtime) struct RegisteredIdentity {
+pub struct RegisteredIdentity {
     anchors: Vec<Anchor>,
     record_name: String,
     public_record_name: String,
@@ -290,7 +290,7 @@ pub(in crate::runtime) struct RegisteredIdentity {
     selection_handoff: std::sync::Mutex<Option<handoff::RelocationBinding>>,
 }
 
-pub(in crate::runtime) struct IdentityWriter {
+pub struct IdentityWriter {
     file: std::sync::Arc<cap_std::fs::File>,
 }
 
@@ -355,7 +355,7 @@ impl RegisteredIdentity {
         self.binding
     }
 
-    pub(in crate::runtime) fn acquire_writer(&self) -> Result<IdentityWriter> {
+    pub fn acquire_writer(&self) -> Result<IdentityWriter> {
         self.state_directory(&self.anchors[0].path)?;
         let identity = &self.anchors[4];
         let mut options = cap_std::fs::OpenOptions::new();
@@ -675,27 +675,16 @@ fn resolve_binding(
     Ok(Some(result))
 }
 
-#[cfg(all(test, unix))]
-pub(crate) mod tests {
+#[cfg(all(unix, any(test, feature = "test-support")))]
+pub mod fixtures {
     use super::*;
     use crate::runtime::directories::ensure_private_directory;
-    use crate::runtime::editor_storage::tests::Fixture;
-    use std::os::unix::fs::{PermissionsExt, symlink};
-    use std::sync::Arc;
-
-    fn config(realm: &str) -> Arc<TailscaleConfig> {
-        let profile = crate::profile::parse_str(
-            &format!("[Tailscale mock-tailnet]\ninteractive-login=true\ncontrol-url={realm}\n"),
-            &crate::profile::ParseOptions::default(),
-        )
-        .unwrap();
-        super::super::config_from_profile(&profile, "mock-tailnet").unwrap()
-    }
+    use std::os::unix::fs::PermissionsExt;
 
     /// Acquires once a lock its holder just released is free. A child forked
     /// by a concurrent test shares every descriptor until it execs, so only a
     /// lasting lock means the holder leaked it.
-    pub(in crate::runtime) fn released_writer(identity: &RegisteredIdentity) -> IdentityWriter {
+    pub fn released_writer(identity: &RegisteredIdentity) -> IdentityWriter {
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
         loop {
             match identity.acquire_writer() {
@@ -706,12 +695,12 @@ pub(crate) mod tests {
         }
     }
 
-    fn private_write(path: &Path, bytes: &[u8]) {
+    pub fn private_write(path: &Path, bytes: &[u8]) {
         std::fs::write(path, bytes).unwrap();
         std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600)).unwrap();
     }
 
-    pub(crate) fn install_fixture(
+    pub fn install_fixture(
         owner: &Path,
         config: &TailscaleConfig,
         state_root: &Path,
@@ -735,6 +724,26 @@ pub(crate) mod tests {
         private_write(&identity.join("tailscaled.state"), b"mock-official-state");
         (record, identity)
     }
+}
+
+#[cfg(all(test, unix))]
+pub(crate) mod tests {
+    use super::*;
+    use crate::runtime::directories::ensure_private_directory;
+    use crate::runtime::editor_storage::tests::Fixture;
+    use std::os::unix::fs::{PermissionsExt, symlink};
+    use std::sync::Arc;
+
+    fn config(realm: &str) -> Arc<TailscaleConfig> {
+        let profile = crate::profile::parse_str(
+            &format!("[Tailscale mock-tailnet]\ninteractive-login=true\ncontrol-url={realm}\n"),
+            &crate::profile::ParseOptions::default(),
+        )
+        .unwrap();
+        super::super::config_from_profile(&profile, "mock-tailnet").unwrap()
+    }
+
+    pub(crate) use super::fixtures::{install_fixture, private_write, released_writer};
 
     fn owner(fixture: &Fixture, name: &str) -> PathBuf {
         let path = fixture.parent.join(name);

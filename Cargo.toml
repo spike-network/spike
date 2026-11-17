@@ -28,6 +28,7 @@ members = [
   "crates/spike-quic",
   "crates/spike-app",
   "crates/spike-ffi",
+  "crates/spike-editor",
   "crates/spike-win-service",
   "vendor/russh-util",
 ]
@@ -66,6 +67,7 @@ bench-internals = [
 ]
 jq-rewrite = ["dep:jaq-core", "dep:jaq-json", "dep:jaq-std"]
 scripting = ["dep:rquickjs"]
+test-support = []
 interop-tests = []
 interop-standard-proxy = ["interop-tests"]
 interop-shadowsocks = ["interop-tests"]

@@ -94,13 +94,13 @@ pub(super) fn resolve_cache_dir(directory: &Path) -> Result<PathBuf> {
 }
 
 /// A read-only build pins one generation while a writer may prepare a successor.
-pub(crate) struct CacheRead {
-    pub(crate) root: PathBuf,
+pub struct CacheRead {
+    pub root: PathBuf,
     _lock: Option<FileLease>,
 }
 
 impl CacheRead {
-    pub(crate) async fn open(root: &Path) -> Result<Self> {
+    pub async fn open(root: &Path) -> Result<Self> {
         Self::open_until(root, tokio::time::Instant::now() + READ_LOCK_TIMEOUT).await
     }
 
@@ -165,7 +165,7 @@ impl CacheRead {
     }
 }
 
-pub(crate) struct CacheGeneration {
+pub struct CacheGeneration {
     root: PathBuf,
     source: PathBuf,
     directory: PathBuf,
@@ -175,10 +175,10 @@ pub(crate) struct CacheGeneration {
 }
 
 impl CacheGeneration {
-    pub(crate) fn provider_loads(&self) -> &super::refresh::ProviderLoadOutcomes {
+    pub fn provider_loads(&self) -> &super::refresh::ProviderLoadOutcomes {
         &self.provider_loads
     }
-    pub(crate) async fn begin(root: &Path) -> Result<Self> {
+    pub async fn begin(root: &Path) -> Result<Self> {
         let root = root.to_path_buf();
         let lock_root = root.clone();
         let lock = tokio::task::spawn_blocking(move || Self::open_write_lock(&lock_root))
@@ -337,22 +337,22 @@ impl CacheGeneration {
         Ok(candidate)
     }
 
-    pub(crate) fn directory(&self) -> &Path {
+    pub fn directory(&self) -> &Path {
         &self.directory
     }
 
-    pub(crate) fn source_directory(&self) -> &Path {
+    pub fn source_directory(&self) -> &Path {
         &self.source
     }
 
-    pub(crate) fn verify_source(&self) -> Result<()> {
+    pub fn verify_source(&self) -> Result<()> {
         if active_root(&self.root)? != self.source {
             bail!("remote cache source generation changed during preparation");
         }
         Ok(())
     }
 
-    pub(crate) fn prepare_commit(&self) -> Result<()> {
+    pub fn prepare_commit(&self) -> Result<()> {
         let lock = self.lock.lock().unwrap_or_else(|error| error.into_inner());
         if lock.is_none() {
             return Ok(());
@@ -388,7 +388,7 @@ impl CacheGeneration {
     }
 
     /// Keep this rename and the runtime swap in the same non-yielding section.
-    pub(crate) fn commit(&self) -> Result<()> {
+    pub fn commit(&self) -> Result<()> {
         let mut lock = self.lock.lock().unwrap_or_else(|error| error.into_inner());
         if lock.is_none() {
             return Ok(());
