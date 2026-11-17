@@ -297,10 +297,21 @@ strip = true
 opt-level = "s"
 panic = "abort"
 
-# Same as release but optimised for speed instead of size, for targets where
-# a larger binary is acceptable. Measured with benches/hotpath on arm64 macOS:
-# tun_tcp_transfer runs in about half the time, AEAD framing gains 0-13%, and
-# the spike binary grows from 21.0 MB to 32.0 MB.
+# The TUN TCP path lives in these two packages and runs in about half the time
+# when they are optimised for speed; everything else stays size-optimised.
+# Measured with benches/hotpath on arm64 macOS: the spike binary grows from
+# 21.0 MB to 26.5 MB, against 32.0 MB for opt-level 3 everywhere.
+[profile.release.package.spike-core]
+opt-level = 3
+
+[profile.release.package.smoltcp]
+opt-level = 3
+
+# Same as release but optimised for speed everywhere instead of size, for
+# targets where a larger binary is acceptable. Measured with benches/hotpath on
+# arm64 macOS: relative to the default release profile it adds AEAD framing
+# gains of 0-13% (the TUN TCP path is already optimised for speed there), and
+# the spike binary grows from 26.5 MB to 32.0 MB.
 [profile.release-speed]
 inherits = "release"
 opt-level = 3
