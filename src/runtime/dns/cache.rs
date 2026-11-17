@@ -1,5 +1,9 @@
 use super::*;
 
+/// 198.18.0.201 is reserved for TUN loopback tests, so a lease persisted from
+/// the legacy fake IP range at that address is not restored.
+const LEGACY_TUN_LOOPBACK_TEST_ADDRESS: u32 = 0xC6_12_00_C9;
+
 pub(super) struct CacheEntry {
     pub(super) ips: Vec<IpAddr>,
     pub(super) expires: Instant,
@@ -325,7 +329,8 @@ impl FakeIpPool {
                     let raw = u32::from(address);
                     (FAKE_IP_RANGE_START..=FAKE_IP_RANGE_END).contains(&raw)
                         || ((LEGACY_FAKE_IP_RANGE_START..FAKE_IP_RANGE_START).contains(&raw)
-                            && raw & 0xff > 1)
+                            && raw & 0xff > 1
+                            && raw != LEGACY_TUN_LOOPBACK_TEST_ADDRESS)
                 }
                 IpAddr::V6(address) => {
                     (FAKE_IPV6_RANGE_START..=FAKE_IPV6_RANGE_END).contains(&u128::from(address))

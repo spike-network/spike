@@ -254,6 +254,8 @@ UDP 查询默认遵守 512-byte DNS 边界；带 EDNS 的查询最多使用其�
 
 默认 `198.18.0.1/15` address 会让 Linux 自动生成 connected route，所以 resolver 从 `198.18.1.1–198.19.255.254` 分配的 fake-IP 可在同一 network namespace 内重新进入 TUN，并避开 responder 低地址。特权 CI 还把查询发往并未配置成 listener 的 `198.18.x.x:53`，验证 UDP/TCP 目的截获、real/fake-IP、大 UDP 响应的截断/EDNS/MTU 和 TCP 完整响应。
 
+`198.18.0.201` 保留为 TUN 回环测试地址：本机（loopback 或本机地址，含 TUN 自身地址）经 TUN 发往它的 TCP 连接始终 DIRECT 转到 `127.0.0.1` 同端口，不经过规则匹配、不生成请求记录、不计入流量统计，用于在本机运行 iPerf 等吞吐测试时测量 TUN 路径本身；连接 `127.0.0.1` 超过 5 秒或被拒绝时立即关闭并记录 warning。转发来的局域网客户端访问该地址会被拒绝，避免其他设备借此访问宿主 loopback 服务。fake-IP 不分配该地址，旧版 state 中位于该地址的 lease 不会恢复。目前只处理 TCP。
+
 现有 UDP outbound 能力与显式 SOCKS5 `UDP ASSOCIATE` 相同；不支持 UDP 的 policy 会明确丢弃该 flow。TUN 入站 IPv4/IPv6 fragment 会先完成有界重组，出站只为 IPv4 大 datagram 生成 fragment。`--tun-auto-route` 管理的分族 UID rule 会排除 Spike 自己的 DIRECT、代理服务器、DNS、provider 和 remote include socket；管理员只手工添加 default route 而不复用等价 UID/mark 规则时仍可能回流。
 
 ## General 映射

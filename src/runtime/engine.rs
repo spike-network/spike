@@ -2147,6 +2147,19 @@ fn track_tun_connection(
                 error!(%source, %destination, "TUN flow has no gateway policy");
                 return;
             };
+            if is_tun_loopback_test_target(destination) {
+                let result = match gateway.authorize(source, destination, "TUN") {
+                    Ok(scope) => {
+                        relay_tun_loopback_test(stream, source, destination, scope, tcp_idle_timeout)
+                            .await
+                    }
+                    Err(error) => Err(error),
+                };
+                if let Err(error) = result {
+                    warn!(peer = %source, target = %destination, error = %format_args!("{error:#}"), "TUN loopback test connection error");
+                }
+                return;
+            }
             if let Err(error) = handle_transparent_tcp(
                 stream,
                 source,
@@ -2174,6 +2187,53 @@ fn track_tun_connection(
         }
         .instrument(span),
     );
+}
+
+/// TUN destination reserved for loopback throughput tests, such as an iPerf
+/// client on this device measuring the TUN path against a server on
+/// `127.0.0.1`. TCP flows to it from this device go DIRECT to `127.0.0.1` on
+/// the same port, without rule matching, connection records or traffic
+/// statistics. Forwarded clients are refused so other devices cannot reach
+/// this host's loopback services.
+const TUN_LOOPBACK_TEST_ADDRESS: std::net::Ipv4Addr = std::net::Ipv4Addr::new(198, 18, 0, 201);
+const TUN_LOOPBACK_TEST_CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
+
+fn is_tun_loopback_test_target(destination: SocketAddr) -> bool {
+    match destination.ip() {
+        std::net::IpAddr::V4(address) => address == TUN_LOOPBACK_TEST_ADDRESS,
+        std::net::IpAddr::V6(address) => {
+            address.to_ipv4_mapped() == Some(TUN_LOOPBACK_TEST_ADDRESS)
+        }
+    }
+}
+
+async fn relay_tun_loopback_test<S>(
+    client: S,
+    source: SocketAddr,
+    destination: SocketAddr,
+    scope: crate::runtime::capture::gateway::GatewayClientScope,
+    tcp_idle_timeout: Duration,
+) -> Result<()>
+where
+    S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+{
+    ensure!(
+        scope == crate::runtime::capture::gateway::GatewayClientScope::Local,
+        "TUN loopback test address {destination} only accepts connections from this device, not {source}"
+    );
+    let target = SocketAddr::from((std::net::Ipv4Addr::LOCALHOST, destination.port()));
+    let remote = tokio::time::timeout(
+        TUN_LOOPBACK_TEST_CONNECT_TIMEOUT,
+        TcpStream::connect(target),
+    )
+    .await
+    .with_context(|| format!("connect to loopback test target {target} timed out"))?
+    .with_context(|| format!("connect to loopback test target {target}"))?;
+    debug!(%source, %destination, %target, "TUN loopback test flow");
+    let (activity, idle) = inbound::ConnectionActivity::channel();
+    let client = inbound::ActivityStream::new(client, activity.clone());
+    let remote = inbound::ActivityStream::remote(remote, activity);
+    inbound::enforce_idle_timeout(inbound::relay(client, remote), idle, tcp_idle_timeout).await
 }
 
 fn track_tproxy_connection(
@@ -3062,6 +3122,65 @@ mod tests {
         assert_eq!(
             tun_stopped_error(None).to_string(),
             "virtual network interface stopped accepting packets; restart Spike to recover"
+        );
+    }
+
+    #[tokio::test]
+    async fn tun_loopback_test_address_relays_to_loopback_for_this_device_only() {
+        use crate::runtime::capture::gateway::GatewayClientScope;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        assert!(is_tun_loopback_test_target(
+            "198.18.0.201:5201".parse().unwrap()
+        ));
+        assert!(is_tun_loopback_test_target(
+            "[::ffff:198.18.0.201]:5201".parse().unwrap()
+        ));
+        assert!(!is_tun_loopback_test_target(
+            "198.18.0.2:5201".parse().unwrap()
+        ));
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:19461")
+            .await
+            .unwrap();
+        let server = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut request = [0; 4];
+            stream.read_exact(&mut request).await.unwrap();
+            stream.write_all(b"pong").await.unwrap();
+            request
+        });
+        let destination: SocketAddr = "198.18.0.201:19461".parse().unwrap();
+        let (mut client, tunnel) = tokio::io::duplex(1024);
+        let relay = tokio::spawn(relay_tun_loopback_test(
+            tunnel,
+            "198.18.0.1:50000".parse().unwrap(),
+            destination,
+            GatewayClientScope::Local,
+            Duration::from_secs(30),
+        ));
+        client.write_all(b"ping").await.unwrap();
+        let mut response = [0; 4];
+        client.read_exact(&mut response).await.unwrap();
+        assert_eq!(&response, b"pong");
+        assert_eq!(&server.await.unwrap(), b"ping");
+        drop(client);
+        relay.await.unwrap().unwrap();
+
+        let (_client, tunnel) = tokio::io::duplex(1024);
+        let error = relay_tun_loopback_test(
+            tunnel,
+            "192.0.2.10:50000".parse().unwrap(),
+            destination,
+            GatewayClientScope::Forwarded,
+            Duration::from_secs(30),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            "TUN loopback test address 198.18.0.201:19461 only accepts connections from this \
+             device, not 192.0.2.10:50000"
         );
     }
 

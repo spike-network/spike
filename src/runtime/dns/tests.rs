@@ -3449,17 +3449,28 @@ fn fake_ip_pool_restores_legacy_lease_without_reusing_reserved_range() {
     let now = Instant::now();
     let mut pool = FakeIpPool::with_limits(4, Duration::from_secs(60));
     let legacy = "198.18.0.2".parse::<IpAddr>().unwrap();
+    let loopback_test = "198.18.0.201".parse::<IpAddr>().unwrap();
     pool.restore(
-        vec![PersistedFakeIpLease {
-            name: "legacy.example.test".into(),
-            address: legacy,
-            expires_at_unix: 160,
-            retired: false,
-        }],
+        vec![
+            PersistedFakeIpLease {
+                name: "legacy.example.test".into(),
+                address: legacy,
+                expires_at_unix: 160,
+                retired: false,
+            },
+            PersistedFakeIpLease {
+                name: "reserved.example.test".into(),
+                address: loopback_test,
+                expires_at_unix: 160,
+                retired: false,
+            },
+        ],
         now,
         100,
     );
     assert_eq!(pool.lookup_domain(legacy, now), Some("legacy.example.test"));
+    // The TUN loopback test address is never handed back to a domain.
+    assert_eq!(pool.lookup_domain(loopback_test, now), None);
 
     let allocated = pool
         .alloc_at("fresh.example.test", FakeIpFamily::Ipv4, now)
