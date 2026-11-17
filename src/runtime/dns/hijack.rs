@@ -678,12 +678,22 @@ pub(crate) async fn answer_query_for_client(
                 return Ok(Some(address_response(req, &question, [198, 18, 0, 244])?));
             }
             crate::runtime::reject::RejectDecision::Respond(_) => {
-                return Ok(Some(dns_error_response(req, &question, 0)?));
+                return Ok(Some(negative_response(
+                    req,
+                    &question,
+                    0,
+                    SYNTHETIC_NEGATIVE_TTL,
+                )?));
             }
         }
     }
     if normalize_name(&question.name) == "use-application-dns.net" {
-        return Ok(Some(dns_error_response(req, &question, 3)?));
+        return Ok(Some(negative_response(
+            req,
+            &question,
+            3,
+            SYNTHETIC_NEGATIVE_TTL,
+        )?));
     }
     if question.qtype == 65 && !resolver.cfg.allow_svcb {
         return Ok(Some(dns_error_response(req, &question, 4)?));
@@ -720,7 +730,7 @@ pub(crate) async fn answer_query_for_client(
     let mut out = Vec::with_capacity(512);
     out.extend_from_slice(id);
     // flags: response, recursion available
-    let response_flags = 0x8000u16 | (flags & 0x0100) | 0x0080; // QR + client RD + RA
+    let response_flags = 0x8000u16 | (flags & 0x0110) | 0x0080; // QR + client RD/CD + RA
     out.extend_from_slice(&response_flags.to_be_bytes());
     out.extend_from_slice(&1u16.to_be_bytes()); // QDCOUNT
     let answer_count = u16::try_from(resolution.ips.len()).context("too many DNS answers")?;
@@ -740,6 +750,9 @@ pub(crate) async fn answer_query_for_client(
             .as_secs()
             .min(u64::from(u32::MAX)) as u32
     };
+    if resolution.ips.is_empty() {
+        append_negative_soa(&mut out, answer_ttl.min(MAX_NEGATIVE_TTL));
+    }
     for ip in resolution.ips {
         // name pointer to offset 12
         out.extend_from_slice(&[0xc0, 0x0c]);
@@ -784,6 +797,37 @@ pub(crate) fn address_response(
     Ok(response)
 }
 
+/// Negative-cache lifetime for answers synthesized without an upstream.
+const SYNTHETIC_NEGATIVE_TTL: u32 = 60;
+/// Upper bound for the negative-cache lifetime of an empty upstream answer.
+const MAX_NEGATIVE_TTL: u32 = 300;
+
+/// NODATA or NXDOMAIN with a synthetic SOA in the authority section, so
+/// stub resolvers can negative-cache it (RFC 2308).
+fn negative_response(req: &[u8], question: &DnsQuestion, rcode: u16, ttl: u32) -> Result<Vec<u8>> {
+    let mut response = dns_error_response(req, question, rcode)?;
+    append_negative_soa(&mut response, ttl);
+    Ok(response)
+}
+
+/// Append one SOA record owned by the question name and bump NSCOUNT. The
+/// caller must not have written authority or additional records yet.
+fn append_negative_soa(response: &mut Vec<u8>, ttl: u32) {
+    let authority = u16::from_be_bytes([response[8], response[9]]).saturating_add(1);
+    response[8..10].copy_from_slice(&authority.to_be_bytes());
+    response.extend_from_slice(&[0xc0, 0x0c]); // owner: question name
+    response.extend_from_slice(&6u16.to_be_bytes()); // SOA
+    response.extend_from_slice(&1u16.to_be_bytes()); // IN
+    response.extend_from_slice(&ttl.to_be_bytes());
+    response.extend_from_slice(&24u16.to_be_bytes()); // RDLENGTH: two pointers + five u32
+    response.extend_from_slice(&[0xc0, 0x0c]); // MNAME
+    response.extend_from_slice(&[0xc0, 0x0c]); // RNAME
+    for value in [1u32, 3600, 600, 86_400, ttl] {
+        // serial, refresh, retry, expire, minimum
+        response.extend_from_slice(&value.to_be_bytes());
+    }
+}
+
 pub(crate) fn dns_error_response(
     req: &[u8],
     question: &DnsQuestion,
@@ -793,7 +837,7 @@ pub(crate) fn dns_error_response(
         bail!("DNS response rcode is out of range");
     }
     let query_flags = u16::from_be_bytes([req[2], req[3]]);
-    let response_flags = 0x8000u16 | (query_flags & 0x7900) | 0x0080 | rcode;
+    let response_flags = 0x8000u16 | (query_flags & 0x7910) | 0x0080 | rcode;
     let mut response = Vec::with_capacity(question.end);
     response.extend_from_slice(&req[0..2]);
     response.extend_from_slice(&response_flags.to_be_bytes());

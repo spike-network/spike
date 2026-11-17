@@ -3111,11 +3111,55 @@ async fn address_query_empty_upstream_answer_remains_nodata() {
         ..Default::default()
     });
 
-    let query = build_query("nodata.example.test", 1).unwrap();
+    let mut query = build_query("nodata.example.test", 1).unwrap();
+    query[3] |= 0x10; // CD
     let response = answer_query(&resolver, &query).await.unwrap().unwrap();
     assert_eq!(u16::from_be_bytes([response[2], response[3]]) & 0xf, 0);
-    assert_eq!(u16::from_be_bytes([response[6], response[7]]), 0);
+    let ttl = assert_negative_answer(&query, &response, 0, 0);
+    assert!(ttl <= 300, "negative TTL {ttl} must stay bounded");
     server.await.unwrap();
+}
+
+/// Assert a well-formed negative answer and return its SOA TTL. An
+/// `expected_ttl` of zero skips the TTL comparison.
+fn assert_negative_answer(query: &[u8], response: &[u8], rcode: u16, expected_ttl: u32) -> u32 {
+    let question = parse_dns_question(query).unwrap();
+    let flags = u16::from_be_bytes([response[2], response[3]]);
+    let query_flags = u16::from_be_bytes([query[2], query[3]]);
+    assert_eq!(&response[..2], &query[..2], "transaction id");
+    assert_ne!(flags & 0x8000, 0, "QR");
+    assert_eq!(flags & 0x0100, query_flags & 0x0100, "RD echoed");
+    assert_ne!(flags & 0x0080, 0, "RA");
+    assert_eq!(flags & 0x0010, query_flags & 0x0010, "CD echoed");
+    assert_eq!(flags & 0x0200, 0, "TC");
+    assert_eq!(flags & 0x000f, rcode);
+    assert_eq!(u16::from_be_bytes([response[4], response[5]]), 1, "QDCOUNT");
+    assert_eq!(u16::from_be_bytes([response[6], response[7]]), 0, "ANCOUNT");
+    assert_eq!(u16::from_be_bytes([response[8], response[9]]), 1, "NSCOUNT");
+    assert_eq!(
+        u16::from_be_bytes([response[10], response[11]]),
+        0,
+        "ARCOUNT"
+    );
+    assert_eq!(
+        &response[12..question.end],
+        &query[12..question.end],
+        "question"
+    );
+    let soa = &response[question.end..];
+    assert_eq!(soa.len(), 12 + 24, "one SOA record");
+    assert_eq!(&soa[..2], &[0xc0, 0x0c]);
+    assert_eq!(u16::from_be_bytes([soa[2], soa[3]]), 6, "SOA type");
+    assert_eq!(u16::from_be_bytes([soa[4], soa[5]]), 1, "IN class");
+    let ttl = u32::from_be_bytes([soa[6], soa[7], soa[8], soa[9]]);
+    assert_eq!(u16::from_be_bytes([soa[10], soa[11]]), 24, "RDLENGTH");
+    let minimum = u32::from_be_bytes([soa[32], soa[33], soa[34], soa[35]]);
+    assert_eq!(minimum, ttl, "SOA minimum matches record TTL");
+    if expected_ttl != 0 {
+        assert_eq!(ttl, expected_ttl);
+    }
+    assert_eq!(dns_udp_payload_limit(response).unwrap(), 512);
+    ttl
 }
 
 #[tokio::test]
@@ -4323,11 +4367,7 @@ async fn dns_guards_block_svcb_and_application_dns_canary_without_upstream() {
     for qtype in [1, 28, 65] {
         let canary = build_query("USE-APPLICATION-DNS.NET.", qtype).unwrap();
         let canary_response = answer_query(&resolver, &canary).await.unwrap().unwrap();
-        assert_eq!(
-            u16::from_be_bytes([canary_response[2], canary_response[3]]) & 0xf,
-            3
-        );
-        assert_eq!(&canary_response[6..12], &[0; 6]);
+        assert_negative_answer(&canary, &canary_response, 3, 60);
     }
     assert!(upstream_task.await.unwrap().is_err());
 }
@@ -4383,7 +4423,7 @@ async fn dns_pre_matching_distinguishes_reject_drop_and_no_drop() {
 
     let no_record = build_query("no-record.example.test", 1).unwrap();
     let response = answer_query(&resolver, &no_record).await.unwrap().unwrap();
-    assert_eq!(u16::from_be_bytes([response[6], response[7]]), 0);
+    assert_negative_answer(&no_record, &response, 0, 60);
 
     let dropped = build_query("drop.example.test", 1).unwrap();
     assert!(answer_query(&resolver, &dropped).await.unwrap().is_none());
@@ -4395,7 +4435,7 @@ async fn dns_pre_matching_distinguishes_reject_drop_and_no_drop() {
 
     let sink_txt = build_query("sink.example.test", 16).unwrap();
     let response = answer_query(&resolver, &sink_txt).await.unwrap().unwrap();
-    assert_eq!(u16::from_be_bytes([response[6], response[7]]), 0);
+    assert_negative_answer(&sink_txt, &response, 0, 60);
 }
 
 #[tokio::test]

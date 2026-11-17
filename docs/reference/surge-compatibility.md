@@ -666,7 +666,7 @@ Smart 的候选与重试顺序见 [Smart 选路与失败恢复](smart-selection.
 
 Surge 官方的 `REJECT`、`REJECT-DROP`、`REJECT-NO-DROP` 与 `REJECT-TINYGIF` 均可作为 rule policy、group member，也可用 `[Proxy]` 的小写 type 建立别名。显式 HTTP 分别返回 403、静默挂起后关闭、永不升级的 403，以及 1px 透明 GIF；普通 `REJECT`/`REJECT-TINYGIF` 同一 hostname 在 30 秒内达到 50 次后升级为静默丢弃。静默挂起固定为 5 秒，且现有连接上限与每 hostname 采样上限共同保证资源有界。
 
-`pre-matching` DNS 分别返回空答案、静默丢弃和 `198.18.0.244` sink；Linux TUN UDP 对非 DROP 变体生成 ICMPv4 Administratively Prohibited，DROP/频率升级则丢包。透明 TCP 在用户态已经完成握手后无法回到 SYN 阶段制造与 Surge Network Extension 完全相同的 RST/丢包，Spike 会立即关闭非 DROP 连接，并仅对 DROP 使用上述有界静默时序；`REJECT-NO-DROP` 仍应用 Surge 的 3 秒 100 次保护阈值。SOCKS CONNECT 对 `REJECT`/`REJECT-NO-DROP` 返回 ruleset denied，内容型变体按非 HTTP 连接关闭；SOCKS UDP 与 Linux TPROXY UDP 的 API 无法可靠向原客户端合成 ICMP，只执行对应丢包并保留类型化诊断。
+`pre-matching` DNS 分别返回空答案、静默丢弃和 `198.18.0.244` sink；空答案与 `use-application-dns.net` NXDOMAIN 回显问题、RD/CD 标志并在 authority 段附带一条以查询名为 owner 的合成 SOA（TTL 与 minimum 均为 60 秒），上游返回的 A/AAAA 空答案同样附带 SOA，TTL 取缓存剩余时间且不超过 300 秒；SERVFAIL/NOTIMP 不附带 SOA；Linux TUN UDP 对非 DROP 变体生成 ICMPv4 Administratively Prohibited，DROP/频率升级则丢包。透明 TCP 在用户态已经完成握手后无法回到 SYN 阶段制造与 Surge Network Extension 完全相同的 RST/丢包，Spike 会立即关闭非 DROP 连接，并仅对 DROP 使用上述有界静默时序；`REJECT-NO-DROP` 仍应用 Surge 的 3 秒 100 次保护阈值。SOCKS CONNECT 对 `REJECT`/`REJECT-NO-DROP` 返回 ruleset denied，内容型变体按非 HTTP 连接关闭；SOCKS UDP 与 Linux TPROXY UDP 的 API 无法可靠向原客户端合成 ICMP，只执行对应丢包并保留类型化诊断。
 
 历史 Surge-like 配置中的 `REJECT-IMG`、`REJECT-DICT`、`REJECT-ARRAY`、`REJECT-VIDEO` 与 `REJECT-NOVIDEO` 仍作为 Spike 兼容扩展保留；显式 HTTP 分别返回 GIF、`{}`、`[]` 和空 `video/mp4`，CONNECT 统一返回 403。默认 CI 从 Profile rule 经 router 到 HTTP listener 验证完整响应，并证明这些扩展不进入 storm tracker。它们不属于当前 Surge 官方内建清单，也不触发 Surge 的 REJECT storm 自动升级。
 
