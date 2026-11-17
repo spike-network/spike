@@ -667,7 +667,10 @@ impl EditorTailscaleAuthorizationSession {
             .ok_or_else(|| anyhow!("Activation candidate is no longer exclusively owned"))?;
         snapshot.hijack = crate::runtime::dns::spawn_hijack_servers(
             Arc::clone(&snapshot.dns),
-            control.plane.editor_reload_config().transparent_hijack_port,
+            control
+                .plane
+                .editor_reload_config()
+                .transparent_hijack_port(),
         );
         snapshot.scripts.set_enabled(true);
         let mut candidate = self.production_candidate.take().expect("owned candidate");
@@ -1639,29 +1642,33 @@ impl EditorTailscaleAuthorizationSession {
             let metrics = control.plane.editor_runtime_metrics();
             let mut options = crate::runtime::snapshot::SnapshotLoadOptions::for_editor(
                 control.plane.editor_directories(),
-                &control
+                control
                     .plane
                     .editor_reload_config()
-                    .active_listener_security,
+                    .active_listener_security(),
                 &metrics,
             );
             options.editor_source_directories = None;
             options.bundled_geodata = Some(control.plane.editor_bundled_geodata());
             options.gateway_config = gateway.as_deref();
             options.candidate_listener_security = Some(
-                &control
+                control
                     .plane
                     .editor_reload_config()
-                    .candidate_listener_security,
+                    .candidate_listener_security(),
             );
             // An inactive save validates the target profile, not the running
             // process's listener overrides. Only reload inherits its port.
             options.mtproto_port = if current.profile_path == profile_path {
-                control.plane.editor_reload_config().effective.mtproto_port
+                control
+                    .plane
+                    .editor_reload_config()
+                    .effective()
+                    .mtproto_port
             } else {
                 None
             };
-            options.disable_skip_proxy = control.plane.editor_reload_config().disable_skip_proxy;
+            options.disable_skip_proxy = control.plane.editor_reload_config().disable_skip_proxy();
             options.remote_policy = Some(&current);
             let revision = draft
                 .inputs

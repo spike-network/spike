@@ -24,8 +24,10 @@ pub struct EditorNetworkTracker {
 }
 
 impl EditorNetworkTracker {
-    pub fn capture(&self) -> Result<EditorNetworkRevision> {
-        self.capture_with_wake(crate::runtime::network::transport_wake_epoch())
+    test_support_fn! {
+        pub(crate) fn capture(&self) -> Result<EditorNetworkRevision> {
+            self.capture_with_wake(crate::runtime::network::transport_wake_epoch())
+        }
     }
 
     fn capture_with_wake(&self, wake_epoch: u64) -> Result<EditorNetworkRevision> {
@@ -42,8 +44,10 @@ impl EditorNetworkTracker {
         })
     }
 
-    pub fn verify(&self, expected: &EditorNetworkRevision) -> Result<()> {
-        self.verify_with_wake(expected, crate::runtime::network::transport_wake_epoch())
+    test_support_fn! {
+        pub(crate) fn verify(&self, expected: &EditorNetworkRevision) -> Result<()> {
+            self.verify_with_wake(expected, crate::runtime::network::transport_wake_epoch())
+        }
     }
 
     fn verify_with_wake(&self, expected: &EditorNetworkRevision, wake_epoch: u64) -> Result<()> {
@@ -64,25 +68,27 @@ impl EditorNetworkTracker {
         Ok(())
     }
 
-    pub fn begin_change(&self) -> ChangeGuard<'_> {
-        let mut state = self.state.lock().unwrap_or_else(|error| error.into_inner());
-        match state.generation.checked_add(1) {
-            Some(next) => state.generation = next,
-            None => state.failed = true,
-        }
-        let registered = match state.active.checked_add(1) {
-            Some(next) => {
-                state.active = next;
-                true
+    test_support_fn! {
+        pub(crate) fn begin_change(&self) -> ChangeGuard<'_> {
+            let mut state = self.state.lock().unwrap_or_else(|error| error.into_inner());
+            match state.generation.checked_add(1) {
+                Some(next) => state.generation = next,
+                None => state.failed = true,
             }
-            None => {
-                state.failed = true;
-                false
+            let registered = match state.active.checked_add(1) {
+                Some(next) => {
+                    state.active = next;
+                    true
+                }
+                None => {
+                    state.failed = true;
+                    false
+                }
+            };
+            ChangeGuard {
+                tracker: self,
+                registered,
             }
-        };
-        ChangeGuard {
-            tracker: self,
-            registered,
         }
     }
 }

@@ -1,5 +1,52 @@
 //! Runtime coordination and control API (reload, select, rule match).
 
+/// Declares a struct whose fields become hidden `pub` under the
+/// `test-support` feature, so the editor crate's unit tests can inspect
+/// control-plane internals. Normal builds keep the declared visibility.
+macro_rules! test_support_fields {
+    (
+        $(#[$meta:meta])*
+        $vis:vis struct $name:ident {
+            $($(#[$field_meta:meta])* $field_vis:vis $field:ident : $ty:ty),* $(,)?
+        }
+    ) => {
+        #[cfg(feature = "test-support")]
+        #[allow(private_interfaces)]
+        $(#[$meta])*
+        $vis struct $name {
+            $($(#[$field_meta])* #[doc(hidden)] pub $field: $ty,)*
+        }
+        #[cfg(not(feature = "test-support"))]
+        $(#[$meta])*
+        $vis struct $name {
+            $($(#[$field_meta])* $field_vis $field: $ty,)*
+        }
+    };
+}
+
+/// Declares a function that becomes hidden `pub` under the `test-support`
+/// feature. Normal builds keep the declared visibility.
+macro_rules! test_support_fn {
+    ($(#[$meta:meta])* $vis:vis async fn $($rest:tt)*) => {
+        #[cfg(feature = "test-support")]
+        $(#[$meta])*
+        #[doc(hidden)]
+        pub async fn $($rest)*
+        #[cfg(not(feature = "test-support"))]
+        $(#[$meta])*
+        $vis async fn $($rest)*
+    };
+    ($(#[$meta:meta])* $vis:vis fn $($rest:tt)*) => {
+        #[cfg(feature = "test-support")]
+        $(#[$meta])*
+        #[doc(hidden)]
+        pub fn $($rest)*
+        #[cfg(not(feature = "test-support"))]
+        $(#[$meta])*
+        $vis fn $($rest)*
+    };
+}
+
 pub(crate) mod api;
 pub(crate) mod client;
 mod dashboard;
@@ -98,12 +145,14 @@ fn unix_time_millis() -> u64 {
         .unwrap_or(0)
 }
 
-pub struct TransparentControl {
-    routes: Option<Arc<StdMutex<TunRouteManager>>>,
-    tproxy: Option<Arc<StdMutex<LinuxTproxyManager>>>,
-    pub gateway_config: ArcSwapOption<GatewayRuntimeConfig>,
-    gateway_error: StdMutex<Option<String>>,
-    pub reload_config: ReloadRuntimeConfig,
+test_support_fields! {
+    pub struct TransparentControl {
+        routes: Option<Arc<StdMutex<TunRouteManager>>>,
+        tproxy: Option<Arc<StdMutex<LinuxTproxyManager>>>,
+        gateway_config: ArcSwapOption<GatewayRuntimeConfig>,
+        gateway_error: StdMutex<Option<String>>,
+        reload_config: ReloadRuntimeConfig,
+    }
 }
 
 async fn run_blocking_manager<T, F>(
@@ -125,17 +174,19 @@ where
     .with_context(|| format!("{manager_name} blocking task failed"))?
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct StartupSettings {
-    pub data_listeners: Vec<String>,
-    pub(crate) mtproto_listener: Option<String>,
-    pub(crate) port_forwarding: Vec<crate::profile::PortForwardingConfig>,
-    pub(crate) control_tcp: Option<String>,
-    pub control_auth: Option<blake3::Hash>,
-    pub(crate) control_tls: Option<blake3::Hash>,
-    pub(crate) control_dashboard: bool,
-    pub(crate) wifi_http_auth: Option<blake3::Hash>,
-    pub http_listener_auth: Vec<(std::net::SocketAddr, blake3::Hash)>,
+test_support_fields! {
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    pub struct StartupSettings {
+        data_listeners: Vec<String>,
+        mtproto_listener: Option<String>,
+        port_forwarding: Vec<crate::profile::PortForwardingConfig>,
+        control_tcp: Option<String>,
+        control_auth: Option<blake3::Hash>,
+        control_tls: Option<blake3::Hash>,
+        control_dashboard: bool,
+        wifi_http_auth: Option<blake3::Hash>,
+        http_listener_auth: Vec<(std::net::SocketAddr, blake3::Hash)>,
+    }
 }
 
 impl StartupSettings {
@@ -204,56 +255,90 @@ impl StartupSettings {
     }
 }
 
-pub struct ReloadRuntimeConfig {
-    pub effective: crate::runtime::EffectiveConfigOptions,
-    pub disable_skip_proxy: bool,
-    pub transparent_hijack_port: Option<u16>,
-    pub startup: StdMutex<StartupSettings>,
-    pub candidate_listener_security: ListenerSecurityConfig,
-    pub active_listener_security: ListenerSecurityConfig,
-}
-
-impl ReloadRuntimeConfig {
-    pub fn new(
-        plan: &ListenPlan,
-        profile: &crate::profile::Profile,
+test_support_fields! {
+    pub struct ReloadRuntimeConfig {
         effective: crate::runtime::EffectiveConfigOptions,
         disable_skip_proxy: bool,
         transparent_hijack_port: Option<u16>,
-    ) -> Result<Self> {
-        let candidate_listener_security = ListenerSecurityConfig::new(
-            ListenerOverrides {
-                host: effective.listen.clone(),
-                mixed_port: effective.mixed_port,
-                disable_default_mixed_listener: effective.disable_default_mixed_listener,
-                http_port: effective.http_port,
-                socks_port: effective.socks_port,
-                api_port: effective.api_port,
-                api_host: effective.api_listen.clone(),
-                api_token: effective.api_token.clone(),
-                disable_control_listener: effective.disable_control_listener,
-                disable_control_web_dashboard: effective.disable_control_web_dashboard,
-                disable_control_tls: effective.disable_control_tls,
-                wifi_access: effective.wifi_access,
-                wifi_http_port: effective.wifi_http_port,
-                wifi_socks_port: effective.wifi_socks_port,
-            },
-            effective.proxy_auth.is_some(),
-        );
-        let active_listener_security =
-            ListenerSecurityConfig::for_active_plan(plan.clone(), effective.proxy_auth.is_some());
-        Ok(Self {
-            startup: StdMutex::new(StartupSettings::from_profile(
-                plan,
-                profile,
-                effective.mtproto_port,
-            )?),
-            effective,
-            disable_skip_proxy,
-            transparent_hijack_port,
-            candidate_listener_security,
-            active_listener_security,
-        })
+        startup: StdMutex<StartupSettings>,
+        candidate_listener_security: ListenerSecurityConfig,
+        active_listener_security: ListenerSecurityConfig,
+    }
+}
+
+impl ReloadRuntimeConfig {
+    /// CLI and environment overrides applied to every reload.
+    #[doc(hidden)]
+    pub fn effective(&self) -> &crate::runtime::EffectiveConfigOptions {
+        &self.effective
+    }
+
+    #[doc(hidden)]
+    pub fn disable_skip_proxy(&self) -> bool {
+        self.disable_skip_proxy
+    }
+
+    #[doc(hidden)]
+    pub fn transparent_hijack_port(&self) -> Option<u16> {
+        self.transparent_hijack_port
+    }
+
+    /// Listener security used to validate candidate profiles.
+    #[doc(hidden)]
+    pub fn candidate_listener_security(&self) -> &ListenerSecurityConfig {
+        &self.candidate_listener_security
+    }
+
+    /// Listener security of the running process.
+    #[doc(hidden)]
+    pub fn active_listener_security(&self) -> &ListenerSecurityConfig {
+        &self.active_listener_security
+    }
+
+    test_support_fn! {
+        pub(crate) fn new(
+            plan: &ListenPlan,
+            profile: &crate::profile::Profile,
+            effective: crate::runtime::EffectiveConfigOptions,
+            disable_skip_proxy: bool,
+            transparent_hijack_port: Option<u16>,
+        ) -> Result<Self> {
+            let candidate_listener_security = ListenerSecurityConfig::new(
+                ListenerOverrides {
+                    host: effective.listen.clone(),
+                    mixed_port: effective.mixed_port,
+                    disable_default_mixed_listener: effective.disable_default_mixed_listener,
+                    http_port: effective.http_port,
+                    socks_port: effective.socks_port,
+                    api_port: effective.api_port,
+                    api_host: effective.api_listen.clone(),
+                    api_token: effective.api_token.clone(),
+                    disable_control_listener: effective.disable_control_listener,
+                    disable_control_web_dashboard: effective.disable_control_web_dashboard,
+                    disable_control_tls: effective.disable_control_tls,
+                    wifi_access: effective.wifi_access,
+                    wifi_http_port: effective.wifi_http_port,
+                    wifi_socks_port: effective.wifi_socks_port,
+                },
+                effective.proxy_auth.is_some(),
+            );
+            let active_listener_security = ListenerSecurityConfig::for_active_plan(
+                plan.clone(),
+                effective.proxy_auth.is_some(),
+            );
+            Ok(Self {
+                startup: StdMutex::new(StartupSettings::from_profile(
+                    plan,
+                    profile,
+                    effective.mtproto_port,
+                )?),
+                effective,
+                disable_skip_proxy,
+                transparent_hijack_port,
+                candidate_listener_security,
+                active_listener_security,
+            })
+        }
     }
 
     fn candidate_startup(&self, profile: &crate::profile::Profile) -> Result<StartupSettings> {
@@ -276,18 +361,20 @@ impl ReloadRuntimeConfig {
 }
 
 impl TransparentControl {
-    pub fn new(
-        routes: Option<Arc<StdMutex<TunRouteManager>>>,
-        tproxy: Option<Arc<StdMutex<LinuxTproxyManager>>>,
-        gateway_config: Option<GatewayRuntimeConfig>,
-        reload_config: ReloadRuntimeConfig,
-    ) -> Self {
-        Self {
-            routes,
-            tproxy,
-            gateway_config: ArcSwapOption::from(gateway_config.map(Arc::new)),
-            gateway_error: StdMutex::new(None),
-            reload_config,
+    test_support_fn! {
+        pub(crate) fn new(
+            routes: Option<Arc<StdMutex<TunRouteManager>>>,
+            tproxy: Option<Arc<StdMutex<LinuxTproxyManager>>>,
+            gateway_config: Option<GatewayRuntimeConfig>,
+            reload_config: ReloadRuntimeConfig,
+        ) -> Self {
+            Self {
+                routes,
+                tproxy,
+                gateway_config: ArcSwapOption::from(gateway_config.map(Arc::new)),
+                gateway_error: StdMutex::new(None),
+                reload_config,
+            }
         }
     }
 
@@ -296,59 +383,61 @@ impl TransparentControl {
     }
 }
 
-/// Handle shared by accept loops and control API.
-pub struct ControlPlane {
-    pub state: Arc<ArcSwap<RuntimeSnapshot>>,
-    pub conn_log: Arc<ConnectionLog>,
-    pub(crate) profile_path: PathBuf,
-    pub active_profile: StdMutex<PathBuf>,
-    directories: crate::runtime::RuntimeDirectories,
-    pub bundled_geodata: crate::runtime::BundledGeodata,
-    stores: ArcSwap<RuntimeStores>,
-    pub events: Arc<RuntimeEventLog>,
-    group_tests: Arc<GroupTestTaskManager>,
-    extensions: extensions::ControlExtensions,
-    throughput_tests: Arc<ThroughputTaskManager>,
-    started_at: Instant,
-    started_at_unix: u64,
-    pub provider_refresh_state: ProviderRefreshState,
-    pub provider_items: crate::runtime::provider::refresh::ProviderItemStates,
-    provider_refresh_notify: tokio::sync::Notify,
-    resource_resume_notify: tokio::sync::Notify,
-    provider_refresh_engine: plane::resource_refresh::RefreshEngine,
-    provider_refresh_tasks: StdMutex<BTreeMap<u64, crate::runtime::ControlProviderRefreshTask>>,
-    provider_refresh_task_ids: AtomicU64,
-    module_updates: module_tasks::ModuleUpdates,
-    pub security_bans: StdMutex<security_ban::SecurityBanTracker>,
-    pub reload_lock: tokio::sync::Mutex<()>,
-    outbound_lock: tokio::sync::Mutex<()>,
-    pub selection_lock: tokio::sync::Mutex<()>,
-    pub device_lock: tokio::sync::Mutex<()>,
-    pub transparent: TransparentControl,
-    pub readiness: Arc<RuntimeReadiness>,
-    pub listeners: tokio::sync::Mutex<crate::runtime::live_listeners::LiveListenerSet>,
-    log_filter: tracing_subscriber::reload::Handle<
-        tracing_subscriber::EnvFilter,
-        tracing_subscriber::Registry,
-    >,
-    profile_log_reload: bool,
-    network_change_events: AtomicU64,
-    pub host_network_provided: AtomicBool,
-    pub editor_network: editor_network::EditorNetworkTracker,
-    last_network_change: StdMutex<Option<(u64, String)>>,
-    script_control_plane: StdMutex<Option<Weak<ControlPlane>>>,
-    script_event_sender: tokio::sync::mpsc::Sender<crate::runtime::script::ScriptEvent>,
-    pub script_event_receiver:
-        StdMutex<Option<tokio::sync::mpsc::Receiver<crate::runtime::script::ScriptEvent>>>,
-    managed_notify: tokio::sync::Notify,
-    stop_requested: AtomicBool,
-    pub stop_token: tokio_util::sync::CancellationToken,
-    embedded_host: bool,
-    host_features: StdMutex<Option<HostFeatureStates>>,
-    host_feature_requests:
-        StdMutex<BTreeMap<u64, tokio::sync::oneshot::Sender<Result<bool, String>>>>,
-    host_feature_request_ids: AtomicU64,
-    metered: Arc<crate::runtime::metered::MeteredMode>,
+test_support_fields! {
+    /// Handle shared by accept loops and control API.
+    pub struct ControlPlane {
+        pub(crate) state: Arc<ArcSwap<RuntimeSnapshot>>,
+        pub(crate) conn_log: Arc<ConnectionLog>,
+        pub(crate) profile_path: PathBuf,
+        active_profile: StdMutex<PathBuf>,
+        directories: crate::runtime::RuntimeDirectories,
+        bundled_geodata: crate::runtime::BundledGeodata,
+        stores: ArcSwap<RuntimeStores>,
+        events: Arc<RuntimeEventLog>,
+        group_tests: Arc<GroupTestTaskManager>,
+        extensions: extensions::ControlExtensions,
+        throughput_tests: Arc<ThroughputTaskManager>,
+        started_at: Instant,
+        started_at_unix: u64,
+        provider_refresh_state: ProviderRefreshState,
+        provider_items: crate::runtime::provider::refresh::ProviderItemStates,
+        provider_refresh_notify: tokio::sync::Notify,
+        resource_resume_notify: tokio::sync::Notify,
+        provider_refresh_engine: plane::resource_refresh::RefreshEngine,
+        provider_refresh_tasks: StdMutex<BTreeMap<u64, crate::runtime::ControlProviderRefreshTask>>,
+        provider_refresh_task_ids: AtomicU64,
+        module_updates: module_tasks::ModuleUpdates,
+        security_bans: StdMutex<security_ban::SecurityBanTracker>,
+        reload_lock: tokio::sync::Mutex<()>,
+        outbound_lock: tokio::sync::Mutex<()>,
+        selection_lock: tokio::sync::Mutex<()>,
+        device_lock: tokio::sync::Mutex<()>,
+        transparent: TransparentControl,
+        readiness: Arc<RuntimeReadiness>,
+        pub(crate) listeners: tokio::sync::Mutex<crate::runtime::live_listeners::LiveListenerSet>,
+        log_filter: tracing_subscriber::reload::Handle<
+            tracing_subscriber::EnvFilter,
+            tracing_subscriber::Registry,
+        >,
+        profile_log_reload: bool,
+        network_change_events: AtomicU64,
+        host_network_provided: AtomicBool,
+        editor_network: editor_network::EditorNetworkTracker,
+        last_network_change: StdMutex<Option<(u64, String)>>,
+        script_control_plane: StdMutex<Option<Weak<ControlPlane>>>,
+        script_event_sender: tokio::sync::mpsc::Sender<crate::runtime::script::ScriptEvent>,
+        script_event_receiver:
+            StdMutex<Option<tokio::sync::mpsc::Receiver<crate::runtime::script::ScriptEvent>>>,
+        managed_notify: tokio::sync::Notify,
+        stop_requested: AtomicBool,
+        stop_token: tokio_util::sync::CancellationToken,
+        embedded_host: bool,
+        host_features: StdMutex<Option<HostFeatureStates>>,
+        host_feature_requests:
+            StdMutex<BTreeMap<u64, tokio::sync::oneshot::Sender<Result<bool, String>>>>,
+        host_feature_request_ids: AtomicU64,
+        metered: Arc<crate::runtime::metered::MeteredMode>,
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -666,121 +755,125 @@ impl ControlPlane {
         Ok(true)
     }
 
-    pub async fn refresh_managed_profile(&self, force: bool) -> Result<bool> {
-        let snap = self.state.load_full();
-        let Some(managed) = crate::profile::ManagedConfig::from_profile(&snap.profile)? else {
-            return Ok(false);
-        };
-        let source_revision = snap.revision;
-        let dest = snap.profile_path.clone();
-        let base_dir = dest
-            .parent()
-            .unwrap_or_else(|| Path::new("."))
-            .to_path_buf();
-        let fetch_policy = crate::runtime::provider::remote_cache::RemoteFetchPolicy::active(
-            Arc::clone(&snap.router),
-            Arc::clone(&snap.engine),
-            Arc::clone(&snap.geoip),
-        );
-        let (text, _) = crate::runtime::provider::remote_cache::load_text_with_policy(
-            &managed.url,
-            &base_dir,
-            "managed-profile",
-            "managed-profile",
-            managed.interval,
-            &crate::runtime::provider::remote_cache::RemoteCacheOptions {
-                cache_dir: self.directories.cache_dir.clone(),
-                cache_writes: false,
-                force_refresh: force,
-                allow_stale_on_error: !force && !managed.strict,
-                ..crate::runtime::provider::remote_cache::RemoteCacheOptions::default()
-            },
-            &fetch_policy,
-        )
-        .await?;
-        if !crate::profile::ManagedConfig::validate_downloaded_text(&text)? {
-            ensure!(!force, "managed profile download lost #!MANAGED-CONFIG");
-            tracing::warn!("managed profile download lost #!MANAGED-CONFIG; ignoring update");
-            return Ok(false);
-        }
-
-        let _reload_guard = self.reload_lock.lock().await;
-        let current = self.state.load_full();
-        ensure!(
-            current.revision == source_revision
-                && current.profile_path == dest
-                && self.active_profile_path() == dest,
-            "active profile changed while managed refresh was in progress"
-        );
-
-        self.apply_managed_profile_download_locked(&dest, &managed.url, &text)
-            .await
-    }
-
-    pub async fn apply_managed_profile_download_locked(
-        &self,
-        dest: &Path,
-        url: &str,
-        text: &str,
-    ) -> Result<bool> {
-        let base_dir = dest.parent().unwrap_or_else(|| Path::new("."));
-
-        remove_stale_managed_candidates(base_dir);
-        let staged = ManagedProfileCandidate::new(base_dir);
-        let validation = async {
-            ensure!(
-                crate::profile::ManagedConfig::apply_downloaded_text(&staged.path, text)?,
-                "managed profile candidate lost #!MANAGED-CONFIG"
+    test_support_fn! {
+        pub(crate) async fn refresh_managed_profile(&self, force: bool) -> Result<bool> {
+            let snap = self.state.load_full();
+            let Some(managed) = crate::profile::ManagedConfig::from_profile(&snap.profile)? else {
+                return Ok(false);
+            };
+            let source_revision = snap.revision;
+            let dest = snap.profile_path.clone();
+            let base_dir = dest
+                .parent()
+                .unwrap_or_else(|| Path::new("."))
+                .to_path_buf();
+            let fetch_policy = crate::runtime::provider::remote_cache::RemoteFetchPolicy::active(
+                Arc::clone(&snap.router),
+                Arc::clone(&snap.engine),
+                Arc::clone(&snap.geoip),
             );
-            self.validate_profile_candidate_locked(&staged.path, None)
+            let (text, _) = crate::runtime::provider::remote_cache::load_text_with_policy(
+                &managed.url,
+                &base_dir,
+                "managed-profile",
+                "managed-profile",
+                managed.interval,
+                &crate::runtime::provider::remote_cache::RemoteCacheOptions {
+                    cache_dir: self.directories.cache_dir.clone(),
+                    cache_writes: false,
+                    force_refresh: force,
+                    allow_stale_on_error: !force && !managed.strict,
+                    ..crate::runtime::provider::remote_cache::RemoteCacheOptions::default()
+                },
+                &fetch_policy,
+            )
+            .await?;
+            if !crate::profile::ManagedConfig::validate_downloaded_text(&text)? {
+                ensure!(!force, "managed profile download lost #!MANAGED-CONFIG");
+                tracing::warn!("managed profile download lost #!MANAGED-CONFIG; ignoring update");
+                return Ok(false);
+            }
+
+            let _reload_guard = self.reload_lock.lock().await;
+            let current = self.state.load_full();
+            ensure!(
+                current.revision == source_revision
+                    && current.profile_path == dest
+                    && self.active_profile_path() == dest,
+                "active profile changed while managed refresh was in progress"
+            );
+
+            self.apply_managed_profile_download_locked(&dest, &managed.url, &text)
                 .await
         }
-        .await;
-        drop(staged);
-        validation.context("validate managed profile candidate")?;
+    }
 
-        let previous = std::fs::read_to_string(dest)
-            .with_context(|| format!("read active managed profile {}", dest.display()))?;
-        let journal = managed_rollback_path(dest);
-        crate::profile::ManagedConfig::replace_profile_text(&journal, &previous)
-            .with_context(|| format!("write {}", journal.display()))?;
-        let written = crate::profile::ManagedConfig::apply_downloaded_text(dest, text);
-        if !matches!(written, Ok(true)) {
-            let _ = std::fs::remove_file(&journal);
-        }
-        ensure!(written?, "managed profile candidate lost #!MANAGED-CONFIG");
-        let reload = match self.reload_managed_profile_locked(dest, url, text).await {
-            Ok(reload) => {
-                let _ = std::fs::remove_file(&journal);
-                reload
+    test_support_fn! {
+        async fn apply_managed_profile_download_locked(
+            &self,
+            dest: &Path,
+            url: &str,
+            text: &str,
+        ) -> Result<bool> {
+            let base_dir = dest.parent().unwrap_or_else(|| Path::new("."));
+
+            remove_stale_managed_candidates(base_dir);
+            let staged = ManagedProfileCandidate::new(base_dir);
+            let validation = async {
+                ensure!(
+                    crate::profile::ManagedConfig::apply_downloaded_text(&staged.path, text)?,
+                    "managed profile candidate lost #!MANAGED-CONFIG"
+                );
+                self.validate_profile_candidate_locked(&staged.path, None)
+                    .await
             }
-            Err(error) => {
-                let message = format!("{error:#}");
-                // A failed restore keeps the journal for startup recovery.
-                if let Err(rollback) =
-                    crate::profile::ManagedConfig::replace_profile_text(dest, &previous)
-                {
+            .await;
+            drop(staged);
+            validation.context("validate managed profile candidate")?;
+
+            let previous = std::fs::read_to_string(dest)
+                .with_context(|| format!("read active managed profile {}", dest.display()))?;
+            let journal = managed_rollback_path(dest);
+            crate::profile::ManagedConfig::replace_profile_text(&journal, &previous)
+                .with_context(|| format!("write {}", journal.display()))?;
+            let written = crate::profile::ManagedConfig::apply_downloaded_text(dest, text);
+            if !matches!(written, Ok(true)) {
+                let _ = std::fs::remove_file(&journal);
+            }
+            ensure!(written?, "managed profile candidate lost #!MANAGED-CONFIG");
+            let reload = match self.reload_managed_profile_locked(dest, url, text).await {
+                Ok(reload) => {
+                    let _ = std::fs::remove_file(&journal);
+                    reload
+                }
+                Err(error) => {
+                    let message = format!("{error:#}");
+                    // A failed restore keeps the journal for startup recovery.
+                    if let Err(rollback) =
+                        crate::profile::ManagedConfig::replace_profile_text(dest, &previous)
+                    {
+                        self.events.publish(
+                            "runtime.reload-failed",
+                            serde_json::json!({ "error": message }),
+                        );
+                        bail!(
+                            "activate managed profile failed: {message}; restoring {} failed: {rollback:#}",
+                            dest.display()
+                        );
+                    }
+                    let _ = std::fs::remove_file(&journal);
                     self.events.publish(
                         "runtime.reload-failed",
                         serde_json::json!({ "error": message }),
                     );
-                    bail!(
-                        "activate managed profile failed: {message}; restoring {} failed: {rollback:#}",
-                        dest.display()
-                    );
+                    return Err(error);
                 }
-                let _ = std::fs::remove_file(&journal);
-                self.events.publish(
-                    "runtime.reload-failed",
-                    serde_json::json!({ "error": message }),
-                );
-                return Err(error);
-            }
-        };
-        self.provider_refresh_notify.notify_one();
-        self.events.publish("runtime.reloaded", &reload);
-        self.managed_notify.notify_one();
-        Ok(true)
+            };
+            self.provider_refresh_notify.notify_one();
+            self.events.publish("runtime.reloaded", &reload);
+            self.managed_notify.notify_one();
+            Ok(true)
+        }
     }
 }
 

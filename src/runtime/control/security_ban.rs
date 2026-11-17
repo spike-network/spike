@@ -41,40 +41,44 @@ impl SecurityBanTracker {
         banned
     }
 
-    /// Returns true when this failure starts a ban or the bounded table is full.
-    pub fn record_failure(&mut self, address: IpAddr, now: Instant) -> bool {
-        self.prune_source(address, now);
-        if !self.sources.contains_key(&address) && self.sources.len() >= MAX_SOURCES {
-            self.prune(now);
-            if self.sources.len() >= MAX_SOURCES {
+    test_support_fn! {
+        /// Returns true when this failure starts a ban or the bounded table is full.
+        pub(super) fn record_failure(&mut self, address: IpAddr, now: Instant) -> bool {
+            self.prune_source(address, now);
+            if !self.sources.contains_key(&address) && self.sources.len() >= MAX_SOURCES {
+                self.prune(now);
+                if self.sources.len() >= MAX_SOURCES {
+                    return true;
+                }
+            }
+            let state = self.sources.entry(address).or_insert(FailureState {
+                first_failure: now,
+                failures: 0,
+                banned_until: None,
+            });
+            if now.duration_since(state.first_failure) >= FAILURE_WINDOW {
+                state.first_failure = now;
+                state.failures = 0;
+            }
+            state.failures = state.failures.saturating_add(1);
+            if state.failures >= FAILURE_LIMIT {
+                state.banned_until = Some(now + BAN_DURATION);
                 return true;
             }
+            false
         }
-        let state = self.sources.entry(address).or_insert(FailureState {
-            first_failure: now,
-            failures: 0,
-            banned_until: None,
-        });
-        if now.duration_since(state.first_failure) >= FAILURE_WINDOW {
-            state.first_failure = now;
-            state.failures = 0;
-        }
-        state.failures = state.failures.saturating_add(1);
-        if state.failures >= FAILURE_LIMIT {
-            state.banned_until = Some(now + BAN_DURATION);
-            return true;
-        }
-        false
     }
 
     pub(super) fn clear_source(&mut self, address: IpAddr) {
         self.sources.remove(&address);
     }
 
-    pub fn clear_all(&mut self) -> usize {
-        let count = self.sources.len();
-        self.sources.clear();
-        count
+    test_support_fn! {
+        pub(super) fn clear_all(&mut self) -> usize {
+            let count = self.sources.len();
+            self.sources.clear();
+            count
+        }
     }
 
     pub(super) fn active(&mut self, now: Instant) -> Vec<ActiveBan> {

@@ -102,18 +102,20 @@ pub struct ReloadChanges {
 }
 
 impl ReloadChanges {
-    pub fn classification(&self) -> crate::runtime::ControlReloadClassification {
-        use crate::runtime::ControlReloadClassification::{
-            HotApply, Mixed, NoChange, RestartRequired,
-        };
-        match (
-            self.hot_applied.is_empty(),
-            self.restart_required.is_empty(),
-        ) {
-            (true, true) => NoChange,
-            (false, true) => HotApply,
-            (true, false) => RestartRequired,
-            (false, false) => Mixed,
+    test_support_fn! {
+        pub(super) fn classification(&self) -> crate::runtime::ControlReloadClassification {
+            use crate::runtime::ControlReloadClassification::{
+                HotApply, Mixed, NoChange, RestartRequired,
+            };
+            match (
+                self.hot_applied.is_empty(),
+                self.restart_required.is_empty(),
+            ) {
+                (true, true) => NoChange,
+                (false, true) => HotApply,
+                (true, false) => RestartRequired,
+                (false, false) => Mixed,
+            }
         }
     }
 }

@@ -51,30 +51,32 @@ impl ControlPlane {
         self.record_provider_load_outcomes(snapshot, snapshot.take_provider_load_outcomes(), false);
     }
 
-    pub fn record_provider_load_outcomes(
-        &self,
-        snapshot: &RuntimeSnapshot,
-        outcomes: Vec<ProviderLoadOutcome>,
-        activation_failed: bool,
-    ) {
-        if outcomes.is_empty() || !std::ptr::eq(snapshot, self.current().as_ref()) {
-            return;
-        }
-        let inventory = self.external_provider_inventory(snapshot);
-        for outcome in outcomes {
-            if activation_failed && outcome.error.is_none() {
-                continue;
+    test_support_fn! {
+        pub(super) fn record_provider_load_outcomes(
+            &self,
+            snapshot: &RuntimeSnapshot,
+            outcomes: Vec<ProviderLoadOutcome>,
+            activation_failed: bool,
+        ) {
+            if outcomes.is_empty() || !std::ptr::eq(snapshot, self.current().as_ref()) {
+                return;
             }
-            for provider in inventory.iter().filter(|provider| {
-                provider.source == outcome.source
-                    && match outcome.kind.as_str() {
-                        "policy-path" => provider.type_name == "policy-group",
-                        "geoip" => matches!(provider.type_name.as_str(), "geoip" | "asn"),
-                        kind => kind == provider.type_name,
-                    }
-            }) {
-                self.provider_items
-                    .finish_loaded(&provider.id, outcome.error.clone());
+            let inventory = self.external_provider_inventory(snapshot);
+            for outcome in outcomes {
+                if activation_failed && outcome.error.is_none() {
+                    continue;
+                }
+                for provider in inventory.iter().filter(|provider| {
+                    provider.source == outcome.source
+                        && match outcome.kind.as_str() {
+                            "policy-path" => provider.type_name == "policy-group",
+                            "geoip" => matches!(provider.type_name.as_str(), "geoip" | "asn"),
+                            kind => kind == provider.type_name,
+                        }
+                }) {
+                    self.provider_items
+                        .finish_loaded(&provider.id, outcome.error.clone());
+                }
             }
         }
     }

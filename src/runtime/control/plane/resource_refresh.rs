@@ -560,24 +560,26 @@ impl ControlPlane {
         }
     }
 
-    pub async fn force_refresh_providers_request_with_progress(
-        self: &Arc<Self>,
-        id: Option<&str>,
-        progress: Option<&crate::runtime::provider::refresh::ProviderRefreshProgress>,
-        remote_only: bool,
-    ) -> std::result::Result<
-        crate::runtime::ControlProviderRefreshResult,
-        ProviderRefreshRequestError,
-    > {
-        self.force_refresh_provider_request(
-            Request {
-                id: id.map(str::to_owned),
-                ids: None,
-            },
-            progress,
-            remote_only,
-        )
-        .await
+    test_support_fn! {
+        pub(in crate::runtime::control) async fn force_refresh_providers_request_with_progress(
+            self: &Arc<Self>,
+            id: Option<&str>,
+            progress: Option<&crate::runtime::provider::refresh::ProviderRefreshProgress>,
+            remote_only: bool,
+        ) -> std::result::Result<
+            crate::runtime::ControlProviderRefreshResult,
+            ProviderRefreshRequestError,
+        > {
+            self.force_refresh_provider_request(
+                Request {
+                    id: id.map(str::to_owned),
+                    ids: None,
+                },
+                progress,
+                remote_only,
+            )
+            .await
+        }
     }
 
     pub(crate) async fn force_refresh_provider_request(
@@ -669,62 +671,68 @@ impl ControlPlane {
             .cloned()
     }
 
-    pub async fn refresh_due_providers(self: &Arc<Self>) -> Result<DueProviderRefresh> {
-        let snap = self.current();
-        let inventory = self.external_provider_inventory(&snap);
-        let mut due = crate::runtime::provider::refresh::due_external_providers(
-            inventory
-                .iter()
-                .filter(|p| p.geodata_database().is_none())
-                .cloned()
-                .collect(),
-        );
-        let geodata = Self::geodata_sources(&snap, &self.directories.cache_dir);
-        due.extend(inventory.into_iter().filter(|p| {
-            p.geodata_database().is_some_and(|kind| {
-                geodata
+    test_support_fn! {
+        pub(in crate::runtime::control) async fn refresh_due_providers(
+            self: &Arc<Self>,
+        ) -> Result<DueProviderRefresh> {
+            let snap = self.current();
+            let inventory = self.external_provider_inventory(&snap);
+            let mut due = crate::runtime::provider::refresh::due_external_providers(
+                inventory
                     .iter()
-                    .any(|(db, _, remaining)| *db == kind && remaining.is_zero())
-            })
-        }));
-        if due.is_empty() {
-            return Ok(DueProviderRefresh {
-                reload: None,
-                failures: Vec::new(),
-            });
-        }
-        let task = self.submit_provider_request(
-            Request {
-                id: None,
-                ids: Some(due.into_iter().map(|p| p.id).collect()),
-            },
-            false,
-            false,
-        )?;
-        let task = self.await_provider_task(task.id).await?;
-        let failures: Vec<String> = task
-            .provider_results
-            .iter()
-            .filter(|item| item.status != ItemStatus::Succeeded)
-            .map(|item| {
-                format!(
-                    "{}: {}",
-                    item.provider_id,
-                    item.error
-                        .clone()
-                        .unwrap_or_else(|| "External resource changed before activation.".into())
-                )
-            })
-            .collect();
-        let reload = self.provider_task_reload(task.id);
-        if reload.is_none() && !failures.is_empty() {
-            anyhow::bail!(
-                "failed to refresh {} external resource(s): {}",
-                failures.len(),
-                failures.join("; ")
+                    .filter(|p| p.geodata_database().is_none())
+                    .cloned()
+                    .collect(),
             );
+            let geodata = Self::geodata_sources(&snap, &self.directories.cache_dir);
+            due.extend(inventory.into_iter().filter(|p| {
+                p.geodata_database().is_some_and(|kind| {
+                    geodata
+                        .iter()
+                        .any(|(db, _, remaining)| *db == kind && remaining.is_zero())
+                })
+            }));
+            if due.is_empty() {
+                return Ok(DueProviderRefresh {
+                    reload: None,
+                    failures: Vec::new(),
+                });
+            }
+            let task = self.submit_provider_request(
+                Request {
+                    id: None,
+                    ids: Some(due.into_iter().map(|p| p.id).collect()),
+                },
+                false,
+                false,
+            )?;
+            let task = self.await_provider_task(task.id).await?;
+            let failures: Vec<String> = task
+                .provider_results
+                .iter()
+                .filter(|item| item.status != ItemStatus::Succeeded)
+                .map(|item| {
+                    format!(
+                        "{}: {}",
+                        item.provider_id,
+                        item.error
+                            .clone()
+                            .unwrap_or_else(|| {
+                                "External resource changed before activation.".into()
+                            })
+                    )
+                })
+                .collect();
+            let reload = self.provider_task_reload(task.id);
+            if reload.is_none() && !failures.is_empty() {
+                anyhow::bail!(
+                    "failed to refresh {} external resource(s): {}",
+                    failures.len(),
+                    failures.join("; ")
+                );
+            }
+            Ok(DueProviderRefresh { reload, failures })
         }
-        Ok(DueProviderRefresh { reload, failures })
     }
 
     pub async fn update_geodata(

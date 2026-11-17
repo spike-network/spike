@@ -22,102 +22,106 @@ struct FetchedProvider {
     database: Option<Vec<u8>>,
 }
 
-/// Outcome of a background refresh of the resources that were due.
-pub struct DueProviderRefresh {
-    /// Present when at least one resource was refreshed and activated.
-    pub reload: Option<crate::runtime::ControlReload>,
-    /// Resources that kept their previous cache because the fetch failed.
-    pub failures: Vec<String>,
+test_support_fields! {
+    /// Outcome of a background refresh of the resources that were due.
+    pub struct DueProviderRefresh {
+        /// Present when at least one resource was refreshed and activated.
+        pub(super) reload: Option<crate::runtime::ControlReload>,
+        /// Resources that kept their previous cache because the fetch failed.
+        pub(super) failures: Vec<String>,
+    }
 }
 
 impl ControlPlane {
-    #[allow(clippy::too_many_arguments)]
-    pub fn new(
-        state: Arc<ArcSwap<RuntimeSnapshot>>,
-        conn_log: Arc<ConnectionLog>,
-        directories: crate::runtime::RuntimeDirectories,
-        stores: RuntimeStores,
-        events: Arc<RuntimeEventLog>,
-        transparent: TransparentControl,
-        readiness: Arc<RuntimeReadiness>,
-        listeners: crate::runtime::live_listeners::LiveListenerSet,
-        log_filter: tracing_subscriber::reload::Handle<
-            tracing_subscriber::EnvFilter,
-            tracing_subscriber::Registry,
-        >,
-        profile_log_reload: bool,
-        stop_token: tokio_util::sync::CancellationToken,
-        embedded_host: bool,
-    ) -> Self {
-        let current = state.load();
-        let provider_refresh = current.provider_refresh;
-        let profile_path = current.profile_path.clone();
-        let current_revision = current.revision;
-        let bundled_geodata = current.geoip.bundled().clone();
-        drop(current);
-        let group_tests = GroupTestTaskManager::new(
-            Arc::clone(&events),
-            100,
-            crate::runtime::group::GROUP_TEST_MAX_ACTIVE_TASKS,
-            current_revision,
-        );
-        let throughput_tests = ThroughputTaskManager::new(Arc::clone(&events));
-        let (script_event_sender, script_event_receiver) = tokio::sync::mpsc::channel(64);
-        let started_at = Instant::now();
-        let started_at_unix = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map(|duration| duration.as_secs())
-            .unwrap_or(0);
-        let plane = Self {
-            state,
-            conn_log,
-            profile_path: profile_path.clone(),
-            active_profile: StdMutex::new(profile_path),
-            directories,
-            bundled_geodata,
-            stores: ArcSwap::from_pointee(stores),
-            events,
-            group_tests,
-            extensions: Default::default(),
-            throughput_tests,
-            started_at,
-            started_at_unix,
-            provider_refresh_state: ProviderRefreshState::new(provider_refresh),
-            provider_items: Default::default(),
-            provider_refresh_notify: tokio::sync::Notify::new(),
-            resource_resume_notify: tokio::sync::Notify::new(),
-            provider_refresh_engine: Default::default(),
-            provider_refresh_tasks: StdMutex::new(BTreeMap::new()),
-            provider_refresh_task_ids: AtomicU64::new(0),
-            module_updates: module_tasks::ModuleUpdates::default(),
-            security_bans: StdMutex::new(security_ban::SecurityBanTracker::default()),
-            reload_lock: tokio::sync::Mutex::new(()),
-            outbound_lock: tokio::sync::Mutex::new(()),
-            selection_lock: tokio::sync::Mutex::new(()),
-            device_lock: tokio::sync::Mutex::new(()),
-            transparent,
-            readiness,
-            listeners: tokio::sync::Mutex::new(listeners),
-            log_filter,
-            profile_log_reload,
-            network_change_events: AtomicU64::new(0),
-            host_network_provided: AtomicBool::new(false),
-            editor_network: Default::default(),
-            last_network_change: StdMutex::new(None),
-            script_control_plane: StdMutex::new(None),
-            script_event_sender,
-            script_event_receiver: StdMutex::new(Some(script_event_receiver)),
-            managed_notify: tokio::sync::Notify::new(),
-            stop_requested: AtomicBool::new(false),
-            stop_token,
-            embedded_host,
-            host_features: StdMutex::new(None),
-            host_feature_requests: StdMutex::new(BTreeMap::new()),
-            host_feature_request_ids: AtomicU64::new(0),
-            metered: Arc::default(),
-        };
-        plane.record_snapshot_provider_loads(&plane.current());
-        plane
+    test_support_fn! {
+        #[allow(clippy::too_many_arguments)]
+        pub(crate) fn new(
+            state: Arc<ArcSwap<RuntimeSnapshot>>,
+            conn_log: Arc<ConnectionLog>,
+            directories: crate::runtime::RuntimeDirectories,
+            stores: RuntimeStores,
+            events: Arc<RuntimeEventLog>,
+            transparent: TransparentControl,
+            readiness: Arc<RuntimeReadiness>,
+            listeners: crate::runtime::live_listeners::LiveListenerSet,
+            log_filter: tracing_subscriber::reload::Handle<
+                tracing_subscriber::EnvFilter,
+                tracing_subscriber::Registry,
+            >,
+            profile_log_reload: bool,
+            stop_token: tokio_util::sync::CancellationToken,
+            embedded_host: bool,
+        ) -> Self {
+            let current = state.load();
+            let provider_refresh = current.provider_refresh;
+            let profile_path = current.profile_path.clone();
+            let current_revision = current.revision;
+            let bundled_geodata = current.geoip.bundled().clone();
+            drop(current);
+            let group_tests = GroupTestTaskManager::new(
+                Arc::clone(&events),
+                100,
+                crate::runtime::group::GROUP_TEST_MAX_ACTIVE_TASKS,
+                current_revision,
+            );
+            let throughput_tests = ThroughputTaskManager::new(Arc::clone(&events));
+            let (script_event_sender, script_event_receiver) = tokio::sync::mpsc::channel(64);
+            let started_at = Instant::now();
+            let started_at_unix = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map(|duration| duration.as_secs())
+                .unwrap_or(0);
+            let plane = Self {
+                state,
+                conn_log,
+                profile_path: profile_path.clone(),
+                active_profile: StdMutex::new(profile_path),
+                directories,
+                bundled_geodata,
+                stores: ArcSwap::from_pointee(stores),
+                events,
+                group_tests,
+                extensions: Default::default(),
+                throughput_tests,
+                started_at,
+                started_at_unix,
+                provider_refresh_state: ProviderRefreshState::new(provider_refresh),
+                provider_items: Default::default(),
+                provider_refresh_notify: tokio::sync::Notify::new(),
+                resource_resume_notify: tokio::sync::Notify::new(),
+                provider_refresh_engine: Default::default(),
+                provider_refresh_tasks: StdMutex::new(BTreeMap::new()),
+                provider_refresh_task_ids: AtomicU64::new(0),
+                module_updates: module_tasks::ModuleUpdates::default(),
+                security_bans: StdMutex::new(security_ban::SecurityBanTracker::default()),
+                reload_lock: tokio::sync::Mutex::new(()),
+                outbound_lock: tokio::sync::Mutex::new(()),
+                selection_lock: tokio::sync::Mutex::new(()),
+                device_lock: tokio::sync::Mutex::new(()),
+                transparent,
+                readiness,
+                listeners: tokio::sync::Mutex::new(listeners),
+                log_filter,
+                profile_log_reload,
+                network_change_events: AtomicU64::new(0),
+                host_network_provided: AtomicBool::new(false),
+                editor_network: Default::default(),
+                last_network_change: StdMutex::new(None),
+                script_control_plane: StdMutex::new(None),
+                script_event_sender,
+                script_event_receiver: StdMutex::new(Some(script_event_receiver)),
+                managed_notify: tokio::sync::Notify::new(),
+                stop_requested: AtomicBool::new(false),
+                stop_token,
+                embedded_host,
+                host_features: StdMutex::new(None),
+                host_feature_requests: StdMutex::new(BTreeMap::new()),
+                host_feature_request_ids: AtomicU64::new(0),
+                metered: Arc::default(),
+            };
+            plane.record_snapshot_provider_loads(&plane.current());
+            plane
+        }
     }
 
     pub fn set_host_feature_states(
@@ -290,8 +294,10 @@ impl ControlPlane {
         not(any(target_os = "linux", target_os = "macos", windows)),
         allow(dead_code)
     )]
-    pub async fn handle_network_change(&self, source: &str) {
-        self.handle_network_change_inner(source, false).await;
+    test_support_fn! {
+        pub(crate) async fn handle_network_change(&self, source: &str) {
+            self.handle_network_change_inner(source, false).await;
+        }
     }
 
     #[cfg(any(target_os = "macos", windows))]
@@ -307,23 +313,25 @@ impl ControlPlane {
         self.handle_network_change_inner("system-wake", true).await;
     }
 
-    /// Reports that the virtual network interface stopped accepting packets
-    /// and enhanced-mode capture was turned off as a result.
-    #[cfg_attr(not(any(target_os = "macos", windows)), allow(dead_code))]
-    pub fn report_tun_stopped(&self, cause: Option<&anyhow::Error>) {
-        let error = cause.map(|error| format!("{error:#}"));
-        warn!(
-            error = error.as_deref().unwrap_or("unknown"),
-            "virtual network interface stopped accepting packets; enhanced mode was turned off. {}",
-            crate::runtime::engine::TUN_STOPPED_RECOVERY
-        );
-        self.events.publish(
-            "capture.tun-stopped",
-            serde_json::json!({
-                "error": error,
-                "recovery": crate::runtime::engine::TUN_STOPPED_RECOVERY,
-            }),
-        );
+    test_support_fn! {
+        /// Reports that the virtual network interface stopped accepting packets
+        /// and enhanced-mode capture was turned off as a result.
+        #[cfg_attr(not(any(target_os = "macos", windows)), allow(dead_code))]
+        pub(crate) fn report_tun_stopped(&self, cause: Option<&anyhow::Error>) {
+            let error = cause.map(|error| format!("{error:#}"));
+            warn!(
+                error = error.as_deref().unwrap_or("unknown"),
+                "virtual network interface stopped accepting packets; enhanced mode was turned off. {}",
+                crate::runtime::engine::TUN_STOPPED_RECOVERY
+            );
+            self.events.publish(
+                "capture.tun-stopped",
+                serde_json::json!({
+                    "error": error,
+                    "recovery": crate::runtime::engine::TUN_STOPPED_RECOVERY,
+                }),
+            );
+        }
     }
 
     #[cfg(any(target_os = "linux", target_os = "macos", windows, test))]
@@ -627,17 +635,19 @@ impl ControlPlane {
         self.editor_network.verify(expected)
     }
 
-    pub fn network_change_status(&self) -> crate::runtime::ControlNetworkChange {
-        let last = self
-            .last_network_change
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .clone();
-        crate::runtime::ControlNetworkChange {
-            supported: cfg!(any(target_os = "linux", target_os = "macos", windows)),
-            events_total: self.network_change_events.load(Ordering::Relaxed),
-            last_changed_unix_ms: last.as_ref().map(|(changed_at, _)| *changed_at),
-            last_source: last.map(|(_, source)| source),
+    test_support_fn! {
+        pub(crate) fn network_change_status(&self) -> crate::runtime::ControlNetworkChange {
+            let last = self
+                .last_network_change
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .clone();
+            crate::runtime::ControlNetworkChange {
+                supported: cfg!(any(target_os = "linux", target_os = "macos", windows)),
+                events_total: self.network_change_events.load(Ordering::Relaxed),
+                last_changed_unix_ms: last.as_ref().map(|(changed_at, _)| *changed_at),
+                last_source: last.map(|(_, source)| source),
+            }
         }
     }
 
@@ -894,8 +904,10 @@ impl ControlPlane {
         self.throughput_tests.cancel(id)
     }
 
-    pub fn temporary_rules(&self) -> Vec<crate::runtime::router::TemporaryRuleEntry> {
-        self.state.load().router.temporary_rules()
+    test_support_fn! {
+        pub(super) fn temporary_rules(&self) -> Vec<crate::runtime::router::TemporaryRuleEntry> {
+            self.state.load().router.temporary_rules()
+        }
     }
 
     /// Adds one temporary rule and returns its identifier.
@@ -909,46 +921,48 @@ impl ControlPlane {
             .context("temporary rule was not added")
     }
 
-    pub async fn change_temporary_rules(
-        &self,
-        change: TemporaryRuleChange,
-    ) -> Result<Vec<crate::runtime::router::TemporaryRuleEntry>> {
-        let _guard = self.reload_lock.lock().await;
-        let snapshot = self.state.load_full();
-        let mut entries = snapshot.router.temporary_rules();
-        let mut last_id = snapshot.router.last_temporary_rule_id();
-        match change {
-            TemporaryRuleChange::Add(rule) => {
-                ensure!(last_id < u64::MAX, "temporary rule ID space exhausted");
-                last_id += 1;
-                entries.push(crate::runtime::router::TemporaryRuleEntry { id: last_id, rule });
+    test_support_fn! {
+        pub(super) async fn change_temporary_rules(
+            &self,
+            change: TemporaryRuleChange,
+        ) -> Result<Vec<crate::runtime::router::TemporaryRuleEntry>> {
+            let _guard = self.reload_lock.lock().await;
+            let snapshot = self.state.load_full();
+            let mut entries = snapshot.router.temporary_rules();
+            let mut last_id = snapshot.router.last_temporary_rule_id();
+            match change {
+                TemporaryRuleChange::Add(rule) => {
+                    ensure!(last_id < u64::MAX, "temporary rule ID space exhausted");
+                    last_id += 1;
+                    entries.push(crate::runtime::router::TemporaryRuleEntry { id: last_id, rule });
+                }
+                TemporaryRuleChange::Replace(id, rule) => {
+                    let entry = entries
+                        .iter_mut()
+                        .find(|entry| entry.id == id)
+                        .context("temporary rule not found")?;
+                    entry.rule = rule;
+                }
+                TemporaryRuleChange::Remove(id) => {
+                    let before = entries.len();
+                    entries.retain(|entry| entry.id != id);
+                    ensure!(entries.len() != before, "temporary rule not found");
+                }
+                TemporaryRuleChange::Clear => entries.clear(),
             }
-            TemporaryRuleChange::Replace(id, rule) => {
-                let entry = entries
-                    .iter_mut()
-                    .find(|entry| entry.id == id)
-                    .context("temporary rule not found")?;
-                entry.rule = rule;
+            for entry in &entries {
+                ensure!(
+                    !entry.rule.is_empty()
+                        && entry.rule.len() <= 4096
+                        && !entry.rule.contains(['\n', '\r']),
+                    "temporary rule must be a single line of at most 4096 bytes"
+                );
             }
-            TemporaryRuleChange::Remove(id) => {
-                let before = entries.len();
-                entries.retain(|entry| entry.id != id);
-                ensure!(entries.len() != before, "temporary rule not found");
-            }
-            TemporaryRuleChange::Clear => entries.clear(),
+            snapshot
+                .router
+                .replace_temporary_rules(entries.clone(), last_id, &snapshot.profile)?;
+            Ok(entries)
         }
-        for entry in &entries {
-            ensure!(
-                !entry.rule.is_empty()
-                    && entry.rule.len() <= 4096
-                    && !entry.rule.contains(['\n', '\r']),
-                "temporary rule must be a single line of at most 4096 bytes"
-            );
-        }
-        snapshot
-            .router
-            .replace_temporary_rules(entries.clone(), last_id, &snapshot.profile)?;
-        Ok(entries)
     }
 
     pub async fn explain_route(
@@ -1257,20 +1271,22 @@ impl ControlPlane {
         }
     }
 
-    pub async fn surge_metrics(&self) -> String {
-        let metrics = self.metrics().await;
-        let active_bans = self
-            .security_bans
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .active(Instant::now())
-            .len();
-        super::api::compatible_prometheus_metrics(
-            &metrics,
-            performance::physical_footprint_bytes(),
-            active_bans,
-            &self.conn_log.runtime_metrics().interface_traffic_snapshot(),
-        )
+    test_support_fn! {
+        pub(crate) async fn surge_metrics(&self) -> String {
+            let metrics = self.metrics().await;
+            let active_bans = self
+                .security_bans
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .active(Instant::now())
+                .len();
+            super::api::compatible_prometheus_metrics(
+                &metrics,
+                performance::physical_footprint_bytes(),
+                active_bans,
+                &self.conn_log.runtime_metrics().interface_traffic_snapshot(),
+            )
+        }
     }
 
     pub fn traffic_overview(&self) -> crate::runtime::ControlTrafficOverview {
@@ -1488,18 +1504,20 @@ impl ControlPlane {
         self.state.load()
     }
 
-    pub fn attach_current_runtime(self: &Arc<Self>) {
-        let weak = Arc::downgrade(self);
-        *self
-            .script_control_plane
-            .lock()
-            .unwrap_or_else(|error| error.into_inner()) = Some(weak.clone());
-        let snap = self.current();
-        bind_script_runtime(&snap, &self.events, Some(weak));
-        snap.router
-            .attach_metered_mode(Some(Arc::clone(&self.metered)));
-        activate_mtproto_runtime(&snap);
-        self.follow_network_metered_request(&snap);
+    test_support_fn! {
+        pub(crate) fn attach_current_runtime(self: &Arc<Self>) {
+            let weak = Arc::downgrade(self);
+            *self
+                .script_control_plane
+                .lock()
+                .unwrap_or_else(|error| error.into_inner()) = Some(weak.clone());
+            let snap = self.current();
+            bind_script_runtime(&snap, &self.events, Some(weak));
+            snap.router
+                .attach_metered_mode(Some(Arc::clone(&self.metered)));
+            activate_mtproto_runtime(&snap);
+            self.follow_network_metered_request(&snap);
+        }
     }
 
     /// Apply the current network's `cellular-mode` request on network edges.
@@ -1547,14 +1565,16 @@ impl ControlPlane {
         }
     }
 
-    pub fn take_script_events(
-        &self,
-    ) -> tokio::sync::mpsc::Receiver<crate::runtime::script::ScriptEvent> {
-        self.script_event_receiver
-            .lock()
-            .unwrap_or_else(|error| error.into_inner())
-            .take()
-            .expect("script scheduler starts once")
+    test_support_fn! {
+        pub(crate) fn take_script_events(
+            &self,
+        ) -> tokio::sync::mpsc::Receiver<crate::runtime::script::ScriptEvent> {
+            self.script_event_receiver
+                .lock()
+                .unwrap_or_else(|error| error.into_inner())
+                .take()
+                .expect("script scheduler starts once")
+        }
     }
 
     /// Profile path the plane currently treats as active.
@@ -1728,8 +1748,20 @@ impl ControlPlane {
         }
     }
 
+    test_support_fn! {
+        #[cfg_attr(not(feature = "scripting"), allow(dead_code))]
+        pub(crate) async fn call_surge_http_api(
+            self: &Arc<Self>,
+            method: &str,
+            path: &str,
+            body: Value,
+        ) -> Result<Value> {
+            self.dispatch_http_api(method, path, body).await
+        }
+    }
+
     #[cfg_attr(not(feature = "scripting"), allow(dead_code))]
-    pub async fn call_surge_http_api(
+    async fn dispatch_http_api(
         self: &Arc<Self>,
         method: &str,
         path: &str,
@@ -2382,18 +2414,20 @@ impl ControlPlane {
         }
     }
 
-    #[cfg(any(target_os = "macos", windows))]
-    pub async fn set_embedded_tun_gateway(
-        &self,
-        config: Option<GatewayRuntimeConfig>,
-    ) -> Result<()> {
-        let _reload_guard = self.reload_lock.lock().await;
-        if config.is_none()
-            && let Some(previous) = self.transparent.gateway_config()
-        {
-            previous.disable_managed_gateway();
+    test_support_fn! {
+        #[cfg(any(target_os = "macos", windows))]
+        pub(crate) async fn set_embedded_tun_gateway(
+            &self,
+            config: Option<GatewayRuntimeConfig>,
+        ) -> Result<()> {
+            let _reload_guard = self.reload_lock.lock().await;
+            if config.is_none()
+                && let Some(previous) = self.transparent.gateway_config()
+            {
+                previous.disable_managed_gateway();
+            }
+            self.set_embedded_tun_gateway_locked(config).await
         }
-        self.set_embedded_tun_gateway_locked(config).await
     }
 
     #[cfg(any(target_os = "macos", windows))]
@@ -2702,18 +2736,20 @@ impl ControlPlane {
         )
     }
 
-    #[cfg(any(test, feature = "test-support"))]
-    pub async fn refresh_providers(
-        &self,
-        force_refresh: bool,
-        progress: Option<&crate::runtime::provider::refresh::ProviderRefreshProgress>,
-    ) -> Result<crate::runtime::ControlReload> {
-        self.reload_snapshot_with_progress(true, force_refresh, false, progress)
-            .await
+    test_support_fn! {
+        #[cfg(any(test, feature = "test-support"))]
+        pub(super) async fn refresh_providers(
+            &self,
+            force_refresh: bool,
+            progress: Option<&crate::runtime::provider::refresh::ProviderRefreshProgress>,
+        ) -> Result<crate::runtime::ControlReload> {
+            self.reload_snapshot_with_progress(true, force_refresh, false, progress)
+                .await
+        }
     }
 
     #[cfg(any(test, feature = "test-support"))]
-    pub async fn reload_snapshot_with_progress(
+    async fn reload_snapshot_with_progress(
         &self,
         scheduled_provider_refresh: bool,
         force_provider_refresh: bool,
@@ -2732,19 +2768,21 @@ impl ControlPlane {
         .await
     }
 
-    pub async fn reload_snapshot_locked(
-        &self,
-        scheduled_provider_refresh: bool,
-        force_provider_refresh: bool,
-        provider_cache_only: bool,
-    ) -> Result<crate::runtime::ControlReload> {
-        self.reload_snapshot_with_provider_locked(
-            scheduled_provider_refresh,
-            force_provider_refresh,
-            provider_cache_only,
-            None,
-        )
-        .await
+    test_support_fn! {
+        pub(super) async fn reload_snapshot_locked(
+            &self,
+            scheduled_provider_refresh: bool,
+            force_provider_refresh: bool,
+            provider_cache_only: bool,
+        ) -> Result<crate::runtime::ControlReload> {
+            self.reload_snapshot_with_provider_locked(
+                scheduled_provider_refresh,
+                force_provider_refresh,
+                provider_cache_only,
+                None,
+            )
+            .await
+        }
     }
 
     async fn reload_snapshot_with_provider_locked(
@@ -2798,38 +2836,40 @@ impl ControlPlane {
         .await
     }
 
-    pub async fn reload_managed_profile_locked(
-        &self,
-        profile_path: &Path,
-        url: &str,
-        text: &str,
-    ) -> Result<crate::runtime::ControlReload> {
-        let cache_generation = Arc::new(
-            crate::runtime::provider::cache_generation::CacheGeneration::begin(
-                &self.directories.cache_dir,
+    test_support_fn! {
+        pub(super) async fn reload_managed_profile_locked(
+            &self,
+            profile_path: &Path,
+            url: &str,
+            text: &str,
+        ) -> Result<crate::runtime::ControlReload> {
+            let cache_generation = Arc::new(
+                crate::runtime::provider::cache_generation::CacheGeneration::begin(
+                    &self.directories.cache_dir,
+                )
+                .await?,
+            );
+            crate::runtime::provider::remote_cache::write_staged_cache_entry(
+                &cache_generation,
+                cache_generation.directory(),
+                "managed-profile",
+                url,
+                text.as_bytes(),
             )
-            .await?,
-        );
-        crate::runtime::provider::remote_cache::write_staged_cache_entry(
-            &cache_generation,
-            cache_generation.directory(),
-            "managed-profile",
-            url,
-            text.as_bytes(),
-        )
-        .await?;
-        self.reload_snapshot_with_cache_generation_locked(
-            false,
-            false,
-            false,
-            ReloadCacheTarget {
-                profile_path: profile_path.to_path_buf(),
-                targeted_provider_refresh: false,
-            },
-            None,
-            cache_generation,
-        )
-        .await
+            .await?;
+            self.reload_snapshot_with_cache_generation_locked(
+                false,
+                false,
+                false,
+                ReloadCacheTarget {
+                    profile_path: profile_path.to_path_buf(),
+                    targeted_provider_refresh: false,
+                },
+                None,
+                cache_generation,
+            )
+            .await
+        }
     }
 
     async fn reload_snapshot_with_cache_generation_locked(
@@ -2941,33 +2981,39 @@ impl ControlPlane {
     }
 
     // Callers retain the reload and device locks through preparation and activation.
-    pub async fn activate_prepared_snapshot_locked(
-        &self,
-        current: Arc<RuntimeSnapshot>,
-        snap: Arc<RuntimeSnapshot>,
-        candidate_stores: Arc<RuntimeStores>,
-        same_profile: bool,
-        scheduled_provider_refresh: bool,
-    ) -> Result<crate::runtime::ControlReload> {
-        let previous = Arc::clone(&current);
-        let generation = snap.provider_load_generation();
-        let result = self
-            .activate_snapshot_locked(
-                current,
-                snap,
-                candidate_stores,
-                same_profile,
-                SnapshotActivationReason::Profile {
-                    scheduled_provider_refresh,
-                },
-            )
-            .await;
-        if result.is_err()
-            && let Some(generation) = generation
-        {
-            self.record_provider_load_outcomes(&previous, generation.provider_loads().take(), true);
+    test_support_fn! {
+        pub(super) async fn activate_prepared_snapshot_locked(
+            &self,
+            current: Arc<RuntimeSnapshot>,
+            snap: Arc<RuntimeSnapshot>,
+            candidate_stores: Arc<RuntimeStores>,
+            same_profile: bool,
+            scheduled_provider_refresh: bool,
+        ) -> Result<crate::runtime::ControlReload> {
+            let previous = Arc::clone(&current);
+            let generation = snap.provider_load_generation();
+            let result = self
+                .activate_snapshot_locked(
+                    current,
+                    snap,
+                    candidate_stores,
+                    same_profile,
+                    SnapshotActivationReason::Profile {
+                        scheduled_provider_refresh,
+                    },
+                )
+                .await;
+            if result.is_err()
+                && let Some(generation) = generation
+            {
+                self.record_provider_load_outcomes(
+                    &previous,
+                    generation.provider_loads().take(),
+                    true,
+                );
+            }
+            result
         }
-        result
     }
 
     async fn activate_snapshot_locked(
@@ -3295,13 +3341,15 @@ impl ControlPlane {
         errors
     }
 
-    pub async fn validate_profile_candidate_locked(
-        &self,
-        profile_path: &Path,
-        installed_modules_dir: Option<&Path>,
-    ) -> Result<()> {
-        self.validate_profile_module_candidate_locked(profile_path, installed_modules_dir, None)
-            .await
+    test_support_fn! {
+        pub(super) async fn validate_profile_candidate_locked(
+            &self,
+            profile_path: &Path,
+            installed_modules_dir: Option<&Path>,
+        ) -> Result<()> {
+            self.validate_profile_module_candidate_locked(profile_path, installed_modules_dir, None)
+                .await
+        }
     }
 
     pub(super) async fn validate_profile_module_candidate_locked(
@@ -3364,13 +3412,15 @@ impl ControlPlane {
         Ok(())
     }
 
-    pub fn provider_refresh_status(&self) -> crate::runtime::ControlProviderRefresh {
-        let mut status = self.provider_refresh_state.snapshot();
-        status.refreshing |= self
-            .external_provider_inventory(&self.current())
-            .iter()
-            .any(|provider| self.provider_items.get(&provider.id).refreshing);
-        status
+    test_support_fn! {
+        pub(crate) fn provider_refresh_status(&self) -> crate::runtime::ControlProviderRefresh {
+            let mut status = self.provider_refresh_state.snapshot();
+            status.refreshing |= self
+                .external_provider_inventory(&self.current())
+                .iter()
+                .any(|provider| self.provider_items.get(&provider.id).refreshing);
+            status
+        }
     }
 
     pub async fn select_group(
