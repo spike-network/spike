@@ -408,10 +408,10 @@ impl EditorTailscaleAuthorizationTasks {
             preview,
             false,
             move |session, check| {
-                let _reload_guard = worker_control.plane.editor_reload_guard_blocking();
-                let _device_guard = worker_control.plane.editor_device_guard_blocking();
+                let guard = worker_control.plane.editor_activation_guard_blocking();
                 runtime.block_on(session.commit_current(
                     &worker_control,
+                    &guard,
                     &owned[0],
                     &owned[1],
                     &owned[2],
@@ -452,8 +452,7 @@ impl EditorTailscaleAuthorizationTasks {
             preview,
             false,
             move |session, check| {
-                let _reload_guard = worker_control.plane.editor_reload_guard_blocking();
-                let _device_guard = worker_control.plane.editor_device_guard_blocking();
+                let _guard = worker_control.plane.editor_activation_guard_blocking();
                 session.decide_current_activation(
                     &worker_control,
                     &owned[0],

@@ -24,7 +24,7 @@ pub mod capture {
     }
 }
 pub mod control {
-    pub use crate::runtime::control::ReloadRuntimeConfig;
+    pub use crate::runtime::control::{EditorActivationGuard, ReloadRuntimeConfig};
     #[cfg(any(test, feature = "test-support"))]
     pub use crate::runtime::control::{
         PROVIDER_REFRESH_CONCURRENCY, ProviderRefreshRequestError, TemporaryRuleChange,

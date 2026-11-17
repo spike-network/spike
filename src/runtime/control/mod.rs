@@ -1044,4 +1044,5 @@ mod listener_default_tests {
 }
 
 mod plane;
+pub use plane::EditorActivationGuard;
 mod provider_health;

@@ -22,6 +22,15 @@ struct FetchedProvider {
     database: Option<Vec<u8>>,
 }
 
+/// Proof that the reload and device locks of one control plane are held,
+/// acquired in that order. Required to activate an editor snapshot.
+#[doc(hidden)]
+pub struct EditorActivationGuard<'a> {
+    plane: &'a ControlPlane,
+    _reload: tokio::sync::MutexGuard<'a, ()>,
+    _device: tokio::sync::MutexGuard<'a, ()>,
+}
+
 test_support_fields! {
     /// Outcome of a background refresh of the resources that were due.
     pub struct DueProviderRefresh {
@@ -577,17 +586,35 @@ impl ControlPlane {
         self.transparent.gateway_config()
     }
 
-    /// Activate an editor-prepared snapshot. The caller must hold the reload
-    /// and device guards.
+    /// Activate an editor-prepared snapshot while `guard` holds this plane's
+    /// reload and device locks.
     #[doc(hidden)]
     pub async fn editor_activate_prepared_snapshot(
         &self,
+        guard: &EditorActivationGuard<'_>,
         current: Arc<RuntimeSnapshot>,
         snapshot: Arc<RuntimeSnapshot>,
         stores: Arc<RuntimeStores>,
     ) -> Result<crate::runtime::ControlReload> {
+        ensure!(
+            std::ptr::eq(guard.plane, self),
+            "editor activation guard belongs to another control plane"
+        );
         self.activate_prepared_snapshot_locked(current, snapshot, stores, true, false)
             .await
+    }
+
+    /// Blocking acquisition of the reload lock and then the device lock,
+    /// for editor worker threads that activate a prepared snapshot.
+    #[doc(hidden)]
+    pub fn editor_activation_guard_blocking(&self) -> EditorActivationGuard<'_> {
+        let reload = self.reload_lock.blocking_lock();
+        let device = self.device_lock.blocking_lock();
+        EditorActivationGuard {
+            plane: self,
+            _reload: reload,
+            _device: device,
+        }
     }
 
     /// Announce an activation made through `editor_activate_prepared_snapshot`.
@@ -602,12 +629,6 @@ impl ControlPlane {
     #[doc(hidden)]
     pub fn editor_reload_guard_blocking(&self) -> tokio::sync::MutexGuard<'_, ()> {
         self.reload_lock.blocking_lock()
-    }
-
-    /// Blocking device guard, taken after the reload guard.
-    #[doc(hidden)]
-    pub fn editor_device_guard_blocking(&self) -> tokio::sync::MutexGuard<'_, ()> {
-        self.device_lock.blocking_lock()
     }
 
     /// Typed slots for state owned by layers built on the control plane.

@@ -575,6 +575,7 @@ impl EditorTailscaleAuthorizationSession {
     pub(super) async fn commit_current(
         &mut self,
         control: &EditorControl,
+        guard: &crate::runtime::control::EditorActivationGuard<'_>,
         preview_id: &str,
         publication_id: &str,
         token: &str,
@@ -678,7 +679,7 @@ impl EditorTailscaleAuthorizationSession {
         let stores = Arc::clone(&candidate.stores);
         let reload = control
             .plane
-            .editor_activate_prepared_snapshot(current, snapshot, Arc::clone(&stores))
+            .editor_activate_prepared_snapshot(guard, current, snapshot, Arc::clone(&stores))
             .await?;
         let active = control.plane.editor_loaded_snapshot();
         ensure!(
