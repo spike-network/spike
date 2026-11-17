@@ -5339,7 +5339,19 @@ Adaptive = smart, A, B
             Duration::from_millis(2),
         )
         .await;
-    smart.mark_dead("Adaptive", "A").await;
+    smart
+        .record_smart_first_rx(
+            "Adaptive",
+            "B",
+            "other.example.com",
+            "UDP",
+            Duration::from_millis(5),
+        )
+        .await;
+    // A connection failure lowers A's score and its destination record.
+    smart
+        .record_smart_failure("Adaptive", "A", "example.com", "UDP")
+        .await;
     let resolved = smart
         .revalidate_udp_leaf("Adaptive", "example.com", &[])
         .await

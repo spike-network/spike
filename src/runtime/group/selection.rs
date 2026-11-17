@@ -245,23 +245,24 @@ pub(super) fn smart_order(
                 member: member.clone(),
                 score: health.smart_score(priority),
                 priority,
-                failed: !health.alive,
+                // Only a failed availability test demotes a member to the last
+                // tier; connection failures are reflected in the score and the
+                // destination records instead.
+                failed: health.last_probe.as_ref().is_some_and(|probe| !probe.ok),
             }
         })
         .collect::<Vec<_>>();
 
     let best = candidates
         .iter()
-        .filter(|candidate| !candidate.failed)
         .filter_map(|candidate| candidate.score.map(|score| (score, candidate.priority)))
         .min_by(|left, right| left.0.total_cmp(&right.0));
     let window = best.map_or(50.0, |(_, priority)| priority * 50.0);
     let near_member = |candidate: &SmartCandidate| {
         best.is_some_and(|(best_score, _)| {
-            !candidate.failed
-                && candidate
-                    .score
-                    .is_some_and(|score| score - best_score <= window)
+            candidate
+                .score
+                .is_some_and(|score| score - best_score <= window)
         })
     };
 
@@ -274,14 +275,16 @@ pub(super) fn smart_order(
     let mut other = Vec::new();
     let mut failed = Vec::new();
     for candidate in &candidates {
-        if candidate.failed {
-            failed.push(candidate.member.clone());
-        } else if near_member(candidate)
-            && !site.is_some_and(|record| {
+        if near_member(candidate) {
+            if site.is_some_and(|record| {
                 !record.success && record.member.eq_ignore_ascii_case(&candidate.member)
-            })
-        {
-            preferred.push(candidate.member.clone());
+            }) {
+                other.push(candidate.member.clone());
+            } else {
+                preferred.push(candidate.member.clone());
+            }
+        } else if candidate.failed {
+            failed.push(candidate.member.clone());
         } else {
             other.push(candidate.member.clone());
         }

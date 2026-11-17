@@ -5,16 +5,18 @@ it uses only the chosen member until the override is cleared.
 
 Automatic selection forms three retry tiers:
 
-1. Healthy members whose score is within `50 × best-member priority` milliseconds
-   of the best score.
-2. Other healthy members and members with no successful delay observation.
-3. Failed members, including those whose failure cooldown has elapsed.
+1. Members whose score is within `50 × best-member priority` milliseconds of the
+   best score. The best score is taken over every scored member.
+2. Other members whose latest availability test did not fail, and members with
+   no delay observation.
+3. Members outside the first tier whose latest availability test failed.
 
 Each tier is shuffled independently. Read-only route previews use the current dial
 cursor as a stable shuffle seed and do not consume it. A real selection advances
-the cursor. An expired cooldown does not turn a known failure into a new, untested
-member. Failed candidates remain available after earlier candidates fail, and a
-successful observation can recover them.
+the cursor. Connection failures do not move a member to the third tier: they
+raise its score and are recorded against the destination. Failed candidates
+remain available after earlier candidates fail, and a successful observation can
+recover them.
 
 Recent destination feedback can promote a successful candidate or demote a
 candidate that failed for that destination. A changed underlying transport still

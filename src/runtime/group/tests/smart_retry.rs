@@ -32,6 +32,7 @@ fn known_failed_and_unknown_members_do_not_displace_a_healthy_choice() {
                 alive: false,
                 fail_streak: 2,
                 checked_at: Some(Instant::now() - FAIL_COOLDOWN * 5),
+                last_probe: Some(failed_probe()),
                 ..Default::default()
             },
             ..Default::default()
@@ -41,12 +42,11 @@ fn known_failed_and_unknown_members_do_not_displace_a_healthy_choice() {
         let order = smart_order(group, "example.test", "TCP", &state, Instant::now(), cursor).0;
         assert_eq!(order, ["mock-fast", "mock-unknown", "mock-failed"]);
     }
-    // A successful observation can recover the failed candidate; it is not banned.
+    // A near score recovers the candidate even before a new test succeeds.
     let health = state
         .health
         .get_mut(&health_key(&group.name, "mock-failed"))
         .unwrap();
-    health.alive = true;
     health.first_data_delay_ms = Some(1.0);
     state.insert_smart_site(
         smart_site_key(&group.name, "example.test", "TCP"),
@@ -56,6 +56,60 @@ fn known_failed_and_unknown_members_do_not_displace_a_healthy_choice() {
         smart_order(group, "example.test", "TCP", &state, Instant::now(), 0).0[0],
         "mock-failed"
     );
+}
+
+fn failed_probe() -> GroupProbeSnapshot {
+    GroupProbeSnapshot {
+        ok: false,
+        latency_ms: None,
+        checked_at_unix_ms: 1,
+    }
+}
+
+#[test]
+fn connection_failures_rank_by_score_while_failed_tests_go_last() {
+    let engine = selection_fixture();
+    let group = engine.table().find_group("mock-group").unwrap();
+    let mut state = GroupRuntimeState::default();
+    for (member, delay, probe) in [
+        ("mock-fast", 30.0, None),
+        // A connection failure without a failed test keeps its scored place.
+        ("mock-unknown", 10_000.0, None),
+        ("mock-failed", 10_000.0, Some(failed_probe())),
+    ] {
+        state.health.insert(
+            health_key(&group.name, member),
+            MemberHealth {
+                decision: DecisionHealth {
+                    alive: member == "mock-fast",
+                    first_data_delay_ms: Some(delay),
+                    last_probe: probe,
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+        );
+    }
+    for cursor in 0..20 {
+        assert_eq!(
+            smart_order(group, "example.test", "TCP", &state, Instant::now(), cursor).0,
+            ["mock-fast", "mock-unknown", "mock-failed"]
+        );
+    }
+    // The best score includes members whose test failed, and a near member
+    // stays in the first tier regardless of that test.
+    let failed = state
+        .health
+        .get_mut(&health_key(&group.name, "mock-failed"))
+        .unwrap();
+    failed.first_data_delay_ms = Some(20.0);
+    let mut first = HashSet::new();
+    for cursor in 0..50 {
+        let order = smart_order(group, "example.test", "TCP", &state, Instant::now(), cursor).0;
+        assert_eq!(order[2], "mock-unknown");
+        first.insert(order[0].clone());
+    }
+    assert_eq!(first.len(), 2);
 }
 
 #[tokio::test]
