@@ -2111,6 +2111,10 @@ impl EditorControl {
 }
 
 impl crate::runtime::control::extensions::ControlExtension for EditorTailscaleAuthorizationTasks {
+    fn shutdown_rank(&self) -> u8 {
+        1
+    }
+
     fn close(&self) {
         Self::close(self);
     }

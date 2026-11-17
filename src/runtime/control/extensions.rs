@@ -19,6 +19,11 @@ pub trait ControlExtension: Any + Send + Sync {
     fn close(&self);
     /// Close, then wait for owned workers and release owned storage.
     fn shutdown(&self, timeout: Duration) -> ShutdownFuture<'_>;
+    /// Extensions with a lower rank shut down first; equal ranks keep
+    /// creation order.
+    fn shutdown_rank(&self) -> u8 {
+        0
+    }
 }
 
 struct Entry {
@@ -102,14 +107,16 @@ impl ControlExtensions {
         }
     }
 
-    /// Close every extension, then shut each down in creation order within one
-    /// shared deadline. The first failure is returned.
+    /// Close every extension, then shut each down in shutdown rank (then creation order)
+    /// within one shared deadline. The first failure is returned.
     pub async fn shutdown_all(&self, timeout: Duration) -> Result<()> {
         let deadline = tokio::time::Instant::now() + timeout;
         let extensions = self.close_state();
         for extension in &extensions {
             extension.close();
         }
+        let mut extensions = extensions;
+        extensions.sort_by_key(|extension| extension.shutdown_rank());
         for extension in extensions {
             extension
                 .shutdown(deadline.saturating_duration_since(tokio::time::Instant::now()))
@@ -181,5 +188,74 @@ mod tests {
             .unwrap();
         assert_eq!(probe.closes.load(Ordering::SeqCst), 1);
         assert_eq!(probe.shutdowns.load(Ordering::SeqCst), 1);
+    }
+
+    struct Ranked {
+        name: &'static str,
+        rank: u8,
+        log: Arc<Mutex<Vec<&'static str>>>,
+    }
+
+    impl ControlExtension for Ranked {
+        fn close(&self) {}
+
+        fn shutdown(&self, _timeout: Duration) -> ShutdownFuture<'_> {
+            Box::pin(async move {
+                self.log.lock().unwrap().push(self.name);
+                Ok(())
+            })
+        }
+
+        fn shutdown_rank(&self) -> u8 {
+            self.rank
+        }
+    }
+
+    struct Late(Ranked);
+    struct Early(Ranked);
+
+    macro_rules! delegate {
+        ($t:ty) => {
+            impl ControlExtension for $t {
+                fn close(&self) {
+                    self.0.close()
+                }
+
+                fn shutdown(&self, timeout: Duration) -> ShutdownFuture<'_> {
+                    self.0.shutdown(timeout)
+                }
+
+                fn shutdown_rank(&self) -> u8 {
+                    self.0.shutdown_rank()
+                }
+            }
+        };
+    }
+    delegate!(Late);
+    delegate!(Early);
+
+    #[tokio::test]
+    async fn shutdown_order_follows_rank_not_creation_order() {
+        let log = Arc::new(Mutex::new(Vec::new()));
+        let extensions = ControlExtensions::default();
+        extensions
+            .install(Arc::new(Late(Ranked {
+                name: "late",
+                rank: 1,
+                log: Arc::clone(&log),
+            })))
+            .unwrap();
+        extensions
+            .install(Arc::new(Early(Ranked {
+                name: "early",
+                rank: 0,
+                log: Arc::clone(&log),
+            })))
+            .unwrap();
+        extensions
+            .shutdown_all(Duration::from_secs(1))
+            .await
+            .unwrap();
+        assert_eq!(*log.lock().unwrap(), ["early", "late"]);
     }
 }
