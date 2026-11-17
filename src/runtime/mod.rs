@@ -46,6 +46,7 @@ mod ssid_setting;
 pub use control::editor_network::EditorNetworkRevision;
 mod outbound;
 mod panel;
+pub mod profile_import;
 pub use panel::PanelTrigger;
 pub use spike_fs::identity as file_identity;
 mod policy;

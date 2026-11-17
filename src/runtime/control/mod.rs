@@ -594,7 +594,7 @@ impl ControlPlane {
         &self,
         url: &str,
         directory: &Path,
-    ) -> Result<crate::runtime::editor::profile_import::ProfileImportPlan> {
+    ) -> Result<crate::runtime::profile_import::ProfileImportPlan> {
         crate::profile::ManagedConfig::parse(url)
             .context("profile URL must use HTTPS or loopback HTTP")?;
         ensure!(directory.is_dir(), "profile folder is unavailable");
@@ -620,7 +620,7 @@ impl ControlPlane {
             &fetch_policy,
         )
         .await?;
-        crate::runtime::editor::profile_import::plan_downloaded_profile(url, &text, directory)
+        crate::runtime::profile_import::plan_downloaded_profile(url, &text, directory)
     }
 
     /// Downloads the remote includes of an installed profile through the

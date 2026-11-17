@@ -12,7 +12,7 @@ pub mod named_tunnel_proxy_editor;
 #[doc(hidden)]
 pub mod named_tunnel_proxy_sources;
 pub mod profile_file_management;
-pub mod profile_import;
+pub use crate::runtime::profile_import;
 #[doc(hidden)]
 pub mod profile_reference_editor;
 #[doc(hidden)]
