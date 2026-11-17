@@ -192,15 +192,17 @@ pub use control::socket::{
     ControlSocketConfig, DEFAULT_CONTROL_SOCKET_MODE, DEFAULT_CONTROL_SOCKET_NAME,
 };
 pub use control::{
-    ControlPlane, DashboardAssets, EditorTestInputs, ProviderRefreshRequestError,
-    ProviderRefreshTaskNotFound,
+    ControlPlane, DashboardAssets, ProviderRefreshRequestError, ProviderRefreshTaskNotFound,
 };
-pub use control::{
+pub use directories::{DirectoryOverrides, RuntimeDirectories};
+pub use dns::{dns_script_names, inspect_host_mapping};
+pub use editor::control::EditorTestInputs;
+pub use editor::control::{
     EditorDraftConfiguration, EditorDraftDependencies, EditorDraftTestRequest,
     EditorDraftTestSession, EditorDraftTestSource, EditorDraftTestTask, EditorDraftTestTaskStatus,
     EditorHttpProbeResult, EditorProtocolProbeResult, EditorUdpProbeResult,
 };
-pub use control::{
+pub use editor::control::{
     EditorPreparedTailscalePublication, EditorStagedTailscaleIdentity,
     EditorTailscaleAuthorizationProgress, EditorTailscaleAuthorizationRequest,
     EditorTailscaleAuthorizationSession, EditorTailscaleAuthorizationStage,
@@ -211,8 +213,6 @@ pub use control::{
     EditorTailscaleJournalInspection, EditorTailscaleJournalState, EditorTailscaleRestoreReceipt,
     EditorTailscaleSavePreview, EditorTailscaleSaveRejection,
 };
-pub use directories::{DirectoryOverrides, RuntimeDirectories};
-pub use dns::{dns_script_names, inspect_host_mapping};
 pub use editor::domain_set_editor::{
     DomainSetDocument, DomainSetEditPlan, DomainSetEditRequest, DomainSetReadRequest,
     LocalRuleResourceSnapshotDocument, LocalRuleResourceSnapshotRequest,

@@ -1447,7 +1447,7 @@ async fn surge_metrics(State(state): State<ControlApiState>) -> Response {
         .into_response()
 }
 
-pub(super) fn compatible_prometheus_metrics(
+pub(crate) fn compatible_prometheus_metrics(
     metrics: &crate::runtime::ControlMetrics,
     memory_bytes: Option<u64>,
     active_bans: usize,

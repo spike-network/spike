@@ -560,7 +560,7 @@ impl ControlPlane {
         }
     }
 
-    pub(in crate::runtime::control) async fn force_refresh_providers_request_with_progress(
+    pub(crate) async fn force_refresh_providers_request_with_progress(
         self: &Arc<Self>,
         id: Option<&str>,
         progress: Option<&crate::runtime::provider::refresh::ProviderRefreshProgress>,
@@ -669,9 +669,7 @@ impl ControlPlane {
             .cloned()
     }
 
-    pub(in crate::runtime::control) async fn refresh_due_providers(
-        self: &Arc<Self>,
-    ) -> Result<DueProviderRefresh> {
+    pub(crate) async fn refresh_due_providers(self: &Arc<Self>) -> Result<DueProviderRefresh> {
         let snap = self.current();
         let inventory = self.external_provider_inventory(&snap);
         let mut due = crate::runtime::provider::refresh::due_external_providers(

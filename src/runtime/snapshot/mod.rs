@@ -76,7 +76,7 @@ pub(crate) struct SelectionWarning {
 }
 
 #[derive(Clone)]
-pub(crate) struct RuntimeStores {
+pub struct RuntimeStores {
     /// Capture the identity at open time; a profile alias may later be retargeted.
     pub(super) profile: PathBuf,
     pub(super) selection: Arc<SelectionStore>,

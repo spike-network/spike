@@ -1,20 +1,20 @@
 use super::{ListenPlan, ReloadRuntimeConfig, RuntimeSnapshot, StartupSettings};
 use anyhow::{Context, Result, ensure};
 
-pub(super) struct SnapshotActivationPlan {
+pub(crate) struct SnapshotActivationPlan {
     original_revision: u64,
     original_profile: std::path::PathBuf,
     original_startup: StartupSettings,
-    pub(super) reload: crate::runtime::ControlReload,
+    pub(crate) reload: crate::runtime::ControlReload,
     pub(super) current_plan: ListenPlan,
-    pub(super) candidate_plan: ListenPlan,
+    pub(crate) candidate_plan: ListenPlan,
     pub(super) current_mtproto_listen: Option<std::net::SocketAddr>,
     pub(super) candidate_mtproto_listen: Option<std::net::SocketAddr>,
     pub(super) candidate_startup: StartupSettings,
 }
 
 impl SnapshotActivationPlan {
-    pub(super) fn new(
+    pub(crate) fn new(
         current: &RuntimeSnapshot,
         candidate: &RuntimeSnapshot,
         config: &ReloadRuntimeConfig,
@@ -72,7 +72,7 @@ impl SnapshotActivationPlan {
         })
     }
 
-    pub(super) fn verify(
+    pub(crate) fn verify(
         &self,
         current: &RuntimeSnapshot,
         candidate: &RuntimeSnapshot,
@@ -96,13 +96,13 @@ impl SnapshotActivationPlan {
 }
 
 #[derive(Debug)]
-pub(super) struct ReloadChanges {
-    pub(super) hot_applied: Vec<crate::runtime::ControlReloadChange>,
-    pub(super) restart_required: Vec<crate::runtime::ControlReloadChange>,
+pub(crate) struct ReloadChanges {
+    pub(crate) hot_applied: Vec<crate::runtime::ControlReloadChange>,
+    pub(crate) restart_required: Vec<crate::runtime::ControlReloadChange>,
 }
 
 impl ReloadChanges {
-    pub(super) fn classification(&self) -> crate::runtime::ControlReloadClassification {
+    pub(crate) fn classification(&self) -> crate::runtime::ControlReloadClassification {
         use crate::runtime::ControlReloadClassification::{
             HotApply, Mixed, NoChange, RestartRequired,
         };
@@ -137,7 +137,7 @@ pub(super) fn invalid_reload_preview(
     }
 }
 
-pub(super) fn reload_changes(
+pub(crate) fn reload_changes(
     current: &RuntimeSnapshot,
     candidate: &RuntimeSnapshot,
     config: &ReloadRuntimeConfig,

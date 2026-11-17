@@ -6,7 +6,26 @@
 use crate::runtime::ControlPlane;
 use std::sync::Arc;
 
+mod editor_test;
 mod profile_section_view;
+
+pub use editor_test::EditorTestInputs;
+pub use editor_test::{
+    EditorDraftConfiguration, EditorDraftDependencies, EditorDraftTestRequest,
+    EditorDraftTestSession, EditorDraftTestSource, EditorDraftTestTask, EditorDraftTestTaskStatus,
+    EditorHttpProbeResult, EditorProtocolProbeResult, EditorUdpProbeResult,
+};
+pub use editor_test::{
+    EditorPreparedTailscalePublication, EditorStagedTailscaleIdentity,
+    EditorTailscaleAuthorizationProgress, EditorTailscaleAuthorizationRequest,
+    EditorTailscaleAuthorizationSession, EditorTailscaleAuthorizationStage,
+    EditorTailscaleAuthorizationTask, EditorTailscaleAuthorizationTaskStatus,
+    EditorTailscaleAuthorizationTaskView, EditorTailscaleCandidateFile,
+    EditorTailscaleCopyCreationCheckpoint, EditorTailscaleCopyCreationReceipt,
+    EditorTailscaleCopyFileReceipt, EditorTailscaleCopySavePreview, EditorTailscaleFileReceipt,
+    EditorTailscaleJournalInspection, EditorTailscaleJournalState, EditorTailscaleRestoreReceipt,
+    EditorTailscaleSavePreview, EditorTailscaleSaveRejection,
+};
 
 /// Handle for editor operations. It shares the control plane it was created
 /// from and holds no state of its own.

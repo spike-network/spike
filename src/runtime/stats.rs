@@ -707,7 +707,7 @@ fn traffic_total_shard() -> usize {
 /// Process-local, low-cardinality traffic and latency counters shared across
 /// transactional runtime snapshot reloads.
 #[derive(Debug, Default)]
-pub(crate) struct RuntimeMetrics {
+pub struct RuntimeMetrics {
     #[cfg(target_os = "macos")]
     pub(crate) peer_host: Arc<crate::runtime::capture::peer_host::HostPassthrough>,
     interface_traffic: Arc<interface_traffic::InterfaceTraffic>,

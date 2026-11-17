@@ -41,7 +41,7 @@ pub struct GatewayConfig {
 }
 
 #[derive(Debug, Clone)]
-pub(crate) struct GatewayRuntimeConfig {
+pub struct GatewayRuntimeConfig {
     policy: GatewayConfig,
     trusted_local_ips: Vec<IpAddr>,
     tun: Option<TunDeviceConfig>,

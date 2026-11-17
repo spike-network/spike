@@ -23,11 +23,11 @@ struct FetchedProvider {
 }
 
 /// Outcome of a background refresh of the resources that were due.
-pub(super) struct DueProviderRefresh {
+pub(crate) struct DueProviderRefresh {
     /// Present when at least one resource was refreshed and activated.
-    pub(super) reload: Option<crate::runtime::ControlReload>,
+    pub(crate) reload: Option<crate::runtime::ControlReload>,
     /// Resources that kept their previous cache because the fetch failed.
-    pub(super) failures: Vec<String>,
+    pub(crate) failures: Vec<String>,
 }
 
 impl ControlPlane {
@@ -205,7 +205,8 @@ impl ControlPlane {
         serde_json::json!({"ok": true, "stopping": true})
     }
 
-    pub(super) fn current_stores(&self) -> Arc<RuntimeStores> {
+    #[doc(hidden)]
+    pub fn current_stores(&self) -> Arc<RuntimeStores> {
         self.stores.load_full()
     }
 
@@ -530,6 +531,77 @@ impl ControlPlane {
         self.reload_lock.lock().await
     }
 
+    /// Cancelled when the plane stops; editor workers observe it.
+    #[doc(hidden)]
+    pub fn editor_stop_token(&self) -> &tokio_util::sync::CancellationToken {
+        &self.stop_token
+    }
+
+    /// True once the plane is stopping or has been asked to stop.
+    #[doc(hidden)]
+    pub fn editor_runtime_stopping(&self) -> bool {
+        self.stop_token.is_cancelled()
+            || self
+                .stop_requested
+                .load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    #[doc(hidden)]
+    pub fn editor_bundled_geodata(&self) -> &crate::runtime::BundledGeodata {
+        &self.bundled_geodata
+    }
+
+    #[doc(hidden)]
+    pub fn editor_runtime_metrics(&self) -> Arc<crate::runtime::stats::RuntimeMetrics> {
+        self.conn_log.runtime_metrics()
+    }
+
+    /// Startup-derived reload settings that editor validation must mirror.
+    #[doc(hidden)]
+    pub fn editor_reload_config(&self) -> &super::ReloadRuntimeConfig {
+        &self.transparent.reload_config
+    }
+
+    #[doc(hidden)]
+    pub fn editor_gateway_config(
+        &self,
+    ) -> Option<Arc<crate::runtime::capture::gateway::GatewayRuntimeConfig>> {
+        self.transparent.gateway_config()
+    }
+
+    /// Activate an editor-prepared snapshot. The caller must hold the reload
+    /// and device guards.
+    #[doc(hidden)]
+    pub async fn editor_activate_prepared_snapshot(
+        &self,
+        current: Arc<RuntimeSnapshot>,
+        snapshot: Arc<RuntimeSnapshot>,
+        stores: Arc<RuntimeStores>,
+    ) -> Result<crate::runtime::ControlReload> {
+        self.activate_prepared_snapshot_locked(current, snapshot, stores, true, false)
+            .await
+    }
+
+    /// Announce an activation made through `editor_activate_prepared_snapshot`.
+    #[doc(hidden)]
+    pub fn editor_publish_activation(&self, reload: &crate::runtime::ControlReload) {
+        self.provider_refresh_notify.notify_one();
+        self.events.publish("runtime.reloaded", reload);
+        self.managed_notify.notify_one();
+    }
+
+    /// Blocking form of `editor_reload_guard`, for editor worker threads.
+    #[doc(hidden)]
+    pub fn editor_reload_guard_blocking(&self) -> tokio::sync::MutexGuard<'_, ()> {
+        self.reload_lock.blocking_lock()
+    }
+
+    /// Blocking device guard, taken after the reload guard.
+    #[doc(hidden)]
+    pub fn editor_device_guard_blocking(&self) -> tokio::sync::MutexGuard<'_, ()> {
+        self.device_lock.blocking_lock()
+    }
+
     /// Typed slots for state owned by layers built on the control plane.
     #[doc(hidden)]
     pub fn extensions(&self) -> &super::extensions::ControlExtensions {
@@ -822,7 +894,7 @@ impl ControlPlane {
         self.throughput_tests.cancel(id)
     }
 
-    pub(super) fn temporary_rules(&self) -> Vec<crate::runtime::router::TemporaryRuleEntry> {
+    pub(crate) fn temporary_rules(&self) -> Vec<crate::runtime::router::TemporaryRuleEntry> {
         self.state.load().router.temporary_rules()
     }
 
@@ -837,7 +909,7 @@ impl ControlPlane {
             .context("temporary rule was not added")
     }
 
-    pub(super) async fn change_temporary_rules(
+    pub(crate) async fn change_temporary_rules(
         &self,
         change: TemporaryRuleChange,
     ) -> Result<Vec<crate::runtime::router::TemporaryRuleEntry>> {
@@ -2631,7 +2703,7 @@ impl ControlPlane {
     }
 
     #[cfg(test)]
-    pub(super) async fn refresh_providers(
+    pub(crate) async fn refresh_providers(
         &self,
         force_refresh: bool,
         progress: Option<&crate::runtime::provider::refresh::ProviderRefreshProgress>,
@@ -2660,7 +2732,7 @@ impl ControlPlane {
         .await
     }
 
-    pub(super) async fn reload_snapshot_locked(
+    pub(crate) async fn reload_snapshot_locked(
         &self,
         scheduled_provider_refresh: bool,
         force_provider_refresh: bool,
@@ -2726,7 +2798,7 @@ impl ControlPlane {
         .await
     }
 
-    pub(super) async fn reload_managed_profile_locked(
+    pub(crate) async fn reload_managed_profile_locked(
         &self,
         profile_path: &Path,
         url: &str,
@@ -2869,7 +2941,7 @@ impl ControlPlane {
     }
 
     // Callers retain the reload and device locks through preparation and activation.
-    pub(super) async fn activate_prepared_snapshot_locked(
+    pub(crate) async fn activate_prepared_snapshot_locked(
         &self,
         current: Arc<RuntimeSnapshot>,
         snap: Arc<RuntimeSnapshot>,
@@ -3223,7 +3295,7 @@ impl ControlPlane {
         errors
     }
 
-    pub(super) async fn validate_profile_candidate_locked(
+    pub(crate) async fn validate_profile_candidate_locked(
         &self,
         profile_path: &Path,
         installed_modules_dir: Option<&Path>,

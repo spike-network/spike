@@ -7,7 +7,7 @@ use spike_core::runtime::editor::profile_section_preview::{
     EditorKeystoreDraft, EditorProxySaveDraft,
 };
 use spike_core::runtime::{
-    ControlPlane, EditorTailscaleCandidateFile, EditorTailscaleSaveRejection,
+    ControlPlane, EditorControl, EditorTailscaleCandidateFile, EditorTailscaleSaveRejection,
 };
 use std::sync::Arc;
 
@@ -187,13 +187,15 @@ impl Request {
                 keystore,
                 acknowledge_shared_references,
             } => {
-                let preview = Box::pin(plane.prepare_editor_tailscale_copy_save_preview(
-                    &owner,
-                    &id,
-                    *node,
-                    keystore,
-                    acknowledge_shared_references,
-                ))
+                let preview = Box::pin(
+                    EditorControl::new(plane).prepare_editor_tailscale_copy_save_preview(
+                        &owner,
+                        &id,
+                        *node,
+                        keystore,
+                        acknowledge_shared_references,
+                    ),
+                )
                 .await?;
                 let prepared = preview.plan();
                 let plan = prepared.plan();
@@ -217,12 +219,14 @@ impl Request {
                 candidates,
                 restores,
             } => {
-                let (publication, receipt) = Box::pin(plane.prepare_editor_tailscale_copy_files(
-                    &owner,
-                    &id,
-                    &preview_id,
-                    (creations, candidates, restores),
-                ))
+                let (publication, receipt) = Box::pin(
+                    EditorControl::new(plane).prepare_editor_tailscale_copy_files(
+                        &owner,
+                        &id,
+                        &preview_id,
+                        (creations, candidates, restores),
+                    ),
+                )
                 .await?;
                 Ok(json!({"id":publication,"receipt_id":receipt}))
             }
@@ -233,18 +237,23 @@ impl Request {
                 publication_id,
                 receipt_id,
             } => {
-                let token = Box::pin(plane.begin_editor_tailscale_copy_file_publication(
-                    &owner,
-                    &id,
-                    &preview_id,
-                    &publication_id,
-                    &receipt_id,
-                ))
+                let token = Box::pin(
+                    EditorControl::new(plane).begin_editor_tailscale_copy_file_publication(
+                        &owner,
+                        &id,
+                        &preview_id,
+                        &publication_id,
+                        &receipt_id,
+                    ),
+                )
                 .await?;
                 Ok(json!({"token":token}))
             }
             Operation::StageIdentity { owner, id } => {
-                let staged = Box::pin(plane.stage_editor_tailscale_identity(&owner, &id)).await?;
+                let staged = Box::pin(
+                    EditorControl::new(plane).stage_editor_tailscale_identity(&owner, &id),
+                )
+                .await?;
                 Ok(json!({"id": staged.id}))
             }
             Operation::PreparePreview {
@@ -254,13 +263,15 @@ impl Request {
                 keystore,
                 acknowledge_shared_references,
             } => {
-                let preview = Box::pin(plane.prepare_editor_tailscale_save_preview(
-                    &owner,
-                    &id,
-                    *node,
-                    keystore,
-                    acknowledge_shared_references,
-                ))
+                let preview = Box::pin(
+                    EditorControl::new(plane).prepare_editor_tailscale_save_preview(
+                        &owner,
+                        &id,
+                        *node,
+                        keystore,
+                        acknowledge_shared_references,
+                    ),
+                )
                 .await?;
                 // This private document channel intentionally carries the plan;
                 // task summaries and receipt responses never carry its materials.
@@ -277,9 +288,14 @@ impl Request {
                 id,
                 preview_id,
             } => {
-                let journal =
-                    Box::pin(plane.prepare_editor_tailscale_publication(&owner, &id, &preview_id))
-                        .await?;
+                let journal = Box::pin(
+                    EditorControl::new(plane).prepare_editor_tailscale_publication(
+                        &owner,
+                        &id,
+                        &preview_id,
+                    ),
+                )
+                .await?;
                 Ok(json!({"id": journal.id}))
             }
             Operation::SealCandidates {
@@ -289,13 +305,15 @@ impl Request {
                 publication_id,
                 files,
             } => {
-                let receipt = Box::pin(plane.seal_editor_tailscale_candidate_files(
-                    &owner,
-                    &id,
-                    &preview_id,
-                    &publication_id,
-                    files,
-                ))
+                let receipt = Box::pin(
+                    EditorControl::new(plane).seal_editor_tailscale_candidate_files(
+                        &owner,
+                        &id,
+                        &preview_id,
+                        &publication_id,
+                        files,
+                    ),
+                )
                 .await?;
                 Ok(json!({"id": receipt.id}))
             }
@@ -306,13 +324,15 @@ impl Request {
                 publication_id,
                 files,
             } => {
-                let receipt = Box::pin(plane.seal_editor_tailscale_restore_files(
-                    &owner,
-                    &id,
-                    &preview_id,
-                    &publication_id,
-                    files,
-                ))
+                let receipt = Box::pin(
+                    EditorControl::new(plane).seal_editor_tailscale_restore_files(
+                        &owner,
+                        &id,
+                        &preview_id,
+                        &publication_id,
+                        files,
+                    ),
+                )
                 .await?;
                 Ok(json!({"id": receipt.id}))
             }
@@ -324,14 +344,16 @@ impl Request {
                 candidate_id,
                 restore_id,
             } => {
-                let journal = Box::pin(plane.checkpoint_editor_tailscale_publication_files(
-                    &owner,
-                    &id,
-                    &preview_id,
-                    &publication_id,
-                    &candidate_id,
-                    &restore_id,
-                ))
+                let journal = Box::pin(
+                    EditorControl::new(plane).checkpoint_editor_tailscale_publication_files(
+                        &owner,
+                        &id,
+                        &preview_id,
+                        &publication_id,
+                        &candidate_id,
+                        &restore_id,
+                    ),
+                )
                 .await?;
                 Ok(json!({"id": journal.id}))
             }
@@ -343,14 +365,16 @@ impl Request {
                 candidate_id,
                 restore_id,
             } => {
-                let token = Box::pin(plane.begin_editor_tailscale_file_publication(
-                    &owner,
-                    &id,
-                    &preview_id,
-                    &publication_id,
-                    &candidate_id,
-                    &restore_id,
-                ))
+                let token = Box::pin(
+                    EditorControl::new(plane).begin_editor_tailscale_file_publication(
+                        &owner,
+                        &id,
+                        &preview_id,
+                        &publication_id,
+                        &candidate_id,
+                        &restore_id,
+                    ),
+                )
                 .await?;
                 Ok(json!({"token": token}))
             }
@@ -361,13 +385,15 @@ impl Request {
                 publication_id,
                 token,
             } => {
-                let receipt = Box::pin(plane.publish_editor_tailscale_registration(
-                    &owner,
-                    &id,
-                    &preview_id,
-                    &publication_id,
-                    &token,
-                ))
+                let receipt = Box::pin(
+                    EditorControl::new(plane).publish_editor_tailscale_registration(
+                        &owner,
+                        &id,
+                        &preview_id,
+                        &publication_id,
+                        &token,
+                    ),
+                )
                 .await?;
                 Ok(json!({"id": receipt.id}))
             }
@@ -378,13 +404,15 @@ impl Request {
                 publication_id,
                 token,
             } => {
-                let receipt = Box::pin(plane.prepare_editor_tailscale_candidate_runtime(
-                    &owner,
-                    &id,
-                    &preview_id,
-                    &publication_id,
-                    &token,
-                ))
+                let receipt = Box::pin(
+                    EditorControl::new(plane).prepare_editor_tailscale_candidate_runtime(
+                        &owner,
+                        &id,
+                        &preview_id,
+                        &publication_id,
+                        &token,
+                    ),
+                )
                 .await?;
                 Ok(json!({"id": receipt.id}))
             }
@@ -395,13 +423,15 @@ impl Request {
                 publication_id,
                 token,
             } => {
-                let intent = Box::pin(plane.prepare_editor_tailscale_runtime_commit(
-                    &owner,
-                    &id,
-                    &preview_id,
-                    &publication_id,
-                    &token,
-                ))
+                let intent = Box::pin(
+                    EditorControl::new(plane).prepare_editor_tailscale_runtime_commit(
+                        &owner,
+                        &id,
+                        &preview_id,
+                        &publication_id,
+                        &token,
+                    ),
+                )
                 .await?;
                 Ok(json!({"id": intent}))
             }
@@ -413,14 +443,16 @@ impl Request {
                 token,
                 intent,
             } => {
-                let receipt = Box::pin(plane.prepare_editor_tailscale_production_runtime(
-                    &owner,
-                    &id,
-                    &preview_id,
-                    &publication_id,
-                    &token,
-                    &intent,
-                ))
+                let receipt = Box::pin(
+                    EditorControl::new(plane).prepare_editor_tailscale_production_runtime(
+                        &owner,
+                        &id,
+                        &preview_id,
+                        &publication_id,
+                        &token,
+                        &intent,
+                    ),
+                )
                 .await?;
                 Ok(json!({"id": receipt.id}))
             }
@@ -432,14 +464,16 @@ impl Request {
                 token,
                 intent,
             } => {
-                let receipt = Box::pin(plane.exchange_editor_tailscale_registration_selection(
-                    &owner,
-                    &id,
-                    &preview_id,
-                    &publication_id,
-                    &token,
-                    &intent,
-                ))
+                let receipt = Box::pin(
+                    EditorControl::new(plane).exchange_editor_tailscale_registration_selection(
+                        &owner,
+                        &id,
+                        &preview_id,
+                        &publication_id,
+                        &token,
+                        &intent,
+                    ),
+                )
                 .await?;
                 Ok(json!({"id": receipt}))
             }
@@ -451,14 +485,16 @@ impl Request {
                 token,
                 intent,
             } => {
-                let receipt = Box::pin(plane.commit_editor_tailscale_inactive_save(
-                    &owner,
-                    &id,
-                    &preview_id,
-                    &publication_id,
-                    &token,
-                    &intent,
-                ))
+                let receipt = Box::pin(
+                    EditorControl::new(plane).commit_editor_tailscale_inactive_save(
+                        &owner,
+                        &id,
+                        &preview_id,
+                        &publication_id,
+                        &token,
+                        &intent,
+                    ),
+                )
                 .await?;
                 Ok(json!({"id": receipt}))
             }
@@ -470,14 +506,16 @@ impl Request {
                 token,
                 intent,
             } => {
-                let receipt = Box::pin(plane.commit_editor_tailscale_current_save(
-                    &owner,
-                    &id,
-                    &preview_id,
-                    &publication_id,
-                    &token,
-                    &intent,
-                ))
+                let receipt = Box::pin(
+                    EditorControl::new(plane).commit_editor_tailscale_current_save(
+                        &owner,
+                        &id,
+                        &preview_id,
+                        &publication_id,
+                        &token,
+                        &intent,
+                    ),
+                )
                 .await?;
                 Ok(json!({"id": receipt}))
             }

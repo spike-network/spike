@@ -960,60 +960,64 @@ impl SpikeRuntime {
             )
             .context("serialize group test"),
             RuntimeRequest::StartEditorProtocolTest { request } => serde_json::to_value(
-                plane.start_editor_protocol_test_in_temporary_storage(request.into_core()?)?,
+                EditorControl::new(&plane)
+                    .start_editor_protocol_test_in_temporary_storage(request.into_core()?)?,
             )
             .context("serialize editor protocol test"),
             RuntimeRequest::EditorProtocolTest { id } => serde_json::to_value(
-                plane
+                EditorControl::new(&plane)
                     .editor_protocol_test(&id)
                     .context("Editor test not found")?,
             )
             .context("serialize editor protocol test"),
             RuntimeRequest::CancelEditorProtocolTest { id } => serde_json::to_value(
-                plane
+                EditorControl::new(&plane)
                     .cancel_editor_protocol_test(&id)
                     .context("Editor test not found")?,
             )
             .context("serialize cancelled editor protocol test"),
-            RuntimeRequest::RetryEditorTestCleanup { id } => {
-                serde_json::to_value(plane.retry_editor_test_cleanup(&id).await?)
-                    .context("serialize editor test cleanup")
-            }
+            RuntimeRequest::RetryEditorTestCleanup { id } => serde_json::to_value(
+                EditorControl::new(&plane)
+                    .retry_editor_test_cleanup(&id)
+                    .await?,
+            )
+            .context("serialize editor test cleanup"),
             RuntimeRequest::CreateEditorAuthorizationOwner => Ok(json!({
-                "owner": plane.create_editor_tailscale_authorization_owner()?,
+                "owner": EditorControl::new(&plane).create_editor_tailscale_authorization_owner()?,
             })),
-            RuntimeRequest::CloseEditorAuthorizationOwner { owner } => {
-                serde_json::to_value(plane.close_editor_tailscale_authorization_owner(&owner))
-                    .context("serialize closed authorization owner")
-            }
+            RuntimeRequest::CloseEditorAuthorizationOwner { owner } => serde_json::to_value(
+                EditorControl::new(&plane).close_editor_tailscale_authorization_owner(&owner),
+            )
+            .context("serialize closed authorization owner"),
             RuntimeRequest::StartEditorTailscaleAuthorization { request } => serde_json::to_value(
-                plane.start_editor_tailscale_authorization(request.into_core()?)?,
+                EditorControl::new(&plane)
+                    .start_editor_tailscale_authorization(request.into_core()?)?,
             )
             .context("serialize editor authorization task"),
             RuntimeRequest::EditorTailscaleAuthorization { owner, id } => {
                 Ok(editor_authorization_view(
-                    plane
+                    EditorControl::new(&plane)
                         .editor_tailscale_authorization(&owner, &id)
                         .context("Editor authorization not found")?,
                 ))
             }
             RuntimeRequest::CancelEditorTailscaleAuthorization { owner, id } => {
                 serde_json::to_value(
-                    plane
+                    EditorControl::new(&plane)
                         .cancel_editor_tailscale_authorization(&owner, &id)
                         .context("Editor authorization not found")?,
                 )
                 .context("serialize cancelled editor authorization")
             }
             RuntimeRequest::RetryEditorAuthorizationCleanup { owner, id } => serde_json::to_value(
-                plane
+                EditorControl::new(&plane)
                     .retry_editor_tailscale_authorization_cleanup(&owner, &id)
                     .await?,
             )
             .context("serialize editor authorization cleanup"),
             RuntimeRequest::EditorTailscaleSave { request } => request.execute(&plane).await,
             RuntimeRequest::InspectEditorTailscalePublications => {
-                let inspections = plane
+                let inspections = EditorControl::new(&plane)
                     .inspect_editor_tailscale_publications()
                     .await
                     .map_err(|_| anyhow!("Editor publication inspection failed"))?;
@@ -1021,14 +1025,14 @@ impl SpikeRuntime {
                     .context("serialize editor publication inspections")
             }
             RuntimeRequest::DiscardUnpublishedEditorTailscalePublication { id } => {
-                let discarded = plane
+                let discarded = EditorControl::new(&plane)
                     .discard_unpublished_editor_tailscale_publication(id)
                     .await
                     .map_err(|_| anyhow!("Editor unpublished publication cleanup failed"))?;
                 Ok(serde_json::json!({"discarded": discarded}))
             }
             RuntimeRequest::InspectEditorTailscalePendingCount => {
-                let count = plane
+                let count = EditorControl::new(&plane)
                     .inspect_editor_tailscale_pending_count()
                     .await
                     .map_err(|_| anyhow!("Editor identity staging inspection failed"))?;
