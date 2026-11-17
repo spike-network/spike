@@ -230,7 +230,8 @@ in the compatibility, protocol maturity, interoperability, and performance docum
   member's score instead. Each retry tier is shuffled. Destination records are
   kept per member: a failed record moves a near member out of the first tier,
   and the fastest successful record stays first within a margin that widens
-  with the number of records. Cold connectors start a backup after 500 ms, with further backups on
+  with the number of records. Avoided members are left out of scoring and
+  placed last unless every member is avoided. Cold connectors start a backup after 500 ms, with further backups on
   bounded exponential intervals; TCP and HTTP share this behavior. Winning dials
   abort abandoned attempts without waiting for them. Manual overrides remain
   strict.

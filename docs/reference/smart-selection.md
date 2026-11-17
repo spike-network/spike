@@ -11,6 +11,9 @@ Automatic selection forms three retry tiers:
    no delay observation.
 3. Members outside the first tier whose latest availability test failed.
 
+Avoided members take no part in scoring and are appended after all three tiers.
+When every member is avoided, the order is computed as if none were.
+
 Each tier is shuffled independently. Read-only route previews use the current dial
 cursor as a stable shuffle seed and do not consume it. A real selection advances
 the cursor. Connection failures do not move a member to the third tier: they
@@ -21,7 +24,7 @@ recover them.
 Each member keeps its own recent record for each destination and protocol. A
 member with a failed record for the destination leaves the first tier for the
 second. The member with the fastest successful record is moved to the front
-of the order. While successful records exist for fewer than 70% of the
+of the order, from whichever tier it is in. While successful records exist for fewer than 70% of the
 candidates, that move also requires the record's delay, multiplied by the
 member's priority, to stay within `best score + (40 × n² + 50) × best-member
 priority` milliseconds, where `n` is the number of successful records. The
@@ -30,6 +33,11 @@ backup interval below uses that record only when its member is dialled first.
 A changed underlying transport still
 invalidates its dependent observations: old measurements must not be presented
 as facts about a new route. Such newly unknown members join the second tier.
+
+Two candidate filters are not implemented. A member whose latest test received
+a malformed HTTP response is not excluded; that test counts as an ordinary
+failure. For UDP, members that cannot relay UDP are not removed before
+ordering: when one is chosen, the configured unsupported-UDP behaviour applies.
 
 TCP and explicit HTTP dialing start the next candidate immediately after a
 connector failure. A stalled connector also starts backups on a timer. The base

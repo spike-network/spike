@@ -89,11 +89,33 @@ async fn automatic_groups_skip_avoided_members_while_another_is_usable() {
     for group in ["Fallback", "Url", "Smart", "Balanced"] {
         engine.mark_dead(group, "B").await;
     }
+    let mut expected = all("A");
+    // Smart keeps an avoided member last while any other member exists, and
+    // reaches it only after the members ahead of it fail.
+    expected[2].1 = "B".into();
     assert_eq!(
         first_choices(&engine, true).await,
-        all("A"),
+        expected,
         "an avoided member is still used when nothing else is usable"
     );
+    let smart = engine.table().find_group("Smart").unwrap();
+    assert_eq!(
+        engine.smart_dial_order(smart, "example.test", "TCP").await,
+        ["B", "A"]
+    );
+    engine
+        .update_policy_avoidance(PolicyAvoidanceAction::Add, &["B".into()])
+        .await
+        .unwrap();
+    assert_eq!(
+        engine.current_selection("Smart").await.as_deref(),
+        Some("A"),
+        "with every member avoided, Smart selects normally"
+    );
+    engine
+        .update_policy_avoidance(PolicyAvoidanceAction::Remove, &["B".into()])
+        .await
+        .unwrap();
 
     engine.select_member("Url", "B").await.unwrap();
     assert_eq!(

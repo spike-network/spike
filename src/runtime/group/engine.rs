@@ -4604,7 +4604,7 @@ impl PolicyEngine {
         if advance_cursor && let Some(cursor) = state.smart_cursor.get(&group.name) {
             cursor.fetch_add(1, Ordering::Relaxed);
         }
-        prefer_unavoided(group, &state, order)
+        order
     }
 
     pub(in crate::runtime::group) async fn smart_backup_delay(

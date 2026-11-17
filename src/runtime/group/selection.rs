@@ -162,10 +162,14 @@ pub(super) fn avoidance_view<'a>(
         .members
         .iter()
         .partition(|member| state.is_avoided(member));
+    // Smart groups leave avoided members last whenever another member exists;
+    // their order already handles members that are failing.
     if avoided.is_empty()
-        || !kept
-            .iter()
-            .any(|member| group_member_is_available(group, state, member))
+        || kept.is_empty()
+        || (group.kind != GroupKind::Smart
+            && !kept
+                .iter()
+                .any(|member| group_member_is_available(group, state, member)))
     {
         return Cow::Borrowed(group);
     }
@@ -231,9 +235,23 @@ pub(super) fn smart_order(
         return (order, false);
     }
 
-    let candidates = group
-        .members
-        .iter()
+    // Avoided members are left out of scoring and appended after everything
+    // else, unless every member is avoided.
+    let (avoided, members): (Vec<&String>, Vec<&String>) = if group.kind.honors_avoidance() {
+        group
+            .members
+            .iter()
+            .partition(|member| state.is_avoided(member))
+    } else {
+        (Vec::new(), group.members.iter().collect())
+    };
+    let (avoided, members) = if members.is_empty() {
+        (Vec::new(), avoided)
+    } else {
+        (avoided, members)
+    };
+    let candidates = members
+        .into_iter()
         .map(|member| {
             let health = state
                 .health
@@ -317,8 +335,8 @@ pub(super) fn smart_order(
     }
     // While successful records cover less than 70% of the candidates, the
     // sticky member must stay within a margin that widens with each record.
+    // The fastest record may come from any tier, including failed tests.
     if let Some((candidate, delay)) = sticky
-        && !candidate.failed
         && (order.len() as f64 * 0.7 <= successes as f64
             || best.is_none_or(|(score, priority)| {
                 let records = successes as f64;
@@ -330,6 +348,9 @@ pub(super) fn smart_order(
             .position(|member| member.eq_ignore_ascii_case(&candidate.member))
     {
         order.swap(0, index);
+    }
+    for member in avoided {
+        push_unique_member(&mut order, &mut ordered_members, member.clone());
     }
     let advance_cursor = order.len() > 1;
     (order, advance_cursor)

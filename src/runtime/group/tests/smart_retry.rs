@@ -462,3 +462,67 @@ async fn backup_interval_uses_the_fastest_record_only_for_its_member() {
         Duration::from_millis(500)
     );
 }
+
+#[test]
+fn the_fastest_record_can_lift_a_member_whose_test_failed() {
+    let engine = engine_from_profile(
+        "[Proxy]\nmock-a=http,192.0.2.1,443\nmock-b=http,192.0.2.2,443\n\
+         [Proxy Group]\nmock-group=smart,mock-a,mock-b\n",
+    );
+    let group = engine.table().find_group("mock-group").unwrap();
+    let mut state = scored_state(group, &[("mock-a", 20.0), ("mock-b", 400.0)]);
+    state
+        .health
+        .get_mut(&health_key(&group.name, "mock-b"))
+        .unwrap()
+        .last_probe = Some(failed_probe());
+    let now = Instant::now();
+    assert_eq!(
+        smart_order(group, "example.test", "TCP", &state, now, 0).0,
+        ["mock-a", "mock-b"]
+    );
+    state.insert_smart_site(
+        smart_site_key(&group.name, "example.test", "TCP"),
+        smart_site_record("mock-b", true, Some(30), now),
+    );
+    assert_eq!(
+        smart_order(group, "example.test", "TCP", &state, now, 0).0,
+        ["mock-b", "mock-a"]
+    );
+}
+
+#[test]
+fn avoided_members_do_not_set_the_best_score_and_go_last() {
+    let engine = engine_from_profile(
+        "[Proxy]\nmock-a=http,192.0.2.1,443\nmock-b=http,192.0.2.2,443\n\
+         mock-c=http,192.0.2.3,443\n[Proxy Group]\nmock-group=smart,mock-a,mock-b,mock-c\n",
+    );
+    let group = engine.table().find_group("mock-group").unwrap();
+    let mut state = scored_state(
+        group,
+        &[("mock-a", 10.0), ("mock-b", 100.0), ("mock-c", 120.0)],
+    );
+    state.avoided_members.insert("mock-a".into());
+    let now = Instant::now();
+    // A successful record cannot move the avoided member forward either.
+    state.insert_smart_site(
+        smart_site_key(&group.name, "example.test", "TCP"),
+        smart_site_record("mock-a", true, Some(1), now),
+    );
+    let mut first = HashSet::new();
+    for cursor in 0..50 {
+        let order = smart_order(group, "example.test", "TCP", &state, now, cursor).0;
+        assert_eq!(order[2], "mock-a");
+        first.insert(order[0].clone());
+    }
+    // Without the avoided score, both remaining members are near the best.
+    assert_eq!(first.len(), 2);
+    for member in ["mock-b", "mock-c"] {
+        state.avoided_members.insert(member.into());
+    }
+    assert_eq!(
+        smart_order(group, "example.test", "TCP", &state, now, 0).0[0],
+        "mock-a",
+        "with every member avoided the order is computed normally"
+    );
+}
