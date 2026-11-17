@@ -2482,11 +2482,6 @@ fn api_authorized_value(value: &str, password: &str) -> bool {
     crate::runtime::auth::constant_time_eq(supplied.as_bytes(), password.as_bytes())
 }
 
-#[allow(dead_code)]
-pub fn format_duration(d: Duration) -> String {
-    format!("{}ms", d.as_millis())
-}
-
 #[cfg(test)]
 mod auth_tests {
     use super::*;

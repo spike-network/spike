@@ -2762,18 +2762,5 @@ fn outbound_from_parsed(
     }
 }
 
-/// Dedup helper for tests.
-#[allow(dead_code)]
-pub fn unique_members(members: &[String]) -> Vec<String> {
-    let mut seen = HashSet::new();
-    let mut out = Vec::new();
-    for m in members {
-        if seen.insert(m.to_ascii_lowercase()) {
-            out.push(m.clone());
-        }
-    }
-    out
-}
-
 #[cfg(test)]
 mod tests;
