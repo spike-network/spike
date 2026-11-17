@@ -7,6 +7,7 @@ mod probe;
 mod projection;
 mod selection;
 mod session_adoption;
+mod smart_retry;
 mod state;
 mod stun;
 mod udp;
@@ -62,6 +63,7 @@ use selection::{
     avoidance_view, group_accepts_probe_score, group_member_is_available, prefer_unavoided,
     smart_order, subnet_group_member, url_test_first, url_test_order,
 };
+use smart_retry::{SmartBackupTimer, smart_backup_interval};
 use state::*;
 use std::borrow::Cow;
 use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};

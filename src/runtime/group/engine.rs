@@ -4590,16 +4590,25 @@ impl PolicyEngine {
         &self,
         group: &GroupDef,
         primary: &str,
+        target_host: &str,
     ) -> Duration {
         let state = self.state.read().await;
         let observed = state
-            .health
-            .get(&health_key(&group.name, primary))
-            .and_then(|health| health.handshake_ms);
-        observed.map_or(self.dial_opts.timeout, |milliseconds| {
-            Duration::from_secs_f64((milliseconds * 1.5 / 1_000.0).max(0.05))
-                .min(self.dial_opts.timeout)
-        })
+            .smart_sites
+            .get(&smart_site_key(&group.name, target_host, "TCP"))
+            .filter(|record| {
+                record.success
+                    && record.member.eq_ignore_ascii_case(primary)
+                    && record.recorded_at.elapsed() < SMART_SITE_TTL
+            })
+            .and_then(|record| record.delay_ms.map(|delay| delay as f64))
+            .or_else(|| {
+                state
+                    .health
+                    .get(&health_key(&group.name, primary))
+                    .and_then(|health| health.first_data_delay_ms)
+            });
+        smart_backup_interval(observed, self.dial_opts.timeout)
     }
 
     pub(in crate::runtime::group) async fn dial_smart(
@@ -4617,7 +4626,7 @@ impl PolicyEngine {
         let primary = pending
             .next()
             .with_context(|| format!("smart group `{}` has no members", group.name))?;
-        let backup_delay = self.smart_backup_delay(group, &primary).await;
+        let backup_delay = self.smart_backup_delay(group, &primary, target_host).await;
         let mut attempts = JoinSet::new();
         spawn_smart_dial(
             &mut attempts,
@@ -4629,9 +4638,7 @@ impl PolicyEngine {
             self.dial_opts.timeout,
             dial_context.clone(),
         );
-        let delay = tokio::time::sleep(backup_delay);
-        tokio::pin!(delay);
-        let mut backup_started = false;
+        let mut backups = SmartBackupTimer::new(backup_delay);
         let mut last_error = None;
 
         loop {
@@ -4642,7 +4649,7 @@ impl PolicyEngine {
                         attempt.context("smart connector task failed")?;
                     match result {
                         Ok(stream) => {
-                            attempts.abort_all();
+                            attempts.shutdown().await;
                             self.record_smart_handshake_success(
                                 &group.name,
                                 &member,
@@ -4679,7 +4686,6 @@ impl PolicyEngine {
                             ).await;
                             last_error = Some(error);
                             if let Some(next) = pending.next() {
-                                backup_started = true;
                                 spawn_smart_dial(
                                     &mut attempts,
                                     self,
@@ -4694,8 +4700,7 @@ impl PolicyEngine {
                         }
                     }
                 }
-                _ = &mut delay, if !backup_started => {
-                    backup_started = true;
+                _ = backups.tick(), if !pending.as_slice().is_empty() => {
                     if let Some(next) = pending.next() {
                         debug!(group = %group.name, %next, "start smart group backup connector");
                         spawn_smart_dial(
@@ -4748,7 +4753,7 @@ impl PolicyEngine {
         let primary = pending
             .next()
             .with_context(|| format!("smart group `{}` has no members", group.name))?;
-        let backup_delay = self.smart_backup_delay(group, &primary).await;
+        let backup_delay = self.smart_backup_delay(group, &primary, target_host).await;
         let mut attempts = JoinSet::new();
         spawn_smart_http_dial(
             &mut attempts,
@@ -4760,9 +4765,7 @@ impl PolicyEngine {
             self.dial_opts.timeout,
             dial_context.clone(),
         );
-        let delay = tokio::time::sleep(backup_delay);
-        tokio::pin!(delay);
-        let mut backup_started = false;
+        let mut backups = SmartBackupTimer::new(backup_delay);
         let mut last_error = None;
 
         loop {
@@ -4773,7 +4776,7 @@ impl PolicyEngine {
                         attempt.context("smart HTTP connector task failed")?;
                     match result {
                         Ok(mut dial) => {
-                            attempts.abort_all();
+                            attempts.shutdown().await;
                             self.record_smart_handshake_success(
                                 &group.name,
                                 &member,
@@ -4804,7 +4807,6 @@ impl PolicyEngine {
                             ).await;
                             last_error = Some(error);
                             if let Some(next) = pending.next() {
-                                backup_started = true;
                                 spawn_smart_http_dial(
                                     &mut attempts,
                                     self,
@@ -4819,8 +4821,7 @@ impl PolicyEngine {
                         }
                     }
                 }
-                _ = &mut delay, if !backup_started => {
-                    backup_started = true;
+                _ = backups.tick(), if !pending.as_slice().is_empty() => {
                     if let Some(next) = pending.next() {
                         spawn_smart_http_dial(
                             &mut attempts,

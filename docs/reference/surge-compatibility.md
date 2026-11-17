@@ -598,6 +598,8 @@ TCP、HTTP forward 与 Core 管理的 UDP connector 共享该作用域，异步�
 | 空组与循环组 | ✅ 生效 | 没有可用成员的组回退到 `DIRECT`，路由与日志节点标记为 `SUBSTITUTE`，并按组只告警一次；适用于静态空组及暂时为空的 provider 组。循环组记录完整路径后以 `FAILED` 标记的 reject 策略处理，TCP/HTTP/UDP 和路由解释语义一致；合同见 [Decision 003](../decisions/003-policy-group-failure-semantics.md) |
 <!-- capability-inventory:group:end -->
 
+Smart 的候选与重试顺序见 [Smart 选路与失败恢复](smart-selection.md)：健康近优候选、其他健康/未知候选、失败候选分层打散；已失败节点不会仅因冷却到期便提升为未知首选。底层出口变化仍会失效旧路径观测，但重新变成未知的候选不会抢占已有健康首选。TCP/HTTP 无有效历史时 500 ms 启动备选，后续按 `1/2/4/8/16/32` 倍间隔继续尝试，明确失败则立即尝试下一项；总 deadline 和严格手工 override 保持。采样历史存储、随机序列及平台重传能力不宣称与其他实现逐项相同。
+
 ### Group 组合与参数
 
 | 类型或参数 | 状态 | 当前行为与限制 |

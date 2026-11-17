@@ -57,6 +57,7 @@ fn all(member: &str) -> Vec<(String, String)> {
 #[tokio::test]
 async fn automatic_groups_skip_avoided_members_while_another_is_usable() {
     let engine = engine_from_profile(AUTOMATIC_GROUPS);
+    engine.mark_alive("Smart", "A", Some(10)).await;
     {
         let mut state = engine.state.write().await;
         state.url_test_winner.insert("Url".into(), "A".into());
@@ -105,6 +106,7 @@ async fn automatic_groups_skip_avoided_members_while_another_is_usable() {
 #[tokio::test]
 async fn avoidance_updates_validate_every_name_and_clear() {
     let engine = engine_from_profile(AUTOMATIC_GROUPS);
+    engine.mark_alive("Smart", "A", Some(10)).await;
     let error = engine
         .update_policy_avoidance(PolicyAvoidanceAction::Add, &["A".into(), "Missing".into()])
         .await

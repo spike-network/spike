@@ -1,13 +1,12 @@
 use super::*;
+use rand::{SeedableRng as _, seq::SliceRandom as _};
 
 #[derive(Debug, Clone)]
 struct SmartCandidate {
     member: String,
     score: Option<f64>,
     priority: f64,
-    use_score: f64,
-    probe_rtt: Option<u64>,
-    cooling: bool,
+    failed: bool,
 }
 
 enum UrlTestRank {
@@ -232,7 +231,7 @@ pub(super) fn smart_order(
         return (order, false);
     }
 
-    let mut candidates = group
+    let candidates = group
         .members
         .iter()
         .map(|member| {
@@ -246,24 +245,20 @@ pub(super) fn smart_order(
                 member: member.clone(),
                 score: health.smart_score(priority),
                 priority,
-                use_score: health.decayed_use_score(now),
-                probe_rtt: health.rtt_ms,
-                cooling: health.in_cooldown(),
+                failed: !health.alive,
             }
         })
         .collect::<Vec<_>>();
 
     let best = candidates
         .iter()
-        .filter(|candidate| !candidate.cooling)
+        .filter(|candidate| !candidate.failed)
         .filter_map(|candidate| candidate.score.map(|score| (score, candidate.priority)))
         .min_by(|left, right| left.0.total_cmp(&right.0));
-    let window = best.map_or(group.tolerance_ms as f64, |(_, priority)| {
-        (group.tolerance_ms as f64).max(priority * 50.0)
-    });
+    let window = best.map_or(50.0, |(_, priority)| priority * 50.0);
     let near_member = |candidate: &SmartCandidate| {
         best.is_some_and(|(best_score, _)| {
-            !candidate.cooling
+            !candidate.failed
                 && candidate
                     .score
                     .is_some_and(|score| score - best_score <= window)
@@ -271,78 +266,52 @@ pub(super) fn smart_order(
     };
 
     let site_key = smart_site_key(&group.name, target_host, protocol);
-    let sticky = state.smart_sites.get(&site_key).and_then(|record| {
-        (record.success && now.duration_since(record.recorded_at) < SMART_SITE_TTL)
-            .then(|| record.member.clone())
-    });
-
+    let site = state
+        .smart_sites
+        .get(&site_key)
+        .filter(|record| now.duration_since(record.recorded_at) < SMART_SITE_TTL);
+    let mut preferred = Vec::new();
+    let mut other = Vec::new();
+    let mut failed = Vec::new();
+    for candidate in &candidates {
+        if candidate.failed {
+            failed.push(candidate.member.clone());
+        } else if near_member(candidate)
+            && !site.is_some_and(|record| {
+                !record.success && record.member.eq_ignore_ascii_case(&candidate.member)
+            })
+        {
+            preferred.push(candidate.member.clone());
+        } else {
+            other.push(candidate.member.clone());
+        }
+    }
+    // Use the dial cursor as a shuffle seed so read-only previews do not consume
+    // randomness or change the order the next real connection will receive.
+    let mut rng = rand::rngs::SmallRng::seed_from_u64(cursor);
+    preferred.shuffle(&mut rng);
+    other.shuffle(&mut rng);
+    failed.shuffle(&mut rng);
     let mut order = Vec::with_capacity(candidates.len());
     let mut ordered_members = HashSet::with_capacity(candidates.len());
-    if let Some(sticky) = sticky
-        && candidates.iter().any(|candidate| {
-            candidate.member.eq_ignore_ascii_case(&sticky)
-                && (!candidate.cooling && (candidate.score.is_none() || near_member(candidate)))
+    for member in preferred.into_iter().chain(other).chain(failed) {
+        push_unique_member(&mut order, &mut ordered_members, member);
+    }
+    if let Some(site) = site.filter(|record| record.success)
+        && let Some(candidate) = candidates.iter().find(|candidate| {
+            !candidate.failed && candidate.member.eq_ignore_ascii_case(&site.member)
         })
+        && best.is_none_or(|(score, priority)| {
+            site.delay_ms
+                .is_some_and(|delay| delay as f64 * candidate.priority <= score + 90.0 * priority)
+        })
+        && let Some(index) = order
+            .iter()
+            .position(|member| member.eq_ignore_ascii_case(&site.member))
     {
-        push_unique_member(&mut order, &mut ordered_members, sticky);
+        order.swap(0, index);
     }
-
-    let mut untested = candidates
-        .iter()
-        .filter(|candidate| !candidate.cooling && candidate.score.is_none())
-        .cloned()
-        .collect::<Vec<_>>();
-    untested.sort_by(|left, right| {
-        left.probe_rtt
-            .unwrap_or(u64::MAX)
-            .cmp(&right.probe_rtt.unwrap_or(u64::MAX))
-            .then_with(|| left.use_score.total_cmp(&right.use_score))
-            .then_with(|| left.member.cmp(&right.member))
-    });
-
-    let mut near = candidates
-        .iter()
-        .filter(|candidate| near_member(candidate))
-        .cloned()
-        .collect::<Vec<_>>();
-    near.sort_by(|left, right| {
-        left.use_score
-            .total_cmp(&right.use_score)
-            .then_with(|| {
-                left.score
-                    .unwrap_or(f64::INFINITY)
-                    .total_cmp(&right.score.unwrap_or(f64::INFINITY))
-            })
-            .then_with(|| left.member.cmp(&right.member))
-    });
-
-    let primary_pool = if !untested.is_empty() {
-        &mut untested
-    } else {
-        &mut near
-    };
-    let advance_cursor = !primary_pool.is_empty();
-    if advance_cursor {
-        let length = primary_pool.len();
-        primary_pool.rotate_left(cursor as usize % length);
-    }
-    for candidate in untested.into_iter().chain(near) {
-        push_unique_member(&mut order, &mut ordered_members, candidate.member);
-    }
-
-    candidates.sort_by(|left, right| {
-        left.cooling
-            .cmp(&right.cooling)
-            .then_with(|| {
-                left.score
-                    .unwrap_or(f64::INFINITY)
-                    .total_cmp(&right.score.unwrap_or(f64::INFINITY))
-            })
-            .then_with(|| left.member.cmp(&right.member))
-    });
-    for candidate in candidates {
-        push_unique_member(&mut order, &mut ordered_members, candidate.member);
-    }
+    let advance_cursor = order.len() > 1;
     (order, advance_cursor)
 }
 

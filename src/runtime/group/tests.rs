@@ -9,6 +9,7 @@ mod avoidance;
 mod history;
 mod probe_paths;
 mod projection;
+mod smart_retry;
 
 struct EditorForkFixture {
     root: PathBuf,
@@ -3100,6 +3101,18 @@ Adaptive = smart, A, B
     let group = engine.table().find_group("Adaptive").unwrap();
     let now = Instant::now();
     let mut state = GroupRuntimeState::default();
+    for (member, delay) in [("A", 10.0), ("B", 100.0)] {
+        state.health.insert(
+            health_key(&group.name, member),
+            MemberHealth {
+                decision: DecisionHealth {
+                    first_data_delay_ms: Some(delay),
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+        );
+    }
     state.insert_smart_site(
         smart_site_key("aDaPtIvE", "EXAMPLE.COM", "tcp"),
         smart_site_record(
@@ -5323,6 +5336,7 @@ Adaptive = smart, A, B
     assert_eq!(automatic.leaf_name, "DIRECT");
     assert!(!automatic.group_choices[0].manual);
 
+    engine.mark_alive("Adaptive", "A", Some(10)).await;
     engine.select_member("Adaptive", "B").await.unwrap();
     let selected = engine
         .resolve_udp_leaf("Adaptive", "example.com")

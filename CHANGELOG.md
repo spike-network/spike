@@ -225,6 +225,12 @@ in the compatibility, protocol maturity, interoperability, and performance docum
 
 ### Fixed
 
+- Smart groups try healthy candidates before unscored or failed members, shuffle
+  each retry tier, and keep failed members behind healthy alternatives after
+  cooldown. Cold connectors start a backup after 500 ms, with further backups on
+  bounded exponential intervals; TCP and HTTP share this behavior. Winning dials
+  cancel and join abandoned attempts. Manual overrides remain strict.
+
 - Web connection details and routing disclosures keep their expansion across
   refreshes, filtering and transitions from live sessions to recent history.
   Expired connections release their saved disclosure state.
