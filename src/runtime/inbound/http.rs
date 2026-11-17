@@ -2313,7 +2313,6 @@ const INITIAL_RELAY_BUFFER_SIZE: usize = 8 * 1024;
 #[cfg(target_os = "linux")]
 const FIRST_CHUNK_PEEK: usize = 512;
 const MAX_RELAY_BUFFER_SIZE: usize = 32 * 1024;
-const RELAY_TASK_ABORT_GRACE: std::time::Duration = std::time::Duration::from_millis(25);
 const SNELL_HALF_CLOSE_GRACE: std::time::Duration = std::time::Duration::from_millis(25);
 
 async fn copy_then_shutdown<R, W>(read: &mut R, write: &mut W) -> std::io::Result<()>
@@ -2439,11 +2438,10 @@ where
     A: AsyncRead + AsyncWrite + Unpin + Send + 'static,
     B: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
-    // Two independent tasks instead of copy_bidirectional: outbound poll_read
-    // blocks in place (e.g. waiting for a VMess/Hysteria2 response header that
-    // the server only flushes once request bytes flow), and copy_bidirectional
-    // polls both directions from one task, so a blocked read would starve the
-    // write side and deadlock request/response exchange.
+    // Two independent tasks, one per direction. An outbound read can stay
+    // pending until request bytes flow (e.g. a VMess/Hysteria2 response header
+    // the server only sends after the first request data); each direction
+    // makes progress on its own task while the other waits.
     let (a_read, mut a_write) = tokio::io::split(a);
     let mut a_read = first_chunk::ObserveFirst::new(a_read, observers.upload);
     let (b_read, mut b_write) = tokio::io::split(b);
@@ -2519,10 +2517,10 @@ enum RelayTaskCompletion {
 
 async fn abort_relay_task(task: &mut tokio::task::JoinHandle<std::io::Result<()>>) {
     task.abort();
-    // Cooperative I/O tasks normally stop immediately, but some protocol
-    // adapters can block inside a single poll. Never turn an already-known
-    // relay result into another unbounded wait while reclaiming its peer.
-    let _ = tokio::time::timeout(RELAY_TASK_ABORT_GRACE, task).await;
+    // Stream adapters return Pending instead of blocking inside a poll, so the
+    // aborted task stops at its next scheduling point. Waiting for it means
+    // the peer stream is dropped before the relay result is reported.
+    let _ = task.await;
 }
 
 async fn finish_snell_reply_race(

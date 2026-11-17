@@ -1669,32 +1669,70 @@ async fn relay_join_error_aborts_pending_peer_task() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn relay_error_does_not_wait_forever_for_a_blocked_peer_poll() {
+async fn relay_error_reclaims_the_peer_after_its_in_flight_poll_returns() {
     let started = Arc::new(AtomicBool::new(false));
     let release = Arc::new(AtomicBool::new(false));
     let dropped = Arc::new(AtomicBool::new(false));
     let failing = RelayTestStream::fail_after_peer_starts(Arc::clone(&started));
-    let blocking = RelayTestStream::blocking(started, Arc::clone(&release), Arc::clone(&dropped));
+    let blocking = RelayTestStream::blocking(
+        Arc::clone(&started),
+        Arc::clone(&release),
+        Arc::clone(&dropped),
+    );
+    let releaser = {
+        let started = Arc::clone(&started);
+        let release = Arc::clone(&release);
+        std::thread::spawn(move || {
+            while !started.load(Ordering::Acquire) {
+                std::thread::yield_now();
+            }
+            std::thread::sleep(std::time::Duration::from_millis(40));
+            release.store(true, Ordering::Release);
+        })
+    };
 
-    let result = tokio::time::timeout(
-        std::time::Duration::from_millis(250),
-        relay(failing, blocking),
-    )
-    .await;
+    let result =
+        tokio::time::timeout(std::time::Duration::from_secs(5), relay(failing, blocking)).await;
     release.store(true, Ordering::Release);
+    releaser.join().unwrap();
     let error = result
-        .expect("relay should bound cleanup of a non-cooperative peer task")
+        .expect("relay should finish once the in-flight peer poll returns")
         .unwrap_err();
     assert!(format!("{error:#}").contains("relay client->remote I/O failed"));
     assert!(format!("{error:#}").contains("synthetic coordinated read failure"));
+    assert!(
+        dropped.load(Ordering::SeqCst),
+        "the aborted peer must be dropped before the relay result is reported"
+    );
+}
 
-    tokio::time::timeout(std::time::Duration::from_millis(250), async {
-        while !dropped.load(Ordering::SeqCst) {
-            tokio::task::yield_now().await;
-        }
-    })
-    .await
-    .expect("the aborted task should be reclaimed after its blocked poll returns");
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn relay_reclaims_pending_peers_before_returning_on_a_multi_thread_runtime() {
+    for _ in 0..64 {
+        let dropped = Arc::new(AtomicBool::new(false));
+        let pending = RelayTestStream::pending(Arc::clone(&dropped));
+        let error = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            relay(FailingStream, pending),
+        )
+        .await
+        .expect("relay should not wait for the pending peer task")
+        .unwrap_err();
+        assert!(format!("{error:#}").contains("relay client->remote I/O failed"));
+        assert!(dropped.load(Ordering::SeqCst));
+
+        let dropped = Arc::new(AtomicBool::new(false));
+        let pending = RelayTestStream::pending(Arc::clone(&dropped));
+        let error = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            relay(pending, FailingStream),
+        )
+        .await
+        .expect("relay should not wait for the pending peer task")
+        .unwrap_err();
+        assert!(format!("{error:#}").contains("relay remote->client I/O failed"));
+        assert!(dropped.load(Ordering::SeqCst));
+    }
 }
 
 #[tokio::test]
