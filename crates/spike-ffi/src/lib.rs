@@ -1423,29 +1423,39 @@ fn response(result: Result<Value>) -> *mut c_char {
         .unwrap_or(ptr::null_mut())
 }
 
+/// Maps a failed request to the message and optional machine-readable code
+/// shared by the JSON envelope and the Rust embedding API.
+fn error_parts(error: &anyhow::Error) -> (String, Option<&'static str>) {
+    let code = error
+        .downcast_ref::<ProviderRefreshRequestError>()
+        .and_then(|error| error.code())
+        .or_else(|| {
+            error
+                .is::<ProviderRefreshTaskNotFound>()
+                .then_some(ProviderRefreshTaskNotFound::CODE)
+        })
+        .or_else(|| {
+            error
+                .is::<spike_core::runtime::NetworkUnavailable>()
+                .then_some(spike_core::runtime::NetworkUnavailable::CODE)
+        });
+    (error_message(error), code)
+}
+
 /// Serializes the `{ok, result, error, code?}` envelope shared by the C ABI and the
 /// Rust embedding API.
 fn envelope(result: Result<Value>) -> String {
     let response = match result {
         Ok(result) => Response::success(result),
-        Err(error) => Response::<Value> {
-            ok: false,
-            result: None,
-            error: Some(error_message(&error)),
-            code: error
-                .downcast_ref::<ProviderRefreshRequestError>()
-                .and_then(|error| error.code())
-                .or_else(|| {
-                    error
-                        .is::<ProviderRefreshTaskNotFound>()
-                        .then_some(ProviderRefreshTaskNotFound::CODE)
-                })
-                .or_else(|| {
-                    error
-                        .is::<spike_core::runtime::NetworkUnavailable>()
-                        .then_some(spike_core::runtime::NetworkUnavailable::CODE)
-                }),
-        },
+        Err(error) => {
+            let (message, code) = error_parts(&error);
+            Response::<Value> {
+                ok: false,
+                result: None,
+                error: Some(message),
+                code,
+            }
+        }
     };
     serde_json::to_string(&response).unwrap_or_else(|error| {
         format!(r#"{{"ok":false,"error":"response serialization failed: {error}"}}"#)

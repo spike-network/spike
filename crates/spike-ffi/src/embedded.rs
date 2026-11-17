@@ -3,6 +3,8 @@
 //! Requests, responses and events use exactly the same JSON as the C ABI:
 //! every call returns the `{ok, result, error}` envelope as a string, so a
 //! host can share its decoding with hosts that use the C functions.
+//! [`EmbeddedRuntime::request_value`] is the direct variant for Rust hosts:
+//! it returns the result value without building the envelope string.
 //! The `policies` request returns the same runtime leaf policy catalog as
 //! HTTP `GET /policies`, including unreferenced proxies and built-in policies.
 //! Combine it with `groups` when presenting a Global target selector.
@@ -19,11 +21,34 @@
 //! error. [`EmbeddedRuntime::wait_stopped`] bounds how long a host waits for
 //! a graceful stop before forcing one.
 
-use super::{EmbeddedConfig, SpikeRuntime, envelope, prepare_tun, profile_editor};
+use super::{EmbeddedConfig, SpikeRuntime, envelope, error_parts, prepare_tun, profile_editor};
 use anyhow::{Context, Result};
 #[cfg(any(target_os = "macos", windows))]
 use serde_json::json;
 use std::time::Duration;
+
+/// A failed request, carrying the same message and optional machine-readable
+/// code as the `error` and `code` fields of the JSON envelope.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RequestError {
+    pub message: String,
+    pub code: Option<&'static str>,
+}
+
+impl RequestError {
+    fn from_error(error: &anyhow::Error) -> Self {
+        let (message, code) = error_parts(error);
+        Self { message, code }
+    }
+}
+
+impl std::fmt::Display for RequestError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.message)
+    }
+}
+
+impl std::error::Error for RequestError {}
 
 /// A runtime hosted in this process. Dropping it forces shutdown and waits
 /// for the runtime thread to exit.
@@ -56,6 +81,17 @@ impl EmbeddedRuntime {
                 .context("parse runtime request")
                 .and_then(|request| self.runtime.request(request)),
         )
+    }
+
+    /// Runs one runtime request with the same semantics as
+    /// [`EmbeddedRuntime::request_json`], but returns the result value or
+    /// error directly, without the envelope serialisation round trip.
+    /// Blocks the calling thread.
+    pub fn request_value(&self, request_json: &str) -> Result<serde_json::Value, RequestError> {
+        serde_json::from_str(request_json)
+            .context("parse runtime request")
+            .and_then(|request| self.runtime.request(request))
+            .map_err(|error| RequestError::from_error(&error))
     }
 
     /// Waits up to `timeout` for the next event, as `spike_runtime_next_event`.
@@ -154,6 +190,20 @@ mod tests {
 
     fn parse(envelope: &str) -> Value {
         serde_json::from_str(envelope).unwrap()
+    }
+
+    #[test]
+    fn request_error_matches_envelope_error_fields() {
+        let makers: [fn() -> anyhow::Error; 2] = [
+            || anyhow::anyhow!("mock failure"),
+            || anyhow::Error::new(spike_core::runtime::NetworkUnavailable),
+        ];
+        for make in makers {
+            let envelope = parse(&envelope(Err(make())));
+            let request_error = RequestError::from_error(&make());
+            assert_eq!(envelope["error"], request_error.message);
+            assert_eq!(envelope["code"].as_str(), request_error.code);
+        }
     }
 
     #[test]
