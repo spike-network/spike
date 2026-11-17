@@ -6,6 +6,7 @@ mod dashboard;
 pub(crate) mod doctor;
 pub(super) mod editor_network;
 mod editor_test;
+pub mod extensions;
 pub(crate) mod network_change;
 pub use editor_test::EditorTestInputs;
 pub use editor_test::{
@@ -325,8 +326,7 @@ pub struct ControlPlane {
     stores: ArcSwap<RuntimeStores>,
     events: Arc<RuntimeEventLog>,
     group_tests: Arc<GroupTestTaskManager>,
-    editor_tests: editor_test::tasks::EditorDraftTestTasks,
-    editor_authorizations: editor_test::authorization_tasks::EditorTailscaleAuthorizationTasks,
+    extensions: extensions::ControlExtensions,
     throughput_tests: Arc<ThroughputTaskManager>,
     started_at: Instant,
     started_at_unix: u64,

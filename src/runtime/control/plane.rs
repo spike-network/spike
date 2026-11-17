@@ -78,8 +78,7 @@ impl ControlPlane {
             stores: ArcSwap::from_pointee(stores),
             events,
             group_tests,
-            editor_tests: Default::default(),
-            editor_authorizations: Default::default(),
+            extensions: Default::default(),
             throughput_tests,
             started_at,
             started_at_unix,
@@ -510,6 +509,12 @@ impl ControlPlane {
             );
         }
         Ok(Some((previous_name, next_name, changed)))
+    }
+
+    /// Typed slots for state owned by layers built on the control plane.
+    #[doc(hidden)]
+    pub fn extensions(&self) -> &super::extensions::ControlExtensions {
+        &self.extensions
     }
 
     /// Capture a process-local network binding for an editor test. Source and

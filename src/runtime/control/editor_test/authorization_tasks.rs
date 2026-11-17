@@ -1611,7 +1611,8 @@ impl ControlPlane {
         token: &str,
         intent: &str,
     ) -> Result<String> {
-        self.editor_authorizations
+        self.extensions()
+            .get_or_init::<EditorTailscaleAuthorizationTasks>()
             .commit_current(
                 Arc::clone(self),
                 owner,
@@ -1635,7 +1636,8 @@ impl ControlPlane {
         token: &str,
         intent: &str,
     ) -> Result<String> {
-        self.editor_authorizations
+        self.extensions()
+            .get_or_init::<EditorTailscaleAuthorizationTasks>()
             .decide_current_activation(
                 Arc::clone(self),
                 owner,
@@ -1657,7 +1659,8 @@ impl ControlPlane {
         token: &str,
         intent: &str,
     ) -> Result<String> {
-        self.editor_authorizations
+        self.extensions()
+            .get_or_init::<EditorTailscaleAuthorizationTasks>()
             .commit_save_only(
                 Arc::clone(self),
                 owner,
@@ -1679,7 +1682,8 @@ impl ControlPlane {
         token: &str,
         intent: &str,
     ) -> Result<String> {
-        self.editor_authorizations
+        self.extensions()
+            .get_or_init::<EditorTailscaleAuthorizationTasks>()
             .exchange_registration_selection(
                 Arc::clone(self),
                 owner,
@@ -1702,7 +1706,8 @@ impl ControlPlane {
         token: &str,
         intent: &str,
     ) -> Result<EditorPreparedTailscalePublication> {
-        self.editor_authorizations
+        self.extensions()
+            .get_or_init::<EditorTailscaleAuthorizationTasks>()
             .prepare_production_runtime(
                 Arc::clone(self),
                 owner,
@@ -1723,7 +1728,8 @@ impl ControlPlane {
         publication_id: &str,
         token: &str,
     ) -> Result<String> {
-        self.editor_authorizations
+        self.extensions()
+            .get_or_init::<EditorTailscaleAuthorizationTasks>()
             .prepare_runtime_commit(
                 Arc::clone(self),
                 owner,
@@ -1742,7 +1748,8 @@ impl ControlPlane {
         publication_id: &str,
         token: &str,
     ) -> Result<EditorPreparedTailscalePublication> {
-        self.editor_authorizations
+        self.extensions()
+            .get_or_init::<EditorTailscaleAuthorizationTasks>()
             .prepare_candidate_runtime(
                 Arc::clone(self),
                 owner,
@@ -1761,7 +1768,8 @@ impl ControlPlane {
         publication_id: &str,
         token: &str,
     ) -> Result<EditorPreparedTailscalePublication> {
-        self.editor_authorizations
+        self.extensions()
+            .get_or_init::<EditorTailscaleAuthorizationTasks>()
             .publish_registration(
                 Arc::clone(self),
                 owner,
@@ -1780,7 +1788,8 @@ impl ControlPlane {
         candidate_id: &str,
         restore_id: &str,
     ) -> Result<String> {
-        self.editor_authorizations
+        self.extensions()
+            .get_or_init::<EditorTailscaleAuthorizationTasks>()
             .begin_file_publication(
                 Arc::clone(self),
                 owner,
@@ -1800,7 +1809,8 @@ impl ControlPlane {
         candidate_id: &str,
         restore_id: &str,
     ) -> Result<EditorPreparedTailscalePublication> {
-        self.editor_authorizations
+        self.extensions()
+            .get_or_init::<EditorTailscaleAuthorizationTasks>()
             .checkpoint_files(
                 Arc::clone(self),
                 owner,
@@ -1819,7 +1829,8 @@ impl ControlPlane {
         publication_id: &str,
         files: Vec<super::EditorTailscaleCandidateFile>,
     ) -> Result<super::EditorTailscaleRestoreReceipt> {
-        self.editor_authorizations
+        self.extensions()
+            .get_or_init::<EditorTailscaleAuthorizationTasks>()
             .seal_restore_files(
                 Arc::clone(self),
                 owner,
@@ -1840,7 +1851,8 @@ impl ControlPlane {
         publication_id: &str,
         files: Vec<super::EditorTailscaleCandidateFile>,
     ) -> Result<super::EditorTailscaleFileReceipt> {
-        self.editor_authorizations
+        self.extensions()
+            .get_or_init::<EditorTailscaleAuthorizationTasks>()
             .seal_candidate_files(
                 Arc::clone(self),
                 owner,
@@ -1859,7 +1871,8 @@ impl ControlPlane {
         id: &str,
         preview_id: &str,
     ) -> Result<EditorPreparedTailscalePublication> {
-        self.editor_authorizations
+        self.extensions()
+            .get_or_init::<EditorTailscaleAuthorizationTasks>()
             .prepare_publication(Arc::clone(self), owner, id, preview_id)
             .await
     }
@@ -1872,7 +1885,8 @@ impl ControlPlane {
         checkpoint: super::EditorTailscaleCopyCreationCheckpoint,
     ) -> Result<EditorPreparedTailscalePublication> {
         let preview = checkpoint.preview_id().to_owned();
-        self.editor_authorizations
+        self.extensions()
+            .get_or_init::<EditorTailscaleAuthorizationTasks>()
             .prepare_publication_with_copy_checkpoint(
                 Arc::clone(self),
                 owner,
@@ -1895,7 +1909,8 @@ impl ControlPlane {
         let preview = receipt.preview_id().to_owned();
         let publication = publication.to_owned();
         let id = self
-            .editor_authorizations
+            .extensions()
+            .get_or_init::<EditorTailscaleAuthorizationTasks>()
             .with_prepared_session(Arc::clone(self), owner, id, &preview, move |session| {
                 session.checkpoint_copy_files(&publication, receipt)
             })
@@ -1923,7 +1938,8 @@ impl ControlPlane {
             publication.to_owned(),
             receipt.to_owned(),
         ];
-        self.editor_authorizations
+        self.extensions()
+            .get_or_init::<EditorTailscaleAuthorizationTasks>()
             .with_prepared_session(Arc::clone(self), owner, id, preview, move |session| {
                 session.begin_copy_file_publication(&ids[0], &ids[1], &ids[2])
             })
@@ -1939,7 +1955,8 @@ impl ControlPlane {
         keystore: Option<crate::runtime::editor::profile_section_preview::EditorKeystoreDraft>,
         acknowledge_shared_references: bool,
     ) -> Result<super::EditorTailscaleCopySavePreview> {
-        self.editor_authorizations
+        self.extensions()
+            .get_or_init::<EditorTailscaleAuthorizationTasks>()
             .prepare_copy_save_preview(
                 Arc::clone(self),
                 owner,
@@ -1984,7 +2001,8 @@ impl ControlPlane {
         );
         let state_root = self.directories.state_dir.clone();
         let owned_preview = preview.to_owned();
-        self.editor_authorizations
+        self.extensions()
+            .get_or_init::<EditorTailscaleAuthorizationTasks>()
             .with_prepared_session(Arc::clone(self), owner, id, preview, move |session| {
                 tokio::runtime::Handle::current().block_on(session.prepare_copy_files(
                     &state_root,
@@ -2004,7 +2022,8 @@ impl ControlPlane {
         keystore: Option<crate::runtime::editor::profile_section_preview::EditorKeystoreDraft>,
         acknowledge_shared_references: bool,
     ) -> Result<super::EditorTailscaleSavePreview> {
-        self.editor_authorizations
+        self.extensions()
+            .get_or_init::<EditorTailscaleAuthorizationTasks>()
             .prepare_save_preview(
                 Arc::clone(self),
                 owner,
@@ -2022,7 +2041,8 @@ impl ControlPlane {
         owner: &str,
         id: &str,
     ) -> Result<EditorStagedTailscaleIdentity> {
-        self.editor_authorizations
+        self.extensions()
+            .get_or_init::<EditorTailscaleAuthorizationTasks>()
             .stage_identity(Arc::clone(self), owner, id)
             .await
     }
@@ -2033,21 +2053,27 @@ impl ControlPlane {
             !self.stop_token.is_cancelled(),
             "Editor authorization is stopping"
         );
-        self.editor_authorizations.create_owner()
+        self.extensions()
+            .get_or_init::<EditorTailscaleAuthorizationTasks>()
+            .create_owner()
     }
     #[doc(hidden)]
     pub fn close_editor_tailscale_authorization_owner(
         &self,
         owner: &str,
     ) -> Vec<EditorTailscaleAuthorizationTask> {
-        self.editor_authorizations.close_owner(owner)
+        self.extensions()
+            .get_or_init::<EditorTailscaleAuthorizationTasks>()
+            .close_owner(owner)
     }
     #[doc(hidden)]
     pub fn start_editor_tailscale_authorization(
         self: &Arc<Self>,
         request: EditorTailscaleAuthorizationRequest,
     ) -> Result<EditorTailscaleAuthorizationTask> {
-        self.editor_authorizations.start(Arc::clone(self), request)
+        self.extensions()
+            .get_or_init::<EditorTailscaleAuthorizationTasks>()
+            .start(Arc::clone(self), request)
     }
     #[doc(hidden)]
     pub fn editor_tailscale_authorization(
@@ -2055,7 +2081,9 @@ impl ControlPlane {
         owner: &str,
         id: &str,
     ) -> Option<EditorTailscaleAuthorizationTaskView> {
-        self.editor_authorizations.get(owner, id)
+        self.extensions()
+            .get_or_init::<EditorTailscaleAuthorizationTasks>()
+            .get(owner, id)
     }
     #[doc(hidden)]
     pub fn cancel_editor_tailscale_authorization(
@@ -2063,7 +2091,9 @@ impl ControlPlane {
         owner: &str,
         id: &str,
     ) -> Option<EditorTailscaleAuthorizationTask> {
-        self.editor_authorizations.cancel(owner, id)
+        self.extensions()
+            .get_or_init::<EditorTailscaleAuthorizationTasks>()
+            .cancel(owner, id)
     }
     #[doc(hidden)]
     pub async fn retry_editor_tailscale_authorization_cleanup(
@@ -2071,6 +2101,22 @@ impl ControlPlane {
         owner: &str,
         id: &str,
     ) -> Result<EditorTailscaleAuthorizationTask> {
-        self.editor_authorizations.retry_cleanup(owner, id).await
+        self.extensions()
+            .get_or_init::<EditorTailscaleAuthorizationTasks>()
+            .retry_cleanup(owner, id)
+            .await
+    }
+}
+
+impl crate::runtime::control::extensions::ControlExtension for EditorTailscaleAuthorizationTasks {
+    fn close(&self) {
+        Self::close(self);
+    }
+
+    fn shutdown(
+        &self,
+        timeout: Duration,
+    ) -> crate::runtime::control::extensions::ShutdownFuture<'_> {
+        Box::pin(Self::shutdown(self, timeout))
     }
 }

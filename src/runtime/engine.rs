@@ -1380,7 +1380,7 @@ async fn run_with_shutdown_source(
 
     readiness.begin_shutdown();
     let (editor_shutdown_elapsed, editor_forced_shutdown) = {
-        plane.close_editor_tests();
+        plane.extensions().close_all();
         let started = std::time::Instant::now();
         let forced = tokio::select! {
             biased;
@@ -1389,7 +1389,7 @@ async fn run_with_shutdown_source(
                 warn!(signal = forced.as_str(), "editor test shutdown wait interrupted");
                 Some(forced)
             }
-            result = plane.shutdown_editor_tests(signal.grace_period(opts.limits.shutdown_deadline)) => {
+            result = plane.extensions().shutdown_all(signal.grace_period(opts.limits.shutdown_deadline)) => {
                 if let Err(error) = result {
                     warn!(%error, "editor test shutdown remains incomplete");
                 }

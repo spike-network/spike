@@ -208,7 +208,10 @@ impl ControlPlane {
         self: &Arc<Self>,
         id: String,
     ) -> Result<bool> {
-        let admission = self.editor_authorizations.reserve_recovery()?;
+        let admission = self
+            .extensions()
+            .get_or_init::<authorization_tasks::EditorTailscaleAuthorizationTasks>()
+            .reserve_recovery()?;
         let root = self.directories.state_dir.clone();
         let cancel = self.stop_token.clone();
         tokio::task::spawn_blocking(move || {
@@ -4897,7 +4900,9 @@ mod tests {
         // Copy graphs address their root canonically; temp directories may be symlinks.
         fixture.active = fixture.edited.canonicalize().unwrap();
         let plane = fixture.plane().await;
-        let tasks = &plane.editor_authorizations;
+        let tasks = plane
+            .extensions()
+            .get_or_init::<authorization_tasks::EditorTailscaleAuthorizationTasks>();
         let owner = tasks.create_owner().unwrap();
         let original = plane.state.load_full();
         let entry = crate::profile::proxy_profile_entries(source)
@@ -4942,7 +4947,7 @@ mod tests {
         });
         let available_permits = tasks.available_permits();
         let task = tasks.start(Arc::clone(&plane), request).unwrap();
-        wait_authorization_task(tasks, &owner, &task.id, Status::Authorized).await;
+        wait_authorization_task(&tasks, &owner, &task.id, Status::Authorized).await;
         tasks
             .stage_identity(Arc::clone(&plane), &owner, &task.id)
             .await
@@ -5123,7 +5128,7 @@ mod tests {
             "drop" => assert!(outcome.unwrap_err().is_cancelled()),
             _ => unreachable!(),
         }
-        wait_authorization_task(tasks, &owner, &task.id, Status::Saved).await;
+        wait_authorization_task(&tasks, &owner, &task.id, Status::Saved).await;
         assert_eq!(tasks.available_permits(), available_permits);
         assert!(!journal_path.exists());
         // Restore staging remains owned by the caller that created it.
@@ -5205,7 +5210,7 @@ mod tests {
                 initial_source.clone()
             };
             std::fs::write(&fixture.active, &initial_source).unwrap();
-            let mut plane = if interrupted == "unsafe-listener" {
+            let plane = if interrupted == "unsafe-listener" {
                 // Saved profiles inherit a public listener without a LAN guard.
                 let effective = crate::runtime::EffectiveConfigOptions {
                     listen: Some("0.0.0.0".into()),
@@ -5217,12 +5222,16 @@ mod tests {
             } else {
                 fixture.plane().await
             };
-            Arc::get_mut(&mut plane).unwrap().editor_authorizations =
-                authorization_tasks::EditorTailscaleAuthorizationTasks::new(
-                    1,
-                    4,
-                    std::time::Duration::from_secs(30),
-                );
+            plane
+                .extensions()
+                .install(Arc::new(
+                    authorization_tasks::EditorTailscaleAuthorizationTasks::new(
+                        1,
+                        4,
+                        std::time::Duration::from_secs(30),
+                    ),
+                ))
+                .unwrap();
             if occupied.is_some() {
                 let plan = plane
                     .transparent
@@ -5239,7 +5248,9 @@ mod tests {
                 assert_eq!(plane.readiness.snapshot().listeners.active, 1);
             }
             std::mem::swap(&mut fixture.active, &mut fixture.edited);
-            let tasks = &plane.editor_authorizations;
+            let tasks = plane
+                .extensions()
+                .get_or_init::<authorization_tasks::EditorTailscaleAuthorizationTasks>();
             let owner = tasks.create_owner().unwrap();
             let request =
                 authorization_request(&fixture, &plane, &owner, "touch \"$0.approved\"").await;
@@ -5247,7 +5258,7 @@ mod tests {
             let original = plane.state.load_full();
             let original_stores = plane.current_stores();
             let task = tasks.start(Arc::clone(&plane), request).unwrap();
-            wait_authorization_task(tasks, &owner, &task.id, Status::Authorized).await;
+            wait_authorization_task(&tasks, &owner, &task.id, Status::Authorized).await;
             let storage_root = tasks.storage_root(&task.id);
             tasks
                 .stage_identity(Arc::clone(&plane), &owner, &task.id)
@@ -5332,7 +5343,7 @@ mod tests {
                 );
                 assert!(Arc::ptr_eq(&plane.state.load_full(), &original));
                 tasks.cancel(&owner, &task.id).unwrap();
-                wait_authorization_task(tasks, &owner, &task.id, Status::CleanupRequired).await;
+                wait_authorization_task(&tasks, &owner, &task.id, Status::CleanupRequired).await;
                 for file in &restores {
                     std::fs::rename(&file.path, &file.target).unwrap();
                 }
@@ -5453,7 +5464,7 @@ mod tests {
                 if occupied.is_some() {
                     assert!(format!("{error:#}").contains("migrate reusable listeners"));
                 }
-                wait_authorization_task(tasks, &owner, &task.id, Status::CleanupRequired).await;
+                wait_authorization_task(&tasks, &owner, &task.id, Status::CleanupRequired).await;
                 assert_eq!(tasks.available_permits(), 0);
                 assert!(storage_root.exists());
                 assert!(journal_path.exists());
@@ -5506,6 +5517,7 @@ mod tests {
                 assert!(storage_root.exists());
                 assert!(journal_path.exists());
                 drop(session);
+                drop(tasks);
                 drop(plane);
                 use crate::runtime::editor::tailscale_publication::recovery::{
                     EditorTailscaleJournalState, inspect_all,
@@ -5628,7 +5640,7 @@ mod tests {
                 "drop" => assert!(outcome.unwrap_err().is_cancelled()),
                 _ => unreachable!(),
             }
-            wait_authorization_task(tasks, &owner, &task.id, Status::Saved).await;
+            wait_authorization_task(&tasks, &owner, &task.id, Status::Saved).await;
             assert_eq!(tasks.available_permits(), 1);
             assert!(!storage_root.exists());
             assert!(!journal_path.exists());
@@ -7880,23 +7892,34 @@ mod tests {
             )
             .unwrap();
         wait_authorization_task(
-            &plane.editor_authorizations,
+            &plane
+                .extensions()
+                .get_or_init::<authorization_tasks::EditorTailscaleAuthorizationTasks>(),
             &owner,
             &pending.id,
             Status::WaitingForUser,
         )
         .await;
         wait_authorization_task(
-            &plane.editor_authorizations,
+            &plane
+                .extensions()
+                .get_or_init::<authorization_tasks::EditorTailscaleAuthorizationTasks>(),
             &other,
             &approved.id,
             Status::Authorized,
         )
         .await;
-        let first_root = plane.editor_authorizations.storage_root(&pending.id);
-        let second_root = plane.editor_authorizations.storage_root(&approved.id);
+        let first_root = plane
+            .extensions()
+            .get_or_init::<authorization_tasks::EditorTailscaleAuthorizationTasks>()
+            .storage_root(&pending.id);
+        let second_root = plane
+            .extensions()
+            .get_or_init::<authorization_tasks::EditorTailscaleAuthorizationTasks>()
+            .storage_root(&approved.id);
         plane
-            .shutdown_editor_tests(std::time::Duration::from_secs(5))
+            .extensions()
+            .shutdown_all(std::time::Duration::from_secs(5))
             .await
             .unwrap();
         assert!(!first_root.exists() && !second_root.exists());
@@ -8146,7 +8169,9 @@ mod tests {
             .start_editor_protocol_test_in_temporary_storage(task_request(&fixture, &definition))
             .unwrap();
         let baseline = wait_editor_task(
-            &plane.editor_tests,
+            &plane
+                .extensions()
+                .get_or_init::<tasks::EditorDraftTestTasks>(),
             &baseline.id,
             EditorDraftTestTaskStatus::Succeeded,
         )
@@ -8186,7 +8211,9 @@ mod tests {
             .start_editor_protocol_test_in_temporary_storage(request)
             .unwrap();
         let tested = wait_editor_task(
-            &plane.editor_tests,
+            &plane
+                .extensions()
+                .get_or_init::<tasks::EditorDraftTestTasks>(),
             &tested.id,
             EditorDraftTestTaskStatus::Succeeded,
         )
@@ -8199,9 +8226,14 @@ mod tests {
         assert_eq!(std::fs::read_to_string(&fixture.edited).unwrap(), source);
         assert_eq!(std::fs::read_to_string(&key_path).unwrap(), key_source);
         assert_eq!(plane.state.load().revision, 7);
-        let temporary = plane.editor_tests.temporary_storage_root().unwrap();
+        let temporary = plane
+            .extensions()
+            .get_or_init::<tasks::EditorDraftTestTasks>()
+            .temporary_storage_root()
+            .unwrap();
         plane
-            .shutdown_editor_tests(std::time::Duration::from_secs(5))
+            .extensions()
+            .shutdown_all(std::time::Duration::from_secs(5))
             .await
             .unwrap();
         assert!(!temporary.exists());
@@ -8430,7 +8462,13 @@ mod tests {
                     .start_editor_protocol_test_in_temporary_storage(request)
                     .is_err()
             );
-            assert!(plane.editor_tests.temporary_storage_root().is_none());
+            assert!(
+                plane
+                    .extensions()
+                    .get_or_init::<tasks::EditorDraftTestTasks>()
+                    .temporary_storage_root()
+                    .is_none()
+            );
         }
     }
 
@@ -8455,7 +8493,13 @@ mod tests {
             .start_editor_protocol_test_in_temporary_storage(request)
             .unwrap_err();
         assert!(error.to_string().contains("4 MiB"));
-        assert!(plane.editor_tests.temporary_storage_root().is_none());
+        assert!(
+            plane
+                .extensions()
+                .get_or_init::<tasks::EditorDraftTestTasks>()
+                .temporary_storage_root()
+                .is_none()
+        );
         assert_eq!(std::fs::read_to_string(&fixture.edited).unwrap(), original);
     }
 
@@ -8502,7 +8546,9 @@ mod tests {
         }).await.unwrap();
         plane.cancel_editor_protocol_test(&task.id).unwrap();
         let cancelled = wait_editor_task(
-            &plane.editor_tests,
+            &plane
+                .extensions()
+                .get_or_init::<tasks::EditorDraftTestTasks>(),
             &task.id,
             EditorDraftTestTaskStatus::Cancelled,
         )
@@ -8510,10 +8556,17 @@ mod tests {
         assert!(!serde_json::to_string(&cancelled).unwrap().contains("AQEBA"));
         assert_eq!(std::fs::read_to_string(&fixture.edited).unwrap(), original);
         plane
-            .shutdown_editor_tests(std::time::Duration::from_secs(3))
+            .extensions()
+            .shutdown_all(std::time::Duration::from_secs(3))
             .await
             .unwrap();
-        assert!(plane.editor_tests.temporary_storage_root().is_none());
+        assert!(
+            plane
+                .extensions()
+                .get_or_init::<tasks::EditorDraftTestTasks>()
+                .temporary_storage_root()
+                .is_none()
+        );
     }
 
     #[cfg(unix)]
@@ -8573,7 +8626,11 @@ mod tests {
         let task = plane
             .start_editor_protocol_test_in_temporary_storage(request)
             .unwrap();
-        let root = plane.editor_tests.temporary_storage_root().unwrap();
+        let root = plane
+            .extensions()
+            .get_or_init::<tasks::EditorDraftTestTasks>()
+            .temporary_storage_root()
+            .unwrap();
         let respond = async {
             let mut tunnel = Tunn::new(server_private, client_public, None, None, 77, None);
             let mut received = [0; 2048];
@@ -8589,10 +8646,13 @@ mod tests {
             edited.send_to(response, address).await.unwrap();
         };
         let mut saved_packet = [0; 2048];
+        let registry = plane
+            .extensions()
+            .get_or_init::<tasks::EditorDraftTestTasks>();
         let (completed, ()) = tokio::select! {
             completed = async {
                 tokio::join!(
-                    wait_editor_task(&plane.editor_tests, &task.id, EditorDraftTestTaskStatus::Succeeded),
+                    wait_editor_task(&registry, &task.id, EditorDraftTestTaskStatus::Succeeded),
                     respond,
                 )
             } => completed,
@@ -8616,10 +8676,17 @@ mod tests {
         assert!(Arc::ptr_eq(&plane.state.load_full(), &active));
         assert_eq!(active.engine.group_runtime_state().await, active_groups);
         plane
-            .shutdown_editor_tests(std::time::Duration::from_secs(3))
+            .extensions()
+            .shutdown_all(std::time::Duration::from_secs(3))
             .await
             .unwrap();
-        assert!(plane.editor_tests.temporary_storage_root().is_none());
+        assert!(
+            plane
+                .extensions()
+                .get_or_init::<tasks::EditorDraftTestTasks>()
+                .temporary_storage_root()
+                .is_none()
+        );
         assert!(!root.exists());
     }
 
@@ -8647,13 +8714,25 @@ mod tests {
     async fn editor_tasks_manage_one_temporary_namespace_and_clean_it_on_shutdown() {
         let fixture = Fixture::new();
         let plane = fixture.plane().await;
-        assert!(plane.editor_tests.temporary_storage_root().is_none());
+        assert!(
+            plane
+                .extensions()
+                .get_or_init::<tasks::EditorDraftTestTasks>()
+                .temporary_storage_root()
+                .is_none()
+        );
         let first = plane
             .start_editor_protocol_test_in_temporary_storage(task_request(&fixture, "reject"))
             .unwrap();
-        let root = plane.editor_tests.temporary_storage_root().unwrap();
+        let root = plane
+            .extensions()
+            .get_or_init::<tasks::EditorDraftTestTasks>()
+            .temporary_storage_root()
+            .unwrap();
         wait_editor_task(
-            &plane.editor_tests,
+            &plane
+                .extensions()
+                .get_or_init::<tasks::EditorDraftTestTasks>(),
             &first.id,
             EditorDraftTestTaskStatus::Succeeded,
         )
@@ -8663,20 +8742,36 @@ mod tests {
         let second = plane
             .start_editor_protocol_test_in_temporary_storage(task_request(&fixture, "reject"))
             .unwrap();
-        assert_eq!(plane.editor_tests.temporary_storage_root().unwrap(), root);
+        assert_eq!(
+            plane
+                .extensions()
+                .get_or_init::<tasks::EditorDraftTestTasks>()
+                .temporary_storage_root()
+                .unwrap(),
+            root
+        );
         plane.cancel_editor_protocol_test(&second.id).unwrap();
         wait_editor_task(
-            &plane.editor_tests,
+            &plane
+                .extensions()
+                .get_or_init::<tasks::EditorDraftTestTasks>(),
             &second.id,
             EditorDraftTestTaskStatus::Cancelled,
         )
         .await;
         plane
-            .shutdown_editor_tests(std::time::Duration::from_secs(5))
+            .extensions()
+            .shutdown_all(std::time::Duration::from_secs(5))
             .await
             .unwrap();
         assert!(!root.exists());
-        assert!(plane.editor_tests.temporary_storage_root().is_none());
+        assert!(
+            plane
+                .extensions()
+                .get_or_init::<tasks::EditorDraftTestTasks>()
+                .temporary_storage_root()
+                .is_none()
+        );
     }
 
     #[cfg(unix)]
@@ -8730,14 +8825,17 @@ mod tests {
             EditorDraftTestTaskStatus::Cancelling
         );
         let cancelled = wait_editor_task(
-            &plane.editor_tests,
+            &plane
+                .extensions()
+                .get_or_init::<tasks::EditorDraftTestTasks>(),
             &first.id,
             EditorDraftTestTaskStatus::Cancelled,
         )
         .await;
         assert!(cancelled.result.is_none());
         plane
-            .shutdown_editor_tests(std::time::Duration::from_secs(5))
+            .extensions()
+            .shutdown_all(std::time::Duration::from_secs(5))
             .await
             .unwrap();
         assert_eq!(

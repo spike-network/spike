@@ -489,7 +489,8 @@ impl ControlPlane {
         self: &Arc<Self>,
         request: EditorDraftTestRequest,
     ) -> Result<EditorDraftTestTask> {
-        self.editor_tests
+        self.extensions()
+            .get_or_init::<EditorDraftTestTasks>()
             .start_in_temporary_storage(Arc::clone(self), request)
     }
 
@@ -499,36 +500,43 @@ impl ControlPlane {
         parent: &Path,
         request: EditorDraftTestRequest,
     ) -> Result<EditorDraftTestTask> {
-        self.editor_tests.start(Arc::clone(self), parent, request)
+        self.extensions()
+            .get_or_init::<EditorDraftTestTasks>()
+            .start(Arc::clone(self), parent, request)
     }
 
     #[doc(hidden)]
     pub fn editor_protocol_test(&self, id: &str) -> Option<EditorDraftTestTask> {
-        self.editor_tests.get(id)
+        self.extensions()
+            .get_or_init::<EditorDraftTestTasks>()
+            .get(id)
     }
 
     #[doc(hidden)]
     pub fn cancel_editor_protocol_test(&self, id: &str) -> Option<EditorDraftTestTask> {
-        self.editor_tests.cancel(id)
+        self.extensions()
+            .get_or_init::<EditorDraftTestTasks>()
+            .cancel(id)
     }
 
     #[doc(hidden)]
     pub async fn retry_editor_test_cleanup(&self, id: &str) -> Result<EditorDraftTestTask> {
-        self.editor_tests.retry_cleanup(id).await
+        self.extensions()
+            .get_or_init::<EditorDraftTestTasks>()
+            .retry_cleanup(id)
+            .await
+    }
+}
+
+impl crate::runtime::control::extensions::ControlExtension for EditorDraftTestTasks {
+    fn close(&self) {
+        Self::close(self);
     }
 
-    pub(crate) async fn shutdown_editor_tests(&self, timeout: Duration) -> Result<()> {
-        let deadline = tokio::time::Instant::now() + timeout;
-        self.editor_authorizations.close();
-        self.editor_tests.shutdown(timeout).await?;
-        self.editor_authorizations
-            .shutdown(deadline.saturating_duration_since(tokio::time::Instant::now()))
-            .await?;
-        Ok(())
-    }
-
-    pub(crate) fn close_editor_tests(&self) {
-        self.editor_tests.close();
-        self.editor_authorizations.close();
+    fn shutdown(
+        &self,
+        timeout: Duration,
+    ) -> crate::runtime::control::extensions::ShutdownFuture<'_> {
+        Box::pin(Self::shutdown(self, timeout))
     }
 }
