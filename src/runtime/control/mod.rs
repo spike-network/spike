@@ -4,6 +4,7 @@ mod api;
 pub(crate) mod client;
 mod dashboard;
 pub(crate) mod doctor;
+pub(super) mod editor_network;
 mod editor_test;
 pub(crate) mod network_change;
 pub use editor_test::EditorTestInputs;
@@ -352,7 +353,7 @@ pub struct ControlPlane {
     profile_log_reload: bool,
     network_change_events: AtomicU64,
     host_network_provided: AtomicBool,
-    editor_network: crate::runtime::editor::editor_network::EditorNetworkTracker,
+    editor_network: editor_network::EditorNetworkTracker,
     last_network_change: StdMutex<Option<(u64, String)>>,
     script_control_plane: StdMutex<Option<Weak<ControlPlane>>>,
     script_event_sender: tokio::sync::mpsc::Sender<crate::runtime::script::ScriptEvent>,

@@ -43,7 +43,7 @@ mod network;
 pub(crate) mod observability;
 pub use network::{NetworkUnavailable, WINDOWS_TUN_ADAPTER};
 mod ssid_setting;
-pub use editor::editor_network::EditorNetworkRevision;
+pub use control::editor_network::EditorNetworkRevision;
 mod outbound;
 mod panel;
 pub use panel::PanelTrigger;

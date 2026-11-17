@@ -1,8 +1,8 @@
 //! Source and runtime bindings for unsaved editor tests.
 
+use super::editor_network::EditorNetworkTracker;
 use super::{ControlPlane, RuntimeSnapshot};
 use crate::profile::Profile;
-use crate::runtime::editor::editor_network::EditorNetworkTracker;
 use crate::runtime::editor::profile_section_preview::EditorTestSources;
 use crate::runtime::{EditorNetworkRevision, RuntimeDirectories};
 use anyhow::{Result, ensure};
