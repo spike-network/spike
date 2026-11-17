@@ -271,6 +271,20 @@ fn cellular_carrier_match(
         && network.mccmnc.as_deref() == Some(expected)
 }
 
+/// The verdict of a body that is a single constant statement. Any other body
+/// needs a script engine, so text that merely contains such a statement is
+/// not a constant.
+fn constant_script_body(body: &str) -> Option<bool> {
+    let body = body.trim().to_ascii_lowercase();
+    match body.as_str() {
+        "true" | "$done(true)" | "$done(true);" | "return true" | "return true;" => Some(true),
+        "false" | "$done(false)" | "$done(false);" | "return false" | "return false;" => {
+            Some(false)
+        }
+        _ => None,
+    }
+}
+
 fn script_match(
     runtime: Option<&crate::runtime::script::ScriptRuntime>,
     scripts: &HashMap<String, String>,
@@ -291,13 +305,8 @@ fn script_match(
         debug!(%name, "SCRIPT rule: script not found");
         return false;
     };
-    // Minimal evaluator: constant true/false bodies and $done(true/false)
-    let b = body.to_ascii_lowercase();
-    if b.contains("$done(true)") || b.contains("return true") || b.trim() == "true" {
-        return true;
-    }
-    if b.contains("$done(false)") || b.contains("return false") || b.trim() == "false" {
-        return false;
+    if let Some(matched) = constant_script_body(body) {
+        return matched;
     }
     // spike-eval:host=example.com
     if let Some(rest) = body.strip_prefix("spike-eval:") {
@@ -1545,4 +1554,41 @@ pub(super) struct AddressCompatibilityPlan<'a> {
     pub(super) cutoff_idx: usize,
     pub(super) dependent_unindexed_rule_indices: &'a [usize],
     pub(super) fallback_policy: &'a str,
+}
+
+#[cfg(test)]
+mod constant_script_tests {
+    use super::*;
+
+    fn fallback(body: &str) -> bool {
+        let scripts = HashMap::from([("gate".to_string(), body.to_string())]);
+        let meta = RequestMeta {
+            host: "example.test".into(),
+            port: 443,
+            ..RequestMeta::default()
+        };
+        script_match(None, &scripts, "gate", &meta)
+    }
+
+    #[test]
+    fn constant_statements_decide_without_an_engine() {
+        for body in ["true", " $done(true); ", "RETURN TRUE", "return true;"] {
+            assert!(fallback(body), "{body}");
+        }
+        for body in ["false", "$done(false)", "return false;"] {
+            assert!(!fallback(body), "{body}");
+        }
+    }
+
+    #[test]
+    fn a_body_that_only_contains_a_constant_statement_does_not_match() {
+        for body in [
+            "if ($request.hostname === 'example.test') { $done(false) } else { $done(true) }",
+            "// return true\n$done({ matched: false })",
+            "function check() { return true }",
+        ] {
+            assert_eq!(constant_script_body(body), None, "{body}");
+            assert!(!fallback(body), "{body}");
+        }
+    }
 }
