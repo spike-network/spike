@@ -297,6 +297,14 @@ strip = true
 opt-level = "s"
 panic = "abort"
 
+# Same as release but optimised for speed instead of size, for targets where
+# a larger binary is acceptable. Measured with benches/hotpath on arm64 macOS:
+# tun_tcp_transfer runs in about half the time, AEAD framing gains 0-13%, and
+# the spike binary grows from 21.0 MB to 32.0 MB.
+[profile.release-speed]
+inherits = "release"
+opt-level = 3
+
 [profile.fast-release]
 inherits = "release"
 lto = "thin"
