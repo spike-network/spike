@@ -82,10 +82,17 @@ async fn handshake(
     }
     crate::profile::serialize_websocket_headers(headers).map_err(anyhow::Error::msg)?;
 
-    let default_host = if port == 80 || port == 443 {
-        host.to_string()
+    let authority = if host.contains(':') && !host.starts_with('[') {
+        format!("[{host}]")
     } else {
-        format!("{host}:{port}")
+        host.to_string()
+    };
+    // HTTPUpgrade servers commonly compare Host exactly against a bare host
+    // name and their clients omit the port, so that mode sends it bare.
+    let default_host = if websocket_key.is_none() || port == 80 || port == 443 {
+        authority
+    } else {
+        format!("{authority}:{port}")
     };
     let host_hdr = headers
         .iter()
@@ -134,8 +141,19 @@ Connection: Upgrade\r\n"
             }
             let header = std::str::from_utf8(&acc[..idx]).context("ws handshake not utf-8")?;
             let status_line = header.lines().next().unwrap_or("");
-            if status_line.split_whitespace().take(2).collect::<Vec<_>>() != ["HTTP/1.1", "101"] {
-                bail!("websocket upgrade rejected");
+            let mut status = status_line.split_whitespace();
+            let version = status.next().unwrap_or("");
+            let code = status.next().unwrap_or("");
+            if !version.starts_with("HTTP/1.") || code != "101" {
+                let mode = if websocket_key.is_some() {
+                    "websocket"
+                } else {
+                    "HTTPUpgrade"
+                };
+                match code.parse::<u16>() {
+                    Ok(code) => bail!("{mode} upgrade rejected with HTTP status {code}"),
+                    Err(_) => bail!("{mode} upgrade rejected with a malformed status line"),
+                }
             }
             if let Some(key) = websocket_key {
                 validate_accept_header(header, key)?;
@@ -737,6 +755,203 @@ mod tests {
         .err()
         .unwrap();
         assert!(error.to_string().contains("upgrade rejected"), "{error}");
+    }
+
+    /// Reads one request head and returns (request line, headers).
+    async fn read_request_head(
+        server: &mut tokio::io::DuplexStream,
+    ) -> (String, Vec<(String, String)>) {
+        let mut request = Vec::new();
+        while !request.ends_with(b"\r\n\r\n") {
+            request.push(server.read_u8().await.unwrap());
+        }
+        let request = String::from_utf8(request).unwrap();
+        let mut lines = request.split("\r\n");
+        let line = lines.next().unwrap().to_string();
+        let headers = lines
+            .filter(|line| !line.is_empty())
+            .map(|line| {
+                let (name, value) = line.split_once(':').unwrap();
+                (name.trim().to_string(), value.trim().to_string())
+            })
+            .collect();
+        (line, headers)
+    }
+
+    fn header<'a>(headers: &'a [(String, String)], name: &str) -> Option<&'a str> {
+        headers
+            .iter()
+            .find(|(key, _)| key.eq_ignore_ascii_case(name))
+            .map(|(_, value)| value.as_str())
+    }
+
+    /// The checks of a sing-box `v2rayhttpupgrade` server: exact Host when
+    /// configured, path prefix, GET, and case-insensitive exact
+    /// `Connection: upgrade` / `Upgrade: websocket`, answered in lowercase.
+    async fn sing_box_style_server(
+        mut server: tokio::io::DuplexStream,
+        expected_host: &str,
+        path_prefix: &str,
+    ) -> Option<tokio::io::DuplexStream> {
+        let (line, headers) = read_request_head(&mut server).await;
+        let mut parts = line.split(' ');
+        let method = parts.next().unwrap();
+        let path = parts.next().unwrap();
+        let status = if header(&headers, "host") != Some(expected_host) {
+            Some("400 Bad Request")
+        } else if !path.starts_with(path_prefix) {
+            Some("404 Not Found")
+        } else if method != "GET" {
+            Some("405 Method Not Allowed")
+        } else if !header(&headers, "connection").is_some_and(|v| v.eq_ignore_ascii_case("upgrade"))
+            || !header(&headers, "upgrade").is_some_and(|v| v.eq_ignore_ascii_case("websocket"))
+        {
+            Some("400 Bad Request")
+        } else {
+            None
+        };
+        if let Some(status) = status {
+            server
+                .write_all(format!("HTTP/1.1 {status}\r\nContent-Length: 0\r\n\r\n").as_bytes())
+                .await
+                .unwrap();
+            return None;
+        }
+        server
+            .write_all(b"HTTP/1.1 101 Switching Protocols\r\nConnection: upgrade\r\nUpgrade: websocket\r\n\r\n")
+            .await
+            .unwrap();
+        Some(server)
+    }
+
+    #[tokio::test]
+    async fn http_upgrade_interoperates_with_sing_box_style_server_checks() {
+        for (host, port, headers, expected_host) in [
+            ("proxy.example.test", 8443, Vec::new(), "proxy.example.test"),
+            ("2001:db8::1", 8443, Vec::new(), "[2001:db8::1]"),
+            (
+                "192.0.2.1",
+                8080,
+                vec![["Host".to_string(), "cover.example.test".to_string()]],
+                "cover.example.test",
+            ),
+        ] {
+            let (client, server) = tokio::io::duplex(4096);
+            let expected = expected_host.to_string();
+            let peer = tokio::spawn(async move {
+                let mut server = sing_box_style_server(server, &expected, "/tunnel")
+                    .await
+                    .expect("handshake accepted");
+                let mut payload = [0u8; 4];
+                server.read_exact(&mut payload).await.unwrap();
+                server.write_all(&payload).await.unwrap();
+            });
+            let mut stream = upgrade_transport(
+                AnyStream::new(client),
+                host,
+                port,
+                "/tunnel/sub?ed=2048",
+                &headers,
+                true,
+            )
+            .await
+            .unwrap();
+            stream.write_all(b"ping").await.unwrap();
+            stream.flush().await.unwrap();
+            let mut echoed = [0u8; 4];
+            stream.read_exact(&mut echoed).await.unwrap();
+            assert_eq!(&echoed, b"ping");
+            peer.await.unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn http_upgrade_reports_the_rejecting_status_code() {
+        for (path, code) in [("/other", "404"), ("/tunnel", "400")] {
+            let (client, server) = tokio::io::duplex(4096);
+            let peer = tokio::spawn(async move {
+                // A port in Host fails the exact-host check of the second case.
+                assert!(
+                    sing_box_style_server(server, "proxy.example.test", "/tunnel")
+                        .await
+                        .is_none()
+                );
+            });
+            let headers = if code == "400" {
+                vec![["Host".to_string(), "proxy.example.test:8443".to_string()]]
+            } else {
+                Vec::new()
+            };
+            let error = upgrade_transport(
+                AnyStream::new(client),
+                "proxy.example.test",
+                8443,
+                path,
+                &headers,
+                true,
+            )
+            .await
+            .err()
+            .unwrap()
+            .to_string();
+            assert!(
+                error.contains(&format!(
+                    "HTTPUpgrade upgrade rejected with HTTP status {code}"
+                )),
+                "{error}"
+            );
+            peer.await.unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn http_upgrade_interoperates_with_mihomo_style_raw_upgrade() {
+        // Without Sec-WebSocket-Key the server treats the request as raw
+        // HTTPUpgrade, answers in lowercase, and may coalesce payload bytes.
+        let (client, mut server) = tokio::io::duplex(4096);
+        let peer = tokio::spawn(async move {
+            let (line, headers) = read_request_head(&mut server).await;
+            assert_eq!(line, "GET /mihomo HTTP/1.1");
+            assert!(header(&headers, "sec-websocket-key").is_none());
+            assert!(header(&headers, "sec-websocket-version").is_none());
+            assert_eq!(header(&headers, "host"), Some("proxy.example.test"));
+            assert_eq!(header(&headers, "user-agent"), Some("mock-agent"));
+            server
+                .write_all(b"HTTP/1.1 101 Switching Protocols\r\nupgrade: websocket\r\nconnection: upgrade\r\n\r\nfirst")
+                .await
+                .unwrap();
+            let mut payload = [0u8; 6];
+            server.read_exact(&mut payload).await.unwrap();
+            assert_eq!(&payload, b"second");
+        });
+        let mut stream = upgrade_transport(
+            AnyStream::new(client),
+            "proxy.example.test",
+            2053,
+            "/mihomo",
+            &[["User-Agent".to_string(), "mock-agent".to_string()]],
+            true,
+        )
+        .await
+        .unwrap();
+        let mut first = [0u8; 5];
+        stream.read_exact(&mut first).await.unwrap();
+        assert_eq!(&first, b"first");
+        stream.write_all(b"second").await.unwrap();
+        stream.flush().await.unwrap();
+        peer.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn websocket_default_host_brackets_ipv6_and_keeps_non_default_ports() {
+        let (client, mut server) = tokio::io::duplex(4096);
+        let peer = tokio::spawn(async move {
+            let (_, headers) = read_request_head(&mut server).await;
+            assert_eq!(header(&headers, "host"), Some("[2001:db8::1]:8443"));
+        });
+        let _ =
+            upgrade_transport(AnyStream::new(client), "2001:db8::1", 8443, "/", &[], false).await;
+        peer.await.unwrap();
     }
 
     #[tokio::test]
