@@ -1080,6 +1080,7 @@ async fn response_rewrites_capture_final_headers_and_body_without_consuming_next
                 policy: None,
                 process: None,
                 client: None,
+                modified: false,
             })
             .await
             .unwrap();
@@ -1093,7 +1094,7 @@ async fn response_rewrites_capture_final_headers_and_body_without_consuming_next
         let mut remote = BufferedStream::new(Cursor::new(Vec::<u8>::new()), &upstream);
         let (client_stream, mut reader) = tokio::io::duplex(4096);
         let mut client = BufferedStream::new(client_stream, &[]);
-        let outcome = forward_http_response(
+        let outcome = with_exchange_scope(forward_http_response(
             &mut remote,
             &mut client,
             method,
@@ -1105,7 +1106,7 @@ async fn response_rewrites_capture_final_headers_and_body_without_consuming_next
                 preserve_origin: true,
                 capture: Some((Arc::clone(capture), id)),
             },
-        )
+        ))
         .await
         .unwrap();
         assert!(matches!(
@@ -1126,6 +1127,7 @@ async fn response_rewrites_capture_final_headers_and_body_without_consuming_next
         assert_eq!(remote.buffered, next);
         let record = capture.record(id).await.unwrap();
         assert!(record.error.is_none());
+        assert!(record.modified, "{method} {status}");
         assert_eq!(record.status_code, Some(status));
         for (name, value) in [("X-Step", "second"), ("Content-Length", expected_length)] {
             assert!(
@@ -1168,6 +1170,7 @@ async fn h2_origin_response_rewrites_preserve_bodyless_lengths_and_capture_final
                 policy: None,
                 process: None,
                 client: None,
+                modified: false,
             })
             .await
             .unwrap();
@@ -1216,7 +1219,7 @@ async fn h2_origin_response_rewrites_preserve_bodyless_lengths_and_capture_final
             serve_mitm_h2_streams(&mut connection, move |request, mut respond| {
                 let response = response.take().unwrap();
                 let ctx = Arc::clone(&server_ctx);
-                async move {
+                with_exchange_scope(async move {
                     assert_eq!(request.method().as_str(), method);
                     forward_mitm_h2_origin_response(
                         &ctx,
@@ -1228,7 +1231,7 @@ async fn h2_origin_response_rewrites_preserve_bodyless_lengths_and_capture_final
                     )
                     .await
                     .unwrap();
-                }
+                })
             })
             .await
             .unwrap();
@@ -1267,6 +1270,7 @@ async fn h2_origin_response_rewrites_preserve_bodyless_lengths_and_capture_final
         assert_eq!(received, expected_body.as_bytes());
         let record = capture.record(id).await.unwrap();
         assert!(record.error.is_none());
+        assert!(record.modified, "{method} {status}");
         assert_eq!(record.status_code, Some(status));
         assert_eq!(record.response_headers.iter().any(|header| header.name.eq_ignore_ascii_case("x-script") && header.value == "yes"), has_body);
         for (name, value) in [("X-Step", "second"), ("Content-Length", expected_length)] {
@@ -2490,6 +2494,7 @@ async fn captures_record_response_trailers_for_streamed_and_buffered_bodies() {
                 policy: None,
                 process: None,
                 client: None,
+                modified: false,
             })
             .await
             .unwrap();
@@ -2498,7 +2503,7 @@ async fn captures_record_response_trailers_for_streamed_and_buffered_bodies() {
         let mut remote = BufferedStream::new(Cursor::new(Vec::<u8>::new()), &upstream);
         let (client_stream, mut reader) = tokio::io::duplex(4096);
         let mut client = BufferedStream::new(client_stream, &[]);
-        forward_http_response(
+        with_exchange_scope(forward_http_response(
             &mut remote,
             &mut client,
             "GET",
@@ -2510,7 +2515,7 @@ async fn captures_record_response_trailers_for_streamed_and_buffered_bodies() {
                 preserve_origin: true,
                 capture: Some((Arc::clone(capture), id)),
             },
-        )
+        ))
         .await
         .unwrap();
         drop(client);
@@ -2522,6 +2527,7 @@ async fn captures_record_response_trailers_for_streamed_and_buffered_bodies() {
         );
         let record = capture.record(id).await.unwrap();
         assert_eq!(record.response_trailers.len(), 1, "{url}");
+        assert_eq!(record.modified, url.contains("response."), "{url}");
         assert_eq!(record.response_trailers[0].name, "X-Mock-Trailer");
         assert_eq!(record.response_trailers[0].value, "yes");
     }
@@ -2963,6 +2969,162 @@ async fn decrypted_https_requests_match_url_and_user_agent_rules() {
         let response = String::from_utf8_lossy(&response);
         assert!(response.contains(expected), "{path} {agent}: {response}");
     }
+}
+
+#[tokio::test]
+async fn capture_records_report_modified_exchanges_per_request() {
+    use crate::runtime::snapshot::{RuntimeStores, load_snapshot};
+    use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+
+    let fixture = ResponseRewriteFixture(std::env::temp_dir().join(format!(
+        "spike-capture-modified-{:032x}",
+        rand::random::<u128>()
+    )));
+    let directories = crate::runtime::RuntimeDirectories {
+        cache_dir: fixture.0.join("cache"),
+        state_dir: fixture.0.join("state"),
+        runtime_dir: fixture.0.join("run"),
+    };
+    directories.prepare().unwrap();
+    let profile = fixture.0.join("Profile.conf");
+    std::fs::write(fixture.0.join("mock.txt"), "mock").unwrap();
+    std::fs::write(
+        &profile,
+        "[General]\ndns-server=192.0.2.53\n\
+         [Header Rewrite]\n\
+         http-request ^http://127.0.0.1:19483/edited header-add X-Mock yes\n\
+         [Map Local]\n\
+         ^http://127.0.0.1:19483/mapped data=mock.txt\n\
+         [Rule]\nFINAL,DIRECT\n",
+    )
+    .unwrap();
+    let stores = RuntimeStores::open(&profile, &directories.state_dir).await;
+    let snapshot = load_snapshot(
+        &profile,
+        Vec::new(),
+        &stores,
+        &directories,
+        &Default::default(),
+        None,
+        &crate::runtime::listen::ListenerSecurityConfig::new(Default::default(), false),
+        None,
+        false,
+        None,
+        &crate::runtime::stats::RuntimeMetrics::new(),
+        false,
+    )
+    .await
+    .unwrap();
+    let capture = Arc::new(crate::runtime::http_capture::HttpCaptureStore::new(
+        fixture.0.join("capture"),
+    ));
+    capture
+        .configure(crate::runtime::ControlHttpCaptureSettings {
+            enabled: true,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    let ctx = InboundCtx {
+        router: Arc::clone(&snapshot.router),
+        general: Arc::clone(&snapshot.general),
+        dns: Arc::clone(&snapshot.dns),
+        geoip: Arc::clone(&snapshot.geoip),
+        proxy_auth: None,
+        in_port: 0,
+        activity: ConnectionActivity::channel().0,
+        udp_session_idle_timeout: std::time::Duration::from_secs(60),
+        http_inspect: Arc::clone(&snapshot.http_inspect),
+        http_capture: Arc::clone(&capture),
+        process: Default::default(),
+    };
+    let origin = tokio::net::TcpListener::bind("127.0.0.1:19483")
+        .await
+        .unwrap();
+    let origin = tokio::spawn(async move {
+        let (mut stream, _) = origin.accept().await.unwrap();
+        let mut seen = Vec::new();
+        for _ in 0..2 {
+            let mut head = Vec::new();
+            while !head.ends_with(b"\r\n\r\n") {
+                head.push(stream.read_u8().await.unwrap());
+            }
+            seen.push(String::from_utf8(head).unwrap());
+            stream
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok")
+                .await
+                .unwrap();
+        }
+        seen
+    });
+
+    // A modified request followed by an unmodified one on the same
+    // keep-alive connection, then a map-local answer.
+    let (mut client, server) = tokio::io::duplex(1 << 16);
+    client
+        .write_all(
+            b"GET /edited HTTP/1.1\r\nHost: 127.0.0.1:19483\r\n\r\n\
+              GET /plain HTTP/1.1\r\nHost: 127.0.0.1:19483\r\nConnection: close\r\n\r\n",
+        )
+        .await
+        .unwrap();
+    inspect_origin_http(
+        &ctx,
+        &snapshot.engine,
+        server,
+        "127.0.0.1:1000".parse().unwrap(),
+        "127.0.0.1",
+        19483,
+        false,
+    )
+    .await
+    .unwrap();
+    let mut response = Vec::new();
+    client.read_to_end(&mut response).await.unwrap();
+    assert_eq!(
+        String::from_utf8_lossy(&response).matches("200 OK").count(),
+        2
+    );
+    let seen = origin.await.unwrap();
+    assert!(seen[0].contains("X-Mock: yes\r\n"), "{}", seen[0]);
+    assert!(!seen[1].contains("X-Mock"), "{}", seen[1]);
+
+    let (mut client, server) = tokio::io::duplex(1 << 16);
+    client
+        .write_all(b"GET /mapped HTTP/1.1\r\nHost: 127.0.0.1:19483\r\n\r\n")
+        .await
+        .unwrap();
+    inspect_origin_http(
+        &ctx,
+        &snapshot.engine,
+        server,
+        "127.0.0.1:1000".parse().unwrap(),
+        "127.0.0.1",
+        19483,
+        false,
+    )
+    .await
+    .unwrap();
+    let mut response = Vec::new();
+    client.read_to_end(&mut response).await.unwrap();
+    assert!(response.ends_with(b"mock"));
+
+    let records = capture.records().await.records;
+    let flags = records
+        .iter()
+        .map(|record| (record.url.rsplit('/').next().unwrap(), record.modified))
+        .collect::<Vec<_>>();
+    assert_eq!(
+        flags,
+        vec![("edited", true), ("plain", false), ("mapped", true)]
+    );
+    let changes = capture.changes(None).await;
+    assert!(
+        changes
+            .records
+            .iter()
+            .all(|record| record.modified == !record.url.ends_with("/plain"))
+    );
 }
 
 #[tokio::test]

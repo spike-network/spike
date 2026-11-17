@@ -1760,6 +1760,10 @@ pub struct ControlHttpCaptureRecord {
     pub response_body_base64: Option<String>,
     pub request_body_truncated: bool,
     pub response_body_truncated: bool,
+    /// Whether a URL or header rewrite, body rewrite, mock or map-local rule,
+    /// or script changed the request or produced or changed the response.
+    #[serde(default)]
+    pub modified: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub policy: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]

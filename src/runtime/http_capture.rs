@@ -128,6 +128,8 @@ pub(crate) struct HttpCaptureBegin {
     pub policy: Option<String>,
     pub process: Option<ControlProcessMetadata>,
     pub client: Option<ControlClientMetadata>,
+    /// A rewrite, mock or map-local rule, or script changed the request.
+    pub modified: bool,
 }
 
 pub(crate) struct HttpCaptureBodyWriter {
@@ -454,6 +456,7 @@ impl HttpCaptureStore {
             response_body_base64: None,
             request_body_truncated: false,
             response_body_truncated: false,
+            modified: begin.modified,
             policy: begin.policy,
             process: begin.process,
             client: begin.client,
@@ -468,11 +471,14 @@ impl HttpCaptureStore {
         Some(id)
     }
 
+    /// Records the response head. `modified` reports a change made to the
+    /// exchange since `begin`; it never clears an earlier one.
     pub(crate) async fn complete(
         &self,
         id: u64,
         status_code: u16,
         response_headers: Vec<ControlHttpCaptureHeader>,
+        modified: bool,
     ) {
         let now = unix_time_millis();
         let mut state = self.state.write().await;
@@ -486,6 +492,7 @@ impl HttpCaptureStore {
         record.completed_unix_ms = Some(now);
         record.status_code = Some(status_code);
         record.response_headers = response_headers;
+        record.modified |= modified;
         let record = record.clone();
         state.captured_bytes = state.captured_bytes.saturating_add(bytes);
         state.sequence = state.sequence.saturating_add(1);
@@ -1083,6 +1090,7 @@ mod tests {
             policy: Some("DIRECT".into()),
             process: None,
             client: None,
+            modified: false,
         }
     }
 
@@ -1309,7 +1317,7 @@ mod tests {
         assert_eq!(unchanged.revision, added.revision);
         assert_eq!(unchanged.cursor, added.cursor);
 
-        store.complete(first, 200, Vec::new()).await;
+        store.complete(first, 200, Vec::new(), false).await;
         let completed = mirror.sync(&store).await;
         assert_eq!(Mirror::ids(&completed), vec![first]);
         assert_eq!(completed.records[0].status_code, Some(200));
@@ -1334,6 +1342,14 @@ mod tests {
         assert_eq!(Mirror::ids(&body), vec![second]);
         assert_eq!(body.records[0].request_body_bytes, 4);
         assert!(body.records[0].request_body_base64.is_none());
+
+        assert!(!body.records[0].modified);
+        store.complete(second, 200, Vec::new(), true).await;
+        let modified = mirror.sync(&store).await;
+        assert_eq!(Mirror::ids(&modified), vec![second]);
+        assert!(modified.records[0].modified);
+        store.complete(second, 200, Vec::new(), false).await;
+        assert!(store.record(second).await.unwrap().modified);
     }
 
     #[tokio::test]
@@ -1368,7 +1384,7 @@ mod tests {
 
         // A record that was added and pushed out between two reads is
         // reported only as removed; changes outside the window are hidden.
-        store.complete(one, 204, Vec::new()).await;
+        store.complete(one, 204, Vec::new(), false).await;
         let four = store.begin(begin("http://example.test/4")).await.unwrap();
         let five = store.begin(begin("http://example.test/5")).await.unwrap();
         let six = store.begin(begin("http://example.test/6")).await.unwrap();
@@ -1484,7 +1500,7 @@ mod tests {
                 ),
                 1 => {
                     if let Some(id) = ids.iter().rev().nth(2) {
-                        store.complete(*id, 200, Vec::new()).await;
+                        store.complete(*id, 200, Vec::new(), false).await;
                     }
                 }
                 2 => {
@@ -1529,6 +1545,7 @@ mod tests {
                     name: "Content-Length".into(),
                     value: "0".into(),
                 }],
+                false,
             )
             .await;
         let records = store.records().await;

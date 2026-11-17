@@ -24,6 +24,7 @@ async fn h2_truncated_origin_responses_fail_the_capture_and_reset_the_stream() {
                 policy: None,
                 process: None,
                 client: None,
+                modified: false,
             })
             .await
             .unwrap();

@@ -46,6 +46,36 @@ const MAX_MITM_H2_STREAMS: usize = 32;
 const REQUEST_REWRITE_BODY: usize = BodyDirection::Request.rewrite_limit();
 const RESPONSE_REWRITE_BODY: usize = BodyDirection::Response.rewrite_limit();
 
+tokio::task_local! {
+    /// Whether a rewrite, mock or map-local rule, or script changed the HTTP
+    /// exchange being served. Scoped per HTTP/1 client stream and per HTTP/2
+    /// stream, and cleared before each HTTP/1 request.
+    static EXCHANGE_MODIFIED: std::cell::Cell<bool>;
+}
+
+/// Runs `future` with its own exchange modification flag.
+async fn with_exchange_scope<F: Future>(future: F) -> F::Output {
+    EXCHANGE_MODIFIED
+        .scope(std::cell::Cell::new(false), future)
+        .await
+}
+
+/// Marks the connection and the current exchange as modified.
+fn mark_exchange_modified(activity: &crate::runtime::inbound::ConnectionActivity) {
+    activity.mark_modified();
+    let _ = EXCHANGE_MODIFIED.try_with(|modified| modified.set(true));
+}
+
+fn exchange_modified() -> bool {
+    EXCHANGE_MODIFIED
+        .try_with(std::cell::Cell::get)
+        .unwrap_or(false)
+}
+
+fn start_exchange() {
+    let _ = EXCHANGE_MODIFIED.try_with(|modified| modified.set(false));
+}
+
 type OriginRequestBody = UnsyncBoxBody<Bytes, io::Error>;
 type InspectOriginStream = BufferedStream<ActivityStream<AnyStream>>;
 
@@ -269,6 +299,23 @@ pub async fn handle_http<S>(
 where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
+    with_exchange_scope(serve_http_requests(
+        client, peer, first, ctx, engine, conn_log,
+    ))
+    .await
+}
+
+async fn serve_http_requests<S>(
+    client: S,
+    peer: SocketAddr,
+    first: &[u8],
+    ctx: InboundCtx,
+    engine: Arc<PolicyEngine>,
+    conn_log: Arc<ConnectionLog>,
+) -> Result<()>
+where
+    S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+{
     let mut client = BufferedStream::new(client, first);
     let mut served = false;
     loop {
@@ -287,6 +334,7 @@ where
             return Ok(());
         };
         served = true;
+        start_exchange();
 
         let header_text = std::str::from_utf8(&header_bytes).context("HTTP headers not utf-8")?;
         let mut lines = header_text.split("\r\n");
@@ -614,6 +662,7 @@ Content-Length: 0\r\nConnection: close\r\n\r\n",
                 policy: Some(policy_name.clone()),
                 process: route.process.clone(),
                 client: route.client.clone(),
+                modified: exchange_modified(),
             })
             .await;
         record_data_plane_request(&engine, &conn_log, cid, &route, &host).await;
@@ -1383,7 +1432,12 @@ async fn complete_captured_response(
 ) {
     if let Some((store, id)) = capture {
         store
-            .complete(*id, response.status, capture_headers(&response.fields))
+            .complete(
+                *id,
+                response.status,
+                capture_headers(&response.fields),
+                exchange_modified(),
+            )
             .await;
     }
 }
@@ -2275,7 +2329,12 @@ async fn complete_generated_capture(
 ) {
     let Some(id) = id else { return };
     store
-        .complete(id, response.status, response.headers.clone())
+        .complete(
+            id,
+            response.status,
+            response.headers.clone(),
+            exchange_modified(),
+        )
         .await;
     if !response.body.is_empty() {
         let budget = store.body_budget().await;
@@ -2919,6 +2978,7 @@ async fn capture_synthetic_response(
             policy: None,
             process: None,
             client: None,
+            modified: true,
         })
         .await?;
     if let Some(body) = request_body {
@@ -2928,7 +2988,7 @@ async fn capture_synthetic_response(
             .record_request_body(id, &body[..stored], body.len() as u64, stored < body.len())
             .await;
     }
-    store.complete(id, status, response_headers).await;
+    store.complete(id, status, response_headers, true).await;
     if !response_body.is_empty() {
         let budget = store.body_budget().await;
         let stored = response_body.len().min(budget);
@@ -2994,7 +3054,7 @@ where
     let Some(mapped) = ctx.http_inspect.map_local.resolve(url).await? else {
         return Ok(false);
     };
-    ctx.activity.mark_modified();
+    mark_exchange_modified(&ctx.activity);
     let capture_id = ctx
         .http_capture
         .begin(crate::runtime::http_capture::HttpCaptureBegin {
@@ -3006,6 +3066,7 @@ where
             policy: None,
             process: None,
             client: None,
+            modified: true,
         })
         .await;
     write_or_forward_request_body(
@@ -3036,7 +3097,9 @@ where
                 value: mapped.body.len().to_string(),
             });
         }
-        ctx.http_capture.complete(id, mapped.status, fields).await;
+        ctx.http_capture
+            .complete(id, mapped.status, fields, true)
+            .await;
         let budget = ctx.http_capture.body_budget().await;
         let response_body = mapped.body_for_method(method);
         let stored = response_body.len().min(budget);
@@ -3171,7 +3234,7 @@ where
             .body
             .apply(BodyDirection::Request, url, &mut body)
     {
-        ctx.activity.mark_modified();
+        mark_exchange_modified(&ctx.activity);
     }
     headers.set_content_length(body.len() as u64);
     Ok(Some(body))
@@ -3312,7 +3375,7 @@ where
             .body
             .apply(BodyDirection::Response, url, &mut body)
     {
-        ctx.activity.mark_modified();
+        mark_exchange_modified(&ctx.activity);
     }
     response.set_content_length(body.len() as u64);
     Ok(Some(BufferedResponseBody::Inspectable(body, trailers)))
@@ -3382,11 +3445,11 @@ async fn apply_request_script(
         return Err(EarlyHttpResponse::reject().into());
     }
     if let Some(response) = result.response {
-        ctx.activity.mark_modified();
+        mark_exchange_modified(&ctx.activity);
         return Ok(Some(response));
     }
     if result.url != *target {
-        ctx.activity.mark_modified();
+        mark_exchange_modified(&ctx.activity);
         let (host, port, _) = parse_absolute_url(&result.url, headers.upgrade_requested)?;
         let implicit = if result.url.starts_with("https://") {
             443
@@ -3397,12 +3460,12 @@ async fn apply_request_script(
         *target = result.url;
     }
     if !result.headers.is_empty() && result.headers != pairs {
-        ctx.activity.mark_modified();
+        mark_exchange_modified(&ctx.activity);
         headers.set_pairs(result.headers);
     }
     if let Some(next_body) = result.body {
         if body.as_deref() != Some(next_body.as_slice()) {
-            ctx.activity.mark_modified();
+            mark_exchange_modified(&ctx.activity);
         }
         headers.set_content_length(next_body.len() as u64);
         *body = Some(next_body);
@@ -3460,13 +3523,13 @@ async fn apply_response_script_optional(
     if let Some(status) = result.status
         && status != response.status
     {
-        ctx.activity.mark_modified();
+        mark_exchange_modified(&ctx.activity);
         response.status = status;
         response.status_line = format!("HTTP/1.1 {status}");
     }
     if let Some(headers) = result.headers {
         if headers != response.pairs() {
-            ctx.activity.mark_modified();
+            mark_exchange_modified(&ctx.activity);
         }
         response.fields = headers
             .into_iter()
@@ -3482,7 +3545,7 @@ async fn apply_response_script_optional(
     }
     if let Some(next_body) = result.body {
         if body.as_deref() != Some(next_body.as_slice()) {
-            ctx.activity.mark_modified();
+            mark_exchange_modified(&ctx.activity);
         }
         response.set_content_length(next_body.len() as u64);
         return Ok(Some(next_body));
@@ -3511,7 +3574,7 @@ fn apply_plaintext_rewrites(
         .rewrite
         .apply_request_headers(target, &mut fields)?;
     if fields != original {
-        ctx.activity.mark_modified();
+        mark_exchange_modified(&ctx.activity);
         headers.set_pairs(fields);
     }
     match ctx
@@ -3522,7 +3585,7 @@ fn apply_plaintext_rewrites(
         UrlRewriteOutcome::Unchanged => Ok(()),
         UrlRewriteOutcome::Reject => Err(EarlyHttpResponse::reject().into()),
         UrlRewriteOutcome::Redirect { status, location } => {
-            ctx.activity.mark_modified();
+            mark_exchange_modified(&ctx.activity);
             Err(EarlyHttpResponse::redirect(status, location).into())
         }
         UrlRewriteOutcome::Header { url } => {
@@ -3530,7 +3593,7 @@ fn apply_plaintext_rewrites(
             let implicit = if url.starts_with("https://") { 443 } else { 80 };
             headers.set_or_replace_host(&host, port, implicit);
             *target = url;
-            ctx.activity.mark_modified();
+            mark_exchange_modified(&ctx.activity);
             Ok(())
         }
     }
@@ -3557,7 +3620,7 @@ fn apply_response_rewrites(
         .rewrite
         .apply_response_headers(url, &mut fields)?;
     if fields != original {
-        ctx.activity.mark_modified();
+        mark_exchange_modified(&ctx.activity);
         response.fields = fields
             .into_iter()
             .map(|(name, value)| HeaderField { name, value })
@@ -3663,7 +3726,7 @@ where
     serve_mitm_h2_streams(&mut connection, |request, respond| {
         let origin_pool = Arc::clone(&origin_pool);
         async move {
-            if let Err(error) = handle_h2_stream(
+            if let Err(error) = with_exchange_scope(handle_h2_stream(
                 ctx,
                 engine,
                 &origin_pool,
@@ -3671,7 +3734,7 @@ where
                 respond,
                 peer,
                 (host, port),
-            )
+            ))
             .await
             {
                 warn!(%peer, %host, port, error = %error, "MITM HTTP/2 stream failed");
@@ -3810,10 +3873,12 @@ async fn handle_h2_stream(
     if rewrite_wants
         && let Some(body) = request_body.as_mut()
         && body.len() <= REQUEST_REWRITE_BODY
-    {
-        ctx.http_inspect
+        && ctx
+            .http_inspect
             .body
-            .apply(BodyDirection::Request, &request_url, body);
+            .apply(BodyDirection::Request, &request_url, body)
+    {
+        mark_exchange_modified(&ctx.activity);
     }
     match apply_request_script(
         ctx,
@@ -3856,7 +3921,7 @@ async fn handle_h2_stream(
         }
     }
     if let Some(mapped) = ctx.http_inspect.map_local.resolve(&request_url).await? {
-        ctx.activity.mark_modified();
+        mark_exchange_modified(&ctx.activity);
         let capture_id = ctx
             .http_capture
             .begin(crate::runtime::http_capture::HttpCaptureBegin {
@@ -3868,6 +3933,7 @@ async fn handle_h2_stream(
                 policy: None,
                 process: None,
                 client: None,
+                modified: true,
             })
             .await;
         if let Some(id) = capture_id {
@@ -3903,7 +3969,7 @@ async fn handle_h2_stream(
                 });
             }
             ctx.http_capture
-                .complete(id, mapped.status, response_headers)
+                .complete(id, mapped.status, response_headers, true)
                 .await;
             let budget = ctx.http_capture.body_budget().await;
             let response_body = mapped.body_for_method(&method);
@@ -3945,6 +4011,7 @@ async fn handle_h2_stream(
             policy: Some(route.policy.clone()),
             process: route.process.clone(),
             client: route.client.clone(),
+            modified: exchange_modified(),
         })
         .await;
     let captured_request_body = request_body.clone();
@@ -4082,7 +4149,12 @@ async fn forward_mitm_h2_origin_response_inner(
     {
         if let Some(id) = capture_id {
             ctx.http_capture
-                .complete(id, response.status, capture_headers(&response.fields))
+                .complete(
+                    id,
+                    response.status,
+                    capture_headers(&response.fields),
+                    exchange_modified(),
+                )
                 .await;
             let budget = ctx.http_capture.body_budget().await;
             let stored = body.len().min(budget);
@@ -4096,7 +4168,12 @@ async fn forward_mitm_h2_origin_response_inner(
     if !has_body {
         if let Some(id) = capture_id {
             ctx.http_capture
-                .complete(id, response.status, capture_headers(&response.fields))
+                .complete(
+                    id,
+                    response.status,
+                    capture_headers(&response.fields),
+                    exchange_modified(),
+                )
                 .await;
             ctx.http_capture
                 .record_response_body(id, &[], 0, false)
@@ -4128,10 +4205,14 @@ async fn forward_mitm_h2_origin_response_inner(
                         }
                         None => false,
                     };
-                if inspectable && rewrite_wants {
-                    ctx.http_inspect
+                if inspectable
+                    && rewrite_wants
+                    && ctx
+                        .http_inspect
                         .body
-                        .apply(BodyDirection::Response, request_url, &mut body);
+                        .apply(BodyDirection::Response, request_url, &mut body)
+                {
+                    mark_exchange_modified(&ctx.activity);
                 }
                 if inspectable && script_wants {
                     body = apply_response_script(
@@ -4147,7 +4228,12 @@ async fn forward_mitm_h2_origin_response_inner(
                 }
                 if let Some(id) = capture_id {
                     ctx.http_capture
-                        .complete(id, response.status, capture_headers(&response.fields))
+                        .complete(
+                            id,
+                            response.status,
+                            capture_headers(&response.fields),
+                            exchange_modified(),
+                        )
                         .await;
                     let budget = ctx.http_capture.body_budget().await;
                     let stored = body.len().min(budget);
@@ -4180,7 +4266,12 @@ async fn forward_mitm_h2_origin_response_inner(
             LimitedBody::Overflow(prefix) => {
                 if let Some(id) = capture_id {
                     ctx.http_capture
-                        .complete(id, response.status, capture_headers(&response.fields))
+                        .complete(
+                            id,
+                            response.status,
+                            capture_headers(&response.fields),
+                            exchange_modified(),
+                        )
                         .await;
                 }
                 send_h2_streaming_response(
@@ -4197,7 +4288,12 @@ async fn forward_mitm_h2_origin_response_inner(
     } else {
         if let Some(id) = capture_id {
             ctx.http_capture
-                .complete(id, response.status, capture_headers(&response.fields))
+                .complete(
+                    id,
+                    response.status,
+                    capture_headers(&response.fields),
+                    exchange_modified(),
+                )
                 .await;
         }
         send_h2_streaming_response(
@@ -4701,6 +4797,24 @@ async fn inspect_origin_http<S>(
 where
     S: AsyncRead + AsyncWrite + Unpin,
 {
+    with_exchange_scope(inspect_origin_http_requests(
+        ctx, engine, client, peer, host, port, origin_tls,
+    ))
+    .await
+}
+
+async fn inspect_origin_http_requests<S>(
+    ctx: &InboundCtx,
+    engine: &Arc<PolicyEngine>,
+    client: S,
+    peer: SocketAddr,
+    host: &str,
+    port: u16,
+    origin_tls: bool,
+) -> Result<()>
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
     let skip = ctx
         .http_inspect
         .mitm
@@ -4723,6 +4837,7 @@ where
             return Ok(());
         };
         first_request = false;
+        start_exchange();
         let header_text = std::str::from_utf8(&header_bytes).context("HTTP headers not utf-8")?;
         let mut lines = header_text.split("\r\n");
         let request_line = lines.next().unwrap_or("");
@@ -4843,6 +4958,7 @@ where
                 policy: Some(route.policy.clone()),
                 process: route.process.clone(),
                 client: route.client.clone(),
+                modified: exchange_modified(),
             })
             .await;
         let capture = capture_id.map(|id| (Arc::clone(&ctx.http_capture), id));

@@ -1974,6 +1974,11 @@
         "method": {
           "type": "string"
         },
+        "modified": {
+          "default": false,
+          "description": "Whether a URL or header rewrite, body rewrite, mock or map-local rule,\nor script changed the request or produced or changed the response.",
+          "type": "boolean"
+        },
         "policy": {
           "type": [
             "string",
@@ -2065,7 +2070,8 @@
         "request_body_bytes",
         "response_body_bytes",
         "request_body_truncated",
-        "response_body_truncated"
+        "response_body_truncated",
+        "modified"
       ],
       "type": "object"
     },

@@ -1051,6 +1051,15 @@ control one bounded session through these authenticated routes:
   loading captured bodies from disk and encoding them as base64.
 - `POST /spike/http-capture/edit` edits one setting and returns the status.
 
+Every capture record, in summaries, pages, the changes feed and details,
+carries `modified`. It is true when a URL or header rewrite, a body rewrite, a
+mock or map-local rule, or a script changed that request or produced or changed
+its response. It is set per request, so other requests on the same keep-alive
+connection or HTTP/2 session keep their own value. The connection list's
+`modified` flag is true if any request on the connection was modified. A change
+first seen on the response updates the record, which the changes feed then
+reports again.
+
 `POST /spike/http-capture/edit` and the private embedded command
 `edit_http_capture` take the same `edit` object, tagged by `setting`:
 `memory_filter` or `capture_filter` with a `filter`, or `auto_mitm_hostnames`
