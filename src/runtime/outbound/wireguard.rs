@@ -325,6 +325,12 @@ impl WireGuardConfig {
         })
     }
 
+    /// Whether `address` is this node's own tunnel address (`self-ip` or
+    /// `self-ip-v6`).
+    pub(crate) fn is_self_address(&self, address: IpAddr) -> bool {
+        self.local_ip_for(address) == Some(address)
+    }
+
     fn local_ip_for(&self, remote: IpAddr) -> Option<IpAddr> {
         match remote {
             IpAddr::V4(_) => self.self_ipv4.map(IpAddr::V4),

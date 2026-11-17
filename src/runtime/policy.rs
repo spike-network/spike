@@ -873,6 +873,22 @@ impl PolicyTable {
             .cloned()
     }
 
+    /// Whether `address` is this node's own address inside a WireGuard tunnel
+    /// of this profile or a running Tailscale session.
+    pub(crate) fn is_tunnel_self_address(&self, address: std::net::IpAddr) -> bool {
+        self.leaves.values().any(|leaf| match &leaf.outbound {
+            Outbound::WireGuard(config) => config.is_self_address(address),
+            _ => false,
+        }) || crate::runtime::outbound::tailscale::is_session_self_address(address)
+    }
+
+    /// DNS sent to this node's own WireGuard or Tailscale address is answered
+    /// by the resolver: the tunnel would otherwise carry it to a peer, or to
+    /// the tunnel daemon, which refuses it.
+    pub(crate) fn is_tunnel_self_dns(&self, destination: std::net::SocketAddr) -> bool {
+        destination.port() == 53 && self.is_tunnel_self_address(destination.ip())
+    }
+
     pub fn find_leaf(&self, name: &str) -> Option<&LeafPolicy> {
         self.leaves.get(name).or_else(|| {
             self.leaf_names_folded

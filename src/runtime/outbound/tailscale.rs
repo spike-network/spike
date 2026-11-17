@@ -1108,6 +1108,8 @@ struct DnsCacheEntry {
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 struct MagicDnsRecords {
     hosts: HashMap<String, Vec<IpAddr>>,
+    /// This node's own tailnet addresses.
+    self_addresses: Vec<IpAddr>,
 }
 
 impl fmt::Debug for TailscaleSession {
@@ -1209,6 +1211,7 @@ impl TailscaleSession {
             prefer_ipv6: config.prefer_ipv6,
             dns_cache: Mutex::new(HashMap::new()),
         });
+        register_session_records(&session.magic_dns);
         refresh_dynamic_routes(
             binaries,
             &socket_path,
@@ -3201,7 +3204,52 @@ fn magic_dns_from_status(value: &serde_json::Value) -> MagicDnsRecords {
             insert(peer);
         }
     }
+    let mut self_addresses = status_strings(value.get("TailscaleIPs"));
+    if self_addresses.is_empty() {
+        self_addresses =
+            status_strings(value.get("Self").and_then(|node| node.get("TailscaleIPs")));
+    }
+    records.self_addresses = self_addresses
+        .iter()
+        .filter_map(|address| address.parse::<IpAddr>().ok())
+        .collect();
     records
+}
+
+/// Address records of every live session, so data-plane paths can recognise
+/// this node's own tailnet addresses. Dead sessions are pruned on register.
+static SESSION_RECORDS: OnceLock<Mutex<Vec<Weak<RwLock<MagicDnsRecords>>>>> = OnceLock::new();
+
+fn register_session_records(records: &Arc<RwLock<MagicDnsRecords>>) {
+    let mut sessions = SESSION_RECORDS
+        .get_or_init(Default::default)
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    sessions.retain(|session| session.strong_count() > 0);
+    sessions.push(Arc::downgrade(records));
+}
+
+/// Whether `address` is a tailnet address of a running Tailscale session in
+/// this process.
+pub(crate) fn is_session_self_address(address: IpAddr) -> bool {
+    if !TailscaleConfig::routes_private_address(address) {
+        return false;
+    }
+    let Some(sessions) = SESSION_RECORDS.get() else {
+        return false;
+    };
+    sessions
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .iter()
+        .filter_map(Weak::upgrade)
+        .any(|records| {
+            records
+                .read()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .self_addresses
+                .contains(&address)
+        })
 }
 
 struct AuthKeyFile {
@@ -4081,6 +4129,27 @@ mod tests {
             order_addresses(addresses.clone(), true)[0],
             "fd7a:115c:a1e0::9"
         );
+        assert_eq!(
+            records.self_addresses,
+            ["100.64.0.1".parse::<IpAddr>().unwrap()]
+        );
+    }
+
+    #[test]
+    fn live_sessions_report_their_own_tailnet_addresses() {
+        let own: IpAddr = "100.64.0.77".parse().unwrap();
+        assert!(!is_session_self_address(own));
+        let records = Arc::new(RwLock::new(magic_dns_from_status(&serde_json::json!({
+            "TailscaleIPs": ["100.64.0.77", "fd7a:115c:a1e0::77"]
+        }))));
+        register_session_records(&records);
+        assert!(is_session_self_address(own));
+        assert!(is_session_self_address(
+            "fd7a:115c:a1e0::77".parse().unwrap()
+        ));
+        assert!(!is_session_self_address("100.64.0.78".parse().unwrap()));
+        drop(records);
+        assert!(!is_session_self_address(own));
     }
 
     #[test]

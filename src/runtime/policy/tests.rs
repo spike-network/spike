@@ -2649,3 +2649,26 @@ fn imported_share_links_build_runtime_outbounds() {
         _ => panic!("expected trojan"),
     }
 }
+
+#[test]
+fn dns_to_the_own_wireguard_address_is_answered_locally() {
+    let profile = parse_str(
+        "[Proxy]\nTunnel = wireguard, section-name=mock-tunnel\n\
+         [WireGuard mock-tunnel]\n\
+         private-key=AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE=\n\
+         self-ip=192.0.2.2\nself-ip-v6=2001:db8::2\n\
+         peer=(public-key=AgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgI=, allowed-ips=\"192.0.2.0/24, 2001:db8::/64\", endpoint=127.0.0.1:19051)\n",
+        &ParseOptions {
+            expand_includes: false,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let table = PolicyTable::from_profile(&profile).unwrap();
+    assert!(table.is_tunnel_self_dns("192.0.2.2:53".parse().unwrap()));
+    assert!(table.is_tunnel_self_dns("[2001:db8::2]:53".parse().unwrap()));
+    // Other ports and other tunnel addresses keep their normal routing.
+    assert!(!table.is_tunnel_self_dns("192.0.2.2:853".parse().unwrap()));
+    assert!(!table.is_tunnel_self_dns("192.0.2.3:53".parse().unwrap()));
+    assert!(!table.is_tunnel_self_dns("100.64.0.2:53".parse().unwrap()));
+}

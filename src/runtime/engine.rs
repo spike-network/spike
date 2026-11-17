@@ -2409,7 +2409,7 @@ async fn handle_scoped_transparent_tcp<S>(
 where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
-    if dns.should_hijack(destination) {
+    if dns.should_hijack(destination) || engine.table().is_tunnel_self_dns(destination) {
         return handle_transparent_dns_tcp(
             client,
             source,
