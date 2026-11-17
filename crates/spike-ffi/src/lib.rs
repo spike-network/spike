@@ -31,9 +31,9 @@ use tokio::sync::broadcast;
 const DEFAULT_EVENT_LIMIT: usize = 512;
 const DEFAULT_LOG_LIMIT: usize = 512;
 
-#[derive(Deserialize)]
+#[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-struct EditorAuthorizationRequest {
+pub struct EditorAuthorizationRequest {
     owner: String,
     path: PathBuf,
     source_path: PathBuf,
@@ -216,9 +216,9 @@ impl EmbeddedConfig {
     }
 }
 
-#[derive(Deserialize)]
+#[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-struct EditorDraftProbeRequest {
+pub struct EditorDraftProbeRequest {
     path: PathBuf,
     expected_binding: Option<String>,
     expected_revision: u64,
@@ -279,9 +279,9 @@ impl EditorDraftProbeRequest {
     }
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Serialize, Deserialize)]
 #[serde(tag = "command", rename_all = "snake_case", deny_unknown_fields)]
-enum RuntimeRequest {
+pub enum RuntimeRequest {
     Status,
     SetGateway {
         enabled: bool,
@@ -311,7 +311,7 @@ enum RuntimeRequest {
     Modules,
     ModuleDetail {
         name: String,
-        #[serde(default)]
+        #[serde(default, skip_serializing_if = "Option::is_none")]
         source: Option<String>,
     },
     ModuleSource {
@@ -330,16 +330,19 @@ enum RuntimeRequest {
         id: String,
     },
     Connections {
-        #[serde(default)]
+        #[serde(default, skip_serializing_if = "Option::is_none")]
         recent_after: Option<String>,
     },
     HttpCaptureStatus,
     /// Without `after`, the newest summaries the memory limit keeps; with
     /// it, a page of every retained record whose id follows `after`.
     HttpCaptureRecords {
-        #[serde(default)]
+        #[serde(default, skip_serializing_if = "Option::is_none")]
         after: Option<u64>,
-        #[serde(default = "default_capture_page")]
+        #[serde(
+            default = "default_capture_page",
+            skip_serializing_if = "is_default_capture_page"
+        )]
         limit: usize,
     },
     HttpCaptureRecord {
@@ -606,6 +609,11 @@ fn default_event_limit() -> usize {
 /// Matches the control API page; Core clamps it to 1..=500.
 fn default_capture_page() -> usize {
     200
+}
+
+/// Omitted when serialised so the bare command stays byte-identical.
+fn is_default_capture_page(limit: &usize) -> bool {
+    *limit == default_capture_page()
 }
 
 fn default_log_limit() -> usize {
@@ -4838,5 +4846,86 @@ mod tests {
     #[test]
     fn embedded_runtime_worker_count_is_bounded() {
         assert!((2..=4).contains(&embedded_worker_threads()));
+    }
+
+    fn assert_round_trip(request: &RuntimeRequest, expected: Value) {
+        let value = serde_json::to_value(request).unwrap();
+        assert_eq!(value, expected);
+        let parsed = serde_json::from_value::<RuntimeRequest>(value.clone()).unwrap();
+        assert_eq!(serde_json::to_value(&parsed).unwrap(), value);
+        // The string form callers already send must parse to the same value.
+        let text = serde_json::to_string(request).unwrap();
+        let reparsed = serde_json::from_str::<RuntimeRequest>(&text).unwrap();
+        assert_eq!(serde_json::to_string(&reparsed).unwrap(), text);
+    }
+
+    #[test]
+    fn typed_requests_round_trip_through_the_runtime_deserialiser() {
+        assert_round_trip(&RuntimeRequest::Status, json!({"command":"status"}));
+        assert_eq!(
+            serde_json::to_string(&RuntimeRequest::Status).unwrap(),
+            r#"{"command":"status"}"#
+        );
+        assert_round_trip(
+            &RuntimeRequest::SetGateway { enabled: true },
+            json!({"command":"set_gateway","enabled":true}),
+        );
+        // Defaulted fields are omitted at their default; other `Option`
+        // fields serialise as `null`, which the deserialiser accepts.
+        assert_round_trip(
+            &RuntimeRequest::Connections { recent_after: None },
+            json!({"command":"connections"}),
+        );
+        assert_round_trip(
+            &RuntimeRequest::Connections {
+                recent_after: Some("mock-cursor".into()),
+            },
+            json!({"command":"connections","recent_after":"mock-cursor"}),
+        );
+        assert_round_trip(
+            &RuntimeRequest::StartGroupTest {
+                group: "mock-group".into(),
+                member: Some("mock-member".into()),
+            },
+            json!({"command":"start_group_test","group":"mock-group","member":"mock-member"}),
+        );
+        assert_round_trip(
+            &RuntimeRequest::SetOutbound {
+                mode: OutboundMode::Direct,
+                policy: None,
+            },
+            json!({"command":"set_outbound","mode":"direct","policy":null}),
+        );
+        assert_round_trip(
+            &RuntimeRequest::HttpCaptureRecords {
+                after: None,
+                limit: 200,
+            },
+            json!({"command":"http_capture_records"}),
+        );
+        assert_round_trip(
+            &RuntimeRequest::HttpCaptureRecords {
+                after: Some(7),
+                limit: 50,
+            },
+            json!({"command":"http_capture_records","after":7,"limit":50}),
+        );
+        assert_round_trip(
+            &RuntimeRequest::RefreshPanel {
+                name: "mock-panel".into(),
+                trigger: spike_core::runtime::PanelTrigger::AutoInterval,
+            },
+            json!({"command":"refresh_panel","name":"mock-panel","trigger":"auto-interval"}),
+        );
+        let explain = serde_json::from_value(json!({
+            "host":"example.test","port":443,"protocol":"tcp"
+        }))
+        .unwrap();
+        let request = RuntimeRequest::ExplainRoute { request: explain };
+        let value = serde_json::to_value(&request).unwrap();
+        assert_eq!(value["command"], "explain_route");
+        assert_eq!(value["request"]["host"], "example.test");
+        let parsed = serde_json::from_value::<RuntimeRequest>(value.clone()).unwrap();
+        assert_eq!(serde_json::to_value(&parsed).unwrap(), value);
     }
 }

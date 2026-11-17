@@ -21,7 +21,10 @@
 //! error. [`EmbeddedRuntime::wait_stopped`] bounds how long a host waits for
 //! a graceful stop before forcing one.
 
-use super::{EmbeddedConfig, SpikeRuntime, envelope, error_parts, prepare_tun, profile_editor};
+use super::{
+    EmbeddedConfig, RuntimeRequest, SpikeRuntime, envelope, error_parts, prepare_tun,
+    profile_editor,
+};
 use anyhow::{Context, Result};
 #[cfg(any(target_os = "macos", windows))]
 use serde_json::json;
@@ -91,6 +94,15 @@ impl EmbeddedRuntime {
         serde_json::from_str(request_json)
             .context("parse runtime request")
             .and_then(|request| self.runtime.request(request))
+            .map_err(|error| RequestError::from_error(&error))
+    }
+
+    /// Runs one typed request, dispatching it without a JSON round trip.
+    /// Semantics match [`EmbeddedRuntime::request_value`]. Blocks the
+    /// calling thread.
+    pub fn request(&self, request: RuntimeRequest) -> Result<serde_json::Value, RequestError> {
+        self.runtime
+            .request(request)
             .map_err(|error| RequestError::from_error(&error))
     }
 

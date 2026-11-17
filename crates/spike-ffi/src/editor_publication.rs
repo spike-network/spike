@@ -1,7 +1,7 @@
 //! Private save transport; Core retains all ownership and semantics.
 
 use anyhow::{Result, anyhow, ensure};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use spike_core::runtime::editor::profile_section_preview::{
     EditorKeystoreDraft, EditorProxySaveDraft,
@@ -11,7 +11,7 @@ use spike_core::runtime::{
 };
 use std::sync::Arc;
 
-#[derive(Deserialize)]
+#[derive(Serialize, Deserialize)]
 #[serde(tag = "operation", rename_all = "snake_case", deny_unknown_fields)]
 enum Operation {
     StageIdentity {
@@ -139,7 +139,16 @@ enum Operation {
     },
 }
 
-pub(super) struct Request(Operation);
+pub struct Request(Operation);
+
+impl Serialize for Request {
+    fn serialize<S: serde::Serializer>(
+        &self,
+        serializer: S,
+    ) -> std::result::Result<S::Ok, S::Error> {
+        self.0.serialize(serializer)
+    }
+}
 
 impl<'de> Deserialize<'de> for Request {
     fn deserialize<D: serde::Deserializer<'de>>(

@@ -64,7 +64,7 @@ impl std::fmt::Debug for ScriptSourceCopyRequest {
     }
 }
 
-#[derive(Clone, Deserialize)]
+#[derive(Clone, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct ScriptSourceReadRequest {
     pub path: PathBuf,

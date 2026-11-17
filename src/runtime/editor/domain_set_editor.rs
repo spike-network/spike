@@ -123,7 +123,7 @@ pub struct RuleResourceViewRequest {
     pub selections: Vec<RuleResourceSelection>,
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct LocalRuleResourceSnapshotRequest {
     pub navigation: NestedRuleResourceReadRequest,
