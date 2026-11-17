@@ -2654,7 +2654,10 @@ fn outbound_from_parsed(
             )))
         }
         "tuic" | "tuic-v5" => {
-            let is_v5 = t == "tuic-v5";
+            // `tuic` carries no version parameter: a token selects v4, and a
+            // UUID without a token selects v5.
+            let is_v5 = t == "tuic-v5"
+                || (param_str(p, "token").is_none() && param_str(p, "uuid").is_some());
             let (token, uuid, password) = if is_v5 {
                 (
                     None,
@@ -2665,15 +2668,14 @@ fn outbound_from_parsed(
                     ),
                     Some(
                         param_str(p, "password")
-                            .ok_or_else(|| anyhow::anyhow!("tuic-v5 requires password="))?,
+                            .ok_or_else(|| anyhow::anyhow!("{t} v5 requires password="))?,
                     ),
                 )
             } else {
                 (
-                    Some(
-                        param_str(p, "token")
-                            .ok_or_else(|| anyhow::anyhow!("tuic requires token="))?,
-                    ),
+                    Some(param_str(p, "token").ok_or_else(|| {
+                        anyhow::anyhow!("tuic requires token= or uuid= with password=")
+                    })?),
                     None,
                     None,
                 )

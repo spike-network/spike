@@ -242,6 +242,7 @@ pub fn proxy_editor_parameters(name: &str) -> Option<(Vec<&'static str>, Vec<&'s
             return false;
         }
         !(schema.name == "trojan" && *key == "udp-relay")
+            && !(schema.name == "tuic" && *key == "uuid")
     }));
     if schema.name == "external" {
         fields.push("udp-relay");
@@ -570,10 +571,11 @@ pub static PROXY_TYPES: &[ProxyTypeSchema] = &[
         supports_udp_flag: true,
     },
     ProxyTypeSchema {
+        // `token` selects v4; `uuid` and `password` without a token select v5.
         name: "tuic",
         layout: ProxyLayout::ServerPort,
         required_params: &["token"],
-        optional_params: &["alpn", "port-hopping", "port-hopping-interval"],
+        optional_params: &["uuid", "alpn", "port-hopping", "port-hopping-interval"],
         supports_udp_flag: true,
     },
     ProxyTypeSchema {
@@ -1062,7 +1064,17 @@ fn validate_one_proxy(
     }
 
     // Required params
+    let has_param = |key: &str| parsed.params.keys().any(|k| k.eq_ignore_ascii_case(key));
+    let tuic_v5_auth = schema.name == "tuic" && has_param("uuid") && !has_param("token");
+    if tuic_v5_auth && !has_param("password") {
+        diags.push(err(format!(
+            "proxy `{name}` (tuic): `uuid` without `token` selects TUIC v5 and requires `password`"
+        )));
+    }
     for req in schema.required_params {
+        if tuic_v5_auth && *req == "token" {
+            continue;
+        }
         if !parsed.params.keys().any(|k| k.eq_ignore_ascii_case(req)) {
             // ssh: username required but password OR private-key
             if schema.name == "ssh" && *req == "username" {
@@ -2662,6 +2674,32 @@ Wrapped = h2-connect, proxy.example.test, 443, udp-relay=true, shadow-tls-passwo
                     .message
                     .contains("cannot be combined with ShadowTLS")
         }));
+    }
+
+    #[test]
+    fn validate_tuic_accepts_token_or_uuid_password_auth() {
+        let profile = parse_str(
+            "[Proxy]\n\
+V4 = tuic, 192.0.2.1, 443, token=mock-token\n\
+V5 = tuic, 192.0.2.1, 443, uuid=00000000-0000-0000-0000-000000000000, password=mock-pass\n\
+Both = tuic, 192.0.2.1, 443, token=mock-token, uuid=00000000-0000-0000-0000-000000000000\n\
+NoPass = tuic, 192.0.2.1, 443, uuid=00000000-0000-0000-0000-000000000000\n\
+NoAuth = tuic, 192.0.2.1, 443, alpn=h3\n\
+[Rule]\nFINAL,V4\n",
+            &ParseOptions::default(),
+        )
+        .unwrap();
+        let diags = validate_proxies(&profile, false, true);
+        for valid in ["`V4`", "`V5`", "`Both`"] {
+            assert!(
+                !diags.iter().any(|diag| diag.message.contains(valid)),
+                "{valid} should remain valid: {diags:?}"
+            );
+        }
+        assert!(diags.iter().any(|diag| diag.message.contains("`NoPass`")
+            && diag.message.contains("requires `password`")));
+        assert!(diags.iter().any(|diag| diag.message.contains("`NoAuth`")
+            && diag.message.contains("missing required parameter `token`")));
     }
 
     #[test]

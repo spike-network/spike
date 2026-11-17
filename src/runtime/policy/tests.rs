@@ -871,13 +871,55 @@ fn tuic_token_parsed() {
         _ => panic!("expected tuic"),
     }
 
+    // Without a version parameter, a UUID and no token selects v5 while a
+    // token keeps v4 even when a UUID is also present.
+    match outbound_from_proxy_body(
+        "tuic, 192.0.2.1, 443, uuid=00000000-0000-0000-0000-000000000000, password=mock-pass",
+    )
+    .unwrap()
+    {
+        Outbound::Tuic {
+            token,
+            uuid,
+            password,
+            ..
+        } => {
+            assert!(token.is_none());
+            assert_eq!(
+                uuid.as_deref(),
+                Some("00000000-0000-0000-0000-000000000000")
+            );
+            assert_eq!(password.as_deref(), Some("mock-pass"));
+        }
+        _ => panic!("expected tuic"),
+    }
+    match outbound_from_proxy_body(
+        "tuic, 192.0.2.1, 443, token=mock-token, uuid=00000000-0000-0000-0000-000000000000",
+    )
+    .unwrap()
+    {
+        Outbound::Tuic {
+            token,
+            uuid,
+            password,
+            ..
+        } => {
+            assert_eq!(token.as_deref(), Some("mock-token"));
+            assert!(uuid.is_none() && password.is_none());
+        }
+        _ => panic!("expected tuic"),
+    }
     assert!(
-        outbound_from_proxy_body(
-            "tuic, 1.2.3.4, 443, uuid=00000000-0000-0000-0000-000000000000, password=secret"
-        )
-        .unwrap_err()
-        .to_string()
-        .contains("requires token")
+        outbound_from_proxy_body("tuic, 192.0.2.1, 443, uuid=00000000-0000-0000-0000-000000000000")
+            .unwrap_err()
+            .to_string()
+            .contains("requires password")
+    );
+    assert!(
+        outbound_from_proxy_body("tuic, 192.0.2.1, 443, alpn=h3")
+            .unwrap_err()
+            .to_string()
+            .contains("requires token")
     );
     match outbound_from_proxy_body(
         "tuic-v5, 1.2.3.4, 443, uuid=00000000-0000-0000-0000-000000000000, password=secret",

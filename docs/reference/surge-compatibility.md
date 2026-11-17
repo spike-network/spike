@@ -392,7 +392,7 @@ underlying 共用 byte-stream carrier；UoT v2 仍在 SYNACK 前发送 request e
 
 SSH 节点编辑提供用户名、密码、Keystore 私钥引用、空闲超时及服务端指纹，不默认补普通 TLS、ShadowTLS 或 UDP 字段。私有 `file_ssh_private_key_names` 展开本地来源后只返回最终类型为 `openssh-private-key` 的名称，不返回私钥材料或密码；大小写名称冲突、缺失及未解析远程来源明确失败。已有不适用字段仍显示和保留，运行时认证优先级与验证规则不改变。
 
-TUIC 节点编辑分别提供 v4 的 token 与 v5 的 UUID / 密码，不默认补用户名、UDP 开关、TLS 开关或 ShadowTLS；保留 QUIC/TLS 字段及跳端口参数，ALPN 字段清单不重复。私有 schema 的 `default_values` 提供展示用 `alpn=h3`、跳端口间隔 30 秒，不自动写入草稿；已有字段、旧别名、重复和未知声明仍须由客户端保留。该元数据不改变协议版本、认证优先级、跳端口与 underlying-proxy 的互斥校验或运行时行为。
+`tuic` 类型没有版本参数：带 `token` 时按 v4；无 `token` 而带 `uuid` 时按 v5（需要 `password`），与 `tuic-v5` 相同。TUIC 节点编辑分别提供 v4 的 token 与 v5 的 UUID / 密码，不默认补用户名、UDP 开关、TLS 开关或 ShadowTLS；保留 QUIC/TLS 字段及跳端口参数，ALPN 字段清单不重复。私有 schema 的 `default_values` 提供展示用 `alpn=h3`、跳端口间隔 30 秒，不自动写入草稿；已有字段、旧别名、重复和未知声明仍须由客户端保留。该元数据不改变协议版本、认证优先级、跳端口与 underlying-proxy 的互斥校验或运行时行为。
 
 Hysteria 2 节点编辑提供密码、下载带宽、Salamander / Gecko 密码、QUIC/TLS 及跳端口字段；上传带宽是 Core 扩展，放入高级字段。不默认补用户名、UDP / TLS 开关或 ShadowTLS。展示默认值为 ALPN `h3`、跳端口间隔 30 秒，不推测带宽默认值，也不自动写入草稿；已有字段及冲突的两种混淆声明仍保留。混淆与跳端口 / 代理链的互斥校验、带宽解析和运行时行为没有修改。
 
