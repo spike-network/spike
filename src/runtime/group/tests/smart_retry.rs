@@ -145,7 +145,6 @@ fn candidate_tiers_shuffle_without_advancing_a_read_only_preview() {
 
 #[test]
 fn cold_or_invalid_backup_observations_use_half_a_second() {
-    let deadline = Duration::from_secs(10);
     for sample in [
         None,
         Some(0.0),
@@ -154,17 +153,38 @@ fn cold_or_invalid_backup_observations_use_half_a_second() {
         Some(10_000.0),
     ] {
         assert_eq!(
-            smart_backup_interval(sample, deadline),
+            smart_backup_interval(None, sample),
+            Duration::from_millis(500)
+        );
+        assert_eq!(
+            smart_backup_interval(
+                sample.filter(|value| !value.is_finite() || *value <= 0.0),
+                None
+            ),
             Duration::from_millis(500)
         );
     }
     assert_eq!(
-        smart_backup_interval(Some(40.0), deadline),
+        smart_backup_interval(None, Some(40.0)),
         Duration::from_millis(60)
     );
+}
+
+#[test]
+fn destination_delay_takes_precedence_and_is_not_capped() {
     assert_eq!(
-        smart_backup_interval(None, Duration::from_millis(200)),
-        Duration::from_millis(100)
+        smart_backup_interval(Some(20.0), Some(400.0)),
+        Duration::from_millis(30)
+    );
+    // A slow destination record is used as observed, unlike a slow member
+    // average, and the interval is not shortened to fit the dial deadline.
+    assert_eq!(
+        smart_backup_interval(Some(12_000.0), Some(40.0)),
+        Duration::from_millis(18_000)
+    );
+    assert_eq!(
+        smart_backup_interval(Some(0.0), Some(40.0)),
+        Duration::from_millis(60)
     );
 }
 

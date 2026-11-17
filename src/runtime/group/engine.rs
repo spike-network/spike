@@ -4593,7 +4593,7 @@ impl PolicyEngine {
         target_host: &str,
     ) -> Duration {
         let state = self.state.read().await;
-        let observed = state
+        let site_delay = state
             .smart_sites
             .get(&smart_site_key(&group.name, target_host, "TCP"))
             .filter(|record| {
@@ -4601,14 +4601,12 @@ impl PolicyEngine {
                     && record.member.eq_ignore_ascii_case(primary)
                     && record.recorded_at.elapsed() < SMART_SITE_TTL
             })
-            .and_then(|record| record.delay_ms.map(|delay| delay as f64))
-            .or_else(|| {
-                state
-                    .health
-                    .get(&health_key(&group.name, primary))
-                    .and_then(|health| health.first_data_delay_ms)
-            });
-        smart_backup_interval(observed, self.dial_opts.timeout)
+            .and_then(|record| record.delay_ms.map(|delay| delay as f64));
+        let primary_delay = state
+            .health
+            .get(&health_key(&group.name, primary))
+            .and_then(|health| health.first_data_delay_ms);
+        smart_backup_interval(site_delay, primary_delay)
     }
 
     pub(in crate::runtime::group) async fn dial_smart(
@@ -4649,7 +4647,9 @@ impl PolicyEngine {
                         attempt.context("smart connector task failed")?;
                     match result {
                         Ok(stream) => {
-                            attempts.shutdown().await;
+                            // Losers are aborted, not awaited, so the winner
+                            // is returned without waiting for them to unwind.
+                            attempts.abort_all();
                             self.record_smart_handshake_success(
                                 &group.name,
                                 &member,
@@ -4776,7 +4776,9 @@ impl PolicyEngine {
                         attempt.context("smart HTTP connector task failed")?;
                     match result {
                         Ok(mut dial) => {
-                            attempts.shutdown().await;
+                            // Losers are aborted, not awaited, so the winner
+                            // is returned without waiting for them to unwind.
+                            attempts.abort_all();
                             self.record_smart_handshake_success(
                                 &group.name,
                                 &member,

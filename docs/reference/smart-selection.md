@@ -24,15 +24,16 @@ as facts about a new route. Such newly unknown members join the second tier.
 TCP and explicit HTTP dialing start the next candidate immediately after a
 connector failure. A stalled connector also starts backups on a timer. The base
 interval is 1.5 times the selected destination's recent successful response delay,
-or the candidate's first-response delay. Without a valid observation from 1 to
-9,999 milliseconds, it defaults to 500 milliseconds. The interval is capped at
-half the configured overall dial deadline to leave room for a backup.
+used as observed, or else the candidate's first-response delay when it lies
+between 1 and 9,999 milliseconds. Without either, it defaults to 500
+milliseconds. The interval is not shortened to fit the overall dial
+deadline, so a slow observation can leave no backup before that deadline.
 
 Successive timer intervals are `base × 1, 2, 4, 8, 16, 32`, then repeat the last
 interval while candidates remain. A fast failure does not disable future timer
 attempts. The original overall deadline and configured probe admission limits
-remain in force. A winner cancels and joins abandoned connector tasks before
-returning its stream. None of these automatic decisions cancel established flows.
+remain in force. A winner aborts abandoned connector tasks and returns its
+stream without waiting for them to unwind. None of these automatic decisions cancel established flows.
 
 These tiers and timer constants describe Spike's behaviour. They do not assert
 identical random sequences, scoring-history storage, platform retransmission
