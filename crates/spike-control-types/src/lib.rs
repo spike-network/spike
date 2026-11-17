@@ -509,6 +509,10 @@ pub struct ControlTailscaleStatus {
     pub magic_dns_suffix: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub dns_servers: Vec<String>,
+    /// Tailnet split DNS routes: domains whose names this policy resolves
+    /// through the listed restricted nameservers.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub split_dns_routes: Vec<ControlTailscaleSplitDnsRoute>,
     pub health_issues: usize,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub peers: Vec<ControlTailscalePeerStatus>,
@@ -518,6 +522,17 @@ pub struct ControlTailscaleStatus {
     /// auth key. It stays set until the node registers again.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub auth_warning: Option<String>,
+}
+
+/// One tailnet split DNS route.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+pub struct ControlTailscaleSplitDnsRoute {
+    /// Lowercase domain without a trailing dot; it also covers subdomains.
+    pub domain: String,
+    /// Resolver addresses: an IP, `IP:port`, or a DNS-over-HTTPS URL. Only
+    /// IP resolvers are queried by Spike.
+    pub resolvers: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

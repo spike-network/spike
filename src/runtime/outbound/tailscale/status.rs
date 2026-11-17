@@ -68,6 +68,17 @@ pub(super) async fn query(binaries: &Binaries, socket: &Path) -> Result<serde_js
     .await
 }
 
+/// Tailnet DNS configuration, including split DNS routes. Older daemons may
+/// not support it, so callers treat failure as "unknown".
+pub(super) async fn query_dns(binaries: &Binaries, socket: &Path) -> Result<serde_json::Value> {
+    run(Command::new(&binaries.tailscale)
+        .arg(format!("--socket={}", socket.display()))
+        .arg("dns")
+        .arg("status")
+        .arg("--json"))
+    .await
+}
+
 pub(super) fn backend_state(value: &serde_json::Value) -> Result<BackendState> {
     serde_json::from_value(value.get("BackendState").cloned().unwrap_or_default())
         .map_err(|_| anyhow!("Invalid Tailscale daemon authorization state"))

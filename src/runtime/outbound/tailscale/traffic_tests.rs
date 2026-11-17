@@ -28,6 +28,7 @@ fn session(address: SocketAddr, custom_dns: Vec<SocketAddr>) -> Arc<TailscaleSes
         _policy_proxy: None,
         _dynamic_route_sink: None,
         magic_dns: Arc::new(RwLock::new(MagicDnsRecords::default())),
+        split_dns: Arc::new(RwLock::new(Vec::new())),
         custom_dns,
         prefer_ipv6: false,
         dns_cache: Mutex::new(HashMap::new()),
@@ -431,6 +432,45 @@ async fn custom_dns_cache_hits_do_not_add_physical_bytes() {
             expected
         );
         assert_eq!(owner.interface_traffic_snapshot(), before);
+        stop(&session).await;
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn split_dns_route_resolves_through_its_restricted_nameserver() {
+    tokio::time::timeout(Duration::from_secs(5), async {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let udp = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let server: SocketAddr = "100.64.0.53:53".parse().unwrap();
+        let session = session(listener.local_addr().unwrap(), Vec::new());
+        *session.split_dns.write().unwrap() = vec![SplitDnsRoute {
+            domain: "corp.example.test".into(),
+            resolvers: vec!["100.64.0.53".into()],
+        }];
+        let task = tokio::spawn(async move {
+            dns_peer(&listener, &udp, server, Reply::Answer).await;
+            dns_peer(&listener, &udp, server, Reply::Answer).await;
+        });
+        let owner = RuntimeMetrics::new();
+        assert_eq!(
+            owner
+                .outbound_traffic_context()
+                .scope(session.resolve_target("wiki.corp.example.test"))
+                .await
+                .unwrap(),
+            vec!["203.0.113.7".to_string(), "2001:db8::7".to_string()]
+        );
+        task.await.unwrap();
+        // Outside the route and without dns-server the host is left to the daemon.
+        assert!(
+            session
+                .resolve_target("other.example.test")
+                .await
+                .unwrap()
+                .is_empty()
+        );
         stop(&session).await;
     })
     .await

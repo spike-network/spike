@@ -5520,6 +5520,27 @@
       ],
       "type": "object"
     },
+    "ControlTailscaleSplitDnsRoute": {
+      "description": "One tailnet split DNS route.",
+      "properties": {
+        "domain": {
+          "description": "Lowercase domain without a trailing dot; it also covers subdomains.",
+          "type": "string"
+        },
+        "resolvers": {
+          "description": "Resolver addresses: an IP, `IP:port`, or a DNS-over-HTTPS URL. Only\nIP resolvers are queried by Spike.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        }
+      },
+      "required": [
+        "domain",
+        "resolvers"
+      ],
+      "type": "object"
+    },
     "ControlTailscaleStatus": {
       "properties": {
         "active_connections": {
@@ -5610,6 +5631,13 @@
             "string",
             "null"
           ]
+        },
+        "split_dns_routes": {
+          "description": "Tailnet split DNS routes: domains whose names this policy resolves\nthrough the listed restricted nameservers.",
+          "items": {
+            "$ref": "#/$defs/ControlTailscaleSplitDnsRoute"
+          },
+          "type": "array"
         },
         "state": {
           "description": "`idle`, `starting`, `ready`, or `failed`.",

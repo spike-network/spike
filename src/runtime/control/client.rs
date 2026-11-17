@@ -49,12 +49,12 @@ pub use spike_control_types::{
     ControlRuleSetMatch, ControlRuleSource, ControlRuleUsage, ControlRuleUsageEntry,
     ControlSessionPoolMetrics, ControlSmartGroup, ControlSmartMember,
     ControlSmartTcpRetransmissionMetrics, ControlStatusPayload, ControlTailscalePeerStatus,
-    ControlTailscaleStatus, ControlThroughputDirection, ControlThroughputTestRequest,
-    ControlThroughputTestStatus, ControlThroughputTestTask, ControlThroughputTestTasks,
-    ControlTrafficHistoryBucket, ControlTrafficMetrics, ControlTrafficOverview,
-    ControlTrafficPeriod, ControlTrafficRank, ControlTrafficRankings, ControlTrafficTotals,
-    ControlVirtualIpEntry, ControlVirtualIpLookup, ControlVirtualIpLookupRequest,
-    ControlWireGuardPeerStatus, ControlWireGuardStatus,
+    ControlTailscaleSplitDnsRoute, ControlTailscaleStatus, ControlThroughputDirection,
+    ControlThroughputTestRequest, ControlThroughputTestStatus, ControlThroughputTestTask,
+    ControlThroughputTestTasks, ControlTrafficHistoryBucket, ControlTrafficMetrics,
+    ControlTrafficOverview, ControlTrafficPeriod, ControlTrafficRank, ControlTrafficRankings,
+    ControlTrafficTotals, ControlVirtualIpEntry, ControlVirtualIpLookup,
+    ControlVirtualIpLookupRequest, ControlWireGuardPeerStatus, ControlWireGuardStatus,
 };
 
 /// Legacy runtime status keeps its existing gateway field type.

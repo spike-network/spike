@@ -391,6 +391,14 @@ fn control_tailscale_status(
         home_derp: status.home_derp,
         magic_dns_suffix: status.magic_dns_suffix,
         dns_servers: status.dns_servers,
+        split_dns_routes: status
+            .split_dns_routes
+            .into_iter()
+            .map(|route| crate::runtime::ControlTailscaleSplitDnsRoute {
+                domain: route.domain,
+                resolvers: route.resolvers,
+            })
+            .collect(),
         health_issues: status.health_issues,
         peers: status
             .peers

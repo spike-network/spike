@@ -62,6 +62,8 @@ const DNS_CACHE_TTL: Duration = Duration::from_secs(60);
 const MAX_DNS_CACHE_ENTRIES: usize = 1024;
 const MAX_STATUS_ADDRESSES: usize = 16;
 const MAX_STATUS_PEERS: usize = 256;
+const MAX_SPLIT_DNS_ROUTES: usize = 128;
+const MAX_SPLIT_DNS_RESOLVERS: usize = 8;
 const RUNTIME_STATUS_CACHE_TTL: Duration = Duration::from_secs(5);
 const MAX_RUNTIME_STATUS_CACHE_ENTRIES: usize = 256;
 
@@ -986,9 +988,57 @@ pub(crate) struct TailscaleSession {
     _policy_proxy: Option<PolicyHttpProxy>,
     _dynamic_route_sink: Option<Arc<DynamicRouteSink>>,
     magic_dns: Arc<RwLock<MagicDnsRecords>>,
+    split_dns: Arc<RwLock<Vec<SplitDnsRoute>>>,
     custom_dns: Vec<SocketAddr>,
     prefer_ipv6: bool,
     dns_cache: Mutex<HashMap<String, DnsCacheEntry>>,
+}
+
+/// A tailnet DNS route that sends one domain and its subdomains to
+/// restricted nameservers instead of the global resolvers.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct SplitDnsRoute {
+    /// Lowercase domain without a trailing dot.
+    pub domain: String,
+    /// Resolver addresses as delivered by the control plane.
+    pub resolvers: Vec<String>,
+}
+
+impl SplitDnsRoute {
+    fn matches(&self, host: &str) -> bool {
+        host == self.domain
+            || host
+                .strip_suffix(self.domain.as_str())
+                .is_some_and(|prefix| prefix.ends_with('.'))
+    }
+
+    /// Plain IP or IP:port resolvers, which are queried through the policy.
+    fn socket_resolvers(&self) -> Vec<SocketAddr> {
+        self.resolvers
+            .iter()
+            .filter_map(|resolver| parse_split_dns_resolver(resolver))
+            .collect()
+    }
+}
+
+fn parse_split_dns_resolver(value: &str) -> Option<SocketAddr> {
+    if let Ok(address) = value.parse::<SocketAddr>() {
+        return (address.port() != 0).then_some(address);
+    }
+    value
+        .trim_start_matches('[')
+        .trim_end_matches(']')
+        .parse::<IpAddr>()
+        .ok()
+        .map(|ip| SocketAddr::new(ip, 53))
+}
+
+/// The most specific split DNS route for `host`, if any.
+fn split_dns_route_for<'a>(routes: &'a [SplitDnsRoute], host: &str) -> Option<&'a SplitDnsRoute> {
+    routes
+        .iter()
+        .filter(|route| route.matches(host))
+        .max_by_key(|route| route.domain.len())
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1007,6 +1057,7 @@ pub(crate) struct TailscaleRuntimeStatus {
     pub home_derp: Option<String>,
     pub magic_dns_suffix: Option<String>,
     pub dns_servers: Vec<String>,
+    pub split_dns_routes: Vec<SplitDnsRoute>,
     pub health_issues: usize,
     pub peers: Vec<TailscalePeerStatus>,
     pub error: Option<String>,
@@ -1138,6 +1189,7 @@ impl TailscaleSession {
             _policy_proxy: policy_proxy,
             _dynamic_route_sink: dynamic_route_sink.map(Arc::new),
             magic_dns: Arc::new(RwLock::new(MagicDnsRecords::default())),
+            split_dns: Arc::new(RwLock::new(Vec::new())),
             custom_dns: config.dns_servers.clone(),
             prefer_ipv6: config.prefer_ipv6,
             dns_cache: Mutex::new(HashMap::new()),
@@ -1147,6 +1199,7 @@ impl TailscaleSession {
             &socket_path,
             session._dynamic_route_sink.as_deref(),
             &session.magic_dns,
+            &session.split_dns,
             timeout,
         )
         .await?;
@@ -1155,6 +1208,7 @@ impl TailscaleSession {
             socket_path,
             session._dynamic_route_sink.clone(),
             Arc::clone(&session.magic_dns),
+            Arc::clone(&session.split_dns),
             timeout,
             Arc::downgrade(&session),
         );
@@ -1304,7 +1358,15 @@ impl TailscaleSession {
         {
             return Ok(order_addresses(addresses, self.prefer_ipv6));
         }
-        if self.custom_dns.is_empty() {
+        let split_route = split_dns_route_for(
+            &self
+                .split_dns
+                .read()
+                .unwrap_or_else(|poisoned| poisoned.into_inner()),
+            &normalized,
+        )
+        .cloned();
+        if split_route.is_none() && self.custom_dns.is_empty() {
             return Ok(Vec::new());
         }
         if let Some(cached) = self
@@ -1317,11 +1379,35 @@ impl TailscaleSession {
         {
             return Ok(order_addresses(cached.addresses, self.prefer_ipv6));
         }
-        let addresses = self.resolve_custom_dns(&normalized).await?;
-        ensure!(
-            !addresses.is_empty(),
-            "Tailscale custom DNS returned no address for `{normalized}`"
-        );
+        let addresses = match &split_route {
+            Some(route) => {
+                let servers = route.socket_resolvers();
+                ensure!(
+                    !servers.is_empty(),
+                    "Tailscale split DNS route `{}` has no plain IP resolver for `{normalized}`",
+                    route.domain
+                );
+                let addresses = self
+                    .resolve_with_servers(&servers, &normalized, "split DNS")
+                    .await?;
+                ensure!(
+                    !addresses.is_empty(),
+                    "Tailscale split DNS route `{}` returned no address for `{normalized}`",
+                    route.domain
+                );
+                addresses
+            }
+            None => {
+                let addresses = self
+                    .resolve_with_servers(&self.custom_dns, &normalized, "custom DNS")
+                    .await?;
+                ensure!(
+                    !addresses.is_empty(),
+                    "Tailscale custom DNS returned no address for `{normalized}`"
+                );
+                addresses
+            }
+        };
         let mut cache = self
             .dns_cache
             .lock()
@@ -1398,11 +1484,16 @@ impl TailscaleSession {
         .await
     }
 
-    async fn resolve_custom_dns(&self, host: &str) -> Result<Vec<IpAddr>> {
+    async fn resolve_with_servers(
+        &self,
+        servers: &[SocketAddr],
+        host: &str,
+        purpose: &str,
+    ) -> Result<Vec<IpAddr>> {
         let query_types = if self.prefer_ipv6 { [28, 1] } else { [1, 28] };
         let mut addresses = Vec::new();
         let mut failures = Vec::new();
-        for server in &self.custom_dns {
+        for server in servers {
             for query_type in query_types {
                 match self.query_custom_dns(*server, host, query_type).await {
                     Ok(mut answer) => addresses.append(&mut answer),
@@ -1417,7 +1508,7 @@ impl TailscaleSession {
         addresses.dedup();
         if addresses.is_empty() && !failures.is_empty() {
             bail!(
-                "Tailscale custom DNS resolution of `{host}` failed: {}",
+                "Tailscale {purpose} resolution of `{host}` failed: {}",
                 failures.join("; ")
             );
         }
@@ -1990,6 +2081,7 @@ fn configured_runtime_status(
         home_derp: None,
         magic_dns_suffix: None,
         dns_servers: config.dns_servers.iter().map(ToString::to_string).collect(),
+        split_dns_routes: Vec::new(),
         health_issues: 0,
         peers: Vec::new(),
         error: None,
@@ -2034,6 +2126,11 @@ async fn session_runtime_status(
         return report;
     };
     report.active_connections = session.activity.active.load(Ordering::Acquire);
+    report.split_dns_routes = session
+        .split_dns
+        .read()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .clone();
     match session.process_state() {
         TailscaleProcessState::Idle => return report,
         TailscaleProcessState::Failed(error) => {
@@ -2915,12 +3012,28 @@ async fn refresh_dynamic_routes(
     socket_path: &Path,
     sink: Option<&DynamicRouteSink>,
     magic_dns: &RwLock<MagicDnsRecords>,
+    split_dns: &RwLock<Vec<SplitDnsRoute>>,
     timeout: Duration,
 ) -> Result<()> {
     let value = query_daemon_status(binaries, socket_path, timeout, "dynamic routes").await?;
     *magic_dns
         .write()
         .unwrap_or_else(|poisoned| poisoned.into_inner()) = magic_dns_from_status(&value);
+    // DNS routes come from a separate daemon query; a daemon that cannot
+    // report them keeps the previous routes instead of failing the session.
+    match tokio::time::timeout(timeout, status::query_dns(binaries, socket_path)).await {
+        Ok(Ok(dns)) => {
+            *split_dns
+                .write()
+                .unwrap_or_else(|poisoned| poisoned.into_inner()) =
+                split_dns_routes_from_status(&dns);
+        }
+        Ok(Err(error)) => debug!(
+            error = %format!("{error:#}"),
+            "Tailscale DNS status is unavailable; retaining split DNS routes"
+        ),
+        Err(_) => debug!("Tailscale DNS status query timed out; retaining split DNS routes"),
+    }
     if let Some(sink) = sink {
         let routes = dynamic_routes_from_status(&value);
         let route_count = routes.addresses.len();
@@ -2941,6 +3054,7 @@ fn spawn_dynamic_route_monitor(
     socket_path: PathBuf,
     sink: Option<Arc<DynamicRouteSink>>,
     magic_dns: Arc<RwLock<MagicDnsRecords>>,
+    split_dns: Arc<RwLock<Vec<SplitDnsRoute>>>,
     timeout: Duration,
     session: Weak<TailscaleSession>,
 ) {
@@ -2966,6 +3080,7 @@ fn spawn_dynamic_route_monitor(
                     &socket_path,
                     sink.as_deref(),
                     &magic_dns,
+                    &split_dns,
                     timeout,
                 )
                 .await
@@ -3004,6 +3119,39 @@ fn dynamic_routes_from_status(
                 .filter_map(|address| address.parse::<IpAddr>().ok())
         }));
     }
+    routes
+}
+
+/// Split DNS routes from `tailscale dns status --json`. Routes without a
+/// resolver only suppress forwarding in the daemon and are not listed.
+fn split_dns_routes_from_status(value: &serde_json::Value) -> Vec<SplitDnsRoute> {
+    let mut routes = value
+        .get("SplitDNSRoutes")
+        .and_then(serde_json::Value::as_object)
+        .into_iter()
+        .flatten()
+        .filter_map(|(domain, resolvers)| {
+            let domain = domain.trim().trim_end_matches('.').to_ascii_lowercase();
+            if domain.is_empty() {
+                return None;
+            }
+            let mut addresses = resolvers
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(|resolver| status_string(resolver.get("Addr")))
+                .collect::<Vec<_>>();
+            addresses.dedup();
+            addresses.truncate(MAX_SPLIT_DNS_RESOLVERS);
+            (!addresses.is_empty()).then(|| SplitDnsRoute {
+                domain: bounded_status_text(&domain),
+                resolvers: addresses,
+            })
+        })
+        .collect::<Vec<_>>();
+    routes.sort_by(|left, right| left.domain.cmp(&right.domain));
+    routes.dedup_by(|left, right| left.domain == right.domain);
+    routes.truncate(MAX_SPLIT_DNS_ROUTES);
     routes
 }
 
@@ -3808,6 +3956,70 @@ mod tests {
             89
         );
         assert!(parse_ping_latency_ms("no reply\n").is_err());
+    }
+
+    #[test]
+    fn split_dns_routes_are_normalized_bounded_and_matched_by_longest_suffix() {
+        let value = serde_json::json!({
+            "SplitDNSRoutes": {
+                "Corp.Example.Test.": [{"Addr": "100.64.0.53"}, {"Addr": "100.64.0.53"}],
+                "lab.corp.example.test": [{"Addr": "[2001:db8::53]:5353"}],
+                "suppressed.example.test": [],
+                "doh.example.test": [{"Addr": "https://dns.example.test/dns-query"}],
+                "": [{"Addr": "192.0.2.53"}]
+            }
+        });
+        let routes = split_dns_routes_from_status(&value);
+        assert_eq!(
+            routes,
+            vec![
+                SplitDnsRoute {
+                    domain: "corp.example.test".into(),
+                    resolvers: vec!["100.64.0.53".into()],
+                },
+                SplitDnsRoute {
+                    domain: "doh.example.test".into(),
+                    resolvers: vec!["https://dns.example.test/dns-query".into()],
+                },
+                SplitDnsRoute {
+                    domain: "lab.corp.example.test".into(),
+                    resolvers: vec!["[2001:db8::53]:5353".into()],
+                },
+            ]
+        );
+        assert!(split_dns_routes_from_status(&serde_json::json!({})).is_empty());
+        assert_eq!(
+            split_dns_route_for(&routes, "host.lab.corp.example.test").map(|r| r.domain.as_str()),
+            Some("lab.corp.example.test")
+        );
+        assert_eq!(
+            split_dns_route_for(&routes, "corp.example.test").map(|r| r.domain.as_str()),
+            Some("corp.example.test")
+        );
+        assert!(split_dns_route_for(&routes, "notcorp.example.test").is_none());
+        assert_eq!(
+            routes[0].socket_resolvers(),
+            vec!["100.64.0.53:53".parse::<SocketAddr>().unwrap()]
+        );
+        assert_eq!(
+            routes[2].socket_resolvers(),
+            vec!["[2001:db8::53]:5353".parse::<SocketAddr>().unwrap()]
+        );
+        assert!(routes[1].socket_resolvers().is_empty());
+        let many = serde_json::Value::Object(
+            (0..MAX_SPLIT_DNS_ROUTES + 5)
+                .map(|index| {
+                    (
+                        format!("d{index}.example.test"),
+                        serde_json::json!([{"Addr": "192.0.2.53"}]),
+                    )
+                })
+                .collect(),
+        );
+        assert_eq!(
+            split_dns_routes_from_status(&serde_json::json!({"SplitDNSRoutes": many})).len(),
+            MAX_SPLIT_DNS_ROUTES
+        );
     }
 
     #[test]

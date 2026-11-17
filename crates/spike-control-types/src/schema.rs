@@ -41,6 +41,7 @@ wire_types![
     ControlWireGuardPeerStatus,
     ControlTailscaleStatus,
     ControlTailscalePeerStatus,
+    ControlTailscaleSplitDnsRoute,
     ControlReadinessStatus,
     ControlReadinessCheck,
     ControlReadiness,

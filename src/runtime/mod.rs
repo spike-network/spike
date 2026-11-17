@@ -177,12 +177,12 @@ pub use control::client::{
     ControlRuleSetMatch, ControlRuleSource, ControlRuleUsage, ControlRuleUsageEntry,
     ControlSessionPoolMetrics, ControlSmartGroup, ControlSmartMember,
     ControlSmartTcpRetransmissionMetrics, ControlStatus, ControlTailscalePeerStatus,
-    ControlTailscaleStatus, ControlThroughputDirection, ControlThroughputTestRequest,
-    ControlThroughputTestStatus, ControlThroughputTestTask, ControlThroughputTestTasks,
-    ControlTrafficHistoryBucket, ControlTrafficMetrics, ControlTrafficOverview,
-    ControlTrafficPeriod, ControlTrafficRank, ControlTrafficRankings, ControlTrafficTotals,
-    ControlVirtualIpEntry, ControlVirtualIpLookup, ControlVirtualIpLookupRequest,
-    ControlWireGuardPeerStatus, ControlWireGuardStatus,
+    ControlTailscaleSplitDnsRoute, ControlTailscaleStatus, ControlThroughputDirection,
+    ControlThroughputTestRequest, ControlThroughputTestStatus, ControlThroughputTestTask,
+    ControlThroughputTestTasks, ControlTrafficHistoryBucket, ControlTrafficMetrics,
+    ControlTrafficOverview, ControlTrafficPeriod, ControlTrafficRank, ControlTrafficRankings,
+    ControlTrafficTotals, ControlVirtualIpEntry, ControlVirtualIpLookup,
+    ControlVirtualIpLookupRequest, ControlWireGuardPeerStatus, ControlWireGuardStatus,
 };
 pub use control::doctor::{
     DOCTOR_SCHEMA_VERSION, DoctorCheck, DoctorOptions, DoctorReport, DoctorStatus, DoctorSummary,
