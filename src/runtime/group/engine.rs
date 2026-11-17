@@ -2551,6 +2551,14 @@ impl PolicyEngine {
         let resolved = self
             .resolve_datagram_leaf_with_resolver(name, server, resolver.clone())
             .await?;
+        if let Some(error) = super::test_capability::unsupported_policy_test(
+            &resolved.leaf_name,
+            &resolved.leaf,
+            super::PolicyTestKind::NatType,
+            None,
+        ) {
+            return Err(error.into());
+        }
         let probe_timeout = probe_timeout(&resolved.leaf, self.table.test_timeout);
         let leaf_name = resolved.leaf_name;
         let outcome = timeout(
@@ -2623,6 +2631,14 @@ impl PolicyEngine {
             .clone()
             .or_else(|| self.table.proxy_test_udp.clone())
             .context("UDP test target is not configured; set proxy-test-udp or leaf test-udp")?;
+        if let Some(error) = super::test_capability::unsupported_policy_test(
+            &resolved.leaf_name,
+            &resolved.leaf,
+            super::PolicyTestKind::UdpRelay,
+            Some(IpAddr::V4(target.server)),
+        ) {
+            return Err(error.into());
+        }
         let probe_timeout = probe_timeout(&resolved.leaf, self.table.test_timeout);
         let leaf_name = resolved.leaf_name;
         let started = Instant::now();
@@ -2673,6 +2689,8 @@ impl PolicyEngine {
             "unknown policy `{name}`"
         );
         parse_http_url_ex(url).context("target must be an absolute http or https URL")?;
+        self.ensure_policy_test_supported(name, super::PolicyTestKind::ExternalIp)
+            .await?;
         let started = Instant::now();
         let outcome = timeout(
             self.table.test_timeout,

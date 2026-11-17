@@ -5,7 +5,7 @@ use crate::profile::{
     TestingConfig,
 };
 use crate::runtime::dns::DnsResolver;
-use crate::runtime::group::{HttpForwardMetadata, PolicyEngine};
+use crate::runtime::group::{HttpForwardMetadata, PolicyEngine, PolicyTestKind};
 use crate::runtime::observability::events::RuntimeEventLog;
 use crate::runtime::outbound::ResolvedAddresses;
 use crate::runtime::{
@@ -107,6 +107,7 @@ impl ThroughputTaskManager {
                 || engine.table().find_group(&policy).is_some(),
             "unknown throughput test policy `{policy}`"
         );
+        engine.ensure_leaf_test_supported(&policy, PolicyTestKind::Throughput)?;
         let upload = request.direction == ControlThroughputDirection::Upload;
         let url = request
             .url
@@ -284,6 +285,16 @@ impl ThroughputTaskManager {
                 return;
             }
         };
+        // A group is checked against the leaf it selects when the test runs.
+        if let Err(error) = run
+            .engine
+            .ensure_policy_test_supported(&run.policy, PolicyTestKind::Throughput)
+            .await
+        {
+            drop(permit);
+            self.fail(id, &format!("{error:#}"), 0, Duration::ZERO);
+            return;
+        }
         let started = Instant::now();
         if let Some(task) = self.update(id, |task| {
             task.status = ControlThroughputTestStatus::Running;

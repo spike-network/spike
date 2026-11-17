@@ -315,6 +315,16 @@ impl WireGuardConfig {
         self.dns_servers.is_empty()
     }
 
+    /// Whether a peer routes `address` through a non-default `allowed-ips`
+    /// entry, so the address belongs to the tunnel's private network.
+    pub(crate) fn routes_private_address(&self, address: IpAddr) -> bool {
+        self.peers.iter().any(|peer| {
+            peer.allowed_ips
+                .iter()
+                .any(|allowed| allowed.prefix > 0 && allowed.contains(address))
+        })
+    }
+
     fn local_ip_for(&self, remote: IpAddr) -> Option<IpAddr> {
         match remote {
             IpAddr::V4(_) => self.self_ipv4.map(IpAddr::V4),

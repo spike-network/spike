@@ -3685,13 +3685,14 @@ impl ControlPlane {
         {
             Ok((underlying, result)) => Ok(serde_json::json!({
                 "ok": result.ok,
+                "supported": true,
                 "revision": snap.revision,
                 "policy": policy,
                 "underlying": underlying,
                 "latency_ms": result.latency_ms,
                 "error": result.error,
             })),
-            Err(error) => Ok(control_error_value(format!("{error:#}"))),
+            Err(error) => Ok(policy_test_error_value(snap.revision, policy, &error)),
         }
     }
 
@@ -3716,12 +3717,14 @@ impl ControlPlane {
                             "policy": name,
                             "underlying": underlying,
                             "ok": result.ok,
+                            "supported": true,
                             "latency_ms": result.latency_ms,
                             "error": result.error,
                         }),
                         Err(error) => serde_json::json!({
                             "policy": name,
                             "ok": false,
+                            "supported": !crate::runtime::group::is_unsupported_policy_test(&error),
                             "error": format!("{error:#}"),
                         }),
                     }
@@ -3761,6 +3764,7 @@ impl ControlPlane {
                 };
                 Ok(serde_json::json!({
                     "ok": result.mapped_address.is_some(),
+                    "supported": true,
                     "revision": snap.revision,
                     "policy": policy,
                     "underlying": underlying,
@@ -3774,7 +3778,7 @@ impl ControlPlane {
                     "error": result.error,
                 }))
             }
-            Err(error) => Ok(control_error_value(format!("{error:#}"))),
+            Err(error) => Ok(policy_test_error_value(snap.revision, policy, &error)),
         }
     }
 
@@ -3817,6 +3821,7 @@ impl ControlPlane {
                 };
                 Ok(serde_json::json!({
                     "ok": result.mapped_address.is_some(),
+                    "supported": true,
                     "revision": snap.revision,
                     "policy": policy,
                     "matched_rule": matched_rule,
@@ -3831,7 +3836,7 @@ impl ControlPlane {
                     "error": result.error,
                 }))
             }
-            Err(error) => Ok(control_error_value(format!("{error:#}"))),
+            Err(error) => Ok(policy_test_error_value(snap.revision, &policy, &error)),
         }
     }
 
@@ -3852,6 +3857,7 @@ impl ControlPlane {
         {
             Ok(result) => Ok(serde_json::json!({
                 "ok": result.ip.is_some(),
+                "supported": true,
                 "revision": snap.revision,
                 "policy": policy,
                 "target": url,
@@ -3859,7 +3865,7 @@ impl ControlPlane {
                 "latency_ms": result.latency_ms,
                 "error": result.error,
             })),
-            Err(error) => Ok(control_error_value(format!("{error:#}"))),
+            Err(error) => Ok(policy_test_error_value(snap.revision, policy, &error)),
         }
     }
 
@@ -3916,6 +3922,7 @@ impl ControlPlane {
         {
             Ok(result) => Ok(serde_json::json!({
                 "ok": result.ip.is_some(),
+                "supported": true,
                 "revision": snap.revision,
                 "policy": policy,
                 "matched_rule": matched_rule,
@@ -3924,7 +3931,7 @@ impl ControlPlane {
                 "latency_ms": result.latency_ms,
                 "error": result.error,
             })),
-            Err(error) => Ok(control_error_value(format!("{error:#}"))),
+            Err(error) => Ok(policy_test_error_value(snap.revision, &policy, &error)),
         }
     }
 
@@ -5153,6 +5160,23 @@ impl crate::runtime::control_hooks::ControlHooks for ControlPlane {
     }
 }
 
+/// A failed policy test. A test that does not apply to the policy (for example
+/// the NAT type test through Tailscale without an exit node) is reported as a
+/// completed result with `supported: false`; other failures stay request errors.
+fn policy_test_error_value(revision: u64, policy: &str, error: &anyhow::Error) -> Value {
+    if crate::runtime::group::is_unsupported_policy_test(error) {
+        serde_json::json!({
+            "ok": false,
+            "supported": false,
+            "revision": revision,
+            "policy": policy,
+            "error": format!("{error:#}"),
+        })
+    } else {
+        control_error_value(format!("{error:#}"))
+    }
+}
+
 #[cfg(test)]
 mod connections_view_tests {
     use super::*;
@@ -5412,6 +5436,41 @@ fn parse_stun_server(body: &Value) -> Result<(String, String, u16)> {
 #[cfg(test)]
 mod stun_server_tests {
     use super::*;
+
+    #[test]
+    fn unsupported_policy_tests_complete_with_supported_false() {
+        let profile = crate::profile::parse_str(
+            "[Proxy]\nTailnet = tailscale, section-name=mock-tailnet\n\
+             [Tailscale mock-tailnet]\nauth-key = mock-secret\n",
+            &crate::profile::ParseOptions {
+                expand_includes: false,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let engine = crate::runtime::group::PolicyEngine::new(
+            crate::runtime::policy::PolicyTable::from_profile(&profile).unwrap(),
+        );
+        let error = engine
+            .ensure_leaf_test_supported("Tailnet", crate::runtime::group::PolicyTestKind::NatType)
+            .unwrap_err();
+        assert_eq!(
+            policy_test_error_value(7, "Tailnet", &error),
+            serde_json::json!({
+                "ok": false,
+                "supported": false,
+                "revision": 7,
+                "policy": "Tailnet",
+                "error": "NAT type test is unavailable for `Tailnet`: Tailscale without an exit node only reaches tailnet peers",
+            })
+        );
+        // Other failures stay request errors.
+        let error = anyhow::anyhow!("unknown policy `missing`");
+        assert_eq!(
+            policy_test_error_value(7, "missing", &error),
+            serde_json::json!({"ok": false, "error": "unknown policy `missing`"})
+        );
+    }
 
     #[test]
     fn accepts_default_and_bracketed_ipv6_server() {

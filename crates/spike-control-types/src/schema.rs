@@ -37,6 +37,7 @@ wire_types![
     ControlNetworkSummary,
     ControlPolicies,
     ControlPolicy,
+    ControlPolicyTestCapabilities,
     ControlWireGuardStatus,
     ControlWireGuardPeerStatus,
     ControlTailscaleStatus,

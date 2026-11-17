@@ -290,6 +290,21 @@ impl TailscaleConfig {
         self.exit_node == ExitNodeSelector::None
     }
 
+    /// Whether `address` is a tailnet address (100.64.0.0/10 or
+    /// fd7a:115c:a1e0::/48), reachable without an exit node.
+    pub(crate) fn routes_private_address(address: IpAddr) -> bool {
+        match address {
+            IpAddr::V4(address) => {
+                let [first, second, ..] = address.octets();
+                first == 100 && (second & 0xc0) == 64
+            }
+            IpAddr::V6(address) => {
+                let segments = address.segments();
+                segments[0] == 0xfd7a && segments[1] == 0x115c && segments[2] == 0xa1e0
+            }
+        }
+    }
+
     pub fn with_registered_identity(&self, owner: &Path, state_root: &Path) -> Result<Arc<Self>> {
         let mut config = self.clone();
         ensure!(

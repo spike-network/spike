@@ -1774,3 +1774,29 @@ transitions are written to the log, so they appear in the Logbook. The CLI's
 error text is never stored or published, because it can echo key material; only
 the verdict is kept. A registration failure that does not identify the auth key
 leaves no warning.
+
+## Policy test capabilities
+
+Each `GET /v1/policies` entry carries `test_capabilities`:
+
+```json
+{"external_ip": false, "nat_type": false, "throughput": false, "udp_relay": false,
+ "unsupported_reason": "Tailscale without an exit node only reaches tailnet peers"}
+```
+
+Tailscale without an exit node and WireGuard without `dns-server` only reach their
+private networks, so the external IP, NAT type and bandwidth tests are `false`.
+`udp_relay` is `true` only for UDP-capable policies whose UDP test target (leaf
+`test-udp`, else `proxy-test-udp`) is reachable: any target for other policies, a
+tailnet address (100.64.0.0/10, fd7a:115c:a1e0::/48) for such Tailscale policies,
+or an address inside a non-default `allowed-ips` peer route for such WireGuard
+policies. Responses without the field (older servers) mean every test applies.
+
+The test APIs reject an unsupported test immediately instead of waiting for the
+probe timeout. `POST /v1/policies/test-udp`, `test-nat-type` and `test-external-ip`
+(and the matching-rule forms) answer with `ok: false`, `supported: false`, the
+`revision`, `policy` and an `error` naming the policy and the reason; supported runs
+include `supported: true`. In the bulk UDP test each result carries `supported`.
+A group is checked against the leaf it resolves to (external IP: its current
+selection). Starting a bandwidth test on such a leaf fails with HTTP 400; for a
+group the task fails with the same error when it starts.

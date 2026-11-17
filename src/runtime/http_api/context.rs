@@ -162,12 +162,13 @@ pub(crate) async fn list_context_policies(
                 tailscale,
                 wireguard,
                 leaf.physical_dial_options(dial_options).ecn,
+                crate::runtime::group::policy_test_capabilities(leaf, engine.udp_test_target(leaf)),
             )
         })
         .collect::<Vec<_>>();
     let mut policies = stream::iter(policies)
         .map(
-            |(name, policy_type, udp, underlying, tailscale, wireguard, ecn)| {
+            |(name, policy_type, udp, underlying, tailscale, wireguard, ecn, test_capabilities)| {
                 let engine_scope = engine_scope.clone();
                 let directories = directories.clone();
                 async move {
@@ -205,6 +206,7 @@ pub(crate) async fn list_context_policies(
                         underlying_proxy: underlying,
                         tailscale,
                         wireguard,
+                        test_capabilities,
                     }
                 }
             },

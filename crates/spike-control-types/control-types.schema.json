@@ -3319,6 +3319,16 @@
             }
           ]
         },
+        "test_capabilities": {
+          "$ref": "#/$defs/ControlPolicyTestCapabilities",
+          "default": {
+            "external_ip": true,
+            "nat_type": true,
+            "throughput": true,
+            "udp_relay": true
+          },
+          "description": "Which policy tests apply to this policy. Absent in older responses,\nwhich means every test applies."
+        },
         "type": {
           "type": "string"
         },
@@ -3345,7 +3355,8 @@
       "required": [
         "name",
         "type",
-        "udp"
+        "udp",
+        "test_capabilities"
       ],
       "type": "object"
     },
@@ -3405,6 +3416,37 @@
       },
       "required": [
         "action"
+      ],
+      "type": "object"
+    },
+    "ControlPolicyTestCapabilities": {
+      "description": "Policy tests a client may offer for a policy. Tailscale without an exit\nnode and WireGuard without `dns-server` only reach their private networks:\nthe external IP, NAT type and bandwidth tests do not apply, and the UDP\nrelay test applies only when its target is a private tunnel address. The\ntest APIs reject an unsupported test immediately with `supported: false`.",
+      "properties": {
+        "external_ip": {
+          "type": "boolean"
+        },
+        "nat_type": {
+          "type": "boolean"
+        },
+        "throughput": {
+          "type": "boolean"
+        },
+        "udp_relay": {
+          "type": "boolean"
+        },
+        "unsupported_reason": {
+          "description": "Why some tests do not apply.",
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "external_ip",
+        "nat_type",
+        "throughput",
+        "udp_relay"
       ],
       "type": "object"
     },

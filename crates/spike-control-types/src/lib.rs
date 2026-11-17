@@ -442,6 +442,39 @@ pub struct ControlPolicy {
     pub tailscale: Option<ControlTailscaleStatus>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub wireguard: Option<ControlWireGuardStatus>,
+    /// Which policy tests apply to this policy. Absent in older responses,
+    /// which means every test applies.
+    #[serde(default)]
+    pub test_capabilities: ControlPolicyTestCapabilities,
+}
+
+/// Policy tests a client may offer for a policy. Tailscale without an exit
+/// node and WireGuard without `dns-server` only reach their private networks:
+/// the external IP, NAT type and bandwidth tests do not apply, and the UDP
+/// relay test applies only when its target is a private tunnel address. The
+/// test APIs reject an unsupported test immediately with `supported: false`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+pub struct ControlPolicyTestCapabilities {
+    pub external_ip: bool,
+    pub nat_type: bool,
+    pub throughput: bool,
+    pub udp_relay: bool,
+    /// Why some tests do not apply.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unsupported_reason: Option<String>,
+}
+
+impl Default for ControlPolicyTestCapabilities {
+    fn default() -> Self {
+        Self {
+            external_ip: true,
+            nat_type: true,
+            throughput: true,
+            udp_relay: true,
+            unsupported_reason: None,
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
