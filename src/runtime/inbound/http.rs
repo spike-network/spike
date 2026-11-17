@@ -2200,31 +2200,10 @@ fn proxy_basic_ok(headers: &[HeaderField], auth: &ProxyAuth) -> bool {
     if !scheme.eq_ignore_ascii_case("basic") {
         return false;
     }
-    let Ok(decoded) = b64_decode_std(token.trim()) else {
+    let Some(decoded) = crate::runtime::auth::decode_basic_credentials(token.trim()) else {
         return false;
     };
     auth.verify_http(&decoded)
-}
-
-fn b64_decode_std(input: &str) -> Result<String, ()> {
-    const T: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-    let mut bytes = Vec::new();
-    let mut buf = 0u32;
-    let mut bits = 0u32;
-    for c in input.bytes() {
-        if c == b'=' {
-            break;
-        }
-        let v = T.iter().position(|&x| x == c).ok_or(())? as u32;
-        buf = (buf << 6) | v;
-        bits += 6;
-        if bits >= 8 {
-            bits -= 8;
-            bytes.push((buf >> bits) as u8);
-            buf &= (1 << bits) - 1;
-        }
-    }
-    String::from_utf8(bytes).map_err(|_| ())
 }
 
 async fn write_error_response<S>(

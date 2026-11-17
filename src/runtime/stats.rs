@@ -2473,35 +2473,13 @@ fn api_authorized_value(value: &str, password: &str) -> bool {
     if !scheme.eq_ignore_ascii_case("basic") {
         return false;
     }
-    let Ok(decoded) = b64_decode_std(credentials.trim()) else {
+    let Some(decoded) = crate::runtime::auth::decode_basic_credentials(credentials.trim()) else {
         return false;
     };
     let supplied = decoded
         .split_once(':')
         .map_or(decoded.as_str(), |(_, password)| password);
     crate::runtime::auth::constant_time_eq(supplied.as_bytes(), password.as_bytes())
-}
-
-/// Minimal standard base64 decode (no padding required).
-fn b64_decode_std(input: &str) -> Result<String, ()> {
-    const T: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-    let mut bytes = Vec::new();
-    let mut buf = 0u32;
-    let mut bits = 0u32;
-    for c in input.bytes() {
-        if c == b'=' {
-            break;
-        }
-        let v = T.iter().position(|&x| x == c).ok_or(())? as u32;
-        buf = (buf << 6) | v;
-        bits += 6;
-        if bits >= 8 {
-            bits -= 8;
-            bytes.push((buf >> bits) as u8);
-            buf &= (1 << bits) - 1;
-        }
-    }
-    String::from_utf8(bytes).map_err(|_| ())
 }
 
 #[allow(dead_code)]

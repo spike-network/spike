@@ -86,9 +86,45 @@ pub(crate) fn constant_time_eq(expected: &[u8], actual: &[u8]) -> bool {
     difference == 0
 }
 
+/// The text carried by HTTP Basic credentials. Padding is optional, and
+/// anything from the first `=` on is ignored.
+pub(crate) fn decode_basic_credentials(token: &str) -> Option<String> {
+    use base64::Engine as _;
+    use base64::engine::{DecodePaddingMode, GeneralPurpose, GeneralPurposeConfig};
+    const ENGINE: GeneralPurpose = GeneralPurpose::new(
+        &base64::alphabet::STANDARD,
+        GeneralPurposeConfig::new()
+            .with_decode_padding_mode(DecodePaddingMode::RequireNone)
+            .with_decode_allow_trailing_bits(true),
+    );
+    let unpadded = token.split('=').next().unwrap_or_default();
+    String::from_utf8(ENGINE.decode(unpadded).ok()?).ok()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn basic_credentials_decode_with_or_without_padding() {
+        // "mock-user:mock-pass"
+        for token in ["bW9jay11c2VyOm1vY2stcGFzcw==", "bW9jay11c2VyOm1vY2stcGFzcw"] {
+            assert_eq!(
+                decode_basic_credentials(token).as_deref(),
+                Some("mock-user:mock-pass")
+            );
+        }
+        // Unused trailing bits and text after the padding are ignored.
+        assert_eq!(
+            decode_basic_credentials("YTp=ignored").as_deref(),
+            Some("a:")
+        );
+        assert_eq!(decode_basic_credentials("YTq").as_deref(), Some("a:"));
+        assert_eq!(decode_basic_credentials("").as_deref(), Some(""));
+        for token in ["bW9jay1 1c2Vy", "bW9j*y11", "/w"] {
+            assert_eq!(decode_basic_credentials(token), None, "{token}");
+        }
+    }
 
     #[test]
     fn parses_and_verifies_credentials() {
