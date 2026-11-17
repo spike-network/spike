@@ -1747,6 +1747,33 @@ pub struct ControlHttpCaptureRecords {
     pub records: Vec<ControlHttpCaptureRecord>,
 }
 
+/// Changes to the summary list that `ControlHttpCaptureRecords` returns
+/// without a page cursor, relative to a cursor from an earlier response.
+///
+/// Applying `removed_ids` and then upserting `records` by id to the list a
+/// client built from earlier responses yields the current summary list.
+/// When `reset` is true the client must discard its list instead: `records`
+/// is then the complete current list and `removed_ids` is empty.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+pub struct ControlHttpCaptureChanges {
+    pub schema_version: u32,
+    pub ok: bool,
+    /// Opaque cursor to pass back as `since`; it names this store instance
+    /// and `revision`.
+    pub cursor: String,
+    /// Store revision this response reflects. It only increases within one
+    /// store instance.
+    pub revision: u64,
+    /// The cursor was missing, malformed, from another store instance, or
+    /// older than the retained change history (for example across a clear).
+    pub reset: bool,
+    /// Summaries added or changed after the cursor, in ascending id order.
+    pub records: Vec<ControlHttpCaptureRecord>,
+    /// Ids that left the summary list after the cursor.
+    pub removed_ids: Vec<u64>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct ControlConnectionDecisionTrace {

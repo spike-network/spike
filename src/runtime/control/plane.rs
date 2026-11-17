@@ -1447,6 +1447,13 @@ impl ControlPlane {
         self.conn_log.http_capture().records().await
     }
 
+    pub async fn http_capture_changes(
+        &self,
+        since: Option<&str>,
+    ) -> crate::runtime::ControlHttpCaptureChanges {
+        self.conn_log.http_capture().changes(since).await
+    }
+
     pub async fn http_capture_records_after(
         &self,
         after: u64,

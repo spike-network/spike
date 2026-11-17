@@ -1038,6 +1038,15 @@ control one bounded session through these authenticated routes:
   order. The default page size is 200 and the maximum is 500. Clients can use
   the last returned ID as the next cursor. Bodies remain available only through
   the detail route.
+- `GET /spike/http-capture/changes?since=<cursor>` keeps a copy of the recent
+  summary list current without refetching it. The response carries `cursor`,
+  the store `revision` it reflects, `records` added or changed after `since`
+  (ascending id), and `removed_ids` that left the list. Apply `removed_ids`,
+  then replace or insert `records` by id, and send the returned `cursor` next
+  time. When `reset` is true (no or unknown cursor, another Core instance, a
+  clear, a `memory_summary_limit` change, or a cursor older than the retained
+  removal history) discard the copy: `records` is then the complete list. The
+  private embedded command `http_capture_changes` takes the same `since`.
 - `GET /spike/http-capture/records/{id}` returns one authorized detail record,
   loading captured bodies from disk and encoding them as base64.
 - `POST /spike/http-capture/edit` edits one setting and returns the status.

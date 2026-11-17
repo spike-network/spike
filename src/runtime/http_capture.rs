@@ -1,8 +1,8 @@
 use crate::runtime::{
-    CONTROL_HTTP_CAPTURE_SCHEMA_VERSION, ControlClientMetadata, ControlHttpCaptureEdit,
-    ControlHttpCaptureFilter, ControlHttpCaptureFilterMode, ControlHttpCaptureHeader,
-    ControlHttpCaptureRecord, ControlHttpCaptureRecords, ControlHttpCaptureSettings,
-    ControlHttpCaptureStatus, ControlProcessMetadata,
+    CONTROL_HTTP_CAPTURE_SCHEMA_VERSION, ControlClientMetadata, ControlHttpCaptureChanges,
+    ControlHttpCaptureEdit, ControlHttpCaptureFilter, ControlHttpCaptureFilterMode,
+    ControlHttpCaptureHeader, ControlHttpCaptureRecord, ControlHttpCaptureRecords,
+    ControlHttpCaptureSettings, ControlHttpCaptureStatus, ControlProcessMetadata,
 };
 use anyhow::{Result, bail};
 use base64::Engine as _;
@@ -22,6 +22,9 @@ const MIN_REQUEST_LIMIT: usize = 1;
 const MAX_REQUEST_LIMIT: usize = 10_000;
 const MIN_MEMORY_SUMMARY_LIMIT: usize = 1;
 const MAX_MEMORY_SUMMARY_LIMIT: usize = 1_000;
+/// Removals from the summary list kept for change cursors; a cursor older
+/// than the oldest dropped removal gets a full list instead.
+const MAX_SUMMARY_REMOVALS: usize = 2 * MAX_MEMORY_SUMMARY_LIMIT;
 
 #[derive(Debug, Default)]
 struct HttpCaptureState {
@@ -31,12 +34,86 @@ struct HttpCaptureState {
     stop_reason: Option<String>,
     captured_bytes: u64,
     sequence: u64,
-    records: VecDeque<ControlHttpCaptureRecord>,
+    /// In ascending id order: ids are allocated under the write lock.
+    records: VecDeque<CapturedRecord>,
+    /// Bumped by every change to `records` and to the summary window.
+    revision: u64,
+    /// Change cursors older than this cannot be answered incrementally.
+    changes_floor: u64,
+    /// `(revision, id)` for records that left the summary window, oldest
+    /// first, bounded by `MAX_SUMMARY_REMOVALS`.
+    summary_removals: VecDeque<(u64, u64)>,
+}
+
+#[derive(Debug)]
+struct CapturedRecord {
+    /// Revision of the last change to `record`.
+    revision: u64,
+    record: ControlHttpCaptureRecord,
+}
+
+impl HttpCaptureState {
+    fn bump_revision(&mut self) -> u64 {
+        self.revision = self.revision.saturating_add(1);
+        self.revision
+    }
+
+    /// Makes every older change cursor fall back to a full list.
+    fn reset_changes(&mut self) {
+        self.changes_floor = self.bump_revision();
+        self.summary_removals.clear();
+    }
+
+    fn record(&self, id: u64) -> Option<&ControlHttpCaptureRecord> {
+        let index = self.record_index(id)?;
+        Some(&self.records[index].record)
+    }
+
+    fn record_index(&self, id: u64) -> Option<usize> {
+        let index = self.records.partition_point(|entry| entry.record.id < id);
+        (self.records.get(index)?.record.id == id).then_some(index)
+    }
+
+    /// Mutable access to a record that marks it changed.
+    fn update(&mut self, id: u64) -> Option<&mut ControlHttpCaptureRecord> {
+        let index = self.record_index(id)?;
+        let revision = self.bump_revision();
+        let entry = &mut self.records[index];
+        entry.revision = revision;
+        Some(&mut entry.record)
+    }
+
+    fn push(&mut self, record: ControlHttpCaptureRecord) {
+        let revision = self.bump_revision();
+        self.records.push_back(CapturedRecord { revision, record });
+        let limit = self.settings.memory_summary_limit;
+        if let Some(index) = self.records.len().checked_sub(limit.saturating_add(1)) {
+            let id = self.records[index].record.id;
+            if self.summary_removals.len() >= MAX_SUMMARY_REMOVALS
+                && let Some((dropped, _)) = self.summary_removals.pop_front()
+            {
+                self.changes_floor = self.changes_floor.max(dropped);
+            }
+            self.summary_removals.push_back((revision, id));
+        }
+    }
+
+    /// The newest `memory_summary_limit` records, in ascending id order.
+    fn summary_window(&self) -> impl Iterator<Item = &CapturedRecord> {
+        let skip = self
+            .records
+            .len()
+            .saturating_sub(self.settings.memory_summary_limit);
+        self.records.iter().skip(skip)
+    }
 }
 
 #[derive(Debug)]
 pub struct HttpCaptureStore {
     next_id: AtomicU64,
+    /// Distinguishes change cursors of this store from those of a store a
+    /// restarted runtime created.
+    epoch: u64,
     storage_path: PathBuf,
     state: RwLock<HttpCaptureState>,
 }
@@ -154,8 +231,10 @@ impl HttpCaptureStore {
                 "remove stale HTTP capture directory failed"
             );
         }
+        static NEXT_EPOCH: AtomicU64 = AtomicU64::new(0);
         Self {
             next_id: AtomicU64::new(1),
+            epoch: unix_time_millis().wrapping_add(NEXT_EPOCH.fetch_add(1, Ordering::Relaxed)),
             storage_path,
             state: RwLock::new(HttpCaptureState::default()),
         }
@@ -172,7 +251,12 @@ impl HttpCaptureStore {
         let now = unix_time_millis();
         let mut state = self.state.write().await;
         let was_enabled = state.settings.enabled;
+        let summary_limit_changed =
+            state.settings.memory_summary_limit != settings.memory_summary_limit;
         state.settings = settings;
+        if summary_limit_changed {
+            state.reset_changes();
+        }
         if state.settings.enabled && !was_enabled {
             state.started_unix_ms = Some(now);
             state.stopped_unix_ms = None;
@@ -215,6 +299,7 @@ impl HttpCaptureStore {
         state.records.clear();
         state.captured_bytes = 0;
         state.sequence = state.sequence.saturating_add(1);
+        state.reset_changes();
         let status = status(&state, &self.storage_path);
         drop(state);
         match tokio::fs::remove_dir_all(&self.storage_path).await {
@@ -238,16 +323,60 @@ impl HttpCaptureStore {
             ok: true,
             sequence: state.sequence,
             records: state
-                .records
-                .iter()
-                .rev()
-                .take(state.settings.memory_summary_limit)
-                .cloned()
-                .collect::<Vec<_>>()
-                .into_iter()
-                .rev()
+                .summary_window()
+                .map(|entry| entry.record.clone())
                 .collect(),
         }
+    }
+
+    /// Changes to the `records` summary list after `since`, a cursor from an
+    /// earlier response; without a usable cursor, the full list with `reset`.
+    pub async fn changes(&self, since: Option<&str>) -> ControlHttpCaptureChanges {
+        let now = unix_time_millis();
+        let mut state = self.state.write().await;
+        expire(&mut state, now);
+        let since = since
+            .and_then(|cursor| self.parse_cursor(cursor))
+            .filter(|revision| (state.changes_floor..=state.revision).contains(revision));
+        let (records, removed_ids) = match since {
+            Some(since) => (
+                state
+                    .summary_window()
+                    .filter(|entry| entry.revision > since)
+                    .map(|entry| entry.record.clone())
+                    .collect(),
+                state
+                    .summary_removals
+                    .iter()
+                    .filter(|(revision, _)| *revision > since)
+                    .map(|(_, id)| *id)
+                    .collect(),
+            ),
+            None => (
+                state
+                    .summary_window()
+                    .map(|entry| entry.record.clone())
+                    .collect(),
+                Vec::new(),
+            ),
+        };
+        ControlHttpCaptureChanges {
+            schema_version: CONTROL_HTTP_CAPTURE_SCHEMA_VERSION,
+            ok: true,
+            cursor: format!("{:x}-{}", self.epoch, state.revision),
+            revision: state.revision,
+            reset: since.is_none(),
+            records,
+            removed_ids,
+        }
+    }
+
+    fn parse_cursor(&self, cursor: &str) -> Option<u64> {
+        let (epoch, revision) = cursor.split_once('-')?;
+        if u64::from_str_radix(epoch, 16).ok()? != self.epoch {
+            return None;
+        }
+        revision.parse().ok()
     }
 
     pub(crate) async fn records_after(
@@ -263,6 +392,7 @@ impl HttpCaptureStore {
             records: state
                 .records
                 .iter()
+                .map(|entry| &entry.record)
                 .filter(|record| record.id > after)
                 .take(limit.clamp(1, 500))
                 .cloned()
@@ -273,7 +403,7 @@ impl HttpCaptureStore {
     pub async fn record(&self, id: u64) -> Option<ControlHttpCaptureRecord> {
         let mut record = {
             let state = self.state.read().await;
-            state.records.iter().find(|record| record.id == id).cloned()
+            state.record(id).cloned()
         }
         .or_else(|| self.read_record(id).ok().flatten())?;
         record.request_body_base64 = self.read_body(id, true).await;
@@ -328,7 +458,7 @@ impl HttpCaptureStore {
             process: begin.process,
             client: begin.client,
         };
-        state.records.push_back(record.clone());
+        state.push(record.clone());
         state.sequence = state.sequence.saturating_add(1);
         if state.records.len() >= state.settings.request_limit {
             stop(&mut state, now, "request_limit");
@@ -350,7 +480,7 @@ impl HttpCaptureStore {
             .iter()
             .map(|header| header.name.len().saturating_add(header.value.len()) as u64)
             .sum::<u64>();
-        let Some(record) = state.records.iter_mut().find(|record| record.id == id) else {
+        let Some(record) = state.update(id) else {
             return;
         };
         record.completed_unix_ms = Some(now);
@@ -380,7 +510,7 @@ impl HttpCaptureStore {
             .iter()
             .map(|header| header.name.len().saturating_add(header.value.len()) as u64)
             .sum::<u64>();
-        let Some(record) = state.records.iter_mut().find(|record| record.id == id) else {
+        let Some(record) = state.update(id) else {
             return;
         };
         record.response_trailers = trailers;
@@ -405,7 +535,7 @@ impl HttpCaptureStore {
     async fn fail_inner(&self, id: u64, error: String, incomplete_response: bool) {
         let now = unix_time_millis();
         let mut state = self.state.write().await;
-        let Some(record) = state.records.iter_mut().find(|record| record.id == id) else {
+        let Some(record) = state.update(id) else {
             return;
         };
         record.completed_unix_ms = Some(now);
@@ -440,8 +570,7 @@ impl HttpCaptureStore {
     ) -> Option<HttpCaptureBodyWriter> {
         {
             let state = self.state.read().await;
-            if !state.settings.capture_bodies || !state.records.iter().any(|record| record.id == id)
-            {
+            if !state.settings.capture_bodies || state.record(id).is_none() {
                 return None;
             }
         }
@@ -539,7 +668,7 @@ impl HttpCaptureStore {
         )
         .unwrap_or(usize::MAX);
         let stored = body.len().min(remaining);
-        let Some(record) = state.records.iter_mut().find(|record| record.id == id) else {
+        let Some(record) = state.update(id) else {
             return;
         };
         if request {
@@ -563,7 +692,7 @@ impl HttpCaptureStore {
     async fn reserve_body_bytes(&self, id: u64, requested: usize) -> usize {
         let now = unix_time_millis();
         let mut state = self.state.write().await;
-        if !state.settings.capture_bodies || !state.records.iter().any(|record| record.id == id) {
+        if !state.settings.capture_bodies || state.record(id).is_none() {
             return 0;
         }
         let remaining = state
@@ -592,7 +721,7 @@ impl HttpCaptureStore {
         truncated: bool,
     ) {
         let mut state = self.state.write().await;
-        let Some(record) = state.records.iter_mut().find(|record| record.id == id) else {
+        let Some(record) = state.update(id) else {
             return;
         };
         if request {
@@ -1085,6 +1214,299 @@ mod tests {
                 .collect::<Vec<_>>(),
             vec![4, 5]
         );
+    }
+
+    /// Client-side list kept in sync through `changes`.
+    #[derive(Default)]
+    struct Mirror {
+        cursor: Option<String>,
+        records: std::collections::BTreeMap<u64, ControlHttpCaptureRecord>,
+    }
+
+    impl Mirror {
+        async fn sync(&mut self, store: &HttpCaptureStore) -> ControlHttpCaptureChanges {
+            let changes = store.changes(self.cursor.as_deref()).await;
+            if changes.reset {
+                assert!(changes.removed_ids.is_empty());
+                self.records.clear();
+            }
+            for id in &changes.removed_ids {
+                self.records.remove(id);
+            }
+            for record in &changes.records {
+                self.records.insert(record.id, record.clone());
+            }
+            assert!(
+                changes
+                    .records
+                    .windows(2)
+                    .all(|pair| pair[0].id < pair[1].id),
+                "changed records are in ascending id order"
+            );
+            self.cursor = Some(changes.cursor.clone());
+            assert_eq!(
+                self.records.values().cloned().collect::<Vec<_>>(),
+                store.records().await.records,
+                "the mirror matches the summary snapshot"
+            );
+            changes
+        }
+
+        fn ids(changes: &ControlHttpCaptureChanges) -> Vec<u64> {
+            changes.records.iter().map(|record| record.id).collect()
+        }
+    }
+
+    async fn enabled_store(name: &str, memory_summary_limit: usize) -> HttpCaptureStore {
+        let store = store(name);
+        store
+            .configure(ControlHttpCaptureSettings {
+                enabled: true,
+                memory_summary_limit,
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        store
+    }
+
+    #[tokio::test]
+    async fn changes_without_a_cursor_return_the_full_summary_list() {
+        let store = enabled_store("changes-full", 2).await;
+        let empty = store.changes(None).await;
+        assert!(empty.reset);
+        assert!(empty.records.is_empty() && empty.removed_ids.is_empty());
+        for index in 0..3 {
+            store
+                .begin(begin(&format!("http://example.test/{index}")))
+                .await
+                .unwrap();
+        }
+        let full = store.changes(None).await;
+        assert!(full.reset);
+        assert_eq!(full.records, store.records().await.records);
+        assert_eq!(Mirror::ids(&full), vec![2, 3]);
+        assert!(full.revision > empty.revision);
+        assert!(full.cursor.ends_with(&format!("-{}", full.revision)));
+    }
+
+    #[tokio::test]
+    async fn changes_report_new_and_updated_records_once() {
+        let store = enabled_store("changes-updates", 10).await;
+        let mut mirror = Mirror::default();
+        let first = store.begin(begin("http://example.test/one")).await.unwrap();
+        assert!(mirror.sync(&store).await.reset);
+
+        let second = store.begin(begin("http://example.test/two")).await.unwrap();
+        let added = mirror.sync(&store).await;
+        assert!(!added.reset);
+        assert_eq!(Mirror::ids(&added), vec![second]);
+        assert!(added.removed_ids.is_empty());
+
+        let unchanged = mirror.sync(&store).await;
+        assert!(!unchanged.reset);
+        assert!(unchanged.records.is_empty() && unchanged.removed_ids.is_empty());
+        assert_eq!(unchanged.revision, added.revision);
+        assert_eq!(unchanged.cursor, added.cursor);
+
+        store.complete(first, 200, Vec::new()).await;
+        let completed = mirror.sync(&store).await;
+        assert_eq!(Mirror::ids(&completed), vec![first]);
+        assert_eq!(completed.records[0].status_code, Some(200));
+
+        store
+            .record_response_trailers(
+                second,
+                vec![ControlHttpCaptureHeader {
+                    name: "Grpc-Status".into(),
+                    value: "0".into(),
+                }],
+            )
+            .await;
+        store.fail_response(first, "origin reset").await;
+        let both = mirror.sync(&store).await;
+        assert_eq!(Mirror::ids(&both), vec![first, second]);
+        assert_eq!(both.records[0].error.as_deref(), Some("origin reset"));
+        assert_eq!(both.records[1].response_trailers.len(), 1);
+
+        store.record_request_body(second, b"body", 4, false).await;
+        let body = mirror.sync(&store).await;
+        assert_eq!(Mirror::ids(&body), vec![second]);
+        assert_eq!(body.records[0].request_body_bytes, 4);
+        assert!(body.records[0].request_body_base64.is_none());
+    }
+
+    #[tokio::test]
+    async fn changes_report_streamed_body_completion() {
+        let store = Arc::new(enabled_store("changes-stream", 10).await);
+        let id = store
+            .begin(begin("http://example.test/stream"))
+            .await
+            .unwrap();
+        let mut mirror = Mirror::default();
+        mirror.sync(&store).await;
+        let mut writer = store.body_writer(id, false).await.unwrap();
+        writer.observe(b"chunk").await;
+        writer.finish().await;
+        let finished = mirror.sync(&store).await;
+        assert_eq!(Mirror::ids(&finished), vec![id]);
+        assert_eq!(finished.records[0].response_body_bytes, 5);
+    }
+
+    #[tokio::test]
+    async fn changes_report_records_leaving_the_summary_window() {
+        let store = enabled_store("changes-window", 2).await;
+        let mut mirror = Mirror::default();
+        let one = store.begin(begin("http://example.test/1")).await.unwrap();
+        let two = store.begin(begin("http://example.test/2")).await.unwrap();
+        mirror.sync(&store).await;
+
+        let three = store.begin(begin("http://example.test/3")).await.unwrap();
+        let evicted = mirror.sync(&store).await;
+        assert_eq!(Mirror::ids(&evicted), vec![three]);
+        assert_eq!(evicted.removed_ids, vec![one]);
+
+        // A record that was added and pushed out between two reads is
+        // reported only as removed; changes outside the window are hidden.
+        store.complete(one, 204, Vec::new()).await;
+        let four = store.begin(begin("http://example.test/4")).await.unwrap();
+        let five = store.begin(begin("http://example.test/5")).await.unwrap();
+        let six = store.begin(begin("http://example.test/6")).await.unwrap();
+        let batch = mirror.sync(&store).await;
+        assert_eq!(Mirror::ids(&batch), vec![five, six]);
+        assert_eq!(batch.removed_ids, vec![two, three, four]);
+    }
+
+    #[tokio::test]
+    async fn clear_and_summary_limit_changes_require_a_full_list() {
+        let store = enabled_store("changes-clear", 3).await;
+        let mut mirror = Mirror::default();
+        store.begin(begin("http://example.test/1")).await.unwrap();
+        mirror.sync(&store).await;
+        let before_clear = mirror.cursor.clone();
+
+        store.clear().await;
+        let cleared = mirror.sync(&store).await;
+        assert!(cleared.reset);
+        assert!(cleared.records.is_empty());
+        // An unchanged reader after the reset stays incremental.
+        assert!(!mirror.sync(&store).await.reset);
+        assert!(store.changes(before_clear.as_deref()).await.reset);
+
+        let next = store.begin(begin("http://example.test/2")).await.unwrap();
+        let added = mirror.sync(&store).await;
+        assert!(!added.reset);
+        assert_eq!(Mirror::ids(&added), vec![next]);
+
+        let mut settings = store.status().await.settings;
+        settings.memory_summary_limit = 1;
+        store.configure(settings.clone()).await.unwrap();
+        assert!(mirror.sync(&store).await.reset);
+        // Reapplying the same limit keeps cursors valid.
+        store.configure(settings).await.unwrap();
+        assert!(!mirror.sync(&store).await.reset);
+    }
+
+    #[tokio::test]
+    async fn unusable_cursors_return_the_full_list() {
+        let store = enabled_store("changes-cursor", 5).await;
+        store.begin(begin("http://example.test/1")).await.unwrap();
+        let current = store.changes(None).await;
+        let other = enabled_store("changes-cursor-other", 5).await;
+        let foreign = other.changes(None).await.cursor;
+        assert_ne!(foreign, current.cursor);
+        let (epoch, _) = current.cursor.split_once('-').unwrap();
+        for cursor in [
+            foreign,
+            "garbage".to_string(),
+            format!("{epoch}-x"),
+            format!("{epoch}-{}", current.revision + 1),
+            format!("zz-{}", current.revision),
+        ] {
+            let changes = store.changes(Some(cursor.as_str())).await;
+            assert!(changes.reset, "{cursor} forces a full list");
+            assert_eq!(changes.records, current.records);
+            assert!(changes.removed_ids.is_empty());
+        }
+        assert!(!store.changes(Some(&current.cursor)).await.reset);
+    }
+
+    #[tokio::test]
+    async fn cursors_older_than_retained_removals_return_the_full_list() {
+        let store = store("changes-stale");
+        store
+            .configure(ControlHttpCaptureSettings {
+                enabled: true,
+                memory_summary_limit: 1,
+                request_limit: MAX_REQUEST_LIMIT,
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        store.begin(begin("http://example.test/0")).await.unwrap();
+        let stale = store.changes(None).await.cursor;
+        for index in 0..MAX_SUMMARY_REMOVALS {
+            store
+                .begin(begin(&format!("http://example.test/{index}")))
+                .await
+                .unwrap();
+        }
+        // Exactly the retained removals: the old cursor still works.
+        let retained = store.changes(Some(&stale)).await;
+        assert!(!retained.reset);
+        assert_eq!(retained.removed_ids.len(), MAX_SUMMARY_REMOVALS);
+        let mut mirror = Mirror::default();
+        mirror.sync(&store).await;
+
+        store
+            .begin(begin("http://example.test/last"))
+            .await
+            .unwrap();
+        assert!(store.changes(Some(&stale)).await.reset);
+        // A reader that kept up is unaffected by the dropped history.
+        let recent = mirror.sync(&store).await;
+        assert!(!recent.reset);
+        assert_eq!(recent.removed_ids.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn changes_track_the_snapshot_through_mixed_operations() {
+        let store = Arc::new(enabled_store("changes-mixed", 4).await);
+        let mut mirror = Mirror::default();
+        let mut ids = Vec::new();
+        for step in 0u64..60 {
+            match step % 7 {
+                0 | 3 | 5 => ids.push(
+                    store
+                        .begin(begin(&format!("http://example.test/{step}")))
+                        .await
+                        .unwrap(),
+                ),
+                1 => {
+                    if let Some(id) = ids.iter().rev().nth(2) {
+                        store.complete(*id, 200, Vec::new()).await;
+                    }
+                }
+                2 => {
+                    if let Some(id) = ids.first() {
+                        store.fail(*id, "mock failure").await;
+                    }
+                }
+                4 if step % 3 == 0 => {
+                    store.clear().await;
+                    ids.clear();
+                }
+                _ => {
+                    if let Some(id) = ids.last() {
+                        store.record_request_body(*id, b"mock", 4, false).await;
+                    }
+                }
+            }
+            if step % 2 == 0 {
+                mirror.sync(&store).await;
+            }
+        }
+        mirror.sync(&store).await;
     }
 
     #[tokio::test]

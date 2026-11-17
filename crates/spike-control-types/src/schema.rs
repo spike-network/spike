@@ -117,6 +117,7 @@ wire_types![
     ControlHttpCaptureRecord,
     ControlHttpCaptureStatus,
     ControlHttpCaptureRecords,
+    ControlHttpCaptureChanges,
     ControlConnectionDecisionTrace,
     ControlConnectionDnsDecision,
     ControlConnectionRouteDecision,

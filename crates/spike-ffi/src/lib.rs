@@ -342,6 +342,13 @@ pub enum RuntimeRequest {
         )]
         limit: usize,
     },
+    /// Changes to the `http_capture_records` summary list after `since`, a
+    /// cursor from an earlier response; without a usable cursor the full
+    /// list with `reset: true`.
+    HttpCaptureChanges {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        since: Option<String>,
+    },
     HttpCaptureRecord {
         id: u64,
     },
@@ -866,6 +873,10 @@ impl SpikeRuntime {
                     None => plane.http_capture_records().await,
                 };
                 serde_json::to_value(records).context("serialize HTTP capture records")
+            }
+            RuntimeRequest::HttpCaptureChanges { since } => {
+                serde_json::to_value(plane.http_capture_changes(since.as_deref()).await)
+                    .context("serialize HTTP capture changes")
             }
             RuntimeRequest::HttpCaptureRecord { id } => {
                 let record = plane
@@ -4910,6 +4921,16 @@ mod tests {
                 limit: 50,
             },
             json!({"command":"http_capture_records","after":7,"limit":50}),
+        );
+        assert_round_trip(
+            &RuntimeRequest::HttpCaptureChanges { since: None },
+            json!({"command":"http_capture_changes"}),
+        );
+        assert_round_trip(
+            &RuntimeRequest::HttpCaptureChanges {
+                since: Some("1a-3".into()),
+            },
+            json!({"command":"http_capture_changes","since":"1a-3"}),
         );
         assert_round_trip(
             &RuntimeRequest::RefreshPanel {

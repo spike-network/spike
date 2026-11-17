@@ -183,6 +183,10 @@
         "kind": {
           "type": "string"
         },
+        "modified": {
+          "description": "True once a rewrite, map-local rule or script changed a request or\nresponse carried by this connection.",
+          "type": "boolean"
+        },
         "ok": {
           "type": "boolean"
         },
@@ -1747,6 +1751,59 @@
         "ok",
         "revision",
         "groups"
+      ],
+      "type": "object"
+    },
+    "ControlHttpCaptureChanges": {
+      "description": "Changes to the summary list that `ControlHttpCaptureRecords` returns\nwithout a page cursor, relative to a cursor from an earlier response.\n\nApplying `removed_ids` and then upserting `records` by id to the list a\nclient built from earlier responses yields the current summary list.\nWhen `reset` is true the client must discard its list instead: `records`\nis then the complete current list and `removed_ids` is empty.",
+      "properties": {
+        "cursor": {
+          "description": "Opaque cursor to pass back as `since`; it names this store instance\nand `revision`.",
+          "type": "string"
+        },
+        "ok": {
+          "type": "boolean"
+        },
+        "records": {
+          "description": "Summaries added or changed after the cursor, in ascending id order.",
+          "items": {
+            "$ref": "#/$defs/ControlHttpCaptureRecord"
+          },
+          "type": "array"
+        },
+        "removed_ids": {
+          "description": "Ids that left the summary list after the cursor.",
+          "items": {
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "type": "array"
+        },
+        "reset": {
+          "description": "The cursor was missing, malformed, from another store instance, or\nolder than the retained change history (for example across a clear).",
+          "type": "boolean"
+        },
+        "revision": {
+          "description": "Store revision this response reflects. It only increases within one\nstore instance.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "schema_version": {
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "schema_version",
+        "ok",
+        "cursor",
+        "revision",
+        "reset",
+        "records",
+        "removed_ids"
       ],
       "type": "object"
     },

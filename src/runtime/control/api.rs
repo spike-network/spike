@@ -256,6 +256,7 @@ fn native_control_routes() -> AxumRouter<ControlApiState> {
         )
         .route("/http-capture/edit", post(control_http_capture_edit))
         .route("/http-capture/records", get(control_http_capture_records))
+        .route("/http-capture/changes", get(control_http_capture_changes))
         .route(
             "/http-capture/records/{id}",
             get(control_http_capture_record),
@@ -1966,6 +1967,19 @@ async fn control_http_capture_records(
     } else {
         control_json(StatusCode::OK, state.plane.http_capture_records().await)
     }
+}
+
+async fn control_http_capture_changes(
+    State(state): State<ControlApiState>,
+    RawQuery(query): RawQuery,
+) -> Response {
+    let since = query
+        .as_deref()
+        .and_then(|query| query_param(query, "since"));
+    control_json(
+        StatusCode::OK,
+        state.plane.http_capture_changes(since).await,
+    )
 }
 
 async fn control_http_capture_record(
