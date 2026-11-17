@@ -12108,6 +12108,7 @@ mod tests {
                             line: entry.entry.line,
                             expected_raw_line: entry.entry.raw_line,
                             body: entry.entry.body.replace("first", "second"),
+                            comment: None,
                         },
                     )
                     .unwrap();

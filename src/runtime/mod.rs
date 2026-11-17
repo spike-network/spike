@@ -212,7 +212,7 @@ pub use general::{
 pub use group::{PolicyAvoidanceAction, PolicyEngine};
 pub use http_inspect::editor::{
     RewriteEditorEntry, edit_rewrite_editor_entry, rewrite_editor_entries,
-    validate_rewrite_editor_body,
+    rewrite_editor_entries_with_disabled, validate_rewrite_editor_body,
 };
 pub use http_inspect::editor_form::{
     RewriteFormDefinition, RewriteFormField, new_rewrite_form_definition,

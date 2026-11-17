@@ -566,6 +566,8 @@ enum Request {
     RewriteEntries {
         source: String,
         section: String,
+        #[serde(default)]
+        include_disabled: bool,
     },
     ValidateRewriteBody {
         section: String,
@@ -1511,9 +1513,15 @@ pub(super) fn request(source: &str) -> Result<Value> {
                 json!({"enabled": spike_core::runtime::GeneralSettings::from_profile(&profile).http_rewrite_enabled}),
             )
         }
-        Request::RewriteEntries { source, section } => {
-            Ok(json!({"entries": spike_core::runtime::rewrite_editor_entries(&source, &section)?}))
-        }
+        Request::RewriteEntries {
+            source,
+            section,
+            include_disabled,
+        } => Ok(json!({"entries": if include_disabled {
+            spike_core::runtime::rewrite_editor_entries_with_disabled(&source, &section)?
+        } else {
+            spike_core::runtime::rewrite_editor_entries(&source, &section)?
+        }})),
         Request::ValidateRewriteBody { section, body } => {
             spike_core::runtime::validate_rewrite_editor_body(&section, &body)?;
             Ok(json!({"valid":true}))
@@ -5894,6 +5902,69 @@ mod tests {
         assert_eq!(
             schema["fields"][1]["choices"],
             json!(["reflect", "reject", "drop"])
+        );
+    }
+
+    #[test]
+    fn rewrite_entries_expose_comments_and_disabled_declarations() {
+        let source = "[URL Rewrite]\n^https://example.test/a _ reject # note\n# ^https://example.test/off _ reject\n# legacy\n[Rule]\nFINAL,DIRECT\n";
+        let listed = request(
+            &json!({"command":"rewrite_entries","source":source,"section":"URL Rewrite"})
+                .to_string(),
+        )
+        .unwrap();
+        let entries = listed["entries"].as_array().unwrap();
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0]["comment"], "note");
+        assert_eq!(entries[0]["comment_delimiter"], "#");
+        assert_eq!(entries[0]["disabled"], false);
+
+        let listed = request(
+            &json!({"command":"rewrite_entries","source":source,"section":"URL Rewrite","include_disabled":true})
+                .to_string(),
+        )
+        .unwrap();
+        let entries = listed["entries"].as_array().unwrap();
+        assert_eq!(entries.len(), 2, "{entries:?}");
+        let off = &entries[1];
+        assert_eq!(off["disabled"], true);
+        assert_eq!(off["body"], "^https://example.test/off _ reject");
+        assert!(off["comment"].is_null());
+        assert!(off["comment_delimiter"].is_null());
+
+        let edit = |mutation: serde_json::Value| {
+            request(&json!({"command":"edit_rewrite_entry","source":source,"section":"URL Rewrite","mutation":mutation}).to_string())
+        };
+        let entry = &entries[0];
+        assert_eq!(
+            edit(json!({"operation":"update","line":entry["line"],"expected_raw_line":entry["raw_line"],"body":entry["body"],"comment":"changed"})).unwrap()["source"],
+            source.replace("# note", "// changed")
+        );
+        assert_eq!(
+            edit(json!({"operation":"update","line":entry["line"],"expected_raw_line":entry["raw_line"],"body":entry["body"],"comment":null})).unwrap()["source"],
+            source
+        );
+        assert_eq!(
+            edit(json!({"operation":"update","line":entry["line"],"expected_raw_line":entry["raw_line"],"body":entry["body"],"comment":""})).unwrap()["source"],
+            source.replace(" # note", "")
+        );
+        assert!(
+            edit(
+                json!({"operation":"add","body":"^https://example.test/b _ reject","comment":"new"})
+            )
+            .unwrap()["source"]
+                .as_str()
+                .unwrap()
+                .contains("^https://example.test/b _ reject // new\n")
+        );
+        assert_eq!(
+            edit(json!({"operation":"set_enabled","line":off["line"],"expected_raw_line":off["raw_line"],"enabled":true})).unwrap()["source"],
+            source.replace("# ^https://example.test/off", "^https://example.test/off")
+        );
+        // Prose comments are not offered and cannot be restored as rules.
+        assert!(
+            edit(json!({"operation":"set_enabled","line":4,"expected_raw_line":"# legacy\n","enabled":true}))
+                .is_err()
         );
     }
 

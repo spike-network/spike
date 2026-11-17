@@ -457,6 +457,7 @@ mod tests {
             line: row.line,
             expected_raw_line: row.raw_line.clone(),
             body: "SSID:Mock suspend=false".into(),
+            comment: None,
         };
         assert_eq!(
             edit_ssid_setting_profile_entry(source, &update).unwrap(),
@@ -489,6 +490,7 @@ mod tests {
                 line: row.line,
                 expected_raw_line: row.raw_line.clone(),
                 body: None,
+                comment: None,
             },
         )
         .unwrap();
@@ -538,6 +540,7 @@ mod tests {
                     line: row.declaration.line,
                     expected_raw_line: row.declaration.raw_line.clone(),
                     body: None,
+                    comment: None,
                 }
             )
             .is_err()

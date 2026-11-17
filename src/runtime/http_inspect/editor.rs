@@ -1,7 +1,7 @@
 //! Offline editor validation reuses the HTTP engine's parsers without fetching data.
 
 use crate::profile::{ParseOptions, RewriteProfileEntry, RewriteProfileMutation, parse_str};
-use anyhow::{Result, anyhow};
+use anyhow::{Context, Result, anyhow};
 use serde::Serialize;
 use std::path::Path;
 
@@ -49,7 +49,31 @@ pub fn validate_rewrite_editor_body(section: &str, body: &str) -> Result<()> {
 }
 
 pub fn rewrite_editor_entries(source: &str, section: &str) -> Result<Vec<RewriteEditorEntry>> {
-    Ok(crate::profile::rewrite_profile_entries(source, section)
+    with_errors(
+        section,
+        crate::profile::rewrite_profile_entries(source, section),
+    )
+}
+
+/// Active entries plus `#`-commented declarations (`disabled: true`) that the
+/// engine grammar accepts; other comment lines are not listed.
+pub fn rewrite_editor_entries_with_disabled(
+    source: &str,
+    section: &str,
+) -> Result<Vec<RewriteEditorEntry>> {
+    let mut entries = with_errors(
+        section,
+        crate::profile::rewrite_profile_entries_with_disabled(source, section),
+    )?;
+    entries.retain(|entry| !entry.entry.disabled || entry.error.is_none());
+    Ok(entries)
+}
+
+fn with_errors(
+    section: &str,
+    entries: Result<Vec<RewriteProfileEntry>, String>,
+) -> Result<Vec<RewriteEditorEntry>> {
+    Ok(entries
         .map_err(|e| anyhow!(e))?
         .into_iter()
         .map(|entry| {
@@ -74,6 +98,7 @@ pub fn edit_rewrite_editor_entry(
             line,
             expected_raw_line,
             body,
+            ..
         } => {
             let entries =
                 crate::profile::rewrite_profile_entries(source, section).map_err(|e| anyhow!(e))?;
@@ -82,6 +107,26 @@ pub fn edit_rewrite_editor_entry(
                 .find(|entry| entry.line == *line && entry.raw_line == *expected_raw_line)
                 .ok_or_else(|| anyhow!("rewrite changed outside the editor; reopen the editor"))?;
             validate_rewrite_editor_body(section, body.as_deref().unwrap_or(&entry.body))?;
+        }
+        RewriteProfileMutation::SetEnabled {
+            line,
+            expected_raw_line,
+            enabled: true,
+        } => {
+            // Restoring a declaration must pass the same engine grammar as adding it.
+            if let Some(entry) =
+                crate::profile::rewrite_profile_entries_with_disabled(source, section)
+                    .map_err(|e| anyhow!(e))?
+                    .into_iter()
+                    .find(|entry| {
+                        entry.disabled
+                            && entry.line == *line
+                            && entry.raw_line == *expected_raw_line
+                    })
+            {
+                validate_rewrite_editor_body(section, &entry.body)
+                    .context("disabled rewrite cannot be restored")?;
+            }
         }
         _ => {}
     }

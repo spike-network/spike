@@ -318,9 +318,12 @@ char *spike_tun_prepare(const char *config_json);
  * import_keystore_file {path,kind:p12|openssh-private-key|auto,password?} reads a local
  * regular file up to 1 MiB, validates its identity/key and returns a definition.
  * All Keystore responses are private local-editor data and must never be logged.
- * rewrite_entries {source,section} returns physical declarations with raw lines,
- * conditions, section boundaries and per-entry engine grammar errors for URL Rewrite,
- * Header Rewrite, Body Rewrite, Map Local and Port Forwarding.
+ * rewrite_entries {source,section,include_disabled?} returns physical declarations with
+ * raw lines, conditions, section boundaries and per-entry engine grammar errors for URL
+ * Rewrite, Header Rewrite, Body Rewrite, Map Local and Port Forwarding. Each entry has
+ * comment:string|null (trailing inline comment text, parser rules) and
+ * comment_delimiter:"//"|"#"|";"|null, plus disabled:bool. include_disabled:true also
+ * lists `#`-commented lines the engine grammar accepts as disabled:true, in line order.
  * validate_rewrite_body {section,body} checks a single bare rule through the engine
  * parser without fetching Map Local data, executing jq or validating policy references.
  * rewrite_form_schema {section} returns {fields:[{key,title,kind,choices,
@@ -333,9 +336,14 @@ char *spike_tun_prepare(const char *config_json);
  * resources, read mapping files, execute jq or bind listeners. Header/data fields
  * may contain secrets: never log form definitions or serialized declarations.
  * edit_rewrite_entry {source,section,mutation} returns source. Mutation operations:
- * update {line,expected_raw_line,body}; add {body,before_line?,expected_raw_line?};
- * delete/duplicate {line,expected_raw_line}; duplicate also accepts a replacement body
- * while keeping annotations; move {line,expected_raw_line,direction:-1|1}.
+ * update {line,expected_raw_line,body,comment?}; add {body,before_line?,
+ * expected_raw_line?,comment?}; delete/duplicate {line,expected_raw_line}; duplicate also
+ * accepts a replacement body and comment? while keeping annotations; move
+ * {line,expected_raw_line,direction:-1|1}; set_enabled {line,expected_raw_line,enabled}
+ * comments an active declaration out with `# ` or restores a disabled one (conditions
+ * cannot be disabled). comment absent/null keeps the current comment, "" removes it,
+ * other text is written as a trailing `// comment`. Update replaces only the body; delete
+ * also accepts a disabled line; other operations never touch disabled lines.
  * Moves stay within a physical section. Complete-profile validation remains mandatory
  * before saving, including port-forwarding policy references and listener collisions.
  * rewrite_source_configuration {source} returns {enabled} using General runtime

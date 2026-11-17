@@ -197,7 +197,7 @@ pub use proxy_schema::{
 };
 pub use rewrite_editor::{
     REWRITE_EDITOR_SECTIONS, RewriteProfileEntry, RewriteProfileMutation,
-    edit_rewrite_profile_entry, rewrite_profile_entries,
+    edit_rewrite_profile_entry, rewrite_profile_entries, rewrite_profile_entries_with_disabled,
 };
 pub use rule_editor::{
     RuleDefinition, RuleProfileEntry, RuleProfileNote, add_rule_profile_entry,
