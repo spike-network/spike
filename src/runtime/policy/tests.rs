@@ -1379,9 +1379,11 @@ fn expanded_group_member_validation_rejects_unknown_members() {
             .unwrap_err();
         assert_eq!(
             error.to_string(),
-            "proxy group references an unavailable policy",
+            "Policy group Choice references an unavailable policy",
             "{members}"
         );
+        let detail = crate::runtime::user_error::error_detail(&error).unwrap();
+        assert_eq!(detail.code, "profile.group_member_unavailable", "{members}");
     }
     let profile = parse_str(
         "[Proxy]\nNode = direct\n[Proxy Group]\nChoice = select,Node,DIRECT,REJECT,Other\nOther = select,DIRECT\n",
