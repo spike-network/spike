@@ -633,10 +633,13 @@ impl DnsResolver {
         }
     }
 
-    /// Select a direct IP mapping for a proxied request without following
-    /// aliases or invoking resolver mappings. The first matching `[Host]`
-    /// item wins, matching normal local-host lookup ordering.
-    pub(crate) fn local_proxy_target(&self, host: &str) -> Option<IpAddr> {
+    /// Select the local `[Host]` destination for a proxied request without
+    /// invoking resolver mappings. The first matching item wins, matching
+    /// normal local-host lookup ordering: an address item yields one usable
+    /// address, an alias item (with or without its own `server:`) yields its
+    /// target hostname verbatim for the remote side to resolve, and
+    /// `server:`-only, script, or invalid items yield nothing.
+    pub(crate) fn local_proxy_target(&self, host: &str) -> Option<LocalProxyTarget> {
         let host = normalize_name(host);
         if host.parse::<IpAddr>().is_ok() {
             return None;
@@ -647,13 +650,16 @@ impl DnsResolver {
             let mapping = matching_host_mapping(&self.cfg.host_mappings, &host)?;
             match &mapping.action {
                 HostMappingAction::Addresses(addresses) => addresses,
-                HostMappingAction::Alias { .. }
-                | HostMappingAction::Resolvers(_)
+                HostMappingAction::Alias { target, .. } => {
+                    return local_proxy_alias_target(target);
+                }
+                HostMappingAction::Resolvers(_)
                 | HostMappingAction::Script(_)
                 | HostMappingAction::Invalid => return None,
             }
         };
         choose_local_proxy_address(addresses, self.cfg.ipv6, |len| rand::random_range(0..len))
+            .map(LocalProxyTarget::Address)
     }
 
     fn encrypted_dns_enabled(&self) -> bool {

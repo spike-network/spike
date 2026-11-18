@@ -115,7 +115,7 @@ type HttpDialFuture<'a> =
 struct DialContext {
     target_addresses: ResolvedAddresses,
     probe_resolver: Option<Arc<DnsResolver>>,
-    proxy_target: Option<IpAddr>,
+    proxy_target: Option<crate::runtime::dns::LocalProxyTarget>,
 }
 
 impl DialContext {
@@ -137,7 +137,7 @@ pub(crate) struct HttpForwardMetadata {
     pub username: Option<String>,
     pub password: Option<String>,
     pub headers: Vec<ProxyHeader>,
-    pub proxy_target: Option<IpAddr>,
+    pub proxy_target: Option<crate::runtime::dns::LocalProxyTarget>,
 }
 
 pub(crate) struct ResolvedUdpLeaf {

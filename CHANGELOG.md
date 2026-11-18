@@ -228,6 +228,11 @@ in the compatibility, protocol maturity, interoperability, and performance docum
 - A domain-valued `[Host]` item now resolves its target once through the upstream DNS servers
   without matching `[Host]` again, so a wildcard can map to a name inside its own zone and
   mutual aliases no longer fail.
+- With `use-local-host-item-for-proxy` enabled, a proxied TCP or UDP request whose host matches
+  a domain-valued `[Host]` item sends the alias target as its final destination, for the proxy
+  server to resolve; previously only address items applied. Rules, group selection, connection
+  records, the HTTP `Host` header and MITM SNI keep the original hostname, and items with only
+  `server:` or a script still send the original hostname.
 
 ### Fixed
 

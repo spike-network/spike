@@ -205,6 +205,175 @@ async fn socks_udp_records_protocol_without_mixing_destinations() {
     std::fs::remove_dir_all(root).unwrap();
 }
 
+async fn bind_reserved_udp_socket() -> UdpSocket {
+    for port in 19_500..19_600 {
+        if let Ok(socket) = UdpSocket::bind(("127.0.0.1", port)).await {
+            return socket;
+        }
+    }
+    panic!("no free reserved test port");
+}
+
+/// Relays SOCKS-addressed UDP through a plaintext Shadowsocks stub and returns
+/// the destination host each proxied datagram carried, in host order.
+async fn proxied_udp_destinations(enabled: bool, hosts: &[&str]) -> Vec<(String, String)> {
+    use crate::runtime::snapshot::{RuntimeStores, load_snapshot};
+
+    let server = bind_reserved_udp_socket().await;
+    let server_port = server.local_addr().unwrap().port();
+    let (seen_tx, mut seen_rx) = mpsc::unbounded_channel();
+    let server_task = tokio::spawn(async move {
+        let mut crypto = SsUdpCrypto::new(SsMethod::None, "").unwrap();
+        let mut packet = [0u8; 2048];
+        loop {
+            let (length, _) = server.recv_from(&mut packet).await.unwrap();
+            let (host, _, _) = crypto.open(&packet[..length]).unwrap();
+            if seen_tx.send(host).is_err() {
+                return;
+            }
+        }
+    });
+
+    let root = std::env::temp_dir().join(format!("spike-udp-host-{:x}", rand::random::<u64>()));
+    let directories = crate::runtime::RuntimeDirectories {
+        cache_dir: root.join("cache"),
+        state_dir: root.join("state"),
+        runtime_dir: root.join("run"),
+    };
+    directories.prepare().unwrap();
+    let profile = root.join("profile.conf");
+    std::fs::write(
+        &profile,
+        format!(
+            "[General]\nuse-local-host-item-for-proxy = {enabled}\n\
+             [Proxy]\nRelay = ss, 127.0.0.1, {server_port}, encrypt-method=none, password=mock-secret, udp-relay=true\n\
+             [Host]\nip.example.test = 192.0.2.70\n\
+             alias.example.test = target.example.test\n\
+             named.example.test = target.example.test, server:192.0.2.53\n\
+             *.wild.example.test = wild-target.example.test\n\
+             resolver.example.test = server:192.0.2.53\n\
+             [Rule]\nFINAL,Relay\n"
+        ),
+    )
+    .unwrap();
+    let stores = RuntimeStores::open(&profile, &directories.state_dir).await;
+    let snapshot = load_snapshot(
+        &profile,
+        Vec::new(),
+        &stores,
+        &directories,
+        &Default::default(),
+        None,
+        &crate::runtime::listen::ListenerSecurityConfig::new(Default::default(), false),
+        None,
+        false,
+        None,
+        &crate::runtime::stats::RuntimeMetrics::new(),
+        false,
+    )
+    .await
+    .unwrap();
+    let conn_log = ConnectionLog::new(16);
+    let (activity, _idle) = crate::runtime::inbound::ConnectionActivity::channel();
+    let ctx = InboundCtx {
+        router: Arc::clone(&snapshot.router),
+        general: Arc::clone(&snapshot.general),
+        dns: Arc::clone(&snapshot.dns),
+        geoip: Arc::clone(&snapshot.geoip),
+        proxy_auth: None,
+        in_port: 0,
+        activity,
+        udp_session_idle_timeout: Duration::from_secs(30),
+        http_inspect: Arc::clone(&snapshot.http_inspect),
+        http_capture: conn_log.http_capture(),
+        process: Default::default(),
+    };
+    let socket = Arc::new(bind_reserved_udp_socket().await);
+    let source = SocketAddr::from(([127, 0, 0, 1], 19_999));
+    let mut sessions = HashMap::new();
+    let mut routes = HashMap::new();
+    let mut sweeps = HashSet::new();
+    let mut opening = OpeningUdpSessions::default();
+    let mut seen = Vec::new();
+    for host in hosts {
+        handle_client_udp(
+            &socket,
+            &encode_socks5_udp(host, 19_053, b"probe"),
+            source,
+            &ctx,
+            &snapshot.engine,
+            &conn_log,
+            &mut sessions,
+            &mut routes,
+            &mut sweeps,
+            &mut opening,
+        )
+        .await
+        .unwrap();
+        if !opening.is_empty() {
+            let joined = tokio::time::timeout(Duration::from_secs(5), opening.join_next())
+                .await
+                .unwrap();
+            opening.complete(joined, &routes, &mut sessions);
+        }
+        let wire = tokio::time::timeout(Duration::from_secs(5), seen_rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        seen.push((host.to_string(), wire));
+    }
+    let (_, live) = conn_log.snapshot_live().await;
+    // Destinations sharing one proxy session share its record; either way
+    // the record names an original host, never a mapped target.
+    assert!(!live.is_empty());
+    assert!(
+        live.iter().all(|row| hosts.contains(&row.host.as_str())),
+        "connection records keep the original host"
+    );
+    for (_, handle) in sessions {
+        handle.shutdown().await;
+    }
+    server_task.abort();
+    stores.fake_ip.prepare_retirement().await.commit();
+    std::fs::remove_dir_all(root).unwrap();
+    seen
+}
+
+#[tokio::test]
+async fn proxied_udp_uses_local_host_targets_only_when_enabled() {
+    let hosts = [
+        "ip.example.test",
+        "alias.example.test",
+        "named.example.test",
+        "one.wild.example.test",
+        "resolver.example.test",
+        "unmapped.example.test",
+    ];
+    let pairs = |wire: [&str; 6]| {
+        hosts
+            .iter()
+            .zip(wire)
+            .map(|(host, wire)| (host.to_string(), wire.to_string()))
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(
+        proxied_udp_destinations(false, &hosts).await,
+        pairs(hosts),
+        "the option is off by default and every host goes to the proxy unchanged"
+    );
+    assert_eq!(
+        proxied_udp_destinations(true, &hosts).await,
+        pairs([
+            "192.0.2.70",
+            "target.example.test",
+            "target.example.test",
+            "wild-target.example.test",
+            "resolver.example.test",
+            "unmapped.example.test",
+        ])
+    );
+}
+
 #[tokio::test]
 async fn system_wake_retires_udp_session_but_new_session_still_transfers() {
     let server = UdpSocket::bind(("127.0.0.1", 0)).await.unwrap();

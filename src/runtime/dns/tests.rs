@@ -721,13 +721,18 @@ fn resolver_suffix_matching_prefers_the_longest_item() {
 }
 
 #[test]
-fn proxy_target_uses_only_direct_ip_mappings() {
+fn proxy_target_uses_address_and_alias_mappings() {
     let profile = parse_str(
         "[Host]\n\
              multi.example.test = 192.0.2.10, 192.0.2.11, 2001:db8::10\n\
              alias.example.test = multi.example.test\n\
+             named.example.test = Target.Example.Test., server:192.0.2.53\n\
+             literal.example.test = target.example.test, server:192.0.2.53\n\
              resolver.example.test = server:192.0.2.53\n\
-             *.wild.example.test = 192.0.2.20\n",
+             *.wild.example.test = 192.0.2.20\n\
+             *.alias-wild.example.test = wild-target.example.test\n\
+             first.example.test = server:192.0.2.53\n\
+             first.example.test = 192.0.2.30\n",
         &ParseOptions {
             expand_includes: false,
             ..Default::default()
@@ -735,8 +740,13 @@ fn proxy_target_uses_only_direct_ip_mappings() {
     )
     .unwrap();
     let resolver = DnsResolver::new(DnsConfig::from_profile(&profile, false, false, None));
+    let hostname = |name: &str| Some(LocalProxyTarget::Hostname(name.into()));
 
-    let selected = resolver.local_proxy_target("multi.example.test").unwrap();
+    let Some(LocalProxyTarget::Address(selected)) =
+        resolver.local_proxy_target("multi.example.test")
+    else {
+        panic!("address mappings select one address");
+    };
     assert!(
         ["192.0.2.10", "192.0.2.11"]
             .into_iter()
@@ -744,11 +754,46 @@ fn proxy_target_uses_only_direct_ip_mappings() {
     );
     assert_eq!(
         resolver.local_proxy_target("one.wild.example.test"),
-        Some("192.0.2.20".parse().unwrap())
+        Some(LocalProxyTarget::Address("192.0.2.20".parse().unwrap()))
     );
-    assert_eq!(resolver.local_proxy_target("alias.example.test"), None);
+    // Alias targets are sent verbatim, one hop, without re-reading `[Host]`.
+    assert_eq!(
+        resolver.local_proxy_target("alias.example.test"),
+        hostname("multi.example.test")
+    );
+    assert_eq!(
+        resolver.local_proxy_target("named.example.test"),
+        hostname("target.example.test")
+    );
+    assert_eq!(
+        resolver.local_proxy_target("literal.example.test"),
+        hostname("target.example.test")
+    );
+    assert_eq!(
+        resolver.local_proxy_target("one.alias-wild.example.test"),
+        hostname("wild-target.example.test")
+    );
     assert_eq!(resolver.local_proxy_target("resolver.example.test"), None);
+    assert_eq!(
+        resolver.local_proxy_target("first.example.test"),
+        None,
+        "the first matching item wins even when it has no destination"
+    );
     assert_eq!(resolver.local_proxy_target("192.0.2.99"), None);
+    assert_eq!(resolver.local_proxy_target("unmapped.example.test"), None);
+}
+
+#[test]
+fn alias_proxy_target_keeps_ip_literals_as_addresses() {
+    assert_eq!(
+        local_proxy_alias_target("[2001:db8::5]"),
+        Some(LocalProxyTarget::Address("2001:db8::5".parse().unwrap()))
+    );
+    assert_eq!(
+        local_proxy_alias_target("Target.Example.Test."),
+        Some(LocalProxyTarget::Hostname("target.example.test".into()))
+    );
+    assert_eq!(local_proxy_alias_target(" "), None);
 }
 
 #[test]

@@ -234,7 +234,7 @@ impl MitmOriginPool {
                 key.port,
                 resolved_addresses,
                 Some(Arc::clone(&ctx.dns)),
-                key.proxy_target,
+                key.proxy_target.clone(),
             )
             .await?;
         let (stream, negotiated) = crate::runtime::transport::tls::wrap_tls_stream_negotiated(

@@ -444,7 +444,7 @@ async fn handle_client_udp(
 
     let route = &route_cache[&cache_key];
     let key = udp_session_key(from, route);
-    let wire_host = proxy_target_host(&host, route.proxy_target, &route.leaf.outbound);
+    let wire_host = proxy_target_host(&host, route.proxy_target.as_ref(), &route.leaf.outbound);
 
     if let Some(handle) = active_udp_session(sessions, &key) {
         return handle.try_send(wire_host, port, payload.to_vec());

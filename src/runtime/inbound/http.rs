@@ -85,7 +85,7 @@ struct InspectOriginKey {
     port: u16,
     policy: String,
     resolved_addresses: InspectResolvedAddressesKey,
-    proxy_target: Option<IpAddr>,
+    proxy_target: Option<crate::runtime::dns::LocalProxyTarget>,
     tls: bool,
     skip_cert_verify: bool,
 }
@@ -704,7 +704,8 @@ Content-Length: 0\r\nConnection: close\r\n\r\n",
                     Some(forward) => {
                         let proxy_target = forward
                             .proxy_target
-                            .map(|address| absolute_target_with_host(&target, address))
+                            .as_ref()
+                            .map(|proxy_target| absolute_target_with_host(&target, proxy_target))
                             .transpose()?
                             .unwrap_or_else(|| target.clone());
                         build_proxy_request_head(
@@ -1816,10 +1817,18 @@ fn build_proxy_request_head(
     out
 }
 
-fn absolute_target_with_host(target: &str, address: std::net::IpAddr) -> Result<String> {
+fn absolute_target_with_host(
+    target: &str,
+    proxy_target: &crate::runtime::dns::LocalProxyTarget,
+) -> Result<String> {
     let mut url = reqwest::Url::parse(target).context("invalid absolute HTTP target")?;
-    url.set_ip_host(address)
-        .map_err(|_| anyhow::anyhow!("cannot replace absolute HTTP target host"))?;
+    match proxy_target {
+        crate::runtime::dns::LocalProxyTarget::Address(address) => url.set_ip_host(*address),
+        crate::runtime::dns::LocalProxyTarget::Hostname(host) => {
+            url.set_host(Some(host)).map_err(|_| ())
+        }
+    }
+    .map_err(|_| anyhow::anyhow!("cannot replace absolute HTTP target host"))?;
     Ok(url.to_string())
 }
 
@@ -4969,7 +4978,7 @@ where
             resolved_addresses: InspectResolvedAddressesKey::from_resolved(
                 &route.resolved_addresses,
             ),
-            proxy_target: route.proxy_target,
+            proxy_target: route.proxy_target.clone(),
             tls: origin_tls,
             skip_cert_verify: skip,
         };
@@ -5112,7 +5121,7 @@ async fn dial_inspect_origin(
     engine: &Arc<PolicyEngine>,
     key: &InspectOriginKey,
     resolved_addresses: ResolvedAddresses,
-    proxy_target: Option<IpAddr>,
+    proxy_target: Option<crate::runtime::dns::LocalProxyTarget>,
 ) -> Result<InspectOriginStream> {
     let stream = engine
         .dial_with_resolution(

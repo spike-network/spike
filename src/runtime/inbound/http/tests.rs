@@ -785,18 +785,24 @@ fn proxy_head_keeps_absolute_form_and_replaces_configured_headers() {
 
 #[test]
 fn absolute_proxy_target_replaces_url_host_only() {
+    use crate::runtime::dns::LocalProxyTarget;
+    let address = |text: &str| LocalProxyTarget::Address(text.parse().unwrap());
     assert_eq!(
-        absolute_target_with_host(
-            "http://origin.example:8080/a?b=1",
-            "192.0.2.7".parse().unwrap(),
-        )
-        .unwrap(),
+        absolute_target_with_host("http://origin.example:8080/a?b=1", &address("192.0.2.7"))
+            .unwrap(),
         "http://192.0.2.7:8080/a?b=1"
     );
     assert_eq!(
-        absolute_target_with_host("https://origin.example/a", "2001:db8::7".parse().unwrap(),)
-            .unwrap(),
+        absolute_target_with_host("https://origin.example/a", &address("2001:db8::7")).unwrap(),
         "https://[2001:db8::7]/a"
+    );
+    assert_eq!(
+        absolute_target_with_host(
+            "http://origin.example.test:8080/a?b=1",
+            &LocalProxyTarget::Hostname("target.example.test".into()),
+        )
+        .unwrap(),
+        "http://target.example.test:8080/a?b=1"
     );
 }
 

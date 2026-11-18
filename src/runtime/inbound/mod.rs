@@ -13,7 +13,7 @@ pub(crate) use http::{RelayObservers, accepts_request_head, relay, relay_observi
 pub use mixed::handle_connection;
 
 use crate::runtime::ProxyAuth;
-use crate::runtime::dns::DnsResolver;
+use crate::runtime::dns::{DnsResolver, LocalProxyTarget};
 use crate::runtime::general::GeneralSettings;
 use crate::runtime::geoip::GeoDb;
 use crate::runtime::group::PolicyEngine;
@@ -51,9 +51,10 @@ pub struct ResolvedPolicy {
     /// Complete resolution state from rule matching. `Resolved([])` means the
     /// configured resolver failed and DIRECT must not retry through system DNS.
     pub resolved_addresses: ResolvedAddresses,
-    /// A direct local IP mapping to encode in the final proxy protocol while
-    /// retaining the original hostname for rule and group selection.
-    pub proxy_target: Option<IpAddr>,
+    /// A local `[Host]` address or alias target to encode in the final proxy
+    /// protocol while retaining the original hostname for rule and group
+    /// selection.
+    pub proxy_target: Option<LocalProxyTarget>,
     /// Best-effort process metadata supplied by transparent inbounds.
     pub process: Option<crate::runtime::ControlProcessMetadata>,
     /// Best-effort same-L2 client metadata supplied by gateway inbounds.
@@ -64,7 +65,7 @@ fn resolved_policy_from_detail(
     detail: crate::runtime::router::MatchDetail,
     dns: &Arc<DnsResolver>,
     pre_matching: bool,
-    proxy_target: Option<IpAddr>,
+    proxy_target: Option<LocalProxyTarget>,
     process: Option<crate::runtime::ControlProcessMetadata>,
     client: Option<crate::runtime::ControlClientMetadata>,
 ) -> ResolvedPolicy {
@@ -206,13 +207,13 @@ pub(crate) fn group_for_policy(engine: &PolicyEngine, policy: &str) -> String {
 
 pub(crate) fn proxy_target_host(
     original_host: &str,
-    proxy_target: Option<IpAddr>,
+    proxy_target: Option<&LocalProxyTarget>,
     outbound: &Outbound,
 ) -> String {
     if matches!(outbound, Outbound::Direct | Outbound::Reject(_)) {
         original_host.to_string()
     } else {
-        proxy_target.map_or_else(|| original_host.to_string(), |address| address.to_string())
+        proxy_target.map_or_else(|| original_host.to_string(), ToString::to_string)
     }
 }
 
@@ -885,7 +886,11 @@ mod tests {
         let enabled_profile = parse_str(
             "[General]\nuse-local-host-item-for-proxy = true\n\
              [Host]\norigin.example.test = 192.0.2.70\n\
-             [Rule]\nFINAL,DIRECT\n",
+             alias.example.test = target.example.test\n\
+             named.example.test = Target.Example.Test, server:192.0.2.53\n\
+             *.wild.example.test = wild-target.example.test\n\
+             resolver.example.test = server:192.0.2.53\n\
+             [Rule]\nDOMAIN,alias.example.test,DIRECT\nFINAL,DIRECT\n",
             &ParseOptions {
                 expand_includes: false,
                 ..Default::default()
@@ -896,20 +901,43 @@ mod tests {
         let enabled_dns =
             DnsResolver::new(DnsConfig::from_general(&enabled_profile, &enabled_general));
         let enabled_router = Router::from_profile(&enabled_profile, PathBuf::from("."));
-        let enabled = resolve_policy_meta(
-            &enabled_general,
-            &enabled_router,
-            &enabled_dns,
-            &GeoDb::empty(),
-            RequestMeta {
-                host: "origin.example.test".into(),
-                port: 443,
-                protocol: Some("HTTPS".into()),
-                ..Default::default()
-            },
-        )
-        .await;
-        assert_eq!(enabled.proxy_target, Some("192.0.2.70".parse().unwrap()));
+        let geoip = GeoDb::empty();
+        let resolve = |host: &str| {
+            resolve_policy_meta(
+                &enabled_general,
+                &enabled_router,
+                &enabled_dns,
+                &geoip,
+                RequestMeta {
+                    host: host.into(),
+                    port: 443,
+                    protocol: Some("HTTPS".into()),
+                    ..Default::default()
+                },
+            )
+        };
+        let hostname = |name: &str| Some(LocalProxyTarget::Hostname(name.into()));
+        assert_eq!(
+            resolve("origin.example.test").await.proxy_target,
+            Some(LocalProxyTarget::Address("192.0.2.70".parse().unwrap()))
+        );
+        let alias = resolve("alias.example.test").await;
+        assert_eq!(alias.proxy_target, hostname("target.example.test"));
+        assert_eq!(
+            alias.rule_value.as_deref(),
+            Some("alias.example.test"),
+            "rules still match the original hostname"
+        );
+        assert_eq!(
+            resolve("named.example.test").await.proxy_target,
+            hostname("target.example.test")
+        );
+        assert_eq!(
+            resolve("one.wild.example.test").await.proxy_target,
+            hostname("wild-target.example.test")
+        );
+        assert_eq!(resolve("resolver.example.test").await.proxy_target, None);
+        assert_eq!(resolve("unmapped.example.test").await.proxy_target, None);
     }
 
     #[tokio::test]
@@ -975,32 +1003,40 @@ mod tests {
 
     #[test]
     fn proxy_target_host_preserves_direct_destinations() {
-        let mapped = Some("192.0.2.80".parse().unwrap());
+        let address = LocalProxyTarget::Address("192.0.2.80".parse().unwrap());
+        let alias = LocalProxyTarget::Hostname("target.example.test".into());
+        for mapped in [&address, &alias] {
+            assert_eq!(
+                proxy_target_host("origin.example.test", Some(mapped), &Outbound::Direct),
+                "origin.example.test"
+            );
+        }
+        let http = Outbound::Http {
+            server: "proxy.example.test".into(),
+            port: 8080,
+            username: None,
+            password: None,
+            tls: false,
+            sni: None,
+            skip_cert_verify: false,
+            server_cert_fingerprint_sha256: None,
+            alpn: Vec::new(),
+            client_identity: None,
+            server_cert_verify_name: None,
+            always_use_connect: true,
+            headers: None,
+        };
         assert_eq!(
-            proxy_target_host("origin.example.test", mapped, &Outbound::Direct),
+            proxy_target_host("origin.example.test", None, &http),
             "origin.example.test"
         );
         assert_eq!(
-            proxy_target_host(
-                "origin.example.test",
-                mapped,
-                &Outbound::Http {
-                    server: "proxy.example.test".into(),
-                    port: 8080,
-                    username: None,
-                    password: None,
-                    tls: false,
-                    sni: None,
-                    skip_cert_verify: false,
-                    server_cert_fingerprint_sha256: None,
-                    alpn: Vec::new(),
-                    client_identity: None,
-                    server_cert_verify_name: None,
-                    always_use_connect: true,
-                    headers: None,
-                },
-            ),
+            proxy_target_host("origin.example.test", Some(&address), &http),
             "192.0.2.80"
+        );
+        assert_eq!(
+            proxy_target_host("origin.example.test", Some(&alias), &http),
+            "target.example.test"
         );
     }
 

@@ -60,6 +60,7 @@ pub use config::{
 pub(crate) use config::{DnsHijackRule, HostMapping, has_wildcard_hijack_binds};
 pub use resolver::DnsResolver;
 pub use resolver::EditorPhysicalNetwork;
+pub use transports::LocalProxyTarget;
 
 pub(crate) struct DnsUpstreamProbe {
     pub server: String,

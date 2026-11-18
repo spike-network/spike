@@ -654,7 +654,7 @@ async fn establish_session(
             .and_then(|state| snapshot.engine.table().find_leaf(&state.identity.leaf_name))
             .map_or_else(
                 || host.clone(),
-                |leaf| proxy_target_host(&host, proxy_target, &leaf.outbound),
+                |leaf| proxy_target_host(&host, proxy_target.as_ref(), &leaf.outbound),
             );
         return Ok(EstablishOutcome::Refresh {
             policy_key: policy_identity_key(&route.policy),
@@ -743,7 +743,7 @@ async fn establish_session(
         .engine
         .policy_generation(&resolved.leaf_name)
         .with_context(|| format!("unknown UDP leaf `{}`", resolved.leaf_name))?;
-    let wire_host = proxy_target_host(&host, proxy_target, &resolved.leaf.outbound);
+    let wire_host = proxy_target_host(&host, proxy_target.as_ref(), &resolved.leaf.outbound);
     let smart_target_host = resolved
         .smart_group
         .as_ref()

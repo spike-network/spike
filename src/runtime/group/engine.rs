@@ -3258,7 +3258,7 @@ impl PolicyEngine {
         target_port: u16,
         resolved_addresses: ResolvedAddresses,
         probe_resolver: Option<Arc<DnsResolver>>,
-        proxy_target: Option<IpAddr>,
+        proxy_target: Option<crate::runtime::dns::LocalProxyTarget>,
     ) -> Result<AnyStream> {
         let started = Instant::now();
         let result = with_dial_deadline(
@@ -3311,7 +3311,7 @@ impl PolicyEngine {
         target_port: u16,
         resolved_addresses: ResolvedAddresses,
         probe_resolver: Option<Arc<DnsResolver>>,
-        proxy_target: Option<IpAddr>,
+        proxy_target: Option<crate::runtime::dns::LocalProxyTarget>,
     ) -> Result<HttpDial> {
         let started = Instant::now();
         let result = with_dial_deadline(
@@ -3724,7 +3724,7 @@ impl PolicyEngine {
         probe::resume_probe().await;
         let leaf_dial_opts = leaf.physical_dial_options(self.dial_options());
         let proxy_target = (!matches!(leaf.outbound, Outbound::Direct | Outbound::Reject(_)))
-            .then(|| dial_context.proxy_target.map(|address| address.to_string()))
+            .then(|| dial_context.proxy_target.as_ref().map(ToString::to_string))
             .flatten();
         let target_host = proxy_target.as_deref().unwrap_or(target_host);
         if let Some(underlying) = &leaf.underlying {

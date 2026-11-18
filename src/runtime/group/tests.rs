@@ -1,5 +1,6 @@
 use super::*;
 use crate::profile::{BUILTIN_REJECT_POLICIES, ParseOptions, parse_str};
+use crate::runtime::dns::LocalProxyTarget;
 use crate::runtime::router::{RequestMeta, Router};
 use std::net::Ipv4Addr;
 use std::path::PathBuf;
@@ -2381,7 +2382,25 @@ async fn start_connect_recorder() -> (
     tokio::sync::oneshot::Receiver<String>,
     tokio::task::JoinHandle<()>,
 ) {
-    let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+    start_connect_recorder_on(TcpListener::bind(("127.0.0.1", 0)).await.unwrap())
+}
+
+async fn bind_reserved_test_listener() -> TcpListener {
+    for port in 19_400..19_500 {
+        if let Ok(listener) = TcpListener::bind(("127.0.0.1", port)).await {
+            return listener;
+        }
+    }
+    panic!("no free reserved test port");
+}
+
+fn start_connect_recorder_on(
+    listener: TcpListener,
+) -> (
+    u16,
+    tokio::sync::oneshot::Receiver<String>,
+    tokio::task::JoinHandle<()>,
+) {
     let port = listener.local_addr().unwrap().port();
     let (authority_tx, authority_rx) = tokio::sync::oneshot::channel();
     let task = tokio::spawn(async move {
@@ -2528,7 +2547,7 @@ async fn proxy_target_override_changes_only_the_wire_destination() {
             443,
             ResolvedAddresses::Unresolved,
             None,
-            Some("192.0.2.44".parse().unwrap()),
+            Some(LocalProxyTarget::Address("192.0.2.44".parse().unwrap())),
         )
         .await
         .unwrap();
@@ -2536,6 +2555,34 @@ async fn proxy_target_override_changes_only_the_wire_destination() {
         authority.await.unwrap(),
         "192.0.2.44:443",
         "the proxy protocol must receive the mapped IP"
+    );
+    assert_eq!(stream.outbound_route().unwrap().node(), "Tunnel");
+    proxy_task.abort();
+}
+
+#[tokio::test]
+async fn alias_proxy_target_sends_the_alias_hostname() {
+    let (proxy_port, authority, proxy_task) =
+        start_connect_recorder_on(bind_reserved_test_listener().await);
+    let engine = engine_from_profile(&format!(
+        "[Proxy]\nTunnel = http, 127.0.0.1, {proxy_port}\n"
+    ));
+
+    let stream = engine
+        .dial_with_resolution(
+            "Tunnel",
+            "origin.example.test",
+            443,
+            ResolvedAddresses::Unresolved,
+            None,
+            Some(LocalProxyTarget::Hostname("target.example.test".into())),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        authority.await.unwrap(),
+        "target.example.test:443",
+        "the proxy protocol must receive the alias target for remote resolution"
     );
     assert_eq!(stream.outbound_route().unwrap().node(), "Tunnel");
     proxy_task.abort();
@@ -2554,7 +2601,7 @@ async fn direct_ignores_proxy_target_override() {
             port,
             ResolvedAddresses::Unresolved,
             None,
-            Some("192.0.2.45".parse().unwrap()),
+            Some(LocalProxyTarget::Hostname("target.example.test".into())),
         )
         .await
         .unwrap();

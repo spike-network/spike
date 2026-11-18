@@ -29,7 +29,7 @@ pub(super) struct CachedUdpRoute {
     pub(super) leaf: LeafPolicy,
     pub(super) smart_group: Option<String>,
     pub(super) smart_target_host: Option<String>,
-    pub(super) proxy_target: Option<IpAddr>,
+    pub(super) proxy_target: Option<crate::runtime::dns::LocalProxyTarget>,
     pub(super) group_choices: Vec<UdpGroupChoice>,
     pub(super) dns: crate::runtime::ControlConnectionDnsDecision,
     pub(super) pre_matching: bool,

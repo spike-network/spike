@@ -26,6 +26,42 @@ impl Drop for InflightCleanup {
     }
 }
 
+/// Final destination encoded in a proxy protocol when
+/// `use-local-host-item-for-proxy` matches a `[Host]` item. The original
+/// hostname stays in use for rules, group selection, and connection records.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub enum LocalProxyTarget {
+    Address(IpAddr),
+    /// An alias target, sent as-is without another `[Host]` lookup.
+    Hostname(Arc<str>),
+}
+
+impl std::fmt::Display for LocalProxyTarget {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Address(address) => address.fmt(f),
+            Self::Hostname(host) => f.write_str(host),
+        }
+    }
+}
+
+/// An alias target spelled as an IP literal is carried as an address so the
+/// proxy protocol encodes the matching address type.
+pub(crate) fn local_proxy_alias_target(target: &str) -> Option<LocalProxyTarget> {
+    let target = target.trim().trim_end_matches('.');
+    if target.is_empty() {
+        return None;
+    }
+    let unbracketed = target
+        .strip_prefix('[')
+        .and_then(|rest| rest.strip_suffix(']'))
+        .unwrap_or(target);
+    Some(match unbracketed.parse::<IpAddr>() {
+        Ok(address) => LocalProxyTarget::Address(address),
+        Err(_) => LocalProxyTarget::Hostname(Arc::from(target.to_ascii_lowercase())),
+    })
+}
+
 /// Shared DNS resolver.
 pub(crate) fn choose_local_proxy_address(
     addresses: &[IpAddr],
