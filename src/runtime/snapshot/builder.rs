@@ -1961,7 +1961,7 @@ mod tests {
         let source = fixture.source();
         let path = fixture.0.join("Owner.conf");
         let script = fixture.0.join("dns.js");
-        let original = "[General]\nread-etc-hosts = false\n[Script]\nResolver = type=dns,script-path=dns.js\n[Host]\nstatic.example.test = 192.0.2.10\nalias.example.test = target.example.test\n*.example.test = script:resolver\n[Rule]\nFINAL,DIRECT\n";
+        let original = "[General]\nread-etc-hosts = false\n[Script]\nResolver = type=dns,script-path=dns.js\n[Host]\nstatic.example.test = 192.0.2.10\n*.example.test = script:resolver\n[Rule]\nFINAL,DIRECT\n";
         std::fs::write(&path, original).unwrap();
         std::fs::write(&script, "$done({address:'192.0.2.1',ttl:300});").unwrap();
         let security = ListenerSecurityConfig::new(Default::default(), false);
@@ -2009,7 +2009,7 @@ mod tests {
         .unwrap();
         for (host, address) in [
             ("draft.example.test", "192.0.2.2"),
-            ("alias.example.test", "192.0.2.2"),
+            ("target.example.test", "192.0.2.2"),
             ("static.example.test", "192.0.2.10"),
         ] {
             assert_eq!(

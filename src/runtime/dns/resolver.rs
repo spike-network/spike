@@ -661,7 +661,7 @@ impl DnsResolver {
     }
 
     pub(super) fn host_lookup(&self, host: &str) -> HostLookup<'_> {
-        let mut current = normalize_name(host);
+        let current = normalize_name(host);
         if self.cfg.host_mappings.is_empty() {
             if let Some(addresses) = self.cfg.static_hosts.get(&current) {
                 return HostLookup::Addresses {
@@ -671,38 +671,30 @@ impl DnsResolver {
             }
             return HostLookup::None { name: current };
         }
-        let mut visited = std::collections::HashSet::new();
-        for _ in 0..=MAX_HOST_ALIAS_DEPTH {
-            if !visited.insert(current.clone()) {
-                return HostLookup::Invalid;
-            }
-            let Some(mapping) = matching_host_mapping(&self.cfg.host_mappings, &current) else {
-                return HostLookup::None { name: current };
-            };
-            match &mapping.action {
-                HostMappingAction::Addresses(addresses) => {
-                    return HostLookup::Addresses {
-                        name: current,
-                        addresses,
-                    };
-                }
-                HostMappingAction::Resolvers(resolvers) => {
-                    return HostLookup::Resolvers {
-                        name: current,
-                        resolvers,
-                    };
-                }
-                HostMappingAction::Alias(alias) => current.clone_from(alias),
-                HostMappingAction::Script(script) => {
-                    return HostLookup::Script {
-                        name: current,
-                        script: script.clone(),
-                    };
-                }
-                HostMappingAction::Invalid => return HostLookup::Invalid,
-            }
+        let Some(mapping) = matching_host_mapping(&self.cfg.host_mappings, &current) else {
+            return HostLookup::None { name: current };
+        };
+        match &mapping.action {
+            HostMappingAction::Addresses(addresses) => HostLookup::Addresses {
+                name: current,
+                addresses,
+            },
+            HostMappingAction::Resolvers(resolvers) => HostLookup::Resolvers {
+                name: current,
+                resolvers,
+            },
+            // One hop: the target goes to the upstream ladder and is not
+            // matched against `[Host]` again, so a wildcard may name a target
+            // inside its own zone without looping.
+            HostMappingAction::Alias(alias) => HostLookup::Alias {
+                name: alias.clone(),
+            },
+            HostMappingAction::Script(script) => HostLookup::Script {
+                name: current,
+                script: script.clone(),
+            },
+            HostMappingAction::Invalid => HostLookup::Invalid,
         }
-        HostLookup::Invalid
     }
 
     /// Relays a DNS query whose answer cannot be represented by the address
@@ -739,7 +731,10 @@ impl DnsResolver {
                     }
                 }
             }
-            HostLookup::None { .. } | HostLookup::Addresses { .. } | HostLookup::Script { .. } => {}
+            HostLookup::None { .. }
+            | HostLookup::Alias { .. }
+            | HostLookup::Addresses { .. }
+            | HostLookup::Script { .. } => {}
         }
 
         if !explicit_resolver && uses_system_hostname_resolver(host) {
@@ -1703,6 +1698,7 @@ impl DnsResolver {
         let host_lookup = self.host_lookup(&normalized_host);
         let host = match &host_lookup {
             HostLookup::None { name }
+            | HostLookup::Alias { name }
             | HostLookup::Addresses { name, .. }
             | HostLookup::Resolvers { name, .. }
             | HostLookup::Script { name, .. } => name.clone(),
@@ -1956,6 +1952,7 @@ impl DnsResolver {
         };
         let lookup_name = match &lookup {
             HostLookup::None { name }
+            | HostLookup::Alias { name }
             | HostLookup::Addresses { name, .. }
             | HostLookup::Resolvers { name, .. }
             | HostLookup::Script { name, .. } => name.as_str(),
@@ -2004,7 +2001,11 @@ impl DnsResolver {
         } else {
             lookup_name
         };
-        let mut outcome = self.run_upstream_chain_inner(query_name, true).await;
+        // An alias target skips `[Host]` and goes straight to the upstreams.
+        let apply_host_mapping = !matches!(lookup, HostLookup::Alias { .. });
+        let mut outcome = self
+            .run_upstream_chain_inner(query_name, apply_host_mapping)
+            .await;
         steps.append(&mut outcome.steps);
         outcome.steps = steps;
         Arc::new(outcome)
@@ -2150,6 +2151,7 @@ impl DnsResolver {
             match self.host_lookup(host) {
                 HostLookup::Resolvers { resolvers, .. } => Some(resolvers),
                 HostLookup::None { .. }
+                | HostLookup::Alias { .. }
                 | HostLookup::Addresses { .. }
                 | HostLookup::Script { .. }
                 | HostLookup::Invalid => None,

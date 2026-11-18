@@ -128,7 +128,6 @@ pub(crate) const MAX_HIJACK_INFLIGHT: usize = 256;
 const MAX_DNS_MESSAGE_SIZE: usize = u16::MAX as usize;
 const MAX_UDP_DNS_PAYLOAD: usize = 4096;
 const DNS_TCP_IDLE_TIMEOUT: Duration = Duration::from_secs(30);
-const MAX_HOST_ALIAS_DEPTH: usize = 16;
 static NEXT_DNS_RESOLVER_ID: AtomicU64 = AtomicU64::new(1);
 
 /// Identifies one resolver instance and the current lifetime of its real-IP
@@ -213,6 +212,11 @@ struct ClientAddressResolution {
 
 enum HostLookup<'a> {
     None {
+        name: String,
+    },
+    /// A domain-valued `[Host]` item: `name` is the target, resolved through
+    /// the upstream ladder without another `[Host]` match.
+    Alias {
         name: String,
     },
     Addresses {

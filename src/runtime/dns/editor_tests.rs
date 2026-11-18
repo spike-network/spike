@@ -404,7 +404,7 @@ async fn editor_storage_follows_forked_engine_dns_and_blocking_worker_lifetimes(
 #[tokio::test]
 async fn editor_dns_fork_retains_effective_hosts_but_not_cache_or_persistent_fake_state() {
     let profile = parse_str(
-        "[General]\nread-etc-hosts = false\n[Host]\nstatic.example.test = 192.0.2.10\nalias.example.test = static.example.test\n[Rule]\nFINAL,DIRECT\n",
+        "[General]\nread-etc-hosts = false\n[Host]\nstatic.example.test = 192.0.2.10\n[Rule]\nFINAL,DIRECT\n",
         &ParseOptions::default(),
     ).unwrap();
     let fixture = EditorDnsFixture::new(&profile);
@@ -481,7 +481,7 @@ async fn editor_dns_fork_retains_effective_hosts_but_not_cache_or_persistent_fak
     assert!(!fork.config().use_system_resolvers);
     assert!(fork.config().fake_ip_enabled);
     assert_eq!(
-        fork.resolve("alias.example.test").await,
+        fork.resolve("static.example.test").await,
         vec!["192.0.2.10".parse::<IpAddr>().unwrap()]
     );
     assert_eq!(

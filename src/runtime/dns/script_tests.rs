@@ -212,7 +212,7 @@ async fn dns_script_runs_on_cold_flush_and_stale_queries() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn dns_script_uses_ordered_alias_action_and_filters_ipv6_on_refresh() {
+async fn dns_script_follows_item_order_and_filters_ipv6_on_refresh() {
     let fixture = DnsScriptFixture::new(
         "$done({addresses: ['203.0.113.4', '2001:db8::4'], ttl: 60});",
         false,
@@ -225,12 +225,12 @@ async fn dns_script_uses_ordered_alias_action_and_filters_ipv6_on_refresh() {
     assert_eq!(fixture.calls(), 0);
     for refresh in 0..=1 {
         assert_eq!(
-            fixture.resolver.resolve("alias.example.test").await,
+            fixture.resolver.resolve("target.example.test").await,
             vec!["203.0.113.4".parse::<IpAddr>().unwrap()]
         );
         if refresh == 0 {
-            fixture.expire("alias.example.test").await;
-            fixture.resolver.resolve("alias.example.test").await;
+            fixture.expire("target.example.test").await;
+            fixture.resolver.resolve("target.example.test").await;
             fixture.wait_refresh(1).await;
         }
     }
@@ -240,6 +240,13 @@ async fn dns_script_uses_ordered_alias_action_and_filters_ipv6_on_refresh() {
     );
     assert_eq!(fixture.calls(), 2);
     assert_eq!(fixture.upstream_queries.load(Ordering::Relaxed), 0);
+    assert_eq!(
+        fixture.resolver.resolve("alias.example.test").await,
+        vec!["203.0.113.99".parse::<IpAddr>().unwrap()],
+        "an alias target goes upstream without running the wildcard script"
+    );
+    assert_eq!(fixture.calls(), 2);
+    assert_eq!(fixture.upstream_queries.load(Ordering::Relaxed), 1);
     let dual = DnsScriptFixture::new(
         "$done({addresses: ['203.0.113.4', '2001:db8::4'], ttl: 60});",
         true,
@@ -279,7 +286,7 @@ async fn dns_script_servers_use_the_delegated_upstream_on_cold_and_refresh() {
     let client = async {
         let result = fixture
             .resolver
-            .query_diagnostic("alias.example.test", 1, false)
+            .query_diagnostic("target.example.test", 1, false)
             .await
             .unwrap();
         assert_eq!(result.source, "script-server");
@@ -287,8 +294,8 @@ async fn dns_script_servers_use_the_delegated_upstream_on_cold_and_refresh() {
             result.addresses,
             vec!["203.0.113.5".parse::<IpAddr>().unwrap()]
         );
-        fixture.expire("alias.example.test").await;
-        fixture.resolver.resolve("alias.example.test").await;
+        fixture.expire("target.example.test").await;
+        fixture.resolver.resolve("target.example.test").await;
         fixture.wait_refresh(1).await;
     };
     tokio::time::timeout(Duration::from_secs(3), async {

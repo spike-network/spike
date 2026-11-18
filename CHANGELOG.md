@@ -222,6 +222,9 @@ in the compatibility, protocol maturity, interoperability, and performance docum
 - QUIC SNI detection for `auto-quic-block` and adaptive `block-quic` reassembles a ClientHello
   spread over several Initial packets, accepts out-of-order CRYPTO frames and coalesced packets, and
   reads draft-29 to draft-32 Initials.
+- A domain-valued `[Host]` item now resolves its target once through the upstream DNS servers
+  without matching `[Host]` again, so a wildcard can map to a name inside its own zone and
+  mutual aliases no longer fail.
 
 ### Fixed
 

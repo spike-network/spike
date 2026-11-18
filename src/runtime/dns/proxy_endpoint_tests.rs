@@ -95,9 +95,9 @@ async fn proxy_endpoint_host_dns_reaches_connect_and_forward_paths_and_caches() 
 }
 
 #[tokio::test]
-async fn proxy_endpoint_honors_alias_static_order_and_family_without_system_fallback() {
+async fn proxy_endpoint_honors_static_order_and_family_without_system_fallback() {
     let first = resolver_for(
-        "[Host]\nentry.proxy.example.test = alias.example.test\nalias.example.test = 192.0.2.12, 2001:db8::12\n",
+        "[Host]\nentry.proxy.example.test = 192.0.2.12, 2001:db8::12\nentry.proxy.example.test = 192.0.2.14\n",
     );
     let second = resolver_for("[Host]\nentry.proxy.example.test = 192.0.2.13\n");
     for (resolver, expected) in [(first, "192.0.2.12"), (second, "192.0.2.13")] {
@@ -113,24 +113,29 @@ async fn proxy_endpoint_honors_alias_static_order_and_family_without_system_fall
         .unwrap();
         assert_eq!(addresses, vec![format!("{expected}:443").parse().unwrap()]);
     }
-    let invalid = resolver_for(
+    // An alias target is not matched against `[Host]` again; with dedicated
+    // DNS configured but unavailable it fails closed instead of using either
+    // the target's own item or the system resolver.
+    for source in [
+        "[Host]\nentry.proxy.example.test = alias.example.test\nalias.example.test = 192.0.2.12\n",
         "[Host]\nentry.proxy.example.test = loop.example.test\nloop.example.test = entry.proxy.example.test\n",
-    );
-    let error = ConnectorDnsContext::scope_proxy_resolver(
-        Some(invalid),
-        crate::runtime::outbound::resolve_addresses(
-            "entry.proxy.example.test",
-            443,
-            DialOptions::default(),
-        ),
-    )
-    .await
-    .unwrap_err();
-    assert!(
-        error
-            .to_string()
-            .contains("configured proxy DNS returned no usable addresses")
-    );
+    ] {
+        let error = ConnectorDnsContext::scope_proxy_resolver(
+            Some(resolver_for(source)),
+            crate::runtime::outbound::resolve_addresses(
+                "entry.proxy.example.test",
+                443,
+                DialOptions::default(),
+            ),
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("configured proxy DNS returned no usable addresses")
+        );
+    }
 }
 
 #[tokio::test]

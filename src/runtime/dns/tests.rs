@@ -875,14 +875,12 @@ async fn host_doh_resolver_reuses_the_encrypted_exchange_path() {
 }
 
 #[tokio::test]
-async fn host_mappings_preserve_order_wildcards_addresses_and_aliases() {
+async fn host_mappings_preserve_order_wildcards_and_addresses() {
     let profile = parse_str(
         "[Host]\n\
              *.example = 203.0.113.1\n\
              exact.example = 203.0.113.2\n\
-             single?.test = 203.0.113.3, 2001:db8::3\n\
-             alias.test = target.test\n\
-             target.test = 203.0.113.4, 2001:db8::4\n",
+             single?.test = 203.0.113.3, 2001:db8::3\n",
         &ParseOptions {
             expand_includes: false,
             ..Default::default()
@@ -905,58 +903,123 @@ async fn host_mappings_preserve_order_wildcards_addresses_and_aliases() {
             "2001:db8::3".parse::<IpAddr>().unwrap(),
         ]
     );
-    assert_eq!(
-        resolver.resolve("alias.test").await,
-        vec![
-            "203.0.113.4".parse::<IpAddr>().unwrap(),
-            "2001:db8::4".parse::<IpAddr>().unwrap(),
-        ]
-    );
     assert!(resolver.resolve("single12.test").await.is_empty());
     assert!(resolver.resolve("unmatched.invalid").await.is_empty());
 }
 
+/// Binds a loopback UDP socket on a port in the 19000-19999 test range.
+async fn bind_test_udp() -> UdpSocket {
+    for port in 19000..20000 {
+        if let Ok(socket) = UdpSocket::bind(("127.0.0.1", port)).await {
+            return socket;
+        }
+    }
+    panic!("no loopback UDP port was free in the test range");
+}
+
+/// Answers A queries from a fixed name table and records every query name.
+fn serve_alias_targets(
+    socket: UdpSocket,
+    answers: Vec<(&'static str, Ipv4Addr)>,
+) -> (
+    Arc<std::sync::Mutex<Vec<String>>>,
+    tokio::task::JoinHandle<()>,
+) {
+    let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let names = Arc::clone(&seen);
+    let task = tokio::spawn(async move {
+        let mut buffer = [0_u8; 1024];
+        loop {
+            let (length, peer) = socket.recv_from(&mut buffer).await.unwrap();
+            let query = &buffer[..length];
+            let name = parse_dns_question(query).unwrap().name;
+            names.lock().unwrap().push(name.clone());
+            let response = answers
+                .iter()
+                .find(|(target, _)| *target == name)
+                .map_or_else(
+                    || empty_response(query),
+                    |(_, address)| a_response(query, *address),
+                );
+            socket.send_to(&response, peer).await.unwrap();
+        }
+    });
+    (seen, task)
+}
+
 #[tokio::test]
-async fn host_alias_cycle_depth_and_invalid_targets_fail_closed() {
-    let mut profile = String::from(
-        "[Host]\ncycle-a.test = cycle-b.test\ncycle-b.test = cycle-a.test\ninvalid.test = bad alias\n",
+async fn host_alias_resolves_its_target_once_through_the_upstreams() {
+    let upstream = bind_test_udp().await;
+    let address = upstream.local_addr().unwrap();
+    let (seen, task) = serve_alias_targets(
+        upstream,
+        vec![
+            ("b1.target.example.test", Ipv4Addr::new(198, 51, 100, 1)),
+            ("b2.target.example.test", Ipv4Addr::new(198, 51, 100, 2)),
+            ("cdn.zone.example.test", Ipv4Addr::new(198, 51, 100, 3)),
+            ("cycle-b.example.test", Ipv4Addr::new(198, 51, 100, 4)),
+        ],
     );
-    for depth in 0..MAX_HOST_ALIAS_DEPTH {
-        profile.push_str(&format!(
-            "allowed-{depth}.test = allowed-{}.test\n",
-            depth + 1
-        ));
-    }
-    profile.push_str(&format!(
-        "allowed-{MAX_HOST_ALIAS_DEPTH}.test = 203.0.113.16\n"
-    ));
-    for depth in 0..=MAX_HOST_ALIAS_DEPTH {
-        profile.push_str(&format!(
-            "too-deep-{depth}.test = too-deep-{}.test\n",
-            depth + 1
-        ));
-    }
-    profile.push_str(&format!(
-        "too-deep-{}.test = 203.0.113.17\n",
-        MAX_HOST_ALIAS_DEPTH + 1
-    ));
     let profile = parse_str(
-        &profile,
+        "[Host]\n\
+         a1.alias.example.test=b1.target.example.test\n\
+         A2.Alias.Example.Test. = B2.Target.Example.Test.\n\
+         0f0f0f0f-1111-2222-3333-444444444444.alias.example.test=b1.target.example.test\n\
+         *.zone.example.test = cdn.zone.example.test\n\
+         b1.target.example.test = 192.0.2.99\n\
+         cycle-a.example.test = cycle-b.example.test\n\
+         cycle-b.example.test = cycle-a.example.test\n\
+         invalid.example.test = bad alias\n",
         &ParseOptions {
             expand_includes: false,
             ..Default::default()
         },
     )
     .unwrap();
-    let resolver = DnsResolver::new(DnsConfig::from_profile(&profile, false, false, None));
+    let mut config = DnsConfig::from_profile(&profile, false, false, None);
+    config.servers = vec![address];
+    config.use_system_resolvers = false;
+    let resolver = DnsResolver::new(config);
+    let ip = |text: &str| vec![text.parse::<IpAddr>().unwrap()];
 
-    assert!(resolver.resolve("cycle-a.test").await.is_empty());
-    assert!(resolver.resolve("invalid.test").await.is_empty());
     assert_eq!(
-        resolver.resolve("allowed-0.test").await,
-        vec!["203.0.113.16".parse::<IpAddr>().unwrap()]
+        resolver.resolve("a1.alias.example.test").await,
+        ip("198.51.100.1"),
+        "the alias target is asked upstream, not matched against its own item"
     );
-    assert!(resolver.resolve("too-deep-0.test").await.is_empty());
+    assert_eq!(
+        resolver.resolve("b1.target.example.test").await,
+        ip("192.0.2.99")
+    );
+    assert_eq!(
+        resolver.resolve("A2.ALIAS.example.test.").await,
+        ip("198.51.100.2")
+    );
+    assert_eq!(
+        resolver
+            .resolve("0f0f0f0f-1111-2222-3333-444444444444.alias.example.test")
+            .await,
+        ip("198.51.100.1")
+    );
+    assert_eq!(
+        resolver.resolve("img.zone.example.test").await,
+        ip("198.51.100.3"),
+        "a wildcard may alias to a name inside its own zone"
+    );
+    assert_eq!(
+        resolver.resolve("cycle-a.example.test").await,
+        ip("198.51.100.4"),
+        "mutual aliases take one hop and cannot loop"
+    );
+    assert!(resolver.resolve("invalid.example.test").await.is_empty());
+    task.abort();
+    let seen = seen.lock().unwrap().clone();
+    assert!(
+        seen.iter()
+            .all(|name| !name.contains(".alias.") && name != "img.zone.example.test"),
+        "the original alias names never reach the upstream: {seen:?}"
+    );
+    assert!(seen.iter().any(|name| name == "b2.target.example.test"));
 }
 
 #[tokio::test]
