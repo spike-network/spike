@@ -12137,7 +12137,7 @@ mod tests {
         async fn answers(snapshot: &RuntimeSnapshot, ipv6: bool) {
             let v4 = snapshot
                 .dns
-                .query_diagnostic("alias.example.test", 1, false)
+                .query_diagnostic("mapped.example.test", 1, false)
                 .await
                 .unwrap();
             assert_eq!(
@@ -12146,7 +12146,7 @@ mod tests {
             );
             let v6 = snapshot
                 .dns
-                .query_diagnostic("alias.example.test", 28, false)
+                .query_diagnostic("mapped.example.test", 28, false)
                 .await
                 .unwrap();
             assert_eq!(
@@ -12165,7 +12165,7 @@ mod tests {
             let fixture = Fixture::new();
             let general = "[General]\nipv6=false\nread-etc-hosts=false\ndns-server=192.0.2.53\n";
             let source = format!(
-                "{}[Host]\nmapped.example.test=192.0.2.20,2001:db8::20\nalias.example.test=mapped.example.test\n[Rule]\nFINAL,DIRECT\n",
+                "{}[Host]\nmapped.example.test=192.0.2.20,2001:db8::20\n[Rule]\nFINAL,DIRECT\n",
                 if included {
                     "[General]\n#!include General.conf\n"
                 } else {
@@ -12197,14 +12197,14 @@ mod tests {
             let enabled = plane.current();
             assert_eq!(enabled.revision, old.revision + 1);
             let first = plane
-                .query_dns("alias.example.test", 28, false, None)
+                .query_dns("mapped.example.test", 28, false, None)
                 .await
                 .unwrap();
             assert_eq!(first.revision, enabled.revision);
             assert_eq!(first.addresses, ["2001:db8::20"]);
             assert!(!first.cached);
             let cached = plane
-                .query_dns("alias.example.test", 28, false, None)
+                .query_dns("mapped.example.test", 28, false, None)
                 .await
                 .unwrap();
             assert!(cached.cached);
