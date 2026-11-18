@@ -664,6 +664,8 @@ Smart 的候选与重试顺序见 [Smart 选路与失败恢复](smart-selection.
 
 内建 `LAN` 按当前公开清单展开为 `.local`、私网、loopback、CGNAT、link-local、协议特殊用途/文档地址、IPv4 multicast，以及 IPv6 ULA/link-local 规则；除非引用行带 `no-resolve`，IP 子规则会触发 DNS 求值。内建 `SYSTEM` 按当前公开清单展开为 Apple 域名和 `trustd` / `netbiosd` 进程规则，其中域名规则可完整运行，进程规则在 Linux/macOS 同机流量（含显式代理与透明 capture）能提供进程元数据时生效，远程或转发客户端不命中。因此 `check --compat` 将 `LAN` 报告为 `active`，将 `SYSTEM` 报告为 `partial`，不会再把任一内建集静默编译为 no-op。
 
+策略名称区分大小写：定义、去重以及规则、策略组成员和其他字段中的引用都按精确名称比较，`Proxy` 与 `proxy` 可以并存，规则中的 `direct` 不会解析为 `DIRECT`。`[Proxy]` 中恰为 `DIRECT` 的条目（如 `DIRECT = direct`）被忽略，保留内建策略；其他内建策略名称（如 `REJECT`）出现在 `[Proxy]`，或任一内建策略名称出现在 `[Proxy Group]` 时加载失败。`direct`、`Direct` 等大小写变体是普通名称。同一精确名称同时用于节点和策略组同样被拒绝。
+
 Surge 官方的 `REJECT`、`REJECT-DROP`、`REJECT-NO-DROP` 与 `REJECT-TINYGIF` 均可作为 rule policy、group member，也可用 `[Proxy]` 的小写 type 建立别名。显式 HTTP 分别返回 403、静默挂起后关闭、永不升级的 403，以及 1px 透明 GIF；普通 `REJECT`/`REJECT-TINYGIF` 同一 hostname 在 30 秒内达到 50 次后升级为静默丢弃。静默挂起固定为 5 秒，且现有连接上限与每 hostname 采样上限共同保证资源有界。
 
 `pre-matching` DNS 分别返回空答案、静默丢弃和 `198.18.0.244` sink；空答案与 `use-application-dns.net` NXDOMAIN 回显问题、RD/CD 标志并在 authority 段附带一条以查询名为 owner 的合成 SOA（TTL 与 minimum 均为 60 秒），上游返回的 A/AAAA 空答案同样附带 SOA，TTL 取缓存剩余时间且不超过 300 秒；SERVFAIL/NOTIMP 不附带 SOA；Linux TUN UDP 对非 DROP 变体生成 ICMPv4 Administratively Prohibited，DROP/频率升级则丢包。透明 TCP 在用户态已经完成握手后无法回到 SYN 阶段制造与 Surge Network Extension 完全相同的 RST/丢包，Spike 会立即关闭非 DROP 连接，并仅对 DROP 使用上述有界静默时序；`REJECT-NO-DROP` 仍应用 Surge 的 3 秒 100 次保护阈值。SOCKS CONNECT 对 `REJECT`/`REJECT-NO-DROP` 返回 ruleset denied，内容型变体按非 HTTP 连接关闭；SOCKS UDP 与 Linux TPROXY UDP 的 API 无法可靠向原客户端合成 ICMP，只执行对应丢包并保留类型化诊断。
@@ -688,7 +690,7 @@ Core 的 `plan_cached_managed_linked_copy` 单独准备托管分离原件的本�
 
 共享运行快照在策略资源加载及规则展开完成后，检查每条已编译规则的策略目标是否存在于实际策略表。检查包括 FINAL、逻辑组合规则及展开的规则集；可引用已加载的 policy-path 节点，不以根配置的静态名称列表代替运行命名空间。未知目标阻止启动或候选快照构建，重载及资源更新保留旧快照，不等待流量命中后才报错。错误仅报告规则序号，不回显目标名称或规则正文。脚本在执行时动态返回的策略仍遵循执行期校验；此项不是完整 Profile 语义校验或所有脚本结果的预验证。
 
-策略资源及 include-other-group 展开后，快照构建也检查全部策略组成员是否存在于实际策略表，在身份绑定和运行状态恢复之前拒绝未知成员。已加载的外部节点、内置策略、大小写不敏感的名称及其他策略组仍可引用；不新增策略组循环限制，也不把资源展开前的静态列表作为准入依据。错误不回显成员名称。此项覆盖启动、重载、资源更新及共用构建器的编辑预览，不代表全部 Profile 语义或真实远程更新 / GUI 已验收。
+策略资源及 include-other-group 展开后，快照构建也检查全部策略组成员是否存在于实际策略表，在身份绑定和运行状态恢复之前拒绝未知成员。已加载的外部节点、内置策略及其他策略组仍可按精确名称引用；不新增策略组循环限制，也不把资源展开前的静态列表作为准入依据。错误不回显成员名称。此项覆盖启动、重载、资源更新及共用构建器的编辑预览，不代表全部 Profile 语义或真实远程更新 / GUI 已验收。
 
 脚本加载后、路由器绑定脚本执行器前，快照构建检查已编译 SCRIPT 条件引用的脚本存在且类型为 rule，包括展开的规则集以及 AND / OR / NOT 内部条件。沿用实际脚本运行时的大小写匹配，不执行脚本，也不预测脚本动态返回的策略；错误仅报告规则序号，不回显脚本名称或源码。此项不替代 DNS Host 脚本引用校验、真实远程更新或 GUI 验收。
 

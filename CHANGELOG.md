@@ -231,6 +231,16 @@ in the compatibility, protocol maturity, interoperability, and performance docum
 
 ### Fixed
 
+- Policy names are case-sensitive. Definitions, duplicate checks, rule and
+  group references, and editor rename and duplicate checks compare exact
+  names, so `Proxy` and `proxy` can coexist and a rule naming `direct` no
+  longer resolves to `DIRECT`. A `[Proxy]` entry named exactly `DIRECT` (such
+  as `DIRECT = direct`) is ignored and the built-in policy is kept; other
+  built-in names in `[Proxy]` and any built-in name in `[Proxy Group]` still
+  fail to load. The collision error no longer claims case-insensitive
+  matching. Saved group history involving names that contain uppercase
+  letters is reset once after upgrading.
+
 - Smart groups try members near the best score first and leave members whose
   latest availability test failed for last; connection failures lower a
   member's score instead. Each retry tier is shuffled. Destination records are
