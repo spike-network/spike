@@ -647,7 +647,7 @@ impl DnsResolver {
             let mapping = matching_host_mapping(&self.cfg.host_mappings, &host)?;
             match &mapping.action {
                 HostMappingAction::Addresses(addresses) => addresses,
-                HostMappingAction::Alias(_)
+                HostMappingAction::Alias { .. }
                 | HostMappingAction::Resolvers(_)
                 | HostMappingAction::Script(_)
                 | HostMappingAction::Invalid => return None,
@@ -686,8 +686,9 @@ impl DnsResolver {
             // One hop: the target goes to the upstream ladder and is not
             // matched against `[Host]` again, so a wildcard may name a target
             // inside its own zone without looping.
-            HostMappingAction::Alias(alias) => HostLookup::Alias {
-                name: alias.clone(),
+            HostMappingAction::Alias { target, resolvers } => HostLookup::Alias {
+                name: target.clone(),
+                resolvers: resolvers.as_deref(),
             },
             HostMappingAction::Script(script) => HostLookup::Script {
                 name: current,
@@ -1521,29 +1522,30 @@ impl DnsResolver {
                     HostMappingAction::Addresses(ips) => {
                         record.value = ips.iter().map(ToString::to_string).collect()
                     }
-                    HostMappingAction::Alias(alias) => record.value.push(alias.clone()),
-                    HostMappingAction::Resolvers(resolvers) => {
-                        record.server = Some(
-                            resolvers
-                                .iter()
-                                .map(|resolver| match resolver {
-                                    HostResolverEndpoint::Plain(server) => server.to_string(),
-                                    HostResolverEndpoint::Encrypted(upstream) => {
-                                        upstream.display_target()
-                                    }
-                                    HostResolverEndpoint::System => "system".into(),
-                                    HostResolverEndpoint::ForceSystem => "force-syslib".into(),
-                                })
-                                .collect::<Vec<_>>()
-                                .join(", "),
-                        );
-                    }
+                    HostMappingAction::Alias { target, .. } => record.value.push(target.clone()),
+                    HostMappingAction::Resolvers(_) => {}
                     HostMappingAction::Script(script) => {
                         record.comment = Some(format!("script:{script}"))
                     }
                     HostMappingAction::Invalid => {
                         record.comment = Some("invalid host mapping".into())
                     }
+                }
+                if let Some(resolvers) = mapping.action.resolvers() {
+                    record.server = Some(
+                        resolvers
+                            .iter()
+                            .map(|resolver| match resolver {
+                                HostResolverEndpoint::Plain(server) => server.to_string(),
+                                HostResolverEndpoint::Encrypted(upstream) => {
+                                    upstream.display_target()
+                                }
+                                HostResolverEndpoint::System => "system".into(),
+                                HostResolverEndpoint::ForceSystem => "force-syslib".into(),
+                            })
+                            .collect::<Vec<_>>()
+                            .join(", "),
+                    );
                 }
                 record
             })
@@ -1698,7 +1700,7 @@ impl DnsResolver {
         let host_lookup = self.host_lookup(&normalized_host);
         let host = match &host_lookup {
             HostLookup::None { name }
-            | HostLookup::Alias { name }
+            | HostLookup::Alias { name, .. }
             | HostLookup::Addresses { name, .. }
             | HostLookup::Resolvers { name, .. }
             | HostLookup::Script { name, .. } => name.clone(),
@@ -1952,7 +1954,7 @@ impl DnsResolver {
         };
         let lookup_name = match &lookup {
             HostLookup::None { name }
-            | HostLookup::Alias { name }
+            | HostLookup::Alias { name, .. }
             | HostLookup::Addresses { name, .. }
             | HostLookup::Resolvers { name, .. }
             | HostLookup::Script { name, .. } => name.as_str(),
@@ -2001,11 +2003,17 @@ impl DnsResolver {
         } else {
             lookup_name
         };
-        // An alias target skips `[Host]` and goes straight to the upstreams.
-        let apply_host_mapping = !matches!(lookup, HostLookup::Alias { .. });
-        let mut outcome = self
-            .run_upstream_chain_inner(query_name, apply_host_mapping)
-            .await;
+        // An alias target skips `[Host]`: it uses the item's servers when
+        // given, otherwise the global upstreams.
+        let route = match lookup {
+            HostLookup::Alias {
+                resolvers: Some(resolvers),
+                ..
+            } => UpstreamRoute::Resolvers(resolvers),
+            HostLookup::Alias { .. } => UpstreamRoute::Global,
+            _ => UpstreamRoute::HostMapping,
+        };
+        let mut outcome = self.run_upstream_chain_inner(query_name, route).await;
         steps.append(&mut outcome.steps);
         outcome.steps = steps;
         Arc::new(outcome)
@@ -2135,7 +2143,7 @@ impl DnsResolver {
     async fn run_upstream_chain_inner(
         &self,
         host: &str,
-        apply_host_mapping: bool,
+        route: UpstreamRoute<'_>,
     ) -> UpstreamOutcome {
         let mut steps = Vec::new();
         let mut ips = Vec::new();
@@ -2147,17 +2155,18 @@ impl DnsResolver {
         // Per-domain DNS from the first matching [Host] item. Legacy
         // programmatic configs without ordered mappings retain suffix lookup.
         let started = Instant::now();
-        let mapped_resolvers = if apply_host_mapping {
-            match self.host_lookup(host) {
+        let apply_host_mapping = matches!(route, UpstreamRoute::HostMapping);
+        let mapped_resolvers = match route {
+            UpstreamRoute::HostMapping => match self.host_lookup(host) {
                 HostLookup::Resolvers { resolvers, .. } => Some(resolvers),
                 HostLookup::None { .. }
                 | HostLookup::Alias { .. }
                 | HostLookup::Addresses { .. }
                 | HostLookup::Script { .. }
                 | HostLookup::Invalid => None,
-            }
-        } else {
-            None
+            },
+            UpstreamRoute::Global => None,
+            UpstreamRoute::Resolvers(resolvers) => Some(resolvers),
         };
         let normalized_host = normalize_name(host);
         let legacy_servers = (apply_host_mapping && self.cfg.host_mappings.is_empty())

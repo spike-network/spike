@@ -1023,6 +1023,100 @@ async fn host_alias_resolves_its_target_once_through_the_upstreams() {
 }
 
 #[tokio::test]
+async fn host_alias_with_servers_resolves_its_target_through_those_servers() {
+    let global = bind_test_udp().await;
+    let global_address = global.local_addr().unwrap();
+    let (global_seen, global_task) = serve_alias_targets(
+        global,
+        vec![("via.target.example.test", Ipv4Addr::new(198, 51, 100, 8))],
+    );
+    let item = bind_test_udp().await;
+    let item_address = item.local_addr().unwrap();
+    let (item_seen, item_task) = serve_alias_targets(
+        item,
+        vec![("via.target.example.test", Ipv4Addr::new(203, 0, 113, 7))],
+    );
+    let profile = parse_str(
+        &format!(
+            "[Host]\n\
+             via.alias.example.test = via.target.example.test, server:{item_address}\n\
+             Tight.Alias.Example.Test.=Via.Target.Example.Test.,server:{item_address}\n\
+             pinned.example.test = 192.0.2.77, server:{item_address}\n\
+             several.example.test = 192.0.2.1, 192.0.2.2, server:{item_address}\n"
+        ),
+        &ParseOptions {
+            expand_includes: false,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let mut config = DnsConfig::from_profile(&profile, false, false, None);
+    config.servers = vec![global_address];
+    config.use_system_resolvers = false;
+    let resolver = DnsResolver::new(config);
+    let ip = |text: &str| vec![text.parse::<IpAddr>().unwrap()];
+
+    assert_eq!(
+        resolver.resolve("via.alias.example.test").await,
+        ip("203.0.113.7")
+    );
+    assert_eq!(
+        resolver.resolve("tight.alias.example.test").await,
+        ip("203.0.113.7")
+    );
+    assert_eq!(
+        resolver.resolve("pinned.example.test").await,
+        ip("192.0.2.77"),
+        "an address with servers is answered locally"
+    );
+    assert!(
+        resolver.resolve("several.example.test").await.is_empty(),
+        "servers apply to one target only"
+    );
+    global_task.abort();
+    item_task.abort();
+    let global_seen = global_seen.lock().unwrap().clone();
+    let item_seen = item_seen.lock().unwrap().clone();
+    assert!(
+        !global_seen
+            .iter()
+            .any(|name| name == "via.target.example.test"),
+        "the target skips the global upstreams: {global_seen:?}"
+    );
+    assert!(
+        item_seen
+            .iter()
+            .all(|name| name == "via.target.example.test"),
+        "only the target reaches the item's servers: {item_seen:?}"
+    );
+
+    for (value, kind) in [
+        ("target.example.test, server:192.0.2.53", Some("alias")),
+        (
+            "target.example.test,server:192.0.2.53,198.51.100.53",
+            Some("alias"),
+        ),
+        ("target.example.test, server:system", Some("alias")),
+        ("192.0.2.1, server:192.0.2.53", Some("addresses")),
+        ("192.0.2.1, 192.0.2.2, server:192.0.2.53", None),
+        ("target.example.test, server:", None),
+        ("target.example.test, server:not a server", None),
+        (", server:192.0.2.53", None),
+        ("bad target, server:192.0.2.53", None),
+    ] {
+        assert_eq!(
+            super::inspect_host_mapping("alias.example.test", value).ok(),
+            kind,
+            "{value}"
+        );
+    }
+    assert!(
+        super::inspect_host_mapping("DOMAIN-SET:hosts", "target.example.test, server:192.0.2.53")
+            .is_err()
+    );
+}
+
+#[tokio::test]
 async fn proxy_server_resolution_honors_host_mappings() {
     let upstream = UdpSocket::bind("127.0.0.1:0").await.unwrap();
     let upstream_address = upstream.local_addr().unwrap();

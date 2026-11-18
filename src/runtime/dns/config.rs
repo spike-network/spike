@@ -306,7 +306,7 @@ impl DnsConfig {
             encrypted(upstream)?;
         }
         for mapping in &self.host_mappings {
-            if let HostMappingAction::Resolvers(resolvers) = &mapping.action {
+            if let Some(resolvers) = mapping.action.resolvers() {
                 for resolver in resolvers {
                     match resolver {
                         HostResolverEndpoint::Plain(server) => address(server.ip())?,
@@ -686,7 +686,12 @@ impl HostMapping {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) enum HostMappingAction {
     Addresses(Vec<IpAddr>),
-    Alias(String),
+    /// A domain target, resolved once by `resolvers` when the item is written
+    /// as `target, server:...`, otherwise by the global upstreams.
+    Alias {
+        target: String,
+        resolvers: Option<Vec<HostResolverEndpoint>>,
+    },
     Resolvers(Vec<HostResolverEndpoint>),
     Script(String),
     Invalid,
@@ -695,6 +700,19 @@ pub(super) enum HostMappingAction {
 impl HostMappingAction {
     fn supports_set_binding(&self) -> bool {
         matches!(self, Self::Addresses(_) | Self::Resolvers(_))
+    }
+
+    /// DNS servers named by the item, either as its action or as the
+    /// resolvers of an alias target.
+    pub(super) fn resolvers(&self) -> Option<&[HostResolverEndpoint]> {
+        match self {
+            Self::Resolvers(resolvers)
+            | Self::Alias {
+                resolvers: Some(resolvers),
+                ..
+            } => Some(resolvers),
+            _ => None,
+        }
     }
 }
 
@@ -743,79 +761,30 @@ fn parse_host_section(profile: &Profile) -> ParsedHostSection {
             if host.is_empty() || host_set_reference(&host).is_some() {
                 continue;
             }
-            let body = body.trim();
-            let bl = body.to_ascii_lowercase();
-            if let Some(rest) = bl.strip_prefix("script:") {
-                let name = body
-                    .split_once(':')
-                    .map(|(_, rest)| rest.trim())
-                    .unwrap_or(rest);
-                if name.is_empty() {
-                    parsed
-                        .mappings
-                        .push(HostMapping::new(host, HostMappingAction::Invalid, false));
-                } else {
-                    parsed.mappings.push(HostMapping::new(
-                        host,
-                        HostMappingAction::Script(name.to_string()),
-                        false,
-                    ));
-                }
-                continue;
-            }
-            if let Some(rest) = bl.strip_prefix("server:") {
-                let rest_orig = body.split_once(':').map(|(_, r)| r.trim()).unwrap_or(rest);
-                if let Some(resolvers) = parse_host_resolvers(rest_orig) {
-                    if !host.contains(['*', '?', '[']) {
-                        let plain = resolvers
-                            .iter()
-                            .map(|resolver| match resolver {
-                                HostResolverEndpoint::Plain(server) => Some(*server),
-                                _ => None,
-                            })
-                            .collect::<Option<Vec<_>>>();
-                        if let Some(servers) = plain {
-                            parsed.domain_servers.insert(host.clone(), servers);
-                        }
+            let action = parse_host_action(body);
+            let literal = !host.contains(['*', '?', '[']);
+            match &action {
+                HostMappingAction::Resolvers(resolvers) if literal => {
+                    let plain = resolvers
+                        .iter()
+                        .map(|resolver| match resolver {
+                            HostResolverEndpoint::Plain(server) => Some(*server),
+                            _ => None,
+                        })
+                        .collect::<Option<Vec<_>>>();
+                    if let Some(servers) = plain {
+                        parsed.domain_servers.insert(host.clone(), servers);
                     }
-                    parsed.mappings.push(HostMapping::new(
-                        host,
-                        HostMappingAction::Resolvers(resolvers),
-                        true,
-                    ));
-                } else {
-                    parsed
-                        .mappings
-                        .push(HostMapping::new(host, HostMappingAction::Invalid, false));
                 }
-                continue;
-            }
-            let tokens = body
-                .split(',')
-                .flat_map(str::split_whitespace)
-                .collect::<Vec<_>>();
-            let ips = tokens
-                .iter()
-                .map(|part| part.parse::<IpAddr>())
-                .collect::<Result<Vec<_>, _>>();
-            if let Ok(ips) = ips
-                && !ips.is_empty()
-            {
-                if !host.contains(['*', '?', '[']) {
+                HostMappingAction::Addresses(ips) if literal => {
                     parsed.static_hosts.insert(host.clone(), ips.clone());
                 }
-                parsed.mappings.push(HostMapping::new(
-                    host,
-                    HostMappingAction::Addresses(ips),
-                    false,
-                ));
-            } else {
-                let action = validate_query_name(body)
-                    .ok()
-                    .filter(|alias| alias.parse::<IpAddr>().is_err())
-                    .map_or(HostMappingAction::Invalid, HostMappingAction::Alias);
-                parsed.mappings.push(HostMapping::new(host, action, false));
+                _ => {}
             }
+            let parent_suffix = matches!(action, HostMappingAction::Resolvers(_));
+            parsed
+                .mappings
+                .push(HostMapping::new(host, action, parent_suffix));
         }
     }
     parsed
@@ -844,6 +813,33 @@ fn parse_host_action(body: &str) -> HostMappingAction {
         return parse_host_resolvers(endpoints)
             .map_or(HostMappingAction::Invalid, HostMappingAction::Resolvers);
     }
+    // `target, server:...` names the servers for one target. Only the first
+    // element may be the target; an address target is answered locally.
+    let parts = body.split(',').collect::<Vec<_>>();
+    if let Some(index) = parts.iter().skip(1).position(|part| {
+        part.trim_start()
+            .get(..7)
+            .is_some_and(|prefix| prefix.eq_ignore_ascii_case("server:"))
+    }) {
+        let target = parts[0].trim();
+        let endpoints = parts[index + 1..].join(",");
+        let endpoints = endpoints.trim_start()[7..].trim();
+        if index != 0 || target.is_empty() {
+            return HostMappingAction::Invalid;
+        }
+        let Some(resolvers) = parse_host_resolvers(endpoints) else {
+            return HostMappingAction::Invalid;
+        };
+        if let Ok(ip) = target.parse::<IpAddr>() {
+            return HostMappingAction::Addresses(vec![ip]);
+        }
+        return host_alias_target(target).map_or(HostMappingAction::Invalid, |target| {
+            HostMappingAction::Alias {
+                target,
+                resolvers: Some(resolvers),
+            }
+        });
+    }
     let tokens = body
         .split(',')
         .flat_map(str::split_whitespace)
@@ -857,10 +853,18 @@ fn parse_host_action(body: &str) -> HostMappingAction {
     {
         return HostMappingAction::Addresses(ips);
     }
+    host_alias_target(body).map_or(HostMappingAction::Invalid, |target| {
+        HostMappingAction::Alias {
+            target,
+            resolvers: None,
+        }
+    })
+}
+
+fn host_alias_target(body: &str) -> Option<String> {
     validate_query_name(body)
         .ok()
         .filter(|alias| alias.parse::<IpAddr>().is_err())
-        .map_or(HostMappingAction::Invalid, HostMappingAction::Alias)
 }
 
 /// Inspect an editor-supplied mapping with the runtime grammar, without DNS I/O.
@@ -880,7 +884,7 @@ pub fn inspect_host_mapping(name: &str, value: &str) -> Result<&'static str> {
     }
     match action {
         HostMappingAction::Addresses(_) => Ok("addresses"),
-        HostMappingAction::Alias(_) => Ok("alias"),
+        HostMappingAction::Alias { .. } => Ok("alias"),
         HostMappingAction::Resolvers(_) => Ok("resolvers"),
         HostMappingAction::Script(_) => Ok("script"),
         HostMappingAction::Invalid => bail!("invalid Host mapping value"),

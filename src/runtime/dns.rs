@@ -210,14 +210,26 @@ struct ClientAddressResolution {
     upstream_failed: bool,
 }
 
+/// Where the upstream ladder takes per-domain servers from.
+#[derive(Clone, Copy)]
+enum UpstreamRoute<'a> {
+    /// Match the query name against `[Host]`.
+    HostMapping,
+    /// An alias target without its own servers: global upstreams only.
+    Global,
+    /// An alias target with the servers named by its `[Host]` item.
+    Resolvers(&'a [HostResolverEndpoint]),
+}
+
 enum HostLookup<'a> {
     None {
         name: String,
     },
-    /// A domain-valued `[Host]` item: `name` is the target, resolved through
-    /// the upstream ladder without another `[Host]` match.
+    /// A domain-valued `[Host]` item: `name` is the target, resolved by the
+    /// item's `resolvers` or the upstream ladder without another `[Host]` match.
     Alias {
         name: String,
+        resolvers: Option<&'a [HostResolverEndpoint]>,
     },
     Addresses {
         name: String,

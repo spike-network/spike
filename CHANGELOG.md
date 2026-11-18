@@ -205,6 +205,9 @@ in the compatibility, protocol maturity, interoperability, and performance docum
   modules that are skipped on other platforms.
 - A JSON Schema for the Control API wire types in `spike-control-types` behind the `schema`
   feature, with a drift test that keeps the committed schema current.
+- `[Host]` items accept `target, server:dns` to resolve one domain target through the named DNS
+  servers; `address, server:dns` answers with the address. Several targets with `server:` are
+  rejected.
 
 ### Changed
 
