@@ -2490,7 +2490,7 @@ impl ControlPlane {
         let _device_guard = self.device_lock.lock().await;
         let current = self.state.load_full();
         let Some(revision) = current.revision.checked_add(1) else {
-            return invalid_reload_preview(current.revision, "revision_exhausted");
+            return invalid_reload_preview(current.revision, "revision_exhausted", None);
         };
         let runtime_metrics = self.conn_log.runtime_metrics();
         let profile_path = self.active_profile_path();
@@ -2540,11 +2540,15 @@ impl ControlPlane {
         .await;
         let candidate = match candidate {
             Ok(candidate) => candidate,
-            Err(_) => return invalid_reload_preview(current.revision, "invalid_candidate"),
+            Err(error) => {
+                return invalid_reload_preview(current.revision, "invalid_candidate", Some(&error));
+            }
         };
         let changes = match reload_changes(&current, &candidate, &self.transparent.reload_config) {
             Ok(changes) => changes,
-            Err(_) => return invalid_reload_preview(current.revision, "invalid_candidate"),
+            Err(error) => {
+                return invalid_reload_preview(current.revision, "invalid_candidate", Some(&error));
+            }
         };
         crate::runtime::ControlReloadPreview {
             schema_version: crate::runtime::CONTROL_RELOAD_PREVIEW_SCHEMA_VERSION,

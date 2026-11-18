@@ -2852,7 +2852,13 @@ async fn async_router_rejects_remote_fetch_failure() {
         Ok(_) => panic!("router accepted an unfetched remote domain set"),
         Err(err) => err,
     };
-    assert!(err.to_string().contains("failed to load 1 remote ruleset"));
+    assert!(
+        err.to_string()
+            .contains("1 remote rule set(s) could not be loaded")
+    );
+    let detail = crate::runtime::user_error::error_detail(&err).unwrap();
+    assert_eq!(detail.code, "profile.ruleset_load_failed");
+    assert_eq!(detail.args["count"], "1");
 }
 
 #[tokio::test]
@@ -3104,13 +3110,7 @@ async fn nested_remote_cycle_fails_after_one_fetch() {
     )
     .await;
     server.abort();
-    assert!(
-        result
-            .unwrap()
-            .unwrap_err()
-            .to_string()
-            .contains("cyclic remote ruleset")
-    );
+    assert!(format!("{:#}", result.unwrap().unwrap_err()).contains("cyclic remote ruleset"));
 }
 
 #[tokio::test]

@@ -782,23 +782,7 @@ fn installed_module_path(installed_dir: Option<&Path>, name: &str) -> Option<Pat
 }
 
 fn module_parse_error(path: &Path, error: ParseError) -> ParseError {
-    match error {
-        ParseError::At { line, message, .. } => ParseError::At {
-            file: path.display().to_string(),
-            line,
-            message,
-        },
-        ParseError::Message(message) => ParseError::At {
-            file: path.display().to_string(),
-            line: 1,
-            message,
-        },
-        ParseError::Io(error) => ParseError::At {
-            file: path.display().to_string(),
-            line: 1,
-            message: error.to_string(),
-        },
-    }
+    error.in_file(path)
 }
 
 fn module_default_arguments(meta: &[Meta]) -> Result<BTreeMap<String, String>, ParseError> {

@@ -1,7 +1,8 @@
 //! Bounded throughput-test settings from `[Testing]`.
 
 use crate::profile::{Entry, Profile};
-use anyhow::{Context, Result, bail, ensure};
+use anyhow::{Context, Result, ensure};
+use spike_control_types::error::{UserError, UserErrorContext, codes};
 use std::collections::BTreeMap;
 use std::time::Duration;
 
@@ -50,44 +51,61 @@ impl TestingConfig {
                     key, value, line, ..
                 } = entry
                 else {
-                    bail!("[Testing] line {} must use `key = value`", entry.line());
+                    return Err(UserError::new(&codes::PROFILE_SECTION_LINE_INVALID)
+                        .arg("section", "Testing")
+                        .arg("line", entry.line())
+                        .into());
                 };
                 let key = key.trim().to_ascii_lowercase();
-                ensure!(
-                    values.insert(key.clone(), (value.trim(), *line)).is_none(),
-                    "duplicate [Testing] key `{key}` at line {line}"
-                );
+                if values.insert(key.clone(), (value.trim(), *line)).is_some() {
+                    return Err(UserError::new(&codes::PROFILE_SECTION_KEY_DUPLICATE)
+                        .arg("section", "Testing")
+                        .arg("key", &key)
+                        .arg("line", line)
+                        .into());
+                }
             }
         }
 
         let mut config = Self::default();
         for (key, (value, line)) in values {
-            let context = || format!("invalid [Testing] `{key}` at line {line}");
+            let context = || {
+                UserError::new(&codes::PROFILE_SECTION_VALUE_INVALID)
+                    .arg("section", "Testing")
+                    .arg("key", &key)
+                    .arg("line", line)
+            };
             match key.as_str() {
-                "download-url" => config.download_url = parse_url(value).with_context(context)?,
-                "upload-url" => config.upload_url = parse_url(value).with_context(context)?,
+                "download-url" => config.download_url = parse_url(value).user_context(context)?,
+                "upload-url" => config.upload_url = parse_url(value).user_context(context)?,
                 "download-url-proxy" => {
-                    config.download_url_proxy = parse_url(value).with_context(context)?
+                    config.download_url_proxy = parse_url(value).user_context(context)?
                 }
                 "upload-url-proxy" => {
-                    config.upload_url_proxy = parse_url(value).with_context(context)?
+                    config.upload_url_proxy = parse_url(value).user_context(context)?
                 }
                 "download-concurrency" => {
-                    config.download_concurrency = parse_concurrency(value).with_context(context)?
+                    config.download_concurrency = parse_concurrency(value).user_context(context)?
                 }
                 "upload-concurrency" => {
-                    config.upload_concurrency = parse_concurrency(value).with_context(context)?
+                    config.upload_concurrency = parse_concurrency(value).user_context(context)?
                 }
                 "download-duration-limit" => {
-                    config.download_duration_limit = parse_duration(value).with_context(context)?
+                    config.download_duration_limit = parse_duration(value).user_context(context)?
                 }
                 "upload-duration-limit" => {
-                    config.upload_duration_limit = parse_duration(value).with_context(context)?
+                    config.upload_duration_limit = parse_duration(value).user_context(context)?
                 }
                 "upload-size-limit" => {
-                    config.upload_size_limit = parse_size(value).with_context(context)?
+                    config.upload_size_limit = parse_size(value).user_context(context)?
                 }
-                _ => bail!("unknown [Testing] key `{key}` at line {line}"),
+                _ => {
+                    return Err(UserError::new(&codes::PROFILE_SECTION_KEY_UNKNOWN)
+                        .arg("section", "Testing")
+                        .arg("key", key)
+                        .arg("line", line)
+                        .into());
+                }
             }
         }
         Ok(config)
@@ -244,6 +262,51 @@ mod tests {
         ] {
             let profile = parse_str(source, &ParseOptions::default()).unwrap();
             assert!(TestingConfig::from_profile(&profile).is_err(), "{source}");
+        }
+    }
+
+    /// Profile text, expected code, expected args.
+    type CodedCase = (
+        &'static str,
+        &'static str,
+        &'static [(&'static str, &'static str)],
+    );
+
+    #[test]
+    fn testing_errors_carry_codes_and_lines() {
+        let cases: [CodedCase; 3] = [
+            (
+                "[Testing]\nmock-key = 1\n",
+                "profile.section_key_unknown",
+                &[("section", "Testing"), ("key", "mock-key"), ("line", "2")],
+            ),
+            (
+                "[Testing]\ndownload-concurrency = 2\ndownload-concurrency = 3\n",
+                "profile.section_key_duplicate",
+                &[
+                    ("section", "Testing"),
+                    ("key", "download-concurrency"),
+                    ("line", "3"),
+                ],
+            ),
+            (
+                "[Testing]\ndownload-concurrency = 9\n",
+                "profile.section_value_invalid",
+                &[
+                    ("section", "Testing"),
+                    ("key", "download-concurrency"),
+                    ("line", "2"),
+                ],
+            ),
+        ];
+        for (text, code, args) in cases {
+            let profile = parse_str(text, &ParseOptions::default()).unwrap();
+            let error = TestingConfig::from_profile(&profile).unwrap_err();
+            let user = error.downcast_ref::<UserError>().unwrap();
+            assert_eq!(user.code(), code, "{error:#}");
+            for (name, value) in args {
+                assert_eq!(user.args()[name], *value, "{code} {name}");
+            }
         }
     }
 }

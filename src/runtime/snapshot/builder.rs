@@ -15,7 +15,7 @@ use crate::runtime::provider::refresh::{
 };
 use crate::runtime::router::Router;
 use crate::runtime::state::{DeviceStore, FakeIpStore, GroupRuntimeStore, SelectionStore};
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result};
 use std::collections::BTreeMap;
 use std::path::Path;
 use std::sync::Arc;
@@ -1045,11 +1045,12 @@ pub(in crate::runtime) fn log_selection_warning_entries(warnings: &[SelectionWar
 
 fn ensure_policy_paths_complete(_table: &PolicyTable, report: &PolicyPathReport) -> Result<()> {
     if !report.errors.is_empty() {
-        bail!(
-            "policy-path loading failed with {} error(s): {}",
-            report.errors.len(),
-            report.errors.join("; ")
-        );
+        return Err(crate::runtime::user_error::UserError::new(
+            &crate::runtime::user_error::codes::PROFILE_POLICY_PATH_FAILED,
+        )
+        .arg("count", report.errors.len())
+        .with_source(report.errors.join("; "))
+        .into());
     }
     Ok(())
 }
@@ -2615,7 +2616,17 @@ mod tests {
             ..Default::default()
         };
         let error = ensure_policy_paths_complete(&table, &failed_report).unwrap_err();
-        assert!(error.to_string().contains("loading failed"));
+        assert_eq!(
+            error.to_string(),
+            "1 policy-path resource(s) could not be loaded"
+        );
+        assert!(format!("{error:#}").contains("Remote: fetch failed"));
+        assert_eq!(
+            crate::runtime::user_error::error_detail(&error)
+                .unwrap()
+                .code,
+            "profile.policy_path_failed"
+        );
 
         let mut complete = table_with_external_group();
         complete

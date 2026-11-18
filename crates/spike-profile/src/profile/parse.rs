@@ -8,6 +8,7 @@ use crate::profile::comment::{
     is_full_line_comment, requirement_excludes_current_platform, split_requirement,
     strip_inline_comment,
 };
+use spike_control_types::error::{ErrorCode, UserError, codes};
 use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::io::Read;
@@ -67,10 +68,26 @@ pub enum ParseError {
         line: usize,
         message: String,
     },
+    /// A user-caused failure with a stable code; `error` carries `line`.
+    /// `detail` is English-only context, such as an include path, that is
+    /// kept out of the code's arguments.
+    #[error("{file}:{line}: {error}{}", detail_suffix(.detail.as_deref()))]
+    Coded {
+        file: String,
+        line: usize,
+        error: UserError,
+        detail: Option<String>,
+    },
     #[error("{0}")]
     Message(String),
     #[error(transparent)]
     Io(#[from] std::io::Error),
+}
+
+fn detail_suffix(detail: Option<&str>) -> String {
+    detail
+        .map(|detail| format!(": {detail}"))
+        .unwrap_or_default()
 }
 
 impl ParseError {
@@ -79,6 +96,87 @@ impl ParseError {
             file: file.display().to_string(),
             line,
             message: message.into(),
+        }
+    }
+
+    fn coded(file: &Path, line: usize, code: &'static ErrorCode) -> Self {
+        Self::coded_with(file, line, UserError::new(code))
+    }
+
+    fn coded_with(file: &Path, line: usize, error: UserError) -> Self {
+        Self::Coded {
+            file: file.display().to_string(),
+            line,
+            error: error.arg("line", line),
+            detail: None,
+        }
+    }
+
+    fn coded_detail(
+        file: &Path,
+        line: usize,
+        code: &'static ErrorCode,
+        detail: impl Into<String>,
+    ) -> Self {
+        match Self::coded(file, line, code) {
+            Self::Coded {
+                file, line, error, ..
+            } => Self::Coded {
+                file,
+                line,
+                error,
+                detail: Some(detail.into()),
+            },
+            _ => unreachable!("coded builds a coded error"),
+        }
+    }
+
+    /// Source line of the failure, when known.
+    pub fn line(&self) -> Option<usize> {
+        match self {
+            Self::At { line, .. } | Self::Coded { line, .. } => Some(*line),
+            Self::Message(_) | Self::Io(_) => None,
+        }
+    }
+
+    /// The stable user error code and arguments, when this failure has one.
+    pub fn user_error(&self) -> Option<&UserError> {
+        match self {
+            Self::Coded { error, .. } => Some(error),
+            _ => None,
+        }
+    }
+
+    /// The same failure attributed to `file`.
+    pub fn in_file(self, file: &Path) -> Self {
+        let file = file.display().to_string();
+        match self {
+            Self::At { line, message, .. } => Self::At {
+                file,
+                line,
+                message,
+            },
+            Self::Coded {
+                line,
+                error,
+                detail,
+                ..
+            } => Self::Coded {
+                file,
+                line,
+                error,
+                detail,
+            },
+            Self::Message(message) => Self::At {
+                file,
+                line: 1,
+                message,
+            },
+            Self::Io(error) => Self::At {
+                file,
+                line: 1,
+                message: error.to_string(),
+            },
         }
     }
 }
@@ -255,10 +353,11 @@ impl Context {
         conditional_scope: Option<usize>,
     ) -> Result<Profile, ParseError> {
         if input.len() > MAX_PROFILE_DOCUMENT_BYTES {
-            return Err(ParseError::at(
+            return Err(ParseError::coded_with(
                 file,
                 1,
-                format!("profile document exceeds {MAX_PROFILE_DOCUMENT_BYTES} bytes"),
+                UserError::new(&codes::PROFILE_DOCUMENT_TOO_LARGE)
+                    .arg("limit", MAX_PROFILE_DOCUMENT_BYTES),
             ));
         }
         self.expanded_bytes = self
@@ -266,10 +365,11 @@ impl Context {
             .checked_add(input.len())
             .ok_or_else(|| ParseError::at(file, 1, "expanded profile size overflow"))?;
         if self.expanded_bytes > MAX_PROFILE_EXPANDED_BYTES {
-            return Err(ParseError::at(
+            return Err(ParseError::coded_with(
                 file,
                 1,
-                format!("expanded profile exceeds {MAX_PROFILE_EXPANDED_BYTES} bytes"),
+                UserError::new(&codes::PROFILE_DOCUMENT_TOO_LARGE)
+                    .arg("limit", MAX_PROFILE_EXPANDED_BYTES),
             ));
         }
         let mut profile = Profile {
@@ -362,7 +462,7 @@ impl Context {
             // Preserve conditional include spelling without evaluating the condition.
             if let Some(paths) = parse_include_directive(code) {
                 let sec = current.as_mut().ok_or_else(|| {
-                    ParseError::at(file, line_no, "#!include outside of any section")
+                    ParseError::coded(file, line_no, &codes::PROFILE_INCLUDE_OUTSIDE_SECTION)
                 })?;
                 let requirement_index = if include_section.is_none_or(|target| target.matches(sec))
                     && let Some(requirement) = requirement
@@ -419,9 +519,9 @@ impl Context {
                 continue;
             }
 
-            let sec = current
-                .as_mut()
-                .ok_or_else(|| ParseError::at(file, line_no, "content outside of any section"))?;
+            let sec = current.as_mut().ok_or_else(|| {
+                ParseError::coded(file, line_no, &codes::PROFILE_CONTENT_OUTSIDE_SECTION)
+            })?;
 
             if sec.is_named_wildcard() {
                 return Err(ParseError::at(
@@ -469,13 +569,11 @@ impl Context {
         site: IncludeSite<'_>,
     ) -> Result<(), ParseError> {
         if site.depth >= self.options.max_include_depth {
-            return Err(ParseError::at(
+            return Err(ParseError::coded_with(
                 site.file,
                 site.line,
-                format!(
-                    "include depth exceeded (max {})",
-                    self.options.max_include_depth
-                ),
+                UserError::new(&codes::PROFILE_INCLUDE_DEPTH_EXCEEDED)
+                    .arg("max", self.options.max_include_depth),
             ));
         }
 
@@ -496,10 +594,10 @@ impl Context {
                     },
                 )?;
                 let document = self.remote_includes.get(&url).cloned().ok_or_else(|| {
-                    ParseError::at(
+                    ParseError::coded(
                         site.file,
                         site.line,
-                        "remote include document was not loaded",
+                        &codes::PROFILE_REMOTE_INCLUDE_UNAVAILABLE,
                     )
                 })?;
                 let identity = IncludeIdentity::Remote(url.clone());
@@ -546,33 +644,32 @@ impl Context {
                 .canonicalize()
                 .unwrap_or_else(|_| self.base_dir.clone());
             if !canonical.starts_with(&base_canonical) {
-                return Err(ParseError::at(
+                return Err(ParseError::coded_detail(
                     site.file,
                     site.line,
-                    format!("include escapes base directory: {}", resolved.display()),
+                    &codes::PROFILE_INCLUDE_ESCAPES_BASE,
+                    path_str,
                 ));
             }
 
             let identity = IncludeIdentity::Local(canonical.clone());
             if self.stack.contains(&identity) {
-                return Err(ParseError::at(
+                return Err(ParseError::coded_detail(
                     site.file,
                     site.line,
-                    format!("cyclic include: {}", resolved.display()),
+                    &codes::PROFILE_INCLUDE_CYCLE,
+                    path_str,
                 ));
             }
 
             if !resolved.exists()
                 && !(self.allow_planned_sources && self.local_sources.contains_key(&canonical))
             {
-                return Err(ParseError::at(
+                return Err(ParseError::coded_detail(
                     site.file,
                     site.line,
-                    format!(
-                        "include not found: {} (resolved {})",
-                        path_str,
-                        resolved.display()
-                    ),
+                    &codes::PROFILE_INCLUDE_NOT_FOUND,
+                    path_str,
                 ));
             }
 
@@ -1555,17 +1652,17 @@ self-ip = 10.20.0.2
             (
                 "[Rule]\n#!include Missing.conf\n",
                 "[Rule]\nFINAL,DIRECT\n",
-                "include not found",
+                "was not found",
             ),
             (
                 "[Rule]\n#!include Child.conf\n",
                 "[Rule]\n#!include Root.conf\n",
-                "cyclic include",
+                "The include creates a cycle",
             ),
             (
                 "[Rule]\n#!include ../Outside.conf\n",
                 "[Rule]\nFINAL,DIRECT\n",
-                "escapes base directory",
+                "is outside the profile directory",
             ),
         ] {
             let sources = HashMap::from([
@@ -1646,7 +1743,7 @@ self-ip = 10.20.0.2
         )
         .unwrap_err()
         .to_string();
-        assert!(error.contains("cyclic include"), "{error}");
+        assert!(error.contains("The include creates a cycle"), "{error}");
         assert!(!root.exists());
         fs::remove_dir_all(directory).unwrap();
     }
@@ -1670,7 +1767,7 @@ self-ip = 10.20.0.2
         assert!(
             error
                 .to_string()
-                .contains("remote include document was not loaded")
+                .contains("remote include has not been downloaded")
         );
         let documents = HashMap::from([(
             "https://config.example.test/base.conf".into(),
@@ -1688,7 +1785,7 @@ self-ip = 10.20.0.2
         assert!(
             error
                 .to_string()
-                .contains("remote include document was not loaded")
+                .contains("remote include has not been downloaded")
         );
         let unresolved =
             parse_file_with_local_sources(&root, &ParseOptions::default(), HashMap::new()).unwrap();
@@ -1720,7 +1817,7 @@ self-ip = 10.20.0.2
             HashMap::new(),
         )
         .unwrap_err();
-        assert!(error.to_string().contains("cyclic include"));
+        assert!(error.to_string().contains("The include creates a cycle"));
         let error = parse_file_with_bound_sources(
             &root,
             &ParseOptions::default(),
@@ -1774,7 +1871,10 @@ self-ip = 10.20.0.2
             documents,
         )
         .unwrap_err();
-        assert!(depth.to_string().contains("include depth exceeded"));
+        assert!(depth.to_string().contains("levels deep"));
+        let coded = depth.user_error().unwrap();
+        assert_eq!(coded.code(), "profile.include_depth_exceeded");
+        assert_eq!(coded.args()["max"], "1");
         fs::remove_file(profile_path).unwrap();
     }
 }

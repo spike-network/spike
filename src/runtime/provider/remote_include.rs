@@ -575,7 +575,9 @@ fn display_url(url: &str) -> String {
 
 fn remote_parse_error_kind(error: &crate::profile::ParseError) -> &'static str {
     match error {
-        crate::profile::ParseError::At { .. } => "invalid profile syntax",
+        crate::profile::ParseError::At { .. } | crate::profile::ParseError::Coded { .. } => {
+            "invalid profile syntax"
+        }
         crate::profile::ParseError::Message(_) => "invalid profile",
         crate::profile::ParseError::Io(_) => "input/output error",
     }

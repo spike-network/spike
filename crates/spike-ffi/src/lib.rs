@@ -13,11 +13,11 @@ use serde_json::{Value, json};
 use spike_core::runtime::{
     ControlHttpCaptureSettings, ControlOutboundRequest, ControlPlane, ControlRouteExplainRequest,
     ControlThroughputTestRequest, DirectoryOverrides, GatewayConfig, LinuxRouteConfig, LogFormat,
-    OutboundMode, ProviderRefreshRequestError, ProviderRefreshTaskNotFound, RunOptions,
-    RuntimeControl, RuntimeDirectories, RuntimeLimits, TunDeviceConfig,
-    UnsafeListenerConfiguration, run_embedded,
+    OutboundMode, ProviderRefreshTaskNotFound, RunOptions, RuntimeControl, RuntimeDirectories,
+    RuntimeLimits, TunDeviceConfig, UnsafeListenerConfiguration, run_embedded,
 };
 use spike_editor::EditorControl;
+use std::collections::BTreeMap;
 use std::ffi::{CStr, CString, c_char};
 #[cfg(unix)]
 use std::os::fd::BorrowedFd;
@@ -640,7 +640,9 @@ struct Response<T> {
     #[serde(skip_serializing_if = "Option::is_none")]
     error: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    code: Option<&'static str>,
+    code: Option<String>,
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    args: BTreeMap<String, String>,
 }
 
 impl<T> Response<T> {
@@ -650,6 +652,22 @@ impl<T> Response<T> {
             result: Some(result),
             error: None,
             code: None,
+            args: BTreeMap::new(),
+        }
+    }
+
+    fn failure(error: &anyhow::Error) -> Self {
+        let ErrorParts {
+            message,
+            code,
+            args,
+        } = error_parts(error);
+        Self {
+            ok: false,
+            result: None,
+            error: Some(message),
+            code,
+            args,
         }
     }
 }
@@ -1443,39 +1461,31 @@ fn response(result: Result<Value>) -> *mut c_char {
         .unwrap_or(ptr::null_mut())
 }
 
-/// Maps a failed request to the message and optional machine-readable code
-/// shared by the JSON envelope and the Rust embedding API.
-fn error_parts(error: &anyhow::Error) -> (String, Option<&'static str>) {
-    let code = error
-        .downcast_ref::<ProviderRefreshRequestError>()
-        .and_then(|error| error.code())
-        .or_else(|| {
-            error
-                .is::<ProviderRefreshTaskNotFound>()
-                .then_some(ProviderRefreshTaskNotFound::CODE)
-        })
-        .or_else(|| {
-            error
-                .is::<spike_core::runtime::NetworkUnavailable>()
-                .then_some(spike_core::runtime::NetworkUnavailable::CODE)
-        });
-    (error_message(error), code)
+/// A failed request's message plus the optional machine-readable code and
+/// arguments shared by the JSON envelope and the Rust embedding API.
+pub(crate) struct ErrorParts {
+    pub(crate) message: String,
+    pub(crate) code: Option<String>,
+    pub(crate) args: BTreeMap<String, String>,
 }
 
-/// Serializes the `{ok, result, error, code?}` envelope shared by the C ABI and the
-/// Rust embedding API.
+/// The message is the full English chain; code and arguments come from the
+/// innermost coded error (see `docs/reference/error-codes.md`).
+fn error_parts(error: &anyhow::Error) -> ErrorParts {
+    let detail = spike_core::runtime::user_error::error_detail(error);
+    ErrorParts {
+        message: error_message(error),
+        code: detail.as_ref().map(|detail| detail.code.clone()),
+        args: detail.map(|detail| detail.args).unwrap_or_default(),
+    }
+}
+
+/// Serializes the `{ok, result, error, code?, args?}` envelope shared by the C
+/// ABI and the Rust embedding API.
 fn envelope(result: Result<Value>) -> String {
     let response = match result {
         Ok(result) => Response::success(result),
-        Err(error) => {
-            let (message, code) = error_parts(&error);
-            Response::<Value> {
-                ok: false,
-                result: None,
-                error: Some(message),
-                code,
-            }
-        }
+        Err(error) => Response::<Value>::failure(&error),
     };
     serde_json::to_string(&response).unwrap_or_else(|error| {
         format!(r#"{{"ok":false,"error":"response serialization failed: {error}"}}"#)
@@ -1483,10 +1493,20 @@ fn envelope(result: Result<Value>) -> String {
 }
 
 fn set_error(error_out: *mut *mut c_char, error: anyhow::Error) {
+    set_error_string(error_out, error_message(&error));
+}
+
+/// Writes the failure envelope `{ok:false, error, code?, args?}` instead of the
+/// bare message, for the `_ex` constructors.
+fn set_error_envelope(error_out: *mut *mut c_char, error: anyhow::Error) {
+    set_error_string(error_out, envelope(Err(error)));
+}
+
+fn set_error_string(error_out: *mut *mut c_char, text: String) {
     if error_out.is_null() {
         return;
     }
-    let message = CString::new(error_message(&error))
+    let message = CString::new(text)
         .map(CString::into_raw)
         .unwrap_or(ptr::null_mut());
     // SAFETY: A non-null error_out is caller-owned storage for one pointer.
@@ -1545,6 +1565,34 @@ pub unsafe extern "C" fn spike_runtime_create_with_tun(
     tun_descriptor: std::os::fd::RawFd,
     error_out: *mut *mut c_char,
 ) -> *mut SpikeRuntime {
+    // SAFETY: Same contract as this function.
+    unsafe { create_runtime_with_tun(config_json, tun_descriptor, error_out, set_error) }
+}
+
+#[cfg(unix)]
+#[unsafe(no_mangle)]
+/// Same as `spike_runtime_create_with_tun`, but on failure `error_out`
+/// receives the standard `{ok:false,error,code?,args?}` envelope JSON.
+/// # Safety
+/// Same contract as `spike_runtime_create_with_tun`.
+pub unsafe extern "C" fn spike_runtime_create_with_tun_ex(
+    config_json: *const c_char,
+    tun_descriptor: std::os::fd::RawFd,
+    error_out: *mut *mut c_char,
+) -> *mut SpikeRuntime {
+    // SAFETY: Same contract as this function.
+    unsafe { create_runtime_with_tun(config_json, tun_descriptor, error_out, set_error_envelope) }
+}
+
+#[cfg(unix)]
+/// # Safety
+/// Same contract as `spike_runtime_create_with_tun`.
+unsafe fn create_runtime_with_tun(
+    config_json: *const c_char,
+    tun_descriptor: std::os::fd::RawFd,
+    error_out: *mut *mut c_char,
+    report: fn(*mut *mut c_char, anyhow::Error),
+) -> *mut SpikeRuntime {
     if !error_out.is_null() {
         unsafe { *error_out = ptr::null_mut() };
     }
@@ -1567,7 +1615,7 @@ pub unsafe extern "C" fn spike_runtime_create_with_tun(
     match result {
         Ok(runtime) => Box::into_raw(Box::new(runtime)),
         Err(error) => {
-            set_error(error_out, error);
+            report(error_out, error);
             ptr::null_mut()
         }
     }
@@ -1674,6 +1722,32 @@ pub unsafe extern "C" fn spike_runtime_create(
     config_json: *const c_char,
     error_out: *mut *mut c_char,
 ) -> *mut SpikeRuntime {
+    // SAFETY: Same contract as this function.
+    unsafe { create_runtime(config_json, error_out, set_error) }
+}
+
+#[unsafe(no_mangle)]
+/// Same as `spike_runtime_create`, but on failure `error_out` receives the
+/// standard `{ok:false,error,code?,args?}` envelope JSON instead of the bare
+/// message.
+/// # Safety
+/// Same contract as `spike_runtime_create`.
+pub unsafe extern "C" fn spike_runtime_create_ex(
+    config_json: *const c_char,
+    error_out: *mut *mut c_char,
+) -> *mut SpikeRuntime {
+    // SAFETY: Same contract as this function.
+    unsafe { create_runtime(config_json, error_out, set_error_envelope) }
+}
+
+/// # Safety
+/// `config_json` is a valid NUL-terminated UTF-8 string. If non-null,
+/// `error_out` points to writable storage for one pointer.
+unsafe fn create_runtime(
+    config_json: *const c_char,
+    error_out: *mut *mut c_char,
+    report: fn(*mut *mut c_char, anyhow::Error),
+) -> *mut SpikeRuntime {
     if !error_out.is_null() {
         // SAFETY: A non-null error_out is caller-owned storage for one pointer.
         unsafe { *error_out = ptr::null_mut() };
@@ -1688,7 +1762,7 @@ pub unsafe extern "C" fn spike_runtime_create(
     match result {
         Ok(runtime) => Box::into_raw(Box::new(runtime)),
         Err(error) => {
-            set_error(error_out, error);
+            report(error_out, error);
             ptr::null_mut()
         }
     }
@@ -1885,6 +1959,7 @@ mod tests {
     #[path = "editor_save_tests.rs"]
     mod editor_save_acceptance;
     use super::*;
+    use spike_core::runtime::ProviderRefreshRequestError;
     use std::io::{Read, Write};
     use std::path::Path;
 
@@ -1967,13 +2042,61 @@ mod tests {
     }
 
     #[test]
+    fn envelope_carries_innermost_code_and_args_through_context() {
+        use spike_core::runtime::user_error::{UserError, codes};
+        let error = anyhow::Error::new(
+            UserError::new(&codes::PROFILE_GROUP_MEMBER_UNAVAILABLE)
+                .arg("group", "Group-A")
+                .arg("member", "Missing-B"),
+        )
+        .context("validate group policy references")
+        .context("load profile");
+        let value: Value = serde_json::from_str(&envelope(Err(error))).unwrap();
+        assert_eq!(
+            value,
+            json!({
+                "ok": false,
+                "error": "load profile: validate group policy references: \
+                    Policy group Group-A references an unavailable policy",
+                "code": "profile.group_member_unavailable",
+                "args": {"group": "Group-A", "member": "Missing-B"},
+            })
+        );
+    }
+
+    #[test]
+    fn create_ex_reports_the_error_envelope_and_create_keeps_the_message() {
+        let config = CString::new("{").unwrap();
+        let mut plain = ptr::null_mut();
+        let mut coded = ptr::null_mut();
+        // SAFETY: Live NUL-terminated input and writable error storage.
+        let runtime = unsafe { spike_runtime_create(config.as_ptr(), &mut plain) };
+        assert!(runtime.is_null());
+        // SAFETY: As above.
+        let runtime = unsafe { spike_runtime_create_ex(config.as_ptr(), &mut coded) };
+        assert!(runtime.is_null());
+        // SAFETY: Both pointers were just returned by the constructors.
+        let (plain, coded) = unsafe {
+            (
+                CString::from_raw(plain).into_string().unwrap(),
+                CString::from_raw(coded).into_string().unwrap(),
+            )
+        };
+        assert!(plain.starts_with("parse engine configuration: "));
+        let coded: Value = serde_json::from_str(&coded).unwrap();
+        assert_eq!(coded["ok"], false);
+        assert_eq!(coded["error"], plain);
+        assert!(coded.get("code").is_none());
+    }
+
+    #[test]
     fn missing_provider_refresh_task_has_its_own_code() {
         let error = anyhow::Error::new(ProviderRefreshTaskNotFound { id: 23 });
         let value: Value = serde_json::from_str(&envelope(Err(error))).unwrap();
         assert_eq!(
             value,
             json!({"ok":false,"error":"unknown external resource refresh task 23",
-            "code":"provider_refresh_task_not_found"})
+            "code":"provider_refresh_task_not_found","args":{"id":"23"}})
         );
         let resource: Value =
             serde_json::from_str(&envelope(Err(ProviderRefreshRequestError::NotFound.into())))

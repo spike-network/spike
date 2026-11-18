@@ -330,10 +330,14 @@ pub async fn validate_cached_document(
     expected_binding: Option<&str>,
 ) -> Result<Value> {
     let cached = load_cached_sources(path, cache_root, installed_dir, expected_binding).await?;
-    ensure!(
-        document_errors(&cached.loaded.profile).is_empty(),
-        "Cached configuration contains invalid declarations or references"
-    );
+    let invalid = document_errors(&cached.loaded.profile).len();
+    if invalid > 0 {
+        return Err(spike_core::runtime::user_error::UserError::new(
+            &spike_core::runtime::user_error::codes::EDITOR_DOCUMENT_INVALID,
+        )
+        .arg("count", invalid)
+        .into());
+    }
     load_cached_sources(path, cache_root, installed_dir, Some(&cached.binding)).await?;
     let rule_count = cached
         .loaded
@@ -10091,7 +10095,7 @@ mod tests {
             .await
             .unwrap_err()
             .to_string();
-        assert!(error.contains("invalid declarations or references"));
+        assert!(error.contains("invalid declaration(s) or reference(s)"));
         assert!(!error.contains("mock-secret"));
         assert!(!error.contains(&url));
         assert!(

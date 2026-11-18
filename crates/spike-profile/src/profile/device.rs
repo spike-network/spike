@@ -2,6 +2,7 @@
 
 use crate::profile::{Entry, Profile};
 use anyhow::{Result, bail};
+use spike_control_types::error::{UserError, codes};
 use std::collections::{BTreeMap, BTreeSet};
 
 pub const MAX_DEVICES: usize = 4096;
@@ -23,18 +24,23 @@ pub fn parse_devices(profile: &Profile) -> Result<Vec<DeviceMapping>> {
                 name, body, line, ..
             } = entry
             else {
-                bail!(
-                    "[Device] line {} must use `name = MAC-ADDRESS`",
-                    entry.line()
-                );
+                return Err(UserError::new(&codes::PROFILE_SECTION_LINE_INVALID)
+                    .arg("section", "Device")
+                    .arg("line", entry.line())
+                    .into());
             };
             let name = name.trim();
             validate_device_name(name)?;
             let Some(mac_address) = normalize_mac_address(body.trim()) else {
-                bail!("[Device] line {line} has an invalid MAC address");
+                return Err(UserError::new(&codes::PROFILE_DEVICE_MAC_INVALID)
+                    .arg("line", line)
+                    .into());
             };
             if !names.insert(name.to_string()) {
-                bail!("duplicate [Device] name `{name}` at line {line}");
+                return Err(UserError::new(&codes::PROFILE_DEVICE_DUPLICATE)
+                    .arg("device", name)
+                    .arg("line", line)
+                    .into());
             }
             if let Some(previous) = addresses.insert(mac_address.clone(), name.to_string()) {
                 bail!(
@@ -114,6 +120,38 @@ mod tests {
         ] {
             let profile = crate::profile::parse_str(profile, &ParseOptions::default()).unwrap();
             assert!(parse_devices(&profile).is_err());
+        }
+    }
+
+    /// Profile text, expected code, expected args.
+    type CodedCase = (
+        &'static str,
+        &'static str,
+        &'static [(&'static str, &'static str)],
+    );
+
+    #[test]
+    fn device_errors_carry_codes_and_lines() {
+        let cases: [CodedCase; 2] = [
+            (
+                "[Device]\nDevice-A = 02:00:00:00:00:10\nDevice-A = 02:00:00:00:00:11\n",
+                "profile.device_duplicate",
+                &[("device", "Device-A"), ("line", "3")],
+            ),
+            (
+                "[Device]\nDevice-A = not-a-mac\n",
+                "profile.device_mac_invalid",
+                &[("line", "2")],
+            ),
+        ];
+        for (text, code, args) in cases {
+            let profile = crate::profile::parse_str(text, &ParseOptions::default()).unwrap();
+            let error = parse_devices(&profile).unwrap_err();
+            let user = error.downcast_ref::<UserError>().unwrap();
+            assert_eq!(user.code(), code);
+            for (name, value) in args {
+                assert_eq!(user.args()[name], *value, "{code} {name}");
+            }
         }
     }
 }

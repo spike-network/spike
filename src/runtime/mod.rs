@@ -68,6 +68,7 @@ mod throughput_tasks;
 pub(crate) mod transport;
 pub(crate) mod udp_relay;
 pub(crate) mod url_pattern;
+pub mod user_error;
 
 /// Install the process-level rustls crypto provider (ring) once.
 ///

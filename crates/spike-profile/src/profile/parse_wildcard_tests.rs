@@ -224,7 +224,7 @@ fn wildcard_includes_keep_cycle_depth_and_missing_section_checks() {
         parse_file(&root, &ParseOptions::default())
             .unwrap_err()
             .to_string()
-            .contains("cyclic include")
+            .contains("The include creates a cycle")
     );
     f.write("child.dconf", "[Ruleset Alpha]\n");
     assert!(

@@ -822,6 +822,12 @@ fn control_error(status: StatusCode, error: impl Into<String>) -> Response {
     control_json(status, control_error_value(error))
 }
 
+/// A failed request with its full English chain plus any stable code and
+/// arguments (see `docs/reference/error-codes.md`).
+fn anyhow_control_error(status: StatusCode, error: &anyhow::Error) -> Response {
+    control_json(status, crate::runtime::http_api::anyhow_error_value(error))
+}
+
 fn provider_refresh_error(status: StatusCode, error: ProviderRefreshRequestError) -> Response {
     coded_control_error(status, error.to_string(), error.code())
 }
@@ -1024,7 +1030,7 @@ async fn control_feature_set(State(state): State<ControlApiState>, body: Bytes) 
             StatusCode::OK,
             serde_json::json!({"ok": true, "name": name, "enabled": enabled}),
         ),
-        Err(error) => control_error(StatusCode::BAD_REQUEST, format!("{error:#}")),
+        Err(error) => anyhow_control_error(StatusCode::BAD_REQUEST, &error),
     }
 }
 
@@ -1035,7 +1041,7 @@ async fn control_network_summary(State(state): State<ControlApiState>) -> Respon
 async fn control_profile_diff(State(state): State<ControlApiState>) -> Response {
     match state.plane.profile_diff().await {
         Ok(value) => control_json(StatusCode::OK, value),
-        Err(error) => control_error(StatusCode::BAD_REQUEST, format!("{error:#}")),
+        Err(error) => anyhow_control_error(StatusCode::BAD_REQUEST, &error),
     }
 }
 
@@ -1086,7 +1092,7 @@ async fn control_encryption_benchmark(
         Err(error) if error.is::<super::encryption_benchmark::BenchmarkBusy>() => {
             control_error(StatusCode::CONFLICT, error.to_string())
         }
-        Err(error) => control_error(StatusCode::INTERNAL_SERVER_ERROR, format!("{error:#}")),
+        Err(error) => anyhow_control_error(StatusCode::INTERNAL_SERVER_ERROR, &error),
     }
 }
 
@@ -1110,7 +1116,7 @@ async fn control_device_set(
     };
     match state.plane.set_device(&mac, &name).await {
         Ok(devices) => control_json(StatusCode::OK, devices),
-        Err(error) => control_error(StatusCode::BAD_REQUEST, format!("{error:#}")),
+        Err(error) => anyhow_control_error(StatusCode::BAD_REQUEST, &error),
     }
 }
 
@@ -1120,7 +1126,7 @@ async fn control_device_clear(
 ) -> Response {
     match state.plane.clear_device(&mac).await {
         Ok(devices) => control_json(StatusCode::OK, devices),
-        Err(error) => control_error(StatusCode::BAD_REQUEST, format!("{error:#}")),
+        Err(error) => anyhow_control_error(StatusCode::BAD_REQUEST, &error),
     }
 }
 
@@ -1191,7 +1197,7 @@ async fn control_script_evaluate(State(state): State<ControlApiState>, body: Byt
                 control_json(StatusCode::OK, value)
             }
         }
-        Err(error) => control_error(StatusCode::BAD_REQUEST, format!("{error:#}")),
+        Err(error) => anyhow_control_error(StatusCode::BAD_REQUEST, &error),
     }
 }
 
@@ -1211,7 +1217,7 @@ async fn control_script_cron_evaluate(
                 control_json(StatusCode::OK, value)
             }
         }
-        Err(error) => control_error(StatusCode::BAD_REQUEST, format!("{error:#}")),
+        Err(error) => anyhow_control_error(StatusCode::BAD_REQUEST, &error),
     }
 }
 
@@ -1232,7 +1238,7 @@ async fn control_policies_test(State(state): State<ControlApiState>, body: Bytes
                 control_json(StatusCode::OK, value)
             }
         }
-        Err(error) => control_error(StatusCode::BAD_REQUEST, format!("{error:#}")),
+        Err(error) => anyhow_control_error(StatusCode::BAD_REQUEST, &error),
     }
 }
 
@@ -1249,14 +1255,14 @@ async fn control_policies_test_udp(State(state): State<ControlApiState>, body: B
                 control_json(StatusCode::OK, value)
             }
         }
-        Err(error) => control_error(StatusCode::BAD_REQUEST, format!("{error:#}")),
+        Err(error) => anyhow_control_error(StatusCode::BAD_REQUEST, &error),
     }
 }
 
 async fn control_policies_test_all_udp(State(state): State<ControlApiState>) -> Response {
     match state.plane.test_all_policies_udp_http_api().await {
         Ok(value) => control_json(StatusCode::OK, value),
-        Err(error) => control_error(StatusCode::BAD_REQUEST, format!("{error:#}")),
+        Err(error) => anyhow_control_error(StatusCode::BAD_REQUEST, &error),
     }
 }
 
@@ -1276,7 +1282,7 @@ async fn control_policies_test_nat_type(
                 control_json(StatusCode::OK, value)
             }
         }
-        Err(error) => control_error(StatusCode::BAD_REQUEST, format!("{error:#}")),
+        Err(error) => anyhow_control_error(StatusCode::BAD_REQUEST, &error),
     }
 }
 
@@ -1296,7 +1302,7 @@ async fn control_policies_test_external_ip(
                 control_json(StatusCode::OK, value)
             }
         }
-        Err(error) => control_error(StatusCode::BAD_REQUEST, format!("{error:#}")),
+        Err(error) => anyhow_control_error(StatusCode::BAD_REQUEST, &error),
     }
 }
 
@@ -1316,7 +1322,7 @@ async fn control_network_test_external_ip(
                 control_json(StatusCode::OK, value)
             }
         }
-        Err(error) => control_error(StatusCode::BAD_REQUEST, format!("{error:#}")),
+        Err(error) => anyhow_control_error(StatusCode::BAD_REQUEST, &error),
     }
 }
 
@@ -1336,21 +1342,21 @@ async fn control_network_test_nat_type(
                 control_json(StatusCode::OK, value)
             }
         }
-        Err(error) => control_error(StatusCode::BAD_REQUEST, format!("{error:#}")),
+        Err(error) => anyhow_control_error(StatusCode::BAD_REQUEST, &error),
     }
 }
 
 async fn control_network_test_dns(State(state): State<ControlApiState>) -> Response {
     match state.plane.test_dns_upstreams_http_api().await {
         Ok(value) => control_json(StatusCode::OK, value),
-        Err(error) => control_error(StatusCode::BAD_REQUEST, format!("{error:#}")),
+        Err(error) => anyhow_control_error(StatusCode::BAD_REQUEST, &error),
     }
 }
 
 async fn control_network_test_encrypted_dns(State(state): State<ControlApiState>) -> Response {
     match state.plane.test_encrypted_dns_upstreams_http_api().await {
         Ok(value) => control_json(StatusCode::OK, value),
-        Err(error) => control_error(StatusCode::BAD_REQUEST, format!("{error:#}")),
+        Err(error) => anyhow_control_error(StatusCode::BAD_REQUEST, &error),
     }
 }
 
@@ -1371,7 +1377,7 @@ async fn control_policies_test_all(State(state): State<ControlApiState>, body: B
                 control_json(StatusCode::OK, value)
             }
         }
-        Err(error) => control_error(StatusCode::BAD_REQUEST, format!("{error:#}")),
+        Err(error) => anyhow_control_error(StatusCode::BAD_REQUEST, &error),
     }
 }
 
@@ -1386,7 +1392,7 @@ async fn control_outbound_set(State(state): State<ControlApiState>, body: Bytes)
     };
     match state.plane.set_outbound(request).await {
         Ok(outbound) => control_json(StatusCode::OK, outbound),
-        Err(error) => control_error(StatusCode::BAD_REQUEST, format!("{error:#}")),
+        Err(error) => anyhow_control_error(StatusCode::BAD_REQUEST, &error),
     }
 }
 
@@ -1400,7 +1406,7 @@ async fn control_global_policy_set(State(state): State<ControlApiState>, body: B
     };
     match state.plane.set_global_policy(policy.to_owned()).await {
         Ok(outbound) => control_json(StatusCode::OK, outbound),
-        Err(error) => control_error(StatusCode::BAD_REQUEST, format!("{error:#}")),
+        Err(error) => anyhow_control_error(StatusCode::BAD_REQUEST, &error),
     }
 }
 
@@ -2008,7 +2014,7 @@ async fn control_http_capture_configure(
     };
     match state.plane.configure_http_capture(settings).await {
         Ok(status) => control_json(StatusCode::OK, status),
-        Err(error) => control_error(StatusCode::BAD_REQUEST, format!("{error:#}")),
+        Err(error) => anyhow_control_error(StatusCode::BAD_REQUEST, &error),
     }
 }
 
@@ -2018,7 +2024,7 @@ async fn control_http_capture_edit(State(state): State<ControlApiState>, body: B
     };
     match state.plane.edit_http_capture(edit).await {
         Ok(status) => control_json(StatusCode::OK, status),
-        Err(error) => control_error(StatusCode::BAD_REQUEST, format!("{error:#}")),
+        Err(error) => anyhow_control_error(StatusCode::BAD_REQUEST, &error),
     }
 }
 
@@ -2290,7 +2296,7 @@ async fn control_connection_kill(
     };
     match state.plane.terminate_connection(id).await {
         Ok(kill) => control_json(StatusCode::OK, kill),
-        Err(error) => control_error(StatusCode::NOT_FOUND, format!("{error:#}")),
+        Err(error) => anyhow_control_error(StatusCode::NOT_FOUND, &error),
     }
 }
 
@@ -2311,7 +2317,7 @@ async fn control_policy_avoidance_update(
         };
     match state.plane.update_policy_avoidance(&request).await {
         Ok(avoidance) => control_json(StatusCode::OK, avoidance),
-        Err(error) => control_error(StatusCode::BAD_REQUEST, format!("{error:#}")),
+        Err(error) => anyhow_control_error(StatusCode::BAD_REQUEST, &error),
     }
 }
 
@@ -2364,7 +2370,7 @@ async fn control_dns_query(State(state): State<ControlApiState>, body: Bytes) ->
         .await
     {
         Ok(query) => control_json(StatusCode::OK, query),
-        Err(error) => control_error(StatusCode::BAD_REQUEST, format!("{error:#}")),
+        Err(error) => anyhow_control_error(StatusCode::BAD_REQUEST, &error),
     }
 }
 
@@ -2398,7 +2404,7 @@ async fn control_geodata_update(State(state): State<ControlApiState>, body: Byte
     };
     match state.plane.update_geodata(request.database).await {
         Ok(reload) => control_json(StatusCode::OK, reload),
-        Err(error) => control_error(StatusCode::INTERNAL_SERVER_ERROR, format!("{error:#}")),
+        Err(error) => anyhow_control_error(StatusCode::INTERNAL_SERVER_ERROR, &error),
     }
 }
 
@@ -2412,7 +2418,7 @@ async fn control_virtual_ip_lookup(State(state): State<ControlApiState>, body: B
         };
     match state.plane.virtual_ip_lookup(&request.query).await {
         Ok(result) => control_json(StatusCode::OK, result),
-        Err(error) => control_error(StatusCode::BAD_REQUEST, format!("{error:#}")),
+        Err(error) => anyhow_control_error(StatusCode::BAD_REQUEST, &error),
     }
 }
 
@@ -2423,7 +2429,7 @@ async fn control_http_probe(State(state): State<ControlApiState>, body: Bytes) -
     };
     match state.plane.http_probe(request).await {
         Ok(result) => control_json(StatusCode::OK, result),
-        Err(error) => control_error(StatusCode::BAD_REQUEST, format!("{error:#}")),
+        Err(error) => anyhow_control_error(StatusCode::BAD_REQUEST, &error),
     }
 }
 
@@ -2444,7 +2450,7 @@ async fn control_profiles_current(
                 control_json(StatusCode::OK, value)
             }
         }
-        Err(error) => control_error(StatusCode::BAD_REQUEST, format!("{error:#}")),
+        Err(error) => anyhow_control_error(StatusCode::BAD_REQUEST, &error),
     }
 }
 
@@ -2474,7 +2480,7 @@ async fn control_profiles_switch(State(state): State<ControlApiState>, body: Byt
                 control_json(StatusCode::OK, value)
             }
         }
-        Err(error) => control_error(StatusCode::BAD_REQUEST, format!("{error:#}")),
+        Err(error) => anyhow_control_error(StatusCode::BAD_REQUEST, &error),
     }
 }
 
@@ -2490,7 +2496,7 @@ fn managed_profile_update_response(result: Result<bool>, revision: u64) -> Respo
             serde_json::json!({"updated": true, "revision": revision}),
         ),
         Ok(false) => control_error(StatusCode::BAD_REQUEST, "active profile is not managed"),
-        Err(error) => control_error(StatusCode::BAD_REQUEST, format!("{error:#}")),
+        Err(error) => anyhow_control_error(StatusCode::BAD_REQUEST, &error),
     }
 }
 
@@ -2529,7 +2535,7 @@ async fn control_module_detail(
         .module_detail(name, query.get("source").map(String::as_str))
     {
         Ok(value) => control_json(StatusCode::OK, value),
-        Err(error) => control_error(StatusCode::NOT_FOUND, format!("{error:#}")),
+        Err(error) => anyhow_control_error(StatusCode::NOT_FOUND, &error),
     }
 }
 
@@ -2546,7 +2552,7 @@ async fn control_modules_update(State(state): State<ControlApiState>, body: Byte
                 control_json(StatusCode::OK, value)
             }
         }
-        Err(error) => control_error(StatusCode::BAD_REQUEST, format!("{error:#}")),
+        Err(error) => anyhow_control_error(StatusCode::BAD_REQUEST, &error),
     }
 }
 
@@ -2625,7 +2631,7 @@ async fn control_module_update_task(
 async fn control_dns_flush(State(state): State<ControlApiState>) -> Response {
     match state.plane.flush_dns().await {
         Ok(flushed) => control_json(StatusCode::OK, flushed),
-        Err(error) => control_error(StatusCode::INTERNAL_SERVER_ERROR, format!("{error:#}")),
+        Err(error) => anyhow_control_error(StatusCode::INTERNAL_SERVER_ERROR, &error),
     }
 }
 
@@ -2636,7 +2642,7 @@ async fn control_stop(State(state): State<ControlApiState>) -> Json<Value> {
 async fn control_reload(State(state): State<ControlApiState>) -> Response {
     match state.plane.reload().await {
         Ok(reload) => control_json(StatusCode::OK, reload),
-        Err(error) => control_error(StatusCode::INTERNAL_SERVER_ERROR, format!("{error:#}")),
+        Err(error) => anyhow_control_error(StatusCode::INTERNAL_SERVER_ERROR, &error),
     }
 }
 
@@ -2697,7 +2703,7 @@ async fn surge_external_resources_update(
             provider_refresh_error(StatusCode::CONFLICT, error)
         }
         Err(ProviderRefreshRequestError::Failed(error)) => {
-            control_error(StatusCode::INTERNAL_SERVER_ERROR, format!("{error:#}"))
+            anyhow_control_error(StatusCode::INTERNAL_SERVER_ERROR, &error)
         }
     }
 }
@@ -2720,7 +2726,7 @@ async fn control_provider_refresh(State(state): State<ControlApiState>, body: By
             provider_refresh_error(StatusCode::NOT_FOUND, error)
         }
         Err(ProviderRefreshRequestError::Failed(error)) => {
-            control_error(StatusCode::INTERNAL_SERVER_ERROR, format!("{error:#}"))
+            anyhow_control_error(StatusCode::INTERNAL_SERVER_ERROR, &error)
         }
     }
 }
@@ -2742,7 +2748,7 @@ async fn control_provider_refresh_start(
             provider_refresh_error(StatusCode::NOT_FOUND, error)
         }
         Err(ProviderRefreshRequestError::Failed(error)) => {
-            control_error(StatusCode::INTERNAL_SERVER_ERROR, format!("{error:#}"))
+            anyhow_control_error(StatusCode::INTERNAL_SERVER_ERROR, &error)
         }
     }
 }
@@ -2798,7 +2804,7 @@ async fn control_group_select(
         .await
     {
         Ok(selection) => control_json(StatusCode::OK, selection),
-        Err(error) => control_error(StatusCode::BAD_REQUEST, format!("{error:#}")),
+        Err(error) => anyhow_control_error(StatusCode::BAD_REQUEST, &error),
     }
 }
 
@@ -2825,7 +2831,7 @@ async fn control_group_clear_selection(
         .await
     {
         Ok(selection) => control_json(StatusCode::OK, selection),
-        Err(error) => control_error(StatusCode::BAD_REQUEST, format!("{error:#}")),
+        Err(error) => anyhow_control_error(StatusCode::BAD_REQUEST, &error),
     }
 }
 
@@ -2844,7 +2850,7 @@ async fn control_group_test(State(state): State<ControlApiState>, body: Bytes) -
     }
     match state.plane.test_group(group, member).await {
         Ok(test) => control_json(StatusCode::OK, test),
-        Err(error) => control_error(StatusCode::BAD_REQUEST, format!("{error:#}")),
+        Err(error) => anyhow_control_error(StatusCode::BAD_REQUEST, &error),
     }
 }
 
@@ -2863,7 +2869,7 @@ async fn control_group_test_start(State(state): State<ControlApiState>, body: By
     }
     match state.plane.start_group_test(group, member).await {
         Ok(task) => control_json(StatusCode::ACCEPTED, task),
-        Err(error) => control_error(StatusCode::BAD_REQUEST, format!("{error:#}")),
+        Err(error) => anyhow_control_error(StatusCode::BAD_REQUEST, &error),
     }
 }
 
@@ -2925,7 +2931,7 @@ async fn control_throughput_test_start(
         };
     match state.plane.start_throughput_test(request) {
         Ok(task) => control_json(StatusCode::ACCEPTED, task),
-        Err(error) => control_error(StatusCode::BAD_REQUEST, format!("{error:#}")),
+        Err(error) => anyhow_control_error(StatusCode::BAD_REQUEST, &error),
     }
 }
 
@@ -3073,7 +3079,7 @@ async fn spike_outbound_set(State(state): State<ControlApiState>, body: Bytes) -
             StatusCode::OK,
             serde_json::json!({ "mode": spike_outbound_mode(outbound.mode) }),
         ),
-        Err(error) => control_error(StatusCode::BAD_REQUEST, format!("{error:#}")),
+        Err(error) => anyhow_control_error(StatusCode::BAD_REQUEST, &error),
     }
 }
 
@@ -3109,7 +3115,7 @@ async fn spike_outbound_global_set(State(state): State<ControlApiState>, body: B
             StatusCode::OK,
             serde_json::json!({ "policy": outbound.global_policy }),
         ),
-        Err(error) => control_error(StatusCode::BAD_REQUEST, format!("{error:#}")),
+        Err(error) => anyhow_control_error(StatusCode::BAD_REQUEST, &error),
     }
 }
 
@@ -3191,7 +3197,7 @@ async fn spike_policy_group_select_set(
             StatusCode::OK,
             serde_json::json!({ "policy": selection.member }),
         ),
-        Err(error) => control_error(StatusCode::BAD_REQUEST, format!("{error:#}")),
+        Err(error) => anyhow_control_error(StatusCode::BAD_REQUEST, &error),
     }
 }
 
@@ -3328,7 +3334,7 @@ async fn control_select(State(state): State<ControlApiState>, body: Bytes) -> Re
         .await
     {
         Ok(selection) => control_json(StatusCode::OK, selection),
-        Err(error) => control_error(StatusCode::BAD_REQUEST, format!("{error:#}")),
+        Err(error) => anyhow_control_error(StatusCode::BAD_REQUEST, &error),
     }
 }
 
@@ -3354,7 +3360,7 @@ async fn control_clear_select(State(state): State<ControlApiState>, body: Bytes)
         .await
     {
         Ok(selection) => control_json(StatusCode::OK, selection),
-        Err(error) => control_error(StatusCode::BAD_REQUEST, format!("{error:#}")),
+        Err(error) => anyhow_control_error(StatusCode::BAD_REQUEST, &error),
     }
 }
 

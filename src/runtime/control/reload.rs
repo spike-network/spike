@@ -120,10 +120,26 @@ impl ReloadChanges {
     }
 }
 
+/// An invalid preview. The issue carries the innermost user error's code,
+/// args and template message when there is one (never the English detail
+/// chain, which can contain parser lines), else the generic `code`.
 pub(super) fn invalid_reload_preview(
     current_revision: u64,
     code: &str,
+    error: Option<&anyhow::Error>,
 ) -> crate::runtime::ControlReloadPreview {
+    let issue = match error.and_then(crate::runtime::user_error::user_error) {
+        Some(user) => crate::runtime::ControlReloadIssue {
+            code: user.code().into(),
+            message: user.message(),
+            args: user.detail().args,
+        },
+        None => crate::runtime::ControlReloadIssue {
+            code: code.into(),
+            message: "candidate profile could not be compiled; active runtime is unchanged".into(),
+            args: Default::default(),
+        },
+    };
     crate::runtime::ControlReloadPreview {
         schema_version: crate::runtime::CONTROL_RELOAD_PREVIEW_SCHEMA_VERSION,
         ok: false,
@@ -132,10 +148,7 @@ pub(super) fn invalid_reload_preview(
         candidate_revision: None,
         hot_applied: Vec::new(),
         restart_required: Vec::new(),
-        errors: vec![crate::runtime::ControlReloadIssue {
-            code: code.into(),
-            message: "candidate profile could not be compiled; active runtime is unchanged".into(),
-        }],
+        errors: vec![issue],
     }
 }
 

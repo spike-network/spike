@@ -1,7 +1,7 @@
 //! Safe Rust embedding API for hosts written in Rust.
 //!
 //! Requests, responses and events use exactly the same JSON as the C ABI:
-//! every call returns the `{ok, result, error}` envelope as a string, so a
+//! every call returns the `{ok, result, error, code?, args?}` envelope as a string, so a
 //! host can share its decoding with hosts that use the C functions.
 //! [`EmbeddedRuntime::request_value`] is the direct variant for Rust hosts:
 //! it returns the result value without building the envelope string.
@@ -22,26 +22,41 @@
 //! a graceful stop before forcing one.
 
 use super::{
-    EmbeddedConfig, RuntimeRequest, SpikeRuntime, envelope, error_parts, prepare_tun,
+    EmbeddedConfig, ErrorParts, RuntimeRequest, SpikeRuntime, envelope, error_parts, prepare_tun,
     profile_editor,
 };
 use anyhow::{Context, Result};
 #[cfg(any(target_os = "macos", windows))]
 use serde_json::json;
+use std::collections::BTreeMap;
 use std::time::Duration;
 
-/// A failed request, carrying the same message and optional machine-readable
-/// code as the `error` and `code` fields of the JSON envelope.
+/// A failed request, carrying the same message, optional machine-readable
+/// code and code arguments as the `error`, `code` and `args` fields of the
+/// JSON envelope. Codes and their arguments are listed in
+/// `docs/reference/error-codes.md`; `message` is English and meant for logs.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RequestError {
     pub message: String,
     pub code: Option<&'static str>,
+    pub args: BTreeMap<String, String>,
 }
 
 impl RequestError {
-    fn from_error(error: &anyhow::Error) -> Self {
-        let (message, code) = error_parts(error);
-        Self { message, code }
+    /// The code and arguments of any error returned by this crate, including
+    /// [`EmbeddedRuntime::create`] startup failures.
+    pub fn from_error(error: &anyhow::Error) -> Self {
+        let ErrorParts {
+            message,
+            code,
+            args,
+        } = error_parts(error);
+        let code = code.and_then(|code| spike_core::runtime::user_error::codes::find(&code));
+        Self {
+            message,
+            code: code.map(|entry| entry.code),
+            args,
+        }
     }
 }
 
@@ -206,15 +221,28 @@ mod tests {
 
     #[test]
     fn request_error_matches_envelope_error_fields() {
-        let makers: [fn() -> anyhow::Error; 2] = [
+        let makers: [fn() -> anyhow::Error; 3] = [
             || anyhow::anyhow!("mock failure"),
             || anyhow::Error::new(spike_core::runtime::NetworkUnavailable),
+            || {
+                use spike_core::runtime::user_error::{UserError, codes};
+                anyhow::Error::new(
+                    UserError::new(&codes::PROFILE_GROUP_MEMBER_UNAVAILABLE)
+                        .arg("group", "Group-A")
+                        .arg("member", "Missing-B"),
+                )
+                .context("validate group policy references")
+            },
         ];
         for make in makers {
             let envelope = parse(&envelope(Err(make())));
             let request_error = RequestError::from_error(&make());
             assert_eq!(envelope["error"], request_error.message);
             assert_eq!(envelope["code"].as_str(), request_error.code);
+            assert_eq!(
+                envelope.get("args").cloned().unwrap_or_else(|| json!({})),
+                json!(request_error.args)
+            );
         }
     }
 

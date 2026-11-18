@@ -809,6 +809,24 @@
       ],
       "type": "object"
     },
+    "ControlErrorDetail": {
+      "description": "Machine-readable error detail carried next to the English message.",
+      "properties": {
+        "args": {
+          "additionalProperties": {
+            "type": "string"
+          },
+          "type": "object"
+        },
+        "code": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "code"
+      ],
+      "type": "object"
+    },
     "ControlEvent": {
       "properties": {
         "action": {
@@ -4262,8 +4280,14 @@
       "type": "string"
     },
     "ControlReloadIssue": {
-      "description": "Stable invalid-candidate issue without parser lines or secret-bearing values.",
+      "description": "Stable invalid-candidate issue without parser lines or secret-bearing values.\n\n`code` is a catalog code (see `docs/reference/error-codes.md`) when the\nfailure is a known profile error, else the generic `invalid_candidate`.\n`message` is the English template rendered with `args`.",
       "properties": {
+        "args": {
+          "additionalProperties": {
+            "type": "string"
+          },
+          "type": "object"
+        },
         "code": {
           "type": "string"
         },

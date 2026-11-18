@@ -3329,10 +3329,7 @@ pub(super) fn request(source: &str) -> Result<Value> {
             ) {
                 Ok(profile) => profile,
                 Err(error) => {
-                    let line = match error {
-                        spike_core::profile::ParseError::At { line, .. } => Some(line),
-                        _ => None,
-                    };
+                    let line = error.line();
                     return Ok(
                         json!({ "managed": managed, "sections": [], "syntax_valid": false, "syntax_error_line": line }),
                     );

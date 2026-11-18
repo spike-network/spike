@@ -1355,8 +1355,12 @@ fn expanded_group_member_validation_rejects_unknown_members() {
             .unwrap_err();
         assert_eq!(
             error.to_string(),
-            "proxy group references an unavailable policy"
+            "Policy group Choice references an unavailable policy"
         );
+        let detail = crate::runtime::user_error::error_detail(&error).unwrap();
+        assert_eq!(detail.code, "profile.group_member_unavailable");
+        assert_eq!(detail.args["group"], "Choice");
+        assert_eq!(detail.args["member"], "Missing");
     }
     for members in ["node", "direct", "reject", "other"] {
         let profile = parse_str(
@@ -2653,7 +2657,14 @@ fn smart_group_still_rejects_unknown_members() {
     )
     .unwrap();
     let error = PolicyTable::from_profile(&profile).unwrap_err();
-    assert!(error.to_string().contains("unknown leaf policy `Missing`"));
+    assert_eq!(
+        error.to_string(),
+        "Smart group Adaptive references unknown proxy Missing"
+    );
+    let detail = crate::runtime::user_error::error_detail(&error).unwrap();
+    assert_eq!(detail.code, "profile.smart_group_member_unknown");
+    assert_eq!(detail.args["group"], "Adaptive");
+    assert_eq!(detail.args["member"], "Missing");
 }
 
 #[test]

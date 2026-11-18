@@ -5,8 +5,13 @@ use serde_json::Value;
 use std::collections::BTreeMap;
 use std::net::IpAddr;
 
+pub mod error;
 #[cfg(feature = "schema")]
 pub mod schema;
+
+#[cfg(feature = "anyhow")]
+pub use error::UserErrorContext;
+pub use error::{ControlErrorDetail, ErrorCode, UserError};
 
 pub const CONTROL_STATUS_SCHEMA_VERSION: u32 = 1;
 pub const CONTROL_READINESS_SCHEMA_VERSION: u32 = 1;
@@ -1202,11 +1207,17 @@ pub struct ControlReloadPreview {
 }
 
 /// Stable invalid-candidate issue without parser lines or secret-bearing values.
+///
+/// `code` is a catalog code (see `docs/reference/error-codes.md`) when the
+/// failure is a known profile error, else the generic `invalid_candidate`.
+/// `message` is the English template rendered with `args`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct ControlReloadIssue {
     pub code: String,
     pub message: String,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub args: BTreeMap<String, String>,
 }
 
 /// Per-member protocol metadata for group cards (UI labels like `Trojan / UDP`).

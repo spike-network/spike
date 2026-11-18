@@ -4292,6 +4292,7 @@ dependencies = [
 name = "spike-control-types"
 version = "0.1.0"
 dependencies = [
+ "anyhow",
  "schemars",
  "serde",
  "serde_json",
@@ -4464,6 +4465,7 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2",
+ "spike-control-types",
  "thiserror",
  "url",
 ]

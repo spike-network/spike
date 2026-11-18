@@ -14,6 +14,7 @@ use crate::runtime::provider::refresh::{
 };
 use crate::runtime::provider::remote_cache;
 use crate::runtime::transport::tls::TlsClientIdentity;
+use crate::runtime::user_error::{UserError, UserErrorContext, codes};
 use crate::runtime::{ControlProviderRefreshItem, ControlProviderRefreshItemStatus};
 use anyhow::{Context, Result, bail, ensure};
 use base64::Engine as _;
@@ -703,7 +704,9 @@ impl PolicyTable {
                     }
                     register_policy_name(&mut policy_names, name, PolicyNameKind::Proxy)?;
                     let leaf = leaf_from_proxy_body_with_keystore(body, &keystore, Some(profile))
-                        .with_context(|| format!("proxy `{name}`"))?;
+                        .user_context(|| {
+                        UserError::new(&codes::PROFILE_PROXY_INVALID).arg("proxy", name)
+                    })?;
                     leaves.insert(name.clone(), leaf);
                 }
             }
@@ -722,8 +725,13 @@ impl PolicyTable {
             for entry in &section.entries {
                 if let Entry::Named { name, body, .. } = entry {
                     register_policy_name(&mut policy_names, name, PolicyNameKind::Group)?;
-                    let g = parse_group_body(body).map_err(|e| anyhow::anyhow!(e))?;
-                    let def = group_def_from_parsed(name, &g, &leaf_names)?;
+                    let group_error =
+                        || UserError::new(&codes::PROFILE_GROUP_INVALID).arg("group", name);
+                    let g = parse_group_body(body)
+                        .map_err(|e| anyhow::anyhow!(e))
+                        .user_context(group_error)?;
+                    let def =
+                        group_def_from_parsed(name, &g, &leaf_names).user_context(group_error)?;
                     if !groups.contains_key(name) {
                         group_order.push(name.clone());
                     }
@@ -765,11 +773,24 @@ impl PolicyTable {
 
     // Resource policies and include-other-group members must be expanded first.
     pub(crate) fn validate_group_policy_references(&self) -> Result<()> {
-        for group in self.groups.values() {
-            anyhow::ensure!(
-                group.members.iter().all(|member| self.has_policy(member)),
-                "proxy group references an unavailable policy"
-            );
+        // Report the first failure in profile order so the message is stable.
+        let mut groups = self.groups.values().collect::<Vec<_>>();
+        groups.sort_by_cached_key(|group| {
+            (
+                self.group_order
+                    .iter()
+                    .position(|name| name == &group.name)
+                    .unwrap_or(usize::MAX),
+                group.name.clone(),
+            )
+        });
+        for group in groups {
+            if let Some(member) = group.members.iter().find(|member| !self.has_policy(member)) {
+                return Err(UserError::new(&codes::PROFILE_GROUP_MEMBER_UNAVAILABLE)
+                    .arg("group", &group.name)
+                    .arg("member", member)
+                    .into());
+            }
         }
         Ok(())
     }
@@ -1384,10 +1405,9 @@ impl PolicyTable {
                     .map(|(name, _, _)| name.as_str())
                     .collect::<Vec<_>>();
                 cycle.push(&canonical);
-                bail!(
-                    "policy underlying-proxy cycle detected: {}",
-                    cycle.join(" -> ")
-                );
+                return Err(UserError::new(&codes::PROFILE_UNDERLYING_PROXY_CYCLE)
+                    .arg("cycle", cycle.join(" -> "))
+                    .into());
             }
             return Ok(());
         }
@@ -1452,10 +1472,10 @@ impl PolicyTable {
                     continue;
                 }
                 if !leaf_names.contains(&member) {
-                    bail!(
-                        "smart policy group `{}` references unknown leaf policy `{member}`",
-                        group.name
-                    );
+                    return Err(UserError::new(&codes::PROFILE_SMART_GROUP_MEMBER_UNKNOWN)
+                        .arg("group", &group.name)
+                        .arg("member", member)
+                        .into());
                 }
                 usable.push(member);
             }
@@ -1473,10 +1493,10 @@ impl PolicyTable {
                     .find_group(member)
                     .is_some_and(|child| child.kind == GroupKind::Smart)
                 {
-                    bail!(
-                        "smart policy group `{member}` cannot be a member of automatic testing group `{}`",
-                        group.name
-                    );
+                    return Err(UserError::new(&codes::PROFILE_SMART_GROUP_IN_AUTO_GROUP)
+                        .arg("group", &group.name)
+                        .arg("member", member)
+                        .into());
                 }
             }
         }
@@ -1504,7 +1524,9 @@ fn expand_group_members(
     stack: &mut Vec<String>,
 ) -> Result<Vec<String>> {
     let Some((canonical_name, group)) = groups.get_key_value(name) else {
-        bail!("include-other-group references undefined policy group `{name}`");
+        return Err(UserError::new(&codes::PROFILE_INCLUDE_OTHER_GROUP_UNKNOWN)
+            .arg("group", name)
+            .into());
     };
     if let Some(members) = expanded.get(canonical_name) {
         return Ok(members.clone());
@@ -1515,7 +1537,9 @@ fn expand_group_members(
     {
         let mut cycle = stack[cycle_start..].to_vec();
         cycle.push(canonical_name.clone());
-        bail!("include-other-group cycle detected: {}", cycle.join(" -> "));
+        return Err(UserError::new(&codes::PROFILE_INCLUDE_OTHER_GROUP_CYCLE)
+            .arg("cycle", cycle.join(" -> "))
+            .into());
     }
 
     let direct_members = group.direct_members.clone();

@@ -33,6 +33,21 @@ SpikeRuntime *spike_runtime_create(const char *config_json, char **error_out);
  */
 SpikeRuntime *spike_runtime_create_with_tun(const char *config_json, int tun_descriptor, char **error_out);
 
+/*
+ * Error envelopes. Every char * result is {ok,result?,error?,code?,args?}.
+ * error is the full English chain for logs. code is a stable catalog code
+ * (docs/reference/error-codes.md); args is a string-to-string object holding
+ * that code's arguments and is omitted when empty. Translate from code+args,
+ * falling back to error for unknown or absent codes.
+ *
+ * The _ex constructors behave exactly like spike_runtime_create and
+ * spike_runtime_create_with_tun, except that on failure error_out receives
+ * that envelope JSON ({ok:false,error,code?,args?}) instead of the bare
+ * message. Release it with spike_string_free.
+ */
+SpikeRuntime *spike_runtime_create_ex(const char *config_json, char **error_out);
+SpikeRuntime *spike_runtime_create_with_tun_ex(const char *config_json, int tun_descriptor, char **error_out);
+
 /* BORROWS the descriptor for this call; Core owns a CLOEXEC duplicate. */
 char *spike_runtime_attach_helper_tun(SpikeRuntime *runtime, const char *plan_json, int tun_descriptor);
 /* BORROWS a connected AF_UNIX/SOCK_DGRAM descriptor carrying raw IP packets.
@@ -44,7 +59,7 @@ char *spike_runtime_detach_helper_tun(SpikeRuntime *runtime);
 
 
 /* Plan preparation does not alter system routes, interfaces, or DNS.
- * Returns the standard {ok,result,error,code?} envelope; release with spike_string_free.
+ * Returns the standard {ok,result,error,code?,args?} envelope; release with spike_string_free.
  * code=network_unavailable means no usable physical outlet on macOS/Windows;
  * command failures, malformed route output and conflicting routes have no such code.
  */

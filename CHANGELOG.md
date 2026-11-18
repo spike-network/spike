@@ -7,6 +7,16 @@ in the compatibility, protocol maturity, interoperability, and performance docum
 
 ### Added
 
+- Failed requests can be localized by clients. Next to the English `error`
+  chain, the envelope carries a stable `code` and string `args` from the
+  innermost coded error, through FFI, the HTTP APIs and the Rust embedding
+  API; existing codes are unchanged. `spike_runtime_create_ex` and
+  `spike_runtime_create_with_tun_ex` return startup errors in the same
+  envelope. Profile parse, include, section, policy, group, rule and rule-set
+  errors have codes, and reload previews report them with their args. Names
+  of unavailable policies and scripts and include paths stay out of the
+  English summaries. The catalog is in `docs/reference/error-codes.md`.
+
 - The REALITY TLS dependency is maintained locally from the checksum-verified
   official rustls 0.23.46 package. A reproducible minimal patch and offline
   provenance checker replace the external fork dependency; invalid ClientHello

@@ -399,7 +399,11 @@ fn reload_reports_revisions_and_keeps_the_previous_snapshot_on_failure() {
     let invalid: Value = serde_json::from_slice(&invalid_preview.stdout).unwrap();
     assert_eq!(invalid["classification"], "invalid");
     assert_eq!(invalid["current_revision"], 3);
-    assert_eq!(invalid["errors"][0]["code"], "invalid_candidate");
+    assert_eq!(
+        invalid["errors"][0]["code"],
+        "profile.include_outside_section"
+    );
+    assert_eq!(invalid["errors"][0]["args"]["line"], "1");
     assert!(
         !String::from_utf8_lossy(&invalid_preview.stdout)
             .contains("spike-reload-intentionally-missing")

@@ -79,7 +79,7 @@ pub(crate) async fn test_context_policies(
                 "error": result.error,
             })).collect::<Vec<_>>(),
         }),
-        Err(error) => super::control_error_value(format!("{error:#}")),
+        Err(error) => super::anyhow_error_value(&error),
     }
 }
 

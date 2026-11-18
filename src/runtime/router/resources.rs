@@ -9,6 +9,7 @@ use crate::runtime::provider::refresh::{
     ProviderRefreshProgress, bounded_provider_refresh_item_error, provider_id,
 };
 use crate::runtime::provider::remote_cache::{self, RemoteCacheOptions};
+use crate::runtime::user_error::{UserError, codes};
 use crate::runtime::{ControlProviderRefreshItem, ControlProviderRefreshItemStatus};
 use anyhow::{Result, bail};
 use futures_util::stream::{self, StreamExt};
@@ -259,11 +260,10 @@ async fn load_inner(
             }
         }
         if !load_errors.is_empty() {
-            bail!(
-                "failed to load {} remote ruleset(s): {}",
-                load_errors.len(),
-                load_errors.join("; ")
-            );
+            return Err(UserError::new(&codes::PROFILE_RULESET_LOAD_FAILED)
+                .arg("count", load_errors.len())
+                .with_source(load_errors.join("; "))
+                .into());
         }
     };
 
@@ -287,11 +287,10 @@ async fn load_inner(
         .map(remote_cache::display_remote_resource)
         .collect();
     if !missing_remote.is_empty() {
-        bail!(
-            "ruleset expansion referenced {} unfetched remote source(s): {}",
-            missing_remote.len(),
-            missing_remote.join(", ")
-        );
+        return Err(UserError::new(&codes::PROFILE_RULESET_UNFETCHED)
+            .arg("count", missing_remote.len())
+            .with_source(missing_remote.join(", "))
+            .into());
     }
 
     let expansion_errors: Vec<String> = report
@@ -309,11 +308,10 @@ async fn load_inner(
         })
         .collect();
     if !expansion_errors.is_empty() {
-        bail!(
-            "ruleset expansion failed with {} error(s): {}",
-            expansion_errors.len(),
-            expansion_errors.join("; ")
-        );
+        return Err(UserError::new(&codes::PROFILE_RULESET_INVALID)
+            .arg("count", expansion_errors.len())
+            .with_source(expansion_errors.join("; "))
+            .into());
     }
 
     let pre_matching_errors: Vec<String> = report

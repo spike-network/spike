@@ -17,6 +17,19 @@ pub(crate) fn control_error_value(error: impl Into<String>) -> Value {
     serde_json::json!({ "ok": false, "error": error.into() })
 }
 
+/// `{ok:false, error, code?, args?}` for a failed request: `error` is the full
+/// English chain, `code` and `args` come from the innermost coded error.
+pub(crate) fn anyhow_error_value(error: &anyhow::Error) -> Value {
+    let mut value = control_error_value(format!("{error:#}"));
+    if let Some(detail) = crate::runtime::user_error::error_detail(error) {
+        value["code"] = detail.code.into();
+        if !detail.args.is_empty() {
+            value["args"] = serde_json::json!(detail.args);
+        }
+    }
+    value
+}
+
 #[cfg_attr(not(feature = "scripting"), allow(dead_code))]
 pub(crate) fn split_http_api_path(path: &str) -> (&str, Option<&str>) {
     match path.split_once('?') {

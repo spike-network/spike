@@ -4658,7 +4658,7 @@ B = http, 127.0.0.1, 2, underlying-proxy=A
     let error = PolicyTable::from_profile(&profile).unwrap_err();
 
     assert!(
-        format!("{error:#}").contains("policy underlying-proxy cycle detected: A -> B -> A"),
+        format!("{error:#}").contains("underlying-proxy cycle: A -> B -> A"),
         "unexpected error: {error:#}"
     );
 }
@@ -4815,7 +4815,7 @@ B = trojan, 127.0.0.1, 10002, password=x, skip-cert-verify=true, underlying-prox
     let error = PolicyTable::from_profile(&profile).unwrap_err();
 
     assert!(
-        format!("{error:#}").contains("policy underlying-proxy cycle detected: A -> B -> A"),
+        format!("{error:#}").contains("underlying-proxy cycle: A -> B -> A"),
         "unexpected error: {error:#}"
     );
 }

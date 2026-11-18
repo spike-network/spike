@@ -5,8 +5,9 @@ use super::context::{
     list_context_groups, list_context_policies, test_context_policies,
 };
 use super::{
-    MAX_CONTROL_BODY_BYTES, control_error_value, http_api_param, normalize_surge_http_api_route,
-    parse_http_api_query, parse_spike_outbound_mode, spike_outbound_mode, split_http_api_path,
+    MAX_CONTROL_BODY_BYTES, anyhow_error_value, control_error_value, http_api_param,
+    normalize_surge_http_api_route, parse_http_api_query, parse_spike_outbound_mode,
+    spike_outbound_mode, split_http_api_path,
 };
 use crate::runtime::dns::DnsResolver;
 use crate::runtime::group::PolicyEngine;
@@ -87,7 +88,7 @@ impl EditorHttpApi<'_> {
                             .collect::<Vec<_>>();
                         Ok(serde_json::json!({ "available": available, "results": results }))
                     }
-                    Err(error) => Ok(control_error_value(format!("{error:#}"))),
+                    Err(error) => Ok(anyhow_error_value(&error)),
                 }
             }
             ("GET", "/policies") => {
@@ -137,7 +138,7 @@ impl EditorHttpApi<'_> {
                     self.events.publish("dns.flushed", &flushed);
                     Ok(flushed)
                 }
-                Err(error) => Ok(control_error_value(format!("{error:#}"))),
+                Err(error) => Ok(anyhow_error_value(&error)),
             },
             ("POST", "/test/dns_delay") => match self.dns.measure_delay().await {
                 Ok(delay) => Ok(serde_json::json!({ "delay": delay })),
@@ -171,7 +172,7 @@ impl EditorHttpApi<'_> {
                         self.events.publish("outbound.changed", &outbound);
                         Ok(serde_json::json!({ "mode": spike_outbound_mode(outbound.mode) }))
                     }
-                    Err(error) => Ok(control_error_value(format!("{error:#}"))),
+                    Err(error) => Ok(anyhow_error_value(&error)),
                 }
             }
             ("POST", "/outbound/global") => {
@@ -195,7 +196,7 @@ impl EditorHttpApi<'_> {
                         self.events.publish("outbound.changed", &outbound);
                         Ok(serde_json::json!({ "policy": outbound.global_policy }))
                     }
-                    Err(error) => Ok(control_error_value(format!("{error:#}"))),
+                    Err(error) => Ok(anyhow_error_value(&error)),
                 }
             }
             ("GET", "/policy_groups") => {
@@ -240,7 +241,7 @@ impl EditorHttpApi<'_> {
                         );
                         Ok(serde_json::json!({ "policy": member }))
                     }
-                    Err(error) => Ok(control_error_value(format!("{error:#}"))),
+                    Err(error) => Ok(anyhow_error_value(&error)),
                 }
             }
             ("GET", "/features/scripting") | ("POST", "/features/scripting") => {

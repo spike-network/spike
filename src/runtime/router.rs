@@ -233,13 +233,15 @@ impl Router {
         &self,
         table: &crate::runtime::policy::PolicyTable,
     ) -> Result<()> {
+        use crate::runtime::user_error::codes;
         for (index, rule) in self.compiled.rules.iter().enumerate() {
-            if let Some(policy) = compiled::rule_policy(&rule.matcher) {
-                anyhow::ensure!(
-                    table.has_policy(policy),
-                    "routing rule {} references an unavailable policy",
-                    index + 1
-                );
+            if let Some(policy) = compiled::rule_policy(&rule.matcher)
+                && !table.has_policy(policy)
+            {
+                return Err(self
+                    .rule_error(index, &codes::PROFILE_RULE_POLICY_UNAVAILABLE)
+                    .arg("policy", policy)
+                    .into());
             }
         }
         Ok(())
@@ -249,18 +251,47 @@ impl Router {
         &self,
         scripts: &crate::runtime::script::ScriptRuntime,
     ) -> Result<()> {
+        use crate::runtime::user_error::codes;
         for (index, rule) in self.compiled.rules.iter().enumerate() {
             for name in compiled::rule_script_names(&rule.matcher) {
-                anyhow::ensure!(
-                    scripts.find(name).is_some_and(|script| {
-                        script.kind == crate::runtime::script::ScriptKind::Rule
-                    }),
-                    "routing rule {} references an unavailable rule script",
-                    index + 1
-                );
+                if !scripts
+                    .find(name)
+                    .is_some_and(|script| script.kind == crate::runtime::script::ScriptKind::Rule)
+                {
+                    return Err(self
+                        .rule_error(index, &codes::PROFILE_RULE_SCRIPT_UNAVAILABLE)
+                        .arg("script", name)
+                        .into());
+                }
             }
         }
         Ok(())
+    }
+
+    /// A rule error located at the `[Rule]` line that produced compiled rule
+    /// `index`. `index` is the 1-based compiled position; `line` falls back to
+    /// it when no declaration covers the rule, and `module` names the module
+    /// whose `[Rule]` section the line belongs to.
+    fn rule_error(
+        &self,
+        index: usize,
+        code: &'static crate::runtime::user_error::ErrorCode,
+    ) -> crate::runtime::user_error::UserError {
+        let declaration = self
+            .compiled
+            .declarations
+            .iter()
+            .find(|declaration| declaration.rules.contains(&index));
+        crate::runtime::user_error::UserError::new(code)
+            .arg("index", index + 1)
+            .arg(
+                "line",
+                declaration.map_or(index + 1, |declaration| declaration.line),
+            )
+            .arg_opt(
+                "module",
+                declaration.and_then(|declaration| declaration.module.as_deref()),
+            )
     }
 
     #[allow(dead_code)] // used by unit tests

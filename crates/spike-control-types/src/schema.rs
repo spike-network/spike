@@ -16,6 +16,7 @@ macro_rules! wire_types {
 
 wire_types![
     OutboundMode,
+    ControlErrorDetail,
     ControlGatewayPlan,
     GatewayClientRestriction,
     ControlLocalClientConfig,
