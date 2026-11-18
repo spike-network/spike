@@ -188,6 +188,7 @@ impl GroupTestTaskManager {
                 result_ok: None,
                 results: Vec::with_capacity(total),
                 error: None,
+                error_code: None,
             };
             state.order.push_back(id);
             state.tasks.insert(
@@ -511,6 +512,7 @@ impl GroupTestTaskManager {
             task.status = ControlGroupTestTaskStatus::Failed;
             task.completed_at_unix_ms = Some(unix_time_ms());
             task.error = Some(error.to_string());
+            task.error_code = crate::runtime::user_error::status_message_code(error);
         });
         if let Some(failed) = failed {
             self.events.publish("group-test.failed", &failed);
@@ -572,6 +574,8 @@ mod progress_event_tests {
                 udp_ok: None,
                 udp_latency_ms: None,
                 udp_error: None,
+                udp_error_code: None,
+                error_code: None,
             },
         };
 
@@ -630,9 +634,11 @@ fn spawn_leaf_probe(
                 ok: true,
                 latency_ms: Some(latency_ms),
                 error: None,
+                error_code: None,
                 tested_at_unix_ms: Some(unix_time_ms()),
                 udp_ok: udp.as_ref().map(|udp| udp.ok),
                 udp_latency_ms: udp.as_ref().and_then(|udp| udp.latency_ms),
+                udp_error_code: udp_error_code(udp.as_ref()),
                 udp_error: udp.and_then(|udp| udp.error),
             },
             Err(error) => ControlGroupTestResult {
@@ -642,14 +648,21 @@ fn spawn_leaf_probe(
                 ok: false,
                 latency_ms: Some(started.elapsed().as_millis() as u64),
                 error: Some(format!("{error:#}")),
+                error_code: crate::runtime::user_error::status_error_code(&error),
                 tested_at_unix_ms: Some(unix_time_ms()),
                 udp_ok: udp.as_ref().map(|udp| udp.ok),
                 udp_latency_ms: udp.as_ref().and_then(|udp| udp.latency_ms),
+                udp_error_code: udp_error_code(udp.as_ref()),
                 udp_error: udp.and_then(|udp| udp.error),
             },
         };
         (index, result)
     });
+}
+
+fn udp_error_code(udp: Option<&crate::runtime::group::GroupUdpProbeResult>) -> Option<String> {
+    udp.and_then(|udp| udp.error.as_deref())
+        .and_then(crate::runtime::user_error::status_message_code)
 }
 
 async fn wait_for_cancellation(cancellation: &mut watch::Receiver<bool>) {
@@ -854,6 +867,7 @@ mod tests {
             result_ok: None,
             results: Vec::new(),
             error: None,
+            error_code: None,
         };
         {
             let mut state = manager

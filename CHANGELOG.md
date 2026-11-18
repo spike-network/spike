@@ -17,6 +17,13 @@ in the compatibility, protocol maturity, interoperability, and performance docum
   of unavailable policies and scripts and include paths stay out of the
   English summaries. The catalog is in `docs/reference/error-codes.md`.
 
+- Status records add optional failure categories for clients:
+  `error_code` on group, policy, throughput, connection, capture, HTTP probe,
+  external resource refresh and module update records, `udp_error_code` on
+  group test results and `unsupported_code` on policy test capabilities.
+  Timeouts, refused or reset connections, DNS, TLS, authentication, missing
+  UDP support and an unavailable network are recognised.
+
 - The REALITY TLS dependency is maintained locally from the checksum-verified
   official rustls 0.23.46 package. A reproducible minimal patch and offline
   provenance checker replace the external fork dependency; invalid ClientHello

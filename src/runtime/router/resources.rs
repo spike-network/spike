@@ -234,6 +234,10 @@ async fn load_inner(
                         error: result.as_ref().err().map(|error| {
                             bounded_provider_refresh_item_error(format!("{safe_url}: {error:#}"))
                         }),
+                        error_code: result
+                            .as_ref()
+                            .err()
+                            .and_then(crate::runtime::user_error::status_error_code),
                     });
                 }
                 (url, safe_url, result)

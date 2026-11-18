@@ -47,6 +47,9 @@ impl Job {
         Item {
             provider_id: self.provider.id.clone(),
             status,
+            error_code: error
+                .as_deref()
+                .and_then(crate::runtime::user_error::status_message_code),
             error,
             joined,
         }
@@ -242,6 +245,8 @@ impl ControlPlane {
             completed_at_unix_ms: None,
             revision: None,
             error: None,
+            error_code: None,
+            error_args: Default::default(),
             provider_results: jobs.iter().map(|(job, joined)| job.item(*joined)).collect(),
         };
         tasks.insert(id, task.clone());
@@ -301,8 +306,17 @@ impl ControlPlane {
                 } else {
                     TaskStatus::Failed
                 };
-                task.error = (failures > 0)
-                    .then(|| format!("{failures} external resource(s) did not update"));
+                let incomplete = (failures > 0).then(|| {
+                    crate::runtime::user_error::UserError::new(
+                        &crate::runtime::user_error::codes::PROVIDER_REFRESH_INCOMPLETE,
+                    )
+                    .arg("count", failures)
+                });
+                task.error = incomplete.as_ref().map(ToString::to_string);
+                task.error_code = incomplete.as_ref().map(|error| error.code().to_owned());
+                task.error_args = incomplete
+                    .map(|error| error.detail().args)
+                    .unwrap_or_default();
                 task.completed_at_unix_ms = Some(unix_time_millis());
                 task.revision = revision;
                 task.provider_results = results;

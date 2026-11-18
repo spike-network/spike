@@ -447,6 +447,7 @@ impl HttpCaptureStore {
             url: begin.url,
             status_code: None,
             error: None,
+            error_code: None,
             request_headers: begin.request_headers,
             response_headers: Vec::new(),
             response_trailers: Vec::new(),
@@ -546,6 +547,7 @@ impl HttpCaptureStore {
             return;
         };
         record.completed_unix_ms = Some(now);
+        record.error_code = crate::runtime::user_error::status_message_code(&error);
         record.error = Some(error);
         record.response_body_truncated |= incomplete_response;
         let record = record.clone();

@@ -283,6 +283,11 @@ pub mod codes {
             "unknown external resource refresh task {id}"
         );
 
+        PROVIDER_REFRESH_INCOMPLETE = (
+            "provider_refresh.incomplete",
+            "{count} external resource(s) did not update"
+        );
+
         // Profile documents and includes. Parser errors also carry `line`.
         PROFILE_DOCUMENT_TOO_LARGE = (
             "profile.document_too_large",
@@ -403,6 +408,22 @@ pub mod codes {
             "The configuration contains {count} invalid declaration(s) or reference(s)"
         );
 
+        // Status error categories (`error_code` fields).
+        NET_TIMEOUT = ("net.timeout", "The operation timed out");
+        NET_CONNECTION_REFUSED = ("net.connection_refused", "The connection was refused");
+        NET_CONNECTION_RESET = ("net.connection_reset", "The connection was reset");
+        NET_DNS_FAILED = ("net.dns_failed", "The domain name could not be resolved");
+        NET_TLS_FAILED = ("net.tls_failed", "The TLS handshake failed");
+        NET_AUTH_FAILED = ("net.auth_failed", "Authentication failed");
+        NET_UDP_UNSUPPORTED = ("net.udp_unsupported", "The policy does not support UDP");
+        POLICY_TAILSCALE_PRIVATE_ONLY = (
+            "policy.tailscale_private_only",
+            "Tailscale without an exit node only reaches tailnet peers"
+        );
+        POLICY_WIREGUARD_PRIVATE_ONLY = (
+            "policy.wireguard_private_only",
+            "WireGuard without dns-server only reaches its private network"
+        );
     }
 
     /// Looks up a catalog entry by code.
@@ -493,12 +514,12 @@ mod tests {
 
     #[test]
     fn innermost_user_error_wins() {
-        let inner = UserError::new(&codes::PROFILE_CONTENT_OUTSIDE_SECTION).arg("line", 3);
+        let inner = UserError::new(&codes::NET_TIMEOUT);
         let outer = UserError::new(&codes::PROFILE_PROXY_INVALID)
             .arg("proxy", "Node-A")
             .with_source(inner);
         let found = UserError::find_innermost(&outer).unwrap();
-        assert_eq!(found.code(), "profile.content_outside_section");
+        assert_eq!(found.code(), "net.timeout");
         let detail = ControlErrorDetail::default();
         let decoded: ControlErrorDetail =
             serde_json::from_value(serde_json::json!({"code": ""})).unwrap();

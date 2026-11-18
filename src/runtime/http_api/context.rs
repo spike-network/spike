@@ -94,10 +94,19 @@ pub(crate) fn group_probe_results(
             underlying: result.underlying,
             ok: result.ok,
             latency_ms: result.latency_ms,
+            error_code: result
+                .error
+                .as_deref()
+                .and_then(crate::runtime::user_error::status_message_code),
             error: result.error,
             tested_at_unix_ms: Some(crate::runtime::group_test_tasks::unix_time_ms()),
             udp_ok: result.udp.as_ref().map(|udp| udp.ok),
             udp_latency_ms: result.udp.as_ref().and_then(|udp| udp.latency_ms),
+            udp_error_code: result
+                .udp
+                .as_ref()
+                .and_then(|udp| udp.error.as_deref())
+                .and_then(crate::runtime::user_error::status_message_code),
             udp_error: result.udp.and_then(|udp| udp.error),
         })
         .collect()

@@ -1180,12 +1180,28 @@ impl ControlPlane {
             ),
         )
         .await;
-        let (status, latency_ms, headers, error) = match result {
+        let (status, latency_ms, headers, error, error_code) = match result {
             Ok(Ok((status, latency_ms, headers))) => {
-                (Some(status), Some(latency_ms), headers, None)
+                (Some(status), Some(latency_ms), headers, None, None)
             }
-            Ok(Err(error)) => (None, None, Vec::new(), Some(format!("{error:#}"))),
-            Err(_) => (None, None, Vec::new(), Some("probe timed out".into())),
+            Ok(Err(error)) => (
+                None,
+                None,
+                Vec::new(),
+                Some(format!("{error:#}")),
+                crate::runtime::user_error::status_error_code(&error),
+            ),
+            Err(_) => (
+                None,
+                None,
+                Vec::new(),
+                Some("probe timed out".into()),
+                Some(
+                    crate::runtime::user_error::codes::NET_TIMEOUT
+                        .code
+                        .to_owned(),
+                ),
+            ),
         };
         Ok(crate::runtime::ControlHttpProbe {
             schema_version: crate::runtime::CONTROL_HTTP_PROBE_SCHEMA_VERSION,
@@ -1197,6 +1213,7 @@ impl ControlPlane {
             latency_ms,
             headers,
             error,
+            error_code,
         })
     }
 
@@ -3982,11 +3999,16 @@ impl ControlPlane {
                 underlying: result.underlying,
                 ok: result.ok,
                 latency_ms: result.latency_ms,
+                error_code: result
+                    .error
+                    .as_deref()
+                    .and_then(crate::runtime::user_error::status_message_code),
                 error: result.error,
                 tested_at_unix_ms: Some(crate::runtime::group_test_tasks::unix_time_ms()),
                 udp_ok: None,
                 udp_latency_ms: None,
                 udp_error: None,
+                udp_error_code: None,
             })
             .collect())
     }

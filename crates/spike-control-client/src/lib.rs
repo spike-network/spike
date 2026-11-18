@@ -2038,6 +2038,8 @@ mod tests {
             udp_ok: Some(false),
             udp_latency_ms: Some(500),
             udp_error: Some("timeout".into()),
+            error_code: None,
+            udp_error_code: Some("net.timeout".into()),
         };
         assert!(!group_test_result_is_invalid(&valid));
 
@@ -2317,6 +2319,8 @@ mod tests {
             completed_at_unix_ms: None,
             revision: None,
             error: None,
+            error_code: None,
+            error_args: Default::default(),
             provider_results: Vec::new(),
         };
 

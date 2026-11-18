@@ -468,6 +468,9 @@ pub struct ControlPolicyTestCapabilities {
     /// Why some tests do not apply.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub unsupported_reason: Option<String>,
+    /// Stable code for `unsupported_reason`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unsupported_code: Option<String>,
 }
 
 impl Default for ControlPolicyTestCapabilities {
@@ -478,6 +481,7 @@ impl Default for ControlPolicyTestCapabilities {
             throughput: true,
             udp_relay: true,
             unsupported_reason: None,
+            unsupported_code: None,
         }
     }
 }
@@ -702,6 +706,9 @@ pub struct ControlProviderRefreshItem {
     pub status: ControlProviderRefreshItemStatus,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
+    /// Stable category of `error`; see `docs/reference/error-codes.md`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error_code: Option<String>,
     /// This request joined an existing refresh instead of starting a download.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub joined: bool,
@@ -724,6 +731,12 @@ pub struct ControlProviderRefreshTask {
     pub revision: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
+    /// Stable category of `error`; see `docs/reference/error-codes.md`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error_code: Option<String>,
+    /// Arguments of `error_code`'s template.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub error_args: BTreeMap<String, String>,
     /// Per-source outcome. A failed aggregate task can still contain sources
     /// that refreshed successfully before another source stopped activation.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -761,6 +774,9 @@ pub struct ControlModuleUpdateTask {
     pub completed_at_unix_ms: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
+    /// Stable category of `error`; see `docs/reference/error-codes.md`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error_code: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1408,6 +1424,9 @@ pub struct ControlGroupTestResult {
     pub ok: bool,
     pub latency_ms: Option<u64>,
     pub error: Option<String>,
+    /// Stable category of `error`; see `docs/reference/error-codes.md`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error_code: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tested_at_unix_ms: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1416,6 +1435,9 @@ pub struct ControlGroupTestResult {
     pub udp_latency_ms: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub udp_error: Option<String>,
+    /// Stable category of `udp_error`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub udp_error_code: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1470,6 +1492,9 @@ pub struct ControlGroupTestTask {
     pub results: Vec<ControlGroupTestResult>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
+    /// Stable category of `error`; see `docs/reference/error-codes.md`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error_code: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1547,6 +1572,9 @@ pub struct ControlThroughputTestTask {
     pub bytes_per_second: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
+    /// Stable category of `error`; see `docs/reference/error-codes.md`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error_code: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1569,6 +1597,9 @@ pub struct ControlConnection {
     pub ok: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
+    /// Stable category of `error`; see `docs/reference/error-codes.md`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error_code: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub end_reason: Option<String>,
     pub started_unix_ms: u128,
@@ -1758,6 +1789,9 @@ pub struct ControlHttpCaptureRecord {
     pub status_code: Option<u16>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
+    /// Stable category of `error`; see `docs/reference/error-codes.md`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error_code: Option<String>,
     pub request_headers: Vec<ControlHttpCaptureHeader>,
     pub response_headers: Vec<ControlHttpCaptureHeader>,
     /// Trailer fields that followed the response body, as sent to the client.
@@ -2296,6 +2330,9 @@ pub struct ControlHttpProbe {
     pub headers: Vec<(String, String)>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
+    /// Stable category of `error`; see `docs/reference/error-codes.md`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error_code: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -2704,5 +2741,57 @@ mod tests {
         let encoded = serde_json::to_value(request).unwrap();
         assert!(encoded.get("tls_sni").is_none());
         assert!(encoded.get("source_mac").is_none());
+    }
+
+    #[test]
+    fn status_error_codes_round_trip_and_stay_optional() {
+        let legacy = serde_json::json!({
+            "member": "Node-A",
+            "ok": false,
+            "latency_ms": null,
+            "error": "probe timeout",
+            "udp_error": "UDP probe timeout"
+        });
+        let result: ControlGroupTestResult = serde_json::from_value(legacy.clone()).unwrap();
+        assert_eq!(result.error_code, None);
+        assert_eq!(result.udp_error_code, None);
+        assert_eq!(serde_json::to_value(&result).unwrap(), legacy);
+
+        let mut coded = legacy;
+        coded["error_code"] = "net.timeout".into();
+        coded["udp_error_code"] = "net.timeout".into();
+        let result: ControlGroupTestResult = serde_json::from_value(coded.clone()).unwrap();
+        assert_eq!(result.error_code.as_deref(), Some("net.timeout"));
+        assert_eq!(serde_json::to_value(&result).unwrap(), coded);
+
+        let task = serde_json::json!({
+            "schema_version": 1,
+            "id": 3,
+            "task_namespace": "mock-namespace",
+            "status": "failed",
+            "started_at_unix_ms": 1,
+            "error": "2 external resource(s) did not update",
+            "error_code": "provider_refresh.incomplete",
+            "error_args": {"count": "2"}
+        });
+        let decoded: ControlProviderRefreshTask = serde_json::from_value(task.clone()).unwrap();
+        assert_eq!(decoded.error_args["count"], "2");
+        assert_eq!(serde_json::to_value(&decoded).unwrap(), task);
+        let mut plain = task;
+        plain.as_object_mut().unwrap().remove("error_code");
+        plain.as_object_mut().unwrap().remove("error_args");
+        let decoded: ControlProviderRefreshTask = serde_json::from_value(plain.clone()).unwrap();
+        assert!(decoded.error_code.is_none() && decoded.error_args.is_empty());
+        assert_eq!(serde_json::to_value(&decoded).unwrap(), plain);
+
+        let capabilities = ControlPolicyTestCapabilities::default();
+        let encoded = serde_json::to_value(&capabilities).unwrap();
+        assert!(encoded.get("unsupported_code").is_none());
+        let issue: ControlReloadIssue = serde_json::from_value(
+            serde_json::json!({"code": "invalid_candidate", "message": "m"}),
+        )
+        .unwrap();
+        assert!(issue.args.is_empty());
+        assert!(serde_json::to_value(&issue).unwrap().get("args").is_none());
     }
 }

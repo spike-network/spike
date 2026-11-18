@@ -3,6 +3,10 @@
 //! Requests fail with English `anyhow` chains for logs. Clients translate from
 //! [`error_detail`] instead: the code and arguments of the innermost coded
 //! error in the chain, so outer context layers never hide it.
+//!
+//! Status records (group tests, connections, tasks) keep their free-text
+//! `error` and add an `error_code` category from [`status_error_code`] or,
+//! where only text survives, [`status_message_code`].
 
 use spike_control_types::error::chain_element;
 pub use spike_control_types::error::{
@@ -59,9 +63,95 @@ fn chain_detail(error: &(dyn std::error::Error + 'static)) -> Option<ControlErro
         detail.args.insert("id".into(), missing.id.to_string());
         return Some(detail);
     }
+    if let Some(unsupported) = error.downcast_ref::<crate::runtime::group::UnsupportedPolicyTest>()
+    {
+        return Some(legacy(unsupported.reason().code));
+    }
     error
         .is::<crate::runtime::NetworkUnavailable>()
         .then(|| legacy(crate::runtime::NetworkUnavailable::CODE))
+}
+
+/// The status category of a failure: the innermost catalog code, else a
+/// category from typed I/O and timeout errors, else one recognised from the
+/// English text. `None` when the failure has no known category.
+pub fn status_error_code(error: &anyhow::Error) -> Option<String> {
+    if let Some(detail) = error_detail(error) {
+        return Some(detail.code);
+    }
+    let typed = error.chain().map(chain_element).find_map(|cause| {
+        if cause.is::<tokio::time::error::Elapsed>() {
+            return Some(&codes::NET_TIMEOUT);
+        }
+        let io = cause.downcast_ref::<std::io::Error>()?;
+        match io.kind() {
+            std::io::ErrorKind::TimedOut => Some(&codes::NET_TIMEOUT),
+            std::io::ErrorKind::ConnectionRefused => Some(&codes::NET_CONNECTION_REFUSED),
+            std::io::ErrorKind::ConnectionReset | std::io::ErrorKind::ConnectionAborted => {
+                Some(&codes::NET_CONNECTION_RESET)
+            }
+            std::io::ErrorKind::NetworkUnreachable | std::io::ErrorKind::NetworkDown => {
+                Some(&codes::NETWORK_UNAVAILABLE)
+            }
+            _ => None,
+        }
+    });
+    match typed {
+        Some(code) => Some(code.code.to_owned()),
+        None => status_message_code(&format!("{error:#}")),
+    }
+}
+
+/// The status category recognised from a failure's English text, for records
+/// that only keep the text.
+pub fn status_message_code(message: &str) -> Option<String> {
+    let text = message.to_ascii_lowercase();
+    let has = |needles: &[&str]| needles.iter().any(|needle| text.contains(needle));
+    // Most specific first: UDP and auth messages often also mention a
+    // resolved policy or a status line.
+    let code = if has(&[
+        "does not support udp",
+        "udp relay not implemented",
+        "not support udp-relay",
+    ]) {
+        &codes::NET_UDP_UNSUPPORTED
+    } else if has(&[
+        "no usable physical network",
+        "network is unreachable",
+        "network is down",
+    ]) {
+        &codes::NETWORK_UNAVAILABLE
+    } else if has(&[
+        "authentication failed",
+        "authentication rejected",
+        "auth failed",
+        "unauthorized",
+        "invalid credentials",
+        "407",
+    ]) {
+        &codes::NET_AUTH_FAILED
+    } else if has(&["timed out", "timeout", "deadline has elapsed"]) {
+        &codes::NET_TIMEOUT
+    } else if has(&["connection refused"]) {
+        &codes::NET_CONNECTION_REFUSED
+    } else if has(&["connection reset", "connection aborted", "broken pipe"]) {
+        &codes::NET_CONNECTION_RESET
+    } else if has(&["tls", "certificate", "handshake failure"]) {
+        &codes::NET_TLS_FAILED
+    } else if has(&[
+        "dns",
+        "failed to lookup",
+        "failed to resolve",
+        "no such host",
+        "nodename nor servname",
+        "name or service not known",
+        "no addresses",
+    ]) {
+        &codes::NET_DNS_FAILED
+    } else {
+        return None;
+    };
+    Some(code.code.to_owned())
 }
 
 #[cfg(test)]
@@ -138,6 +228,64 @@ mod tests {
             )
             .is_none()
         );
+    }
+
+    #[test]
+    fn status_codes_come_from_codes_typed_errors_and_text() {
+        let typed = |kind| anyhow::Error::new(std::io::Error::from(kind)).context("connect");
+        assert_eq!(
+            status_error_code(&typed(std::io::ErrorKind::TimedOut)).as_deref(),
+            Some("net.timeout")
+        );
+        assert_eq!(
+            status_error_code(&typed(std::io::ErrorKind::ConnectionRefused)).as_deref(),
+            Some("net.connection_refused")
+        );
+        assert_eq!(
+            status_error_code(&anyhow::Error::new(crate::runtime::NetworkUnavailable)).as_deref(),
+            Some("network_unavailable")
+        );
+        assert_eq!(
+            status_error_code(&anyhow::anyhow!("plain failure")),
+            None,
+            "an unknown failure has no category"
+        );
+        let cases = [
+            ("probe timeout after 5s", "net.timeout"),
+            (
+                "connect example.test:443: Connection refused (os error 61)",
+                "net.connection_refused",
+            ),
+            ("read: Connection reset by peer", "net.connection_reset"),
+            (
+                "failed to lookup address information: nodename nor servname provided",
+                "net.dns_failed",
+            ),
+            (
+                "tls handshake: invalid peer certificate: UnknownIssuer",
+                "net.tls_failed",
+            ),
+            (
+                "HTTP proxy CONNECT failed: 407 Proxy Authentication Required",
+                "net.auth_failed",
+            ),
+            (
+                "policy `Node-A` does not support UDP relay",
+                "net.udp_unsupported",
+            ),
+            (
+                "No usable physical network is available",
+                "network_unavailable",
+            ),
+        ];
+        for (message, code) in cases {
+            assert_eq!(
+                status_message_code(message).as_deref(),
+                Some(code),
+                "{message}"
+            );
+            assert!(codes::find(code).is_some(), "{code} is not in the catalog");
+        }
     }
 
     #[test]

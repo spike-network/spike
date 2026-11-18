@@ -178,6 +178,7 @@ impl ThroughputTaskManager {
             bytes: 0,
             bytes_per_second: 0,
             error: None,
+            error_code: None,
         };
         {
             let mut state = self.state.lock().unwrap_or_else(|error| error.into_inner());
@@ -436,6 +437,7 @@ impl ThroughputTaskManager {
             self.update(id, |task| {
                 task.status = ControlThroughputTestStatus::Failed;
                 task.completed_at_unix_ms = Some(unix_time_ms());
+                task.error_code = crate::runtime::user_error::status_message_code(&error);
                 task.error = Some(error);
             })
         });

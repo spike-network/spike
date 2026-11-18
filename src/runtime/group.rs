@@ -16,7 +16,7 @@ mod udp;
 pub(crate) use engine::with_dial_deadline;
 pub use engine::{PolicyAvoidanceAction, PolicyEngine};
 pub(crate) use test_capability::{
-    PolicyTestKind, is_unsupported_policy_test, policy_test_capabilities,
+    PolicyTestKind, UnsupportedPolicyTest, is_unsupported_policy_test, policy_test_capabilities,
 };
 
 use crate::runtime::dns::DnsResolver;

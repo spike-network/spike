@@ -63,16 +63,46 @@ and `args`. For a known profile error:
 Otherwise `code` is the generic `invalid_candidate` (or `revision_exhausted`)
 and `message` is the generic text.
 
+### Status records
+
+Records that keep a free-text failure add a stable category next to it. Each
+field is omitted when there is no failure or the failure has no known
+category.
+
+| Record | Text field | Code field |
+| --- | --- | --- |
+| `ControlGroupTestResult` | `error`, `udp_error` | `error_code`, `udp_error_code` |
+| `ControlGroupTestTask` | `error` | `error_code` |
+| `ControlThroughputTestTask` | `error` | `error_code` |
+| `ControlConnection` | `error` | `error_code` |
+| `ControlHttpCaptureRecord` | `error` | `error_code` |
+| `ControlHttpProbe` | `error` | `error_code` |
+| `ControlProviderRefreshItem` | `error` | `error_code` |
+| `ControlProviderRefreshTask` | `error` | `error_code`, `error_args` |
+| `ControlModuleUpdateTask` | `error` | `error_code` |
+| `ControlPolicyTestCapabilities` | `unsupported_reason` | `unsupported_code` |
+
+Categories come from typed errors (timeouts and I/O error kinds) where the
+failure is still structured. Otherwise they are recognised from the English
+text, which is best effort. A status `error_code` can also be any request code
+above, for example a module update that failed on a profile error.
+
 ## Catalog
 
 ### Request codes that predate the catalog
 
 | Code | Args | English template | Appears in |
 | --- | --- | --- | --- |
-| `network_unavailable` | | `No usable physical network is available` | `spike_tun_prepare` |
+| `network_unavailable` | | `No usable physical network is available` | `spike_tun_prepare`, status `error_code` |
 | `provider_refresh_disabled` | | `no remote policy or ruleset providers are configured` | provider refresh requests |
 | `provider_refresh_not_found` | | `provider not found` | provider refresh requests |
 | `provider_refresh_task_not_found` | `id` (task id) | `unknown external resource refresh task {id}` | provider refresh task lookups |
+
+### Provider refresh
+
+| Code | Args | English template | Appears in |
+| --- | --- | --- | --- |
+| `provider_refresh.incomplete` | `count` | `{count} external resource(s) did not update` | `ControlProviderRefreshTask.error_code` |
 
 ### Profile documents and includes
 
@@ -139,3 +169,18 @@ covers the rule. `module` names the module when the rule comes from one.
 | --- | --- | --- | --- |
 | `editor.document_invalid` | `count` | `The configuration contains {count} invalid declaration(s) or reference(s)` | cached profile section previews |
 
+### Status categories
+
+These codes have no args.
+
+| Code | Args | English template | Appears in |
+| --- | --- | --- | --- |
+| `net.timeout` | | `The operation timed out` | status `error_code` |
+| `net.connection_refused` | | `The connection was refused` | status `error_code` |
+| `net.connection_reset` | | `The connection was reset` | status `error_code` |
+| `net.dns_failed` | | `The domain name could not be resolved` | status `error_code` |
+| `net.tls_failed` | | `The TLS handshake failed` | status `error_code` |
+| `net.auth_failed` | | `Authentication failed` | status `error_code` |
+| `net.udp_unsupported` | | `The policy does not support UDP` | status `error_code`, `udp_error_code` |
+| `policy.tailscale_private_only` | | `Tailscale without an exit node only reaches tailnet peers` | `unsupported_code`, policy test request errors |
+| `policy.wireguard_private_only` | | `WireGuard without dns-server only reaches its private network` | `unsupported_code`, policy test request errors |

@@ -1027,6 +1027,10 @@ impl PolicyTable {
                         joined: false,
                         provider_id: provider_id("policy-group", &group_name, &path),
                         status,
+                        error_code: result
+                            .as_ref()
+                            .err()
+                            .and_then(crate::runtime::user_error::status_error_code),
                         error,
                     });
                 }

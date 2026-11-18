@@ -1530,6 +1530,7 @@ impl ConnectionLog {
                     kind: kind.to_owned(),
                     ok: true,
                     error: None,
+                    error_code: None,
                     end_reason: None,
                     started_unix_ms,
                     duration_ms: None,
@@ -1722,6 +1723,9 @@ impl ConnectionLog {
             let idle_timeout = end_reason.as_deref() == Some("idle_timeout");
             let mut record = Arc::unwrap_or_clone(connection.view);
             record.ok = ok;
+            record.error_code = error
+                .as_deref()
+                .and_then(crate::runtime::user_error::status_message_code);
             record.error = error;
             record.end_reason = end_reason;
             record.duration_ms = Some(connection.started.elapsed().as_millis());
@@ -3497,6 +3501,7 @@ mod auth_tests {
             kind: "tcp".into(),
             ok: true,
             error: None,
+            error_code: None,
             end_reason: None,
             started_unix_ms: 1,
             duration_ms: Some(10),

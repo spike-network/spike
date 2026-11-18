@@ -74,6 +74,7 @@ impl ModuleUpdates {
             started_at_unix_ms: unix_time_millis(),
             completed_at_unix_ms: None,
             error: None,
+            error_code: None,
         };
         while records.len() >= MAX_TASKS {
             records.pop_front();
@@ -85,7 +86,7 @@ impl ModuleUpdates {
         Ok((task, Some(guard)))
     }
 
-    fn finish(&self, id: &str, error: Option<String>) {
+    fn finish(&self, id: &str, error: Option<String>, error_code: Option<String>) {
         let mut records = self
             .records
             .lock()
@@ -98,6 +99,7 @@ impl ModuleUpdates {
             };
             record.task.completed_at_unix_ms = Some(unix_time_millis());
             record.task.error = error;
+            record.task.error_code = error_code;
         }
     }
 
@@ -148,6 +150,16 @@ impl ControlPlane {
             let result = AssertUnwindSafe(plane.update_modules(&request.changes, Some(&profile)))
                 .catch_unwind()
                 .await;
+            // The code names the failure category without parser/profile/URL
+            // details, so it is safe to keep alongside the generic text.
+            let error_code = match &result {
+                Ok(Ok(value)) => value
+                    .get("code")
+                    .and_then(serde_json::Value::as_str)
+                    .map(str::to_owned),
+                Ok(Err(error)) => crate::runtime::user_error::status_error_code(error),
+                Err(_) => None,
+            };
             let error = match result {
                 Ok(Ok(value)) if value.get("error").is_none() => None,
                 // Do not retain parser/profile/URL details in an operation journal.
@@ -159,7 +171,7 @@ impl ControlPlane {
                         .to_owned(),
                 ),
             };
-            plane.module_updates.finish(&request.id, error);
+            plane.module_updates.finish(&request.id, error, error_code);
         });
         Ok(task)
     }
@@ -239,7 +251,7 @@ mod tests {
             manager.start("another-runtime", &request("one")),
             Err(StartError::Namespace)
         ));
-        manager.finish("one", None);
+        manager.finish("one", None, None);
         drop(guard);
         assert_eq!(
             manager
@@ -253,7 +265,7 @@ mod tests {
         for index in 0..MAX_TASKS + 2 {
             let id = format!("task-{index}");
             let (_, guard) = manager.start("mock-runtime", &request(&id)).ok().unwrap();
-            manager.finish(&id, None);
+            manager.finish(&id, None, None);
             drop(guard);
         }
         let listed = manager.list("mock-runtime");

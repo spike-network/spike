@@ -11,6 +11,7 @@ use crate::runtime::ControlPolicyTestCapabilities;
 use crate::runtime::outbound::Outbound;
 use crate::runtime::outbound::tailscale::TailscaleConfig;
 use crate::runtime::policy::LeafPolicy;
+use crate::runtime::user_error::{ErrorCode, codes};
 use std::fmt;
 use std::net::IpAddr;
 
@@ -38,6 +39,14 @@ impl PolicyTestKind {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct UnsupportedPolicyTest {
     message: String,
+    reason: &'static ErrorCode,
+}
+
+impl UnsupportedPolicyTest {
+    /// The catalog entry naming why the test does not apply.
+    pub(crate) fn reason(&self) -> &'static ErrorCode {
+        self.reason
+    }
 }
 
 impl fmt::Display for UnsupportedPolicyTest {
@@ -53,14 +62,15 @@ pub(crate) fn is_unsupported_policy_test(error: &anyhow::Error) -> bool {
     error.downcast_ref::<UnsupportedPolicyTest>().is_some()
 }
 
-/// Why an outbound only reaches a private network, if it does.
-pub(crate) fn private_network_reason(outbound: &Outbound) -> Option<&'static str> {
+/// Why an outbound only reaches a private network, if it does. The entry's
+/// template is the English reason.
+pub(crate) fn private_network_reason(outbound: &Outbound) -> Option<&'static ErrorCode> {
     match outbound {
         Outbound::Tailscale(config) if config.uses_native_probe() => {
-            Some("Tailscale without an exit node only reaches tailnet peers")
+            Some(&codes::POLICY_TAILSCALE_PRIVATE_ONLY)
         }
         Outbound::WireGuard(config) if config.uses_native_probe() => {
-            Some("WireGuard without dns-server only reaches its private network")
+            Some(&codes::POLICY_WIREGUARD_PRIVATE_ONLY)
         }
         _ => None,
     }
@@ -94,9 +104,11 @@ pub(crate) fn unsupported_policy_test(
     };
     Some(UnsupportedPolicyTest {
         message: format!(
-            "{} test is unavailable for `{leaf_name}`{target}: {reason}",
-            kind.label()
+            "{} test is unavailable for `{leaf_name}`{target}: {}",
+            kind.label(),
+            reason.template
         ),
+        reason,
     })
 }
 
@@ -118,7 +130,8 @@ pub(crate) fn policy_test_capabilities(
         throughput: false,
         udp_relay: udp
             && udp_target.is_some_and(|target| routes_private_address(&leaf.outbound, target)),
-        unsupported_reason: Some(reason.into()),
+        unsupported_reason: Some(reason.template.into()),
+        unsupported_code: Some(reason.code.into()),
     }
 }
 
@@ -229,6 +242,16 @@ mod tests {
             assert!(!capabilities.udp_relay, "{name}");
             assert!(capabilities.unsupported_reason.is_some(), "{name}");
         }
+        assert_eq!(
+            capabilities(&engine, "Tailnet").unsupported_code.as_deref(),
+            Some("policy.tailscale_private_only")
+        );
+        assert_eq!(
+            capabilities(&engine, "WgPrivate")
+                .unsupported_code
+                .as_deref(),
+            Some("policy.wireguard_private_only")
+        );
         for name in ["Exit", "WgPublic", "DIRECT"] {
             assert_eq!(
                 capabilities(&engine, name),
