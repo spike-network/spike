@@ -358,6 +358,8 @@ Proxy type 的整体成熟度、TCP/UDP 组合与 reference interop 证据见[�
 
 SOCKS5 / SOCKS5-TLS / Trojan / AnyTLS 的字段清单也按协议文档与运行时消费核对：SOCKS5 系列补可选用户名与密码，TLS 字段仅在 SOCKS5-TLS 展示；Trojan / AnyTLS 只补密码凭证且保留 TLS 设置。Trojan 不补运行时未消费的 `udp-relay`，UDP 自动可用；AnyTLS 提供 `reuse`、`udp-relay` 及显式 CDN 扩展字段（见下文）。SOCKS5-TLS 不补未消费的 `skip-server-cert-verify` 别名，保留有效的 `skip-cert-verify`。
 
+AnyTLS 始终使用 TLS。配置中可以省略 `tls`，也可以写 `tls=true`；关闭 TLS 或填写无效布尔值会报配置错误。结构化表单仍提供 `sni` 等 TLS 参数。
+
 ### AnyTLS CDN 扩展（非上游兼容承诺）
 
 `obfs=wss-tls` 是 Spike 的 opt-in 扩展：

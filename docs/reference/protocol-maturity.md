@@ -171,6 +171,8 @@ Tailscale policy HTTP bridge 的 accepted socket 在请求解析前计量，已�
 
 ## UDP 出站
 
+AnyTLS 配置可省略 `tls` 或显式写 `tls=true`，两种写法使用同一条 TLS 握手路径；`tls=false` 会被校验拒绝。
+
 AnyTLS 的 `obfs=wss-tls` CDN carrier 属于 **Experimental** 扩展，不包含在普通
 AnyTLS 的 Stable/reference 资格中。它把原有 TLS → AnyTLS 放入外层经过验证的
 TLS → WebSocket，TCP 与 UoT v2 共用 carrier 与有界复用池。当前证据限本地双层

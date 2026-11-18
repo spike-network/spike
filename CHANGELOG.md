@@ -236,6 +236,9 @@ in the compatibility, protocol maturity, interoperability, and performance docum
 
 ### Fixed
 
+- AnyTLS profiles accept an explicit `tls=true`. TLS remains mandatory, and
+  `tls=false` is rejected during validation.
+
 - Policy names are case-sensitive. Definitions, duplicate checks, rule and
   group references, and editor rename and duplicate checks compare exact
   names, so `Proxy` and `proxy` can coexist and a rule naming `direct` no

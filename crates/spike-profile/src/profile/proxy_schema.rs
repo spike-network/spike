@@ -241,8 +241,10 @@ pub fn proxy_editor_parameters(name: &str) -> Option<(Vec<&'static str>, Vec<&'s
             advanced.push(*key);
             return false;
         }
-        !(schema.name == "trojan" && *key == "udp-relay")
-            && !(schema.name == "tuic" && *key == "uuid")
+        !matches!(
+            (schema.name, *key),
+            ("trojan", "udp-relay") | ("tuic", "uuid") | ("anytls", "tls")
+        )
     }));
     if schema.name == "external" {
         fields.push("udp-relay");
@@ -604,7 +606,7 @@ pub static PROXY_TYPES: &[ProxyTypeSchema] = &[
         name: "anytls",
         layout: ProxyLayout::ServerPort,
         required_params: &["password"],
-        optional_params: &["reuse", "udp-relay", "obfs", "obfs-host", "obfs-uri"],
+        optional_params: &["reuse", "udp-relay", "obfs", "obfs-host", "obfs-uri", "tls"],
         supports_udp_flag: true,
     },
     ProxyTypeSchema {
@@ -696,6 +698,24 @@ pub struct ParsedProxy {
     /// `params`, this preserves repeated fields such as external `args`.
     pub ordered_params: Vec<(String, String)>,
     pub params: BTreeMap<String, String>,
+}
+
+impl ParsedProxy {
+    /// Check an explicit TLS flag on an AnyTLS definition, where TLS is mandatory.
+    pub fn validate_anytls_tls(&self) -> Result<(), &'static str> {
+        for (key, value) in &self.ordered_params {
+            if key.eq_ignore_ascii_case("tls") {
+                match value.to_ascii_lowercase().as_str() {
+                    "true" | "1" | "yes" | "on" => {}
+                    "false" | "0" | "no" | "off" => {
+                        return Err("AnyTLS requires TLS; omit `tls` or set `tls=true`");
+                    }
+                    _ => return Err("AnyTLS expects a boolean for `tls`"),
+                }
+            }
+        }
+        Ok(())
+    }
 }
 
 /// Look up protocol schema (case-insensitive).
@@ -1276,6 +1296,9 @@ fn validate_one_proxy(
         validate_snell_parameters(name, &parsed, &err, diags);
     }
     if schema.name == "anytls" {
+        if let Err(message) = parsed.validate_anytls_tls() {
+            diags.push(err(format!("proxy `{name}`: {message}")));
+        }
         let value = |key: &str| {
             parsed
                 .params

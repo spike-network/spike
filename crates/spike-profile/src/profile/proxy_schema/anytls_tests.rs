@@ -2,6 +2,30 @@ use super::*;
 use crate::profile::{AnyTlsCdn, ParseOptions, parse_str};
 
 #[test]
+fn anytls_accepts_an_explicit_tls_enabled_flag() {
+    let base = "[Proxy]\nMock = anytls, 192.0.2.1, 443, password=mock-secret, \
+                sni=origin.example.test, skip-cert-verify=true, tfo=true";
+    for suffix in ["", ", tls=true", ", TLS=YES"] {
+        let profile = parse_str(&format!("{base}{suffix}\n"), &ParseOptions::default()).unwrap();
+        let diagnostics = validate_proxies(&profile, false, true);
+        assert!(diagnostics.is_empty(), "{diagnostics:?}");
+    }
+    for (suffix, message) in [
+        (", tls=false", "AnyTLS requires TLS"),
+        (", tls=false, tls=true", "AnyTLS requires TLS"),
+        (", tls=mock-invalid", "AnyTLS expects a boolean"),
+    ] {
+        let profile = parse_str(&format!("{base}{suffix}\n"), &ParseOptions::default()).unwrap();
+        let diagnostics = validate_proxies(&profile, false, true);
+        assert_eq!(diagnostics.len(), 1, "{diagnostics:?}");
+        assert!(diagnostics[0].message.contains(message));
+        assert!(!diagnostics[0].message.contains("mock-invalid"));
+    }
+    let (fields, advanced) = proxy_editor_parameters("anytls").unwrap();
+    assert!(!fields.contains(&"tls") && !advanced.contains(&"tls"));
+}
+
+#[test]
 fn anytls_raw_provider_contract_validates_and_exposes_editor_fields() {
     let raw = include_str!("anytls-raw-provider.txt");
     let profile = parse_str(&format!("[Proxy]\n{raw}"), &ParseOptions::default()).unwrap();

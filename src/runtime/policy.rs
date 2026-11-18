@@ -2353,6 +2353,7 @@ fn outbound_from_parsed(
             }
         }
         "anytls" => {
+            p.validate_anytls_tls().map_err(anyhow::Error::msg)?;
             let password = param_str(p, "password")
                 .ok_or_else(|| anyhow::anyhow!("anytls missing password"))?;
             let cdn = crate::profile::AnyTlsCdn::parse(

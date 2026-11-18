@@ -1041,6 +1041,28 @@ fn anytls_parsed() {
 }
 
 #[test]
+fn anytls_explicit_tls_flag_preserves_outbound_options() {
+    let base = "anytls, 192.0.2.1, 6606, password=mock-secret, \
+                sni=origin.example.test, skip-cert-verify=true, tfo=true";
+    for suffix in ["", ", tls=true"] {
+        let leaf = leaf_from_proxy_body(&format!("{base}{suffix}")).unwrap();
+        assert!(leaf.tfo);
+        let Outbound::AnyTls {
+            sni,
+            skip_cert_verify,
+            ..
+        } = leaf.outbound
+        else {
+            panic!("expected AnyTLS");
+        };
+        assert_eq!(sni.as_deref(), Some("origin.example.test"));
+        assert!(skip_cert_verify);
+    }
+    assert!(leaf_from_proxy_body(&format!("{base}, tls=false")).is_err());
+    assert!(leaf_from_proxy_body(&format!("{base}, tls=mock-invalid")).is_err());
+}
+
+#[test]
 fn anytls_cdn_contract_builds_distinct_carrier_and_udp_capability() {
     let raw = include_str!(
         "../../../crates/spike-profile/src/profile/proxy_schema/anytls-raw-provider.txt"

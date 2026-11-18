@@ -1811,6 +1811,10 @@ fn proxy_parameter_classification(
                 )
             }
         }
+        "tls" if proxy_type == "anytls" => match proxy.validate_anytls_tls() {
+            Ok(()) => classified(CapabilityStatus::Active, "AnyTLS always uses TLS"),
+            Err(message) => classified(CapabilityStatus::Unsupported, message),
+        },
         "udp-relay" => {
             if proxy_type == "ss" && proxy_param_nonempty(proxy, "plugin") {
                 classified(
@@ -3755,6 +3759,31 @@ enabled = true
 mod anytls_cdn_contract_tests {
     use super::*;
     use crate::profile::{ParseOptions, parse_str};
+
+    #[test]
+    fn anytls_tls_capability_reports_only_enabled_flags_as_supported() {
+        let profile = parse_str(
+            "[Proxy]\n\
+             Enabled = anytls, 192.0.2.1, 443, password=mock-secret, tls=true\n\
+             Disabled = anytls, 192.0.2.2, 443, password=mock-secret, tls=false\n",
+            &ParseOptions::default(),
+        )
+        .unwrap();
+        let findings = capability_registry(&profile);
+        for (subject, status) in [
+            ("Enabled", CapabilityStatus::Active),
+            ("Disabled", CapabilityStatus::Unsupported),
+        ] {
+            tests::assert_subject_finding_status(
+                &findings,
+                CapabilityCategory::ProxyParameter,
+                "tls",
+                subject,
+                status,
+            );
+        }
+    }
+
     #[test]
     fn anytls_cdn_raw_contract_is_active_without_claiming_reference_interop() {
         let raw = include_str!(
