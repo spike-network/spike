@@ -1770,8 +1770,8 @@ pub(super) fn run_geoip(args: GeoIpArgs, runtime_dir: &Path) -> Result<ExitCode>
 fn format_database_date(build_unix: u64) -> String {
     i64::try_from(build_unix)
         .ok()
-        .and_then(|timestamp| chrono::DateTime::from_timestamp(timestamp, 0))
-        .map(|date| date.format("%Y-%m-%d").to_string())
+        .and_then(|timestamp| jiff::Timestamp::from_second(timestamp).ok())
+        .map(|date| date.strftime("%Y-%m-%d").to_string())
         .unwrap_or_else(|| build_unix.to_string())
 }
 

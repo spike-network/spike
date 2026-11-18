@@ -368,11 +368,17 @@ fn cron_is_due(expr: &str, now: SystemTime) -> bool {
         debug!(expr, "invalid cron expression");
         return false;
     };
-    let datetime = chrono::DateTime::<chrono::Utc>::from(now);
+    use jiff_croner::{SignedDuration, Timestamp, tz::TimeZone};
+    let Ok(timestamp) = Timestamp::try_from(now) else {
+        return false;
+    };
+    let Ok(previous) = timestamp.checked_sub(SignedDuration::from_secs(1)) else {
+        return false;
+    };
     schedule
-        .find_next_occurrence(&(datetime - chrono::TimeDelta::seconds(1)), false)
+        .find_next_occurrence(&previous.to_zoned(TimeZone::UTC), false)
         .ok()
-        .is_some_and(|next| next.timestamp() == datetime.timestamp())
+        .is_some_and(|next| next.timestamp().as_second() == timestamp.as_second())
 }
 
 fn http_request_object(

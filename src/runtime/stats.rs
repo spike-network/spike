@@ -394,30 +394,23 @@ impl TrafficHistory {
 }
 
 fn traffic_period_starts(now_seconds: u64) -> (u64, u64, u64) {
-    use chrono::{Datelike, TimeZone};
-    let now = chrono::Local
-        .timestamp_opt(i64::try_from(now_seconds).unwrap_or(i64::MAX), 0)
-        .single()
-        .unwrap_or_else(chrono::Local::now);
-    let day = chrono::Local
-        .from_local_datetime(&now.date_naive().and_hms_opt(0, 0, 0).unwrap())
-        .earliest()
-        .unwrap();
-    let week_date =
-        now.date_naive() - chrono::Duration::days(i64::from(now.weekday().num_days_from_monday()));
-    let week = chrono::Local
-        .from_local_datetime(&week_date.and_hms_opt(0, 0, 0).unwrap())
-        .earliest()
-        .unwrap();
-    let month = chrono::Local
-        .with_ymd_and_hms(now.year(), now.month(), 1, 0, 0, 0)
-        .earliest()
-        .unwrap();
-    (
-        u64::try_from(day.timestamp()).unwrap_or(0),
-        u64::try_from(week.timestamp()).unwrap_or(0),
-        u64::try_from(month.timestamp()).unwrap_or(0),
-    )
+    use jiff::{Timestamp, ToSpan, civil::Date, tz::TimeZone};
+    let zone = TimeZone::system();
+    let day = i64::try_from(now_seconds)
+        .ok()
+        .and_then(|seconds| Timestamp::from_second(seconds).ok())
+        .unwrap_or_else(Timestamp::now)
+        .to_zoned_datetime(zone.clone())
+        .date();
+    let week = day.saturating_sub(day.weekday().to_monday_zero_offset().days());
+    let month = day.with().day(1).build().expect("valid first day of month");
+    let start = |date: Date| {
+        date.to_zoned_datetime(zone.clone())
+            .ok()
+            .and_then(|start| u64::try_from(start.timestamp().as_second()).ok())
+            .unwrap_or(0)
+    };
+    (start(day), start(week), start(month))
 }
 
 fn roll_traffic_periods(
@@ -3317,14 +3310,12 @@ mod auth_tests {
     #[test]
     fn traffic_stat_records_merge_by_host_and_policy_and_roll_months() {
         use crate::runtime::ControlTrafficStatPeriod;
-        use chrono::TimeZone;
-
-        let at = |month: u32, day: u32| {
-            chrono::Local
-                .with_ymd_and_hms(2024, month, day, 12, 0, 0)
-                .single()
+        let at = |month, day| {
+            jiff::civil::datetime(2024, month, day, 12, 0, 0, 0)
+                .to_zoned_datetime(jiff::tz::TimeZone::system())
                 .unwrap()
-                .timestamp_millis() as u64
+                .timestamp()
+                .as_millisecond() as u64
         };
         let observe = |history: &TrafficHistory, now: u64| {
             history.observe_totals(TrafficMetricsSnapshot {
@@ -3417,18 +3408,15 @@ mod auth_tests {
 
     #[test]
     fn traffic_history_rolls_week_at_local_monday() {
-        use chrono::TimeZone;
-
-        let sunday = chrono::Local
-            .with_ymd_and_hms(2024, 2, 18, 12, 0, 0)
-            .single()
-            .unwrap()
-            .timestamp_millis() as u64;
-        let monday = chrono::Local
-            .with_ymd_and_hms(2024, 2, 19, 12, 0, 0)
-            .single()
-            .unwrap()
-            .timestamp_millis() as u64;
+        let at = |day| {
+            jiff::civil::datetime(2024, 2, day, 12, 0, 0, 0)
+                .to_zoned_datetime(jiff::tz::TimeZone::system())
+                .unwrap()
+                .timestamp()
+                .as_millisecond() as u64
+        };
+        let sunday = at(18);
+        let monday = at(19);
         let history = TrafficHistory::default();
         history.observe_totals(TrafficMetricsSnapshot {
             upload_bytes_total: 100,

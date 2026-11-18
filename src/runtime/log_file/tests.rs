@@ -30,10 +30,11 @@ impl Drop for Temp {
         fs::remove_dir_all(&self.0).unwrap();
     }
 }
-fn now() -> DateTime<Local> {
-    DateTime::parse_from_rfc3339("2026-01-15T12:34:56.123456Z")
+fn now() -> ZonedDateTime {
+    "2026-01-15T12:34:56.123456Z"
+        .parse::<jiff::Timestamp>()
         .unwrap()
-        .with_timezone(&Local)
+        .to_zoned_datetime(jiff::tz::TimeZone::system())
 }
 
 #[test]
@@ -50,7 +51,7 @@ fn retention_removes_only_old_direct_log_files() {
     }
     fs::create_dir(root.0.join("nested.log")).unwrap();
     fs::write(root.0.join("nested.log/old.log"), "mock").unwrap();
-    let now: SystemTime = now().into();
+    let now = SystemTime::try_from(now()).unwrap();
     let removed = remove_old_logs(
         &root.0,
         now,
@@ -76,10 +77,10 @@ fn retention_skips_failed_timestamps_and_removals_and_keeps_logging() {
         fs::write(root.0.join(name), "mock").unwrap();
     }
     let clock = now();
-    let system_clock: SystemTime = clock.into();
+    let system_clock = SystemTime::try_from(clock.timestamp()).unwrap();
     let (sink, mut removed) = RuntimeLogFile::open_with_retention(
         &root.0,
-        clock,
+        clock.clone(),
         Caps::default(),
         |path, _| {
             if path.ends_with("no-date.log") {
@@ -102,10 +103,16 @@ fn retention_skips_failed_timestamps_and_removals_and_keeps_logging() {
     assert!(root.0.join("locked.log").exists());
     assert!(root.0.join("no-date.log").exists());
 
-    sink.write_at(clock, "info", "mock", "still writing", &BTreeMap::new());
+    sink.write_at(
+        clock.clone(),
+        "info",
+        "mock",
+        "still writing",
+        &BTreeMap::new(),
+    );
     let new_log = root
         .0
-        .join(format!("Spike-{}.log", clock.format("%Y-%m-%d-%H%M%S")));
+        .join(format!("Spike-{}.log", clock.strftime("%Y-%m-%d-%H%M%S")));
     assert!(
         fs::read_to_string(new_log)
             .unwrap()
@@ -122,7 +129,7 @@ fn retention_skips_an_unreadable_directory() {
     assert!(
         remove_old_logs(
             &not_directory,
-            now().into(),
+            SystemTime::try_from(now()).unwrap(),
             |_, metadata| metadata.modified(),
             |path| fs::remove_file(path),
         )
@@ -141,12 +148,12 @@ fn filename_and_lines_use_local_time_microseconds_and_published_values() {
     sink.write_at(now(), "info", "mock-target", "mock message", &fields);
     let path = root
         .0
-        .join(format!("Spike-{}.log", now().format("%Y-%m-%d-%H%M%S")));
+        .join(format!("Spike-{}.log", now().strftime("%Y-%m-%d-%H%M%S")));
     assert_eq!(
         fs::read_to_string(path).unwrap(),
         format!(
             "{} info [mock-target] mock message host=example.test port=443\n",
-            now().format("%Y-%m-%d %H:%M:%S%.6f")
+            now().strftime("%Y-%m-%d %H:%M:%S%.6f")
         )
     );
 }
@@ -223,7 +230,7 @@ fn runtime_replacement_reuses_first_file_and_matches_filtered_redacted_events() 
         files.install_at(
             Some(&other),
             false,
-            now() + chrono::Duration::seconds(30),
+            now() + jiff::SignedDuration::from_secs(30),
             Caps::default(),
         );
         slot.store(Some(RuntimeEventLog::new(10)));

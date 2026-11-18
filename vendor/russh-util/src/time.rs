@@ -8,19 +8,20 @@ pub use wasm::Instant;
 mod wasm {
     #[derive(Debug, Clone, Copy)]
     pub struct Instant {
-        inner: chrono::DateTime<chrono::Utc>,
+        inner: jiff::Timestamp,
     }
 
     impl Instant {
         pub fn now() -> Self {
             Instant {
-                inner: chrono::Utc::now(),
+                inner: jiff::Timestamp::now(),
             }
         }
 
         pub fn duration_since(&self, earlier: Instant) -> std::time::Duration {
-            (self.inner - earlier.inner)
-                .to_std()
+            self.inner
+                .duration_since(earlier.inner)
+                .try_into()
                 .expect("Duration is negative")
         }
     }

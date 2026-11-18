@@ -555,16 +555,19 @@ pub fn generate_mitm_ca() -> Result<MitmCaMaterial> {
         rcgen::KeyUsagePurpose::CrlSign,
     ];
     // Start a day early so a client with a slow clock accepts it at once.
-    let date = |offset: chrono::TimeDelta| {
-        let day = (chrono::Utc::now() + offset).date_naive();
-        rcgen::date_time_ymd(
-            chrono::Datelike::year(&day),
-            chrono::Datelike::month(&day) as u8,
-            chrono::Datelike::day(&day) as u8,
-        )
+    let today = jiff::Timestamp::now()
+        .to_zoned_datetime(jiff::tz::TimeZone::UTC)
+        .date();
+    let date = |days| -> Result<_> {
+        let day = today.checked_add(jiff::Span::new().days(days))?;
+        Ok(rcgen::date_time_ymd(
+            i32::from(day.year()),
+            day.month() as u8,
+            day.day() as u8,
+        ))
     };
-    params.not_before = date(chrono::TimeDelta::days(-1));
-    params.not_after = date(chrono::TimeDelta::days(GENERATED_CA_DAYS));
+    params.not_before = date(-1)?;
+    params.not_after = date(GENERATED_CA_DAYS)?;
     let key = KeyPair::generate()?;
     let certificate = params.self_signed(&key)?;
     let chain = p12_keystore::PrivateKeyChain::new(

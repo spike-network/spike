@@ -201,8 +201,10 @@ regex = "1"
 regex-syntax = "0.8"
 fancy-regex = "0.20"
 rquickjs = { version = "0.14", default-features = false, optional = true }
-croner = "4"
-chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
+croner = { version = "4", default-features = false, features = ["jiff"] }
+jiff = "1.0.1"
+# Croner 4.0 exposes Jiff 0.2 types at its calendar boundary.
+jiff-croner = { package = "jiff", version = "0.2", default-features = false, features = ["std"] }
 jaq-core = { version = "3", optional = true }
 jaq-json = { version = "2", optional = true }
 jaq-std = { version = "3", optional = true }

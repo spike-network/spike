@@ -1,6 +1,6 @@
 //! Process-lifetime runtime log file; failures disable writing without tracing recursively.
 use arc_swap::ArcSwapOption;
-use chrono::{DateTime, Local};
+use jiff::ZonedDateTime;
 use serde_json::Value;
 use std::{
     collections::BTreeMap,
@@ -41,14 +41,14 @@ pub(crate) struct RuntimeLogFiles {
 
 impl RuntimeLogFiles {
     pub(crate) fn install(&self, directory: Option<&Path>, verbose: bool) -> Vec<String> {
-        self.install_at(directory, verbose, Local::now(), Caps::default())
+        self.install_at(directory, verbose, ZonedDateTime::now(), Caps::default())
     }
 
     fn install_at(
         &self,
         directory: Option<&Path>,
         verbose: bool,
-        now: DateTime<Local>,
+        now: ZonedDateTime,
         caps: Caps,
     ) -> Vec<String> {
         let mut deleted = Vec::new();
@@ -93,7 +93,7 @@ impl RuntimeLogFiles {
         fields: &BTreeMap<String, Value>,
     ) {
         if let Some(sink) = self.sink.load_full() {
-            sink.write_at(Local::now(), level, target, message, fields);
+            sink.write_at(ZonedDateTime::now(), level, target, message, fields);
         }
     }
 }
@@ -115,7 +115,7 @@ impl RuntimeLogFile {
         }
     }
 
-    fn open(directory: &Path, now: DateTime<Local>, caps: Caps) -> io::Result<(Self, Vec<String>)> {
+    fn open(directory: &Path, now: ZonedDateTime, caps: Caps) -> io::Result<(Self, Vec<String>)> {
         Self::open_with_retention(
             directory,
             now,
@@ -127,14 +127,15 @@ impl RuntimeLogFile {
 
     fn open_with_retention(
         directory: &Path,
-        now: DateTime<Local>,
+        now: ZonedDateTime,
         caps: Caps,
         timestamp: impl Fn(&Path, &Metadata) -> io::Result<SystemTime>,
         remove: impl Fn(&Path) -> io::Result<()>,
     ) -> io::Result<(Self, Vec<String>)> {
         fs::create_dir_all(directory)?;
-        let deleted = remove_old_logs(directory, now.into(), timestamp, remove);
-        let name = format!("Spike-{}.log", now.format("%Y-%m-%d-%H%M%S"));
+        let system_time = SystemTime::try_from(now.timestamp()).map_err(io::Error::other)?;
+        let deleted = remove_old_logs(directory, system_time, timestamp, remove);
+        let name = format!("Spike-{}.log", now.strftime("%Y-%m-%d-%H%M%S"));
         let file = OpenOptions::new()
             .create(true)
             .append(true)
@@ -147,7 +148,7 @@ impl RuntimeLogFile {
 
     fn write_at(
         &self,
-        now: DateTime<Local>,
+        now: ZonedDateTime,
         level: &str,
         target: &str,
         message: &str,
@@ -159,7 +160,7 @@ impl RuntimeLogFile {
         };
         let mut line = format!(
             "{} {level} [{target}] {message}",
-            now.format("%Y-%m-%d %H:%M:%S%.6f")
+            now.strftime("%Y-%m-%d %H:%M:%S%.6f")
         );
         for (key, value) in fields {
             let value = match value {
