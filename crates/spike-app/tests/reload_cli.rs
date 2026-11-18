@@ -439,7 +439,7 @@ fn outbound_mode_bypasses_rules_and_survives_compatible_reload() {
     assert!(direct.status.success(), "{}", stderr(&direct));
     assert_eq!(runtime.matched_policy("keep.test"), "DIRECT");
 
-    let preset = runtime.outbound(&["set", "direct", "--policy", "unused"]);
+    let preset = runtime.outbound(&["set", "direct", "--policy", "Unused"]);
     assert!(preset.status.success(), "{}", stderr(&preset));
     let preset: Value = serde_json::from_slice(&preset.stdout).unwrap();
     assert_eq!(preset["mode"], "direct");
@@ -467,8 +467,10 @@ fn outbound_mode_bypasses_rules_and_survives_compatible_reload() {
 
     let invalid = runtime.outbound(&["set", "global", "--policy", "Missing"]);
     assert_eq!(invalid.status.code(), Some(5), "{}", stderr(&invalid));
+    let folded = runtime.outbound(&["set", "global", "--policy", "unused"]);
+    assert_eq!(folded.status.code(), Some(5), "{}", stderr(&folded));
 
-    let global = runtime.outbound(&["set", "global", "--policy", "unused"]);
+    let global = runtime.outbound(&["set", "global", "--policy", "Unused"]);
     assert!(global.status.success(), "{}", stderr(&global));
     let global: Value = serde_json::from_slice(&global.stdout).unwrap();
     assert_eq!(global["global_policy"], "Unused");
