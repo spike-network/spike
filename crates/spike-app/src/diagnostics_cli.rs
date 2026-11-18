@@ -206,7 +206,7 @@ fn report_http_policies(report: &mut Reporter, result: &Value, direct: &BTreeSet
         .filter(|entry| {
             entry["policy"]
                 .as_str()
-                .is_some_and(|name| direct.contains(name) || name.eq_ignore_ascii_case("DIRECT"))
+                .is_some_and(|name| direct.contains(name) || name == "DIRECT")
         })
         .cloned()
         .collect::<Vec<_>>();
@@ -217,7 +217,7 @@ fn report_http_policies(report: &mut Reporter, result: &Value, direct: &BTreeSet
         .filter(|entry| {
             entry["policy"]
                 .as_str()
-                .is_none_or(|name| !direct.contains(name) && !name.eq_ignore_ascii_case("DIRECT"))
+                .is_none_or(|name| !direct.contains(name) && name != "DIRECT")
         })
         .cloned()
         .collect::<Vec<_>>();

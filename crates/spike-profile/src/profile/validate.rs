@@ -145,7 +145,7 @@ pub fn validate(profile: &Profile, options: &ValidateOptions) -> ValidationRepor
     if options.unique_policy_names {
         check_unique_named(&mut diags, profile, "Proxy");
         check_unique_named(&mut diags, profile, "Proxy Group");
-        check_case_insensitive_policy_names(&mut diags, profile);
+        check_policy_name_collisions(&mut diags, profile);
     }
 
     // Collect policy universe
@@ -337,19 +337,20 @@ impl PolicyNameKind {
 }
 
 struct SeenPolicyName {
-    spelling: String,
     kind: PolicyNameKind,
     line: Option<usize>,
     file: Option<PathBuf>,
 }
 
-fn check_case_insensitive_policy_names(diags: &mut Vec<Diagnostic>, profile: &Profile) {
-    let mut seen = BTreeMap::<String, SeenPolicyName>::new();
+/// Policy names are compared exactly, so `Proxy` and `proxy` are distinct
+/// policies. A `[Proxy]` entry named exactly `DIRECT` is ignored in favor of
+/// the built-in policy; any other built-in name is a collision.
+fn check_policy_name_collisions(diags: &mut Vec<Diagnostic>, profile: &Profile) {
+    let mut seen = BTreeMap::<&str, SeenPolicyName>::new();
     for builtin in crate::profile::BUILTIN_POLICIES {
         seen.insert(
-            builtin.to_ascii_lowercase(),
+            builtin,
             SeenPolicyName {
-                spelling: (*builtin).to_string(),
                 kind: PolicyNameKind::Builtin,
                 line: None,
                 file: None,
@@ -369,12 +370,13 @@ fn check_case_insensitive_policy_names(diags: &mut Vec<Diagnostic>, profile: &Pr
                 else {
                     continue;
                 };
-                let folded = name.to_ascii_lowercase();
-                let Some(existing) = seen.get(&folded) else {
+                if kind == PolicyNameKind::Proxy && name == "DIRECT" {
+                    continue;
+                }
+                let Some(existing) = seen.get(name.as_str()) else {
                     seen.insert(
-                        folded,
+                        name,
                         SeenPolicyName {
-                            spelling: name.clone(),
                             kind,
                             line: Some(*line),
                             file: file.clone(),
@@ -383,9 +385,9 @@ fn check_case_insensitive_policy_names(diags: &mut Vec<Diagnostic>, profile: &Pr
                     continue;
                 };
 
-                // Exact repeated definitions in one section are handled by
+                // Repeated definitions in one section are handled by
                 // `check_unique_named`, including its requirement semantics.
-                if existing.kind == kind && existing.spelling == *name {
+                if existing.kind == kind {
                     continue;
                 }
 
@@ -402,10 +404,9 @@ fn check_case_insensitive_policy_names(diags: &mut Vec<Diagnostic>, profile: &Pr
                 diags.push(Diagnostic {
                     severity: Severity::Error,
                     message: format!(
-                        "policy name collision: {} `{name}` conflicts with {} `{}`{first_location}; policy names are ASCII case-insensitive",
+                        "policy name collision: {} `{name}` conflicts with {} `{name}`{first_location}",
                         kind.description(),
                         existing.kind.description(),
-                        existing.spelling,
                     ),
                     line: Some(*line),
                     file: file.clone(),
@@ -464,30 +465,70 @@ mod tests {
     fn policy_name_collisions_are_validation_errors() {
         for source in [
             "[Proxy]\nShared = http, 127.0.0.1, 8000\n[Proxy Group]\nShared = select, DIRECT\n",
-            "[Proxy]\nShared = http, 127.0.0.1, 8000\n[Proxy Group]\nshared = select, DIRECT\n",
-            "[Proxy]\nNode = http, 127.0.0.1, 8000\nnode = http, 127.0.0.1, 8001\n",
-            "[Proxy Group]\nGroup = select, DIRECT\ngroup = select, DIRECT\n",
-            "[Proxy]\ndirect = http, 127.0.0.1, 8000\n",
+            "[Proxy]\nREJECT = http, 127.0.0.1, 8000\n",
+            "[Proxy Group]\nDIRECT = select, REJECT\n",
+            "[Proxy Group]\nREJECT-TINYGIF = select, DIRECT\n",
         ] {
-            let profile = parse_str(
-                source,
-                &ParseOptions {
-                    expand_includes: false,
-                    ..Default::default()
-                },
-            )
-            .unwrap();
-            let report = validate(&profile, &ValidateOptions::default());
+            let report = validate(&parse_without_includes(source), &ValidateOptions::default());
             assert!(
                 report.diagnostics.iter().any(|diagnostic| {
                     diagnostic.severity == Severity::Error
                         && diagnostic.message.contains("policy name collision")
-                        && diagnostic.message.contains("ASCII case-insensitive")
                 }),
                 "missing collision diagnostic for {source:?}: {:?}",
                 report.diagnostics
             );
+            assert!(
+                report
+                    .diagnostics
+                    .iter()
+                    .all(|diagnostic| !diagnostic.message.contains("case-insensitive")),
+                "{:?}",
+                report.diagnostics
+            );
         }
+    }
+
+    #[test]
+    fn policy_names_are_case_sensitive() {
+        for source in [
+            "[Proxy]\nShared = http, 127.0.0.1, 8000\n[Proxy Group]\nshared = select, DIRECT\n",
+            "[Proxy]\nNode = http, 127.0.0.1, 8000\nnode = http, 127.0.0.1, 8001\n",
+            "[Proxy Group]\nProxy = select, DIRECT\nproxy = select, REJECT\n",
+            "[Proxy]\ndirect = http, 127.0.0.1, 8000\nDirect = http, 127.0.0.1, 8001\n",
+            "[Proxy Group]\nreject = select, DIRECT\n",
+        ] {
+            let report = validate(&parse_without_includes(source), &ValidateOptions::default());
+            assert!(report.ok(), "{source:?}: {:?}", report.diagnostics);
+        }
+    }
+
+    #[test]
+    fn proxy_entry_named_direct_is_not_a_collision() {
+        let report = validate(
+            &parse_without_includes("[Proxy]\nDIRECT = direct\n[Rule]\nFINAL,DIRECT\n"),
+            &ValidateOptions::default(),
+        );
+        assert!(report.ok(), "{:?}", report.diagnostics);
+        assert!(
+            report
+                .diagnostics
+                .iter()
+                .all(|diagnostic| !diagnostic.message.contains("policy name collision")),
+            "{:?}",
+            report.diagnostics
+        );
+    }
+
+    fn parse_without_includes(source: &str) -> Profile {
+        parse_str(
+            source,
+            &ParseOptions {
+                expand_includes: false,
+                ..Default::default()
+            },
+        )
+        .unwrap()
     }
 
     #[test]

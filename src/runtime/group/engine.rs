@@ -25,7 +25,7 @@ fn active_route_retest_decision(
     let Some(group_index) = route
         .policy_chain
         .iter()
-        .position(|segment| segment.eq_ignore_ascii_case(group))
+        .position(|segment| segment == group)
     else {
         return ActiveRouteRetestDecision::Unaffected;
     };
@@ -35,7 +35,7 @@ fn active_route_retest_decision(
     let Some(current_member) = current_member else {
         return ActiveRouteRetestDecision::Indeterminate;
     };
-    if actual_member.eq_ignore_ascii_case(current_member) {
+    if actual_member == current_member {
         ActiveRouteRetestDecision::Unchanged
     } else {
         ActiveRouteRetestDecision::Mismatch
@@ -349,7 +349,7 @@ impl PolicyEngine {
                     .members
                     .iter()
                     .chain(previous_group.default_member.iter())
-                    .find(|candidate| candidate.eq_ignore_ascii_case(member))
+                    .find(|candidate| *candidate == member)
                 else {
                     continue;
                 };
@@ -428,7 +428,7 @@ impl PolicyEngine {
                         AtomicU64::new(cursor.load(Ordering::Relaxed)),
                     );
                 }
-                let previous_prefix = format!("{}\0", previous_group.name.to_ascii_lowercase());
+                let previous_prefix = format!("{}\0", previous_group.name);
                 for (key, record) in &previous_state.smart_sites {
                     let Some((rest, _)) = key
                         .strip_prefix(&previous_prefix)
@@ -452,7 +452,7 @@ impl PolicyEngine {
                         continue;
                     }
                     state.insert_smart_site(
-                        format!("{}\0{rest}", group.name.to_ascii_lowercase()),
+                        format!("{}\0{rest}", group.name),
                         SmartSiteRecord {
                             member: member.to_string(),
                             ..record.clone()
@@ -710,7 +710,7 @@ impl PolicyEngine {
                     })
                 })
                 .collect();
-            let group_prefix = format!("{}\0", group.name.to_ascii_lowercase());
+            let group_prefix = format!("{}\0", group.name);
             let smart_sites = if group.kind == GroupKind::Smart {
                 state
                     .smart_sites
@@ -1144,7 +1144,7 @@ impl PolicyEngine {
             let underlying = leaf
                 .underlying
                 .as_deref()
-                .filter(|underlying| !underlying.eq_ignore_ascii_case("DIRECT"))
+                .filter(|underlying| *underlying != "DIRECT")
                 .map(str::to_string);
             let scope = self.tailscale_warm_scope(policy, underlying.as_deref());
             let underlying_dial = underlying.map(|underlying| {
@@ -1481,13 +1481,13 @@ impl PolicyEngine {
             .get(policy_key)
             .or_else(|| {
                 policy_key
-                    .eq_ignore_ascii_case(EMPTY_GROUP_SUBSTITUTE)
+                    .eq(EMPTY_GROUP_SUBSTITUTE)
                     .then(|| self.policy_generations.get(&policy_identity_key("DIRECT")))
                     .flatten()
             })
             .or_else(|| {
                 policy_key
-                    .eq_ignore_ascii_case(CYCLIC_GROUP_SUBSTITUTE)
+                    .eq(CYCLIC_GROUP_SUBSTITUTE)
                     .then(|| self.policy_generations.get(&policy_identity_key("REJECT")))
                     .flatten()
             })
@@ -1654,9 +1654,7 @@ impl PolicyEngine {
             for (group, previous) in affected.iter().zip(previous_choices) {
                 let touches = self.table.find_group(group).is_some_and(|group| {
                     group.members.iter().any(|member| {
-                        let member = member.to_ascii_lowercase();
-                        previous_members.contains(&member)
-                            || state.avoided_members.contains(&member)
+                        previous_members.contains(member) || state.avoided_members.contains(member)
                     })
                 });
                 if touches {
@@ -1694,7 +1692,7 @@ impl PolicyEngine {
                     .derived_leaf(name)
                     .is_some_and(|derived| state.avoided.contains(&derived.base));
             if avoided {
-                state.avoided_members.insert(name.to_ascii_lowercase());
+                state.avoided_members.insert(name.to_string());
             }
         }
     }
@@ -1911,10 +1909,7 @@ impl PolicyEngine {
             let Some(selected) = self.current_selection(&path[path.len() - 1]).await else {
                 break;
             };
-            if path
-                .iter()
-                .any(|ancestor| ancestor.eq_ignore_ascii_case(&selected))
-            {
+            if path.iter().any(|ancestor| ancestor == &selected) {
                 break;
             }
             let nested = self.table.find_group(&selected).is_some();
@@ -1936,7 +1931,7 @@ impl PolicyEngine {
         loop {
             if let Some(cycle_start) = visited
                 .iter()
-                .position(|candidate: &String| candidate.eq_ignore_ascii_case(&current))
+                .position(|candidate: &String| candidate == &current)
             {
                 let mut cycle = visited[cycle_start..].to_vec();
                 cycle.push(current);
@@ -1993,10 +1988,7 @@ impl PolicyEngine {
         if visited.len() >= usize::from(MAX_POLICY_CHAIN_HOPS) {
             bail!("policy group nesting too deep at `{policy}`");
         }
-        if let Some(cycle_start) = visited
-            .iter()
-            .position(|candidate| candidate.eq_ignore_ascii_case(policy))
-        {
+        if let Some(cycle_start) = visited.iter().position(|candidate| candidate == policy) {
             let mut cycle = visited[cycle_start..].to_vec();
             cycle.push(policy.to_string());
             let involves_group = cycle
@@ -2064,7 +2056,7 @@ impl PolicyEngine {
                 self.table
                     .leaves
                     .iter()
-                    .find(|(name, _)| name.eq_ignore_ascii_case(policy))
+                    .find(|(name, _)| name.as_str() == policy)
             })
             .with_context(|| format!("unknown policy `{policy}`"))?;
         let (leaf_name, leaf) = leaf_entry;
@@ -2149,7 +2141,7 @@ impl PolicyEngine {
                     .or_else(|| group.members.first().cloned())
                     .or_else(|| group.default_member.clone())
                     .unwrap_or_else(|| "DIRECT".to_string());
-                let basis = if selected.eq_ignore_ascii_case("DIRECT")
+                let basis = if selected == "DIRECT"
                     && group.members.is_empty()
                     && group.default_member.is_none()
                 {
@@ -2163,7 +2155,7 @@ impl PolicyEngine {
                 let member = url_test_first(group, state)
                     .cloned()
                     .unwrap_or_else(|| "DIRECT".to_string());
-                let basis = if member.eq_ignore_ascii_case("DIRECT")
+                let basis = if member == "DIRECT"
                     && group.members.is_empty()
                     && group.default_member.is_none()
                 {
@@ -2192,9 +2184,7 @@ impl PolicyEngine {
                     let sticky_key =
                         format!("{}\\0{}", group.name, target_host.to_ascii_lowercase());
                     if let Some(affinity) = state.sticky.get(&sticky_key)
-                        && pool
-                            .iter()
-                            .any(|candidate| candidate.eq_ignore_ascii_case(&affinity.member))
+                        && pool.iter().any(|candidate| candidate == &affinity.member)
                     {
                         return Ok((affinity.member.clone(), "existing_host_affinity"));
                     }
@@ -2215,7 +2205,7 @@ impl PolicyEngine {
                         .into_iter()
                         .next()
                         .unwrap_or_else(|| "DIRECT".to_string());
-                let basis = if member.eq_ignore_ascii_case("DIRECT")
+                let basis = if member == "DIRECT"
                     && group.members.is_empty()
                     && group.default_member.is_none()
                 {
@@ -2237,7 +2227,7 @@ impl PolicyEngine {
         }
         let now = Instant::now();
         let state = self.state.read().await;
-        let group_prefix = format!("{}\0", group.name.to_ascii_lowercase());
+        let group_prefix = format!("{}\0", group.name);
         let mut latest_site_delay_by_member = HashMap::new();
         let mut site_records = 0;
         for (key, record) in &state.smart_sites {
@@ -2252,7 +2242,7 @@ impl PolicyEngine {
                 continue;
             }
             latest_site_delay_by_member
-                .entry(record.member.to_ascii_lowercase())
+                .entry(record.member.to_string())
                 .and_modify(|latest: &mut (Instant, Option<u64>)| {
                     if record.recorded_at >= latest.0 {
                         *latest = (record.recorded_at, record.delay_ms);
@@ -2271,7 +2261,7 @@ impl PolicyEngine {
                     .unwrap_or_default();
                 let use_score = health.decayed_use_score(now);
                 let last_site_delay_ms = latest_site_delay_by_member
-                    .get(&member.to_ascii_lowercase())
+                    .get(member)
                     .and_then(|(_, delay_ms)| *delay_ms);
                 (member.clone(), health, use_score, last_site_delay_ms)
             })
@@ -2297,7 +2287,7 @@ impl PolicyEngine {
                     "failed"
                 } else if most_used
                     .as_ref()
-                    .is_some_and(|most_used| most_used.eq_ignore_ascii_case(&member))
+                    .is_some_and(|most_used| most_used == &member)
                 {
                     "most-used"
                 } else if use_score > (top_use_score * 0.5).max(5.0) {
@@ -2370,9 +2360,7 @@ impl PolicyEngine {
             } else {
                 let mut members = group.members.clone();
                 if let Some(default) = &group.default_member
-                    && !members
-                        .iter()
-                        .any(|member| member.eq_ignore_ascii_case(default))
+                    && !members.iter().any(|member| member == default)
                 {
                     members.push(default.clone());
                 }
@@ -2417,7 +2405,7 @@ impl PolicyEngine {
         let derp = leaf
             .underlying
             .as_deref()
-            .filter(|name| !name.eq_ignore_ascii_case("DIRECT"))
+            .filter(|name| *name != "DIRECT")
             .map(|underlying| {
                 let engine = Arc::downgrade(self);
                 let underlying = underlying.to_string();
@@ -2733,10 +2721,7 @@ impl PolicyEngine {
         for name in names {
             let name = name.trim();
             ensure!(!name.is_empty(), "policy names must be non-empty");
-            ensure!(
-                unique.insert(name.to_ascii_lowercase()),
-                "duplicate policy `{name}`"
-            );
+            ensure!(unique.insert(name.to_string()), "duplicate policy `{name}`");
             if self.table.find_leaf(name).is_none() && self.table.find_group(name).is_none() {
                 bail!("unknown policy `{name}`");
             }
@@ -2937,7 +2922,7 @@ impl PolicyEngine {
         let mut shared_groups = HashSet::new();
         for route in coverage.routes.keys() {
             for owner in self.probe_owner_names(&route.leaf, route) {
-                if !owner.eq_ignore_ascii_case(&group.name) {
+                if *owner != group.name {
                     shared_groups.insert(owner);
                 }
             }
@@ -3428,10 +3413,7 @@ impl PolicyEngine {
         if chain.len() >= usize::from(MAX_POLICY_CHAIN_HOPS) {
             bail!("policy group nesting too deep at `{policy}`");
         }
-        if let Some(cycle_start) = chain
-            .iter()
-            .position(|visited| visited.eq_ignore_ascii_case(policy))
-        {
+        if let Some(cycle_start) = chain.iter().position(|visited| visited == policy) {
             let mut cycle = chain[cycle_start..].to_vec();
             cycle.push(policy.to_string());
             if cycle
@@ -3602,14 +3584,8 @@ impl PolicyEngine {
     ) -> Result<HttpDial> {
         probe::resume_probe().await;
         let leaf_dial_opts = leaf.physical_dial_options(self.dial_options());
-        if !chain
-            .last()
-            .is_some_and(|policy| policy.eq_ignore_ascii_case(leaf_name))
-        {
-            if chain
-                .iter()
-                .any(|policy| policy.eq_ignore_ascii_case(leaf_name))
-            {
+        if !chain.last().is_some_and(|policy| policy == leaf_name) {
+            if chain.iter().any(|policy| policy == leaf_name) {
                 chain.push(leaf_name.to_string());
                 bail!("policy chain cycle: {}", chain.join(" -> "));
             }
@@ -3889,7 +3865,7 @@ impl PolicyEngine {
             let underlying = leaf
                 .underlying
                 .as_deref()
-                .filter(|underlying| !underlying.eq_ignore_ascii_case("DIRECT"))
+                .filter(|underlying| *underlying != "DIRECT")
                 .map(str::to_string);
             let scope = self.reusable_transport_scope(policy, underlying.as_deref());
             let underlying_dial = underlying.map(|underlying| {
@@ -4365,10 +4341,7 @@ impl PolicyEngine {
         if chain.len() >= usize::from(MAX_POLICY_CHAIN_HOPS) {
             bail!("policy group nesting too deep at `{policy}`");
         }
-        if let Some(cycle_start) = chain
-            .iter()
-            .position(|visited| visited.eq_ignore_ascii_case(policy))
-        {
+        if let Some(cycle_start) = chain.iter().position(|visited| visited == policy) {
             let mut cycle = chain[cycle_start..].to_vec();
             cycle.push(policy.to_string());
             if cycle
@@ -4526,7 +4499,7 @@ impl PolicyEngine {
                             .await;
                         // Try remaining members (alive first, then others)
                         let mut rest = self.url_test_dial_order(group).await;
-                        rest.retain(|m| !m.eq_ignore_ascii_case(&member));
+                        rest.retain(|m| m != &member);
                         for alt in rest {
                             if let Ok(s) = self
                                 .dial_group_member(
@@ -4625,7 +4598,7 @@ impl PolicyEngine {
             .filter(|record| record.success)
             .filter_map(|record| record.delay_ms.map(|delay| (record, delay)))
             .min_by_key(|(_, delay)| *delay)
-            .filter(|(record, _)| record.member.eq_ignore_ascii_case(primary))
+            .filter(|(record, _)| record.member == primary)
             .map(|(_, delay)| delay as f64);
         let primary_delay = state
             .health
@@ -5218,12 +5191,10 @@ impl PolicyEngine {
         self.prepare_group_probes(group, resolver).await;
         let decision = self.fallback_decision(group).await;
         if let Some(cache) = cache {
-            let selected_index = decision.order.first().and_then(|selected| {
-                group
-                    .members
-                    .iter()
-                    .position(|member| member.eq_ignore_ascii_case(selected))
-            });
+            let selected_index = decision
+                .order
+                .first()
+                .and_then(|selected| group.members.iter().position(|member| member == selected));
             debug!(
                 group = %group.name,
                 health_cache = cache.state.as_str(),
@@ -5278,9 +5249,7 @@ impl PolicyEngine {
             let sticky_key = format!("{}\\0{}", group.name, host.to_ascii_lowercase());
             let st = self.state.read().await;
             if let Some(affinity) = st.sticky.get(&sticky_key)
-                && pool
-                    .iter()
-                    .any(|candidate| candidate.eq_ignore_ascii_case(&affinity.member))
+                && pool.iter().any(|candidate| candidate == &affinity.member)
             {
                 let access = self.sticky_clock.fetch_add(1, Ordering::Relaxed);
                 affinity.last_access.store(access, Ordering::Relaxed);
@@ -5362,7 +5331,7 @@ impl PolicyEngine {
             if use_score <= 0.0 {
                 break;
             }
-            selected_keys.insert(member.to_ascii_lowercase());
+            selected_keys.insert(member.to_string());
             selected.push(member);
         }
 
@@ -5373,7 +5342,7 @@ impl PolicyEngine {
             if selected.len() >= REGULAR_PROBE_LIMIT {
                 break;
             }
-            if selected_keys.insert(member.to_ascii_lowercase()) {
+            if selected_keys.insert(member.to_string()) {
                 selected.push(member);
             }
         }
@@ -6082,7 +6051,7 @@ impl PolicyEngine {
         let underlying = leaf
             .underlying
             .as_deref()
-            .filter(|underlying| !underlying.eq_ignore_ascii_case("DIRECT"))
+            .filter(|underlying| *underlying != "DIRECT")
             .map(str::to_string);
         let scope = format!(
             "{:p}:{policy}:{}",
@@ -6207,7 +6176,7 @@ impl PolicyEngine {
                         .members
                         .iter()
                         .chain(group.default_member.iter())
-                        .any(|configured| configured.eq_ignore_ascii_case(member))
+                        .any(|configured| configured == member)
                         && probe::probe_route_identity(self.table(), member).as_ref() == Some(route)
                         && self
                             .table

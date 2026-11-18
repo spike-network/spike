@@ -496,12 +496,12 @@ async fn missing_or_unproven_routes_do_not_restore_parent_freshness() {
         if remove {
             saved
                 .probe_routes
-                .retain(|route| route.underlying.as_deref() != Some("relaya"));
+                .retain(|route| route.underlying.as_deref() != Some("RelayA"));
         } else {
             saved
                 .probe_routes
                 .iter_mut()
-                .find(|route| route.underlying.as_deref() == Some("relaya"))
+                .find(|route| route.underlying.as_deref() == Some("RelayA"))
                 .unwrap()
                 .history_fingerprint = None;
         }
@@ -532,7 +532,7 @@ async fn missing_in_memory_route_invalidates_dependent_evaluations_only() {
         let mut state = previous.state.write().await;
         state
             .probe_health
-            .retain(|route, _| route.underlying_entry.as_deref() != Some("relaya"));
+            .retain(|route, _| route.underlying_entry.as_deref() != Some("RelayA"));
         // The nested group owns the derived route directly; drop its copy too.
         state
             .health

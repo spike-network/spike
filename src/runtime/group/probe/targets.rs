@@ -86,10 +86,7 @@ impl TargetCollector<'_> {
             "group probe path exceeds hop limit"
         );
         ensure!(
-            !self
-                .path
-                .iter()
-                .any(|ancestor| ancestor.eq_ignore_ascii_case(name)),
+            !self.path.iter().any(|ancestor| ancestor == name),
             "group probe path contains a cycle at `{name}`"
         );
         if let Some(group) = self.table.find_group(name) {

@@ -346,8 +346,7 @@ pub(super) struct GroupRuntimeState {
 
 impl GroupRuntimeState {
     pub(super) fn is_avoided(&self, member: &str) -> bool {
-        !self.avoided_members.is_empty()
-            && self.avoided_members.contains(&member.to_ascii_lowercase())
+        !self.avoided_members.is_empty() && self.avoided_members.contains(member)
     }
 }
 

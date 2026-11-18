@@ -94,7 +94,7 @@ impl TestingConfig {
     }
 
     pub fn configured_url(&self, upload: bool, policy: &str) -> Option<&str> {
-        let direct = policy.eq_ignore_ascii_case("DIRECT");
+        let direct = policy == "DIRECT";
         match (upload, direct) {
             (false, false) => self
                 .download_url_proxy

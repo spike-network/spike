@@ -379,14 +379,13 @@ pub fn delete_group_profile_entry(
     if !profile
         .all_policy_names()
         .iter()
-        .any(|name| name.eq_ignore_ascii_case(&selected.name))
+        .any(|name| name == &selected.name)
     {
         result = super::ponte_editor::remove_policy_references(&result, &selected.name, None)?.0;
         for entry in super::proxy_profile_entries(&result)? {
             if let Some(definition) = entry.definition
                 && definition.parameters.iter().any(|(key, value)| {
-                    key.eq_ignore_ascii_case("underlying-proxy")
-                        && value.eq_ignore_ascii_case(&selected.name)
+                    key.eq_ignore_ascii_case("underlying-proxy") && value == &selected.name
                 })
             {
                 return Err("cannot delete group: a proxy uses it as underlying-proxy".into());
@@ -536,9 +535,12 @@ mod tests {
         let added = add_group_profile_entry(source, "New", &definition).unwrap();
         assert!(added.starts_with(source.split("[Rule]").next().unwrap()));
         assert!(added.contains("New = select, DIRECT\r\n[Rule]"));
-        assert!(add_group_profile_entry(source, "example", &definition).is_err());
-        assert!(add_group_profile_entry("[Proxy]\nLeaf = direct\n", "leaf", &definition).is_err());
+        assert!(add_group_profile_entry(source, "Example", &definition).is_err());
+        assert!(add_group_profile_entry("[Proxy]\nLeaf = direct\n", "Leaf", &definition).is_err());
         assert!(add_group_profile_entry(source, "DIRECT", &definition).is_err());
+        assert!(add_group_profile_entry(source, "example", &definition).is_ok());
+        assert!(add_group_profile_entry("[Proxy]\nLeaf = direct\n", "leaf", &definition).is_ok());
+        assert!(add_group_profile_entry(source, "direct", &definition).is_ok());
         assert!(
             duplicate_group_profile_entry(source, row.line, "changed", "Copy", &definition)
                 .is_err()

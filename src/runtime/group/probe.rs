@@ -130,9 +130,7 @@ fn contextual_member_health(
     }
     let nested = table.find_group(member)?;
     if visiting.len() >= usize::from(MAX_POLICY_CHAIN_HOPS)
-        || visiting
-            .iter()
-            .any(|name| name.eq_ignore_ascii_case(&nested.name))
+        || visiting.iter().any(|name| name == &nested.name)
     {
         return None;
     }
@@ -154,10 +152,7 @@ fn contextual_member_health(
             .insert(nested.name.clone(), chosen.clone());
     }
     for candidate in nested.members.iter().chain(nested.default_member.iter()) {
-        if chosen
-            .as_ref()
-            .is_some_and(|chosen| !chosen.eq_ignore_ascii_case(candidate))
-        {
+        if chosen.as_ref().is_some_and(|chosen| chosen != candidate) {
             continue;
         }
         if let Some(health) =
@@ -370,7 +365,7 @@ pub(super) fn collect_nested_groups_into(
     let Some(group) = table.find_group(name) else {
         return;
     };
-    let key = group.name.to_ascii_lowercase();
+    let key = group.name.clone();
     if !seen.insert(key) {
         return;
     }
@@ -471,7 +466,7 @@ pub(crate) fn selection_first(
                 .map(|path| {
                     path.iter()
                         .zip(selection)
-                        .take_while(|(step, selected)| step.eq_ignore_ascii_case(selected))
+                        .take_while(|(step, selected)| step == selected)
                         .count()
                 })
                 .max()
@@ -607,7 +602,7 @@ pub(super) fn configured_group_member<'a>(group: &'a GroupDef, member: &str) -> 
         .members
         .iter()
         .chain(group.default_member.iter())
-        .find(|candidate| candidate.eq_ignore_ascii_case(member))
+        .find(|candidate| candidate.as_str() == member)
         .map(String::as_str)
 }
 
@@ -687,7 +682,7 @@ pub(super) fn migrate_group_choice(
         .members
         .iter()
         .chain(group.default_member.iter())
-        .find(|candidate| candidate.eq_ignore_ascii_case(previous_choice))
+        .find(|candidate| *candidate == previous_choice)
     else {
         return;
     };
@@ -1217,9 +1212,7 @@ pub(super) async fn probe_udp_policy_at_port(
                     .collect(),
             )
             .await?;
-        let mut candidates = targets
-            .into_iter()
-            .filter(|target| target.member.eq_ignore_ascii_case(policy));
+        let mut candidates = targets.into_iter().filter(|target| target.member == policy);
         let resolved = candidates.next().context("unknown UDP probe target")?;
         ensure!(candidates.next().is_none(), "ambiguous UDP probe target");
         resolved

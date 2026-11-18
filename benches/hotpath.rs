@@ -200,9 +200,9 @@ fn policy_lookup(c: &mut Criterion) {
     for policy_count in [1_000usize, 10_000] {
         let fixture = policy::policy_lookup_fixture(policy_count);
         group.bench_with_input(
-            BenchmarkId::new("case_insensitive_late_hit", policy_count),
+            BenchmarkId::new("exact_late_hit", policy_count),
             &fixture,
-            |b, fixture| b.iter(|| policy::find_case_insensitive(black_box(fixture))),
+            |b, fixture| b.iter(|| policy::find_exact(black_box(fixture))),
         );
     }
     group.finish();

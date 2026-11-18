@@ -66,10 +66,10 @@ async fn automatic_groups_skip_avoided_members_while_another_is_usable() {
     assert_eq!(first_choices(&engine, false).await, all("A"));
 
     let avoided = engine
-        .update_policy_avoidance(PolicyAvoidanceAction::Add, &["a".into()])
+        .update_policy_avoidance(PolicyAvoidanceAction::Add, &["A".into()])
         .await
         .unwrap();
-    assert_eq!(avoided, ["A"], "names are stored in canonical spelling");
+    assert_eq!(avoided, ["A"]);
     assert_eq!(first_choices(&engine, true).await, all("B"));
     assert_eq!(
         engine.current_selection("Manual").await.as_deref(),
@@ -135,6 +135,11 @@ async fn avoidance_updates_validate_every_name_and_clear() {
         .unwrap_err();
     assert!(format!("{error:#}").contains("unknown policy `Missing`"));
     assert!(engine.avoided_policies().await.is_empty());
+    let error = engine
+        .update_policy_avoidance(PolicyAvoidanceAction::Add, &["a".into()])
+        .await
+        .unwrap_err();
+    assert!(format!("{error:#}").contains("unknown policy `a`"));
 
     engine
         .update_policy_avoidance(PolicyAvoidanceAction::Add, &["A".into(), "B".into()])
@@ -142,7 +147,7 @@ async fn avoidance_updates_validate_every_name_and_clear() {
         .unwrap();
     assert_eq!(
         engine
-            .update_policy_avoidance(PolicyAvoidanceAction::Remove, &["b".into()])
+            .update_policy_avoidance(PolicyAvoidanceAction::Remove, &["B".into()])
             .await
             .unwrap(),
         ["A"]

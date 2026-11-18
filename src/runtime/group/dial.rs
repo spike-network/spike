@@ -129,7 +129,7 @@ pub(super) fn push_unique_member(
 pub(super) fn smart_site_key(group: &str, target_host: &str, protocol: &str) -> String {
     format!(
         "{}\0{}\0{}",
-        group.to_ascii_lowercase(),
+        group,
         protocol.to_ascii_uppercase(),
         target_host.to_ascii_lowercase()
     )
@@ -138,7 +138,7 @@ pub(super) fn smart_site_key(group: &str, target_host: &str, protocol: &str) -> 
 /// Destination records are kept per member, so one destination can hold a
 /// failed observation for one member and successful ones for others.
 pub(super) fn smart_site_member_key(site_key: &str, member: &str) -> String {
-    format!("{site_key}\0{}", member.to_ascii_lowercase())
+    format!("{site_key}\0{}", member)
 }
 
 pub(super) fn ewma(previous: Option<f64>, sample: f64, alpha: f64) -> f64 {

@@ -86,6 +86,27 @@ use crate::runtime::geoip::GeoDb;
 use std::path::Path;
 
 #[test]
+fn routing_policy_references_match_policy_names_exactly() {
+    for (rule, ok) in [
+        ("FINAL,direct", false),
+        ("FINAL,reject", false),
+        ("FINAL,node", false),
+        ("FINAL,DIRECT", true),
+        ("FINAL,Node", true),
+    ] {
+        let profile = parse_str(
+            &format!("[Proxy]\nNode = http, 127.0.0.1, 8000\n[Rule]\n{rule}\n"),
+            &ParseOptions::default(),
+        )
+        .unwrap();
+        let table = crate::runtime::policy::PolicyTable::from_profile(&profile).unwrap();
+        let router = Router::from_profile(&profile, PathBuf::from("."));
+        let result = router.validate_policy_references(&table);
+        assert_eq!(result.is_ok(), ok, "{rule}: {result:?}");
+    }
+}
+
+#[test]
 fn routing_policy_references_require_loaded_targets() {
     for rule in [
         "FINAL,Missing",

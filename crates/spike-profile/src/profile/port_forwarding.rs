@@ -43,9 +43,7 @@ pub fn parse_port_forwarding(profile: &Profile) -> Result<Vec<PortForwardingConf
             );
             if let Some(policy) = config.policy.as_deref() {
                 ensure!(
-                    policies
-                        .iter()
-                        .any(|known| known.eq_ignore_ascii_case(policy)),
+                    policies.iter().any(|known| known == policy),
                     "[Port Forwarding] line {line} references undefined policy `{policy}`"
                 );
             }

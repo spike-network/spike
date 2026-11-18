@@ -200,7 +200,7 @@ fn is_boolish(v: &str) -> bool {
 }
 
 fn policy_exists(policies: &BTreeSet<String>, name: &str) -> bool {
-    policies.iter().any(|p| p.eq_ignore_ascii_case(name))
+    policies.contains(name)
 }
 
 /// Validate all `[Proxy Group]` entries.
@@ -416,7 +416,7 @@ fn validate_one_group(
                         file: file.clone(),
                         section: Some("Proxy Group".into()),
                     });
-                } else if val.trim().eq_ignore_ascii_case(name) {
+                } else if val.trim().eq(name) {
                     diags.push(Diagnostic {
                         severity: Severity::Error,
                         message: format!(

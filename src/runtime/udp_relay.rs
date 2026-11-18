@@ -337,7 +337,7 @@ async fn handle_client_udp(
             // packet refreshes the leaf.
             let previous_choices = route_cache
                 .get(&cache_key)
-                .filter(|route| route.policy.eq_ignore_ascii_case(&policy))
+                .filter(|route| route.policy == policy)
                 .map(|route| route.group_choices.clone());
             let resolved = if let Some(previous) = previous_choices {
                 engine
@@ -664,9 +664,7 @@ fn cached_leaf_is_current(
     policy: &str,
     root_generation: u64,
 ) -> bool {
-    route.is_some_and(|route| {
-        route.policy.eq_ignore_ascii_case(policy) && route.root_generation == root_generation
-    })
+    route.is_some_and(|route| route.policy == policy && route.root_generation == root_generation)
 }
 
 fn udp_session_key(from: SocketAddr, route: &CachedUdpRoute) -> SessionKey {
@@ -817,21 +815,18 @@ pub(crate) async fn open_udp_session(
     for choice in &group_choices {
         if !policy_chain
             .last()
-            .is_some_and(|name| name.eq_ignore_ascii_case(&choice.group))
+            .is_some_and(|name| name == &choice.group)
         {
             policy_chain.push(choice.group.clone());
         }
         if !policy_chain
             .last()
-            .is_some_and(|name| name.eq_ignore_ascii_case(&choice.member))
+            .is_some_and(|name| name == &choice.member)
         {
             policy_chain.push(choice.member.clone());
         }
     }
-    if !policy_chain
-        .last()
-        .is_some_and(|name| name.eq_ignore_ascii_case(&leaf_name))
-    {
+    if !policy_chain.last().is_some_and(|name| name == &leaf_name) {
         policy_chain.push(leaf_name.clone());
     }
     let mut route_decision = crate::runtime::ControlConnectionRouteDecision::from_policy_chain(
@@ -841,7 +836,7 @@ pub(crate) async fn open_udp_session(
     for step in &mut route_decision.group_steps {
         step.manual = group_choices
             .iter()
-            .find(|choice| choice.group.eq_ignore_ascii_case(&step.group))
+            .find(|choice| choice.group == step.group)
             .map(|choice| choice.manual);
     }
     conn_log
@@ -1008,10 +1003,7 @@ fn open_policy_datagram_inner<'a>(
     resolvers: DatagramResolvers,
 ) -> PolicyDatagramFuture<'a> {
     Box::pin(async move {
-        if chain
-            .iter()
-            .any(|visited| visited.eq_ignore_ascii_case(policy))
-        {
+        if chain.iter().any(|visited| visited == policy) {
             chain.push(policy.to_string());
             bail!("UDP policy chain cycle: {}", chain.join(" -> "));
         }
@@ -1081,14 +1073,8 @@ async fn open_leaf_datagram_inner(
         resolvers,
     } = context;
     let suppress_smart_failure = Arc::clone(&resolvers.suppress_smart_failure);
-    if !chain
-        .last()
-        .is_some_and(|policy| policy.eq_ignore_ascii_case(leaf_name))
-    {
-        if chain
-            .iter()
-            .any(|policy| policy.eq_ignore_ascii_case(leaf_name))
-        {
+    if !chain.last().is_some_and(|policy| policy == leaf_name) {
+        if chain.iter().any(|policy| policy == leaf_name) {
             chain.push(leaf_name.to_string());
             bail!("UDP policy chain cycle: {}", chain.join(" -> "));
         }
@@ -1119,9 +1105,7 @@ async fn open_leaf_datagram_inner(
             .transport_underlying(leaf.underlying.as_deref())
             .map(str::to_string);
         if let Some(underlying) = underlying.as_deref()
-            && let Some(cycle_start) = chain
-                .iter()
-                .position(|visited| visited.eq_ignore_ascii_case(underlying))
+            && let Some(cycle_start) = chain.iter().position(|visited| visited == underlying)
         {
             let mut cycle = chain[cycle_start..].to_vec();
             cycle.push(underlying.to_string());
@@ -1193,7 +1177,7 @@ async fn open_leaf_datagram_inner(
         let underlying = leaf
             .underlying
             .as_deref()
-            .filter(|underlying| !underlying.eq_ignore_ascii_case("DIRECT"))
+            .filter(|underlying| *underlying != "DIRECT")
             .map(str::to_string);
         let scope = engine.reusable_transport_scope(leaf_name, underlying.as_deref());
         let underlying_dial = underlying.map(|underlying| {
@@ -1243,10 +1227,7 @@ async fn open_leaf_datagram_inner(
     {
         PreparedUnderlying::None
     } else if let Some(underlying) = leaf.underlying.as_deref() {
-        if let Some(cycle_start) = chain
-            .iter()
-            .position(|visited| visited.eq_ignore_ascii_case(underlying))
-        {
+        if let Some(cycle_start) = chain.iter().position(|visited| visited == underlying) {
             let mut cycle = chain[cycle_start..].to_vec();
             cycle.push(underlying.to_string());
             bail!("policy chain cycle: {}", cycle.join(" -> "));

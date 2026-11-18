@@ -569,7 +569,7 @@ fn connection_is_direct(connection: &ControlConnection) -> bool {
         .as_ref()
         .and_then(|trace| trace.route.node.as_deref())
         .unwrap_or(connection.policy.as_str())
-        .eq_ignore_ascii_case("DIRECT")
+        == "DIRECT"
 }
 
 /// Alternate anyhow form so logs and connection records keep the cause chain.
@@ -1280,8 +1280,7 @@ fn cancel_after_system_wake(connection: &mut LiveConn) -> bool {
             .dial_host
             .parse::<std::net::IpAddr>()
             .is_ok_and(|ip| ip.is_loopback());
-    if (leaf.eq_ignore_ascii_case("DIRECT") && local)
-        || connection.cancellation_reason != ConnectionCancellation::None
+    if (leaf == "DIRECT" && local) || connection.cancellation_reason != ConnectionCancellation::None
     {
         return false;
     }

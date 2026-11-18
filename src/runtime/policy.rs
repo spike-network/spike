@@ -206,11 +206,11 @@ pub mod bench {
         .expect("benchmark profile parses");
         PolicyLookupFixture {
             table: PolicyTable::from_profile(&profile).expect("benchmark policy table builds"),
-            lookup: format!("node{:05}", policy_count.saturating_sub(1)),
+            lookup: format!("Node{:05}", policy_count.saturating_sub(1)),
         }
     }
 
-    pub fn find_case_insensitive(fixture: &PolicyLookupFixture) -> bool {
+    pub fn find_exact(fixture: &PolicyLookupFixture) -> bool {
         fixture.table.find_leaf(&fixture.lookup).is_some()
     }
 
@@ -375,8 +375,6 @@ pub(crate) struct DerivedLeaf {
 pub struct PolicyTable {
     pub leaves: HashMap<String, LeafPolicy>,
     pub groups: HashMap<String, GroupDef>,
-    leaf_names_folded: HashMap<String, String>,
-    group_names_folded: HashMap<String, String>,
     /// Canonical group names in `[Proxy Group]` declaration order.
     pub group_order: Vec<String>,
     /// From `[General] proxy-test-url` / `internet-test-url`.
@@ -650,10 +648,9 @@ fn register_policy_name(
     name: &str,
     kind: PolicyNameKind,
 ) -> Result<()> {
-    let folded = name.to_ascii_lowercase();
-    let Some(existing) = names.get(&folded) else {
+    let Some(existing) = names.get(name) else {
         names.insert(
-            folded,
+            name.to_string(),
             RegisteredPolicyName {
                 spelling: name.to_string(),
                 kind,
@@ -662,15 +659,16 @@ fn register_policy_name(
         return Ok(());
     };
 
-    // Preserve the existing handling for exact repeated entries within one
-    // section. Profile validation reports ordinary duplicates, while exact
+    // Names are case-sensitive, so only an exact repeat collides. Preserve
+    // the existing handling for repeated entries within one section. Profile
+    // validation reports ordinary duplicates, while exact
     // requirement-conditional definitions are intentionally accepted.
-    if existing.kind == kind && existing.spelling == name {
+    if existing.kind == kind {
         return Ok(());
     }
 
     bail!(
-        "policy name collision: {} `{}` conflicts with {} `{}`; policy names are ASCII case-insensitive",
+        "policy name collision: {} `{}` conflicts with {} `{}`",
         kind.description(),
         name,
         existing.kind.description(),
@@ -685,7 +683,7 @@ impl PolicyTable {
         let mut leaves: HashMap<String, LeafPolicy> = HashMap::new();
         for name in BUILTIN_POLICIES {
             register_policy_name(&mut policy_names, name, PolicyNameKind::Builtin)?;
-            let outbound = if name.eq_ignore_ascii_case("DIRECT") {
+            let outbound = if *name == "DIRECT" {
                 Outbound::Direct
             } else if let Some(policy) = crate::runtime::reject::RejectPolicy::from_name(name) {
                 Outbound::Reject(policy)
@@ -698,6 +696,11 @@ impl PolicyTable {
         for section in profile.sections_named("Proxy") {
             for entry in &section.entries {
                 if let Entry::Named { name, body, .. } = entry {
+                    // A `[Proxy]` entry named exactly `DIRECT` restates the
+                    // built-in policy and is ignored; the built-in stays.
+                    if name == "DIRECT" {
+                        continue;
+                    }
                     register_policy_name(&mut policy_names, name, PolicyNameKind::Proxy)?;
                     let leaf = leaf_from_proxy_body_with_keystore(body, &keystore, Some(profile))
                         .with_context(|| format!("proxy `{name}`"))?;
@@ -709,9 +712,7 @@ impl PolicyTable {
         // Expand include-all-proxies etc. when building groups
         let leaf_names: Vec<String> = leaves
             .keys()
-            .filter(|k| {
-                !k.eq_ignore_ascii_case("DIRECT") && !k.to_ascii_uppercase().starts_with("REJECT")
-            })
+            .filter(|k| !BUILTIN_POLICIES.contains(&k.as_str()))
             .cloned()
             .collect();
 
@@ -737,19 +738,9 @@ impl PolicyTable {
         let proxy_test_udp = general.proxy_test_udp.clone();
         let udp_policy_not_supported_behaviour = general.udp_policy_not_supported_behaviour;
 
-        let leaf_names_folded = leaves
-            .keys()
-            .map(|name| (name.to_ascii_lowercase(), name.clone()))
-            .collect();
-        let group_names_folded = groups
-            .keys()
-            .map(|name| (name.to_ascii_lowercase(), name.clone()))
-            .collect();
         let mut table = Self {
             leaves,
             groups,
-            leaf_names_folded,
-            group_names_folded,
             group_order,
             proxy_test_url,
             test_timeout,
@@ -855,22 +846,19 @@ impl PolicyTable {
             ordinal += 1;
         };
         let mut table = self.clone();
-        table
-            .leaf_names_folded
-            .insert(name.to_ascii_lowercase(), name.clone());
         table.leaves.insert(name.clone(), leaf);
         table.validate_underlying_path(&name, false, false, false, &mut Vec::new())?;
         Ok((table, name))
     }
 
-    /// Return the profile spelling for a case-insensitive policy lookup.
+    /// Return the profile spelling of a policy. Names are case-sensitive.
     pub(crate) fn canonical_policy_name(&self, name: &str) -> Option<String> {
         if let Some(group) = self.find_group(name) {
             return Some(group.name.clone());
         }
-        self.leaf_names_folded
-            .get(&name.to_ascii_lowercase())
-            .cloned()
+        self.leaves
+            .get_key_value(name)
+            .map(|(name, _)| name.clone())
     }
 
     /// Whether `address` is this node's own address inside a WireGuard tunnel
@@ -889,20 +877,13 @@ impl PolicyTable {
         destination.port() == 53 && self.is_tunnel_self_address(destination.ip())
     }
 
+    /// Policy names are case-sensitive: `direct` is not `DIRECT`.
     pub fn find_leaf(&self, name: &str) -> Option<&LeafPolicy> {
-        self.leaves.get(name).or_else(|| {
-            self.leaf_names_folded
-                .get(&name.to_ascii_lowercase())
-                .and_then(|canonical| self.leaves.get(canonical))
-        })
+        self.leaves.get(name)
     }
 
     pub fn find_group(&self, name: &str) -> Option<&GroupDef> {
-        self.groups.get(name).or_else(|| {
-            self.group_names_folded
-                .get(&name.to_ascii_lowercase())
-                .and_then(|canonical| self.groups.get(canonical))
-        })
+        self.groups.get(name)
     }
 
     /// All leaf policy names (for include-all-proxies expansion helpers).
@@ -1049,21 +1030,12 @@ impl PolicyTable {
             .leaves
             .keys()
             .chain(self.groups.keys())
-            .map(|name| name.to_ascii_lowercase())
+            .cloned()
             .collect();
         let mut direct_member_names: HashMap<String, HashSet<String>> = self
             .groups
             .iter()
-            .map(|(name, group)| {
-                (
-                    name.clone(),
-                    group
-                        .direct_members
-                        .iter()
-                        .map(|member| member.to_ascii_lowercase())
-                        .collect(),
-                )
-            })
+            .map(|(name, group)| (name.clone(), group.direct_members.iter().cloned().collect()))
             .collect();
         let mut next_name_suffixes = HashMap::new();
 
@@ -1085,10 +1057,8 @@ impl PolicyTable {
                     for ext in list {
                         // Subscriptions often restate built-in policies such as
                         // `DIRECT = direct`; those stay built-in, not members.
-                        if BUILTIN_POLICIES
-                            .iter()
-                            .any(|builtin| builtin.eq_ignore_ascii_case(ext.name.trim()))
-                        {
+                        // Names are case-sensitive, so `direct` is a member.
+                        if BUILTIN_POLICIES.contains(&ext.name.trim()) {
                             continue;
                         }
                         if !name_matches_filter(&ext.name, gdef.policy_regex_filter.as_deref()) {
@@ -1100,8 +1070,7 @@ impl PolicyTable {
                             gdef.external_policy_name_prefix.as_deref(),
                             gdef.external_policy_modifier.as_deref(),
                         );
-                        let exists =
-                            |candidate: &str| known_names.contains(&candidate.to_ascii_lowercase());
+                        let exists = |candidate: &str| known_names.contains(candidate);
                         // Prefer group-scoped rename over " #2" when names collide across lists
                         if exists(&name) {
                             let scoped = format!("{group_name}/{name}");
@@ -1114,14 +1083,14 @@ impl PolicyTable {
                         match leaf_from_proxy_body_with_keystore(&body, &self.keystore, None) {
                             Ok(ob) => {
                                 self.leaves.insert(name.clone(), ob);
-                                known_names.insert(name.to_ascii_lowercase());
+                                known_names.insert(name.clone());
                                 self.external_leaves
                                     .push((name.clone(), group_name.clone()));
                                 if let Some(g) = self.groups.get_mut(&group_name)
                                     && direct_member_names
                                         .entry(group_name.clone())
                                         .or_default()
-                                        .insert(name.to_ascii_lowercase())
+                                        .insert(name.clone())
                                 {
                                     g.direct_members.push(name.clone());
                                 }
@@ -1166,7 +1135,6 @@ impl PolicyTable {
         // Keep dynamic provider injection under the same global namespace
         // invariant as statically configured leaves and groups.
         self.validate_compiled_policy_names()?;
-        self.rebuild_name_indexes();
 
         // Re-expand include-other-group now that remote members exist
         self.reexpand_include_other_groups()?;
@@ -1203,7 +1171,6 @@ impl PolicyTable {
         for name in previous.into_keys() {
             self.leaves.remove(&name);
         }
-        self.rebuild_name_indexes();
 
         let mut group_names = self
             .groups
@@ -1211,7 +1178,7 @@ impl PolicyTable {
             .filter(|group| group.underlying.is_some())
             .map(|group| group.name.clone())
             .collect::<Vec<_>>();
-        group_names.sort_by_key(|name| name.to_ascii_lowercase());
+        group_names.sort();
         let mut derived = HashMap::new();
         for group_name in group_names {
             let group = &self.groups[&group_name];
@@ -1226,7 +1193,7 @@ impl PolicyTable {
                 )
             })?;
             ensure!(
-                !via.eq_ignore_ascii_case(&group_name),
+                via != group_name,
                 "proxy group `{group_name}` cannot use itself as underlying-proxy"
             );
             let mut renamed = HashMap::new();
@@ -1243,7 +1210,7 @@ impl PolicyTable {
                 let name = format!("{base} (via {via})");
                 let mut leaf = leaf.clone();
                 leaf.underlying = Some(via.clone());
-                renamed.insert(member.to_ascii_lowercase(), name.clone());
+                renamed.insert(member.clone(), name.clone());
                 derived.entry(name).or_insert_with(|| {
                     (
                         leaf,
@@ -1263,22 +1230,20 @@ impl PolicyTable {
                 .iter_mut()
                 .chain(group.default_member.iter_mut())
             {
-                if let Some(name) = renamed.get(&member.to_ascii_lowercase()) {
+                if let Some(name) = renamed.get(member) {
                     member.clone_from(name);
                 }
             }
         }
 
         let mut names = derived.keys().cloned().collect::<Vec<_>>();
-        names.sort_by_key(|name| name.to_ascii_lowercase());
+        names.sort();
         for name in names {
             ensure!(
                 !self.has_policy(&name),
                 "derived policy `{name}` conflicts with an existing policy"
             );
             let (leaf, origin) = derived.remove(&name).expect("name comes from the map");
-            self.leaf_names_folded
-                .insert(name.to_ascii_lowercase(), name.clone());
             self.leaves.insert(name.clone(), leaf);
             self.derived_leaves.insert(name, origin);
         }
@@ -1296,43 +1261,27 @@ impl PolicyTable {
     /// before the group declared underlying-proxy keep working.
     pub(crate) fn group_member(&self, group: &GroupDef, requested: &str) -> Option<String> {
         let mut members = group.members.iter().chain(group.default_member.iter());
-        if let Some(member) = members
-            .clone()
-            .find(|member| member.eq_ignore_ascii_case(requested))
-        {
+        if let Some(member) = members.clone().find(|member| *member == requested) {
             return Some(member.clone());
         }
         group.underlying.as_ref()?;
         members
             .find(|member| {
                 self.derived_leaf(member)
-                    .is_some_and(|origin| origin.base.eq_ignore_ascii_case(requested))
+                    .is_some_and(|origin| origin.base == requested)
             })
             .cloned()
-    }
-
-    fn rebuild_name_indexes(&mut self) {
-        self.leaf_names_folded = self
-            .leaves
-            .keys()
-            .map(|name| (name.to_ascii_lowercase(), name.clone()))
-            .collect();
-        self.group_names_folded = self
-            .groups
-            .keys()
-            .map(|name| (name.to_ascii_lowercase(), name.clone()))
-            .collect();
     }
 
     fn validate_compiled_policy_names(&self) -> Result<()> {
         let mut names = HashMap::new();
         let mut leaves = self.leaves.keys().collect::<Vec<_>>();
-        leaves.sort_by_key(|name| name.to_ascii_lowercase());
+        leaves.sort();
         for name in leaves {
             register_policy_name(&mut names, name, PolicyNameKind::Proxy)?;
         }
         let mut groups = self.groups.keys().collect::<Vec<_>>();
-        groups.sort_by_key(|name| name.to_ascii_lowercase());
+        groups.sort();
         for name in groups {
             register_policy_name(&mut names, name, PolicyNameKind::Group)?;
         }
@@ -1367,7 +1316,7 @@ impl PolicyTable {
             .filter(|(_, leaf)| leaf.underlying.is_some())
             .map(|(name, _)| name.clone())
             .collect::<Vec<_>>();
-        roots.sort_by_key(|name| name.to_ascii_lowercase());
+        roots.sort();
 
         for root in roots {
             self.validate_underlying_path(&root, false, false, false, &mut Vec::new())?;
@@ -1419,7 +1368,7 @@ impl PolicyTable {
             .with_context(|| format!("unknown policy `{policy}` in underlying chain"))?;
         if let Some(cycle_start) = path
             .iter()
-            .position(|(visited, _, _)| visited.eq_ignore_ascii_case(&canonical))
+            .position(|(visited, _, _)| *visited == canonical)
         {
             let cycle_uses_underlying = via_underlying
                 || path[cycle_start.saturating_add(1)..]
@@ -1458,7 +1407,7 @@ impl PolicyTable {
                 .members
                 .iter()
                 .chain(group.default_member.iter())
-                .filter(|member| members.insert(member.to_ascii_lowercase()))
+                .filter(|member| members.insert(member.as_str()))
                 .collect::<Vec<_>>();
             let mut first_error = None;
             let mut has_valid_member = members.is_empty();
@@ -1486,16 +1435,8 @@ impl PolicyTable {
     }
 
     fn validate_smart_group_constraints(&mut self) -> Result<()> {
-        let group_names = self
-            .groups
-            .keys()
-            .map(|name| name.to_ascii_lowercase())
-            .collect::<HashSet<_>>();
-        let leaf_names = self
-            .leaves
-            .keys()
-            .map(|name| name.to_ascii_lowercase())
-            .collect::<HashSet<_>>();
+        let group_names = self.groups.keys().cloned().collect::<HashSet<_>>();
+        let leaf_names = self.leaves.keys().cloned().collect::<HashSet<_>>();
 
         for group in self
             .groups
@@ -1504,14 +1445,13 @@ impl PolicyTable {
         {
             let mut usable = Vec::with_capacity(group.members.len());
             for member in std::mem::take(&mut group.members) {
-                let normalized = member.to_ascii_lowercase();
-                if group_names.contains(&normalized)
-                    || member.eq_ignore_ascii_case("DIRECT")
+                if group_names.contains(&member)
+                    || member == "DIRECT"
                     || is_builtin_reject_policy(&member)
                 {
                     continue;
                 }
-                if !leaf_names.contains(&normalized) {
+                if !leaf_names.contains(&member) {
                     bail!(
                         "smart policy group `{}` references unknown leaf policy `{member}`",
                         group.name
@@ -1563,10 +1503,7 @@ fn expand_group_members(
     expanded: &mut HashMap<String, Vec<String>>,
     stack: &mut Vec<String>,
 ) -> Result<Vec<String>> {
-    let Some((canonical_name, group)) = groups
-        .iter()
-        .find(|(candidate, _)| candidate.eq_ignore_ascii_case(name))
-    else {
+    let Some((canonical_name, group)) = groups.get_key_value(name) else {
         bail!("include-other-group references undefined policy group `{name}`");
     };
     if let Some(members) = expanded.get(canonical_name) {
@@ -1574,7 +1511,7 @@ fn expand_group_members(
     }
     if let Some(cycle_start) = stack
         .iter()
-        .position(|candidate| candidate.eq_ignore_ascii_case(canonical_name))
+        .position(|candidate| candidate == canonical_name)
     {
         let mut cycle = stack[cycle_start..].to_vec();
         cycle.push(canonical_name.clone());
@@ -1599,10 +1536,7 @@ fn expand_group_members(
             ) {
                 continue;
             }
-            if !members
-                .iter()
-                .any(|candidate| candidate.eq_ignore_ascii_case(&member))
-            {
+            if !members.contains(&member) {
                 members.push(member);
             }
         }
@@ -1691,24 +1625,17 @@ pub(super) fn group_def_from_parsed(
     }
     if kind == GroupKind::Subnet {
         for (_, member) in &subnet_conditions {
-            if !members
-                .iter()
-                .any(|candidate| candidate.eq_ignore_ascii_case(member))
-            {
+            if !members.contains(member) {
                 members.push(member.clone());
             }
         }
         if let Some(cellular) = param(&g.params, "cellular")
-            && !members
-                .iter()
-                .any(|candidate| candidate.eq_ignore_ascii_case(cellular))
+            && !members.iter().any(|candidate| candidate == cellular)
         {
             members.push(cellular.to_string());
         }
         if let Some(default) = param(&g.params, "default")
-            && !members
-                .iter()
-                .any(|candidate| candidate.eq_ignore_ascii_case(default))
+            && !members.iter().any(|candidate| candidate == default)
         {
             members.push(default.to_string());
         }
@@ -1718,7 +1645,7 @@ pub(super) fn group_def_from_parsed(
     if param_true(&g.params, "include-all-proxies") {
         let filter = param(&g.params, "policy-regex-filter");
         for ln in leaf_names {
-            if members.iter().any(|m| m.eq_ignore_ascii_case(ln)) {
+            if members.contains(ln) {
                 continue;
             }
             if !crate::runtime::provider::policy_path::name_matches_filter(ln, filter) {

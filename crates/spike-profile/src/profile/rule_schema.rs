@@ -467,7 +467,7 @@ pub fn validate_rule_line(raw: &str, policies: &BTreeSet<String>) -> Result<Pars
 }
 
 fn policy_exists(policies: &BTreeSet<String>, name: &str) -> bool {
-    policies.iter().any(|p| p.eq_ignore_ascii_case(name))
+    policies.contains(name)
 }
 
 /// Validate all `[Rule]` entries.

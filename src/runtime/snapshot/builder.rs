@@ -2190,7 +2190,7 @@ mod tests {
         let source = fixture.source();
         let path = fixture.0.join("Owner.conf");
         std::fs::write(fixture.0.join("nodes.list"), "NodeA = direct\n").unwrap();
-        let text = "[Proxy Group]\nProvider = select,policy-path=nodes.list\nChoice = select,nodea,DIRECT\n[Rule]\nFINAL,Choice\n";
+        let text = "[Proxy Group]\nProvider = select,policy-path=nodes.list\nChoice = select,NodeA,DIRECT\n[Rule]\nFINAL,Choice\n";
         std::fs::write(&path, text).unwrap();
         let security = ListenerSecurityConfig::new(Default::default(), false);
         let metrics = Arc::new(crate::runtime::stats::RuntimeMetrics::default());
@@ -2203,7 +2203,7 @@ mod tests {
         assert!(baseline.engine.table().has_policy("NodeA"));
         std::fs::write(
             &path,
-            text.replace("select,nodea,DIRECT", "select,Missing,DIRECT"),
+            text.replace("select,NodeA,DIRECT", "select,Missing,DIRECT"),
         )
         .unwrap();
         let error = build_editor_fixture(&path, &stores, &source, options)

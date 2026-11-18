@@ -536,7 +536,7 @@ fn validate_selections(
     for (group_name, member) in selections {
         let group = groups
             .values()
-            .find(|group| group.name.eq_ignore_ascii_case(group_name))
+            .find(|group| group.name == *group_name)
             .with_context(|| format!("unknown group `{group_name}`"))?;
         if !group.kind.supports_manual_selection() {
             bail!(
@@ -545,14 +545,11 @@ fn validate_selections(
                 group.kind.as_str()
             );
         }
-        if !group
-            .members
-            .iter()
-            .any(|candidate| candidate.eq_ignore_ascii_case(member))
+        if !group.members.iter().any(|candidate| candidate == member)
             && !group
                 .default_member
                 .as_ref()
-                .is_some_and(|candidate| candidate.eq_ignore_ascii_case(member))
+                .is_some_and(|candidate| candidate == member)
         {
             bail!("`{member}` is not a member of group `{group_name}`");
         }
@@ -570,7 +567,7 @@ fn effective_groups(
             let override_member = selections
                 .iter()
                 .rev()
-                .find(|(name, _)| name.eq_ignore_ascii_case(&group.name))
+                .find(|(name, _)| name == &group.name)
                 .map(|(_, member)| member.clone());
             let selected_member = if group.members.is_empty() && group.default_member.is_none() {
                 Some("SUBSTITUTE".into())

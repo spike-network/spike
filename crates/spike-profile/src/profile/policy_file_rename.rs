@@ -162,7 +162,7 @@ pub fn plan_file_policy_delete(
     if !candidate
         .all_policy_names()
         .iter()
-        .any(|remaining| remaining.eq_ignore_ascii_case(name))
+        .any(|remaining| remaining == name)
     {
         let mut used_lines: BTreeMap<PathBuf, BTreeSet<usize>> = BTreeMap::new();
         for section in original.sections_named("Ponte") {
@@ -397,7 +397,7 @@ pub fn plan_resolved_file_policy_delete(
     if !candidate
         .all_policy_names()
         .iter()
-        .any(|remaining| remaining.eq_ignore_ascii_case(name))
+        .any(|remaining| remaining == name)
     {
         let mut used_lines: BTreeMap<PathBuf, BTreeSet<usize>> = BTreeMap::new();
         for section in original.sections_named("Ponte") {
@@ -677,7 +677,7 @@ fn validate_ponte_references_after_removal(
     if !candidate
         .all_policy_names()
         .iter()
-        .any(|name| name.eq_ignore_ascii_case(removed))
+        .any(|name| name == removed)
         && super::ponte_editor::references_policy(candidate, removed)
     {
         return Err("policy edit would leave invalid Ponte references".into());
@@ -911,7 +911,7 @@ mod tests {
         let root = fixture.write("Example.conf", source);
         for remote in [
             "[Ponte]\nclient-proxy-name = Old #!MACOS-ONLY\n",
-            "[Ponte]\nserver-proxy-name = DIRECT, \"old\"\n",
+            "[Ponte]\nserver-proxy-name = DIRECT, \"Old\"\n",
             "[Ponte]\nclient-proxy-name = Missing\nserver-proxy-name = Old\n",
         ] {
             let profile = with_readonly_source(&root, remote);
@@ -1161,7 +1161,7 @@ mod tests {
         let node_source =
             "[Proxy]\r\nOld = direct # keep\r\n[Ponte]\r\nclient-proxy-name = Old\r\n";
         let node = fixture.write("Nodes.dconf", node_source);
-        let ponte_source = "[Ponte]\r\nclient-proxy-name = old #!MACOS-ONLY # client note\r\nserver-proxy-name = Old, DIRECT, \"old\" #!IOS-ONLY // server note\r\nfuture = Old\r\n";
+        let ponte_source = "[Ponte]\r\nclient-proxy-name = Old #!MACOS-ONLY # client note\r\nserver-proxy-name = Old, DIRECT, \"Old\" #!IOS-ONLY // server note\r\nfuture = Old\r\n";
         fixture.write("Ponte.dconf", ponte_source);
         let plan = plan_file_policy_delete(&root, &node, 2, "Old = direct # keep\r\n").unwrap();
         assert_eq!(plan.declarations_changed, 1);

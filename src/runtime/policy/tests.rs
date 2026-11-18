@@ -207,7 +207,7 @@ async fn proxy_editor_draft_probe_uses_edited_endpoint_and_credentials() {
 #[test]
 fn proxy_editor_draft_keeps_saved_dependencies_and_complete_leaf_settings() {
     let profile = parse_str(
-        "[Proxy]\nSaved = http, saved.example.test, 8080\n__SPIKE_EDITOR_DRAFT_0 = direct\n[Proxy Group]\n__spike_editor_draft_1 = select,DIRECT\nRelay = select,Saved,include-all-proxies=true\n",
+        "[Proxy]\nSaved = http, saved.example.test, 8080\n__spike_editor_draft_0 = direct\n__SPIKE_EDITOR_DRAFT_2 = direct\n[Proxy Group]\n__spike_editor_draft_1 = select,DIRECT\nRelay = select,Saved,include-all-proxies=true\n",
         &ParseOptions { expand_includes: false, ..Default::default() },
     ).unwrap();
     let table = PolicyTable::from_profile(&profile).unwrap();
@@ -227,7 +227,7 @@ fn proxy_editor_draft_keeps_saved_dependencies_and_complete_leaf_settings() {
     assert!(!draft.find_group("Relay").unwrap().members.contains(&target));
     assert!(matches!(&draft.find_leaf("Saved").unwrap().outbound,
         Outbound::Http { server, port: 8080, .. } if server == "saved.example.test"));
-    let leaf = draft.find_leaf(&target.to_ascii_uppercase()).unwrap();
+    let leaf = draft.find_leaf(&target).unwrap();
     assert!(matches!(&leaf.outbound,
         Outbound::Http { server, port: 9090, .. } if server == "draft.example.test"));
     assert_eq!(leaf.underlying.as_deref(), Some("Relay"));
@@ -1336,8 +1336,29 @@ fn expanded_group_member_validation_rejects_unknown_members() {
             "proxy group references an unavailable policy"
         );
     }
+    for members in ["node", "direct", "reject", "other"] {
+        let profile = parse_str(
+            &format!(
+                "[Proxy]\nNode = direct\n[Proxy Group]\nChoice = select,{members}\nOther = select,DIRECT\n"
+            ),
+            &ParseOptions {
+                expand_includes: false,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let error = PolicyTable::from_profile(&profile)
+            .unwrap()
+            .validate_group_policy_references()
+            .unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            "proxy group references an unavailable policy",
+            "{members}"
+        );
+    }
     let profile = parse_str(
-        "[Proxy]\nNode = direct\n[Proxy Group]\nChoice = select,node,direct,reject,Other\nOther = select,DIRECT\n",
+        "[Proxy]\nNode = direct\n[Proxy Group]\nChoice = select,Node,DIRECT,REJECT,Other\nOther = select,DIRECT\n",
         &ParseOptions {
             expand_includes: false,
             ..Default::default()
@@ -1706,44 +1727,116 @@ fn invalid_per_policy_udp_probe_target_is_rejected() {
     assert!(error.to_string().contains("invalid test-udp"));
 }
 
+fn table_without_includes(source: &str) -> anyhow::Result<PolicyTable> {
+    let profile = parse_str(
+        source,
+        &ParseOptions {
+            expand_includes: false,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    PolicyTable::from_profile(&profile)
+}
+
 #[test]
-fn policy_table_rejects_case_insensitive_name_collisions() {
-    for (source, expected_names) in [
+fn policy_table_rejects_exact_name_collisions() {
+    for (source, expected) in [
         (
             "[Proxy]\nShared = http, 127.0.0.1, 8000\n[Proxy Group]\nShared = select, DIRECT\n",
-            ("Shared", "Shared"),
+            "[Proxy Group] entry `Shared` conflicts with [Proxy] entry `Shared`",
         ),
         (
-            "[Proxy]\nShared = http, 127.0.0.1, 8000\n[Proxy Group]\nshared = select, DIRECT\n",
-            ("Shared", "shared"),
+            "[Proxy]\nREJECT = http, 127.0.0.1, 8000\n",
+            "[Proxy] entry `REJECT` conflicts with built-in policy `REJECT`",
         ),
         (
-            "[Proxy]\nNode = http, 127.0.0.1, 8000\nnode = http, 127.0.0.1, 8001\n",
-            ("Node", "node"),
-        ),
-        (
-            "[Proxy Group]\nGroup = select, DIRECT\ngroup = select, DIRECT\n",
-            ("Group", "group"),
-        ),
-        (
-            "[Proxy]\ndirect = http, 127.0.0.1, 8000\n",
-            ("DIRECT", "direct"),
+            "[Proxy Group]\nDIRECT = select, REJECT\n",
+            "[Proxy Group] entry `DIRECT` conflicts with built-in policy `DIRECT`",
         ),
     ] {
-        let profile = parse_str(
-            source,
-            &ParseOptions {
-                expand_includes: false,
-                ..Default::default()
-            },
-        )
-        .unwrap();
-        let error = PolicyTable::from_profile(&profile).unwrap_err().to_string();
+        let error = table_without_includes(source).unwrap_err().to_string();
         assert!(error.contains("policy name collision"), "{error}");
-        assert!(error.contains(expected_names.0), "{error}");
-        assert!(error.contains(expected_names.1), "{error}");
-        assert!(error.contains("ASCII case-insensitive"), "{error}");
+        assert!(error.contains(expected), "{error}");
+        assert!(!error.contains("case-insensitive"), "{error}");
     }
+}
+
+#[test]
+fn proxy_entry_named_direct_keeps_builtin_direct() {
+    let table = table_without_includes(
+        "[Proxy]\nDIRECT = direct, interface=en1\nNode = http, 127.0.0.1, 8000\n\
+         [Proxy Group]\nG = select, DIRECT, Node\n",
+    )
+    .unwrap();
+    let direct = table.find_leaf("DIRECT").unwrap();
+    assert!(matches!(direct.outbound, Outbound::Direct));
+    assert!(direct.interface.is_none());
+    assert_eq!(table.find_group("G").unwrap().members, ["DIRECT", "Node"]);
+}
+
+#[test]
+fn case_distinct_policy_names_coexist() {
+    let table = table_without_includes(
+        "[Proxy]\nNode = http, 127.0.0.1, 8000\nnode = http, 127.0.0.1, 8001\n\
+         direct = http, 127.0.0.1, 8002\nDirect = http, 127.0.0.1, 8003\n\
+         [Proxy Group]\nProxy = select, Node, direct\nproxy = select, node, Direct\n\
+         reject = select, include-other-group=proxy\n",
+    )
+    .unwrap();
+    assert!(matches!(
+        &table.find_leaf("Node").unwrap().outbound,
+        Outbound::Http { port: 8000, .. }
+    ));
+    assert!(matches!(
+        &table.find_leaf("node").unwrap().outbound,
+        Outbound::Http { port: 8001, .. }
+    ));
+    assert!(matches!(
+        &table.find_leaf("direct").unwrap().outbound,
+        Outbound::Http { port: 8002, .. }
+    ));
+    assert!(matches!(
+        &table.find_leaf("Direct").unwrap().outbound,
+        Outbound::Http { port: 8003, .. }
+    ));
+    assert!(matches!(
+        table.find_leaf("DIRECT").unwrap().outbound,
+        Outbound::Direct
+    ));
+    assert!(table.find_leaf("NODE").is_none());
+    assert_eq!(
+        table.find_group("Proxy").unwrap().members,
+        ["Node", "direct"]
+    );
+    assert_eq!(
+        table.find_group("proxy").unwrap().members,
+        ["node", "Direct"]
+    );
+    assert_eq!(
+        table.find_group("reject").unwrap().members,
+        ["node", "Direct"]
+    );
+    assert!(table.find_group("PROXY").is_none());
+}
+
+#[test]
+fn group_members_resolve_by_exact_case() {
+    for source in [
+        "[Proxy]\nNode = http, 127.0.0.1, 8000\n[Proxy Group]\nG = select, node\n",
+        "[Proxy Group]\nSource = select, DIRECT\nG = select, include-other-group=source\n",
+    ] {
+        let result = table_without_includes(source)
+            .and_then(|table| table.validate_group_policy_references());
+        assert!(result.is_err(), "{source:?}");
+    }
+    table_without_includes(
+        "[Proxy]\nNode = http, 127.0.0.1, 8000\n[Proxy Group]\nSource = select, Node\n\
+         G = select, include-other-group=Source\n",
+    )
+    .unwrap()
+    .validate_group_policy_references()
+    .unwrap();
 }
 
 #[test]
@@ -2075,7 +2168,8 @@ Chained = select, Own, Nested, DIRECT, REJECT, include-other-group=Provider, und
             Some("Relay")
         );
     }
-    let origin = table.derived_leaf("nodea (VIA relay)").unwrap();
+    assert!(table.derived_leaf("nodea (VIA relay)").is_none());
+    let origin = table.derived_leaf("NodeA (via Relay)").unwrap();
     assert_eq!(
         (origin.base.as_str(), origin.via.as_str()),
         ("NodeA", "Relay")
@@ -2239,7 +2333,7 @@ async fn policy_paths_load_concurrently_before_ordered_injection() {
     assert_eq!(arrived.load(Ordering::SeqCst), 2);
     assert!(table.find_leaf("Mock Node 0").is_some());
     assert!(table.find_leaf("Mock Node 1").is_some());
-    assert!(table.find_leaf("mock node 0").is_some());
+    assert!(table.find_leaf("mock node 0").is_none());
 }
 
 #[tokio::test]
@@ -2339,11 +2433,11 @@ async fn policy_path_progress_is_reported_before_the_batch_finishes() {
 }
 
 #[tokio::test]
-async fn policy_path_names_are_scoped_away_from_case_insensitive_group_collisions() {
+async fn policy_path_names_are_scoped_away_from_group_collisions() {
     let profile = parse_str(
         r#"
 [Proxy Group]
-nodea = select, DIRECT
+NodeA = select, DIRECT
 Provider = select, policy-path=policy-path/nodes.list
 "#,
         &ParseOptions {
@@ -2388,11 +2482,44 @@ Provider = select, policy-path=policy-path/nodes.list
 }
 
 #[tokio::test]
+async fn policy_path_names_differing_only_in_case_from_groups_are_kept() {
+    let profile = parse_str(
+        "[Proxy Group]\nnodea = select, DIRECT\nProvider = select, policy-path=policy-path/nodes.list\n",
+        &ParseOptions {
+            expand_includes: false,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let mut table = PolicyTable::from_profile(&profile).unwrap();
+    let report = table
+        .load_policy_paths(
+            &profile,
+            crate::runtime::provider::policy_path::PolicyPathLoadOptions {
+                base_dir: std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+                    .join("testdata/fixtures/synthetic"),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+
+    assert!(report.ok());
+    assert!(table.find_leaf("NodeA").is_some());
+    assert!(table.find_group("nodea").is_some());
+    assert_eq!(
+        table.find_group("Provider").unwrap().members,
+        ["NodeA", "NodeB"]
+    );
+    table.validate_compiled_policy_names().unwrap();
+}
+
+#[tokio::test]
 async fn policy_path_skips_entries_that_restate_builtin_policies() {
     let dir = tempfile::tempdir().unwrap();
     std::fs::write(
         dir.path().join("sub.conf"),
-        "[Proxy]\nDIRECT = direct\nreject = reject\nNode = http, 192.0.2.1, 80\n",
+        "[Proxy]\nDIRECT = direct\nREJECT = reject\nreject = reject\nNode = http, 192.0.2.1, 80\n",
     )
     .unwrap();
     let profile = parse_str(
@@ -2416,12 +2543,20 @@ async fn policy_path_skips_entries_that_restate_builtin_policies() {
         .unwrap();
 
     assert!(report.ok());
-    assert_eq!(table.find_group("Provider").unwrap().members, ["Node"]);
+    // Only exact built-in names are skipped; `reject` is an ordinary policy.
+    assert_eq!(
+        table.find_group("Provider").unwrap().members,
+        ["reject", "Node"]
+    );
     assert_eq!(
         table.external_leaves(),
-        [("Node".to_owned(), "Provider".to_owned())]
+        [
+            ("reject".to_owned(), "Provider".to_owned()),
+            ("Node".to_owned(), "Provider".to_owned()),
+        ]
     );
     assert!(table.find_leaf("Provider/DIRECT").is_none());
+    assert!(table.find_leaf("Provider/REJECT").is_none());
     table.validate_compiled_policy_names().unwrap();
 }
 

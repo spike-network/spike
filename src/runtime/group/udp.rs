@@ -68,7 +68,7 @@ impl PolicyEngine {
             }
             if let Some(cycle_start) = visited
                 .iter()
-                .position(|candidate: &String| candidate.eq_ignore_ascii_case(&current))
+                .position(|candidate: &String| candidate == &current)
             {
                 let mut cycle = visited[cycle_start..].to_vec();
                 cycle.push(current);
@@ -121,7 +121,7 @@ impl PolicyEngine {
                 group.kind.supports_manual_selection() && state.selected.contains_key(&group.name);
             let preferred = previous
                 .iter()
-                .find(|choice| choice.group.eq_ignore_ascii_case(&group.name))
+                .find(|choice| choice.group == group.name)
                 .filter(|choice| !choice.manual)
                 .map(|choice| choice.member.as_str());
             let member = self.preview_udp_group_member(group, target_host, &state, preferred)?;
@@ -219,10 +219,7 @@ impl PolicyEngine {
                     } else {
                         alive
                     };
-                    if pool
-                        .iter()
-                        .any(|member| member.eq_ignore_ascii_case(preferred))
-                    {
+                    if pool.iter().any(|member| member.as_str() == preferred) {
                         return Ok(preferred.to_string());
                     }
                 }
@@ -230,7 +227,7 @@ impl PolicyEngine {
                     let configured = group
                         .members
                         .iter()
-                        .find(|member| member.eq_ignore_ascii_case(preferred));
+                        .find(|member| member.as_str() == preferred);
                     if let Some(member) = configured
                         && state
                             .health
@@ -259,10 +256,7 @@ impl PolicyEngine {
             if visited.len() >= usize::from(MAX_POLICY_CHAIN_HOPS) {
                 bail!("policy group nesting too deep at `{policy}`");
             }
-            if let Some(cycle_start) = visited
-                .iter()
-                .position(|candidate| candidate.eq_ignore_ascii_case(policy))
-            {
+            if let Some(cycle_start) = visited.iter().position(|candidate| candidate == policy) {
                 let mut cycle = visited[cycle_start..].to_vec();
                 cycle.push(policy.to_string());
                 self.warn_cyclic_group_substitute(&cycle);

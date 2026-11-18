@@ -55,8 +55,7 @@ pub(super) fn references_policy(profile: &super::Profile, policy: &str) -> bool 
             PONTE_EDITOR_KEYS
                 .iter()
                 .any(|known| key.eq_ignore_ascii_case(known))
-                && policies(key, value)
-                    .is_ok_and(|names| names.iter().any(|name| name.eq_ignore_ascii_case(policy)))
+                && policies(key, value).is_ok_and(|names| names.iter().any(|name| name == policy))
         })
     })
 }
@@ -95,7 +94,7 @@ pub fn validate_ponte_editor_profile(profile: &super::Profile) -> Result<(), Str
             continue;
         }
         for policy in policies(&entry.key, &entry.value)? {
-            if !names.iter().any(|name| name.eq_ignore_ascii_case(&policy)) {
+            if !names.iter().any(|name| name == &policy) {
                 return Err("Ponte references an undefined policy".into());
             }
         }
@@ -145,14 +144,14 @@ pub(super) fn remove_policy_references(
             continue;
         }
         let names = policies(&entry.key, &entry.value)?;
-        if !names.iter().any(|name| name.eq_ignore_ascii_case(old)) {
+        if !names.iter().any(|name| name == old) {
             continue;
         }
         let tokens = super::rule_schema::split_rule_csv(&entry.value)
             .map_err(|_| "Invalid Ponte policy field")?;
         let remaining: Vec<_> = tokens
             .into_iter()
-            .filter(|token| !super::rule_schema::unquote_token(token).eq_ignore_ascii_case(old))
+            .filter(|token| !super::rule_schema::unquote_token(token).eq(old))
             .collect();
         let raw = &lines[entry.line - 1];
         let updated = if remaining.is_empty() {
@@ -188,7 +187,7 @@ mod tests {
 
     #[test]
     fn offline_node_and_group_deletion_remove_empty_fields_and_preserve_comments() {
-        let source = "[Proxy]\nOld = direct\n[Ponte]\nclient-proxy-name = Old #!MACOS-ONLY # retained\nserver-proxy-name = Old, old // retained server\nfuture = Old\n[Rule]\nFINAL,DIRECT\n";
+        let source = "[Proxy]\nOld = direct\n[Ponte]\nclient-proxy-name = Old #!MACOS-ONLY # retained\nserver-proxy-name = Old, \"Old\" // retained server\nfuture = Old\n[Rule]\nFINAL,DIRECT\n";
         let node = super::super::delete_proxy_profile_entry(source, 2, "Old = direct\n").unwrap();
         assert!(!node.contains("client-proxy-name"));
         assert!(!node.contains("server-proxy-name"));

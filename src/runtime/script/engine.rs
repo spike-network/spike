@@ -2861,7 +2861,7 @@ mod permit_tests {
             $httpAPI(' post ', '/v1/policy_groups/select', {group_name:'Pick',policy:'B'}, function(v){result.selection=v;});
             $httpAPI('GET', '/policy_groups/select?group_name=%50ick', {}, function(v){result.selected=v;});
             $httpAPI('GET', '/policy_groups', {}, function(v){result.groups=v;});
-            $httpAPI('POST', '/v1/outbound/global', {policy:' pick '}, function(v){result.global=v;});
+            $httpAPI('POST', '/v1/outbound/global', {policy:' Pick '}, function(v){result.global=v;});
             $httpAPI('GET', '/outbound', {}, function(v){result.outbound=v;});
             $httpAPI('GET', '/v1/outbound/global', {}, function(v){result.remembered=v;});
             $httpAPI('POST', '/features/scripting', {enabled:true}, function(v){result.scriptingEnabled=v;});

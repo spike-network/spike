@@ -102,7 +102,7 @@ pub(super) fn rename_policy_source(
                     requirement,
                     ..
                 } if matches!(section.name.as_str(), "Proxy" | "Proxy Group") => {
-                    let renamed = if declaration.eq_ignore_ascii_case(old) {
+                    let renamed = if declaration == old {
                         if section.name != selected_section {
                             return Err(
                                 "policy name is ambiguous across node and group declarations"
@@ -132,7 +132,7 @@ pub(super) fn rename_policy_source(
                             &renamed,
                             body,
                             &body_update,
-                            Some(if declaration.eq_ignore_ascii_case(old) {
+                            Some(if declaration == old {
                                 name
                             } else {
                                 declaration
@@ -329,7 +329,7 @@ fn rename_proxy_references(body: &str, old: &str, name: &str) -> Result<Option<S
     let mut changed = false;
     let mut bytes = body.len();
     for (key, value) in &mut definition.parameters {
-        if key.eq_ignore_ascii_case("underlying-proxy") && value.eq_ignore_ascii_case(old) {
+        if key.eq_ignore_ascii_case("underlying-proxy") && *value == old {
             reserve_replacement(&mut bytes, value.len(), name.len())?;
             *value = name.to_string();
             changed = true;
@@ -345,7 +345,7 @@ fn rename_group_references(body: &str, old: &str, name: &str) -> Result<Option<S
     let mut changed = false;
     let mut bytes = body.len();
     for member in &mut definition.members {
-        if member.eq_ignore_ascii_case(old) {
+        if *member == old {
             reserve_replacement(&mut bytes, member.len(), name.len())?;
             *member = name.to_string();
             changed = true;
@@ -358,7 +358,7 @@ fn rename_group_references(body: &str, old: &str, name: &str) -> Result<Option<S
     for (key, value) in &mut definition.parameters {
         let key = key.to_ascii_lowercase();
         if (subnet && !matches!(key.as_str(), "hidden" | "icon-url") || key == "underlying-proxy")
-            && value.eq_ignore_ascii_case(old)
+            && *value == old
         {
             reserve_replacement(&mut bytes, value.len(), name.len())?;
             *value = name.to_string();
@@ -370,7 +370,7 @@ fn rename_group_references(body: &str, old: &str, name: &str) -> Result<Option<S
                 .collect();
             let mut list_changed = false;
             for member in &mut names {
-                if member.eq_ignore_ascii_case(old) {
+                if *member == old {
                     if name.contains(',') {
                         return Err(
                             "group name containing a comma cannot be used by include-other-group"
@@ -391,7 +391,7 @@ fn rename_group_references(body: &str, old: &str, name: &str) -> Result<Option<S
             let mut modifier = super::parse_proxy_definition(&dummy)?;
             let mut modifier_changed = false;
             for (key, value) in &mut modifier.parameters {
-                if key.eq_ignore_ascii_case("underlying-proxy") && value.eq_ignore_ascii_case(old) {
+                if key.eq_ignore_ascii_case("underlying-proxy") && *value == old {
                     reserve_replacement(&mut bytes, value.len(), name.len())?;
                     *value = name.to_string();
                     modifier_changed = true;
@@ -423,16 +423,12 @@ fn reserve_replacement(bytes: &mut usize, old: usize, new: usize) -> Result<(), 
 
 fn rename_rule_reference(value: &str, old: &str, name: &str) -> Result<Option<String>, String> {
     let parsed = super::parse_rule_line(value)?;
-    if !parsed
-        .policy
-        .as_deref()
-        .is_some_and(|policy| policy.eq_ignore_ascii_case(old))
-    {
+    if !parsed.policy.as_deref().is_some_and(|policy| policy == old) {
         return Ok(None);
     }
     let encoded = format!("\"{}\"", name.replace('\\', "\\\\").replace('"', "\\\""));
     for token in super::rule_schema::split_rule_csv(value)? {
-        if !super::rule_schema::unquote_token(token).eq_ignore_ascii_case(old) {
+        if !super::rule_schema::unquote_token(token).eq(old) {
             continue;
         }
         let start = token.as_ptr() as usize - value.as_ptr() as usize;
@@ -458,7 +454,7 @@ fn rename_ponte_reference(
     name: &str,
 ) -> Result<Option<String>, String> {
     if key.eq_ignore_ascii_case("client-proxy-name") {
-        if super::rule_schema::unquote_token(value).eq_ignore_ascii_case(old) {
+        if super::rule_schema::unquote_token(value).eq(old) {
             return Ok(Some(super::editor::encode_token(name)?));
         }
         return Ok(None);
@@ -474,7 +470,7 @@ fn rename_ponte_reference(
     let mut changed = false;
     // Replace from the end so earlier token offsets remain valid.
     for token in tokens.into_iter().rev() {
-        if super::rule_schema::unquote_token(token).eq_ignore_ascii_case(old) {
+        if super::rule_schema::unquote_token(token).eq(old) {
             reserve_replacement(&mut bytes, token.len(), encoded.len())?;
             let start = token.as_ptr() as usize - value.as_ptr() as usize;
             candidate.replace_range(start..start + token.len(), &encoded);
@@ -491,11 +487,7 @@ fn rename_forwarding_reference(
 ) -> Result<Option<String>, String> {
     let mut parsed =
         super::port_forwarding::parse_line(value).map_err(|error| error.to_string())?;
-    if !parsed
-        .policy
-        .as_deref()
-        .is_some_and(|policy| policy.eq_ignore_ascii_case(old))
-    {
+    if !parsed.policy.as_deref().is_some_and(|policy| policy == old) {
         return Ok(None);
     }
     if name.chars().any(char::is_whitespace) {
@@ -524,7 +516,7 @@ mod tests {
 
     #[test]
     fn rename_updates_ponte_policy_references_without_touching_other_fields() {
-        let source = "[Proxy]\r\nOld = direct\r\n[PONTE]\r\nclient-proxy-name = old #!MACOS-ONLY # keep Old\r\nserver-proxy-name = DIRECT, Old, \"old\" # keep\r\nunknown = Old\r\n";
+        let source = "[Proxy]\r\nOld = direct\r\n[PONTE]\r\nclient-proxy-name = Old #!MACOS-ONLY # keep Old\r\nserver-proxy-name = DIRECT, Old, \"Old\", old # keep\r\nunknown = Old\r\n";
         let result =
             rename_policy_profile_entries(source, 2, "Old = direct\r\n", "New, Name").unwrap();
         assert_eq!(result.references_changed, 2);
@@ -534,9 +526,9 @@ mod tests {
                 .contains("client-proxy-name = \"New, Name\" #!MACOS-ONLY # keep Old\r\n")
         );
         assert!(
-            result
-                .source
-                .contains("server-proxy-name = DIRECT, \"New, Name\", \"New, Name\" # keep\r\n")
+            result.source.contains(
+                "server-proxy-name = DIRECT, \"New, Name\", \"New, Name\", old # keep\r\n"
+            )
         );
         assert!(result.source.contains("unknown = Old\r\n"));
     }
@@ -565,7 +557,7 @@ mod tests {
 
     #[test]
     fn node_rename_updates_conditional_declarations_and_only_structured_references() {
-        let source = "[Proxy]\r\nLeaf = http, leaf.example.test, 8080, username=Leaf #!IOS-ONLY # Leaf comment\r\nLeaf = direct #!MACOS-ONLY\r\nChain = socks5, proxy.example.test, 1080, underlying-proxy=leaf\r\n[Proxy Group]\r\nGroup = select, Leaf, DIRECT\r\nSubnet = subnet, default=Leaf, SSID:Leaf=Leaf\r\nRemote = select, DIRECT, policy-path=https://resources.example.test/policies, external-policy-modifier=underlying-proxy=Leaf\r\n[Rule]\r\nDOMAIN,Leaf,Leaf # keep Leaf\r\nAND,((DOMAIN,leaf.example.test),(PROTOCOL,TCP)),Leaf\r\nFINAL,Group\r\n[Port Forwarding]\r\n127.0.0.1:8081 example.test:80 policy=Leaf\r\n";
+        let source = "[Proxy]\r\nLeaf = http, leaf.example.test, 8080, username=Leaf #!IOS-ONLY # Leaf comment\r\nLeaf = direct #!MACOS-ONLY\r\nChain = socks5, proxy.example.test, 1080, underlying-proxy=Leaf\r\n[Proxy Group]\r\nGroup = select, Leaf, DIRECT\r\nSubnet = subnet, default=Leaf, SSID:Leaf=Leaf\r\nRemote = select, DIRECT, policy-path=https://resources.example.test/policies, external-policy-modifier=underlying-proxy=Leaf\r\n[Rule]\r\nDOMAIN,Leaf,Leaf # keep Leaf\r\nAND,((DOMAIN,leaf.example.test),(PROTOCOL,TCP)),Leaf\r\nFINAL,Group\r\n[Port Forwarding]\r\n127.0.0.1:8081 example.test:80 policy=Leaf\r\n";
         let raw = source.split_inclusive('\n').nth(1).unwrap();
         let result = rename_policy_profile_entries(source, 2, raw, "Renamed").unwrap();
         assert_eq!(result.declarations_changed, 2);
@@ -614,11 +606,20 @@ mod tests {
     fn rename_rejects_conflicts_and_external_documents_are_reported_without_access() {
         let source = "[Proxy]\nOld = direct\nExisting = reject\n[Rule]\n#!include missing.example.test\nFINAL,Old\n";
         assert!(rename_policy_profile_entries(source, 2, "changed", "New").is_err());
-        for name in ["existing", "DIRECT", "bad\nname", "# bad", ""] {
+        for name in ["Existing", "DIRECT", "bad\nname", "# bad", ""] {
             assert!(
                 rename_policy_profile_entries(source, 2, "Old = direct\n", name).is_err(),
                 "accepted {name}"
             );
+        }
+        // Names that differ only in case are distinct policies.
+        for name in ["existing", "direct", "old"] {
+            let result = rename_policy_profile_entries(source, 2, "Old = direct\n", name).unwrap();
+            assert!(
+                result.source.contains(&format!("{name} = direct\n")),
+                "{name}"
+            );
+            assert!(result.source.contains("Existing = reject\n"));
         }
         let result = rename_policy_profile_entries(source, 2, "Old = direct\n", "New").unwrap();
         assert!(result.external_references);

@@ -174,7 +174,7 @@ pub(crate) async fn list_context_policies(
                 async move {
                     let chained = underlying
                         .as_deref()
-                        .is_some_and(|policy| !policy.eq_ignore_ascii_case("DIRECT"));
+                        .is_some_and(|policy| policy != "DIRECT");
                     let scope = format!(
                         "{engine_scope}:{name}:{}",
                         underlying.as_deref().unwrap_or("DIRECT")
@@ -429,7 +429,7 @@ fn control_group_member_info(
     last_test: Option<&crate::runtime::group::GroupProbeSnapshot>,
     last_udp_test: Option<&crate::runtime::group::GroupUdpProbeSnapshot>,
 ) -> crate::runtime::ControlGroupMemberInfo {
-    let (member_type, udp) = if member.eq_ignore_ascii_case("DIRECT") {
+    let (member_type, udp) = if member == "DIRECT" {
         ("direct", true)
     } else if crate::runtime::reject::RejectPolicy::from_name(member).is_some() {
         ("reject", false)

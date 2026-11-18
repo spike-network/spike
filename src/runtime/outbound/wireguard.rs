@@ -298,7 +298,7 @@ impl WireGuardConfig {
     /// The policy that carries peer datagrams. A section with a listen-port
     /// always uses its own socket, so its underlying-proxy is ignored.
     pub(crate) fn transport_underlying<'a>(&self, underlying: Option<&'a str>) -> Option<&'a str> {
-        let underlying = underlying.filter(|policy| !policy.eq_ignore_ascii_case("DIRECT"));
+        let underlying = underlying.filter(|policy| *policy != "DIRECT");
         if self.listen_port.is_some() && underlying.is_some() {
             if !self
                 .ignored_underlying_reported
@@ -3697,7 +3697,11 @@ mod tests {
         );
         let outbound = config_from_profile(&section("", &fixed), "test").unwrap();
         assert_eq!(outbound.transport_underlying(Some("Proxy")), Some("Proxy"));
-        assert_eq!(outbound.transport_underlying(Some("direct")), None);
+        assert_eq!(outbound.transport_underlying(Some("DIRECT")), None);
+        assert_eq!(
+            outbound.transport_underlying(Some("direct")),
+            Some("direct")
+        );
 
         for (extra, peers, expected) in [
             (

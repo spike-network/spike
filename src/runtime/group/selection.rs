@@ -219,17 +219,14 @@ pub(super) fn smart_order(
     cursor: u64,
 ) -> (Vec<String>, bool) {
     if let Some(selected) = state.selected.get(&group.name).cloned()
-        && group
-            .members
-            .iter()
-            .any(|member| member.eq_ignore_ascii_case(&selected))
+        && group.members.iter().any(|member| member == &selected)
     {
         let mut order = vec![selected.clone()];
         order.extend(
             group
                 .members
                 .iter()
-                .filter(|member| !member.eq_ignore_ascii_case(&selected))
+                .filter(|member| **member != selected)
                 .cloned(),
         );
         return (order, false);
@@ -343,9 +340,7 @@ pub(super) fn smart_order(
                 delay as f64 * candidate.priority
                     <= score + (40.0 * records * records + 50.0) * priority
             }))
-        && let Some(index) = order
-            .iter()
-            .position(|member| member.eq_ignore_ascii_case(&candidate.member))
+        && let Some(index) = order.iter().position(|member| member == &candidate.member)
     {
         order.swap(0, index);
     }

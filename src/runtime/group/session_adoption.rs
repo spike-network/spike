@@ -96,7 +96,7 @@ impl PolicyEngine {
                     let underlying = leaf
                         .underlying
                         .as_deref()
-                        .filter(|underlying| !underlying.eq_ignore_ascii_case("DIRECT"));
+                        .filter(|underlying| *underlying != "DIRECT");
                     let router = config
                         .auto_add_magic_dns_rule()
                         .then(|| self.runtime_router_handle())

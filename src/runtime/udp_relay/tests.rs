@@ -591,29 +591,41 @@ async fn cached_route_for_test(
 }
 
 #[tokio::test]
-async fn initial_udp_resolution_uses_the_canonical_leaf_name() {
+async fn initial_udp_resolution_matches_policy_names_exactly() {
     let engine = engine_from_profile(
         r#"
 [Proxy]
 MixedCase = http, 127.0.0.1, 8001
 [Proxy Group]
-RootGroup = select, mixedcase
+RootGroup = select, MixedCase
 "#,
     );
 
     let direct = engine
-        .resolve_udp_leaf("MIXEDCASE", "example.com")
+        .resolve_udp_leaf("MixedCase", "example.com")
         .await
         .unwrap();
     assert_eq!(direct.leaf_name, "MixedCase");
+    assert!(
+        engine
+            .resolve_udp_leaf("MIXEDCASE", "example.com")
+            .await
+            .is_err()
+    );
 
     let nested = engine
-        .resolve_udp_leaf("rootgroup", "example.com")
+        .resolve_udp_leaf("RootGroup", "example.com")
         .await
         .unwrap();
     assert_eq!(nested.leaf_name, "MixedCase");
+    assert!(
+        engine
+            .resolve_udp_leaf("rootgroup", "example.com")
+            .await
+            .is_err()
+    );
     let revalidated = engine
-        .revalidate_udp_leaf("ROOTGROUP", "example.com", &nested.group_choices)
+        .revalidate_udp_leaf("RootGroup", "example.com", &nested.group_choices)
         .await
         .unwrap();
     assert_eq!(revalidated.leaf_name, nested.leaf_name);

@@ -204,19 +204,14 @@ struct PolicyExplainContext<'a> {
 }
 
 fn canonical_policy_name<'a>(table: &'a PolicyTable, policy: &str) -> Option<&'a str> {
-    if let Some((name, _)) = table.leaves.get_key_value(policy).or_else(|| {
-        table
-            .leaves
-            .iter()
-            .find(|(name, _)| name.eq_ignore_ascii_case(policy))
-    }) {
+    if let Some((name, _)) = table.leaves.get_key_value(policy) {
         return Some(name);
     }
     table.find_group(policy).map(|group| group.name.as_str())
 }
 
 pub(crate) fn policy_identity_key(policy: &str) -> String {
-    policy.to_ascii_lowercase()
+    policy.to_string()
 }
 
 struct PolicyGenerationIndex {

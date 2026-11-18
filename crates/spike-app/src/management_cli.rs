@@ -883,9 +883,7 @@ pub(super) fn run_proxy_runtime_status(
         Err(error) => return Ok(report_control_error(error)),
     };
     if let Some(name) = args.name {
-        policies
-            .policies
-            .retain(|policy| policy.name.eq_ignore_ascii_case(&name));
+        policies.policies.retain(|policy| policy.name == name);
         if policies.policies.is_empty() {
             eprintln!("policy not found: {name}");
             return Ok(ExitCode::FAILURE);
@@ -1339,7 +1337,7 @@ fn unassignable_settings(
                 .as_ref()?
                 .groups
                 .iter()
-                .all(|known| known.name != *group && !known.name.eq_ignore_ascii_case(group))
+                .all(|known| known.name != *group)
                 .then(|| format!("{} (unknown policy group)", change.key)),
             SetAction::Feature { name, .. } => {
                 match features.as_ref()?.features.iter().find(|f| f.name == *name) {

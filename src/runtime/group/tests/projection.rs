@@ -128,7 +128,7 @@ async fn cached_projection_retains_underlying_and_ancestor_identity() {
 async fn derived_members_keep_distinct_tcp_udp_samples() {
     let engine = engine_from_profile(
         "[Proxy]\nLeaf=http,leaf.example.test,8080\nRelayA=http,a.example.test,8080\nRelayB=http,b.example.test,8080\n\
-        [Proxy Group]\nLeft=select,Leaf,underlying-proxy=RelayA\nRight=select,lEaF,underlying-proxy=RelayB\nRoot=load-balance,Left,Right\n",
+        [Proxy Group]\nLeft=select,Leaf,underlying-proxy=RelayA\nRight=select,Leaf,underlying-proxy=RelayB\nRoot=load-balance,Left,Right\n",
     );
     let now = Instant::now();
     {

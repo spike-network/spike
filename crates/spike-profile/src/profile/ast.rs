@@ -242,9 +242,7 @@ pub const BUILTIN_POLICIES: &[&str] = &[
 ];
 
 pub fn is_builtin_reject_policy(name: &str) -> bool {
-    BUILTIN_REJECT_POLICIES
-        .iter()
-        .any(|policy| policy.eq_ignore_ascii_case(name))
+    BUILTIN_REJECT_POLICIES.contains(&name)
 }
 
 impl Profile {

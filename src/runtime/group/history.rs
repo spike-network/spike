@@ -451,7 +451,7 @@ pub(super) fn invalidate_missing_probe_history(
                     .iter()
                     .chain(parent_group.default_member.iter())
                 {
-                    if member.eq_ignore_ascii_case(&group.name) {
+                    if member == &group.name {
                         state.health.remove(&health_key(&parent_group.name, member));
                     }
                 }

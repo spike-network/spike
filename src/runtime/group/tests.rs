@@ -554,7 +554,7 @@ async fn compatible_load_balance_affinity_survives_engine_reload() {
              Keep = direct\n\
              New = direct\n\
              [Proxy Group]\n\
-             balance = load-balance, New, Keep, persistent=true\n",
+             Balance = load-balance, New, Keep, persistent=true\n",
     );
     current
         .inherit_compatible_group_state(previous.as_ref())
@@ -564,11 +564,11 @@ async fn compatible_load_balance_affinity_survives_engine_reload() {
     assert_eq!(
         state
             .sticky
-            .get("balance\\0example.test")
+            .get("Balance\\0example.test")
             .map(|affinity| affinity.member.as_str()),
         Some("Keep")
     );
-    assert!(!state.sticky.contains_key("balance\\0removed.example.test"));
+    assert!(!state.sticky.contains_key("Balance\\0removed.example.test"));
     assert_eq!(state.sticky.len(), 1);
 }
 
@@ -1043,7 +1043,7 @@ fn group_probe_cache_snapshot_reports_freshness_and_deadline() {
 #[tokio::test]
 async fn background_probe_kicks_are_single_flight_and_respect_interval() {
     let engine = engine_from_profile("[Proxy Group]\nAuto = url-test, REJECT, interval=60\n");
-    let group = engine.table().find_group("auto").unwrap().clone();
+    let group = engine.table().find_group("Auto").unwrap().clone();
     let hook = install_probe_batch_hook(&engine);
 
     for _ in 0..32 {
@@ -1056,7 +1056,7 @@ async fn background_probe_kicks_are_single_flight_and_respect_interval() {
     assert_eq!(hook.starts.load(Ordering::SeqCst), 1);
 
     hook.release();
-    wait_for_probe_flight(&engine, "AUTO").await;
+    wait_for_probe_flight(&engine, "Auto").await;
     assert!(engine.state.read().await.last_eval.contains_key("Auto"));
 
     for _ in 0..8 {
@@ -1136,7 +1136,7 @@ async fn concurrent_evaluate_before_use_callers_wait_for_one_probe_batch() {
         let barrier = Arc::clone(&barrier);
         callers.push(tokio::spawn(async move {
             barrier.wait().await;
-            engine.resolve_udp_leaf("auto", "example.test").await
+            engine.resolve_udp_leaf("Auto", "example.test").await
         }));
     }
 
@@ -1242,7 +1242,7 @@ async fn zero_interval_evaluate_followers_share_the_completed_probe_batch() {
         let engine = Arc::clone(&engine);
         followers.push(tokio::spawn(async move {
             engine
-                .resolve_udp_leaf("auto", &format!("follower-{index}.test"))
+                .resolve_udp_leaf("Auto", &format!("follower-{index}.test"))
                 .await
         }));
     }
@@ -1416,43 +1416,6 @@ async fn large_probe_batch_shares_one_group_snapshot() {
 }
 
 #[tokio::test]
-async fn differently_cased_group_names_share_one_probe_flight() {
-    let engine = engine_from_profile(
-        "[Proxy Group]\nAuto = url-test, REJECT, interval=60, evaluate-before-use=true\n",
-    );
-    let canonical = engine.table().find_group("Auto").unwrap().clone();
-    let mut differently_cased = canonical.clone();
-    differently_cased.name = "aUtO".into();
-    let hook = install_probe_batch_hook(&engine);
-    let first = {
-        let engine = Arc::clone(&engine);
-        tokio::spawn(async move {
-            engine.run_probes_parallel(&canonical, None).await;
-        })
-    };
-    let second = {
-        let engine = Arc::clone(&engine);
-        tokio::spawn(async move {
-            engine.run_probes_parallel(&differently_cased, None).await;
-        })
-    };
-
-    wait_for_probe_starts(&hook, 1).await;
-    for _ in 0..8 {
-        tokio::task::yield_now().await;
-    }
-    assert_eq!(hook.starts.load(Ordering::SeqCst), 1);
-    assert!(!first.is_finished());
-    assert!(!second.is_finished());
-
-    hook.release();
-    first.await.unwrap();
-    second.await.unwrap();
-    assert_eq!(hook.starts.load(Ordering::SeqCst), 1);
-    assert!(engine.state.read().await.last_eval.contains_key("Auto"));
-}
-
-#[tokio::test]
 async fn cancelled_probe_leader_wakes_follower_to_retry_before_last_eval() {
     let engine = engine_from_profile(
         "[Proxy Group]\nAuto = url-test, REJECT, interval=60, evaluate-before-use=true\n",
@@ -1609,18 +1572,21 @@ Outer = select, Inner, Chained, underlying-proxy=GroupEntry
 
     // Selections saved with the declared name map to the derived member.
     assert_eq!(
-        engine.select_member("DirectGroup", "leaf").await.unwrap(),
+        engine.select_member("DirectGroup", "Leaf").await.unwrap(),
         ("DirectGroup".into(), "Leaf (via GroupEntry)".into())
     );
     assert!(engine.select_member("Outer", "Leaf").await.is_err());
     // Group tests resolve member names the same way.
     let table = engine.table();
     let direct_group = table.find_group("DirectGroup").unwrap();
-    for requested in ["leaf", "leaf (via groupentry)"] {
+    for requested in ["Leaf", "Leaf (via GroupEntry)"] {
         assert_eq!(
             table.group_member(direct_group, requested).as_deref(),
             Some("Leaf (via GroupEntry)")
         );
+    }
+    for requested in ["leaf", "leaf (via groupentry)"] {
+        assert_eq!(table.group_member(direct_group, requested), None);
     }
     assert_eq!(table.group_member(direct_group, "Chained"), None);
     assert_eq!(
@@ -2098,7 +2064,7 @@ Smart = smart, A, B
     assert!(!smart_conn.kill_requested());
 
     let summary = engine
-        .retest_active_routes_for_group("foo")
+        .retest_active_routes_for_group("Foo")
         .await
         .expect("explicit active-route retest");
     assert_eq!(summary.examined, 3);
@@ -3124,7 +3090,7 @@ fn smart_site_expiry_cleanup_is_interval_throttled() {
 }
 
 #[test]
-fn smart_site_affinity_keeps_case_and_strict_ttl_semantics() {
+fn smart_site_affinity_folds_host_case_and_keeps_strict_ttl_semantics() {
     let engine = engine_from_profile(
         r#"
 [Proxy]
@@ -3150,9 +3116,9 @@ Adaptive = smart, A, B
         );
     }
     state.insert_smart_site(
-        smart_site_key("aDaPtIvE", "EXAMPLE.COM", "tcp"),
+        smart_site_key("Adaptive", "EXAMPLE.COM", "tcp"),
         smart_site_record(
-            "b",
+            "B",
             true,
             Some(5),
             now - SMART_SITE_TTL + Duration::from_millis(1),
@@ -3160,7 +3126,7 @@ Adaptive = smart, A, B
     );
 
     let within_ttl = smart_order(group, "example.com", "TCP", &state, now, 0).0;
-    assert!(within_ttl[0].eq_ignore_ascii_case("B"));
+    assert_eq!(within_ttl[0], "B");
 
     let at_ttl = smart_order(
         group,
@@ -3190,12 +3156,12 @@ AdaptiveExtra = smart, Alpha, Beta
     {
         let mut state = engine.state.write().await;
         state.insert_smart_site(
-            smart_site_key("ADAPTIVE", "old.example", "tcp"),
-            smart_site_record("aLpHa", true, Some(11), now - Duration::from_secs(3)),
+            smart_site_key("Adaptive", "old.example", "tcp"),
+            smart_site_record("Alpha", true, Some(11), now - Duration::from_secs(3)),
         );
         state.insert_smart_site(
-            smart_site_key("adaptive", "new.example", "TCP"),
-            smart_site_record("ALPHA", true, Some(22), now - Duration::from_secs(2)),
+            smart_site_key("Adaptive", "new.example", "TCP"),
+            smart_site_record("Alpha", true, Some(22), now - Duration::from_secs(2)),
         );
         state.insert_smart_site(
             smart_site_key("Adaptive", "failed.example", "Tcp"),
@@ -5021,7 +4987,7 @@ U = url-test, DIRECT, REJECT
 }
 
 #[tokio::test]
-async fn normalized_generation_index_is_constant_time_for_mixed_case_large_tables() {
+async fn generation_index_is_keyed_by_exact_policy_names_for_large_tables() {
     let mut source = String::from("[Proxy]\n");
     for index in 0..512 {
         source.push_str(&format!(
@@ -5030,8 +4996,9 @@ async fn normalized_generation_index_is_constant_time_for_mixed_case_large_table
         ));
     }
     source.push_str(
-            "[Proxy Group]\nMixedCaseGroup = select, Node0, Node511\nOuterGroup = select, mixedcasegroup\n",
-        );
+        "[Proxy Group]\nMixedCaseGroup = select, Node0, Node511\nOuterGroup = select, MixedCaseGroup\n\
+         mixedcasegroup = select, Node0\n",
+    );
     let engine = engine_from_profile(&source);
     let key = policy_identity_key("MixedCaseGroup");
 
@@ -5043,16 +5010,19 @@ async fn normalized_generation_index_is_constant_time_for_mixed_case_large_table
             .all(|name| *name == policy_identity_key(name))
     );
     let initial = engine.policy_generation_by_key(&key).unwrap();
-    assert_eq!(engine.policy_generation("MIXEDCASEGROUP"), Some(initial));
+    let lowercase = engine.policy_generation("mixedcasegroup").unwrap();
+    assert_eq!(engine.policy_generation("MIXEDCASEGROUP"), None);
     engine
-        .select_member("mixedcasegroup", "node511")
+        .select_member("MixedCaseGroup", "Node511")
         .await
         .unwrap();
     assert_ne!(engine.policy_generation_by_key(&key), Some(initial));
+    assert_eq!(engine.policy_generation("mixedcasegroup"), Some(lowercase));
     assert_eq!(
-        engine.policy_generation("OUTERGROUP"),
-        engine.policy_generation_by_key("outergroup")
+        engine.policy_generation("OuterGroup"),
+        engine.policy_generation_by_key("OuterGroup")
     );
+    assert_eq!(engine.policy_generation("OUTERGROUP"), None);
 }
 
 #[tokio::test]

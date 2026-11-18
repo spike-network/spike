@@ -1264,9 +1264,7 @@ fn is_supported_module_section(section: &Section) -> bool {
 }
 
 fn matches_internal_rule_policy(policy: &str) -> bool {
-    policy.eq_ignore_ascii_case("DIRECT")
-        || policy.eq_ignore_ascii_case("REJECT")
-        || policy.eq_ignore_ascii_case("REJECT-TINYGIF")
+    matches!(policy, "DIRECT" | "REJECT" | "REJECT-TINYGIF")
 }
 
 fn section_error(section: &Section, message: impl Into<String>) -> ParseError {

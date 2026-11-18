@@ -129,7 +129,7 @@ impl GroupTestTaskManager {
         let member = if leaves.len() == 1
             && requested
                 .as_ref()
-                .is_some_and(|name| name.eq_ignore_ascii_case(&leaves[0].member))
+                .is_some_and(|name| name.eq(&leaves[0].member))
         {
             requested.clone()
         } else if leaves.len() == 1 {
@@ -148,7 +148,7 @@ impl GroupTestTaskManager {
             if let Some(existing) = state.tasks.values().find_map(|entry| {
                 (!task_status_is_terminal(entry.task.status)
                     && entry.task.revision == revision
-                    && entry.task.group.eq_ignore_ascii_case(&definition.name)
+                    && entry.task.group == definition.name
                     && entry.task.requested_member == requested)
                     .then(|| entry.task.clone())
             }) {
@@ -598,9 +598,7 @@ fn group_members(
     }
     let mut members = definition.members.clone();
     if let Some(default) = &definition.default_member
-        && !members
-            .iter()
-            .any(|member| member.eq_ignore_ascii_case(default))
+        && !members.iter().any(|member| member == default)
     {
         members.push(default.clone());
     }

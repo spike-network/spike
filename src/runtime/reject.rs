@@ -27,7 +27,7 @@ pub enum RejectPolicy {
 
 impl RejectPolicy {
     pub(crate) fn from_name(name: &str) -> Option<Self> {
-        match name.trim().to_ascii_uppercase().as_str() {
+        match name.trim() {
             "REJECT" | "REJECT-UNSUPPORTED-UDP" => Some(Self::Reject),
             "REJECT-DROP" => Some(Self::Drop),
             "REJECT-NO-DROP" => Some(Self::NoDrop),

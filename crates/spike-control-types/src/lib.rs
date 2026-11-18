@@ -1870,11 +1870,9 @@ pub struct ControlConnectionGroupStep {
 
 impl ControlConnectionRouteDecision {
     pub fn from_policy_chain(policy_chain: Vec<String>, node: Option<String>) -> Self {
-        let node_index = node.as_ref().and_then(|node| {
-            policy_chain
-                .iter()
-                .position(|policy| policy.eq_ignore_ascii_case(node))
-        });
+        let node_index = node
+            .as_ref()
+            .and_then(|node| policy_chain.iter().position(|policy| policy == node));
         let primary_chain = node_index
             .and_then(|index| policy_chain.get(..=index))
             .unwrap_or(&policy_chain);

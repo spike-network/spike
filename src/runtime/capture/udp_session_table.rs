@@ -61,7 +61,7 @@ impl TransparentUdpRouteState {
         root_generation: u64,
     ) -> bool {
         self.identity.revision == revision
-            && self.identity.policy.eq_ignore_ascii_case(policy)
+            && self.identity.policy == policy
             && self.root_generation == root_generation
     }
 
@@ -665,8 +665,7 @@ async fn establish_session(
     let previous_choices = previous
         .as_ref()
         .filter(|state| {
-            state.identity.revision == snapshot.revision
-                && state.identity.policy.eq_ignore_ascii_case(&route.policy)
+            state.identity.revision == snapshot.revision && state.identity.policy == route.policy
         })
         .map(|state| state.group_choices.clone());
     let resolved = if let Some(choices) = previous_choices {
@@ -924,10 +923,12 @@ mod tests {
 
         let mut mixed_case = route_state();
         mixed_case.identity.policy = policy_identity_key("MixedCaseGroup");
-        let first_packet_key = mixed_case.identity.policy.clone();
-        mixed_case.identity.policy = policy_identity_key("mIXEDcASEgROUP");
-        assert_eq!(mixed_case.identity.policy, first_packet_key);
-        assert!(mixed_case.leaf_is_current(7, "MIXEDCASEGROUP", 11));
+        assert_ne!(
+            policy_identity_key("mIXEDcASEgROUP"),
+            mixed_case.identity.policy
+        );
+        assert!(mixed_case.leaf_is_current(7, "MixedCaseGroup", 11));
+        assert!(!mixed_case.leaf_is_current(7, "MIXEDCASEGROUP", 11));
     }
 
     #[derive(Debug)]

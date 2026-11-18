@@ -148,16 +148,19 @@ pub(super) fn validate_policy_name(
     if name.is_empty() || name.trim() != name || name.contains(['\r', '\n', '\0', '=']) {
         return Err("policy name must be nonempty single-line text without '='".into());
     }
-    if BUILTIN_POLICIES
-        .iter()
-        .any(|builtin| builtin.eq_ignore_ascii_case(name))
-    {
+    if BUILTIN_POLICIES.contains(&name) {
         return Err("policy name conflicts with a built-in policy".into());
     }
-    if profile.sections.iter().filter(|section| matches!(section.name.as_str(), "Proxy" | "Proxy Group"))
+    if profile
+        .sections
+        .iter()
+        .filter(|section| matches!(section.name.as_str(), "Proxy" | "Proxy Group"))
         .flat_map(|section| &section.entries)
-        .any(|entry| matches!(entry, Entry::Named { name: existing, .. } if existing.eq_ignore_ascii_case(name)
-            && !except.is_some_and(|old| existing.eq_ignore_ascii_case(old)))) {
+        .any(|entry| {
+            matches!(entry, Entry::Named { name: existing, .. } if existing == name
+            && !except.is_some_and(|old| existing == old))
+        })
+    {
         return Err("policy name conflicts with an existing policy".into());
     }
     Ok(())
@@ -412,15 +415,14 @@ pub fn delete_proxy_profile_entry(
     if !candidate
         .all_policy_names()
         .iter()
-        .any(|name| name.eq_ignore_ascii_case(&selected.name))
+        .any(|name| name == &selected.name)
     {
         result = super::ponte_editor::remove_policy_references(&result, &selected.name, None)?.0;
         candidate = parse_str(&result, &options).map_err(|error| error.to_string())?;
         for entry in proxy_profile_entries(&result)? {
             if let Some(definition) = entry.definition
                 && definition.parameters.iter().any(|(key, value)| {
-                    key.eq_ignore_ascii_case("underlying-proxy")
-                        && value.eq_ignore_ascii_case(&selected.name)
+                    key.eq_ignore_ascii_case("underlying-proxy") && value == &selected.name
                 })
             {
                 return Err(
@@ -695,15 +697,27 @@ mod tests {
             added,
             source.replace("[Rule]", "New = http, proxy.example.test, 8080\r\n[Rule]")
         );
-        assert!(add_proxy_profile_entry(&added, "new", &definition).is_err());
+        assert!(add_proxy_profile_entry(&added, "New", &definition).is_err());
         assert!(add_proxy_profile_entry(source, "DIRECT", &definition).is_err());
+        assert!(add_proxy_profile_entry(source, "REJECT", &definition).is_err());
+        assert!(
+            add_proxy_profile_entry(
+                "[Proxy Group]\nGroup = select,DIRECT\n",
+                "Group",
+                &definition
+            )
+            .is_err()
+        );
+        // Policy names are case-sensitive, so case variants are new names.
+        assert!(add_proxy_profile_entry(&added, "new", &definition).is_ok());
+        assert!(add_proxy_profile_entry(source, "direct", &definition).is_ok());
         assert!(
             add_proxy_profile_entry(
                 "[Proxy Group]\nGroup = select,DIRECT\n",
                 "group",
                 &definition
             )
-            .is_err()
+            .is_ok()
         );
         for name in [
             "",
@@ -777,8 +791,12 @@ mod tests {
                 .is_err()
         );
         assert!(
-            duplicate_proxy_profile_entry(source, row.line, &row.raw_line, "example", &definition)
+            duplicate_proxy_profile_entry(source, row.line, &row.raw_line, "Example", &definition)
                 .is_err()
+        );
+        assert!(
+            duplicate_proxy_profile_entry(source, row.line, &row.raw_line, "example", &definition)
+                .is_ok()
         );
     }
 

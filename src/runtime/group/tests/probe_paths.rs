@@ -583,8 +583,8 @@ async fn shared_dag_owner_index_and_probe_expansion_have_separate_bounds() {
 async fn duplicate_candidates_and_defaults_do_not_repeat_membership_paths() {
     let engine = engine_from_profile(
         "[Proxy]\nLeaf=socks5,leaf.example.test,1080\n\
-         [Proxy Group]\nInner=url-test,Leaf,leaf,default=Leaf\n\
-         Root=url-test,Inner,inner,default=Inner\n",
+         [Proxy Group]\nInner=url-test,Leaf,Leaf,default=Leaf\n\
+         Root=url-test,Inner,Inner,default=Inner\n",
     );
     let root = engine.table().find_group("Root").unwrap();
     let targets = engine

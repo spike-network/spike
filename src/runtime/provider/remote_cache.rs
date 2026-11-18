@@ -979,7 +979,7 @@ async fn classify_remote_fetch(
         .filter(|error| error.contains("has no members"))
         .map(str::to_string);
     let empty_group = bootstrap_error.is_some();
-    let uses_direct = empty_group || route.policy.eq_ignore_ascii_case("DIRECT");
+    let uses_direct = empty_group || route.policy == "DIRECT";
     let route_policy = route.policy.clone();
     let selected_policy = if empty_group {
         "DIRECT".to_string()
