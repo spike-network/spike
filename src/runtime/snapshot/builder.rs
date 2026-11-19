@@ -735,9 +735,7 @@ async fn load_snapshot_inner(
         }
         None => {
             geoip::load_geoip_with_bundled(
-                general.geoip_maxmind_url.as_deref(),
-                general.asn_maxmind_url.as_deref(),
-                general.disable_geoip_db_auto_update,
+                geoip::GeoipSources::from_general(&general),
                 &source_directories.cache_dir,
                 options.refresh_geoip,
                 options.force_provider_refresh,

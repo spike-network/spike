@@ -382,21 +382,35 @@ pub async fn read_editor_geoip_binding(
     })
 }
 
+/// Configured GeoIP download sources and their auto-update switch.
+#[derive(Clone, Copy, Default)]
+pub(crate) struct GeoipSources<'a> {
+    pub(crate) maxmind_url: Option<&'a str>,
+    pub(crate) asn_url: Option<&'a str>,
+    pub(crate) disable_auto_update: bool,
+}
+
+impl<'a> GeoipSources<'a> {
+    pub(crate) fn from_general(general: &'a crate::runtime::general::GeneralSettings) -> Self {
+        Self {
+            maxmind_url: general.geoip_maxmind_url.as_deref(),
+            asn_url: general.asn_maxmind_url.as_deref(),
+            disable_auto_update: general.disable_geoip_db_auto_update,
+        }
+    }
+}
+
 /// Load geoip: env path → cache path → optional download from URL.
 #[cfg(test)]
-pub async fn load_geoip(
-    maxmind_url: Option<&str>,
-    asn_url: Option<&str>,
-    disable_auto_update: bool,
+pub(crate) async fn load_geoip(
+    sources: GeoipSources<'_>,
     cache_root: &Path,
     refresh_if_due: bool,
     force_refresh: bool,
     fetch_policy: &crate::runtime::provider::remote_cache::RemoteFetchPolicy,
 ) -> Result<Arc<GeoDb>> {
     load_geoip_with_bundled(
-        maxmind_url,
-        asn_url,
-        disable_auto_update,
+        sources,
         cache_root,
         refresh_if_due,
         force_refresh,
@@ -406,17 +420,19 @@ pub async fn load_geoip(
     .await
 }
 
-#[allow(clippy::too_many_arguments)]
 pub(crate) async fn load_geoip_with_bundled(
-    maxmind_url: Option<&str>,
-    asn_url: Option<&str>,
-    disable_auto_update: bool,
+    sources: GeoipSources<'_>,
     cache_root: &Path,
     refresh_if_due: bool,
     force_refresh: bool,
     fetch_policy: &crate::runtime::provider::remote_cache::RemoteFetchPolicy,
     bundled: &BundledGeodata,
 ) -> Result<Arc<GeoDb>> {
+    let GeoipSources {
+        maxmind_url,
+        asn_url,
+        disable_auto_update,
+    } = sources;
     let path = db_path(cache_root);
     let asn_path = asn_db_path(cache_root);
     let (read_country, _) = bundled.read_paths(cache_root)?;
@@ -679,10 +695,16 @@ mod tests {
             asn: Some(asn.clone()),
         };
         let policy = crate::runtime::provider::remote_cache::RemoteFetchPolicy::default();
-        let loaded =
-            load_geoip_with_bundled(None, None, false, &cache, true, false, &policy, &bundled)
-                .await
-                .unwrap();
+        let loaded = load_geoip_with_bundled(
+            GeoipSources::default(),
+            &cache,
+            true,
+            false,
+            &policy,
+            &bundled,
+        )
+        .await
+        .unwrap();
         assert_eq!(loaded.database_info().unwrap().0, "GeoLite2-Country");
         assert_eq!(loaded.asn_database_info().unwrap().0, "GeoLite2-ASN");
         assert_eq!(loaded.bundled(), &bundled);
@@ -725,10 +747,16 @@ mod tests {
         assert_eq!(draft.editor_source_binding(), Some(first));
         assert_eq!(std::fs::read(&country).unwrap(), country_bytes);
         assert_eq!(std::fs::read(&asn).unwrap(), asn_bytes);
-        let cached =
-            load_geoip_with_bundled(None, None, false, &cache, false, false, &policy, &bundled)
-                .await
-                .unwrap();
+        let cached = load_geoip_with_bundled(
+            GeoipSources::default(),
+            &cache,
+            false,
+            false,
+            &policy,
+            &bundled,
+        )
+        .await
+        .unwrap();
         assert_eq!(
             cached.source_path(crate::runtime::ControlGeodataDatabase::Country),
             Some(db_path(&cache).as_path())
@@ -1175,20 +1203,50 @@ mod tests {
             (Some("file:///mock-country.mmdb"), None),
             (None, Some("file:///mock-asn.mmdb")),
         ] {
-            let cached = load_geoip(country_url, asn_url, true, &fixture.0, true, false, &policy)
-                .await
-                .unwrap();
+            let cached = load_geoip(
+                GeoipSources {
+                    maxmind_url: country_url,
+                    asn_url,
+                    disable_auto_update: true,
+                },
+                &fixture.0,
+                true,
+                false,
+                &policy,
+            )
+            .await
+            .unwrap();
             assert!(cached.loaded());
             assert!(cached.asn_database_info().is_some());
             assert!(
-                load_geoip(country_url, asn_url, true, &fixture.0, false, true, &policy)
-                    .await
-                    .unwrap()
-                    .loaded()
-            );
-            let forced = load_geoip(country_url, asn_url, true, &fixture.0, true, true, &policy)
+                load_geoip(
+                    GeoipSources {
+                        maxmind_url: country_url,
+                        asn_url,
+                        disable_auto_update: true
+                    },
+                    &fixture.0,
+                    false,
+                    true,
+                    &policy
+                )
                 .await
-                .unwrap();
+                .unwrap()
+                .loaded()
+            );
+            let forced = load_geoip(
+                GeoipSources {
+                    maxmind_url: country_url,
+                    asn_url,
+                    disable_auto_update: true,
+                },
+                &fixture.0,
+                true,
+                true,
+                &policy,
+            )
+            .await
+            .unwrap();
             assert!(forced.loaded());
             assert!(forced.asn_database_info().is_some());
             assert_eq!(std::fs::read(db_path(&fixture.0)).unwrap(), country);
@@ -1224,9 +1282,11 @@ mod tests {
         });
 
         let db = load_geoip(
-            None,
-            Some(&url),
-            false,
+            GeoipSources {
+                maxmind_url: None,
+                asn_url: Some(&url),
+                disable_auto_update: false,
+            },
             &root,
             true,
             false,
@@ -1258,9 +1318,11 @@ mod tests {
         let database = tokio::time::timeout(
             std::time::Duration::from_millis(100),
             load_geoip(
-                Some(&url),
-                None,
-                false,
+                GeoipSources {
+                    maxmind_url: Some(&url),
+                    asn_url: None,
+                    disable_auto_update: false,
+                },
                 &root,
                 false,
                 false,

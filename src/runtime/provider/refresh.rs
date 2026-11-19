@@ -891,9 +891,11 @@ mod tests {
                 .is_empty()
         );
         let database = crate::runtime::geoip::load_geoip_with_bundled(
-            None,
-            None,
-            true,
+            crate::runtime::geoip::GeoipSources {
+                maxmind_url: None,
+                asn_url: None,
+                disable_auto_update: true,
+            },
             &root,
             false,
             false,
