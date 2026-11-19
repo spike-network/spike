@@ -271,6 +271,7 @@ fn native_control_routes() -> AxumRouter<ControlApiState> {
         )
         .route("/events", get(control_events))
         .route("/events/stream", get(control_event_stream))
+        .route("/refresh/stream", get(control_refresh_stream))
         .route("/groups", get(control_groups))
         .route("/groups/test", post(control_group_test))
         .route(
@@ -2107,6 +2108,33 @@ async fn control_event_stream(
         query.kind,
         ControlStreamMode::Events,
     )
+}
+
+/// Server-sent `refresh` events with `{"connections": n, "http_capture": n}`,
+/// first the current values and then one per announced change. Separate from
+/// the event journal: it has no ids, history or resume.
+async fn control_refresh_stream(State(state): State<ControlApiState>) -> Response {
+    fn refresh_event(
+        revisions: &crate::runtime::observability::refresh::RefreshRevisions,
+    ) -> Result<SseEvent, Infallible> {
+        Ok(SseEvent::default()
+            .event("refresh")
+            .data(serde_json::to_string(revisions).unwrap_or_else(|_| "{}".to_owned())))
+    }
+    let mut receiver = state.plane.refresh_changes();
+    let first = refresh_event(&receiver.borrow_and_update());
+    let live = stream::unfold(receiver, |mut receiver| async move {
+        receiver.changed().await.ok()?;
+        let event = refresh_event(&receiver.borrow_and_update());
+        Some((event, receiver))
+    });
+    Sse::new(stream::iter([first]).chain(live))
+        .keep_alive(
+            KeepAlive::new()
+                .interval(Duration::from_secs(15))
+                .text("keep-alive"),
+        )
+        .into_response()
 }
 
 async fn control_log_stream(
@@ -4073,6 +4101,7 @@ mod tests {
         for uri in [
             "/spike/events/stream?x-key=mock-secret",
             "/spike/logs/stream?X-Key=mock-secret",
+            "/spike/refresh/stream?x-key=mock-secret",
             "/spike/status?x-key=mock-secret",
             "/spike/reload?x-key=mock-secret",
             "/spike/metrics?x-key=mock-secret",

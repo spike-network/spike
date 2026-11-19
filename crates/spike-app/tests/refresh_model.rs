@@ -1,5 +1,5 @@
 //! The refresh model over HTTP: summaries, the connection change feed and the
-//! change notifications on the event stream, against a real runtime.
+//! refresh stream, against a real runtime.
 
 use serde_json::Value;
 use std::net::{Ipv4Addr, SocketAddr};
@@ -69,6 +69,62 @@ async fn control_json(port: u16, path: &str) -> Value {
     serde_json::from_str(body).unwrap()
 }
 
+/// Reads `refresh` events from `GET /spike/refresh/stream`.
+struct RefreshStream {
+    stream: TcpStream,
+    buffer: String,
+}
+
+impl RefreshStream {
+    async fn open(port: u16) -> Self {
+        let mut stream = TcpStream::connect(loopback(port)).await.unwrap();
+        stream
+            .write_all(
+                b"GET /spike/refresh/stream HTTP/1.1\r\nHost: localhost\r\nAccept: text/event-stream\r\n\r\n",
+            )
+            .await
+            .unwrap();
+        Self {
+            stream,
+            buffer: String::new(),
+        }
+    }
+
+    /// The data of the next `refresh` event, or `None` after `wait`.
+    async fn next(&mut self, wait: Duration) -> Option<Value> {
+        let deadline = tokio::time::Instant::now() + wait;
+        loop {
+            if self.buffer.starts_with("HTTP/1.1") {
+                if let Some(end) = self.buffer.find("\r\n\r\n") {
+                    let head: String = self.buffer.drain(..end + 4).collect();
+                    assert!(head.starts_with("HTTP/1.1 200"), "{head}");
+                    continue;
+                }
+            } else if let Some(end) = self.buffer.find("\n\n") {
+                let block: String = self.buffer.drain(..end + 2).collect();
+                if let Some(data) = block
+                    .lines()
+                    .find_map(|line| line.strip_prefix("data:"))
+                    .filter(|_| block.contains("event: refresh"))
+                {
+                    return Some(serde_json::from_str(data.trim()).unwrap());
+                }
+                continue;
+            }
+            let mut chunk = [0u8; 1024];
+            let read = tokio::time::timeout_at(deadline, self.stream.read(&mut chunk))
+                .await
+                .ok()?
+                .unwrap();
+            if read == 0 {
+                return None;
+            }
+            self.buffer
+                .push_str(&String::from_utf8_lossy(&chunk[..read]));
+        }
+    }
+}
+
 async fn eventually(what: &str, mut check: impl AsyncFnMut() -> bool) {
     for _ in 0..100 {
         if check().await {
@@ -128,6 +184,10 @@ async fn summaries_and_the_connection_change_feed_follow_a_live_connection() {
             .is_some_and(|ns| !ns.is_empty())
     );
     assert!(summary["http_capture"]["cursor"].as_str().is_some());
+    let event_sequence = summary["event_sequence"].as_u64().unwrap();
+    let mut refresh = RefreshStream::open(api_port).await;
+    let current = refresh.next(Duration::from_secs(5)).await.unwrap();
+    assert!(current["connections"].is_u64() && current["http_capture"].is_u64());
     let info = control_json(api_port, "/spike/api").await;
     assert_eq!(info["features"]["refresh_model"], 1);
 
@@ -204,14 +264,22 @@ async fn summaries_and_the_connection_change_feed_follow_a_live_connection() {
     })
     .await;
     origin_task.await.unwrap();
-    // Both the start and the removal were announced as debug-level hints.
-    eventually("a connections.changed event", async || {
-        let events = control_json(api_port, "/spike/events?kind=connections.changed").await;
-        let events = events["events"].as_array().unwrap();
-        !events.is_empty()
-            && events
-                .iter()
-                .all(|event| event["severity"] == "debug" && event["data"]["revision"].is_u64())
-    })
-    .await;
+    // The start and the removal were announced on the refresh stream, with
+    // a revision at least as new as the feed's cursor.
+    let mut announced = current["connections"].as_u64().unwrap();
+    while let Some(update) = refresh.next(Duration::from_secs(2)).await {
+        announced = announced.max(update["connections"].as_u64().unwrap());
+    }
+    let summary = control_json(api_port, "/spike/refresh/summary").await;
+    assert_eq!(announced, summary["connections"]["revision"]);
+    // The notifications stay out of the event journal.
+    assert!(summary["event_sequence"].as_u64().unwrap() >= event_sequence);
+    let events = control_json(api_port, "/spike/events?limit=500").await;
+    assert!(
+        events["events"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|event| !event["kind"].as_str().unwrap().ends_with(".changed"))
+    );
 }

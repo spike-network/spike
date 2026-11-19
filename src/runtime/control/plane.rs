@@ -1496,6 +1496,14 @@ impl ControlPlane {
         }
     }
 
+    /// Announced revisions behind `GET /spike/refresh/stream`.
+    pub(crate) fn refresh_changes(
+        &self,
+    ) -> tokio::sync::watch::Receiver<crate::runtime::observability::refresh::RefreshRevisions>
+    {
+        self.conn_log.refresh_changes()
+    }
+
     /// Live and recent connections visible under the memory filter, grouped by process.
     pub async fn processes(&self) -> crate::runtime::ControlProcesses {
         let snapshot = self.conn_log.snapshot_shared().await;

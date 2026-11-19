@@ -1,4 +1,4 @@
-use crate::runtime::observability::events::ChangeNotifier;
+use crate::runtime::observability::refresh::ChangeNotifier;
 use crate::runtime::{
     CONTROL_HTTP_CAPTURE_SCHEMA_VERSION, ControlClientMetadata, ControlHttpCaptureChanges,
     ControlHttpCaptureEdit, ControlHttpCaptureFilter, ControlHttpCaptureFilterMode,
@@ -1128,12 +1128,13 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
-    async fn record_changes_publish_one_coalesced_notification() {
-        let events = crate::runtime::observability::events::RuntimeEventLog::new(64);
-        let notifier = ChangeNotifier::new("http-capture.changed", events.clone());
+    async fn record_changes_are_announced_once_per_window() {
+        use crate::runtime::observability::refresh::{RefreshChannel, RefreshList};
+        let channel = RefreshChannel::new();
+        let mut receiver = channel.subscribe();
         let store = HttpCaptureStore::with_notifier(
             std::env::temp_dir().join(format!("spike-http-capture-notify-{}", std::process::id())),
-            Some(notifier),
+            Some(channel.notifier(RefreshList::HttpCapture)),
         );
         store
             .configure(ControlHttpCaptureSettings {
@@ -1150,14 +1151,11 @@ mod tests {
                 .await
                 .unwrap();
         }
+        assert!(!receiver.has_changed().unwrap());
         tokio::time::sleep(std::time::Duration::from_secs(1)).await;
-        let published = events.snapshot(0, 100, Some("http-capture.changed")).events;
-        assert_eq!(published.len(), 1);
-        assert_eq!(published[0].severity, "debug");
-        assert_eq!(
-            published[0].data["revision"].as_u64(),
-            Some(store.summary().await.revision)
-        );
+        assert!(receiver.has_changed().unwrap());
+        let announced = receiver.borrow_and_update().http_capture;
+        assert_eq!(announced, store.summary().await.revision);
     }
 
     #[tokio::test]

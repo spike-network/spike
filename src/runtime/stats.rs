@@ -1,9 +1,9 @@
 //! In-process connection log for observability.
 
 use crate::runtime::ControlConnection;
-use crate::runtime::observability::events::{
-    CONNECTIONS_CHANGED_EVENT, ChangeNotifier, HTTP_CAPTURE_CHANGED_EVENT, RuntimeEventLog,
-    event_data,
+use crate::runtime::observability::events::{RuntimeEventLog, event_data};
+use crate::runtime::observability::refresh::{
+    ChangeNotifier, RefreshChannel, RefreshList, RefreshRevisions,
 };
 use anyhow::{Result, bail};
 use serde::{Deserialize, Serialize};
@@ -1439,6 +1439,8 @@ pub struct ConnectionLog {
     events: Option<Arc<RuntimeEventLog>>,
     runtime_metrics: Arc<RuntimeMetrics>,
     http_capture: Arc<crate::runtime::http_capture::HttpCaptureStore>,
+    /// Coalesced revision announcements for `/spike/refresh/stream`.
+    refresh: Arc<RefreshChannel>,
 }
 
 /// Live connections plus shared, immutable recent records.
@@ -1557,19 +1559,9 @@ impl ConnectionLog {
         let started = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map_or(0, |elapsed| elapsed.as_nanos() as u64);
-        let (connections_notifier, capture_notifier) = match &events {
-            Some(events) => (
-                Some(ChangeNotifier::new(
-                    CONNECTIONS_CHANGED_EVENT,
-                    Arc::clone(events),
-                )),
-                Some(ChangeNotifier::new(
-                    HTTP_CAPTURE_CHANGED_EVENT,
-                    Arc::clone(events),
-                )),
-            ),
-            None => (None, None),
-        };
+        let refresh = RefreshChannel::new();
+        let connections_notifier = refresh.notifier(RefreshList::Connections);
+        let capture_notifier = refresh.notifier(RefreshList::HttpCapture);
         Arc::new(Self {
             next_id: AtomicU64::new(1),
             snapshot_permits: tokio::sync::Semaphore::new(2),
@@ -1577,7 +1569,7 @@ impl ConnectionLog {
                 sequence: 0,
                 live: HashMap::new(),
                 recent: VecDeque::with_capacity(max_recent.min(256)),
-                notifier: connections_notifier,
+                notifier: Some(connections_notifier),
                 ..Default::default()
             }),
             max_recent: max_recent.max(16),
@@ -1587,10 +1579,16 @@ impl ConnectionLog {
             http_capture: Arc::new(
                 crate::runtime::http_capture::HttpCaptureStore::with_notifier(
                     capture_path,
-                    capture_notifier,
+                    Some(capture_notifier),
                 ),
             ),
+            refresh,
         })
+    }
+
+    /// Receiver of the announced connection and capture revisions.
+    pub(crate) fn refresh_changes(&self) -> tokio::sync::watch::Receiver<RefreshRevisions> {
+        self.refresh.subscribe()
     }
 
     pub(crate) fn http_capture(&self) -> Arc<crate::runtime::http_capture::HttpCaptureStore> {
@@ -2937,6 +2935,39 @@ mod metrics_and_error_tests {
         let (_, live, recent) = log.snapshot().await;
         assert!(live.is_empty());
         assert_eq!(recent[0].process.as_ref().unwrap().lookup, "matched");
+    }
+
+    #[tokio::test]
+    async fn connection_changes_leave_the_event_journal_alone() {
+        let events = RuntimeEventLog::new(64);
+        let log = ConnectionLog::new_inner(16, Some(Arc::clone(&events)), RuntimeMetrics::new());
+        let connection = log
+            .start(
+                "127.0.0.1:10000".into(),
+                "example.test".into(),
+                443,
+                "DIRECT".into(),
+                "tun-tcp",
+            )
+            .await;
+        let id = connection.id();
+        let (sequence, _) = events.metrics();
+        let retained = events.snapshot(0, 100, None).events.len();
+        let mut refresh = log.refresh_changes();
+        for index in 0..200 {
+            log.record_http_request(id, "GET".into(), format!("http://example.test/{index}"))
+                .await;
+        }
+        let newest = log.snapshot_shared().await.sequence;
+        tokio::time::timeout(
+            Duration::from_secs(5),
+            refresh.wait_for(|revisions| revisions.connections == newest),
+        )
+        .await
+        .expect("announcement")
+        .unwrap();
+        assert_eq!(events.metrics().0, sequence);
+        assert_eq!(events.snapshot(0, 100, None).events.len(), retained);
     }
 
     #[tokio::test]

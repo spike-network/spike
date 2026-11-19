@@ -1027,15 +1027,22 @@ endpoints and fields keep their behavior; everything here is additive.
    `GET /spike/http-capture/changes?since=<cursor>` is documented under HTTP
    capture sessions. `GET /spike/connections/changes?since=<cursor>` (embedded
    command `connections_changes` with `since`) does the same for connections.
-3. **Change notifications** on the event stream say when to fetch. The events
-   `connections.changed` and `http-capture.changed` have severity `debug` and
-   `data` of `{"revision": <n>}`. Each kind is coalesced: the first change
-   starts a window of about 200 ms and one event carrying the newest revision
-   is published when it ends, so a burst yields one event and the last change is
-   always announced. Treat an event as a hint to call the matching change feed,
-   not as a record: byte counter movement does not raise
-   `connections.changed`, so keep a slow poll of `live_stats` while a
-   connection view is visible. UIs that list events may filter on severity.
+3. **Refresh stream** tells a front end when to fetch.
+   `GET /spike/refresh/stream` is a server-sent event stream with the same
+   authentication as `/spike/events/stream`. Every event is named `refresh`
+   and has `data` of `{"connections": <n>, "http_capture": <n>}`: the newest
+   announced revision of each list. The first event carries the current
+   values and one more follows each announced change. A change starts a window
+   of about 200 ms; one event with the newest revisions closes it, so a burst
+   yields one event and the last change is always announced. Compare the
+   numbers with the revisions you applied and call the matching change feed
+   when they are newer. Events have no id and the stream cannot be resumed:
+   reconnect and use the first event. The stream is separate from the event
+   journal: it takes no event sequence, does not appear in `GET /spike/events`
+   or `/spike/events/stream`, and does not move `event_sequence`. Byte counter
+   movement does not raise `connections`, so keep a slow poll of `live_stats`
+   while a connection view is visible. Embedded hosts have no stream; they
+   poll `refresh_summary` and compare revisions.
 
 ### Connection change feed
 

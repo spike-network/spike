@@ -9,9 +9,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::{BTreeMap, VecDeque};
 use std::fmt::Debug;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
 use std::time::{SystemTime, UNIX_EPOCH};
 use tokio::sync::broadcast;
 use tracing::field::{Field, Visit};
@@ -33,71 +31,6 @@ struct EventState {
     recent_logs: VecDeque<Arc<ControlEvent>>,
     evicted_events_through: u64,
     evicted_logs_through: u64,
-}
-
-/// Event kinds that tell front ends a list has a newer revision.
-pub(crate) const CONNECTIONS_CHANGED_EVENT: &str = "connections.changed";
-pub(crate) const HTTP_CAPTURE_CHANGED_EVENT: &str = "http-capture.changed";
-
-/// Longest a change waits before its notification is published. Changes that
-/// arrive inside the window share one event, so a busy data plane adds a few
-/// journal entries per second instead of one per mutation.
-const CHANGE_NOTIFY_INTERVAL: Duration = Duration::from_millis(200);
-
-/// Coalesces revision bumps of one list into `{"revision": n}` events.
-///
-/// `note` is cheap enough to call under a state lock: two atomic operations
-/// and, at most once per interval, a task spawn. The event carries the newest
-/// revision seen when it fires, and a change after that re-arms the notifier,
-/// so the last change is always announced. Without a Tokio runtime nothing is
-/// published.
-#[derive(Debug)]
-pub(crate) struct ChangeNotifier {
-    kind: &'static str,
-    events: Arc<RuntimeEventLog>,
-    interval: Duration,
-    latest: AtomicU64,
-    scheduled: AtomicBool,
-}
-
-impl ChangeNotifier {
-    pub(crate) fn new(kind: &'static str, events: Arc<RuntimeEventLog>) -> Arc<Self> {
-        Self::with_interval(kind, events, CHANGE_NOTIFY_INTERVAL)
-    }
-
-    pub(crate) fn with_interval(
-        kind: &'static str,
-        events: Arc<RuntimeEventLog>,
-        interval: Duration,
-    ) -> Arc<Self> {
-        Arc::new(Self {
-            kind,
-            events,
-            interval,
-            latest: AtomicU64::new(0),
-            scheduled: AtomicBool::new(false),
-        })
-    }
-
-    pub(crate) fn note(self: &Arc<Self>, revision: u64) {
-        self.latest.fetch_max(revision, Ordering::AcqRel);
-        if self.scheduled.swap(true, Ordering::AcqRel) {
-            return;
-        }
-        let Ok(runtime) = tokio::runtime::Handle::try_current() else {
-            self.scheduled.store(false, Ordering::Release);
-            return;
-        };
-        let notifier = Arc::clone(self);
-        runtime.spawn(async move {
-            tokio::time::sleep(notifier.interval).await;
-            notifier.scheduled.store(false, Ordering::Release);
-            let revision = notifier.latest.load(Ordering::Acquire);
-            notifier
-                .events
-                .publish(notifier.kind, serde_json::json!({ "revision": revision }));
-        });
-    }
 }
 
 #[derive(Debug)]
@@ -558,19 +491,15 @@ fn classify_event(kind: &str, data: &Value) -> EventMetadata {
         "rule" => "rule",
         _ => "runtime",
     };
-    // Change notifications are hints for pollers, not something to show.
-    let severity = if matches!(kind, CONNECTIONS_CHANGED_EVENT | HTTP_CAPTURE_CHANGED_EVENT) {
-        "debug"
-    } else if kind.contains("failed") || kind.contains("error") || kind == "capture.tun-stopped" {
-        "error"
-    } else if kind.contains("fallback") || kind.contains("cancel") || kind.contains("warning") {
-        "warning"
-    } else {
-        "info"
-    };
+    let severity =
+        if kind.contains("failed") || kind.contains("error") || kind == "capture.tun-stopped" {
+            "error"
+        } else if kind.contains("fallback") || kind.contains("cancel") || kind.contains("warning") {
+            "warning"
+        } else {
+            "info"
+        };
     let (summary, action) = match kind {
-        CONNECTIONS_CHANGED_EVENT => ("Connection lists changed", None),
-        HTTP_CAPTURE_CHANGED_EVENT => ("HTTP capture records changed", None),
         "runtime.reloaded" => (
             "Runtime configuration reloaded",
             Some(("config", "Open config")),
@@ -882,52 +811,6 @@ fn truncate(mut value: String, max_bytes: usize) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{CHANGE_NOTIFY_INTERVAL, CONNECTIONS_CHANGED_EVENT, ChangeNotifier};
-    use std::time::Duration;
-
-    fn change_events(journal: &super::RuntimeEventLog) -> Vec<(u64, String)> {
-        journal
-            .snapshot(0, 100, Some(CONNECTIONS_CHANGED_EVENT))
-            .events
-            .into_iter()
-            .map(|event| (event.data["revision"].as_u64().unwrap(), event.severity))
-            .collect()
-    }
-
-    #[tokio::test(start_paused = true)]
-    async fn change_notifier_coalesces_a_burst_and_announces_the_newest_revision() {
-        let journal = super::RuntimeEventLog::new(64);
-        let notifier = ChangeNotifier::new(CONNECTIONS_CHANGED_EVENT, journal.clone());
-        for revision in 1..=50 {
-            notifier.note(revision);
-        }
-        assert!(change_events(&journal).is_empty());
-        tokio::time::sleep(CHANGE_NOTIFY_INTERVAL + Duration::from_millis(10)).await;
-        assert_eq!(change_events(&journal), vec![(50, "debug".to_string())]);
-    }
-
-    #[tokio::test(start_paused = true)]
-    async fn change_notifier_publishes_again_after_a_quiet_period() {
-        let journal = super::RuntimeEventLog::new(64);
-        let notifier = ChangeNotifier::new(CONNECTIONS_CHANGED_EVENT, journal.clone());
-        notifier.note(1);
-        tokio::time::sleep(CHANGE_NOTIFY_INTERVAL * 2).await;
-        tokio::time::sleep(Duration::from_secs(5)).await;
-        notifier.note(2);
-        tokio::time::sleep(CHANGE_NOTIFY_INTERVAL * 2).await;
-        let revisions: Vec<u64> = change_events(&journal).into_iter().map(|e| e.0).collect();
-        assert_eq!(revisions, vec![1, 2]);
-    }
-
-    #[test]
-    fn change_notifier_without_a_runtime_is_a_no_op() {
-        let journal = super::RuntimeEventLog::new(64);
-        let notifier = ChangeNotifier::new(CONNECTIONS_CHANGED_EVENT, journal.clone());
-        notifier.note(1);
-        notifier.note(2);
-        assert!(change_events(&journal).is_empty());
-    }
-
     #[test]
     fn journal_identity_is_stable_but_not_reused_by_another_runtime() {
         let old = super::RuntimeEventLog::new(64);
