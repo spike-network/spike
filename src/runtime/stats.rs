@@ -2449,37 +2449,8 @@ pub mod bench {
     }
 }
 
-/// Validate one HTTP Authorization header for the control API.
-pub fn api_authorized_value_pub(value: &str, password: &str) -> bool {
-    api_authorized_value(value, password)
-}
-
-/// Validate one HTTP API key value for `X-Key` compatibility.
-pub fn api_key_authorized_value_pub(value: &str, password: &str) -> bool {
-    crate::runtime::auth::constant_time_eq(value.trim().as_bytes(), password.as_bytes())
-}
-
-fn api_authorized_value(value: &str, password: &str) -> bool {
-    let Some((scheme, credentials)) = value.trim().split_once(' ') else {
-        return false;
-    };
-    if scheme.eq_ignore_ascii_case("bearer") {
-        return crate::runtime::auth::constant_time_eq(credentials.as_bytes(), password.as_bytes());
-    }
-    if !scheme.eq_ignore_ascii_case("basic") {
-        return false;
-    }
-    let Some(decoded) = crate::runtime::auth::decode_basic_credentials(credentials.trim()) else {
-        return false;
-    };
-    let supplied = decoded
-        .split_once(':')
-        .map_or(decoded.as_str(), |(_, password)| password);
-    crate::runtime::auth::constant_time_eq(supplied.as_bytes(), password.as_bytes())
-}
-
 #[cfg(test)]
-mod auth_tests {
+mod metrics_and_error_tests {
     use super::*;
 
     #[tokio::test]
@@ -2528,19 +2499,6 @@ mod auth_tests {
         metrics.ip_rewrite_drop.store(u64::MAX, Ordering::Relaxed);
         metrics.record_ip_rewrite(crate::profile::IpRewriteAction::Drop);
         assert_eq!(metrics.ip_rewrite_snapshot().drop_packets_total, u64::MAX);
-    }
-
-    #[test]
-    fn bearer_auth() {
-        assert!(api_authorized_value("Bearer s3cret", "s3cret"));
-        assert!(!api_authorized_value("Bearer s3cret", "wrong"));
-    }
-
-    #[test]
-    fn basic_auth() {
-        // :s3cret → base64
-        let encoded = "OnMzY3JldA==";
-        assert!(api_authorized_value(&format!("Basic {encoded}"), "s3cret"));
     }
 
     #[test]

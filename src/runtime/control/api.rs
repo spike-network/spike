@@ -774,14 +774,12 @@ fn control_request_authorized(request: &Request, password: &str) -> bool {
         .headers()
         .get(axum::http::header::AUTHORIZATION)
         .and_then(|value| value.to_str().ok())
-        .is_some_and(|value| crate::runtime::stats::api_authorized_value_pub(value, password))
+        .is_some_and(|value| crate::runtime::auth::control_authorization_matches(value, password))
         || request
             .headers()
             .get(HeaderName::from_static("x-key"))
             .and_then(|value| value.to_str().ok())
-            .is_some_and(|value| {
-                crate::runtime::stats::api_key_authorized_value_pub(value, password)
-            })
+            .is_some_and(|value| crate::runtime::auth::control_api_key_matches(value, password))
         || (request.method() == Method::GET
             && matches!(request.uri().path(), "/v1/metrics" | "/metrics")
             && request.uri().query().is_some_and(|query| {
@@ -794,7 +792,7 @@ fn control_request_authorized(request: &Request, password: &str) -> bool {
                     return false;
                 };
                 keys.next().is_none()
-                    && crate::runtime::stats::api_key_authorized_value_pub(&key, password)
+                    && crate::runtime::auth::control_api_key_matches(&key, password)
             }))
 }
 

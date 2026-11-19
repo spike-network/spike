@@ -101,9 +101,51 @@ pub(crate) fn decode_basic_credentials(token: &str) -> Option<String> {
     String::from_utf8(ENGINE.decode(unpadded).ok()?).ok()
 }
 
+/// Validate one HTTP `Authorization` header (Bearer or Basic) for the
+/// control API. For Basic, only the password part is compared.
+pub(crate) fn control_authorization_matches(value: &str, password: &str) -> bool {
+    let Some((scheme, credentials)) = value.trim().split_once(' ') else {
+        return false;
+    };
+    if scheme.eq_ignore_ascii_case("bearer") {
+        return constant_time_eq(credentials.as_bytes(), password.as_bytes());
+    }
+    if !scheme.eq_ignore_ascii_case("basic") {
+        return false;
+    }
+    let Some(decoded) = decode_basic_credentials(credentials.trim()) else {
+        return false;
+    };
+    let supplied = decoded
+        .split_once(':')
+        .map_or(decoded.as_str(), |(_, password)| password);
+    constant_time_eq(supplied.as_bytes(), password.as_bytes())
+}
+
+/// Validate one `X-Key` header value for the control API.
+pub(crate) fn control_api_key_matches(value: &str, password: &str) -> bool {
+    constant_time_eq(value.trim().as_bytes(), password.as_bytes())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn control_bearer_authorization() {
+        assert!(control_authorization_matches("Bearer s3cret", "s3cret"));
+        assert!(!control_authorization_matches("Bearer s3cret", "wrong"));
+    }
+
+    #[test]
+    fn control_basic_authorization() {
+        // ":s3cret" in base64.
+        let encoded = "OnMzY3JldA==";
+        assert!(control_authorization_matches(
+            &format!("Basic {encoded}"),
+            "s3cret"
+        ));
+    }
 
     #[test]
     fn basic_credentials_decode_with_or_without_padding() {
