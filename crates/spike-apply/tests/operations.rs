@@ -15,9 +15,12 @@ struct Fixture {
 
 impl Fixture {
     fn new() -> Self {
-        Self {
+        let fixture = Self {
             root: tempfile::tempdir().unwrap(),
-        }
+        };
+        fixture.script("uci", "exit 1\n");
+        fixture.script("pidof", "exit 1\n");
+        fixture
     }
 
     fn script(&self, name: &str, body: &str) {
@@ -71,6 +74,8 @@ impl Fixture {
             .env("SPIKE_CONFIG", self.path("spike.uci"))
             .env("SPIKE_ETC", self.path("etc"))
             .env("SPIKE_STATE_ROOT", self.path("state-root"))
+            .env("SPIKE_PROC", self.path("proc"))
+            .env("SPIKE_BINARY", self.path("bin/mock-binary"))
             .env_remove("SPIKE_APPLY_LEASE_FD")
             .output()
             .unwrap()
@@ -965,4 +970,52 @@ fn v1_configuration_recovery_restores_saved_uci_from_the_legacy_baseline() {
         "rolled_back"
     );
     assert!(!journal.exists());
+}
+
+#[test]
+fn client_policy_collection_keeps_versions_while_readers_hold_the_store() {
+    use sha2::{Digest, Sha256};
+
+    let fixture = Fixture::new();
+    fixture.script(
+        "mock-binary",
+        r#"printf '%s\n' '{"ok":true,"features":{"client_policy_read_lease":1}}'"#,
+    );
+    assert_eq!(fixture.command(&["client-policy-version"]).stdout, b"1\n");
+    let root = fixture.path("etc");
+    let module = fixture.path("mock.sgmodule");
+    fs::create_dir(&root).unwrap();
+    fs::write(&module, "# mock-unused\n").unwrap();
+    let published = fixture.command(&[
+        "client-policy-publish",
+        module.to_str().unwrap(),
+        root.to_str().unwrap(),
+        "1",
+    ]);
+    assert!(published.status.success(), "{published:?}");
+    let old_digest = String::from_utf8(published.stdout).unwrap();
+    let store = root.join(".spike-client-policies-v1");
+    let old = store.join(format!("{}.sgmodule", old_digest.trim()));
+    let readers = File::open(store.join("readers.lock")).unwrap();
+    // SAFETY: readers owns this open file description through the assertions.
+    assert_eq!(
+        unsafe { libc::flock(readers.as_raw_fd(), libc::LOCK_SH) },
+        0
+    );
+
+    let digest = hex::encode(Sha256::digest(b"# mock-current\n"));
+    let profile = fixture.path("mock.conf");
+    fs::write(&module, "# mock-current\n").unwrap();
+    fs::write(&profile, format!("# spike-client-policy-store-version: 1\n# spike-client-policy-sha256: {digest}\n[Module]\nSpike-LAN-Client-Policies-{digest} = .spike-client-policies-v1/{digest}.sgmodule\n")).unwrap();
+    let activate = [
+        "client-policy-activate",
+        profile.to_str().unwrap(),
+        module.to_str().unwrap(),
+    ];
+    assert!(fixture.command(&activate).status.success());
+    assert!(old.exists());
+    drop(readers);
+    assert!(fixture.command(&activate).status.success());
+    assert!(!old.exists());
+    assert!(store.join(format!("{digest}.sgmodule")).exists());
 }
