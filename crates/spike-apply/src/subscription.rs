@@ -222,6 +222,16 @@ pub(crate) fn run(session: &mut Session<'_>, section: &str) -> Result<(), String
                 ResultState::Failed,
                 "The configuration was applied but subscription state finalization failed; recovery data was retained",
             );
+            // Once durable, the snapshot owns all remaining recovery data.
+            // Release the Profile journal so this subscription can retry the
+            // cache commit without blocking on manual Profile recovery.
+            if snapshot::ensure_durable(paths).is_ok() {
+                session
+                    .write_terminal()
+                    .message("Recording the deferred subscription outcome failed")?;
+                journal::clear(&profile.dir)
+                    .message("Cleaning up subscription Profile recovery failed")?;
+            }
             return Ok(());
         }
         session.terminal("committed", ResultState::Succeeded, COMMITTED);
@@ -289,6 +299,15 @@ fn replay_from(session: &mut Session<'_>, argument: &str, baseline: &Path) -> Re
     finalized
         .message("Pending subscription state finalization failed; no new transition was started")?;
     if retry {
+        profile::persist_outcome(
+            paths,
+            &session.record.operation_id,
+            "committed",
+            ResultState::Succeeded,
+            REPLAYED,
+            Some("none"),
+        )
+        .message("Recording the subscription retry outcome failed")?;
         session.terminal("committed", ResultState::Succeeded, REPLAYED);
     }
     Ok(retry)

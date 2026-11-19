@@ -408,6 +408,16 @@ fn subscription_update_and_rollback_commit_the_profile_and_cache_together() {
         fixture.path("etc/scripts/update-subscription.sh"),
     )
     .unwrap();
+    let state = fixture.path("state-root/subscriptions/mock_subscription");
+    let marker = state.join("update_operation_id");
+    fs::create_dir_all(&marker).unwrap();
+    let reply = fixture.reply(&["submit", "subscription", "mock_subscription"], 0);
+    let source_id = reply["operation_id"].as_str().unwrap();
+    let deferred = fixture.terminal(source_id);
+    assert_eq!(deferred["phase"], "finalize_failed");
+    assert!(!fixture.path("state/profile-recovery").exists());
+    fs::remove_dir(&marker).unwrap();
+    fs::remove_file(fixture.path("etc/scripts/update-subscription.sh")).unwrap();
     let run = |action| {
         let receipt = fixture.reply(&["submit", action, "mock_subscription"], 0);
         let id = receipt["operation_id"].as_str().unwrap();
@@ -416,10 +426,14 @@ fn subscription_update_and_rollback_commit_the_profile_and_cache_together() {
         assert_eq!(outcome["action_taken"], "none");
         id.to_owned()
     };
-    let id = run("subscription");
+    let retry = run("subscription");
+    assert!(
+        fixture
+            .path(&format!("operations/{retry}/profile-outcome.json"))
+            .is_file()
+    );
     let updated = fs::read_to_string(&profile).unwrap();
     assert!(updated.contains("DOMAIN,example.test,DIRECT"));
-    let state = fixture.path("state-root/subscriptions/mock_subscription");
     assert_eq!(
         fs::read_to_string(state.join("previous.conf")).unwrap(),
         original
@@ -428,12 +442,7 @@ fn subscription_update_and_rollback_commit_the_profile_and_cache_together() {
         fs::read_to_string(state.join("etag")).unwrap(),
         "mock-etag\n"
     );
-    assert_eq!(
-        fs::read_to_string(state.join("update_operation_id"))
-            .unwrap()
-            .trim(),
-        id
-    );
+    assert_eq!(fs::read_to_string(marker).unwrap().trim(), source_id);
 
     let id = run("subscription-rollback");
     assert_eq!(fs::read_to_string(&profile).unwrap(), original);
