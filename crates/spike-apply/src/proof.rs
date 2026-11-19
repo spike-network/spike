@@ -89,7 +89,7 @@ pub(crate) fn completed(paths: &Paths, dir: &Path, record: &Record) -> Option<Re
     core_outcome(paths, record)
 }
 
-fn profile_outcome(dir: &Path, record: &Record) -> Option<Record> {
+pub(crate) fn profile_outcome(dir: &Path, record: &Record) -> Option<Record> {
     let outcome = Record::read(&dir.join("profile-outcome.json"), &record.operation_id).ok()?;
     let allowed = matches!(
         outcome.action.as_str(),

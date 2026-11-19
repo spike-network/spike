@@ -45,7 +45,7 @@ release tarball 同时包含 `spike` 与 `spike-apply`。LuCI 保留 rpcd、init
 
 订阅提交的 `active.subscription.json` 含 `operation_id,section,timestamp,size_bytes,sha256,result,rotate_previous`。旧回滚归档可缺最后两项，默认 `rolled_back/1`。快照内 `active.operation.json` 的 ID 和动作必须匹配，节号对应的 `/var/lib/spike/subscriptions/<section>/{update_operation_id,rollback_operation_id}` 需匹配才可投影为完整成功。持锁 worker 先确认快照持久化，再原子替换所需缓存文件，最后写完成标记。同一动作、同一节的重试只补完未完成的收尾。tmpfs 丢失后可以从快照重建这次提交的收尾状态，任意更早的订阅缓存没有持久性承诺。
 
-订阅下载使用冻结的 UCI，下载器只写操作目录。Rust worker 在替换 Profile 前保留 preimage，并把待发布的订阅数据与应用配置写进同一个快照。提交后的缓存错误留待收尾；恢复该类错误时保留已发布的 Profile 和运行态。
+订阅下载使用冻结的 UCI，下载器只写操作目录。Rust worker 在替换 Profile 前保留 preimage，并把待发布的订阅数据与应用配置写进同一个快照。提交后的缓存错误留待收尾；恢复该类错误时保留已发布的 Profile 和运行态。缓存收尾完成后为原操作写入持久结果回执，原先的 `finalize_failed` 由只读查询按回执投影为成功。后续快照换代不会丢失此结果。
 
 **lease 和子进程。** 沿用 `flock(LOCK_EX | LOCK_NB)` 和 FD 3 交接语义。校验已有文件与打开描述符指向同一普通 inode，拒绝链接或非预期类型。永不 unlink `lifecycle.lock`；仅在持有 lease 且 ID 匹配时清理 owner 目录。保留对未写 `lease` 的仍在运行的旧 PID owner 及旧交接的识别。submit 持锁创建记录，worker 核验传入 FD 和 ID 后接管，原子更新 pid；父进程只关闭自己的副本，绝不主动解锁共享描述。有限生命周期的写入 helper 由单独的协调器进程等待并持有 close-on-exec lease，避免 worker 被杀后新的操作与孤儿变更并发。init、UCI 和写 API helper 执行时均不携带该描述符，引擎和其他长驻后代也不会继承。保留原发布锁、客户端策略写锁/读 lease 和 runtime-context 锁的顺序，不持有会被 init 同路径再次获取的锁调用 init。FD 1000 是 init 的 procd 锁，启动恢复前继续关闭。INT/TERM/HUP 走受控收尾（保留退出码 130/143/129），KILL 和断电靠持久证据。
 

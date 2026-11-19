@@ -640,6 +640,9 @@ fn subscription_update_and_rollback_commit_the_profile_and_cache_together() {
     let source_id = reply["operation_id"].as_str().unwrap();
     let deferred = fixture.terminal(source_id);
     assert_eq!(deferred["phase"], "finalize_failed");
+    let source_state = fixture.path(&format!("operations/{source_id}/state.json"));
+    let original_record = fs::read(&source_state).unwrap();
+    assert!(!source_state.with_file_name("profile-outcome.json").exists());
     assert!(!fixture.path("state/profile-recovery").exists());
     fs::remove_dir(&marker).unwrap();
     fs::remove_file(fixture.path("etc/scripts/update-subscription.sh")).unwrap();
@@ -668,6 +671,15 @@ fn subscription_update_and_rollback_commit_the_profile_and_cache_together() {
         "mock-etag\n"
     );
     assert_eq!(fs::read_to_string(marker).unwrap().trim(), source_id);
+    let finalized = fixture.reply(&["status", source_id], 0);
+    assert_eq!(finalized["phase"], "committed");
+    assert_eq!(finalized["result"], "succeeded");
+    assert_eq!(fs::read(&source_state).unwrap(), original_record);
+    assert!(
+        source_state
+            .with_file_name("profile-outcome.json")
+            .is_file()
+    );
 
     let id = run("subscription-rollback");
     assert_eq!(fs::read_to_string(&profile).unwrap(), original);
@@ -683,6 +695,7 @@ fn subscription_update_and_rollback_commit_the_profile_and_cache_together() {
     );
     assert!(!state.join("etag").exists());
     assert!(!fixture.path("state/profile-recovery").exists());
+    assert_eq!(fixture.reply(&["status", source_id], 0), finalized);
 }
 
 fn stage_subscription_download(fixture: &Fixture) {

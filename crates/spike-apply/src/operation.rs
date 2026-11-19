@@ -145,6 +145,13 @@ impl Paths {
         if !live && let Some(settled) = crate::proof::configuration_settled(self, id) {
             return Ok(settled);
         }
+        if !live
+            && record.pending_subscription_finalization()
+            && let Some(proven) = crate::proof::profile_outcome(&dir, &record)
+                .filter(|proven| proven.result == ResultState::Succeeded)
+        {
+            return Ok(proven);
+        }
         if record.result == ResultState::Running && !live {
             if let Some(proven) = crate::proof::completed(self, &dir, &record) {
                 return Ok(proven);
@@ -208,6 +215,14 @@ pub(crate) struct Record {
 }
 
 impl Record {
+    pub(crate) fn pending_subscription_finalization(&self) -> bool {
+        matches!(
+            self.action.as_str(),
+            "subscription" | "subscription-rollback"
+        ) && self.phase == "finalize_failed"
+            && self.result == ResultState::Failed
+    }
+
     pub(crate) fn valid_action_taken(&self) -> bool {
         matches!(
             self.action_taken.as_str(),

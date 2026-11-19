@@ -368,7 +368,14 @@ pub(crate) fn persist_outcome(
 ) -> io::Result<()> {
     let dir = paths.operations().join(id);
     let mut record = match Record::read(&dir.join("state.json"), id) {
-        Ok(record) if record.result == ResultState::Running => record,
+        Ok(record)
+            if record.result == ResultState::Running
+                || (record.pending_subscription_finalization()
+                    && phase == "committed"
+                    && result == ResultState::Succeeded) =>
+        {
+            record
+        }
         Ok(_) => return Ok(()),
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
         Err(error) => return Err(error),
