@@ -333,7 +333,7 @@ where
             let client = inbound::ActivityStream::new(client, activity.clone());
             let remote = inbound::ActivityStream::remote(remote, activity);
             inbound::enforce_idle_timeout(
-                inbound::relay(client, remote),
+                crate::runtime::relay::relay(client, remote),
                 activity_receiver,
                 tcp_idle_timeout,
             )

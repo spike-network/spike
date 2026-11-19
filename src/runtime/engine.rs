@@ -2233,7 +2233,12 @@ where
     let (activity, idle) = inbound::ConnectionActivity::channel();
     let client = inbound::ActivityStream::new(client, activity.clone());
     let remote = inbound::ActivityStream::remote(remote, activity);
-    inbound::enforce_idle_timeout(inbound::relay(client, remote), idle, tcp_idle_timeout).await
+    inbound::enforce_idle_timeout(
+        crate::runtime::relay::relay(client, remote),
+        idle,
+        tcp_idle_timeout,
+    )
+    .await
 }
 
 fn track_tproxy_connection(
@@ -2696,9 +2701,10 @@ where
                 activity.clone(),
             );
             let remote = inbound::ActivityStream::remote(remote, activity);
-            let observers = inbound::RelayObservers::record(&conn_log, connection_id, false);
+            let observers =
+                crate::runtime::relay::RelayObservers::record(&conn_log, connection_id, false);
             inbound::enforce_idle_timeout(
-                inbound::relay_observing(client, remote, observers),
+                crate::runtime::relay::relay_observing(client, remote, observers),
                 activity_receiver,
                 tcp_idle_timeout,
             )

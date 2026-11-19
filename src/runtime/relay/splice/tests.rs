@@ -172,7 +172,7 @@ async fn exchange(mode: Mode, outside_prefix: bool, calls: Observed) -> [u64; 6]
 #[tokio::test]
 async fn connect_read_ahead_is_eligible_only_after_recording_has_stopped() {
     let (client, _peer) = pair().await;
-    let buffered = super::super::BufferedStream::new(client, b"mock-read-ahead");
+    let buffered = crate::runtime::inbound::BufferedStream::new(client, b"mock-read-ahead");
     let mut prefixed = match buffered.into_relay_prefix() {
         Ok(stream) => stream,
         Err(_) => panic!("plain read-ahead should be eligible"),
@@ -180,7 +180,7 @@ async fn connect_read_ahead_is_eligible_only_after_recording_has_stopped() {
     assert!(raw::supported(&prefixed));
     assert_eq!(prefixed.take_prefix(), b"mock-read-ahead");
     let (client, _peer) = pair().await;
-    let mut recording = super::super::BufferedStream::new(client, b"mock-recorded");
+    let mut recording = crate::runtime::inbound::BufferedStream::new(client, b"mock-recorded");
     recording.start_recording();
     assert!(recording.into_relay_prefix().is_err());
 }

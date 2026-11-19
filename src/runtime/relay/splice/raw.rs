@@ -40,7 +40,7 @@ pub(super) fn supported(stream: &dyn Any) -> bool {
         return supported(stream.inner_any());
     }
     if let Some(stream) = stream.downcast_ref::<ActivityStream<AnyStream>>() {
-        return supported(&stream.inner);
+        return supported(stream.get_ref());
     }
     macro_rules! matches_any {
         ($s:ident; $($t:ty),*) => { false $(|| $s.is::<$t>())* };
@@ -59,11 +59,7 @@ fn into_raw(mut stream: Box<dyn Any + Send>) -> Box<dyn RawIo> {
         let stream = *stream
             .downcast::<ActivityStream<AnyStream>>()
             .expect("checked activity type");
-        return Box::new(ActivityStream {
-            inner: into_raw(Box::new(stream.inner)),
-            activity: stream.activity,
-            role: stream.role,
-        });
+        return Box::new(stream.map_inner(|inner| into_raw(Box::new(inner))));
     }
     macro_rules! take_box {
         ($s:ident; $($t:ty),*) => { $(if $s.is::<$t>() {
@@ -131,25 +127,25 @@ impl<S: RawIo> RawIo for MeteredStream<S> {
 }
 impl<S: RawIo> RawIo for ActivityStream<S> {
     fn socket(&self) -> &TcpStream {
-        self.inner.socket()
+        self.get_ref().socket()
     }
     fn received(&self, n: usize) {
-        self.inner.received(n);
+        self.get_ref().received(n);
         self.record_read(n);
     }
     fn sent(&self, n: usize) {
-        self.inner.sent(n);
+        self.get_ref().sent(n);
         self.record_write(n);
     }
     fn prefixes(&mut self) -> Vec<Prefix> {
-        let mut prefixes = self.inner.prefixes();
+        let mut prefixes = self.get_mut().prefixes();
         for prefix in &mut prefixes {
             prefix.depth += 1;
         }
         prefixes
     }
     fn replayed(&self, depth: usize, n: usize) {
-        self.inner.replayed(depth - 1, n);
+        self.get_ref().replayed(depth - 1, n);
         self.record_read(n);
     }
 }

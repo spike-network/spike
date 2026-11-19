@@ -1487,7 +1487,7 @@ pub async fn handle_connection(
             let remote_side = inbound::ActivityStream::remote(remote_side, activity);
 
             inbound::enforce_idle_timeout(
-                inbound::relay(client_side, remote_side),
+                crate::runtime::relay::relay(client_side, remote_side),
                 activity_receiver,
                 tcp_idle_timeout,
             )

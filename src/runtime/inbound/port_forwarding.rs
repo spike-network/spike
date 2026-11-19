@@ -8,11 +8,11 @@ use crate::runtime::group::PolicyEngine;
 use crate::runtime::inbound::{
     ActivityStream, ConnectionActivity, ResolvedPolicy, base_meta, enforce_idle_timeout,
     idle_timeout_duration, log_outbound_connected, outbound_route_snapshot,
-    record_data_plane_fallback_chain, record_data_plane_request, relay,
-    resolve_policy_meta_with_metadata,
+    record_data_plane_fallback_chain, record_data_plane_request, resolve_policy_meta_with_metadata,
 };
 use crate::runtime::outbound::ResolvedAddresses;
 use crate::runtime::process::ProcessMetadata;
+use crate::runtime::relay::relay;
 use crate::runtime::router::Router;
 use crate::runtime::stats::{ConnectionLog, format_error_chain};
 use anyhow::Result;

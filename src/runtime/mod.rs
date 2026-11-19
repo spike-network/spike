@@ -57,6 +57,7 @@ mod process_path;
 pub use process::{SocketOwnerLookup, SocketOwnerQuery, SocketOwners, set_socket_owner_lookup};
 mod provider;
 mod reject;
+mod relay;
 mod router;
 mod script;
 mod snapshot;
@@ -85,14 +86,14 @@ pub mod bench {
     pub use crate::runtime::capture::udp_session_bench as transparent_udp;
     pub use crate::runtime::dns::cache_bench as dns_cache;
     pub use crate::runtime::dns::endpoint_bench as endpoint_dns;
-    #[cfg(target_os = "linux")]
-    pub use crate::runtime::inbound::relay_bench as direct_relay;
     pub use crate::runtime::observability::events::bench as event_log;
     pub use crate::runtime::outbound::snell::bench as snell;
     pub use crate::runtime::outbound::ss::bench as ss;
     pub use crate::runtime::outbound::vmess::bench as vmess;
     pub use crate::runtime::policy::bench as policy;
     pub use crate::runtime::process::bench as process_lookup;
+    #[cfg(target_os = "linux")]
+    pub use crate::runtime::relay::bench as direct_relay;
     pub use crate::runtime::router::bench as router;
     pub use crate::runtime::stats::bench as connection_log;
     pub use crate::runtime::udp_relay::bench as udp_direct;

@@ -3,13 +3,11 @@ mod mixed;
 pub(crate) mod mtproto;
 pub(crate) mod port_forwarding;
 mod socks5;
-#[cfg(all(target_os = "linux", feature = "bench-internals"))]
-pub mod relay_bench {
-    pub use super::http::relay_bench::*;
-}
 
+#[cfg(all(test, target_os = "linux"))]
+pub(crate) use http::BufferedStream;
+pub(crate) use http::accepts_request_head;
 pub use http::run_inspect_session;
-pub(crate) use http::{RelayObservers, accepts_request_head, relay, relay_observing};
 pub use mixed::handle_connection;
 
 use crate::runtime::ProxyAuth;
@@ -433,7 +431,7 @@ pub struct IdleSignal {
 }
 
 impl IdleSignal {
-    fn last_activity(&self) -> Instant {
+    pub(crate) fn last_activity(&self) -> Instant {
         let elapsed = self
             .last_activity_us
             .load(std::sync::atomic::Ordering::Relaxed);
@@ -608,7 +606,27 @@ impl<S> ActivityStream<S> {
         }
     }
 
-    fn record_read(&self, bytes: usize) {
+    #[cfg(target_os = "linux")]
+    pub(crate) fn get_ref(&self) -> &S {
+        &self.inner
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(crate) fn get_mut(&mut self) -> &mut S {
+        &mut self.inner
+    }
+
+    #[cfg(target_os = "linux")]
+    /// Replace the wrapped stream while keeping its activity accounting.
+    pub(crate) fn map_inner<T>(self, map: impl FnOnce(S) -> T) -> ActivityStream<T> {
+        ActivityStream {
+            inner: map(self.inner),
+            activity: self.activity,
+            role: self.role,
+        }
+    }
+
+    pub(crate) fn record_read(&self, bytes: usize) {
         if bytes == 0 {
             return;
         }
@@ -624,7 +642,7 @@ impl<S> ActivityStream<S> {
         }
     }
 
-    fn record_write(&self, bytes: usize) {
+    pub(crate) fn record_write(&self, bytes: usize) {
         if bytes == 0 {
             return;
         }

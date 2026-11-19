@@ -2,12 +2,13 @@
 
 use crate::runtime::group::PolicyEngine;
 use crate::runtime::http_inspect::{InspectAction, PrefixedStream, peek_inspect_hint};
-use crate::runtime::inbound::http::{RelayObservers, relay_observing, run_inspect_session};
+use crate::runtime::inbound::http::run_inspect_session;
 use crate::runtime::inbound::{
     ActivityStream, InboundCtx, base_meta, log_outbound_connected, outbound_route_snapshot,
     record_data_plane_fallback_chain, record_data_plane_request,
 };
 use crate::runtime::reject::{RejectDecision, RejectPolicy};
+use crate::runtime::relay::{RelayObservers, relay_observing};
 use crate::runtime::stats::{ConnectionLog, format_error_chain};
 use anyhow::{Result, bail};
 use std::net::SocketAddr;
