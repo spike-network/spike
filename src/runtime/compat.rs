@@ -996,7 +996,6 @@ fn push_classified(
     });
 }
 
-#[allow(clippy::too_many_arguments)]
 fn push_dynamic(
     findings: &mut Vec<CapabilityFinding>,
     category: CapabilityCategory,

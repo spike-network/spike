@@ -93,7 +93,6 @@ impl ScriptRuntime {
         })
     }
 
-    #[allow(clippy::too_many_arguments)]
     pub(crate) fn attach(
         &self,
         _router: Arc<Router>,

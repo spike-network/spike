@@ -160,7 +160,6 @@ pub(super) async fn load_editor(
     .await
 }
 
-#[allow(clippy::too_many_arguments)]
 async fn load_inner(
     profile: &Profile,
     base_dir: PathBuf,
