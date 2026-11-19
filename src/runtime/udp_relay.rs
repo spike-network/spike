@@ -104,17 +104,14 @@ where
     let (stop_tx, mut stop_rx) = oneshot::channel();
     let worker_socket = Arc::clone(&sock);
     let mut worker = tokio::spawn(async move {
-        let mut sessions: HashMap<SessionKey, UdpSessionHandle> = HashMap::new();
-        let mut route_cache: HashMap<(String, u16), CachedUdpRoute> = HashMap::new();
-        let mut pending_policy_sweeps = HashSet::new();
-        let mut opening = OpeningUdpSessions::default();
+        let mut state = AssociationState::default();
         let mut quic_hellos = quic_hello::QuicHelloGate::default();
         'worker: loop {
             let packet = tokio::select! {
                 biased;
                 _ = &mut stop_rx => break,
-                opened = opening.join_next(), if !opening.is_empty() => {
-                    opening.complete(opened, &route_cache, &mut sessions);
+                opened = state.opening.join_next(), if !state.opening.is_empty() => {
+                    state.opening.complete(opened, &state.route_cache, &mut state.sessions);
                     continue;
                 }
                 packet = packet_rx.recv() => {
@@ -135,10 +132,7 @@ where
                         &ctx,
                         &engine,
                         &conn_log,
-                        &mut sessions,
-                        &mut route_cache,
-                        &mut pending_policy_sweeps,
-                        &mut opening,
+                        &mut state,
                     ) => handled,
                 };
                 if let Err(error) = handled {
@@ -148,6 +142,11 @@ where
         }
         // Dropping the set aborts unfinished opens; a finished but unclaimed
         // handle reaps its own session on drop.
+        let AssociationState {
+            mut sessions,
+            opening,
+            ..
+        } = state;
         drop(opening);
         abort_udp_sessions(&mut sessions).await;
     });
@@ -277,7 +276,15 @@ fn bind_udp_source(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
+/// Worker-owned session and route state for one SOCKS5 UDP association.
+#[derive(Default)]
+struct AssociationState {
+    sessions: HashMap<SessionKey, UdpSessionHandle>,
+    route_cache: HashMap<(String, u16), CachedUdpRoute>,
+    pending_policy_sweeps: HashSet<String>,
+    opening: OpeningUdpSessions,
+}
+
 async fn handle_client_udp(
     sock: &Arc<UdpSocket>,
     packet: &[u8],
@@ -285,11 +292,14 @@ async fn handle_client_udp(
     ctx: &InboundCtx,
     engine: &Arc<PolicyEngine>,
     conn_log: &Arc<ConnectionLog>,
-    sessions: &mut HashMap<SessionKey, UdpSessionHandle>,
-    route_cache: &mut HashMap<(String, u16), CachedUdpRoute>,
-    pending_policy_sweeps: &mut HashSet<String>,
-    opening: &mut OpeningUdpSessions,
+    state: &mut AssociationState,
 ) -> Result<()> {
+    let AssociationState {
+        sessions,
+        route_cache,
+        pending_policy_sweeps,
+        opening,
+    } = state;
     let (host, port, payload) = parse_socks5_udp(packet)?;
     let cache_key = (host.clone(), port);
     let mut sweep_sessions = false;

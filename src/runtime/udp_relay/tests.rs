@@ -100,10 +100,7 @@ async fn socks_udp_records_protocol_without_mixing_destinations() {
     let socket = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
     let client = UdpSocket::bind("127.0.0.1:0").await.unwrap();
     let source = client.local_addr().unwrap();
-    let mut sessions = HashMap::new();
-    let mut routes = HashMap::new();
-    let mut sweeps = HashSet::new();
-    let mut opening = OpeningUdpSessions::default();
+    let mut state = AssociationState::default();
     let mut stun = vec![0; 20];
     stun[1] = 1;
     stun[4..8].copy_from_slice(&[0x21, 0x12, 0xa4, 0x42]);
@@ -128,18 +125,18 @@ async fn socks_udp_records_protocol_without_mixing_destinations() {
                 &ctx,
                 &snapshot.engine,
                 &conn_log,
-                &mut sessions,
-                &mut routes,
-                &mut sweeps,
-                &mut opening,
+                &mut state,
             )
             .await
             .unwrap();
-            if !opening.is_empty() {
-                let joined = tokio::time::timeout(Duration::from_secs(5), opening.join_next())
-                    .await
-                    .unwrap();
-                opening.complete(joined, &routes, &mut sessions);
+            if !state.opening.is_empty() {
+                let joined =
+                    tokio::time::timeout(Duration::from_secs(5), state.opening.join_next())
+                        .await
+                        .unwrap();
+                state
+                    .opening
+                    .complete(joined, &state.route_cache, &mut state.sessions);
             }
             let (size, peer) =
                 tokio::time::timeout(Duration::from_secs(5), target.recv_from(&mut buffer))
@@ -153,7 +150,10 @@ async fn socks_udp_records_protocol_without_mixing_destinations() {
                 .unwrap()
                 .unwrap();
             assert_eq!(parse_socks5_udp(&buffer[..size]).unwrap().2, payload);
-            let route = routes.get_mut(&("127.0.0.1".into(), port)).unwrap();
+            let route = state
+                .route_cache
+                .get_mut(&("127.0.0.1".into(), port))
+                .unwrap();
             assert_eq!(route.protocol, protocols[index]);
             assert_eq!(
                 route.rule,
@@ -169,7 +169,7 @@ async fn socks_udp_records_protocol_without_mixing_destinations() {
             );
             route.resolved_at = Instant::now() - UDP_ROUTE_CACHE_TTL;
         }
-        assert_eq!(sessions.len(), [1, 1, 2, 3][index]);
+        assert_eq!(state.sessions.len(), [1, 1, 2, 3][index]);
     }
     let (_, live) = conn_log.snapshot_live().await;
     let mut labels = live
@@ -187,7 +187,7 @@ async fn socks_udp_records_protocol_without_mixing_destinations() {
     let mut expected = [ports[0], ports[2], ports[3]].map(|port| ("127.0.0.1", port));
     expected.sort();
     assert_eq!(destinations, expected);
-    for (_, handle) in sessions {
+    for (_, handle) in state.sessions {
         handle.shutdown().await;
     }
     assert_eq!(conn_log.metrics().await.live, 0);
@@ -284,10 +284,7 @@ async fn proxied_udp_destinations(enabled: bool, hosts: &[&str]) -> Vec<(String,
     };
     let socket = Arc::new(bind_reserved_udp_socket().await);
     let source = SocketAddr::from(([127, 0, 0, 1], 19_999));
-    let mut sessions = HashMap::new();
-    let mut routes = HashMap::new();
-    let mut sweeps = HashSet::new();
-    let mut opening = OpeningUdpSessions::default();
+    let mut state = AssociationState::default();
     let mut seen = Vec::new();
     for host in hosts {
         handle_client_udp(
@@ -297,18 +294,17 @@ async fn proxied_udp_destinations(enabled: bool, hosts: &[&str]) -> Vec<(String,
             &ctx,
             &snapshot.engine,
             &conn_log,
-            &mut sessions,
-            &mut routes,
-            &mut sweeps,
-            &mut opening,
+            &mut state,
         )
         .await
         .unwrap();
-        if !opening.is_empty() {
-            let joined = tokio::time::timeout(Duration::from_secs(5), opening.join_next())
+        if !state.opening.is_empty() {
+            let joined = tokio::time::timeout(Duration::from_secs(5), state.opening.join_next())
                 .await
                 .unwrap();
-            opening.complete(joined, &routes, &mut sessions);
+            state
+                .opening
+                .complete(joined, &state.route_cache, &mut state.sessions);
         }
         let wire = tokio::time::timeout(Duration::from_secs(5), seen_rx.recv())
             .await
@@ -324,7 +320,7 @@ async fn proxied_udp_destinations(enabled: bool, hosts: &[&str]) -> Vec<(String,
         live.iter().all(|row| hosts.contains(&row.host.as_str())),
         "connection records keep the original host"
     );
-    for (_, handle) in sessions {
+    for (_, handle) in state.sessions {
         handle.shutdown().await;
     }
     server_task.abort();
