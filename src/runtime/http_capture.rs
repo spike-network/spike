@@ -1,3 +1,4 @@
+use crate::runtime::observability::events::ChangeNotifier;
 use crate::runtime::{
     CONTROL_HTTP_CAPTURE_SCHEMA_VERSION, ControlClientMetadata, ControlHttpCaptureChanges,
     ControlHttpCaptureEdit, ControlHttpCaptureFilter, ControlHttpCaptureFilterMode,
@@ -44,6 +45,8 @@ struct HttpCaptureState {
     /// `(revision, id)` for records that left the summary window, oldest
     /// first, bounded by `MAX_SUMMARY_REMOVALS`.
     summary_removals: VecDeque<(u64, u64)>,
+    /// Tells event subscribers that records changed.
+    notifier: Option<Arc<ChangeNotifier>>,
 }
 
 #[derive(Debug)]
@@ -56,6 +59,9 @@ struct CapturedRecord {
 impl HttpCaptureState {
     fn bump_revision(&mut self) -> u64 {
         self.revision = self.revision.saturating_add(1);
+        if let Some(notifier) = &self.notifier {
+            notifier.note(self.revision);
+        }
         self.revision
     }
 
@@ -225,6 +231,13 @@ impl HttpCaptureBodyWriter {
 
 impl HttpCaptureStore {
     pub fn new(storage_path: PathBuf) -> Self {
+        Self::with_notifier(storage_path, None)
+    }
+
+    pub(crate) fn with_notifier(
+        storage_path: PathBuf,
+        notifier: Option<Arc<ChangeNotifier>>,
+    ) -> Self {
         if let Err(error) = std::fs::remove_dir_all(&storage_path)
             && error.kind() != std::io::ErrorKind::NotFound
         {
@@ -239,7 +252,10 @@ impl HttpCaptureStore {
             next_id: AtomicU64::new(1),
             epoch: unix_time_millis().wrapping_add(NEXT_EPOCH.fetch_add(1, Ordering::Relaxed)),
             storage_path,
-            state: RwLock::new(HttpCaptureState::default()),
+            state: RwLock::new(HttpCaptureState {
+                notifier,
+                ..Default::default()
+            }),
         }
     }
 
@@ -1109,6 +1125,39 @@ mod tests {
             client: None,
             modified: false,
         }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn record_changes_publish_one_coalesced_notification() {
+        let events = crate::runtime::observability::events::RuntimeEventLog::new(64);
+        let notifier = ChangeNotifier::new("http-capture.changed", events.clone());
+        let store = HttpCaptureStore::with_notifier(
+            std::env::temp_dir().join(format!("spike-http-capture-notify-{}", std::process::id())),
+            Some(notifier),
+        );
+        store
+            .configure(ControlHttpCaptureSettings {
+                enabled: true,
+                request_limit: 10,
+                time_limit_seconds: 3600,
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        for index in 0..3 {
+            store
+                .begin(begin(&format!("http://example.test/{index}")))
+                .await
+                .unwrap();
+        }
+        tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+        let published = events.snapshot(0, 100, Some("http-capture.changed")).events;
+        assert_eq!(published.len(), 1);
+        assert_eq!(published[0].severity, "debug");
+        assert_eq!(
+            published[0].data["revision"].as_u64(),
+            Some(store.summary().await.revision)
+        );
     }
 
     #[tokio::test]

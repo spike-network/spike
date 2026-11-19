@@ -1027,7 +1027,15 @@ endpoints and fields keep their behavior; everything here is additive.
    `GET /spike/http-capture/changes?since=<cursor>` is documented under HTTP
    capture sessions. `GET /spike/connections/changes?since=<cursor>` (embedded
    command `connections_changes` with `since`) does the same for connections.
-3. **Change notifications** on the event stream say when to fetch.
+3. **Change notifications** on the event stream say when to fetch. The events
+   `connections.changed` and `http-capture.changed` have severity `debug` and
+   `data` of `{"revision": <n>}`. Each kind is coalesced: the first change
+   starts a window of about 200 ms and one event carrying the newest revision
+   is published when it ends, so a burst yields one event and the last change is
+   always announced. Treat an event as a hint to call the matching change feed,
+   not as a record: byte counter movement does not raise
+   `connections.changed`, so keep a slow poll of `live_stats` while a
+   connection view is visible. UIs that list events may filter on severity.
 
 ### Connection change feed
 

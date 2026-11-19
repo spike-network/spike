@@ -1,7 +1,10 @@
 //! In-process connection log for observability.
 
 use crate::runtime::ControlConnection;
-use crate::runtime::observability::events::{RuntimeEventLog, event_data};
+use crate::runtime::observability::events::{
+    CONNECTIONS_CHANGED_EVENT, ChangeNotifier, HTTP_CAPTURE_CHANGED_EVENT, RuntimeEventLog,
+    event_data,
+};
 use anyhow::{Result, bail};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap, VecDeque};
@@ -1318,6 +1321,8 @@ struct ConnectionState {
     live_removals: VecDeque<(u64, u64)>,
     /// Change cursors older than this cannot be answered incrementally.
     changes_floor: u64,
+    /// Tells event subscribers that the lists changed.
+    notifier: Option<Arc<ChangeNotifier>>,
 }
 
 /// Finished live ids remembered for change feeds. A poller that falls this
@@ -1332,6 +1337,13 @@ impl ConnectionState {
         if let Some(connection) = self.live.get_mut(&id) {
             connection.revision = sequence;
         }
+        self.notify();
+    }
+
+    fn notify(&self) {
+        if let Some(notifier) = &self.notifier {
+            notifier.note(self.sequence);
+        }
     }
 
     /// Advances the sequence for a live connection that just left `live`.
@@ -1343,6 +1355,7 @@ impl ConnectionState {
             self.changes_floor = self.changes_floor.max(dropped);
         }
         self.live_removals.push_back((self.sequence, id));
+        self.notify();
     }
 
     fn reserve_traffic_policy(&mut self, policy: &str) -> String {
@@ -1544,6 +1557,19 @@ impl ConnectionLog {
         let started = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map_or(0, |elapsed| elapsed.as_nanos() as u64);
+        let (connections_notifier, capture_notifier) = match &events {
+            Some(events) => (
+                Some(ChangeNotifier::new(
+                    CONNECTIONS_CHANGED_EVENT,
+                    Arc::clone(events),
+                )),
+                Some(ChangeNotifier::new(
+                    HTTP_CAPTURE_CHANGED_EVENT,
+                    Arc::clone(events),
+                )),
+            ),
+            None => (None, None),
+        };
         Arc::new(Self {
             next_id: AtomicU64::new(1),
             snapshot_permits: tokio::sync::Semaphore::new(2),
@@ -1551,15 +1577,19 @@ impl ConnectionLog {
                 sequence: 0,
                 live: HashMap::new(),
                 recent: VecDeque::with_capacity(max_recent.min(256)),
+                notifier: connections_notifier,
                 ..Default::default()
             }),
             max_recent: max_recent.max(16),
             epoch: started.wrapping_add(NEXT_EPOCH.fetch_add(1, Ordering::Relaxed)),
             events,
             runtime_metrics,
-            http_capture: Arc::new(crate::runtime::http_capture::HttpCaptureStore::new(
-                capture_path,
-            )),
+            http_capture: Arc::new(
+                crate::runtime::http_capture::HttpCaptureStore::with_notifier(
+                    capture_path,
+                    capture_notifier,
+                ),
+            ),
         })
     }
 
@@ -2080,6 +2110,7 @@ impl ConnectionLog {
         }
         if cancelled > 0 {
             state.sequence = next;
+            state.notify();
         }
         cancelled
     }
@@ -2160,6 +2191,7 @@ impl ConnectionLog {
         }
         if cancelled_idle > 0 {
             state.sequence = next;
+            state.notify();
         }
         ShutdownConnectionSnapshot {
             live: state.live.len(),

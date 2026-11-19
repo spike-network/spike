@@ -204,4 +204,14 @@ async fn summaries_and_the_connection_change_feed_follow_a_live_connection() {
     })
     .await;
     origin_task.await.unwrap();
+    // Both the start and the removal were announced as debug-level hints.
+    eventually("a connections.changed event", async || {
+        let events = control_json(api_port, "/spike/events?kind=connections.changed").await;
+        let events = events["events"].as_array().unwrap();
+        !events.is_empty()
+            && events
+                .iter()
+                .all(|event| event["severity"] == "debug" && event["data"]["revision"].is_u64())
+    })
+    .await;
 }
