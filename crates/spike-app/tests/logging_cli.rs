@@ -6,7 +6,7 @@ use spike_control_types::ControlReadiness;
 use std::io::{Read, Write};
 use std::net::{Ipv4Addr, SocketAddr, TcpListener, TcpStream};
 use std::path::PathBuf;
-use std::process::{Child, Command, Stdio};
+use std::process::{Child, Stdio};
 use std::sync::mpsc::{self, Receiver};
 use std::sync::{
     Arc, Mutex, MutexGuard,
@@ -187,7 +187,7 @@ impl LoggedRuntime {
                 Duration::from_millis(100),
             )
             .unwrap();
-            let mut command = Command::new(env!("CARGO_BIN_EXE_spike"));
+            let mut command = spike_command();
             command.args([
                 "run",
                 "--file",
@@ -620,4 +620,16 @@ fn reload_updates_profile_logging_but_preserves_explicit_cli_override() {
             "{logs}"
         );
     }
+}
+
+/// Spike command with cache and state redirected to a private per-process
+/// directory, so tests never read or write the developer's real directories.
+fn spike_command() -> std::process::Command {
+    let root = std::path::Path::new(env!("CARGO_TARGET_TMPDIR"))
+        .join(format!("xdg-{}", std::process::id()));
+    let mut command = std::process::Command::new(env!("CARGO_BIN_EXE_spike"));
+    command
+        .env("XDG_CACHE_HOME", root.join("cache"))
+        .env("XDG_STATE_HOME", root.join("state"));
+    command
 }

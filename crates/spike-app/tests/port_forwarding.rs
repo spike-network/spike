@@ -1,6 +1,6 @@
 use std::net::{Ipv4Addr, TcpListener as StdTcpListener};
 use std::path::PathBuf;
-use std::process::{Child, Command, Stdio};
+use std::process::{Child, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -103,7 +103,7 @@ async fn forwards_with_fixed_policy_and_rule_matching() {
         ),
     )
     .unwrap();
-    let child = Command::new(env!("CARGO_BIN_EXE_spike"))
+    let child = spike_command()
         .args([
             "run",
             "--file",
@@ -178,7 +178,7 @@ fn effective_config_lists_port_forward_listener() {
         ),
     )
     .unwrap();
-    let output = Command::new(env!("CARGO_BIN_EXE_spike"))
+    let output = spike_command()
         .args([
             "effective",
             "--file",
@@ -207,4 +207,16 @@ fn effective_config_lists_port_forward_listener() {
                     && listener["address"] == format!("127.0.0.1:{}", ports[0])
             })
     );
+}
+
+/// Spike command with cache and state redirected to a private per-process
+/// directory, so tests never read or write the developer's real directories.
+fn spike_command() -> std::process::Command {
+    let root = std::path::Path::new(env!("CARGO_TARGET_TMPDIR"))
+        .join(format!("xdg-{}", std::process::id()));
+    let mut command = std::process::Command::new(env!("CARGO_BIN_EXE_spike"));
+    command
+        .env("XDG_CACHE_HOME", root.join("cache"))
+        .env("XDG_STATE_HOME", root.join("state"));
+    command
 }

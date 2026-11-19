@@ -4,7 +4,7 @@
 use serde_json::Value;
 use std::net::{Ipv4Addr, SocketAddr};
 use std::path::PathBuf;
-use std::process::{Child, Command, Stdio};
+use std::process::{Child, Stdio};
 use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
@@ -146,7 +146,7 @@ async fn summaries_and_the_connection_change_feed_follow_a_live_connection() {
     )
     .unwrap();
     let origin = TcpListener::bind(loopback(origin_port)).await.unwrap();
-    let child = Command::new(env!("CARGO_BIN_EXE_spike"))
+    let child = spike_command()
         .args([
             "run",
             "--file",
@@ -282,4 +282,16 @@ async fn summaries_and_the_connection_change_feed_follow_a_live_connection() {
             .iter()
             .all(|event| !event["kind"].as_str().unwrap().ends_with(".changed"))
     );
+}
+
+/// Spike command with cache and state redirected to a private per-process
+/// directory, so tests never read or write the developer's real directories.
+fn spike_command() -> std::process::Command {
+    let root = std::path::Path::new(env!("CARGO_TARGET_TMPDIR"))
+        .join(format!("xdg-{}", std::process::id()));
+    let mut command = std::process::Command::new(env!("CARGO_BIN_EXE_spike"));
+    command
+        .env("XDG_CACHE_HOME", root.join("cache"))
+        .env("XDG_STATE_HOME", root.join("state"));
+    command
 }

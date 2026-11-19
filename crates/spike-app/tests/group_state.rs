@@ -113,6 +113,10 @@ impl RunningSpike {
         }
         let child = command
             .env("XDG_STATE_HOME", state_root)
+            .env(
+                "XDG_CACHE_HOME",
+                std::path::Path::new(state_root).join("cache-home"),
+            )
             .env("NO_COLOR", "1")
             .env_remove("RUST_LOG")
             .stdin(Stdio::null())

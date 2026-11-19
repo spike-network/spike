@@ -1,6 +1,6 @@
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::path::PathBuf;
-use std::process::{Child, Command, Stdio};
+use std::process::{Child, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -105,7 +105,7 @@ async fn configured_data_control_and_tcp_idle_limits_are_enforced() {
     };
     let (http_port, api_port) = (*http_port, *api_port);
     let profile = temp_profile();
-    let child = Command::new(env!("CARGO_BIN_EXE_spike"))
+    let child = spike_command()
         .args([
             "run",
             "--file",
@@ -196,7 +196,7 @@ async fn established_idle_tunnel_finishes_without_a_failed_or_live_record() {
     });
 
     let profile = temp_profile();
-    let child = Command::new(env!("CARGO_BIN_EXE_spike"))
+    let child = spike_command()
         .args([
             "run",
             "--file",
@@ -256,4 +256,16 @@ async fn established_idle_tunnel_finishes_without_a_failed_or_live_record() {
     assert_eq!(metrics["connections"]["failed_total"], 0);
     assert_eq!(metrics["connections"]["idle_timeouts_total"], 1);
     assert!(origin_task.await.unwrap().is_empty());
+}
+
+/// Spike command with cache and state redirected to a private per-process
+/// directory, so tests never read or write the developer's real directories.
+fn spike_command() -> std::process::Command {
+    let root = std::path::Path::new(env!("CARGO_TARGET_TMPDIR"))
+        .join(format!("xdg-{}", std::process::id()));
+    let mut command = std::process::Command::new(env!("CARGO_BIN_EXE_spike"));
+    command
+        .env("XDG_CACHE_HOME", root.join("cache"))
+        .env("XDG_STATE_HOME", root.join("state"));
+    command
 }

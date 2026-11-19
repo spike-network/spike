@@ -140,6 +140,10 @@ impl RunningSpike {
                 &api_port.to_string(),
             ])
             .env("XDG_STATE_HOME", &state_root)
+            .env(
+                "XDG_CACHE_HOME",
+                std::path::Path::new(&state_root).join("cache-home"),
+            )
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null())

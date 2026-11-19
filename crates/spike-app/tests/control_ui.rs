@@ -9,7 +9,7 @@
 use std::io::Read;
 use std::net::{Ipv4Addr, SocketAddr, TcpListener, TcpStream};
 use std::path::PathBuf;
-use std::process::{Child, Command, Stdio};
+use std::process::{Child, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -79,7 +79,7 @@ impl RunningSpike {
 
         let mixed_port = ports[0];
         let api_port = ports[1];
-        let mut command = Command::new(env!("CARGO_BIN_EXE_spike"));
+        let mut command = spike_command();
         command.args([
             "run",
             "--file",
@@ -368,4 +368,16 @@ fn ui_serves_without_any_password() {
     assert_eq!(index.headers().get("content-encoding"), None);
     let html = index.text().unwrap();
     assert!(html.contains("assets/ui.js"));
+}
+
+/// Spike command with cache and state redirected to a private per-process
+/// directory, so tests never read or write the developer's real directories.
+fn spike_command() -> std::process::Command {
+    let root = std::path::Path::new(env!("CARGO_TARGET_TMPDIR"))
+        .join(format!("xdg-{}", std::process::id()));
+    let mut command = std::process::Command::new(env!("CARGO_BIN_EXE_spike"));
+    command
+        .env("XDG_CACHE_HOME", root.join("cache"))
+        .env("XDG_STATE_HOME", root.join("state"));
+    command
 }

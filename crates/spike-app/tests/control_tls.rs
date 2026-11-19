@@ -3,7 +3,7 @@ use p12_keystore::{Certificate, KeyStore, KeyStoreEntry, PrivateKey, PrivateKeyC
 use rcgen::{BasicConstraints, CertificateParams, CertifiedIssuer, IsCa, KeyPair, KeyUsagePurpose};
 use std::net::{Ipv4Addr, TcpListener};
 use std::path::PathBuf;
-use std::process::{Child, Command, Stdio};
+use std::process::{Child, Stdio};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 const PASSWORD: &str = "mock-secret";
@@ -67,7 +67,7 @@ async fn serves_authenticated_https_with_mitm_ca() {
         ),
     )
     .unwrap();
-    let child = Command::new(env!("CARGO_BIN_EXE_spike"))
+    let child = spike_command()
         .args([
             "run",
             "--file",
@@ -108,4 +108,16 @@ async fn serves_authenticated_https_with_mitm_ca() {
         }
     }
     panic!("HTTPS control API did not become ready: {last_error:?}");
+}
+
+/// Spike command with cache and state redirected to a private per-process
+/// directory, so tests never read or write the developer's real directories.
+fn spike_command() -> std::process::Command {
+    let root = std::path::Path::new(env!("CARGO_TARGET_TMPDIR"))
+        .join(format!("xdg-{}", std::process::id()));
+    let mut command = std::process::Command::new(env!("CARGO_BIN_EXE_spike"));
+    command
+        .env("XDG_CACHE_HOME", root.join("cache"))
+        .env("XDG_STATE_HOME", root.join("state"));
+    command
 }

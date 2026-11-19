@@ -55,6 +55,8 @@ impl RunningSpike {
                 "--state-dir",
             ])
             .arg(root.join("state"))
+            .arg("--cache-dir")
+            .arg(root.join("cache"))
             .arg("--runtime-dir")
             .arg(root.join("run"))
             .arg("--no-profile-watch")

@@ -4,7 +4,7 @@ use serde_json::Value;
 use std::io::Read;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::path::PathBuf;
-use std::process::{Child, Command, Stdio};
+use std::process::{Child, Stdio};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
@@ -191,7 +191,7 @@ async fn shared_credentials_protect_http_socks_mixed_and_lan_listeners() {
     );
     let profile = profile(wifi_http_port, wifi_socks_port);
 
-    let effective = Command::new(env!("CARGO_BIN_EXE_spike"))
+    let effective = spike_command()
         .args([
             "effective",
             "--file",
@@ -219,7 +219,7 @@ async fn shared_credentials_protect_http_socks_mixed_and_lan_listeners() {
         }
     });
 
-    let child = Command::new(env!("CARGO_BIN_EXE_spike"))
+    let child = spike_command()
         .args([
             "run",
             "--file",
@@ -288,4 +288,16 @@ async fn shared_credentials_protect_http_socks_mixed_and_lan_listeners() {
         assert!(!logs.contains(credential), "logs leaked `{credential}`");
     }
     upstream_task.abort();
+}
+
+/// Spike command with cache and state redirected to a private per-process
+/// directory, so tests never read or write the developer's real directories.
+fn spike_command() -> std::process::Command {
+    let root = std::path::Path::new(env!("CARGO_TARGET_TMPDIR"))
+        .join(format!("xdg-{}", std::process::id()));
+    let mut command = std::process::Command::new(env!("CARGO_BIN_EXE_spike"));
+    command
+        .env("XDG_CACHE_HOME", root.join("cache"))
+        .env("XDG_STATE_HOME", root.join("state"));
+    command
 }

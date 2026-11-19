@@ -4,7 +4,7 @@ use serde_json::Value;
 use std::io::{ErrorKind, Read, Write};
 use std::net::{Ipv4Addr, SocketAddr, TcpListener, TcpStream};
 use std::path::PathBuf;
-use std::process::{Child, Command, Output, Stdio};
+use std::process::{Child, Output, Stdio};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -111,7 +111,7 @@ impl RunningSpike {
 
         let mixed_address = SocketAddr::from((Ipv4Addr::LOCALHOST, ports[0]));
         let api_address = SocketAddr::from((Ipv4Addr::LOCALHOST, ports[1]));
-        let child = Command::new(env!("CARGO_BIN_EXE_spike"))
+        let child = spike_command()
             .args([
                 "run",
                 "--file",
@@ -188,10 +188,7 @@ fn connection_command(base_url: &str, args: &[&str], authenticated: bool) -> Out
     if authenticated {
         command_args.extend_from_slice(&["--bearer", CONTROL_PASSWORD]);
     }
-    Command::new(env!("CARGO_BIN_EXE_spike"))
-        .args(command_args)
-        .output()
-        .unwrap()
+    spike_command().args(command_args).output().unwrap()
 }
 
 fn stderr(output: &Output) -> String {
@@ -317,4 +314,16 @@ fn connection_watch_and_concurrent_kill_enforce_auth_and_close_the_flow() {
 
     drop(tunnel);
     echo.finish();
+}
+
+/// Spike command with cache and state redirected to a private per-process
+/// directory, so tests never read or write the developer's real directories.
+fn spike_command() -> std::process::Command {
+    let root = std::path::Path::new(env!("CARGO_TARGET_TMPDIR"))
+        .join(format!("xdg-{}", std::process::id()));
+    let mut command = std::process::Command::new(env!("CARGO_BIN_EXE_spike"));
+    command
+        .env("XDG_CACHE_HOME", root.join("cache"))
+        .env("XDG_STATE_HOME", root.join("state"));
+    command
 }

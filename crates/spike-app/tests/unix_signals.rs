@@ -67,7 +67,7 @@ fn temp_profile() -> PathBuf {
 fn start_runtime(port: u16, extra_args: &[&str]) -> ChildGuard {
     let profile = temp_profile();
     let port = port.to_string();
-    let mut command = Command::new(env!("CARGO_BIN_EXE_spike"));
+    let mut command = spike_command();
     command
         .args([
             "run",
@@ -338,4 +338,16 @@ fn unix_signals_reload_or_shutdown_as_documented() {
     );
     drop(tunnel);
     drop(upstream);
+}
+
+/// Spike command with cache and state redirected to a private per-process
+/// directory, so tests never read or write the developer's real directories.
+fn spike_command() -> std::process::Command {
+    let root = std::path::Path::new(env!("CARGO_TARGET_TMPDIR"))
+        .join(format!("xdg-{}", std::process::id()));
+    let mut command = std::process::Command::new(env!("CARGO_BIN_EXE_spike"));
+    command
+        .env("XDG_CACHE_HOME", root.join("cache"))
+        .env("XDG_STATE_HOME", root.join("state"));
+    command
 }
