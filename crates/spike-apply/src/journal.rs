@@ -1,0 +1,229 @@
+use std::fs::{self, File};
+use std::io;
+use std::path::{Path, PathBuf};
+
+use crate::lease::{read_line, read_regular};
+use crate::operation::{Paths, Record, valid_id};
+use crate::private_file::{directory, durable_write, remove};
+use crate::proof::{baseline_identity, sha256};
+
+pub(crate) struct Config {
+    pub(crate) dir: PathBuf,
+    pub(crate) owner: String,
+    pub(crate) action: String,
+    pub(crate) started: u64,
+    pub(crate) running: bool,
+    pub(crate) mutation: bool,
+    pub(crate) runtime: bool,
+    pub(crate) version: u8,
+    active: String,
+}
+
+impl Config {
+    pub(crate) fn prepare(
+        paths: &Paths,
+        baseline: &Path,
+        record: &Record,
+        running: bool,
+    ) -> io::Result<Self> {
+        let target = paths.state.join("configuration-recovery");
+        if exists(&target)? {
+            return Err(io::ErrorKind::AlreadyExists.into());
+        }
+        let stage = tempfile::tempdir_in(&paths.state)?;
+        let saved = stage.path().join("baseline");
+        directory(&saved)?;
+        for name in BASELINE {
+            let source = baseline.join(name);
+            if exists(&source)? {
+                copy(&source, &saved.join(name), 0o600)?;
+            }
+        }
+        if !exists(&saved.join("active.uci"))? {
+            if running {
+                return Err(io::ErrorKind::InvalidData.into());
+            }
+            copy(&paths.config, &saved.join("active.uci"), 0o600)?;
+        }
+        let active = active_identity(paths)?;
+        let identity = baseline_identity(&saved, false)?;
+        for (key, value) in [
+            ("version", "2".into()),
+            ("operation-id", record.operation_id.clone()),
+            ("action", record.action.clone()),
+            ("started-at", record.started_at.to_string()),
+            ("was-running", u8::from(running).to_string()),
+            ("profile-root", paths.etc.to_string_lossy().into_owned()),
+            ("config-path", paths.config.to_string_lossy().into_owned()),
+            ("active-identity", active),
+            ("baseline-identity", identity),
+        ] {
+            write(stage.path(), key, &value)?;
+        }
+        publish_dir(stage, &target)?;
+        Self::read(paths)
+    }
+
+    pub(crate) fn read(paths: &Paths) -> io::Result<Self> {
+        let dir = paths.state.join("configuration-recovery");
+        if !fs::symlink_metadata(&dir)?.is_dir() {
+            return Err(io::ErrorKind::InvalidData.into());
+        }
+        let field = |name: &str| read_line(&dir.join(name));
+        let version = version(&dir)?;
+        let owner = field("operation-id")?;
+        let action = field("action")?;
+        let started = field("started-at")?
+            .parse()
+            .map_err(|_| io::ErrorKind::InvalidData)?;
+        let running = bool_field(&dir, "was-running")?;
+        let active = field("active-identity")?;
+        if !valid_id(&owner)
+            || !is_configuration(&action)
+            || Path::new(&field("profile-root")?) != paths.etc
+            || Path::new(&field("config-path")?) != paths.config
+            || field("baseline-identity")? != baseline_identity(&dir.join("baseline"), false)?
+        {
+            return Err(io::ErrorKind::InvalidData.into());
+        }
+        let mutation = valid_marker(&dir, "mutation-intent", &owner)?;
+        let runtime = valid_marker(&dir, "runtime-intent", &owner)?;
+        if runtime && !mutation {
+            return Err(io::ErrorKind::InvalidData.into());
+        }
+        Ok(Self {
+            dir,
+            owner,
+            action,
+            started,
+            running,
+            mutation,
+            runtime,
+            version,
+            active,
+        })
+    }
+
+    pub(crate) fn mark_mutation(&mut self) -> io::Result<()> {
+        write(&self.dir, "mutation-intent", &self.owner)?;
+        self.mutation = true;
+        Ok(())
+    }
+
+    pub(crate) fn mark_runtime(&mut self) -> io::Result<()> {
+        write(&self.dir, "runtime-intent", &self.owner)?;
+        self.runtime = true;
+        Ok(())
+    }
+
+    pub(crate) fn verify_identity(&self, paths: &Paths) -> io::Result<()> {
+        if self.active != active_identity(paths)? {
+            return Err(io::ErrorKind::InvalidData.into());
+        }
+        Ok(())
+    }
+
+    pub(crate) fn settle(&self, record: &Record) -> io::Result<()> {
+        durable_write(
+            &self.dir.join("settled.json"),
+            &serde_json::to_vec(record)?,
+            0o600,
+        )
+    }
+}
+
+pub(crate) fn active_identity(paths: &Paths) -> io::Result<String> {
+    match read_regular(&paths.state.join("active.snapshot")) {
+        Ok(file) => Ok(format!("snapshot:{}", sha256(file)?)),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {
+            Ok(format!("legacy:{}", baseline_identity(&paths.state, true)?))
+        }
+        Err(error) => Err(error),
+    }
+}
+
+pub(crate) const BASELINE: [&str; 5] = [
+    "active.uci",
+    "active.effective.conf",
+    "active.client-policy.sgmodule",
+    "active.fingerprint",
+    "active.source.fingerprint",
+];
+
+pub(crate) fn is_configuration(action: &str) -> bool {
+    matches!(
+        action,
+        "apply" | "start" | "stop" | "restart" | "reload" | "uci-apply"
+    )
+}
+
+pub(crate) fn version(dir: &Path) -> io::Result<u8> {
+    let path = dir.join("version");
+    let value = match read_line(&path) {
+        Ok(value) => value,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => "1".into(),
+        Err(error) => return Err(error),
+    };
+    match value.as_str() {
+        "1" if !exists(&dir.join("candidate.uci"))? => Ok(1),
+        "2" => Ok(2),
+        _ => Err(io::ErrorKind::InvalidData.into()),
+    }
+}
+
+pub(crate) fn valid_marker(dir: &Path, name: &str, owner: &str) -> io::Result<bool> {
+    match read_line(&dir.join(name)) {
+        Ok(value) if value == owner => Ok(true),
+        Ok(_) => Err(io::ErrorKind::InvalidData.into()),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(false),
+        Err(error) => Err(error),
+    }
+}
+
+pub(crate) fn bool_field(dir: &Path, field: &str) -> io::Result<bool> {
+    match read_line(&dir.join(field))?.as_str() {
+        "0" => Ok(false),
+        "1" => Ok(true),
+        _ => Err(io::ErrorKind::InvalidData.into()),
+    }
+}
+
+pub(crate) fn exists(path: &Path) -> io::Result<bool> {
+    match fs::symlink_metadata(path) {
+        Ok(_) => Ok(true),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(false),
+        Err(error) => Err(error),
+    }
+}
+
+pub(crate) fn write(dir: &Path, name: &str, value: &str) -> io::Result<()> {
+    let target = dir.join(name);
+    if exists(&target)? && !fs::symlink_metadata(&target)?.is_file() {
+        return Err(io::ErrorKind::InvalidData.into());
+    }
+    durable_write(&target, format!("{value}\n").as_bytes(), 0o600)
+}
+
+pub(crate) fn copy(source: &Path, target: &Path, mode: u32) -> io::Result<()> {
+    use std::io::Read;
+    let mut content = Vec::new();
+    read_regular(source)?.read_to_end(&mut content)?;
+    durable_write(target, &content, mode)
+}
+
+pub(crate) fn publish_dir(stage: tempfile::TempDir, target: &Path) -> io::Result<()> {
+    File::open(stage.path())?.sync_all()?;
+    fs::rename(stage.path(), target)?;
+    File::open(target.parent().ok_or(io::ErrorKind::InvalidInput)?)?.sync_all()
+}
+
+pub(crate) fn clear(path: &Path) -> io::Result<()> {
+    // Rename the entire journal out of its authoritative name before recursive
+    // deletion, so a power cut cannot expose half of an already-settled log.
+    let parent = path.parent().ok_or(io::ErrorKind::InvalidInput)?;
+    let garbage = tempfile::tempdir_in(parent)?;
+    let retired = garbage.path().join("retired");
+    fs::rename(path, &retired)?;
+    File::open(parent)?.sync_all()?;
+    remove(&retired)
+}

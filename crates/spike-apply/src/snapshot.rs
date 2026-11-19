@@ -157,3 +157,101 @@ pub(crate) fn valid_digest(digest: &str) -> bool {
             .bytes()
             .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
 }
+
+pub(crate) fn load_baseline(paths: &Paths, target: &Path) -> io::Result<()> {
+    use std::io::Read;
+    crate::private_file::directory(target)?;
+    read(paths, target)?;
+    let effective = target.join(EFFECTIVE);
+    if target.join(MODULE).exists() || !effective.is_file() {
+        return Ok(());
+    }
+    let mut text = String::new();
+    read_regular(&effective)?.read_to_string(&mut text)?;
+    if text.lines().any(|line| {
+        line.split_once('=')
+            .is_some_and(|(name, _)| name.trim() == "Spike-LAN-Client-Policies")
+    }) {
+        let old = paths
+            .state_root
+            .join("modules/Spike-LAN-Client-Policies.sgmodule");
+        copy_member(&mut read_regular(&old)?, &target.join(MODULE))?;
+    }
+    Ok(())
+}
+
+pub(crate) fn publish(
+    paths: &Paths,
+    input: &Path,
+    startup: &str,
+    sources: &str,
+    record: &crate::operation::Record,
+) -> io::Result<()> {
+    let stage = tempfile::tempdir_in(&paths.state)?;
+    let archive = stage.path().join("snapshot");
+    let mut writer = tar::Builder::new(
+        OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&archive)?,
+    );
+    append(&mut writer, "active.uci", read_regular(input)?)?;
+    for (name, value) in [
+        ("active.fingerprint", startup),
+        ("active.source.fingerprint", sources),
+    ] {
+        let bytes = format!("{value}\n");
+        append_bytes(&mut writer, name, bytes.as_bytes())?;
+    }
+    for (name, source) in [
+        (EFFECTIVE, "effective.conf"),
+        (MODULE, crate::publication::CURRENT_MODULE),
+    ] {
+        match read_regular(&paths.etc.join(source)) {
+            Ok(file) => append(&mut writer, name, file)?,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error),
+        }
+    }
+    append_bytes(
+        &mut writer,
+        "active.operation.json",
+        &serde_json::to_vec(record)?,
+    )?;
+    writer.into_inner()?.sync_all()?;
+
+    let verify = tempfile::tempdir_in(stage.path())?;
+    unpack(read_regular(&archive)?, verify.path())?;
+    validate_pair_if_present(verify.path())?;
+    let target = paths.state.join("active.snapshot");
+    match fs::symlink_metadata(&target) {
+        Ok(meta) if !meta.is_file() => return Err(io::ErrorKind::InvalidData.into()),
+        Err(error) if error.kind() != io::ErrorKind::NotFound => return Err(error),
+        _ => {}
+    }
+    fs::rename(&archive, target)?;
+    File::open(&paths.state)?.sync_all()?;
+    // Preserve the existing global flush after publishing a boot snapshot.
+    if !std::process::Command::new("sync").status()?.success() {
+        return Err(io::Error::other("active snapshot sync failed"));
+    }
+    Ok(())
+}
+
+fn append(writer: &mut tar::Builder<File>, name: &str, source: File) -> io::Result<()> {
+    let size = source.metadata()?.len();
+    writer.append_data(&mut header(size), name, source)
+}
+
+fn append_bytes(writer: &mut tar::Builder<File>, name: &str, bytes: &[u8]) -> io::Result<()> {
+    writer.append_data(&mut header(bytes.len() as u64), name, bytes)
+}
+
+fn header(size: u64) -> tar::Header {
+    let mut header = tar::Header::new_ustar();
+    header.set_mode(0o600);
+    header.set_size(size);
+    header.set_cksum();
+    header
+}

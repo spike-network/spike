@@ -9,73 +9,45 @@ use crate::lease::{read_line, read_regular};
 use crate::operation::{Paths, Record, ResultState, valid_id};
 
 pub(crate) fn configuration_settled(paths: &Paths, id: &str) -> Option<Record> {
-    let dir = paths.state.join("configuration-recovery");
-    if !fs::symlink_metadata(&dir).ok()?.is_dir() {
+    let journal = crate::journal::Config::read(paths).ok()?;
+    configuration_receipt(&journal, id)
+}
+
+pub(crate) fn configuration_receipt(journal: &crate::journal::Config, id: &str) -> Option<Record> {
+    if !journal.mutation {
         return None;
     }
-    let field = |name: &str| read_line(&dir.join(name)).ok();
-    let version = field("version");
-    match version.as_deref() {
-        Some("2") => {}
-        Some("1") if !exists(&dir.join("candidate.uci")) => {}
-        None if !exists(&dir.join("version")) && !exists(&dir.join("candidate.uci")) => {}
-        _ => return None,
-    }
-    let owner = field("operation-id")?;
-    let action = field("action")?;
-    if !valid_id(&owner)
-        || !matches!(
-            action.as_str(),
-            "apply" | "start" | "stop" | "reload" | "restart" | "uci-apply"
-        )
-        || !field("started-at")
-            .is_some_and(|value| !value.is_empty() && value.bytes().all(|b| b.is_ascii_digit()))
-        || !matches!(field("was-running").as_deref(), Some("0" | "1"))
-        || field("active-identity").is_none()
-        || Path::new(&field("profile-root")?) != paths.etc
-        || Path::new(&field("config-path")?) != paths.config
-        || field("mutation-intent")? != owner
-    {
-        return None;
-    }
-    if exists(&dir.join("runtime-intent")) && field("runtime-intent")? != owner {
-        return None;
-    }
-    if field("baseline-identity")? != baseline_identity(&dir.join("baseline")).ok()? {
-        return None;
-    }
-    let settled = Record::read(&dir.join("settled.json"), id).ok()?;
+    let owner = &journal.owner;
+    let action = &journal.action;
+    let settled = Record::read(&journal.dir.join("settled.json"), id).ok()?;
     if !settled.valid_action_taken() {
         return None;
     }
     let committed = settled.phase == "committed" && settled.result == ResultState::Succeeded;
     let rolled_back = settled.phase == "rolled_back" && settled.result == ResultState::Failed;
     if id == owner {
-        (settled.action == action && (rolled_back || (action == "restart" && committed)))
+        (settled.action == *action && (rolled_back || (action == "restart" && committed)))
             .then_some(settled)
     } else {
         (settled.action == "config-recover" && committed).then_some(settled)
     }
 }
 
-fn baseline_identity(dir: &Path) -> io::Result<String> {
+pub(crate) fn baseline_identity(dir: &Path, allow_empty: bool) -> io::Result<String> {
     if !fs::symlink_metadata(dir)?.is_dir() {
         return Err(io::ErrorKind::InvalidData.into());
     }
     let mut hashes = String::new();
-    for name in [
-        "active.uci",
-        "active.effective.conf",
-        "active.client-policy.sgmodule",
-        "active.fingerprint",
-        "active.source.fingerprint",
-    ] {
+    for name in crate::journal::BASELINE {
         let path = dir.join(name);
-        if name == "active.uci" || exists(&path) {
+        if (name == "active.uci" && !allow_empty) || exists(&path) {
             use std::fmt::Write;
             let hash = sha256(read_regular(&path)?)?;
             let _ = writeln!(hashes, "{hash}  {name}");
         }
+    }
+    if hashes.is_empty() {
+        hashes.push('\n');
     }
     Ok(hex::encode(Sha256::digest(hashes)))
 }
@@ -160,6 +132,26 @@ fn active_commit(paths: &Paths, record: &Record) -> Option<Record> {
     {
         return None;
     }
+    let (committed, intent) = active_proof(paths, &record.operation_id)?;
+    if committed.action != action {
+        return None;
+    }
+    if subscription {
+        let intent = intent?;
+        if intent.operation_id != record.operation_id
+            || !subscription_marker(paths, &intent.section, action, &intent.operation_id)
+        {
+            return None;
+        }
+    }
+    Some(committed)
+}
+
+pub(crate) fn committed_snapshot(paths: &Paths, id: &str) -> Option<Record> {
+    active_proof(paths, id).map(|(record, _)| record)
+}
+
+fn active_proof(paths: &Paths, id: &str) -> Option<(Record, Option<Subscription>)> {
     // Pin a single inode so the commit evidence and subscription intent
     // cannot come from two successive snapshots.
     let mut archive = tar::Archive::new(read_regular(&paths.state.join("active.snapshot")).ok()?);
@@ -184,23 +176,34 @@ fn active_commit(paths: &Paths, record: &Record) -> Option<Record> {
         }
     }
     let committed = committed?;
-    if committed.operation_id != record.operation_id
-        || committed.action != action
+    if committed.operation_id != id
         || committed.phase != "committed"
         || committed.result != ResultState::Succeeded
         || !committed.valid_action_taken()
     {
         return None;
     }
-    if subscription {
-        let intent = intent?;
-        if intent.operation_id != record.operation_id
-            || !subscription_marker(paths, &intent.section, action, &intent.operation_id)
-        {
-            return None;
-        }
+    Some((committed, intent))
+}
+
+pub(crate) fn pending_subscription(paths: &Paths, baseline: &Path) -> io::Result<bool> {
+    let source = match read_regular(&baseline.join("active.subscription.json")) {
+        Ok(file) => file,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(false),
+        Err(error) => return Err(error),
+    };
+    let intent: Subscription = serde_json::from_reader(source)?;
+    let record: Record =
+        serde_json::from_reader(read_regular(&baseline.join("active.operation.json"))?)?;
+    if !valid_id(&intent.operation_id) || record.operation_id != intent.operation_id {
+        return Err(io::ErrorKind::InvalidData.into());
     }
-    Some(committed)
+    Ok(!subscription_marker(
+        paths,
+        &intent.section,
+        &record.action,
+        &intent.operation_id,
+    ))
 }
 
 fn finalized_subscription(paths: &Paths, dir: &Path, record: &Record) -> bool {

@@ -1,9 +1,17 @@
 #[cfg(unix)]
+mod configuration;
+#[cfg(unix)]
+mod host;
+#[cfg(unix)]
+mod journal;
+#[cfg(unix)]
 mod lease;
 #[cfg(unix)]
 mod operation;
 #[cfg(unix)]
 mod private_file;
+#[cfg(unix)]
+mod profile;
 #[cfg(unix)]
 mod proof;
 #[cfg(unix)]
@@ -32,7 +40,7 @@ fn main() -> std::process::ExitCode {
         Some("_run") => {
             let id = args.next().unwrap_or_default();
             let action = args.next().unwrap_or_default();
-            return worker::run(&paths, &id, &action).into();
+            return worker::run(&paths, &id, &action, &args.next().unwrap_or_default()).into();
         }
         Some("client-policy-version") => {
             println!("{}", u8::from(publication::supports_leases(&paths)));
@@ -81,6 +89,7 @@ fn main() -> std::process::ExitCode {
             println!("{digest}");
             return 0.into();
         }
+        Some("preflight") => host::preflight(&paths),
         Some("status") => paths.status(args.next().as_deref()),
         Some("history") => paths.history(args.next().as_deref()),
         _ => {

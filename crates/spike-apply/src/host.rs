@@ -1,0 +1,521 @@
+use std::fs::{self, OpenOptions};
+use std::io::{self, Read};
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::thread::sleep;
+use std::time::Duration;
+
+use serde_json::{Value, json};
+
+use crate::journal;
+use crate::lease::{self, Lease};
+use crate::operation::{Paths, Reply, env_path};
+use crate::publication;
+use crate::source::uci;
+
+pub(crate) struct Host<'a> {
+    pub(crate) paths: &'a Paths,
+    pub(crate) dir: &'a Path,
+    pub(crate) lease: Option<&'a Lease<'a>>,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct Identity {
+    generation: String,
+    namespace: String,
+    gateway: bool,
+}
+
+impl Host<'_> {
+    fn init(&self) -> Command {
+        let mut command = Command::new(env_path("SPIKE_INIT", "/etc/init.d/spike"));
+        let exe = current_binary();
+        // Keep nested init calls on this binary in the Rust fixture and after cutover.
+        command.env("SPIKE_APPLY", exe);
+        if let Some(lease) = self.lease {
+            lease.pass_to(&mut command);
+        }
+        command
+    }
+
+    fn ctl(&self) -> Command {
+        Command::new(env_path("SPIKE_CTL", "/usr/libexec/spike-ctl"))
+    }
+
+    pub(crate) fn render(&self, uci: Option<&Path>) -> io::Result<()> {
+        self.init()
+            .arg("render_candidate")
+            .arg(self.dir.join("candidate.conf"))
+            .env("SPIKE_CANDIDATE_UCI", uci.unwrap_or_else(|| Path::new("")))
+            .stdout(Stdio::from(
+                OpenOptions::new()
+                    .append(true)
+                    .create(true)
+                    .mode(0o600)
+                    .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+                    .open(self.dir.join("detail.log"))?,
+            ))
+            .status()
+            .and_then(success)
+    }
+
+    pub(crate) fn check(&self, profile: &Path, strict: bool) -> io::Result<()> {
+        let mut command = self.ctl();
+        command.arg("check").arg("-f").arg(profile);
+        if strict {
+            command.args(["--compat-strict", "--compat-partial", "warn"]);
+        }
+        self.capture(&mut command, "check.json")
+    }
+
+    pub(crate) fn plan(&self, frozen: Option<&Path>) -> io::Result<()> {
+        let mut command = self.ctl();
+        let (kind, report) = match value("capture", frozen, "none").as_str() {
+            "tun" => ("capture-plan", "capture-plan.json"),
+            "tproxy" => ("tproxy-plan", "tproxy-plan.json"),
+            "none" | "" => return Ok(()),
+            _ => return Err(io::ErrorKind::InvalidData.into()),
+        };
+        command
+            .arg(kind)
+            .arg("-f")
+            .arg(self.dir.join("candidate.conf"))
+            .arg("--json");
+        if kind == "tproxy-plan" {
+            command
+                .arg("--port")
+                .arg(value("tproxy_port", frozen, "6154"));
+            if flag(&value("gateway_enabled", frozen, "0")) {
+                for (field, name) in [
+                    ("gateway_interface", "--gateway-interface"),
+                    ("gateway_client_cidr", "--gateway-client-cidr"),
+                ] {
+                    for piece in value(field, frozen, "").split_ascii_whitespace() {
+                        command.args([name, piece]);
+                    }
+                }
+            }
+        }
+        self.capture(&mut command, report)
+    }
+
+    pub(crate) fn doctor(&self, frozen: Option<&Path>) -> io::Result<()> {
+        let mut command = self.ctl();
+        command
+            .arg("doctor")
+            .arg("-f")
+            .arg(self.dir.join("candidate.conf"))
+            .arg("--json");
+        if flag(&value("gateway_enabled", frozen, "0")) {
+            command.arg("--gateway");
+        }
+        if let [pid] = self.pids()?.as_slice() {
+            command.arg("--allow-listener-owner-pid").arg(pid);
+        }
+        self.capture(&mut command, "doctor.json")
+    }
+
+    pub(crate) fn pids(&self) -> io::Result<Vec<String>> {
+        publication::runtime_pids(self.paths)
+    }
+
+    pub(crate) fn submit_uci(&self, args: &[&str]) -> io::Result<()> {
+        let mut command = Command::new("uci");
+        command.arg("-q").args(args);
+        if let Some(lease) = self.lease {
+            lease.pass_to(&mut command);
+        }
+        command.status().and_then(success)
+    }
+
+    pub(crate) fn revert_enabled(&self) -> io::Result<()> {
+        self.submit_uci(&["revert", "spike.main.enabled"])?;
+        let output = Command::new("uci")
+            .args(["-q", "changes", "spike"])
+            .output()?;
+        success(output.status)?;
+        if enabled_delta(&output.stdout) {
+            return Err(io::ErrorKind::InvalidData.into());
+        }
+        Ok(())
+    }
+
+    pub(crate) fn sync_subscriptions(&self, uci: &Path) -> io::Result<()> {
+        self.init()
+            .arg("sync_subscriptions")
+            .env("SPIKE_CANDIDATE_UCI", uci)
+            .status()
+            .and_then(success)
+    }
+
+    pub(crate) fn stop(&self) -> io::Result<()> {
+        self.init().arg("stop").status().and_then(success)
+    }
+
+    pub(crate) fn start_candidate(&self, uci: &Path) -> io::Result<()> {
+        self.init()
+            .arg("start")
+            .env("SPIKE_STARTUP_CONFIG", "candidate")
+            .env("SPIKE_CANDIDATE_UCI", uci)
+            .env("SPIKE_CANDIDATE_PROFILE", self.dir.join("candidate.conf"))
+            .status()
+            .and_then(success)
+    }
+
+    pub(crate) fn restart_applied(&self) -> io::Result<()> {
+        self.init()
+            .arg("restart")
+            .env("SPIKE_STARTUP_CONFIG", "applied")
+            .status()
+            .and_then(success)
+    }
+
+    pub(crate) fn wait_stopped(&self) -> io::Result<()> {
+        for _ in 0..20 {
+            if self.pids()?.is_empty() {
+                return Ok(());
+            }
+            wait_tick()?;
+        }
+        Err(io::ErrorKind::TimedOut.into())
+    }
+
+    pub(crate) fn wait_ready(&self, frozen: Option<&Path>) -> Result<(), String> {
+        for elapsed in 0..bounded(&value("apply_ready_timeout", frozen, "120"), 120, 10, 600) {
+            if let Ok(identity) = self.identity()
+                && self
+                    .api(&identity, "GET", "/spike/ready", "ready.json.tmp")
+                    .is_ok()
+                && let Ok(ready) = read_json(&self.dir.join("ready.json.tmp"))
+                && ready["ok"] == true
+                && matches!(ready["status"].as_str(), Some("ready" | "degraded"))
+                && self.gateway_ready(&identity).is_ok()
+                && fs::rename(self.dir.join("ready.json.tmp"), self.dir.join("ready.json")).is_ok()
+            {
+                return Ok(());
+            }
+            if elapsed >= 3 {
+                let mut service = Command::new("ubus");
+                service.args(["call", "service", "list", "{\"name\":\"spike\"}"]);
+                if self.capture(&mut service, "procd.json.tmp").is_ok()
+                    && let Ok(value) = read_json(&self.dir.join("procd.json.tmp"))
+                {
+                    let instance = &value["spike"]["instances"]["spike"];
+                    if instance["running"] != true && !instance["exit_code"].is_null() {
+                        let _ = fs::rename(
+                            self.dir.join("procd.json.tmp"),
+                            self.dir.join("procd.json"),
+                        );
+                        return Err(format!(
+                            "Spike exited before readiness (exit code {})",
+                            instance["exit_code"]
+                        ));
+                    }
+                }
+            }
+            if wait_tick().is_err() {
+                return Err("The apply worker exited unexpectedly".into());
+            }
+        }
+        Err("Spike did not become ready before the deadline".into())
+    }
+
+    pub(crate) fn identity(&self) -> io::Result<Identity> {
+        let runtime = runtime_dir();
+        let stopping = env_path("SPIKE_STOPPING_FILE", runtime.join("service-stopping"));
+        if journal::exists(&stopping)? {
+            return Err(io::ErrorKind::NotConnected.into());
+        }
+        let context = json_from(&mut lease::read_regular(
+            &runtime.join("service-context.json"),
+        )?)?;
+        let mut file = lease::read_regular(&runtime.join("control.sock.client.json"))?;
+        let metadata = file.metadata()?;
+        // SAFETY: geteuid has no side effects or input preconditions.
+        if metadata.uid() != unsafe { libc::geteuid() }
+            || metadata.mode() & 0o7777 != 0o600
+            || metadata.nlink() != 1
+        {
+            return Err(io::ErrorKind::PermissionDenied.into());
+        }
+        let client = json_from(&mut file)?;
+        let generation = context["generation"]
+            .as_str()
+            .ok_or(io::ErrorKind::InvalidData)?;
+        let namespace = client["event_namespace"]
+            .as_str()
+            .ok_or(io::ErrorKind::InvalidData)?;
+        if context["version"] != 1
+            || !valid_generation(generation)
+            || bit(&context["enabled"]).is_none()
+            || bit(&context["gateway_enabled"]).is_none()
+            || !matches!(context["capture"].as_str(), Some("none" | "tun" | "tproxy"))
+            || !present_string(&context["gateway_interface"])
+            || !present_string(&context["tun_name"])
+            || client["format"] != "spike-local-control-client"
+            || client["schema_version"] != 1
+            || client["startup_generation"] != generation
+            || client["socket"].as_str().map(Path::new)
+                != Some(runtime.join("control.sock").as_path())
+            || namespace.len() > 128
+            || namespace.is_empty()
+            || !namespace
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b"-_.".contains(&b))
+        {
+            return Err(io::ErrorKind::InvalidData.into());
+        }
+        let gateway = bit(&context["enabled"]) == Some(true)
+            && bit(&context["gateway_enabled"]) == Some(true)
+            && context["capture"] != "none";
+        Ok(Identity {
+            generation: generation.into(),
+            namespace: namespace.into(),
+            gateway,
+        })
+    }
+
+    fn gateway_ready(&self, identity: &Identity) -> io::Result<()> {
+        let runtime = runtime_dir();
+        let lock = runtime.join("service-context.lock");
+        lease::read_regular(&lock)?;
+        let _guard = publication::wait_lock(&lock)?;
+        if self.identity()? != *identity {
+            return Err(io::ErrorKind::NotConnected.into());
+        }
+        if identity.gateway {
+            let ready = env_path(
+                "SPIKE_GATEWAY_GUARD_READY",
+                "/run/spike/gateway-guard.ready",
+            );
+            let mut marker = String::new();
+            lease::read_regular(&ready)?
+                .take(512)
+                .read_to_string(&mut marker)?;
+            if marker.trim_end_matches('\n')
+                != format!("{} {}", identity.generation, identity.namespace)
+            {
+                return Err(io::ErrorKind::NotConnected.into());
+            }
+        }
+        Ok(())
+    }
+
+    fn api(&self, identity: &Identity, method: &str, url: &str, report: &str) -> io::Result<()> {
+        if self.identity()? != *identity {
+            return Err(io::ErrorKind::NotConnected.into());
+        }
+        let mut command = Command::new(env_path("SPIKE_API", "/usr/libexec/spike-api"));
+        command
+            .args([method, url])
+            .env("SPIKE_RUNTIME_DIR", runtime_dir())
+            .env("SPIKE_RUNTIME_GENERATION", &identity.generation)
+            .env("SPIKE_RUNTIME_NAMESPACE", &identity.namespace);
+        if method == "POST"
+            && let Some(lease) = self.lease
+        {
+            lease.pass_to(&mut command);
+        }
+        self.capture(&mut command, report)?;
+        if self.identity()? != *identity {
+            return Err(io::ErrorKind::NotConnected.into());
+        }
+        Ok(())
+    }
+
+    pub(crate) fn preview(&self, identity: &Identity) -> io::Result<bool> {
+        let report = "reload-preview.json";
+        self.api(identity, "POST", "/spike/reload/preview", report)?;
+        let result = read_json(&self.dir.join(report))?;
+        if result["ok"] != true {
+            return Err(io::ErrorKind::InvalidData.into());
+        }
+        Ok(result["restart_required"]
+            .as_array()
+            .is_some_and(|items| !items.is_empty()))
+    }
+
+    pub(crate) fn reload(&self, identity: &Identity) -> io::Result<()> {
+        self.api(identity, "POST", "/spike/reload", "reload.json")?;
+        if read_json(&self.dir.join("reload.json"))?["ok"] != true {
+            return Err(io::ErrorKind::InvalidData.into());
+        }
+        Ok(())
+    }
+
+    fn capture(&self, command: &mut Command, target: &str) -> io::Result<()> {
+        let file = OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .mode(0o600)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+            .open(self.dir.join(target))?;
+        command.stdout(Stdio::from(file)).status().and_then(success)
+    }
+}
+
+pub(crate) fn preflight(paths: &Paths) -> Reply {
+    if paths.prepare().is_err() {
+        return Reply::error(1, "preflight directory could not be prepared");
+    }
+    if lease::is_live(&paths.run) {
+        return Reply::new(
+            3,
+            json!({"ok":false,"busy":true,"error":"another Spike transition is active"}),
+        );
+    }
+    let Ok(dir) = tempfile::tempdir_in(&paths.run) else {
+        return Reply::error(1, "preflight directory could not be prepared");
+    };
+    let host = Host {
+        paths,
+        dir: dir.path(),
+        lease: None,
+    };
+    let step = if host.render(None).is_err() {
+        "render"
+    } else if host
+        .check(
+            &dir.path().join("candidate.conf"),
+            flag(&value("compat_strict", None, "0")),
+        )
+        .is_err()
+    {
+        "check"
+    } else if host.plan(None).is_err() {
+        "capture"
+    } else if host.doctor(None).is_err() {
+        "doctor"
+    } else {
+        ""
+    };
+    let capture = read_json(&dir.path().join("capture-plan.json"))
+        .or_else(|_| read_json(&dir.path().join("tproxy-plan.json")))
+        .unwrap_or_else(|_| json!({"mode":"none"}));
+    let report = |name| read_json(&dir.path().join(name)).unwrap_or(Value::Null);
+    Reply::new(
+        u8::from(!step.is_empty()),
+        json!({
+            "ok":step.is_empty(), "failed_step":step, "check":report("check.json"), "capture":capture, "doctor":report("doctor.json")
+        }),
+    )
+}
+
+fn valid_generation(value: &str) -> bool {
+    !value.is_empty()
+        && value
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+}
+
+fn bit(value: &Value) -> Option<bool> {
+    match (value.as_str(), value.as_u64()) {
+        (Some("0"), _) | (_, Some(0)) => Some(false),
+        (Some("1"), _) | (_, Some(1)) => Some(true),
+        _ => None,
+    }
+}
+
+fn present_string(value: &Value) -> bool {
+    value.as_str().is_some_and(|value| !value.is_empty())
+}
+
+fn runtime_dir() -> PathBuf {
+    env_path("SPIKE_RUNTIME", "/run/spike")
+}
+
+fn current_binary() -> PathBuf {
+    std::env::current_exe().unwrap_or_else(|_| PathBuf::from("/usr/libexec/spike-apply"))
+}
+
+fn read_json(path: &Path) -> io::Result<Value> {
+    Ok(serde_json::from_reader(lease::read_regular(path)?)?)
+}
+
+fn json_from(reader: &mut impl Read) -> io::Result<Value> {
+    let mut bytes = Vec::new();
+    reader.take(65_537).read_to_end(&mut bytes)?;
+    if bytes.len() > 65_536 {
+        return Err(io::ErrorKind::InvalidData.into());
+    }
+    Ok(serde_json::from_slice(&bytes)?)
+}
+
+fn success(code: std::process::ExitStatus) -> io::Result<()> {
+    if code.success() {
+        Ok(())
+    } else {
+        Err(io::Error::other(format!("helper exited with {code}")))
+    }
+}
+
+pub(crate) fn value(key: &str, frozen: Option<&Path>, default: &str) -> String {
+    uci(&format!("spike.main.{key}"), frozen).unwrap_or_else(|_| default.to_owned())
+}
+
+pub(crate) fn flag(value: &str) -> bool {
+    matches!(value, "1" | "yes" | "on" | "true" | "enabled")
+}
+
+pub(crate) fn wait_tick() -> io::Result<()> {
+    use crate::worker::interrupted;
+    if interrupted() {
+        return Err(io::ErrorKind::Interrupted.into());
+    }
+    sleep(Duration::from_secs(1));
+    if interrupted() {
+        return Err(io::ErrorKind::Interrupted.into());
+    }
+    Ok(())
+}
+
+fn bounded(input: &str, fallback: u16, min: u16, max: u16) -> u16 {
+    if input.len() > 3 || !input.bytes().all(|b| b.is_ascii_digit()) {
+        return fallback;
+    }
+    input
+        .parse::<u16>()
+        .ok()
+        .filter(|value| (min..=max).contains(value))
+        .unwrap_or(fallback)
+}
+
+pub(crate) fn confirmation_timeout() -> u16 {
+    let read = |key, fallback| {
+        let value = uci(key, None).unwrap_or_default();
+        bounded(&value, fallback, 0, 999)
+    };
+    let value = read("luci.apply.rollback", 90) + read("luci.apply.holdoff", 4) + 15;
+    if (30..=300).contains(&value) {
+        value
+    } else {
+        120
+    }
+}
+
+fn enabled_delta(output: &[u8]) -> bool {
+    let mut quoted = false;
+    for line in output.split(|&b| b == b'\n') {
+        let key = b"spike.main.enabled";
+        if !quoted
+            && let Some(suffix) = line.strip_prefix(b"-").unwrap_or(line).strip_prefix(key)
+            && (suffix.is_empty()
+                || [b"=".as_slice(), b"+=", b"-="]
+                    .iter()
+                    .any(|op| suffix.starts_with(op)))
+        {
+            return true;
+        }
+        let mut bytes = line.iter().copied();
+        while let Some(byte) = bytes.next() {
+            if !quoted && byte == b'\\' {
+                bytes.next();
+            } else if byte == b'\'' {
+                quoted = !quoted;
+            }
+        }
+    }
+    quoted
+}

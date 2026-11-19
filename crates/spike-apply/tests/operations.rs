@@ -2,6 +2,7 @@
 
 use std::fs::{self, File};
 use std::os::fd::AsRawFd;
+use std::os::unix::fs::PermissionsExt;
 use std::path::PathBuf;
 use std::process::{Command, Output};
 
@@ -19,12 +20,51 @@ impl Fixture {
         }
     }
 
+    fn script(&self, name: &str, body: &str) {
+        let dir = self.path("bin");
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join(name);
+        fs::write(&path, format!("#!/bin/sh\nset -eu\n{body}")).unwrap();
+        fs::set_permissions(path, fs::Permissions::from_mode(0o700)).unwrap();
+    }
+
+    fn wait(&self, id: &str, ready: impl Fn(&Value) -> bool) -> Value {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(8);
+        loop {
+            let state = self.reply(&["status", id], 0);
+            if ready(&state) {
+                return state;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "worker did not reach requested phase: {state}"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+    }
+
+    fn terminal(&self, id: &str) -> Value {
+        self.wait(id, |state| {
+            state["result"] != "running" && !self.path("lock").exists()
+        })
+    }
+
     fn path(&self, name: &str) -> PathBuf {
         self.root.path().join(name)
     }
 
     fn command(&self, args: &[&str]) -> Output {
+        let path = std::env::join_paths(std::iter::once(self.path("bin")).chain(
+            std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default()),
+        ))
+        .unwrap();
         Command::new(env!("CARGO_BIN_EXE_spike-apply"))
+            .env("PATH", path)
+            .env("SPIKE_INIT", self.path("bin/mock-init"))
+            .env("SPIKE_CTL", self.path("bin/mock-ctl"))
+            .env("SPIKE_RUNTIME", self.path("runtime"))
+            .env("SPIKE_API", self.path("bin/mock-api"))
+            .env("MOCK_ROOT", self.root.path())
             .args(args)
             .env("SPIKE_RUN", self.root.path())
             .env("SPIKE_STATE", self.path("state"))
@@ -137,23 +177,10 @@ fn submit_spawns_worker_and_preserves_configuration() {
     assert_eq!(queued["phase"], "queued");
     let id = queued["operation_id"].as_str().unwrap();
     let directory = fixture.path(&format!("operations/{id}"));
-    let lock = fixture.path("lock");
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
-    let state = loop {
-        let value = fixture.reply(&["status", id], 0);
-        if value["phase"] == "failed" && !lock.exists() {
-            break value;
-        }
-        assert!(
-            std::time::Instant::now() < deadline,
-            "worker did not clean up: {value}"
-        );
-        std::thread::sleep(std::time::Duration::from_millis(5));
-    };
-    assert_eq!(
-        state["message"],
-        "This action is not implemented by the Rust coordinator yet"
-    );
+    fixture.wait(id, |state| state["phase"] == "awaiting_uci");
+    fixture.reply(&["confirm", id], 0);
+    let state = fixture.terminal(id);
+    assert_eq!(state["message"], "The UCI configuration is already active");
     assert!(directory.join("detail.log").exists());
     assert_eq!(fs::read(&config).unwrap(), b"mock-config");
     use sha2::{Digest, Sha256};
@@ -505,4 +532,219 @@ fn client_policy_publication_checks_digest_before_switching_effective_profile() 
         fs::read(fixture.path("etc/effective.conf")).unwrap(),
         effective
     );
+}
+
+fn transaction_fixture() -> Fixture {
+    let fixture = Fixture::new();
+    fs::create_dir_all(fixture.path("etc/profiles")).unwrap();
+    fs::write(
+        fixture.path("etc/profiles/example.conf"),
+        "[Rule]\nFINAL,DIRECT\n",
+    )
+    .unwrap();
+    fs::write(fixture.path("spike.uci"), "0\n# mock-saved\n").unwrap();
+    fs::create_dir(fixture.path("runtime")).unwrap();
+    let context = json!({"version":1,"generation":"mock-generation","enabled":"1",
+        "gateway_enabled":"0","capture":"none","tun_name":"mock-tun","gateway_interface":"mock-iface"});
+    fs::write(
+        fixture.path("runtime/service-context.json"),
+        context.to_string(),
+    )
+    .unwrap();
+    let client = fixture.path("runtime/control.sock.client.json");
+    fs::write(
+        &client,
+        json!({"format":"spike-local-control-client","schema_version":1,
+        "socket":fixture.path("runtime/control.sock"),"startup_generation":"mock-generation",
+        "event_namespace":"mock.namespace","bearer":"mock-secret"})
+        .to_string(),
+    )
+    .unwrap();
+    fs::set_permissions(&client, fs::Permissions::from_mode(0o600)).unwrap();
+    fs::write(fixture.path("runtime/service-context.lock"), "").unwrap();
+    fixture.script("uci", r#"
+        case "$2:$3" in
+            get:*.main.enabled) file="${3%.main.enabled}"; [ "$file" != spike ] || file="$MOCK_ROOT/spike.uci"; head -n 1 "$file" ;;
+            get:*.main.profile) printf '%s\n' example.conf ;;
+            set:spike.main.enabled=*) printf '%s\n' "${3##*=}" > "$MOCK_ROOT/uci-next" ;;
+            commit:spike) mv "$MOCK_ROOT/uci-next" "$MOCK_ROOT/spike.uci" ;;
+            revert:spike.main.enabled|changes:spike) : ;;
+            *) exit 1 ;;
+        esac
+    "#);
+    fixture.script(
+        "pidof",
+        r#"
+        if [ -f "$MOCK_ROOT/running" ]; then printf '%s\n' 42424; else exit 1; fi
+    "#,
+    );
+    fixture.script(
+        "mock-init",
+        r#"
+        printf '%s\n' "$*" >> "$MOCK_ROOT/init.log"
+        case "$1" in
+            render_candidate) cp "$MOCK_ROOT/etc/profiles/example.conf" "$2"; echo mock-render ;;
+            sync_subscriptions)
+                if [ -f "$MOCK_ROOT/fail-sync" ]; then
+                    rm "$MOCK_ROOT/fail-sync"
+                    exit 1
+                fi ;;
+            start|restart) : > "$MOCK_ROOT/running" ;;
+            stop) rm -f "$MOCK_ROOT/running" ;;
+            *) exit 1 ;;
+        esac
+    "#,
+    );
+    fixture.script(
+        "mock-ctl",
+        r#"
+        if [ -f "$MOCK_ROOT/fail-check" ]; then exit 1; fi
+        printf '%s\n' '{"ok":true}'
+    "#,
+    );
+    fixture.script(
+        "mock-api",
+        r#"
+        test "$SPIKE_RUNTIME_GENERATION" = mock-generation
+        test "$SPIKE_RUNTIME_NAMESPACE" = mock.namespace
+        printf '%s\n' "$*" >> "$MOCK_ROOT/api.log"
+        case "$2" in
+            /spike/ready) printf '%s\n' '{"ok":true,"status":"ready"}' ;;
+            /spike/reload/preview)
+                if [ -f "$MOCK_ROOT/replace-runtime" ]; then
+                    mv "$MOCK_ROOT/runtime/new-context" "$MOCK_ROOT/runtime/service-context.json"
+                    mv "$MOCK_ROOT/runtime/new-client" "$MOCK_ROOT/runtime/control.sock.client.json"
+                fi
+                printf '%s\n' '{"ok":true,"restart_required":[]}' ;;
+            /spike/reload) printf '%s\n' '{"ok":true}' ;;
+            *) exit 1 ;;
+        esac
+    "#,
+    );
+    fixture.script("sync", "exit 0\n");
+    fixture
+}
+
+fn submit(fixture: &Fixture, action: &str, argument: Option<&str>) -> String {
+    let mut args = vec!["submit", action];
+    args.extend(argument);
+    fixture.reply(&args, 0)["operation_id"]
+        .as_str()
+        .unwrap()
+        .into()
+}
+
+#[test]
+fn configuration_transitions_publish_verified_snapshots_and_restart_applied_only() {
+    let fixture = transaction_fixture();
+    let preflight = fixture.reply(&["preflight"], 0);
+    assert_eq!(preflight["ok"], true);
+    assert_eq!(preflight["capture"], json!({"mode":"none"}));
+
+    for (action, taken) in [
+        ("apply", "none"),
+        ("start", "start"),
+        ("reload", "reload"),
+        ("restart", "restart"),
+        ("stop", "stop"),
+    ] {
+        let id = submit(&fixture, action, None);
+        let state = fixture.terminal(&id);
+        assert_eq!(state["result"], "succeeded", "{state}");
+        assert_eq!(state["action_taken"], taken);
+        assert!(!fixture.path("state/configuration-recovery").exists());
+        if action == "restart" {
+            let log = fs::read_to_string(fixture.path("init.log")).unwrap();
+            assert!(log.lines().any(|line| line == "restart"), "{log}");
+        }
+    }
+    let target = fixture.path("target");
+    fs::create_dir(&target).unwrap();
+    assert!(
+        fixture
+            .command(&["snapshot-read", target.to_str().unwrap()])
+            .status
+            .success()
+    );
+    assert_eq!(
+        fs::read(target.join("active.uci")).unwrap(),
+        fs::read(fixture.path("spike.uci")).unwrap()
+    );
+    assert!(!fixture.path("running").exists());
+}
+
+#[test]
+fn configuration_rollback_retains_saved_uci_and_previous_snapshot() {
+    let fixture = transaction_fixture();
+    let id = submit(&fixture, "apply", None);
+    assert_eq!(fixture.terminal(&id)["result"], "succeeded");
+    let previous = fs::read(fixture.path("state/active.snapshot")).unwrap();
+    fs::write(fixture.path("spike.uci"), "0\n# mock-new-saved\n").unwrap();
+    fs::write(fixture.path("fail-sync"), "").unwrap();
+
+    let id = submit(&fixture, "apply", None);
+    let status = fixture.terminal(&id);
+    assert_eq!(status["phase"], "rolled_back", "{status}");
+    assert_eq!(
+        fs::read(fixture.path("state/active.snapshot")).unwrap(),
+        previous
+    );
+    assert_eq!(
+        fs::read(fixture.path("spike.uci")).unwrap(),
+        b"0\n# mock-new-saved\n"
+    );
+    assert!(!fixture.path("state/configuration-recovery").exists());
+}
+
+#[test]
+fn reload_does_not_follow_a_replaced_runtime_generation() {
+    let fixture = transaction_fixture();
+    let id = submit(&fixture, "start", None);
+    assert_eq!(fixture.terminal(&id)["result"], "succeeded");
+    for (source, target) in [
+        ("service-context.json", "new-context"),
+        ("control.sock.client.json", "new-client"),
+    ] {
+        let data = fs::read_to_string(fixture.path(&format!("runtime/{source}"))).unwrap();
+        let path = fixture.path(&format!("runtime/{target}"));
+        fs::write(&path, data.replace("mock-generation", "mock-replacement")).unwrap();
+        fs::set_permissions(path, fs::Permissions::from_mode(0o600)).unwrap();
+    }
+    fs::write(fixture.path("replace-runtime"), "").unwrap();
+    let id = submit(&fixture, "reload", None);
+    let state = fixture.terminal(&id);
+    assert_eq!(state["phase"], "rollback_failed", "{state}");
+    assert!(fixture.path("state/configuration-recovery").is_dir());
+    let log = fs::read_to_string(fixture.path("api.log")).unwrap();
+    assert!(
+        !log.lines().any(|line| line == "POST /spike/reload"),
+        "{log}"
+    );
+}
+
+#[test]
+fn profile_write_and_delete_leave_the_active_profile_untouched() {
+    let fixture = transaction_fixture();
+    let id = submit(&fixture, "profile-write", Some("mock.conf"));
+    fixture.wait(&id, |state| state["phase"] == "awaiting_input");
+    let directory = fixture.path(&format!("operations/{id}"));
+    fs::write(directory.join("input.conf"), "# mock-new\n").unwrap();
+    fs::write(directory.join("input.ready"), "").unwrap();
+    let state = fixture.terminal(&id);
+    assert_eq!(state["result"], "succeeded", "{state}");
+    let target = fixture.path("etc/profiles/mock.conf");
+    assert_eq!(fs::read(&target).unwrap(), b"# mock-new\n");
+    assert_eq!(
+        fs::metadata(&target).unwrap().permissions().mode() & 0o777,
+        0o640
+    );
+
+    let id = submit(&fixture, "profile-delete", Some("example.conf"));
+    let state = fixture.terminal(&id);
+    assert_eq!(state["message"], "The active Profile cannot be deleted");
+    let id = submit(&fixture, "profile-delete", Some("mock.conf"));
+    assert_eq!(fixture.terminal(&id)["result"], "succeeded");
+    assert!(!target.exists());
+    assert!(fixture.path("etc/profiles/example.conf").is_file());
+    assert!(!fixture.path("state/profile-recovery").exists());
 }

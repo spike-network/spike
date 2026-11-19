@@ -158,7 +158,7 @@ impl Paths {
     }
 }
 
-fn env_path(name: &str, default: impl Into<PathBuf>) -> PathBuf {
+pub(crate) fn env_path(name: &str, default: impl Into<PathBuf>) -> PathBuf {
     env::var_os(name)
         .filter(|value| !value.is_empty())
         .map_or_else(|| default.into(), PathBuf::from)

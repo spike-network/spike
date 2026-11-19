@@ -156,11 +156,11 @@ pub(crate) fn confirm(paths: &Paths, id: &str) -> Reply {
     Reply::new(0, json!({"ok":true,"operation_id":id}))
 }
 
-pub(crate) fn run(paths: &Paths, id: &str, action: &str) -> u8 {
+pub(crate) fn run(paths: &Paths, id: &str, action: &str, argument: &str) -> u8 {
     if !valid_id(id) || watch_signals().is_err() {
         return 1;
     }
-    let Ok(_lease) = Lease::claim(&paths.run, id) else {
+    let Ok(worker_lease) = Lease::claim(&paths.run, id) else {
         return 1;
     };
     let dir = paths.operations().join(id);
@@ -176,34 +176,98 @@ pub(crate) fn run(paths: &Paths, id: &str, action: &str) -> u8 {
         return 1;
     }
 
-    let message = match pending_recovery(paths, action) {
-        Ok(Some(CORE_PENDING)) => "Core recovery is pending; no new transition was started",
-        Ok(Some(_)) => "Configuration recovery is pending; no new transition was started",
-        Err(_) => "Reading recovery state failed; no new transition was started",
+    let host = crate::host::Host {
+        paths,
+        dir: &dir,
+        lease: Some(&worker_lease),
+    };
+    let mut session = crate::configuration::Session::new(host, &mut record);
+    let result = match pending_recovery(paths, action) {
+        Ok(Some(CORE_PENDING)) => {
+            Err("Core recovery is pending; no new transition was started".into())
+        }
+        Ok(Some(_)) => {
+            Err("Configuration recovery is pending; no new transition was started".into())
+        }
+        Err(_) => Err("Reading recovery state failed; no new transition was started".into()),
         Ok(None)
-            if action != "profile-recover"
+            if !matches!(action, "config-recover" | "profile-recover")
                 && paths.journal_present("profile-recovery").unwrap_or(true) =>
         {
-            PROFILE_PENDING
+            Err(PROFILE_PENDING.into())
         }
-        // The phase 2 binary is exercised through fixtures. Domain handlers
-        // land in subsequent phases, before the package switches entry points.
-        Ok(None) => "This action is not implemented by the Rust coordinator yet",
+        Ok(None) => run_action(&mut session, action, argument),
     };
     let signal = SIGNAL.load(Ordering::Relaxed);
-    record.fail(if signal == 0 {
-        message
-    } else {
-        "The apply worker exited unexpectedly"
-    });
+    if let Err(error) = result {
+        if session.record.result == ResultState::Running {
+            let phase = if matches!(action, "config-recover" | "profile-recover") {
+                "recovery_failed"
+            } else {
+                "failed"
+            };
+            session.terminal(phase, ResultState::Failed, &error);
+        } else {
+            eprintln!("{error}");
+        }
+    }
+    let success = record.result == ResultState::Succeeded;
     let _ = record.write(&state);
     let _ = remove(&dir.join("core"));
     scrub(&dir);
-    if signal == 0 { 1 } else { 128 + signal as u8 }
+    if signal == 0 {
+        u8::from(!success)
+    } else {
+        128 + signal as u8
+    }
+}
+
+fn run_action(
+    session: &mut crate::configuration::Session<'_>,
+    action: &str,
+    argument: &str,
+) -> Result<(), String> {
+    use crate::configuration::IoMessage;
+
+    if action == "config-recover" {
+        return session.recover();
+    }
+    if !crate::journal::is_configuration(action)
+        && !matches!(
+            action,
+            "profile-write" | "profile-delete" | "profile-recover"
+        )
+    {
+        return Err("This action is not implemented by the Rust coordinator yet".into());
+    }
+    session
+        .load()
+        .message("Reading the applied configuration failed")?;
+    if action != "profile-recover"
+        && crate::proof::pending_subscription(session.host.paths, &session.baseline).message(
+            "Pending subscription state could not be read; no new transition was started",
+        )?
+    {
+        return Err(
+            "Pending subscription state finalization failed; no new transition was started".into(),
+        );
+    }
+    match action {
+        "uci-apply" => session.uci_apply(),
+        "profile-write" | "profile-delete" => {
+            crate::profile::mutate(session, argument, action == "profile-delete")
+        }
+        "profile-recover" => crate::profile::recover(session),
+        _ => session.apply(action, None),
+    }
 }
 
 fn real_directory(path: &Path) -> bool {
     fs::symlink_metadata(path).is_ok_and(|metadata| metadata.is_dir())
+}
+
+pub(crate) fn interrupted() -> bool {
+    SIGNAL.load(Ordering::Relaxed) != 0
 }
 
 static SIGNAL: AtomicI32 = AtomicI32::new(0);
@@ -267,6 +331,7 @@ fn scrub(dir: &Path) {
         "input.ready",
         "input.error",
         "profile.backup",
+        "profile-checked.conf",
         "ready.json.tmp",
         "procd.json.tmp",
     ] {
