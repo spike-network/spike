@@ -146,24 +146,9 @@ pub async fn wrap_tls_stream_proxy_configured_with_identity(
     server: &str,
     settings: TlsSettings<'_>,
 ) -> Result<AnyStream> {
-    let (server_name, disable_sni) = resolve_sni(server, settings.sni);
-    let alpn: Vec<Vec<u8>> = settings
-        .alpn
-        .iter()
-        .map(|value| value.as_bytes().to_vec())
-        .collect();
-    Ok(wrap_tls_stream_alpn_inner(
-        stream,
-        server_name,
-        settings.skip_cert_verify,
-        settings.fingerprint,
-        &alpn,
-        disable_sni,
-        settings.verify_name,
-        settings.client_identity,
-    )
-    .await?
-    .0)
+    Ok(wrap_tls_stream_alpn_inner(stream, server, settings)
+        .await?
+        .0)
 }
 
 /// TLS-wrap a stream and report the negotiated ALPN protocol, if any.
@@ -174,39 +159,33 @@ pub async fn wrap_tls_stream_negotiated(
     skip_cert_verify: bool,
     alpn: &[String],
 ) -> Result<(AnyStream, Option<Vec<u8>>)> {
-    let (server_name, disable_sni) = resolve_sni(server, sni);
-    let alpn: Vec<Vec<u8>> = alpn.iter().map(|value| value.as_bytes().to_vec()).collect();
-    wrap_tls_stream_alpn_inner(
-        stream,
-        server_name,
+    let settings = TlsSettings {
+        sni,
         skip_cert_verify,
-        None,
-        &alpn,
-        disable_sni,
-        None,
-        None,
-    )
-    .await
+        alpn,
+        ..TlsSettings::default()
+    };
+    wrap_tls_stream_alpn_inner(stream, server, settings).await
 }
 
-#[allow(clippy::too_many_arguments)] // arguments mirror the shared TLS policy surface
 async fn wrap_tls_stream_alpn_inner(
     stream: AnyStream,
-    server_name: &str,
-    skip_cert_verify: bool,
-    fingerprint: Option<[u8; 32]>,
-    alpn: &[Vec<u8>],
-    disable_sni: bool,
-    verify_name: Option<&str>,
-    client_identity: Option<&TlsClientIdentity>,
+    server: &str,
+    settings: TlsSettings<'_>,
 ) -> Result<(AnyStream, Option<Vec<u8>>)> {
+    let (server_name, disable_sni) = resolve_sni(server, settings.sni);
+    let alpn: Vec<Vec<u8>> = settings
+        .alpn
+        .iter()
+        .map(|value| value.as_bytes().to_vec())
+        .collect();
     let config = cached_tls_config_alpn_with_identity(
-        skip_cert_verify,
-        fingerprint,
-        alpn,
-        verify_name,
+        settings.skip_cert_verify,
+        settings.fingerprint,
+        &alpn,
+        settings.verify_name,
         disable_sni,
-        client_identity,
+        settings.client_identity,
     )?;
     let connector = TlsConnector::from(config);
     let name = ServerName::try_from(server_name.to_string())
