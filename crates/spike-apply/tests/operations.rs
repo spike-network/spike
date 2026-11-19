@@ -1626,6 +1626,39 @@ fn apply_uses_one_frozen_uci_for_render_preflight_start_and_snapshot() {
 }
 
 #[test]
+fn snapshot_failure_reports_failed_stop_even_after_the_service_exits() {
+    let fixture = transaction_fixture();
+    let baseline = submit(&fixture, "apply", None);
+    assert_eq!(fixture.terminal(&baseline)["result"], "succeeded");
+    let snapshot = bytes(&fixture, "state/active.snapshot");
+    fixture.script(
+        "mock-init",
+        r#"
+        case "$1" in
+            render_candidate) cp "$SPIKE_ETC/profiles/example.conf" "$2" ;;
+            sync_subscriptions) : ;;
+            start)
+                : > "$MOCK_ROOT/running"
+                rm "$SPIKE_CANDIDATE_UCI" ;;
+            stop)
+                rm "$MOCK_ROOT/running"
+                : > "$MOCK_ROOT/stop-failed"
+                exit 1 ;;
+            *) exit 1 ;;
+        esac
+        "#,
+    );
+    let id = submit(&fixture, "start", None);
+    let result = fixture.terminal(&id);
+    assert_eq!(result["phase"], "rollback_failed", "{result}");
+    assert_eq!(result["result"], "failed");
+    assert!(fixture.path("stop-failed").is_file());
+    assert!(!fixture.path("running").exists());
+    assert_eq!(bytes(&fixture, "state/active.snapshot"), snapshot);
+    assert!(fixture.path("state/configuration-recovery").is_dir());
+}
+
+#[test]
 fn snapshot_input_failures_keep_the_previous_archive_and_restore_the_effective_profile() {
     for previous_effective in [Some(b"[Rule]\nFINAL,DIRECT\n".as_slice()), None] {
         let fixture = transaction_fixture();
