@@ -240,23 +240,11 @@ fn run_action(
     if action == "profile-recover" {
         return crate::profile::recover(session);
     }
-    if !crate::journal::is_configuration(action)
-        && !matches!(
-            action,
-            "profile-write" | "profile-delete" | "capture-recover"
-        )
-    {
-        return Err("This action is not implemented by the Rust coordinator yet".into());
-    }
     session
         .load()
         .message("Reading the applied configuration failed")?;
-    if crate::proof::pending_subscription(session.host.paths, &session.baseline)
-        .message("Pending subscription state could not be read; no new transition was started")?
-    {
-        return Err(
-            "Pending subscription state finalization failed; no new transition was started".into(),
-        );
+    if crate::subscription::replay(session, argument)? {
+        return Ok(());
     }
     match action {
         "capture-recover" => session.capture_recover(),
@@ -264,7 +252,8 @@ fn run_action(
         "profile-write" | "profile-delete" => {
             crate::profile::mutate(session, argument, action == "profile-delete")
         }
-        _ => session.apply(action, None),
+        _ if crate::journal::is_configuration(action) => session.apply(action, None),
+        _ => Err("This action is not implemented by the Rust coordinator yet".into()),
     }
 }
 

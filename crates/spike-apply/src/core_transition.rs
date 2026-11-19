@@ -28,13 +28,7 @@ pub(crate) fn run(session: &mut Session<'_>, action: &str, argument: &str) -> Re
     session
         .load()
         .message("Reading the applied configuration failed")?;
-    if proof::pending_subscription(paths, &session.baseline)
-        .message("Pending subscription state could not be read; no new transition was started")?
-    {
-        return Err(
-            "Pending subscription state finalization failed; no new transition was started".into(),
-        );
-    }
+    crate::subscription::replay(session, "")?;
     let (candidate, version) = if action == "core-install" {
         release::download(session, argument)?
     } else {

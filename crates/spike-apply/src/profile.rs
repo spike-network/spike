@@ -254,14 +254,8 @@ pub(crate) fn recover(session: &mut Session<'_>) -> Result<(), String> {
             .load()
             .message("Reading the applied configuration failed")?;
     }
-    // A pending subscription must be finalized by its own transaction.
-    if subscription
-        && proof::pending_subscription(session.host.paths, &session.baseline)
-            .message("Pending subscription state could not be read")?
-    {
-        return Err(
-            "Pending subscription state finalization failed; no new transition was started".into(),
-        );
+    if subscription {
+        crate::subscription::replay(session, "")?;
     }
     if commit.is_some() {
         crate::snapshot::ensure_durable(session.host.paths)
@@ -360,7 +354,7 @@ pub(crate) fn recover(session: &mut Session<'_>) -> Result<(), String> {
     journal::clear(&journal.dir).message("Cleaning up Profile recovery failed")
 }
 
-fn persist_outcome(
+pub(crate) fn persist_outcome(
     paths: &Paths,
     id: &str,
     phase: &str,

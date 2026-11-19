@@ -27,6 +27,8 @@ mod snapshot;
 #[cfg(unix)]
 mod source;
 #[cfg(unix)]
+mod subscription;
+#[cfg(unix)]
 mod worker;
 
 #[cfg(unix)]

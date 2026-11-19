@@ -186,26 +186,6 @@ fn active_proof(paths: &Paths, id: &str) -> Option<(Record, Option<Subscription>
     Some((committed, intent))
 }
 
-pub(crate) fn pending_subscription(paths: &Paths, baseline: &Path) -> io::Result<bool> {
-    let source = match read_regular(&baseline.join("active.subscription.json")) {
-        Ok(file) => file,
-        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(false),
-        Err(error) => return Err(error),
-    };
-    let intent: Subscription = serde_json::from_reader(source)?;
-    let record: Record =
-        serde_json::from_reader(read_regular(&baseline.join("active.operation.json"))?)?;
-    if !valid_id(&intent.operation_id) || record.operation_id != intent.operation_id {
-        return Err(io::ErrorKind::InvalidData.into());
-    }
-    Ok(!subscription_marker(
-        paths,
-        &intent.section,
-        &record.action,
-        &intent.operation_id,
-    ))
-}
-
 fn finalized_subscription(paths: &Paths, dir: &Path, record: &Record) -> bool {
     let receipt = read_regular(&dir.join("subscription-finalization.json"))
         .ok()
@@ -228,17 +208,11 @@ fn finalized_subscription(paths: &Paths, dir: &Path, record: &Record) -> bool {
 }
 
 fn subscription_marker(paths: &Paths, section: &str, action: &str, id: &str) -> bool {
-    if section.is_empty()
-        || !section
-            .bytes()
-            .all(|byte| byte.is_ascii_alphanumeric() || byte == b'_')
-    {
+    if !crate::subscription::valid_section(section) {
         return false;
     }
-    let name = match action {
-        "subscription" => "update_operation_id",
-        "subscription-rollback" => "rollback_operation_id",
-        _ => return false,
+    let Some(name) = crate::subscription::marker(action) else {
+        return false;
     };
     read_line(
         &paths
