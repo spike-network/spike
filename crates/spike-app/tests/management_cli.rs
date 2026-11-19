@@ -542,6 +542,7 @@ fn set_rejects_unassignable_key_paths_before_applying_anything() {
     let output = run(&[
         "set",
         "outbound.mode=rule",
+        "group_selection.Proxy=Node",
         "group_selection.proxy=Node",
         "group_selection.Missing=Node",
         "features.rewrite=off",
@@ -563,7 +564,11 @@ fn set_rejects_unassignable_key_paths_before_applying_anything() {
         stderr.contains("features.mock_feature (unknown feature)"),
         "{stderr}"
     );
-    assert!(!stderr.contains("group_selection.proxy "), "{stderr}");
+    assert!(
+        stderr.contains("group_selection.proxy (unknown policy group)"),
+        "policy group names are case sensitive: {stderr}"
+    );
+    assert!(!stderr.contains("group_selection.Proxy "), "{stderr}");
     assert!(!stderr.contains("features.rewrite "), "{stderr}");
     let requests = api.finish();
     assert_eq!(requests.len(), 2);

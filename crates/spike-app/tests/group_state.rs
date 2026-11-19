@@ -203,7 +203,7 @@ fn manual_selection_survives_reload_restart_and_stale_member_falls_back() {
 
     let first = RunningSpike::start(&fixture.profile, &fixture.state_root);
     assert_eq!(first.selected(), "DIRECT");
-    let selected = first.group(&["select", "ops", "reject", "--json"]);
+    let selected = first.group(&["select", "Ops", "REJECT", "--json"]);
     assert!(selected.status.success(), "{}", stderr(&selected));
     let selected: Value = serde_json::from_slice(&selected.stdout).unwrap();
     assert!(selected["active_retest"].is_object());
@@ -226,7 +226,7 @@ fn manual_selection_survives_reload_restart_and_stale_member_falls_back() {
     second.stop();
 
     let overridden =
-        RunningSpike::start_with_selects(&fixture.profile, &fixture.state_root, &["ops=direct"]);
+        RunningSpike::start_with_selects(&fixture.profile, &fixture.state_root, &["Ops=DIRECT"]);
     assert_eq!(overridden.selected(), "DIRECT");
     let persisted: Value = serde_json::from_slice(&std::fs::read(&state_file).unwrap()).unwrap();
     assert_eq!(persisted["selections"]["Ops"], "DIRECT");

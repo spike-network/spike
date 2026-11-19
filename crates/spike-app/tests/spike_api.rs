@@ -1326,11 +1326,12 @@ fn policy_avoidance_route_validates_and_reports_the_runtime_set() {
         serde_json::json!([])
     );
     let added = response_json(update(
-        serde_json::json!({"action": "add", "policies": ["a"]}),
+        serde_json::json!({"action": "add", "policies": ["A"]}),
     ));
     assert_eq!(added["policies"], serde_json::json!(["A"]));
     for body in [
         serde_json::json!({"action": "add", "policies": ["B", "Missing"]}),
+        serde_json::json!({"action": "add", "policies": ["b"]}),
         serde_json::json!({"action": "add", "policies": []}),
         serde_json::json!({"action": "toggle", "policies": ["B"]}),
     ] {

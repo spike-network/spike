@@ -219,7 +219,7 @@ fn runtime_group_commands_list_select_and_probe_members() {
     assert_eq!(groups[1]["selected"], "DIRECT");
     assert_eq!(groups[6]["hidden"], true);
 
-    let selection = runtime.group(&["select", "ops", "reject", "--json"]);
+    let selection = runtime.group(&["select", "Ops", "REJECT", "--json"]);
     assert!(selection.status.success(), "{}", stderr(&selection));
     let selection: Value = serde_json::from_slice(&selection.stdout).unwrap();
     assert_eq!(selection["revision"], 1);
