@@ -73,9 +73,21 @@ pub(crate) type UnderlyingDial = Arc<
         + Sync,
 >;
 
-struct PolicyTransportDials {
-    derp: Option<UnderlyingDial>,
-    control: Option<UnderlyingDial>,
+/// Policy chains that carry a session's DERP and control connections.
+#[derive(Clone, Default)]
+pub(crate) struct PolicyTransportDials {
+    pub(crate) derp: Option<UnderlyingDial>,
+    pub(crate) control: Option<UnderlyingDial>,
+}
+
+/// Identifies a pooled session and how a new one reaches the tailnet.
+#[derive(Clone)]
+pub(crate) struct SessionRequest {
+    pub(crate) scope: String,
+    pub(crate) config: Arc<TailscaleConfig>,
+    pub(crate) dial_options: super::DialOptions,
+    pub(crate) transport: PolicyTransportDials,
+    pub(crate) dynamic_route_sink: Option<DynamicRouteSink>,
 }
 
 #[derive(Debug)]
@@ -450,23 +462,7 @@ pub fn config_from_profile(profile: &Profile, section_name: &str) -> Result<Arc<
     }
 
     let identity_digest = identity_digest(section_name, auth_key.as_deref());
-    let config_digest = config_digest(
-        &identity_digest,
-        interactive_login,
-        &control_url,
-        hostname.as_deref(),
-        derp_only,
-        auto_add_magic_dns_rule,
-        &exit_node,
-        idle_keepalive,
-        prefer_ipv6,
-        &dns_servers,
-        mtu,
-        allow_peer_access,
-        advertise_exit_node,
-        &advertise_routes,
-    );
-    Ok(Arc::new(TailscaleConfig {
+    let mut config = TailscaleConfig {
         section_name: section_name.to_string(),
         auth_key,
         interactive_login,
@@ -484,9 +480,11 @@ pub fn config_from_profile(profile: &Profile, section_name: &str) -> Result<Arc<
         advertise_routes,
         identity_digest,
         registered_identity: None,
-        config_digest,
+        config_digest: [0; 32],
         bound_interface: false,
-    }))
+    };
+    config.config_digest = config_digest(&config);
+    Ok(Arc::new(config))
 }
 
 fn parse_bool(value: &str, name: &str) -> Result<bool> {
@@ -618,30 +616,39 @@ fn identity_digest(section_name: &str, auth_key: Option<&str>) -> [u8; 32] {
     digest.finalize().into()
 }
 
-#[allow(clippy::too_many_arguments)]
-fn config_digest(
-    identity_digest: &[u8; 32],
-    interactive_login: bool,
-    control_url: &str,
-    hostname: Option<&str>,
-    derp_only: bool,
-    auto_add_magic_dns_rule: bool,
-    exit_node: &ExitNodeSelector,
-    idle_keepalive: Option<Duration>,
-    prefer_ipv6: bool,
-    dns_servers: &[SocketAddr],
-    mtu: u16,
-    allow_peer_access: bool,
-    advertise_exit_node: bool,
-    advertise_routes: &[String],
-) -> [u8; 32] {
+/// Digest of the parsed section settings that shape a session.
+fn config_digest(config: &TailscaleConfig) -> [u8; 32] {
+    let TailscaleConfig {
+        identity_digest,
+        interactive_login,
+        control_url,
+        hostname,
+        derp_only,
+        auto_add_magic_dns_rule,
+        exit_node,
+        idle_keepalive,
+        prefer_ipv6,
+        dns_servers,
+        mtu,
+        allow_peer_access,
+        advertise_exit_node,
+        advertise_routes,
+        ..
+    } = config;
+    let (interactive_login, derp_only, auto_add_magic_dns_rule, prefer_ipv6) = (
+        *interactive_login,
+        *derp_only,
+        *auto_add_magic_dns_rule,
+        *prefer_ipv6,
+    );
+    let (allow_peer_access, advertise_exit_node) = (*allow_peer_access, *advertise_exit_node);
     let mut digest = blake3::Hasher::new();
     digest.update(identity_digest);
     digest.update(&[interactive_login as u8, derp_only as u8]);
     digest.update(&[auto_add_magic_dns_rule as u8, prefer_ipv6 as u8]);
     digest.update(control_url.as_bytes());
     digest.update(&[0]);
-    digest.update(hostname.unwrap_or_default().as_bytes());
+    digest.update(hostname.as_deref().unwrap_or_default().as_bytes());
     digest.update(&[0]);
     match exit_node {
         ExitNodeSelector::None => {
@@ -2309,14 +2316,16 @@ fn bounded_status_text(value: &str) -> String {
 }
 
 pub(crate) async fn session_reused(
-    scope: String,
-    config: Arc<TailscaleConfig>,
+    request: SessionRequest,
     directories: &RuntimeDirectories,
-    dial_options: super::DialOptions,
-    underlying_dial: Option<UnderlyingDial>,
-    dynamic_route_sink: Option<DynamicRouteSink>,
-    control_dial: Option<UnderlyingDial>,
 ) -> Result<Arc<TailscaleSession>> {
+    let SessionRequest {
+        scope,
+        config,
+        dial_options,
+        transport,
+        dynamic_route_sink,
+    } = request;
     let binaries = Binaries::resolve()?;
     let key = PoolKey {
         scope,
@@ -2344,10 +2353,7 @@ pub(crate) async fn session_reused(
         &binaries,
         directories,
         dial_options,
-        PolicyTransportDials {
-            derp: underlying_dial,
-            control: control_dial,
-        },
+        transport,
         dynamic_route_sink,
     )
     .await
@@ -2376,51 +2382,31 @@ pub(crate) async fn session_reused(
     Ok(session)
 }
 
-#[allow(clippy::too_many_arguments)] // session routing context mirrors normal Tailscale dials
 pub(crate) async fn native_probe_reused(
-    scope: String,
-    config: Arc<TailscaleConfig>,
+    request: SessionRequest,
     directories: &RuntimeDirectories,
-    dial_options: super::DialOptions,
-    underlying_dial: Option<UnderlyingDial>,
-    dynamic_route_sink: Option<DynamicRouteSink>,
-    control_dial: Option<UnderlyingDial>,
     probe_timeout: Duration,
 ) -> Result<u64> {
     let budget = probe_timeout.saturating_add(INITIALIZATION_ALLOWANCE);
     tokio::time::timeout(budget, async {
-        let session = session_reused(
-            scope,
-            config,
-            directories,
-            dial_options,
-            underlying_dial,
-            dynamic_route_sink,
-            control_dial,
-        )
-        .await?;
+        let session = session_reused(request, directories).await?;
         session.native_probe(probe_timeout).await
     })
     .await
     .context("Tailscale native probe exceeded initialization and probe budget")?
 }
 
-#[allow(clippy::too_many_arguments)] // policy session context and target are independent inputs
 pub(crate) async fn dial_reused(
-    scope: String,
-    config: Arc<TailscaleConfig>,
+    request: SessionRequest,
     directories: &RuntimeDirectories,
     target_host: &str,
     target_port: u16,
-    dial_options: super::DialOptions,
-    underlying_dial: Option<UnderlyingDial>,
-    dynamic_route_sink: Option<DynamicRouteSink>,
-    control_dial: Option<UnderlyingDial>,
 ) -> Result<AnyStream> {
     let binaries = Binaries::resolve()?;
+    let dial_options = request.dial_options;
     let key = PoolKey {
-        scope: scope.clone(),
-        config_digest: config.config_digest,
+        scope: request.scope.clone(),
+        config_digest: request.config.config_digest,
         state_dir: directories.state_dir.clone(),
         runtime_dir: directories.runtime_dir.clone(),
         tailscaled: binaries.tailscaled,
@@ -2428,18 +2414,7 @@ pub(crate) async fn dial_reused(
         ecn: dial_options.ecn,
         physical_dial: dial_options.physical_identity(),
     };
-    let retry_route_sink = dynamic_route_sink.clone();
-    let retry_control_dial = control_dial.clone();
-    let session = session_reused(
-        scope.clone(),
-        Arc::clone(&config),
-        directories,
-        dial_options,
-        underlying_dial.clone(),
-        dynamic_route_sink,
-        control_dial,
-    )
-    .await?;
+    let session = session_reused(request.clone(), directories).await?;
     match session
         .connect(target_host, target_port, dial_options.timeout)
         .await
@@ -2455,16 +2430,7 @@ pub(crate) async fn dial_reused(
             invalidate_session(&key, &session);
             super::pool_metrics::telemetry("tailscale")
                 .record_failure(super::pool_metrics::PoolFailure::Stale);
-            let retry = session_reused(
-                scope,
-                config,
-                directories,
-                dial_options,
-                underlying_dial,
-                retry_route_sink,
-                retry_control_dial,
-            )
-            .await?;
+            let retry = session_reused(request, directories).await?;
             retry
                 .connect(target_host, target_port, dial_options.timeout)
                 .await
@@ -2523,16 +2489,14 @@ impl SessionRebinding {
 /// Share the running session pooled under `previous_scope` under `scope`
 /// as well, when its section, directories, binaries and physical dial are
 /// unchanged and the new transport routes the same connection kinds.
-#[allow(clippy::too_many_arguments)] // mirrors the pool identity of session_reused
 pub(crate) fn adopt_session(
     previous_scope: String,
     scope: String,
     config: &TailscaleConfig,
     directories: &RuntimeDirectories,
     dial_options: super::DialOptions,
-    underlying_dial: Option<UnderlyingDial>,
+    transport: PolicyTransportDials,
     router: Option<Weak<crate::runtime::router::Router>>,
-    control_dial: Option<UnderlyingDial>,
 ) -> Option<SessionRebinding> {
     let binaries = Binaries::resolve().ok()?;
     let key = |scope| PoolKey {
@@ -2544,10 +2508,6 @@ pub(crate) fn adopt_session(
         tailscale: binaries.tailscale.clone(),
         ecn: dial_options.ecn,
         physical_dial: dial_options.physical_identity(),
-    };
-    let transport = PolicyTransportDials {
-        derp: underlying_dial,
-        control: control_dial,
     };
     let mut pool = session_pool()
         .lock()

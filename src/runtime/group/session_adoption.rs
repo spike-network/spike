@@ -127,9 +127,11 @@ impl PolicyEngine {
                             config,
                             &self.directories,
                             dial_options,
-                            derp,
+                            tailscale::PolicyTransportDials {
+                                derp,
+                                control: self.tailscale_control_dial(policy),
+                            },
                             router.clone(),
-                            self.tailscale_control_dial(policy),
                         ) {
                             adopted.push(AdoptedSession::Tailscale {
                                 policy: policy.to_string(),

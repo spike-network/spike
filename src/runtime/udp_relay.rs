@@ -1186,13 +1186,17 @@ async fn open_leaf_datagram_inner(
         });
         Some(
             crate::runtime::outbound::tailscale::session_reused(
-                scope,
-                Arc::clone(config),
+                crate::runtime::outbound::tailscale::SessionRequest {
+                    scope,
+                    config: Arc::clone(config),
+                    dial_options: opts,
+                    transport: crate::runtime::outbound::tailscale::PolicyTransportDials {
+                        derp: underlying_dial,
+                        control: engine.tailscale_control_dial(leaf_name),
+                    },
+                    dynamic_route_sink: engine.tailscale_route_sink(leaf_name, config),
+                },
                 engine.runtime_directories(),
-                opts,
-                underlying_dial,
-                engine.tailscale_route_sink(leaf_name, config),
-                engine.tailscale_control_dial(leaf_name),
             )
             .await?,
         )

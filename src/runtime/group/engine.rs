@@ -1158,13 +1158,17 @@ impl PolicyEngine {
                 .metrics
                 .outbound_traffic_context()
                 .scope(crate::runtime::outbound::tailscale::session_reused(
-                    scope,
-                    Arc::clone(config),
+                    crate::runtime::outbound::tailscale::SessionRequest {
+                        scope,
+                        config: Arc::clone(config),
+                        dial_options: leaf.physical_dial_options(self.dial_options()),
+                        transport: crate::runtime::outbound::tailscale::PolicyTransportDials {
+                            derp: underlying_dial,
+                            control: self.tailscale_control_dial(policy),
+                        },
+                        dynamic_route_sink: route_sink,
+                    },
                     &self.directories,
-                    leaf.physical_dial_options(self.dial_options()),
-                    underlying_dial,
-                    route_sink,
-                    self.tailscale_control_dial(policy),
                 ))
                 .await
             {
@@ -3878,15 +3882,19 @@ impl PolicyEngine {
             let route_chain = chain.clone();
             return finish_outbound_route(
                 crate::runtime::outbound::tailscale::dial_reused(
-                    scope,
-                    Arc::clone(config),
+                    crate::runtime::outbound::tailscale::SessionRequest {
+                        scope,
+                        config: Arc::clone(config),
+                        dial_options: leaf_dial_opts,
+                        transport: crate::runtime::outbound::tailscale::PolicyTransportDials {
+                            derp: underlying_dial,
+                            control: self.tailscale_control_dial(policy),
+                        },
+                        dynamic_route_sink: self.tailscale_route_sink(policy, config),
+                    },
                     &self.directories,
                     target_host,
                     target_port,
-                    leaf_dial_opts,
-                    underlying_dial,
-                    self.tailscale_route_sink(policy, config),
-                    self.tailscale_control_dial(policy),
                 )
                 .await,
                 policy,
@@ -6085,13 +6093,17 @@ impl PolicyEngine {
         self.metrics
             .outbound_traffic_context()
             .scope(crate::runtime::outbound::tailscale::native_probe_reused(
-                scope,
-                Arc::clone(config),
+                crate::runtime::outbound::tailscale::SessionRequest {
+                    scope,
+                    config: Arc::clone(config),
+                    dial_options: leaf.physical_dial_options(self.dial_options()),
+                    transport: crate::runtime::outbound::tailscale::PolicyTransportDials {
+                        derp: underlying_dial,
+                        control: self.tailscale_control_dial(policy),
+                    },
+                    dynamic_route_sink: self.tailscale_route_sink(policy, config),
+                },
                 &self.directories,
-                leaf.physical_dial_options(self.dial_options()),
-                underlying_dial,
-                self.tailscale_route_sink(policy, config),
-                self.tailscale_control_dial(policy),
                 probe_timeout,
             ))
             .await
