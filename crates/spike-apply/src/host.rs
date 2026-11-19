@@ -577,11 +577,13 @@ fn bounded(input: &str, fallback: u16, min: u16, max: u16) -> u16 {
 }
 
 pub(crate) fn confirmation_timeout() -> u16 {
-    let read = |key, fallback| {
-        let value = uci(key, None).unwrap_or_default();
-        bounded(&value, fallback, 0, 999)
-    };
-    let value = read("luci.apply.rollback", 90) + read("luci.apply.holdoff", 4) + 15;
+    let rollback = uci("luci.apply.rollback", None).unwrap_or_default();
+    let holdoff = uci("luci.apply.holdoff", None).unwrap_or_default();
+    confirmation_window(&rollback, &holdoff)
+}
+
+fn confirmation_window(rollback: &str, holdoff: &str) -> u16 {
+    let value = bounded(rollback, 90, 0, 999) + bounded(holdoff, 4, 0, 999) + 15;
     if (30..=300).contains(&value) {
         value
     } else {
@@ -612,4 +614,36 @@ fn enabled_delta(output: &[u8]) -> bool {
         }
     }
     quoted
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn readiness_and_luci_confirmation_timeouts_keep_legacy_bounds() {
+        for (input, expected) in [
+            ("120", 120),
+            ("10", 10),
+            ("600", 600),
+            ("9", 120),
+            ("601", 120),
+            ("", 120),
+            ("0x20", 120),
+            ("9223372036854775808", 120),
+            ("99999999999999999999", 120),
+        ] {
+            assert_eq!(bounded(input, 120, 10, 600), expected, "{input}");
+        }
+        for (rollback, holdoff, expected) in [
+            ("90", "4", 109),
+            ("285", "0", 300),
+            ("286", "0", 120),
+            ("", "", 109),
+            ("99999999999999999999", "4", 109),
+            ("90", "99999999999999999999", 109),
+        ] {
+            assert_eq!(confirmation_window(rollback, holdoff), expected);
+        }
+    }
 }
