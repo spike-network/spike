@@ -2423,6 +2423,124 @@ fn core_install_preflight_and_candidate_failures_restore_the_running_engine() {
 }
 
 #[test]
+fn core_install_retries_a_blocked_rollback_slot_without_losing_either_preimage() {
+    let fixture = transaction_fixture();
+    write_legacy_engine(&fixture);
+    make_core_release(&fixture, true);
+    let previous = bytes(&fixture, "bin/mock-binary");
+    let previous_slot = b"mock-previous-rollback-slot";
+    let slot = fixture.path("state/core/spike.rollback");
+    fs::create_dir_all(slot.parent().unwrap()).unwrap();
+    fs::write(&slot, previous_slot).unwrap();
+    fixture.script(
+        "sync",
+        r#"
+        slot="$SPIKE_STATE/core/spike.rollback"
+        if [ ! -d "$slot" ]; then
+            rm "$slot"
+            mkdir "$slot"
+        fi
+        "#,
+    );
+
+    let id = submit(&fixture, "core-install", Some("9.8.7"));
+    let result = fixture.terminal(&id);
+    assert_eq!(result["phase"], "rollback_failed", "{result}");
+    let journal = fixture.path("state/core/recovery");
+    assert_eq!(fs::read(journal.join("previous")).unwrap(), previous);
+    assert_eq!(
+        fs::read(journal.join("rollback-previous")).unwrap(),
+        previous_slot
+    );
+    assert_eq!(
+        fixture.reply(&["submit", "core-install", "9.8.7"], 4)["recovery_required"],
+        true
+    );
+    assert_eq!(bytes(&fixture, "bin/mock-binary"), previous);
+
+    fs::remove_dir(&slot).unwrap();
+    fixture.script("sync", "exit 0\n");
+    let recovery = submit(&fixture, "core-rollback", None);
+    assert_eq!(fixture.terminal(&recovery)["result"], "succeeded");
+    assert_eq!(fs::read(&slot).unwrap(), previous_slot);
+    assert_eq!(bytes(&fixture, "bin/mock-binary"), previous);
+    assert!(!journal.exists());
+    assert!(!fixture.path("running").exists());
+}
+
+#[test]
+fn core_install_rejects_a_nonregular_preimage_before_service_mutation() {
+    let fixture = transaction_fixture();
+    write_legacy_engine(&fixture);
+    make_core_release(&fixture, true);
+    let previous = bytes(&fixture, "bin/mock-binary");
+    let started = submit(&fixture, "start", None);
+    assert_eq!(fixture.terminal(&started)["result"], "succeeded");
+    let actions = bytes(&fixture, "init.log");
+    let slot = fixture.path("state/core/spike.rollback");
+    fs::create_dir(&slot).unwrap();
+
+    let id = submit(&fixture, "core-install", Some("9.8.7"));
+    assert_eq!(fixture.terminal(&id)["result"], "failed");
+    assert_eq!(bytes(&fixture, "bin/mock-binary"), previous);
+    assert_eq!(bytes(&fixture, "init.log"), actions);
+    assert!(fixture.path("running").is_file());
+    assert_eq!(fs::read_dir(slot.parent().unwrap()).unwrap().count(), 1);
+    assert!(slot.is_dir());
+}
+
+#[test]
+fn committed_core_install_leaves_cleanup_retryable_without_replaying_activation() {
+    let fixture = transaction_fixture();
+    write_legacy_engine(&fixture);
+    make_core_release(&fixture, true);
+    let previous = bytes(&fixture, "bin/mock-binary");
+    fixture.script(
+        "sync",
+        r#"
+        if [ -e "$SPIKE_STATE/core/recovery/committed" ]; then
+            pid="$(cat "$SPIKE_RUN/lock/pid")"
+            mkdir "$SPIKE_BINARY.restore.$pid"
+        fi
+        "#,
+    );
+    let id = submit(&fixture, "core-install", Some("9.8.7"));
+    assert_eq!(fixture.terminal(&id)["result"], "succeeded");
+    let candidate = bytes(&fixture, "bin/mock-binary");
+    assert_ne!(candidate, previous);
+    let owner = fs::read_to_string(fixture.path("state/core/recovery/worker-pid")).unwrap();
+    let blocked = fixture.path(&format!("bin/mock-binary.restore.{}", owner.trim()));
+    fs::remove_dir(blocked).unwrap();
+    fixture.script("sync", "exit 0\n");
+    let actions = bytes(&fixture, "init.log");
+    let recovery = submit(&fixture, "core-rollback", None);
+    assert_eq!(fixture.terminal(&recovery)["result"], "succeeded");
+    assert_eq!(bytes(&fixture, "bin/mock-binary"), candidate);
+    assert_eq!(bytes(&fixture, "state/core/spike.rollback"), previous);
+    assert_eq!(bytes(&fixture, "init.log"), actions);
+    assert!(!fixture.path("state/core/recovery").exists());
+}
+
+#[test]
+fn history_pruning_keeps_a_legacy_core_recovery_copy() {
+    let fixture = transaction_fixture();
+    let old = fixture.record("100-1", "failed");
+    let recovery_copy = old.with_file_name("core-previous");
+    fs::write(&recovery_copy, "mock-last-recovery-copy").unwrap();
+    for time in 101..=130 {
+        fixture.record(&format!("{time}-1"), "failed");
+    }
+    let id = submit(&fixture, "apply", None);
+    assert_eq!(fixture.terminal(&id)["result"], "succeeded");
+    assert_eq!(
+        fs::read_to_string(recovery_copy).unwrap(),
+        "mock-last-recovery-copy"
+    );
+    assert!(!fixture.path("operations/101-1").exists());
+    assert!(fixture.path("operations/130-1").is_dir());
+}
+
+#[test]
 fn core_boot_recovery_does_not_revert_an_already_committed_engine() {
     let fixture = transaction_fixture();
     write_legacy_engine(&fixture);
@@ -2450,6 +2568,38 @@ fn core_boot_recovery_does_not_revert_an_already_committed_engine() {
         bytes(&fixture, "state/active.snapshot"),
         b"mock-bad-snapshot"
     );
+}
+
+#[test]
+fn core_boot_recovery_reports_readiness_failure_after_restoring_the_engine() {
+    let fixture = transaction_fixture();
+    write_legacy_engine(&fixture);
+    let previous = bytes(&fixture, "bin/mock-binary");
+    let journal = stage_legacy_core_journal(
+        &fixture,
+        &[
+            ("operation-id", "100-1"),
+            ("worker-pid", "42"),
+            ("had-binary", "1"),
+            ("was-running", "0"),
+            ("mutation-intent", "100-1"),
+        ],
+    );
+    fs::write(journal.join("previous"), &previous).unwrap();
+    fs::write(fixture.path("bin/mock-binary"), "mock-uncommitted").unwrap();
+    fs::write(fixture.path("boot-recovery"), "").unwrap();
+    fixture.script("mock-api", "exit 1\n");
+    fixture.script(
+        "ubus",
+        "printf '%s\\n' '{\"spike\":{\"instances\":{\"spike\":{\"running\":false,\"exit_code\":17}}}}'\n",
+    );
+    let recovery = submit(&fixture, "core-rollback", None);
+    let result = fixture.terminal(&recovery);
+    assert_eq!(result["phase"], "failed", "{result}");
+    assert_eq!(result["result"], "failed");
+    assert_eq!(bytes(&fixture, "bin/mock-binary"), previous);
+    assert_eq!(bytes(&fixture, "init.log"), b"stop\nstart\n");
+    assert!(!journal.exists());
 }
 
 #[test]
