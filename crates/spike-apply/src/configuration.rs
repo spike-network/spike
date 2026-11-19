@@ -800,3 +800,75 @@ fn startup_fingerprint(input: &Path) -> Step<String> {
     }
     proof::sha256(values.as_bytes()).message("Reading the startup identity failed")
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs;
+    use std::os::unix::fs::symlink;
+
+    #[test]
+    fn freeze_retries_blocked_writes_and_keeps_the_journal_copy_after_cleanup() {
+        let root = tempfile::tempdir().unwrap();
+        let root = root.path();
+        let paths = crate::operation::Paths {
+            run: root.join("run"),
+            state: root.join("state"),
+            config: root.join("saved.uci"),
+            etc: root.join("etc"),
+            state_root: root.join("state-root"),
+            binary: root.join("mock-engine"),
+            proc: root.join("proc"),
+        };
+        let dir = root.join("operation");
+        let journal = paths.state.join("configuration-recovery");
+        fs::create_dir_all(&journal).unwrap();
+        fs::write(journal.join("operation-id"), "100-1\n").unwrap();
+        let original = b"config spike 'mock-main'\n";
+        let updated = b"config spike 'mock-new'\n";
+        fs::write(&paths.config, original).unwrap();
+        let mut record = Record {
+            operation_id: "100-1".into(),
+            action: "apply".into(),
+            phase: "queued".into(),
+            result: ResultState::Running,
+            message: "mock-queued".into(),
+            action_taken: "none".into(),
+            started_at: 1,
+            updated_at: 1,
+        };
+        let mut session = Session::new(
+            Host {
+                paths: &paths,
+                dir: &dir,
+                lease: None,
+            },
+            &mut record,
+        );
+        let candidate = dir.join("candidate-config/spike");
+        fs::create_dir_all(&candidate).unwrap();
+        assert!(session.freeze(&[&journal]).is_err());
+        assert!(session.frozen.is_none());
+        let retained = journal.join("candidate.uci");
+        assert!(!retained.exists());
+        fs::remove_dir(&candidate).unwrap();
+
+        symlink(&paths.config, &retained).unwrap();
+        assert!(session.freeze(&[&journal]).is_err());
+        assert!(retained.symlink_metadata().unwrap().is_symlink());
+        fs::remove_file(&retained).unwrap();
+        let raw = std::ffi::CString::new(retained.as_os_str().as_encoded_bytes()).unwrap();
+        // SAFETY: raw is a terminated path in this test's private directory.
+        assert_eq!(unsafe { libc::mkfifo(raw.as_ptr(), 0o600) }, 0);
+        assert!(session.freeze(&[&journal]).is_err());
+        fs::remove_file(&retained).unwrap();
+        assert_eq!(fs::read(&paths.config).unwrap(), original);
+
+        fs::write(&paths.config, updated).unwrap();
+        assert_eq!(session.freeze(&[&journal]).unwrap(), candidate);
+        fs::remove_dir_all(&dir).unwrap();
+        assert_eq!(fs::read(retained).unwrap(), original);
+        assert_eq!(fs::read(&paths.config).unwrap(), updated);
+        assert!(crate::source::uci("spike.main.capture", Some(&candidate)).is_err());
+    }
+}
