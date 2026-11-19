@@ -2588,9 +2588,11 @@ async fn capture_early_response(
         url,
         headers,
         request_body,
-        response.status,
-        response_headers,
-        &[],
+        SyntheticResponse {
+            status: response.status,
+            headers: response_headers,
+            body: &[],
+        },
     )
     .await;
 }
@@ -2626,9 +2628,11 @@ async fn capture_mock_response(
         url,
         headers,
         request_body,
-        response.status,
-        response_headers,
-        &response.body,
+        SyntheticResponse {
+            status: response.status,
+            headers: response_headers,
+            body: &response.body,
+        },
     )
     .await;
     if let Some(id) = id {
@@ -2648,17 +2652,26 @@ async fn capture_mock_response(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
+/// A locally generated HTTP response recorded in place of an upstream one.
+struct SyntheticResponse<'a> {
+    status: u16,
+    headers: Vec<crate::runtime::ControlHttpCaptureHeader>,
+    body: &'a [u8],
+}
+
 async fn capture_synthetic_response(
     store: &Arc<crate::runtime::http_capture::HttpCaptureStore>,
     method: &str,
     url: &str,
     headers: &ParsedRequestHeaders,
     request_body: Option<&[u8]>,
-    status: u16,
-    response_headers: Vec<crate::runtime::ControlHttpCaptureHeader>,
-    response_body: &[u8],
+    response: SyntheticResponse<'_>,
 ) -> Option<u64> {
+    let SyntheticResponse {
+        status,
+        headers: response_headers,
+        body: response_body,
+    } = response;
     let id = store
         .begin(crate::runtime::http_capture::HttpCaptureBegin {
             capture_session: None,
