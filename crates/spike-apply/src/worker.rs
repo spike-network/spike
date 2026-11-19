@@ -212,11 +212,11 @@ pub(crate) fn run(paths: &Paths, id: &str, action: &str, argument: &str) -> u8 {
         }
     }
     let success = record.result == ResultState::Succeeded;
-    let _ = record.write(&state);
+    let published = record.write(&state).is_ok();
     let _ = remove(&dir.join("core"));
     scrub(&dir);
     if signal == 0 {
-        u8::from(!success)
+        u8::from(!success || !published)
     } else {
         128 + signal as u8
     }

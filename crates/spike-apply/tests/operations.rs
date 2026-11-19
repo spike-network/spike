@@ -2350,6 +2350,81 @@ fn core_recovery_keeps_its_backup_on_stop_failure_and_settles_after_restore() {
 }
 
 #[test]
+fn core_worker_retains_commit_proof_when_terminal_status_cannot_be_published() {
+    for after_commit in [false, true] {
+        let fixture = transaction_fixture();
+        write_legacy_engine(&fixture);
+        make_core_release(&fixture, true);
+        let previous = bytes(&fixture, "bin/mock-binary");
+        let block_status = r#"
+            id="$(cat "$SPIKE_RUN/lock/operation_id")"
+            pid="$(cat "$SPIKE_RUN/lock/pid")"
+            touch "$SPIKE_RUN/operations/$id/state.json.tmp.$pid"
+        "#;
+        if after_commit {
+            fixture.script(
+                "sync",
+                &format!(
+                    r#"
+                    if [ -f "$SPIKE_STATE/core/recovery/committed" ]; then
+                        {block_status}
+                    fi
+                    "#
+                ),
+            );
+        } else {
+            use std::io::Write;
+            fs::OpenOptions::new()
+                .append(true)
+                .open(fixture.path("bin/curl"))
+                .unwrap()
+                .write_all(block_status.as_bytes())
+                .unwrap();
+        }
+        let id = "100-1";
+        let record = fixture.record(id, "running");
+        fs::write(
+            &record,
+            state_with(&record, json!({"phase":"queued","action":"core-install"})).to_string(),
+        )
+        .unwrap();
+        fs::create_dir_all(fixture.path("state/core")).unwrap();
+        fs::create_dir(fixture.path("lock")).unwrap();
+        fs::write(fixture.path("lock/operation_id"), id).unwrap();
+
+        let output = fixture.command(&["_run", id, "core-install", "9.8.7"]);
+        assert_eq!(output.status.code(), Some(1), "{output:?}");
+        let stored = fs::read_to_string(&record).unwrap();
+        assert_eq!(
+            serde_json::from_str::<Value>(&stored).unwrap()["result"],
+            "running"
+        );
+        assert!(!record.with_file_name("core").exists());
+        assert!(!record.with_file_name("active-baseline").exists());
+        let installed = bytes(&fixture, "bin/mock-binary");
+        let journal = fixture.path("state/core/recovery");
+        if after_commit {
+            assert_ne!(installed, previous);
+            assert!(journal.join("committed").is_file());
+            assert_eq!(fixture.terminal(id)["result"], "succeeded");
+            assert_eq!(fs::read_to_string(&record).unwrap(), stored);
+
+            fixture.script("sync", "exit 0\n");
+            let replay = submit(&fixture, "core-rollback", None);
+            assert_eq!(fixture.terminal(&replay)["result"], "succeeded");
+            assert_eq!(fixture.reply(&["status", id], 0)["result"], "succeeded");
+            assert_eq!(bytes(&fixture, "bin/mock-binary"), installed);
+            assert!(!journal.exists());
+        } else {
+            assert_eq!(installed, previous);
+            assert_eq!(fixture.terminal(id)["phase"], "interrupted");
+            assert!(!fixture.path("init.log").exists());
+            assert!(!journal.exists());
+        }
+    }
+}
+
+#[test]
 fn core_worker_signals_respect_the_commit_boundary() {
     for committed in [false, true] {
         for signal in [libc::SIGTERM, libc::SIGINT, libc::SIGHUP] {

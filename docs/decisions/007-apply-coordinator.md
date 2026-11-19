@@ -18,7 +18,7 @@ release tarball 同时包含 `spike` 与 `spike-apply`。LuCI 保留 rpcd、init
 2. **冻结、验证、决策。** 读取已应用基线，保留原 UCI、Profile 来源指纹、运行进程及控制 socket 的 generation/namespace 检查。普通 apply 对照启用、运行、启动指纹和有效内容，选择 `none/start/stop/reload/restart`；显式 restart 重启最后已应用的快照。热重载先取 preview，必要时转为 restart；启动必须等待本次启动对应的进程和控制客户端就绪。进度、诊断文件和错误消息沿用现有发布点。
 3. **持久意图、变更、提交。** 先保留基线和写入归属明确的标记，再改 UCI、Profile、资源或二进制；运行时变更另有配置 `runtime-intent`。配置以发布 `active.snapshot` 为提交点，独立 Profile 和 Core 以各自已验证的 `committed` 为准。订阅快照提交后仍须完成缓存收尾。
 4. **终态与清理。** 成功、恢复或回滚按老规则发布相应终态。错误和可处理信号都进入唯一的收尾路径：先按已验证的收尾/提交证明完成发布，再按所属领域处理未提交变更和恢复；没有证明时保留日志并报告失败或中断。先发布需要的终态或回执，再删除它依赖的恢复数据、清理敏感暂存并释放 lease。复合操作单独判定完成，配置已提交不等于订阅已完成。
-5. **查询是只读投影。** 先读记录，检查 lease 是否仍属于该 ID；看见死 owner 时重读记录，防止漏掉刚发布的终态。保留 `project_operation_state` 优先级：死 owner 的匹配配置 `settled.json`，原有终态，活 worker 的进度，匹配快照提交，Profile 回执，订阅收尾回执，最后 Core 的 `committed/restored` 及 `interrupted/failed` 兜底。查询不执行恢复或写终态。
+5. **查询是只读投影。** 先读记录，检查 lease 是否仍属于该 ID；看见死 owner 时重读记录，防止漏掉刚发布的终态。保留 `project_operation_state` 优先级：死 owner 的匹配配置 `settled.json`，原有终态，活 worker 的进度，匹配快照提交，Profile 回执，订阅收尾回执，最后 Core 的 `committed/restored` 及 `interrupted/failed` 兜底。内部 worker 发布终态失败时返回失败；有匹配提交证据的操作仍可通过查询确认结果。查询不执行恢复或写终态。
 
 | 动作 | 冻结输入、提交和恢复约束 |
 | --- | --- |
