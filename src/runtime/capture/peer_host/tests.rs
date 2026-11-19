@@ -108,8 +108,10 @@ fn decisions_are_looked_up_once_and_pinned_including_negative_results() {
         let start = Instant::now();
         for seconds in [0, 2, 60, 600] {
             let result = bridge.forward_decide(
-                &bytes,
-                info,
+                PacketRef {
+                    bytes: &bytes,
+                    header: info,
+                },
                 &active,
                 || {
                     calls.set(calls.get() + 1);
@@ -135,8 +137,10 @@ fn decisions_are_looked_up_once_and_pinned_including_negative_results() {
         let next = bridge.active().unwrap();
         assert_eq!(
             bridge.forward_decide(
-                &bytes,
-                info,
+                PacketRef {
+                    bytes: &bytes,
+                    header: info
+                },
                 &next,
                 || {
                     calls.set(calls.get() + 1);
@@ -172,8 +176,10 @@ fn reverse_lookup_precedes_checksum_validation_but_hits_are_validated() {
     let (replies, mut returned) = TunPacketSink::for_test(1420);
     let bytes = request(6, false, 5900, 0);
     assert!(bridge.forward_ready(
-        &bytes,
-        candidate(&bytes, &[tunnel]).unwrap(),
+        PacketRef {
+            bytes: &bytes,
+            header: candidate(&bytes, &[tunnel]).unwrap()
+        },
         &bridge.active().unwrap(),
         Some(host),
         &replies,
@@ -208,8 +214,10 @@ fn double_translation_preserves_peer_addresses_ports_and_valid_checksums() {
             let info = candidate(&request, &[tunnel]).unwrap();
             let now = Instant::now();
             assert!(bridge.forward_ready(
-                &request,
-                info,
+                PacketRef {
+                    bytes: &request,
+                    header: info
+                },
                 &active,
                 Some(host),
                 &replies,
@@ -275,8 +283,10 @@ fn network_refresh_retains_live_flows_until_their_path_is_no_longer_valid() {
     let info = candidate(&bytes, &[tunnel]).unwrap();
     let now = Instant::now();
     assert!(bridge.forward_ready(
-        &bytes,
-        info,
+        PacketRef {
+            bytes: &bytes,
+            header: info
+        },
         &active,
         Some(host),
         &replies,
@@ -285,8 +295,10 @@ fn network_refresh_retains_live_flows_until_their_path_is_no_longer_valid() {
     ));
     bridge.invalidate();
     assert!(bridge.forward_ready(
-        &bytes,
-        info,
+        PacketRef {
+            bytes: &bytes,
+            header: info
+        },
         &active,
         None,
         &replies,
@@ -317,8 +329,10 @@ fn unavailable_context_is_not_pinned_and_unknown_tcp_requires_syn_without_ack() 
         let mut bytes = request(protocol, false, 5900, 0);
         let info = header(&bytes).unwrap();
         assert!(!bridge.forward_decide(
-            &bytes,
-            info,
+            PacketRef {
+                bytes: &bytes,
+                header: info
+            },
             &active,
             || None,
             &replies,
@@ -336,8 +350,10 @@ fn unavailable_context_is_not_pinned_and_unknown_tcp_requires_syn_without_ack() 
                     &info.key.destination.ip().into(),
                 );
                 assert!(!bridge.forward_decide(
-                    &bytes,
-                    header(&bytes).unwrap(),
+                    PacketRef {
+                        bytes: &bytes,
+                        header: header(&bytes).unwrap()
+                    },
                     &active,
                     || panic!("midstream lookup"),
                     &replies,
@@ -349,8 +365,10 @@ fn unavailable_context_is_not_pinned_and_unknown_tcp_requires_syn_without_ack() 
             bytes = request(6, false, 5900, 0);
         }
         assert!(bridge.forward_ready(
-            &bytes,
-            header(&bytes).unwrap(),
+            PacketRef {
+                bytes: &bytes,
+                header: header(&bytes).unwrap()
+            },
             &active,
             Some(host),
             &replies,
@@ -412,8 +430,10 @@ fn missing_tun_host_route_or_stale_registration_keeps_the_relay_path() {
     let (replies, mut returned) = TunPacketSink::for_test(1420);
     let now = Instant::now();
     assert!(!bridge.forward_ready(
-        &request,
-        info,
+        PacketRef {
+            bytes: &request,
+            header: info
+        },
         &active,
         None,
         &replies,
@@ -421,8 +441,10 @@ fn missing_tun_host_route_or_stale_registration_keeps_the_relay_path() {
         Duration::from_secs(60)
     ));
     assert!(!bridge.forward_ready(
-        &request,
-        info,
+        PacketRef {
+            bytes: &request,
+            header: info
+        },
         &active,
         Some("2001:db8::1".parse().unwrap()),
         &replies,
@@ -432,8 +454,10 @@ fn missing_tun_host_route_or_stale_registration_keeps_the_relay_path() {
     let (sink, _) = TunPacketSink::for_test(1500);
     let second = bridge.register("mock-new".into(), sink);
     assert!(!bridge.forward_ready(
-        &request,
-        info,
+        PacketRef {
+            bytes: &request,
+            header: info
+        },
         &active,
         Some(host),
         &replies,
@@ -465,8 +489,10 @@ fn flow_table_is_bounded_idle_expired_and_does_not_steal_another_session() {
             1,
         );
         assert!(bridge.forward_ready(
-            &bytes,
-            header(&bytes).unwrap(),
+            PacketRef {
+                bytes: &bytes,
+                header: header(&bytes).unwrap()
+            },
             &active,
             Some(host),
             &replies,
@@ -482,8 +508,10 @@ fn flow_table_is_bounded_idle_expired_and_does_not_steal_another_session() {
         1,
     );
     assert!(!bridge.forward_ready(
-        &first,
-        header(&first).unwrap(),
+        PacketRef {
+            bytes: &first,
+            header: header(&first).unwrap()
+        },
         &active,
         Some(host),
         &other,
@@ -493,8 +521,10 @@ fn flow_table_is_bounded_idle_expired_and_does_not_steal_another_session() {
     let bytes = request(17, false, 5900, 1);
     let info = header(&bytes).unwrap();
     assert!(!bridge.forward_ready(
-        &bytes,
-        info,
+        PacketRef {
+            bytes: &bytes,
+            header: info
+        },
         &active,
         Some(host),
         &replies,
@@ -503,8 +533,10 @@ fn flow_table_is_bounded_idle_expired_and_does_not_steal_another_session() {
     ));
     assert_eq!(bridge.state.lock().unwrap().flows.len(), MAX_FLOWS);
     assert!(bridge.forward_ready(
-        &bytes,
-        info,
+        PacketRef {
+            bytes: &bytes,
+            header: info
+        },
         &active,
         Some(host),
         &replies,
@@ -533,8 +565,10 @@ fn oversize_df_and_ipv6_packets_return_valid_mtu_errors_in_both_directions() {
         let (replies, mut returned) = TunPacketSink::for_test(1280);
         let request = request(17, v6, 5900, 1400);
         assert!(bridge.forward_ready(
-            &request,
-            header(&request).unwrap(),
+            PacketRef {
+                bytes: &request,
+                header: header(&request).unwrap()
+            },
             &active,
             Some(host),
             &replies,
@@ -596,8 +630,10 @@ fn non_df_ipv4_is_fragmented_and_queue_pressure_does_not_fall_back() {
     ip.set_dont_frag(false);
     ip.fill_checksum();
     assert!(bridge.forward_ready(
-        &bytes,
-        candidate(&bytes, &[tunnel]).unwrap(),
+        PacketRef {
+            bytes: &bytes,
+            header: candidate(&bytes, &[tunnel]).unwrap()
+        },
         &active,
         Some(host),
         &replies,
@@ -618,8 +654,10 @@ fn non_df_ipv4_is_fragmented_and_queue_pressure_does_not_fall_back() {
     let bytes = request(17, false, 5900, 0);
     for _ in 0..65 {
         assert!(bridge.forward_ready(
-            &bytes,
-            header(&bytes).unwrap(),
+            PacketRef {
+                bytes: &bytes,
+                header: header(&bytes).unwrap()
+            },
             &active,
             Some(host),
             &replies,

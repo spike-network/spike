@@ -30,6 +30,13 @@ struct Header {
     len: usize,
 }
 
+/// A captured packet together with its already-parsed flow header.
+#[derive(Clone, Copy)]
+struct PacketRef<'a> {
+    bytes: &'a [u8],
+    header: Header,
+}
+
 fn header(packet: &[u8]) -> Option<Header> {
     parse_header(packet, true)
 }
@@ -381,8 +388,10 @@ impl HostPassthrough {
     ) -> bool {
         match (candidate(packet, local), self.active()) {
             (Some(header), Some(active)) => self.forward_ready(
-                packet,
-                header,
+                PacketRef {
+                    bytes: packet,
+                    header,
+                },
                 &active,
                 host,
                 replies,
@@ -441,8 +450,10 @@ impl HostPassthrough {
             return false;
         };
         self.forward_decide(
-            packet,
-            header,
+            PacketRef {
+                bytes: packet,
+                header,
+            },
             &active,
             || {
                 let state = self.state.lock().unwrap_or_else(|error| error.into_inner());
@@ -466,39 +477,31 @@ impl HostPassthrough {
     }
 
     #[cfg(test)]
-    #[allow(clippy::too_many_arguments)]
     fn forward_ready(
         &self,
-        packet: &[u8],
-        header: Header,
+        packet: PacketRef<'_>,
         active: &ActiveTun,
         host: Option<IpAddr>,
         replies: &TunPacketSink,
         now: Instant,
         udp_idle: Duration,
     ) -> bool {
-        self.forward_decide(
-            packet,
-            header,
-            active,
-            || Some(host),
-            replies,
-            now,
-            udp_idle,
-        )
+        self.forward_decide(packet, active, || Some(host), replies, now, udp_idle)
     }
 
-    #[allow(clippy::too_many_arguments)]
     fn forward_decide(
         &self,
-        packet: &[u8],
-        header: Header,
+        packet: PacketRef<'_>,
         active: &ActiveTun,
         lookup: impl FnOnce() -> Option<Option<IpAddr>>,
         replies: &TunPacketSink,
         now: Instant,
         udp_idle: Duration,
     ) -> bool {
+        let PacketRef {
+            bytes: packet,
+            header,
+        } = packet;
         let mut state = self.state.lock().unwrap_or_else(|error| error.into_inner());
         if state
             .active
