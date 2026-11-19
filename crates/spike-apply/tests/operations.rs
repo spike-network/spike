@@ -1235,6 +1235,88 @@ fn client_policy_publication_checks_digest_before_switching_effective_profile() 
 }
 
 #[test]
+fn concurrent_client_policy_publishers_share_legacy_capacity_and_reuse() {
+    use sha2::{Digest, Sha256};
+
+    let fixture = Fixture::new();
+    let etc = fixture.path("etc");
+    fs::create_dir(&etc).unwrap();
+    let first = fixture.path("first.sgmodule");
+    let second = fixture.path("second.sgmodule");
+    fs::write(&first, "# mock-first\n[Rule]\n").unwrap();
+    fs::write(&second, "# mock-second\n[Rule]\n").unwrap();
+    let seed = fixture.path("seed.sgmodule");
+    fs::write(&seed, "# mock-seed\n[Rule]\n").unwrap();
+    let publish = |module: &std::path::Path| {
+        fixture.prepare_command(&[
+            "client-policy-publish",
+            module.to_str().unwrap(),
+            etc.to_str().unwrap(),
+        ])
+    };
+    let initial = publish(&seed).output().unwrap();
+    assert!(initial.status.success());
+    let cache = etc.join(".spike-client-policies");
+    let retained = cache.join(format!(
+        "{}.sgmodule",
+        String::from_utf8(initial.stdout).unwrap().trim()
+    ));
+    let metadata = retained.metadata().unwrap();
+    for n in 0..62 {
+        let text = format!("# mock-retained-{n}\n[Rule]\n");
+        let digest = hex::encode(Sha256::digest(&text));
+        fs::write(cache.join(format!("{digest}.sgmodule")), text).unwrap();
+    }
+    let launch = |module: &std::path::Path| {
+        publish(module)
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .unwrap()
+    };
+    let one = launch(&first);
+    let two = launch(&second);
+    let outputs = [
+        one.wait_with_output().unwrap(),
+        two.wait_with_output().unwrap(),
+    ];
+    assert_eq!(
+        outputs
+            .iter()
+            .filter(|output| output.status.success())
+            .count(),
+        1
+    );
+    let refused = outputs
+        .iter()
+        .find(|output| !output.status.success())
+        .unwrap();
+    assert!(String::from_utf8_lossy(&refused.stderr).contains("capacity reached"));
+    assert!(publish(&seed).output().unwrap().status.success());
+    assert_eq!(retained.metadata().unwrap().ino(), metadata.ino());
+    assert_eq!(
+        retained.metadata().unwrap().modified().unwrap(),
+        metadata.modified().unwrap()
+    );
+    let names: Vec<_> = fs::read_dir(cache)
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name())
+        .collect();
+    assert_eq!(
+        names
+            .iter()
+            .filter(|name| name.to_string_lossy().ends_with(".sgmodule"))
+            .count(),
+        64
+    );
+    assert!(
+        !names
+            .iter()
+            .any(|name| name.to_string_lossy().starts_with(".publish."))
+    );
+}
+
+#[test]
 fn client_policy_publishers_retry_fixed_stages_without_replacing_lock_inodes() {
     let fixture = Fixture::new();
     let etc = fixture.path("etc");
