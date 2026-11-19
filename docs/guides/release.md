@@ -4,6 +4,10 @@ Spike 的正式二进制发布面向 Linux，不承诺 macOS、Windows 或其他
 
 - `spike-vX.Y.Z-x86_64-unknown-linux-musl.tar.gz`
 - `spike-vX.Y.Z-aarch64-unknown-linux-musl.tar.gz`
+
+Each Linux archive includes the `spike` engine and the independent `spike-apply`
+coordinator for OpenWrt package integration. Core updates replace the engine
+binary only. The OpenWrt package manages the coordinator separately.
 - `SHA256SUMS`
 - `RELEASE-MANIFEST.json`
 

@@ -76,7 +76,7 @@ jobs:
       - name: Verify deterministic release packaging
         shell: bash
         run: |
-          cargo build --locked --package spike-app --release
+          cargo build --locked --package spike-app --package spike-apply --release
           release_root="${RUNNER_TEMP:?}/spike-release-contract"
           first="${release_root}/first"
           second="${release_root}/second"
@@ -98,6 +98,7 @@ jobs:
           cmp "${first}/${archive}" "${second}/${archive}"
           tar --extract --gzip --file "${first}/${archive}" --directory "${extracted}"
           test "$("${extracted}/spike-v${version}-${target}/spike" --version)" = "spike ${version} (${commit:0:8})"
+          test -x "${extracted}/spike-v${version}-${target}/spike-apply"
           grep -Fx "commit=${commit}" "${extracted}/spike-v${version}-${target}/VERSION"
 
   windows:
@@ -391,7 +392,7 @@ jobs:
         run: rustup default 1.100.0
 
       - name: Build release binary
-        run: cargo build --locked --package spike-app --release
+        run: cargo build --locked --package spike-app --package spike-apply --release
 
       - name: Install systemd packaging in the runner
         run: |

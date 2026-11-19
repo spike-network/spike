@@ -147,23 +147,26 @@ jobs:
         shell: bash
         run: |
           if [[ "${RUST_TARGET}" == "aarch64-unknown-linux-musl" ]]; then
-            cargo zigbuild --locked --package spike-app --release --target "${RUST_TARGET}"
+            cargo zigbuild --locked --package spike-app --package spike-apply --release --target "${RUST_TARGET}"
           else
-            cargo build --locked --package spike-app --release --target "${RUST_TARGET}"
+            cargo build --locked --package spike-app --package spike-apply --release --target "${RUST_TARGET}"
           fi
 
           binary="target/${RUST_TARGET}/release/spike"
+          coordinator="target/${RUST_TARGET}/release/spike-apply"
           if [[ "${RUST_TARGET}" == "aarch64-unknown-linux-musl" ]]; then
-            aarch64-linux-gnu-strip "${binary}"
+            aarch64-linux-gnu-strip "${binary}" "${coordinator}"
             actual_version="$(qemu-aarch64 "${binary}" --version)"
           else
-            strip "${binary}"
+            strip "${binary}" "${coordinator}"
             actual_version="$("${binary}" --version)"
           fi
           test "${actual_version}" = "spike ${RELEASE_VERSION} (${RELEASE_COMMIT:0:8})"
           program_headers="$(readelf --program-headers "${binary}")"
           ! grep -F 'INTERP' <<< "${program_headers}" > /dev/null
-          file "${binary}"
+          coordinator_headers="$(readelf --program-headers "${coordinator}")"
+          ! grep -F 'INTERP' <<< "${coordinator_headers}" > /dev/null
+          file "${binary}" "${coordinator}"
 
       - name: Build deterministic release archive
         shell: bash
@@ -181,7 +184,7 @@ jobs:
           package="spike-v${RELEASE_VERSION}-${RUST_TARGET}"
           test -s "${archive}"
           archive_entries="$(tar --list --gzip --file "${archive}")"
-          for required in spike README.md README.zh-CN.md VERSION docs/guides/release.md; do
+          for required in spike spike-apply README.md README.zh-CN.md VERSION docs/guides/release.md; do
             grep -Fx "${package}/${required}" <<< "${archive_entries}" > /dev/null
           done
           tar --extract --gzip --to-stdout --file "${archive}" "${package}/VERSION" | grep -Fx "target=${RUST_TARGET}" > /dev/null

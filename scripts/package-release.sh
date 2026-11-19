@@ -28,6 +28,9 @@ output_dir="$6"
 [[ "${output_dir}" = /* ]] || output_dir="${project_root}/${output_dir}"
 [[ -f "${binary_path}" && ! -L "${binary_path}" ]] || fail "binary is not a regular file: ${binary_path}"
 [[ -x "${binary_path}" ]] || fail "binary is not executable: ${binary_path}"
+coordinator_path="$(dirname "${binary_path}")/spike-apply"
+[[ -f "${coordinator_path}" && ! -L "${coordinator_path}" && -x "${coordinator_path}" ]] ||
+  fail "spike-apply must be an executable regular file next to spike"
 [[ "${target}" =~ ^[A-Za-z0-9_][A-Za-z0-9_.-]*$ ]] || fail "invalid target: ${target}"
 [[ "${version}" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z]+([.-][0-9A-Za-z]+)*)?(\+[0-9A-Za-z]+([.-][0-9A-Za-z]+)*)?$ ]] || fail "invalid version: ${version}"
 [[ "${tag}" == "v${version}" ]] || fail "tag ${tag} does not match version ${version}"
@@ -77,6 +80,7 @@ install -d -m 0755 \
   "${package_dir}/docs/guides" \
   "${package_dir}/systemd"
 install -m 0755 "${binary_path}" "${package_dir}/spike"
+install -m 0755 "${coordinator_path}" "${package_dir}/spike-apply"
 install -m 0644 \
   "${project_root}/README.md" \
   "${project_root}/README.zh-CN.md" \
