@@ -1252,15 +1252,19 @@ struct LiveConn {
     cancellation_reason: ConnectionCancellation,
     activity: ConnectionActivityMarker,
     finished: Arc<AtomicBool>,
+    /// `ConnectionState::sequence` after the last change to `view` or to the
+    /// cancellation state, so change feeds can send only what moved.
+    revision: u64,
 }
 
-struct LiveConnectionSnapshot {
-    view: Arc<ControlConnection>,
-    duration_ms: u128,
+pub(crate) struct LiveConnectionSnapshot {
+    pub(crate) revision: u64,
+    pub(crate) view: Arc<ControlConnection>,
+    pub(crate) duration_ms: u128,
     kill_requested: bool,
-    modified: bool,
-    upload_bytes: u64,
-    download_bytes: u64,
+    pub(crate) modified: bool,
+    pub(crate) upload_bytes: u64,
+    pub(crate) download_bytes: u64,
 }
 
 fn cancel_after_system_wake(connection: &mut LiveConn) -> bool {
@@ -1285,7 +1289,7 @@ fn cancel_after_system_wake(connection: &mut LiveConn) -> bool {
 }
 
 impl LiveConnectionSnapshot {
-    fn materialize(self) -> ControlConnection {
+    pub(crate) fn materialize(self) -> ControlConnection {
         let mut record = (*self.view).clone();
         record.duration_ms = Some(self.duration_ms);
         record.kill_requested = self.kill_requested;
@@ -1309,9 +1313,38 @@ struct ConnectionState {
     idle_timeouts_total: u64,
     kill_requests_total: u64,
     finished_policy_traffic: BTreeMap<String, TrafficRankValue>,
+    /// `(sequence, id)` for live connections that finished, oldest first,
+    /// bounded by `MAX_LIVE_REMOVALS`.
+    live_removals: VecDeque<(u64, u64)>,
+    /// Change cursors older than this cannot be answered incrementally.
+    changes_floor: u64,
 }
 
+/// Finished live ids remembered for change feeds. A poller that falls this
+/// many removals behind gets a full list instead.
+const MAX_LIVE_REMOVALS: usize = 4096;
+
 impl ConnectionState {
+    /// Advances the sequence and stamps connection `id` as changed by it.
+    fn touch(&mut self, id: u64) {
+        self.sequence = self.sequence.saturating_add(1);
+        let sequence = self.sequence;
+        if let Some(connection) = self.live.get_mut(&id) {
+            connection.revision = sequence;
+        }
+    }
+
+    /// Advances the sequence for a live connection that just left `live`.
+    fn touch_removed(&mut self, id: u64) {
+        self.sequence = self.sequence.saturating_add(1);
+        if self.live_removals.len() >= MAX_LIVE_REMOVALS
+            && let Some((dropped, _)) = self.live_removals.pop_front()
+        {
+            self.changes_floor = self.changes_floor.max(dropped);
+        }
+        self.live_removals.push_back((self.sequence, id));
+    }
+
     fn reserve_traffic_policy(&mut self, policy: &str) -> String {
         let label = if self.finished_policy_traffic.contains_key(policy)
             || self.finished_policy_traffic.len() < MAX_POLICY_TRAFFIC_KEYS
@@ -1404,6 +1437,56 @@ pub(crate) struct ConnectionSnapshot {
     /// Connections this log has moved into `recent` so far.
     pub finished: u64,
     pub epoch: u64,
+}
+
+/// Position in the connection change history. The memory filter is part of it
+/// because it decides which connections a client has been sent.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct ConnectionChangesCursor {
+    pub epoch: u64,
+    pub sequence: u64,
+    pub finished: u64,
+    pub filter: u64,
+}
+
+impl ConnectionChangesCursor {
+    pub(crate) fn encode(self) -> String {
+        format!(
+            "{:x}-{}-{}-{:x}",
+            self.epoch, self.sequence, self.finished, self.filter
+        )
+    }
+
+    pub(crate) fn parse(cursor: &str) -> Option<Self> {
+        let mut parts = cursor.split('-');
+        let epoch = u64::from_str_radix(parts.next()?, 16).ok()?;
+        let sequence = parts.next()?.parse().ok()?;
+        let finished = parts.next()?.parse().ok()?;
+        let filter = u64::from_str_radix(parts.next()?, 16).ok()?;
+        parts.next().is_none().then_some(Self {
+            epoch,
+            sequence,
+            finished,
+            filter,
+        })
+    }
+}
+
+/// The connection log as seen from `since`, before the memory filter applies.
+pub(crate) struct ConnectionChangesSnapshot {
+    pub epoch: u64,
+    pub sequence: u64,
+    pub finished: u64,
+    /// The cursor if it could be answered incrementally.
+    pub since: Option<ConnectionChangesCursor>,
+    /// Every live connection with the revision of its last change.
+    pub live: Vec<LiveConnectionSnapshot>,
+    /// Live ids that finished after `since`; empty without `since`.
+    pub removed_live_ids: Vec<u64>,
+    /// Newest first.
+    pub recent: Vec<Arc<ControlConnection>>,
+    /// Leading `recent` records finished after `since`; all without `since`.
+    pub recent_newer: usize,
 }
 
 impl ConnectionSnapshot {
@@ -1563,6 +1646,7 @@ impl ConnectionLog {
                 cancellation_reason: ConnectionCancellation::None,
                 activity: activity.clone(),
                 finished: Arc::clone(&finished),
+                revision: 0,
             },
         );
         state.started_total = state.started_total.saturating_add(1);
@@ -1572,7 +1656,7 @@ impl ConnectionLog {
             let connection = state.live.get_mut(&id).expect("just inserted connection");
             cancel_after_system_wake(connection);
         }
-        state.sequence = state.sequence.saturating_add(1);
+        state.touch(id);
         drop(state);
         if let (Some(events), Some(data)) = (&self.events, started_event) {
             events.publish_value("connection.started", data);
@@ -1601,7 +1685,7 @@ impl ConnectionLog {
         let mut state = self.state.write().await;
         if let Some(connection) = state.live.get_mut(&id) {
             Arc::make_mut(&mut connection.view).process = process;
-            state.sequence = state.sequence.saturating_add(1);
+            state.touch(id);
             drop(state);
             if let (Some(events), Some(data)) = (&self.events, event) {
                 events.publish_value("connection.process-resolved", data);
@@ -1623,7 +1707,7 @@ impl ConnectionLog {
         let mut state = self.state.write().await;
         if let Some(connection) = state.live.get_mut(&id) {
             Arc::make_mut(&mut connection.view).client = client;
-            state.sequence = state.sequence.saturating_add(1);
+            state.touch(id);
             drop(state);
             if let (Some(events), Some(data)) = (&self.events, event) {
                 events.publish_value("connection.client-resolved", data);
@@ -1636,7 +1720,7 @@ impl ConnectionLog {
         if let Some(connection) = state.live.get_mut(&id) {
             Arc::make_mut(&mut connection.view).http =
                 Some(crate::runtime::ControlConnectionHttp { method, url });
-            state.sequence = state.sequence.saturating_add(1);
+            state.touch(id);
         }
     }
 
@@ -1659,7 +1743,7 @@ impl ConnectionLog {
             if let Some(application) = application {
                 view.application.get_or_insert_with(|| application.into());
             }
-            state.sequence = state.sequence.saturating_add(1);
+            state.touch(id);
         }
     }
 
@@ -1667,7 +1751,7 @@ impl ConnectionLog {
         let mut state = self.state.write().await;
         if let Some(connection) = state.live.get_mut(&id) {
             Arc::make_mut(&mut connection.view).protocol = Some(protocol.into());
-            state.sequence = state.sequence.saturating_add(1);
+            state.touch(id);
         }
     }
 
@@ -1780,7 +1864,7 @@ impl ConnectionLog {
             if idle_timeout {
                 state.idle_timeouts_total = state.idle_timeouts_total.saturating_add(1);
             }
-            state.sequence = state.sequence.saturating_add(1);
+            state.touch_removed(id);
             drop(state);
             self.runtime_metrics
                 .record_finished_connection(record.as_ref());
@@ -1849,7 +1933,7 @@ impl ConnectionLog {
             );
         }
         let pending_groups = std::mem::take(&mut connection.pending_route_retests);
-        state.sequence = state.sequence.saturating_add(1);
+        state.touch(id);
         Some(RecordedResolvedRoute {
             snapshot: LiveRouteSnapshot {
                 id,
@@ -1939,7 +2023,7 @@ impl ConnectionLog {
                 None,
             );
             Arc::make_mut(&mut connection.view).decision_trace = Some(trace);
-            state.sequence = state.sequence.saturating_add(1);
+            state.touch(id);
         }
     }
 
@@ -1955,7 +2039,7 @@ impl ConnectionLog {
                 Some("rule_dns"),
                 Some(duration.as_micros()),
             );
-            state.sequence = state.sequence.saturating_add(1);
+            state.touch(id);
         }
     }
 
@@ -1983,15 +2067,19 @@ impl ConnectionLog {
         let mut state = self.state.write().await;
         state.wake_cutoff = state.wake_cutoff.max(cutoff);
         let mut cancelled = 0;
+        let next = state.sequence.saturating_add(1);
         for connection in state
             .live
             .values_mut()
             .filter(|connection| connection.id < cutoff)
         {
-            cancelled += usize::from(cancel_after_system_wake(connection));
+            if cancel_after_system_wake(connection) {
+                connection.revision = next;
+                cancelled += 1;
+            }
         }
         if cancelled > 0 {
-            state.sequence = state.sequence.saturating_add(1);
+            state.sequence = next;
         }
         cancelled
     }
@@ -2019,7 +2107,7 @@ impl ConnectionLog {
             connection.cancellation_reason = reason;
             connection.cancellation.send_replace(reason);
             state.kill_requests_total = state.kill_requests_total.saturating_add(1);
-            state.sequence = state.sequence.saturating_add(1);
+            state.touch(id);
             if let Some(events) = &self.events {
                 let reason = match reason {
                     ConnectionCancellation::Control => "control",
@@ -2054,6 +2142,7 @@ impl ConnectionLog {
         let mut idle = 0;
         let mut recently_active = 0;
         let mut cancelled_idle = 0;
+        let next = state.sequence.saturating_add(1);
         for connection in state.live.values_mut() {
             if connection.activity.idle_for() >= idle_threshold {
                 idle += 1;
@@ -2062,6 +2151,7 @@ impl ConnectionLog {
                     connection
                         .cancellation
                         .send_replace(ConnectionCancellation::Shutdown);
+                    connection.revision = next;
                     cancelled_idle += 1;
                 }
             } else {
@@ -2069,7 +2159,7 @@ impl ConnectionLog {
             }
         }
         if cancelled_idle > 0 {
-            state.sequence = state.sequence.saturating_add(1);
+            state.sequence = next;
         }
         ShutdownConnectionSnapshot {
             live: state.live.len(),
@@ -2115,6 +2205,50 @@ impl ConnectionLog {
             finished,
             epoch: self.epoch,
         }
+    }
+
+    /// Reads what changed after `since`. A cursor from another log, from the
+    /// future, or older than the retained removals is treated as absent.
+    pub(crate) async fn snapshot_changes(
+        &self,
+        since: Option<ConnectionChangesCursor>,
+    ) -> ConnectionChangesSnapshot {
+        let _permit = self
+            .snapshot_permits
+            .acquire()
+            .await
+            .expect("snapshot semaphore closed");
+        let state = self.state.read().await;
+        let since = since.filter(|cursor| {
+            cursor.epoch == self.epoch
+                && (state.changes_floor..=state.sequence).contains(&cursor.sequence)
+                && cursor.finished <= state.finished_total
+        });
+        let removed_live_ids = since
+            .map(|cursor| {
+                state
+                    .live_removals
+                    .iter()
+                    .filter(|(sequence, _)| *sequence > cursor.sequence)
+                    .map(|(_, id)| *id)
+                    .collect()
+            })
+            .unwrap_or_default();
+        let recent_newer = since.map_or(usize::MAX, |cursor| {
+            usize::try_from(state.finished_total - cursor.finished).unwrap_or(usize::MAX)
+        });
+        let snapshot = ConnectionChangesSnapshot {
+            epoch: self.epoch,
+            sequence: state.sequence,
+            finished: state.finished_total,
+            since,
+            live: snapshot_live_connections(&state),
+            removed_live_ids,
+            recent: state.recent.iter().cloned().collect(),
+            recent_newer,
+        };
+        drop(state);
+        snapshot
     }
 
     pub(crate) async fn snapshot_live(&self) -> (u64, Vec<ControlConnection>) {
@@ -2171,6 +2305,14 @@ impl ConnectionLog {
             .collect()
     }
 
+    /// Connection state revision and recent list length, for summaries. Read
+    /// before `metrics` so a summary never claims a revision newer than its
+    /// counters.
+    pub(crate) async fn revision_and_recent(&self) -> (u64, usize) {
+        let state = self.state.read().await;
+        (state.sequence, state.recent.len())
+    }
+
     pub(crate) async fn metrics(&self) -> ConnectionMetricsSnapshot {
         let state = self.state.read().await;
         let (active_upload_bytes, active_download_bytes) =
@@ -2208,6 +2350,7 @@ fn snapshot_live_connections(state: &ConnectionState) -> Vec<LiveConnectionSnaps
             let (upload_bytes, download_bytes) = connection.activity.bytes();
             LiveConnectionSnapshot {
                 view: Arc::clone(&connection.view),
+                revision: connection.revision,
                 duration_ms: connection.started.elapsed().as_millis(),
                 kill_requested: matches!(
                     connection.cancellation_reason,

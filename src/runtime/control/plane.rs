@@ -1446,6 +1446,56 @@ impl ControlPlane {
         connections_view(snapshot, &filter, recent_after)
     }
 
+    /// Connection lists changed after `since`, a cursor from an earlier
+    /// response; without a usable cursor the complete lists with `reset`.
+    pub async fn connections_changes(
+        &self,
+        since: Option<&str>,
+    ) -> crate::runtime::ControlConnectionsChanges {
+        let filter = self.conn_log.http_capture().memory_filter().await;
+        connections_changes(&self.conn_log, &filter, since).await
+    }
+
+    /// Counters for views that only need to know whether to fetch more.
+    pub async fn connections_summary(&self) -> crate::runtime::ControlConnectionsSummary {
+        let (revision, recent) = self.conn_log.revision_and_recent().await;
+        let connections = self.conn_log.metrics().await;
+        let traffic = self.conn_log.runtime_metrics().traffic_snapshot();
+        crate::runtime::ControlConnectionsSummary {
+            schema_version: crate::runtime::CONTROL_CONNECTION_SCHEMA_VERSION,
+            ok: true,
+            revision,
+            live: connections.live,
+            recent,
+            started_total: connections.started_total,
+            finished_total: connections.finished_total,
+            succeeded_total: connections.succeeded_total,
+            failed_total: connections.failed_total,
+            kill_requests_total: connections.kill_requests_total,
+            active_upload_bytes: connections.active_upload_bytes,
+            active_download_bytes: connections.active_download_bytes,
+            upload_bytes_per_second: traffic.upload_bytes_per_second,
+            download_bytes_per_second: traffic.download_bytes_per_second,
+        }
+    }
+
+    /// One cheap read that says which views are stale: runtime revision, event
+    /// sequence, connection counters and the capture revision.
+    pub async fn refresh_summary(&self) -> crate::runtime::ControlRefreshSummary {
+        let connections = self.connections_summary().await;
+        let http_capture = self.conn_log.http_capture().summary().await;
+        let (event_sequence, _) = self.events.metrics();
+        crate::runtime::ControlRefreshSummary {
+            schema_version: crate::runtime::CONTROL_REFRESH_SCHEMA_VERSION,
+            ok: true,
+            runtime_revision: self.state.load().revision,
+            event_namespace: self.events.namespace().to_owned(),
+            event_sequence,
+            connections,
+            http_capture,
+        }
+    }
+
     /// Live and recent connections visible under the memory filter, grouped by process.
     pub async fn processes(&self) -> crate::runtime::ControlProcesses {
         let snapshot = self.conn_log.snapshot_shared().await;
@@ -5070,6 +5120,97 @@ fn connections_view(
     }
 }
 
+/// Identifies the memory filter inside change cursors, so widening or
+/// narrowing it makes older cursors fall back to full lists.
+fn memory_filter_fingerprint(filter: &crate::runtime::ControlHttpCaptureFilter) -> u64 {
+    use std::hash::{Hash, Hasher};
+
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    serde_json::to_string(filter)
+        .unwrap_or_default()
+        .hash(&mut hasher);
+    hasher.finish()
+}
+
+async fn connections_changes(
+    log: &crate::runtime::stats::ConnectionLog,
+    filter: &crate::runtime::ControlHttpCaptureFilter,
+    since: Option<&str>,
+) -> crate::runtime::ControlConnectionsChanges {
+    let fingerprint = memory_filter_fingerprint(filter);
+    let since = since
+        .and_then(crate::runtime::stats::ConnectionChangesCursor::parse)
+        .filter(|cursor| cursor.filter == fingerprint);
+    let snapshot = log.snapshot_changes(since).await;
+    connections_changes_view(snapshot, filter, fingerprint)
+}
+
+fn connections_changes_view(
+    snapshot: crate::runtime::stats::ConnectionChangesSnapshot,
+    filter: &crate::runtime::ControlHttpCaptureFilter,
+    fingerprint: u64,
+) -> crate::runtime::ControlConnectionsChanges {
+    use crate::runtime::http_capture::connection_filter_allows;
+
+    let since = snapshot.since.map(|cursor| cursor.sequence);
+    let mut removed_live_ids = snapshot.removed_live_ids;
+    let mut live = Vec::new();
+    let mut live_stats = Vec::new();
+    for connection in snapshot.live {
+        if !connection_filter_allows(filter, &connection.view) {
+            // Only a connection changed since the cursor can have been sent
+            // before; one that was never visible is not worth a removal.
+            if since.is_some_and(|since| connection.revision > since) {
+                removed_live_ids.push(connection.view.id);
+            }
+            continue;
+        }
+        live_stats.push(crate::runtime::ControlConnectionLiveStat {
+            id: connection.view.id,
+            upload_bytes: connection.upload_bytes,
+            download_bytes: connection.download_bytes,
+            duration_ms: u64::try_from(connection.duration_ms).unwrap_or(u64::MAX),
+            modified: connection.modified,
+        });
+        if since.is_none_or(|since| connection.revision > since) {
+            live.push(connection.materialize());
+        }
+    }
+    live.sort_unstable_by_key(|connection| connection.id);
+    live_stats.sort_unstable_by_key(|stat| stat.id);
+    removed_live_ids.sort_unstable();
+    removed_live_ids.dedup();
+    let mut recent = Vec::new();
+    let mut recent_ids = Vec::new();
+    for (index, connection) in snapshot.recent.into_iter().enumerate() {
+        if !connection_filter_allows(filter, &connection) {
+            continue;
+        }
+        recent_ids.push(connection.id);
+        if index < snapshot.recent_newer {
+            recent.push(Arc::unwrap_or_clone(connection));
+        }
+    }
+    let cursor = crate::runtime::stats::ConnectionChangesCursor {
+        epoch: snapshot.epoch,
+        sequence: snapshot.sequence,
+        finished: snapshot.finished,
+        filter: fingerprint,
+    };
+    crate::runtime::ControlConnectionsChanges {
+        schema_version: crate::runtime::CONTROL_CONNECTION_SCHEMA_VERSION,
+        ok: true,
+        cursor: cursor.encode(),
+        revision: snapshot.sequence,
+        reset: since.is_none(),
+        live,
+        removed_live_ids,
+        live_stats,
+        recent,
+        recent_ids,
+    }
+}
+
 fn processes_view(
     snapshot: &crate::runtime::stats::ConnectionSnapshot,
     filter: &crate::runtime::ControlHttpCaptureFilter,
@@ -5188,6 +5329,312 @@ fn policy_test_error_value(revision: u64, policy: &str, error: &anyhow::Error) -
         })
     } else {
         control_error_value(format!("{error:#}"))
+    }
+}
+
+#[cfg(test)]
+mod connections_changes_tests {
+    use super::*;
+    use crate::runtime::stats::ConnectionLog;
+    use crate::runtime::{ControlConnection, ControlConnectionsChanges, ControlHttpCaptureFilter};
+    use std::collections::BTreeMap;
+
+    /// What a front end holds after applying change responses.
+    #[derive(Default)]
+    struct Mirror {
+        live: BTreeMap<u64, ControlConnection>,
+        stats: BTreeMap<u64, (u64, u64)>,
+        recent: Vec<ControlConnection>,
+        cursor: Option<String>,
+        resets: usize,
+    }
+
+    impl Mirror {
+        async fn sync(&mut self, log: &ConnectionLog, filter: &ControlHttpCaptureFilter) {
+            let changes = connections_changes(log, filter, self.cursor.as_deref()).await;
+            self.apply(changes);
+        }
+
+        fn apply(&mut self, changes: ControlConnectionsChanges) {
+            if changes.reset {
+                self.resets += 1;
+                self.live.clear();
+                self.recent.clear();
+            }
+            for id in &changes.removed_live_ids {
+                self.live.remove(id);
+            }
+            for connection in changes.live {
+                self.live.insert(connection.id, connection);
+            }
+            self.stats = changes
+                .live_stats
+                .iter()
+                .map(|stat| (stat.id, (stat.upload_bytes, stat.download_bytes)))
+                .collect();
+            self.live.retain(|id, _| self.stats.contains_key(id));
+            let mut held: BTreeMap<u64, ControlConnection> = self
+                .recent
+                .drain(..)
+                .chain(changes.recent)
+                .map(|connection| (connection.id, connection))
+                .collect();
+            self.recent = changes
+                .recent_ids
+                .iter()
+                .map(|id| held.remove(id).expect("recent id without a record"))
+                .collect();
+            self.cursor = Some(changes.cursor);
+        }
+    }
+
+    /// Starts a connection that stays live until `log.finish` is called; the
+    /// tracking handle is leaked because dropping it would finish the entry.
+    async fn start(log: &Arc<ConnectionLog>, host: &str, kind: &str) -> u64 {
+        let tracked = log
+            .start(
+                "127.0.0.1:1000".into(),
+                host.into(),
+                443,
+                "DIRECT".into(),
+                kind,
+            )
+            .await;
+        let id = tracked.id();
+        std::mem::forget(tracked);
+        id
+    }
+
+    fn ids(connections: &[ControlConnection]) -> Vec<u64> {
+        connections.iter().map(|connection| connection.id).collect()
+    }
+
+    async fn full(log: &ConnectionLog, filter: &ControlHttpCaptureFilter) -> (Vec<u64>, Vec<u64>) {
+        let view = connections_view(log.snapshot_shared().await, filter, None);
+        (ids(&view.live), ids(&view.recent))
+    }
+
+    #[tokio::test]
+    async fn first_request_is_a_reset_with_complete_lists() {
+        let log = ConnectionLog::new(16);
+        let filter = ControlHttpCaptureFilter::default();
+        let live = start(&log, "a.test", "connect").await;
+        let done = start(&log, "b.test", "connect").await;
+        log.finish(done, true, None).await;
+
+        let changes = connections_changes(&log, &filter, None).await;
+        assert!(changes.reset);
+        assert_eq!(ids(&changes.live), vec![live]);
+        assert_eq!(ids(&changes.recent), vec![done]);
+        assert_eq!(changes.recent_ids, vec![done]);
+        assert!(changes.removed_live_ids.is_empty());
+        assert_eq!(changes.live_stats.len(), 1);
+        let legacy = connections_view(log.snapshot_shared().await, &filter, None);
+        assert_eq!(changes.revision, legacy.sequence);
+    }
+
+    #[tokio::test]
+    async fn unchanged_log_returns_an_empty_delta_with_fresh_counters() {
+        let log = ConnectionLog::new(16);
+        let filter = ControlHttpCaptureFilter::default();
+        let tracked = log
+            .start(
+                "127.0.0.1:1000".into(),
+                "a.test".into(),
+                443,
+                "DIRECT".into(),
+                "connect",
+            )
+            .await;
+        let first = connections_changes(&log, &filter, None).await;
+        tracked.activity_marker().add_download_bytes(512);
+
+        let delta = connections_changes(&log, &filter, Some(&first.cursor)).await;
+        assert!(!delta.reset);
+        assert!(delta.live.is_empty() && delta.recent.is_empty());
+        assert!(delta.removed_live_ids.is_empty());
+        assert_eq!(delta.cursor, first.cursor);
+        assert_eq!(delta.live_stats[0].download_bytes, 512);
+    }
+
+    #[tokio::test]
+    async fn updates_report_only_the_connection_that_changed() {
+        let log = ConnectionLog::new(16);
+        let filter = ControlHttpCaptureFilter::default();
+        let quiet = start(&log, "a.test", "connect").await;
+        let busy = start(&log, "b.test", "connect").await;
+        let first = connections_changes(&log, &filter, None).await;
+
+        log.record_http_request(busy, "GET".into(), "http://b.test/".into())
+            .await;
+        let delta = connections_changes(&log, &filter, Some(&first.cursor)).await;
+        assert!(!delta.reset);
+        assert_eq!(ids(&delta.live), vec![busy]);
+        assert_eq!(delta.live[0].http.as_ref().unwrap().method, "GET");
+        assert_eq!(delta.live_stats.len(), 2);
+        assert!(delta.revision > first.revision);
+        assert_ne!(quiet, busy);
+    }
+
+    #[tokio::test]
+    async fn finished_connections_leave_live_and_enter_recent() {
+        let log = ConnectionLog::new(16);
+        let filter = ControlHttpCaptureFilter::default();
+        let id = start(&log, "a.test", "connect").await;
+        let first = connections_changes(&log, &filter, None).await;
+        log.finish(id, true, None).await;
+
+        let delta = connections_changes(&log, &filter, Some(&first.cursor)).await;
+        assert!(!delta.reset);
+        assert_eq!(delta.removed_live_ids, vec![id]);
+        assert!(delta.live.is_empty() && delta.live_stats.is_empty());
+        assert_eq!(ids(&delta.recent), vec![id]);
+        assert_eq!(delta.recent_ids, vec![id]);
+    }
+
+    #[tokio::test]
+    async fn recent_evictions_show_up_in_recent_ids() {
+        let log = ConnectionLog::new(16);
+        let filter = ControlHttpCaptureFilter::default();
+        let mut mirror = Mirror::default();
+        let mut all = Vec::new();
+        for index in 0..20 {
+            let id = start(&log, &format!("h{index}.test"), "connect").await;
+            log.finish(id, true, None).await;
+            all.push(id);
+            mirror.sync(&log, &filter).await;
+        }
+        assert_eq!(mirror.resets, 1);
+        assert_eq!(ids(&mirror.recent), full(&log, &filter).await.1);
+        assert_eq!(mirror.recent.len(), 16);
+        assert!(!ids(&mirror.recent).contains(&all[0]));
+    }
+
+    #[tokio::test]
+    async fn unusable_cursors_fall_back_to_full_lists() {
+        let log = ConnectionLog::new(16);
+        let other = ConnectionLog::new(16);
+        let filter = ControlHttpCaptureFilter::default();
+        let id = start(&log, "a.test", "connect").await;
+        let foreign = connections_changes(&other, &filter, None).await.cursor;
+        let current = connections_changes(&log, &filter, None).await.cursor;
+        let mut parts = current.split('-').map(str::to_owned).collect::<Vec<_>>();
+        parts[1] = "999".into();
+        let future = parts.join("-");
+
+        for cursor in [foreign.as_str(), future.as_str(), "garbage", "1-2", ""] {
+            let changes = connections_changes(&log, &filter, Some(cursor)).await;
+            assert!(changes.reset, "cursor {cursor:?}");
+            assert_eq!(ids(&changes.live), vec![id], "cursor {cursor:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn changing_the_memory_filter_invalidates_cursors() {
+        let log = ConnectionLog::new(16);
+        let open = ControlHttpCaptureFilter::default();
+        let tcp = start(&log, "a.test", "connect").await;
+        let udp = start(&log, "b.test", "udp").await;
+        let first = connections_changes(&log, &open, None).await;
+        assert_eq!(ids(&first.live), vec![tcp, udp]);
+
+        let hide_udp = ControlHttpCaptureFilter {
+            hide_udp: true,
+            ..Default::default()
+        };
+        let narrowed = connections_changes(&log, &hide_udp, Some(&first.cursor)).await;
+        assert!(narrowed.reset);
+        assert_eq!(ids(&narrowed.live), vec![tcp]);
+    }
+
+    #[tokio::test]
+    async fn a_connection_that_starts_passing_the_filter_is_sent_as_an_update() {
+        let log = ConnectionLog::new(16);
+        let filter = ControlHttpCaptureFilter {
+            only_http: true,
+            ..Default::default()
+        };
+        let id = start(&log, "a.test", "connect").await;
+        let first = connections_changes(&log, &filter, None).await;
+        assert!(first.live.is_empty() && first.live_stats.is_empty());
+
+        log.record_http_request(id, "GET".into(), "http://a.test/".into())
+            .await;
+        let delta = connections_changes(&log, &filter, Some(&first.cursor)).await;
+        assert!(!delta.reset);
+        assert_eq!(ids(&delta.live), vec![id]);
+    }
+
+    #[tokio::test]
+    async fn cursors_older_than_the_removal_history_reset() {
+        let log = ConnectionLog::new(16);
+        let filter = ControlHttpCaptureFilter::default();
+        let first = connections_changes(&log, &filter, None).await;
+        let kept = start(&log, "a.test", "connect").await;
+        let mid = connections_changes(&log, &filter, Some(&first.cursor)).await;
+        assert!(!mid.reset);
+        for _ in 0..4100 {
+            let id = start(&log, "b.test", "connect").await;
+            log.finish(id, true, None).await;
+        }
+        let stale = connections_changes(&log, &filter, Some(&first.cursor)).await;
+        assert!(stale.reset);
+        assert_eq!(ids(&stale.live), vec![kept]);
+        let fresh = connections_changes(&log, &filter, Some(&mid.cursor)).await;
+        assert!(fresh.reset);
+        let current = connections_changes(&log, &filter, Some(&stale.cursor)).await;
+        assert!(!current.reset);
+    }
+
+    #[tokio::test]
+    async fn applying_deltas_matches_the_full_snapshot_and_legacy_cursor() {
+        let log = ConnectionLog::new(16);
+        let filter = ControlHttpCaptureFilter::default();
+        let mut mirror = Mirror::default();
+        let mut legacy_cursor = None;
+        let mut legacy_recent = Vec::<u64>::new();
+        let mut open = Vec::new();
+        for round in 0..30_u64 {
+            open.push(start(&log, &format!("h{round}.test"), "connect").await);
+            if round % 3 == 0 {
+                log.record_http_request(open[0], "GET".into(), format!("http://h{round}.test/"))
+                    .await;
+            }
+            if round % 2 == 1 {
+                let id = open.remove(0);
+                log.finish(id, round % 4 != 1, None).await;
+            }
+            mirror.sync(&log, &filter).await;
+
+            let view = connections_view(log.snapshot_shared().await, &filter, None);
+            assert_eq!(mirror.live.values().cloned().collect::<Vec<_>>(), {
+                let mut live = view.live.clone();
+                for connection in &mut live {
+                    // Counters and durations are carried by the stats rows.
+                    connection.duration_ms = mirror.live[&connection.id].duration_ms;
+                }
+                live
+            });
+            assert_eq!(ids(&mirror.recent), ids(&view.recent), "round {round}");
+
+            // The older recent_after cursor keeps working beside the feed.
+            let legacy = connections_view(
+                log.snapshot_shared().await,
+                &filter,
+                legacy_cursor.as_deref(),
+            );
+            if let Some(order) = &legacy.recent_ids {
+                legacy_recent.retain(|id| order.contains(id));
+                for connection in &legacy.recent {
+                    legacy_recent.insert(0, connection.id);
+                }
+                assert_eq!(&legacy_recent, order, "round {round}");
+            } else {
+                legacy_recent = ids(&legacy.recent);
+            }
+            legacy_cursor = legacy.recent_cursor;
+        }
+        assert_eq!(mirror.resets, 1);
     }
 }
 

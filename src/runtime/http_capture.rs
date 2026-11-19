@@ -2,7 +2,8 @@ use crate::runtime::{
     CONTROL_HTTP_CAPTURE_SCHEMA_VERSION, ControlClientMetadata, ControlHttpCaptureChanges,
     ControlHttpCaptureEdit, ControlHttpCaptureFilter, ControlHttpCaptureFilterMode,
     ControlHttpCaptureHeader, ControlHttpCaptureRecord, ControlHttpCaptureRecords,
-    ControlHttpCaptureSettings, ControlHttpCaptureStatus, ControlProcessMetadata,
+    ControlHttpCaptureSettings, ControlHttpCaptureStatus, ControlHttpCaptureSummary,
+    ControlProcessMetadata,
 };
 use anyhow::{Result, bail};
 use base64::Engine as _;
@@ -370,6 +371,20 @@ impl HttpCaptureStore {
             reset: since.is_none(),
             records,
             removed_ids,
+        }
+    }
+
+    /// Revision, cursor and counters without any records.
+    pub async fn summary(&self) -> ControlHttpCaptureSummary {
+        let now = unix_time_millis();
+        let mut state = self.state.write().await;
+        expire(&mut state, now);
+        ControlHttpCaptureSummary {
+            enabled: state.settings.enabled,
+            revision: state.revision,
+            cursor: format!("{:x}-{}", self.epoch, state.revision),
+            captured_requests: state.records.len(),
+            captured_bytes: state.captured_bytes,
         }
     }
 
