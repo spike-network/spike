@@ -1050,19 +1050,13 @@ pub async fn dial_with_transport(
                 .await?;
                 ss::dial_ss_over(t, *method, password, target_host, target_port).await
             } else {
-                ss::dial_ss(
-                    server,
-                    *port,
-                    *method,
-                    password,
-                    obfs.as_deref(),
-                    obfs_host.as_deref(),
-                    obfs_uri.as_deref(),
-                    target_host,
-                    target_port,
-                    opts,
-                )
-                .await
+                let obfs = simple_obfs::ObfsSettings {
+                    mode: obfs.as_deref(),
+                    host: obfs_host.as_deref(),
+                    uri: obfs_uri.as_deref(),
+                };
+                let stream = obfs.connect("ss", server, *port, opts).await?;
+                ss::dial_ss_over(stream, *method, password, target_host, target_port).await
             }
         }
         Outbound::Trojan {
@@ -1168,20 +1162,14 @@ pub async fn dial_with_transport(
                 .await?;
                 snell::dial_snell_over(t, psk, *version, *reuse, target_host, target_port).await
             } else {
-                snell::dial_snell(
-                    server,
-                    *port,
-                    psk,
-                    *version,
-                    *reuse,
-                    obfs.as_deref(),
-                    obfs_host.as_deref(),
-                    obfs_uri.as_deref(),
-                    target_host,
-                    target_port,
-                    opts,
-                )
-                .await
+                let obfs = simple_obfs::ObfsSettings {
+                    mode: obfs.as_deref(),
+                    host: obfs_host.as_deref(),
+                    uri: obfs_uri.as_deref(),
+                };
+                let stream = obfs.connect("snell", server, *port, opts).await?;
+                snell::dial_snell_over(stream, psk, *version, *reuse, target_host, target_port)
+                    .await
             }
         }
         Outbound::SnellV6 {

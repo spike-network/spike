@@ -2,13 +2,40 @@
 //!
 //! Compatible with OpenSnell / mihomo simple-obfs clients.
 
-use anyhow::{Result, bail};
+use anyhow::{Context, Result, bail};
 use rand::Rng;
 use spike_transport::AnyStream;
 use std::io;
 use std::pin::Pin;
 use std::task::{Context as TaskContext, Poll};
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
+
+/// A policy's `obfs`, `obfs-host` and `obfs-uri` settings.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct ObfsSettings<'a> {
+    pub mode: Option<&'a str>,
+    /// Defaults to the server name.
+    pub host: Option<&'a str>,
+    pub uri: Option<&'a str>,
+}
+
+impl ObfsSettings<'_> {
+    /// Connect to `server` and apply the configured wrapper. `protocol`
+    /// labels connection errors.
+    pub(crate) async fn connect(
+        self,
+        protocol: &str,
+        server: &str,
+        port: u16,
+        opts: crate::runtime::outbound::DialOptions,
+    ) -> Result<AnyStream> {
+        let stream = crate::runtime::outbound::tcp_connect(server, port, opts)
+            .await
+            .with_context(|| format!("{protocol} connect {server}:{port}"))?;
+        let host = self.host.unwrap_or(server);
+        wrap_obfs(AnyStream::new(stream), self.mode, host, port, self.uri).await
+    }
+}
 
 /// Apply simple-obfs wrapper if configured.
 pub async fn wrap_obfs(
