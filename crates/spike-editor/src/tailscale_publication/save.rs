@@ -13,7 +13,6 @@ impl PreparedPublication {
         );
         self.discard()
     }
-    #[allow(clippy::too_many_arguments)]
     pub(crate) fn commit_save_only(
         &mut self,
         registration: &mut registration::Registration,

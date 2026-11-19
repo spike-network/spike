@@ -719,7 +719,6 @@ fn read_text(path: &std::path::Path) -> Result<String> {
     String::from_utf8(bytes).map_err(|_| anyhow!("rule resource must be UTF-8 text"))
 }
 
-#[allow(clippy::too_many_arguments)]
 fn snapshot_dependencies(
     profile: &profile::Profile,
     request: &DomainSetReadRequest,

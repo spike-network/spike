@@ -85,7 +85,6 @@ impl PreparedPublication {
         Ok(record.intent)
     }
 
-    #[allow(clippy::too_many_arguments)]
     pub(crate) fn decide_runtime_activation(
         &mut self,
         registration: &mut registration::Registration,
