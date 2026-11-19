@@ -168,21 +168,11 @@ async fn preopened_udp_control_is_counted_once_by_the_original_owner() {
             .outbound_traffic_context()
             .scope(crate::runtime::udp_relay::session_socks5(
                 crate::runtime::udp_relay::UdpReplySink::Channel(reply),
-                "127.0.0.1",
-                0,
-                None,
-                None,
-                false,
-                None,
-                false,
-                None,
-                &[],
-                None,
-                None,
-                None,
-                Some(control),
-                None,
-                None,
+                crate::runtime::udp_relay::Socks5UdpServer::plain("127.0.0.1", 0),
+                crate::runtime::udp_relay::Socks5UdpTransport {
+                    control: Some(control),
+                    ..Default::default()
+                },
                 super::super::DialOptions::default(),
                 rx,
                 Duration::from_secs(1),

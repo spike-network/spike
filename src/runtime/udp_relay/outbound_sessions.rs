@@ -96,12 +96,15 @@ async fn run_outbound_session_transport(
                     bail!("invalid SOCKS5 transport prepared for Shadowsocks")
                 }
             };
+            let endpoint = SsUdpServer {
+                server: &server,
+                port: udp_port.unwrap_or(sport),
+                method,
+                password: &password,
+            };
             session_ss(
                 reply_sink,
-                &server,
-                udp_port.unwrap_or(sport),
-                method,
-                &password,
+                endpoint,
                 underlying,
                 opts,
                 rx,
@@ -137,23 +140,30 @@ async fn run_outbound_session_transport(
                     bail!("SOCKS5 requires both stream and datagram underlying transports")
                 }
             };
-            session_socks5(
-                reply_sink,
-                &server,
-                sport,
-                username.as_deref(),
-                password.as_deref(),
-                tls,
-                sni.as_deref(),
-                skip_cert_verify,
-                server_cert_fingerprint_sha256,
-                &alpn,
-                server_cert_verify_name.as_deref(),
-                client_identity.as_deref(),
-                shadow_tls.as_ref(),
+            let endpoint = Socks5UdpServer {
+                server: &server,
+                port: sport,
+                user: username.as_deref(),
+                pass: password.as_deref(),
+                tls: tls.then(|| crate::runtime::transport::tls::TlsSettings {
+                    sni: sni.as_deref(),
+                    skip_cert_verify,
+                    fingerprint: server_cert_fingerprint_sha256,
+                    alpn: &alpn,
+                    verify_name: server_cert_verify_name.as_deref(),
+                    client_identity: client_identity.as_deref(),
+                }),
+                shadow_tls: shadow_tls.as_ref(),
+            };
+            let transport = Socks5UdpTransport {
                 control,
                 datagram,
-                None,
+                tailscale_session: None,
+            };
+            session_socks5(
+                reply_sink,
+                endpoint,
+                transport,
                 opts,
                 rx,
                 idle_timeout,
@@ -457,23 +467,23 @@ async fn run_outbound_session_transport(
                     bail!("invalid datagram transport prepared for Snell")
                 }
             };
-            session_snell(
-                reply_sink,
-                &server,
-                udp_port.unwrap_or(sport),
-                &psk,
+            let ech = ech_config.as_ref().map(|config| SnellUdpEch {
+                config,
+                obfs_host: obfs_host.as_deref(),
+                reuse_scope: &reuse_scope,
+            });
+            let endpoint = SnellUdpServer {
+                server,
+                port: udp_port.unwrap_or(sport),
+                psk,
                 version,
+            };
+            let path = SnellStreamPath {
                 shadow_tls,
                 transport,
                 opts,
-                rx,
-                idle_timeout,
-                metrics,
-                ech_config.as_ref(),
-                obfs_host.as_deref(),
-                &reuse_scope,
-            )
-            .await
+            };
+            session_snell(reply_sink, endpoint, path, ech, rx, idle_timeout, metrics).await
         }
         Outbound::SnellV6 {
             server,
@@ -493,32 +503,20 @@ async fn run_outbound_session_transport(
                     bail!("invalid datagram transport prepared for Snell v6")
                 }
             };
-            let transport = Some(
-                dial_shadowable_stream(
-                    transport.as_ref(),
-                    &server,
-                    udp_port.unwrap_or(sport),
-                    shadow_tls.as_ref(),
-                    opts,
-                )
-                .await?,
-            );
+            let stream = dial_shadowable_stream(
+                transport.as_ref(),
+                &server,
+                udp_port.unwrap_or(sport),
+                shadow_tls.as_ref(),
+                opts,
+            )
+            .await?;
             let client = crate::runtime::outbound::snell::v6::client::SnellV6Client::new(
                 psk.as_bytes().to_vec(),
                 user_key.as_bytes().to_vec(),
                 mode,
             );
-            session_snell_v6(
-                reply_sink,
-                client,
-                server.as_str(),
-                udp_port.unwrap_or(sport),
-                transport,
-                opts,
-                rx,
-                idle_timeout,
-            )
-            .await
+            session_snell_v6(reply_sink, client, stream, rx, idle_timeout).await
         }
         Outbound::AnyTls {
             server,
@@ -680,23 +678,14 @@ async fn run_outbound_session_transport(
                 }
             }
             let address = session.socks_address();
+            let server = address.ip().to_string();
             session_socks5(
                 reply_sink,
-                &address.ip().to_string(),
-                address.port(),
-                None,
-                None,
-                false,
-                None,
-                false,
-                None,
-                &[],
-                None,
-                None,
-                None,
-                None,
-                None,
-                Some(Arc::clone(&session)),
+                Socks5UdpServer::plain(&server, address.port()),
+                Socks5UdpTransport {
+                    tailscale_session: Some(Arc::clone(&session)),
+                    ..Socks5UdpTransport::default()
+                },
                 opts,
                 rx,
                 idle_timeout,
@@ -717,23 +706,14 @@ async fn run_outbound_session_transport(
                 }
             }
             let control = process.connect_local(opts.timeout).await?;
+            let server = std::net::Ipv4Addr::LOCALHOST.to_string();
             session_socks5(
                 reply_sink,
-                &std::net::Ipv4Addr::LOCALHOST.to_string(),
-                0,
-                None,
-                None,
-                false,
-                None,
-                false,
-                None,
-                &[],
-                None,
-                None,
-                None,
-                Some(control),
-                None,
-                None,
+                Socks5UdpServer::plain(&server, 0),
+                Socks5UdpTransport {
+                    control: Some(control),
+                    ..Socks5UdpTransport::default()
+                },
                 opts,
                 rx,
                 idle_timeout,
@@ -1680,13 +1660,18 @@ impl SsUdpCrypto {
     }
 }
 
-#[allow(clippy::too_many_arguments)] // per-destination session params
+/// The Shadowsocks server and cipher a UDP session sends through.
+#[derive(Clone, Copy)]
+struct SsUdpServer<'a> {
+    server: &'a str,
+    port: u16,
+    method: SsMethod,
+    password: &'a str,
+}
+
 async fn session_ss(
     reply_sink: UdpReplySink,
-    server: &str,
-    sport: u16,
-    method: SsMethod,
-    password: &str,
+    endpoint: SsUdpServer<'_>,
     underlying: Option<PolicyDatagram>,
     opts: DialOptions,
     mut rx: mpsc::Receiver<UdpSessionPacket>,
@@ -1694,18 +1679,14 @@ async fn session_ss(
     metrics: Arc<crate::runtime::stats::RuntimeMetrics>,
 ) -> Result<()> {
     if let Some(underlying) = underlying {
-        return session_ss_over_policy(
-            reply_sink,
-            server,
-            sport,
-            method,
-            password,
-            underlying,
-            rx,
-            idle_timeout,
-        )
-        .await;
+        return session_ss_over_policy(reply_sink, endpoint, underlying, rx, idle_timeout).await;
     }
+    let SsUdpServer {
+        server,
+        port: sport,
+        method,
+        password,
+    } = endpoint;
 
     let destination = crate::runtime::outbound::resolve_addresses(server, sport, opts)
         .await?
@@ -1746,18 +1727,14 @@ async fn session_ss(
     Ok(())
 }
 
-#[allow(clippy::too_many_arguments)] // mirrors session_ss with its prepared transport
 async fn session_ss_over_policy(
     reply_sink: UdpReplySink,
-    server: &str,
-    sport: u16,
-    method: SsMethod,
-    password: &str,
+    endpoint: SsUdpServer<'_>,
     mut underlying: PolicyDatagram,
     mut rx: mpsc::Receiver<UdpSessionPacket>,
     idle_timeout: Duration,
 ) -> Result<()> {
-    let mut crypto = SsUdpCrypto::new(method, password)?;
+    let mut crypto = SsUdpCrypto::new(endpoint.method, endpoint.password)?;
     let mut idle = IdleTimer::new(idle_timeout);
     loop {
         tokio::select! {
@@ -1765,7 +1742,7 @@ async fn session_ss_over_policy(
                 let Some((host, port, payload)) = message else { break; };
                 let packet = crypto.seal(&host, port, &payload)?;
                 underlying
-                    .send(server.to_string(), sport, packet)
+                    .send(endpoint.server.to_string(), endpoint.port, packet)
                     .await?;
             }
             reply = underlying.recv() => {
@@ -1785,29 +1762,62 @@ async fn session_ss_over_policy(
     Ok(())
 }
 
-#[allow(clippy::too_many_arguments)] // per-destination session params
+/// The SOCKS5 server a UDP association is negotiated with.
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct Socks5UdpServer<'a> {
+    pub server: &'a str,
+    pub port: u16,
+    pub user: Option<&'a str>,
+    pub pass: Option<&'a str>,
+    /// Wraps the control connection in TLS when set.
+    pub tls: Option<crate::runtime::transport::tls::TlsSettings<'a>>,
+    pub shadow_tls: Option<&'a ShadowTlsConfig>,
+}
+
+impl<'a> Socks5UdpServer<'a> {
+    /// An unauthenticated, plain SOCKS5 server such as a local helper process.
+    pub(crate) fn plain(server: &'a str, port: u16) -> Self {
+        Self {
+            server,
+            port,
+            ..Self::default()
+        }
+    }
+}
+
+/// Transports the policy engine already prepared for a SOCKS5 UDP session.
+#[derive(Default)]
+pub(crate) struct Socks5UdpTransport {
+    /// The control connection; dialed directly when absent.
+    pub control: Option<AnyStream>,
+    /// Carries relay datagrams; a local UDP socket is bound when absent.
+    pub datagram: Option<PolicyDatagram>,
+    /// Resolves tailnet names before they are sent to the relay.
+    pub tailscale_session: Option<Arc<crate::runtime::outbound::tailscale::TailscaleSession>>,
+}
+
 pub(crate) async fn session_socks5(
     reply_sink: UdpReplySink,
-    server: &str,
-    sport: u16,
-    user: Option<&str>,
-    pass: Option<&str>,
-    tls: bool,
-    sni: Option<&str>,
-    skip_cert_verify: bool,
-    server_cert_fingerprint_sha256: Option<[u8; 32]>,
-    alpn: &[String],
-    verify_name: Option<&str>,
-    client_identity: Option<&crate::runtime::transport::tls::TlsClientIdentity>,
-    shadow_tls: Option<&ShadowTlsConfig>,
-    control: Option<AnyStream>,
-    datagram: Option<PolicyDatagram>,
-    tailscale_session: Option<Arc<crate::runtime::outbound::tailscale::TailscaleSession>>,
+    endpoint: Socks5UdpServer<'_>,
+    transport: Socks5UdpTransport,
     opts: DialOptions,
     mut rx: mpsc::Receiver<UdpSessionPacket>,
     idle_timeout: Duration,
     metrics: Arc<crate::runtime::stats::RuntimeMetrics>,
 ) -> Result<()> {
+    let Socks5UdpServer {
+        server,
+        port: sport,
+        user,
+        pass,
+        tls,
+        shadow_tls,
+    } = endpoint;
+    let Socks5UdpTransport {
+        control,
+        datagram,
+        tailscale_session,
+    } = transport;
     let mut control = match control {
         Some(control) => control,
         None => AnyStream::new(
@@ -1821,18 +1831,9 @@ pub(crate) async fn session_socks5(
             .await
             .context("SOCKS5 UDP control over ShadowTLS")?;
     }
-    if tls {
+    if let Some(settings) = tls {
         control = crate::runtime::transport::tls::wrap_tls_stream_proxy_configured_with_identity(
-            control,
-            server,
-            crate::runtime::transport::tls::TlsSettings {
-                sni,
-                skip_cert_verify,
-                fingerprint: server_cert_fingerprint_sha256,
-                alpn,
-                verify_name,
-                client_identity,
-            },
+            control, server, settings,
         )
         .await
         .context("socks5-tls")?;
@@ -1991,43 +1992,34 @@ async fn session_socks5_over_policy(
 /// Request:  `0x01 forward | domain(len+host) | port | payload`
 ///           `0x01 forward | 0x00 0x04/0x06 | ip | port | payload`
 /// Response: `0x04 | ipv4 | port | payload` | `0x06 | ipv6 | port | payload`
-#[allow(clippy::too_many_arguments)] // per-destination session params
 async fn session_snell(
     reply_sink: UdpReplySink,
-    server: &str,
-    sport: u16,
-    psk: &str,
-    version: u8,
-    shadow_tls: Option<ShadowTlsConfig>,
-    transport: Option<StreamUnderlying>,
-    opts: DialOptions,
+    endpoint: SnellUdpServer,
+    path: SnellStreamPath,
+    ech: Option<SnellUdpEch<'_>>,
     rx: mpsc::Receiver<UdpSessionPacket>,
     idle_timeout: Duration,
     metrics: Arc<crate::runtime::stats::RuntimeMetrics>,
-    ech_config: Option<&crate::runtime::outbound::snell::ech::Config>,
-    obfs_host: Option<&str>,
-    reuse_scope: &str,
 ) -> Result<()> {
-    if let Some(config) = ech_config {
+    if let Some(ech) = ech {
+        let (server, port, opts) = (endpoint.server.as_str(), endpoint.port, path.opts);
         let options = crate::runtime::outbound::snell::ech::Options {
-            scope: reuse_scope,
+            scope: ech.reuse_scope,
             server,
-            port: sport,
-            psk,
-            sni: obfs_host.unwrap_or(server),
-            config,
+            port,
+            psk: &endpoint.psk,
+            sni: ech.obfs_host.unwrap_or(server),
+            config: ech.config,
             reuse: false,
             physical: opts.physical_identity(),
             timeout: opts.timeout,
         };
-        let stream = crate::runtime::outbound::snell::ech::udp(options, || {
-            dial_shadowable_stream(transport.as_ref(), server, sport, shadow_tls.as_ref(), opts)
-        })
-        .await?;
+        let stream =
+            crate::runtime::outbound::snell::ech::udp(options, || path.dial(server, port)).await?;
         return session_snell_udp_stream(reply_sink, stream, rx, idle_timeout, true).await;
     }
-    if version == 5 {
-        let quic_transport = match transport.as_ref() {
+    if endpoint.version == 5 {
+        let quic_transport = match path.transport.as_ref() {
             None => Some(SnellV5QuicTransport::Direct(metrics)),
             Some(transport) => match transport.datagram.as_ref() {
                 Some(datagram) if datagram.udp_capable().await? => {
@@ -2038,31 +2030,61 @@ async fn session_snell(
         };
         return session_snell_v5_auto_quic_proxy(
             reply_sink,
-            server,
-            sport,
-            psk,
-            shadow_tls,
-            transport,
+            endpoint,
+            path,
             quic_transport,
-            opts,
             rx,
             idle_timeout,
         )
         .await;
     }
-    session_snell_udp_over_tcp(
-        reply_sink,
-        server,
-        sport,
-        psk,
-        version,
-        shadow_tls.as_ref(),
-        transport,
-        opts,
-        rx,
-        idle_timeout,
-    )
-    .await
+    session_snell_udp_over_tcp(reply_sink, &endpoint, path, rx, idle_timeout).await
+}
+
+/// The Snell server a UDP session relays through.
+#[derive(Clone)]
+struct SnellUdpServer {
+    server: String,
+    port: u16,
+    psk: String,
+    version: u8,
+}
+
+/// How a Snell UDP session reaches the server over a stream.
+#[derive(Clone)]
+struct SnellStreamPath {
+    shadow_tls: Option<ShadowTlsConfig>,
+    transport: Option<StreamUnderlying>,
+    opts: DialOptions,
+}
+
+impl SnellStreamPath {
+    async fn dial(&self, server: &str, port: u16) -> Result<AnyStream> {
+        dial_shadowable_stream(
+            self.transport.as_ref(),
+            server,
+            port,
+            self.shadow_tls.as_ref(),
+            self.opts,
+        )
+        .await
+    }
+}
+
+/// The ECH carrier of a Snell policy.
+#[derive(Clone, Copy)]
+struct SnellUdpEch<'a> {
+    config: &'a crate::runtime::outbound::snell::ech::Config,
+    obfs_host: Option<&'a str>,
+    reuse_scope: &'a str,
+}
+
+/// One Snell v5 QUIC proxy flow: a destination and its datagram channels.
+struct SnellQuicFlow {
+    host: String,
+    port: u16,
+    rx: mpsc::Receiver<Vec<u8>>,
+    replies: mpsc::Sender<UdpSessionPacket>,
 }
 
 #[derive(Clone)]
@@ -2081,16 +2103,11 @@ enum SnellV5QuicTransport {
 /// QUIC Initial. One native UDP socket is required per destination because the
 /// server keys its target mapping by the client's UDP source address. Other
 /// traffic continues to share one lazily opened UDP-over-TCP tunnel.
-#[allow(clippy::too_many_arguments)]
 async fn session_snell_v5_auto_quic_proxy(
     reply_sink: UdpReplySink,
-    server: &str,
-    sport: u16,
-    psk: &str,
-    shadow_tls: Option<ShadowTlsConfig>,
-    stream_underlying: Option<StreamUnderlying>,
+    endpoint: SnellUdpServer,
+    path: SnellStreamPath,
     quic_transport: Option<SnellV5QuicTransport>,
-    opts: DialOptions,
     mut rx: mpsc::Receiver<UdpSessionPacket>,
     idle_timeout: Duration,
 ) -> Result<()> {
@@ -2129,19 +2146,20 @@ async fn session_snell_v5_auto_quic_proxy(
                             );
                         }
                         let (sender, flow_rx) = mpsc::channel(256);
-                        crate::runtime::dns::spawn_connector_task_in(&mut transports, snell_v5_quic_proxy_flow(
-                            server.to_string(),
-                            sport,
-                            psk.to_string(),
-                            host.clone(),
+                        let flow = SnellQuicFlow {
+                            host: host.clone(),
                             port,
+                            rx: flow_rx,
+                            replies: transport_reply_tx.clone(),
+                        };
+                        crate::runtime::dns::spawn_connector_task_in(&mut transports, snell_v5_quic_proxy_flow(
+                            endpoint.clone(),
+                            flow,
                             payload,
-                            flow_rx,
-                            transport_reply_tx.clone(),
                             quic_transport
                                 .clone()
                                 .context("Snell v5 QUIC transport disappeared")?,
-                            opts,
+                            path.opts,
                         ));
                         destinations.insert(key, SnellV5DestinationMode::QuicProxy(sender));
                         quic_proxy_flow_count += 1;
@@ -2151,21 +2169,14 @@ async fn session_snell_v5_auto_quic_proxy(
                             sender.clone()
                         } else {
                             let (sender, transport_rx) = mpsc::channel(256);
-                            let server = server.to_string();
-                            let psk = psk.to_string();
-                            let shadow_tls = shadow_tls.clone();
+                            let endpoint = endpoint.clone();
+                            let path = path.clone();
                             let transport_replies = transport_reply_tx.clone();
-                            let stream_underlying = stream_underlying.clone();
                             crate::runtime::dns::spawn_connector_task_in(&mut transports, async move {
                                 session_snell_udp_over_tcp(
                                     UdpReplySink::Channel(transport_replies),
-                                    &server,
-                                    sport,
-                                    &psk,
-                                    5,
-                                    shadow_tls.as_ref(),
-                                    stream_underlying,
-                                    opts,
+                                    &endpoint,
+                                    path,
                                     transport_rx,
                                     idle_timeout,
                                 )
@@ -2205,36 +2216,30 @@ async fn session_snell_v5_auto_quic_proxy(
     Ok(())
 }
 
-#[allow(clippy::too_many_arguments)]
 async fn snell_v5_quic_proxy_flow(
-    server: String,
-    sport: u16,
-    psk: String,
-    host: String,
-    port: u16,
+    endpoint: SnellUdpServer,
+    flow: SnellQuicFlow,
     first_payload: Vec<u8>,
-    mut rx: mpsc::Receiver<Vec<u8>>,
-    replies: mpsc::Sender<UdpSessionPacket>,
     transport: SnellV5QuicTransport,
     opts: DialOptions,
 ) -> Result<()> {
     match transport {
         SnellV5QuicTransport::Direct(metrics) => {
-            snell_v5_quic_proxy_flow_direct(
-                &server,
-                sport,
-                &psk,
-                &host,
-                port,
-                first_payload,
-                rx,
-                replies,
-                opts,
-                &metrics,
-            )
-            .await
+            snell_v5_quic_proxy_flow_direct(&endpoint, flow, first_payload, opts, &metrics).await
         }
         SnellV5QuicTransport::Policy(underlying) => {
+            let SnellUdpServer {
+                server,
+                port: sport,
+                psk,
+                ..
+            } = endpoint;
+            let SnellQuicFlow {
+                host,
+                port,
+                mut rx,
+                replies,
+            } = flow;
             let mut datagram = underlying.dial().await?;
             let envelope = snell_v5_quic_proxy_wire(&psk, &host, port, &first_payload, false)?;
             datagram
@@ -2277,19 +2282,25 @@ async fn snell_v5_quic_proxy_flow(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 async fn snell_v5_quic_proxy_flow_direct(
-    server: &str,
-    sport: u16,
-    psk: &str,
-    host: &str,
-    port: u16,
+    endpoint: &SnellUdpServer,
+    flow: SnellQuicFlow,
     first_payload: Vec<u8>,
-    mut rx: mpsc::Receiver<Vec<u8>>,
-    replies: mpsc::Sender<UdpSessionPacket>,
     opts: DialOptions,
     metrics: &crate::runtime::stats::RuntimeMetrics,
 ) -> Result<()> {
+    let (server, sport, psk) = (
+        endpoint.server.as_str(),
+        endpoint.port,
+        endpoint.psk.as_str(),
+    );
+    let SnellQuicFlow {
+        host,
+        port,
+        mut rx,
+        replies,
+    } = flow;
+    let host = host.as_str();
     let destination = crate::runtime::outbound::resolve_addresses(server, sport, opts)
         .await?
         .into_iter()
@@ -2384,22 +2395,16 @@ pub(crate) fn is_quic_initial(packet: &[u8]) -> bool {
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 async fn session_snell_udp_over_tcp(
     reply_sink: UdpReplySink,
-    server: &str,
-    sport: u16,
-    psk: &str,
-    version: u8,
-    shadow_tls: Option<&ShadowTlsConfig>,
-    transport: Option<StreamUnderlying>,
-    opts: DialOptions,
+    endpoint: &SnellUdpServer,
+    path: SnellStreamPath,
     rx: mpsc::Receiver<UdpSessionPacket>,
     idle_timeout: Duration,
 ) -> Result<()> {
     use crate::runtime::outbound::snell::{SnellConn, SnellLegacyConn};
-    let stream =
-        dial_shadowable_stream(transport.as_ref(), server, sport, shadow_tls, opts).await?;
+    let (psk, version) = (endpoint.psk.as_str(), endpoint.version);
+    let stream = path.dial(&endpoint.server, endpoint.port).await?;
     // The UDP command must be the first encrypted payload. Sending a CONNECT
     // first makes the reference server enter TCP tunnel mode permanently.
     let snell_stream: AnyStream = if version >= 4 {
@@ -2642,26 +2647,13 @@ async fn session_tuic(
     Ok(())
 }
 
-#[allow(clippy::too_many_arguments)] // session parameters include optional chained transport
 async fn session_snell_v6(
     reply_sink: UdpReplySink,
     client: crate::runtime::outbound::snell::v6::client::SnellV6Client,
-    server: &str,
-    port: u16,
-    transport: Option<AnyStream>,
-    opts: DialOptions,
+    stream: AnyStream,
     mut rx: mpsc::Receiver<UdpSessionPacket>,
     idle_timeout: Duration,
 ) -> Result<()> {
-    let stream = match transport {
-        Some(stream) => stream,
-        None => {
-            let tcp = crate::runtime::outbound::tcp_connect(server, port, opts)
-                .await
-                .with_context(|| format!("snell v6 udp connect {server}:{port}"))?;
-            AnyStream::new(tcp)
-        }
-    };
     let conn = client.dial_udp(stream).await?;
     let mut idle = IdleTimer::new(idle_timeout);
     // The receive future outlives loop iterations: it may be partway through
