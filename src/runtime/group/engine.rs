@@ -3941,19 +3941,24 @@ impl PolicyEngine {
                     .map_or(0, |config| config.version().as_u8())
             );
             let route_chain = chain.clone();
+            let endpoint = crate::runtime::outbound::anytls::AnyTlsEndpoint {
+                server,
+                port: *port,
+                password,
+                cdn: cdn.as_ref(),
+                tls: crate::runtime::transport::tls::TlsSettings {
+                    sni: sni.as_deref(),
+                    skip_cert_verify: *skip_cert_verify,
+                    fingerprint: *server_cert_fingerprint_sha256,
+                    alpn,
+                    verify_name: server_cert_verify_name.as_deref(),
+                    client_identity: client_identity.as_deref(),
+                },
+            };
             return finish_outbound_route(
                 crate::runtime::outbound::anytls::dial_anytls_over_reused(
                     transport_scope,
-                    server,
-                    *port,
-                    password,
-                    cdn.as_ref(),
-                    sni.as_deref(),
-                    *skip_cert_verify,
-                    *server_cert_fingerprint_sha256,
-                    alpn,
-                    server_cert_verify_name.as_deref(),
-                    client_identity.as_deref(),
+                    &endpoint,
                     target_host,
                     target_port,
                     leaf_dial_opts.timeout,
@@ -3995,15 +4000,7 @@ impl PolicyEngine {
                         };
                         crate::runtime::outbound::anytls::wrap_carrier(
                             transport,
-                            server,
-                            *port,
-                            cdn.as_ref(),
-                            sni.as_deref(),
-                            *skip_cert_verify,
-                            *server_cert_fingerprint_sha256,
-                            alpn,
-                            server_cert_verify_name.as_deref(),
-                            client_identity.as_deref(),
+                            &endpoint,
                             leaf_dial_opts.timeout,
                         )
                         .await

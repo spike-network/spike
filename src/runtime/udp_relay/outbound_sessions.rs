@@ -546,27 +546,28 @@ async fn run_outbound_session_transport(
                     bail!("invalid datagram transport prepared for AnyTLS")
                 }
             };
-            session_anytls(
-                reply_sink,
-                &server,
-                sport,
-                &password,
-                cdn.as_ref(),
-                sni.as_deref(),
-                skip_cert_verify,
-                server_cert_fingerprint_sha256,
-                &alpn,
-                server_cert_verify_name.as_deref(),
-                client_identity.as_deref(),
+            let dial = AnyTlsUdpDial {
+                endpoint: crate::runtime::outbound::anytls::AnyTlsEndpoint {
+                    server: &server,
+                    port: sport,
+                    password: &password,
+                    cdn: cdn.as_ref(),
+                    tls: crate::runtime::transport::tls::TlsSettings {
+                        sni: sni.as_deref(),
+                        skip_cert_verify,
+                        fingerprint: server_cert_fingerprint_sha256,
+                        alpn: &alpn,
+                        verify_name: server_cert_verify_name.as_deref(),
+                        client_identity: client_identity.as_deref(),
+                    },
+                },
                 reuse,
-                shadow_tls,
                 reuse_scope,
+                shadow_tls,
                 transport,
                 opts,
-                rx,
-                idle_timeout,
-            )
-            .await
+            };
+            session_anytls(reply_sink, dial, rx, idle_timeout).await
         }
         Outbound::Vmess {
             server,
@@ -747,112 +748,74 @@ async fn run_outbound_session_transport(
     }
 }
 
-#[allow(clippy::too_many_arguments)] // mirrors the AnyTLS policy parameters
-async fn session_anytls(
-    reply_sink: UdpReplySink,
-    server: &str,
-    sport: u16,
-    password: &str,
-    cdn: Option<&crate::profile::AnyTlsCdn>,
-    sni: Option<&str>,
-    skip_cert_verify: bool,
-    server_cert_fingerprint_sha256: Option<[u8; 32]>,
-    alpn: &[String],
-    verify_name: Option<&str>,
-    client_identity: Option<&crate::runtime::transport::tls::TlsClientIdentity>,
+/// Where an AnyTLS UDP session connects and how its sessions are reused.
+struct AnyTlsUdpDial<'a> {
+    endpoint: crate::runtime::outbound::anytls::AnyTlsEndpoint<'a>,
     reuse: bool,
-    shadow_tls: Option<ShadowTlsConfig>,
     reuse_scope: String,
+    shadow_tls: Option<ShadowTlsConfig>,
     transport: Option<StreamUnderlying>,
     opts: DialOptions,
+}
+
+impl AnyTlsUdpDial<'_> {
+    async fn open(self) -> Result<AnyStream> {
+        use crate::runtime::outbound::anytls;
+        let Self {
+            endpoint,
+            reuse,
+            reuse_scope,
+            shadow_tls,
+            transport,
+            opts,
+        } = self;
+        let (server, port) = (endpoint.server, endpoint.port);
+        let custom_transport = transport.is_some() || shadow_tls.is_some();
+        if custom_transport && reuse {
+            let reuse_scope = transport
+                .as_ref()
+                .map(|transport| transport.reuse_scope.clone())
+                .unwrap_or(reuse_scope);
+            anytls::dial_anytls_udp_over_reused(
+                reuse_scope,
+                &endpoint,
+                opts.timeout,
+                || async move {
+                    let stream = dial_shadowable_stream(
+                        transport.as_ref(),
+                        server,
+                        port,
+                        shadow_tls.as_ref(),
+                        opts,
+                    )
+                    .await?;
+                    anytls::wrap_carrier(stream, &endpoint, opts.timeout)
+                        .await
+                        .context("AnyTLS UDP TLS over underlying-proxy")
+                },
+            )
+            .await
+        } else if custom_transport {
+            let stream =
+                dial_shadowable_stream(transport.as_ref(), server, port, shadow_tls.as_ref(), opts)
+                    .await?;
+            let stream = anytls::wrap_carrier(stream, &endpoint, opts.timeout)
+                .await
+                .context("AnyTLS UDP TLS over underlying-proxy")?;
+            anytls::dial_anytls_udp_over(stream, endpoint.password, opts.timeout).await
+        } else {
+            anytls::dial_anytls_udp(&endpoint, &reuse_scope, reuse, opts).await
+        }
+    }
+}
+
+async fn session_anytls(
+    reply_sink: UdpReplySink,
+    dial: AnyTlsUdpDial<'_>,
     mut rx: mpsc::Receiver<UdpSessionPacket>,
     idle_timeout: Duration,
 ) -> Result<()> {
-    let custom_transport = transport.is_some() || shadow_tls.is_some();
-    let stream = if custom_transport && reuse {
-        let reuse_scope = transport
-            .as_ref()
-            .map(|transport| transport.reuse_scope.clone())
-            .unwrap_or(reuse_scope);
-        crate::runtime::outbound::anytls::dial_anytls_udp_over_reused(
-            reuse_scope,
-            server,
-            sport,
-            password,
-            cdn,
-            sni,
-            skip_cert_verify,
-            server_cert_fingerprint_sha256,
-            alpn,
-            verify_name,
-            client_identity,
-            opts.timeout,
-            || async move {
-                let stream = dial_shadowable_stream(
-                    transport.as_ref(),
-                    server,
-                    sport,
-                    shadow_tls.as_ref(),
-                    opts,
-                )
-                .await?;
-                crate::runtime::outbound::anytls::wrap_carrier(
-                    stream,
-                    server,
-                    sport,
-                    cdn,
-                    sni,
-                    skip_cert_verify,
-                    server_cert_fingerprint_sha256,
-                    alpn,
-                    verify_name,
-                    client_identity,
-                    opts.timeout,
-                )
-                .await
-                .context("AnyTLS UDP TLS over underlying-proxy")
-            },
-        )
-        .await?
-    } else if custom_transport {
-        let stream =
-            dial_shadowable_stream(transport.as_ref(), server, sport, shadow_tls.as_ref(), opts)
-                .await?;
-        let stream = crate::runtime::outbound::anytls::wrap_carrier(
-            stream,
-            server,
-            sport,
-            cdn,
-            sni,
-            skip_cert_verify,
-            server_cert_fingerprint_sha256,
-            alpn,
-            verify_name,
-            client_identity,
-            opts.timeout,
-        )
-        .await
-        .context("AnyTLS UDP TLS over underlying-proxy")?;
-        crate::runtime::outbound::anytls::dial_anytls_udp_over(stream, password, opts.timeout)
-            .await?
-    } else {
-        crate::runtime::outbound::anytls::dial_anytls_udp(
-            server,
-            sport,
-            password,
-            cdn,
-            sni,
-            skip_cert_verify,
-            server_cert_fingerprint_sha256,
-            alpn,
-            verify_name,
-            client_identity,
-            &reuse_scope,
-            reuse,
-            opts,
-        )
-        .await?
-    };
+    let stream = dial.open().await?;
 
     let (mut reader, mut writer) = tokio::io::split(stream);
     let (packet_tx, mut packet_rx) = mpsc::channel::<Result<UdpSessionPacket>>(64);

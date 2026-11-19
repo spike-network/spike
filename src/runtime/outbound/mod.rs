@@ -1249,35 +1249,28 @@ pub async fn dial_with_transport(
             server_cert_verify_name,
             reuse,
         } => {
-            if let Some(t) = transport {
-                let t = anytls::wrap_carrier(
-                    t,
-                    server,
-                    *port,
-                    cdn.as_ref(),
-                    sni.as_deref(),
-                    *skip_cert_verify,
-                    *server_cert_fingerprint_sha256,
+            let endpoint = anytls::AnyTlsEndpoint {
+                server,
+                port: *port,
+                password,
+                cdn: cdn.as_ref(),
+                tls: crate::runtime::transport::tls::TlsSettings {
+                    sni: sni.as_deref(),
+                    skip_cert_verify: *skip_cert_verify,
+                    fingerprint: *server_cert_fingerprint_sha256,
                     alpn,
-                    server_cert_verify_name.as_deref(),
-                    client_identity.as_deref(),
-                    opts.timeout,
-                )
-                .await
-                .context("anytls TLS over underlying-proxy")?;
+                    verify_name: server_cert_verify_name.as_deref(),
+                    client_identity: client_identity.as_deref(),
+                },
+            };
+            if let Some(t) = transport {
+                let t = anytls::wrap_carrier(t, &endpoint, opts.timeout)
+                    .await
+                    .context("anytls TLS over underlying-proxy")?;
                 anytls::dial_anytls_over(t, password, target_host, target_port, opts.timeout).await
             } else {
                 anytls::dial_anytls(
-                    server,
-                    *port,
-                    password,
-                    cdn.as_ref(),
-                    sni.as_deref(),
-                    *skip_cert_verify,
-                    *server_cert_fingerprint_sha256,
-                    alpn,
-                    server_cert_verify_name.as_deref(),
-                    client_identity.as_deref(),
+                    &endpoint,
                     reuse_scope,
                     *reuse,
                     target_host,

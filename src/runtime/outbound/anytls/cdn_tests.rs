@@ -419,15 +419,18 @@ async fn cdn_outer_does_not_inherit_inner_skip_or_pin() {
         };
         let result = wrap_carrier(
             AnyStream::new(client),
-            "192.0.2.1",
-            443,
-            Some(&cdn),
-            Some(ORIGIN),
-            !pinned,
-            pin,
-            &[],
-            None,
-            None,
+            &AnyTlsEndpoint {
+                server: "192.0.2.1",
+                port: 443,
+                password: "mock-secret",
+                cdn: Some(&cdn),
+                tls: TlsSettings {
+                    sni: Some(ORIGIN),
+                    skip_cert_verify: !pinned,
+                    fingerprint: pin,
+                    ..TlsSettings::default()
+                },
+            },
             Duration::from_secs(2),
         )
         .await;
@@ -446,15 +449,18 @@ async fn cdn_handshake_timeout_releases_transport() {
     };
     let result = wrap_carrier(
         AnyStream::new(client),
-        "192.0.2.1",
-        443,
-        Some(&cdn),
-        Some(ORIGIN),
-        false,
-        None,
-        &[],
-        None,
-        None,
+        &AnyTlsEndpoint {
+            server: "192.0.2.1",
+            port: 443,
+            password: "mock-secret",
+            cdn: Some(&cdn),
+            tls: TlsSettings {
+                sni: Some(ORIGIN),
+                skip_cert_verify: false,
+                fingerprint: None,
+                ..TlsSettings::default()
+            },
+        },
         Duration::from_millis(10),
     )
     .await;

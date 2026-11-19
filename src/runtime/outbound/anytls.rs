@@ -1,6 +1,8 @@
 //! AnyTLS client wrappers and the core-owned session pool.
 
-use crate::runtime::transport::tls::TlsClientIdentity;
+use crate::runtime::transport::tls::{
+    TlsClientIdentity, TlsSettings, wrap_tls_stream_proxy_configured_with_identity,
+};
 use anyhow::{Context, Result};
 use spike_anytls::{Session, StreamReservation};
 pub use spike_anytls::{encode_uot_datagram, read_uot_datagram};
@@ -15,56 +17,54 @@ const MAX_POOL_KEYS: usize = 128;
 const MAX_SESSIONS_PER_KEY: usize = 16;
 const SESSION_IDLE_TTL: Duration = Duration::from_secs(300);
 
+/// An AnyTLS server, its optional CDN carrier, and the inner TLS settings.
+#[derive(Clone, Copy, Debug)]
+pub struct AnyTlsEndpoint<'a> {
+    pub server: &'a str,
+    pub port: u16,
+    pub password: &'a str,
+    pub cdn: Option<&'a crate::profile::AnyTlsCdn>,
+    /// Inner TLS. The CDN outer layer never inherits these options.
+    pub tls: TlsSettings<'a>,
+}
+
 /// Apply the same carrier to physical dials and arbitrary underlying streams.
 /// Outer TLS always verifies the CDN host, without inheriting inner TLS options.
-#[allow(clippy::too_many_arguments)]
 pub(crate) async fn wrap_carrier(
     stream: AnyStream,
-    server: &str,
-    port: u16,
-    cdn: Option<&crate::profile::AnyTlsCdn>,
-    sni: Option<&str>,
-    skip_cert_verify: bool,
-    fingerprint: Option<[u8; 32]>,
-    alpn: &[String],
-    verify_name: Option<&str>,
-    identity: Option<&TlsClientIdentity>,
+    endpoint: &AnyTlsEndpoint<'_>,
     timeout: Duration,
 ) -> Result<AnyStream> {
+    let endpoint = *endpoint;
     tokio::time::timeout(
         timeout,
-        wrap_carrier_using(stream, port, cdn, |stream, outer| async move {
-            if outer {
-                let cdn = cdn.context("AnyTLS missing CDN carrier")?;
-                crate::runtime::transport::tls::wrap_tls_stream_proxy_configured_with_identity(
-                    stream,
-                    &cdn.host,
-                    crate::runtime::transport::tls::TlsSettings {
-                        sni: Some(&cdn.host),
-                        skip_cert_verify: false,
-                        fingerprint: None,
-                        alpn: &["http/1.1".into()],
-                        verify_name: None,
-                        client_identity: None,
-                    },
-                )
-                .await
-            } else {
-                crate::runtime::transport::tls::wrap_tls_stream_proxy_configured_with_identity(
-                    stream,
-                    server,
-                    crate::runtime::transport::tls::TlsSettings {
-                        sni,
-                        skip_cert_verify,
-                        fingerprint,
-                        alpn,
-                        verify_name,
-                        client_identity: identity,
-                    },
-                )
-                .await
-            }
-        }),
+        wrap_carrier_using(
+            stream,
+            endpoint.port,
+            endpoint.cdn,
+            |stream, outer| async move {
+                if outer {
+                    let cdn = endpoint.cdn.context("AnyTLS missing CDN carrier")?;
+                    wrap_tls_stream_proxy_configured_with_identity(
+                        stream,
+                        &cdn.host,
+                        TlsSettings {
+                            sni: Some(&cdn.host),
+                            alpn: &["http/1.1".into()],
+                            ..TlsSettings::default()
+                        },
+                    )
+                    .await
+                } else {
+                    wrap_tls_stream_proxy_configured_with_identity(
+                        stream,
+                        endpoint.server,
+                        endpoint.tls,
+                    )
+                    .await
+                }
+            },
+        ),
     )
     .await
     .context("AnyTLS carrier handshake timed out")?
@@ -96,67 +96,41 @@ where
     tls(stream, false).await.context("AnyTLS inner TLS")
 }
 
+/// Takes a pooled session when `reuse` is set, otherwise connects a fresh one.
+async fn direct_session(
+    key: &PoolKey,
+    reuse: bool,
+    opts: crate::runtime::outbound::DialOptions,
+    capacity_context: &'static str,
+) -> Result<(Arc<Session>, StreamReservation)> {
+    if reuse {
+        return get_or_create_session(key, opts).await;
+    }
+    let session = connect_anytls(&key.endpoint(), opts).await?;
+    let reservation = session.try_reserve_stream().context(capacity_context)?;
+    Ok((session, reservation))
+}
+
 /// Dial AnyTLS and open a tunnel to `target_host:target_port`.
 ///
 /// When `reuse` is true, multiplexed sessions are pooled so concurrent dials
 /// share TLS connections. Core owns the physical dial, TLS configuration, and
 /// pool key; the protocol crate owns the authenticated session.
-#[allow(clippy::too_many_arguments)] // dial params mirror the Surge AnyTLS schema
 pub async fn dial_anytls(
-    server: &str,
-    port: u16,
-    password: &str,
-    cdn: Option<&crate::profile::AnyTlsCdn>,
-    sni: Option<&str>,
-    skip_cert_verify: bool,
-    server_cert_fingerprint_sha256: Option<[u8; 32]>,
-    alpn: &[String],
-    verify_name: Option<&str>,
-    client_identity: Option<&TlsClientIdentity>,
+    endpoint: &AnyTlsEndpoint<'_>,
     transport_scope: &str,
     reuse: bool,
     target_host: &str,
     target_port: u16,
     opts: crate::runtime::outbound::DialOptions,
 ) -> Result<AnyStream> {
-    let key = PoolKey {
-        transport_scope: transport_scope.to_string(),
-        server: server.to_string(),
-        port,
-        password: password.to_string(),
-        cdn: cdn.cloned(),
-        sni: sni.map(str::to_string),
-        skip_cert_verify,
-        server_cert_fingerprint_sha256,
-        alpn: alpn.to_vec(),
-        verify_name: verify_name.map(str::to_string),
-        client_identity: client_identity.cloned().map(Arc::new),
-        physical_dial: Some(opts.physical_identity()),
-    };
-
-    let (session, reservation) = if reuse {
-        get_or_create_session(&key, opts).await?
-    } else {
-        let session = connect_anytls(
-            &key.server,
-            key.port,
-            &key.password,
-            key.cdn.as_ref(),
-            key.sni.as_deref(),
-            key.skip_cert_verify,
-            key.server_cert_fingerprint_sha256,
-            &key.alpn,
-            key.verify_name.as_deref(),
-            key.client_identity.as_deref(),
-            opts,
-        )
-        .await?;
-        let reservation = session
-            .try_reserve_stream()
-            .context("reserve AnyTLS stream capacity")?;
-        (session, reservation)
-    };
-
+    let key = PoolKey::new(
+        endpoint,
+        transport_scope.to_string(),
+        Some(opts.physical_identity()),
+    );
+    let (session, reservation) =
+        direct_session(&key, reuse, opts, "reserve AnyTLS stream capacity").await?;
     let stream = session
         .open_stream(target_host, target_port, opts.timeout, reservation)
         .await?;
@@ -168,60 +142,19 @@ pub async fn dial_anytls(
 /// The UoT request is sent together with the logical stream destination.
 /// anytls-go waits for that request before reporting handshake success, so
 /// sending it as early data avoids the TCP-oriented SYNACK wait timing out.
-#[allow(clippy::too_many_arguments)] // dial params mirror the Surge AnyTLS schema
 pub(crate) async fn dial_anytls_udp(
-    server: &str,
-    port: u16,
-    password: &str,
-    cdn: Option<&crate::profile::AnyTlsCdn>,
-    sni: Option<&str>,
-    skip_cert_verify: bool,
-    server_cert_fingerprint_sha256: Option<[u8; 32]>,
-    alpn: &[String],
-    verify_name: Option<&str>,
-    client_identity: Option<&TlsClientIdentity>,
+    endpoint: &AnyTlsEndpoint<'_>,
     transport_scope: &str,
     reuse: bool,
     opts: crate::runtime::outbound::DialOptions,
 ) -> Result<AnyStream> {
-    let key = PoolKey {
-        transport_scope: transport_scope.to_string(),
-        server: server.to_string(),
-        port,
-        password: password.to_string(),
-        cdn: cdn.cloned(),
-        sni: sni.map(str::to_string),
-        skip_cert_verify,
-        server_cert_fingerprint_sha256,
-        alpn: alpn.to_vec(),
-        verify_name: verify_name.map(str::to_string),
-        client_identity: client_identity.cloned().map(Arc::new),
-        physical_dial: Some(opts.physical_identity()),
-    };
-
-    let (session, reservation) = if reuse {
-        get_or_create_session(&key, opts).await?
-    } else {
-        let session = connect_anytls(
-            &key.server,
-            key.port,
-            &key.password,
-            key.cdn.as_ref(),
-            key.sni.as_deref(),
-            key.skip_cert_verify,
-            key.server_cert_fingerprint_sha256,
-            &key.alpn,
-            key.verify_name.as_deref(),
-            key.client_identity.as_deref(),
-            opts,
-        )
-        .await?;
-        let reservation = session
-            .try_reserve_stream()
-            .context("reserve AnyTLS UoT stream capacity")?;
-        (session, reservation)
-    };
-
+    let key = PoolKey::new(
+        endpoint,
+        transport_scope.to_string(),
+        Some(opts.physical_identity()),
+    );
+    let (session, reservation) =
+        direct_session(&key, reuse, opts, "reserve AnyTLS UoT stream capacity").await?;
     Ok(AnyStream::new(
         session.open_uot_stream(opts.timeout, reservation).await?,
     ))
@@ -263,19 +196,9 @@ pub(crate) async fn dial_anytls_udp_over(
 /// Reuse an AnyTLS session established through an arbitrary underlying
 /// transport. The factory is invoked only when the scoped pool has no live
 /// session with capacity.
-#[allow(clippy::too_many_arguments)] // common TLS settings form the safe pool key
 pub(crate) async fn dial_anytls_over_reused<F, Fut>(
     transport_scope: String,
-    server: &str,
-    port: u16,
-    password: &str,
-    cdn: Option<&crate::profile::AnyTlsCdn>,
-    sni: Option<&str>,
-    skip_cert_verify: bool,
-    server_cert_fingerprint_sha256: Option<[u8; 32]>,
-    alpn: &[String],
-    verify_name: Option<&str>,
-    client_identity: Option<&TlsClientIdentity>,
+    endpoint: &AnyTlsEndpoint<'_>,
     target_host: &str,
     target_port: u16,
     open_timeout: Duration,
@@ -285,21 +208,8 @@ where
     F: FnOnce() -> Fut + Send,
     Fut: Future<Output = Result<AnyStream>> + Send,
 {
-    let key = PoolKey {
-        transport_scope,
-        server: server.to_string(),
-        port,
-        password: password.to_string(),
-        cdn: cdn.cloned(),
-        sni: sni.map(str::to_string),
-        skip_cert_verify,
-        server_cert_fingerprint_sha256,
-        alpn: alpn.to_vec(),
-        verify_name: verify_name.map(str::to_string),
-        client_identity: client_identity.cloned().map(Arc::new),
-        physical_dial: None,
-    };
-    let (session, reservation) = get_or_create_raw_session(key, password, connect).await?;
+    let key = PoolKey::new(endpoint, transport_scope, None);
+    let (session, reservation) = get_or_create_raw_session(key, endpoint.password, connect).await?;
     Ok(AnyStream::new(
         session
             .open_stream(target_host, target_port, open_timeout, reservation)
@@ -309,19 +219,9 @@ where
 
 /// Reuse an AnyTLS session over an arbitrary underlying transport and open a
 /// UoT v2 packet stream on it.
-#[allow(clippy::too_many_arguments)] // common TLS settings form the safe pool key
 pub(crate) async fn dial_anytls_udp_over_reused<F, Fut>(
     transport_scope: String,
-    server: &str,
-    port: u16,
-    password: &str,
-    cdn: Option<&crate::profile::AnyTlsCdn>,
-    sni: Option<&str>,
-    skip_cert_verify: bool,
-    server_cert_fingerprint_sha256: Option<[u8; 32]>,
-    alpn: &[String],
-    verify_name: Option<&str>,
-    client_identity: Option<&TlsClientIdentity>,
+    endpoint: &AnyTlsEndpoint<'_>,
     open_timeout: Duration,
     connect: F,
 ) -> Result<AnyStream>
@@ -329,58 +229,22 @@ where
     F: FnOnce() -> Fut + Send,
     Fut: Future<Output = Result<AnyStream>> + Send,
 {
-    let key = PoolKey {
-        transport_scope,
-        server: server.to_string(),
-        port,
-        password: password.to_string(),
-        cdn: cdn.cloned(),
-        sni: sni.map(str::to_string),
-        skip_cert_verify,
-        server_cert_fingerprint_sha256,
-        alpn: alpn.to_vec(),
-        verify_name: verify_name.map(str::to_string),
-        client_identity: client_identity.cloned().map(Arc::new),
-        physical_dial: None,
-    };
-    let (session, reservation) = get_or_create_raw_session(key, password, connect).await?;
+    let key = PoolKey::new(endpoint, transport_scope, None);
+    let (session, reservation) = get_or_create_raw_session(key, endpoint.password, connect).await?;
     Ok(AnyStream::new(
         session.open_uot_stream(open_timeout, reservation).await?,
     ))
 }
 
-#[allow(clippy::too_many_arguments)] // connection parameters mirror common TLS settings
 async fn connect_anytls(
-    server: &str,
-    port: u16,
-    password: &str,
-    cdn: Option<&crate::profile::AnyTlsCdn>,
-    sni: Option<&str>,
-    skip_cert_verify: bool,
-    server_cert_fingerprint_sha256: Option<[u8; 32]>,
-    alpn: &[String],
-    verify_name: Option<&str>,
-    client_identity: Option<&TlsClientIdentity>,
+    endpoint: &AnyTlsEndpoint<'_>,
     opts: crate::runtime::outbound::DialOptions,
 ) -> Result<Arc<Session>> {
-    let tcp = crate::runtime::outbound::tcp_connect(server, port, opts)
+    let tcp = crate::runtime::outbound::tcp_connect(endpoint.server, endpoint.port, opts)
         .await
-        .with_context(|| format!("anytls connect {server}:{port}"))?;
-    let tls = wrap_carrier(
-        AnyStream::new(tcp),
-        server,
-        port,
-        cdn,
-        sni,
-        skip_cert_verify,
-        server_cert_fingerprint_sha256,
-        alpn,
-        verify_name,
-        client_identity,
-        opts.timeout,
-    )
-    .await?;
-    Session::from_raw(tls, password).await
+        .with_context(|| format!("anytls connect {}:{}", endpoint.server, endpoint.port))?;
+    let tls = wrap_carrier(AnyStream::new(tcp), endpoint, opts.timeout).await?;
+    Session::from_raw(tls, endpoint.password).await
 }
 
 #[derive(Clone, Hash, Eq, PartialEq, Debug)]
@@ -397,6 +261,47 @@ struct PoolKey {
     verify_name: Option<String>,
     client_identity: Option<Arc<TlsClientIdentity>>,
     physical_dial: Option<crate::runtime::outbound::PhysicalDialIdentity>,
+}
+
+impl PoolKey {
+    fn new(
+        endpoint: &AnyTlsEndpoint<'_>,
+        transport_scope: String,
+        physical_dial: Option<crate::runtime::outbound::PhysicalDialIdentity>,
+    ) -> Self {
+        let tls = &endpoint.tls;
+        Self {
+            transport_scope,
+            server: endpoint.server.to_string(),
+            port: endpoint.port,
+            password: endpoint.password.to_string(),
+            cdn: endpoint.cdn.cloned(),
+            sni: tls.sni.map(str::to_string),
+            skip_cert_verify: tls.skip_cert_verify,
+            server_cert_fingerprint_sha256: tls.fingerprint,
+            alpn: tls.alpn.to_vec(),
+            verify_name: tls.verify_name.map(str::to_string),
+            client_identity: tls.client_identity.cloned().map(Arc::new),
+            physical_dial,
+        }
+    }
+
+    fn endpoint(&self) -> AnyTlsEndpoint<'_> {
+        AnyTlsEndpoint {
+            server: &self.server,
+            port: self.port,
+            password: &self.password,
+            cdn: self.cdn.as_ref(),
+            tls: TlsSettings {
+                sni: self.sni.as_deref(),
+                skip_cert_verify: self.skip_cert_verify,
+                fingerprint: self.server_cert_fingerprint_sha256,
+                alpn: &self.alpn,
+                verify_name: self.verify_name.as_deref(),
+                client_identity: self.client_identity.as_deref(),
+            },
+        }
+    }
 }
 
 struct PooledSession {
@@ -438,21 +343,9 @@ async fn get_or_create_session(
     }
     let telemetry = super::pool_metrics::telemetry("anytls");
     telemetry.record_miss();
-    let session = connect_anytls(
-        &key.server,
-        key.port,
-        &key.password,
-        key.cdn.as_ref(),
-        key.sni.as_deref(),
-        key.skip_cert_verify,
-        key.server_cert_fingerprint_sha256,
-        &key.alpn,
-        key.verify_name.as_deref(),
-        key.client_identity.as_deref(),
-        opts,
-    )
-    .await
-    .inspect_err(|_| telemetry.record_failure(super::pool_metrics::PoolFailure::Connect))?;
+    let session = connect_anytls(&key.endpoint(), opts)
+        .await
+        .inspect_err(|_| telemetry.record_failure(super::pool_metrics::PoolFailure::Connect))?;
     let reservation = session
         .try_reserve_stream()
         .context("reserve new AnyTLS session capacity")
@@ -574,6 +467,19 @@ mod tests {
     use super::*;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
+    fn test_endpoint(server: &'static str, password: &'static str) -> AnyTlsEndpoint<'static> {
+        AnyTlsEndpoint {
+            server,
+            port: 443,
+            password,
+            cdn: None,
+            tls: TlsSettings {
+                skip_cert_verify: true,
+                ..TlsSettings::default()
+            },
+        }
+    }
+
     pub(super) fn direct_pool_key(
         transport_scope: &str,
         options: crate::runtime::outbound::DialOptions,
@@ -637,16 +543,7 @@ mod tests {
         let first_connects = Arc::clone(&connects);
         let first = dial_anytls_over_reused(
             scope.clone(),
-            "proxy.test",
-            443,
-            "secret",
-            None,
-            None,
-            true,
-            None,
-            &[],
-            None,
-            None,
+            &test_endpoint("proxy.test", "secret"),
             "first.test",
             80,
             Duration::from_secs(1),
@@ -665,16 +562,7 @@ mod tests {
         let second_connects = Arc::clone(&connects);
         let second = dial_anytls_over_reused(
             scope,
-            "proxy.test",
-            443,
-            "secret",
-            None,
-            None,
-            true,
-            None,
-            &[],
-            None,
-            None,
+            &test_endpoint("proxy.test", "secret"),
             "second.test",
             443,
             Duration::from_secs(1),
@@ -703,16 +591,7 @@ mod tests {
             async move {
                 dial_anytls_over_reused(
                     scope,
-                    "proxy.example.test",
-                    443,
-                    "mock-secret",
-                    None,
-                    None,
-                    true,
-                    None,
-                    &[],
-                    None,
-                    None,
+                    &test_endpoint("proxy.example.test", "mock-secret"),
                     "example.test",
                     443,
                     Duration::from_secs(1),
