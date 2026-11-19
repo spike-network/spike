@@ -808,6 +808,67 @@ mod tests {
     use std::os::unix::fs::symlink;
 
     #[test]
+    fn invalid_preparation_or_intent_prevents_configuration_changes() {
+        let root = tempfile::tempdir().unwrap();
+        let root = root.path();
+        let paths = crate::operation::Paths {
+            run: root.join("run"),
+            state: root.join("state"),
+            config: root.join("saved.uci"),
+            etc: root.join("etc"),
+            state_root: root.join("state-root"),
+            binary: root.join("mock-engine"),
+            proc: root.join("proc"),
+        };
+        let baseline = root.join("baseline");
+        let operation = root.join("operation");
+        fs::create_dir(&paths.state).unwrap();
+        fs::create_dir(&paths.etc).unwrap();
+        fs::create_dir(&baseline).unwrap();
+        let applied_uci = baseline.join("active.uci");
+        fs::create_dir(&applied_uci).unwrap();
+        fs::write(&paths.config, "mock-saved").unwrap();
+        let effective = paths.etc.join("effective.conf");
+        fs::write(&effective, "mock-effective").unwrap();
+        let mut record = Record {
+            operation_id: "100-1".into(),
+            action: "start".into(),
+            phase: "queued".into(),
+            result: ResultState::Running,
+            message: "mock-queued".into(),
+            action_taken: "none".into(),
+            started_at: 1,
+            updated_at: 1,
+        };
+        assert!(Config::prepare(&paths, &baseline, &record, false).is_err());
+        assert_eq!(fs::read_dir(&paths.state).unwrap().count(), 0);
+        fs::remove_dir(&applied_uci).unwrap();
+        fs::write(applied_uci, "mock-baseline").unwrap();
+        let mut journal = Config::prepare(&paths, &baseline, &record, false).unwrap();
+        let intent = journal.dir.join("mutation-intent");
+        fs::create_dir(&intent).unwrap();
+        let mut session = Session::new(
+            Host {
+                paths: &paths,
+                dir: &operation,
+                lease: None,
+            },
+            &mut record,
+        );
+        assert_eq!(
+            session
+                .transition("start", false, Some(&mut journal), None)
+                .unwrap_err(),
+            "Recording configuration mutation intent failed; the runtime was not changed"
+        );
+        assert!(!journal.mutation);
+        assert!(intent.is_dir());
+        assert!(!operation.exists());
+        assert_eq!(fs::read_to_string(&paths.config).unwrap(), "mock-saved");
+        assert_eq!(fs::read_to_string(effective).unwrap(), "mock-effective");
+    }
+
+    #[test]
     fn freeze_retries_blocked_writes_and_keeps_the_journal_copy_after_cleanup() {
         let root = tempfile::tempdir().unwrap();
         let root = root.path();
