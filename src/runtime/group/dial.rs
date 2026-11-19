@@ -33,19 +33,27 @@ pub(super) type SmartHttpDialOutcome = (
     TcpRetransmissionTelemetry,
 );
 
-#[allow(clippy::too_many_arguments)]
+/// The target each smart group attempt dials, shared by every member raced.
+pub(super) struct SmartDialRequest<'a> {
+    pub(super) target_host: &'a str,
+    pub(super) target_port: u16,
+    pub(super) chain: &'a [String],
+    pub(super) attempt_timeout: Duration,
+    pub(super) dial_context: &'a DialContext,
+}
+
 pub(super) fn spawn_smart_dial(
     attempts: &mut tokio::task::JoinSet<SmartDialOutcome>,
     engine: &Arc<PolicyEngine>,
     member: String,
-    target_host: &str,
-    target_port: u16,
-    chain: Vec<String>,
-    attempt_timeout: Duration,
-    dial_context: DialContext,
+    request: &SmartDialRequest<'_>,
 ) {
     let engine = Arc::clone(engine);
-    let target_host = target_host.to_string();
+    let target_host = request.target_host.to_string();
+    let target_port = request.target_port;
+    let chain = request.chain.to_vec();
+    let attempt_timeout = request.attempt_timeout;
+    let dial_context = request.dial_context.clone();
     crate::runtime::dns::spawn_connector_task_in(
         attempts,
         ProbeAdmission::inherit(async move {
@@ -71,19 +79,18 @@ pub(super) fn spawn_smart_dial(
     );
 }
 
-#[allow(clippy::too_many_arguments)]
 pub(super) fn spawn_smart_http_dial(
     attempts: &mut tokio::task::JoinSet<SmartHttpDialOutcome>,
     engine: &Arc<PolicyEngine>,
     member: String,
-    target_host: &str,
-    target_port: u16,
-    chain: Vec<String>,
-    attempt_timeout: Duration,
-    dial_context: DialContext,
+    request: &SmartDialRequest<'_>,
 ) {
     let engine = Arc::clone(engine);
-    let target_host = target_host.to_string();
+    let target_host = request.target_host.to_string();
+    let target_port = request.target_port;
+    let chain = request.chain.to_vec();
+    let attempt_timeout = request.attempt_timeout;
+    let dial_context = request.dial_context.clone();
     crate::runtime::dns::spawn_connector_task_in(
         attempts,
         ProbeAdmission::inherit(async move {

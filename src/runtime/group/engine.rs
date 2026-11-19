@@ -4633,16 +4633,14 @@ impl PolicyEngine {
             .with_context(|| format!("smart group `{}` has no members", group.name))?;
         let backup_delay = self.smart_backup_delay(group, &primary, target_host).await;
         let mut attempts = JoinSet::new();
-        spawn_smart_dial(
-            &mut attempts,
-            self,
-            primary,
+        let request = SmartDialRequest {
             target_host,
             target_port,
-            chain.clone(),
-            self.dial_opts.timeout,
-            dial_context.clone(),
-        );
+            chain: &chain,
+            attempt_timeout: self.dial_opts.timeout,
+            dial_context: &dial_context,
+        };
+        spawn_smart_dial(&mut attempts, self, primary, &request);
         let mut backups = SmartBackupTimer::new(backup_delay);
         let mut last_error = None;
 
@@ -4693,16 +4691,7 @@ impl PolicyEngine {
                             ).await;
                             last_error = Some(error);
                             if let Some(next) = pending.next() {
-                                spawn_smart_dial(
-                                    &mut attempts,
-                                    self,
-                                    next,
-                                    target_host,
-                                    target_port,
-                                    chain.clone(),
-                                    self.dial_opts.timeout,
-                                    dial_context.clone(),
-                                );
+                                spawn_smart_dial(&mut attempts, self, next, &request);
                             }
                         }
                     }
@@ -4710,32 +4699,14 @@ impl PolicyEngine {
                 _ = backups.tick(), if !pending.as_slice().is_empty() => {
                     if let Some(next) = pending.next() {
                         debug!(group = %group.name, %next, "start smart group backup connector");
-                        spawn_smart_dial(
-                            &mut attempts,
-                            self,
-                            next,
-                            target_host,
-                            target_port,
-                            chain.clone(),
-                            self.dial_opts.timeout,
-                            dial_context.clone(),
-                        );
+                        spawn_smart_dial(&mut attempts, self, next, &request);
                     }
                 }
             }
 
             if attempts.is_empty() {
                 if let Some(next) = pending.next() {
-                    spawn_smart_dial(
-                        &mut attempts,
-                        self,
-                        next,
-                        target_host,
-                        target_port,
-                        chain.clone(),
-                        self.dial_opts.timeout,
-                        dial_context.clone(),
-                    );
+                    spawn_smart_dial(&mut attempts, self, next, &request);
                 } else {
                     return Err(last_error
                         .unwrap_or_else(|| anyhow::anyhow!("smart group has no usable members")))
@@ -4762,16 +4733,14 @@ impl PolicyEngine {
             .with_context(|| format!("smart group `{}` has no members", group.name))?;
         let backup_delay = self.smart_backup_delay(group, &primary, target_host).await;
         let mut attempts = JoinSet::new();
-        spawn_smart_http_dial(
-            &mut attempts,
-            self,
-            primary,
+        let request = SmartDialRequest {
             target_host,
             target_port,
-            chain.clone(),
-            self.dial_opts.timeout,
-            dial_context.clone(),
-        );
+            chain: &chain,
+            attempt_timeout: self.dial_opts.timeout,
+            dial_context: &dial_context,
+        };
+        spawn_smart_http_dial(&mut attempts, self, primary, &request);
         let mut backups = SmartBackupTimer::new(backup_delay);
         let mut last_error = None;
 
@@ -4816,48 +4785,21 @@ impl PolicyEngine {
                             ).await;
                             last_error = Some(error);
                             if let Some(next) = pending.next() {
-                                spawn_smart_http_dial(
-                                    &mut attempts,
-                                    self,
-                                    next,
-                                    target_host,
-                                    target_port,
-                                    chain.clone(),
-                                    self.dial_opts.timeout,
-                                    dial_context.clone(),
-                                );
+                                spawn_smart_http_dial(&mut attempts, self, next, &request);
                             }
                         }
                     }
                 }
                 _ = backups.tick(), if !pending.as_slice().is_empty() => {
                     if let Some(next) = pending.next() {
-                        spawn_smart_http_dial(
-                            &mut attempts,
-                            self,
-                            next,
-                            target_host,
-                            target_port,
-                            chain.clone(),
-                            self.dial_opts.timeout,
-                            dial_context.clone(),
-                        );
+                        spawn_smart_http_dial(&mut attempts, self, next, &request);
                     }
                 }
             }
 
             if attempts.is_empty() {
                 if let Some(next) = pending.next() {
-                    spawn_smart_http_dial(
-                        &mut attempts,
-                        self,
-                        next,
-                        target_host,
-                        target_port,
-                        chain.clone(),
-                        self.dial_opts.timeout,
-                        dial_context.clone(),
-                    );
+                    spawn_smart_http_dial(&mut attempts, self, next, &request);
                 } else {
                     return Err(last_error
                         .unwrap_or_else(|| anyhow::anyhow!("smart group has no usable members")))
