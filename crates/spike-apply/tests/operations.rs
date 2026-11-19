@@ -414,6 +414,47 @@ fn admission_distinguishes_recovery_busy_and_bad_arguments() {
 }
 
 #[test]
+fn core_release_channels_validate_the_version_before_admission() {
+    let fixture = Fixture::new();
+    // Accepted inputs reach the held lease without spawning a download.
+    let lease = File::create(fixture.path("lifecycle.lock")).unwrap();
+    // SAFETY: lease owns this open file description.
+    assert_eq!(unsafe { libc::flock(lease.as_raw_fd(), libc::LOCK_EX) }, 0);
+    assert_eq!(
+        fixture.reply(&["submit", "core-install", "1.2.3-beta.1"], 2)["error"],
+        "stable channel requires a stable Core version"
+    );
+    for (channel, version, error) in [
+        ("stable", "1.2.3", None),
+        (
+            "stable",
+            "1.2.3+mock",
+            Some("stable channel requires a stable Core version"),
+        ),
+        ("beta", "1.2.3-beta.1", None),
+        (
+            "beta",
+            "1.2.3-beta.1+mock",
+            Some("beta channel does not accept build metadata"),
+        ),
+        ("manual", "1.2.3-beta.1+mock", None),
+        (
+            "mock-invalid",
+            "1.2.3",
+            Some("invalid Core release channel"),
+        ),
+    ] {
+        fixture.script("uci", &format!("printf '%s\\n' '{channel}'\n"));
+        let args = ["submit", "core-install", version];
+        if let Some(error) = error {
+            assert_eq!(fixture.reply(&args, 2)["error"], error);
+        } else {
+            assert_eq!(fixture.reply(&args, 3)["busy"], true);
+        }
+    }
+}
+
+#[test]
 fn confirmation_is_scoped_to_the_active_uci_reservation() {
     let fixture = Fixture::new();
     fixture.reply(&["confirm", "invalid"], 2);
