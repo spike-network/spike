@@ -324,3 +324,17 @@ opt-level = 3
 inherits = "release"
 lto = "thin"
 codegen-units = 16
+
+# Static library for GUI hosts (spike-ffi). Unlike the router binary, which
+# procd restarts after an abort, a GUI host must survive a core panic long
+# enough to show it: the FFI entry points catch panics and the panic hook
+# writes the crash report. That only works with unwinding, so these profiles
+# differ from release in the panic strategy alone. The macOS app builds
+# spike-ffi with `fast-release-ffi` (it used `fast-release`).
+[profile.release-ffi]
+inherits = "release"
+panic = "unwind"
+
+[profile.fast-release-ffi]
+inherits = "fast-release"
+panic = "unwind"
