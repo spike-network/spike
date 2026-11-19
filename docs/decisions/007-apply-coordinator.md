@@ -6,9 +6,11 @@
 
 在 `crates/spike-apply` 新增独立 Linux CLI 二进制 `spike-apply`。入口负责参数、输出和退出码，`lease`、`operation`、`worker` 管理协调生命周期；`snapshot`、`configuration`、`profile`、`core_transition`、`subscription` 管理各自的数据和事务。仅链接协调器所需的轻量依赖，例如控制客户端及类型、文件/状态、tar、哈希、JSON 和 manifest 校验。render/check/doctor/capture 仍以子进程调用 `SPIKE_BINARY`（默认 `/usr/bin/spike`）。UCI、procd 和订阅下载继续经现有接口接入，Rust 统一决定动作、持锁和恢复。依赖图不得引入引擎、协议栈、smoltcp 或 DNS 实现。
 
-release tarball 同时包含 `spike` 与 `spike-apply`，LuCI 的 `spike/Makefile` 将后者直接安装到 `/usr/libexec/spike-apply`，保持 rpcd、init、定时任务的路径和参数。部分迁移期间旧入口仍全量使用原实现，Rust 用测试入口验证；第五阶段一次切换并删除旧状态机。禁止运行时按能力回退 shell，也禁止拆成多次调用 Rust 来做单个事务的分支判断。
+release tarball 同时包含 `spike` 与 `spike-apply`。LuCI 保留 rpcd、init、定时任务使用的 `/usr/libexec/spike-apply` 入口，由它 exec 唯一活动协调器 `spike-apply.active`。包安装先保留设备上已有的协调器，激活成功才替换该映像。有在途操作或待恢复日志时，旧映像继续服务以完成恢复。禁止按能力回退到另一套状态机，也禁止拆成多次调用 Rust 来做单个事务的分支判断。
 
 **Core 可独立更新或回滚。** Core install/rollback 只以同目录 rename 替换 `/usr/bin/spike`，协调器仍可处理旧运行时和既有日志。协调器只随包升级：包 payload 先暂存，安装步骤在同一生命周期锁下排除运行中的事务和待恢复日志，再原子切换协调器。测试的 `SPIKE_BINARY` 只覆写引擎路径。worker 从已选定的协调器映像重新 exec，并继承同一个 lease。
+
+旧 shell 的 `acquire_lock` 和 Rust 的 `Lease::acquire` 都对 `/run/spike/apply/lifecycle.lock` 的同一 inode 取排他 flock；`147c04c` 的激活测试验证外部持锁时替换被拒绝。
 
 ## 操作状态机
 
