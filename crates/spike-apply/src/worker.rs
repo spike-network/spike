@@ -231,6 +231,9 @@ fn run_action(
 
     crate::journal::discard_staging(&session.host.paths.state)
         .message("Cleaning up abandoned apply staging failed")?;
+    if matches!(action, "core-install" | "core-rollback") {
+        return crate::core_transition::run(session, action, argument);
+    }
     if action == "config-recover" {
         return session.recover();
     }
@@ -329,6 +332,7 @@ fn scrub(dir: &Path) {
         "subscription-stage",
         "candidate.conf",
         "core-candidate.conf",
+        "core",
         "input.conf",
         "input.ready",
         "input.error",
@@ -416,7 +420,7 @@ fn validate_action(action: &str, argument: &str) -> Result<(), &'static str> {
     Ok(())
 }
 
-fn release_version(version: &str) -> bool {
+pub(crate) fn release_version(version: &str) -> bool {
     let suffix = |suffix: &str| {
         suffix
             .split(['.', '-'])

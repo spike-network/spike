@@ -250,50 +250,14 @@ fn subscription_marker(paths: &Paths, section: &str, action: &str, id: &str) -> 
     .is_ok_and(|marker| marker == id)
 }
 
-fn core_outcome(paths: &Paths, record: &Record) -> Option<Record> {
+pub(crate) fn core_outcome(paths: &Paths, record: &Record) -> Option<Record> {
     if !matches!(record.action.as_str(), "core-install" | "core-rollback") {
         return None;
     }
-    let dir = paths.state.join("core/recovery");
-    if !fs::symlink_metadata(&dir).ok()?.is_dir() {
-        return None;
-    }
-    let field = |name: &str| read_line(&dir.join(name)).ok();
-    let owner = field("operation-id")?;
-    let pid = field("worker-pid")?;
-    let had_binary = field("had-binary")?;
-    let was_running = field("was-running")?;
-    if !valid_id(&owner)
-        || pid.is_empty()
-        || !pid.bytes().all(|byte| byte.is_ascii_digit())
-        || !matches!(
-            (had_binary.as_str(), was_running.as_str()),
-            ("0", "0") | ("1", "0" | "1")
-        )
-    {
-        return None;
-    }
-    let mut intent = None;
-    let mut committed = None;
-    let mut restored = None;
-    for (name, marker) in [
-        ("mutation-intent", &mut intent),
-        ("committed", &mut committed),
-        ("restored", &mut restored),
-    ] {
-        if exists(&dir.join(name)) {
-            let id = field(name)?;
-            if !valid_id(&id) || (name != "restored" && id != owner) {
-                return None;
-            }
-            *marker = Some(id);
-        }
-    }
-    if (committed.is_some() && intent.is_none()) || field("operation-id")? != owner {
-        return None;
-    }
+    let journal = crate::core_journal::CoreJournal::read(paths).ok()?;
+    let owner = journal.owner;
     let mut result = record.clone();
-    if owner == record.operation_id && committed.is_some() {
+    if owner == record.operation_id && journal.committed {
         set_result(
             &mut result,
             "committed",
@@ -301,7 +265,7 @@ fn core_outcome(paths: &Paths, record: &Record) -> Option<Record> {
             "The Core transition completed; operation status publication was interrupted",
         );
     } else {
-        let restored = restored?;
+        let restored = journal.restored?;
         if owner == record.operation_id {
             set_result(
                 &mut result,

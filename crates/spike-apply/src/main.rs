@@ -1,6 +1,10 @@
 #[cfg(unix)]
 mod configuration;
 #[cfg(unix)]
+mod core_journal;
+#[cfg(unix)]
+mod core_transition;
+#[cfg(unix)]
 mod host;
 #[cfg(unix)]
 mod journal;
@@ -16,6 +20,8 @@ mod profile;
 mod proof;
 #[cfg(unix)]
 mod publication;
+#[cfg(unix)]
+mod release;
 #[cfg(unix)]
 mod snapshot;
 #[cfg(unix)]

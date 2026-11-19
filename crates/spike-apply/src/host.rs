@@ -39,14 +39,22 @@ impl Host<'_> {
         command
     }
 
-    fn ctl(&self) -> Command {
-        Command::new(env_path("SPIKE_CTL", "/usr/libexec/spike-ctl"))
+    fn ctl(&self, binary: Option<&Path>) -> Command {
+        let mut command = Command::new(env_path("SPIKE_CTL", "/usr/libexec/spike-ctl"));
+        if let Some(binary) = binary {
+            command.env("SPIKE_BIN", binary);
+        }
+        command
     }
 
     pub(crate) fn render(&self, uci: Option<&Path>) -> io::Result<()> {
+        self.render_at(uci, &self.dir.join("candidate.conf"))
+    }
+
+    pub(crate) fn render_at(&self, uci: Option<&Path>, candidate: &Path) -> io::Result<()> {
         self.init()
             .arg("render_candidate")
-            .arg(self.dir.join("candidate.conf"))
+            .arg(candidate)
             .env("SPIKE_CANDIDATE_UCI", uci.unwrap_or_else(|| Path::new("")))
             .stdout(Stdio::from(
                 OpenOptions::new()
@@ -61,7 +69,16 @@ impl Host<'_> {
     }
 
     pub(crate) fn check(&self, profile: &Path, strict: bool) -> io::Result<()> {
-        let mut command = self.ctl();
+        self.check_at(profile, strict, None)
+    }
+
+    pub(crate) fn check_at(
+        &self,
+        profile: &Path,
+        strict: bool,
+        binary: Option<&Path>,
+    ) -> io::Result<()> {
+        let mut command = self.ctl(binary);
         command.arg("check").arg("-f").arg(profile);
         if strict {
             command.args(["--compat-strict", "--compat-partial", "warn"]);
@@ -70,18 +87,23 @@ impl Host<'_> {
     }
 
     pub(crate) fn plan(&self, frozen: Option<&Path>) -> io::Result<()> {
-        let mut command = self.ctl();
+        self.plan_at(&self.dir.join("candidate.conf"), frozen, None)
+    }
+
+    pub(crate) fn plan_at(
+        &self,
+        candidate: &Path,
+        frozen: Option<&Path>,
+        binary: Option<&Path>,
+    ) -> io::Result<()> {
+        let mut command = self.ctl(binary);
         let (kind, report) = match value("capture", frozen, "none").as_str() {
             "tun" => ("capture-plan", "capture-plan.json"),
             "tproxy" => ("tproxy-plan", "tproxy-plan.json"),
             "none" | "" => return Ok(()),
             _ => return Err(io::ErrorKind::InvalidData.into()),
         };
-        command
-            .arg(kind)
-            .arg("-f")
-            .arg(self.dir.join("candidate.conf"))
-            .arg("--json");
+        command.arg(kind).arg("-f").arg(candidate).arg("--json");
         if kind == "tproxy-plan" {
             command
                 .arg("--port")
@@ -101,16 +123,23 @@ impl Host<'_> {
     }
 
     pub(crate) fn doctor(&self, frozen: Option<&Path>) -> io::Result<()> {
-        let mut command = self.ctl();
-        command
-            .arg("doctor")
-            .arg("-f")
-            .arg(self.dir.join("candidate.conf"))
-            .arg("--json");
+        self.doctor_at(&self.dir.join("candidate.conf"), frozen, None)
+    }
+
+    pub(crate) fn doctor_at(
+        &self,
+        candidate: &Path,
+        frozen: Option<&Path>,
+        binary: Option<&Path>,
+    ) -> io::Result<()> {
+        let mut command = self.ctl(binary);
+        command.arg("doctor").arg("-f").arg(candidate).arg("--json");
         if flag(&value("gateway_enabled", frozen, "0")) {
             command.arg("--gateway");
         }
-        if let [pid] = self.pids()?.as_slice() {
+        if binary.is_none()
+            && let [pid] = self.pids()?.as_slice()
+        {
             command.arg("--allow-listener-owner-pid").arg(pid);
         }
         self.capture(&mut command, "doctor.json")
@@ -171,17 +200,58 @@ impl Host<'_> {
             .and_then(success)
     }
 
+    pub(crate) fn core_service(&self, action: &str) -> io::Result<()> {
+        let mut child = self
+            .init()
+            .arg(action)
+            .env("SPIKE_CORE_TRANSITION", "1")
+            .spawn()?;
+        let deadline = std::time::Instant::now() + Duration::from_secs(45);
+        let group = i32::try_from(child.id()).map_err(|_| io::ErrorKind::InvalidData)?;
+        loop {
+            if let Some(status) = child.try_wait()? {
+                return success(status);
+            }
+            if std::time::Instant::now() >= deadline {
+                // SAFETY: init was launched by the lease holder in its own
+                // session. Keep the child unreaped until after both signals.
+                unsafe { libc::kill(-group, libc::SIGTERM) };
+                sleep(Duration::from_secs(2));
+                unsafe { libc::kill(-group, libc::SIGKILL) };
+                child.wait()?;
+                return Err(io::ErrorKind::TimedOut.into());
+            }
+            sleep(Duration::from_millis(100));
+        }
+    }
+
     pub(crate) fn wait_stopped(&self) -> io::Result<()> {
+        self.wait_stopped_inner(true)
+    }
+
+    pub(crate) fn core_wait_stopped(&self) -> io::Result<()> {
+        self.wait_stopped_inner(false)
+    }
+
+    fn wait_stopped_inner(&self, interruptible: bool) -> io::Result<()> {
         for _ in 0..20 {
             if self.pids()?.is_empty() {
                 return Ok(());
             }
-            wait_tick()?;
+            poll_tick(interruptible)?;
         }
         Err(io::ErrorKind::TimedOut.into())
     }
 
     pub(crate) fn wait_ready(&self, frozen: Option<&Path>) -> Result<(), String> {
+        self.wait_ready_inner(frozen, true)
+    }
+
+    pub(crate) fn core_wait_ready(&self) -> Result<(), String> {
+        self.wait_ready_inner(None, false)
+    }
+
+    fn wait_ready_inner(&self, frozen: Option<&Path>, interruptible: bool) -> Result<(), String> {
         for elapsed in 0..bounded(&value("apply_ready_timeout", frozen, "120"), 120, 10, 600) {
             if let Ok(identity) = self.identity()
                 && self
@@ -216,7 +286,7 @@ impl Host<'_> {
                     }
                 }
             }
-            if wait_tick().is_err() {
+            if poll_tick(interruptible).is_err() {
                 return Err("The apply worker exited unexpectedly".into());
             }
         }
@@ -465,12 +535,16 @@ pub(crate) fn flag(value: &str) -> bool {
 }
 
 pub(crate) fn wait_tick() -> io::Result<()> {
+    poll_tick(true)
+}
+
+fn poll_tick(interruptible: bool) -> io::Result<()> {
     use crate::worker::interrupted;
-    if interrupted() {
+    if interruptible && interrupted() {
         return Err(io::ErrorKind::Interrupted.into());
     }
     sleep(Duration::from_secs(1));
-    if interrupted() {
+    if interruptible && interrupted() {
         return Err(io::ErrorKind::Interrupted.into());
     }
     Ok(())
