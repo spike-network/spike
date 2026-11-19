@@ -392,6 +392,12 @@ pub(crate) fn persist_outcome(
     {
         return Err(io::ErrorKind::InvalidData.into());
     }
+    if record.pending_subscription_finalization()
+        && proof::profile_outcome(&dir, &record)
+            .is_some_and(|outcome| outcome.result == ResultState::Succeeded)
+    {
+        return Ok(());
+    }
     record.phase = phase.into();
     record.result = result;
     record.message = message.into();
