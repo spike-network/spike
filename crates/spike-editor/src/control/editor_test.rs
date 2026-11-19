@@ -9596,7 +9596,6 @@ mod tests {
                 })
             }
 
-            #[allow(clippy::too_many_arguments)]
             async fn channel_open_direct_tcpip(
                 &mut self,
                 channel: russh::Channel<russh::server::Msg>,

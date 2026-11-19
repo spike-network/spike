@@ -147,7 +147,6 @@ fn customer_facing_matrices_match_capability_inventory() {
     );
 }
 
-#[allow(clippy::too_many_arguments)]
 fn assert_documented_inventory(
     category: CapabilityCategory,
     path: &Path,

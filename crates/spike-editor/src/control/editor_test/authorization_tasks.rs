@@ -1605,7 +1605,6 @@ impl EditorControl {
     /// Commits the current profile's identity and uniquely owned runtime graph.
     /// Once decided, the original worker retains ownership if the caller leaves.
     #[doc(hidden)]
-    #[allow(clippy::too_many_arguments)]
     pub async fn commit_editor_tailscale_current_save(
         &self,
         owner: &str,
@@ -1631,7 +1630,6 @@ impl EditorControl {
     /// Records a current-profile decision only. Retains candidate admission and
     /// artifacts for the final activation/recovery handoff; does not report saved.
     #[doc(hidden)]
-    #[allow(clippy::too_many_arguments)]
     pub async fn decide_editor_tailscale_current_activation(
         &self,
         owner: &str,
@@ -1655,7 +1653,6 @@ impl EditorControl {
     }
     /// Commits only an inactive profile's saved identity, never selecting it.
     #[doc(hidden)]
-    #[allow(clippy::too_many_arguments)]
     pub async fn commit_editor_tailscale_inactive_save(
         &self,
         owner: &str,
@@ -1679,7 +1676,6 @@ impl EditorControl {
     }
     /// Reversible record exchange only; the new identity remains non-runnable.
     #[doc(hidden)]
-    #[allow(clippy::too_many_arguments)]
     pub async fn exchange_editor_tailscale_registration_selection(
         &self,
         owner: &str,
@@ -1704,7 +1700,6 @@ impl EditorControl {
 
     /// Constructs a retained production-backed graph without activating it.
     #[doc(hidden)]
-    #[allow(clippy::too_many_arguments)]
     pub async fn prepare_editor_tailscale_production_runtime(
         &self,
         owner: &str,

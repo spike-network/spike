@@ -705,7 +705,6 @@ impl EditorTailscaleAuthorizationSession {
         Ok(saved)
     }
 
-    #[allow(clippy::too_many_arguments)]
     pub(super) fn decide_current_activation(
         &mut self,
         control: &EditorControl,
@@ -804,7 +803,6 @@ impl EditorTailscaleAuthorizationSession {
         result
     }
 
-    #[allow(clippy::too_many_arguments)]
     pub(super) fn commit_save_only(
         &mut self,
         control: &EditorControl,
