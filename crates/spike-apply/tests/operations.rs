@@ -959,6 +959,70 @@ fn client_policy_publication_checks_digest_before_switching_effective_profile() 
     );
 }
 
+#[test]
+fn client_policy_publishers_retry_fixed_stages_without_replacing_lock_inodes() {
+    let fixture = Fixture::new();
+    let etc = fixture.path("etc");
+    let publication = etc.join(".spike-publication");
+    let store = etc.join(".spike-client-policies");
+    for (directory, lock, stage) in [
+        (&publication, "writer.lock", ".pending-initialization"),
+        (&store, ".publisher.lock", ".pending-initialization"),
+    ] {
+        fs::create_dir_all(directory).unwrap();
+        fs::write(directory.join(lock), "").unwrap();
+        fs::write(directory.join(stage), "mock-partial").unwrap();
+    }
+    fs::write(store.join(".publish.pending"), "mock-abandoned").unwrap();
+    fs::write(publication.join(".pending-module"), "mock-abandoned").unwrap();
+    fs::write(publication.join(".pending-main"), "mock-abandoned").unwrap();
+    let module = fixture.path("policy.sgmodule");
+    fs::write(&module, "[Rule]\nSRC-IP,192.0.2.8/32,DIRECT\n").unwrap();
+    let profile = fixture.path("candidate.conf");
+    fs::write(&profile, "[Rule]\nFINAL,DIRECT\n").unwrap();
+    let publisher = store.join(".publisher.lock").metadata().unwrap().ino();
+    let writer = publication.join("writer.lock").metadata().unwrap().ino();
+    assert!(
+        fixture
+            .command(&[
+                "client-policy-publish",
+                module.to_str().unwrap(),
+                etc.to_str().unwrap(),
+            ])
+            .status
+            .success()
+    );
+    let activate = [
+        "client-policy-activate",
+        profile.to_str().unwrap(),
+        module.to_str().unwrap(),
+    ];
+    let effective = etc.join("effective.conf");
+    fs::create_dir(&effective).unwrap();
+    assert!(!fixture.command(&activate).status.success());
+    assert!(effective.is_dir());
+    assert!(!publication.join(".pending-main").exists());
+    fs::remove_dir(&effective).unwrap();
+    assert!(fixture.command(&activate).status.success());
+
+    assert_eq!(fs::read(&effective).unwrap(), fs::read(&profile).unwrap());
+    assert_eq!(
+        fs::read(etc.join(".client-policy.current.sgmodule")).unwrap(),
+        fs::read(&module).unwrap()
+    );
+    assert_eq!(
+        store.join(".publisher.lock").metadata().unwrap().ino(),
+        publisher
+    );
+    assert_eq!(
+        publication.join("writer.lock").metadata().unwrap().ino(),
+        writer
+    );
+    for (directory, expected_count) in [(&store, 3), (&publication, 2)] {
+        assert_eq!(fs::read_dir(directory).unwrap().count(), expected_count);
+    }
+}
+
 fn transaction_fixture() -> Fixture {
     let fixture = Fixture::new();
     fs::create_dir_all(fixture.path("etc/profiles")).unwrap();

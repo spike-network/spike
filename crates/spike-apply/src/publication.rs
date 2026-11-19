@@ -10,7 +10,7 @@ use serde_json::Value;
 
 use crate::lease::{lock, read_line, read_regular};
 use crate::operation::Paths;
-use crate::private_file::{directory, durable_write};
+use crate::private_file::directory;
 use crate::proof::sha256;
 use crate::snapshot::{store_name, valid_digest, validate_pair};
 
@@ -92,21 +92,44 @@ pub(crate) fn activate(paths: &Paths, profile: Option<&Path>, module: &Path) -> 
         if incoming.is_some_and(|expected| expected != digest) {
             return Err(io::ErrorKind::InvalidData.into());
         }
-        durable_write(&current_module, &bytes, 0o600)?;
-        replace_effective(profile, &effective)?;
+        publish_file(&lock_dir.join(".pending-module"), &current_module, &*bytes)?;
     } else {
         unlink(&current_module)?;
-        replace_effective(profile, &effective)?;
     }
-    Ok(())
+    replace_effective(profile, &effective, &lock_dir.join(".pending-main"))
 }
 
-fn replace_effective(source: Option<&Path>, target: &Path) -> io::Result<()> {
+fn replace_effective(source: Option<&Path>, target: &Path, stage: &Path) -> io::Result<()> {
     if let Some(source) = source {
-        crate::private_file::durable_copy(target, read_regular(source)?, 0o600)
+        publish_file(stage, target, read_regular(source)?)
     } else {
         unlink(target)
     }
+}
+
+// Callers serialize access to the staging slot and discard remnants before use.
+fn publish_file(stage: &Path, target: &Path, mut source: impl Read) -> io::Result<()> {
+    let mut file = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(stage)?;
+    let result = io::copy(&mut source, &mut file)
+        .and_then(|_| file.sync_all())
+        .and_then(|()| fs::rename(stage, target));
+    if result.is_err() {
+        let _ = unlink(stage);
+    }
+    result?;
+    let parent = target.parent().ok_or(io::ErrorKind::InvalidInput)?;
+    File::open(parent)?.sync_all()?;
+    if let Some(stage_parent) = stage
+        .parent()
+        .filter(|stage_parent| *stage_parent != parent)
+    {
+        File::open(stage_parent)?.sync_all()?;
+    }
+    Ok(())
 }
 
 pub(crate) fn unlink(path: &Path) -> io::Result<()> {
@@ -184,7 +207,7 @@ fn install(store: &Path, bytes: &[u8]) -> io::Result<String> {
                 );
                 return Err(io::ErrorKind::StorageFull.into());
             }
-            durable_write(&target, bytes, 0o600)?;
+            publish_file(&store.join(".publish.pending"), &target, bytes)?;
         }
         Err(error) => return Err(error),
     }
@@ -311,8 +334,9 @@ fn initialize(dir: &Path, version: u8) -> io::Result<()> {
     match read_line(&marker) {
         Ok(value) if value == version.to_string() => Ok(()),
         Err(error) if error.kind() == io::ErrorKind::NotFound => {
-            unlink(&dir.join(".pending-initialization"))?;
-            durable_write(&marker, format!("{version}\n").as_bytes(), 0o600)
+            let stage = dir.join(".pending-initialization");
+            unlink(&stage)?;
+            publish_file(&stage, &marker, format!("{version}\n").as_bytes())
         }
         _ => Err(io::ErrorKind::InvalidData.into()),
     }
