@@ -300,7 +300,8 @@ fn dead_or_mismatched_worker_is_projected_without_changing_the_record() {
         "interrupted"
     );
     fs::write(fixture.path("lock/operation_id"), "100-1\n").unwrap();
-    drop(lease);
+    // SAFETY: the fixture owns this lock; explicitly release it before projecting.
+    assert_eq!(unsafe { libc::flock(lease.as_raw_fd(), libc::LOCK_UN) }, 0);
     let status = fixture.reply(&["status", "100-1"], 0);
     assert_eq!(status["phase"], "interrupted");
     assert_eq!(status["action_taken"], "reload");
@@ -808,12 +809,39 @@ fn core_proof_rejects_missing_intent_and_checks_operation_owner() {
         "interrupted"
     );
     fs::write(journal.join("mutation-intent"), "100-1").unwrap();
-    assert_eq!(
-        fixture.reply(&["status", "100-1"], 0)["result"],
-        "succeeded"
-    );
+    let before = fs::read(&state).unwrap();
+    let foreign = fixture.path("foreign-marker");
+    fs::write(&foreign, "100-1").unwrap();
+    for (marker, id) in [("committed", "100-1"), ("restored", "100-2")] {
+        let path = journal.join(marker);
+        for invalid in ["", "not-an-operation"] {
+            fs::write(&path, invalid).unwrap();
+            assert_eq!(
+                fixture.reply(&["status", "100-1"], 0)["phase"],
+                "interrupted"
+            );
+        }
+        fs::remove_file(&path).unwrap();
+        std::os::unix::fs::symlink(&foreign, &path).unwrap();
+        assert_eq!(
+            fixture.reply(&["status", "100-1"], 0)["phase"],
+            "interrupted"
+        );
+        fs::remove_file(&path).unwrap();
+        fs::write(&path, id).unwrap();
+        assert_eq!(
+            fixture.reply(&["status", "100-1"], 0)["phase"],
+            if marker == "committed" {
+                "committed"
+            } else {
+                "rolled_back"
+            }
+        );
+        assert_eq!(fs::read(&state).unwrap(), before);
+        assert_eq!(fs::read_to_string(&path).unwrap(), id);
+        fs::remove_file(&path).unwrap();
+    }
 
-    fs::remove_file(journal.join("committed")).unwrap();
     fs::write(journal.join("restored"), "100-2").unwrap();
     let rollback = fixture.record("100-2", "running");
     fs::write(
@@ -1770,8 +1798,13 @@ fn killed_core_install_can_restore_the_old_engine_after_boot() {
         fixture.reply(&["submit", "core-rollback"], 3)["operation_id"],
         install
     );
+    let record = format!("operations/{install}/state.json");
+    let before = bytes(&fixture, &record);
     fs::write(&fifo, "release\n").unwrap();
-    fixture.wait(&install, |value| value["phase"] == "interrupted");
+    let interrupted = fixture.wait(&install, |value| value["phase"] == "interrupted");
+    assert_eq!(fixture.reply(&["history"], 0)["operations"][0], interrupted);
+    assert_eq!(bytes(&fixture, &record), before);
+    assert!(fixture.path("lock").is_dir());
     assert_ne!(bytes(&fixture, "bin/mock-binary"), old);
     assert_eq!(bytes(&fixture, "state/core/recovery/previous"), old);
     assert_eq!(
