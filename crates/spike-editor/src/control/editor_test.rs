@@ -408,8 +408,10 @@ impl EditorControl {
                 )
             },
             definition,
-            &physical,
-            namespace,
+            crate::runtime::snapshot::EditorPreview {
+                physical: &physical,
+                namespace,
+            },
         )
         .await
         .map_err(|_| {
@@ -881,10 +883,7 @@ mod tests {
                 &self.active,
                 Vec::new(),
                 revision,
-                &stores.selection,
-                &stores.group_runtime,
-                &stores.fake_ip,
-                &stores.device,
+                &stores,
                 &self.directories,
                 SnapshotLoadOptions {
                     gateway_config: None,

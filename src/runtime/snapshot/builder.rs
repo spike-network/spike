@@ -14,28 +14,64 @@ use crate::runtime::provider::refresh::{
     ProviderRefreshPlan, ProviderRefreshProgress, RULESET_REFRESH_INTERVAL,
 };
 use crate::runtime::router::Router;
-use crate::runtime::state::{DeviceStore, FakeIpStore, GroupRuntimeStore, SelectionStore};
+use crate::runtime::state::{DeviceStore, GroupRuntimeStore, SelectionStore};
 use anyhow::{Context, Result};
 use std::collections::BTreeMap;
 use std::path::Path;
 use std::sync::Arc;
 use tracing::{error, info, warn};
 
-#[allow(clippy::too_many_arguments)]
+/// Engine startup inputs that come from its listeners and command line.
+#[derive(Clone, Copy)]
+pub(crate) struct StartupSnapshotOptions<'a> {
+    pub bundled_geodata: &'a geoip::BundledGeodata,
+    pub gateway_config: Option<&'a GatewayRuntimeConfig>,
+    pub listener_security: &'a ListenerSecurityConfig,
+    pub mtproto_port: Option<u16>,
+    pub disable_skip_proxy: bool,
+    pub transparent_hijack_port: Option<u16>,
+    pub runtime_metrics: &'a Arc<crate::runtime::stats::RuntimeMetrics>,
+    pub retain_profile_documents: bool,
+}
+
+impl<'a> StartupSnapshotOptions<'a> {
+    /// No gateway, MTProto listener or transparent hijack, and documents are
+    /// not retained.
+    pub(crate) fn new(
+        bundled_geodata: &'a geoip::BundledGeodata,
+        listener_security: &'a ListenerSecurityConfig,
+        runtime_metrics: &'a Arc<crate::runtime::stats::RuntimeMetrics>,
+    ) -> Self {
+        Self {
+            bundled_geodata,
+            gateway_config: None,
+            listener_security,
+            mtproto_port: None,
+            disable_skip_proxy: false,
+            transparent_hijack_port: None,
+            runtime_metrics,
+            retain_profile_documents: false,
+        }
+    }
+}
+
 pub(crate) async fn load_snapshot(
     profile_path: &Path,
     selects: Vec<(String, String)>,
     stores: &RuntimeStores,
     directories: &crate::runtime::RuntimeDirectories,
-    bundled_geodata: &geoip::BundledGeodata,
-    gateway_config: Option<&GatewayRuntimeConfig>,
-    listener_security: &ListenerSecurityConfig,
-    mtproto_port: Option<u16>,
-    disable_skip_proxy: bool,
-    transparent_hijack_port: Option<u16>,
-    runtime_metrics: &Arc<crate::runtime::stats::RuntimeMetrics>,
-    retain_profile_documents: bool,
+    startup: StartupSnapshotOptions<'_>,
 ) -> Result<Arc<RuntimeSnapshot>> {
+    let StartupSnapshotOptions {
+        bundled_geodata,
+        gateway_config,
+        listener_security,
+        mtproto_port,
+        disable_skip_proxy,
+        transparent_hijack_port,
+        runtime_metrics,
+        retain_profile_documents,
+    } = startup;
     if let Err(error) =
         crate::runtime::provider::managed_profile::recover_interrupted_managed_update(
             profile_path,
@@ -49,10 +85,7 @@ pub(crate) async fn load_snapshot(
         profile_path,
         selects,
         1,
-        &stores.selection,
-        &stores.group_runtime,
-        &stores.fake_ip,
-        &stores.device,
+        stores,
         directories,
         SnapshotLoadOptions {
             gateway_config,
@@ -161,39 +194,36 @@ impl<'a> SnapshotLoadOptions<'a> {
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 pub async fn load_snapshot_at_revision(
     profile_path: &Path,
     selects: Vec<(String, String)>,
     revision: u64,
-    selection_store: &SelectionStore,
-    group_runtime_store: &GroupRuntimeStore,
-    fake_ip_store: &Arc<FakeIpStore>,
-    device_store: &DeviceStore,
+    stores: &RuntimeStores,
     directories: &crate::runtime::RuntimeDirectories,
     options: SnapshotLoadOptions<'_>,
 ) -> Result<Arc<RuntimeSnapshot>> {
+    let build = SnapshotBuild::default();
     Ok(load_snapshot_inner(
         profile_path,
         selects,
         revision,
-        selection_store,
-        group_runtime_store,
-        fake_ip_store,
-        device_store,
+        stores,
         directories,
         options,
-        false,
-        None,
-        None,
-        None,
-        None,
+        build,
     )
     .await?
     .0)
 }
 
-#[allow(clippy::too_many_arguments)]
+/// The isolated inputs an editor preview builds from instead of the live
+/// runtime.
+#[derive(Clone, Copy)]
+pub struct EditorPreview<'a> {
+    pub physical: &'a crate::runtime::dns::EditorPhysicalNetwork,
+    pub namespace: &'a crate::runtime::provider::remote_include::ProfileWithDocuments,
+}
+
 pub async fn load_editor_snapshot_with_draft(
     profile_path: &Path,
     revision: u64,
@@ -201,69 +231,63 @@ pub async fn load_editor_snapshot_with_draft(
     directories: &crate::runtime::RuntimeDirectories,
     options: SnapshotLoadOptions<'_>,
     definition: &crate::profile::ProxyDefinition,
-    physical: &crate::runtime::dns::EditorPhysicalNetwork,
-    namespace: &crate::runtime::provider::remote_include::ProfileWithDocuments,
+    preview: EditorPreview<'_>,
 ) -> Result<(Arc<RuntimeSnapshot>, String)> {
     anyhow::ensure!(
         options.editor_source_directories.is_some(),
         "Editor draft requires private source construction"
     );
+    let build = SnapshotBuild {
+        draft: Some(definition),
+        editor_physical: Some(preview.physical),
+        editor_namespace: Some(preview.namespace),
+        ..SnapshotBuild::default()
+    };
     let (snapshot, target) = load_snapshot_inner(
         profile_path,
         Vec::new(),
         revision,
-        &stores.selection,
-        &stores.group_runtime,
-        &stores.fake_ip,
-        &stores.device,
+        stores,
         directories,
         options,
-        false,
-        Some(definition),
-        Some(physical),
-        Some(namespace),
-        None,
+        build,
     )
     .await?;
     Ok((snapshot, target.context("Editor draft target is missing")?))
 }
 
-#[allow(clippy::too_many_arguments)]
 pub async fn load_editor_publication_snapshot(
     profile_path: &Path,
     revision: u64,
     stores: &RuntimeStores,
     directories: &crate::runtime::RuntimeDirectories,
     options: SnapshotLoadOptions<'_>,
-    physical: &crate::runtime::dns::EditorPhysicalNetwork,
-    namespace: &crate::runtime::provider::remote_include::ProfileWithDocuments,
+    preview: EditorPreview<'_>,
     identity: &crate::runtime::outbound::tailscale::publication::registration::PreparedIdentityBinding,
 ) -> Result<Arc<RuntimeSnapshot>> {
     anyhow::ensure!(
         options.editor_source_directories.is_some(),
         "Publication preview requires isolated construction"
     );
+    let build = SnapshotBuild {
+        editor_physical: Some(preview.physical),
+        editor_namespace: Some(preview.namespace),
+        prepared_identity: Some(identity),
+        ..SnapshotBuild::default()
+    };
     Ok(load_snapshot_inner(
         profile_path,
         Vec::new(),
         revision,
-        &stores.selection,
-        &stores.group_runtime,
-        &stores.fake_ip,
-        &stores.device,
+        stores,
         directories,
         options,
-        false,
-        None,
-        Some(physical),
-        Some(namespace),
-        Some(identity),
+        build,
     )
     .await?
     .0)
 }
 
-#[allow(clippy::too_many_arguments)]
 pub async fn load_publication_runtime_snapshot(
     profile_path: &Path,
     revision: u64,
@@ -277,45 +301,58 @@ pub async fn load_publication_runtime_snapshot(
         stores.is_profile(profile_path).await,
         "Production candidate stores belong to another profile"
     );
+    let build = SnapshotBuild {
+        runtime_publication: true,
+        editor_namespace: Some(namespace),
+        prepared_identity: Some(identity),
+        ..SnapshotBuild::default()
+    };
     Ok(load_snapshot_inner(
         profile_path,
         Vec::new(),
         revision,
-        &stores.selection,
-        &stores.group_runtime,
-        &stores.fake_ip,
-        &stores.device,
+        stores,
         directories,
         options,
-        true,
-        None,
-        None,
-        Some(namespace),
-        Some(identity),
+        build,
     )
     .await?
     .0)
 }
 
-#[allow(clippy::too_many_arguments)]
+/// Which kind of build `load_snapshot_inner` performs; the default is a
+/// live runtime reload.
+#[derive(Clone, Copy, Default)]
+struct SnapshotBuild<'a> {
+    runtime_publication: bool,
+    draft: Option<&'a crate::profile::ProxyDefinition>,
+    editor_physical: Option<&'a crate::runtime::dns::EditorPhysicalNetwork>,
+    editor_namespace: Option<&'a crate::runtime::provider::remote_include::ProfileWithDocuments>,
+    prepared_identity: Option<
+        &'a crate::runtime::outbound::tailscale::publication::registration::PreparedIdentityBinding,
+    >,
+}
+
 async fn load_snapshot_inner(
     profile_path: &Path,
     selects: Vec<(String, String)>,
     revision: u64,
-    selection_store: &SelectionStore,
-    group_runtime_store: &GroupRuntimeStore,
-    fake_ip_store: &Arc<FakeIpStore>,
-    device_store: &DeviceStore,
+    stores: &RuntimeStores,
     directories: &crate::runtime::RuntimeDirectories,
     options: SnapshotLoadOptions<'_>,
-    runtime_publication: bool,
-    draft: Option<&crate::profile::ProxyDefinition>,
-    editor_physical: Option<&crate::runtime::dns::EditorPhysicalNetwork>,
-    editor_namespace: Option<&crate::runtime::provider::remote_include::ProfileWithDocuments>,
-    prepared_identity: Option<
-        &crate::runtime::outbound::tailscale::publication::registration::PreparedIdentityBinding,
-    >,
+    build: SnapshotBuild<'_>,
 ) -> Result<(Arc<RuntimeSnapshot>, Option<String>)> {
+    let SnapshotBuild {
+        runtime_publication,
+        draft,
+        editor_physical,
+        editor_namespace,
+        prepared_identity,
+    } = build;
+    let selection_store: &SelectionStore = &stores.selection;
+    let group_runtime_store: &GroupRuntimeStore = &stores.group_runtime;
+    let fake_ip_store = &stores.fake_ip;
+    let device_store: &DeviceStore = &stores.device;
     let publication = prepared_identity.is_some();
     let sealed_sources = options.editor_source_directories.is_some() || runtime_publication;
     anyhow::ensure!(
@@ -1090,18 +1127,7 @@ mod tests {
         directories: &crate::runtime::RuntimeDirectories,
         options: SnapshotLoadOptions<'_>,
     ) -> Result<Arc<RuntimeSnapshot>> {
-        load_snapshot_at_revision(
-            path,
-            Vec::new(),
-            1,
-            &stores.selection,
-            &stores.group_runtime,
-            &stores.fake_ip,
-            &stores.device,
-            directories,
-            options,
-        )
-        .await
+        load_snapshot_at_revision(path, Vec::new(), 1, stores, directories, options).await
     }
 
     #[cfg(unix)]
@@ -1703,8 +1729,10 @@ mod tests {
             lease.directories(),
             editor_options(&source, &security, &metrics),
             &definition,
-            &physical,
-            &namespace,
+            crate::runtime::snapshot::EditorPreview {
+                physical: &physical,
+                namespace: &namespace,
+            },
         )
         .await
         .unwrap();
@@ -1744,8 +1772,10 @@ mod tests {
             lease.directories(),
             editor_options(&source, &security, &metrics),
             &definition,
-            &physical,
-            &namespace,
+            crate::runtime::snapshot::EditorPreview {
+                physical: &physical,
+                namespace: &namespace,
+            },
         )
         .await
         .err()
@@ -1773,8 +1803,10 @@ mod tests {
             lease.directories(),
             editor_options(&source, &security, &metrics),
             &definition,
-            &physical,
-            &namespace,
+            crate::runtime::snapshot::EditorPreview {
+                physical: &physical,
+                namespace: &namespace,
+            },
         )
         .await
         .unwrap();
@@ -1841,8 +1873,10 @@ mod tests {
             lease.directories(),
             editor_options(&source, &security, &metrics),
             &definition,
-            &physical,
-            &namespace,
+            crate::runtime::snapshot::EditorPreview {
+                physical: &physical,
+                namespace: &namespace,
+            },
         )
         .await
         .unwrap();
@@ -1903,8 +1937,10 @@ mod tests {
             lease.directories(),
             editor_options(&source, &security, &metrics),
             &definition,
-            &physical,
-            &namespace,
+            crate::runtime::snapshot::EditorPreview {
+                physical: &physical,
+                namespace: &namespace,
+            },
         )
         .await
         .err()
@@ -1929,8 +1965,10 @@ mod tests {
             lease.directories(),
             editor_options(&source, &security, &metrics),
             &definition,
-            &physical,
-            &namespace,
+            crate::runtime::snapshot::EditorPreview {
+                physical: &physical,
+                namespace: &namespace,
+            },
         )
         .await
         .unwrap();
@@ -2003,8 +2041,10 @@ mod tests {
             lease.directories(),
             editor_options(&source, &security, &metrics),
             &definition,
-            &physical,
-            &namespace,
+            crate::runtime::snapshot::EditorPreview {
+                physical: &physical,
+                namespace: &namespace,
+            },
         )
         .await
         .unwrap();
@@ -2492,8 +2532,10 @@ mod tests {
             lease.directories(),
             editor_options(&source, &security, &metrics),
             &definition,
-            &physical,
-            &namespace,
+            crate::runtime::snapshot::EditorPreview {
+                physical: &physical,
+                namespace: &namespace,
+            },
         )
         .await
         .unwrap();
@@ -2531,8 +2573,10 @@ mod tests {
                     lease.directories(),
                     editor_options(&source, &security, &metrics),
                     &definition,
-                    &physical,
-                    &namespace,
+                    crate::runtime::snapshot::EditorPreview {
+                        physical: &physical,
+                        namespace: &namespace
+                    }
                 )
                 .await
                 .is_err()
@@ -2654,14 +2698,11 @@ mod tests {
                     Vec::new(),
                     stores,
                     source,
-                    &Default::default(),
-                    None,
-                    &ListenerSecurityConfig::new(Default::default(), false),
-                    None,
-                    false,
-                    None,
-                    &crate::runtime::stats::RuntimeMetrics::new(),
-                    false,
+                    crate::runtime::snapshot::StartupSnapshotOptions::new(
+                        &Default::default(),
+                        &ListenerSecurityConfig::new(Default::default(), false),
+                        &crate::runtime::stats::RuntimeMetrics::new(),
+                    ),
                 )
                 .await
             }

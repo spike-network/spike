@@ -234,8 +234,8 @@ pub mod snapshot {
     pub use crate::runtime::snapshot::load_editor_snapshot_with_draft;
     pub use crate::runtime::snapshot::load_snapshot_at_revision;
     pub use crate::runtime::snapshot::{
-        RuntimeSnapshot, RuntimeStores, SnapshotLoadOptions, load_editor_publication_snapshot,
-        load_publication_runtime_snapshot,
+        EditorPreview, RuntimeSnapshot, RuntimeStores, SnapshotLoadOptions,
+        load_editor_publication_snapshot, load_publication_runtime_snapshot,
     };
 }
 pub mod state {

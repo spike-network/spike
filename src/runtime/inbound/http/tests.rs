@@ -606,14 +606,11 @@ async fn response_rewrite_context(with_script: bool) -> (ResponseRewriteFixture,
         Vec::new(),
         &stores,
         &directories,
-        &Default::default(),
-        None,
-        &crate::runtime::listen::ListenerSecurityConfig::new(Default::default(), false),
-        None,
-        false,
-        None,
-        &crate::runtime::stats::RuntimeMetrics::new(),
-        false,
+        crate::runtime::snapshot::StartupSnapshotOptions::new(
+            &Default::default(),
+            &crate::runtime::listen::ListenerSecurityConfig::new(Default::default(), false),
+            &crate::runtime::stats::RuntimeMetrics::new(),
+        ),
     )
     .await
     .unwrap();
@@ -1834,14 +1831,11 @@ async fn retired_engine_closes_idle_keep_alive_client_connections() {
         Vec::new(),
         &stores,
         &directories,
-        &Default::default(),
-        None,
-        &crate::runtime::listen::ListenerSecurityConfig::new(Default::default(), false),
-        None,
-        false,
-        None,
-        &crate::runtime::stats::RuntimeMetrics::new(),
-        false,
+        crate::runtime::snapshot::StartupSnapshotOptions::new(
+            &Default::default(),
+            &crate::runtime::listen::ListenerSecurityConfig::new(Default::default(), false),
+            &crate::runtime::stats::RuntimeMetrics::new(),
+        ),
     )
     .await
     .unwrap();
@@ -1931,14 +1925,11 @@ async fn inspected_http_dial_failure_returns_error_page() {
         Vec::new(),
         &stores,
         &directories,
-        &Default::default(),
-        None,
-        &crate::runtime::listen::ListenerSecurityConfig::new(Default::default(), false),
-        None,
-        false,
-        None,
-        &crate::runtime::stats::RuntimeMetrics::new(),
-        false,
+        crate::runtime::snapshot::StartupSnapshotOptions::new(
+            &Default::default(),
+            &crate::runtime::listen::ListenerSecurityConfig::new(Default::default(), false),
+            &crate::runtime::stats::RuntimeMetrics::new(),
+        ),
     )
     .await
     .unwrap();
@@ -2029,14 +2020,11 @@ async fn inspect_session_redials_after_a_body_sent_with_a_304() {
         Vec::new(),
         &stores,
         &directories,
-        &Default::default(),
-        None,
-        &crate::runtime::listen::ListenerSecurityConfig::new(Default::default(), false),
-        None,
-        false,
-        None,
-        &crate::runtime::stats::RuntimeMetrics::new(),
-        false,
+        crate::runtime::snapshot::StartupSnapshotOptions::new(
+            &Default::default(),
+            &crate::runtime::listen::ListenerSecurityConfig::new(Default::default(), false),
+            &crate::runtime::stats::RuntimeMetrics::new(),
+        ),
     )
     .await
     .unwrap();
@@ -2164,14 +2152,11 @@ async fn decrypted_https_requests_match_url_and_user_agent_rules() {
         Vec::new(),
         &stores,
         &directories,
-        &Default::default(),
-        None,
-        &crate::runtime::listen::ListenerSecurityConfig::new(Default::default(), false),
-        None,
-        false,
-        None,
-        &crate::runtime::stats::RuntimeMetrics::new(),
-        false,
+        crate::runtime::snapshot::StartupSnapshotOptions::new(
+            &Default::default(),
+            &crate::runtime::listen::ListenerSecurityConfig::new(Default::default(), false),
+            &crate::runtime::stats::RuntimeMetrics::new(),
+        ),
     )
     .await
     .unwrap();
@@ -2258,14 +2243,11 @@ async fn capture_records_report_modified_exchanges_per_request() {
         Vec::new(),
         &stores,
         &directories,
-        &Default::default(),
-        None,
-        &crate::runtime::listen::ListenerSecurityConfig::new(Default::default(), false),
-        None,
-        false,
-        None,
-        &crate::runtime::stats::RuntimeMetrics::new(),
-        false,
+        crate::runtime::snapshot::StartupSnapshotOptions::new(
+            &Default::default(),
+            &crate::runtime::listen::ListenerSecurityConfig::new(Default::default(), false),
+            &crate::runtime::stats::RuntimeMetrics::new(),
+        ),
     )
     .await
     .unwrap();
@@ -2408,14 +2390,11 @@ async fn connect_tunnel_records_the_protocol_and_application_of_its_first_bytes(
         Vec::new(),
         &stores,
         &directories,
-        &Default::default(),
-        None,
-        &crate::runtime::listen::ListenerSecurityConfig::new(Default::default(), false),
-        None,
-        false,
-        None,
-        &crate::runtime::stats::RuntimeMetrics::new(),
-        false,
+        crate::runtime::snapshot::StartupSnapshotOptions::new(
+            &Default::default(),
+            &crate::runtime::listen::ListenerSecurityConfig::new(Default::default(), false),
+            &crate::runtime::stats::RuntimeMetrics::new(),
+        ),
     )
     .await
     .unwrap();

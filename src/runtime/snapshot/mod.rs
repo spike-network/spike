@@ -9,10 +9,11 @@ pub use builder::load_editor_publication_snapshot;
 pub use builder::load_editor_snapshot_with_draft;
 pub use builder::load_publication_runtime_snapshot;
 
-pub use builder::SnapshotLoadOptions;
 pub use builder::load_snapshot_at_revision;
+pub use builder::{EditorPreview, SnapshotLoadOptions};
 pub(super) use builder::{
-    apply_group_selections, load_snapshot, log_selection_warning_entries, log_selection_warnings,
+    StartupSnapshotOptions, apply_group_selections, load_snapshot, log_selection_warning_entries,
+    log_selection_warnings,
 };
 
 use crate::runtime::capture::gateway::GatewayRuntimePolicy;

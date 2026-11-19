@@ -711,19 +711,22 @@ async fn run_with_shutdown_source(
         .filter(|config| config.mode == TproxyMode::Managed)
         .and_then(|config| config.dns_redirect_port);
     let embedded_host = matches!(&shutdown_source, ShutdownSource::Embedded(_));
+    let startup = snapshot::StartupSnapshotOptions {
+        bundled_geodata: &opts.bundled_geodata,
+        gateway_config: gateway_config.as_ref(),
+        listener_security: &listener_security,
+        mtproto_port: opts.mtproto_port,
+        disable_skip_proxy: opts.disable_skip_proxy,
+        transparent_hijack_port,
+        runtime_metrics: &runtime_metrics,
+        retain_profile_documents: embedded_host,
+    };
     let snap = snapshot::load_snapshot(
         &opts.profile,
         opts.selects.clone(),
         &stores,
         &opts.directories,
-        &opts.bundled_geodata,
-        gateway_config.as_ref(),
-        &listener_security,
-        opts.mtproto_port,
-        opts.disable_skip_proxy,
-        transparent_hijack_port,
-        &runtime_metrics,
-        embedded_host,
+        startup,
     )
     .await?;
 

@@ -1772,8 +1772,10 @@ impl EditorTailscaleAuthorizationSession {
                         &metrics,
                     )
                 },
-                &draft.physical,
-                namespace,
+                crate::runtime::snapshot::EditorPreview {
+                    physical: &draft.physical,
+                    namespace,
+                },
                 binding,
             )
             .await

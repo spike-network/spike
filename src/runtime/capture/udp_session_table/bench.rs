@@ -68,14 +68,11 @@ impl EstablishedFlowFixture {
                 Vec::new(),
                 &stores,
                 &directories,
-                &Default::default(),
-                None,
-                &crate::runtime::listen::ListenerSecurityConfig::new(Default::default(), false),
-                None,
-                false,
-                None,
-                &crate::runtime::stats::RuntimeMetrics::new(),
-                false,
+                crate::runtime::snapshot::StartupSnapshotOptions::new(
+                    &Default::default(),
+                    &crate::runtime::listen::ListenerSecurityConfig::new(Default::default(), false),
+                    &crate::runtime::stats::RuntimeMetrics::new(),
+                ),
             )
             .await
             .expect("load benchmark profile");
