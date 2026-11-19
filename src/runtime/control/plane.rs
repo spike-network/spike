@@ -43,24 +43,21 @@ test_support_fields! {
 
 impl ControlPlane {
     test_support_fn! {
-        #[allow(clippy::too_many_arguments)]
-        pub(crate) fn new(
-            state: Arc<ArcSwap<RuntimeSnapshot>>,
-            conn_log: Arc<ConnectionLog>,
-            directories: crate::runtime::RuntimeDirectories,
-            stores: RuntimeStores,
-            events: Arc<RuntimeEventLog>,
-            transparent: TransparentControl,
-            readiness: Arc<RuntimeReadiness>,
-            listeners: crate::runtime::live_listeners::LiveListenerSet,
-            log_filter: tracing_subscriber::reload::Handle<
-                tracing_subscriber::EnvFilter,
-                tracing_subscriber::Registry,
-            >,
-            profile_log_reload: bool,
-            stop_token: tokio_util::sync::CancellationToken,
-            embedded_host: bool,
-        ) -> Self {
+        pub(crate) fn new(parts: ControlPlaneParts) -> Self {
+            let ControlPlaneParts {
+                state,
+                conn_log,
+                directories,
+                stores,
+                events,
+                transparent,
+                readiness,
+                listeners,
+                log_filter,
+                profile_log_reload,
+                stop_token,
+                embedded_host,
+            } = parts;
             let current = state.load();
             let provider_refresh = current.provider_refresh;
             let profile_path = current.profile_path.clone();

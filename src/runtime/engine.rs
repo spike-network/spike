@@ -1025,18 +1025,25 @@ async fn run_with_shutdown_source(
         LiveListenerSet::new(Arc::clone(&conn_sem), Arc::clone(&readiness));
     let stop_token = CancellationToken::new();
     let plane = Arc::new(ControlPlane::new(
-        Arc::clone(&state),
-        Arc::clone(&conn_log),
-        opts.directories.clone(),
-        stores,
-        Arc::clone(&events),
-        TransparentControl::new(tun_routes, linux_tproxy, gateway_config, reload_config),
-        Arc::clone(&readiness),
-        live_listeners,
-        log_filter,
-        !cli_log_override,
-        stop_token.clone(),
-        embedded_host,
+        crate::runtime::control::ControlPlaneParts {
+            state: Arc::clone(&state),
+            conn_log: Arc::clone(&conn_log),
+            directories: opts.directories.clone(),
+            stores,
+            events: Arc::clone(&events),
+            transparent: TransparentControl::new(
+                tun_routes,
+                linux_tproxy,
+                gateway_config,
+                reload_config,
+            ),
+            readiness: Arc::clone(&readiness),
+            listeners: live_listeners,
+            log_filter,
+            profile_log_reload: !cli_log_override,
+            stop_token: stop_token.clone(),
+            embedded_host,
+        },
     ));
     #[cfg(any(target_os = "macos", windows))]
     let (dynamic_tun_stop, dynamic_tun_task) =

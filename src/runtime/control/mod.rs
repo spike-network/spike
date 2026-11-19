@@ -384,6 +384,27 @@ impl TransparentControl {
 }
 
 test_support_fields! {
+    /// Runtime handles a control plane is assembled from.
+    pub struct ControlPlaneParts {
+        pub(crate) state: Arc<ArcSwap<RuntimeSnapshot>>,
+        pub(crate) conn_log: Arc<ConnectionLog>,
+        pub(crate) directories: crate::runtime::RuntimeDirectories,
+        pub(crate) stores: RuntimeStores,
+        pub(crate) events: Arc<RuntimeEventLog>,
+        pub(crate) transparent: TransparentControl,
+        pub(crate) readiness: Arc<RuntimeReadiness>,
+        pub(crate) listeners: crate::runtime::live_listeners::LiveListenerSet,
+        pub(crate) log_filter: tracing_subscriber::reload::Handle<
+            tracing_subscriber::EnvFilter,
+            tracing_subscriber::Registry,
+        >,
+        pub(crate) profile_log_reload: bool,
+        pub(crate) stop_token: tokio_util::sync::CancellationToken,
+        pub(crate) embedded_host: bool,
+    }
+}
+
+test_support_fields! {
     /// Handle shared by accept loops and control API.
     pub struct ControlPlane {
         pub(crate) state: Arc<ArcSwap<RuntimeSnapshot>>,

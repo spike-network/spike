@@ -24,12 +24,12 @@ pub mod capture {
     }
 }
 pub mod control {
-    pub use crate::runtime::control::{EditorActivationGuard, ReloadRuntimeConfig};
     #[cfg(any(test, feature = "test-support"))]
     pub use crate::runtime::control::{
-        PROVIDER_REFRESH_CONCURRENCY, ProviderRefreshRequestError, TemporaryRuleChange,
-        TransparentControl,
+        ControlPlaneParts, PROVIDER_REFRESH_CONCURRENCY, ProviderRefreshRequestError,
+        TemporaryRuleChange, TransparentControl,
     };
+    pub use crate::runtime::control::{EditorActivationGuard, ReloadRuntimeConfig};
     #[cfg(any(test, feature = "test-support"))]
     pub mod api {
         pub use crate::runtime::control::api::compatible_prometheus_metrics;

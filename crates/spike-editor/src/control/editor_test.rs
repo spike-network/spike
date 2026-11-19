@@ -975,18 +975,22 @@ mod tests {
                 tracing_subscriber::Registry,
             >::new(tracing_subscriber::EnvFilter::new("off"));
             Arc::new(ControlPlane::new(
-                Arc::new(ArcSwap::from(snapshot)),
-                crate::runtime::stats::ConnectionLog::new_inner(16, None, metrics),
-                self.directories.clone(),
-                stores,
-                crate::runtime::observability::events::RuntimeEventLog::new(16),
-                crate::runtime::control::TransparentControl::new(None, None, None, reload),
-                readiness,
-                listeners,
-                log_filter,
-                false,
-                tokio_util::sync::CancellationToken::new(),
-                true,
+                crate::runtime::control::ControlPlaneParts {
+                    state: Arc::new(ArcSwap::from(snapshot)),
+                    conn_log: crate::runtime::stats::ConnectionLog::new_inner(16, None, metrics),
+                    directories: self.directories.clone(),
+                    stores,
+                    events: crate::runtime::observability::events::RuntimeEventLog::new(16),
+                    transparent: crate::runtime::control::TransparentControl::new(
+                        None, None, None, reload,
+                    ),
+                    readiness,
+                    listeners,
+                    log_filter,
+                    profile_log_reload: false,
+                    stop_token: tokio_util::sync::CancellationToken::new(),
+                    embedded_host: true,
+                },
             ))
         }
     }
