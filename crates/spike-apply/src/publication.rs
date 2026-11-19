@@ -49,12 +49,14 @@ pub(crate) fn runtime_pids(paths: &Paths) -> io::Result<Vec<String>> {
         if !pid.bytes().all(|byte| byte.is_ascii_digit()) {
             return Err(io::ErrorKind::InvalidData.into());
         }
-        let exe = fs::canonicalize(paths.proc.join(pid).join("exe")).ok();
+        let path = paths.proc.join(pid).join("exe");
+        let exe = fs::read_link(&path).ok();
         let is_script = exe.as_ref().is_some_and(|exe| {
-            shell.as_ref() == Some(exe)
-                || exe
-                    .file_name()
-                    .is_some_and(|name| name == "busybox" || name == "ash")
+            shell.as_ref().is_some_and(|shell| {
+                exe == shell || fs::canonicalize(&path).as_ref().ok() == Some(shell)
+            }) || exe
+                .file_name()
+                .is_some_and(|name| name == "busybox" || name == "ash")
         });
         if !is_script {
             pids.push(pid.to_owned());

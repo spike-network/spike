@@ -96,6 +96,10 @@ release tarball 同时包含 `spike` 与 `spike-apply`，LuCI 的 `spike/Makefil
 | `reload_service` 及手动 reload 入口（706–712） | 分别提交 `apply`、`reload`。保持 init shell 的 procd 和 UCI 接口；worker 给验证、冻结配置启动和订阅计划同步传递同一候选参数。 |
 | `scripts/update-subscription.sh`（270–271） | cron 和手动入口仍通过 `submit subscription SECTION`；协调器使用 managed 约定拿暂存输出，下载器不再次提交或自行进入发布路径。 |
 
+## 后果
+
+订阅快照发布后若缓存收尾持续失败，后续普通操作会在执行前报错，包括 `stop`。旧 shell worker 在分派 `stop` 前也先执行 `finalize_active_subscription`，失败时直接返回。释放存储空间或修复缓存写入后，协调器会重试尚未完成的收尾，再处理新操作。
+
 ## 测试过渡及阶段验收
 
 - **阶段 2，锁与进度。** 用临时目录、测试时钟和替身 helper 运行 `test-apply-history.sh`、`test-apply-timeouts.sh` 及 lease/operation 测试。覆盖未交接、父进程退出、worker 被杀但 helper 仍持 lease、两次提交竞争、残留旧 PID 和死 owner 投影。执行测试可通过既有 `SPIKE_APPLY` 覆写或配对的测试包装器指向 Rust；保持 rpcd 和脚本的协议断言。

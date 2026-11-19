@@ -1,4 +1,6 @@
 #[cfg(unix)]
+mod activation;
+#[cfg(unix)]
 mod configuration;
 #[cfg(unix)]
 mod core_journal;
@@ -36,6 +38,10 @@ fn main() -> std::process::ExitCode {
     let mut args = std::env::args().skip(1);
     let paths = operation::Paths::from_env();
     let reply = match args.next().as_deref() {
+        Some("activate-coordinator") => {
+            let destination = args.next().unwrap_or_default();
+            activation::activate(&paths, std::path::Path::new(&destination))
+        }
         Some("submit") => {
             let action = args.next().filter(|action| !action.is_empty());
             worker::submit(

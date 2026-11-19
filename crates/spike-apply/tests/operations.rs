@@ -118,6 +118,50 @@ impl Fixture {
 }
 
 #[test]
+fn coordinator_activation_requires_a_free_lease_and_no_pending_recovery() {
+    use std::io::Read;
+
+    let fixture = Fixture::new();
+    let destination = fixture.path("spike-apply");
+    fs::write(&destination, "mock-installed-coordinator").unwrap();
+    let args = ["activate-coordinator", destination.to_str().unwrap()];
+    let lock_path = fixture.path("lifecycle.lock");
+    fs::write(&lock_path, "").unwrap();
+    let guard = File::open(&lock_path).unwrap();
+    // SAFETY: the open descriptor remains owned by guard until the drop below.
+    assert_eq!(unsafe { libc::flock(guard.as_raw_fd(), libc::LOCK_EX) }, 0);
+    assert_eq!(fixture.reply(&args, 3)["busy"], true);
+    drop(guard);
+
+    for recovery in [
+        "state/core/recovery",
+        "state/configuration-recovery",
+        "state/profile-recovery",
+        "state-root/control/core/recovery",
+    ] {
+        let journal = fixture.path(recovery);
+        fs::create_dir_all(&journal).unwrap();
+        assert_eq!(fixture.reply(&args, 4)["recovery_required"], true);
+        assert_eq!(
+            fs::read_to_string(&destination).unwrap(),
+            "mock-installed-coordinator"
+        );
+        fs::remove_dir(journal).unwrap();
+    }
+    let mut original = File::open(&destination).unwrap();
+    assert_eq!(fixture.reply(&args, 0), json!({"ok":true}));
+    let mut retained = String::new();
+    original.read_to_string(&mut retained).unwrap();
+    assert_eq!(retained, "mock-installed-coordinator");
+    assert_eq!(
+        fs::read(&destination).unwrap(),
+        fs::read(env!("CARGO_BIN_EXE_spike-apply")).unwrap()
+    );
+    assert_eq!(fs::metadata(&destination).unwrap().mode() & 0o777, 0o755);
+    assert!(!fixture.path("lock").exists());
+}
+
+#[test]
 fn capture_recovery_keeps_the_stopped_runtime_guard_and_persistent_cache_path() {
     let fixture = Fixture::new();
     fs::create_dir_all(fixture.path("etc")).unwrap();
@@ -145,7 +189,9 @@ printf '{"ok":true}\n'
     assert!(!fixture.path("capture-args").exists());
 
     fs::create_dir_all(fixture.path("proc/101")).unwrap();
-    std::os::unix::fs::symlink("/bin/sh", fixture.path("proc/101/exe")).unwrap();
+    // The reported executable is enough to exclude BusyBox, even when
+    // the test host has no OpenWrt /bin/busybox installation.
+    std::os::unix::fs::symlink("/bin/busybox", fixture.path("proc/101/exe")).unwrap();
     let id = submit();
     let accepted = fixture.terminal(&id);
     assert_eq!(accepted["phase"], "committed");
