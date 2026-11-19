@@ -4,7 +4,7 @@
 //! GEOIP/IP-ASN values also accept case-insensitive UNKNOWN for empty database results.
 
 use crate::profile::ast::{Entry, Profile, is_builtin_reject_policy};
-use crate::profile::diag::{Diagnostic, Severity};
+use crate::profile::diag::{Diagnostic, DiagnosticSite, SchemaStrictness, Severity};
 use std::collections::BTreeSet;
 use std::path::PathBuf;
 
@@ -446,12 +446,16 @@ pub fn validate_rule_line(raw: &str, policies: &BTreeSet<String>) -> Result<Pars
     let mut diagnostics = Vec::new();
     validate_parsed_rule(
         &rule,
-        0,
-        &None,
+        DiagnosticSite {
+            line: 0,
+            file: &None,
+        },
         policies,
         true,
-        true,
-        true,
+        SchemaStrictness {
+            unknown_type_as_error: true,
+            schema_as_error: true,
+        },
         &mut diagnostics,
     );
     let errors = diagnostics
@@ -493,12 +497,13 @@ pub fn validate_rules(
                         }
                         validate_parsed_rule(
                             &rule,
-                            *line,
-                            file,
+                            DiagnosticSite { line: *line, file },
                             policies,
                             check_policies,
-                            unknown_type_as_error,
-                            schema_as_error,
+                            SchemaStrictness {
+                                unknown_type_as_error,
+                                schema_as_error,
+                            },
                             &mut diags,
                         );
                     }
@@ -535,17 +540,19 @@ pub fn validate_rules(
     (diags, saw_final)
 }
 
-#[allow(clippy::too_many_arguments)]
 fn validate_parsed_rule(
     rule: &ParsedRule,
-    line: usize,
-    file: &Option<PathBuf>,
+    site: DiagnosticSite<'_>,
     policies: &BTreeSet<String>,
     check_policies: bool,
-    unknown_type_as_error: bool,
-    schema_as_error: bool,
+    strictness: SchemaStrictness,
     diags: &mut Vec<Diagnostic>,
 ) {
+    let DiagnosticSite { line, file } = site;
+    let SchemaStrictness {
+        unknown_type_as_error,
+        schema_as_error,
+    } = strictness;
     let sev = |strict: bool| {
         if strict {
             Severity::Error

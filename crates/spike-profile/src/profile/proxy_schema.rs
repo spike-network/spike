@@ -8,9 +8,8 @@
 
 use crate::profile::ProxyDefinition;
 use crate::profile::ast::{Entry, Profile};
-use crate::profile::diag::{Diagnostic, Severity};
+use crate::profile::diag::{Diagnostic, DiagnosticSite, SchemaStrictness, Severity};
 use std::collections::{BTreeMap, BTreeSet};
-use std::path::PathBuf;
 
 /// How the proxy line is laid out after `type`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -968,12 +967,13 @@ pub fn validate_proxies(
                     validate_one_proxy(
                         name,
                         body,
-                        *line,
-                        file,
+                        DiagnosticSite { line: *line, file },
                         &wg_sections,
                         &tailscale_sections,
-                        unknown_type_as_error,
-                        schema_errors_as_error,
+                        SchemaStrictness {
+                            unknown_type_as_error,
+                            schema_as_error: schema_errors_as_error,
+                        },
                         &mut diags,
                     );
                 }
@@ -997,18 +997,20 @@ pub fn validate_proxies(
     diags
 }
 
-#[allow(clippy::too_many_arguments)]
 fn validate_one_proxy(
     name: &str,
     body: &str,
-    line: usize,
-    file: &Option<PathBuf>,
+    site: DiagnosticSite<'_>,
     wg_sections: &BTreeSet<String>,
     tailscale_sections: &BTreeSet<String>,
-    unknown_type_as_error: bool,
-    schema_errors_as_error: bool,
+    strictness: SchemaStrictness,
     diags: &mut Vec<Diagnostic>,
 ) {
+    let DiagnosticSite { line, file } = site;
+    let SchemaStrictness {
+        unknown_type_as_error,
+        schema_as_error: schema_errors_as_error,
+    } = strictness;
     if body.trim().is_empty() {
         diags.push(Diagnostic {
             severity: Severity::Error,

@@ -54,3 +54,17 @@ impl ValidationReport {
         }
     }
 }
+
+/// Where an entry being validated came from.
+#[derive(Clone, Copy)]
+pub(crate) struct DiagnosticSite<'a> {
+    pub(crate) line: usize,
+    pub(crate) file: &'a Option<PathBuf>,
+}
+
+/// Whether unknown types and schema violations are errors or warnings.
+#[derive(Clone, Copy)]
+pub(crate) struct SchemaStrictness {
+    pub(crate) unknown_type_as_error: bool,
+    pub(crate) schema_as_error: bool,
+}

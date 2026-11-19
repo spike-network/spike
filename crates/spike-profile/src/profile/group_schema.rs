@@ -7,9 +7,8 @@
 //! - https://manual.nssurge.com/policy-group/policy-including.html
 
 use crate::profile::ast::{Entry, Profile};
-use crate::profile::diag::{Diagnostic, Severity};
+use crate::profile::diag::{Diagnostic, DiagnosticSite, SchemaStrictness, Severity};
 use std::collections::{BTreeMap, BTreeSet};
-use std::path::PathBuf;
 
 /// Default refresh interval for remote policy-path resources, in seconds.
 pub const DEFAULT_POLICY_PATH_UPDATE_INTERVAL_SECONDS: u64 = 86400;
@@ -225,11 +224,12 @@ pub fn validate_groups(
                 } => validate_one_group(
                     name,
                     body,
-                    *line,
-                    file,
+                    DiagnosticSite { line: *line, file },
                     policies,
-                    unknown_type_as_error,
-                    schema_as_error,
+                    SchemaStrictness {
+                        unknown_type_as_error,
+                        schema_as_error,
+                    },
                     check_members,
                     &mut diags,
                 ),
@@ -253,18 +253,20 @@ pub fn validate_groups(
     diags
 }
 
-#[allow(clippy::too_many_arguments)]
 fn validate_one_group(
     name: &str,
     body: &str,
-    line: usize,
-    file: &Option<PathBuf>,
+    site: DiagnosticSite<'_>,
     policies: &BTreeSet<String>,
-    unknown_type_as_error: bool,
-    schema_as_error: bool,
+    strictness: SchemaStrictness,
     check_members: bool,
     diags: &mut Vec<Diagnostic>,
 ) {
+    let DiagnosticSite { line, file } = site;
+    let SchemaStrictness {
+        unknown_type_as_error,
+        schema_as_error,
+    } = strictness;
     let parsed = match parse_group_body(body) {
         Ok(p) => p,
         Err(msg) => {
