@@ -12,7 +12,7 @@ pub use request::{EditorAuthorizationRequest, EditorDraftProbeRequest, RuntimeRe
 
 use anyhow::{Context, Result, anyhow};
 use serde::{Deserialize, Serialize};
-use serde_json::{Value, json};
+use serde_json::Value;
 use spike_core::runtime::{
     ControlPlane, DirectoryOverrides, GatewayConfig, LinuxRouteConfig, LogFormat, RunOptions,
     RuntimeControl, RuntimeDirectories, RuntimeLimits, TunDeviceConfig,
@@ -629,7 +629,7 @@ unsafe fn attach_managed_tun(
                 .await
                 .context("attaching managed TUN timed out")?
             })?;
-            Ok(json!({ "attached": true }))
+            Ok(serde_json::json!({ "attached": true }))
         })())
     }
     #[cfg(not(target_os = "macos"))]
@@ -655,7 +655,7 @@ pub unsafe extern "C" fn spike_runtime_detach_helper_tun(
                     .await
                     .context("detaching managed TUN timed out")?
             })?;
-            Ok(json!({ "attached": false }))
+            Ok(serde_json::json!({ "attached": false }))
         })())
     }
     #[cfg(not(target_os = "macos"))]
@@ -983,6 +983,7 @@ mod tests {
     mod editor_save_acceptance;
     use super::*;
     use crate::request::editor_authorization_view;
+    use serde_json::json;
     use spike_core::runtime::ProviderRefreshRequestError;
     use spike_core::runtime::{OutboundMode, ProviderRefreshTaskNotFound};
     use std::io::{Read, Write};
