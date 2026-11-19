@@ -420,6 +420,42 @@
       ],
       "type": "object"
     },
+    "ControlConnectionLiveStat": {
+      "description": "Traffic counters of one live connection. They change without a metadata\nrevision, so `ControlConnectionsChanges` lists them for every live\nconnection instead of re-sending whole records.",
+      "properties": {
+        "download_bytes": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "duration_ms": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "id": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "modified": {
+          "type": "boolean"
+        },
+        "upload_bytes": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "id",
+        "upload_bytes",
+        "download_bytes",
+        "duration_ms",
+        "modified"
+      ],
+      "type": "object"
+    },
     "ControlConnectionMetrics": {
       "properties": {
         "failed_total": {
@@ -561,6 +597,177 @@
         "sequence",
         "live",
         "recent"
+      ],
+      "type": "object"
+    },
+    "ControlConnectionsChanges": {
+      "description": "Changes to the `ControlConnections` lists relative to a cursor from an\nearlier `ControlConnectionsChanges` response.\n\nTo apply a response: drop `removed_live_ids` from the live map, upsert\n`live` by id, then overwrite the counters of every connection named in\n`live_stats`. Rebuild the recent list from `recent_ids`, taking records\nfrom `recent` or from those already held. When `reset` is true, discard\neverything held first: `live` and `recent` are then complete and\n`removed_live_ids` is empty. Send `cursor` back as `since` next time.",
+      "properties": {
+        "cursor": {
+          "description": "Opaque cursor naming the connection log instance, `revision`, the\nnumber of finished connections and the memory filter in force.",
+          "type": "string"
+        },
+        "live": {
+          "description": "Live connections added or changed after the cursor, ascending id.",
+          "items": {
+            "$ref": "#/$defs/ControlConnection"
+          },
+          "type": "array"
+        },
+        "live_stats": {
+          "description": "Current counters of every visible live connection, ascending id.",
+          "items": {
+            "$ref": "#/$defs/ControlConnectionLiveStat"
+          },
+          "type": "array"
+        },
+        "ok": {
+          "type": "boolean"
+        },
+        "recent": {
+          "description": "Connections finished after the cursor, newest first. Finished records\nnever change.",
+          "items": {
+            "$ref": "#/$defs/ControlConnection"
+          },
+          "type": "array"
+        },
+        "recent_ids": {
+          "description": "The complete recent order, newest first; ids missing here have left\nthe recent list.",
+          "items": {
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "type": "array"
+        },
+        "removed_live_ids": {
+          "description": "Live ids that ended, or stopped passing the memory filter, after the\ncursor.",
+          "items": {
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "type": "array"
+        },
+        "reset": {
+          "description": "The cursor was missing, malformed, from another instance, issued under\na different memory filter, or older than the retained removal history.",
+          "type": "boolean"
+        },
+        "revision": {
+          "description": "Connection state revision this response reflects. It only increases\nwithin one connection log instance and equals `sequence` in\n`ControlConnections` and `revision` in `ControlConnectionsSummary`.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "schema_version": {
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "schema_version",
+        "ok",
+        "cursor",
+        "revision",
+        "reset",
+        "live",
+        "removed_live_ids",
+        "live_stats",
+        "recent",
+        "recent_ids"
+      ],
+      "type": "object"
+    },
+    "ControlConnectionsSummary": {
+      "description": "Connection counters that are cheap to read often. Counts cover every\nconnection, whatever the HTTP capture memory filter hides in lists.",
+      "properties": {
+        "active_download_bytes": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "active_upload_bytes": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "download_bytes_per_second": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "failed_total": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "finished_total": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "kill_requests_total": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "live": {
+          "format": "uint",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "ok": {
+          "type": "boolean"
+        },
+        "recent": {
+          "description": "Finished connections held in the recent list, before filtering.",
+          "format": "uint",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "revision": {
+          "description": "Connection state revision; compare with `revision` of the last\napplied `ControlConnectionsChanges` to know whether a fetch is needed.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "schema_version": {
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "started_total": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "succeeded_total": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "upload_bytes_per_second": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "schema_version",
+        "ok",
+        "revision",
+        "live",
+        "recent",
+        "started_total",
+        "finished_total",
+        "succeeded_total",
+        "failed_total",
+        "kill_requests_total",
+        "active_upload_bytes",
+        "active_download_bytes",
+        "upload_bytes_per_second",
+        "download_bytes_per_second"
       ],
       "type": "object"
     },
@@ -2309,6 +2516,42 @@
         "schema_version",
         "ok",
         "settings",
+        "captured_requests",
+        "captured_bytes"
+      ],
+      "type": "object"
+    },
+    "ControlHttpCaptureSummary": {
+      "description": "HTTP capture state that is cheap to read often.",
+      "properties": {
+        "captured_bytes": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "captured_requests": {
+          "format": "uint",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "cursor": {
+          "description": "Pass as `since` to the changes feed to continue from this revision.",
+          "type": "string"
+        },
+        "enabled": {
+          "type": "boolean"
+        },
+        "revision": {
+          "description": "Store revision; equals `revision` of `ControlHttpCaptureChanges`.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "enabled",
+        "revision",
+        "cursor",
         "captured_requests",
         "captured_bytes"
       ],
@@ -4252,6 +4495,50 @@
         "not_ready"
       ],
       "type": "string"
+    },
+    "ControlRefreshSummary": {
+      "description": "One cheap call that tells a front end which of its views are stale.",
+      "properties": {
+        "connections": {
+          "$ref": "#/$defs/ControlConnectionsSummary"
+        },
+        "event_namespace": {
+          "type": "string"
+        },
+        "event_sequence": {
+          "description": "Latest event sequence; the stream resumes from it.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "http_capture": {
+          "$ref": "#/$defs/ControlHttpCaptureSummary"
+        },
+        "ok": {
+          "type": "boolean"
+        },
+        "runtime_revision": {
+          "description": "Runtime configuration revision, as in `ControlMetrics`.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "schema_version": {
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "schema_version",
+        "ok",
+        "runtime_revision",
+        "event_namespace",
+        "event_sequence",
+        "connections",
+        "http_capture"
+      ],
+      "type": "object"
     },
     "ControlReload": {
       "description": "Stable successful `/reload` response consumed by `spike reload`.",

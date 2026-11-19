@@ -22,6 +22,7 @@ pub const CONTROL_GROUP_TEST_TASK_SCHEMA_VERSION: u32 = 1;
 pub const CONTROL_THROUGHPUT_TEST_SCHEMA_VERSION: u32 = 1;
 pub const CONTROL_CONNECTION_SCHEMA_VERSION: u32 = 1;
 pub const CONTROL_HTTP_CAPTURE_SCHEMA_VERSION: u32 = 1;
+pub const CONTROL_REFRESH_SCHEMA_VERSION: u32 = 1;
 pub const CONTROL_GEOIP_SCHEMA_VERSION: u32 = 1;
 pub const CONTROL_HTTP_PROBE_SCHEMA_VERSION: u32 = 1;
 pub const CONTROL_RULE_USAGE_SCHEMA_VERSION: u32 = 1;
@@ -175,6 +176,7 @@ impl ControlApiInfo {
                 ("ip_rewrite_metrics".into(), 1),
                 ("panels".into(), 1),
                 ("network_context".into(), 1),
+                ("refresh_model".into(), 1),
             ]),
         }
     }
@@ -2050,6 +2052,110 @@ pub struct ControlConnections {
     /// the requested cursor; absent when `recent` is complete.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub recent_ids: Option<Vec<u64>>,
+}
+
+/// Traffic counters of one live connection. They change without a metadata
+/// revision, so `ControlConnectionsChanges` lists them for every live
+/// connection instead of re-sending whole records.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+pub struct ControlConnectionLiveStat {
+    pub id: u64,
+    pub upload_bytes: u64,
+    pub download_bytes: u64,
+    pub duration_ms: u64,
+    pub modified: bool,
+}
+
+/// Changes to the `ControlConnections` lists relative to a cursor from an
+/// earlier `ControlConnectionsChanges` response.
+///
+/// To apply a response: drop `removed_live_ids` from the live map, upsert
+/// `live` by id, then overwrite the counters of every connection named in
+/// `live_stats`. Rebuild the recent list from `recent_ids`, taking records
+/// from `recent` or from those already held. When `reset` is true, discard
+/// everything held first: `live` and `recent` are then complete and
+/// `removed_live_ids` is empty. Send `cursor` back as `since` next time.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+pub struct ControlConnectionsChanges {
+    pub schema_version: u32,
+    pub ok: bool,
+    /// Opaque cursor naming the connection log instance, `revision`, the
+    /// number of finished connections and the memory filter in force.
+    pub cursor: String,
+    /// Connection state revision this response reflects. It only increases
+    /// within one connection log instance and equals `sequence` in
+    /// `ControlConnections` and `revision` in `ControlConnectionsSummary`.
+    pub revision: u64,
+    /// The cursor was missing, malformed, from another instance, issued under
+    /// a different memory filter, or older than the retained removal history.
+    pub reset: bool,
+    /// Live connections added or changed after the cursor, ascending id.
+    pub live: Vec<ControlConnection>,
+    /// Live ids that ended, or stopped passing the memory filter, after the
+    /// cursor.
+    pub removed_live_ids: Vec<u64>,
+    /// Current counters of every visible live connection, ascending id.
+    pub live_stats: Vec<ControlConnectionLiveStat>,
+    /// Connections finished after the cursor, newest first. Finished records
+    /// never change.
+    pub recent: Vec<ControlConnection>,
+    /// The complete recent order, newest first; ids missing here have left
+    /// the recent list.
+    pub recent_ids: Vec<u64>,
+}
+
+/// Connection counters that are cheap to read often. Counts cover every
+/// connection, whatever the HTTP capture memory filter hides in lists.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+pub struct ControlConnectionsSummary {
+    pub schema_version: u32,
+    pub ok: bool,
+    /// Connection state revision; compare with `revision` of the last
+    /// applied `ControlConnectionsChanges` to know whether a fetch is needed.
+    pub revision: u64,
+    pub live: usize,
+    /// Finished connections held in the recent list, before filtering.
+    pub recent: usize,
+    pub started_total: u64,
+    pub finished_total: u64,
+    pub succeeded_total: u64,
+    pub failed_total: u64,
+    pub kill_requests_total: u64,
+    pub active_upload_bytes: u64,
+    pub active_download_bytes: u64,
+    pub upload_bytes_per_second: u64,
+    pub download_bytes_per_second: u64,
+}
+
+/// HTTP capture state that is cheap to read often.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+pub struct ControlHttpCaptureSummary {
+    pub enabled: bool,
+    /// Store revision; equals `revision` of `ControlHttpCaptureChanges`.
+    pub revision: u64,
+    /// Pass as `since` to the changes feed to continue from this revision.
+    pub cursor: String,
+    pub captured_requests: usize,
+    pub captured_bytes: u64,
+}
+
+/// One cheap call that tells a front end which of its views are stale.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+pub struct ControlRefreshSummary {
+    pub schema_version: u32,
+    pub ok: bool,
+    /// Runtime configuration revision, as in `ControlMetrics`.
+    pub runtime_revision: u64,
+    pub event_namespace: String,
+    /// Latest event sequence; the stream resumes from it.
+    pub event_sequence: u64,
+    pub connections: ControlConnectionsSummary,
+    pub http_capture: ControlHttpCaptureSummary,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
