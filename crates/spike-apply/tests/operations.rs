@@ -1873,6 +1873,108 @@ fn core_recovery_validates_preimages_and_restores_an_uncommitted_rollback_slot()
 }
 
 #[test]
+fn core_recovery_rejects_invalid_journals_before_touching_the_service() {
+    for (field, invalid) in [
+        ("previous", None),
+        ("previous", Some("symlink")),
+        ("was-running", Some("invalid")),
+        ("worker-pid", Some("invalid")),
+        ("mutation-intent", Some("100-2")),
+        ("committed", Some("100-2")),
+    ]
+    .into_iter()
+    .chain(
+        ["mutation-intent", "committed", "restored"]
+            .into_iter()
+            .flat_map(|field| {
+                ["", "not-an-operation", "symlink", "directory"]
+                    .into_iter()
+                    .map(move |invalid| (field, Some(invalid)))
+            }),
+    ) {
+        let fixture = transaction_fixture();
+        write_legacy_engine(&fixture);
+        let dir = stage_legacy_core_journal(
+            &fixture,
+            &[
+                ("operation-id", "100-1"),
+                ("worker-pid", "42"),
+                ("had-binary", "1"),
+                ("was-running", "1"),
+                ("mutation-intent", "100-1"),
+                ("previous", "mock-previous"),
+            ],
+        );
+        let path = dir.join(field);
+        if path.exists() {
+            fs::remove_file(&path).unwrap();
+        }
+        match invalid {
+            None => {}
+            Some("directory") => fs::create_dir(&path).unwrap(),
+            Some("symlink") => {
+                let foreign = fixture.path("mock-foreign");
+                fs::write(&foreign, "100-1").unwrap();
+                std::os::unix::fs::symlink(foreign, &path).unwrap();
+            }
+            Some(contents) => fs::write(&path, contents).unwrap(),
+        }
+        let engine = bytes(&fixture, "bin/mock-binary");
+        let recovery = submit(&fixture, "core-rollback", None);
+        let result = fixture.terminal(&recovery);
+        assert_eq!(result["phase"], "rollback_failed", "{field}: {invalid:?}");
+        assert_eq!(bytes(&fixture, "bin/mock-binary"), engine);
+        assert!(!fixture.path("init.log").exists());
+        assert!(dir.is_dir());
+    }
+}
+
+#[test]
+fn core_recovery_cleans_owned_staging_and_removes_uncommitted_first_install() {
+    for marker in ["prepared", "committed", "mutation-intent"] {
+        let fixture = transaction_fixture();
+        write_legacy_engine(&fixture);
+        let journal = stage_legacy_core_journal(
+            &fixture,
+            &[
+                ("operation-id", "100-1"),
+                ("worker-pid", "42"),
+                ("had-binary", "0"),
+                ("was-running", "0"),
+            ],
+        );
+        if marker != "prepared" {
+            fs::write(journal.join("mutation-intent"), "100-1").unwrap();
+        }
+        if marker == "committed" {
+            fs::write(journal.join("committed"), "100-1").unwrap();
+        }
+        let owned = [
+            "bin/mock-binary.new.42",
+            "bin/mock-binary.restore.42",
+            "state/core/spike.rollback.tmp.42",
+        ];
+        let unrelated = "bin/mock-binary.new.43";
+        for staged in owned.into_iter().chain([unrelated]) {
+            fs::write(fixture.path(staged), "mock-stage").unwrap();
+        }
+        let engine = bytes(&fixture, "bin/mock-binary");
+        let recovery = submit(&fixture, "core-rollback", None);
+        assert_eq!(fixture.terminal(&recovery)["result"], "succeeded");
+        if marker == "mutation-intent" {
+            assert!(!fixture.path("bin/mock-binary").exists());
+        } else {
+            assert_eq!(bytes(&fixture, "bin/mock-binary"), engine);
+            assert!(!fixture.path("init.log").exists());
+        }
+        assert!(!fixture.path("running").exists());
+        assert!(!journal.exists());
+        assert!(owned.iter().all(|name| !fixture.path(name).exists()));
+        assert!(fixture.path(unrelated).is_file());
+    }
+}
+
+#[test]
 fn committed_core_install_recovers_a_failed_final_sync_without_rollback() {
     let fixture = transaction_fixture();
     write_legacy_engine(&fixture);
