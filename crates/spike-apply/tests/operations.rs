@@ -2094,6 +2094,174 @@ fn killed_worker_recovers_from_durable_intent_after_volatile_state_is_lost() {
 }
 
 #[test]
+fn configuration_recovery_rejects_invalid_evidence_without_mutation() {
+    let fixture = transaction_fixture();
+    let baseline = submit(&fixture, "apply", None);
+    assert_eq!(fixture.terminal(&baseline)["result"], "succeeded");
+    let init = fixture.path("bin/mock-init");
+    let script = fs::read_to_string(&init).unwrap();
+    let original_start = "start|restart) : > \"$MOCK_ROOT/running\" ;;";
+    assert!(script.contains(original_start));
+    fs::write(
+        &init,
+        script.replace(
+            original_start,
+            r#"
+            start)
+                : > "$MOCK_ROOT/running"
+                kill -KILL "$(cat "$SPIKE_RUN/lock/pid")" ;;
+            restart) : > "$MOCK_ROOT/running" ;;
+            "#,
+        ),
+    )
+    .unwrap();
+    let interrupted = submit(&fixture, "start", None);
+    fixture.wait(&interrupted, |state| state["phase"] == "interrupted");
+    let journal = fixture.path("state/configuration-recovery");
+    assert!(journal.join("runtime-intent").is_file());
+    let service_actions = bytes(&fixture, "init.log");
+    let effective = bytes(&fixture, "etc/effective.conf");
+    let saved = bytes(&fixture, "spike.uci");
+    let snapshot = fixture.path("state/active.snapshot");
+    let original_snapshot = fs::read(&snapshot).unwrap();
+    let assert_unchanged = || {
+        assert_eq!(bytes(&fixture, "init.log"), service_actions);
+        assert_eq!(bytes(&fixture, "etc/effective.conf"), effective);
+        assert_eq!(bytes(&fixture, "spike.uci"), saved);
+        assert!(fixture.path("running").is_file());
+        assert!(journal.is_dir());
+    };
+
+    let operations_before = fs::read_dir(fixture.path("operations")).unwrap().count();
+    for action in ["apply", "start", "stop", "restart", "profile-delete"] {
+        assert_eq!(
+            fixture.reply(&["submit", action, "mock.conf"], 4)["recovery_required"],
+            true
+        );
+    }
+    assert_eq!(
+        fs::read_dir(fixture.path("operations")).unwrap().count(),
+        operations_before
+    );
+    let core_conflict = fixture.path("state/core/recovery");
+    fs::create_dir_all(&core_conflict).unwrap();
+    for action in [
+        "apply",
+        "reload",
+        "restart",
+        "config-recover",
+        "capture-recover",
+        "profile-recover",
+    ] {
+        let rejection = fixture.reply(&["submit", action], 4);
+        assert_eq!(rejection["recovery_required"], true);
+        assert!(
+            rejection["error"]
+                .as_str()
+                .unwrap()
+                .contains("core-rollback")
+        );
+    }
+    assert_eq!(
+        fs::read_dir(fixture.path("operations")).unwrap().count(),
+        operations_before
+    );
+    assert_unchanged();
+    fs::remove_dir(core_conflict).unwrap();
+
+    let settled = journal.join("settled.json");
+    let fifo = fixture.path("mock-completion-pipe");
+    let raw = std::ffi::CString::new(fifo.as_os_str().as_encoded_bytes()).unwrap();
+    // SAFETY: raw points into the test's private temporary directory.
+    assert_eq!(unsafe { libc::mkfifo(raw.as_ptr(), 0o600) }, 0);
+    for kind in ["fifo", "symlink", "directory"] {
+        match kind {
+            "fifo" => fs::rename(&fifo, &settled).unwrap(),
+            "symlink" => std::os::unix::fs::symlink(&fifo, &settled).unwrap(),
+            _ => fs::create_dir(&settled).unwrap(),
+        }
+        let mut status = fixture
+            .prepare_command(&["status", &interrupted])
+            .stdout(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+        while status.try_wait().unwrap().is_none() {
+            if std::time::Instant::now() >= deadline {
+                status.kill().unwrap();
+                status.wait().unwrap();
+                panic!("status blocked on {kind} completion evidence");
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        let output = status.wait_with_output().unwrap();
+        assert!(output.status.success());
+        assert_eq!(
+            serde_json::from_slice::<Value>(&output.stdout).unwrap()["phase"],
+            "interrupted"
+        );
+        assert_unchanged();
+        match kind {
+            "fifo" => fs::rename(&settled, &fifo).unwrap(),
+            "symlink" => fs::remove_file(&settled).unwrap(),
+            _ => fs::remove_dir(&settled).unwrap(),
+        }
+    }
+
+    for (field, invalid) in [
+        ("baseline/active.uci", "mock-corrupt"),
+        ("action", "core-install"),
+        ("started-at", "1:2"),
+        ("operation-id", "../mock-outside"),
+        ("profile-root", "/mock-invalid"),
+        ("mutation-intent", "100-2"),
+        ("version", "99"),
+    ] {
+        let path = journal.join(field);
+        let original = fs::read(&path).unwrap();
+        fs::write(&path, invalid).unwrap();
+        let recovery = submit(&fixture, "config-recover", None);
+        assert_eq!(
+            fixture.terminal(&recovery)["phase"],
+            "recovery_failed",
+            "{field}"
+        );
+        assert_unchanged();
+        fs::write(&path, original).unwrap();
+    }
+
+    let mut replaced_snapshot = original_snapshot.clone();
+    replaced_snapshot.extend_from_slice(b"mock-new-generation");
+    fs::write(&snapshot, &replaced_snapshot).unwrap();
+    let recovery = submit(&fixture, "config-recover", None);
+    let status = fixture.terminal(&recovery);
+    assert_eq!(status["phase"], "recovery_failed", "{status}");
+    assert_eq!(fs::read(&snapshot).unwrap(), replaced_snapshot);
+    assert_unchanged();
+    fs::write(&snapshot, original_snapshot).unwrap();
+
+    let conflict = fixture.path("state/profile-recovery");
+    fs::create_dir(&conflict).unwrap();
+    let recovery = submit(&fixture, "config-recover", None);
+    assert_eq!(fixture.terminal(&recovery)["phase"], "recovery_failed");
+    assert_unchanged();
+    fs::remove_dir(&conflict).unwrap();
+    let intent = journal.join("mutation-intent");
+    let original_intent = fs::read(&intent).unwrap();
+    fs::remove_file(&intent).unwrap();
+    std::os::unix::fs::symlink(journal.join("operation-id"), &intent).unwrap();
+    let recovery = submit(&fixture, "config-recover", None);
+    assert_eq!(fixture.terminal(&recovery)["phase"], "recovery_failed");
+    assert_unchanged();
+    fs::remove_file(&intent).unwrap();
+    fs::write(intent, original_intent).unwrap();
+    let recovery = submit(&fixture, "config-recover", None);
+    assert_eq!(fixture.terminal(&recovery)["result"], "succeeded");
+    assert!(!fixture.path("running").exists());
+    assert!(!journal.exists());
+}
+
+#[test]
 fn profile_recovery_reads_the_legacy_journal_and_keeps_the_source_outcome() {
     let fixture = transaction_fixture();
     let state = fixture.record("100-1", "running");
