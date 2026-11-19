@@ -281,7 +281,9 @@ fn spawn_reference_upstream(
 
 fn assert_dns_rcode(message: &[u8], rcode: u16) {
     assert_eq!(u16::from_be_bytes([message[2], message[3]]) & 0xf, rcode);
-    assert_eq!(&message[6..12], &[0; 6]);
+    // NXDOMAIN carries one synthetic SOA so stub resolvers can negative-cache it.
+    let authority = u8::from(rcode == 3);
+    assert_eq!(&message[6..12], &[0, 0, 0, authority, 0, 0]);
 }
 
 fn with_edns(mut query: Vec<u8>, payload_size: u16) -> Vec<u8> {
