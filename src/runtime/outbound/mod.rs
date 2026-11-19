@@ -1434,63 +1434,36 @@ pub async fn dial_with_transport(
             ws_headers,
             ws_http_upgrade,
         } => {
-            if let Some(mut t) = transport {
-                if *tls {
-                    t = crate::runtime::transport::tls::wrap_tls_stream_proxy_configured_with_identity(
-                        t,
-                        server,
-                        crate::runtime::transport::tls::TlsSettings {
-                            sni: sni.as_deref(),
-                            skip_cert_verify: *skip_cert_verify,
-                            fingerprint: *server_cert_fingerprint_sha256,
-                            alpn,
-                            verify_name: server_cert_verify_name.as_deref(),
-                            client_identity: client_identity.as_deref(),
-                        },
-                    )
-                    .await
-                    .context("vmess TLS over underlying-proxy")?;
-                }
-                if *ws {
-                    let path = ws_path.as_deref().unwrap_or("/");
-                    let headers =
-                        crate::runtime::outbound::ws::parse_ws_headers(ws_headers.as_deref())?;
-                    let (websocket_host, _) =
-                        crate::runtime::transport::tls::resolve_sni(server, sni.as_deref());
-                    t = crate::runtime::outbound::ws::upgrade_transport(
-                        t,
-                        websocket_host,
-                        *port,
-                        path,
-                        &headers,
-                        *ws_http_upgrade,
-                    )
-                    .await?;
-                }
-                vmess::dial_vmess_over(t, uuid, *security, target_host, target_port, !*aead).await
-            } else {
-                vmess::dial_vmess(
-                    server,
-                    *port,
-                    uuid,
-                    *security,
-                    *tls,
-                    sni.as_deref(),
-                    *skip_cert_verify,
-                    *server_cert_fingerprint_sha256,
+            let endpoint = vmess::VmessEndpoint {
+                server,
+                port: *port,
+                uuid,
+                security: *security,
+                legacy: !*aead,
+                use_tls: *tls,
+                tls: crate::runtime::transport::tls::TlsSettings {
+                    sni: sni.as_deref(),
+                    skip_cert_verify: *skip_cert_verify,
+                    fingerprint: *server_cert_fingerprint_sha256,
                     alpn,
-                    server_cert_verify_name.as_deref(),
-                    client_identity.as_deref(),
-                    !*aead,
+                    verify_name: server_cert_verify_name.as_deref(),
+                    client_identity: client_identity.as_deref(),
+                },
+                ws: crate::runtime::outbound::ws::WsSettings::when(
                     *ws,
                     ws_path.as_deref(),
                     ws_headers.as_deref(),
                     *ws_http_upgrade,
-                    target_host,
-                    target_port,
-                    opts,
-                )
-                .await
+                ),
+            };
+            if let Some(t) = transport {
+                let t = endpoint
+                    .wrap(t)
+                    .await
+                    .context("vmess over underlying-proxy")?;
+                vmess::dial_vmess_over(t, uuid, *security, target_host, target_port, !*aead).await
+            } else {
+                vmess::dial_vmess(&endpoint, target_host, target_port, opts).await
             }
         }
         Outbound::Vless(config) => {

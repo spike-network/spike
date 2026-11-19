@@ -595,31 +595,28 @@ async fn run_outbound_session_transport(
                     bail!("invalid datagram transport prepared for VMess")
                 }
             };
-            session_vmess(
-                reply_sink,
-                &server,
+            let dial = VmessUdpDial {
+                server,
                 sport,
-                &uuid,
+                uuid,
                 security,
-                tls,
-                sni.as_deref(),
+                use_tls: tls,
+                sni,
                 skip_cert_verify,
                 server_cert_fingerprint_sha256,
-                &alpn,
-                server_cert_verify_name.as_deref(),
-                client_identity.as_deref(),
-                !aead,
+                alpn,
+                verify_name: server_cert_verify_name,
+                client_identity: client_identity.as_deref().cloned(),
+                legacy: !aead,
                 ws,
-                ws_path.as_deref(),
-                ws_headers.as_deref(),
+                ws_path,
+                ws_headers,
                 ws_http_upgrade,
                 shadow_tls,
                 transport,
                 opts,
-                rx,
-                idle_timeout,
-            )
-            .await
+            };
+            session_vmess(reply_sink, dial, rx, idle_timeout).await
         }
         Outbound::Vless(config) => {
             let transport = match underlying {
@@ -951,53 +948,40 @@ struct VmessUdpDial {
     opts: DialOptions,
 }
 
+impl VmessUdpDial {
+    fn endpoint(&self) -> crate::runtime::outbound::vmess::VmessEndpoint<'_> {
+        crate::runtime::outbound::vmess::VmessEndpoint {
+            server: &self.server,
+            port: self.sport,
+            uuid: &self.uuid,
+            security: self.security,
+            legacy: self.legacy,
+            use_tls: self.use_tls,
+            tls: crate::runtime::transport::tls::TlsSettings {
+                sni: self.sni.as_deref(),
+                skip_cert_verify: self.skip_cert_verify,
+                fingerprint: self.server_cert_fingerprint_sha256,
+                alpn: &self.alpn,
+                verify_name: self.verify_name.as_deref(),
+                client_identity: self.client_identity.as_ref(),
+            },
+            ws: crate::runtime::outbound::ws::WsSettings::when(
+                self.ws,
+                self.ws_path.as_deref(),
+                self.ws_headers.as_deref(),
+                self.ws_http_upgrade,
+            ),
+        }
+    }
+}
+
 /// Per-destination VMess UDP (CMD=0x02) tunnels multiplexed on one policy session.
-#[allow(clippy::too_many_arguments)] // per-destination session params
 async fn session_vmess(
     reply_sink: UdpReplySink,
-    server: &str,
-    sport: u16,
-    uuid: &str,
-    security: crate::runtime::outbound::vmess::VmessSecurity,
-    use_tls: bool,
-    sni: Option<&str>,
-    skip_cert_verify: bool,
-    server_cert_fingerprint_sha256: Option<[u8; 32]>,
-    alpn: &[String],
-    verify_name: Option<&str>,
-    client_identity: Option<&crate::runtime::transport::tls::TlsClientIdentity>,
-    legacy: bool,
-    ws: bool,
-    ws_path: Option<&str>,
-    ws_headers: Option<&str>,
-    ws_http_upgrade: bool,
-    shadow_tls: Option<ShadowTlsConfig>,
-    transport: Option<StreamUnderlying>,
-    opts: DialOptions,
+    dial: VmessUdpDial,
     rx: mpsc::Receiver<UdpSessionPacket>,
     idle_timeout: Duration,
 ) -> Result<()> {
-    let dial = VmessUdpDial {
-        server: server.to_string(),
-        sport,
-        uuid: uuid.to_string(),
-        security,
-        use_tls,
-        sni: sni.map(str::to_string),
-        skip_cert_verify,
-        server_cert_fingerprint_sha256,
-        alpn: alpn.to_vec(),
-        verify_name: verify_name.map(str::to_string),
-        client_identity: client_identity.cloned(),
-        legacy,
-        ws,
-        ws_path: ws_path.map(str::to_string),
-        ws_headers: ws_headers.map(str::to_string),
-        ws_http_upgrade,
-        shadow_tls,
-        transport,
-        opts,
-    };
     run_destination_flows(
         "VMess",
         MAX_VMESS_UDP_FLOWS_PER_SESSION,
@@ -1229,44 +1213,14 @@ async fn vmess_udp_flow(
             .await?;
             crate::runtime::outbound::vmess::dial_vmess_udp_over(
                 stream,
-                &dial.server,
-                dial.sport,
-                &dial.uuid,
-                dial.security,
-                dial.use_tls,
-                dial.sni.as_deref(),
-                dial.skip_cert_verify,
-                dial.server_cert_fingerprint_sha256,
-                &dial.alpn,
-                dial.verify_name.as_deref(),
-                dial.client_identity.as_ref(),
-                dial.legacy,
-                dial.ws,
-                dial.ws_path.as_deref(),
-                dial.ws_headers.as_deref(),
-                dial.ws_http_upgrade,
+                &dial.endpoint(),
                 &destination.0,
                 destination.1,
             )
             .await?
         } else {
             crate::runtime::outbound::vmess::dial_vmess_udp(
-                &dial.server,
-                dial.sport,
-                &dial.uuid,
-                dial.security,
-                dial.use_tls,
-                dial.sni.as_deref(),
-                dial.skip_cert_verify,
-                dial.server_cert_fingerprint_sha256,
-                &dial.alpn,
-                dial.verify_name.as_deref(),
-                dial.client_identity.as_ref(),
-                dial.legacy,
-                dial.ws,
-                dial.ws_path.as_deref(),
-                dial.ws_headers.as_deref(),
-                dial.ws_http_upgrade,
+                &dial.endpoint(),
                 &destination.0,
                 destination.1,
                 dial.opts,
