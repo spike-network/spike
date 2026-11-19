@@ -2269,7 +2269,7 @@ fn profile_recovery_reads_the_legacy_journal_and_keeps_the_source_outcome() {
         &state,
         json!({"action":"profile-write","action_taken":"none"}),
     );
-    fs::write(state, old.to_string()).unwrap();
+    fs::write(&state, old.to_string()).unwrap();
     let target = fixture.path("etc/profiles/mock.conf");
     fs::write(&target, "# mock-replacement\n").unwrap();
     let recovery = fixture.path("state/profile-recovery");
@@ -2291,6 +2291,53 @@ fn profile_recovery_reads_the_legacy_journal_and_keeps_the_source_outcome() {
     }
 
     fs::write(fixture.path("state/active.snapshot"), "mock-corrupt").unwrap();
+    for (field, invalid) in [
+        ("profile-name", "../mock-outside.conf"),
+        ("mutation-intent", "symlink"),
+        ("committed", "100-2"),
+        ("restored", "mock-invalid"),
+        ("restored", "directory"),
+    ] {
+        let path = recovery.join(field);
+        let before = fs::read(&path).ok();
+        if before.is_some() {
+            fs::remove_file(&path).unwrap();
+        }
+        match invalid {
+            "symlink" => std::os::unix::fs::symlink(recovery.join("mock-absent"), &path).unwrap(),
+            "directory" => fs::create_dir(&path).unwrap(),
+            _ => fs::write(&path, invalid).unwrap(),
+        }
+        let id = submit(&fixture, "profile-recover", None);
+        assert_eq!(
+            fixture.terminal(&id)["result"],
+            "failed",
+            "{field}/{invalid}"
+        );
+        assert_eq!(fs::read(&target).unwrap(), b"# mock-replacement\n");
+        assert_eq!(
+            fs::read(recovery.join("previous.conf")).unwrap(),
+            b"# mock-previous\n"
+        );
+        assert!(!fixture.path("init.log").exists());
+        if invalid == "directory" {
+            fs::remove_dir(&path).unwrap();
+        } else {
+            fs::remove_file(&path).unwrap();
+        }
+        if let Some(before) = before {
+            fs::write(path, before).unwrap();
+        }
+    }
+    let intent = recovery.join("mutation-intent");
+    fs::remove_file(&intent).unwrap();
+    fs::write(recovery.join("committed"), "100-1").unwrap();
+    let id = submit(&fixture, "profile-recover", None);
+    assert_eq!(fixture.terminal(&id)["result"], "failed");
+    assert_eq!(fs::read(&target).unwrap(), b"# mock-replacement\n");
+    fs::remove_file(recovery.join("committed")).unwrap();
+    fs::write(intent, "100-1").unwrap();
+
     let id = submit(&fixture, "profile-recover", None);
     let status = fixture.terminal(&id);
     assert_eq!(status["result"], "succeeded", "{status}");
@@ -2301,6 +2348,27 @@ fn profile_recovery_reads_the_legacy_journal_and_keeps_the_source_outcome() {
     );
     assert_eq!(fs::read(target).unwrap(), b"# mock-previous\n");
     assert!(!recovery.exists());
+    let receipt = state.with_file_name("profile-outcome.json");
+    assert_eq!(receipt.metadata().unwrap().mode() & 0o777, 0o600);
+    let original: Value = serde_json::from_slice(&fs::read(&receipt).unwrap()).unwrap();
+    for (field, invalid) in [
+        ("operation_id", "100-2"),
+        ("action", "profile-delete"),
+        ("result", "running"),
+    ] {
+        let mut corrupted = original.clone();
+        corrupted[field] = json!(invalid);
+        fs::write(&receipt, corrupted.to_string()).unwrap();
+        assert_eq!(
+            fixture.reply(&["status", "100-1"], 0)["phase"],
+            "interrupted"
+        );
+    }
+    fs::write(&receipt, original.to_string()).unwrap();
+    assert_eq!(
+        fixture.reply(&["status", "100-1"], 0)["phase"],
+        "rolled_back"
+    );
 }
 
 #[test]
