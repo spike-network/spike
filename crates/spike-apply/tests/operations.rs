@@ -381,6 +381,77 @@ fn configuration_settlement_takes_precedence_only_with_matching_baseline() {
 }
 
 #[test]
+fn subscription_update_and_rollback_commit_the_profile_and_cache_together() {
+    let fixture = transaction_fixture();
+    fixture.script("sync", "exit 0\n");
+    let profile = fixture.path("etc/profiles/mock_subscription.conf");
+    let original = "[Rule]\nFINAL,DIRECT\n";
+    fs::write(&profile, original).unwrap();
+    fixture.script(
+        "mock-subscription",
+        r#"
+        [ "$SPIKE_APPLY_MANAGED" = 1 ]
+        [ "$1" = mock_subscription ]
+        [ -f "$SPIKE_CANDIDATE_UCI" ]
+        mkdir "$SPIKE_SUBSCRIPTION_STAGE/state"
+        printf '[Rule]\nDOMAIN,example.test,DIRECT\nFINAL,DIRECT\n' > "$SPIKE_SUBSCRIPTION_STAGE/profile.conf"
+        printf 'updated\n' > "$SPIKE_SUBSCRIPTION_STAGE/state/last_result"
+        for key in etag last_modified upload download total expire; do
+            printf '\n' > "$SPIKE_SUBSCRIPTION_STAGE/state/$key"
+        done
+        printf 'mock-etag\n' > "$SPIKE_SUBSCRIPTION_STAGE/state/etag"
+        "#,
+    );
+    fs::create_dir(fixture.path("etc/scripts")).unwrap();
+    fs::rename(
+        fixture.path("bin/mock-subscription"),
+        fixture.path("etc/scripts/update-subscription.sh"),
+    )
+    .unwrap();
+    let run = |action| {
+        let receipt = fixture.reply(&["submit", action, "mock_subscription"], 0);
+        let id = receipt["operation_id"].as_str().unwrap();
+        let outcome = fixture.terminal(id);
+        assert_eq!(outcome["phase"], "committed", "{outcome}");
+        assert_eq!(outcome["action_taken"], "none");
+        id.to_owned()
+    };
+    let id = run("subscription");
+    let updated = fs::read_to_string(&profile).unwrap();
+    assert!(updated.contains("DOMAIN,example.test,DIRECT"));
+    let state = fixture.path("state-root/subscriptions/mock_subscription");
+    assert_eq!(
+        fs::read_to_string(state.join("previous.conf")).unwrap(),
+        original
+    );
+    assert_eq!(
+        fs::read_to_string(state.join("etag")).unwrap(),
+        "mock-etag\n"
+    );
+    assert_eq!(
+        fs::read_to_string(state.join("update_operation_id"))
+            .unwrap()
+            .trim(),
+        id
+    );
+
+    let id = run("subscription-rollback");
+    assert_eq!(fs::read_to_string(&profile).unwrap(), original);
+    assert_eq!(
+        fs::read_to_string(state.join("previous.conf")).unwrap(),
+        updated
+    );
+    assert_eq!(
+        fs::read_to_string(state.join("rollback_operation_id"))
+            .unwrap()
+            .trim(),
+        id
+    );
+    assert!(!state.join("etag").exists());
+    assert!(!fixture.path("state/profile-recovery").exists());
+}
+
+#[test]
 fn subscription_retry_finishes_a_legacy_snapshot_without_running_a_transition() {
     let fixture = Fixture::new();
     fixture.script("sync", "exit 0\n");

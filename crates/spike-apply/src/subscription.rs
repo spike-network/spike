@@ -1,15 +1,16 @@
 use std::fs;
 use std::io::{self, Read};
 use std::path::Path;
+use std::process::Command;
 
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::json;
 
 use crate::configuration::{IoMessage, Session};
 use crate::lease::{read_line, read_regular};
-use crate::operation::{Paths, Record, ResultState, valid_id};
+use crate::operation::{Paths, Record, ResultState, env_path, epoch, valid_id};
 use crate::private_file::{directory, durable_copy, durable_write};
-use crate::{profile, publication, snapshot};
+use crate::{journal, profile, proof, publication, snapshot};
 
 const METADATA: [&str; 6] = [
     "etag",
@@ -24,7 +25,7 @@ const COMMITTED: &str = "The subscription Profile and cache state were committed
 const REPLAYED: &str =
     "The previous subscription state was finalized; the runtime was not applied again";
 
-#[derive(Deserialize)]
+#[derive(Deserialize, Serialize)]
 struct Intent {
     operation_id: String,
     section: String,
@@ -50,9 +51,204 @@ pub(crate) fn valid_section(section: &str) -> bool {
             .all(|byte| byte.is_ascii_alphanumeric() || byte == b'_')
 }
 
-pub(crate) fn replay(session: &mut Session<'_>, argument: &str) -> Result<bool, String> {
+pub(crate) fn run(session: &mut Session<'_>, section: &str) -> Result<(), String> {
     let paths = session.host.paths;
-    let baseline = &session.baseline;
+    let input = session.freeze(&[])?;
+    let name =
+        crate::source::uci(&format!("spike.{section}.name"), Some(&input)).unwrap_or_default();
+    let name = if name.is_empty() { section } else { &name };
+    let name = format!(
+        "{}.conf",
+        String::from_utf8_lossy(
+            &name
+                .bytes()
+                .map(|byte| {
+                    if byte.is_ascii_alphanumeric() || b"._-".contains(&byte) {
+                        byte
+                    } else {
+                        b'_'
+                    }
+                })
+                .collect::<Vec<_>>()
+        )
+    );
+    if !profile::valid_name(&name) {
+        return Err("Invalid subscription Profile name".into());
+    }
+    let root = paths.etc.join("profiles");
+    let state = paths.state_root.join("subscriptions").join(section);
+    let stage = session.host.dir.join("subscription-stage");
+    let rollback = session.record.action == "subscription-rollback";
+    let result = if rollback {
+        session.progress("validating", "Validating the previous subscription Profile")?;
+        let previous = state.join("previous.conf");
+        if !read_regular(&previous)
+            .and_then(|file| file.metadata())
+            .is_ok_and(|meta| meta.len() != 0)
+            || read_regular(&root.join(&name)).is_err()
+        {
+            return Err("No previous subscription Profile is available".into());
+        }
+        session
+            .host
+            .check(&previous, false)
+            .message("The previous subscription Profile is invalid")?;
+        "rolled_back".to_owned()
+    } else {
+        directory(&stage).message("Preparing subscription download failed")?;
+        session.progress("downloading", "Downloading and validating the subscription")?;
+        let status = Command::new(paths.etc.join("scripts/update-subscription.sh"))
+            .env("SPIKE_APPLY_MANAGED", "1")
+            .env("SPIKE_SUBSCRIPTION_STAGE", &stage)
+            .env("PROFILE_DIR", &root)
+            .env(
+                "SUBSCRIPTION_STATE_ROOT",
+                paths.state_root.join("subscriptions"),
+            )
+            .env("SPIKE_CTL", env_path("SPIKE_CTL", "/usr/libexec/spike-ctl"))
+            .env("SPIKE_CANDIDATE_UCI", &input)
+            .arg(section)
+            .status();
+        if !status.is_ok_and(|status| status.success()) {
+            let _ = failure(paths, &state, "download_failed");
+            return Err(
+                "Subscription download failed; the previous Profile and cache were retained".into(),
+            );
+        }
+        read_line(&stage.join("state/last_result"))
+            .message("Reading the staged subscription result failed")?
+    };
+    if result == "disabled" && !rollback {
+        session.terminal(
+            "committed",
+            ResultState::Succeeded,
+            "The subscription is disabled",
+        );
+        return Ok(());
+    }
+    let replacement = match result.as_str() {
+        "rolled_back" if rollback => Some(state.join("previous.conf")),
+        "updated" if !rollback => Some(stage.join("profile.conf")),
+        "unchanged" if !rollback => None,
+        _ => return Err("Invalid staged subscription result".into()),
+    };
+    let target = root.join(&name);
+    let selected = replacement.as_deref().unwrap_or(&target);
+    let mut content = read_regular(selected).message("Reading subscription content failed")?;
+    let size_bytes = content
+        .metadata()
+        .message("Reading subscription content failed")?
+        .len();
+    if size_bytes == 0 {
+        return Err("The subscription Profile is empty".into());
+    }
+    let digest = proof::sha256(&mut content).message("Reading subscription content failed")?;
+    let commit_dir = stage.join("commit");
+    directory(&commit_dir).message("Preparing subscription snapshot failed")?;
+    if !rollback {
+        for key in METADATA {
+            let value = read_metadata(&stage.join("state").join(key), key)
+                .message("Invalid staged subscription metadata")?;
+            write(&commit_dir, &format!("{PREFIX}{key}"), &value)
+                .message("Preparing subscription snapshot failed")?;
+        }
+    }
+    let profile = profile::Journal::prepare(session, &name, true)
+        .message("Preparing subscription Profile recovery failed")?;
+    let prepared = (|| -> io::Result<()> {
+        let rotate = replacement.is_some() && profile.had;
+        if rotate {
+            journal::copy(
+                &profile.dir.join("previous.conf"),
+                &commit_dir.join(format!("{PREFIX}previous.conf")),
+                0o600,
+            )?;
+        }
+        let intent = Intent {
+            operation_id: session.record.operation_id.clone(),
+            section: section.into(),
+            timestamp: epoch(),
+            size_bytes,
+            sha256: digest,
+            result: Some(result),
+            rotate_previous: Some(u8::from(rotate)),
+        };
+        durable_write(
+            &commit_dir.join(format!("{PREFIX}json")),
+            &serde_json::to_vec(&intent)?,
+            0o600,
+        )?;
+        Ok(())
+    })();
+    if prepared.is_err() {
+        journal::clear(&profile.dir).message("Cleaning up subscription Profile recovery failed")?;
+        return Err("Preparing subscription snapshot failed".into());
+    }
+    profile
+        .mark("mutation-intent", &session.record.operation_id)
+        .message("Recording subscription mutation intent failed")?;
+    if let Some(replacement) = replacement
+        && journal::copy(&replacement, &profile.target, 0o640).is_err()
+    {
+        return profile::undo_file(
+            session,
+            &profile,
+            "Installing the subscription Profile failed",
+        );
+    }
+    session.subscription_commit = Some(commit_dir);
+    let applied = session.apply("apply", Some(&profile));
+    let committed = proof::committed_snapshot(paths, &session.record.operation_id)
+        .is_some_and(|record| record.action == session.record.action);
+    if !committed {
+        if !rollback {
+            let _ = failure(paths, &state, "apply_failed");
+        }
+        if let Err(error) = applied {
+            if session.record.action_taken == "none" {
+                return profile::undo_file(session, &profile, &error);
+            }
+            return Err(error);
+        }
+    } else {
+        let latest = session.host.dir.join("subscription-finalize");
+        let finalized = directory(&latest)
+            .and_then(|()| snapshot::read(paths, &latest))
+            .message("Reading the committed subscription snapshot failed")
+            .and_then(|()| replay_from(session, "", &latest).map(|_| ()));
+        if finalized.is_err() {
+            session.terminal(
+                "finalize_failed",
+                ResultState::Failed,
+                "The configuration was applied but subscription state finalization failed; recovery data was retained",
+            );
+            return Ok(());
+        }
+        session.terminal("committed", ResultState::Succeeded, COMMITTED);
+    }
+    if matches!(session.record.phase.as_str(), "committed" | "rolled_back") {
+        session
+            .write_terminal()
+            .message("Recording the subscription outcome failed")?;
+        journal::clear(&profile.dir).message("Cleaning up subscription Profile recovery failed")?;
+    }
+    Ok(())
+}
+
+fn failure(paths: &Paths, state: &Path, reason: &str) -> io::Result<()> {
+    directory(&paths.state_root.join("subscriptions"))?;
+    directory(state)?;
+    write(state, "last_attempt", &epoch().to_string())?;
+    write(state, "last_error", reason)?;
+    write(state, "last_result", "failed")
+}
+
+pub(crate) fn replay(session: &mut Session<'_>, argument: &str) -> Result<bool, String> {
+    replay_from(session, argument, &session.baseline.clone())
+}
+
+fn replay_from(session: &mut Session<'_>, argument: &str, baseline: &Path) -> Result<bool, String> {
+    let paths = session.host.paths;
     let Some((intent, record)) = read_intent(baseline)
         .message("Pending subscription state could not be read; no new transition was started")?
     else {
@@ -166,7 +362,10 @@ fn finalize(
     } else {
         METADATA
             .into_iter()
-            .map(|key| read_metadata(baseline, key).map(|value| (key, value)))
+            .map(|key| {
+                read_metadata(&baseline.join(format!("{PREFIX}{key}")), key)
+                    .map(|value| (key, value))
+            })
             .collect::<io::Result<Vec<_>>>()?
     };
     directory(&paths.state_root.join("subscriptions"))?;
@@ -200,10 +399,9 @@ fn finalize(
     write(state, marker, &intent.operation_id)
 }
 
-fn read_metadata(baseline: &Path, key: &str) -> io::Result<String> {
-    let path = baseline.join(format!("{PREFIX}{key}"));
+fn read_metadata(path: &Path, key: &str) -> io::Result<String> {
     let mut text = String::new();
-    read_regular(&path)?.take(258).read_to_string(&mut text)?;
+    read_regular(path)?.take(258).read_to_string(&mut text)?;
     if text.len() > 257 {
         return Err(io::ErrorKind::InvalidData.into());
     }

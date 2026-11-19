@@ -186,6 +186,7 @@ pub(crate) fn publish(
     startup: &str,
     sources: &str,
     record: &crate::operation::Record,
+    subscription: Option<&Path>,
 ) -> io::Result<()> {
     let stage = crate::journal::staging(&paths.state)?;
     let archive = stage.path().join("snapshot");
@@ -219,6 +220,24 @@ pub(crate) fn publish(
         "active.operation.json",
         &serde_json::to_vec(record)?,
     )?;
+    if let Some(subscription) = subscription {
+        append(
+            &mut writer,
+            "active.subscription.json",
+            read_regular(&subscription.join("active.subscription.json"))?,
+        )?;
+        for entry in fs::read_dir(subscription)? {
+            let entry = entry?;
+            let name = entry.file_name();
+            let name = name.to_str().ok_or(io::ErrorKind::InvalidData)?;
+            if name != "active.subscription.json" {
+                if !name.starts_with("active.subscription.") || !allowed(name) {
+                    return Err(io::ErrorKind::InvalidData.into());
+                }
+                append(&mut writer, name, read_regular(&entry.path())?)?;
+            }
+        }
+    }
     writer.into_inner()?.sync_all()?;
 
     let verify = tempfile::tempdir_in(stage.path())?;

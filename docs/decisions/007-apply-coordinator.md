@@ -43,6 +43,8 @@ release tarball 同时包含 `spike` 与 `spike-apply`，LuCI 的 `spike/Makefil
 
 订阅提交的 `active.subscription.json` 含 `operation_id,section,timestamp,size_bytes,sha256,result,rotate_previous`。旧回滚归档可缺最后两项，默认 `rolled_back/1`。快照内 `active.operation.json` 的 ID 和动作必须匹配，节号对应的 `/var/lib/spike/subscriptions/<section>/{update_operation_id,rollback_operation_id}` 需匹配才可投影为完整成功。持锁 worker 先确认快照持久化，再原子替换所需缓存文件，最后写完成标记。同一动作、同一节的重试只补完未完成的收尾。tmpfs 丢失后可以从快照重建这次提交的收尾状态，任意更早的订阅缓存没有持久性承诺。
 
+订阅下载使用冻结的 UCI，下载器只写操作目录。Rust worker 在替换 Profile 前保留 preimage，并把待发布的订阅数据与应用配置写进同一个快照。提交后的缓存错误留待收尾；恢复该类错误时保留已发布的 Profile 和运行态。
+
 **lease 和子进程。** 沿用 `flock(LOCK_EX | LOCK_NB)` 和 FD 3 交接语义。校验已有文件与打开描述符指向同一普通 inode，拒绝链接或非预期类型。永不 unlink `lifecycle.lock`；仅在持有 lease 且 ID 匹配时清理 owner 目录。保留对未写 `lease` 的仍在运行的旧 PID owner 及旧交接的识别。submit 持锁创建记录，worker 核验传入 FD 和 ID 后接管，原子更新 pid；父进程只关闭自己的副本，绝不主动解锁共享描述。会继续变更外部状态的有限生命周期 helper 继承 lease，避免 worker 被杀后新的操作与孤儿变更并发；引擎、procd 长驻进程和不需要 lease 的查询不继承。保留原发布锁、客户端策略写锁/读 lease 和 runtime-context 锁的顺序，不持有会被 init 同路径再次获取的锁调用 init。FD 1000 是 init 的 procd 锁，启动恢复前继续关闭。INT/TERM/HUP 走受控收尾（保留退出码 130/143/129），KILL 和断电靠持久证据。
 
 **提交顺序。** 同目录私有暂存、写完、验证、rename。关键路径上先同步恢复数据和目录，再同步意图，然后允许变更；提交内容与归属标记同步后才对外承诺持久成功，清理后同步父目录。既有全局 `sync` 边界保留：快照发布之后、Core 新二进制 rename 之前、Core 回滚副本和二进制就绪且清除日志之前。同步错误不能被当作持久成功；如果 rename 已发生，保留可验证证据，下一次由证明决定收尾，不能凭一次 I/O 错误撤回已提交结果。扫描和轮询不做 flash 写入。暂存目录和备份留在需要 rename 或断电恢复的文件系统；`/var`、`/tmp` 及 `/run` 不能作为恢复凭据。

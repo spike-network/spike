@@ -13,6 +13,7 @@ pub(crate) struct Session<'a> {
     pub(crate) record: &'a mut Record,
     pub(crate) baseline: PathBuf,
     pub(crate) frozen: Option<PathBuf>,
+    pub(crate) subscription_commit: Option<PathBuf>,
     bound: Option<Identity>,
     enabled_pending: bool,
 }
@@ -27,6 +28,7 @@ impl<'a> Session<'a> {
             record,
             baseline,
             frozen: None,
+            subscription_commit: None,
             bound: None,
             enabled_pending: false,
         }
@@ -342,8 +344,15 @@ impl<'a> Session<'a> {
         commit.result = ResultState::Succeeded;
         commit.message = "The active configuration was committed".into();
         commit.updated_at = epoch();
-        snapshot::publish(self.host.paths, &input, &startup, &sources, &commit)
-            .message("Recording the active configuration failed")?;
+        snapshot::publish(
+            self.host.paths,
+            &input,
+            &startup,
+            &sources,
+            &commit,
+            self.subscription_commit.as_deref(),
+        )
+        .message("Recording the active configuration failed")?;
         let text = match action {
             "none" => "Configuration is already active",
             "stop" => "Spike is stopped",

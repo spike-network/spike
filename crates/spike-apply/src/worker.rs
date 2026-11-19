@@ -248,6 +248,7 @@ fn run_action(
     }
     match action {
         "capture-recover" => session.capture_recover(),
+        "subscription" | "subscription-rollback" => crate::subscription::run(session, argument),
         "uci-apply" => session.uci_apply(),
         "profile-write" | "profile-delete" => {
             crate::profile::mutate(session, argument, action == "profile-delete")

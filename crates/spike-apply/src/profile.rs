@@ -11,8 +11,8 @@ use crate::{host, proof, publication};
 pub(crate) struct Journal {
     pub(crate) dir: PathBuf,
     owner: String,
-    target: PathBuf,
-    had: bool,
+    pub(crate) target: PathBuf,
+    pub(crate) had: bool,
     runtime: bool,
     running: bool,
     legacy: bool,
@@ -22,7 +22,7 @@ pub(crate) struct Journal {
 }
 
 impl Journal {
-    fn prepare(session: &Session<'_>, name: &str, runtime: bool) -> io::Result<Self> {
+    pub(crate) fn prepare(session: &Session<'_>, name: &str, runtime: bool) -> io::Result<Self> {
         let paths = session.host.paths;
         let root = paths.etc.join("profiles");
         if !fs::symlink_metadata(&root)?.is_dir() {
@@ -210,7 +210,11 @@ pub(crate) fn mutate(session: &mut Session<'_>, name: &str, deleting: bool) -> R
     journal::clear(&journal.dir).message("Cleaning up Profile recovery failed")
 }
 
-fn undo_file(session: &mut Session<'_>, journal: &Journal, message: &str) -> Result<(), String> {
+pub(crate) fn undo_file(
+    session: &mut Session<'_>,
+    journal: &Journal,
+    message: &str,
+) -> Result<(), String> {
     if journal
         .restore()
         .and_then(|()| journal.mark("restored", &journal.owner))
@@ -407,7 +411,7 @@ fn await_input(dir: &Path) -> io::Result<()> {
     Err(io::ErrorKind::TimedOut.into())
 }
 
-fn valid_name(name: &str) -> bool {
+pub(crate) fn valid_name(name: &str) -> bool {
     name.ends_with(".conf")
         && !name.starts_with('.')
         && !name.contains("..")
