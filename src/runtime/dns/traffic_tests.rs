@@ -15,6 +15,18 @@ fn owned_resolver(config: DnsConfig) -> (Arc<DnsResolver>, Arc<RuntimeMetrics>) 
     (resolver, metrics)
 }
 
+/// Binds the UDP and TCP hijack listeners on independent ephemeral ports.
+/// `bind_hijack_pair` reuses the UDP port for TCP, which collides when another
+/// test already owns that TCP port; tests have no need for a shared port.
+fn bind_test_pair(ip: IpAddr) -> (UdpSocket, TcpListener, SocketAddr, SocketAddr) {
+    let bind = SocketAddr::new(ip, 0);
+    let udp = bind_hijack_udp(bind, false).unwrap();
+    let tcp = bind_hijack_tcp(bind, false).unwrap();
+    let udp_local = udp.local_addr().unwrap();
+    let tcp_local = tcp.local_addr().unwrap();
+    (udp, tcp, udp_local, tcp_local)
+}
+
 fn assert_wire(metrics: &RuntimeMetrics, sent: usize, received: usize) {
     let observed = metrics.interface_traffic_snapshot();
     assert_eq!(
@@ -490,7 +502,7 @@ async fn dns_listeners_count_queued_udp_and_persistent_tcp_on_both_families() {
                 .into(),
                 ..Default::default()
             });
-            let (udp, tcp, local) = bind_hijack_pair(SocketAddr::new(address, 0), false).unwrap();
+            let (udp, tcp, local, tcp_local) = bind_test_pair(address);
             let peer = UdpSocket::bind(SocketAddr::new(address, 0)).await.unwrap();
             let query = build_query("listener.example.test", 1).unwrap();
             // The first packet is already queued before the listener job starts.
@@ -512,7 +524,7 @@ async fn dns_listeners_count_queued_udp_and_persistent_tcp_on_both_families() {
             );
             let mut sent = length;
             let mut received = query.len();
-            let mut client = TcpStream::connect(local).await.unwrap();
+            let mut client = TcpStream::connect(tcp_local).await.unwrap();
             for _ in 0..2 {
                 client.write_u16(query.len() as u16).await.unwrap();
                 client.write_all(&query).await.unwrap();
@@ -542,8 +554,7 @@ async fn dns_udp_listener_counts_rejected_and_over_capacity_datagrams_without_re
     tokio::time::timeout(Duration::from_secs(3), async {
         for capacity in [0, 1] {
             let (resolver, metrics) = owned_resolver(DnsConfig::default());
-            let (udp, _tcp, local) =
-                bind_hijack_pair("127.0.0.1:0".parse().unwrap(), false).unwrap();
+            let (udp, _tcp, local, _) = bind_test_pair(Ipv4Addr::LOCALHOST.into());
             let listener = tokio::spawn(run_hijack_udp(
                 udp,
                 resolver,
@@ -629,7 +640,7 @@ async fn dns_listener_and_upstream_are_distinct_physical_sockets() {
             upstream.send_to(&reply, source).await.unwrap();
             (length, reply.len())
         });
-        let (udp, tcp, local) = bind_hijack_pair("127.0.0.1:0".parse().unwrap(), false).unwrap();
+        let (udp, tcp, local, _) = bind_test_pair(Ipv4Addr::LOCALHOST.into());
         let listener = tokio::spawn(run_hijack_pair(udp, tcp, resolver, false));
         let peer = UdpSocket::bind("127.0.0.1:0").await.unwrap();
         let query = build_query("forward.example.test", 1).unwrap();
@@ -663,7 +674,7 @@ async fn concurrent_dns_udp_replies_keep_each_response_and_the_physical_total() 
             .into(),
             ..Default::default()
         });
-        let (udp, tcp, local) = bind_hijack_pair("127.0.0.1:0".parse().unwrap(), false).unwrap();
+        let (udp, tcp, local, _) = bind_test_pair(Ipv4Addr::LOCALHOST.into());
         let listener = tokio::spawn(run_hijack_pair(udp, tcp, resolver, false));
         let mut queries = tokio::task::JoinSet::new();
         for id in 0..16_u16 {
