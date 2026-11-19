@@ -415,6 +415,101 @@ fn admission_distinguishes_recovery_busy_and_bad_arguments() {
 }
 
 #[test]
+fn admission_respects_the_kernel_lock_before_owner_metadata_is_published() {
+    let fixture = Fixture::new();
+    let lease = File::create(fixture.path("lifecycle.lock")).unwrap();
+    // SAFETY: the fixture exclusively owns this descriptor.
+    assert_eq!(unsafe { libc::flock(lease.as_raw_fd(), libc::LOCK_EX) }, 0);
+    assert_eq!(fixture.reply(&["submit", "apply"], 3)["busy"], true);
+    assert!(!fixture.path("lock").exists());
+    // SAFETY: release this fixture's open file description, even if it was forked.
+    assert_eq!(unsafe { libc::flock(lease.as_raw_fd(), libc::LOCK_UN) }, 0);
+
+    let foreign = fixture.path("mock-foreign");
+    fs::write(&foreign, "mock-unchanged").unwrap();
+    fs::remove_file(fixture.path("lifecycle.lock")).unwrap();
+    std::os::unix::fs::symlink(&foreign, fixture.path("lifecycle.lock")).unwrap();
+    assert_eq!(fixture.reply(&["submit", "apply"], 2)["ok"], false);
+    assert_eq!(fs::read_to_string(&foreign).unwrap(), "mock-unchanged");
+    fs::remove_file(fixture.path("lifecycle.lock")).unwrap();
+
+    fs::write(fixture.path("lock"), "mock-invalid-owner").unwrap();
+    assert_eq!(fixture.reply(&["submit", "apply"], 2)["ok"], false);
+    assert_eq!(bytes(&fixture, "lock"), b"mock-invalid-owner");
+    fs::remove_file(fixture.path("lock")).unwrap();
+    let id = submit(&fixture, "profile-delete", Some("mock.conf"));
+    let failure = fixture.terminal(&id);
+    assert_eq!(failure["phase"], "failed");
+    assert_eq!(failure["action_taken"], "none");
+    assert_eq!(
+        failure["message"],
+        "Freezing the candidate configuration failed"
+    );
+    assert!(
+        !fixture
+            .path(&format!("operations/{id}/candidate-config"))
+            .exists()
+    );
+}
+
+#[test]
+fn an_internal_worker_cannot_borrow_or_recreate_an_existing_lease() {
+    let fixture = Fixture::new();
+    let id = "100-1";
+    let state = fixture.record(id, "running");
+    fs::write(
+        &state,
+        state_with(&state, json!({"phase":"queued"})).to_string(),
+    )
+    .unwrap();
+    fs::create_dir(fixture.path("lock")).unwrap();
+    fs::write(fixture.path("lock/operation_id"), id).unwrap();
+    fs::write(fixture.path("lock/lease"), "1").unwrap();
+    let lease = File::create(fixture.path("lifecycle.lock")).unwrap();
+    // SAFETY: the fixture exclusively owns this descriptor.
+    assert_eq!(unsafe { libc::flock(lease.as_raw_fd(), libc::LOCK_EX) }, 0);
+    let worker = ["_run", id, "apply"];
+    assert_eq!(fixture.command(&worker).status.code(), Some(1));
+    // SAFETY: release this fixture's open file description before testing stale ownership.
+    assert_eq!(unsafe { libc::flock(lease.as_raw_fd(), libc::LOCK_UN) }, 0);
+    assert_eq!(fixture.command(&worker).status.code(), Some(1));
+    fs::remove_file(fixture.path("lock/lease")).unwrap();
+    fs::write(fixture.path("lock/operation_id"), "100-2").unwrap();
+    assert_eq!(fixture.command(&worker).status.code(), Some(1));
+    assert_eq!(bytes(&fixture, "lock/operation_id"), b"100-2");
+    assert_eq!(fixture.reply(&["status", id], 0)["phase"], "interrupted");
+}
+
+#[test]
+fn worker_signals_settle_and_release_the_lease_with_the_signal_exit_code() {
+    for signal in [libc::SIGTERM, libc::SIGINT, libc::SIGHUP] {
+        let fixture = Fixture::new();
+        let id = "100-1";
+        let state = fixture.record(id, "running");
+        fs::write(
+            &state,
+            state_with(&state, json!({"phase":"queued","action":"uci-apply"})).to_string(),
+        )
+        .unwrap();
+        fs::write(fixture.path("spike.uci"), "mock-config").unwrap();
+        fs::write(state.with_file_name("uci.baseline"), "mock-baseline").unwrap();
+        fs::create_dir(fixture.path("state")).unwrap();
+        fs::create_dir(fixture.path("lock")).unwrap();
+        fs::write(fixture.path("lock/operation_id"), id).unwrap();
+        let mut child = fixture
+            .prepare_command(&["_run", id, "uci-apply"])
+            .spawn()
+            .unwrap();
+        fixture.wait(id, |state| state["phase"] == "awaiting_uci");
+        // SAFETY: child is the dedicated worker started by this fixture.
+        assert_eq!(unsafe { libc::kill(child.id() as libc::pid_t, signal) }, 0);
+        assert_eq!(child.wait().unwrap().code(), Some(128 + signal));
+        assert_eq!(fixture.terminal(id)["result"], "failed");
+        assert_eq!(bytes(&fixture, "spike.uci"), b"mock-config");
+    }
+}
+
+#[test]
 fn core_release_channels_validate_the_version_before_admission() {
     let fixture = Fixture::new();
     // Accepted inputs reach the held lease without spawning a download.
