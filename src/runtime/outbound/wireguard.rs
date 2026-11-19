@@ -490,18 +490,7 @@ pub fn config_from_profile(profile: &Profile, section_name: &str) -> Result<Arc<
         }
     }
 
-    let identity_digest = config_digest(
-        &private_key,
-        self_ipv4,
-        self_ipv6,
-        &dns_servers,
-        prefer_ipv6,
-        mtu,
-        allow_peer_access,
-        listen_port,
-        &peers,
-    );
-    Ok(Arc::new(WireGuardConfig {
+    let mut config = WireGuardConfig {
         private_key,
         self_ipv4,
         self_ipv6,
@@ -511,9 +500,11 @@ pub fn config_from_profile(profile: &Profile, section_name: &str) -> Result<Arc<
         allow_peer_access,
         listen_port,
         peers,
-        identity_digest,
+        identity_digest: [0; 32],
         ignored_underlying_reported: Arc::default(),
-    }))
+    };
+    config.identity_digest = config_digest(&config);
+    Ok(Arc::new(config))
 }
 
 fn set_once<T>(slot: &mut Option<T>, value: T, name: &str) -> Result<()> {
@@ -796,18 +787,21 @@ fn parse_client_id(value: &str) -> Result<[u8; 3]> {
         .map_err(|_| anyhow::anyhow!("WireGuard peer client-id Base64 must decode to three bytes"))
 }
 
-#[allow(clippy::too_many_arguments)]
-fn config_digest(
-    private_key: &[u8; 32],
-    self_ipv4: Option<Ipv4Addr>,
-    self_ipv6: Option<Ipv6Addr>,
-    dns_servers: &[DnsServer],
-    prefer_ipv6: bool,
-    mtu: usize,
-    allow_peer_access: bool,
-    listen_port: Option<u16>,
-    peers: &[WireGuardPeerConfig],
-) -> [u8; 32] {
+/// Digest of the parsed section settings that identify a session.
+fn config_digest(config: &WireGuardConfig) -> [u8; 32] {
+    let WireGuardConfig {
+        private_key,
+        self_ipv4,
+        self_ipv6,
+        dns_servers,
+        prefer_ipv6,
+        mtu,
+        allow_peer_access,
+        listen_port,
+        peers,
+        ..
+    } = config;
+    let (prefer_ipv6, allow_peer_access) = (*prefer_ipv6, *allow_peer_access);
     let mut digest = blake3::Hasher::new();
     digest.update(private_key);
     digest.update(self_ipv4.map_or([0; 4], |ip| ip.octets()).as_slice());
@@ -1079,17 +1073,27 @@ struct PendingProbe {
     response: oneshot::Sender<std::result::Result<u64, String>>,
 }
 
-#[allow(clippy::too_many_arguments)] // Per-peer physical transport and worker ownership.
-async fn run_direct_peer(
+/// The channels and status slot a per-peer transport worker owns.
+struct PeerWorker {
     peer: usize,
+    outgoing: mpsc::Receiver<PeerOutgoing>,
+    incoming: mpsc::Sender<PeerEvent>,
+    runtime: Arc<Mutex<WireGuardSessionRuntime>>,
+}
+
+async fn run_direct_peer(
+    worker: PeerWorker,
     config: WireGuardPeerConfig,
     mut socket: Arc<UdpSocket>,
     resolver: EndpointResolver,
-    mut outgoing: mpsc::Receiver<PeerOutgoing>,
-    incoming: mpsc::Sender<PeerEvent>,
-    runtime: Arc<Mutex<WireGuardSessionRuntime>>,
     metrics: Arc<RuntimeMetrics>,
 ) {
+    let PeerWorker {
+        peer,
+        mut outgoing,
+        incoming,
+        runtime,
+    } = worker;
     let mut metered = metrics.meter_udp_socket(&socket);
     let mut buffer = vec![0; 65_535];
     let refresh_enabled = config.endpoint_host.parse::<IpAddr>().is_err();
@@ -1256,14 +1260,17 @@ async fn send_direct_peer_packet(
 }
 
 async fn run_policy_peer(
-    peer: usize,
+    worker: PeerWorker,
     endpoint_host: String,
     endpoint_port: u16,
     mut datagram: PolicyDatagram,
-    mut outgoing: mpsc::Receiver<PeerOutgoing>,
-    incoming: mpsc::Sender<PeerEvent>,
-    runtime: Arc<Mutex<WireGuardSessionRuntime>>,
 ) {
+    let PeerWorker {
+        peer,
+        mut outgoing,
+        incoming,
+        runtime,
+    } = worker;
     loop {
         tokio::select! {
             packet = outgoing.recv() => {
@@ -1609,19 +1616,30 @@ async fn send_inner_packet(
     Ok(())
 }
 
-#[allow(clippy::too_many_arguments)] // driver inputs are independently owned runtime channels
+/// The packet and command channels the tunnel driver multiplexes.
+struct DriverIo {
+    pipe: WakingPipe,
+    peer_transports: Vec<mpsc::Sender<PeerOutgoing>>,
+    peer_events: mpsc::Receiver<PeerEvent>,
+    commands: mpsc::Receiver<DriverCommand>,
+    inbound: Option<(inbound::PeerInbound, inbound::PeerInboundEgress)>,
+}
+
 async fn run_wireguard_driver(
     config: Arc<WireGuardConfig>,
-    mut pipe: WakingPipe,
     mut peers: Vec<TunnelPeer>,
-    peer_transports: Vec<mpsc::Sender<PeerOutgoing>>,
-    mut peer_events: mpsc::Receiver<PeerEvent>,
-    mut commands: mpsc::Receiver<DriverCommand>,
+    io: DriverIo,
     healthy: Arc<AtomicBool>,
     runtime: Arc<Mutex<WireGuardSessionRuntime>>,
     ecn: EcnMode,
-    inbound: Option<(inbound::PeerInbound, inbound::PeerInboundEgress)>,
 ) {
+    let DriverIo {
+        mut pipe,
+        peer_transports,
+        mut peer_events,
+        mut commands,
+        inbound,
+    } = io;
     let (mut inbound, mut inbound_egress) = inbound.unzip();
     let mut timer = tokio::time::interval(TIMER_INTERVAL);
     timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
@@ -2030,13 +2048,15 @@ impl WireGuardSession {
                     }
                     crate::runtime::dns::spawn_connector_task(
                         crate::runtime::dns::inherit_connector_dns(run_direct_peer(
-                            index,
+                            PeerWorker {
+                                peer: index,
+                                outgoing: receiver,
+                                incoming: events,
+                                runtime: Arc::clone(&runtime),
+                            },
                             config.peers[index].clone(),
                             socket,
                             Arc::clone(&endpoint_resolver),
-                            receiver,
-                            events,
-                            Arc::clone(&runtime),
                             metrics,
                         )),
                     )
@@ -2045,13 +2065,15 @@ impl WireGuardSession {
                     underlying_peers.push((index, peer_senders[index].clone()));
                     crate::runtime::dns::spawn_connector_task(
                         crate::runtime::dns::inherit_connector_dns(run_policy_peer(
-                            index,
+                            PeerWorker {
+                                peer: index,
+                                outgoing: receiver,
+                                incoming: events,
+                                runtime: Arc::clone(&runtime),
+                            },
                             endpoint_host,
                             endpoint_port,
                             datagram,
-                            receiver,
-                            events,
-                            Arc::clone(&runtime),
                         )),
                     )
                 }
@@ -2104,15 +2126,17 @@ impl WireGuardSession {
         let driver_task = crate::runtime::dns::spawn_connector_task(
             crate::runtime::dns::inherit_connector_dns(run_wireguard_driver(
                 Arc::clone(&config),
-                network_pipe,
                 peers,
-                peer_senders,
-                peer_events,
-                driver_command_rx,
+                DriverIo {
+                    pipe: network_pipe,
+                    peer_transports: peer_senders,
+                    peer_events,
+                    commands: driver_command_rx,
+                    inbound,
+                },
                 Arc::clone(&healthy),
                 Arc::clone(&runtime),
                 ecn,
-                inbound,
             )),
         );
         Ok(Arc::new(Self {
@@ -3347,13 +3371,15 @@ mod tests {
         let (send, outgoing) = mpsc::channel(4);
         let (incoming, mut received) = mpsc::channel(4);
         let worker = tokio::spawn(run_direct_peer(
-            0,
+            PeerWorker {
+                peer: 0,
+                outgoing,
+                incoming,
+                runtime: Arc::clone(&runtime),
+            },
             config,
             socket,
             Arc::new(arc_swap::ArcSwapOption::from(Some(resolver))),
-            outgoing,
-            incoming,
-            Arc::clone(&runtime),
             Arc::clone(&metrics),
         ));
         let first = b"\x04first";
