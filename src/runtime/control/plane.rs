@@ -2780,7 +2780,7 @@ impl ControlPlane {
     }
 
     test_support_fn! {
-        #[cfg(any(test, feature = "test-support"))]
+        #[cfg(feature = "test-support")]
         pub(super) async fn refresh_providers(
             &self,
             force_refresh: bool,
@@ -2791,7 +2791,7 @@ impl ControlPlane {
         }
     }
 
-    #[cfg(any(test, feature = "test-support"))]
+    #[cfg(feature = "test-support")]
     async fn reload_snapshot_with_progress(
         &self,
         scheduled_provider_refresh: bool,

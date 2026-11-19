@@ -37,6 +37,7 @@ pub(crate) struct StartupSnapshotOptions<'a> {
 impl<'a> StartupSnapshotOptions<'a> {
     /// No gateway, MTProto listener or transparent hijack, and documents are
     /// not retained.
+    #[cfg(any(test, feature = "bench-internals"))]
     pub(crate) fn new(
         bundled_geodata: &'a geoip::BundledGeodata,
         listener_security: &'a ListenerSecurityConfig,
