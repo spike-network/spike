@@ -23,6 +23,7 @@ struct RunningSpike {
     _guard: tokio::sync::MutexGuard<'static, ()>,
     child: Child,
     profile: PathBuf,
+    cache_dir: PathBuf,
     address: SocketAddr,
     socks: Option<SocketAddr>,
 }
@@ -32,7 +33,27 @@ impl Drop for RunningSpike {
         let _ = self.child.kill();
         let _ = self.child.wait();
         let _ = std::fs::remove_file(&self.profile);
+        let _ = std::fs::remove_dir_all(&self.cache_dir);
     }
+}
+
+/// Upper bound for any single wait on the Spike process or a mock peer, so a
+/// stalled exchange fails the test instead of hanging the whole suite.
+const IO_TIMEOUT: Duration = Duration::from_secs(60);
+
+/// Sends one HTTP/1.1 request with `Connection: close` and reads the complete
+/// response, failing the test if the exchange does not finish in time.
+async fn exchange_close(address: SocketAddr, head: &str) -> String {
+    let request = format!("{head}Connection: close\r\n\r\n");
+    tokio::time::timeout(IO_TIMEOUT, async {
+        let mut client = TcpStream::connect(address).await.unwrap();
+        client.write_all(request.as_bytes()).await.unwrap();
+        let mut response = Vec::new();
+        client.read_to_end(&mut response).await.unwrap();
+        String::from_utf8(response).unwrap()
+    })
+    .await
+    .expect("timed out waiting for Spike response")
 }
 
 fn reserve_port() -> u16 {
@@ -101,10 +122,24 @@ async fn start_spike_inner(profile_body: String, socks: bool) -> RunningSpike {
         NEXT_TEMP_ID.fetch_add(1, Ordering::Relaxed)
     ));
     std::fs::write(&profile, profile_body).unwrap();
+    // Remote Map Local bodies are cached by URL. Without a private cache a
+    // previous run that used the same ephemeral port satisfies the fetch from
+    // disk and the mock file server is never contacted.
+    let cache_dir = std::env::temp_dir().join(format!(
+        "spike-http-inspect-cache-{}-{}-{}",
+        std::process::id(),
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos(),
+        NEXT_TEMP_ID.fetch_add(1, Ordering::Relaxed)
+    ));
     let mut args = vec![
         "run".into(),
         "--file".into(),
         profile.to_str().unwrap().to_string(),
+        "--cache-dir".into(),
+        cache_dir.to_str().unwrap().to_string(),
         "--listen".into(),
         "127.0.0.1".into(),
         "--http-port".into(),
@@ -126,11 +161,14 @@ async fn start_spike_inner(profile_body: String, socks: bool) -> RunningSpike {
         _guard: guard,
         child,
         profile,
+        cache_dir,
         address,
         socks: socks_address,
     };
     let ready = socks_address.unwrap_or(address);
-    for _ in 0..200 {
+    // Startup can be slow on a loaded machine; allow a generous deadline.
+    let deadline = tokio::time::Instant::now() + IO_TIMEOUT;
+    while tokio::time::Instant::now() < deadline {
         if TcpStream::connect(ready).await.is_ok() {
             return runtime;
         }
@@ -413,14 +451,11 @@ async fn map_local_returns_text_without_origin() {
             .into(),
     )
     .await;
-    let mut client = TcpStream::connect(spike.address).await.unwrap();
-    client
-        .write_all(b"GET http://mock.example.test/json HTTP/1.1\r\nHost: mock.example.test\r\n\r\n")
-        .await
-        .unwrap();
-    let mut response = Vec::new();
-    client.read_to_end(&mut response).await.unwrap();
-    let response = String::from_utf8(response).unwrap();
+    let response = exchange_close(
+        spike.address,
+        "GET http://mock.example.test/json HTTP/1.1\r\nHost: mock.example.test\r\n",
+    )
+    .await;
     assert!(response.starts_with("HTTP/1.1 500 "), "{response}");
     assert!(response.contains("{}"), "{response}");
 }
@@ -474,18 +509,32 @@ hello",
 async fn map_local_fetches_remote_file_without_origin() {
     let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
     let file_addr = listener.local_addr().unwrap();
-    let file_task = tokio::spawn(async move {
-        let (mut socket, _) = listener.accept().await.unwrap();
-        let mut buf = vec![0; 1024];
-        let _ = socket.read(&mut buf).await;
-        let body = br#"{"remote":true}"#;
-        let response = format!(
-            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
-            body.len()
-        );
-        let _ = socket.write_all(response.as_bytes()).await;
-        let _ = socket.write_all(body).await;
-    });
+    let hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    // Serve any number of connections: the fetch may be retried or happen at
+    // any point, and the test must not depend on when (or whether) it occurs.
+    let file_task = {
+        let hits = Arc::clone(&hits);
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut socket, _)) = listener.accept().await else {
+                    continue;
+                };
+                hits.fetch_add(1, Ordering::Relaxed);
+                tokio::spawn(async move {
+                    let mut buf = vec![0; 1024];
+                    let _ = socket.read(&mut buf).await;
+                    let body = br#"{"remote":true}"#;
+                    let response = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        body.len()
+                    );
+                    let _ = socket.write_all(response.as_bytes()).await;
+                    let _ = socket.write_all(body).await;
+                    let _ = socket.shutdown().await;
+                });
+            }
+        })
+    };
     let spike = start_spike(format!(
         "[General]\nloglevel = error\n\
          [Map Local]\n^http://mock.example.test/remote data-type=file data=\"http://127.0.0.1:{}/payload.json\"\n\
@@ -493,22 +542,21 @@ async fn map_local_fetches_remote_file_without_origin() {
         file_addr.port()
     ))
     .await;
-    file_task.await.unwrap();
-    let mut client = TcpStream::connect(spike.address).await.unwrap();
-    client
-        .write_all(
-            b"GET http://mock.example.test/remote HTTP/1.1\r\nHost: mock.example.test\r\n\r\n",
-        )
-        .await
-        .unwrap();
-    let mut response = Vec::new();
-    client.read_to_end(&mut response).await.unwrap();
-    let response = String::from_utf8(response).unwrap();
+    let response = exchange_close(
+        spike.address,
+        "GET http://mock.example.test/remote HTTP/1.1\r\nHost: mock.example.test\r\n",
+    )
+    .await;
+    file_task.abort();
     assert!(response.starts_with("HTTP/1.1 200 "), "{response}");
     assert!(response.contains(r#"{"remote":true}"#), "{response}");
     assert!(
         response.contains("Content-Type: application/json"),
         "{response}"
+    );
+    assert!(
+        hits.load(Ordering::Relaxed) >= 1,
+        "file server was never contacted"
     );
 }
 
