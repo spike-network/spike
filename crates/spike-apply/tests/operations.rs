@@ -275,6 +275,34 @@ fn dead_or_mismatched_worker_is_projected_without_changing_the_record() {
 }
 
 #[test]
+fn killed_uci_worker_leaves_a_read_only_interrupted_projection() {
+    let fixture = Fixture::new();
+    fs::write(fixture.path("spike.uci"), b"mock-config").unwrap();
+    let reply = fixture.reply(&["submit", "uci-apply"], 0);
+    let id = reply["operation_id"].as_str().unwrap();
+    fixture.wait(id, |state| state["phase"] == "awaiting_uci");
+    let pid = fs::read_to_string(fixture.path("lock/pid"))
+        .unwrap()
+        .trim()
+        .parse::<libc::pid_t>()
+        .unwrap();
+    assert!(pid > 0 && pid as u32 != std::process::id());
+    let path = fixture.path(&format!("operations/{id}/state.json"));
+    let original = fs::read(&path).unwrap();
+
+    // SAFETY: the fixture started this worker and verified the operation lease.
+    assert_eq!(unsafe { libc::kill(pid, libc::SIGKILL) }, 0);
+    let status = fixture.wait(id, |state| state["phase"] == "interrupted");
+    assert_eq!(status["result"], "failed");
+    assert_eq!(
+        fixture.reply(&["history"], 0)["operations"],
+        json!([status])
+    );
+    assert_eq!(fs::read(path).unwrap(), original);
+    assert!(fixture.path("lock").is_dir());
+}
+
+#[test]
 fn submit_spawns_worker_and_preserves_configuration() {
     let fixture = Fixture::new();
     let config = fixture.path("spike.uci");

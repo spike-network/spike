@@ -121,6 +121,14 @@ impl Paths {
     }
 
     pub(crate) fn project(&self, id: &str) -> io::Result<Record> {
+        self.project_with_lease(id, || lease::owns_live_lease(&self.run, id))
+    }
+
+    fn project_with_lease(
+        &self,
+        id: &str,
+        owns_lease: impl FnOnce() -> bool,
+    ) -> io::Result<Record> {
         if !valid_id(id) {
             return Err(io::ErrorKind::InvalidData.into());
         }
@@ -130,7 +138,7 @@ impl Paths {
         }
         let path = dir.join("state.json");
         let mut record = Record::read(&path, id)?;
-        let live = lease::owns_live_lease(&self.run, id);
+        let live = owns_lease();
         if !live {
             record = Record::read(&path, id)?;
         }
@@ -249,5 +257,53 @@ impl Reply {
     pub(crate) fn print(self) -> ExitCode {
         println!("{}", self.payload);
         self.code.into()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn completion_during_lease_check_wins_over_the_initial_read() {
+        let root = tempfile::tempdir().unwrap();
+        let root = root.path();
+        let paths = Paths {
+            run: root.join("run"),
+            state: root.join("state"),
+            config: root.join("config"),
+            etc: root.join("etc"),
+            state_root: root.join("state-root"),
+            binary: root.join("spike"),
+            proc: root.join("proc"),
+        };
+        let id = "100-1";
+        let dir = paths.operations().join(id);
+        fs::create_dir_all(&dir).unwrap();
+        let state = dir.join("state.json");
+        let mut record = Record {
+            operation_id: id.into(),
+            action: "apply".into(),
+            phase: "waiting_ready".into(),
+            result: ResultState::Running,
+            message: "mock-waiting".into(),
+            action_taken: "start".into(),
+            started_at: 100,
+            updated_at: 100,
+        };
+        record.write(&state).unwrap();
+
+        let projected = paths
+            .project_with_lease(id, || {
+                record.phase = "committed".into();
+                record.result = ResultState::Succeeded;
+                record.updated_at = 101;
+                record.write(&state).unwrap();
+                false
+            })
+            .unwrap();
+        assert_eq!(projected.result, ResultState::Succeeded);
+        assert_eq!(projected.phase, "committed");
+        assert_eq!(projected.updated_at, 101);
     }
 }

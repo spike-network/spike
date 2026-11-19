@@ -85,4 +85,20 @@ mod tests {
         assert!(destination.join("mock-retain").is_file());
         assert_eq!(fs::read_dir(root.path()).unwrap().count(), 1);
     }
+
+    #[test]
+    fn an_existing_temporary_name_cannot_truncate_the_published_state() {
+        let root = tempfile::tempdir().unwrap();
+        let destination = root.path().join("state.json");
+        let staging = root
+            .path()
+            .join(format!("state.json.tmp.{}", std::process::id()));
+        fs::write(&destination, b"mock-published").unwrap();
+        fs::write(&staging, b"mock-other-writer").unwrap();
+
+        let error = sibling_write(&destination, b"mock-next").unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::AlreadyExists);
+        assert_eq!(fs::read(&destination).unwrap(), b"mock-published");
+        assert_eq!(fs::read(&staging).unwrap(), b"mock-other-writer");
+    }
 }
