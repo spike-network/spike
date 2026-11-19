@@ -1855,6 +1855,91 @@ fn reload_does_not_follow_a_replaced_runtime_generation() {
 }
 
 #[test]
+fn startup_readiness_rejects_stale_gateway_and_process_evidence() {
+    std::thread::scope(|scope| {
+        for (capture, evidence, succeeds) in [
+            ("tproxy", "ready", false),
+            ("tproxy", "older mock.namespace", false),
+            ("tproxy", "mock-generation", false),
+            ("tproxy", "mock-generation mock.other", false),
+            ("tproxy", "mock-generation mock.namespace", true),
+            ("tproxy", "stopping", false),
+            ("none", "stopping", false),
+            ("tproxy", "process-changed", false),
+            ("none", "process-changed", false),
+        ] {
+            scope.spawn(move || {
+                let fixture = transaction_fixture();
+                let context_path = fixture.path("runtime/service-context.json");
+                let mut context: Value =
+                    serde_json::from_slice(&fs::read(&context_path).unwrap()).unwrap();
+                context["capture"] = json!(capture);
+                context["gateway_enabled"] = json!("1");
+                fs::write(context_path, context.to_string()).unwrap();
+                let marker = fixture.path("runtime/gateway-guard.ready");
+                let stopping = evidence == "stopping";
+                let process_changed = evidence == "process-changed";
+                let marker_value = if stopping || process_changed {
+                    "mock-generation mock.namespace"
+                } else {
+                    evidence
+                };
+                fs::write(&marker, format!("{marker_value}\n")).unwrap();
+                if stopping {
+                    fs::write(fixture.path("runtime/service-stopping"), "").unwrap();
+                }
+                if process_changed {
+                    let client_path = fixture.path("runtime/control.sock.client.json");
+                    let mut client: Value =
+                        serde_json::from_slice(&fs::read(client_path).unwrap()).unwrap();
+                    client["event_namespace"] = json!("mock.respawn");
+                    let next = fixture.path("runtime/next-client.json");
+                    fs::write(&next, client.to_string()).unwrap();
+                    fs::set_permissions(next, fs::Permissions::from_mode(0o600)).unwrap();
+                }
+                fixture.script("mock-api", r#"
+                    test "$2" = /spike/ready
+                    printf '%s\n' "$SPIKE_RUNTIME_NAMESPACE" >> "$MOCK_ROOT/ready-calls"
+                    if [ -f "$MOCK_ROOT/runtime/next-client.json" ]; then
+                        mv "$MOCK_ROOT/runtime/next-client.json" "$MOCK_ROOT/runtime/control.sock.client.json"
+                        printf '%s\n' 'mock-generation mock.respawn' > "$SPIKE_GATEWAY_GUARD_READY"
+                    elif [ "$SPIKE_RUNTIME_NAMESPACE" = mock.respawn ]; then
+                        exit 1
+                    fi
+                    printf '%s\n' '{"ok":true,"status":"ready"}'
+                "#);
+                fixture.script(
+                    "ubus",
+                    r#"printf '%s\n' '{"spike":{"instances":{"spike":{"running":false,"exit_code":1}}}}'"#,
+                );
+                let submission = fixture
+                    .prepare_command(&["submit", "start"])
+                    .env("SPIKE_GATEWAY_GUARD_READY", marker)
+                    .output()
+                    .unwrap();
+                assert!(submission.status.success(), "{submission:?}");
+                let submission: Value = serde_json::from_slice(&submission.stdout).unwrap();
+                let id = submission["operation_id"].as_str().unwrap();
+                let outcome = fixture.terminal(id);
+                assert_eq!(
+                    outcome["result"],
+                    if succeeds { "succeeded" } else { "failed" },
+                    "{capture} {evidence}: {outcome}"
+                );
+                assert_eq!(fixture.path(&format!("operations/{id}/ready.json")).is_file(), succeeds);
+                let calls = fixture.path("ready-calls");
+                assert_eq!(calls.exists(), !stopping);
+                if process_changed {
+                    let calls = fs::read_to_string(calls).unwrap();
+                    assert!(calls.starts_with("mock.namespace\n"));
+                    assert!(calls.contains("mock.respawn\n"));
+                }
+            });
+        }
+    });
+}
+
+#[test]
 fn profile_write_and_delete_leave_the_active_profile_untouched() {
     let fixture = transaction_fixture();
     let id = submit(&fixture, "profile-write", Some("mock.conf"));
@@ -2520,6 +2605,14 @@ fn write_legacy_engine(fixture: &Fixture) {
 }
 
 fn make_core_release(fixture: &Fixture, trusted: bool) {
+    make_core_release_with_control(
+        fixture,
+        trusted,
+        r#"{"features":{"local_client_config":1,"runtime_precondition":1}}"#,
+    );
+}
+
+fn make_core_release_with_control(fixture: &Fixture, trusted: bool, features: &str) {
     use sha2::{Digest, Sha256};
 
     let target = format!("{}-unknown-linux-musl", std::env::consts::ARCH);
@@ -2527,20 +2620,22 @@ fn make_core_release(fixture: &Fixture, trusted: bool) {
     let filename = format!("{package}.tar.gz");
     let release = fixture.path("mock-release");
     fs::create_dir_all(&release).unwrap();
-    let payload = br#"#!/bin/sh
-case "${1:-}" in
+    let payload = format!(
+        r#"#!/bin/sh
+case "${{1:-}}" in
     --version) printf '%s\n' 'spike 9.8.7 (mock-new)' ;;
-    api-info) printf '%s\n' '{"features":{"local_client_config":1,"runtime_precondition":1}}' ;;
+    api-info) printf '%s\n' '{features}' ;;
     *) exit 2 ;;
 esac
-"#;
+"#
+    );
     let compressed = flate2::write::GzEncoder::new(
         File::create(release.join("archive")).unwrap(),
         flate2::Compression::fast(),
     );
     let mut tar = tar::Builder::new(compressed);
     for (path, bytes) in [
-        (format!("{package}/spike"), payload.as_slice()),
+        (format!("{package}/spike"), payload.as_bytes()),
         (
             format!("{package}/spike-apply"),
             b"mock-ignore-coordinator".as_slice(),
@@ -3140,6 +3235,30 @@ fn core_recovery_keeps_its_backup_on_stop_failure_and_settles_after_restore() {
     assert_eq!(bytes(&fixture, "init.log"), b"stop\nstop\nstart\n");
     assert!(!fixture.path("running").exists());
     assert!(!journal.exists());
+}
+
+#[test]
+fn incompatible_core_candidate_is_rejected_before_preflight_or_service_changes() {
+    let fixture = transaction_fixture();
+    write_legacy_engine(&fixture);
+    make_core_release_with_control(&fixture, true, r#"{"features":{"local_client_config":1}}"#);
+    let baseline = submit(&fixture, "start", None);
+    assert_eq!(fixture.terminal(&baseline)["result"], "succeeded");
+    let snapshot = bytes(&fixture, "state/active.snapshot");
+    let binary = bytes(&fixture, "bin/mock-binary");
+    let actions = bytes(&fixture, "init.log");
+    fixture.script(
+        "mock-ctl",
+        r#"touch "$MOCK_ROOT/unexpected-preflight"; exit 1"#,
+    );
+    let operation = submit(&fixture, "core-install", Some("9.8.7"));
+    assert_eq!(fixture.terminal(&operation)["result"], "failed");
+    assert!(fixture.path("running").is_file());
+    assert!(!fixture.path("state/core/recovery").exists());
+    assert!(!fixture.path("unexpected-preflight").exists());
+    assert_eq!(bytes(&fixture, "init.log"), actions);
+    assert_eq!(bytes(&fixture, "state/active.snapshot"), snapshot);
+    assert_eq!(bytes(&fixture, "bin/mock-binary"), binary);
 }
 
 #[test]
