@@ -133,7 +133,12 @@ fn scenario(mode: &str) {
         assert_eq!(probe["code"], "core.panicked");
         assert_eq!(probe["args"]["restart"], "process");
     }
-    assert!(wait_for(Duration::from_secs(5), panic_guard::is_poisoned));
+    // The poisoned flag is set before the report is written; the first panic
+    // is published only once the report is on disk.
+    assert!(wait_for(Duration::from_secs(5), || {
+        panic_guard::first_panic().is_some()
+    }));
+    assert!(panic_guard::is_poisoned());
     let report = assert_report(&root, "panic probe");
 
     // Every later call is refused with the stable code and the report path.
