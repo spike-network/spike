@@ -1566,6 +1566,23 @@ impl ControlPlane {
         self.events.snapshot(after, limit, None)
     }
 
+    /// Publishes the `core.panicked` event. The panic message stays in the
+    /// crash report file; the event only names where to find it.
+    pub fn publish_core_panicked(&self, report: &crate::runtime::panic_guard::PanicReport) {
+        self.events.publish(
+            crate::runtime::panic_guard::PANIC_EVENT_KIND,
+            serde_json::json!({
+                "code": crate::runtime::user_error::codes::CORE_PANICKED.code,
+                "report_path": report.report_path.as_ref().map(|path| path.display().to_string()),
+                "location": report.location,
+                "thread": report.thread,
+                "core_version": report.core_version,
+                "occurred_at_unix_ms": report.occurred_at_unix_ms,
+                "restart": "process",
+            }),
+        );
+    }
+
     pub fn recent_logs(&self, after: u64, limit: usize) -> crate::runtime::ControlLogs {
         self.events.logs(after, limit)
     }

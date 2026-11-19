@@ -491,15 +491,22 @@ fn classify_event(kind: &str, data: &Value) -> EventMetadata {
         "rule" => "rule",
         _ => "runtime",
     };
-    let severity =
-        if kind.contains("failed") || kind.contains("error") || kind == "capture.tun-stopped" {
-            "error"
-        } else if kind.contains("fallback") || kind.contains("cancel") || kind.contains("warning") {
-            "warning"
-        } else {
-            "info"
-        };
+    let severity = if kind.contains("failed")
+        || kind.contains("error")
+        || kind == "capture.tun-stopped"
+        || kind == crate::runtime::panic_guard::PANIC_EVENT_KIND
+    {
+        "error"
+    } else if kind.contains("fallback") || kind.contains("cancel") || kind.contains("warning") {
+        "warning"
+    } else {
+        "info"
+    };
     let (summary, action) = match kind {
+        crate::runtime::panic_guard::PANIC_EVENT_KIND => (
+            "The core hit an internal error and stopped",
+            Some(("diagnostics", "Open diagnostics")),
+        ),
         "runtime.reloaded" => (
             "Runtime configuration reloaded",
             Some(("config", "Open config")),
