@@ -607,15 +607,18 @@ fn run_session(
         flag.load(Ordering::Relaxed) || Instant::now() >= deadline
     })));
     let ctx = JsContext::full(&rt).context("create JavaScript context")?;
-    let store = Arc::clone(&runtime.store);
-    let default_key = script.name.clone();
-    let script_name = script.name.clone();
-    let events = deps.events.clone();
-    let router = deps.router.clone();
-    let engine = deps.engine.clone();
-    let geoip = deps.geoip.clone();
-    let rewrite_enabled = Arc::clone(&runtime.rewrite_enabled);
-    let capture_enabled = Arc::clone(&runtime.capture_enabled);
+    let host = HostBindings {
+        store: Arc::clone(&runtime.store),
+        default_key: script.name.clone(),
+        script_name: script.name.clone(),
+        events: deps.events.clone(),
+        router: deps.router.clone(),
+        engine: deps.engine.clone(),
+        geoip: deps.geoip.clone(),
+        rewrite_enabled: Arc::clone(&runtime.rewrite_enabled),
+        capture_enabled: Arc::clone(&runtime.capture_enabled),
+        editor: deps.editor.is_some(),
+    };
 
     ctx.with(|ctx| -> Result<()> {
         bind_binary(&ctx)?;
@@ -625,17 +628,8 @@ fn run_session(
         inject_globals(&ctx, &script, &input)?;
         if let Err(error) = bind_host(
             &ctx,
-            store,
-            default_key,
-            script_name,
-            events,
-            router,
-            engine,
-            geoip,
-            rewrite_enabled,
-            capture_enabled,
+            host,
             input.editor_logs.clone(),
-            deps.editor.is_some(),
             script.kind != ScriptKind::Event || input.allow_notification,
             deps.control_plane.clone(),
         ) {
@@ -945,9 +939,8 @@ fn eval_json(ctx: &Ctx<'_>, name: &str, value: &Value) -> Result<()> {
         .map_err(|error| anyhow::anyhow!("inject {name}: {error}"))
 }
 
-#[allow(clippy::too_many_arguments)]
-fn bind_host(
-    ctx: &Ctx<'_>,
+/// Runtime services a script session reaches through `__spike_cmd`.
+struct HostBindings {
     store: Arc<ScriptStore>,
     default_key: String,
     script_name: String,
@@ -957,8 +950,13 @@ fn bind_host(
     geoip: Option<Arc<GeoDb>>,
     rewrite_enabled: Arc<AtomicBool>,
     capture_enabled: Arc<AtomicBool>,
-    editor_logs: Option<Arc<Mutex<super::editor::EditorLogs>>>,
     editor: bool,
+}
+
+fn bind_host(
+    ctx: &Ctx<'_>,
+    host: HostBindings,
+    editor_logs: Option<Arc<Mutex<super::editor::EditorLogs>>>,
     allow_notification: bool,
     control_plane: Option<Weak<dyn crate::runtime::control_hooks::ControlHooks>>,
 ) -> Result<()> {
@@ -970,17 +968,8 @@ fn bind_host(
         .set(
             "__spike_cmd",
             Function::new(ctx.clone(), {
-                let store = Arc::clone(&store);
-                let default_key = default_key.clone();
-                let rewrite_enabled = Arc::clone(&rewrite_enabled);
-                let capture_enabled = Arc::clone(&capture_enabled);
-                let router = router.clone();
-                let engine = engine.clone();
-                let events = events.clone();
-                let script_name = script_name.clone();
-                let geoip = geoip.clone();
                 move |payload: String| -> String {
-                    if !editor
+                    if !host.editor
                         && let Some(plane) = control_plane.as_ref().and_then(Weak::upgrade)
                         && let Ok(value) = serde_json::from_str::<Value>(&payload)
                         && value.get("op").and_then(Value::as_str) == Some("notify")
@@ -1010,19 +999,7 @@ fn bind_host(
                         // Editor console output stays local to this invocation.
                         return "null".into();
                     }
-                    dispatch_host_cmd(
-                        &payload,
-                        &store,
-                        &default_key,
-                        &rewrite_enabled,
-                        &capture_enabled,
-                        router.as_ref(),
-                        engine.as_ref(),
-                        events.as_ref(),
-                        geoip.as_ref(),
-                        &script_name,
-                        editor,
-                    )
+                    dispatch_host_cmd(&payload, &host)
                 }
             })
             .map_err(|error| anyhow::anyhow!("create host cmd: {error}"))?,
@@ -1076,24 +1053,20 @@ fn bind_host(
     )
     .catch(ctx)
     .map_err(|error| anyhow::anyhow!("host prelude: {error}"))?;
-    let _ = geoip;
     Ok(())
 }
 
-#[allow(clippy::too_many_arguments)]
-fn dispatch_host_cmd(
-    payload: &str,
-    store: &ScriptStore,
-    default_key: &str,
-    rewrite_enabled: &AtomicBool,
-    capture_enabled: &AtomicBool,
-    router: Option<&Arc<Router>>,
-    engine: Option<&Arc<PolicyEngine>>,
-    events: Option<&Arc<RuntimeEventLog>>,
-    geoip: Option<&Arc<GeoDb>>,
-    script_name: &str,
-    editor: bool,
-) -> String {
+fn dispatch_host_cmd(payload: &str, host: &HostBindings) -> String {
+    let store = &*host.store;
+    let default_key = host.default_key.as_str();
+    let rewrite_enabled = &*host.rewrite_enabled;
+    let capture_enabled = &*host.capture_enabled;
+    let router = host.router.as_ref();
+    let engine = host.engine.as_ref();
+    let events = host.events.as_ref();
+    let geoip = host.geoip.as_ref();
+    let script_name = host.script_name.as_str();
+    let editor = host.editor;
     let Ok(value) = serde_json::from_str::<Value>(payload) else {
         return "null".into();
     };
@@ -1588,26 +1561,24 @@ mod permit_tests {
     fn script_records_bound_text_on_character_boundaries() {
         let dir = std::env::temp_dir().join(format!("spike-script-records-{}", next_request_id()));
         std::fs::create_dir_all(&dir).unwrap();
-        let store = ScriptStore::open(&dir).unwrap();
         let events = RuntimeEventLog::new(64);
         let long = format!("a{}", "界".repeat(MAX_RECORD_TEXT));
         let payload = serde_json::json!({
             "op": "notify", "title": long, "subtitle": long, "body": long
         });
-        let flags = (AtomicBool::new(false), AtomicBool::new(false));
-        let result = dispatch_host_cmd(
-            &payload.to_string(),
-            &store,
-            "mock",
-            &flags.0,
-            &flags.1,
-            None,
-            None,
-            Some(&events),
-            None,
-            "Mock",
-            false,
-        );
+        let host = HostBindings {
+            store: ScriptStore::open(&dir).unwrap(),
+            default_key: "mock".into(),
+            script_name: "Mock".into(),
+            events: Some(Arc::clone(&events)),
+            router: None,
+            engine: None,
+            geoip: None,
+            rewrite_enabled: Arc::new(AtomicBool::new(false)),
+            capture_enabled: Arc::new(AtomicBool::new(false)),
+            editor: false,
+        };
+        let result = dispatch_host_cmd(&payload.to_string(), &host);
         assert_eq!(result, "null");
         let records = events.script_records(None, 10, false);
         for field in ["content", "subtitle", "body"] {
