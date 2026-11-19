@@ -1180,6 +1180,9 @@ async fn open_leaf_datagram_inner(
     } else {
         None
     };
+    if let Some(session) = &wireguard_session {
+        session.rebind_endpoint_resolver(resolvers.probe.clone());
+    }
 
     let tailscale_session = if let Outbound::Tailscale(config) = &leaf.outbound {
         if leaf.shadow_tls.is_some() {
@@ -1205,6 +1208,7 @@ async fn open_leaf_datagram_inner(
                         control: engine.tailscale_control_dial(leaf_name),
                     },
                     dynamic_route_sink: engine.tailscale_route_sink(leaf_name, config),
+                    host_resolver: resolvers.probe.clone(),
                 },
                 engine.runtime_directories(),
             )

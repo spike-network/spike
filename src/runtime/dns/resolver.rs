@@ -214,6 +214,20 @@ fn dns_upstream_probe_result<T>(
     }
 }
 
+/// Outcome of applying `[Host]` to a lookup made by an L3 session.
+pub(crate) enum SessionHostItem {
+    /// No item, or an item a session does not apply (`script:`, or `server:`
+    /// that returned nothing): the session resolves the original name.
+    Unmapped,
+    /// Static or `server:` answer for the name.
+    Addresses(Vec<IpAddr>),
+    /// Alias target: the session resolves this name instead, without another
+    /// `[Host]` match.
+    Alias(String),
+    /// An item that failed validation; the lookup fails closed.
+    Invalid,
+}
+
 impl DnsResolver {
     pub fn capture_editor_physical_network(
         &self,
@@ -702,6 +716,37 @@ impl DnsResolver {
                 script: script.clone(),
             },
             HostMappingAction::Invalid => HostLookup::Invalid,
+        }
+    }
+
+    /// Applies `[Host]` to a lookup made by an L3 session (WireGuard or
+    /// Tailscale) that resolves names with its own DNS. It reuses
+    /// [`Self::host_lookup`] and the item's `server:` list, so the grammar is
+    /// the one the main resolver uses. Script items are not consulted here.
+    pub(crate) async fn resolve_host_item(&self, host: &str) -> SessionHostItem {
+        match self.host_lookup(host) {
+            HostLookup::None { .. } | HostLookup::Script { .. } => SessionHostItem::Unmapped,
+            HostLookup::Invalid => SessionHostItem::Invalid,
+            HostLookup::Addresses { addresses, .. } => {
+                SessionHostItem::Addresses(addresses.to_vec())
+            }
+            HostLookup::Resolvers { name, resolvers } => {
+                match self.query_host_resolvers(resolvers, &name).await.0 {
+                    Some(answer) if !answer.ips.is_empty() => {
+                        SessionHostItem::Addresses(answer.ips)
+                    }
+                    _ => SessionHostItem::Unmapped,
+                }
+            }
+            HostLookup::Alias { name, resolvers } => {
+                if let Some(resolvers) = resolvers
+                    && let (Some(answer), _) = self.query_host_resolvers(resolvers, &name).await
+                    && !answer.ips.is_empty()
+                {
+                    return SessionHostItem::Addresses(answer.ips);
+                }
+                SessionHostItem::Alias(name)
+            }
         }
     }
 

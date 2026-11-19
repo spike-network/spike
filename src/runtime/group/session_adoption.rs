@@ -180,6 +180,7 @@ impl PolicyEngine {
                         rebinding
                             .alias(self.reusable_transport_scope(&policy, underlying.as_deref()));
                     }
+                    rebinding.bind_host_resolver(Arc::clone(probe_resolver));
                     rebinding.apply();
                 }
                 AdoptedSession::WireGuard {

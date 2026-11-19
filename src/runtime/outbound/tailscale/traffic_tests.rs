@@ -32,6 +32,7 @@ fn session(address: SocketAddr, custom_dns: Vec<SocketAddr>) -> Arc<TailscaleSes
         custom_dns,
         prefer_ipv6: false,
         dns_cache: Mutex::new(HashMap::new()),
+        host_resolver: arc_swap::ArcSwapOption::empty(),
     })
 }
 
@@ -496,6 +497,98 @@ async fn invalid_custom_dns_datagram_retains_consumed_wire_bytes() {
         );
         let (sent, received) = task.await.unwrap();
         assert_wire(&owner, sent, received);
+        stop(&session).await;
+    })
+    .await
+    .unwrap();
+}
+
+fn host_resolver(host_section: &str) -> Arc<crate::runtime::dns::DnsResolver> {
+    let profile = crate::profile::parse_str(
+        &format!("[Host]\n{host_section}\n"),
+        &crate::profile::ParseOptions {
+            expand_includes: false,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let mut config = crate::runtime::dns::DnsConfig::from_profile(&profile, false, false, None);
+    config.use_system_resolvers = false;
+    crate::runtime::dns::DnsResolver::new(config)
+}
+
+#[tokio::test]
+async fn host_items_apply_before_magic_and_split_dns() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let session = session(listener.local_addr().unwrap(), Vec::new());
+    session.magic_dns.write().unwrap().hosts.insert(
+        "node.example.test".into(),
+        vec!["100.64.0.9".parse().unwrap()],
+    );
+    *session.split_dns.write().unwrap() = vec![SplitDnsRoute {
+        domain: "corp.example.test".into(),
+        resolvers: vec!["100.64.0.53".into()],
+    }];
+    // Without a [Host] resolver the existing behaviour is unchanged.
+    assert_eq!(
+        session.resolve_target("node.example.test").await.unwrap(),
+        vec!["100.64.0.9".to_string()]
+    );
+    session.host_resolver.store(Some(host_resolver(
+        "node.example.test = 203.0.113.9\n\
+         wiki.corp.example.test = 198.51.100.4\n\
+         alias.example.test = target.example.test\n\
+         target.example.test = 192.0.2.99\n\
+         broken.example.test = bad alias",
+    )));
+    assert_eq!(
+        session.resolve_target("Node.Example.Test.").await.unwrap(),
+        vec!["203.0.113.9".to_string()]
+    );
+    assert_eq!(
+        session
+            .resolve_target("wiki.corp.example.test")
+            .await
+            .unwrap(),
+        vec!["198.51.100.4".to_string()],
+        "a [Host] address wins over the split DNS route without any query"
+    );
+    // One hop: the daemon is handed the target, whose own item is not applied.
+    assert_eq!(
+        session.resolve_target("alias.example.test").await.unwrap(),
+        vec!["target.example.test".to_string()]
+    );
+    assert!(session.resolve_target("broken.example.test").await.is_err());
+    // Unmapped names keep the session behaviour: left to the daemon.
+    assert!(
+        session
+            .resolve_target("other.example.test")
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    stop(&session).await;
+}
+
+#[tokio::test]
+async fn host_alias_target_is_resolved_by_the_session_dns() {
+    tokio::time::timeout(Duration::from_secs(5), async {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let udp = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let server: SocketAddr = "203.0.113.53:53".parse().unwrap();
+        let session = session(listener.local_addr().unwrap(), vec![server]);
+        session.host_resolver.store(Some(host_resolver(
+            "alias.example.test = wire.example.test",
+        )));
+        let task = tokio::spawn(async move {
+            dns_peer(&listener, &udp, server, Reply::Answer).await;
+            dns_peer(&listener, &udp, server, Reply::Answer).await;
+        });
+        assert_eq!(
+            session.resolve_target("alias.example.test").await.unwrap(),
+            vec!["203.0.113.7".to_string(), "2001:db8::7".to_string()]
+        );
+        task.await.unwrap();
         stop(&session).await;
     })
     .await

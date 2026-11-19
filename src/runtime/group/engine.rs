@@ -1167,6 +1167,7 @@ impl PolicyEngine {
                             control: self.tailscale_control_dial(policy),
                         },
                         dynamic_route_sink: route_sink,
+                        host_resolver: Some(Arc::clone(&probe_resolver)),
                     },
                     &self.directories,
                 ))
@@ -1510,7 +1511,7 @@ impl PolicyEngine {
     ) -> Result<Arc<crate::runtime::outbound::wireguard::WireGuardSession>> {
         let underlying = config.transport_underlying(underlying);
         let scope = self.reusable_transport_scope(policy, underlying);
-        crate::runtime::outbound::wireguard::session_reused(
+        let session = crate::runtime::outbound::wireguard::session_reused(
             scope,
             Arc::clone(config),
             dial_options.physical_identity(),
@@ -1552,7 +1553,11 @@ impl PolicyEngine {
                 }
             },
         )
-        .await
+        .await?;
+        // A reused session keeps serving later requests; bind the current
+        // snapshot's resolver so session DNS honours its `[Host]` section.
+        session.rebind_endpoint_resolver(probe_resolver);
+        Ok(session)
     }
 
     /// Stable pool identity for a concrete policy transport and its resolved
@@ -3891,6 +3896,7 @@ impl PolicyEngine {
                             control: self.tailscale_control_dial(policy),
                         },
                         dynamic_route_sink: self.tailscale_route_sink(policy, config),
+                        host_resolver: dial_context.probe_resolver.clone(),
                     },
                     &self.directories,
                     target_host,
@@ -6048,6 +6054,8 @@ impl PolicyEngine {
                         control: self.tailscale_control_dial(policy),
                     },
                     dynamic_route_sink: self.tailscale_route_sink(policy, config),
+                    // A native probe resolves no destination name.
+                    host_resolver: None,
                 },
                 &self.directories,
                 probe_timeout,

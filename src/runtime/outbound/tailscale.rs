@@ -88,6 +88,8 @@ pub(crate) struct SessionRequest {
     pub(crate) dial_options: super::DialOptions,
     pub(crate) transport: PolicyTransportDials,
     pub(crate) dynamic_route_sink: Option<DynamicRouteSink>,
+    /// Resolver whose `[Host]` section applies to this session's lookups.
+    pub(crate) host_resolver: Option<Arc<crate::runtime::dns::DnsResolver>>,
 }
 
 #[derive(Debug)]
@@ -1014,6 +1016,7 @@ pub(crate) struct TailscaleSession {
     custom_dns: Vec<SocketAddr>,
     prefer_ipv6: bool,
     dns_cache: Mutex<HashMap<String, DnsCacheEntry>>,
+    host_resolver: arc_swap::ArcSwapOption<crate::runtime::dns::DnsResolver>,
 }
 
 /// A tailnet DNS route that sends one domain and its subdomains to
@@ -1217,6 +1220,7 @@ impl TailscaleSession {
             custom_dns: config.dns_servers.clone(),
             prefer_ipv6: config.prefer_ipv6,
             dns_cache: Mutex::new(HashMap::new()),
+            host_resolver: arc_swap::ArcSwapOption::empty(),
         });
         register_session_records(&session.magic_dns);
         refresh_dynamic_routes(
@@ -1372,7 +1376,29 @@ impl TailscaleSession {
         if host.parse::<IpAddr>().is_ok() {
             return Ok(Vec::new());
         }
-        let normalized = host.trim_end_matches('.').to_ascii_lowercase();
+        let mut normalized = host.trim_end_matches('.').to_ascii_lowercase();
+        // `[Host]` comes first. An alias is one hop: the target replaces the
+        // name below without another `[Host]` match.
+        let host_resolver = self.host_resolver.load_full();
+        if let Some(resolver) = host_resolver {
+            match resolver.resolve_host_item(&normalized).await {
+                crate::runtime::dns::SessionHostItem::Unmapped => {}
+                crate::runtime::dns::SessionHostItem::Invalid => {
+                    bail!("[Host] item for `{normalized}` is invalid");
+                }
+                crate::runtime::dns::SessionHostItem::Addresses(addresses) => {
+                    return Ok(order_addresses(addresses, self.prefer_ipv6));
+                }
+                crate::runtime::dns::SessionHostItem::Alias(target) => {
+                    let target = target.trim_end_matches('.').to_ascii_lowercase();
+                    if target.parse::<IpAddr>().is_ok() {
+                        return Ok(vec![target]);
+                    }
+                    normalized = target;
+                }
+            }
+        }
+        let aliased = normalized != host.trim_end_matches('.').to_ascii_lowercase();
         if let Some(addresses) = self
             .magic_dns
             .read()
@@ -1392,7 +1418,12 @@ impl TailscaleSession {
         )
         .cloned();
         if split_route.is_none() && self.custom_dns.is_empty() {
-            return Ok(Vec::new());
+            // The daemon resolves the name; an alias hands it the target.
+            return Ok(if aliased {
+                vec![normalized]
+            } else {
+                Vec::new()
+            });
         }
         if let Some(cached) = self
             .dns_cache
@@ -2325,7 +2356,13 @@ pub(crate) async fn session_reused(
         dial_options,
         transport,
         dynamic_route_sink,
+        host_resolver,
     } = request;
+    let bind_host_resolver = |session: &Arc<TailscaleSession>| {
+        if host_resolver.is_some() {
+            session.host_resolver.store(host_resolver.clone());
+        }
+    };
     let binaries = Binaries::resolve()?;
     let key = PoolKey {
         scope,
@@ -2338,11 +2375,13 @@ pub(crate) async fn session_reused(
         physical_dial: dial_options.physical_identity(),
     };
     if let Some(session) = cached_session(&key) {
+        bind_host_resolver(&session);
         return Ok(session);
     }
     let connect_lock = session_connect_lock(&key);
     let _guard = connect_lock.lock().await;
     if let Some(session) = cached_session(&key) {
+        bind_host_resolver(&session);
         return Ok(session);
     }
     let telemetry = super::pool_metrics::telemetry("tailscale");
@@ -2358,6 +2397,7 @@ pub(crate) async fn session_reused(
     )
     .await
     .inspect_err(|_| telemetry.record_failure(super::pool_metrics::PoolFailure::Connect))?;
+    bind_host_resolver(&session);
     let mut pool = session_pool()
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
@@ -2471,6 +2511,11 @@ impl SessionRebinding {
         }
         pool.insert(key, Arc::clone(&self.session));
         sync_pool_metrics(&pool);
+    }
+
+    /// Apply the replacement snapshot's `[Host]` section to the session's lookups.
+    pub(crate) fn bind_host_resolver(&self, resolver: Arc<crate::runtime::dns::DnsResolver>) {
+        self.session.host_resolver.store(Some(resolver));
     }
 
     /// Route the session's control and DERP connections, and its MagicDNS

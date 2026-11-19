@@ -13,7 +13,7 @@ mod listen;
 pub(crate) use inbound::{PeerInboundHandler, PeerInboundIo, PeerInboundSlot, PeerTcpConnection};
 
 use crate::runtime::dns::{
-    AddressAnswer, DnsResolver, parse_address_response, query_address_families,
+    AddressAnswer, DnsResolver, SessionHostItem, parse_address_response, query_address_families,
 };
 use crate::runtime::outbound::EcnMode;
 use crate::runtime::stats::{MeteredUdpSocket, RuntimeMetrics};
@@ -2976,7 +2976,32 @@ impl WireGuardSession {
         if host.is_empty() {
             bail!("WireGuard destination host is empty");
         }
-        let cache_key = host.to_ascii_lowercase();
+        let mut cache_key = host.to_ascii_lowercase();
+        // `[Host]` comes before the session's own DNS. An alias is one hop:
+        // the target is resolved by the session without another match.
+        let resolver = self.endpoint_resolver.load_full();
+        if let Some(resolver) = resolver {
+            match resolver.resolve_host_item(&cache_key).await {
+                SessionHostItem::Unmapped => {}
+                SessionHostItem::Invalid => {
+                    bail!("[Host] item for `{host}` is invalid");
+                }
+                SessionHostItem::Addresses(addresses) => {
+                    let addresses = self.order_routable(addresses);
+                    if addresses.is_empty() {
+                        bail!("[Host] addresses for `{host}` are not routable through WireGuard");
+                    }
+                    return Ok(addresses);
+                }
+                SessionHostItem::Alias(target) => {
+                    let target = target.trim_end_matches('.').to_ascii_lowercase();
+                    if let Ok(address) = target.parse::<IpAddr>() {
+                        return Ok(vec![address]);
+                    }
+                    cache_key = target;
+                }
+            }
+        }
         if let Some(entry) = self.dns_cache.read().await.get(&cache_key)
             && entry.expires > Instant::now()
         {
@@ -2987,6 +3012,22 @@ impl WireGuardSession {
         flight
             .run(|| self.resolve_target_uncached(&cache_key))
             .await
+    }
+
+    /// Keeps addresses this session can route, preferred family first.
+    fn order_routable(&self, mut addresses: Vec<IpAddr>) -> Vec<IpAddr> {
+        addresses.retain(|address| {
+            self.config.local_ip_for(*address).is_some() && self.config.peer_for(*address).is_some()
+        });
+        addresses.sort_by_key(|address| {
+            if address.is_ipv6() == self.config.prefer_ipv6 {
+                0
+            } else {
+                1
+            }
+        });
+        addresses.dedup();
+        addresses
     }
 
     async fn resolve_target_uncached(self: &Arc<Self>, host: &str) -> Result<Vec<IpAddr>> {
@@ -3026,18 +3067,7 @@ impl WireGuardSession {
         // Age conservatively from before the queries, so waiting for the other
         // address family never extends a short TTL. TTL zero is never cached.
         let expires = answer.ttl.and_then(|ttl| started.checked_add(ttl));
-        let mut addresses = answer.ips;
-        addresses.retain(|address| {
-            self.config.local_ip_for(*address).is_some() && self.config.peer_for(*address).is_some()
-        });
-        addresses.sort_by_key(|address| {
-            if address.is_ipv6() == self.config.prefer_ipv6 {
-                0
-            } else {
-                1
-            }
-        });
-        addresses.dedup();
+        let addresses = self.order_routable(answer.ips);
         if addresses.is_empty() {
             bail!("WireGuard DNS resolution of `{host}` returned no routable A/AAAA answers");
         }
@@ -3452,6 +3482,125 @@ mod tests {
             )]
         );
         assert_eq!(observed.udp_unattributed, Default::default());
+    }
+
+    async fn host_session() -> (Arc<WireGuardSession>, UdpSocket) {
+        let peer = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+        let source = profile(&format!(
+            "private-key = {}\n\
+             self-ip = 192.0.2.2\n\
+             peer = (public-key = {}, allowed-ips = 192.0.2.0/24, endpoint = {})",
+            key(1),
+            key(2),
+            peer.local_addr().unwrap(),
+        ));
+        let config = config_from_profile(&source, "test").unwrap();
+        let transports = prepare_direct_transports(&config, None, RuntimeMetrics::new())
+            .await
+            .unwrap();
+        let session = WireGuardSession::start(config, transports, EcnMode::Off, None)
+            .await
+            .unwrap();
+        (session, peer)
+    }
+
+    fn host_resolver(host_section: &str) -> Arc<DnsResolver> {
+        let profile = parse_str(
+            &format!("[Host]\n{host_section}\n"),
+            &ParseOptions {
+                expand_includes: false,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let mut config = crate::runtime::dns::DnsConfig::from_profile(&profile, false, false, None);
+        config.use_system_resolvers = false;
+        DnsResolver::new(config)
+    }
+
+    #[tokio::test]
+    async fn session_dns_applies_host_addresses_before_its_own_dns() {
+        let (session, _peer) = host_session().await;
+        // The session has no dns-server, so only [Host] can answer.
+        assert!(session.resolve_target("pinned.example.test").await.is_err());
+        session.rebind_endpoint_resolver(Some(host_resolver(
+            "pinned.example.test = 192.0.2.77, 203.0.113.9\n\
+             offnet.example.test = 203.0.113.9",
+        )));
+        assert_eq!(
+            session
+                .resolve_target("Pinned.Example.Test.")
+                .await
+                .unwrap(),
+            vec![IpAddr::from([192, 0, 2, 77])],
+            "addresses the tunnel cannot route are dropped"
+        );
+        let error = session
+            .resolve_target("offnet.example.test")
+            .await
+            .unwrap_err();
+        assert!(format!("{error:#}").contains("not routable"), "{error:#}");
+        // Names without an item still reach the session DNS.
+        let error = session
+            .resolve_target("plain.example.test")
+            .await
+            .unwrap_err();
+        assert!(format!("{error:#}").contains("no dns-server"), "{error:#}");
+    }
+
+    #[tokio::test]
+    async fn session_dns_alias_is_one_hop_and_can_use_item_servers() {
+        let (session, _peer) = host_session().await;
+        let responder = DnsResolver::new(crate::runtime::dns::DnsConfig {
+            static_hosts: HashMap::from([(
+                "target.example.test".into(),
+                vec![[192, 0, 2, 88].into()],
+            )]),
+            read_etc_hosts: false,
+            encrypted_configured: true,
+            ..Default::default()
+        });
+        let dns = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+        let dns_endpoint = dns.local_addr().unwrap();
+        let worker = tokio::spawn(async move {
+            let mut request = [0; 2048];
+            loop {
+                let (length, source) = dns.recv_from(&mut request).await.unwrap();
+                let response = crate::runtime::dns::answer_query(&responder, &request[..length])
+                    .await
+                    .unwrap()
+                    .unwrap();
+                dns.send_to(&response, source).await.unwrap();
+            }
+        });
+        session.rebind_endpoint_resolver(Some(host_resolver(&format!(
+            "via.example.test = target.example.test, server:{dns_endpoint}\n\
+             plain.example.test = target.example.test\n\
+             target.example.test = 192.0.2.99\n\
+             broken.example.test = bad alias"
+        ))));
+        assert_eq!(
+            session.resolve_target("via.example.test").await.unwrap(),
+            vec![IpAddr::from([192, 0, 2, 88])],
+            "the item's server answers for the target"
+        );
+        // Without `server:` the session's own DNS resolves the target, and the
+        // target's own [Host] item (192.0.2.99) is not consulted.
+        let error = session
+            .resolve_target("plain.example.test")
+            .await
+            .unwrap_err();
+        let error = format!("{error:#}");
+        assert!(
+            error.contains("no dns-server") && error.contains("`target.example.test`"),
+            "{error}"
+        );
+        let error = session
+            .resolve_target("broken.example.test")
+            .await
+            .unwrap_err();
+        assert!(format!("{error:#}").contains("invalid"), "{error:#}");
+        worker.abort();
     }
 
     #[tokio::test]

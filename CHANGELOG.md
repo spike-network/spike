@@ -267,6 +267,11 @@ in the compatibility, protocol maturity, interoperability, and performance docum
 - With `use-local-host-item-for-proxy`, an address item picks the proxied destination from all of
   its addresses instead of only those allowed by the `ipv6` setting, so an IPv6-only item is no
   longer skipped when `ipv6` is off. Ordinary DNS answers keep following `ipv6`.
+- Destination name lookups made inside WireGuard and Tailscale sessions now apply `[Host]` first
+  (static addresses, aliases and `server:`), then the session's own DNS. An alias is resolved
+  once by the session DNS without another `[Host]` match; `server:` answers come from the
+  item's servers and are not cached by the session. `script:` items are not run inside
+  sessions and invalid items fail the lookup.
 
 ### Fixed
 
