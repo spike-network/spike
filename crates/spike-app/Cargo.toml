@@ -71,7 +71,7 @@ axum = "0.8.9"
 base64 = "0.23"
 bytes = "1"
 boringtun = { version = "0.7.1", default-features = false }
-brotli-decompressor = "5"
+brotli-decompressor = "6"
 h2 = "0.4"
 http = "1"
 futures-util = "0.3"
