@@ -98,7 +98,8 @@ jobs:
           cmp "${first}/${archive}" "${second}/${archive}"
           tar --extract --gzip --file "${first}/${archive}" --directory "${extracted}"
           test "$("${extracted}/spike-v${version}-${target}/spike" --version)" = "spike ${version} (${commit:0:8})"
-          test -x "${extracted}/spike-v${version}-${target}/spike-apply"
+          SPIKE_RUN="${release_root}/empty-apply" "${extracted}/spike-v${version}-${target}/spike-apply" status \
+            | jq -e '.ok and .phase == "idle" and .result == "idle"' > /dev/null
           grep -Fx "commit=${commit}" "${extracted}/spike-v${version}-${target}/VERSION"
 
   windows:
@@ -392,7 +393,7 @@ jobs:
         run: rustup default 1.100.0
 
       - name: Build release binary
-        run: cargo build --locked --package spike-app --package spike-apply --release
+        run: cargo build --locked --package spike-app --release
 
       - name: Install systemd packaging in the runner
         run: |
