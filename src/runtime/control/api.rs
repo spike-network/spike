@@ -247,6 +247,9 @@ fn native_control_routes() -> AxumRouter<ControlApiState> {
         .route("/outbound", get(control_outbound).put(control_outbound_set))
         .route("/outbound/global", put(control_global_policy_set))
         .route("/connections", get(control_connections))
+        .route("/connections/changes", get(control_connections_changes))
+        .route("/connections/summary", get(control_connections_summary))
+        .route("/refresh/summary", get(control_refresh_summary))
         .route("/connections/{id}", delete(control_connection_kill))
         .route(
             "/http-capture",
@@ -1955,6 +1958,24 @@ async fn control_connections(
         StatusCode::OK,
         state.plane.connections_after(recent_after).await,
     )
+}
+
+async fn control_connections_changes(
+    State(state): State<ControlApiState>,
+    RawQuery(query): RawQuery,
+) -> Response {
+    let since = query
+        .as_deref()
+        .and_then(|query| query_param(query, "since"));
+    control_json(StatusCode::OK, state.plane.connections_changes(since).await)
+}
+
+async fn control_connections_summary(State(state): State<ControlApiState>) -> Response {
+    control_json(StatusCode::OK, state.plane.connections_summary().await)
+}
+
+async fn control_refresh_summary(State(state): State<ControlApiState>) -> Response {
+    control_json(StatusCode::OK, state.plane.refresh_summary().await)
 }
 
 async fn control_http_capture_status(State(state): State<ControlApiState>) -> Response {

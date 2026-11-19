@@ -1006,6 +1006,61 @@ soon as the rule matches, before the outbound dial starts; once the dial
 connects it is replaced with the route the connection actually took. The
 connection's `policy` stays the policy the rule matched.
 
+## Refresh model
+
+`features.refresh_model = 1` advertises a refresh pattern with three layers, so
+a front end does not have to re-read whole lists on a timer. Existing
+endpoints and fields keep their behavior; everything here is additive.
+
+1. **Summaries** are cheap and can be read every second.
+   `GET /spike/refresh/summary` returns `runtime_revision`,
+   `event_namespace`, `event_sequence`, a `connections` summary and an
+   `http_capture` summary. `GET /spike/connections/summary` returns the
+   connection part alone: `revision`, `live`, `recent`, the lifetime totals,
+   active byte counts and the current `upload_bytes_per_second` and
+   `download_bytes_per_second`. Counts cover every connection regardless of the
+   HTTP capture memory filter. The `http_capture` summary carries `enabled`,
+   `revision`, a `cursor` for the capture changes feed, `captured_requests`
+   and `captured_bytes`. None of them lists records. Embedded commands:
+   `refresh_summary` and `connections_summary`.
+2. **Revisioned change feeds** serve the lists.
+   `GET /spike/http-capture/changes?since=<cursor>` is documented under HTTP
+   capture sessions. `GET /spike/connections/changes?since=<cursor>` (embedded
+   command `connections_changes` with `since`) does the same for connections.
+3. **Change notifications** on the event stream say when to fetch.
+
+### Connection change feed
+
+Every change to a live connection's record (process, client, HTTP request,
+protocol, decision trace, timeline, route, kill request) advances a log-wide
+`revision` and stamps that connection with it. The `revision` is the same number
+as `sequence` in `GET /spike/connections` and `revision` in the connections
+summary. Byte counters and durations move without a revision, so the feed lists
+them for every visible live connection as `live_stats` rows (`id`,
+`upload_bytes`, `download_bytes`, `duration_ms`, `modified`) instead of
+repeating whole records.
+
+A response carries `cursor`, `revision`, `reset`, `live` (connections added or
+changed after the cursor, ascending id), `removed_live_ids`, `live_stats`,
+`recent` (connections finished after the cursor, newest first) and
+`recent_ids` (the complete recent order). To apply it: drop `removed_live_ids`
+from the held live set, upsert `live` by id, overwrite counters from
+`live_stats`, rebuild the recent list from `recent_ids` using `recent` and the
+records already held, and send `cursor` as `since` next time. Finished records
+never change. A live id that finished appears in `removed_live_ids` and, in
+the same response, in `recent`. A connection that was visible and stops
+passing the memory filter after a change is reported in `removed_live_ids`.
+Ids missing from `recent_ids` have left the recent list, which is how
+deletions from `recent` are reported.
+
+Core keeps the last 4096 ids that left the live table. When `reset` is true
+(no cursor, a malformed cursor, a cursor from another Core process, a cursor
+newer than the log, one older than the retained removals, or one issued under
+a different memory filter) discard everything held: `live` and `recent` are
+then complete and `removed_live_ids` is empty. A cursor is opaque; it names
+the log instance, the revision, the number of finished connections and the
+memory filter in force.
+
 ## DNS records
 
 `GET /spike/dns/cache` retains the legacy `dnsCache` array and additionally

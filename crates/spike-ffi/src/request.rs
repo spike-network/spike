@@ -217,6 +217,15 @@ pub enum RuntimeRequest {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         recent_after: Option<String>,
     },
+    /// Connection lists changed after `since`, a cursor from an earlier
+    /// response; without a usable cursor the complete lists with `reset`.
+    ConnectionsChanges {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        since: Option<String>,
+    },
+    /// Counters and revisions that are cheap enough to read every second.
+    ConnectionsSummary,
+    RefreshSummary,
     HttpCaptureStatus,
     /// Without `after`, the newest summaries the memory limit keeps; with
     /// it, a page of every retained record whose id follows `after`.
@@ -608,6 +617,16 @@ pub(crate) async fn serve(plane: Arc<ControlPlane>, request: RuntimeRequest) -> 
             serde_json::to_value(plane.connections_after(recent_after.as_deref()).await)
                 .context("serialize runtime connections")
         }
+        RuntimeRequest::ConnectionsChanges { since } => {
+            serde_json::to_value(plane.connections_changes(since.as_deref()).await)
+                .context("serialize runtime connection changes")
+        }
+        RuntimeRequest::ConnectionsSummary => {
+            serde_json::to_value(plane.connections_summary().await)
+                .context("serialize runtime connections summary")
+        }
+        RuntimeRequest::RefreshSummary => serde_json::to_value(plane.refresh_summary().await)
+            .context("serialize runtime refresh summary"),
         RuntimeRequest::HttpCaptureStatus => {
             serde_json::to_value(plane.http_capture_status().await)
                 .context("serialize HTTP capture status")

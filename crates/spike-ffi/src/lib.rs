@@ -4157,6 +4157,24 @@ mod tests {
             json!({"command":"http_capture_records","after":7,"limit":50}),
         );
         assert_round_trip(
+            &RuntimeRequest::ConnectionsChanges { since: None },
+            json!({"command":"connections_changes"}),
+        );
+        assert_round_trip(
+            &RuntimeRequest::ConnectionsChanges {
+                since: Some("1a-3-2-f".into()),
+            },
+            json!({"command":"connections_changes","since":"1a-3-2-f"}),
+        );
+        assert_round_trip(
+            &RuntimeRequest::ConnectionsSummary,
+            json!({"command":"connections_summary"}),
+        );
+        assert_round_trip(
+            &RuntimeRequest::RefreshSummary,
+            json!({"command":"refresh_summary"}),
+        );
+        assert_round_trip(
             &RuntimeRequest::HttpCaptureChanges { since: None },
             json!({"command":"http_capture_changes"}),
         );
