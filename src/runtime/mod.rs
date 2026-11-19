@@ -62,7 +62,6 @@ mod script;
 mod snapshot;
 mod state;
 mod stats;
-mod stream;
 mod systemd;
 mod throughput_tasks;
 pub(crate) mod transport;

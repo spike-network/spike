@@ -11,10 +11,10 @@ use crate::runtime::outbound::connect_udp::{
     default_connect_udp_path, encode_datagram_capsule,
 };
 use crate::runtime::outbound::proxy_headers::{self, ProxyHeader};
-use crate::runtime::stream::AnyStream;
 use anyhow::{Context, Result, bail};
 use bytes::Bytes;
 use http::{Method, Request, Version};
+use spike_transport::AnyStream;
 use std::collections::VecDeque;
 use std::future::poll_fn;
 use std::io;

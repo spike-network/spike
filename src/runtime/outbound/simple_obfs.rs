@@ -2,9 +2,9 @@
 //!
 //! Compatible with OpenSnell / mihomo simple-obfs clients.
 
-use crate::runtime::stream::AnyStream;
 use anyhow::{Result, bail};
 use rand::Rng;
+use spike_transport::AnyStream;
 use std::io;
 use std::pin::Pin;
 use std::task::{Context as TaskContext, Poll};

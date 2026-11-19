@@ -4,8 +4,8 @@
 //! standalone `spike-vmess` crate. This module keeps core-owned connection
 //! orchestration and compatibility entrypoints.
 
-use crate::runtime::stream::AnyStream;
 use anyhow::{Context, Result};
+use spike_transport::AnyStream;
 
 #[cfg(feature = "bench-internals")]
 pub use spike_vmess::bench;

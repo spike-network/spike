@@ -17,7 +17,6 @@ use crate::runtime::dns::{
 };
 use crate::runtime::outbound::EcnMode;
 use crate::runtime::stats::{MeteredUdpSocket, RuntimeMetrics};
-use crate::runtime::stream::AnyStream;
 use crate::runtime::udp_relay::{PolicyDatagram, UdpSessionPacket};
 use anyhow::{Context, Result, bail};
 use base64::Engine as _;
@@ -25,6 +24,7 @@ use boringtun::noise::{Tunn, TunnResult};
 use boringtun::x25519;
 use bytes::Bytes;
 use dns_flight::DnsFlights;
+use spike_transport::AnyStream;
 use std::collections::HashMap;
 use std::fmt;
 use std::future::Future;

@@ -20,7 +20,6 @@ use crate::runtime::outbound::ResolvedAddresses;
 use crate::runtime::reject::{RejectDecision, RejectPolicy};
 use crate::runtime::script::ScriptKind;
 use crate::runtime::stats::{ConnectionLog, format_error_chain};
-use crate::runtime::stream::AnyStream;
 use anyhow::{Context, Result, bail};
 use bytes::Bytes;
 #[cfg(target_os = "linux")]
@@ -30,6 +29,7 @@ use futures_util::{StreamExt, stream};
 use http_body_util::{BodyExt, Full, StreamBody, combinators::UnsyncBoxBody};
 use hyper::body::Frame;
 use origin_pool::MitmOriginPool;
+use spike_transport::AnyStream;
 use std::collections::HashSet;
 use std::convert::Infallible;
 use std::future::Future;

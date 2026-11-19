@@ -5,7 +5,6 @@
 //! <https://github.com/ihciah/shadow-tls/blob/master/docs/protocol-en.md>
 //! <https://github.com/ihciah/shadow-tls/blob/master/docs/protocol-v3-en.md>
 
-use crate::runtime::stream::AnyStream;
 use crate::runtime::transport::tls;
 use anyhow::{Context, Result, bail};
 use hmac::{Hmac, Mac};
@@ -13,6 +12,7 @@ use rand::RngExt as _;
 use rustls::ClientConnection;
 use rustls_pki_types::ServerName;
 use sha1::Sha1;
+use spike_transport::AnyStream;
 use std::fmt;
 use std::io::{self, Cursor, Read as _};
 use std::pin::Pin;

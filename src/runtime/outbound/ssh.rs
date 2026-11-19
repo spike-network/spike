@@ -5,10 +5,10 @@
 //! until the configured idle timeout and may themselves be established over
 //! an arbitrary Spike byte-stream `underlying-proxy`.
 
-use crate::runtime::stream::AnyStream;
 use anyhow::{Context, Result, bail};
 use russh::client;
 use russh::keys::{PrivateKey, PrivateKeyWithHashAlg, PublicKeyBase64};
+use spike_transport::AnyStream;
 use std::borrow::Cow;
 use std::collections::HashMap;
 use std::fmt;

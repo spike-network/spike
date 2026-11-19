@@ -250,7 +250,7 @@ pub mod stats {
 }
 #[cfg(any(test, feature = "test-support"))]
 pub mod stream {
-    pub use crate::runtime::stream::AnyStream;
+    pub use spike_transport::AnyStream;
 }
 pub mod general {
     pub use crate::runtime::general::{ControllerAccess, GeneralSettings, parse_bool};

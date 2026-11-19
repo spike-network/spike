@@ -206,7 +206,7 @@ mod tests {
         let (session, stream) = context
             .scope(async {
                 let session = spike_anytls::Session::from_raw(
-                    crate::runtime::stream::AnyStream::new(client),
+                    spike_transport::AnyStream::new(client),
                     "mock-password",
                 )
                 .await
@@ -575,7 +575,7 @@ mod tests {
         let (sender, _) = context
             .scope(async {
                 crate::runtime::dns::doh_handshake_over_stream(
-                    crate::runtime::stream::AnyStream::new(client),
+                    spike_transport::AnyStream::new(client),
                     &url,
                     false,
                 )

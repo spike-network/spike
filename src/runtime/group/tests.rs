@@ -1516,7 +1516,7 @@ Inner = select, Exit
     assert_eq!(explanation.groups.len(), 2);
     assert!(explanation.groups.iter().all(|step| step.stage == "policy"));
     assert_eq!(
-        crate::runtime::stream::format_route_chain(
+        spike_transport::format_route_chain(
             &explanation.policy_chain,
             explanation.final_node.as_deref().unwrap_or_default(),
         ),
@@ -2101,7 +2101,7 @@ Google = select, Proxy
 
     let explanation = engine.explain_policy("Google", "google.com", "TCP").await;
     assert_eq!(
-        crate::runtime::stream::format_route_chain(
+        spike_transport::format_route_chain(
             &explanation.policy_chain,
             explanation.final_node.as_deref().unwrap_or_default(),
         ),
@@ -2111,7 +2111,7 @@ Google = select, Proxy
 
 #[tokio::test]
 async fn snell_v6_reuse_keeps_via_chain_and_isolates_underlying_members() {
-    use crate::runtime::stream::format_route_chain;
+    use spike_transport::format_route_chain;
     use std::sync::atomic::Ordering;
 
     let (snell_port, snell_task) = start_snell_v6_raw_reuse_listener().await;

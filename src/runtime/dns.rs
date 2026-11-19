@@ -85,7 +85,6 @@ use crate::runtime::outbound::quinn_datagram::PolicyUdpSocket;
 use crate::runtime::outbound::{DialOptions, ResolvedAddresses, tcp_connect_with_addresses};
 use crate::runtime::router::{RequestMeta, Router};
 use crate::runtime::state::{FakeIpStore, PersistedFakeIpLease};
-use crate::runtime::stream::AnyStream;
 use crate::runtime::udp_relay::open_policy_datagram;
 use anyhow::{Context, Result, bail};
 use bytes::{Buf, Bytes};
@@ -96,6 +95,7 @@ use hyper_util::rt::TokioExecutor;
 use hyper_util::rt::TokioIo;
 use socket2::{Domain, Protocol, Socket, Type};
 use spike_control_types::{ControlDnsStep, ControlVirtualIpEntry};
+use spike_transport::AnyStream;
 use std::collections::{HashMap, VecDeque};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 #[cfg(target_os = "linux")]

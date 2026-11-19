@@ -2,10 +2,10 @@
 //!
 //! Only binary frames; client always masks. No extensions/permessage-deflate.
 
-use crate::runtime::stream::AnyStream;
 use anyhow::{Context, Result, bail};
 use rand::Rng;
 use sha1::{Digest, Sha1};
+use spike_transport::AnyStream;
 use std::io;
 use std::pin::Pin;
 use std::task::{Context as TaskContext, Poll};

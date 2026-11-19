@@ -34,7 +34,6 @@ use crate::runtime::state::{
 use crate::runtime::stats::{
     ConnectionLog, RecordedResolvedRoute, ResolvedRouteIdentity, RuntimeMetrics,
 };
-use crate::runtime::stream::AnyStream;
 use crate::runtime::{ControlRouteGroupStep, ControlRouteResolution};
 use anyhow::{Context, Result, bail, ensure};
 use arc_swap::ArcSwapOption;
@@ -68,6 +67,7 @@ use selection::{
     smart_order, subnet_group_member, url_test_first, url_test_order,
 };
 use smart_retry::{SmartBackupTimer, smart_backup_interval};
+use spike_transport::AnyStream;
 use state::*;
 use std::borrow::Cow;
 use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};

@@ -35,7 +35,6 @@ use crate::runtime::outbound::port_hopping::PortHoppingConfig;
 use crate::runtime::outbound::ss::SsMethod;
 use crate::runtime::outbound::tuic::TuicConfig;
 use crate::runtime::outbound::vmess::VmessSecurity;
-use crate::runtime::stream::AnyStream;
 use crate::runtime::transport::PolicyDatagram;
 pub(crate) use crate::runtime::transport::socket::{
     MAX_TCP_DIAL_CANDIDATES, PhysicalDialIdentity, bind_udp_socket,
@@ -44,6 +43,7 @@ use crate::runtime::transport::socket::{
     connect_candidates, interleave_families_limited, order_dial_candidates,
 };
 use anyhow::{Context, Result, bail};
+use spike_transport::AnyStream;
 pub use spike_transport::{DialOptions, EcnMode, InterfaceBinding, IpVersion};
 use std::net::SocketAddr;
 use std::sync::Arc;

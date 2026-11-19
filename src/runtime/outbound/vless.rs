@@ -8,10 +8,10 @@
 //! A UDP request (CMD 2) carries one `LENGTH(2) PAYLOAD` frame per datagram in
 //! each direction, all for the destination named in the header.
 
-use crate::runtime::stream::AnyStream;
 use crate::runtime::transport::tls::TlsClientIdentity;
 use anyhow::{Context, Result, bail};
 use sha1::{Digest, Sha1};
+use spike_transport::AnyStream;
 use std::net::IpAddr;
 use std::pin::Pin;
 use std::sync::Arc;

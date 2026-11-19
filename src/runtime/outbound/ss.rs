@@ -4,8 +4,8 @@
 //! standalone `spike-shadowsocks` crate. This module keeps the core-owned
 //! connection orchestration and compatibility reexports used by the runtime.
 
-use crate::runtime::stream::AnyStream;
 use anyhow::{Context, Result};
+use spike_transport::AnyStream;
 
 #[cfg(feature = "bench-internals")]
 pub use spike_shadowsocks::bench;

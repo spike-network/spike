@@ -1,10 +1,10 @@
 //! AnyTLS client wrappers and the core-owned session pool.
 
-use crate::runtime::stream::AnyStream;
 use crate::runtime::transport::tls::TlsClientIdentity;
 use anyhow::{Context, Result};
 use spike_anytls::{Session, StreamReservation};
 pub use spike_anytls::{encode_uot_datagram, read_uot_datagram};
+use spike_transport::AnyStream;
 use std::collections::HashMap;
 use std::future::Future;
 use std::sync::{Arc, Mutex, Weak};

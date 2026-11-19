@@ -24,9 +24,9 @@ use crate::runtime::router::{RequestMeta, Router};
 use crate::runtime::stats::{
     ConnectionActivityMarker, ConnectionLog, ResolvedRouteIdentity, TrackedConnection,
 };
-use crate::runtime::stream::{AnyStream, format_route_chain};
 use anyhow::Result;
 use arc_swap::ArcSwapOption;
+use spike_transport::{AnyStream, format_route_chain};
 use std::fmt;
 use std::future::Future;
 use std::net::IpAddr;

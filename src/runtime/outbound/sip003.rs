@@ -7,8 +7,8 @@
 //! path instead of allowing the child to dial the server directly.
 
 use super::child_lifecycle::ManagedChild;
-use crate::runtime::stream::AnyStream;
 use anyhow::{Context, Result, bail};
+use spike_transport::AnyStream;
 use std::collections::HashMap;
 use std::io;
 use std::net::{Ipv4Addr, SocketAddr};

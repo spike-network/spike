@@ -1508,7 +1508,7 @@ async fn dial_bootstrap_direct(
     dial_options: crate::runtime::outbound::DialOptions,
     resolved_addresses: crate::runtime::outbound::ResolvedAddresses,
     resource_kind: &str,
-) -> Result<crate::runtime::stream::AnyStream> {
+) -> Result<spike_transport::AnyStream> {
     let stream = crate::runtime::outbound::tcp_connect_with_addresses(
         host,
         port,
@@ -1517,7 +1517,7 @@ async fn dial_bootstrap_direct(
     )
     .await
     .with_context(|| format!("DIRECT bootstrap for {resource_kind} host {host}:{port}"))?;
-    Ok(crate::runtime::stream::AnyStream::new(stream))
+    Ok(spike_transport::AnyStream::new(stream))
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -1527,9 +1527,9 @@ enum PolicyHttpProtocol {
 }
 
 async fn wrap_remote_tls(
-    stream: crate::runtime::stream::AnyStream,
+    stream: spike_transport::AnyStream,
     host: &str,
-) -> Result<(crate::runtime::stream::AnyStream, PolicyHttpProtocol)> {
+) -> Result<(spike_transport::AnyStream, PolicyHttpProtocol)> {
     let alpn = [b"h2".to_vec(), b"http/1.1".to_vec()];
     let config =
         crate::runtime::transport::tls::cached_tls_config_alpn(false, None, &alpn, None, false)?;
@@ -1548,7 +1548,7 @@ async fn wrap_remote_tls(
             String::from_utf8_lossy(protocol)
         ),
     };
-    Ok((crate::runtime::stream::AnyStream::new(tls), protocol))
+    Ok((spike_transport::AnyStream::new(tls), protocol))
 }
 
 fn is_follow_redirect(status: StatusCode) -> bool {
