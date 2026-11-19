@@ -5,6 +5,8 @@ mod operation;
 #[cfg(unix)]
 mod private_file;
 #[cfg(unix)]
+mod proof;
+#[cfg(unix)]
 mod worker;
 
 #[cfg(unix)]

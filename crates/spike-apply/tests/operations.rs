@@ -29,6 +29,8 @@ impl Fixture {
             .env("SPIKE_RUN", self.root.path())
             .env("SPIKE_STATE", self.path("state"))
             .env("SPIKE_CONFIG", self.path("spike.uci"))
+            .env("SPIKE_ETC", self.path("etc"))
+            .env("SPIKE_STATE_ROOT", self.path("state-root"))
             .env_remove("SPIKE_APPLY_LEASE_FD")
             .output()
             .unwrap()
@@ -239,5 +241,168 @@ fn confirmation_is_scoped_to_the_active_uci_reservation() {
             .status
             .code(),
         Some(1)
+    );
+}
+
+fn state_with(path: &std::path::Path, changes: Value) -> Value {
+    let mut record: Value = serde_json::from_slice(&fs::read(path).unwrap()).unwrap();
+    for (field, value) in changes.as_object().unwrap() {
+        record[field] = value.clone();
+    }
+    record
+}
+
+#[test]
+fn configuration_settlement_takes_precedence_only_with_matching_baseline() {
+    use sha2::{Digest, Sha256};
+
+    let fixture = Fixture::new();
+    let state = fixture.record("100-1", "failed");
+    let journal = fixture.path("state/configuration-recovery");
+    let baseline = journal.join("baseline");
+    fs::create_dir_all(&baseline).unwrap();
+    fs::write(baseline.join("active.uci"), b"mock-config").unwrap();
+    let uci = hex::encode(Sha256::digest(b"mock-config"));
+    let baseline_identity = hex::encode(Sha256::digest(format!("{uci}  active.uci\n")));
+    for (field, value) in [
+        ("version", "2".into()),
+        ("operation-id", "100-1".into()),
+        ("action", "apply".into()),
+        ("started-at", "1".into()),
+        ("was-running", "1".into()),
+        ("profile-root", fixture.path("etc").display().to_string()),
+        (
+            "config-path",
+            fixture.path("spike.uci").display().to_string(),
+        ),
+        ("active-identity", "mock-active".into()),
+        ("baseline-identity", baseline_identity),
+        ("mutation-intent", "100-1".into()),
+    ] {
+        fs::write(journal.join(field), format!("{value}\n")).unwrap();
+    }
+    let settled = state_with(
+        &state,
+        json!({"phase":"rolled_back","action_taken":"recover"}),
+    );
+    fs::write(journal.join("settled.json"), settled.to_string()).unwrap();
+    assert_eq!(fixture.reply(&["status", "100-1"], 0), settled);
+    fs::remove_file(journal.join("version")).unwrap();
+    assert_eq!(fixture.reply(&["status", "100-1"], 0), settled);
+    fs::write(baseline.join("active.uci"), b"mock-tampered").unwrap();
+    assert_eq!(fixture.reply(&["status", "100-1"], 0)["phase"], "committed");
+}
+
+#[test]
+fn subscription_snapshot_needs_matching_finalization_marker() {
+    let fixture = Fixture::new();
+    let state = fixture.record("100-1", "running");
+    let record = state_with(&state, json!({"action":"subscription"}));
+    fs::write(&state, record.to_string()).unwrap();
+    let committed = state_with(&state, json!({"phase":"committed","result":"succeeded"}));
+    let intent = json!({"operation_id":"100-1","section":"mock_subscription"});
+    fs::create_dir(fixture.path("state")).unwrap();
+    let mut tar = tar::Builder::new(File::create(fixture.path("state/active.snapshot")).unwrap());
+    for (name, payload) in [
+        ("active.operation.json", committed.to_string()),
+        ("active.subscription.json", intent.to_string()),
+    ] {
+        let mut header = tar::Header::new_ustar();
+        header.set_mode(0o600);
+        header.set_size(payload.len() as u64);
+        header.set_cksum();
+        tar.append_data(&mut header, name, payload.as_bytes())
+            .unwrap();
+    }
+    tar.finish().unwrap();
+    let section = fixture.path("state-root/subscriptions/mock_subscription");
+    fs::create_dir_all(&section).unwrap();
+    let marker = section.join("update_operation_id");
+    for id in ["100-2", "100-1"] {
+        fs::write(&marker, id).unwrap();
+        let status = fixture.reply(&["status", "100-1"], 0);
+        assert_eq!(
+            status["phase"],
+            if id == "100-1" {
+                "committed"
+            } else {
+                "interrupted"
+            }
+        );
+    }
+
+    let retry = fixture.record("100-2", "running");
+    fs::write(
+        &retry,
+        state_with(&retry, json!({"action":"subscription"})).to_string(),
+    )
+    .unwrap();
+    fs::write(retry.with_file_name("subscription-finalization.json"), json!({
+        "operation_id":"100-2", "source_operation_id":"100-1", "source_action":"subscription", "section":"mock_subscription"
+    }).to_string()).unwrap();
+    assert_eq!(
+        fixture.reply(&["status", "100-2"], 0)["action_taken"],
+        "none"
+    );
+    assert_eq!(
+        fixture.reply(&["status", "100-2"], 0)["result"],
+        "succeeded"
+    );
+}
+
+#[test]
+fn core_proof_rejects_missing_intent_and_checks_operation_owner() {
+    let fixture = Fixture::new();
+    let state = fixture.record("100-1", "running");
+    fs::write(
+        &state,
+        state_with(
+            &state,
+            json!({"action":"core-install","action_taken":"restart"}),
+        )
+        .to_string(),
+    )
+    .unwrap();
+    let journal = fixture.path("state/core/recovery");
+    fs::create_dir_all(&journal).unwrap();
+    for (name, value) in [
+        ("operation-id", "100-1"),
+        ("worker-pid", "42"),
+        ("had-binary", "1"),
+        ("was-running", "1"),
+        ("committed", "100-1"),
+    ] {
+        fs::write(journal.join(name), value).unwrap();
+    }
+    assert_eq!(
+        fixture.reply(&["status", "100-1"], 0)["phase"],
+        "interrupted"
+    );
+    fs::write(journal.join("mutation-intent"), "100-2").unwrap();
+    assert_eq!(
+        fixture.reply(&["status", "100-1"], 0)["phase"],
+        "interrupted"
+    );
+    fs::write(journal.join("mutation-intent"), "100-1").unwrap();
+    assert_eq!(
+        fixture.reply(&["status", "100-1"], 0)["result"],
+        "succeeded"
+    );
+
+    fs::remove_file(journal.join("committed")).unwrap();
+    fs::write(journal.join("restored"), "100-2").unwrap();
+    let rollback = fixture.record("100-2", "running");
+    fs::write(
+        &rollback,
+        state_with(&rollback, json!({"action":"core-rollback"})).to_string(),
+    )
+    .unwrap();
+    assert_eq!(
+        fixture.reply(&["status", "100-1"], 0)["phase"],
+        "rolled_back"
+    );
+    assert_eq!(
+        fixture.reply(&["status", "100-2"], 0)["result"],
+        "succeeded"
     );
 }

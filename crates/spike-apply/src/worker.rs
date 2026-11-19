@@ -6,7 +6,6 @@ use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicI32, Ordering};
 
 use serde_json::{Value, json};
-use sha2::{Digest, Sha256};
 
 use crate::lease::{self, Lease};
 use crate::operation::{Paths, Record, Reply, ResultState, epoch, valid_id};
@@ -99,19 +98,8 @@ fn prepare_record(paths: &Paths, dir: &Path, record: &Record) -> io::Result<()> 
         format!("{}\n", record.started_at).as_bytes(),
     )?;
     if record.action == "uci-apply" {
-        let mut hasher = Sha256::new();
         let fingerprint = match lease::read_regular(&paths.config) {
-            Ok(mut config) => {
-                let mut buffer = [0; 8192];
-                loop {
-                    let bytes = config.read(&mut buffer)?;
-                    if bytes == 0 {
-                        break;
-                    }
-                    hasher.update(&buffer[..bytes]);
-                }
-                format!("{}\n", hex::encode(hasher.finalize()))
-            }
+            Ok(config) => format!("{}\n", crate::proof::sha256(config)?),
             Err(error) if error.kind() == io::ErrorKind::NotFound => String::new(),
             Err(error) => return Err(error),
         };
@@ -154,6 +142,7 @@ pub(crate) fn confirm(paths: &Paths, id: &str) -> Reply {
         .as_deref()
         .ok()
         != Some(id)
+        || !real_directory(&dir)
         || !dir.join("state.json").is_file()
     {
         return Reply::error(4, "operation is not active");
@@ -175,6 +164,9 @@ pub(crate) fn run(paths: &Paths, id: &str, action: &str) -> u8 {
         return 1;
     };
     let dir = paths.operations().join(id);
+    if !real_directory(&dir) {
+        return 1;
+    }
     let state = dir.join("state.json");
     let Ok(mut record) = Record::read(&state, id) else {
         return 1;
@@ -208,6 +200,10 @@ pub(crate) fn run(paths: &Paths, id: &str, action: &str) -> u8 {
     let _ = remove(&dir.join("core"));
     scrub(&dir);
     if signal == 0 { 1 } else { 128 + signal as u8 }
+}
+
+fn real_directory(path: &Path) -> bool {
+    fs::symlink_metadata(path).is_ok_and(|metadata| metadata.is_dir())
 }
 
 static SIGNAL: AtomicI32 = AtomicI32::new(0);

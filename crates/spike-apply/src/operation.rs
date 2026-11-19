@@ -13,6 +13,8 @@ pub(crate) struct Paths {
     pub(crate) run: PathBuf,
     pub(crate) state: PathBuf,
     pub(crate) config: PathBuf,
+    pub(crate) etc: PathBuf,
+    pub(crate) state_root: PathBuf,
 }
 
 impl Paths {
@@ -22,6 +24,8 @@ impl Paths {
             run: env_path("SPIKE_RUN", "/run/spike/apply"),
             state: env_path("SPIKE_STATE", etc.join("control")),
             config: env_path("SPIKE_CONFIG", "/etc/config/spike"),
+            state_root: env_path("SPIKE_STATE_ROOT", "/var/lib/spike"),
+            etc,
         }
     }
 
@@ -126,7 +130,22 @@ impl Paths {
         if !live {
             record = Record::read(&path, id)?;
         }
+        if !live && let Some(settled) = crate::proof::configuration_settled(self, id) {
+            return Ok(settled);
+        }
         if record.result == ResultState::Running && !live {
+            if let Some(proven) = crate::proof::completed(self, &dir, &record) {
+                return Ok(proven);
+            }
+            if !record.valid_action_taken()
+                || !record
+                    .action
+                    .bytes()
+                    .all(|byte| byte.is_ascii_lowercase() || byte == b'-')
+                || record.action.is_empty()
+            {
+                return Err(io::ErrorKind::InvalidData.into());
+            }
             record.phase = "interrupted".into();
             record.result = ResultState::Failed;
             record.message = "The apply worker is no longer running; the transition outcome could not be confirmed".into();
@@ -164,7 +183,7 @@ pub(crate) enum ResultState {
     Idle,
 }
 
-#[derive(Debug, Deserialize, Serialize)]
+#[derive(Clone, Debug, Deserialize, Serialize)]
 pub(crate) struct Record {
     pub(crate) operation_id: String,
     pub(crate) action: String,
@@ -177,6 +196,13 @@ pub(crate) struct Record {
 }
 
 impl Record {
+    pub(crate) fn valid_action_taken(&self) -> bool {
+        matches!(
+            self.action_taken.as_str(),
+            "none" | "start" | "stop" | "reload" | "restart" | "recover"
+        )
+    }
+
     pub(crate) fn fail(&mut self, message: &str) {
         self.phase = "failed".into();
         self.result = ResultState::Failed;

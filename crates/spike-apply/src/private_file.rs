@@ -53,3 +53,20 @@ pub(crate) fn remove(path: &Path) -> io::Result<()> {
         Err(error) => Err(error),
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_failed_rename_preserves_the_destination_and_discards_the_temp_file() {
+        let root = tempfile::tempdir().unwrap();
+        let destination = root.path().join("state.json");
+        fs::create_dir(&destination).unwrap();
+        fs::write(destination.join("mock-retain"), b"mock-state").unwrap();
+
+        assert!(sibling_write(&destination, b"mock-next").is_err());
+        assert!(destination.join("mock-retain").is_file());
+        assert_eq!(fs::read_dir(root.path()).unwrap().count(), 1);
+    }
+}

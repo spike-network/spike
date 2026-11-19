@@ -230,3 +230,36 @@ impl Drop for Lease<'_> {
         // Close this descriptor only; LOCK_UN would release inherited copies too.
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::process::{Command, Stdio};
+
+    #[test]
+    fn a_child_keeps_the_same_open_file_description_after_handoff() {
+        let root = tempfile::tempdir().unwrap();
+        let run = root.path();
+        let lease = Lease::acquire(run, "100-1").unwrap();
+        let mut command = Command::new("sh");
+        // The pipe keeps the test child parked until its parent closes it.
+        command.args(["-c", "read line"]).stdin(Stdio::piped());
+        lease.pass_to(&mut command);
+        let mut child = command.spawn().unwrap();
+        lease.handoff();
+
+        let busy = Lease::acquire(run, "100-2").err().map(|error| error.kind());
+        let live = owns_live_lease(run, "100-1");
+        child.kill().unwrap();
+        let status = child.wait().unwrap();
+        assert!(!status.success());
+        assert_eq!(busy, Some(io::ErrorKind::WouldBlock));
+        assert!(live);
+        assert!(!owns_live_lease(run, "100-1"));
+        let next = Lease::acquire(run, "100-2").unwrap();
+        assert!(owns_live_lease(run, "100-2"));
+        drop(next);
+        assert!(run.join("lifecycle.lock").is_file());
+        assert!(!run.join("lock").exists());
+    }
+}
