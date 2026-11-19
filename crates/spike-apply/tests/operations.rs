@@ -1882,6 +1882,66 @@ fn profile_write_and_delete_leave_the_active_profile_untouched() {
 }
 
 #[test]
+fn signal_after_snapshot_publication_keeps_the_committed_configuration() {
+    for (action, initially_running, taken) in [
+        ("apply", false, "none"),
+        ("start", false, "start"),
+        ("stop", true, "stop"),
+        ("reload", true, "reload"),
+    ] {
+        let fixture = transaction_fixture();
+        let baseline = submit(
+            &fixture,
+            if initially_running { "start" } else { "apply" },
+            None,
+        );
+        assert_eq!(fixture.terminal(&baseline)["result"], "succeeded");
+        let previous = bytes(&fixture, "state/active.snapshot");
+        fixture.script(
+            "sync",
+            r#"
+            : > "$MOCK_ROOT/snapshot-published"
+            kill -TERM "$(cat "$SPIKE_RUN/lock/pid")"
+            "#,
+        );
+        let operation = submit(&fixture, action, None);
+        let result = fixture.terminal(&operation);
+        assert!(fixture.path("snapshot-published").is_file());
+        assert_eq!(result["phase"], "committed", "{action}: {result}");
+        assert_eq!(result["result"], "succeeded");
+        assert_eq!(result["action_taken"], taken);
+        assert_eq!(
+            fixture.path("running").exists(),
+            matches!(action, "start" | "reload")
+        );
+        assert_ne!(bytes(&fixture, "state/active.snapshot"), previous);
+        assert!(!fixture.path("state/configuration-recovery").exists());
+        assert!(
+            !fixture
+                .path(&format!("operations/{operation}/active-baseline"))
+                .exists()
+        );
+        let readback = fixture.path("readback");
+        fs::create_dir(&readback).unwrap();
+        assert!(
+            fixture
+                .command(&["snapshot-read", readback.to_str().unwrap()])
+                .status
+                .success()
+        );
+        assert_eq!(
+            fs::read(readback.join("active.uci")).unwrap(),
+            bytes(&fixture, "spike.uci")
+        );
+        let proof: Value =
+            serde_json::from_slice(&fs::read(readback.join("active.operation.json")).unwrap())
+                .unwrap();
+        assert_eq!(proof["operation_id"], operation);
+        assert_eq!(proof["result"], "succeeded");
+    }
+}
+
+#[test]
 fn published_snapshot_is_reconciled_without_replaying_the_transition() {
     let fixture = transaction_fixture();
     fixture.script("sync", "exit 1\n");
