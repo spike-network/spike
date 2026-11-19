@@ -408,6 +408,13 @@ pub mod codes {
             "The configuration contains {count} invalid declaration(s) or reference(s)"
         );
 
+        // Internal failures of the embedded core.
+        CORE_PANICKED = ("core.panicked", "The core hit an internal error and has stopped");
+        CORE_POISONED = (
+            "core.poisoned",
+            "The core stopped after an internal error and the app must be restarted"
+        );
+
         // Status error categories (`error_code` fields).
         NET_TIMEOUT = ("net.timeout", "The operation timed out");
         NET_CONNECTION_REFUSED = ("net.connection_refused", "The connection was refused");

@@ -169,6 +169,22 @@ covers the rule. `module` names the module when the rule comes from one.
 | --- | --- | --- | --- |
 | `editor.document_invalid` | `count` | `The configuration contains {count} invalid declaration(s) or reference(s)` | cached profile section previews |
 
+### Core failures
+
+An internal error (a Rust panic) in an embedded core is not recoverable in
+place. The core records a crash report, stops its listeners and capture, and
+fails every later call until the host process restarts. See
+`docs/decisions/007-core-panic-isolation.md`.
+
+| Code | Args | English template | Appears in |
+| --- | --- | --- | --- |
+| `core.panicked` | `report_path`?, `location`?, `restart` | `The core hit an internal error and has stopped` | request error of the call that panicked; `core.panicked` event |
+| `core.poisoned` | `report_path`?, `location`?, `restart` | `The core stopped after an internal error and the app must be restarted` | every request, readiness wait, startup and editor call after a panic |
+
+`report_path` is the crash report file (omitted when it could not be written),
+`location` is the source position of the first panic and `restart` is always
+`process`: the host must restart its process, not just recreate the runtime.
+
 ### Status categories
 
 These codes have no args.
