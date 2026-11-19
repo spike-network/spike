@@ -1,4 +1,4 @@
-# 007: Isolate core panics in GUI hosts
+# 008: Isolate core panics in GUI hosts
 
 Status: Accepted
 
@@ -27,7 +27,9 @@ core keeps running with a task missing.
   before unwinding, sets the poisoned flag, records message, location,
   thread, core version, process id, time and a forced backtrace, and writes
   `<dir>/crash-reports/core-panic-<pid>-<unix ms>.json` through a temporary
-  file and rename (file `0600`, directory `0700` on Unix). It chains to the
+  file and rename (file `0600`, directory `0700` on Unix). Only the 10
+  newest reports are kept, so a host that crashes on every launch cannot fill
+  its state directory. It chains to the
   previous hook. Because it is a hook, panics in spawned tasks, blocking
   threads and plain threads are all seen, whatever tokio does with the join
   result. Under `panic = "abort"` the hook still writes the report before

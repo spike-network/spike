@@ -174,7 +174,7 @@ covers the rule. `module` names the module when the rule comes from one.
 An internal error (a Rust panic) in an embedded core is not recoverable in
 place. The core records a crash report, stops its listeners and capture, and
 fails every later call until the host process restarts. See
-`docs/decisions/007-core-panic-isolation.md`.
+`docs/decisions/008-core-panic-isolation.md`.
 
 | Code | Args | English template | Appears in |
 | --- | --- | --- | --- |

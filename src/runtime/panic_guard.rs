@@ -9,7 +9,7 @@
 //! A poisoned process stays poisoned. After a panic the core's globals (std
 //! mutexes that now report poison, caches, listener registries) can be
 //! half-updated, so the only supported recovery is to restart the host
-//! process; see `docs/decisions/007-core-panic-isolation.md`. Each runtime
+//! process; see `docs/decisions/008-core-panic-isolation.md`. Each runtime
 //! registered through [`watch`] is told about the first panic from a separate
 //! thread, which publishes a `core.panicked` event and force-shuts the runtime
 //! down so capture, tunnel and listeners stop instead of serving on.
@@ -32,6 +32,9 @@ use std::time::{SystemTime, UNIX_EPOCH};
 pub const CRASH_REPORT_SCHEMA_VERSION: u32 = 1;
 /// Directory name created under the host directory passed to [`install`].
 pub const CRASH_REPORT_DIR: &str = "crash-reports";
+/// Reports kept per directory; older ones are removed after each write so a
+/// host that crashes on every launch cannot fill its state directory.
+pub const CRASH_REPORT_RETENTION: usize = 10;
 /// Event kind published to the control event stream on the first panic.
 pub const PANIC_EVENT_KIND: &str = "core.panicked";
 
@@ -257,7 +260,36 @@ fn write_report(directory: &Path, report: &PanicReport) -> std::io::Result<PathB
     if result.is_err() {
         let _ = std::fs::remove_file(&temporary);
     }
-    result.map(|()| path)
+    result?;
+    prune_reports(&directory, CRASH_REPORT_RETENTION);
+    Ok(path)
+}
+
+/// Removes all but the `keep` newest reports. Best effort: a failure here
+/// must not hide the report that was just written.
+fn prune_reports(directory: &Path, keep: usize) {
+    let Ok(entries) = std::fs::read_dir(directory) else {
+        return;
+    };
+    let mut reports: Vec<(std::time::SystemTime, PathBuf)> = entries
+        .filter_map(Result::ok)
+        .filter(|entry| {
+            let name = entry.file_name();
+            let name = name.to_string_lossy();
+            name.starts_with("core-panic-") && name.ends_with(".json")
+        })
+        .filter_map(|entry| {
+            let modified = entry.metadata().ok()?.modified().ok()?;
+            Some((modified, entry.path()))
+        })
+        .collect();
+    if reports.len() <= keep {
+        return;
+    }
+    reports.sort_by(|left, right| right.0.cmp(&left.0).then_with(|| right.1.cmp(&left.1)));
+    for (_, path) in reports.into_iter().skip(keep) {
+        let _ = std::fs::remove_file(path);
+    }
 }
 
 fn create_private_dir(path: &Path) -> std::io::Result<()> {
@@ -310,6 +342,32 @@ mod tests {
             std::fs::read_dir(path.parent().unwrap()).unwrap().count(),
             1
         );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn old_reports_beyond_the_retention_are_removed() {
+        let root = std::env::temp_dir().join(format!("spike-panic-prune-{}", std::process::id()));
+        let directory = root.join(CRASH_REPORT_DIR);
+        create_private_dir(&directory).unwrap();
+        for index in 0..CRASH_REPORT_RETENTION + 3 {
+            std::fs::write(
+                directory.join(format!("core-panic-1-{index:03}.json")),
+                b"{}",
+            )
+            .unwrap();
+        }
+        std::fs::write(directory.join("unrelated.txt"), b"keep").unwrap();
+        prune_reports(&directory, CRASH_REPORT_RETENTION);
+        let mut names: Vec<String> = std::fs::read_dir(&directory)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        names.sort();
+        assert_eq!(names.len(), CRASH_REPORT_RETENTION + 1);
+        assert!(names.contains(&"unrelated.txt".to_owned()));
+        assert!(!names.contains(&"core-panic-1-000.json".to_owned()));
+        assert!(names.contains(&"core-panic-1-012.json".to_owned()));
         let _ = std::fs::remove_dir_all(&root);
     }
 }

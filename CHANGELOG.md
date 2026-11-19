@@ -15,7 +15,7 @@ in the compatibility, protocol maturity, interoperability, and performance docum
   answers every later call with the stable code `core.poisoned`; every C
   entry point catches panics and returns `core.panicked`. The process must be
   restarted to recover. The router and CLI keep `panic = "abort"` and still
-  write the report before aborting. See `docs/decisions/007-core-panic-isolation.md`.
+  write the report before aborting. See `docs/decisions/008-core-panic-isolation.md`.
 
 - Failed requests can be localized by clients. Next to the English `error`
   chain, the envelope carries a stable `code` and string `args` from the
