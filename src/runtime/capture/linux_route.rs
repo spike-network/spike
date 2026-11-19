@@ -566,7 +566,7 @@ trait RouteOps: Send + Sync {
     }
 }
 
-pub(crate) struct LinuxRouteManager {
+pub struct LinuxRouteManager {
     profile_path: PathBuf,
     state_path: PathBuf,
     namespace_inode: u64,

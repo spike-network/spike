@@ -8,7 +8,6 @@ use spike_core::runtime::bench::{
     transparent_udp, tun, udp_direct, vmess,
 };
 use std::hint::black_box;
-use std::time::Duration;
 
 const FRAMES: usize = 64;
 
@@ -277,7 +276,7 @@ fn tun_tcp_upload_rtt(c: &mut Criterion) {
     let mut group = c.benchmark_group("tun_tcp_upload_rtt");
     group.throughput(Throughput::Bytes(BYTES as u64));
     group.sample_size(10);
-    let mut fixture = tun::TunTcpLoopback::with_one_way_delay(Duration::from_millis(10));
+    let mut fixture = tun::TunTcpLoopback::with_one_way_delay(std::time::Duration::from_millis(10));
     group.bench_function("20ms", |b| b.iter(|| black_box(fixture.upload(BYTES))));
     group.finish();
 }
