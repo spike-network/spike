@@ -2163,27 +2163,15 @@ fn track_tun_connection(
                 }
                 return;
             }
-            if let Err(error) = handle_transparent_tcp(
-                stream,
-                source,
-                destination,
-                Arc::clone(&snap.router),
-                Arc::clone(&snap.engine),
-                conn_log,
-                Arc::clone(&snap.general),
-                Arc::clone(&snap.dns),
-                Arc::clone(&snap.geoip),
-                Arc::clone(&snap.process_metadata),
-                Arc::clone(&snap.client_metadata),
-                Arc::clone(&snap.devices),
-                gateway,
-                Arc::clone(&snap.http_inspect),
+            let path = TransparentPath {
+                kind: "tun-tcp",
+                dns_kind: "tun-dns-tcp",
+                capture: "TUN",
                 tcp_idle_timeout,
-                "tun-tcp",
-                "tun-dns-tcp",
-                "TUN",
-            )
-            .await
+            };
+            if let Err(error) =
+                handle_transparent_tcp(stream, source, destination, &snap, conn_log, gateway, path)
+                    .await
             {
                 error!(peer = %source, target = %destination, error = %format_args!("{error:#}"), "TUN TCP connection error");
             }
@@ -2278,27 +2266,15 @@ fn track_tproxy_connection(
                 .runtime_metrics()
                 .tcp_traffic_context()
                 .meter(socket);
-            if let Err(error) = handle_transparent_tcp(
-                socket,
-                peer,
-                destination,
-                Arc::clone(&snap.router),
-                Arc::clone(&snap.engine),
-                conn_log,
-                Arc::clone(&snap.general),
-                Arc::clone(&snap.dns),
-                Arc::clone(&snap.geoip),
-                Arc::clone(&snap.process_metadata),
-                Arc::clone(&snap.client_metadata),
-                Arc::clone(&snap.devices),
-                gateway,
-                Arc::clone(&snap.http_inspect),
+            let path = TransparentPath {
+                kind: "tproxy-tcp",
+                dns_kind: "tproxy-dns-tcp",
+                capture: "TPROXY",
                 tcp_idle_timeout,
-                "tproxy-tcp",
-                "tproxy-dns-tcp",
-                "TPROXY",
-            )
-            .await
+            };
+            if let Err(error) =
+                handle_transparent_tcp(socket, peer, destination, &snap, conn_log, gateway, path)
+                    .await
             {
                 error!(%peer, target = %destination, error = %format_args!("{error:#}"), "TPROXY TCP connection error");
             }
@@ -2334,30 +2310,36 @@ fn apply_sniffed_request(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
+/// Names a transparent capture path in logs and connection records, with
+/// its idle timeout.
+#[derive(Clone, Copy)]
+struct TransparentPath {
+    kind: &'static str,
+    dns_kind: &'static str,
+    capture: &'static str,
+    tcp_idle_timeout: Duration,
+}
+
+/// The gateway scope an authorized transparent client was admitted under.
+struct TransparentClient {
+    scope: crate::runtime::capture::gateway::GatewayClientScope,
+    /// Interfaces whose neighbours supply client metadata.
+    interfaces: Vec<String>,
+}
+
 async fn handle_transparent_tcp<S>(
     client: S,
     source: SocketAddr,
     destination: SocketAddr,
-    router: Arc<crate::runtime::router::Router>,
-    engine: Arc<crate::runtime::group::PolicyEngine>,
+    snap: &RuntimeSnapshot,
     conn_log: Arc<ConnectionLog>,
-    general: Arc<crate::runtime::general::GeneralSettings>,
-    dns: Arc<crate::runtime::dns::DnsResolver>,
-    geoip: Arc<crate::runtime::geoip::GeoDb>,
-    process_resolver: Arc<crate::runtime::process::ProcessMetadataResolver>,
-    client_resolver: Arc<crate::runtime::client_metadata::ClientMetadataResolver>,
-    devices: Arc<crate::runtime::device::DeviceRegistry>,
     gateway: Arc<crate::runtime::capture::gateway::GatewayRuntimePolicy>,
-    http_inspect: Arc<crate::runtime::http_inspect::HttpInspectConfig>,
-    tcp_idle_timeout: Duration,
-    kind: &'static str,
-    dns_kind: &'static str,
-    capture: &'static str,
+    path: TransparentPath,
 ) -> Result<()>
 where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
+    let capture = path.capture;
     let client_scope = gateway.authorize(source, destination, capture)?;
     tracing::debug!(
         %source,
@@ -2366,74 +2348,58 @@ where
         client_scope = client_scope.as_str(),
         "transparent client accepted"
     );
-    handle_scoped_transparent_tcp(
-        client,
-        source,
-        destination,
-        router,
-        engine,
-        conn_log,
-        general,
-        dns,
-        geoip,
-        process_resolver,
-        client_resolver,
-        devices,
-        gateway.plan().interfaces.clone(),
-        client_scope,
-        http_inspect,
-        tcp_idle_timeout,
-        kind,
-        dns_kind,
-        capture,
-    )
-    .await
+    let admitted = TransparentClient {
+        scope: client_scope,
+        interfaces: gateway.plan().interfaces.clone(),
+    };
+    handle_scoped_transparent_tcp(client, source, destination, snap, conn_log, admitted, path).await
 }
 
 /// Route one authorized transparent TCP flow: DNS hijack, sniffing, rule
 /// matching, MITM, and the relay to the selected policy.
-#[allow(clippy::too_many_arguments)]
 async fn handle_scoped_transparent_tcp<S>(
     client: S,
     source: SocketAddr,
     destination: SocketAddr,
-    router: Arc<crate::runtime::router::Router>,
-    engine: Arc<crate::runtime::group::PolicyEngine>,
+    snap: &RuntimeSnapshot,
     conn_log: Arc<ConnectionLog>,
-    general: Arc<crate::runtime::general::GeneralSettings>,
-    dns: Arc<crate::runtime::dns::DnsResolver>,
-    geoip: Arc<crate::runtime::geoip::GeoDb>,
-    process_resolver: Arc<crate::runtime::process::ProcessMetadataResolver>,
-    client_resolver: Arc<crate::runtime::client_metadata::ClientMetadataResolver>,
-    devices: Arc<crate::runtime::device::DeviceRegistry>,
-    interfaces: Vec<String>,
-    client_scope: crate::runtime::capture::gateway::GatewayClientScope,
-    http_inspect: Arc<crate::runtime::http_inspect::HttpInspectConfig>,
-    tcp_idle_timeout: Duration,
-    kind: &'static str,
-    dns_kind: &'static str,
-    capture: &'static str,
+    admitted: TransparentClient,
+    path: TransparentPath,
 ) -> Result<()>
 where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
-    if dns.should_hijack(destination) || engine.table().is_tunnel_self_dns(destination) {
+    if snap.dns.should_hijack(destination) || snap.engine.table().is_tunnel_self_dns(destination) {
         return handle_transparent_dns_tcp(
             client,
             source,
             destination,
+            snap,
             conn_log,
-            dns,
-            process_resolver,
-            client_resolver,
-            devices,
-            interfaces,
-            client_scope,
-            dns_kind,
-            capture,
+            admitted,
+            path,
         )
         .await;
     }
+    let TransparentPath {
+        kind,
+        capture,
+        tcp_idle_timeout,
+        ..
+    } = path;
+    let TransparentClient {
+        scope: client_scope,
+        interfaces,
+    } = admitted;
+    let router = Arc::clone(&snap.router);
+    let engine = Arc::clone(&snap.engine);
+    let general = Arc::clone(&snap.general);
+    let dns = Arc::clone(&snap.dns);
+    let geoip = Arc::clone(&snap.geoip);
+    let process_resolver = Arc::clone(&snap.process_metadata);
+    let client_resolver = Arc::clone(&snap.client_metadata);
+    let devices = Arc::clone(&snap.devices);
+    let http_inspect = Arc::clone(&snap.http_inspect);
     let dns_target = dns.transparent_target(source.ip(), destination.ip()).await;
     let host = dns_target.host.clone();
     // Web ports wait for the client's first bytes so rules can see the
@@ -2748,24 +2714,27 @@ where
     Ok(())
 }
 
-#[allow(clippy::too_many_arguments)]
 async fn handle_transparent_dns_tcp<S>(
     client: S,
     source: SocketAddr,
     destination: SocketAddr,
+    snap: &RuntimeSnapshot,
     conn_log: Arc<ConnectionLog>,
-    dns: Arc<crate::runtime::dns::DnsResolver>,
-    process_resolver: Arc<crate::runtime::process::ProcessMetadataResolver>,
-    client_resolver: Arc<crate::runtime::client_metadata::ClientMetadataResolver>,
-    devices: Arc<crate::runtime::device::DeviceRegistry>,
-    gateway_interfaces: Vec<String>,
-    client_scope: crate::runtime::capture::gateway::GatewayClientScope,
-    kind: &'static str,
-    capture: &'static str,
+    admitted: TransparentClient,
+    path: TransparentPath,
 ) -> Result<()>
 where
     S: AsyncRead + AsyncWrite + Unpin + Send,
 {
+    let (kind, capture) = (path.dns_kind, path.capture);
+    let TransparentClient {
+        scope: client_scope,
+        interfaces: gateway_interfaces,
+    } = admitted;
+    let dns = &snap.dns;
+    let process_resolver = &snap.process_metadata;
+    let client_resolver = &snap.client_metadata;
+    let devices = &snap.devices;
     let mut connection = conn_log
         .start(
             source.to_string(),
@@ -2805,7 +2774,7 @@ where
     );
     let result = connection
         .run(crate::runtime::dns::serve_hijack_tcp_stream_for_client(
-            client, &dns, source,
+            client, dns, source,
         ))
         .await;
     let killed = connection.kill_requested();

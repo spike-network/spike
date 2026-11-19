@@ -4,7 +4,9 @@
 //! loopback interface, and DNS queries to them are answered by the resolver.
 //! Everything else goes through rule matching like other forwarded clients.
 
-use super::{handle_scoped_transparent_tcp, handle_transparent_dns_tcp};
+use super::{
+    TransparentClient, TransparentPath, handle_scoped_transparent_tcp, handle_transparent_dns_tcp,
+};
 use crate::runtime::capture::gateway::GatewayClientScope;
 use crate::runtime::capture::tun_tcp::{TunPacketSink, TunUdpDatagram, TunUdpFlow};
 use crate::runtime::capture::udp_session_table::{
@@ -238,6 +240,12 @@ impl PeerServer {
         let conn_log = Arc::clone(&self.conn_log);
         let to_self = self.local.contains(&destination.ip());
         let tcp_idle_timeout = self.tcp_idle_timeout;
+        let path = TransparentPath {
+            kind: TCP_KIND,
+            dns_kind: DNS_TCP_KIND,
+            capture: CAPTURE,
+            tcp_idle_timeout,
+        };
         let span = tracing::error_span!(
             "data_plane",
             connection = tracing::field::Empty,
@@ -253,15 +261,10 @@ impl PeerServer {
                         stream,
                         source,
                         destination,
+                        &snap,
                         conn_log,
-                        Arc::clone(&snap.dns),
-                        Arc::clone(&snap.process_metadata),
-                        Arc::clone(&snap.client_metadata),
-                        Arc::clone(&snap.devices),
-                        Vec::new(),
-                        GatewayClientScope::Forwarded,
-                        DNS_TCP_KIND,
-                        CAPTURE,
+                        peer_client(),
+                        path,
                     )
                     .await
                 } else if to_self {
@@ -272,22 +275,10 @@ impl PeerServer {
                         stream,
                         source,
                         destination,
-                        Arc::clone(&snap.router),
-                        Arc::clone(&snap.engine),
+                        &snap,
                         conn_log,
-                        Arc::clone(&snap.general),
-                        Arc::clone(&snap.dns),
-                        Arc::clone(&snap.geoip),
-                        Arc::clone(&snap.process_metadata),
-                        Arc::clone(&snap.client_metadata),
-                        Arc::clone(&snap.devices),
-                        Vec::new(),
-                        GatewayClientScope::Forwarded,
-                        Arc::clone(&snap.http_inspect),
-                        tcp_idle_timeout,
-                        TCP_KIND,
-                        DNS_TCP_KIND,
-                        CAPTURE,
+                        peer_client(),
+                        path,
                     )
                     .await
                 };
@@ -450,6 +441,14 @@ async fn forward_loopback_replies(
             }
             Err(_) => return,
         }
+    }
+}
+
+/// Peers reach the node as forwarded clients without neighbour metadata.
+fn peer_client() -> TransparentClient {
+    TransparentClient {
+        scope: GatewayClientScope::Forwarded,
+        interfaces: Vec::new(),
     }
 }
 
