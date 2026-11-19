@@ -133,17 +133,14 @@ async fn exchange(
         .port_or_known_default()
         .context("$httpClient URL has no port")?;
     let https = url.scheme() == "https";
-    let policy = resolve_policy(
-        request.policy.as_deref(),
-        host,
+    let meta = RequestMeta {
+        host: host.to_string(),
         port,
-        https,
-        url.as_str(),
-        router,
-        dns,
-        geoip,
-    )
-    .await?;
+        protocol: Some(if https { "HTTPS".into() } else { "HTTP".into() }),
+        url: Some(url.to_string()),
+        ..Default::default()
+    };
+    let policy = resolve_policy(request.policy.as_deref(), meta, router, dns, geoip).await?;
     let Some(engine) = engine else {
         bail!("$httpClient is unavailable before the policy engine is ready");
     };
@@ -387,13 +384,9 @@ fn decode_response_body(headers: &hyper::HeaderMap, body: &[u8], limit: usize) -
         .context("$httpClient response content decoding failed")
 }
 
-#[allow(clippy::too_many_arguments)]
 async fn resolve_policy(
     explicit: Option<&str>,
-    host: &str,
-    port: u16,
-    https: bool,
-    url: &str,
+    meta: RequestMeta,
     router: Option<&Arc<Router>>,
     dns: Option<&Arc<DnsResolver>>,
     geoip: Option<&Arc<GeoDb>>,
@@ -412,13 +405,6 @@ async fn resolve_policy(
     };
     let Some(geoip) = geoip else {
         return Ok("DIRECT".into());
-    };
-    let meta = RequestMeta {
-        host: host.to_string(),
-        port,
-        protocol: Some(if https { "HTTPS".into() } else { "HTTP".into() }),
-        url: Some(url.to_string()),
-        ..Default::default()
     };
     Ok(
         resolve_policy_meta(&Default::default(), router, dns, geoip, meta)
