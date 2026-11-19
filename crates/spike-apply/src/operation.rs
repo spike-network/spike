@@ -11,13 +11,37 @@ use crate::lease;
 
 pub(crate) struct Paths {
     pub(crate) run: PathBuf,
+    pub(crate) state: PathBuf,
+    pub(crate) config: PathBuf,
 }
 
 impl Paths {
     pub(crate) fn from_env() -> Self {
-        let run = env::var_os("SPIKE_RUN").filter(|value| !value.is_empty());
+        let etc = env_path("SPIKE_ETC", "/etc/spike");
         Self {
-            run: run.map_or_else(|| PathBuf::from("/run/spike/apply"), PathBuf::from),
+            run: env_path("SPIKE_RUN", "/run/spike/apply"),
+            state: env_path("SPIKE_STATE", etc.join("control")),
+            config: env_path("SPIKE_CONFIG", "/etc/config/spike"),
+        }
+    }
+
+    pub(crate) fn prepare(&self) -> io::Result<()> {
+        for dir in [
+            &self.run,
+            &self.operations(),
+            &self.state,
+            &self.state.join("core"),
+        ] {
+            crate::private_file::directory(dir)?;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn journal_present(&self, name: &str) -> io::Result<bool> {
+        match fs::symlink_metadata(self.state.join(name)) {
+            Ok(_) => Ok(true),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(false),
+            Err(error) => Err(error),
         }
     }
 
@@ -89,7 +113,14 @@ impl Paths {
     }
 
     pub(crate) fn project(&self, id: &str) -> io::Result<Record> {
-        let path = self.operations().join(id).join("state.json");
+        if !valid_id(id) {
+            return Err(io::ErrorKind::InvalidData.into());
+        }
+        let dir = self.operations().join(id);
+        if !fs::symlink_metadata(&dir)?.is_dir() {
+            return Err(io::ErrorKind::InvalidData.into());
+        }
+        let path = dir.join("state.json");
         let mut record = Record::read(&path, id)?;
         let live = lease::owns_live_lease(&self.run, id);
         if !live {
@@ -102,6 +133,19 @@ impl Paths {
         }
         Ok(record)
     }
+}
+
+fn env_path(name: &str, default: impl Into<PathBuf>) -> PathBuf {
+    env::var_os(name)
+        .filter(|value| !value.is_empty())
+        .map_or_else(|| default.into(), PathBuf::from)
+}
+
+pub(crate) fn epoch() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs()
 }
 
 pub(crate) fn valid_id(value: &str) -> bool {
@@ -133,6 +177,19 @@ pub(crate) struct Record {
 }
 
 impl Record {
+    pub(crate) fn fail(&mut self, message: &str) {
+        self.phase = "failed".into();
+        self.result = ResultState::Failed;
+        self.message = message.into();
+        self.updated_at = epoch();
+    }
+
+    pub(crate) fn write(&self, path: &Path) -> io::Result<()> {
+        let mut bytes = serde_json::to_vec(self)?;
+        bytes.push(b'\n');
+        crate::private_file::sibling_write(path, &bytes)
+    }
+
     pub(crate) fn read(path: &Path, id: &str) -> io::Result<Self> {
         let record: Self = serde_json::from_reader(lease::read_regular(path)?)?;
         if record.operation_id != id {

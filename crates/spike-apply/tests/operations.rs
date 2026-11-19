@@ -27,6 +27,9 @@ impl Fixture {
         Command::new(env!("CARGO_BIN_EXE_spike-apply"))
             .args(args)
             .env("SPIKE_RUN", self.root.path())
+            .env("SPIKE_STATE", self.path("state"))
+            .env("SPIKE_CONFIG", self.path("spike.uci"))
+            .env_remove("SPIKE_APPLY_LEASE_FD")
             .output()
             .unwrap()
     }
@@ -121,4 +124,120 @@ fn dead_or_mismatched_worker_is_projected_without_changing_the_record() {
     assert_eq!(status["action_taken"], "reload");
     assert_eq!(fixture.reply(&["history"], 0)["operations"][0], status);
     assert_eq!(fs::read(path).unwrap(), bytes);
+}
+
+#[test]
+fn submit_spawns_worker_and_preserves_configuration() {
+    let fixture = Fixture::new();
+    let config = fixture.path("spike.uci");
+    fs::write(&config, b"mock-config").unwrap();
+    let queued = fixture.reply(&["submit", "uci-apply"], 0);
+    assert_eq!(queued["phase"], "queued");
+    let id = queued["operation_id"].as_str().unwrap();
+    let directory = fixture.path(&format!("operations/{id}"));
+    let lock = fixture.path("lock");
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    let state = loop {
+        let value = fixture.reply(&["status", id], 0);
+        if value["phase"] == "failed" && !lock.exists() {
+            break value;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "worker did not clean up: {value}"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    };
+    assert_eq!(
+        state["message"],
+        "This action is not implemented by the Rust coordinator yet"
+    );
+    assert!(directory.join("detail.log").exists());
+    assert_eq!(fs::read(&config).unwrap(), b"mock-config");
+    use sha2::{Digest, Sha256};
+    assert_eq!(
+        fs::read_to_string(directory.join("uci.baseline")).unwrap(),
+        format!("{}\n", hex::encode(Sha256::digest(b"mock-config")))
+    );
+    assert!(fixture.path("lifecycle.lock").is_file());
+}
+
+#[test]
+fn admission_distinguishes_recovery_busy_and_bad_arguments() {
+    let fixture = Fixture::new();
+    fs::create_dir_all(fixture.path("state/core/recovery")).unwrap();
+    fs::create_dir_all(fixture.path("state/configuration-recovery")).unwrap();
+    let error = fixture.reply(&["submit", "apply"], 4);
+    assert_eq!(error["recovery_required"], true);
+    assert!(
+        error["error"]
+            .as_str()
+            .unwrap()
+            .starts_with("Core recovery")
+    );
+    fs::remove_dir(fixture.path("state/core/recovery")).unwrap();
+    assert!(
+        fixture.reply(&["submit", "apply"], 4)["error"]
+            .as_str()
+            .unwrap()
+            .starts_with("configuration recovery")
+    );
+    assert_eq!(
+        fixture.reply(&["submit", "profile-write", "../mock.conf"], 2)["ok"],
+        false
+    );
+    assert_eq!(
+        fixture.reply(&["submit", "subscription", "mock-invalid"], 2)["ok"],
+        false
+    );
+    assert_eq!(
+        fixture.reply(&["submit", "core-install", "mock-invalid"], 2)["ok"],
+        false
+    );
+    assert_eq!(fixture.reply(&["submit", "mock-invalid"], 2)["ok"], false);
+
+    fs::create_dir(fixture.path("lock")).unwrap();
+    fs::write(fixture.path("lock/operation_id"), "100-1\n").unwrap();
+    let lease = File::create(fixture.path("lifecycle.lock")).unwrap();
+    // SAFETY: the descriptor remains owned by lease.
+    assert_eq!(unsafe { libc::flock(lease.as_raw_fd(), libc::LOCK_EX) }, 0);
+    let busy = fixture.reply(&["submit", "apply"], 3);
+    assert_eq!(busy["busy"], true);
+    assert_eq!(busy["operation_id"], "100-1");
+    drop(lease);
+    fs::write(
+        fixture.path("lock/pid"),
+        format!("{}\n", std::process::id()),
+    )
+    .unwrap();
+    assert_eq!(
+        fixture.reply(&["submit", "apply"], 3)["operation_id"],
+        "100-1"
+    );
+}
+
+#[test]
+fn confirmation_is_scoped_to_the_active_uci_reservation() {
+    let fixture = Fixture::new();
+    fixture.reply(&["confirm", "invalid"], 2);
+    fixture.reply(&["confirm", "100-1"], 4);
+    let state = fixture.record("100-1", "running");
+    fs::create_dir(fixture.path("lock")).unwrap();
+    fs::write(fixture.path("lock/operation_id"), "100-1\n").unwrap();
+    fixture.reply(&["confirm", "100-1"], 4);
+    let mut value: Value = serde_json::from_slice(&fs::read(&state).unwrap()).unwrap();
+    value["action"] = "uci-apply".into();
+    fs::write(&state, value.to_string()).unwrap();
+    assert_eq!(
+        fixture.reply(&["confirm", "100-1"], 0)["operation_id"],
+        "100-1"
+    );
+    assert!(state.parent().unwrap().join("uci.confirmed").is_file());
+    assert_eq!(
+        fixture
+            .command(&["_run", "100-1", "uci-apply"])
+            .status
+            .code(),
+        Some(1)
+    );
 }

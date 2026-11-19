@@ -74,3 +74,159 @@ pub(crate) fn owns_live_lease(run: &Path, id: &str) -> bool {
     let matches = || read_line(&owner_id).is_ok_and(|owner| owner == id);
     matches() && is_live(run) && matches()
 }
+
+pub(crate) struct Lease<'a> {
+    file: File,
+    run: &'a Path,
+    id: &'a str,
+    owner: bool,
+}
+
+impl<'a> Lease<'a> {
+    pub(crate) fn acquire(run: &'a Path, id: &'a str) -> io::Result<Self> {
+        Self::acquire_inner(run, id, false)
+    }
+
+    fn acquire_inner(run: &'a Path, id: &'a str, legacy: bool) -> io::Result<Self> {
+        use crate::private_file::{directory, remove, sibling_write};
+
+        let file = OpenOptions::new()
+            .append(true)
+            .create(true)
+            .mode(0o600)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+            .open(run.join("lifecycle.lock"))?;
+        if !file.metadata()?.is_file() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "invalid lifecycle lock",
+            ));
+        }
+        lock(&file)?;
+        let owner = run.join("lock");
+        match fs::symlink_metadata(&owner) {
+            Ok(metadata) if !metadata.is_dir() => return Err(io::ErrorKind::InvalidData.into()),
+            Ok(_) => {}
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error),
+        }
+        if legacy
+            && (owner.join("lease").symlink_metadata().is_ok()
+                || read_line(&owner.join("operation_id")).as_deref().ok() != Some(id))
+        {
+            return Err(io::ErrorKind::PermissionDenied.into());
+        }
+        if legacy_is_live(&owner) {
+            return Err(io::ErrorKind::WouldBlock.into());
+        }
+        remove(&owner)?;
+        let result = (|| {
+            directory(&owner)?;
+            sibling_write(&owner.join("operation_id"), format!("{id}\n").as_bytes())?;
+            sibling_write(
+                &owner.join("pid"),
+                format!("{}\n", std::process::id()).as_bytes(),
+            )?;
+            sibling_write(&owner.join("lease"), b"1\n")
+        })();
+        if result.is_err() {
+            let _ = remove(&owner);
+        }
+        result?;
+        Ok(Self {
+            file,
+            run,
+            id,
+            owner: true,
+        })
+    }
+
+    pub(crate) fn claim(run: &'a Path, id: &'a str) -> io::Result<Self> {
+        use std::os::fd::FromRawFd;
+
+        let owner = run.join("lock");
+        if !fs::symlink_metadata(&owner)?.is_dir() || read_line(&owner.join("operation_id"))? != id
+        {
+            return Err(io::ErrorKind::PermissionDenied.into());
+        }
+        let fd = std::env::var("SPIKE_APPLY_LEASE_FD")
+            .ok()
+            .and_then(|fd| fd.parse::<libc::c_int>().ok())
+            .filter(|fd| *fd >= 3)
+            .unwrap_or(3);
+        // SAFETY: fcntl validates the inherited descriptor; the duplicate is uniquely owned.
+        let duplicate = unsafe { libc::fcntl(fd, libc::F_DUPFD_CLOEXEC, 3) };
+        if duplicate >= 0 {
+            // SAFETY: fcntl returned a new descriptor.
+            let file = unsafe { File::from_raw_fd(duplicate) };
+            if inode_matches(run, &file) {
+                lock(&file)?;
+                // SAFETY: this is the inherited lifecycle descriptor. The duplicate keeps
+                // the same open file description alive and is close-on-exec by default.
+                unsafe { libc::close(fd) };
+                let lease = Self {
+                    file,
+                    run,
+                    id,
+                    owner: true,
+                };
+                crate::private_file::sibling_write(
+                    &owner.join("pid"),
+                    format!("{}\n", std::process::id()).as_bytes(),
+                )?;
+                return Ok(lease);
+            }
+        }
+        Self::acquire_inner(run, id, true)
+    }
+
+    pub(crate) fn pass_to(&self, command: &mut std::process::Command) {
+        use std::os::unix::process::CommandExt;
+
+        let fd = self.file.as_raw_fd();
+        command.env("SPIKE_APPLY_LEASE_FD", fd.to_string());
+        // SAFETY: the child runs only async-signal-safe syscalls before exec; the
+        // parent keeps file alive for spawn. Use the same descriptor to avoid
+        // clobbering process setup descriptors allocated by Command.
+        unsafe {
+            command.pre_exec(move || {
+                if libc::fcntl(fd, libc::F_SETFD, 0) == -1 {
+                    return Err(io::Error::last_os_error());
+                }
+                if libc::setsid() == -1 {
+                    return Err(io::Error::last_os_error());
+                }
+                Ok(())
+            });
+        }
+    }
+
+    pub(crate) fn handoff(mut self) {
+        self.owner = false;
+    }
+}
+
+fn inode_matches(run: &Path, file: &File) -> bool {
+    use std::os::unix::fs::MetadataExt;
+
+    let Ok(expected) = read_regular(&run.join("lifecycle.lock")).and_then(|file| file.metadata())
+    else {
+        return false;
+    };
+    file.metadata().is_ok_and(|actual| {
+        actual.is_file() && actual.dev() == expected.dev() && actual.ino() == expected.ino()
+    })
+}
+
+impl Drop for Lease<'_> {
+    fn drop(&mut self) {
+        let owner = self.run.join("lock");
+        if self.owner
+            && inode_matches(self.run, &self.file)
+            && read_line(&owner.join("operation_id")).is_ok_and(|id| id == self.id)
+        {
+            let _ = fs::remove_dir_all(owner);
+        }
+        // Close this descriptor only; LOCK_UN would release inherited copies too.
+    }
+}
