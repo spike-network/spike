@@ -2186,6 +2186,70 @@ fn core_recovery_keeps_its_backup_on_stop_failure_and_settles_after_restore() {
 }
 
 #[test]
+fn core_worker_signals_respect_the_commit_boundary() {
+    for committed in [false, true] {
+        for signal in [libc::SIGTERM, libc::SIGINT, libc::SIGHUP] {
+            let fixture = transaction_fixture();
+            write_legacy_engine(&fixture);
+            make_core_release(&fixture, true);
+            let previous = bytes(&fixture, "bin/mock-binary");
+            fixture.script(
+                "sync",
+                r#"
+                if [ ! -e "$MOCK_ROOT/signaled" ]; then
+                    journal="$SPIKE_STATE/core/recovery"
+                    if [ -e "$journal/committed" ]; then boundary=after; else boundary=before; fi
+                    if [ "$boundary" = "$(cat "$MOCK_ROOT/signal-boundary")" ]; then
+                        : > "$MOCK_ROOT/signaled"
+                        kill -s "$(cat "$MOCK_ROOT/signal-name")" "$(cat "$SPIKE_RUN/lock/pid")"
+                    fi
+                fi
+                "#,
+            );
+            let expected_boundary = if committed { "after" } else { "before" };
+            fs::write(fixture.path("signal-boundary"), expected_boundary).unwrap();
+            fs::write(
+                fixture.path("signal-name"),
+                match signal {
+                    libc::SIGTERM => "TERM",
+                    libc::SIGINT => "INT",
+                    _ => "HUP",
+                },
+            )
+            .unwrap();
+            let id = "100-1";
+            let state = fixture.record(id, "running");
+            fs::write(
+                &state,
+                state_with(&state, json!({"phase":"queued","action":"core-install"})).to_string(),
+            )
+            .unwrap();
+            fs::create_dir_all(fixture.path("state/core")).unwrap();
+            fs::create_dir(fixture.path("lock")).unwrap();
+            fs::write(fixture.path("lock/operation_id"), id).unwrap();
+            let output = fixture.command(&["_run", id, "core-install", "9.8.7"]);
+            assert_eq!(output.status.code(), Some(128 + signal), "{output:?}");
+            assert!(fixture.path("signaled").is_file());
+            let result = fixture.terminal(id);
+            let installed = bytes(&fixture, "bin/mock-binary");
+            if committed {
+                assert_eq!(result["phase"], "committed");
+                assert_eq!(result["result"], "succeeded");
+                assert_ne!(installed, previous);
+            } else {
+                assert_eq!(result["phase"], "rolled_back");
+                assert_eq!(result["result"], "failed");
+                assert_eq!(installed, previous);
+            }
+            assert_eq!(state.metadata().unwrap().mode() & 0o777, 0o600);
+            assert!(!state.with_file_name("active-baseline").exists());
+            assert!(!state.with_file_name("core").exists());
+            assert!(!fixture.path("state/core/recovery").exists());
+        }
+    }
+}
+
+#[test]
 fn committed_core_install_recovers_a_failed_final_sync_without_rollback() {
     let fixture = transaction_fixture();
     write_legacy_engine(&fixture);
