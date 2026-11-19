@@ -44,9 +44,11 @@ async fn reuse_writes_survive_transport_backpressure() {
             scope,
             "snell-v6.example.test",
             4400,
-            "example.test",
-            443,
-            std::time::Duration::from_secs(5),
+            crate::runtime::outbound::snell::v6::reuse::V6Target {
+                host: "example.test",
+                port: 443,
+                deadline: std::time::Duration::from_secs(5),
+            },
             |_| None,
             || async { Ok(AnyStream::new(a)) },
         )
@@ -84,9 +86,11 @@ async fn reuse_reuses_one_tcp_for_two_logical_connections() {
         "test-scope",
         "snell-v6.example.test",
         4400,
-        "example.test",
-        443,
-        std::time::Duration::from_secs(5),
+        crate::runtime::outbound::snell::v6::reuse::V6Target {
+            host: "example.test",
+            port: 443,
+            deadline: std::time::Duration::from_secs(5),
+        },
         |_| None,
         || async { Ok(AnyStream::new(a)) },
     )
@@ -101,9 +105,11 @@ async fn reuse_reuses_one_tcp_for_two_logical_connections() {
         "test-scope",
         "snell-v6.example.test",
         4400,
-        "other.example.test",
-        80,
-        std::time::Duration::from_secs(5),
+        crate::runtime::outbound::snell::v6::reuse::V6Target {
+            host: "other.example.test",
+            port: 80,
+            deadline: std::time::Duration::from_secs(5),
+        },
         |_| None,
         || async { panic!("pool hit must not rebuild the physical transport") },
     )
@@ -143,9 +149,11 @@ async fn reuse_pool_hit_skips_transport_factory() {
         "factory-scope",
         "snell-v6.example.test",
         4400,
-        "alpha.example.test",
-        443,
-        std::time::Duration::from_secs(5),
+        crate::runtime::outbound::snell::v6::reuse::V6Target {
+            host: "alpha.example.test",
+            port: 443,
+            deadline: std::time::Duration::from_secs(5),
+        },
         |_| None,
         || async move {
             first_builds.fetch_add(1, Ordering::SeqCst);
@@ -163,9 +171,11 @@ async fn reuse_pool_hit_skips_transport_factory() {
         "factory-scope",
         "snell-v6.example.test",
         4400,
-        "beta.example.test",
-        80,
-        std::time::Duration::from_secs(5),
+        crate::runtime::outbound::snell::v6::reuse::V6Target {
+            host: "beta.example.test",
+            port: 80,
+            deadline: std::time::Duration::from_secs(5),
+        },
         |_| None,
         || async move {
             second_builds.fetch_add(1, Ordering::SeqCst);
@@ -211,9 +221,11 @@ async fn reuse_clear_scope_matches_prefix() {
         "engine-prefix:Proxy:Relay::HopA",
         "snell-v6.example.test",
         4400,
-        "alpha.example.test",
-        443,
-        std::time::Duration::from_secs(5),
+        crate::runtime::outbound::snell::v6::reuse::V6Target {
+            host: "alpha.example.test",
+            port: 443,
+            deadline: std::time::Duration::from_secs(5),
+        },
         |_| None,
         || async move {
             first_builds.fetch_add(1, Ordering::SeqCst);
@@ -242,9 +254,11 @@ async fn reuse_clear_scope_matches_prefix() {
         "engine-prefix:Proxy:Relay::HopA",
         "snell-v6.example.test",
         4400,
-        "beta.example.test",
-        80,
-        std::time::Duration::from_secs(5),
+        crate::runtime::outbound::snell::v6::reuse::V6Target {
+            host: "beta.example.test",
+            port: 80,
+            deadline: std::time::Duration::from_secs(5),
+        },
         |_| None,
         || async move {
             second_builds.fetch_add(1, Ordering::SeqCst);
@@ -286,9 +300,11 @@ async fn reuse_stale_session_rebuilds_transport_once() {
         "stale-scope",
         "snell-v6.example.test",
         4400,
-        "first.example.test",
-        443,
-        std::time::Duration::from_secs(5),
+        crate::runtime::outbound::snell::v6::reuse::V6Target {
+            host: "first.example.test",
+            port: 443,
+            deadline: std::time::Duration::from_secs(5),
+        },
         |_| None,
         || async move {
             first_builds.fetch_add(1, Ordering::SeqCst);
@@ -313,9 +329,11 @@ async fn reuse_stale_session_rebuilds_transport_once() {
         "stale-scope",
         "snell-v6.example.test",
         4400,
-        "second.example.test",
-        80,
-        std::time::Duration::from_secs(5),
+        crate::runtime::outbound::snell::v6::reuse::V6Target {
+            host: "second.example.test",
+            port: 80,
+            deadline: std::time::Duration::from_secs(5),
+        },
         |_| None,
         || async move {
             second_builds.fetch_add(1, Ordering::SeqCst);
@@ -403,9 +421,11 @@ async fn reuse_healthy_delayed_reply_within_pool_timeout_stays_reused() {
         scope,
         "snell-v6.example.test",
         4400,
-        "first.example.test",
-        443,
-        std::time::Duration::from_secs(10),
+        crate::runtime::outbound::snell::v6::reuse::V6Target {
+            host: "first.example.test",
+            port: 443,
+            deadline: std::time::Duration::from_secs(10),
+        },
         |_| None,
         || async { Ok(AnyStream::new(a)) },
     )
@@ -421,9 +441,11 @@ async fn reuse_healthy_delayed_reply_within_pool_timeout_stays_reused() {
             scope,
             "snell-v6.example.test",
             4400,
-            "second.example.test",
-            443,
-            std::time::Duration::from_secs(10),
+            crate::runtime::outbound::snell::v6::reuse::V6Target {
+                host: "second.example.test",
+                port: 443,
+                deadline: std::time::Duration::from_secs(10),
+            },
             |_| None,
             || async { panic!("healthy delayed pooled session must not rebuild transport") },
         ),
@@ -455,9 +477,11 @@ async fn reuse_unresponsive_session_uses_short_pool_timeout_and_rebuilds() {
         "stall-scope",
         "snell-v6.example.test",
         4400,
-        "first.example.test",
-        443,
-        std::time::Duration::from_secs(5),
+        crate::runtime::outbound::snell::v6::reuse::V6Target {
+            host: "first.example.test",
+            port: 443,
+            deadline: std::time::Duration::from_secs(5),
+        },
         |_| None,
         || async move {
             first_builds.fetch_add(1, Ordering::SeqCst);
@@ -483,9 +507,11 @@ async fn reuse_unresponsive_session_uses_short_pool_timeout_and_rebuilds() {
             "stall-scope",
             "snell-v6.example.test",
             4400,
-            "second.example.test",
-            80,
-            std::time::Duration::from_secs(10),
+            crate::runtime::outbound::snell::v6::reuse::V6Target {
+                host: "second.example.test",
+                port: 80,
+                deadline: std::time::Duration::from_secs(10),
+            },
             |_| None,
             || async move {
                 second_builds.fetch_add(1, Ordering::SeqCst);
@@ -535,9 +561,11 @@ async fn reuse_failure_clears_other_ready_sessions_for_same_key() {
         scope,
         server_name,
         4400,
-        "first.example.test",
-        443,
-        std::time::Duration::from_secs(5),
+        crate::runtime::outbound::snell::v6::reuse::V6Target {
+            host: "first.example.test",
+            port: 443,
+            deadline: std::time::Duration::from_secs(5),
+        },
         |_| None,
         || async move {
             build1.fetch_add(1, Ordering::SeqCst);
@@ -549,9 +577,11 @@ async fn reuse_failure_clears_other_ready_sessions_for_same_key() {
         scope,
         server_name,
         4400,
-        "second.example.test",
-        443,
-        std::time::Duration::from_secs(5),
+        crate::runtime::outbound::snell::v6::reuse::V6Target {
+            host: "second.example.test",
+            port: 443,
+            deadline: std::time::Duration::from_secs(5),
+        },
         |_| None,
         || async move {
             build2.fetch_add(1, Ordering::SeqCst);
@@ -563,9 +593,11 @@ async fn reuse_failure_clears_other_ready_sessions_for_same_key() {
         scope,
         server_name,
         4400,
-        "third.example.test",
-        443,
-        std::time::Duration::from_secs(5),
+        crate::runtime::outbound::snell::v6::reuse::V6Target {
+            host: "third.example.test",
+            port: 443,
+            deadline: std::time::Duration::from_secs(5),
+        },
         |_| None,
         || async move {
             build3.fetch_add(1, Ordering::SeqCst);
@@ -606,9 +638,11 @@ async fn reuse_failure_clears_other_ready_sessions_for_same_key() {
         scope,
         server_name,
         4400,
-        "recovery.example.test",
-        443,
-        std::time::Duration::from_millis(200),
+        crate::runtime::outbound::snell::v6::reuse::V6Target {
+            host: "recovery.example.test",
+            port: 443,
+            deadline: std::time::Duration::from_millis(200),
+        },
         |_| None,
         || async move {
             recovery_builds.fetch_add(1, Ordering::SeqCst);
@@ -662,9 +696,11 @@ async fn reuse_copies_transport_route_onto_pooled_logical_streams() {
         "route-scope",
         "snell-v6.example.test",
         4400,
-        "alpha.example.test",
-        443,
-        std::time::Duration::from_secs(5),
+        crate::runtime::outbound::snell::v6::reuse::V6Target {
+            host: "alpha.example.test",
+            port: 443,
+            deadline: std::time::Duration::from_secs(5),
+        },
         |_| None,
         || async move {
             let mut transport = AnyStream::new(a);
@@ -688,9 +724,11 @@ async fn reuse_copies_transport_route_onto_pooled_logical_streams() {
         "route-scope",
         "snell-v6.example.test",
         4400,
-        "beta.example.test",
-        80,
-        std::time::Duration::from_secs(5),
+        crate::runtime::outbound::snell::v6::reuse::V6Target {
+            host: "beta.example.test",
+            port: 80,
+            deadline: std::time::Duration::from_secs(5),
+        },
         |_| None,
         || async { panic!("pool hit must not rebuild the physical transport") },
     )
@@ -728,9 +766,11 @@ async fn reuse_does_not_share_sessions_across_via_scopes() {
         "via:Relay::DMT",
         "snell-v6.example.test",
         4400,
-        "alpha.example.test",
-        443,
-        std::time::Duration::from_secs(5),
+        crate::runtime::outbound::snell::v6::reuse::V6Target {
+            host: "alpha.example.test",
+            port: 443,
+            deadline: std::time::Duration::from_secs(5),
+        },
         |_| None,
         || async move {
             first_builds.fetch_add(1, Ordering::SeqCst);
@@ -755,9 +795,11 @@ async fn reuse_does_not_share_sessions_across_via_scopes() {
         "via:Relay::OIXC::Fusion",
         "snell-v6.example.test",
         4400,
-        "beta.example.test",
-        80,
-        std::time::Duration::from_secs(5),
+        crate::runtime::outbound::snell::v6::reuse::V6Target {
+            host: "beta.example.test",
+            port: 80,
+            deadline: std::time::Duration::from_secs(5),
+        },
         |_| None,
         || async move {
             second_builds.fetch_add(1, Ordering::SeqCst);
@@ -801,9 +843,11 @@ async fn reuse_stores_sessions_under_the_actual_route_scope() {
         "toctou:predicted",
         "snell-v6.example.test",
         4400,
-        "alpha.example.test",
-        443,
-        std::time::Duration::from_secs(5),
+        crate::runtime::outbound::snell::v6::reuse::V6Target {
+            host: "alpha.example.test",
+            port: 443,
+            deadline: std::time::Duration::from_secs(5),
+        },
         |_| Some("toctou:actual".to_string()),
         || async move {
             first_builds.fetch_add(1, Ordering::SeqCst);
@@ -821,9 +865,11 @@ async fn reuse_stores_sessions_under_the_actual_route_scope() {
         "toctou:actual",
         "snell-v6.example.test",
         4400,
-        "beta.example.test",
-        80,
-        std::time::Duration::from_secs(5),
+        crate::runtime::outbound::snell::v6::reuse::V6Target {
+            host: "beta.example.test",
+            port: 80,
+            deadline: std::time::Duration::from_secs(5),
+        },
         |_| None,
         || async move {
             second_builds.fetch_add(1, Ordering::SeqCst);
@@ -879,9 +925,11 @@ async fn invalidate_drops_nested_ready_sibling_without_reentering_pool() {
         scope,
         server_name,
         4400,
-        "selected.example.test",
-        443,
-        std::time::Duration::from_secs(5),
+        crate::runtime::outbound::snell::v6::reuse::V6Target {
+            host: "selected.example.test",
+            port: 443,
+            deadline: std::time::Duration::from_secs(5),
+        },
         |_| None,
         || async move { Ok(AnyStream::new(selected_client)) },
     )
@@ -911,9 +959,11 @@ async fn invalidate_drops_nested_ready_sibling_without_reentering_pool() {
         physical_scope,
         server_name,
         4500,
-        "physical.example.test",
-        443,
-        std::time::Duration::from_secs(5),
+        crate::runtime::outbound::snell::v6::reuse::V6Target {
+            host: "physical.example.test",
+            port: 443,
+            deadline: std::time::Duration::from_secs(5),
+        },
         |_| None,
         || async move { Ok(AnyStream::new(nested_transport)) },
     )

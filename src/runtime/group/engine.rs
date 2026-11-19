@@ -4179,12 +4179,16 @@ impl PolicyEngine {
                 crate::runtime::outbound::snell::v6::reuse::dial_reused_with_physical_identity(
                     client,
                     &reuse_scope,
-                    &server,
-                    port,
-                    leaf_dial_opts.physical_identity(),
-                    target_host,
-                    target_port,
-                    leaf_dial_opts.timeout,
+                    crate::runtime::outbound::snell::v6::reuse::V6Node {
+                        server: &server,
+                        server_port: port,
+                        physical_dial: leaf_dial_opts.physical_identity(),
+                    },
+                    crate::runtime::outbound::snell::v6::reuse::V6Target {
+                        host: target_host,
+                        port: target_port,
+                        deadline: leaf_dial_opts.timeout,
+                    },
                     store_scope,
                     || async {
                         let transport = if let Some(und) = underlying.as_deref() {

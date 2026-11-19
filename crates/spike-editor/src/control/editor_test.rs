@@ -2123,9 +2123,11 @@ mod tests {
             &scope,
             "snell.example.test",
             4400,
-            "target.example.test",
-            443,
-            std::time::Duration::from_secs(5),
+            reuse::V6Target {
+                host: "target.example.test",
+                port: 443,
+                deadline: std::time::Duration::from_secs(5),
+            },
             |_| None,
             || async move { Ok(AnyStream::new(local)) },
         )

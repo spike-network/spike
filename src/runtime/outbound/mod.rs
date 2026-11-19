@@ -1202,12 +1202,16 @@ pub async fn dial_with_transport(
                 return snell::v6::reuse::dial_reused_with_physical_identity(
                     client,
                     reuse_scope,
-                    server,
-                    *port,
-                    opts.physical_identity(),
-                    target_host,
-                    target_port,
-                    opts.timeout,
+                    snell::v6::reuse::V6Node {
+                        server,
+                        server_port: *port,
+                        physical_dial: opts.physical_identity(),
+                    },
+                    snell::v6::reuse::V6Target {
+                        host: target_host,
+                        port: target_port,
+                        deadline: opts.timeout,
+                    },
                     |_| None,
                     || async {
                         match transport {
