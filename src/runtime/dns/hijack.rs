@@ -1114,7 +1114,24 @@ pub(crate) async fn resolve_system_on_interface(
 }
 
 /// Interface-bound proxy endpoint answers, keyed by the interface.
+#[cfg(not(test))]
 static INTERFACE_ENDPOINTS: LazyLock<EndpointCache> = LazyLock::new(EndpointCache::default);
+
+#[cfg(not(test))]
+fn interface_endpoints() -> &'static EndpointCache {
+    &INTERFACE_ENDPOINTS
+}
+
+// Unit tests run on separate threads and several of them flush resolvers,
+// which clears this cache; a per-thread instance keeps tests from clearing
+// or observing each other's answers.
+#[cfg(test)]
+fn interface_endpoints() -> &'static EndpointCache {
+    thread_local! {
+        static CACHE: &'static EndpointCache = Box::leak(Box::default());
+    }
+    CACHE.with(|cache| *cache)
+}
 
 /// Like [`resolve_system_on_interface`] for a connector dial: an answer is
 /// reused by later dials on the same interface until its TTL expires.
@@ -1137,13 +1154,13 @@ pub(crate) async fn endpoint_addresses_on_interface(
             .resolve(Some(binding), name, want_v6, query)
             .await;
     }
-    INTERFACE_ENDPOINTS
+    interface_endpoints()
         .resolve(Some(binding), name, want_v6, query)
         .await
 }
 
 pub(super) fn clear_interface_endpoints() {
-    INTERFACE_ENDPOINTS.clear();
+    interface_endpoints().clear();
 }
 
 async fn query_system_servers_on_interface(
@@ -1845,6 +1862,7 @@ pub(crate) fn skip_name(msg: &[u8], mut off: usize) -> Result<usize> {
 }
 use super::endpoint_cache::EndpointCache;
 use super::*;
+#[cfg(not(test))]
 use std::sync::LazyLock;
 
 #[cfg(test)]
@@ -1861,7 +1879,7 @@ mod editor_endpoint_tests {
             })
         };
         let name = "editor-cache.example.test";
-        INTERFACE_ENDPOINTS
+        interface_endpoints()
             .resolve(None, name, false, answer())
             .await
             .unwrap();
@@ -1906,7 +1924,7 @@ mod editor_endpoint_tests {
                 .is_err()
         );
         assert!(
-            INTERFACE_ENDPOINTS
+            interface_endpoints()
                 .resolve(None, name, false, missing())
                 .await
                 .is_ok()
@@ -1919,7 +1937,7 @@ mod editor_endpoint_tests {
             .retire_proxy_editor_children(Duration::from_secs(1))
             .await
             .unwrap();
-        INTERFACE_ENDPOINTS.clear();
+        interface_endpoints().clear();
     }
 }
 
