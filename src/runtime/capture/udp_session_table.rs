@@ -264,17 +264,13 @@ impl TransparentUdpSessionTable {
         self.reapers.spawn(task);
     }
 
-    #[allow(clippy::too_many_arguments)]
     pub(crate) fn handle_datagram(
         &mut self,
         flow: TransparentUdpFlow,
         payload: Vec<u8>,
-        snapshot: Arc<RuntimeSnapshot>,
-        conn_log: &Arc<ConnectionLog>,
-        semaphore: &Arc<Semaphore>,
-        idle_timeout: Duration,
-        client_scope: crate::runtime::capture::gateway::GatewayClientScope,
+        context: UdpDatagramContext<'_>,
     ) -> Result<()> {
+        let snapshot = &context.snapshot;
         let reapers = &mut self.reapers;
         retire_closed_flow(
             &mut self.sessions,
@@ -295,18 +291,13 @@ impl TransparentUdpSessionTable {
             // choice per datagram of an established flow.
             let previous = (!fresh && !self.pending.contains_key(&flow)).then(|| route.clone());
             if let Some(previous) = previous {
-                let _ = self.spawn_establish(
-                    flow,
-                    previous.protocol,
-                    snapshot,
-                    conn_log,
-                    semaphore,
-                    idle_timeout,
-                    Some(previous),
-                    client_scope,
-                    Vec::new(),
-                    None,
-                );
+                let request = EstablishRequest {
+                    protocol: previous.protocol,
+                    previous: Some(previous),
+                    first_payload: Vec::new(),
+                    quic_sni: None,
+                };
+                let _ = self.spawn_establish(flow, context, request);
             }
             return self.send_packet(flow, host, port, payload);
         }
@@ -322,18 +313,13 @@ impl TransparentUdpSessionTable {
                 .remove(&flow)
                 .context("pending transparent UDP flow disappeared")?;
             let first_payload = gathered.queued[0].clone();
-            self.spawn_establish(
-                flow,
-                classify_udp_protocol(&first_payload, port),
-                snapshot,
-                conn_log,
-                semaphore,
-                idle_timeout,
-                None,
-                client_scope,
+            let request = EstablishRequest {
+                protocol: classify_udp_protocol(&first_payload, port),
+                previous: None,
                 first_payload,
-                hello_sni(hello),
-            )?;
+                quic_sni: hello_sni(hello),
+            };
+            self.spawn_establish(flow, context, request)?;
             self.pending
                 .get_mut(&flow)
                 .context("pending transparent UDP flow disappeared")?
@@ -359,59 +345,39 @@ impl TransparentUdpSessionTable {
                 hello => quic_sni = hello_sni(hello),
             }
         }
-        self.spawn_establish(
-            flow,
+        let request = EstablishRequest {
             protocol,
-            snapshot,
-            conn_log,
-            semaphore,
-            idle_timeout,
-            None,
-            client_scope,
-            payload.clone(),
+            previous: None,
+            first_payload: payload.clone(),
             quic_sni,
-        )?;
+        };
+        self.spawn_establish(flow, context, request)?;
         self.pending
             .get_mut(&flow)
             .context("pending transparent UDP flow disappeared")?
             .queue(payload)
     }
 
-    #[allow(clippy::too_many_arguments)]
     fn spawn_establish(
         &mut self,
         flow: TransparentUdpFlow,
-        protocol: &'static str,
-        snapshot: Arc<RuntimeSnapshot>,
-        conn_log: &Arc<ConnectionLog>,
-        semaphore: &Arc<Semaphore>,
-        idle_timeout: Duration,
-        previous: Option<TransparentUdpRouteState>,
-        client_scope: crate::runtime::capture::gateway::GatewayClientScope,
-        first_payload: Vec<u8>,
-        quic_sni: Option<String>,
+        context: UdpDatagramContext<'_>,
+        request: EstablishRequest,
     ) -> Result<()> {
         ensure_establish_capacity(self.pending.len(), self.establishing.len())?;
         self.pending.insert(flow, PendingFlow::new());
         let capture = self.capture.clone();
-        let conn_log = Arc::clone(conn_log);
-        let semaphore = Arc::clone(semaphore);
+        let context = EstablishContext {
+            snapshot: context.snapshot,
+            conn_log: Arc::clone(context.conn_log),
+            semaphore: Arc::clone(context.semaphore),
+            idle_timeout: context.idle_timeout,
+            client_scope: context.client_scope,
+        };
         self.establishing.spawn(async move {
             let outcome = operation_with_timeout(
                 PENDING_FLOW_MAX_AGE,
-                establish_session(
-                    capture,
-                    flow,
-                    protocol,
-                    snapshot,
-                    conn_log,
-                    semaphore,
-                    idle_timeout,
-                    previous,
-                    client_scope,
-                    first_payload,
-                    quic_sni,
-                ),
+                establish_session(capture, flow, context, request),
             )
             .await;
             (flow, outcome)
@@ -574,20 +540,53 @@ where
         .map_err(|_| anyhow::anyhow!("transparent UDP operation timed out after {deadline:?}"))?
 }
 
-#[allow(clippy::too_many_arguments)]
-async fn establish_session(
-    capture: TransparentUdpCapture,
-    flow: TransparentUdpFlow,
-    protocol: &'static str,
+/// Shared state a captured datagram is routed against. The connection log
+/// and semaphore stay borrowed so established flows clone nothing per packet.
+pub(crate) struct UdpDatagramContext<'a> {
+    pub(crate) snapshot: Arc<RuntimeSnapshot>,
+    pub(crate) conn_log: &'a Arc<ConnectionLog>,
+    pub(crate) semaphore: &'a Arc<Semaphore>,
+    pub(crate) idle_timeout: Duration,
+    pub(crate) client_scope: crate::runtime::capture::gateway::GatewayClientScope,
+}
+
+/// The owned form of [`UdpDatagramContext`] an establish task carries.
+struct EstablishContext {
     snapshot: Arc<RuntimeSnapshot>,
     conn_log: Arc<ConnectionLog>,
     semaphore: Arc<Semaphore>,
     idle_timeout: Duration,
-    previous: Option<TransparentUdpRouteState>,
     client_scope: crate::runtime::capture::gateway::GatewayClientScope,
+}
+
+/// How a new or refreshed flow starts: its classified protocol, the route it
+/// replaces, and what the first datagram revealed.
+struct EstablishRequest {
+    protocol: &'static str,
+    previous: Option<TransparentUdpRouteState>,
     first_payload: Vec<u8>,
     quic_sni: Option<String>,
+}
+
+async fn establish_session(
+    capture: TransparentUdpCapture,
+    flow: TransparentUdpFlow,
+    context: EstablishContext,
+    request: EstablishRequest,
 ) -> Result<EstablishOutcome> {
+    let EstablishContext {
+        snapshot,
+        conn_log,
+        semaphore,
+        idle_timeout,
+        client_scope,
+    } = context;
+    let EstablishRequest {
+        protocol,
+        previous,
+        first_payload,
+        quic_sni,
+    } = request;
     let source = flow.source;
     let destination = flow.destination;
     let dns_target = snapshot
@@ -1107,15 +1106,19 @@ mod tests {
                         source: "127.0.0.1:40000".parse().unwrap(),
                         destination: "192.0.2.1:9".parse().unwrap(),
                     },
-                    "UDP",
-                    Arc::clone(&self.snapshot),
-                    Arc::clone(conn_log),
-                    Arc::new(Semaphore::new(1)),
-                    Duration::from_secs(30),
-                    None,
-                    GatewayClientScope::Local,
-                    b"ping".to_vec(),
-                    None,
+                    EstablishContext {
+                        snapshot: Arc::clone(&self.snapshot),
+                        conn_log: Arc::clone(conn_log),
+                        semaphore: Arc::new(Semaphore::new(1)),
+                        idle_timeout: Duration::from_secs(30),
+                        client_scope: GatewayClientScope::Local,
+                    },
+                    EstablishRequest {
+                        protocol: "UDP",
+                        previous: None,
+                        first_payload: b"ping".to_vec(),
+                        quic_sni: None,
+                    },
                 );
                 tokio::time::timeout(Duration::from_secs(5), establish)
                     .await
@@ -1157,11 +1160,13 @@ mod tests {
                         .handle_datagram(
                             flow,
                             payload,
-                            Arc::clone(&runtime.snapshot),
-                            &conn_log,
-                            &semaphore,
-                            Duration::from_secs(30),
-                            GatewayClientScope::Local,
+                            crate::runtime::capture::udp_session_table::UdpDatagramContext {
+                                snapshot: Arc::clone(&runtime.snapshot),
+                                conn_log: &conn_log,
+                                semaphore: &semaphore,
+                                idle_timeout: Duration::from_secs(30),
+                                client_scope: GatewayClientScope::Local,
+                            },
                         )
                         .unwrap();
                     let (completed, outcome) = tokio::time::timeout(
@@ -1228,11 +1233,13 @@ mod tests {
                     .handle_datagram(
                         flow,
                         payload,
-                        Arc::clone(&runtime.snapshot),
-                        &conn_log,
-                        &semaphore,
-                        Duration::from_secs(30),
-                        GatewayClientScope::Local,
+                        crate::runtime::capture::udp_session_table::UdpDatagramContext {
+                            snapshot: Arc::clone(&runtime.snapshot),
+                            conn_log: &conn_log,
+                            semaphore: &semaphore,
+                            idle_timeout: Duration::from_secs(30),
+                            client_scope: GatewayClientScope::Local,
+                        },
                     )
                     .unwrap();
                 let (completed, outcome) =
@@ -1268,11 +1275,13 @@ mod tests {
                     .handle_datagram(
                         flow,
                         payload.clone(),
-                        Arc::clone(&runtime.snapshot),
-                        &conn_log,
-                        &semaphore,
-                        Duration::from_secs(30),
-                        GatewayClientScope::Local,
+                        crate::runtime::capture::udp_session_table::UdpDatagramContext {
+                            snapshot: Arc::clone(&runtime.snapshot),
+                            conn_log: &conn_log,
+                            semaphore: &semaphore,
+                            idle_timeout: Duration::from_secs(30),
+                            client_scope: GatewayClientScope::Local,
+                        },
                     )
                     .unwrap();
             };
@@ -1370,11 +1379,13 @@ mod tests {
                     .handle_datagram(
                         flow,
                         payload.to_vec(),
-                        Arc::clone(snapshot),
-                        &conn_log,
-                        &semaphore,
-                        Duration::from_secs(30),
-                        GatewayClientScope::Local,
+                        crate::runtime::capture::udp_session_table::UdpDatagramContext {
+                            snapshot: Arc::clone(snapshot),
+                            conn_log: &conn_log,
+                            semaphore: &semaphore,
+                            idle_timeout: Duration::from_secs(30),
+                            client_scope: GatewayClientScope::Local,
+                        },
                     )
                     .unwrap();
             };

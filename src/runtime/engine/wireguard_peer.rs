@@ -194,18 +194,10 @@ impl PeerServer {
                                 "dropping WireGuard peer UDP datagram to this node"
                             );
                         }
-                    } else if let Err(error) = sessions.handle_datagram(
-                        TransparentUdpFlow {
+                    } else if let Err(error) = sessions.handle_datagram(TransparentUdpFlow {
                             source: flow.source,
                             destination: flow.destination,
-                        },
-                        datagram.payload,
-                        snapshot,
-                        &self.conn_log,
-                        &self.semaphore,
-                        self.udp_idle_timeout,
-                        GatewayClientScope::Forwarded,
-                    ) {
+                        }, datagram.payload, crate::runtime::capture::udp_session_table::UdpDatagramContext { snapshot, conn_log: &self.conn_log, semaphore: &self.semaphore, idle_timeout: self.udp_idle_timeout, client_scope: GatewayClientScope::Forwarded }) {
                         debug!(error = %error, "dropping WireGuard peer UDP datagram");
                     }
                 }

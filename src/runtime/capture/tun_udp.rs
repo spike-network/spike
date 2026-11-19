@@ -169,15 +169,7 @@ async fn run_manager(
                     source: datagram.flow.source,
                     destination: datagram.flow.destination,
                 };
-                if let Err(error) = sessions.handle_datagram(
-                    flow,
-                    datagram.payload,
-                    snapshot,
-                    &conn_log,
-                    &semaphore,
-                    idle_timeout,
-                    client_scope,
-                ) {
+                if let Err(error) = sessions.handle_datagram(flow, datagram.payload, crate::runtime::capture::udp_session_table::UdpDatagramContext { snapshot, conn_log: &conn_log, semaphore: &semaphore, idle_timeout, client_scope }) {
                     tracing::debug!(error = %error, "dropping TUN UDP datagram");
                 }
             }

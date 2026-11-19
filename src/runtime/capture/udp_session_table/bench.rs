@@ -143,11 +143,13 @@ impl EstablishedFlowFixture {
                 .handle_datagram(
                     self.flow,
                     payload,
-                    Arc::clone(&self.snapshot),
-                    &self.conn_log,
-                    &self.semaphore,
-                    Duration::from_secs(60),
-                    GatewayClientScope::Local,
+                    crate::runtime::capture::udp_session_table::UdpDatagramContext {
+                        snapshot: Arc::clone(&self.snapshot),
+                        conn_log: &self.conn_log,
+                        semaphore: &self.semaphore,
+                        idle_timeout: Duration::from_secs(60),
+                        client_scope: GatewayClientScope::Local,
+                    },
                 )
                 .expect("the established flow takes the packet");
             (_, _, payload) = self
