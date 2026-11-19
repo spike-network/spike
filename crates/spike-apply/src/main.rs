@@ -51,6 +51,15 @@ fn main() -> std::process::ExitCode {
             )
         }
         Some("confirm") => worker::confirm(&paths, &args.next().unwrap_or_default()),
+        Some("_supervise") => {
+            return match lease::supervise(&paths.run, std::env::args_os().skip(2)) {
+                Ok(code) => code.into(),
+                Err(error) => {
+                    eprintln!("could not supervise apply helper: {error}");
+                    1.into()
+                }
+            };
+        }
         Some("_run") => {
             let id = args.next().unwrap_or_default();
             let action = args.next().unwrap_or_default();

@@ -1270,6 +1270,9 @@ fn killed_worker_recovers_from_durable_intent_after_volatile_state_is_lost() {
     let old = "start|restart) : > \"$MOCK_ROOT/running\" ;;";
     let replacement = r#"
             start)
+                [ -z "${SPIKE_APPLY_LEASE_FD:-}" ]
+                sleep 15 </dev/null >/dev/null 2>&1 &
+                echo "$!" > "$MOCK_ROOT/background-pid"
                 : > "$MOCK_ROOT/running"
                 : > "$MOCK_ROOT/start-entered"
                 read -r _ < "$MOCK_ROOT/release-init" ;;
@@ -1293,13 +1296,23 @@ fn killed_worker_recovers_from_durable_intent_after_volatile_state_is_lost() {
         .unwrap();
     // SAFETY: this is the dedicated worker from the fixture's private owner record.
     assert_eq!(unsafe { libc::kill(pid, libc::SIGKILL) }, 0);
-    // The orphaned init inherited the same open file description.
+    // The supervisor retains the lease until the orphaned init exits.
     assert_eq!(
         fixture.reply(&["submit", "config-recover"], 3)["operation_id"],
         id
     );
     fs::write(&fifo, b"release\n").unwrap();
     fixture.wait(&id, |state| state["phase"] == "interrupted");
+    let background = fs::read_to_string(fixture.path("background-pid"))
+        .unwrap()
+        .trim()
+        .parse::<libc::pid_t>()
+        .unwrap();
+    assert!(background > 0);
+    // SAFETY: this PID belongs to the dedicated background fixture process.
+    assert_eq!(unsafe { libc::kill(background, 0) }, 0);
+    // SAFETY: terminate only the background process spawned by this fixture.
+    assert_eq!(unsafe { libc::kill(background, libc::SIGKILL) }, 0);
     assert!(
         fixture
             .path("state/configuration-recovery/runtime-intent")

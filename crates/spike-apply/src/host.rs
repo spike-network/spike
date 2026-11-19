@@ -28,14 +28,22 @@ pub(crate) struct Identity {
 }
 
 impl Host<'_> {
+    fn mutator(&self, program: impl AsRef<std::ffi::OsStr>) -> Command {
+        if let Some(lease) = self.lease {
+            let mut command = Command::new(current_binary());
+            command.arg("_supervise").arg(program);
+            lease.pass_to(&mut command);
+            command
+        } else {
+            Command::new(program)
+        }
+    }
+
     fn init(&self) -> Command {
-        let mut command = Command::new(env_path("SPIKE_INIT", "/etc/init.d/spike"));
+        let mut command = self.mutator(env_path("SPIKE_INIT", "/etc/init.d/spike"));
         let exe = current_binary();
         // Keep nested init calls on this binary in the Rust fixture and after cutover.
         command.env("SPIKE_APPLY", exe);
-        if let Some(lease) = self.lease {
-            lease.pass_to(&mut command);
-        }
         command
     }
 
@@ -165,11 +173,8 @@ impl Host<'_> {
     }
 
     pub(crate) fn submit_uci(&self, args: &[&str]) -> io::Result<()> {
-        let mut command = Command::new("uci");
+        let mut command = self.mutator("uci");
         command.arg("-q").args(args);
-        if let Some(lease) = self.lease {
-            lease.pass_to(&mut command);
-        }
         command.status().and_then(success)
     }
 
@@ -396,17 +401,17 @@ impl Host<'_> {
         if self.identity()? != *identity {
             return Err(io::ErrorKind::NotConnected.into());
         }
-        let mut command = Command::new(env_path("SPIKE_API", "/usr/libexec/spike-api"));
+        let program = env_path("SPIKE_API", "/usr/libexec/spike-api");
+        let mut command = if method == "POST" {
+            self.mutator(program)
+        } else {
+            Command::new(program)
+        };
         command
             .args([method, url])
             .env("SPIKE_RUNTIME_DIR", runtime_dir())
             .env("SPIKE_RUNTIME_GENERATION", &identity.generation)
             .env("SPIKE_RUNTIME_NAMESPACE", &identity.namespace);
-        if method == "POST"
-            && let Some(lease) = self.lease
-        {
-            lease.pass_to(&mut command);
-        }
         self.capture(&mut command, report)?;
         if self.identity()? != *identity {
             return Err(io::ErrorKind::NotConnected.into());

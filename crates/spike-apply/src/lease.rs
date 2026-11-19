@@ -1,6 +1,7 @@
+use std::ffi::OsString;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read};
-use std::os::fd::AsRawFd;
+use std::os::fd::{AsRawFd, FromRawFd, RawFd};
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::Path;
 
@@ -142,40 +143,23 @@ impl<'a> Lease<'a> {
     }
 
     pub(crate) fn claim(run: &'a Path, id: &'a str) -> io::Result<Self> {
-        use std::os::fd::FromRawFd;
-
         let owner = run.join("lock");
         if !fs::symlink_metadata(&owner)?.is_dir() || read_line(&owner.join("operation_id"))? != id
         {
             return Err(io::ErrorKind::PermissionDenied.into());
         }
-        let fd = std::env::var("SPIKE_APPLY_LEASE_FD")
-            .ok()
-            .and_then(|fd| fd.parse::<libc::c_int>().ok())
-            .filter(|fd| *fd >= 3)
-            .unwrap_or(3);
-        // SAFETY: fcntl validates the inherited descriptor; the duplicate is uniquely owned.
-        let duplicate = unsafe { libc::fcntl(fd, libc::F_DUPFD_CLOEXEC, 3) };
-        if duplicate >= 0 {
-            // SAFETY: fcntl returned a new descriptor.
-            let file = unsafe { File::from_raw_fd(duplicate) };
-            if inode_matches(run, &file) {
-                lock(&file)?;
-                // SAFETY: this is the inherited lifecycle descriptor. The duplicate keeps
-                // the same open file description alive and is close-on-exec by default.
-                unsafe { libc::close(fd) };
-                let lease = Self {
-                    file,
-                    run,
-                    id,
-                    owner: true,
-                };
-                crate::private_file::sibling_write(
-                    &owner.join("pid"),
-                    format!("{}\n", std::process::id()).as_bytes(),
-                )?;
-                return Ok(lease);
-            }
+        if let Some(file) = take_inherited_file(run, inherited_fd().unwrap_or(3))? {
+            let lease = Self {
+                file,
+                run,
+                id,
+                owner: true,
+            };
+            crate::private_file::sibling_write(
+                &owner.join("pid"),
+                format!("{}\n", std::process::id()).as_bytes(),
+            )?;
+            return Ok(lease);
         }
         Self::acquire_inner(run, id, true)
     }
@@ -204,6 +188,58 @@ impl<'a> Lease<'a> {
     pub(crate) fn handoff(mut self) {
         self.owner = false;
     }
+}
+
+fn inherited_fd() -> Option<RawFd> {
+    std::env::var("SPIKE_APPLY_LEASE_FD")
+        .ok()
+        .and_then(|fd| fd.parse().ok())
+        .filter(|fd| *fd >= 3)
+}
+
+fn take_inherited_file(run: &Path, fd: RawFd) -> io::Result<Option<File>> {
+    // SAFETY: fcntl validates the descriptor and returns a uniquely owned duplicate.
+    let duplicate = unsafe { libc::fcntl(fd, libc::F_DUPFD_CLOEXEC, 3) };
+    if duplicate < 0 {
+        return Ok(None);
+    }
+    // SAFETY: fcntl returned a fresh descriptor.
+    let file = unsafe { File::from_raw_fd(duplicate) };
+    if !inode_matches(run, &file) {
+        return Ok(None);
+    }
+    lock(&file)?;
+    // SAFETY: this is the inherited lifecycle descriptor. The CLOEXEC duplicate
+    // keeps the same open file description alive.
+    unsafe { libc::close(fd) };
+    Ok(Some(file))
+}
+
+pub(crate) fn supervise(run: &Path, mut args: impl Iterator<Item = OsString>) -> io::Result<u8> {
+    let fd = inherited_fd().ok_or(io::ErrorKind::PermissionDenied)?;
+    let _lease = take_inherited_file(run, fd)?.ok_or(io::ErrorKind::PermissionDenied)?;
+    let program = args.next().ok_or(io::ErrorKind::InvalidInput)?;
+    // Keep the lease while waiting for the helper to exit after group SIGTERM.
+    // A caught disposition is reset on exec, so the helper handles SIGTERM normally.
+    extern "C" fn wait_for_helper(_: libc::c_int) {}
+    // SAFETY: the handler touches no state and calls no functions.
+    if unsafe {
+        libc::signal(
+            libc::SIGTERM,
+            wait_for_helper as *const () as libc::sighandler_t,
+        )
+    } == libc::SIG_ERR
+    {
+        return Err(io::Error::last_os_error());
+    }
+    let status = std::process::Command::new(program)
+        .args(args)
+        .env_remove("SPIKE_APPLY_LEASE_FD")
+        .status()?;
+    use std::os::unix::process::ExitStatusExt;
+    Ok(status
+        .code()
+        .unwrap_or_else(|| 128 + status.signal().unwrap_or(0)) as u8)
 }
 
 fn inode_matches(run: &Path, file: &File) -> bool {
