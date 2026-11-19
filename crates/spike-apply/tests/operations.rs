@@ -132,10 +132,11 @@ fn coordinator_activation_requires_a_free_lease_and_no_pending_recovery() {
     let lock_path = fixture.path("lifecycle.lock");
     fs::write(&lock_path, "").unwrap();
     let guard = File::open(&lock_path).unwrap();
-    // SAFETY: the open descriptor remains owned by guard until the drop below.
+    // SAFETY: the guard owns the descriptor across both lock calls.
     assert_eq!(unsafe { libc::flock(guard.as_raw_fd(), libc::LOCK_EX) }, 0);
     assert_eq!(fixture.reply(&args, 3)["busy"], true);
-    drop(guard);
+    // SAFETY: release this fixture's lock even if another test is between fork and exec.
+    assert_eq!(unsafe { libc::flock(guard.as_raw_fd(), libc::LOCK_UN) }, 0);
 
     for recovery in [
         "state/core/recovery",
@@ -402,7 +403,8 @@ fn admission_distinguishes_recovery_busy_and_bad_arguments() {
     let busy = fixture.reply(&["submit", "apply"], 3);
     assert_eq!(busy["busy"], true);
     assert_eq!(busy["operation_id"], "100-1");
-    drop(lease);
+    // SAFETY: the fixture owns the lifecycle lock and explicitly ends this reservation.
+    assert_eq!(unsafe { libc::flock(lease.as_raw_fd(), libc::LOCK_UN) }, 0);
     fs::write(
         fixture.path("lock/pid"),
         format!("{}\n", std::process::id()),
@@ -500,7 +502,21 @@ fn worker_signals_settle_and_release_the_lease_with_the_signal_exit_code() {
             .prepare_command(&["_run", id, "uci-apply"])
             .spawn()
             .unwrap();
-        fixture.wait(id, |state| state["phase"] == "awaiting_uci");
+        // This fixture enters through legacy claim rather than submit's inherited
+        // lease. Do not contend for the kernel lock by querying status before claim.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(8);
+        loop {
+            let current: Value = serde_json::from_slice(&fs::read(&state).unwrap()).unwrap();
+            if current["phase"] == "awaiting_uci" {
+                break;
+            }
+            assert!(
+                child.try_wait().unwrap().is_none(),
+                "worker exited: {current}"
+            );
+            assert!(std::time::Instant::now() < deadline, "{current}");
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
         // SAFETY: child is the dedicated worker started by this fixture.
         assert_eq!(unsafe { libc::kill(child.id() as libc::pid_t, signal) }, 0);
         assert_eq!(child.wait().unwrap().code(), Some(128 + signal));
