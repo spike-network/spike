@@ -279,3 +279,79 @@ fn header(size: u64) -> tar::Header {
     header.set_cksum();
     header
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn archive(path: &Path, generation: &[u8]) -> tar::Builder<File> {
+        let mut writer = tar::Builder::new(File::create(path).unwrap());
+        for name in REQUIRED.into_iter().chain([EFFECTIVE]) {
+            append_bytes(&mut writer, name, generation).unwrap();
+        }
+        writer
+    }
+
+    #[test]
+    fn a_replaced_archive_does_not_mix_the_pinned_snapshot_generations() {
+        let root = tempfile::tempdir().unwrap();
+        let snapshot = root.path().join("active.snapshot");
+        archive(&snapshot, b"mock-original").finish().unwrap();
+        let pinned = read_regular(&snapshot).unwrap();
+
+        let next = root.path().join("active.next");
+        archive(&next, b"mock-replacement").finish().unwrap();
+        fs::rename(next, &snapshot).unwrap();
+
+        let target = tempfile::tempdir().unwrap();
+        unpack(pinned, target.path()).unwrap();
+        for name in REQUIRED.into_iter().chain([EFFECTIVE]) {
+            assert_eq!(
+                fs::read(target.path().join(name)).unwrap(),
+                b"mock-original"
+            );
+        }
+    }
+
+    #[test]
+    fn invalid_members_cannot_publish_a_partial_snapshot_or_fall_back_to_legacy_files() {
+        let root = tempfile::tempdir().unwrap();
+        let root = root.path();
+        let paths = Paths {
+            run: root.join("run"),
+            state: root.join("state"),
+            config: root.join("config"),
+            etc: root.join("etc"),
+            state_root: root.join("state-root"),
+            binary: root.join("spike"),
+            proc: root.join("proc"),
+        };
+        fs::create_dir(&paths.state).unwrap();
+        fs::write(paths.state.join("active.uci"), b"mock-legacy").unwrap();
+        let snapshot = paths.state.join("active.snapshot");
+        let destination = tempfile::tempdir().unwrap();
+        for (name, kind) in [
+            ("active.uci", tar::EntryType::Regular),
+            ("mock-unexpected", tar::EntryType::Regular),
+            (MODULE, tar::EntryType::Symlink),
+            (MODULE, tar::EntryType::Link),
+        ] {
+            let mut writer = archive(&snapshot, b"mock-current");
+            let mut member = header(0);
+            member.set_entry_type(kind);
+            if !kind.is_file() {
+                member.set_link_name("active.uci").unwrap();
+            }
+            writer.append_data(&mut member, name, io::empty()).unwrap();
+            writer.finish().unwrap();
+
+            let error = read(&paths, destination.path()).unwrap_err();
+            assert_eq!(
+                error.kind(),
+                io::ErrorKind::InvalidData,
+                "{name:?} {kind:?}"
+            );
+            assert!(fs::read_dir(destination.path()).unwrap().next().is_none());
+        }
+    }
+}
