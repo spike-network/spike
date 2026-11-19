@@ -65,20 +65,14 @@ pub(crate) fn local_proxy_alias_target(target: &str) -> Option<LocalProxyTarget>
 /// Shared DNS resolver.
 pub(crate) fn choose_local_proxy_address(
     addresses: &[IpAddr],
-    ipv6: bool,
     mut sample_index: impl FnMut(usize) -> usize,
 ) -> Option<IpAddr> {
-    let usable = addresses
-        .iter()
-        .copied()
-        .filter(|address| ipv6 || address.is_ipv4())
-        .collect::<Vec<_>>();
-    if usable.is_empty() {
+    if addresses.is_empty() {
         return None;
     }
-    let index = sample_index(usable.len());
-    debug_assert!(index < usable.len(), "random index must be in bounds");
-    usable.get(index).copied()
+    let index = sample_index(addresses.len());
+    debug_assert!(index < addresses.len(), "random index must be in bounds");
+    addresses.get(index).copied()
 }
 
 pub(crate) fn usable_endpoint_addresses(

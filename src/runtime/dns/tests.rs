@@ -748,7 +748,7 @@ fn proxy_target_uses_address_and_alias_mappings() {
         panic!("address mappings select one address");
     };
     assert!(
-        ["192.0.2.10", "192.0.2.11"]
+        ["192.0.2.10", "192.0.2.11", "2001:db8::10"]
             .into_iter()
             .any(|address| address.parse::<IpAddr>().unwrap() == selected)
     );
@@ -797,20 +797,58 @@ fn alias_proxy_target_keeps_ip_literals_as_addresses() {
 }
 
 #[test]
-fn proxy_target_random_choice_respects_ip_family() {
+fn proxy_target_random_choice_ignores_ip_family() {
     let addresses = [
         "192.0.2.1".parse().unwrap(),
         "2001:db8::1".parse().unwrap(),
         "192.0.2.2".parse().unwrap(),
     ];
     assert_eq!(
-        choose_local_proxy_address(&addresses, false, |len| len - 1),
+        choose_local_proxy_address(&addresses, |len| len - 1),
         Some("192.0.2.2".parse().unwrap())
     );
     assert_eq!(
-        choose_local_proxy_address(&addresses, true, |_| 1),
+        choose_local_proxy_address(&addresses, |_| 1),
         Some("2001:db8::1".parse().unwrap())
     );
+    assert_eq!(choose_local_proxy_address(&[], |_| 0), None);
+}
+
+#[test]
+fn proxy_target_is_not_filtered_by_the_ipv6_setting() {
+    let profile = parse_str(
+        "[Host]\n\
+             v6only.example.test = 2001:db8::10\n\
+             pinned.example.test = 2001:db8::11, server:192.0.2.53\n\
+             mixed.example.test = 2001:db8::12, 2001:db8::13\n",
+        &ParseOptions {
+            expand_includes: false,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    for ipv6 in [false, true] {
+        let resolver = DnsResolver::new(DnsConfig::from_profile(&profile, false, ipv6, None));
+        let address = |text: &str| Some(LocalProxyTarget::Address(text.parse().unwrap()));
+        assert_eq!(
+            resolver.local_proxy_target("v6only.example.test"),
+            address("2001:db8::10"),
+            "ipv6 = {ipv6}"
+        );
+        assert_eq!(
+            resolver.local_proxy_target("pinned.example.test"),
+            address("2001:db8::11"),
+            "ipv6 = {ipv6}"
+        );
+        assert!(
+            resolver
+                .local_proxy_target("mixed.example.test")
+                .is_some_and(
+                    |target| matches!(target, LocalProxyTarget::Address(a) if a.is_ipv6())
+                ),
+            "ipv6 = {ipv6}"
+        );
+    }
 }
 
 #[test]

@@ -264,6 +264,9 @@ in the compatibility, protocol maturity, interoperability, and performance docum
   `target, server:dns` form, in addition to addresses and `server:`. Every domain of the set
   maps to the target exactly like a single alias entry (one hop, and the proxied destination
   under `use-local-host-item-for-proxy`); `script:` is still rejected for sets.
+- With `use-local-host-item-for-proxy`, an address item picks the proxied destination from all of
+  its addresses instead of only those allowed by the `ipv6` setting, so an IPv6-only item is no
+  longer skipped when `ipv6` is off. Ordinary DNS answers keep following `ipv6`.
 
 ### Fixed
 

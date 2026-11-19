@@ -635,8 +635,9 @@ impl DnsResolver {
 
     /// Select the local `[Host]` destination for a proxied request without
     /// invoking resolver mappings. The first matching item wins, matching
-    /// normal local-host lookup ordering: an address item yields one usable
-    /// address, an alias item (with or without its own `server:`) yields its
+    /// normal local-host lookup ordering: an address item yields one of its
+    /// addresses at random, without filtering by the IP family setting, an
+    /// alias item (with or without its own `server:`) yields its
     /// target hostname verbatim for the remote side to resolve, and
     /// `server:`-only, script, or invalid items yield nothing.
     pub(crate) fn local_proxy_target(&self, host: &str) -> Option<LocalProxyTarget> {
@@ -658,7 +659,7 @@ impl DnsResolver {
                 | HostMappingAction::Invalid => return None,
             }
         };
-        choose_local_proxy_address(addresses, self.cfg.ipv6, |len| rand::random_range(0..len))
+        choose_local_proxy_address(addresses, |len| rand::random_range(0..len))
             .map(LocalProxyTarget::Address)
     }
 
