@@ -294,7 +294,7 @@ impl Router {
             )
     }
 
-    #[allow(dead_code)] // used by unit tests
+    #[cfg(any(test, feature = "test-support"))]
     pub fn from_profile(profile: &Profile, base_dir: PathBuf) -> Self {
         Self::from_expand_report(resources::expand_local(profile, base_dir), profile)
     }

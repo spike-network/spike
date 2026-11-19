@@ -320,7 +320,7 @@ impl DnsConfig {
     }
 
     /// Backward-compatible helper used by unit tests.
-    #[allow(dead_code)] // test-only constructor
+    #[cfg(any(test, feature = "test-support"))]
     pub fn from_profile(
         profile: &Profile,
         read_etc_hosts: bool,

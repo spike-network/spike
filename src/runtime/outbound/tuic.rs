@@ -7,7 +7,7 @@
 
 use crate::runtime::outbound::AnyStream;
 use crate::runtime::transport::PolicyDatagram;
-use anyhow::{Context, Result};
+use anyhow::Result;
 use spike_quic::resolver::Resolver;
 pub use spike_quic::tuic::TuicConfig;
 pub(crate) use spike_quic::tuic::{TuicClient, TuicUdpLease};
@@ -74,21 +74,4 @@ pub(crate) async fn connect_tuic_udp_over_policy(
 /// Drop cached sessions whose runtime scope starts with `prefix`.
 pub(crate) fn clear_session_scopes(prefix: &str) {
     client().clear_session_scopes(prefix);
-}
-
-/// One-shot TUIC UDP packet over a v4 or v5 QUIC native datagram.
-#[allow(dead_code)] // kept for the UDP relay path (not yet wired)
-pub async fn udp_exchange(
-    cfg: &TuicConfig,
-    target_host: &str,
-    target_port: u16,
-    payload: &[u8],
-    opts: crate::runtime::outbound::DialOptions,
-) -> Result<Vec<u8>> {
-    let mut conn = client().connect_udp(cfg, opts).await?;
-    conn.send(target_host, target_port, payload).await?;
-    let (_host, _port, data) = tokio::time::timeout(std::time::Duration::from_secs(5), conn.recv())
-        .await
-        .context("tuic-udp recv timeout")??;
-    Ok(data)
 }

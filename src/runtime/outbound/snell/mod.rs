@@ -3,15 +3,15 @@
 //! Wire framing, cryptography, and protocol stream state machines live in
 //! `spike-snell`. Core retains routing, TCP/obfs setup, and v6 reuse state.
 
-use crate::runtime::stream::AnyStream;
 use anyhow::{Context, Result};
+use spike_transport::AnyStream;
 
 #[cfg(feature = "bench-internals")]
 pub use spike_snell::bench;
 pub use spike_snell::{
     SnellConn, SnellLegacyConn, dial_snell_over, encode_quic_proxy_envelope, is_reply_error,
 };
-#[allow(dead_code)]
+#[cfg(test)]
 pub type ReplyError = spike_snell::ReplyError;
 
 pub(crate) mod ech;

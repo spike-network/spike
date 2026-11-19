@@ -20,9 +20,10 @@ mod session;
 pub(crate) use crate::runtime::transport::PolicyDatagram;
 use cache::*;
 use opening::OpeningUdpSessions;
+pub(crate) use outbound_sessions::is_quic_initial;
+#[cfg(all(test, target_os = "macos"))]
+pub(crate) use outbound_sessions::session_socks5;
 use outbound_sessions::*;
-#[allow(unused_imports)] // Preserve the existing crate-local helper path.
-pub(crate) use outbound_sessions::{is_quic_initial, session_socks5};
 use session::*;
 pub(crate) use session::{
     UdpReplySink, UdpSessionHandle, UdpSessionLog, UdpSessionPacket, UdpSessionRoute,

@@ -51,13 +51,11 @@ pub use capture::bench as endpoint_bench;
 pub use crate::runtime::script::dns_script_names;
 pub(crate) use answer::parse_address_response;
 use cache::*;
+#[cfg(test)]
+pub(crate) use config::parse_encrypted_list;
 use config::*;
-#[allow(unused_imports)] // Preserve the existing `runtime::dns` API surface.
-pub use config::{
-    DnsConfig, DnsFallbackUpstream, EncryptedUpstream, inspect_host_mapping, parse_encrypted_list,
-};
-#[allow(unused_imports)] // Preserve crate-local paths used by sibling runtime modules.
-pub(crate) use config::{DnsHijackRule, HostMapping, has_wildcard_hijack_binds};
+pub use config::{DnsConfig, DnsFallbackUpstream, EncryptedUpstream, inspect_host_mapping};
+pub(crate) use config::{DnsHijackRule, has_wildcard_hijack_binds};
 pub use resolver::DnsResolver;
 pub use resolver::EditorPhysicalNetwork;
 pub use transports::LocalProxyTarget;

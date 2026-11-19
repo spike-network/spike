@@ -878,7 +878,7 @@ impl Router {
         None
     }
 
-    #[allow(dead_code)] // used by unit tests
+    #[cfg(any(test, feature = "test-support"))]
     pub fn match_policy(&self, req: &RequestMeta) -> String {
         self.match_detail(req, None).policy
     }

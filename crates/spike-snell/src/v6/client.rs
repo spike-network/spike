@@ -261,11 +261,6 @@ impl V6WriterState {
             }
         }
     }
-
-    #[allow(dead_code)]
-    fn is_pending(&self) -> bool {
-        matches!(self, V6WriterState::Pending { .. })
-    }
 }
 
 #[allow(clippy::large_enum_variant)]
@@ -284,11 +279,6 @@ impl V6ReaderState {
                 None
             }
         }
-    }
-
-    #[allow(dead_code)]
-    fn is_pending(&self) -> bool {
-        matches!(self, V6ReaderState::Pending(_))
     }
 
     fn take_ready(&mut self) -> Option<RecordReader> {

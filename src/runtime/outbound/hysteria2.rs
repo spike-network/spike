@@ -8,7 +8,7 @@
 
 use crate::runtime::outbound::AnyStream;
 use crate::runtime::transport::PolicyDatagram;
-use anyhow::{Context, Result};
+use anyhow::Result;
 pub use spike_quic::hysteria2::Hy2Config;
 pub(crate) use spike_quic::hysteria2::Hy2UdpLease;
 use spike_quic::hysteria2::{Hy2Client, TargetRejected};
@@ -85,26 +85,6 @@ pub(crate) async fn connect_hysteria2_udp_over_policy(
 /// Drop cached sessions whose runtime scope starts with `prefix`.
 pub(crate) fn clear_session_scopes(prefix: &str) {
     client().clear_session_scopes(prefix);
-}
-
-/// One-shot Hysteria2 UDP relay over QUIC datagrams.
-///
-/// Wire UDPMessage: `session_id(u32) | pkt_id(u16) | frag_id(u8) | frag_count(u8)
-/// | varint(addr_len) | addr | payload`.
-#[allow(dead_code)]
-pub async fn udp_exchange(
-    cfg: &Hy2Config,
-    target_host: &str,
-    target_port: u16,
-    payload: &[u8],
-    opts: crate::runtime::outbound::DialOptions,
-) -> Result<Vec<u8>> {
-    let mut conn = client().connect_udp(cfg, opts).await?;
-    conn.send(target_host, target_port, payload).await?;
-    let (_host, _port, data) = tokio::time::timeout(std::time::Duration::from_secs(5), conn.recv())
-        .await
-        .context("hysteria2-udp recv timeout")??;
-    Ok(data)
 }
 
 #[cfg(test)]

@@ -253,10 +253,6 @@ pub(crate) struct Profile {
     pub(crate) salt_block_len: usize,
     mix_stride_handshake: usize,
     pub(crate) mix_rounds_handshake: u32,
-    #[allow(dead_code)] // reserved for record headroom
-    record_prefix_max: usize,
-    #[allow(dead_code)] // reserved for record headroom
-    pub(crate) pad_max_headroom: usize,
 }
 
 fn profile_secret(psk: &[u8]) -> [u8; 32] {
@@ -355,8 +351,6 @@ pub(crate) fn new_profile(psk: &[u8]) -> Profile {
         salt_block_len,
         mix_stride_handshake: mix_stride_hs,
         mix_rounds_handshake: mix_rounds_hs,
-        record_prefix_max: prefix_max_record,
-        pad_max_headroom: pad_max + MAX_EXTRA_PADDING,
         chunk_buckets: [0; 8],
         write_buckets: [0; 8],
         write_seq: [0; 8],

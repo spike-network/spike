@@ -10,21 +10,12 @@ pub(crate) mod datagram {
 }
 
 pub(crate) mod socket {
-    #[allow(unused_imports)]
-    pub(crate) use spike_quic::ecn_udp::EcnUdpSocket;
     #[cfg(test)]
     pub(crate) use spike_transport::interleave_address_families;
-    #[allow(unused_imports)]
-    pub use spike_transport::{DialOptions, EcnMode, InterfaceBinding, IpVersion};
     pub(crate) use spike_transport::{
         MAX_TCP_DIAL_CANDIDATES, PhysicalDialIdentity, bind_udp_socket, connect_candidates,
         interface_index_by_name, interleave_families_limited, order_dial_candidates,
     };
-}
-
-pub(crate) mod stream {
-    #[allow(unused_imports)]
-    pub use spike_transport::{AnyStream, AsyncRw, OutboundRoute, format_route_chain};
 }
 
 pub(crate) mod tcp_retransmission {
@@ -35,28 +26,12 @@ pub(crate) mod tcp_retransmission {
 }
 
 pub(crate) mod tls {
+    #[cfg(test)]
+    pub(crate) use spike_transport::cached_tls_config_alpn_with_identity;
     pub(crate) use spike_transport::{
-        TlsClientIdentity, cached_tls_config_alpn, cached_tls_config_alpn_with_identity,
-        resolve_sni, wrap_tls_stream_negotiated, wrap_tls_stream_proxy_configured,
-        wrap_tls_stream_proxy_configured_with_identity,
+        TlsClientIdentity, cached_tls_config_alpn, resolve_sni, wrap_tls_stream_negotiated,
+        wrap_tls_stream_proxy_configured, wrap_tls_stream_proxy_configured_with_identity,
     };
 }
 
 pub(crate) use datagram::PolicyDatagram;
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn compatibility_paths_keep_shared_type_identity() {
-        let options: socket::DialOptions = spike_transport::DialOptions::default();
-        let _: spike_transport::PhysicalDialIdentity = options.physical_identity();
-        let (inner, _) = tokio::io::duplex(1);
-        let mut wrapped: stream::AnyStream = spike_transport::AnyStream::new(inner);
-        wrapped.set_outbound_route(vec!["Entry".into(), "DIRECT".into()], "DIRECT".into());
-        let route: &stream::OutboundRoute = wrapped.outbound_route().unwrap();
-        assert_eq!(route.node(), "DIRECT");
-        assert_eq!(route.policy_chain(), ["Entry", "DIRECT"]);
-    }
-}
