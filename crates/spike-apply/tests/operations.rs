@@ -1882,6 +1882,47 @@ fn profile_write_and_delete_leave_the_active_profile_untouched() {
 }
 
 #[test]
+fn signal_during_service_mutation_restores_the_precommit_configuration() {
+    for (action, running) in [("start", false), ("stop", true), ("reload", true)] {
+        let fixture = transaction_fixture();
+        let baseline = submit(&fixture, if running { "start" } else { "apply" }, None);
+        assert_eq!(fixture.terminal(&baseline)["result"], "succeeded");
+        let snapshot = bytes(&fixture, "state/active.snapshot");
+        let effective = fs::read(fixture.path("etc/effective.conf")).ok();
+        fs::write(fixture.path("fault-command"), action).unwrap();
+        let interruption = r#"
+            if [ ! -e "$MOCK_ROOT/signal-injected" ]; then
+                : > "$MOCK_ROOT/signal-injected"
+                kill -TERM "$(cat "$SPIKE_RUN/lock/pid")"
+            fi
+        "#;
+        let init = fs::read_to_string(fixture.path("bin/mock-init")).unwrap();
+        fs::write(
+            fixture.path("bin/mock-init"),
+            init + &format!(
+                "\nif [ \"$1\" = \"$(cat \"$MOCK_ROOT/fault-command\")\" ]; then\n{interruption}\nfi\n"
+            ),
+        ).unwrap();
+        let api = fs::read_to_string(fixture.path("bin/mock-api")).unwrap();
+        fs::write(
+            fixture.path("bin/mock-api"),
+            api + &format!(
+                "\nif [ \"$2\" = /spike/reload ] && [ \"$(cat \"$MOCK_ROOT/fault-command\")\" = reload ]; then\n{interruption}\nfi\n"
+            ),
+        ).unwrap();
+        let id = submit(&fixture, action, None);
+        let status = fixture.terminal(&id);
+        assert!(fixture.path("signal-injected").is_file());
+        assert_eq!(status["phase"], "rolled_back", "{action}: {status}");
+        assert_eq!(status["result"], "failed");
+        assert_eq!(fixture.path("running").exists(), running);
+        assert_eq!(bytes(&fixture, "state/active.snapshot"), snapshot);
+        assert_eq!(fs::read(fixture.path("etc/effective.conf")).ok(), effective);
+        assert!(!fixture.path("state/configuration-recovery").exists());
+    }
+}
+
+#[test]
 fn signal_after_snapshot_publication_keeps_the_committed_configuration() {
     for (action, initially_running, taken) in [
         ("apply", false, "none"),
