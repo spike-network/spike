@@ -7,6 +7,10 @@ mod private_file;
 #[cfg(unix)]
 mod proof;
 #[cfg(unix)]
+mod snapshot;
+#[cfg(unix)]
+mod source;
+#[cfg(unix)]
 mod worker;
 
 #[cfg(unix)]
@@ -27,6 +31,22 @@ fn main() -> std::process::ExitCode {
             let id = args.next().unwrap_or_default();
             let action = args.next().unwrap_or_default();
             return worker::run(&paths, &id, &action).into();
+        }
+        Some("snapshot-read") => {
+            let target = args.next().unwrap_or_default();
+            return if snapshot::read(&paths, std::path::Path::new(&target)).is_ok() {
+                0
+            } else {
+                1
+            }
+            .into();
+        }
+        Some("source-fingerprint") => {
+            let Ok(digest) = source::fingerprint(&paths, None) else {
+                return 1.into();
+            };
+            println!("{digest}");
+            return 0.into();
         }
         Some("status") => paths.status(args.next().as_deref()),
         Some("history") => paths.history(args.next().as_deref()),

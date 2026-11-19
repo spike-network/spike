@@ -406,3 +406,71 @@ fn core_proof_rejects_missing_intent_and_checks_operation_owner() {
         "succeeded"
     );
 }
+
+#[test]
+fn snapshot_reader_rejects_corrupt_archives_without_legacy_fallback() {
+    let fixture = Fixture::new();
+    fs::create_dir(fixture.path("state")).unwrap();
+    let target = fixture.path("target");
+    fs::create_dir(&target).unwrap();
+    fs::write(fixture.path("state/active.uci"), "mock-legacy").unwrap();
+    let args = ["snapshot-read", target.to_str().unwrap()];
+    assert!(fixture.command(&args).status.success());
+    assert_eq!(fs::read(target.join("active.uci")).unwrap(), b"mock-legacy");
+    fs::remove_file(target.join("active.uci")).unwrap();
+    fs::write(fixture.path("state/active.snapshot"), "mock-corrupt").unwrap();
+    assert_eq!(fixture.command(&args).status.code(), Some(1));
+    assert!(fs::read_dir(&target).unwrap().next().is_none());
+
+    let mut tar = tar::Builder::new(File::create(fixture.path("state/active.snapshot")).unwrap());
+    for name in [
+        "active.uci",
+        "active.fingerprint",
+        "active.source.fingerprint",
+    ] {
+        let mut header = tar::Header::new_ustar();
+        header.set_mode(0o600);
+        header.set_size(11);
+        header.set_cksum();
+        tar.append_data(&mut header, name, b"mock-active".as_slice())
+            .unwrap();
+    }
+    tar.finish().unwrap();
+    assert!(fixture.command(&args).status.success());
+    assert_eq!(fs::read(target.join("active.uci")).unwrap(), b"mock-active");
+    assert_eq!(fixture.command(&args).status.code(), Some(1));
+}
+
+#[test]
+fn profile_source_fingerprint_tracks_local_includes_and_installed_modules() {
+    let fixture = Fixture::new();
+    fs::create_dir_all(fixture.path("etc/profiles/includes")).unwrap();
+    fs::create_dir_all(fixture.path("state-root/modules")).unwrap();
+    fs::write(
+        fixture.path("etc/profiles/example.conf"),
+        "#!include includes/mock.list\n[Module]\nMock = https://example.test/mock.sgmodule\n",
+    )
+    .unwrap();
+    let include = fixture.path("etc/profiles/includes/mock.list");
+    fs::write(&include, "DOMAIN,example.test,DIRECT\n").unwrap();
+    let module = fixture.path("state-root/modules/Mock.sgmodule");
+    fs::write(&module, "# mock-module\n").unwrap();
+    let fingerprint = || {
+        let output = fixture.command(&["source-fingerprint"]);
+        assert!(output.status.success(), "{output:?}");
+        assert_eq!(output.stdout.len(), 65);
+        output.stdout
+    };
+    let initial = fingerprint();
+    fs::write(
+        fixture.path("etc/profiles/inactive.conf"),
+        "# mock-inactive\n",
+    )
+    .unwrap();
+    assert_eq!(fingerprint(), initial);
+    fs::remove_file(&include).unwrap();
+    let without_include = fingerprint();
+    assert_ne!(without_include, initial);
+    fs::write(module, "# mock-changed\n").unwrap();
+    assert_ne!(fingerprint(), without_include);
+}
