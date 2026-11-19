@@ -1018,6 +1018,9 @@ td small {
 .mono {
   font-family: var(--sd-mono);
 }
+.numeric {
+  white-space: nowrap;
+}
 .subtle {
   color: var(--sd-muted);
 }

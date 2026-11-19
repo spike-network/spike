@@ -112,6 +112,8 @@ export interface Connection {
   error?: string;
   started_unix_ms: number;
   duration_ms?: number;
+  upload_bytes?: number;
+  download_bytes?: number;
   kill_requested?: boolean;
   decision_trace?: ConnectionDecisionTrace;
   end_reason?: string;

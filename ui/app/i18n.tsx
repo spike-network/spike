@@ -426,6 +426,8 @@ const zhCN: Record<string, string> = {
   Policy: "策略",
   Kind: "类型",
   Duration: "时长",
+  Traffic: "流量",
+  Speed: "速度",
   Stopping: "正在终止",
   Terminate: "终止",
   live: "活动",

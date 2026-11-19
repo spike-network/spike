@@ -18,6 +18,7 @@ import {
   type ControlOutboundMode,
   type ControlOutboundRequest,
   type ControlProviderRefreshTask,
+  type ConnectionsResponse,
   type Group,
   type GroupsResponse,
   LEGACY_GROUP_TEST_TIMEOUT_MS,
@@ -530,6 +531,28 @@ export function Dashboard() {
       document.removeEventListener("visibilitychange", onVisible);
     };
   }, [phase, connection, loadOverview, overview?.capabilities.runtime_event_stream]);
+
+  // Connection speeds come from successive snapshots, so the connection list
+  // refreshes every second while it is on screen.
+  useEffect(() => {
+    if (phase !== "connected" || !connection || tab !== "connections") return;
+    const refresh = async () => {
+      if (document.hidden) return;
+      const ticket = requests.capture(connection, "connections");
+      if (!ticket) return;
+      try {
+        const connections = await apiFetch<ConnectionsResponse>(connection, "/spike/connections", {
+          signal: ticket.signal,
+        });
+        if (!ticket.current()) return;
+        setOverview((current) => (current ? { ...current, connections } : current));
+      } catch {
+        // The regular runtime refresh reports a failing Control API.
+      }
+    };
+    const timer = window.setInterval(() => void refresh(), 1000);
+    return () => window.clearInterval(timer);
+  }, [phase, connection, tab, requests]);
 
   useEffect(() => {
     if (phase === "connected" && connection && tab === "events") void loadEvents();

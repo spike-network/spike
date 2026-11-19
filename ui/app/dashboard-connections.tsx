@@ -1,7 +1,14 @@
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { Message } from "./i18n";
 import { type Connection, type Overview } from "@/lib/spike-api";
 import { duration } from "@/lib/duration";
+import {
+  averageRate,
+  ConnectionRateTracker,
+  formatSpeed,
+  formatTraffic,
+  type ConnectionRate,
+} from "@/lib/rate";
 import { formatMemberType } from "./dashboard-model";
 import { connectionFailureReason } from "./connection-presentation";
 import { ConnectionDetails } from "./dashboard-connection-details";
@@ -20,6 +27,7 @@ export function ConnectionsView({
   const [query, setQuery] = useState("");
   const [state, setState] = useState("all");
   const [expansion, setExpansion] = useState<Record<number, Expansion>>({});
+  const rates = useConnectionRates(connections.live);
   useEffect(() => {
     const ids = new Set([...connections.live, ...connections.recent].map((item) => item.id));
     setExpansion((previous) => {
@@ -97,6 +105,7 @@ export function ConnectionsView({
       <ConnectionTable
         connections={visible.live}
         liveIds={new Set(connections.live.map((item) => item.id))}
+        rates={rates}
         busy={busy}
         onKill={onKill}
         title="Live sessions"
@@ -114,9 +123,21 @@ export function ConnectionsView({
   );
 }
 
+/** Current speeds of live connections, measured between successive snapshots. */
+export function useConnectionRates(live: Connection[]): Map<number, ConnectionRate> {
+  const tracker = useRef<ConnectionRateTracker | null>(null);
+  const [rates, setRates] = useState<Map<number, ConnectionRate>>(() => new Map());
+  useEffect(() => {
+    tracker.current ??= new ConnectionRateTracker();
+    setRates(tracker.current.update(live, Date.now()));
+  }, [live]);
+  return rates;
+}
+
 export function ConnectionTable({
   connections,
   liveIds,
+  rates,
   busy = "",
   onKill,
   title = "Latest connections",
@@ -126,6 +147,7 @@ export function ConnectionTable({
 }: {
   connections: Connection[];
   liveIds: Set<number>;
+  rates?: Map<number, ConnectionRate>;
   busy?: string;
   onKill?: (id: number) => Promise<void>;
   title?: string;
@@ -150,6 +172,8 @@ export function ConnectionTable({
               <th>Destination</th>
               <th>Policy</th>
               <th>Kind</th>
+              <th>Traffic</th>
+              <th>Speed</th>
               <th>Duration</th>
               <th>Status</th>
               {onKill && (
@@ -163,6 +187,10 @@ export function ConnectionTable({
             {connections.map((item) => {
               const live = liveIds.has(item.id);
               const failure = !live && !item.ok ? connectionFailureReason(item.error) : "";
+              // Live connections show their current speed, finished ones their average.
+              const rate = live
+                ? rates?.get(item.id)
+                : averageRate(item.upload_bytes, item.download_bytes, item.duration_ms);
               return (
                 <tr key={item.id}>
                   <td className="mono">#{item.id}</td>
@@ -217,6 +245,12 @@ export function ConnectionTable({
                     )}
                   </td>
                   <td className="mono subtle">{formatMemberType(item.kind)}</td>
+                  <td className="mono numeric" data-i18n-ignore>
+                    {formatTraffic(item.upload_bytes, item.download_bytes)}
+                  </td>
+                  <td className="mono numeric" data-i18n-ignore>
+                    {formatSpeed(rate, live)}
+                  </td>
                   <td>{live ? "live" : duration(item.duration_ms)}</td>
                   <td>
                     <span className={`result ${live ? "live" : item.ok ? "ok" : "failed"}`}>
@@ -243,7 +277,7 @@ export function ConnectionTable({
             })}
             {!connections.length && (
               <tr>
-                <td colSpan={onKill ? 7 : 6} className="empty-cell">
+                <td colSpan={onKill ? 9 : 8} className="empty-cell">
                   {compact
                     ? "Traffic will appear here as it flows through spike."
                     : "No connections in this snapshot."}
