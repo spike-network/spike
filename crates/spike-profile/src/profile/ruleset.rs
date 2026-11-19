@@ -204,6 +204,8 @@ pub struct ExpandReport {
 
 #[derive(Default)]
 struct ExpansionState {
+    /// Set keys on the current expansion path, for cycle detection.
+    stack: HashSet<String>,
     local_sources: HashMap<PathBuf, Arc<str>>,
     remote_sources: HashSet<String>,
     source_bytes: usize,
@@ -255,7 +257,6 @@ fn expand_set_reference_with_module(
     options: &ExpandOptions,
 ) -> ExpandReport {
     let mut report = ExpandReport::default();
-    let mut stack = HashSet::new();
     let mut state = ExpansionState::default();
     let rule = ParsedRule {
         rtype: set_type.to_ascii_uppercase(),
@@ -268,16 +269,11 @@ fn expand_set_reference_with_module(
     expand_one(
         profile,
         &rule,
-        line,
-        file,
-        module,
+        RuleSite { line, file, module },
         options,
         0,
-        &mut stack,
         &mut report,
         &mut state,
-        None,
-        &[],
     );
     if options.retain_local_texts {
         report.loaded_local_texts = state.local_sources;
@@ -302,7 +298,6 @@ pub fn host_set_reference(name: &str) -> Option<(&'static str, &str)> {
 /// Expand all `[Rule]` lines, inlining local RULE-SET / DOMAIN-SET content.
 pub fn expand_profile_rules(profile: &Profile, options: &ExpandOptions) -> ExpandReport {
     let mut report = ExpandReport::default();
-    let mut stack: HashSet<String> = HashSet::new();
     let mut state = ExpansionState::default();
 
     for section in profile.sections_named("Rule") {
@@ -334,16 +329,15 @@ pub fn expand_profile_rules(profile: &Profile, options: &ExpandOptions) -> Expan
             expand_one(
                 profile,
                 &parsed,
-                *line,
-                file.as_deref(),
-                entry.module(),
+                RuleSite {
+                    line: *line,
+                    file: file.as_deref(),
+                    module: entry.module(),
+                },
                 options,
                 0,
-                &mut stack,
                 &mut report,
                 &mut state,
-                /*parent_policy*/ None,
-                /*parent_flags*/ &[],
             );
             report.declarations.push(ExpandedRuleDeclaration {
                 rule: parsed,
@@ -361,37 +355,38 @@ pub fn expand_profile_rules(profile: &Profile, options: &ExpandOptions) -> Expan
     report
 }
 
-#[allow(clippy::too_many_arguments)]
+/// Where a rule line came from.
+#[derive(Clone, Copy)]
+struct RuleSite<'a> {
+    line: usize,
+    file: Option<&'a Path>,
+    module: Option<&'a str>,
+}
+
+/// The RULE-SET / DOMAIN-SET line whose body is being expanded.
+#[derive(Clone, Copy)]
+struct SetFrame<'a> {
+    set_type: &'a str,
+    policy: &'a str,
+    flags: &'a [String],
+    depth: usize,
+    allow_local_references: bool,
+}
+
 fn expand_one(
     profile: &Profile,
     rule: &ParsedRule,
-    line: usize,
-    file: Option<&Path>,
-    module: Option<&str>,
+    site: RuleSite<'_>,
     options: &ExpandOptions,
     depth: usize,
-    stack: &mut HashSet<String>,
     report: &mut ExpandReport,
     state: &mut ExpansionState,
-    parent_policy: Option<&str>,
-    parent_flags: &[String],
 ) {
     if state.budget_exhausted {
         return;
     }
-    let mut rule = rule.clone();
-    // Inherit policy when expanding set body lines
-    if rule.policy.is_none()
-        && let Some(p) = parent_policy
-    {
-        rule.policy = Some(p.to_string());
-    }
-    // Merge flags from parent RULE-SET line
-    for f in parent_flags {
-        if !rule.flags.iter().any(|x| x.eq_ignore_ascii_case(f)) {
-            rule.flags.push(f.clone());
-        }
-    }
+    let RuleSite { line, file, module } = site;
+    let rule = rule.clone();
 
     let is_set = rule.rtype.eq_ignore_ascii_case("RULE-SET")
         || rule.rtype.eq_ignore_ascii_case("DOMAIN-SET");
@@ -533,7 +528,7 @@ fn expand_one(
                 return;
             }
             let key = format!("remote:{}", ref_name.to_ascii_lowercase());
-            if !stack.insert(key.clone()) {
+            if !state.stack.insert(key.clone()) {
                 report.failed_sources.insert(ref_name.clone());
                 report.diagnostics.push(Diagnostic {
                     severity: Severity::Error,
@@ -560,18 +555,21 @@ fn expand_one(
                 expand_set_body_line(
                     profile,
                     &body,
-                    &policy,
-                    &rule.flags,
-                    idx + 1,
-                    None,
-                    module,
-                    false,
+                    SetFrame {
+                        set_type: &rule.rtype,
+                        policy: &policy,
+                        flags: &rule.flags,
+                        depth,
+                        allow_local_references: false,
+                    },
+                    RuleSite {
+                        line: idx + 1,
+                        file: None,
+                        module,
+                    },
                     options,
-                    depth,
-                    stack,
                     report,
                     state,
-                    &rule.rtype,
                 );
             }
             if report.diagnostics[diagnostic_start..]
@@ -580,7 +578,7 @@ fn expand_one(
             {
                 report.failed_sources.insert(ref_name.clone());
             }
-            stack.remove(&key);
+            state.stack.remove(&key);
             propagate_set_extended_matching(&mut report.rules[expanded_start..]);
             record_set_scope(report, &rule.rtype, &ref_name, line, depth, expanded_start);
             report.diagnostics.push(Diagnostic {
@@ -642,7 +640,7 @@ fn expand_one(
     // Inline [Ruleset Name]
     if let Some(inline) = find_inline_ruleset(profile, &ref_name) {
         let key = format!("inline:{}", ref_name.to_ascii_lowercase());
-        if !stack.insert(key.clone()) {
+        if !state.stack.insert(key.clone()) {
             report.diagnostics.push(Diagnostic {
                 severity: Severity::Error,
                 message: format!("cyclic RULE-SET include: {ref_name}"),
@@ -673,21 +671,24 @@ fn expand_one(
             expand_set_body_line(
                 profile,
                 &body_line,
-                &policy,
-                &rule.flags,
-                entry.line(),
-                entry.file().map(PathBuf::as_path).or(file),
-                entry.module(),
-                true,
+                SetFrame {
+                    set_type: &rule.rtype,
+                    policy: &policy,
+                    flags: &rule.flags,
+                    depth,
+                    allow_local_references: true,
+                },
+                RuleSite {
+                    line: entry.line(),
+                    file: entry.file().map(PathBuf::as_path).or(file),
+                    module: entry.module(),
+                },
                 options,
-                depth,
-                stack,
                 report,
                 state,
-                &rule.rtype,
             );
         }
-        stack.remove(&key);
+        state.stack.remove(&key);
         propagate_set_extended_matching(&mut report.rules[expanded_start..]);
         record_set_scope(report, &rule.rtype, &ref_name, line, depth, expanded_start);
         return;
@@ -704,7 +705,7 @@ fn expand_one(
     });
     let canon_key = canonical_path.to_string_lossy().to_string();
     record_source_reference(report, canon_key.clone(), &rule.rtype, module);
-    if !stack.insert(canon_key.clone()) {
+    if !state.stack.insert(canon_key.clone()) {
         report.failed_sources.insert(canon_key.clone());
         report.diagnostics.push(Diagnostic {
             severity: Severity::Error,
@@ -729,7 +730,7 @@ fn expand_one(
             file: file.map(|p| p.to_path_buf()),
             section: Some("Rule".into()),
         });
-        stack.remove(&canon_key);
+        state.stack.remove(&canon_key);
         return;
     }
 
@@ -757,7 +758,7 @@ fn expand_one(
                     file: file.map(|p| p.to_path_buf()),
                     section: Some("Rule".into()),
                 });
-                stack.remove(&canon_key);
+                state.stack.remove(&canon_key);
                 return;
             }
         };
@@ -771,7 +772,7 @@ fn expand_one(
             &rule.rtype,
         ) {
             report.failed_sources.insert(canon_key.clone());
-            stack.remove(&canon_key);
+            state.stack.remove(&canon_key);
             return;
         }
         let loaded: Arc<str> = Arc::from(loaded);
@@ -799,18 +800,21 @@ fn expand_one(
         expand_set_body_line(
             profile,
             &body,
-            &policy,
-            &rule.flags,
-            line_no,
-            Some(path.as_path()),
-            module,
-            true,
+            SetFrame {
+                set_type: &rule.rtype,
+                policy: &policy,
+                flags: &rule.flags,
+                depth,
+                allow_local_references: true,
+            },
+            RuleSite {
+                line: line_no,
+                file: Some(path.as_path()),
+                module,
+            },
             options,
-            depth,
-            stack,
             report,
             state,
-            &rule.rtype,
         );
     }
 
@@ -820,7 +824,7 @@ fn expand_one(
     {
         report.failed_sources.insert(canon_key.clone());
     }
-    stack.remove(&canon_key);
+    state.stack.remove(&canon_key);
     propagate_set_extended_matching(&mut report.rules[expanded_start..]);
     record_set_scope(report, &rule.rtype, &ref_name, line, depth, expanded_start);
 }
@@ -945,7 +949,6 @@ fn expanded_rule_bytes(expanded: &ExpandedRule) -> usize {
         )
 }
 
-#[allow(clippy::too_many_arguments)]
 fn reserve_source_bytes(
     report: &mut ExpandReport,
     state: &mut ExpansionState,
@@ -981,27 +984,36 @@ fn supports_extended_matching(rule: &ParsedRule) -> bool {
     )
 }
 
-#[allow(clippy::too_many_arguments)]
 fn expand_set_body_line(
     profile: &Profile,
     body: &str,
-    policy: &str,
-    flags: &[String],
-    line: usize,
-    file: Option<&Path>,
-    module: Option<&str>,
-    allow_local_references: bool,
+    frame: SetFrame<'_>,
+    site: RuleSite<'_>,
     options: &ExpandOptions,
-    depth: usize,
-    stack: &mut HashSet<String>,
     report: &mut ExpandReport,
     state: &mut ExpansionState,
-    set_type: &str,
 ) {
+    let SetFrame {
+        set_type,
+        policy,
+        flags,
+        depth,
+        allow_local_references,
+    } = frame;
+    let RuleSite { line, file, .. } = site;
     // Body for RULE-SET is TYPE,VALUE — attach policy
     let full = format_set_body_line(body, policy);
     match parse_rule_line(&full) {
-        Ok(sub) => {
+        Ok(mut sub) => {
+            // Body lines inherit the set line's policy and merge its flags.
+            if sub.policy.is_none() {
+                sub.policy = Some(policy.to_string());
+            }
+            for flag in flags {
+                if !sub.flags.iter().any(|x| x.eq_ignore_ascii_case(flag)) {
+                    sub.flags.push(flag.clone());
+                }
+            }
             let is_set_reference = sub.rtype.eq_ignore_ascii_case("RULE-SET")
                 || sub.rtype.eq_ignore_ascii_case("DOMAIN-SET");
             if !allow_local_references
@@ -1023,20 +1035,7 @@ fn expand_set_body_line(
                 });
                 return;
             }
-            expand_one(
-                profile,
-                &sub,
-                line,
-                file,
-                module,
-                options,
-                depth + 1,
-                stack,
-                report,
-                state,
-                Some(policy),
-                flags,
-            );
+            expand_one(profile, &sub, site, options, depth + 1, report, state);
         }
         Err(msg) => {
             report.diagnostics.push(Diagnostic {
