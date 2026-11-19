@@ -1975,6 +1975,58 @@ fn core_recovery_cleans_owned_staging_and_removes_uncommitted_first_install() {
 }
 
 #[test]
+fn core_recovery_keeps_its_backup_on_stop_failure_and_settles_after_restore() {
+    let fixture = transaction_fixture();
+    write_legacy_engine(&fixture);
+    let old = bytes(&fixture, "bin/mock-binary");
+    let journal = stage_legacy_core_journal(
+        &fixture,
+        &[
+            ("operation-id", "100-1"),
+            ("worker-pid", "42"),
+            ("had-binary", "1"),
+            ("was-running", "1"),
+            ("mutation-intent", "100-1"),
+        ],
+    );
+    fs::write(journal.join("previous"), &old).unwrap();
+    let candidate = b"mock-uncommitted";
+    fs::write(fixture.path("bin/mock-binary"), candidate).unwrap();
+    fs::write(fixture.path("running"), "").unwrap();
+    fs::write(fixture.path("state/active.snapshot"), "mock-damaged").unwrap();
+    fixture.script(
+        "mock-init",
+        r#"
+        printf '%s\n' "$1" >> "$MOCK_ROOT/init.log"
+        case "$1" in
+            stop) test -f "$MOCK_ROOT/allow-stop" && rm "$MOCK_ROOT/running" ;;
+            *) exit 1 ;;
+        esac
+        "#,
+    );
+
+    let first = submit(&fixture, "core-rollback", None);
+    assert_eq!(fixture.terminal(&first)["phase"], "rollback_failed");
+    assert_eq!(fs::read(journal.join("previous")).unwrap(), old);
+    assert_eq!(bytes(&fixture, "bin/mock-binary"), candidate);
+    assert!(fixture.path("running").is_file());
+
+    fs::write(fixture.path("allow-stop"), "").unwrap();
+    let retry = submit(&fixture, "core-rollback", None);
+    let result = fixture.terminal(&retry);
+    assert_eq!(result["phase"], "failed");
+    assert_eq!(
+        result["message"],
+        "The previous Core was restored, but Spike did not become ready"
+    );
+    assert_eq!(bytes(&fixture, "bin/mock-binary"), old);
+    assert_eq!(bytes(&fixture, "state/active.snapshot"), b"mock-damaged");
+    assert_eq!(bytes(&fixture, "init.log"), b"stop\nstop\nstart\n");
+    assert!(!fixture.path("running").exists());
+    assert!(!journal.exists());
+}
+
+#[test]
 fn committed_core_install_recovers_a_failed_final_sync_without_rollback() {
     let fixture = transaction_fixture();
     write_legacy_engine(&fixture);
