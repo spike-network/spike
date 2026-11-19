@@ -101,9 +101,7 @@ pub(crate) fn activate(paths: &Paths, profile: Option<&Path>, module: &Path) -> 
 
 fn replace_effective(source: Option<&Path>, target: &Path) -> io::Result<()> {
     if let Some(source) = source {
-        let mut bytes = Vec::new();
-        read_regular(source)?.read_to_end(&mut bytes)?;
-        durable_write(target, &bytes, 0o600)
+        crate::private_file::durable_copy(target, read_regular(source)?, 0o600)
     } else {
         unlink(target)
     }
@@ -289,9 +287,14 @@ pub(crate) fn wait_lock(path: &Path) -> io::Result<File> {
     if !file.metadata()?.is_file() {
         return Err(io::ErrorKind::InvalidData.into());
     }
+    wait_for_lock(&file)?;
+    Ok(file)
+}
+
+pub(crate) fn wait_for_lock(file: &File) -> io::Result<()> {
     for retry in 0..=10 {
-        match lock(&file) {
-            Ok(()) => return Ok(file),
+        match lock(file) {
+            Ok(()) => return Ok(()),
             Err(error) if error.kind() == io::ErrorKind::WouldBlock && retry != 10 => {
                 sleep(Duration::from_secs(1))
             }

@@ -9,27 +9,27 @@ use crate::lease::{read_line, read_regular};
 use crate::operation::{Paths, Record, ResultState, valid_id};
 
 pub(crate) fn configuration_settled(paths: &Paths, id: &str) -> Option<Record> {
+    let path = paths.state.join("configuration-recovery/settled.json");
+    Record::read(&path, id).ok()?;
     let journal = crate::journal::Config::read(paths).ok()?;
-    configuration_receipt(&journal, id)
+    journal
+        .receipt()
+        .ok()
+        .flatten()
+        .filter(|record| record.operation_id == id)
 }
 
-pub(crate) fn configuration_receipt(journal: &crate::journal::Config, id: &str) -> Option<Record> {
-    if !journal.mutation {
-        return None;
-    }
-    let owner = &journal.owner;
-    let action = &journal.action;
-    let settled = Record::read(&journal.dir.join("settled.json"), id).ok()?;
-    if !settled.valid_action_taken() {
-        return None;
+pub(crate) fn configuration_receipt(journal: &crate::journal::Config, settled: &Record) -> bool {
+    if !journal.mutation || !settled.valid_action_taken() {
+        return false;
     }
     let committed = settled.phase == "committed" && settled.result == ResultState::Succeeded;
     let rolled_back = settled.phase == "rolled_back" && settled.result == ResultState::Failed;
-    if id == owner {
-        (settled.action == *action && (rolled_back || (action == "restart" && committed)))
-            .then_some(settled)
+    if settled.operation_id == journal.owner {
+        settled.action == journal.action
+            && (rolled_back || (journal.action == "restart" && committed))
     } else {
-        (settled.action == "config-recover" && committed).then_some(settled)
+        settled.action == "config-recover" && committed
     }
 }
 

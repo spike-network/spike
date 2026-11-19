@@ -46,12 +46,16 @@ pub(crate) fn sibling_write(path: &Path, data: &[u8]) -> io::Result<()> {
 }
 
 pub(crate) fn durable_write(path: &Path, data: &[u8], mode: u32) -> io::Result<()> {
+    durable_copy(path, data, mode)
+}
+
+pub(crate) fn durable_copy(path: &Path, mut source: impl io::Read, mode: u32) -> io::Result<()> {
     let parent = path.parent().ok_or(io::ErrorKind::InvalidInput)?;
     let mut temporary = tempfile::NamedTempFile::new_in(parent)?;
+    io::copy(&mut source, &mut temporary)?;
     temporary
         .as_file()
         .set_permissions(Permissions::from_mode(mode))?;
-    temporary.write_all(data)?;
     temporary.as_file().sync_all()?;
     temporary.persist(path)?;
     File::open(parent)?.sync_all()

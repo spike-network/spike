@@ -229,8 +229,13 @@ fn run_action(
 ) -> Result<(), String> {
     use crate::configuration::IoMessage;
 
+    crate::journal::discard_staging(&session.host.paths.state)
+        .message("Cleaning up abandoned apply staging failed")?;
     if action == "config-recover" {
         return session.recover();
+    }
+    if action == "profile-recover" {
+        return crate::profile::recover(session);
     }
     if !crate::journal::is_configuration(action)
         && !matches!(
@@ -243,10 +248,8 @@ fn run_action(
     session
         .load()
         .message("Reading the applied configuration failed")?;
-    if action != "profile-recover"
-        && crate::proof::pending_subscription(session.host.paths, &session.baseline).message(
-            "Pending subscription state could not be read; no new transition was started",
-        )?
+    if crate::proof::pending_subscription(session.host.paths, &session.baseline)
+        .message("Pending subscription state could not be read; no new transition was started")?
     {
         return Err(
             "Pending subscription state finalization failed; no new transition was started".into(),
@@ -257,7 +260,6 @@ fn run_action(
         "profile-write" | "profile-delete" => {
             crate::profile::mutate(session, argument, action == "profile-delete")
         }
-        "profile-recover" => crate::profile::recover(session),
         _ => session.apply(action, None),
     }
 }

@@ -4,8 +4,8 @@ use std::path::{Path, PathBuf};
 
 use crate::lease::{read_line, read_regular};
 use crate::operation::{Paths, Record, valid_id};
-use crate::private_file::{directory, durable_write, remove};
-use crate::proof::{baseline_identity, sha256};
+use crate::private_file::{directory, durable_copy, durable_write, remove};
+use crate::proof::{baseline_identity, configuration_receipt, sha256};
 
 pub(crate) struct Config {
     pub(crate) dir: PathBuf,
@@ -30,7 +30,7 @@ impl Config {
         if exists(&target)? {
             return Err(io::ErrorKind::AlreadyExists.into());
         }
-        let stage = tempfile::tempdir_in(&paths.state)?;
+        let stage = staging(&paths.state)?;
         let saved = stage.path().join("baseline");
         directory(&saved)?;
         for name in BASELINE {
@@ -91,7 +91,7 @@ impl Config {
         if runtime && !mutation {
             return Err(io::ErrorKind::InvalidData.into());
         }
-        Ok(Self {
+        let journal = Self {
             dir,
             owner,
             action,
@@ -101,7 +101,9 @@ impl Config {
             runtime,
             version,
             active,
-        })
+        };
+        journal.receipt()?;
+        Ok(journal)
     }
 
     pub(crate) fn mark_mutation(&mut self) -> io::Result<()> {
@@ -121,6 +123,20 @@ impl Config {
             return Err(io::ErrorKind::InvalidData.into());
         }
         Ok(())
+    }
+
+    pub(crate) fn receipt(&self) -> io::Result<Option<Record>> {
+        let path = self.dir.join("settled.json");
+        let file = match read_regular(&path) {
+            Ok(file) => file,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+            Err(error) => return Err(error),
+        };
+        let record: Record = serde_json::from_reader(file)?;
+        if !valid_id(&record.operation_id) || !configuration_receipt(self, &record) {
+            return Err(io::ErrorKind::InvalidData.into());
+        }
+        Ok(Some(record))
     }
 
     pub(crate) fn settle(&self, record: &Record) -> io::Result<()> {
@@ -205,10 +221,7 @@ pub(crate) fn write(dir: &Path, name: &str, value: &str) -> io::Result<()> {
 }
 
 pub(crate) fn copy(source: &Path, target: &Path, mode: u32) -> io::Result<()> {
-    use std::io::Read;
-    let mut content = Vec::new();
-    read_regular(source)?.read_to_end(&mut content)?;
-    durable_write(target, &content, mode)
+    durable_copy(target, read_regular(source)?, mode)
 }
 
 pub(crate) fn publish_dir(stage: tempfile::TempDir, target: &Path) -> io::Result<()> {
@@ -221,9 +234,32 @@ pub(crate) fn clear(path: &Path) -> io::Result<()> {
     // Rename the entire journal out of its authoritative name before recursive
     // deletion, so a power cut cannot expose half of an already-settled log.
     let parent = path.parent().ok_or(io::ErrorKind::InvalidInput)?;
-    let garbage = tempfile::tempdir_in(parent)?;
+    let garbage = staging(parent)?;
     let retired = garbage.path().join("retired");
     fs::rename(path, &retired)?;
+    File::open(garbage.path())?.sync_all()?;
     File::open(parent)?.sync_all()?;
     remove(&retired)
+}
+
+const STAGING_PREFIX: &str = ".spike-apply-stage-";
+
+pub(crate) fn staging(root: &Path) -> io::Result<tempfile::TempDir> {
+    tempfile::Builder::new()
+        .prefix(STAGING_PREFIX)
+        .tempdir_in(root)
+}
+
+pub(crate) fn discard_staging(root: &Path) -> io::Result<()> {
+    for entry in fs::read_dir(root)? {
+        let entry = entry?;
+        if entry
+            .file_name()
+            .to_string_lossy()
+            .starts_with(STAGING_PREFIX)
+        {
+            remove(&entry.path())?;
+        }
+    }
+    Ok(())
 }

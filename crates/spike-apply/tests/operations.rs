@@ -748,3 +748,221 @@ fn profile_write_and_delete_leave_the_active_profile_untouched() {
     assert!(fixture.path("etc/profiles/example.conf").is_file());
     assert!(!fixture.path("state/profile-recovery").exists());
 }
+
+#[test]
+fn published_snapshot_is_reconciled_without_replaying_the_transition() {
+    let fixture = transaction_fixture();
+    fixture.script("sync", "exit 1\n");
+    let id = submit(&fixture, "start", None);
+    let state = fixture.terminal(&id);
+    assert_eq!(state["phase"], "finalize_failed", "{state}");
+    assert!(fixture.path("running").is_file());
+    let active = fs::read(fixture.path("state/active.snapshot")).unwrap();
+    let init_log = fs::read(fixture.path("init.log")).unwrap();
+
+    let recovery = submit(&fixture, "config-recover", None);
+    assert_eq!(fixture.terminal(&recovery)["phase"], "recovery_failed");
+    assert!(fixture.path("state/configuration-recovery").is_dir());
+    fixture.script("sync", "exit 0\n");
+    let recovery = submit(&fixture, "config-recover", None);
+    assert_eq!(fixture.terminal(&recovery)["result"], "succeeded");
+    assert_eq!(fixture.reply(&["status", &id], 0)["result"], "succeeded");
+    assert_eq!(
+        fs::read(fixture.path("state/active.snapshot")).unwrap(),
+        active
+    );
+    assert_eq!(fs::read(fixture.path("init.log")).unwrap(), init_log);
+    assert!(!fixture.path("state/configuration-recovery").exists());
+}
+
+#[test]
+fn killed_worker_recovers_from_durable_intent_after_volatile_state_is_lost() {
+    let fixture = transaction_fixture();
+    let init = fixture.path("bin/mock-init");
+    let body = fs::read_to_string(&init).unwrap();
+    let old = "start|restart) : > \"$MOCK_ROOT/running\" ;;";
+    let replacement = r#"
+            start)
+                : > "$MOCK_ROOT/running"
+                : > "$MOCK_ROOT/start-entered"
+                read -r _ < "$MOCK_ROOT/release-init" ;;
+            restart) : > "$MOCK_ROOT/running" ;;
+    "#;
+    assert!(body.contains(old));
+    fs::write(&init, body.replace(old, replacement)).unwrap();
+
+    let fifo = fixture.path("release-init");
+    let fifo_path = std::ffi::CString::new(fifo.as_os_str().as_encoded_bytes()).unwrap();
+    // SAFETY: the fixture provides a NUL-terminated path in its private directory.
+    assert_eq!(unsafe { libc::mkfifo(fifo_path.as_ptr(), 0o600) }, 0);
+    let id = submit(&fixture, "start", None);
+    fixture.wait(&id, |status| {
+        status["phase"] == "restarting" && fixture.path("start-entered").is_file()
+    });
+    let pid = fs::read_to_string(fixture.path("lock/pid"))
+        .unwrap()
+        .trim()
+        .parse::<libc::pid_t>()
+        .unwrap();
+    // SAFETY: this is the dedicated worker from the fixture's private owner record.
+    assert_eq!(unsafe { libc::kill(pid, libc::SIGKILL) }, 0);
+    // The orphaned init inherited the same open file description.
+    assert_eq!(
+        fixture.reply(&["submit", "config-recover"], 3)["operation_id"],
+        id
+    );
+    fs::write(&fifo, b"release\n").unwrap();
+    fixture.wait(&id, |state| state["phase"] == "interrupted");
+    assert!(
+        fixture
+            .path("state/configuration-recovery/runtime-intent")
+            .is_file()
+    );
+
+    for name in ["operations", "lock"] {
+        fs::remove_dir_all(fixture.path(name)).unwrap();
+    }
+    for name in ["current", "lifecycle.lock"] {
+        fs::remove_file(fixture.path(name)).unwrap();
+    }
+    fs::write(
+        fixture.path("spike.uci"),
+        "1\n# mock-saved-after-interruption\n",
+    )
+    .unwrap();
+    let abandoned = fixture.path("state/.spike-apply-stage-mock");
+    fs::create_dir(&abandoned).unwrap();
+
+    let recovery = submit(&fixture, "config-recover", None);
+    let status = fixture.terminal(&recovery);
+    assert_eq!(status["result"], "succeeded", "{status}");
+    assert_eq!(status["action_taken"], "recover");
+    assert_eq!(fixture.reply(&["status", &id], 0)["phase"], "rolled_back");
+    assert!(!fixture.path("running").exists());
+    assert_eq!(
+        fs::read(fixture.path("spike.uci")).unwrap(),
+        b"1\n# mock-saved-after-interruption\n"
+    );
+    assert!(!fixture.path("state/configuration-recovery").exists());
+    assert!(!abandoned.exists());
+}
+
+#[test]
+fn profile_recovery_reads_the_legacy_journal_and_keeps_the_source_outcome() {
+    let fixture = transaction_fixture();
+    let state = fixture.record("100-1", "running");
+    let old = state_with(
+        &state,
+        json!({"action":"profile-write","action_taken":"none"}),
+    );
+    fs::write(state, old.to_string()).unwrap();
+    let target = fixture.path("etc/profiles/mock.conf");
+    fs::write(&target, "# mock-replacement\n").unwrap();
+    let recovery = fixture.path("state/profile-recovery");
+    fs::create_dir_all(&recovery).unwrap();
+    for (key, value) in [
+        ("operation-id", "100-1"),
+        ("profile-name", "mock.conf"),
+        (
+            "profile-root",
+            fixture.path("etc/profiles").to_str().unwrap(),
+        ),
+        ("had-profile", "1"),
+        ("runtime", "0"),
+        ("was-running", "0"),
+        ("mutation-intent", "100-1"),
+        ("previous.conf", "# mock-previous\n"),
+    ] {
+        fs::write(recovery.join(key), value).unwrap();
+    }
+
+    fs::write(fixture.path("state/active.snapshot"), "mock-corrupt").unwrap();
+    let id = submit(&fixture, "profile-recover", None);
+    let status = fixture.terminal(&id);
+    assert_eq!(status["result"], "succeeded", "{status}");
+    assert_eq!(status["action_taken"], "recover");
+    assert_eq!(
+        fixture.reply(&["status", "100-1"], 0)["phase"],
+        "rolled_back"
+    );
+    assert_eq!(fs::read(target).unwrap(), b"# mock-previous\n");
+    assert!(!recovery.exists());
+}
+
+#[test]
+fn active_profile_write_rolls_back_the_profile_without_overwriting_saved_uci() {
+    let fixture = transaction_fixture();
+    let id = submit(&fixture, "start", None);
+    assert_eq!(fixture.terminal(&id)["result"], "succeeded");
+    let profile = fixture.path("etc/profiles/example.conf");
+    let applied = fs::read(&profile).unwrap();
+    let snapshot = fs::read(fixture.path("state/active.snapshot")).unwrap();
+    let saved = b"1\n# mock-new-saved\n";
+    fs::write(fixture.path("spike.uci"), saved).unwrap();
+    fs::write(fixture.path("fail-sync"), "").unwrap();
+
+    let id = submit(&fixture, "profile-write", Some("example.conf"));
+    fixture.wait(&id, |state| state["phase"] == "awaiting_input");
+    let dir = fixture.path(&format!("operations/{id}"));
+    fs::write(
+        dir.join("input.conf"),
+        "[Rule]\nDOMAIN,example.test,DIRECT\nFINAL,DIRECT\n",
+    )
+    .unwrap();
+    fs::write(dir.join("input.ready"), "").unwrap();
+
+    let status = fixture.terminal(&id);
+    assert_eq!(status["phase"], "rolled_back", "{status}");
+    assert_eq!(fs::read(&profile).unwrap(), applied);
+    assert_eq!(
+        fs::read(fixture.path("etc/effective.conf")).unwrap(),
+        applied
+    );
+    assert_eq!(
+        fs::read(fixture.path("state/active.snapshot")).unwrap(),
+        snapshot
+    );
+    assert_eq!(fs::read(fixture.path("spike.uci")).unwrap(), saved);
+    assert!(!fixture.path("state/profile-recovery").exists());
+}
+
+#[test]
+fn v1_configuration_recovery_restores_saved_uci_from_the_legacy_baseline() {
+    use sha2::{Digest, Sha256};
+
+    let fixture = transaction_fixture();
+    let journal = fixture.path("state/configuration-recovery");
+    let baseline = journal.join("baseline");
+    fs::create_dir_all(&baseline).unwrap();
+    let saved = b"0\n# mock-original-saved\n";
+    fs::write(baseline.join("active.uci"), saved).unwrap();
+    let hash = hex::encode(Sha256::digest(saved));
+    let baseline_hash = hex::encode(Sha256::digest(format!("{hash}  active.uci\n")));
+    let empty_hash = hex::encode(Sha256::digest(b"\n"));
+    for (field, value) in [
+        ("operation-id", "100-1".into()),
+        ("action", "apply".into()),
+        ("started-at", "1".into()),
+        ("was-running", "0".into()),
+        ("profile-root", fixture.path("etc").display().to_string()),
+        (
+            "config-path",
+            fixture.path("spike.uci").display().to_string(),
+        ),
+        ("active-identity", format!("legacy:{empty_hash}")),
+        ("baseline-identity", baseline_hash),
+        ("mutation-intent", "100-1".into()),
+    ] {
+        fs::write(journal.join(field), value).unwrap();
+    }
+
+    let id = submit(&fixture, "config-recover", None);
+    let status = fixture.terminal(&id);
+    assert_eq!(status["result"], "succeeded", "{status}");
+    assert_eq!(fs::read(fixture.path("spike.uci")).unwrap(), saved);
+    assert_eq!(
+        fixture.reply(&["status", "100-1"], 0)["phase"],
+        "rolled_back"
+    );
+    assert!(!journal.exists());
+}

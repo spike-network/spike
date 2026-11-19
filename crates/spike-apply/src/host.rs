@@ -207,9 +207,11 @@ impl Host<'_> {
                             self.dir.join("procd.json.tmp"),
                             self.dir.join("procd.json"),
                         );
+                        let code = &instance["exit_code"];
+                        let numeric = code.to_string();
                         return Err(format!(
                             "Spike exited before readiness (exit code {})",
-                            instance["exit_code"]
+                            code.as_str().unwrap_or(&numeric)
                         ));
                     }
                 }
@@ -279,9 +281,12 @@ impl Host<'_> {
     fn gateway_ready(&self, identity: &Identity) -> io::Result<()> {
         let runtime = runtime_dir();
         let lock = runtime.join("service-context.lock");
-        lease::read_regular(&lock)?;
-        let _guard = publication::wait_lock(&lock)?;
-        if self.identity()? != *identity {
+        let guard = lease::read_regular(&lock)?;
+        publication::wait_for_lock(&guard)?;
+        let bound = guard.metadata()?;
+        let named = lease::read_regular(&lock)?.metadata()?;
+        if bound.dev() != named.dev() || bound.ino() != named.ino() || self.identity()? != *identity
+        {
             return Err(io::ErrorKind::NotConnected.into());
         }
         if identity.gateway {

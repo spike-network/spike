@@ -187,7 +187,7 @@ pub(crate) fn publish(
     sources: &str,
     record: &crate::operation::Record,
 ) -> io::Result<()> {
-    let stage = tempfile::tempdir_in(&paths.state)?;
+    let stage = crate::journal::staging(&paths.state)?;
     let archive = stage.path().join("snapshot");
     let mut writer = tar::Builder::new(
         OpenOptions::new()
@@ -231,6 +231,11 @@ pub(crate) fn publish(
         _ => {}
     }
     fs::rename(&archive, target)?;
+    ensure_durable(paths)
+}
+
+pub(crate) fn ensure_durable(paths: &Paths) -> io::Result<()> {
+    read_regular(&paths.state.join("active.snapshot"))?.sync_all()?;
     File::open(&paths.state)?.sync_all()?;
     // Preserve the existing global flush after publishing a boot snapshot.
     if !std::process::Command::new("sync").status()?.success() {

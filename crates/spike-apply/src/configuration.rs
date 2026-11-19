@@ -37,6 +37,9 @@ impl<'a> Session<'a> {
     }
 
     pub(crate) fn progress(&mut self, phase: &str, message: &str) -> Step<()> {
+        if phase != "rolling_back" {
+            check_interrupted()?;
+        }
         self.record.phase = phase.into();
         self.record.message = message.into();
         self.record.updated_at = epoch();
@@ -220,7 +223,10 @@ impl<'a> Session<'a> {
             };
             self.host
                 .submit_uci(&["set", enabled])
-                .and_then(|()| self.host.submit_uci(&["commit", "spike"]))
+                .message("Saving the enabled state failed")?;
+            check_interrupted()?;
+            self.host
+                .submit_uci(&["commit", "spike"])
                 .message("Saving the enabled state failed")?;
             self.enabled_pending = false;
         }
@@ -336,6 +342,7 @@ impl<'a> Session<'a> {
         if action != "reload" {
             self.record.action_taken = action.into();
         }
+        check_interrupted()?;
         publication::activate(
             self.host.paths,
             Some(candidate),
@@ -587,22 +594,16 @@ impl<'a> Session<'a> {
         }
         let journal = Config::read(self.host.paths)
             .message("Configuration recovery data could not be validated")?;
-        let mut proof = proof::committed_snapshot(self.host.paths, &journal.owner);
+        let committed = proof::committed_snapshot(self.host.paths, &journal.owner);
+        if committed.is_some() {
+            snapshot::ensure_durable(self.host.paths)
+                .message("Confirming the active snapshot failed; recovery data was retained")?;
+        }
+        let mut proof = committed.or(journal
+            .receipt()
+            .message("Reading the recovery receipt failed")?);
         let mut recovered = false;
-        if proof.is_none()
-            && journal::exists(&journal.dir.join("settled.json"))
-                .message("Reading the recovery receipt failed")?
-        {
-            let receipt: Record = serde_json::from_reader(
-                read_regular(&journal.dir.join("settled.json"))
-                    .message("Reading the recovery receipt failed")?,
-            )
-            .map_err(|_| "Reading the recovery receipt failed")?;
-            proof = Some(
-                proof::configuration_receipt(&journal, &receipt.operation_id)
-                    .ok_or("The recovery receipt was invalid")?,
-            );
-        } else if proof.is_none() && journal.mutation {
+        if proof.is_none() && journal.mutation {
             journal
                 .verify_identity(self.host.paths)
                 .message("The active configuration changed during recovery")?;
@@ -688,6 +689,13 @@ impl<T> IoMessage<T> for io::Result<T> {
             message.into()
         })
     }
+}
+
+fn check_interrupted() -> Step<()> {
+    if crate::worker::interrupted() {
+        return Err("The apply worker exited unexpectedly".into());
+    }
+    Ok(())
 }
 
 fn same_file(left: &Path, right: &Path) -> Step<bool> {

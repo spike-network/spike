@@ -33,7 +33,7 @@ impl Journal {
         if exists(&dir)? {
             return Err(io::ErrorKind::AlreadyExists.into());
         }
-        let stage = tempfile::tempdir_in(&paths.state)?;
+        let stage = journal::staging(&paths.state)?;
         let had = exists(&target)?;
         if had {
             journal::copy(&target, &stage.path().join("previous.conf"), 0o600)?;
@@ -244,10 +244,18 @@ pub(crate) fn recover(session: &mut Session<'_>) -> Result<(), String> {
             "profile-write" | "subscription" | "subscription-rollback"
         )
     });
-    // A pending subscription must be finalized by its own transaction.
-    if commit
+    let subscription = commit
         .as_ref()
-        .is_some_and(|record| record.action.starts_with("subscription"))
+        .is_some_and(|record| record.action.starts_with("subscription"));
+    let needs_restore =
+        journal.mutation && !journal.committed && commit.is_none() && journal.restored.is_none();
+    if subscription || (needs_restore && journal.runtime) {
+        session
+            .load()
+            .message("Reading the applied configuration failed")?;
+    }
+    // A pending subscription must be finalized by its own transaction.
+    if subscription
         && proof::pending_subscription(session.host.paths, &session.baseline)
             .message("Pending subscription state could not be read")?
     {
@@ -255,9 +263,13 @@ pub(crate) fn recover(session: &mut Session<'_>) -> Result<(), String> {
             "Pending subscription state finalization failed; no new transition was started".into(),
         );
     }
+    if commit.is_some() {
+        crate::snapshot::ensure_durable(session.host.paths)
+            .message("Confirming the active snapshot failed; recovery data was retained")?;
+    }
     let mut restored = journal.restored.clone();
     let mut took_action = false;
-    if journal.mutation && !journal.committed && commit.is_none() && restored.is_none() {
+    if needs_restore {
         session.record.action_taken = "recover".into();
         session.progress(
             "recovering",
