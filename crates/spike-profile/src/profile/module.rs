@@ -214,9 +214,11 @@ pub fn apply_profile_modules_with_sources(
         options,
         installed_dir,
         false,
-        instance_arguments,
-        source_arguments,
-        source_overrides,
+        ModuleArguments {
+            instance: instance_arguments,
+            source: source_arguments,
+            overrides: source_overrides,
+        },
         false,
     )?
     .0)
@@ -240,9 +242,11 @@ pub fn apply_profile_modules_with_planned_sources(
         options,
         installed_dir,
         false,
-        instance_arguments,
-        source_arguments,
-        sources,
+        ModuleArguments {
+            instance: instance_arguments,
+            source: source_arguments,
+            overrides: sources,
+        },
         true,
     )?
     .0)
@@ -261,9 +265,11 @@ pub fn profile_local_module_import(
         options,
         None,
         true,
-        &BTreeMap::new(),
-        &BTreeMap::new(),
-        &BTreeMap::new(),
+        ModuleArguments {
+            instance: &BTreeMap::new(),
+            source: &BTreeMap::new(),
+            overrides: &BTreeMap::new(),
+        },
         false,
     )
 }
@@ -275,18 +281,28 @@ pub fn profile_has_remote_modules(profile: &Profile) -> Result<bool, ParseError>
         .any(|reference| looks_like_url(&reference.path)))
 }
 
-#[allow(clippy::too_many_arguments)]
+/// Per-instance arguments, per-source arguments, and source text overrides.
+#[derive(Clone, Copy)]
+struct ModuleArguments<'a> {
+    instance: &'a ModuleInstanceArguments,
+    source: &'a ModuleSourceArguments,
+    overrides: &'a ModuleSourceOverrides,
+}
+
 fn load_profile_modules(
     mut profile: Profile,
     profile_path: &Path,
     options: &ParseOptions,
     installed_dir: Option<&Path>,
     local_only: bool,
-    instance_arguments: &ModuleInstanceArguments,
-    source_arguments: &ModuleSourceArguments,
-    source_overrides: &ModuleSourceOverrides,
+    arguments: ModuleArguments<'_>,
     planned_sources: bool,
 ) -> Result<(Profile, Vec<PathBuf>), ParseError> {
+    let ModuleArguments {
+        instance: instance_arguments,
+        source: source_arguments,
+        overrides: source_overrides,
+    } = arguments;
     let mut sources = Vec::new();
     let references = module_references(&profile)?;
     if references.is_empty() {
