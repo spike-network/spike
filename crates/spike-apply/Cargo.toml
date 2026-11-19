@@ -1,0 +1,15 @@
+[package]
+name = "spike-apply"
+version.workspace = true
+edition = "2024"
+license = "MIT"
+rust-version = "1.100.0"
+publish = false
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+
+[target.'cfg(unix)'.dev-dependencies]
+tempfile = "3"

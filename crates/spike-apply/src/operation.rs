@@ -1,0 +1,166 @@
+use std::env;
+use std::fs;
+use std::io;
+use std::path::{Path, PathBuf};
+use std::process::ExitCode;
+
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+
+use crate::lease;
+
+pub(crate) struct Paths {
+    pub(crate) run: PathBuf,
+}
+
+impl Paths {
+    pub(crate) fn from_env() -> Self {
+        let run = env::var_os("SPIKE_RUN").filter(|value| !value.is_empty());
+        Self {
+            run: run.map_or_else(|| PathBuf::from("/run/spike/apply"), PathBuf::from),
+        }
+    }
+
+    pub(crate) fn operations(&self) -> PathBuf {
+        self.run.join("operations")
+    }
+
+    pub(crate) fn status(&self, id: Option<&str>) -> Reply {
+        let current;
+        let id = match id.filter(|id| !id.is_empty()) {
+            Some(id) => id,
+            None => {
+                current = lease::read_line(&self.run.join("current")).unwrap_or_default();
+                &current
+            }
+        };
+        if !valid_id(id) {
+            return Reply::new(0, json!({"ok":true,"phase":"idle","result":"idle"}));
+        }
+        match self.project(id) {
+            Ok(record) => Reply::new(0, json!(record)),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                Reply::error(4, "operation not found")
+            }
+            Err(_) => Reply::error(1, "operation state could not be read"),
+        }
+    }
+
+    pub(crate) fn history(&self, limit: Option<&str>) -> Reply {
+        let limit = limit.filter(|limit| !limit.is_empty()).unwrap_or("20");
+        if !limit.bytes().all(|byte| byte.is_ascii_digit()) {
+            return Reply::error(2, "invalid history limit");
+        }
+        // A limit beyond the shell's signed integer range fails its first comparison.
+        let limit = limit.parse::<i64>().unwrap_or(1).clamp(1, 50) as usize;
+        match self.project_history(limit) {
+            Ok(records) => Reply::new(0, json!({"ok":true,"operations":records,"limit":limit})),
+            Err(_) => Reply::error(1, "operation history could not be read"),
+        }
+    }
+
+    fn project_history(&self, limit: usize) -> io::Result<Vec<Record>> {
+        self.operation_ids()?
+            .into_iter()
+            .filter(|id| self.operations().join(id).join("state.json").exists())
+            .take(limit)
+            .map(|id| self.project(&id))
+            .collect()
+    }
+
+    pub(crate) fn operation_ids(&self) -> io::Result<Vec<String>> {
+        let entries = match fs::read_dir(self.operations()) {
+            Ok(entries) => entries,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
+            Err(error) => return Err(error),
+        };
+        let mut ids = Vec::new();
+        for entry in entries {
+            let entry = entry?;
+            if let Ok(id) = entry.file_name().into_string()
+                && id.as_bytes().first().is_some_and(u8::is_ascii_digit)
+                && entry.file_type()?.is_dir()
+            {
+                ids.push(id);
+            }
+        }
+        ids.sort_unstable_by(|left, right| right.cmp(left));
+        Ok(ids)
+    }
+
+    pub(crate) fn project(&self, id: &str) -> io::Result<Record> {
+        let path = self.operations().join(id).join("state.json");
+        let mut record = Record::read(&path, id)?;
+        let live = lease::owns_live_lease(&self.run, id);
+        if !live {
+            record = Record::read(&path, id)?;
+        }
+        if record.result == ResultState::Running && !live {
+            record.phase = "interrupted".into();
+            record.result = ResultState::Failed;
+            record.message = "The apply worker is no longer running; the transition outcome could not be confirmed".into();
+        }
+        Ok(record)
+    }
+}
+
+pub(crate) fn valid_id(value: &str) -> bool {
+    !value.is_empty()
+        && value
+            .bytes()
+            .all(|byte| byte.is_ascii_digit() || byte == b'-')
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum ResultState {
+    Running,
+    Succeeded,
+    Failed,
+    Idle,
+}
+
+#[derive(Debug, Deserialize, Serialize)]
+pub(crate) struct Record {
+    pub(crate) operation_id: String,
+    pub(crate) action: String,
+    pub(crate) phase: String,
+    pub(crate) result: ResultState,
+    pub(crate) message: String,
+    pub(crate) action_taken: String,
+    pub(crate) started_at: u64,
+    pub(crate) updated_at: u64,
+}
+
+impl Record {
+    pub(crate) fn read(path: &Path, id: &str) -> io::Result<Self> {
+        let record: Self = serde_json::from_reader(lease::read_regular(path)?)?;
+        if record.operation_id != id {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "operation id mismatch",
+            ));
+        }
+        Ok(record)
+    }
+}
+
+pub(crate) struct Reply {
+    code: u8,
+    payload: Value,
+}
+
+impl Reply {
+    pub(crate) fn new(code: u8, payload: Value) -> Self {
+        Self { code, payload }
+    }
+
+    pub(crate) fn error(code: u8, error: &str) -> Self {
+        Self::new(code, json!({"ok":false,"error":error}))
+    }
+
+    pub(crate) fn print(self) -> ExitCode {
+        println!("{}", self.payload);
+        self.code.into()
+    }
+}

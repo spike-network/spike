@@ -4249,6 +4249,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "spike-apply"
+version = "0.1.0"
+dependencies = [
+ "libc",
+ "serde",
+ "serde_json",
+ "tempfile",
+]
+
+[[package]]
 name = "spike-control-client"
 version = "0.1.0"
 dependencies = [

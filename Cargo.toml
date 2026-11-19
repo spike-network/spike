@@ -27,6 +27,7 @@ members = [
   "crates/spike-anytls",
   "crates/spike-quic",
   "crates/spike-app",
+  "crates/spike-apply",
   "crates/spike-ffi",
   "crates/spike-editor",
   "crates/spike-win-service",
@@ -50,6 +51,7 @@ default-members = [
   "crates/spike-anytls",
   "crates/spike-quic",
   "crates/spike-app",
+  "crates/spike-apply",
   "crates/spike-win-service",
 ]
 resolver = "3"
