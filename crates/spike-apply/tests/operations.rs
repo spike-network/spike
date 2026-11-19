@@ -1716,6 +1716,63 @@ fn malformed_publication_lease_keeps_the_previous_effective_profile() {
 }
 
 #[test]
+fn enabled_write_failures_leave_the_applied_snapshot_and_runtime_intact() {
+    for action in ["start", "stop"] {
+        for fault in ["set", "commit", "revert", "noop", "changes"] {
+            let fixture = transaction_fixture();
+            let running = action == "stop";
+            let baseline = submit(&fixture, if running { "start" } else { "apply" }, None);
+            assert_eq!(fixture.terminal(&baseline)["result"], "succeeded");
+            let saved = bytes(&fixture, "spike.uci");
+            let snapshot = bytes(&fixture, "state/active.snapshot");
+            let actions = fs::read(fixture.path("init.log")).ok();
+            fs::write(fixture.path("mock-fault"), fault).unwrap();
+            fixture.script(
+                "uci",
+                r#"
+                fault="$(cat "$MOCK_ROOT/mock-fault")"
+                delta="$MOCK_ROOT/mock-delta"
+                case "$2" in
+                    set) [ "$fault" != set ]; printf '%s\n' "$3" > "$delta" ;;
+                    commit) exit 1 ;;
+                    revert)
+                        [ "$fault" != revert ]
+                        if [ "$fault" != noop ]; then rm -f "$delta"; fi ;;
+                    changes)
+                        [ "$fault" != changes ]
+                        if [ -f "$delta" ]; then cat "$delta"; fi ;;
+                    *) exit 1 ;;
+                esac
+                "#,
+            );
+            let id = submit(&fixture, action, None);
+            let result = fixture.terminal(&id);
+            assert_eq!(result["result"], "failed", "{action}/{fault}: {result}");
+            assert_eq!(
+                result["phase"],
+                if matches!(fault, "revert" | "noop" | "changes") {
+                    "rollback_failed"
+                } else {
+                    "rolled_back"
+                },
+                "{action}/{fault}: {result}"
+            );
+            assert_eq!(bytes(&fixture, "spike.uci"), saved);
+            assert_eq!(bytes(&fixture, "state/active.snapshot"), snapshot);
+            assert_eq!(fixture.path("running").exists(), running);
+            assert_eq!(
+                fixture.path("mock-delta").exists(),
+                matches!(fault, "revert" | "noop")
+            );
+            if !matches!(fault, "revert" | "noop" | "changes") {
+                let after = fs::read(fixture.path("init.log")).unwrap_or_default();
+                assert!(after.starts_with(&actions.clone().unwrap_or_default()));
+            }
+        }
+    }
+}
+
+#[test]
 fn configuration_rollback_retains_saved_uci_and_previous_snapshot() {
     let fixture = transaction_fixture();
     let id = submit(&fixture, "apply", None);
