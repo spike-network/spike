@@ -1155,9 +1155,108 @@ async fn host_alias_with_servers_resolves_its_target_through_those_servers() {
             "{value}"
         );
     }
+    for value in [
+        "target.example.test",
+        "target.example.test, server:192.0.2.53",
+    ] {
+        for name in ["DOMAIN-SET:hosts", "RULE-SET:hosts"] {
+            assert_eq!(
+                super::inspect_host_mapping(name, value).ok(),
+                Some("alias"),
+                "{name} = {value}"
+            );
+        }
+    }
+    assert!(super::inspect_host_mapping("DOMAIN-SET:hosts", "script:resolver").is_err());
+    assert!(super::inspect_host_mapping("DOMAIN-SET:hosts", "bad alias").is_err());
+}
+
+#[tokio::test]
+async fn host_set_alias_maps_every_set_domain_like_a_single_alias() {
+    let upstream = bind_test_udp().await;
+    let upstream_address = upstream.local_addr().unwrap();
+    let (seen, task) = serve_alias_targets(
+        upstream,
+        vec![
+            ("set-target.example.test", Ipv4Addr::new(198, 51, 100, 21)),
+            (
+                "pinned-target.example.test",
+                Ipv4Addr::new(198, 51, 100, 22),
+            ),
+        ],
+    );
+    let item = bind_test_udp().await;
+    let item_address = item.local_addr().unwrap();
+    let (item_seen, item_task) = serve_alias_targets(
+        item,
+        vec![("pinned-target.example.test", Ipv4Addr::new(203, 0, 113, 23))],
+    );
+    let profile = parse_str(
+        &format!(
+            "[Ruleset Plain]\n\
+             DOMAIN,exact.set.test\n\
+             DOMAIN-SUFFIX,suffix.set.test\n\
+             IP-CIDR,192.0.2.0/24\n\
+             [Ruleset Pinned]\n\
+             DOMAIN,pinned.set.test\n\
+             [Host]\n\
+             RULE-SET:Plain = Set-Target.Example.Test.\n\
+             RULE-SET:Pinned = pinned-target.example.test, server:{item_address}\n\
+             exact.set.test = 192.0.2.1\n"
+        ),
+        &ParseOptions {
+            expand_includes: false,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let mut config = DnsConfig::from_profile(&profile, false, false, None)
+        .with_host_set_mappings(&profile, std::env::temp_dir(), &HashMap::new())
+        .unwrap();
+    config.servers = vec![upstream_address];
+    config.use_system_resolvers = false;
+    let resolver = DnsResolver::new(config);
+    let ip = |text: &str| vec![text.parse::<IpAddr>().unwrap()];
+    let hostname = |name: &str| Some(LocalProxyTarget::Hostname(name.into()));
+
+    // Every domain of the set maps to the alias; the first match wins, so the
+    // later direct item for the same name never applies.
+    assert_eq!(
+        resolver.resolve("exact.set.test").await,
+        ip("198.51.100.21")
+    );
+    assert_eq!(
+        resolver.resolve("a.suffix.set.test").await,
+        ip("198.51.100.21")
+    );
+    assert_eq!(
+        resolver.resolve("pinned.set.test").await,
+        ip("203.0.113.23"),
+        "`target, server:dns` resolves the target through its own servers"
+    );
+    assert_eq!(
+        resolver.local_proxy_target("a.suffix.set.test"),
+        hostname("set-target.example.test")
+    );
+    assert_eq!(
+        resolver.local_proxy_target("pinned.set.test"),
+        hostname("pinned-target.example.test")
+    );
+    assert_eq!(resolver.local_proxy_target("other.example.test"), None);
+    task.abort();
+    item_task.abort();
+    let seen = seen.lock().unwrap().clone();
     assert!(
-        super::inspect_host_mapping("DOMAIN-SET:hosts", "target.example.test, server:192.0.2.53")
-            .is_err()
+        seen.iter()
+            .all(|name| name.ends_with("-target.example.test")),
+        "only alias targets reach the upstream: {seen:?}"
+    );
+    assert!(
+        item_seen
+            .lock()
+            .unwrap()
+            .iter()
+            .all(|name| name == "pinned-target.example.test")
     );
 }
 

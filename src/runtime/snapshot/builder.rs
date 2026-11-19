@@ -2148,14 +2148,22 @@ mod tests {
                 .unwrap();
             assert_eq!(baseline.dns.config().host_mappings.len(), count);
             if crate::profile::host_set_reference(host).is_some() {
-                for value in ["script:resolver", "alias.example.test"] {
-                    assert!(crate::runtime::dns::inspect_host_mapping(host, value).is_err());
+                assert!(
+                    crate::runtime::dns::inspect_host_mapping(host, "script:resolver").is_err()
+                );
+                std::fs::write(&path, text.replace(action, "script:resolver")).unwrap();
+                let error = build_editor_fixture(&path, &stores, &source, options)
+                    .await
+                    .err()
+                    .expect("unsupported Host set action must reject the candidate");
+                assert!(format!("{error:#}").contains("load [Host] rule-set bindings"));
+                for value in ["alias.example.test", "alias.example.test, server:127.0.0.1"] {
+                    assert!(crate::runtime::dns::inspect_host_mapping(host, value).is_ok());
                     std::fs::write(&path, text.replace(action, value)).unwrap();
-                    let error = build_editor_fixture(&path, &stores, &source, options)
+                    let aliased = build_editor_fixture(&path, &stores, &source, options)
                         .await
-                        .err()
-                        .expect("unsupported Host set action must reject the candidate");
-                    assert!(format!("{error:#}").contains("load [Host] rule-set bindings"));
+                        .unwrap();
+                    assert_eq!(aliased.dns.config().host_mappings.len(), count);
                 }
                 continue;
             }

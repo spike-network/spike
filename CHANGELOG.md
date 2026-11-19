@@ -260,6 +260,10 @@ in the compatibility, protocol maturity, interoperability, and performance docum
   server to resolve; previously only address items applied. Rules, group selection, connection
   records, the HTTP `Host` header and MITM SNI keep the original hostname, and items with only
   `server:` or a script still send the original hostname.
+- `DOMAIN-SET:` and `RULE-SET:` bindings in `[Host]` now accept an alias value, including the
+  `target, server:dns` form, in addition to addresses and `server:`. Every domain of the set
+  maps to the target exactly like a single alias entry (one hop, and the proxied destination
+  under `use-local-host-item-for-proxy`); `script:` is still rejected for sets.
 
 ### Fixed
 

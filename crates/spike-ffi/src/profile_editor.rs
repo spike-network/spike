@@ -5253,12 +5253,12 @@ mod tests {
         ] {
             assert!(request(&json!({"command":"serialize_host", "definition":{"name":"example.test", "value":value}}).to_string()).is_err());
         }
+        assert!(request(&json!({"command":"serialize_host", "definition":{"name":"domain-set:domains.list", "value":"script:MockResolver"}}).to_string()).is_err());
         for value in [
-            "script:MockResolver",
             "alias.example.test",
             "alias.example.test, server:192.0.2.53",
         ] {
-            assert!(request(&json!({"command":"serialize_host", "definition":{"name":"domain-set:domains.list", "value":value}}).to_string()).is_err());
+            assert!(request(&json!({"command":"serialize_host", "definition":{"name":"domain-set:domains.list", "value":value}}).to_string()).is_ok());
         }
         let source = "[Host]\nA1.Alias.Example.Test.=b1.target.example.test\n0f0f0f0f-1111-2222-3333-444444444444.alias.example.test=b1.target.example.test,server:192.0.2.53\n";
         let entries = request(&json!({"command":"host_entries", "source":source}).to_string())

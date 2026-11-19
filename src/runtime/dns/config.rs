@@ -699,7 +699,10 @@ pub(super) enum HostMappingAction {
 
 impl HostMappingAction {
     fn supports_set_binding(&self) -> bool {
-        matches!(self, Self::Addresses(_) | Self::Resolvers(_))
+        matches!(
+            self,
+            Self::Addresses(_) | Self::Alias { .. } | Self::Resolvers(_)
+        )
     }
 
     /// DNS servers named by the item, either as its action or as the
@@ -880,7 +883,7 @@ pub fn inspect_host_mapping(name: &str, value: &str) -> Result<&'static str> {
     }
     let action = parse_host_action(value);
     if set_reference.is_some() && !action.supports_set_binding() {
-        bail!("Host set bindings support only addresses or resolvers");
+        bail!("Host set bindings support only addresses, aliases or resolvers");
     }
     match action {
         HostMappingAction::Addresses(_) => Ok("addresses"),

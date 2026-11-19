@@ -1036,7 +1036,7 @@ fn section_classification(name: &str, kind: SectionKind) -> Classification {
         ),
         "host" => classified(
             CapabilityStatus::Active,
-            "ordered static/server mappings and domain-only RULE-SET or DOMAIN-SET bindings are implemented; set bindings support only addresses or resolvers; with scripting enabled, ordinary/wildcard DNS script actions share bounded singleflight dispatch for cold queries and cache refreshes",
+            "ordered static/server mappings and domain-only RULE-SET or DOMAIN-SET bindings are implemented; set bindings support addresses, aliases (including `target, server:dns`) or resolvers, not scripts; with scripting enabled, ordinary/wildcard DNS script actions share bounded singleflight dispatch for cold queries and cache refreshes",
         ),
         "device" => classified(
             CapabilityStatus::Active,
