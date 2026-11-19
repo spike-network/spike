@@ -27,7 +27,7 @@ pub(crate) mod tuic;
 pub(crate) mod vless;
 pub(crate) mod vmess;
 pub(crate) mod wireguard;
-mod ws;
+pub(crate) mod ws;
 
 use crate::runtime::dns::DnsResolver;
 use crate::runtime::outbound::hysteria2::Hy2Config;
@@ -975,12 +975,14 @@ pub async fn dial_with_transport(
                     crate::runtime::transport::tls::wrap_tls_stream_proxy_configured_with_identity(
                         stream,
                         server,
-                        sni.as_deref(),
-                        *skip_cert_verify,
-                        *server_cert_fingerprint_sha256,
-                        alpn,
-                        server_cert_verify_name.as_deref(),
-                        client_identity.as_deref(),
+                        crate::runtime::transport::tls::TlsSettings {
+                            sni: sni.as_deref(),
+                            skip_cert_verify: *skip_cert_verify,
+                            fingerprint: *server_cert_fingerprint_sha256,
+                            alpn,
+                            verify_name: server_cert_verify_name.as_deref(),
+                            client_identity: client_identity.as_deref(),
+                        },
                     )
                     .await
                     .with_context(|| format!("TLS to socks5-tls {server}"))?;
@@ -1078,57 +1080,33 @@ pub async fn dial_with_transport(
             ws_headers,
             ws_http_upgrade,
         } => {
-            if let Some(t) = transport {
-                let (server_name, _) =
-                    crate::runtime::transport::tls::resolve_sni(server, sni.as_deref());
-                let mut stream =
-                    crate::runtime::transport::tls::wrap_tls_stream_proxy_configured_with_identity(
-                        t,
-                        server,
-                        sni.as_deref(),
-                        *skip_cert_verify,
-                        *server_cert_fingerprint_sha256,
-                        alpn,
-                        server_cert_verify_name.as_deref(),
-                        client_identity.as_deref(),
-                    )
-                    .await
-                    .context("trojan TLS over underlying-proxy")?;
-                if *ws {
-                    let path = ws_path.as_deref().unwrap_or("/");
-                    let headers =
-                        crate::runtime::outbound::ws::parse_ws_headers(ws_headers.as_deref())?;
-                    stream = crate::runtime::outbound::ws::upgrade_transport(
-                        stream,
-                        server_name,
-                        *port,
-                        path,
-                        &headers,
-                        *ws_http_upgrade,
-                    )
-                    .await?;
-                }
-                trojan::dial_trojan_over(stream, password, target_host, target_port).await
-            } else {
-                trojan::dial_trojan(
-                    server,
-                    *port,
-                    password,
-                    sni.as_deref(),
-                    *skip_cert_verify,
-                    *server_cert_fingerprint_sha256,
+            let endpoint = trojan::TrojanEndpoint {
+                server,
+                port: *port,
+                password,
+                tls: crate::runtime::transport::tls::TlsSettings {
+                    sni: sni.as_deref(),
+                    skip_cert_verify: *skip_cert_verify,
+                    fingerprint: *server_cert_fingerprint_sha256,
                     alpn,
-                    server_cert_verify_name.as_deref(),
-                    client_identity.as_deref(),
+                    verify_name: server_cert_verify_name.as_deref(),
+                    client_identity: client_identity.as_deref(),
+                },
+                ws: crate::runtime::outbound::ws::WsSettings::when(
                     *ws,
                     ws_path.as_deref(),
                     ws_headers.as_deref(),
                     *ws_http_upgrade,
-                    target_host,
-                    target_port,
-                    opts,
-                )
-                .await
+                ),
+            };
+            if let Some(t) = transport {
+                let stream = endpoint
+                    .wrap(t)
+                    .await
+                    .context("trojan over underlying-proxy")?;
+                trojan::dial_trojan_over(stream, password, target_host, target_port).await
+            } else {
+                trojan::dial_trojan(&endpoint, target_host, target_port, opts).await
             }
         }
         Outbound::Snell {
@@ -1461,12 +1439,14 @@ pub async fn dial_with_transport(
                     t = crate::runtime::transport::tls::wrap_tls_stream_proxy_configured_with_identity(
                         t,
                         server,
-                        sni.as_deref(),
-                        *skip_cert_verify,
-                        *server_cert_fingerprint_sha256,
-                        alpn,
-                        server_cert_verify_name.as_deref(),
-                        client_identity.as_deref(),
+                        crate::runtime::transport::tls::TlsSettings {
+                            sni: sni.as_deref(),
+                            skip_cert_verify: *skip_cert_verify,
+                            fingerprint: *server_cert_fingerprint_sha256,
+                            alpn,
+                            verify_name: server_cert_verify_name.as_deref(),
+                            client_identity: client_identity.as_deref(),
+                        },
                     )
                     .await
                     .context("vmess TLS over underlying-proxy")?;
@@ -1561,12 +1541,14 @@ pub(crate) async fn dial_http_forward(
         stream = crate::runtime::transport::tls::wrap_tls_stream_proxy_configured_with_identity(
             stream,
             server,
-            sni.as_deref(),
-            *skip_cert_verify,
-            *server_cert_fingerprint_sha256,
-            alpn,
-            server_cert_verify_name.as_deref(),
-            client_identity.as_deref(),
+            crate::runtime::transport::tls::TlsSettings {
+                sni: sni.as_deref(),
+                skip_cert_verify: *skip_cert_verify,
+                fingerprint: *server_cert_fingerprint_sha256,
+                alpn,
+                verify_name: server_cert_verify_name.as_deref(),
+                client_identity: client_identity.as_deref(),
+            },
         )
         .await
         .with_context(|| format!("TLS to https proxy {server}"))?;

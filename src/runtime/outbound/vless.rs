@@ -113,12 +113,14 @@ pub(crate) async fn wrap_transport(
         stream = crate::runtime::transport::tls::wrap_tls_stream_proxy_configured_with_identity(
             stream,
             &config.server,
-            config.sni.as_deref(),
-            config.skip_cert_verify,
-            config.server_cert_fingerprint_sha256,
-            &config.alpn,
-            config.server_cert_verify_name.as_deref(),
-            config.client_identity.as_deref(),
+            crate::runtime::transport::tls::TlsSettings {
+                sni: config.sni.as_deref(),
+                skip_cert_verify: config.skip_cert_verify,
+                fingerprint: config.server_cert_fingerprint_sha256,
+                alpn: &config.alpn,
+                verify_name: config.server_cert_verify_name.as_deref(),
+                client_identity: config.client_identity.as_deref(),
+            },
         )
         .await
         .context("vless TLS")?;

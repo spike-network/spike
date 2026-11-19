@@ -195,27 +195,26 @@ async fn run_outbound_session_transport(
                 )
                 .await?,
             );
-            session_trojan(
-                reply_sink,
-                &server,
-                sport,
-                &password,
-                sni.as_deref(),
-                skip_cert_verify,
-                server_cert_fingerprint_sha256,
-                &alpn,
-                server_cert_verify_name.as_deref(),
-                client_identity.as_deref(),
-                ws,
-                ws_path.as_deref(),
-                ws_headers.as_deref(),
-                ws_http_upgrade,
-                transport,
-                opts,
-                rx,
-                idle_timeout,
-            )
-            .await
+            let endpoint = crate::runtime::outbound::trojan::TrojanEndpoint {
+                server: &server,
+                port: sport,
+                password: &password,
+                tls: crate::runtime::transport::tls::TlsSettings {
+                    sni: sni.as_deref(),
+                    skip_cert_verify,
+                    fingerprint: server_cert_fingerprint_sha256,
+                    alpn: &alpn,
+                    verify_name: server_cert_verify_name.as_deref(),
+                    client_identity: client_identity.as_deref(),
+                },
+                ws: crate::runtime::outbound::ws::WsSettings::when(
+                    ws,
+                    ws_path.as_deref(),
+                    ws_headers.as_deref(),
+                    ws_http_upgrade,
+                ),
+            };
+            session_trojan(reply_sink, &endpoint, transport, opts, rx, idle_timeout).await
         }
         Outbound::H2Connect {
             server,
@@ -1909,12 +1908,14 @@ pub(crate) async fn session_socks5(
         control = crate::runtime::transport::tls::wrap_tls_stream_proxy_configured_with_identity(
             control,
             server,
-            sni,
-            skip_cert_verify,
-            server_cert_fingerprint_sha256,
-            alpn,
-            verify_name,
-            client_identity,
+            crate::runtime::transport::tls::TlsSettings {
+                sni,
+                skip_cert_verify,
+                fingerprint: server_cert_fingerprint_sha256,
+                alpn,
+                verify_name,
+                client_identity,
+            },
         )
         .await
         .context("socks5-tls")?;
@@ -2588,22 +2589,9 @@ fn parse_snell_udp_reply(packet: &[u8]) -> Result<(String, u16, Vec<u8>)> {
     }
 }
 
-#[allow(clippy::too_many_arguments)] // per-destination session params
 async fn session_trojan(
     reply_sink: UdpReplySink,
-    server: &str,
-    sport: u16,
-    password: &str,
-    sni: Option<&str>,
-    skip_cert_verify: bool,
-    server_cert_fingerprint_sha256: Option<[u8; 32]>,
-    alpn: &[String],
-    verify_name: Option<&str>,
-    client_identity: Option<&crate::runtime::transport::tls::TlsClientIdentity>,
-    ws: bool,
-    ws_path: Option<&str>,
-    ws_headers: Option<&str>,
-    ws_http_upgrade: bool,
+    endpoint: &crate::runtime::outbound::trojan::TrojanEndpoint<'_>,
     transport: Option<AnyStream>,
     opts: DialOptions,
     mut rx: mpsc::Receiver<UdpSessionPacket>,
@@ -2611,43 +2599,9 @@ async fn session_trojan(
 ) -> Result<()> {
     let stream = match transport {
         Some(transport) => {
-            crate::runtime::outbound::trojan::open_udp_tunnel_over(
-                transport,
-                server,
-                sport,
-                password,
-                sni,
-                skip_cert_verify,
-                server_cert_fingerprint_sha256,
-                alpn,
-                verify_name,
-                client_identity,
-                ws,
-                ws_path,
-                ws_headers,
-                ws_http_upgrade,
-            )
-            .await?
+            crate::runtime::outbound::trojan::open_udp_tunnel_over(transport, endpoint).await?
         }
-        None => {
-            crate::runtime::outbound::trojan::open_udp_tunnel(
-                server,
-                sport,
-                password,
-                sni,
-                skip_cert_verify,
-                server_cert_fingerprint_sha256,
-                alpn,
-                verify_name,
-                client_identity,
-                ws,
-                ws_path,
-                ws_headers,
-                ws_http_upgrade,
-                opts,
-            )
-            .await?
-        }
+        None => crate::runtime::outbound::trojan::open_udp_tunnel(endpoint, opts).await?,
     };
     let (mut rd, mut wr) = tokio::io::split(stream);
 

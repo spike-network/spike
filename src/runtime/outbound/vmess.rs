@@ -172,12 +172,14 @@ async fn wrap_vmess_transport(
         stream = crate::runtime::transport::tls::wrap_tls_stream_proxy_configured_with_identity(
             stream,
             server,
-            sni,
-            skip_cert_verify,
-            server_cert_fingerprint_sha256,
-            alpn,
-            verify_name,
-            client_identity,
+            crate::runtime::transport::tls::TlsSettings {
+                sni,
+                skip_cert_verify,
+                fingerprint: server_cert_fingerprint_sha256,
+                alpn,
+                verify_name,
+                client_identity,
+            },
         )
         .await
         .context("vmess TLS")?;

@@ -39,24 +39,28 @@ pub(crate) async fn wrap_carrier(
                 crate::runtime::transport::tls::wrap_tls_stream_proxy_configured_with_identity(
                     stream,
                     &cdn.host,
-                    Some(&cdn.host),
-                    false,
-                    None,
-                    &["http/1.1".into()],
-                    None,
-                    None,
+                    crate::runtime::transport::tls::TlsSettings {
+                        sni: Some(&cdn.host),
+                        skip_cert_verify: false,
+                        fingerprint: None,
+                        alpn: &["http/1.1".into()],
+                        verify_name: None,
+                        client_identity: None,
+                    },
                 )
                 .await
             } else {
                 crate::runtime::transport::tls::wrap_tls_stream_proxy_configured_with_identity(
                     stream,
                     server,
-                    sni,
-                    skip_cert_verify,
-                    fingerprint,
-                    alpn,
-                    verify_name,
-                    identity,
+                    crate::runtime::transport::tls::TlsSettings {
+                        sni,
+                        skip_cert_verify,
+                        fingerprint,
+                        alpn,
+                        verify_name,
+                        client_identity: identity,
+                    },
                 )
                 .await
             }

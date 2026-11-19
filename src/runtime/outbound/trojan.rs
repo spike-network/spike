@@ -11,101 +11,69 @@ use spike_transport::AnyStream;
 
 pub use spike_trojan::{dial_trojan_over, read_udp_packet, write_udp_packet};
 
+use crate::runtime::outbound::ws::WsSettings;
 use crate::runtime::transport::tls::{
-    TlsClientIdentity, resolve_sni, wrap_tls_stream_proxy_configured_with_identity,
+    TlsSettings, resolve_sni, wrap_tls_stream_proxy_configured_with_identity,
 };
 
+/// A Trojan server and the TLS and WebSocket layers that reach it.
+#[derive(Clone, Copy, Debug)]
+pub struct TrojanEndpoint<'a> {
+    pub server: &'a str,
+    pub port: u16,
+    pub password: &'a str,
+    pub tls: TlsSettings<'a>,
+    pub ws: Option<WsSettings<'a>>,
+}
+
+impl TrojanEndpoint<'_> {
+    /// Applies Trojan's TLS and optional WebSocket layers to a stream that
+    /// already reaches the server, directly or through a policy chain.
+    pub async fn wrap(&self, stream: AnyStream) -> Result<AnyStream> {
+        let stream = wrap_tls_stream_proxy_configured_with_identity(stream, self.server, self.tls)
+            .await
+            .context("trojan TLS")?;
+        match self.ws {
+            Some(ws) => {
+                let (server_name, _) = resolve_sni(self.server, self.tls.sni);
+                ws.upgrade(stream, server_name, self.port)
+                    .await
+                    .context("trojan websocket upgrade")
+            }
+            None => Ok(stream),
+        }
+    }
+
+    async fn connect(
+        &self,
+        opts: crate::runtime::outbound::DialOptions,
+        label: &str,
+    ) -> Result<AnyStream> {
+        let tcp = crate::runtime::outbound::tcp_connect(self.server, self.port, opts)
+            .await
+            .with_context(|| format!("{label} connect {}:{}", self.server, self.port))?;
+        self.wrap(AnyStream::new(tcp)).await
+    }
+}
+
 /// Dial a Trojan server and open a CONNECT tunnel to target.
-#[allow(clippy::too_many_arguments)] // dial params mirror the Surge Trojan schema
 pub async fn dial_trojan(
-    server: &str,
-    port: u16,
-    password: &str,
-    sni: Option<&str>,
-    skip_cert_verify: bool,
-    server_cert_fingerprint_sha256: Option<[u8; 32]>,
-    alpn: &[String],
-    verify_name: Option<&str>,
-    client_identity: Option<&TlsClientIdentity>,
-    ws: bool,
-    ws_path: Option<&str>,
-    ws_headers: Option<&str>,
-    ws_http_upgrade: bool,
+    endpoint: &TrojanEndpoint<'_>,
     target_host: &str,
     target_port: u16,
     opts: crate::runtime::outbound::DialOptions,
 ) -> Result<AnyStream> {
-    let tcp = crate::runtime::outbound::tcp_connect(server, port, opts)
-        .await
-        .with_context(|| format!("trojan connect {server}:{port}"))?;
-
-    let (server_name, _) = resolve_sni(server, sni);
-    let mut stream = wrap_tls_stream_proxy_configured_with_identity(
-        AnyStream::new(tcp),
-        server,
-        sni,
-        skip_cert_verify,
-        server_cert_fingerprint_sha256,
-        alpn,
-        verify_name,
-        client_identity,
-    )
-    .await?;
-    if ws {
-        let path = ws_path.unwrap_or("/");
-        let headers = crate::runtime::outbound::ws::parse_ws_headers(ws_headers)?;
-        stream = crate::runtime::outbound::ws::upgrade_transport(
-            stream,
-            server_name,
-            port,
-            path,
-            &headers,
-            ws_http_upgrade,
-        )
-        .await
-        .context("trojan websocket upgrade")?;
-    }
-    dial_trojan_over(stream, password, target_host, target_port).await
+    let stream = endpoint.connect(opts, "trojan").await?;
+    dial_trojan_over(stream, endpoint.password, target_host, target_port).await
 }
 
 /// Open a Trojan UDP ASSOCIATE tunnel (TLS, optional WebSocket).
-#[allow(clippy::too_many_arguments)] // dial params mirror the Surge Trojan schema
 pub async fn open_udp_tunnel(
-    server: &str,
-    port: u16,
-    password: &str,
-    sni: Option<&str>,
-    skip_cert_verify: bool,
-    server_cert_fingerprint_sha256: Option<[u8; 32]>,
-    alpn: &[String],
-    verify_name: Option<&str>,
-    client_identity: Option<&TlsClientIdentity>,
-    ws: bool,
-    ws_path: Option<&str>,
-    ws_headers: Option<&str>,
-    ws_http_upgrade: bool,
+    endpoint: &TrojanEndpoint<'_>,
     opts: crate::runtime::outbound::DialOptions,
 ) -> Result<AnyStream> {
-    let tcp = crate::runtime::outbound::tcp_connect(server, port, opts)
-        .await
-        .with_context(|| format!("trojan-udp connect {server}:{port}"))?;
-    open_udp_tunnel_over(
-        AnyStream::new(tcp),
-        server,
-        port,
-        password,
-        sni,
-        skip_cert_verify,
-        server_cert_fingerprint_sha256,
-        alpn,
-        verify_name,
-        client_identity,
-        ws,
-        ws_path,
-        ws_headers,
-        ws_http_upgrade,
-    )
-    .await
+    let stream = endpoint.connect(opts, "trojan-udp").await?;
+    spike_trojan::open_udp_association(stream, endpoint.password).await
 }
 
 /// Open a Trojan UDP ASSOCIATE tunnel over an already-connected transport.
@@ -113,49 +81,10 @@ pub async fn open_udp_tunnel(
 /// The supplied stream reaches the Trojan server through an arbitrary TCP
 /// policy chain. Trojan's own TLS and optional WebSocket layers are applied on
 /// top of that stream before the UDP association header is written.
-#[allow(clippy::too_many_arguments)] // dial params mirror the Surge Trojan schema
 pub async fn open_udp_tunnel_over(
     stream: AnyStream,
-    server: &str,
-    port: u16,
-    password: &str,
-    sni: Option<&str>,
-    skip_cert_verify: bool,
-    server_cert_fingerprint_sha256: Option<[u8; 32]>,
-    alpn: &[String],
-    verify_name: Option<&str>,
-    client_identity: Option<&TlsClientIdentity>,
-    ws: bool,
-    ws_path: Option<&str>,
-    ws_headers: Option<&str>,
-    ws_http_upgrade: bool,
+    endpoint: &TrojanEndpoint<'_>,
 ) -> Result<AnyStream> {
-    let (server_name, _) = resolve_sni(server, sni);
-    let mut stream = wrap_tls_stream_proxy_configured_with_identity(
-        stream,
-        server,
-        sni,
-        skip_cert_verify,
-        server_cert_fingerprint_sha256,
-        alpn,
-        verify_name,
-        client_identity,
-    )
-    .await?;
-    if ws {
-        let path = ws_path.unwrap_or("/");
-        let headers = crate::runtime::outbound::ws::parse_ws_headers(ws_headers)?;
-        stream = crate::runtime::outbound::ws::upgrade_transport(
-            stream,
-            server_name,
-            port,
-            path,
-            &headers,
-            ws_http_upgrade,
-        )
-        .await
-        .context("trojan-udp websocket upgrade")?;
-    }
-
-    spike_trojan::open_udp_association(stream, password).await
+    let stream = endpoint.wrap(stream).await?;
+    spike_trojan::open_udp_association(stream, endpoint.password).await
 }

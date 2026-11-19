@@ -54,8 +54,8 @@ pub use tcp_retransmission::{
     TcpRetransmissionTelemetry, collect,
 };
 pub use tls::{
-    TlsClientIdentity, cached_tls_config_alpn, cached_tls_config_alpn_with_identity, resolve_sni,
-    wrap_tls_stream_negotiated, wrap_tls_stream_proxy_configured,
+    TlsClientIdentity, TlsSettings, cached_tls_config_alpn, cached_tls_config_alpn_with_identity,
+    resolve_sni, wrap_tls_stream_negotiated, wrap_tls_stream_proxy_configured,
     wrap_tls_stream_proxy_configured_with_identity,
 };
 pub use traffic::{

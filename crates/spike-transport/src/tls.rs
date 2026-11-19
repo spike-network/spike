@@ -113,39 +113,54 @@ pub async fn wrap_tls_stream_proxy_configured(
     wrap_tls_stream_proxy_configured_with_identity(
         stream,
         server,
-        sni,
-        skip_cert_verify,
-        fingerprint,
-        alpn,
-        verify_name,
-        None,
+        TlsSettings {
+            sni,
+            skip_cert_verify,
+            fingerprint,
+            alpn,
+            verify_name,
+            client_identity: None,
+        },
     )
     .await
 }
 
+/// The common TLS policy parameters of a proxy, borrowed from its profile
+/// definition.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct TlsSettings<'a> {
+    /// ClientHello server name; `None` uses the server hostname.
+    pub sni: Option<&'a str>,
+    pub skip_cert_verify: bool,
+    /// SHA-256 pin of the server certificate.
+    pub fingerprint: Option<[u8; 32]>,
+    pub alpn: &'a [String],
+    /// Name the certificate must be valid for, when it differs from the SNI.
+    pub verify_name: Option<&'a str>,
+    pub client_identity: Option<&'a TlsClientIdentity>,
+}
+
 /// TLS-wrap a stream and optionally present a client certificate.
-#[allow(clippy::too_many_arguments)] // arguments mirror Surge's common TLS parameters
 pub async fn wrap_tls_stream_proxy_configured_with_identity(
     stream: AnyStream,
     server: &str,
-    sni: Option<&str>,
-    skip_cert_verify: bool,
-    fingerprint: Option<[u8; 32]>,
-    alpn: &[String],
-    verify_name: Option<&str>,
-    client_identity: Option<&TlsClientIdentity>,
+    settings: TlsSettings<'_>,
 ) -> Result<AnyStream> {
-    let (server_name, disable_sni) = resolve_sni(server, sni);
-    let alpn: Vec<Vec<u8>> = alpn.iter().map(|value| value.as_bytes().to_vec()).collect();
+    let (server_name, disable_sni) = resolve_sni(server, settings.sni);
+    let alpn: Vec<Vec<u8>> = settings
+        .alpn
+        .iter()
+        .map(|value| value.as_bytes().to_vec())
+        .collect();
     Ok(wrap_tls_stream_alpn_inner(
         stream,
         server_name,
-        skip_cert_verify,
-        fingerprint,
+        settings.skip_cert_verify,
+        settings.fingerprint,
         &alpn,
         disable_sni,
-        verify_name,
-        client_identity,
+        settings.verify_name,
+        settings.client_identity,
     )
     .await?
     .0)

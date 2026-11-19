@@ -431,12 +431,14 @@ impl H2Session {
         let tls = crate::runtime::transport::tls::wrap_tls_stream_proxy_configured_with_identity(
             stream,
             &cfg.server,
-            cfg.sni.as_deref(),
-            cfg.skip_cert_verify,
-            cfg.server_cert_fingerprint_sha256,
-            &alpn,
-            cfg.server_cert_verify_name.as_deref(),
-            cfg.client_identity.as_deref(),
+            crate::runtime::transport::tls::TlsSettings {
+                sni: cfg.sni.as_deref(),
+                skip_cert_verify: cfg.skip_cert_verify,
+                fingerprint: cfg.server_cert_fingerprint_sha256,
+                alpn: &alpn,
+                verify_name: cfg.server_cert_verify_name.as_deref(),
+                client_identity: cfg.client_identity.as_deref(),
+            },
         )
         .await
         .context("h2-connect TLS")?;

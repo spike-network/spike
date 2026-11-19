@@ -18,6 +18,47 @@ const WS_GUID: &str = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
 /// accepts TCP but never answers fails visibly instead of stalling the dial.
 const HANDSHAKE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
 
+/// A proxy's `ws=true` carrier settings, borrowed from its profile
+/// definition.
+#[derive(Clone, Copy, Debug)]
+pub struct WsSettings<'a> {
+    /// Request path; `None` is `/`.
+    pub path: Option<&'a str>,
+    /// Raw `ws-headers` value.
+    pub headers: Option<&'a str>,
+    pub http_upgrade: bool,
+}
+
+impl<'a> WsSettings<'a> {
+    /// The settings when `enabled` (the profile's `ws` flag) is set.
+    pub fn when(
+        enabled: bool,
+        path: Option<&'a str>,
+        headers: Option<&'a str>,
+        http_upgrade: bool,
+    ) -> Option<Self> {
+        enabled.then_some(Self {
+            path,
+            headers,
+            http_upgrade,
+        })
+    }
+
+    /// Runs the Upgrade handshake for `host:port` over `stream`.
+    pub async fn upgrade(self, stream: AnyStream, host: &str, port: u16) -> Result<AnyStream> {
+        let headers = parse_ws_headers(self.headers)?;
+        upgrade_transport(
+            stream,
+            host,
+            port,
+            self.path.unwrap_or("/"),
+            &headers,
+            self.http_upgrade,
+        )
+        .await
+    }
+}
+
 /// The `ws=true` carrier. With `http_upgrade` (`ws-http-upgrade=true`) the
 /// same Upgrade handshake is followed by raw bytes instead of WebSocket frames.
 pub async fn upgrade_transport(
