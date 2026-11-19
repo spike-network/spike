@@ -15,6 +15,8 @@ pub(crate) struct Paths {
     pub(crate) config: PathBuf,
     pub(crate) etc: PathBuf,
     pub(crate) state_root: PathBuf,
+    pub(crate) binary: PathBuf,
+    pub(crate) proc: PathBuf,
 }
 
 impl Paths {
@@ -25,6 +27,8 @@ impl Paths {
             state: env_path("SPIKE_STATE", etc.join("control")),
             config: env_path("SPIKE_CONFIG", "/etc/config/spike"),
             state_root: env_path("SPIKE_STATE_ROOT", "/var/lib/spike"),
+            binary: env_path("SPIKE_BINARY", "/usr/bin/spike"),
+            proc: env_path("SPIKE_PROC", "/proc"),
             etc,
         }
     }

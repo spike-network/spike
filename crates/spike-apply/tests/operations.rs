@@ -474,3 +474,35 @@ fn profile_source_fingerprint_tracks_local_includes_and_installed_modules() {
     fs::write(module, "# mock-changed\n").unwrap();
     assert_ne!(fingerprint(), without_include);
 }
+
+#[test]
+fn client_policy_publication_checks_digest_before_switching_effective_profile() {
+    use sha2::{Digest, Sha256};
+
+    let fixture = Fixture::new();
+    fs::create_dir(fixture.path("etc")).unwrap();
+    let module = fixture.path("mock.sgmodule");
+    let profile = fixture.path("mock.conf");
+    let digest = hex::encode(Sha256::digest(b"# mock-module\n"));
+    fs::write(&module, "# mock-module\n").unwrap();
+    fs::write(&profile, format!("# spike-client-policy-store-version: 1\n# spike-client-policy-sha256: {digest}\n[Module]\nSpike-LAN-Client-Policies-{digest} = .spike-client-policies-v1/{digest}.sgmodule\n")).unwrap();
+    let args = [
+        "client-policy-activate",
+        profile.to_str().unwrap(),
+        module.to_str().unwrap(),
+    ];
+    assert!(fixture.command(&args).status.success());
+    let effective = fs::read(fixture.path("etc/effective.conf")).unwrap();
+    assert_eq!(effective, fs::read(&profile).unwrap());
+    assert_eq!(
+        fs::read(fixture.path(&format!("etc/.spike-client-policies-v1/{digest}.sgmodule")))
+            .unwrap(),
+        b"# mock-module\n"
+    );
+    fs::write(&module, "# mock-other\n").unwrap();
+    assert_eq!(fixture.command(&args).status.code(), Some(1));
+    assert_eq!(
+        fs::read(fixture.path("etc/effective.conf")).unwrap(),
+        effective
+    );
+}

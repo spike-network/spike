@@ -7,6 +7,8 @@ mod private_file;
 #[cfg(unix)]
 mod proof;
 #[cfg(unix)]
+mod publication;
+#[cfg(unix)]
 mod snapshot;
 #[cfg(unix)]
 mod source;
@@ -31,6 +33,37 @@ fn main() -> std::process::ExitCode {
             let id = args.next().unwrap_or_default();
             let action = args.next().unwrap_or_default();
             return worker::run(&paths, &id, &action).into();
+        }
+        Some("client-policy-version") => {
+            println!("{}", u8::from(publication::supports_leases(&paths)));
+            return 0.into();
+        }
+        Some("client-policy-publish") => {
+            let args: Vec<_> = args.collect();
+            let version = match args.get(2).map(String::as_str) {
+                None | Some("0") => 0,
+                Some("1") => 1,
+                _ => return 1.into(),
+            };
+            if !(2..=3).contains(&args.len()) {
+                return 2.into();
+            }
+            use std::path::Path;
+            let Ok(digest) =
+                publication::publish(Path::new(&args[0]), Path::new(&args[1]), version)
+            else {
+                return 1.into();
+            };
+            println!("{digest}");
+            return 0.into();
+        }
+        Some("client-policy-activate") => {
+            let args: Vec<_> = args.collect();
+            if args.len() != 2 {
+                return 2.into();
+            }
+            use std::path::Path;
+            return if publication::activate(&paths, Some(Path::new(&args[0])), Path::new(&args[1])).is_ok() { 0 } else { 1 }.into();
         }
         Some("snapshot-read") => {
             let target = args.next().unwrap_or_default();
