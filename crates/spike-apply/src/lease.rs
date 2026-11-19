@@ -291,7 +291,15 @@ mod tests {
         assert!(!status.success());
         assert_eq!(busy, Some(io::ErrorKind::WouldBlock));
         assert!(live);
-        assert!(!owns_live_lease(run, "100-1"));
+        // Another test can be between fork and exec with a transient copy.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        while owns_live_lease(run, "100-1") {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "lease remained held after child exit"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
         let next = Lease::acquire(run, "100-2").unwrap();
         assert!(owns_live_lease(run, "100-2"));
         drop(next);
