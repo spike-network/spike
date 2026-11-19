@@ -57,11 +57,16 @@ impl Fixture {
     }
 
     fn command(&self, args: &[&str]) -> Output {
+        self.prepare_command(args).output().unwrap()
+    }
+
+    fn prepare_command(&self, args: &[&str]) -> Command {
         let path = std::env::join_paths(std::iter::once(self.path("bin")).chain(
             std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default()),
         ))
         .unwrap();
-        Command::new(env!("CARGO_BIN_EXE_spike-apply"))
+        let mut command = Command::new(env!("CARGO_BIN_EXE_spike-apply"));
+        command
             .env("PATH", path)
             .env("SPIKE_INIT", self.path("bin/mock-init"))
             .env("SPIKE_CTL", self.path("bin/mock-ctl"))
@@ -84,9 +89,8 @@ impl Fixture {
                     "0"
                 },
             )
-            .env_remove("SPIKE_APPLY_LEASE_FD")
-            .output()
-            .unwrap()
+            .env_remove("SPIKE_APPLY_LEASE_FD");
+        command
     }
 
     fn reply(&self, args: &[&str], code: i32) -> Value {
@@ -208,6 +212,36 @@ printf '{"ok":true}\n'
     );
     let report = fixture.path(&format!("operations/{id}/capture-recovery.json"));
     assert_eq!(fs::read_to_string(report).unwrap(), "{\"ok\":true}\n");
+}
+
+#[test]
+fn default_control_cache_and_capture_state_keep_the_openwrt_storage_layout() {
+    let fixture = Fixture::new();
+    let etc = fixture.path("etc");
+    fs::create_dir(&etc).unwrap();
+    fs::write(etc.join("effective.conf"), "[Rule]\nFINAL,DIRECT\n").unwrap();
+    fixture.script(
+        "mock-binary",
+        r#"printf '%s\n' "$@" > "$MOCK_ROOT/capture-args""#,
+    );
+    let output = fixture
+        .prepare_command(&["submit", "capture-recover"])
+        .env_remove("SPIKE_STATE")
+        .env_remove("SPIKE_STATE_ROOT")
+        .env_remove("SPIKE_CACHE")
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{output:?}");
+    let reply: Value = serde_json::from_slice(&output.stdout).unwrap();
+    let id = reply["operation_id"].as_str().unwrap();
+    assert_eq!(fixture.terminal(id)["phase"], "committed");
+    assert!(etc.join("control/core").is_dir());
+    assert!(!fixture.path("state").exists());
+    let args = fs::read_to_string(fixture.path("capture-args")).unwrap();
+    assert!(args.starts_with(&format!(
+        "--cache-dir\n{}\n--state-dir\n/var/lib/spike\n",
+        etc.join("cache").display()
+    )));
 }
 
 #[test]
@@ -993,6 +1027,96 @@ fn configuration_transitions_publish_verified_snapshots_and_restart_applied_only
         fs::read(fixture.path("spike.uci")).unwrap()
     );
     assert!(!fixture.path("running").exists());
+}
+
+#[test]
+fn snapshot_input_failures_keep_the_previous_archive_and_restore_the_effective_profile() {
+    for previous_effective in [Some(b"[Rule]\nFINAL,DIRECT\n".as_slice()), None] {
+        let fixture = transaction_fixture();
+        let effective = fixture.path("etc/effective.conf");
+        if let Some(profile) = previous_effective {
+            fs::write(&effective, profile).unwrap();
+        }
+        let id = submit(&fixture, "apply", None);
+        assert_eq!(fixture.terminal(&id)["result"], "succeeded");
+        let path = fixture.path("state/active.snapshot");
+        let archive = fs::read(&path).unwrap();
+        assert_eq!(fs::metadata(&path).unwrap().mode() & 0o777, 0o600);
+
+        let saved = b"0\n# mock-new-saved\n";
+        fs::write(fixture.path("spike.uci"), saved).unwrap();
+        if previous_effective.is_some() {
+            fs::write(fixture.path("fault"), "missing-input\n").unwrap();
+        } else {
+            fs::write(fixture.path("fault"), "symlink-module\n").unwrap();
+        }
+        fixture.script(
+            "mock-init",
+            r#"
+            [ "$1" = sync_subscriptions ]
+            case "$SPIKE_CANDIDATE_UCI" in
+                */candidate-config/spike)
+                    printf 'mock-uncommitted\n' > "$MOCK_ROOT/etc/effective.conf"
+                    case "$(cat "$MOCK_ROOT/fault")" in
+                        missing-input) rm "$SPIKE_CANDIDATE_UCI" ;;
+                        symlink-module)
+                            ln -s "$MOCK_ROOT/fault" "$MOCK_ROOT/etc/.client-policy.current.sgmodule" ;;
+                    esac
+                    : > "$MOCK_ROOT/injected"
+                    ;;
+            esac
+            "#,
+        );
+
+        let id = submit(&fixture, "apply", None);
+        let status = fixture.terminal(&id);
+        assert!(fixture.path("injected").is_file());
+        assert_eq!(status["phase"], "rolled_back", "{status}");
+        assert_eq!(status["action_taken"], "none");
+        assert_eq!(fs::read(&path).unwrap(), archive);
+        assert_eq!(fs::read(fixture.path("spike.uci")).unwrap(), saved);
+        if let Some(profile) = previous_effective {
+            assert_eq!(fs::read(&effective).unwrap(), profile);
+        } else {
+            assert!(!effective.exists());
+        }
+        assert!(!fixture.path("etc/.client-policy.current.sgmodule").exists());
+        assert!(!fixture.path("state/configuration-recovery").exists());
+        assert!(
+            !fixture
+                .path(&format!("operations/{id}/active-baseline"))
+                .exists()
+        );
+    }
+}
+
+#[test]
+fn malformed_publication_lease_keeps_the_previous_effective_profile() {
+    for initialized in [false, true] {
+        let fixture = Fixture::new();
+        let publisher = fixture.path("etc/.spike-publication");
+        fs::create_dir_all(publisher.join("writer.lock")).unwrap();
+        if initialized {
+            fs::write(publisher.join(".initialized"), "1\n").unwrap();
+        }
+        let original = b"[Rule]\nFINAL,DIRECT\n";
+        let target = fixture.path("etc/effective.conf");
+        let candidate = fixture.path("candidate.conf");
+        let module = fixture.path("mock-missing.sgmodule");
+        fs::write(&target, original).unwrap();
+        fs::write(&candidate, "[Rule]\nFINAL,REJECT\n").unwrap();
+        let output = fixture.command(&[
+            "client-policy-activate",
+            candidate.to_str().unwrap(),
+            module.to_str().unwrap(),
+        ]);
+        assert_eq!(output.status.code(), Some(1), "{output:?}");
+        assert_eq!(fs::read(&target).unwrap(), original);
+        assert_eq!(
+            fs::read_dir(publisher).unwrap().count(),
+            1 + usize::from(initialized)
+        );
+    }
 }
 
 #[test]
