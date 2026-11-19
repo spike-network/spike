@@ -243,7 +243,7 @@ fn run_action(
     if !crate::journal::is_configuration(action)
         && !matches!(
             action,
-            "profile-write" | "profile-delete" | "profile-recover"
+            "profile-write" | "profile-delete" | "capture-recover"
         )
     {
         return Err("This action is not implemented by the Rust coordinator yet".into());
@@ -259,6 +259,7 @@ fn run_action(
         );
     }
     match action {
+        "capture-recover" => session.capture_recover(),
         "uci-apply" => session.uci_apply(),
         "profile-write" | "profile-delete" => {
             crate::profile::mutate(session, argument, action == "profile-delete")

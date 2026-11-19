@@ -26,7 +26,7 @@ release tarball 同时包含 `spike` 与 `spike-apply`，LuCI 的 `spike/Makefil
 | `profile-write` / `profile-delete` / `profile-recover` | 写入等待 rpcd 暂存，限制 2 MiB 并验证；活跃 Profile 写入与运行事务联动，非活跃单独提交。禁止删除正在使用的 Profile。恢复时按原内容是否存在、所属操作和是否变更运行时，恢复原文件/缺失及已应用运行态；只有确认结果之后才移除备份。 |
 | `core-install VERSION` / `core-rollback` | 保留发布渠道、可信 manifest、校验和及可执行版本验证；用已应用配置预检，运行引擎与基线不符时拒绝更新。持久化旧二进制和停止前意图，完成停机后的宿主预检，再替换二进制并按原运行态确认就绪。常规回滚采用同一事务；已有日志时按证明完成或恢复，不能重复替换已提交的二进制。 |
 | `subscription SECTION` / `subscription-rollback SECTION` | 下载器只准备候选和元数据；Profile 与提交快照绑定同一操作。快照已提交后只重放持久收尾，按节号、动作、ID 与内容摘要验证，更新旧版本、验证器及元数据。回滚校验旧配置并清除不再有效的 ETag/Last-Modified；失败保持仍可恢复的旧数据。 |
-| `capture-recover` | 要求引擎已停且有有效配置；调用已有 owner-scoped capture recovery，保留报告和失败行为，绝不清理不属于本引擎的资源。 |
+| `capture-recover` | 要求引擎已停且有有效配置。协调器以既有 cache、state 和 runtime 路径调用引擎的 owner-scoped capture recovery，将输出保存到操作目录的 `capture-recovery.json`。失败沿用恢复已应用文件和订阅计划的流程；该动作不启动引擎。 |
 
 ## 文件、锁与断电边界
 

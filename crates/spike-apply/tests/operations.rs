@@ -118,6 +118,53 @@ impl Fixture {
 }
 
 #[test]
+fn capture_recovery_keeps_the_stopped_runtime_guard_and_persistent_cache_path() {
+    let fixture = Fixture::new();
+    fs::create_dir_all(fixture.path("etc")).unwrap();
+    fs::write(fixture.path("etc/effective.conf"), "[Rule]\nFINAL,DIRECT\n").unwrap();
+    fixture.script(
+        "mock-binary",
+        r#"printf '%s\n' "$@" > "$MOCK_ROOT/capture-args"
+printf '{"ok":true}\n'
+"#,
+    );
+    let submit = || {
+        let reply = fixture.reply(&["submit", "capture-recover"], 0);
+        reply["operation_id"].as_str().unwrap().to_owned()
+    };
+    fixture.script("pidof", "echo 101\n");
+    let rejected = fixture.terminal(&submit());
+    assert_eq!(rejected["phase"], "rollback_failed");
+    assert_eq!(rejected["action_taken"], "none");
+    assert!(
+        rejected["message"]
+            .as_str()
+            .unwrap()
+            .starts_with("Spike must be stopped")
+    );
+    assert!(!fixture.path("capture-args").exists());
+
+    fs::create_dir_all(fixture.path("proc/101")).unwrap();
+    std::os::unix::fs::symlink("/bin/sh", fixture.path("proc/101/exe")).unwrap();
+    let id = submit();
+    let accepted = fixture.terminal(&id);
+    assert_eq!(accepted["phase"], "committed");
+    assert_eq!(accepted["action_taken"], "recover");
+    assert_eq!(
+        fs::read_to_string(fixture.path("capture-args")).unwrap(),
+        format!(
+            "--cache-dir\n{}\n--state-dir\n{}\n--runtime-dir\n{}\ncapture-recover\n--file\n{}\n--json\n",
+            fixture.path("etc/cache").display(),
+            fixture.path("state-root").display(),
+            fixture.path("runtime").display(),
+            fixture.path("etc/effective.conf").display(),
+        )
+    );
+    let report = fixture.path(&format!("operations/{id}/capture-recovery.json"));
+    assert_eq!(fs::read_to_string(report).unwrap(), "{\"ok\":true}\n");
+}
+
+#[test]
 fn status_and_history_use_legacy_records_and_exit_codes() {
     let fixture = Fixture::new();
     assert_eq!(

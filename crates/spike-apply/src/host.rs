@@ -149,6 +149,21 @@ impl Host<'_> {
         publication::runtime_pids(self.paths)
     }
 
+    pub(crate) fn capture_recover(&self, effective: &Path) -> io::Result<()> {
+        let mut command = Command::new(&self.paths.binary);
+        command
+            .arg("--cache-dir")
+            .arg(env_path("SPIKE_CACHE", self.paths.etc.join("cache")))
+            .arg("--state-dir")
+            .arg(&self.paths.state_root)
+            .arg("--runtime-dir")
+            .arg(runtime_dir())
+            .args(["capture-recover", "--file"])
+            .arg(effective)
+            .arg("--json");
+        self.capture(&mut command, "capture-recovery.json")
+    }
+
     pub(crate) fn submit_uci(&self, args: &[&str]) -> io::Result<()> {
         let mut command = Command::new("uci");
         command.arg("-q").args(args);
