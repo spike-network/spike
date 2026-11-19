@@ -2311,11 +2311,13 @@ async fn dot_endpoint_uses_every_resolved_address_candidate() {
     let query = build_query("happy-eyeballs.test", 1).unwrap();
     let response = query_dot_endpoint(
         &DotPool::default(),
-        "dot.test",
-        port,
-        "dot.test",
+        DotEndpoint {
+            host: "dot.test",
+            port,
+            sni: "dot.test",
+            skip_cert: true,
+        },
         &query,
-        true,
         DialOptions {
             ipv6: true,
             timeout: Duration::from_secs(2),

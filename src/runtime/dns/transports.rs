@@ -1192,11 +1192,13 @@ pub(crate) async fn query_dot(
 ) -> Result<Vec<u8>> {
     query_dot_endpoint(
         pool,
-        &addr.ip().to_string(),
-        addr.port(),
-        sni,
+        DotEndpoint {
+            host: &addr.ip().to_string(),
+            port: addr.port(),
+            sni,
+            skip_cert,
+        },
         query,
-        skip_cert,
         DialOptions {
             ipv6: addr.is_ipv6(),
             timeout: QUERY_TIMEOUT,
@@ -1207,17 +1209,28 @@ pub(crate) async fn query_dot(
     .await
 }
 
-#[allow(clippy::too_many_arguments)] // endpoint identity, DNS wire request, and dial policy
+/// Identity of one DNS-over-TLS server: where to dial and how to verify it.
+#[derive(Clone, Copy)]
+pub(crate) struct DotEndpoint<'a> {
+    pub(crate) host: &'a str,
+    pub(crate) port: u16,
+    pub(crate) sni: &'a str,
+    pub(crate) skip_cert: bool,
+}
+
 pub(crate) async fn query_dot_endpoint(
     pool: &DotPool,
-    host: &str,
-    port: u16,
-    sni: &str,
+    endpoint: DotEndpoint<'_>,
     query: &[u8],
-    skip_cert: bool,
     options: DialOptions,
     resolved_addresses: ResolvedAddresses,
 ) -> Result<Vec<u8>> {
+    let DotEndpoint {
+        host,
+        port,
+        sni,
+        skip_cert,
+    } = endpoint;
     let result = tokio::time::timeout(QUERY_TIMEOUT, async {
         if let Some(addresses) = resolved_addresses.addresses() {
             for address in addresses {

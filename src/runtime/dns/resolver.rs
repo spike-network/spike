@@ -2589,11 +2589,13 @@ impl DnsResolver {
                 };
                 query_dot_endpoint(
                     &self.dot_pool,
-                    sni,
-                    addr.port(),
-                    sni,
+                    DotEndpoint {
+                        host: sni,
+                        port: addr.port(),
+                        sni,
+                        skip_cert: self.cfg.skip_cert_verify,
+                    },
                     query,
-                    self.cfg.skip_cert_verify,
                     DialOptions {
                         ipv6: self.cfg.ipv6,
                         read_etc_hosts: self.cfg.read_etc_hosts,
