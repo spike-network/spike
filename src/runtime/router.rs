@@ -294,7 +294,7 @@ impl Router {
             )
     }
 
-    #[cfg(any(test, feature = "test-support"))]
+    #[cfg(any(test, feature = "test-support", feature = "bench-internals"))]
     pub fn from_profile(profile: &Profile, base_dir: PathBuf) -> Self {
         Self::from_expand_report(resources::expand_local(profile, base_dir), profile)
     }

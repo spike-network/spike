@@ -107,7 +107,7 @@ fn expand_resources(
 }
 
 /// The synchronous construction path retains its existing permissive expansion.
-#[cfg(any(test, feature = "test-support"))]
+#[cfg(any(test, feature = "test-support", feature = "bench-internals"))]
 pub(super) fn expand_local(profile: &Profile, base_dir: PathBuf) -> ExpandReport {
     expand_profile_rules(
         profile,

@@ -878,7 +878,7 @@ impl Router {
         None
     }
 
-    #[cfg(any(test, feature = "test-support"))]
+    #[cfg(any(test, feature = "test-support", feature = "bench-internals"))]
     pub fn match_policy(&self, req: &RequestMeta) -> String {
         self.match_detail(req, None).policy
     }
