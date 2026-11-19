@@ -757,32 +757,33 @@ fn subscription_worker_stays_finishing_until_the_cache_commit_is_durable() {
     assert!(!state.join("previous.conf").exists());
 }
 
-#[test]
-fn subscription_retry_finishes_a_legacy_snapshot_without_running_a_transition() {
-    let fixture = Fixture::new();
-    fixture.script("sync", "exit 0\n");
-    let state = fixture.record("100-1", "running");
-    let changes = json!({"action":"subscription-rollback"});
-    fs::write(&state, state_with(&state, changes).to_string()).unwrap();
-    let commit = state_with(&state, json!({"phase":"committed","result":"succeeded"}));
-    let intent = json!({
+fn rollback_intent() -> Value {
+    json!({
         "operation_id": "100-1", "section": "mock_subscription", "timestamp": 41,
         "size_bytes": 17, "sha256": "a".repeat(64),
-    });
-    fs::create_dir(fixture.path("state")).unwrap();
-    let archive = fixture.path("state/active.snapshot");
-    let mut tar = tar::Builder::new(File::create(&archive).unwrap());
+    })
+}
+
+fn stage_subscription_rollback(fixture: &Fixture, intent: &Value, payload: Option<&str>) {
+    fixture.script("sync", "exit 0\n");
+    let state = fixture.record("100-1", "running");
+    let changes = json!({"action":"subscription-rollback","action_taken":"reload"});
+    fs::write(&state, state_with(&state, changes).to_string()).unwrap();
+    let commit = state_with(&state, json!({"phase":"committed","result":"succeeded"}));
+    fs::create_dir_all(fixture.path("state/core")).unwrap();
+    let mut tar = tar::Builder::new(File::create(fixture.path("state/active.snapshot")).unwrap());
+    let commit = commit.to_string();
+    let intent = intent.to_string();
     for (name, payload) in [
-        ("active.uci", "mock-uci".into()),
-        ("active.fingerprint", "mock-startup".into()),
-        ("active.source.fingerprint", "mock-sources".into()),
-        ("active.operation.json", commit.to_string()),
-        ("active.subscription.json", intent.to_string()),
-        (
-            "active.subscription.previous.conf",
-            "mock-before-rollback".into(),
-        ),
-    ] {
+        ("active.uci", "mock-uci"),
+        ("active.fingerprint", "mock-startup"),
+        ("active.source.fingerprint", "mock-sources"),
+        ("active.operation.json", &commit),
+        ("active.subscription.json", &intent),
+    ]
+    .into_iter()
+    .chain(payload.map(|payload| ("active.subscription.previous.conf", payload)))
+    {
         let mut header = tar::Header::new_ustar();
         header.set_mode(0o600);
         header.set_size(payload.len() as u64);
@@ -791,39 +792,173 @@ fn subscription_retry_finishes_a_legacy_snapshot_without_running_a_transition() 
             .unwrap();
     }
     tar.finish().unwrap();
-    let archived = fs::read(&archive).unwrap();
-    let section = fixture.path("state-root/subscriptions/mock_subscription");
-    fs::create_dir_all(section.join("last_result")).unwrap();
-    fs::write(section.join("etag"), "mock-etag\n").unwrap();
-    fs::write(section.join("last_modified"), "mock-last-modified\n").unwrap();
-    let submit =
-        || {
-            fixture.reply(&["submit", "subscription-rollback", "mock_subscription"], 0)
-            ["operation_id"].as_str().unwrap().to_owned()
-        };
-    let failed = fixture.terminal(&submit());
-    assert_eq!(failed["result"], "failed");
-    assert!(!section.join("rollback_operation_id").exists());
+}
 
-    fs::remove_dir(section.join("last_result")).unwrap();
-    let recovered = fixture.terminal(&submit());
-    assert_eq!(recovered["result"], "succeeded");
-    assert_eq!(recovered["action_taken"], "none");
+#[test]
+fn subscription_retry_finishes_a_legacy_snapshot_without_running_a_transition() {
+    for blocked in [
+        "previous.conf",
+        "last_success",
+        "size_bytes",
+        "sha256",
+        "last_error",
+        "etag",
+        "last_modified",
+        "last_result",
+        "rollback_operation_id",
+    ] {
+        let fixture = Fixture::new();
+        stage_subscription_rollback(&fixture, &rollback_intent(), Some("mock-before-rollback"));
+        let archive = fixture.path("state/active.snapshot");
+        let archived = fs::read(&archive).unwrap();
+        let section = fixture.path("state-root/subscriptions/mock_subscription");
+        fs::create_dir_all(section.join(blocked)).unwrap();
+        for key in ["etag", "last_modified"] {
+            if blocked != key {
+                fs::write(section.join(key), "mock-validator\n").unwrap();
+            }
+        }
+        let run = || submit(&fixture, "subscription-rollback", Some("mock_subscription"));
+        let attempt = run();
+        let failed = fixture.terminal(&attempt);
+        assert_eq!(failed["result"], "failed", "{blocked}");
+        assert_ne!(
+            fs::read_to_string(section.join("rollback_operation_id"))
+                .ok()
+                .as_deref(),
+            Some("100-1\n")
+        );
+        assert_eq!(
+            fixture.reply(&["status", "100-1"], 0)["phase"],
+            "interrupted"
+        );
+        assert!(
+            !fixture
+                .path(&format!("operations/{attempt}/active-baseline"))
+                .exists()
+        );
+        assert_eq!(fs::read(&archive).unwrap(), archived);
+
+        fs::remove_dir(section.join(blocked)).unwrap();
+        let recovered = fixture.terminal(&run());
+        assert_eq!(recovered["result"], "succeeded");
+        assert_eq!(recovered["action_taken"], "none");
+        for (key, value) in [
+            ("rollback_operation_id", "100-1\n"),
+            ("previous.conf", "mock-before-rollback"),
+            ("last_success", "41\n"),
+            ("size_bytes", "17\n"),
+            ("last_error", "\n"),
+            ("last_result", "rolled_back\n"),
+        ] {
+            let path = section.join(key);
+            assert_eq!(fs::read_to_string(&path).unwrap(), value);
+            assert_eq!(path.metadata().unwrap().mode() & 0o777, 0o600);
+        }
+        assert_eq!(
+            fs::read_to_string(section.join("sha256")).unwrap(),
+            format!("{}\n", "a".repeat(64))
+        );
+        assert!(!section.join("etag").exists());
+        assert!(!section.join("last_modified").exists());
+        let original = fixture.reply(&["status", "100-1"], 0);
+        assert_eq!(original["result"], "succeeded");
+        assert_eq!(original["action_taken"], "reload");
+        assert_eq!(fs::read(&archive).unwrap(), archived);
+    }
+}
+
+#[test]
+fn invalid_subscription_intent_never_publishes_cache_metadata() {
+    for field in ["operation_id", "section", "sha256", "missing-payload"] {
+        let fixture = Fixture::new();
+        let mut intent = rollback_intent();
+        match field {
+            "operation_id" => intent[field] = json!("100-2"),
+            "section" => intent[field] = json!("../mock-outside"),
+            "sha256" => intent[field] = json!("invalid"),
+            _ => {}
+        }
+        let payload = (field != "missing-payload").then_some("mock-before-rollback");
+        stage_subscription_rollback(&fixture, &intent, payload);
+        let cache = fixture.path("state-root/subscriptions/mock_subscription");
+        fs::create_dir_all(&cache).unwrap();
+        let previous = cache.join("previous.conf");
+        fs::write(&previous, "mock-original").unwrap();
+        let retry = submit(&fixture, "subscription-rollback", Some("mock_subscription"));
+        assert_eq!(fixture.terminal(&retry)["result"], "failed", "{field}");
+        assert_eq!(fs::read_to_string(&previous).unwrap(), "mock-original");
+        assert_eq!(fs::read_dir(&cache).unwrap().count(), 1);
+        assert!(!fixture.path("state-root/mock-outside").exists());
+        assert_ne!(
+            fixture.reply(&["status", "100-1"], 0)["result"],
+            "succeeded"
+        );
+    }
+}
+
+#[test]
+fn subscription_replay_requires_a_receipt_before_writing_the_cache() {
+    let fixture = Fixture::new();
+    stage_subscription_rollback(&fixture, &rollback_intent(), Some("mock-before-rollback"));
+    let retry = "100-2";
+    let record = fixture.record(retry, "running");
+    fs::write(
+        &record,
+        state_with(
+            &record,
+            json!({"phase":"queued","action":"subscription-rollback","action_taken":"none"}),
+        )
+        .to_string(),
+    )
+    .unwrap();
+    let receipt = record.with_file_name("subscription-finalization.json");
+    fs::create_dir(&receipt).unwrap();
+    fs::create_dir(fixture.path("lock")).unwrap();
+    fs::write(fixture.path("lock/operation_id"), retry).unwrap();
+    let args = ["_run", retry, "subscription-rollback", "mock_subscription"];
+    assert_eq!(fixture.command(&args).status.code(), Some(1));
+    assert_eq!(fixture.terminal(retry)["result"], "failed");
+    assert!(!fixture.path("state-root/subscriptions").exists());
     assert_eq!(
-        fs::read_to_string(section.join("rollback_operation_id")).unwrap(),
-        "100-1\n"
+        fixture.reply(&["status", "100-1"], 0)["phase"],
+        "interrupted"
     );
+}
+
+#[test]
+fn subscription_retry_can_project_success_after_terminal_write_failure() {
+    let fixture = Fixture::new();
+    stage_subscription_rollback(&fixture, &rollback_intent(), Some("mock-before-rollback"));
+    fixture.script(
+        "sync",
+        r#"
+        id="$(cat "$SPIKE_RUN/lock/operation_id")"
+        pid="$(cat "$SPIKE_RUN/lock/pid")"
+        touch "$SPIKE_RUN/operations/$id/state.json.tmp.$pid"
+        "#,
+    );
+    let id = submit(&fixture, "subscription-rollback", Some("mock_subscription"));
+    let result = fixture.terminal(&id);
+    assert_eq!(result["result"], "succeeded");
+    assert_eq!(result["action_taken"], "none");
+    let record = fixture.path(&format!("operations/{id}/state.json"));
+    let original = fs::read_to_string(&record).unwrap();
     assert_eq!(
-        fs::read_to_string(section.join("previous.conf")).unwrap(),
-        "mock-before-rollback"
+        serde_json::from_str::<Value>(&original).unwrap()["result"],
+        "running"
     );
-    assert!(!section.join("etag").exists());
-    assert!(!section.join("last_modified").exists());
+    assert!(
+        record
+            .with_file_name("subscription-finalization.json")
+            .is_file()
+    );
+    assert_eq!(fixture.reply(&["status", &id], 0), result);
+    assert_eq!(fs::read_to_string(&record).unwrap(), original);
     assert_eq!(
         fixture.reply(&["status", "100-1"], 0)["result"],
         "succeeded"
     );
-    assert_eq!(fs::read(&archive).unwrap(), archived);
 }
 
 #[test]
@@ -870,9 +1005,25 @@ fn subscription_snapshot_needs_matching_finalization_marker() {
         state_with(&retry, json!({"action":"subscription"})).to_string(),
     )
     .unwrap();
-    fs::write(retry.with_file_name("subscription-finalization.json"), json!({
+    let receipt_path = retry.with_file_name("subscription-finalization.json");
+    let receipt = json!({
         "operation_id":"100-2", "source_operation_id":"100-1", "source_action":"subscription", "section":"mock_subscription"
-    }).to_string()).unwrap();
+    });
+    for (field, bad) in [
+        ("operation_id", "100-3"),
+        ("source_operation_id", "100-3"),
+        ("section", "../mock-outside"),
+        ("source_action", "subscription-rollback"),
+    ] {
+        let mut invalid = receipt.clone();
+        invalid[field] = json!(bad);
+        fs::write(&receipt_path, invalid.to_string()).unwrap();
+        assert_eq!(
+            fixture.reply(&["status", "100-2"], 0)["phase"],
+            "interrupted"
+        );
+    }
+    fs::write(receipt_path, receipt.to_string()).unwrap();
     assert_eq!(
         fixture.reply(&["status", "100-2"], 0)["action_taken"],
         "none"
