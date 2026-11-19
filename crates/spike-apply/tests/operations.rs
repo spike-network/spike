@@ -1331,7 +1331,19 @@ fn client_policy_collection_keeps_versions_while_readers_hold_the_store() {
     ];
     assert!(fixture.command(&activate).status.success());
     assert!(old.exists());
+
+    // A concurrent fork can retain the open file description until exec,
+    // even though the original descriptor is close-on-exec.
+    let inherited = readers.try_clone().unwrap();
     drop(readers);
+    assert!(fixture.command(&activate).status.success());
+    assert!(old.exists());
+
+    // SAFETY: inherited still owns the fixture's shared lock description.
+    assert_eq!(
+        unsafe { libc::flock(inherited.as_raw_fd(), libc::LOCK_UN) },
+        0
+    );
     assert!(fixture.command(&activate).status.success());
     assert!(!old.exists());
     assert!(store.join(format!("{digest}.sgmodule")).exists());
