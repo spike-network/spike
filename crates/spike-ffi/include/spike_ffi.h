@@ -44,6 +44,18 @@ SpikeRuntime *spike_runtime_create_with_tun(const char *config_json, int tun_des
  * spike_runtime_create_with_tun, except that on failure error_out receives
  * that envelope JSON ({ok:false,error,code?,args?}) instead of the bare
  * message. Release it with spike_string_free.
+ *
+ * Internal failures. No Rust panic crosses these functions when the library
+ * is built with panic=unwind (the release-ffi profiles). The call that was
+ * running returns code=core.panicked; afterwards the runtime is stopped and
+ * every request, readiness wait, create and editor call returns
+ * code=core.poisoned. Both carry args.restart="process" (the process must be
+ * restarted, a new runtime in the same process is refused), args.report_path
+ * (the crash report JSON under <log_directory or state_dir>/crash-reports/,
+ * mode 0600) and args.location when known. spike_runtime_next_event also
+ * delivers one event with kind "core.panicked" (severity "error") before the
+ * stream closes. spike_runtime_shutdown, _force_shutdown and _destroy stay
+ * safe to call on a failed runtime. No symbol was added for this.
  */
 SpikeRuntime *spike_runtime_create_ex(const char *config_json, char **error_out);
 SpikeRuntime *spike_runtime_create_with_tun_ex(const char *config_json, int tun_descriptor, char **error_out);

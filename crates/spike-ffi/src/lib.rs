@@ -8,11 +8,14 @@ pub mod embedded;
 mod profile_editor;
 mod request;
 
+#[cfg(feature = "panic-test-hook")]
+pub use request::PanicProbeMode;
 pub use request::{EditorAuthorizationRequest, EditorDraftProbeRequest, RuntimeRequest};
 
 use anyhow::{Context, Result, anyhow};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use spike_core::runtime::panic_guard;
 use spike_core::runtime::{
     ControlPlane, DirectoryOverrides, GatewayConfig, LinuxRouteConfig, LogFormat, RunOptions,
     RuntimeControl, RuntimeDirectories, RuntimeLimits, TunDeviceConfig,
@@ -22,6 +25,7 @@ use std::collections::BTreeMap;
 use std::ffi::{CStr, CString, c_char, c_void};
 #[cfg(unix)]
 use std::os::fd::BorrowedFd;
+use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::PathBuf;
 use std::ptr;
 use std::sync::{Arc, Mutex};
@@ -193,6 +197,8 @@ pub struct SpikeRuntime {
     /// with shutdown get error envelopes instead of a dropped reactor. It is
     /// dropped only after the runtime thread has been joined.
     _engine: Runtime,
+    /// Fails this runtime if the process panics anywhere.
+    _panic_watch: panic_guard::PanicWatch,
 }
 
 impl Drop for SpikeRuntime {
@@ -204,6 +210,7 @@ impl Drop for SpikeRuntime {
 
 impl SpikeRuntime {
     fn start(mut config: EmbeddedConfig) -> Result<Self> {
+        panic_guard::ensure_healthy()?;
         if config.helper_managed_tun != config.tun_descriptor.is_some() {
             anyhow::bail!("helper-managed TUN requires exactly one supplied descriptor");
         }
@@ -218,6 +225,15 @@ impl SpikeRuntime {
         let descriptor = config.tun_descriptor.take();
         let plan = config.helper_tun_plan.take();
         let options = config.into_options()?;
+        // Unit tests deliberately panic inside runtimes; only real hosts
+        // install the process-wide hook.
+        #[cfg(not(test))]
+        panic_guard::install(
+            options
+                .log_directory
+                .clone()
+                .unwrap_or_else(|| options.directories.state_dir.clone()),
+        );
         let runtime = Builder::new_multi_thread()
             .worker_threads(embedded_worker_threads())
             .thread_stack_size(EMBEDDED_THREAD_STACK)
@@ -232,6 +248,7 @@ impl SpikeRuntime {
             _ => anyhow::bail!("incomplete helper TUN startup resources"),
         };
         let runtime_control = control.clone();
+        let panic_watch = panic_guard::watch(&control);
         let host_executor = executor.clone();
         let (exit, exited) = std::sync::mpsc::channel();
         let thread = std::thread::Builder::new()
@@ -251,10 +268,12 @@ impl SpikeRuntime {
             }),
             exited: Mutex::new(exited),
             _engine: runtime,
+            _panic_watch: panic_watch,
         })
     }
 
     fn wait_ready(&self, timeout: Option<Duration>) -> Result<Value> {
+        panic_guard::ensure_healthy()?;
         let plane = match timeout {
             Some(timeout) => self
                 .executor
@@ -284,14 +303,15 @@ impl SpikeRuntime {
     /// an error at once, rather than after the request's own timeouts; the
     /// task itself finishes or is dropped with the runtime.
     fn request(&self, request: RuntimeRequest) -> Result<Value> {
+        panic_guard::ensure_healthy()?;
         let plane = self.plane()?;
         let task = self.executor.spawn(request::serve(plane, request));
         self.executor.block_on(async {
             tokio::select! {
                 biased;
-                result = task => result.context("runtime request task failed")?,
+                result = task => result.map_err(join_failure)?,
                 () = self.control.shutdown_requested() => {
-                    anyhow::bail!("engine is stopping")
+                    Err(stopping_error())
                 }
             }
         })
@@ -302,6 +322,9 @@ impl SpikeRuntime {
     /// error at once; a request still queued when the runtime is destroyed
     /// completes with the same error as its task is dropped.
     fn request_async(&self, request: RuntimeRequest, completion: RequestCompletion) {
+        if let Err(error) = panic_guard::ensure_healthy() {
+            return completion.finish(Err(error));
+        }
         let plane = match self.plane() {
             Ok(plane) => plane,
             Err(error) => return completion.finish(Err(error)),
@@ -311,8 +334,8 @@ impl SpikeRuntime {
         self.executor.spawn(async move {
             let result = tokio::select! {
                 biased;
-                result = task => result.context("runtime request task failed").and_then(|result| result),
-                () = control.shutdown_requested() => Err(anyhow!("engine is stopping")),
+                result = task => result.map_err(join_failure).and_then(|result| result),
+                () = control.shutdown_requested() => Err(stopping_error()),
             };
             completion.finish(result);
         });
@@ -362,6 +385,63 @@ impl SpikeRuntime {
             let _ = thread.join();
         }
     }
+}
+
+/// Why an in-flight request was released by a shutdown. After a panic the
+/// shutdown is the core failing itself, so the request reports that instead
+/// of an ordinary stop.
+fn stopping_error() -> anyhow::Error {
+    if panic_guard::is_poisoned() {
+        panic_guard::panicked_error()
+    } else {
+        anyhow!("engine is stopping")
+    }
+}
+
+/// A request task that did not finish. A panic is the core failing, not the
+/// request, so it gets the stable `core.panicked` code; the hook has already
+/// recorded the report by the time the join error is observed.
+fn join_failure(error: tokio::task::JoinError) -> anyhow::Error {
+    if error.is_panic() {
+        panic_guard::panicked_error()
+    } else {
+        anyhow::Error::new(error).context("runtime request task failed")
+    }
+}
+
+/// The error for a panic caught at the C boundary. Without an installed hook
+/// (offline entry points) it still marks the process poisoned.
+fn caught_panic() -> anyhow::Error {
+    panic_guard::note_caught_panic();
+    panic_guard::panicked_error()
+}
+
+/// Runs a C entry point's body so a panic becomes the `core.panicked`
+/// envelope instead of unwinding into the host.
+fn guarded(body: impl FnOnce() -> Result<Value>) -> *mut c_char {
+    let result = catch_unwind(AssertUnwindSafe(body)).unwrap_or_else(|_| Err(caught_panic()));
+    response(result)
+}
+
+/// Like `guarded`, but refuses first once the process is poisoned.
+fn guarded_healthy(body: impl FnOnce() -> Result<Value>) -> *mut c_char {
+    guarded(|| {
+        panic_guard::ensure_healthy()?;
+        body()
+    })
+}
+
+/// For entry points that return nothing: a panic is swallowed after the hook
+/// has recorded it.
+fn guarded_unit(body: impl FnOnce()) {
+    if catch_unwind(AssertUnwindSafe(body)).is_err() {
+        panic_guard::note_caught_panic();
+    }
+}
+
+/// For constructors: panics surface as an error for `report`.
+fn guarded_result<T>(body: impl FnOnce() -> Result<T>) -> Result<T> {
+    catch_unwind(AssertUnwindSafe(body)).unwrap_or_else(|_| Err(caught_panic()))
 }
 
 /// Group probes that dial through an underlying group nest several dial futures
@@ -471,10 +551,10 @@ fn set_error_string(error_out: *mut *mut c_char, text: String) {
 /// `request_json` points to a live NUL-terminated UTF-8 JSON string.
 /// The returned envelope must be released with `spike_string_free`.
 pub unsafe extern "C" fn spike_profile_editor_request(request_json: *const c_char) -> *mut c_char {
-    response((|| {
+    guarded_healthy(|| {
         let source = unsafe { parse_c_string(request_json, "request_json") }?;
         profile_editor::request(source)
-    })())
+    })
 }
 
 #[unsafe(no_mangle)]
@@ -482,9 +562,7 @@ pub unsafe extern "C" fn spike_profile_editor_request(request_json: *const c_cha
 /// # Safety
 /// `config_json` points to a live NUL-terminated UTF-8 configuration string.
 pub unsafe extern "C" fn spike_tun_prepare(config_json: *const c_char) -> *mut c_char {
-    response((|| {
-        prepare_tun(unsafe { parse_c_string(config_json, "config_json") }?)
-    })())
+    guarded_healthy(|| prepare_tun(unsafe { parse_c_string(config_json, "config_json") }?))
 }
 
 fn prepare_tun(config_json: &str) -> Result<Value> {
@@ -547,7 +625,7 @@ unsafe fn create_runtime_with_tun(
     if !error_out.is_null() {
         unsafe { *error_out = ptr::null_mut() };
     }
-    let result = (|| {
+    let result = guarded_result(|| {
         if tun_descriptor < 0 {
             anyhow::bail!("helper-managed TUN descriptor is invalid");
         }
@@ -562,7 +640,7 @@ unsafe fn create_runtime_with_tun(
             serde_json::from_str(config_json).context("parse engine configuration")?;
         config.tun_descriptor = Some(descriptor);
         SpikeRuntime::start(config)
-    })();
+    });
     match result {
         Ok(runtime) => Box::into_raw(Box::new(runtime)),
         Err(error) => {
@@ -609,7 +687,7 @@ unsafe fn attach_managed_tun(
 ) -> *mut c_char {
     #[cfg(target_os = "macos")]
     {
-        response((|| {
+        guarded_healthy(|| {
             let runtime = (unsafe { runtime.as_ref() }).context("runtime must not be null")?;
             anyhow::ensure!(tun_descriptor >= 0, "managed TUN descriptor is invalid");
             let json = unsafe { parse_c_string(plan_json, "plan_json") }?;
@@ -630,7 +708,7 @@ unsafe fn attach_managed_tun(
                 .context("attaching managed TUN timed out")?
             })?;
             Ok(serde_json::json!({ "attached": true }))
-        })())
+        })
     }
     #[cfg(not(target_os = "macos"))]
     {
@@ -648,7 +726,7 @@ pub unsafe extern "C" fn spike_runtime_detach_helper_tun(
 ) -> *mut c_char {
     #[cfg(target_os = "macos")]
     {
-        response((|| {
+        guarded_healthy(|| {
             let runtime = (unsafe { runtime.as_ref() }).context("runtime must not be null")?;
             runtime.executor.block_on(async {
                 tokio::time::timeout(Duration::from_secs(60), runtime.control.detach_helper_tun())
@@ -656,7 +734,7 @@ pub unsafe extern "C" fn spike_runtime_detach_helper_tun(
                     .context("detaching managed TUN timed out")?
             })?;
             Ok(serde_json::json!({ "attached": false }))
-        })())
+        })
     }
     #[cfg(not(target_os = "macos"))]
     {
@@ -703,13 +781,13 @@ unsafe fn create_runtime(
         // SAFETY: A non-null error_out is caller-owned storage for one pointer.
         unsafe { *error_out = ptr::null_mut() };
     }
-    let result = (|| {
+    let result = guarded_result(|| {
         // SAFETY: Required by this function's public contract.
         let config_json = unsafe { parse_c_string(config_json, "config_json") }?;
         let config: EmbeddedConfig =
             serde_json::from_str(config_json).context("parse engine configuration")?;
         SpikeRuntime::start(config)
-    })();
+    });
     match result {
         Ok(runtime) => Box::into_raw(Box::new(runtime)),
         Err(error) => {
@@ -727,7 +805,7 @@ pub unsafe extern "C" fn spike_runtime_wait_ready(runtime: *mut SpikeRuntime) ->
     let Some(runtime) = (unsafe { runtime.as_ref() }) else {
         return response(Err(anyhow!("runtime must not be null")));
     };
-    response(runtime.wait_ready(None))
+    guarded(|| runtime.wait_ready(None))
 }
 
 #[unsafe(no_mangle)]
@@ -743,7 +821,7 @@ pub unsafe extern "C" fn spike_runtime_wait_ready_timeout(
     let Some(runtime) = (unsafe { runtime.as_ref() }) else {
         return response(Err(anyhow!("runtime must not be null")));
     };
-    response(runtime.wait_ready(Some(Duration::from_millis(timeout_ms))))
+    guarded(|| runtime.wait_ready(Some(Duration::from_millis(timeout_ms))))
 }
 
 #[unsafe(no_mangle)]
@@ -758,13 +836,12 @@ pub unsafe extern "C" fn spike_runtime_request(
     let Some(runtime) = (unsafe { runtime.as_ref() }) else {
         return response(Err(anyhow!("runtime must not be null")));
     };
-    let result = (|| {
+    guarded(|| {
         // SAFETY: Required by this function's public contract.
         let request_json = unsafe { parse_c_string(request_json, "request_json") }?;
         let request = serde_json::from_str(request_json).context("parse runtime request")?;
         runtime.request(request)
-    })();
-    response(result)
+    })
 }
 
 /// Receives one `spike_runtime_request_async` envelope, which the callee owns
@@ -798,7 +875,12 @@ impl RequestCompletion {
 
 impl Drop for RequestCompletion {
     fn drop(&mut self) {
-        self.deliver(Err(anyhow!("engine is stopping")));
+        let reason = if std::thread::panicking() {
+            panic_guard::panicked_error()
+        } else {
+            stopping_error()
+        };
+        self.deliver(Err(reason));
     }
 }
 
@@ -825,18 +907,22 @@ pub unsafe extern "C" fn spike_runtime_request_async(
         return;
     }
     let completion = RequestCompletion { callback, context };
-    let Some(runtime) = (unsafe { runtime.as_ref() }) else {
-        return completion.finish(Err(anyhow!("runtime must not be null")));
-    };
-    let request = (|| {
-        // SAFETY: Required by this function's public contract.
-        let request_json = unsafe { parse_c_string(request_json, "request_json") }?;
-        serde_json::from_str(request_json).context("parse runtime request")
-    })();
-    match request {
-        Ok(request) => runtime.request_async(request, completion),
-        Err(error) => completion.finish(Err(error)),
-    }
+    // A panic after `completion` moves in still reaches the host: dropping it
+    // while unwinding delivers `core.panicked`.
+    guarded_unit(move || {
+        let Some(runtime) = (unsafe { runtime.as_ref() }) else {
+            return completion.finish(Err(anyhow!("runtime must not be null")));
+        };
+        let request = (|| {
+            // SAFETY: Required by this function's public contract.
+            let request_json = unsafe { parse_c_string(request_json, "request_json") }?;
+            serde_json::from_str(request_json).context("parse runtime request")
+        })();
+        match request {
+            Ok(request) => runtime.request_async(request, completion),
+            Err(error) => completion.finish(Err(error)),
+        }
+    });
 }
 
 #[unsafe(no_mangle)]
@@ -850,7 +936,7 @@ pub unsafe extern "C" fn spike_runtime_next_event(
     let Some(runtime) = (unsafe { runtime.as_ref() }) else {
         return response(Err(anyhow!("runtime must not be null")));
     };
-    response(runtime.next_event(Duration::from_millis(timeout_ms)))
+    guarded(|| runtime.next_event(Duration::from_millis(timeout_ms)))
 }
 
 #[unsafe(no_mangle)]
@@ -858,9 +944,11 @@ pub unsafe extern "C" fn spike_runtime_next_event(
 ///
 /// `runtime` must be null or a live pointer returned by `spike_runtime_create`.
 pub unsafe extern "C" fn spike_runtime_shutdown(runtime: *mut SpikeRuntime) {
-    if let Some(runtime) = unsafe { runtime.as_ref() } {
-        runtime.control.shutdown();
-    }
+    guarded_unit(|| {
+        if let Some(runtime) = unsafe { runtime.as_ref() } {
+            runtime.control.shutdown();
+        }
+    });
 }
 
 #[unsafe(no_mangle)]
@@ -868,9 +956,11 @@ pub unsafe extern "C" fn spike_runtime_shutdown(runtime: *mut SpikeRuntime) {
 ///
 /// `runtime` must be null or a live pointer returned by `spike_runtime_create`.
 pub unsafe extern "C" fn spike_runtime_force_shutdown(runtime: *mut SpikeRuntime) {
-    if let Some(runtime) = unsafe { runtime.as_ref() } {
-        runtime.control.force_shutdown();
-    }
+    guarded_unit(|| {
+        if let Some(runtime) = unsafe { runtime.as_ref() } {
+            runtime.control.force_shutdown();
+        }
+    });
 }
 
 #[unsafe(no_mangle)]
@@ -885,8 +975,12 @@ pub unsafe extern "C" fn spike_runtime_destroy(runtime: *mut SpikeRuntime) {
     // SAFETY: Ownership of the pointer returned by spike_runtime_create is
     // transferred exactly once to this function.
     let runtime = unsafe { Box::from_raw(runtime) };
-    runtime.control.force_shutdown();
-    runtime.join();
+    guarded_unit(|| {
+        runtime.control.force_shutdown();
+        runtime.join();
+    });
+    // Dropping is guarded too: it joins the runtime thread and the executor.
+    guarded_unit(|| drop(runtime));
 }
 
 /// One client socket for `SpikeSocketOwnerLookup`: the source address takes
@@ -912,11 +1006,13 @@ pub type SpikeSocketOwnerLookup =
 ///
 /// `lookup` must stay callable from any thread until it is replaced or cleared.
 pub unsafe extern "C" fn spike_set_socket_owner_lookup(lookup: Option<SpikeSocketOwnerLookup>) {
-    spike_core::runtime::set_socket_owner_lookup(lookup.map(|lookup| {
-        Box::new(move |queries: &[spike_core::runtime::SocketOwnerQuery]| {
-            socket_owners(lookup, queries)
-        }) as spike_core::runtime::SocketOwnerLookup
-    }));
+    guarded_unit(|| {
+        spike_core::runtime::set_socket_owner_lookup(lookup.map(|lookup| {
+            Box::new(move |queries: &[spike_core::runtime::SocketOwnerQuery]| {
+                socket_owners(lookup, queries)
+            }) as spike_core::runtime::SocketOwnerLookup
+        }));
+    });
 }
 
 fn socket_owners(
@@ -973,7 +1069,7 @@ pub unsafe extern "C" fn spike_string_free(value: *mut c_char) {
     }
     // SAFETY: Ownership of a string returned by this crate is transferred
     // exactly once to this function.
-    drop(unsafe { CString::from_raw(value) });
+    guarded_unit(|| drop(unsafe { CString::from_raw(value) }));
 }
 
 #[cfg(test)]

@@ -163,9 +163,28 @@ impl EditorDraftProbeRequest {
     }
 }
 
+/// Where `panic_probe` panics.
+#[cfg(feature = "panic-test-hook")]
+#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PanicProbeMode {
+    /// In the request task itself.
+    Request,
+    /// In a detached task the request does not await, so tokio swallows it.
+    DetachedTask,
+    /// On a blocking-pool thread nobody joins.
+    BlockingThread,
+}
+
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(tag = "command", rename_all = "snake_case", deny_unknown_fields)]
 pub enum RuntimeRequest {
+    /// Panics on purpose, to test panic isolation. Exists only with the
+    /// `panic-test-hook` feature.
+    #[cfg(feature = "panic-test-hook")]
+    PanicProbe {
+        mode: PanicProbeMode,
+    },
     Status,
     SetGateway {
         enabled: bool,
@@ -530,6 +549,21 @@ fn default_benchmark_data_size_mib() -> u16 {
 
 pub(crate) async fn serve(plane: Arc<ControlPlane>, request: RuntimeRequest) -> Result<Value> {
     match request {
+        #[cfg(feature = "panic-test-hook")]
+        RuntimeRequest::PanicProbe { mode } => match mode {
+            PanicProbeMode::Request => panic!("panic probe: request task"),
+            PanicProbeMode::DetachedTask => {
+                tokio::spawn(async { panic!("panic probe: detached task") });
+                // Let the task run so its panic is not racing the reply.
+                tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+                Ok(json!({ "spawned": true }))
+            }
+            PanicProbeMode::BlockingThread => {
+                tokio::task::spawn_blocking(|| panic!("panic probe: blocking thread"));
+                tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+                Ok(json!({ "spawned": true }))
+            }
+        },
         RuntimeRequest::Status => {
             serde_json::to_value(plane.status()).context("serialize runtime status")
         }

@@ -156,6 +156,7 @@ impl EmbeddedRuntime {
         pipe: std::os::windows::io::OwnedHandle,
     ) -> String {
         envelope((|| {
+            spike_core::runtime::panic_guard::ensure_healthy()?;
             let plan = serde_json::from_str(plan_json).context("parse managed TUN plan")?;
             self.runtime.executor.block_on(async {
                 tokio::time::timeout(
@@ -174,6 +175,7 @@ impl EmbeddedRuntime {
     #[cfg(any(target_os = "macos", windows))]
     pub fn detach_tun(&self) -> String {
         envelope((|| {
+            spike_core::runtime::panic_guard::ensure_healthy()?;
             self.runtime.executor.block_on(async {
                 tokio::time::timeout(
                     Duration::from_secs(60),
@@ -191,13 +193,18 @@ impl EmbeddedRuntime {
 /// interfaces, DNS or routes, as `spike_tun_prepare`. The host's privileged
 /// adapter owner applies the plan before the runtime attaches its packets.
 pub fn prepare_tun_json(config_json: &str) -> String {
-    envelope(prepare_tun(config_json))
+    envelope(
+        spike_core::runtime::panic_guard::ensure_healthy().and_then(|()| prepare_tun(config_json)),
+    )
 }
 
 /// Offline profile editing codec, as `spike_profile_editor_request`. Reads
 /// local sources only; never writes files or starts a runtime.
 pub fn profile_editor_request_json(request_json: &str) -> String {
-    envelope(profile_editor::request(request_json))
+    envelope(
+        spike_core::runtime::panic_guard::ensure_healthy()
+            .and_then(|()| profile_editor::request(request_json)),
+    )
 }
 
 #[cfg(test)]

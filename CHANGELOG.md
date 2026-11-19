@@ -7,6 +7,16 @@ in the compatibility, protocol maturity, interoperability, and performance docum
 
 ### Added
 
+- A panic in an embedded core is now an explicit error state instead of
+  ending the host process, in builds that use the new `release-ffi` or
+  `fast-release-ffi` profile (`panic = "unwind"`). The core records a crash
+  report (`crash-reports/` under the log or state directory, mode 0600),
+  publishes a `core.panicked` event, stops its listeners and capture, and
+  answers every later call with the stable code `core.poisoned`; every C
+  entry point catches panics and returns `core.panicked`. The process must be
+  restarted to recover. The router and CLI keep `panic = "abort"` and still
+  write the report before aborting. See `docs/decisions/007-core-panic-isolation.md`.
+
 - Failed requests can be localized by clients. Next to the English `error`
   chain, the envelope carries a stable `code` and string `args` from the
   innermost coded error, through FFI, the HTTP APIs and the Rust embedding

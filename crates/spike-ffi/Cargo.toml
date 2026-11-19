@@ -13,6 +13,9 @@ crate-type = ["staticlib", "rlib"]
 default = ["jq-rewrite", "scripting"]
 jq-rewrite = ["spike-core/jq-rewrite", "spike-editor/jq-rewrite"]
 scripting = ["spike-core/scripting", "spike-editor/scripting"]
+# Adds the `panic_probe` request, which panics on purpose. Tests only; never
+# enable it in a build shipped to users.
+panic-test-hook = []
 
 [dependencies]
 anyhow = "1"
