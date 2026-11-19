@@ -1520,6 +1520,112 @@ fn configuration_transitions_publish_verified_snapshots_and_restart_applied_only
 }
 
 #[test]
+fn apply_uses_one_frozen_uci_for_render_preflight_start_and_snapshot() {
+    let fixture = transaction_fixture();
+    let original = b"mock-enabled=1\nmock-capture=tproxy\n";
+    let newer = b"mock-enabled=0\nmock-capture=none\n";
+    fs::write(fixture.path("spike.uci"), original).unwrap();
+    fs::write(fixture.path("expected-uci"), original).unwrap();
+    fs::write(fixture.path("newer-uci"), newer).unwrap();
+    fixture.script(
+        "uci",
+        r#"
+        [ "$2" = get ]
+        case "$3" in
+            *.main.enabled) key=mock-enabled ;;
+            *.main.capture) key=mock-capture ;;
+            *.main.compat_strict) key=compat-strict ;;
+            *.main.gateway_enabled) key=gateway ;;
+            *.main.tproxy_port) key=tproxy-port ;;
+            *.main.gateway_interface) key=gateway-interface ;;
+            *.main.gateway_client_cidr) key=gateway-cidr ;;
+            *) exit 1 ;;
+        esac
+        case "$3" in
+            /dev/fd/*|/proc/self/fd/*) input="${3%.main.*}" ;;
+            *) input="$SPIKE_CONFIG" ;;
+        esac
+        case "$key" in
+            mock-enabled|mock-capture) sed -n "s/^$key=//p" "$input" ;;
+            *)
+                grep -q '^mock-capture=tproxy$' "$input"
+                case "$key" in
+                    compat-strict|gateway) echo 1 ;;
+                    tproxy-port) echo 7432 ;;
+                    gateway-interface) echo mock-lan ;;
+                    gateway-cidr) echo 192.0.2.0/24 ;;
+                esac ;;
+        esac
+        "#,
+    );
+    fixture.script(
+        "mock-init",
+        r#"
+        printf '%s\n' "$1" >> "$MOCK_ROOT/frozen-actions"
+        cmp "$SPIKE_CANDIDATE_UCI" "$MOCK_ROOT/expected-uci"
+        case "$1" in
+            render_candidate)
+                cp "$MOCK_ROOT/newer-uci" "$SPIKE_CONFIG"
+                cp "$SPIKE_ETC/profiles/example.conf" "$2" ;;
+            sync_subscriptions) : ;;
+            start)
+                [ "$SPIKE_STARTUP_CONFIG" = candidate ]
+                cmp "$SPIKE_CANDIDATE_PROFILE" "$SPIKE_ETC/effective.conf"
+                : > "$MOCK_ROOT/running" ;;
+            *) exit 1 ;;
+        esac
+        "#,
+    );
+    fixture.script(
+        "mock-ctl",
+        r#"
+        printf '%s\n' "$*" >> "$MOCK_ROOT/frozen-preflight"
+        printf '%s\n' '{"ok":true}'
+        "#,
+    );
+    let operation = submit(&fixture, "apply", None);
+    let result = fixture.terminal(&operation);
+    assert_eq!(result["result"], "succeeded", "{result}");
+    assert_eq!(bytes(&fixture, "spike.uci"), newer);
+    assert_eq!(
+        bytes(&fixture, "frozen-actions"),
+        b"render_candidate\nsync_subscriptions\nstart\n"
+    );
+    let trace = fs::read_to_string(fixture.path("frozen-preflight")).unwrap();
+    assert!(
+        trace
+            .lines()
+            .any(|line| line.ends_with("--compat-strict --compat-partial warn"))
+    );
+    assert!(trace.lines().any(|line| {
+        line.starts_with("tproxy-plan ")
+            && line.ends_with(
+                "--port 7432 --gateway-interface mock-lan --gateway-client-cidr 192.0.2.0/24",
+            )
+    }));
+    assert!(
+        trace
+            .lines()
+            .any(|line| line.starts_with("doctor ") && line.ends_with("--gateway"))
+    );
+    let readback = fixture.path("snapshot-readback");
+    fs::create_dir(&readback).unwrap();
+    assert!(
+        fixture
+            .command(&["snapshot-read", readback.to_str().unwrap()])
+            .status
+            .success()
+    );
+    assert_eq!(fs::read(readback.join("active.uci")).unwrap(), original);
+    assert_ne!(
+        fs::read_to_string(readback.join("active.source.fingerprint"))
+            .unwrap()
+            .trim(),
+        ""
+    );
+}
+
+#[test]
 fn snapshot_input_failures_keep_the_previous_archive_and_restore_the_effective_profile() {
     for previous_effective in [Some(b"[Rule]\nFINAL,DIRECT\n".as_slice()), None] {
         let fixture = transaction_fixture();
@@ -2098,6 +2204,168 @@ fn core_install_and_rollback_swap_only_the_engine_and_preserve_a_stopped_service
             .code(),
         Some(2)
     );
+}
+
+#[test]
+fn first_core_install_prepares_one_candidate_and_does_not_start_service() {
+    let fixture = transaction_fixture();
+    make_core_release(&fixture, true);
+    fixture.script("sync", "exit 0\n");
+    let original = b"0\n# mock-original\n";
+    fs::write(fixture.path("spike.uci"), original).unwrap();
+    fs::write(fixture.path("mock-original"), original).unwrap();
+    fixture.script(
+        "mock-init",
+        r#"
+        printf '%s\n' "$1" >> "$MOCK_ROOT/init.log"
+        [ "$1" = render_candidate ]
+        cmp "$SPIKE_CANDIDATE_UCI" "$MOCK_ROOT/mock-original"
+        printf '# mock-candidate\n' > "$2"
+        printf '1\n# mock-newer\n' > "$SPIKE_CONFIG"
+        "#,
+    );
+    fixture.script(
+        "mock-ctl",
+        r#"
+        [ "$2" = -f ]
+        [ "$(cat "$3")" = '# mock-candidate' ]
+        printf '%s\n' "$1" >> "$MOCK_ROOT/core-preflight"
+        printf '%s\n' '{"ok":true}'
+        "#,
+    );
+    let install = submit(&fixture, "core-install", Some("9.8.7"));
+    let result = fixture.terminal(&install);
+    assert_eq!(result["result"], "succeeded", "{result}");
+    assert_eq!(result["action_taken"], "none");
+    assert_eq!(bytes(&fixture, "init.log"), b"render_candidate\n");
+    assert_eq!(bytes(&fixture, "core-preflight"), b"check\ndoctor\n");
+    assert_eq!(bytes(&fixture, "spike.uci"), b"1\n# mock-newer\n");
+    assert!(fixture.path("bin/mock-binary").is_file());
+    assert!(!fixture.path("state/core/spike.rollback").exists());
+    assert!(!fixture.path("running").exists());
+}
+
+#[test]
+fn core_upgrade_preflights_the_applied_profile_without_consuming_saved_changes() {
+    let fixture = transaction_fixture();
+    write_legacy_engine(&fixture);
+    make_core_release(&fixture, true);
+    fixture.script("sync", "exit 0\n");
+    fs::write(fixture.path("spike.uci"), "1\n# mock-strict\n").unwrap();
+    let start = submit(&fixture, "apply", None);
+    assert_eq!(fixture.terminal(&start)["result"], "succeeded");
+    let applied = bytes(&fixture, "etc/effective.conf");
+    fs::write(fixture.path("expected-profile"), &applied).unwrap();
+    let saved = b"0\n# mock-unapplied\n";
+    fs::write(fixture.path("spike.uci"), saved).unwrap();
+    fs::write(
+        fixture.path("etc/profiles/example.conf"),
+        "[Rule]\nFINAL,REJECT\n",
+    )
+    .unwrap();
+    fixture.script(
+        "uci",
+        r#"
+        [ "$2" = get ]
+        case "$3" in
+            /dev/fd/*.main.compat_strict|/proc/self/fd/*.main.compat_strict)
+                grep -q '^# mock-strict$' "${3%.main.compat_strict}"
+                echo 1 ;;
+            *) exit 1 ;;
+        esac
+        "#,
+    );
+    fixture.script(
+        "mock-ctl",
+        r#"
+        [ "$2" = -f ] && [ "$3" = "$SPIKE_ETC/effective.conf" ]
+        cmp "$3" "$MOCK_ROOT/expected-profile"
+        if [ "$1" = check ]; then
+            [ "$4 $5 $6" = '--compat-strict --compat-partial warn' ]
+        fi
+        printf '%s\n' "$1" >> "$MOCK_ROOT/core-preflight"
+        printf '%s\n' '{"ok":true}'
+        "#,
+    );
+    let install = submit(&fixture, "core-install", Some("9.8.7"));
+    let result = fixture.terminal(&install);
+    assert_eq!(result["result"], "succeeded", "{result}");
+    assert_eq!(bytes(&fixture, "core-preflight"), b"check\ndoctor\n");
+    assert_eq!(bytes(&fixture, "spike.uci"), saved);
+    assert_eq!(bytes(&fixture, "etc/effective.conf"), applied);
+    assert!(fixture.path("running").is_file());
+}
+
+#[test]
+fn core_upgrade_rejects_applied_profile_drift_before_preflight() {
+    for mutation in ["different", "missing", "symlink"] {
+        let fixture = transaction_fixture();
+        write_legacy_engine(&fixture);
+        make_core_release(&fixture, true);
+        let start = submit(&fixture, "start", None);
+        assert_eq!(fixture.terminal(&start)["result"], "succeeded");
+        let initial_actions = bytes(&fixture, "init.log");
+        let previous_engine = bytes(&fixture, "bin/mock-binary");
+        let effective = fixture.path("etc/effective.conf");
+        match mutation {
+            "different" => fs::write(&effective, "mock-drift").unwrap(),
+            "missing" => fs::remove_file(&effective).unwrap(),
+            _ => {
+                let external = fixture.path("mock-alternate.conf");
+                fs::rename(&effective, &external).unwrap();
+                std::os::unix::fs::symlink(external, &effective).unwrap();
+            }
+        }
+        fixture.script(
+            "mock-ctl",
+            "touch \"$MOCK_ROOT/unexpected-check\"\nexit 1\n",
+        );
+        let install = submit(&fixture, "core-install", Some("9.8.7"));
+        let result = fixture.terminal(&install);
+        assert_eq!(result["result"], "failed");
+        assert_eq!(result["action_taken"], "none");
+        assert!(
+            result["message"]
+                .as_str()
+                .unwrap()
+                .contains("does not match the applied snapshot")
+        );
+        assert!(!fixture.path("unexpected-check").exists());
+        assert!(!fixture.path("state/core/recovery").exists());
+        assert_eq!(bytes(&fixture, "init.log"), initial_actions);
+        assert_eq!(bytes(&fixture, "bin/mock-binary"), previous_engine);
+    }
+}
+
+#[test]
+fn running_core_upgrade_requires_applied_uci_and_effective_profile() {
+    for member in [None, Some("active.uci"), Some("active.effective.conf")] {
+        let fixture = transaction_fixture();
+        write_legacy_engine(&fixture);
+        make_core_release(&fixture, true);
+        fs::write(fixture.path("running"), "").unwrap();
+        fs::create_dir(fixture.path("state")).unwrap();
+        if let Some(member) = member {
+            fs::write(fixture.path(&format!("state/{member}")), "mock-incomplete").unwrap();
+        }
+        fixture.script(
+            "mock-ctl",
+            "touch \"$MOCK_ROOT/unexpected-check\"\nexit 1\n",
+        );
+        let install = submit(&fixture, "core-install", Some("9.8.7"));
+        let result = fixture.terminal(&install);
+        assert_eq!(result["result"], "failed");
+        assert_eq!(result["action_taken"], "none");
+        assert!(
+            result["message"]
+                .as_str()
+                .unwrap()
+                .contains("no complete applied snapshot")
+        );
+        assert!(!fixture.path("init.log").exists());
+        assert!(!fixture.path("unexpected-check").exists());
+        assert!(!fixture.path("state/core/recovery").exists());
+    }
 }
 
 #[test]
