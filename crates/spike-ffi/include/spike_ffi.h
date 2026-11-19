@@ -617,6 +617,21 @@ char *spike_runtime_wait_ready_timeout(SpikeRuntime *runtime, uint64_t timeout_m
  * and returns {id}. Temporary rules stay in memory across profile reloads and are
  * never written to the profile. */
 char *spike_runtime_request(SpikeRuntime *runtime, const char *request_json);
+/*
+ * Non-blocking form of spike_runtime_request. `callback` runs exactly once
+ * with the same envelope, which the callee frees with spike_string_free (it is
+ * NULL only if allocation failed). It runs synchronously for a NULL runtime or
+ * malformed request, otherwise on a runtime thread, or inside
+ * spike_runtime_destroy if the runtime is destroyed first. It must return
+ * promptly and must not call the blocking spike_runtime_* functions; post the
+ * result to the host's own queue instead. `context` must stay valid on any
+ * thread until the callback runs. A NULL callback discards the request.
+ */
+typedef void (*SpikeRequestCallback)(void *context, char *response);
+void spike_runtime_request_async(SpikeRuntime *runtime,
+                                 const char *request_json,
+                                 SpikeRequestCallback callback,
+                                 void *context);
 /* Module runtime commands: modules, module_source {file,profile_path},
  * installed_module_source {name,profile_path}, module_update_tasks,
  * start_module_update {request:{id,task_namespace,changes}}, module_update {id}.

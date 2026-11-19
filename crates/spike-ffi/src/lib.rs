@@ -18,7 +18,7 @@ use spike_core::runtime::{
 };
 use spike_editor::EditorControl;
 use std::collections::BTreeMap;
-use std::ffi::{CStr, CString, c_char};
+use std::ffi::{CStr, CString, c_char, c_void};
 #[cfg(unix)]
 use std::os::fd::BorrowedFd;
 use std::path::PathBuf;
@@ -790,6 +790,27 @@ impl SpikeRuntime {
                 }
             }
         })
+    }
+
+    /// Like `request`, but returns at once and hands the envelope to
+    /// `completion` from a runtime thread. A shutdown completes it with an
+    /// error at once; a request still queued when the runtime is destroyed
+    /// completes with the same error as its task is dropped.
+    fn request_async(&self, request: RuntimeRequest, completion: RequestCompletion) {
+        let plane = match self.plane() {
+            Ok(plane) => plane,
+            Err(error) => return completion.finish(Err(error)),
+        };
+        let control = self.control.clone();
+        let task = self.executor.spawn(Self::serve(plane, request));
+        self.executor.spawn(async move {
+            let result = tokio::select! {
+                biased;
+                result = task => result.context("runtime request task failed").and_then(|result| result),
+                () = control.shutdown_requested() => Err(anyhow!("engine is stopping")),
+            };
+            completion.finish(result);
+        });
     }
 
     async fn serve(plane: Arc<ControlPlane>, request: RuntimeRequest) -> Result<Value> {
@@ -1814,6 +1835,78 @@ pub unsafe extern "C" fn spike_runtime_request(
         runtime.request(request)
     })();
     response(result)
+}
+
+/// Receives one `spike_runtime_request_async` envelope, which the callee owns
+/// and releases with `spike_string_free`. The pointer is null only when the
+/// envelope could not be allocated.
+pub type SpikeRequestCallback = unsafe extern "C" fn(context: *mut c_void, response: *mut c_char);
+
+/// Delivers an async request's envelope exactly once: when the request
+/// finishes, or with an error if it is dropped unfinished.
+struct RequestCompletion {
+    callback: Option<SpikeRequestCallback>,
+    context: *mut c_void,
+}
+
+// SAFETY: The caller of `spike_runtime_request_async` promises the context
+// may be used from any thread until its callback runs.
+unsafe impl Send for RequestCompletion {}
+
+impl RequestCompletion {
+    fn finish(mut self, result: Result<Value>) {
+        self.deliver(result);
+    }
+
+    fn deliver(&mut self, result: Result<Value>) {
+        if let Some(callback) = self.callback.take() {
+            // SAFETY: Required by `spike_runtime_request_async`'s contract.
+            unsafe { callback(self.context, response(result)) };
+        }
+    }
+}
+
+impl Drop for RequestCompletion {
+    fn drop(&mut self) {
+        self.deliver(Err(anyhow!("engine is stopping")));
+    }
+}
+
+#[unsafe(no_mangle)]
+/// Runs one runtime request without blocking the caller. `callback` runs
+/// exactly once with the same envelope `spike_runtime_request` returns:
+/// synchronously for a null runtime or malformed request, otherwise on a
+/// runtime thread, or on the thread calling `spike_runtime_destroy` when the
+/// runtime is destroyed first. It must return promptly and must not call the
+/// blocking `spike_runtime_*` functions. A null callback discards the request.
+///
+/// # Safety
+///
+/// `runtime` must be null or a live runtime pointer, `request_json` must point
+/// to a live NUL-terminated string for this call, and `context` must stay
+/// valid on any thread until `callback` runs.
+pub unsafe extern "C" fn spike_runtime_request_async(
+    runtime: *mut SpikeRuntime,
+    request_json: *const c_char,
+    callback: Option<SpikeRequestCallback>,
+    context: *mut c_void,
+) {
+    if callback.is_none() {
+        return;
+    }
+    let completion = RequestCompletion { callback, context };
+    let Some(runtime) = (unsafe { runtime.as_ref() }) else {
+        return completion.finish(Err(anyhow!("runtime must not be null")));
+    };
+    let request = (|| {
+        // SAFETY: Required by this function's public contract.
+        let request_json = unsafe { parse_c_string(request_json, "request_json") }?;
+        serde_json::from_str(request_json).context("parse runtime request")
+    })();
+    match request {
+        Ok(request) => runtime.request_async(request, completion),
+        Err(error) => completion.finish(Err(error)),
+    }
 }
 
 #[unsafe(no_mangle)]
@@ -3031,6 +3124,91 @@ mod tests {
         let mut response = String::new();
         stream.read_to_string(&mut response).unwrap();
         response
+    }
+
+    unsafe extern "C" fn send_async_response(context: *mut c_void, response: *mut c_char) {
+        // SAFETY: Tests pass a boxed `Sender<String>`; the callback runs once
+        // and takes ownership of it.
+        let sender = unsafe { Box::from_raw(context.cast::<std::sync::mpsc::Sender<String>>()) };
+        let text = unsafe { CStr::from_ptr(response) }
+            .to_str()
+            .unwrap()
+            .to_owned();
+        unsafe { spike_string_free(response) };
+        sender.send(text).unwrap();
+    }
+
+    fn async_request(
+        runtime: *mut SpikeRuntime,
+        request: &str,
+    ) -> std::sync::mpsc::Receiver<String> {
+        let (sender, receiver) = std::sync::mpsc::channel();
+        let context = Box::into_raw(Box::new(sender));
+        let input = CString::new(request).unwrap();
+        unsafe {
+            spike_runtime_request_async(
+                runtime,
+                input.as_ptr(),
+                Some(send_async_response),
+                context.cast(),
+            );
+        }
+        receiver
+    }
+
+    fn async_envelope(receiver: &std::sync::mpsc::Receiver<String>) -> serde_json::Value {
+        let text = receiver.recv_timeout(Duration::from_secs(10)).unwrap();
+        assert!(
+            receiver.recv_timeout(Duration::from_millis(50)).is_err(),
+            "callback ran more than once"
+        );
+        serde_json::from_str(&text).unwrap()
+    }
+
+    #[test]
+    fn async_request_reports_immediate_failures_through_the_callback() {
+        let null = async_envelope(&async_request(ptr::null_mut(), r#"{"command":"status"}"#));
+        assert_eq!(null["ok"], false);
+        assert!(null["error"].as_str().unwrap().contains("must not be null"));
+
+        let (runtime, root, _) = start_test_runtime();
+        let runtime = Box::into_raw(Box::new(runtime));
+        let malformed = async_envelope(&async_request(runtime, r#"{"command":"mock-unknown"}"#));
+        assert_eq!(malformed["ok"], false);
+        assert!(
+            malformed["error"]
+                .as_str()
+                .unwrap()
+                .contains("parse runtime request")
+        );
+        unsafe { spike_runtime_destroy(runtime) };
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn async_request_matches_the_blocking_envelope() {
+        let (runtime, root, _) = start_test_runtime();
+        let blocking = runtime.request(RuntimeRequest::Readiness).unwrap();
+        let runtime = Box::into_raw(Box::new(runtime));
+        let receiver = async_request(runtime, r#"{"command":"readiness"}"#);
+        let envelope = async_envelope(&receiver);
+        assert_eq!(envelope["ok"], true, "{envelope}");
+        assert_eq!(envelope["result"], blocking);
+        unsafe { spike_runtime_destroy(runtime) };
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn dropped_async_completion_reports_stopping_once() {
+        let (sender, receiver) = std::sync::mpsc::channel::<String>();
+        let context = Box::into_raw(Box::new(sender));
+        drop(RequestCompletion {
+            callback: Some(send_async_response),
+            context: context.cast(),
+        });
+        let envelope = async_envelope(&receiver);
+        assert_eq!(envelope["ok"], false);
+        assert_eq!(envelope["error"], "engine is stopping");
     }
 
     fn start_test_runtime() -> (SpikeRuntime, PathBuf, u16) {
