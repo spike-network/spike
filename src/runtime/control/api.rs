@@ -548,6 +548,12 @@ fn control_router(state: ControlApiState) -> AxumRouter {
 /// preflights are short-circuited by tower-http before the auth check, while
 /// 401s and every other response (including SSE) still carry the CORS
 /// headers on the way out.
+///
+/// The wildcard origin is safe only because the browser never attaches the
+/// credential on its own: callers send it explicitly in a header. The control
+/// API must never accept cookie or other ambient credentials, and must not
+/// enable `allow_credentials`. Doing either would let any page the user
+/// visits drive the control API.
 fn control_cors() -> CorsLayer {
     CorsLayer::new()
         .allow_origin(Any)
