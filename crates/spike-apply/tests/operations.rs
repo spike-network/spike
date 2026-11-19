@@ -461,27 +461,7 @@ fn subscription_update_and_rollback_commit_the_profile_and_cache_together() {
     let profile = fixture.path("etc/profiles/mock_subscription.conf");
     let original = "[Rule]\nFINAL,DIRECT\n";
     fs::write(&profile, original).unwrap();
-    fixture.script(
-        "mock-subscription",
-        r#"
-        [ "$SPIKE_APPLY_MANAGED" = 1 ]
-        [ "$1" = mock_subscription ]
-        [ -f "$SPIKE_CANDIDATE_UCI" ]
-        mkdir "$SPIKE_SUBSCRIPTION_STAGE/state"
-        printf '[Rule]\nDOMAIN,example.test,DIRECT\nFINAL,DIRECT\n' > "$SPIKE_SUBSCRIPTION_STAGE/profile.conf"
-        printf 'updated\n' > "$SPIKE_SUBSCRIPTION_STAGE/state/last_result"
-        for key in etag last_modified upload download total expire; do
-            printf '\n' > "$SPIKE_SUBSCRIPTION_STAGE/state/$key"
-        done
-        printf 'mock-etag\n' > "$SPIKE_SUBSCRIPTION_STAGE/state/etag"
-        "#,
-    );
-    fs::create_dir(fixture.path("etc/scripts")).unwrap();
-    fs::rename(
-        fixture.path("bin/mock-subscription"),
-        fixture.path("etc/scripts/update-subscription.sh"),
-    )
-    .unwrap();
+    stage_subscription_download(&fixture);
     let state = fixture.path("state-root/subscriptions/mock_subscription");
     let marker = state.join("update_operation_id");
     fs::create_dir_all(&marker).unwrap();
@@ -532,6 +512,65 @@ fn subscription_update_and_rollback_commit_the_profile_and_cache_together() {
     );
     assert!(!state.join("etag").exists());
     assert!(!fixture.path("state/profile-recovery").exists());
+}
+
+fn stage_subscription_download(fixture: &Fixture) {
+    fixture.script(
+        "mock-subscription",
+        r#"
+        [ "$SPIKE_APPLY_MANAGED" = 1 ]
+        [ "$1" = mock_subscription ]
+        [ -f "$SPIKE_CANDIDATE_UCI" ]
+        mkdir "$SPIKE_SUBSCRIPTION_STAGE/state"
+        printf '[Rule]\nDOMAIN,example.test,DIRECT\nFINAL,DIRECT\n' > "$SPIKE_SUBSCRIPTION_STAGE/profile.conf"
+        printf 'updated\n' > "$SPIKE_SUBSCRIPTION_STAGE/state/last_result"
+        for key in etag last_modified upload download total expire; do
+            printf '\n' > "$SPIKE_SUBSCRIPTION_STAGE/state/$key"
+        done
+        printf 'mock-etag\n' > "$SPIKE_SUBSCRIPTION_STAGE/state/etag"
+        "#,
+    );
+    fs::create_dir(fixture.path("etc/scripts")).unwrap();
+    fs::rename(
+        fixture.path("bin/mock-subscription"),
+        fixture.path("etc/scripts/update-subscription.sh"),
+    )
+    .unwrap();
+}
+
+#[test]
+fn subscription_worker_stays_finishing_until_the_cache_commit_is_durable() {
+    let fixture = transaction_fixture();
+    stage_subscription_download(&fixture);
+    fixture.script(
+        "sync",
+        r#"
+        if [ -f "$MOCK_ROOT/snapshot-synced" ]; then
+            : > "$MOCK_ROOT/cache-commit-entered"
+            while [ -d "$MOCK_ROOT" ] && [ ! -f "$MOCK_ROOT/release-cache-commit" ]; do
+                sleep 0.02
+            done
+        else
+            : > "$MOCK_ROOT/snapshot-synced"
+        fi
+        "#,
+    );
+    let id = submit(&fixture, "subscription", Some("mock_subscription"));
+    let status = fixture.wait(&id, |_| fixture.path("cache-commit-entered").exists());
+    assert_eq!(status["phase"], "finishing");
+    assert_eq!(status["result"], "running");
+    let state = fixture.path("state-root/subscriptions/mock_subscription");
+    assert!(!state.join("update_operation_id").exists());
+    fs::write(fixture.path("release-cache-commit"), "").unwrap();
+    let status = fixture.terminal(&id);
+    assert_eq!(status["result"], "succeeded");
+    assert_eq!(
+        fs::read_to_string(state.join("update_operation_id"))
+            .unwrap()
+            .trim(),
+        id
+    );
+    assert!(!state.join("previous.conf").exists());
 }
 
 #[test]

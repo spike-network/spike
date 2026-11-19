@@ -211,6 +211,15 @@ pub(crate) fn run(session: &mut Session<'_>, section: &str) -> Result<(), String
             return Err(error);
         }
     } else {
+        // Keep the operation visibly in flight until the cache marker is
+        // durable. A committed snapshot must still be finalized after SIGTERM.
+        session.record.phase = "finishing".into();
+        session.record.result = ResultState::Running;
+        session.record.message = "The runtime was applied; finalizing subscription state".into();
+        session.record.updated_at = epoch();
+        if let Err(error) = session.write_terminal() {
+            eprintln!("Recording subscription finalization progress failed: {error}");
+        }
         let latest = session.host.dir.join("subscription-finalize");
         let finalized = directory(&latest)
             .and_then(|()| snapshot::read(paths, &latest))
