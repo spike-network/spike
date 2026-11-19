@@ -1,10 +1,6 @@
 //! Raw TCP port forwarding through the policy engine.
 
 use crate::profile::PortForwardingConfig;
-use crate::runtime::dns::DnsResolver;
-use crate::runtime::general::GeneralSettings;
-use crate::runtime::geoip::GeoDb;
-use crate::runtime::group::PolicyEngine;
 use crate::runtime::inbound::{
     ActivityStream, ConnectionActivity, ResolvedPolicy, base_meta, enforce_idle_timeout,
     idle_timeout_duration, log_outbound_connected, outbound_route_snapshot,
@@ -13,7 +9,6 @@ use crate::runtime::inbound::{
 use crate::runtime::outbound::ResolvedAddresses;
 use crate::runtime::process::ProcessMetadata;
 use crate::runtime::relay::relay;
-use crate::runtime::router::Router;
 use crate::runtime::stats::{ConnectionLog, format_error_chain};
 use anyhow::Result;
 use std::net::SocketAddr;
@@ -22,20 +17,20 @@ use std::time::Duration;
 use tokio::net::TcpStream;
 use tracing::info;
 
-#[allow(clippy::too_many_arguments)]
 pub(crate) async fn handle_connection(
     client: TcpStream,
     peer: SocketAddr,
     config: PortForwardingConfig,
-    router: Arc<Router>,
-    engine: Arc<PolicyEngine>,
+    snap: &crate::runtime::snapshot::RuntimeSnapshot,
     conn_log: Arc<ConnectionLog>,
-    general: Arc<GeneralSettings>,
-    dns: Arc<DnsResolver>,
-    geoip: Arc<GeoDb>,
     tcp_idle_timeout: Duration,
     process: ProcessMetadata,
 ) -> Result<()> {
+    let router = Arc::clone(&snap.router);
+    let engine = Arc::clone(&snap.engine);
+    let general = Arc::clone(&snap.general);
+    let dns = Arc::clone(&snap.dns);
+    let geoip = Arc::clone(&snap.geoip);
     let client = conn_log
         .runtime_metrics()
         .tcp_traffic_context()

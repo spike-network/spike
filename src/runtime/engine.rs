@@ -2005,12 +2005,8 @@ fn track_connection(
                     socket,
                     peer,
                     mtproto,
-                    Arc::clone(&snap.router),
-                    Arc::clone(&snap.engine),
+                    &snap,
                     conn_log,
-                    Arc::clone(&snap.general),
-                    Arc::clone(&snap.dns),
-                    Arc::clone(&snap.geoip),
                     tcp_idle_timeout,
                     process,
                 )
@@ -2031,23 +2027,14 @@ fn track_connection(
                 )
                 .await;
             let error_process = process.clone();
-            if let Err(e) = inbound::handle_connection(
-                socket,
-                peer,
-                Arc::clone(&snap.router),
-                Arc::clone(&snap.engine),
-                conn_log,
-                Arc::clone(&snap.general),
-                Arc::clone(&snap.dns),
-                Arc::clone(&snap.geoip),
-                &kind,
+            let listener = inbound::ListenerSettings {
+                kind: &kind,
                 proxy_auth,
                 tcp_idle_timeout,
                 udp_session_idle_timeout,
-                Arc::clone(&snap.http_inspect),
-                process,
-            )
-            .await
+            };
+            if let Err(e) =
+                inbound::handle_connection(socket, peer, &snap, conn_log, listener, process).await
             {
                 if let Some((process_pid, process_cmd)) =
                     local_process_for_error_log(error_process.current())
@@ -2116,12 +2103,8 @@ fn track_port_forward_connection(
                 socket,
                 peer,
                 config,
-                Arc::clone(&snap.router),
-                Arc::clone(&snap.engine),
+                &snap,
                 conn_log,
-                Arc::clone(&snap.general),
-                Arc::clone(&snap.dns),
-                Arc::clone(&snap.geoip),
                 tcp_idle_timeout,
                 process,
             )

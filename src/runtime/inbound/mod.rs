@@ -8,7 +8,7 @@ mod socks5;
 pub(crate) use http::BufferedStream;
 pub(crate) use http::accepts_request_head;
 pub use http::run_inspect_session;
-pub use mixed::handle_connection;
+pub use mixed::{ListenerSettings, handle_connection};
 
 use crate::runtime::ProxyAuth;
 use crate::runtime::dns::{DnsResolver, LocalProxyTarget};

@@ -1,12 +1,8 @@
 //! Mixed inbound: sniff first byte to choose HTTP vs SOCKS5.
 
 use crate::runtime::ProxyAuth;
-use crate::runtime::dns::DnsResolver;
-use crate::runtime::general::GeneralSettings;
-use crate::runtime::geoip::GeoDb;
 use crate::runtime::group::PolicyEngine;
 use crate::runtime::process::ProcessMetadata;
-use crate::runtime::router::Router;
 use crate::runtime::stats::ConnectionLog;
 use anyhow::{Result, bail};
 use std::net::SocketAddr;
@@ -20,23 +16,29 @@ use super::http;
 use super::socks5;
 use super::{ActivityStream, ConnectionActivity, InboundCtx, enforce_idle_timeout};
 
-#[allow(clippy::too_many_arguments)] // inbound context bundle passed explicitly
+/// How a mixed, HTTP or SOCKS listener accepts its clients.
+pub struct ListenerSettings<'a> {
+    /// `mixed`, `http`, `socks`, `wifi-http` or `wifi-socks`.
+    pub kind: &'a str,
+    pub proxy_auth: Option<ProxyAuth>,
+    pub tcp_idle_timeout: Duration,
+    pub udp_session_idle_timeout: Duration,
+}
+
 pub async fn handle_connection(
     client: TcpStream,
     peer: SocketAddr,
-    router: Arc<Router>,
-    engine: Arc<PolicyEngine>,
+    snap: &crate::runtime::snapshot::RuntimeSnapshot,
     conn_log: Arc<ConnectionLog>,
-    general: Arc<GeneralSettings>,
-    dns: Arc<DnsResolver>,
-    geoip: Arc<GeoDb>,
-    listener_kind: &str,
-    proxy_auth: Option<ProxyAuth>,
-    tcp_idle_timeout: Duration,
-    udp_session_idle_timeout: Duration,
-    http_inspect: Arc<crate::runtime::http_inspect::HttpInspectConfig>,
+    listener: ListenerSettings<'_>,
     process: ProcessMetadata,
 ) -> Result<()> {
+    let ListenerSettings {
+        kind: listener_kind,
+        proxy_auth,
+        tcp_idle_timeout,
+        udp_session_idle_timeout,
+    } = listener;
     let in_port = client.local_addr()?.port();
     let (activity, activity_receiver) = ConnectionActivity::channel();
     let client = conn_log
@@ -44,23 +46,34 @@ pub async fn handle_connection(
         .tcp_traffic_context()
         .meter(client);
     let client = ActivityStream::new(client, activity.clone());
+    let general = Arc::clone(&snap.general);
+    let proxy_auth = proxy_auth.or_else(|| {
+        (listener_kind == "wifi-http")
+            .then(|| general.wifi_access_http_auth.clone())
+            .flatten()
+            .map(|(username, password)| ProxyAuth::new(username, password))
+    });
+    let ctx = InboundCtx {
+        router: Arc::clone(&snap.router),
+        general,
+        dns: Arc::clone(&snap.dns),
+        geoip: Arc::clone(&snap.geoip),
+        proxy_auth,
+        in_port,
+        activity: activity.clone(),
+        udp_session_idle_timeout,
+        http_inspect: Arc::clone(&snap.http_inspect),
+        http_capture: conn_log.http_capture(),
+        process,
+    };
     let result = enforce_idle_timeout(
         handle_connection_inner(
             client,
             peer,
-            router,
-            engine,
+            ctx,
+            Arc::clone(&snap.engine),
             Arc::clone(&conn_log),
-            general,
-            dns,
-            geoip,
             listener_kind,
-            proxy_auth,
-            in_port,
-            activity.clone(),
-            udp_session_idle_timeout,
-            http_inspect,
-            process,
         ),
         activity_receiver,
         tcp_idle_timeout,
@@ -82,49 +95,19 @@ pub async fn handle_connection(
     result
 }
 
-#[allow(clippy::too_many_arguments)]
 async fn handle_connection_inner(
     mut client: ActivityStream<spike_transport::MeteredStream<TcpStream>>,
     peer: SocketAddr,
-    router: Arc<Router>,
+    ctx: InboundCtx,
     engine: Arc<PolicyEngine>,
     conn_log: Arc<ConnectionLog>,
-    general: Arc<GeneralSettings>,
-    dns: Arc<DnsResolver>,
-    geoip: Arc<GeoDb>,
     listener_kind: &str,
-    proxy_auth: Option<ProxyAuth>,
-    in_port: u16,
-    activity: ConnectionActivity,
-    udp_session_idle_timeout: Duration,
-    http_inspect: Arc<crate::runtime::http_inspect::HttpInspectConfig>,
-    process: ProcessMetadata,
 ) -> Result<()> {
     let mut first = [0u8; 1];
     let n = client.read(&mut first).await?;
     if n == 0 {
         return Ok(());
     }
-
-    let proxy_auth = proxy_auth.or_else(|| {
-        (listener_kind == "wifi-http")
-            .then(|| general.wifi_access_http_auth.clone())
-            .flatten()
-            .map(|(username, password)| ProxyAuth::new(username, password))
-    });
-    let ctx = InboundCtx {
-        router,
-        general,
-        dns,
-        geoip,
-        proxy_auth,
-        in_port,
-        activity,
-        udp_session_idle_timeout,
-        http_inspect,
-        http_capture: conn_log.http_capture(),
-        process,
-    };
 
     match protocol_for_listener(listener_kind, first[0])? {
         InboundProtocol::Socks5 => {

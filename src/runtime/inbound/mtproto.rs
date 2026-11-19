@@ -9,7 +9,6 @@
 //! - Open references: alexbers/mtprotoproxy, telemt/telemt
 
 use crate::profile::{Entry, Profile};
-use crate::runtime::dns::DnsResolver;
 use crate::runtime::general::GeneralSettings;
 use crate::runtime::geoip::GeoDb;
 use crate::runtime::group::PolicyEngine;
@@ -1305,20 +1304,20 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for ObfuscatedStream<S> {
 // ---------------------------------------------------------------------------
 
 /// Handle one accepted MTProto client TCP connection.
-#[allow(clippy::too_many_arguments)]
 pub async fn handle_connection(
     client: TcpStream,
     peer: SocketAddr,
     runtime: Arc<MtprotoRuntime>,
-    router: Arc<Router>,
-    engine: Arc<PolicyEngine>,
+    snap: &crate::runtime::snapshot::RuntimeSnapshot,
     conn_log: Arc<ConnectionLog>,
-    general: Arc<GeneralSettings>,
-    dns: Arc<DnsResolver>,
-    geoip: Arc<GeoDb>,
     tcp_idle_timeout: Duration,
     process: crate::runtime::process::ProcessMetadata,
 ) -> Result<()> {
+    let router = Arc::clone(&snap.router);
+    let engine = Arc::clone(&snap.engine);
+    let general = Arc::clone(&snap.general);
+    let dns = Arc::clone(&snap.dns);
+    let geoip = Arc::clone(&snap.geoip);
     let _ = client.set_nodelay(true);
     let mut client = conn_log
         .runtime_metrics()
