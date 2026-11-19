@@ -1049,18 +1049,17 @@ async fn run_with_shutdown_source(
                     .lock()
                     .unwrap_or_else(|e| e.into_inner()) = Some(sender);
                 let stop = CancellationToken::new();
-                let task = tokio::spawn(run_dynamic_tun_manager(
-                    requests,
-                    Arc::clone(&plane),
-                    Arc::clone(&state),
-                    Arc::clone(&conn_log),
-                    Arc::clone(&conn_sem),
-                    Arc::clone(&readiness),
-                    opts.gateway.clone(),
-                    opts.limits.tcp_idle_timeout,
-                    opts.limits.udp_session_idle_timeout,
-                    stop.clone(),
-                ));
+                let context = DynamicTunContext {
+                    plane: Arc::clone(&plane),
+                    state: Arc::clone(&state),
+                    conn_log: Arc::clone(&conn_log),
+                    semaphore: Arc::clone(&conn_sem),
+                    readiness: Arc::clone(&readiness),
+                    gateway_policy: opts.gateway.clone(),
+                    tcp_idle_timeout: opts.limits.tcp_idle_timeout,
+                    udp_idle_timeout: opts.limits.udp_session_idle_timeout,
+                };
+                let task = tokio::spawn(run_dynamic_tun_manager(requests, context, stop.clone()));
                 (Some(stop), Some(task))
             } else {
                 (None, None)
@@ -1580,10 +1579,9 @@ fn dashboard_assets_for_plan(
     Ok(web_dashboard.then_some(dashboard_assets).flatten())
 }
 
+/// Shared runtime state a dynamically attached TUN device runs against.
 #[cfg(any(target_os = "macos", windows))]
-#[allow(clippy::too_many_arguments)]
-async fn run_dynamic_tun_manager(
-    mut requests: mpsc::UnboundedReceiver<DynamicTunRequest>,
+struct DynamicTunContext {
     plane: Arc<ControlPlane>,
     state: Arc<ArcSwap<RuntimeSnapshot>>,
     conn_log: Arc<ConnectionLog>,
@@ -1592,8 +1590,23 @@ async fn run_dynamic_tun_manager(
     gateway_policy: GatewayConfig,
     tcp_idle_timeout: Duration,
     udp_idle_timeout: Duration,
+}
+
+#[cfg(any(target_os = "macos", windows))]
+async fn run_dynamic_tun_manager(
+    mut requests: mpsc::UnboundedReceiver<DynamicTunRequest>,
+    context: DynamicTunContext,
     stop: CancellationToken,
 ) -> Result<()> {
+    let DynamicTunContext {
+        plane,
+        state,
+        conn_log,
+        readiness,
+        tcp_idle_timeout,
+        ..
+    } = &context;
+    let tcp_idle_timeout = *tcp_idle_timeout;
     let mut tcp: Option<TunTcpRuntime> = None;
     let mut udp: Option<TunUdpRuntime> = None;
     let mut dns_registration: Option<crate::runtime::dns::CaptureDnsRegistration> = None;
@@ -1606,10 +1619,7 @@ async fn run_dynamic_tun_manager(
                     let result = if tcp.is_some() {
                         Err(anyhow::anyhow!("managed TUN is already attached"))
                     } else {
-                        start_dynamic_tun(
-                            descriptor, plan, raw_ip, &plane, &state, &conn_log, &semaphore,
-                            &readiness, &gateway_policy, udp_idle_timeout,
-                        ).await.map(|(next_tcp, next_udp, registration)| {
+                        start_dynamic_tun(descriptor, plan, raw_ip, &context).await.map(|(next_tcp, next_udp, registration)| {
                             tcp = Some(next_tcp);
                             udp = Some(next_udp);
                             dns_registration = Some(registration);
@@ -1625,7 +1635,7 @@ async fn run_dynamic_tun_manager(
                     };
                     let result = match result {
                         Ok(()) => {
-                            let shutdown = stop_dynamic_tun(&mut tcp, &mut udp, &readiness).await;
+                            let shutdown = stop_dynamic_tun(&mut tcp, &mut udp, readiness).await;
                             dns_registration = None;
                             connections.abort_all();
                             while connections.join_next().await.is_some() {}
@@ -1644,7 +1654,7 @@ async fn run_dynamic_tun_manager(
                         Some(runtime) => runtime.shutdown().await.err(),
                         None => None,
                     };
-                    let _ = stop_dynamic_tun(&mut tcp, &mut udp, &readiness).await;
+                    let _ = stop_dynamic_tun(&mut tcp, &mut udp, readiness).await;
                     plane.report_tun_stopped(cause.as_ref());
                     dns_registration = None;
                     connections.abort_all();
@@ -1652,7 +1662,7 @@ async fn run_dynamic_tun_manager(
                     continue;
                 };
                 track_tun_connection(
-                    &mut connections, accepted, &state, &conn_log, tcp_idle_timeout,
+                    &mut connections, accepted, state, conn_log, tcp_idle_timeout,
                 );
             }
             completed = connections.join_next(), if !connections.is_empty() => {
@@ -1662,7 +1672,7 @@ async fn run_dynamic_tun_manager(
             }
         }
     }
-    let shutdown = stop_dynamic_tun(&mut tcp, &mut udp, &readiness).await;
+    let shutdown = stop_dynamic_tun(&mut tcp, &mut udp, readiness).await;
     drop(dns_registration);
     connections.abort_all();
     while connections.join_next().await.is_some() {}
@@ -1670,23 +1680,27 @@ async fn run_dynamic_tun_manager(
 }
 
 #[cfg(any(target_os = "macos", windows))]
-#[allow(clippy::too_many_arguments)]
 async fn start_dynamic_tun(
     descriptor: ManagedTunHandle,
     plan: crate::runtime::EmbeddedTunPlan,
     raw_ip: bool,
-    plane: &Arc<ControlPlane>,
-    state: &Arc<ArcSwap<RuntimeSnapshot>>,
-    conn_log: &Arc<ConnectionLog>,
-    semaphore: &Arc<tokio::sync::Semaphore>,
-    readiness: &Arc<RuntimeReadiness>,
-    gateway_policy: &GatewayConfig,
-    udp_idle_timeout: Duration,
+    context: &DynamicTunContext,
 ) -> Result<(
     TunTcpRuntime,
     TunUdpRuntime,
     crate::runtime::dns::CaptureDnsRegistration,
 )> {
+    let DynamicTunContext {
+        plane,
+        state,
+        conn_log,
+        semaphore,
+        readiness,
+        gateway_policy,
+        udp_idle_timeout,
+        ..
+    } = context;
+    let udp_idle_timeout = *udp_idle_timeout;
     let config = plan.device_config()?;
     let binding =
         crate::runtime::outbound::InterfaceBinding::new(&plan.physical_interface, false, false)?;
