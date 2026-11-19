@@ -4180,9 +4180,14 @@ async fn load(
     installed_dir: Option<&Path>,
     policy: &remote_cache::RemoteFetchPolicy,
 ) -> Result<remote_include::ProfileWithDocuments> {
-    remote_include::load_profile_documents(
-        path, options, cache_root, true, false, policy, installed_dir, None, true, false, false,
-    )
+    let load = remote_include::RemoteLoadOptions {
+        cache_only: true,
+        cache_writes: false,
+        installed_dir,
+        retain_documents: true,
+        ..remote_include::RemoteLoadOptions::new(cache_root, policy)
+    };
+    remote_include::load_profile_documents(path, options, load)
     .await
     // Parser and loader contexts can contain source URLs or raw declarations.
     // This private editor error must be safe for native UI presentation.

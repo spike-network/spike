@@ -218,7 +218,7 @@ pub mod provider {
             ProfileWithDocuments, RemoteProfileDocuments, apply_loaded_modules,
         };
         pub use crate::runtime::provider::remote_include::{
-            apply_planned_modules, load_profile_documents,
+            RemoteLoadOptions, apply_planned_modules, load_profile_documents,
         };
     }
 }

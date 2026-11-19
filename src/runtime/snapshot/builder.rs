@@ -458,15 +458,19 @@ async fn load_snapshot_inner(
                 current_platform_only: true,
                 ..Default::default()
             },
-            cache_root,
-            options.remote_cache_only,
-            options.remote_cache_writes,
-            &fetch_policy,
-            Some(installed_dir.as_path()),
-            options.module_source_overrides,
-            options.retain_profile_documents,
-            options.force_provider_refresh,
-            options.allow_stale_on_error,
+            crate::runtime::provider::remote_include::RemoteLoadOptions {
+                cache_only: options.remote_cache_only,
+                cache_writes: options.remote_cache_writes,
+                installed_dir: Some(installed_dir.as_path()),
+                source_overrides: options.module_source_overrides,
+                retain_documents: options.retain_profile_documents,
+                force_refresh: options.force_provider_refresh,
+                allow_stale_on_error: options.allow_stale_on_error,
+                ..crate::runtime::provider::remote_include::RemoteLoadOptions::new(
+                    cache_root,
+                    &fetch_policy,
+                )
+            },
         )
         .await
         .with_context(|| format!("load {}", profile_path.display()))?

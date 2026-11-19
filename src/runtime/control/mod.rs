@@ -731,15 +731,13 @@ impl ControlPlane {
         crate::runtime::provider::remote_include::load_profile_documents(
             path,
             &options,
-            generation.directory(),
-            false,
-            true,
-            &policy,
-            Some(installed.as_path()),
-            None,
-            false,
-            false,
-            false,
+            crate::runtime::provider::remote_include::RemoteLoadOptions {
+                installed_dir: Some(installed.as_path()),
+                ..crate::runtime::provider::remote_include::RemoteLoadOptions::new(
+                    generation.directory(),
+                    &policy,
+                )
+            },
         )
         .await
         .map_err(|_| {

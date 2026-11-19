@@ -83,15 +83,12 @@ async fn refreshing_shared_remote_named_sections_preserves_local_definitions() {
             load_profile_documents(
                 &path,
                 &ParseOptions::default(),
-                &cache,
-                cache_only,
-                true,
-                &policy,
-                None,
-                None,
-                true,
-                force_refresh,
-                false,
+                RemoteLoadOptions {
+                    cache_only,
+                    retain_documents: true,
+                    force_refresh,
+                    ..RemoteLoadOptions::new(&cache, &policy)
+                },
             ),
         )
         .await
@@ -197,15 +194,12 @@ async fn wildcard_remote_discovery_cache_refresh_and_conflicts() {
             load_profile_documents(
                 &path,
                 &ParseOptions::default(),
-                &cache,
-                cache_only,
-                true,
-                &policy,
-                None,
-                None,
-                true,
-                force_refresh,
-                false,
+                RemoteLoadOptions {
+                    cache_only,
+                    retain_documents: true,
+                    force_refresh,
+                    ..RemoteLoadOptions::new(&cache, &policy)
+                },
             ),
         )
         .await
@@ -248,15 +242,12 @@ async fn wildcard_remote_discovery_cache_refresh_and_conflicts() {
     let error = load_profile_documents(
         &path,
         &ParseOptions::default(),
-        &cache,
-        true,
-        false,
-        &policy,
-        None,
-        None,
-        true,
-        false,
-        false,
+        RemoteLoadOptions {
+            cache_only: true,
+            cache_writes: false,
+            retain_documents: true,
+            ..RemoteLoadOptions::new(&cache, &policy)
+        },
     )
     .await
     .err()

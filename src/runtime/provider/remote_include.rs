@@ -133,61 +133,63 @@ pub(crate) async fn load_profile_with_cache_mode(
     fetch_policy: &remote_cache::RemoteFetchPolicy,
     installed_dir: Option<&Path>,
 ) -> Result<Profile> {
-    load_profile_with_module_sources(
-        path,
-        options,
-        cache_root,
+    let load = RemoteLoadOptions {
         cache_only,
         cache_writes,
-        fetch_policy,
         installed_dir,
-        None,
-    )
-    .await
+        allow_stale_on_error: true,
+        ..RemoteLoadOptions::new(cache_root, fetch_policy)
+    };
+    Ok(load_profile_documents(path, options, load).await?.profile)
 }
 
-#[allow(clippy::too_many_arguments)]
-pub(crate) async fn load_profile_with_module_sources(
+/// Remote cache, module, and retention policy for one Profile load.
+#[derive(Clone, Copy)]
+pub struct RemoteLoadOptions<'a> {
+    pub cache_root: &'a Path,
+    pub cache_only: bool,
+    pub cache_writes: bool,
+    pub fetch_policy: &'a remote_cache::RemoteFetchPolicy,
+    pub installed_dir: Option<&'a Path>,
+    pub source_overrides: Option<&'a crate::profile::ModuleSourceOverrides>,
+    pub retain_documents: bool,
+    pub force_refresh: bool,
+    pub allow_stale_on_error: bool,
+}
+
+impl<'a> RemoteLoadOptions<'a> {
+    /// Network-enabled, cache-writing load without modules or retained documents.
+    pub fn new(cache_root: &'a Path, fetch_policy: &'a remote_cache::RemoteFetchPolicy) -> Self {
+        Self {
+            cache_root,
+            cache_only: false,
+            cache_writes: true,
+            fetch_policy,
+            installed_dir: None,
+            source_overrides: None,
+            retain_documents: false,
+            force_refresh: false,
+            allow_stale_on_error: false,
+        }
+    }
+}
+
+pub async fn load_profile_documents(
     path: &Path,
     options: &ParseOptions,
-    cache_root: &Path,
-    cache_only: bool,
-    cache_writes: bool,
-    fetch_policy: &remote_cache::RemoteFetchPolicy,
-    installed_dir: Option<&Path>,
-    source_overrides: Option<&crate::profile::ModuleSourceOverrides>,
-) -> Result<Profile> {
-    Ok(load_profile_documents(
-        path,
-        options,
+    load: RemoteLoadOptions<'_>,
+) -> Result<ProfileWithDocuments> {
+    let RemoteLoadOptions {
         cache_root,
         cache_only,
         cache_writes,
         fetch_policy,
         installed_dir,
         source_overrides,
-        false,
-        false,
-        true,
-    )
-    .await?
-    .profile)
-}
-
-#[allow(clippy::too_many_arguments)]
-pub async fn load_profile_documents(
-    path: &Path,
-    options: &ParseOptions,
-    cache_root: &Path,
-    cache_only: bool,
-    cache_writes: bool,
-    fetch_policy: &remote_cache::RemoteFetchPolicy,
-    installed_dir: Option<&Path>,
-    source_overrides: Option<&crate::profile::ModuleSourceOverrides>,
-    retain_documents: bool,
-    force_refresh: bool,
-    allow_stale_on_error: bool,
-) -> Result<ProfileWithDocuments> {
+        retain_documents,
+        force_refresh,
+        allow_stale_on_error,
+    } = load;
     let module_base = options
         .base_dir
         .as_deref()
@@ -788,15 +790,7 @@ mod tests {
             load_profile_documents(
                 &path,
                 &ParseOptions::default(),
-                &cache,
-                false,
-                true,
-                &remote_cache::RemoteFetchPolicy::default(),
-                None,
-                None,
-                false,
-                false,
-                false,
+                RemoteLoadOptions::new(&cache, &remote_cache::RemoteFetchPolicy::default()),
             ),
         )
         .await
@@ -872,7 +866,13 @@ mod tests {
         let policy = remote_cache::RemoteFetchPolicy::default();
         let load = |force| {
             load_profile_documents(
-                &path, &options, &cache, false, true, &policy, None, None, true, force, false,
+                &path,
+                &options,
+                RemoteLoadOptions {
+                    retain_documents: true,
+                    force_refresh: force,
+                    ..RemoteLoadOptions::new(&cache, &policy)
+                },
             )
         };
         let initial = load(false).await.unwrap();
