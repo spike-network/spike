@@ -1,14 +1,14 @@
 # 007 在 Rust 中接管 OpenWrt 应用事务
 
-状态：提案，待评审。兼容基线为 LuCI `6e0b6e0`，Core 基线为 `b4aa1f3`。
+状态：已评审，分阶段实施。兼容基线为 LuCI `6e0b6e0`，Core 基线为 `b4aa1f3`。
 
 ## 归属与切换
 
-在 `crates/spike-app/src/apply/` 实现 Linux CLI 子命令 `spike apply`。入口负责参数、输出和退出码，`lease`、`operation`、`worker` 管理协调生命周期；`snapshot`、`configuration`、`profile`、`core_transition`、`subscription` 管理各自的数据和事务。使用现有 JSON、tar、哈希、文件和控制客户端能力，避免新增重依赖。UCI、procd、捕获诊断和订阅下载通过现有接口接入，Rust 根据返回值推进事务；启动、动作选择、持锁和恢复均由同一协调器负责。运行时库和 FFI 无需了解 OpenWrt 布局。
+在 `crates/spike-apply` 新增独立 Linux CLI 二进制 `spike-apply`。入口负责参数、输出和退出码，`lease`、`operation`、`worker` 管理协调生命周期；`snapshot`、`configuration`、`profile`、`core_transition`、`subscription` 管理各自的数据和事务。仅链接协调器所需的轻量依赖，例如控制客户端及类型、文件/状态、tar、哈希、JSON 和 manifest 校验。render/check/doctor/capture 仍以子进程调用 `SPIKE_BINARY`（默认 `/usr/bin/spike`）。UCI、procd 和订阅下载继续经现有接口接入，Rust 统一决定动作、持锁和恢复。依赖图不得引入引擎、协议栈、smoltcp 或 DNS 实现。
 
-最终保留 `/usr/libexec/spike-apply` 作为单行 `exec` 入口，保持 rpcd、init、定时任务的调用兼容。部分迁移期间旧入口仍全量使用原实现，Rust 用测试入口验证；第五阶段一次切换并删除旧状态机。禁止运行时按能力回退 shell，也禁止拆成多次调用 Rust 来做单个事务的分支判断。
+release tarball 同时包含 `spike` 与 `spike-apply`，LuCI 的 `spike/Makefile` 将后者直接安装到 `/usr/libexec/spike-apply`，保持 rpcd、init、定时任务的路径和参数。部分迁移期间旧入口仍全量使用原实现，Rust 用测试入口验证；第五阶段一次切换并删除旧状态机。禁止运行时按能力回退 shell，也禁止拆成多次调用 Rust 来做单个事务的分支判断。
 
-**Core 可独立更新或回滚。** 包安装在受包管理的固定路径（提议 `/usr/libexec/spike-apply-coordinator`）保留同一份支持 `apply` 的 CLI，包装器调用该路径的 `apply` 子命令。运行时路径继续是 `/usr/bin/spike`，下载及回滚只以同目录 rename 替换后者；旧运行时无 `apply` 时也能接管日志。首次安装可在同一文件系统上硬链接两个路径，后续替换后的两份 inode 及回滚副本要计入 C5。设备包构建须验证落盘方式和闪存峰值（安装、升级、回滚），包括包归档是否实际保留硬链接；若无法满足 C5，在生产切换前评审协调器构建体积方案。协调器与包装器随包配对升级：包 payload 先暂存，安装步骤在同一生命周期锁下排除运行中的事务和待恢复日志，再安装兼容旧格式的协调器并原子切换入口。不能由解包过程零散覆盖活动入口。切换前中断仍可使用旧入口，切换后重启始终找到完整的新协调器。测试的 `SPIKE_BINARY` 只覆写运行时路径。worker 从已选定的协调器映像重新 exec，并继承同一个 lease。
+**Core 可独立更新或回滚。** Core install/rollback 只以同目录 rename 替换 `/usr/bin/spike`，协调器仍可处理旧运行时和既有日志。协调器只随包升级：包 payload 先暂存，安装步骤在同一生命周期锁下排除运行中的事务和待恢复日志，再原子切换协调器。测试的 `SPIKE_BINARY` 只覆写引擎路径。worker 从已选定的协调器映像重新 exec，并继承同一个 lease。
 
 ## 操作状态机
 
@@ -98,8 +98,8 @@
 
 - **阶段 2，锁与进度。** 用临时目录、测试时钟和替身 helper 运行 `test-apply-history.sh`、`test-apply-timeouts.sh` 及 lease/operation 测试。覆盖未交接、父进程退出、worker 被杀但 helper 仍持 lease、两次提交竞争、残留旧 PID 和死 owner 投影。执行测试可通过既有 `SPIKE_APPLY` 覆写或配对的测试包装器指向 Rust；保持 rpcd 和脚本的协议断言。
 - **阶段 3，配置和 Profile。** 沿用候选配置、客户端策略事务、配置恢复、Profile 恢复、来源指纹、持久状态测试。用旧 shell fixture 验证 v1/v2 日志、归档与旧平铺基线。对暂存/intent/rename/settlement 每个边界注入失败，校验配置已保存且运行失败的两种状态独立、回执重放幂等、失配不覆盖。
-- **阶段 4，Core。** 用 `test-core-recovery.sh`、`test-init-recovery.sh` 覆盖二进制替换、恢复旧可执行、状态写失败、服务原来运行和原来停止。加入不含 `apply` 的旧运行时替身，验证替换后 kill、清空 `/run` 模拟断电后 wrapper 和 boot 仍能恢复。实测 aarch64 musl 发布包与事务峰值空间。
+- **阶段 4，Core。** 用 `test-core-recovery.sh`、`test-init-recovery.sh` 覆盖二进制替换、恢复旧可执行、状态写失败、服务原来运行和原来停止。加入不含 `apply` 的旧运行时替身，验证替换后 kill、清空 `/run` 模拟断电后协调器和 boot 仍能恢复。报告 aarch64 musl release 的 `spike-apply` 实测体积（目标几 MB 以内），用 `cargo tree -p spike-apply --target aarch64-unknown-linux-musl` 核验依赖图未引入运行时及协议栈；验证发布包和事务峰值空间。
 - **阶段 5，整合。** 订阅提交、下载/更新、capture、init、前端 `.mjs` 和 `sh scripts/check.sh` 全通。下载使用本地 fixture。逐项核对 check.sh 及仓库中的专项测试，补跑未被脚本收录者。Core 按 AGENTS 验证 fmt、clippy 和相关测试；在生产切换前验证 `cargo zigbuild --target aarch64-unknown-linux-musl`，并在 Linux 验证子进程和 filesystem 行为。目标设备测试由维护者执行。
 - **保留故障注入。** 执行测试以命令路径及临时根目录替身拦截 UCI、init、网络、控制客户端及捕获，保留现有义务。内部状态通过 Rust 测试专用 hook 或 fixture 进程注入对应步骤，不在生产 CLI 提供开关。现有测试若直接 source shell 函数、读取 shell 源码断言实现细节（例如 `test_runtime_context.py`、`test_runtime_api.py`、`test_client_policy_transaction.py`），才改为 Rust 进程契约或 Rust 单元检查；单独测试提交说明原因，保留相同输入、注入轮次与原失败期待。断电模拟验证缺失 tmpfs 下的恢复协议，物理落盘保证仍由目标环境验证。
 
-阶段 1 仅提交本决策文档。各阶段单独评审后开始下一阶段。
+各阶段单独评审后开始下一阶段。
