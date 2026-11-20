@@ -10,6 +10,11 @@
 use anyhow::{Context, Result, anyhow};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+use spike_control_types::{
+    ControlDnsDelay, ControlFeatureUpdate, ControlProfilePrefetch, ControlProfiles,
+    ControlSnapshot, ControlSystemProxyBypass, ControlTailscalePendingCount,
+    ControlTailscalePublicationDiscard,
+};
 use spike_core::runtime::{
     ControlHttpCaptureSettings, ControlOutboundRequest, ControlPlane, ControlRouteExplainRequest,
     ControlThroughputTestRequest, OutboundMode, ProviderRefreshTaskNotFound,
@@ -586,11 +591,12 @@ pub(crate) async fn serve(plane: Arc<ControlPlane>, request: RuntimeRequest) -> 
         RuntimeRequest::SystemProxyBypass => {
             let (domains, set_system_socks_proxy, exclude_simple_hostnames) =
                 plane.system_proxy_settings();
-            Ok(json!({
-                "domains": domains,
-                "set_system_socks_proxy": set_system_socks_proxy,
-                "exclude_simple_hostnames": exclude_simple_hostnames,
-            }))
+            serde_json::to_value(ControlSystemProxyBypass {
+                domains,
+                set_system_socks_proxy,
+                exclude_simple_hostnames,
+            })
+            .context("serialize system proxy settings")
         }
         RuntimeRequest::Groups => {
             serde_json::to_value(plane.list_groups().await).context("serialize policy groups")
@@ -609,9 +615,10 @@ pub(crate) async fn serve(plane: Arc<ControlPlane>, request: RuntimeRequest) -> 
         }
         RuntimeRequest::Panels => Ok(plane.panels()),
         RuntimeRequest::RefreshPanel { name, trigger } => plane.refresh_panel(&name, trigger).await,
-        RuntimeRequest::Profiles => Ok(json!({
-            "profiles": plane.list_profile_names().await,
-        })),
+        RuntimeRequest::Profiles => serde_json::to_value(ControlProfiles {
+            profiles: plane.list_profile_names().await,
+        })
+        .context("serialize profile names"),
         RuntimeRequest::Providers => {
             serde_json::to_value(plane.list_providers()).context("serialize external resources")
         }
@@ -717,16 +724,17 @@ pub(crate) async fn serve(plane: Arc<ControlPlane>, request: RuntimeRequest) -> 
             after_log,
             event_limit,
             log_limit,
-        } => Ok(json!({
-            "status": plane.status(),
-            "readiness": plane.readiness(),
-            "metrics": plane.metrics().await,
-            "groups": plane.list_groups().await,
-            "profiles": plane.list_profile_names().await,
-            "connections": plane.connections().await,
-            "events": plane.recent_events(after_event, event_limit),
-            "logs": plane.recent_logs(after_log, log_limit),
-        })),
+        } => serde_json::to_value(ControlSnapshot {
+            status: plane.status(),
+            readiness: plane.readiness(),
+            metrics: plane.metrics().await,
+            groups: plane.list_groups().await,
+            profiles: plane.list_profile_names().await,
+            connections: plane.connections().await,
+            events: plane.recent_events(after_event, event_limit),
+            logs: plane.recent_logs(after_log, log_limit),
+        })
+        .context("serialize runtime snapshot"),
         RuntimeRequest::SetOutbound { mode, policy } => serde_json::to_value(
             plane
                 .set_outbound(ControlOutboundRequest { mode, policy })
@@ -829,14 +837,16 @@ pub(crate) async fn serve(plane: Arc<ControlPlane>, request: RuntimeRequest) -> 
                 .discard_unpublished_editor_tailscale_publication(id)
                 .await
                 .map_err(|_| anyhow!("Editor unpublished publication cleanup failed"))?;
-            Ok(serde_json::json!({"discarded": discarded}))
+            serde_json::to_value(ControlTailscalePublicationDiscard { discarded })
+                .context("serialize publication cleanup")
         }
         RuntimeRequest::InspectEditorTailscalePendingCount => {
             let count = EditorControl::new(&plane)
                 .inspect_editor_tailscale_pending_count()
                 .await
                 .map_err(|_| anyhow!("Editor identity staging inspection failed"))?;
-            Ok(serde_json::json!({"count": count}))
+            serde_json::to_value(ControlTailscalePendingCount { count })
+                .context("serialize pending identity count")
         }
         RuntimeRequest::StartProviderRefresh { id, ids } => {
             serde_json::to_value(plane.start_embedded_provider_refresh_request(
@@ -887,7 +897,8 @@ pub(crate) async fn serve(plane: Arc<ControlPlane>, request: RuntimeRequest) -> 
         }
         RuntimeRequest::PrefetchProfileIncludes { path } => {
             let prefetched = plane.prefetch_profile_includes(&path).await?;
-            Ok(json!({ "prefetched": prefetched }))
+            serde_json::to_value(ControlProfilePrefetch { prefetched })
+                .context("serialize include prefetch")
         }
         RuntimeRequest::SwitchProfile {
             name,
@@ -927,7 +938,9 @@ pub(crate) async fn serve(plane: Arc<ControlPlane>, request: RuntimeRequest) -> 
         }
         RuntimeRequest::DnsCache => Ok(plane.dns_cache().await),
         RuntimeRequest::DnsDelay => match plane.dns_delay_ms().await {
-            Ok(delay_ms) => Ok(json!({ "delay_ms": delay_ms })),
+            Ok(delay_ms) => {
+                serde_json::to_value(ControlDnsDelay { delay_ms }).context("serialize DNS delay")
+            }
             Err(error) => anyhow::bail!("DNS delay probe failed: {error}"),
         },
         RuntimeRequest::ExplainRoute { request } => {
@@ -962,12 +975,15 @@ pub(crate) async fn serve(plane: Arc<ControlPlane>, request: RuntimeRequest) -> 
             "features": plane.feature_states(),
         }))
         .context("serialize runtime features"),
-        RuntimeRequest::SetFeature { name, enabled } => serde_json::to_value(json!({
-            "ok": true,
-            "name": name,
-            "enabled": plane.set_feature_enabled(&name, enabled).await?,
-        }))
-        .context("serialize feature update"),
+        RuntimeRequest::SetFeature { name, enabled } => {
+            let enabled = plane.set_feature_enabled(&name, enabled).await?;
+            serde_json::to_value(ControlFeatureUpdate {
+                ok: true,
+                name,
+                enabled,
+            })
+            .context("serialize feature update")
+        }
         RuntimeRequest::SetHostFeatures {
             system_proxy,
             enhanced_mode,

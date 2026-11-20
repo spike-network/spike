@@ -21,6 +21,7 @@ panic-test-hook = []
 anyhow = "1"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+spike-control-types = { path = "../spike-control-types" }
 spike-core = { path = "../..", default-features = false }
 spike-editor = { path = "../spike-editor", default-features = false }
 tokio = { version = "1", features = ["rt-multi-thread", "sync", "time"] }

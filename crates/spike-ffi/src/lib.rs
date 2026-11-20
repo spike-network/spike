@@ -3022,6 +3022,52 @@ mod tests {
         std::fs::remove_dir_all(root).unwrap();
     }
 
+    /// Typed responses must decode and re-encode to exactly what Core sends,
+    /// so hosts reading them see the same wire the string API always had.
+    #[test]
+    fn typed_responses_reserialize_to_the_wire_bytes() {
+        use spike_control_types::{
+            ControlDnsCache, ControlFeatureUpdate, ControlModuleInventory, ControlProfiles,
+            ControlSnapshot, ControlSystemProxyBypass,
+        };
+        fn same<T: serde::Serialize + serde::de::DeserializeOwned>(wire: serde_json::Value) {
+            let typed: T = serde_json::from_value(wire.clone()).unwrap();
+            // Core sends `Value`s (sorted keys), so compare through `Value`.
+            assert_eq!(
+                serde_json::to_string(&serde_json::to_value(&typed).unwrap()).unwrap(),
+                serde_json::to_string(&wire).unwrap()
+            );
+        }
+        let (runtime, root, _) = start_test_runtime_with_mitm("");
+        same::<ControlSystemProxyBypass>(
+            runtime.request(RuntimeRequest::SystemProxyBypass).unwrap(),
+        );
+        same::<ControlProfiles>(runtime.request(RuntimeRequest::Profiles).unwrap());
+        same::<ControlSnapshot>(
+            runtime
+                .request(RuntimeRequest::Snapshot {
+                    after_event: 0,
+                    after_log: 0,
+                    event_limit: 150,
+                    log_limit: 250,
+                })
+                .unwrap(),
+        );
+        same::<ControlModuleInventory>(runtime.request(RuntimeRequest::Modules).unwrap());
+        same::<ControlDnsCache>(runtime.request(RuntimeRequest::DnsCache).unwrap());
+        let update = runtime
+            .request(RuntimeRequest::SetFeature {
+                name: "rewrite".into(),
+                enabled: false,
+            })
+            .unwrap();
+        same::<ControlFeatureUpdate>(update.clone());
+        assert_eq!(update["name"], "rewrite");
+        runtime.control.shutdown();
+        runtime.join();
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
     #[test]
     fn embedded_system_proxy_settings_follow_profile_reload() {
         let (runtime, root, _) = start_test_runtime_with_mitm("");

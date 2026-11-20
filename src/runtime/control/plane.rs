@@ -183,7 +183,11 @@ impl ControlPlane {
         };
         self.events.publish(
             "host-feature.request",
-            serde_json::json!({ "id": id, "name": name, "enabled": enabled }),
+            spike_control_types::ControlHostFeatureRequest {
+                id,
+                name: name.to_owned(),
+                enabled,
+            },
         );
         let result = tokio::time::timeout(Duration::from_secs(15), receiver).await;
         let applied = result

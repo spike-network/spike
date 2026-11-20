@@ -2631,6 +2631,160 @@ pub struct ControlLogs {
     pub entries: Vec<ControlLogEntry>,
 }
 
+/// Embedded-runtime response types: the shapes `spike-ffi` answers for host
+/// requests that have no HTTP Control API counterpart. They are not part of
+/// the published schema.
+///
+/// `profiles` response: names of the installed profiles.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+pub struct ControlProfiles {
+    pub profiles: Vec<String>,
+}
+
+/// `snapshot` response: the pieces a host needs for a full refresh, read
+/// together so they describe one moment.
+///
+/// The gateway parameter is the same one [`ControlStatusPayload`] takes.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[serde(bound(serialize = "G: Serialize", deserialize = "G: Deserialize<'de>"))]
+pub struct ControlSnapshot<G = ControlGatewayPlan> {
+    pub status: ControlStatusPayload<G>,
+    pub readiness: ControlReadiness,
+    pub metrics: ControlMetrics,
+    pub groups: ControlGroups,
+    pub profiles: Vec<String>,
+    pub connections: ControlConnections,
+    pub events: ControlEvents,
+    pub logs: ControlLogs,
+}
+
+/// `dns_delay` response.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+pub struct ControlDnsDelay {
+    pub delay_ms: u64,
+}
+
+/// `system_proxy_bypass` response: the system proxy settings of the loaded profile.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+pub struct ControlSystemProxyBypass {
+    pub domains: Vec<String>,
+    pub set_system_socks_proxy: bool,
+    pub exclude_simple_hostnames: bool,
+}
+
+/// `set_feature` response: the state the feature ended up in.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+pub struct ControlFeatureUpdate {
+    pub ok: bool,
+    pub name: String,
+    pub enabled: bool,
+}
+
+/// `host-feature.request` event data: Core asks the host to switch a feature
+/// it owns and waits for `complete_host_feature_request`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+pub struct ControlHostFeatureRequest {
+    pub id: u64,
+    pub name: String,
+    pub enabled: bool,
+}
+
+/// `inspect_editor_tailscale_pending_count` response.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+pub struct ControlTailscalePendingCount {
+    pub count: usize,
+}
+
+/// `discard_unpublished_editor_tailscale_publication` response.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+pub struct ControlTailscalePublicationDiscard {
+    pub discarded: bool,
+}
+
+/// `prefetch_profile_includes` response: whether there were remote includes to fetch.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+pub struct ControlProfilePrefetch {
+    pub prefetched: bool,
+}
+
+/// `modules` response. Entries stay opaque: installed and local modules are
+/// built by different producers and carry parsed module metadata that hosts
+/// read key by key.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+pub struct ControlModuleInventory {
+    pub ok: bool,
+    pub enabled: Vec<String>,
+    pub available: Vec<String>,
+    pub modules: Vec<Value>,
+    pub declarations_inspected: bool,
+    pub profile_path: std::path::PathBuf,
+}
+
+/// Names of one named section (`read_profile_named_section_names` and its
+/// cached form). `items` carries per-name origin details and stays opaque.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+pub struct ControlNamedSectionNames {
+    /// `loaded` for the running snapshot, `cached` for downloaded sources.
+    pub kind: String,
+    pub profile_path: std::path::PathBuf,
+    pub revision: Option<u64>,
+    pub binding: Option<String>,
+    pub section: String,
+    pub names: Vec<String>,
+    #[serde(default)]
+    pub items: Value,
+}
+
+/// `dns_cache` response: cached answers plus the record table Core builds from
+/// local host mappings, system entries and the cache itself. Core always sends
+/// both tables; decoding tolerates a missing one so a host can still read an
+/// older cache-only dump.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+pub struct ControlDnsCache {
+    #[serde(default, rename = "dnsCache")]
+    pub cache: Vec<ControlDnsCacheEntry>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub records: Option<Vec<ControlDnsRecord>>,
+}
+
+/// A cached answer and the seconds left before Core drops it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+pub struct ControlDnsCacheEntry {
+    pub domain: String,
+    #[serde(default)]
+    pub address: Vec<String>,
+    #[serde(default)]
+    pub expires: u64,
+}
+
+/// One row of the DNS record table; `kind` is `local`, `system` or `dynamic`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+pub struct ControlDnsRecord {
+    pub kind: String,
+    pub domain: String,
+    #[serde(default)]
+    pub value: Vec<String>,
+    pub server: Option<String>,
+    pub interface: Option<String>,
+    pub comment: Option<String>,
+    /// Seconds left before the answer expires; absent for static records.
+    pub expires: Option<u64>,
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2899,5 +3053,45 @@ mod tests {
         .unwrap();
         assert!(issue.args.is_empty());
         assert!(serde_json::to_value(&issue).unwrap().get("args").is_none());
+    }
+
+    #[test]
+    fn embedded_response_types_keep_the_wire_shape() {
+        use serde_json::json;
+        fn same<T: Serialize + serde::de::DeserializeOwned>(wire: Value) {
+            let typed: T = serde_json::from_value(wire.clone()).unwrap();
+            assert_eq!(serde_json::to_value(&typed).unwrap(), wire);
+        }
+        same::<ControlProfiles>(json!({"profiles": ["a.conf", "b.conf"]}));
+        same::<ControlDnsDelay>(json!({"delay_ms": 12}));
+        same::<ControlSystemProxyBypass>(json!({
+            "domains": ["*.example.test"],
+            "set_system_socks_proxy": true,
+            "exclude_simple_hostnames": false,
+        }));
+        same::<ControlFeatureUpdate>(json!({"ok": true, "name": "mitm", "enabled": false}));
+        same::<ControlHostFeatureRequest>(
+            json!({"id": 3, "name": "system_proxy", "enabled": true}),
+        );
+        same::<ControlTailscalePendingCount>(json!({"count": 2}));
+        same::<ControlTailscalePublicationDiscard>(json!({"discarded": true}));
+        same::<ControlProfilePrefetch>(json!({"prefetched": false}));
+        same::<ControlModuleInventory>(json!({
+            "ok": true, "enabled": ["m"], "available": ["m"],
+            "modules": [{"name": "m", "source": "installed"}],
+            "declarations_inspected": true, "profile_path": "/profiles/a.conf",
+        }));
+        same::<ControlNamedSectionNames>(json!({
+            "kind": "loaded", "profile_path": "/profiles/a.conf", "revision": 4,
+            "binding": null, "section": "Tailscale", "names": ["Mock"], "items": [],
+        }));
+        same::<ControlDnsCache>(json!({
+            "dnsCache": [{"domain": "mock.example.test", "address": ["192.0.2.1"], "expires": 60}],
+            "records": [{
+                "kind": "dynamic", "domain": "mock.example.test", "value": ["192.0.2.1"],
+                "server": "192.0.2.53", "interface": null, "comment": null, "expires": 60,
+            }],
+        }));
+        same::<ControlDnsCache>(json!({"dnsCache": []}));
     }
 }
