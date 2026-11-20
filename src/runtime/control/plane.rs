@@ -1500,11 +1500,11 @@ impl ControlPlane {
         }
     }
 
-    /// Announced revisions behind `GET /spike/refresh/stream`.
-    pub(crate) fn refresh_changes(
+    /// Announced revisions behind `GET /spike/refresh/stream`; in-process
+    /// hosts read the same announcements without HTTP.
+    pub fn refresh_changes(
         &self,
-    ) -> tokio::sync::watch::Receiver<crate::runtime::observability::refresh::RefreshRevisions>
-    {
+    ) -> tokio::sync::watch::Receiver<crate::runtime::RefreshRevisions> {
         self.conn_log.refresh_changes()
     }
 

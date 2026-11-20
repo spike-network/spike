@@ -230,6 +230,7 @@ pub use limits::{
     MAX_CONFIGURED_TIMEOUT, RuntimeLimits,
 };
 pub use listen::{ListenPlan, UnsafeListenerConfiguration};
+pub use observability::refresh::RefreshRevisions;
 pub use observability::subscriber::LogFormat;
 pub use outbound::wireguard::editor::{
     WireGuardBlockChange, WireGuardPeerEditorDefinition, parse_wireguard_editor_peers,

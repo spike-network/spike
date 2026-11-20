@@ -32,7 +32,7 @@ use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 use std::time::Duration;
 use tokio::runtime::{Builder, Handle, Runtime};
-use tokio::sync::broadcast;
+use tokio::sync::{broadcast, watch};
 
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -183,6 +183,7 @@ impl<T> Response<T> {
 
 struct RuntimeState {
     event_receiver: Option<broadcast::Receiver<Arc<spike_core::runtime::ControlEvent>>>,
+    refresh_receiver: Option<watch::Receiver<spike_core::runtime::RefreshRevisions>>,
     thread: Option<JoinHandle<()>>,
 }
 
@@ -264,6 +265,7 @@ impl SpikeRuntime {
             executor,
             state: Mutex::new(RuntimeState {
                 event_receiver: None,
+                refresh_receiver: None,
                 thread: Some(thread),
             }),
             exited: Mutex::new(exited),
@@ -291,6 +293,9 @@ impl SpikeRuntime {
         let mut state = lock(&self.state);
         if state.event_receiver.is_none() {
             state.event_receiver = Some(plane.subscribe_events());
+        }
+        if state.refresh_receiver.is_none() {
+            state.refresh_receiver = Some(plane.refresh_changes());
         }
         serde_json::to_value(plane.readiness()).context("serialize runtime readiness")
     }
@@ -364,6 +369,27 @@ impl SpikeRuntime {
             }
         });
         lock(&self.state).event_receiver = Some(receiver);
+        result
+    }
+
+    /// Waits up to `timeout` for the next coalesced list-change announcement,
+    /// the in-process counterpart of `GET /spike/refresh/stream`. Returns the
+    /// announced revisions, or `null` on timeout. Announcements made while no
+    /// call is waiting collapse into the newest one.
+    fn next_refresh(&self, timeout: Duration) -> Result<Value> {
+        let mut receiver = lock(&self.state)
+            .refresh_receiver
+            .take()
+            .context("wait for runtime readiness before reading refresh announcements")?;
+        let result = self.executor.block_on(async {
+            match tokio::time::timeout(timeout, receiver.changed()).await {
+                Ok(Ok(())) => serde_json::to_value(*receiver.borrow_and_update())
+                    .context("serialize refresh announcement"),
+                Ok(Err(_)) => Err(anyhow!("refresh announcements closed")),
+                Err(_) => Ok(Value::Null),
+            }
+        });
+        lock(&self.state).refresh_receiver = Some(receiver);
         result
     }
 

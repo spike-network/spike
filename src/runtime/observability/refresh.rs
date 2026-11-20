@@ -17,7 +17,7 @@ const CHANGE_NOTIFY_INTERVAL: Duration = Duration::from_millis(200);
 
 /// Newest announced revision of each list.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize)]
-pub(crate) struct RefreshRevisions {
+pub struct RefreshRevisions {
     pub connections: u64,
     pub http_capture: u64,
 }

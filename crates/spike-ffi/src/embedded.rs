@@ -128,6 +128,14 @@ impl EmbeddedRuntime {
         envelope(self.runtime.next_event(timeout))
     }
 
+    /// Waits up to `timeout` for the next list-change announcement, as
+    /// `GET /spike/refresh/stream` delivers it: `{"connections": revision,
+    /// "http_capture": revision}`, or a `null` result on timeout. Only one
+    /// thread may wait at a time.
+    pub fn next_refresh_json(&self, timeout: Duration) -> String {
+        envelope(self.runtime.next_refresh(timeout))
+    }
+
     /// Requests a graceful shutdown without waiting for it.
     pub fn shutdown(&self) {
         self.runtime.control.shutdown();
@@ -277,9 +285,10 @@ mod tests {
              [Proxy Group]\nmock-group = select, mock-proxy\n[Rule]\nFINAL,DIRECT\n",
         )
         .unwrap();
+        let mixed_port = reserve_port();
         let config = json!({
             "profile_path": profile,
-            "mixed_port": reserve_port(),
+            "mixed_port": mixed_port,
             "dashboard_api_port": reserve_port(),
             "dashboard_api_token": "mock-secret",
             "cache_dir": root.join("cache"),
@@ -329,6 +338,23 @@ mod tests {
 
         let idle = parse(&runtime.next_event_json(Duration::from_millis(1)));
         assert_eq!(idle["ok"], true);
+
+        // A proxied connection is announced on the refresh channel.
+        let idle = parse(&runtime.next_refresh_json(Duration::from_millis(1)));
+        assert_eq!(idle, json!({"ok": true, "result": null}));
+        let mut client = std::net::TcpStream::connect((Ipv4Addr::LOCALHOST, mixed_port)).unwrap();
+        std::io::Write::write_all(
+            &mut client,
+            b"CONNECT 127.0.0.1:19999 HTTP/1.1\r\nHost: 127.0.0.1:19999\r\n\r\n",
+        )
+        .unwrap();
+        let announced = (0..50)
+            .map(|_| parse(&runtime.next_refresh_json(Duration::from_millis(100))))
+            .find(|refresh| refresh["result"]["connections"].as_u64().unwrap_or(0) > 0)
+            .expect("connection change is announced");
+        assert_eq!(announced["ok"], true);
+        assert!(announced["result"]["http_capture"].is_u64());
+        drop(client);
         assert!(!runtime.wait_stopped(Duration::from_millis(1)));
 
         runtime.shutdown();
