@@ -28,6 +28,8 @@ use crate::{editor_publication, profile_editor};
 
 const DEFAULT_EVENT_LIMIT: usize = 512;
 const DEFAULT_LOG_LIMIT: usize = 512;
+/// Longest a `wait_refresh` request holds before answering `null`.
+const MAX_REFRESH_WAIT: Duration = Duration::from_secs(60);
 
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -374,6 +376,11 @@ pub enum RuntimeRequest {
         id: u64,
     },
     ResumeResourceSchedulers,
+    /// Long-polls the announcements behind `GET /spike/refresh/stream`.
+    WaitRefresh {
+        after: Option<spike_core::runtime::RefreshRevisions>,
+        timeout_ms: u64,
+    },
     CancelGroupTest {
         id: u64,
     },
@@ -864,6 +871,9 @@ pub(crate) async fn serve(plane: Arc<ControlPlane>, request: RuntimeRequest) -> 
             plane.resume_resource_schedulers();
             Ok(serde_json::json!({}))
         }
+        RuntimeRequest::WaitRefresh { after, timeout_ms } => {
+            wait_refresh(&plane, after, Duration::from_millis(timeout_ms)).await
+        }
         RuntimeRequest::CancelGroupTest { id } => serde_json::to_value(
             plane
                 .cancel_group_test(id)
@@ -1150,5 +1160,26 @@ pub(crate) async fn serve(plane: Arc<ControlPlane>, request: RuntimeRequest) -> 
                 )
                 .await
         }
+    }
+}
+
+/// Answers at once when the announced revisions differ from `after`, so no
+/// announcement is lost between two requests; otherwise waits for the next
+/// one. `null` when none arrives within `timeout`.
+async fn wait_refresh(
+    plane: &ControlPlane,
+    after: Option<spike_core::runtime::RefreshRevisions>,
+    timeout: Duration,
+) -> Result<Value> {
+    let mut changes = plane.refresh_changes();
+    let current = *changes.borrow_and_update();
+    if after.is_some_and(|after| after != current) {
+        return serde_json::to_value(current).context("serialize refresh announcement");
+    }
+    match tokio::time::timeout(timeout.min(MAX_REFRESH_WAIT), changes.changed()).await {
+        Ok(Ok(())) => serde_json::to_value(*changes.borrow_and_update())
+            .context("serialize refresh announcement"),
+        Ok(Err(_)) => Err(anyhow!("refresh announcements closed")),
+        Err(_) => Ok(Value::Null),
     }
 }

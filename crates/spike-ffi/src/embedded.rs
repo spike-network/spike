@@ -342,6 +342,8 @@ mod tests {
         // A proxied connection is announced on the refresh channel.
         let idle = parse(&runtime.next_refresh_json(Duration::from_millis(1)));
         assert_eq!(idle, json!({"ok": true, "result": null}));
+        let idle = parse(&runtime.request_json(r#"{"command":"wait_refresh","timeout_ms":1}"#));
+        assert_eq!(idle, json!({"ok": true, "result": null}));
         let mut client = std::net::TcpStream::connect((Ipv4Addr::LOCALHOST, mixed_port)).unwrap();
         std::io::Write::write_all(
             &mut client,
@@ -354,6 +356,14 @@ mod tests {
             .expect("connection change is announced");
         assert_eq!(announced["ok"], true);
         assert!(announced["result"]["http_capture"].is_u64());
+        // A host that saw older revisions is answered at once.
+        let behind = parse(&runtime.request_json(
+            r#"{"command":"wait_refresh","after":{"connections":0,"http_capture":0},"timeout_ms":60000}"#,
+        ));
+        assert!(
+            behind["result"]["connections"].as_u64().unwrap() > 0,
+            "{behind}"
+        );
         drop(client);
         assert!(!runtime.wait_stopped(Duration::from_millis(1)));
 

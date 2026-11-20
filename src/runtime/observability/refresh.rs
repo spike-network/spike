@@ -5,7 +5,7 @@
 //! subscribers. Front ends subscribe explicitly through
 //! `GET /spike/refresh/stream`.
 
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::Duration;
@@ -16,7 +16,7 @@ use tokio::sync::watch;
 const CHANGE_NOTIFY_INTERVAL: Duration = Duration::from_millis(200);
 
 /// Newest announced revision of each list.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RefreshRevisions {
     pub connections: u64,
     pub http_capture: u64,

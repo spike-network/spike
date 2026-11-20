@@ -625,6 +625,11 @@ char *spike_runtime_wait_ready_timeout(SpikeRuntime *runtime, uint64_t timeout_m
  * probes using the existing policy tester. The result is an array of
  * ControlGroupTestResult records (member,ok,latency_ms,error,...), in request
  * order. No profile settings or permanent test URL is changed. */
+/* wait_refresh {after?:{connections,http_capture},timeout_ms} long-polls the
+ * coalesced list-change announcements behind GET /spike/refresh/stream. It
+ * answers {connections,http_capture} revisions at once when they differ from
+ * after, otherwise with the next announcement, or null after timeout_ms
+ * (capped at 60000). Use spike_runtime_request_async so no thread blocks. */
 /* add_temporary_rule {rule} adds one validated rule line ahead of profile rules
  * and returns {id}. Temporary rules stay in memory across profile reloads and are
  * never written to the profile. */
