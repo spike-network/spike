@@ -18,7 +18,6 @@ import {
   type ControlOutboundMode,
   type ControlOutboundRequest,
   type ControlProviderRefreshTask,
-  type ConnectionsResponse,
   type Group,
   type GroupsResponse,
   LEGACY_GROUP_TEST_TIMEOUT_MS,
@@ -38,6 +37,7 @@ import { LanguageSwitcher, Message, useTranslate } from "./i18n";
 import { ThemeSwitcher } from "./theme-switcher";
 import { RequestScope } from "@/lib/request-scope";
 import { RefreshQueue } from "@/lib/refresh-queue";
+import { ConnectionFeed, sameRevisions, type RefreshSummary } from "@/lib/connection-feed";
 import { EventsView } from "./dashboard-events";
 import { type EventDestination } from "./event-navigation";
 import { LogsView } from "./dashboard-logs";
@@ -61,6 +61,38 @@ import {
   mergePersistedProbeResults,
   shouldAcceptGroupTask,
 } from "./dashboard-model";
+
+const RUNTIME_RELOAD_MAX_AGE_MS = 60_000;
+
+/**
+ * Calls `refresh` whenever `GET /spike/refresh/stream` announces a connection
+ * revision other than the one applied, and reconnects after a fixed delay.
+ * The first event of each stream is compared for inequality because a new Core
+ * process restarts its revisions.
+ */
+async function followRefreshStream(
+  connection: ConnectionConfig,
+  feed: ConnectionFeed,
+  signal: AbortSignal,
+  refresh: () => Promise<void>,
+) {
+  while (!signal.aborted) {
+    let first = true;
+    try {
+      await consumeSse(connection, "/spike/refresh/stream", signal, (message) => {
+        if (message.event !== "refresh") return;
+        const revision = (message.data as { connections?: unknown } | null)?.connections;
+        if (typeof revision !== "number") return;
+        if (first ? revision !== feed.revision : revision > feed.revision) void refresh();
+        first = false;
+      });
+    } catch {
+      // Reconnect below; the poll keeps the list current meanwhile.
+    }
+    if (signal.aborted) return;
+    await reconnectDelay(signal);
+  }
+}
 
 // UI-facing aliases for the upstream types; shapes match the old BFF exactly.
 export function Dashboard() {
@@ -93,6 +125,15 @@ export function Dashboard() {
   } | null>(null);
   const groupTaskRefreshTimer = useRef<number | null>(null);
   const connectionEpoch = useRef(0);
+  // Incremental connection reads and revision checks (features.refresh_model).
+  const connectionFeed = useMemo(
+    () =>
+      connection
+        ? new ConnectionFeed((path, signal) => apiFetch(connection, path, { signal }))
+        : null,
+    [connection],
+  );
+  const lastRuntimeSummary = useRef<{ summary: RefreshSummary; at: number } | null>(null);
   const [requests] = useState(() => new RequestScope<ConnectionConfig>());
   /** Latest group membership passed to the legacy result adapter. */
   const groupsRef = useRef<Group[]>([]);
@@ -255,7 +296,13 @@ export function Dashboard() {
             setError("");
             return;
           }
-          const payload = await loadOverviewFromApi(connection, ticket.signal, false);
+          const summary = (await connectionFeed?.summary(ticket.signal)) ?? null;
+          const payload = await loadOverviewFromApi(
+            connection,
+            ticket.signal,
+            false,
+            connectionFeed ? (signal) => connectionFeed.read(signal) : undefined,
+          );
           if (!ticket.current()) return;
           if (
             namespace !== eventNamespace.current &&
@@ -273,6 +320,7 @@ export function Dashboard() {
             );
           }
           setOverview(payload);
+          lastRuntimeSummary.current = summary && { summary, at: Date.now() };
           setProbeResults((current) => mergePersistedProbeResults(current, payload.groups.groups));
           groupHealthRefreshNeeded.current = false;
           setError("");
@@ -284,7 +332,15 @@ export function Dashboard() {
       });
       if (ticket.current()) setRefreshing(false);
     },
-    [connection, requests, runtimeRefresh, adoptEventNamespace, loadEvents, loadLogs],
+    [
+      connection,
+      connectionFeed,
+      requests,
+      runtimeRefresh,
+      adoptEventNamespace,
+      loadEvents,
+      loadLogs,
+    ],
   );
 
   const loadOverview = useCallback((quiet = false) => loadRuntime(quiet), [loadRuntime]);
@@ -521,7 +577,17 @@ export function Dashboard() {
     document.addEventListener("visibilitychange", onVisible);
     const timer = window.setInterval(
       () => {
-        if (!document.hidden) void loadOverview(true);
+        if (document.hidden) return;
+        void (async () => {
+          // With the refresh model a cheap summary says whether anything moved;
+          // an unchanged runtime is still reloaded once a minute.
+          const last = lastRuntimeSummary.current;
+          if (last && Date.now() - last.at < RUNTIME_RELOAD_MAX_AGE_MS) {
+            const summary = await connectionFeed?.summary();
+            if (summary && sameRevisions(summary, last.summary)) return;
+          }
+          void loadOverview(true);
+        })();
       },
       overview?.capabilities.runtime_event_stream ? 30000 : 5000,
     );
@@ -530,29 +596,47 @@ export function Dashboard() {
       window.clearInterval(timer);
       document.removeEventListener("visibilitychange", onVisible);
     };
-  }, [phase, connection, loadOverview, overview?.capabilities.runtime_event_stream]);
+  }, [
+    phase,
+    connection,
+    connectionFeed,
+    loadOverview,
+    overview?.capabilities.runtime_event_stream,
+  ]);
 
   // Connection speeds come from successive snapshots, so the connection list
-  // refreshes every second while it is on screen.
+  // keeps reading every second while it is on screen. With the refresh model a
+  // read is a change feed, and the refresh stream brings structural changes
+  // in between.
   useEffect(() => {
-    if (phase !== "connected" || !connection || tab !== "connections") return;
+    if (phase !== "connected" || !connection || !connectionFeed || tab !== "connections") return;
+    const feed = connectionFeed;
+    const ticketFor = () => requests.capture(connection, "connections");
     const refresh = async () => {
       if (document.hidden) return;
-      const ticket = requests.capture(connection, "connections");
+      const ticket = ticketFor();
       if (!ticket) return;
       try {
-        const connections = await apiFetch<ConnectionsResponse>(connection, "/spike/connections", {
-          signal: ticket.signal,
-        });
+        const connections = await feed.read(ticket.signal);
         if (!ticket.current()) return;
         setOverview((current) => (current ? { ...current, connections } : current));
       } catch {
         // The regular runtime refresh reports a failing Control API.
       }
     };
-    const timer = window.setInterval(() => void refresh(), 1000);
-    return () => window.clearInterval(timer);
-  }, [phase, connection, tab, requests]);
+    const controller = new AbortController();
+    let timer: number | undefined;
+    void (async () => {
+      const incremental = await feed.supported(controller.signal).catch(() => false);
+      if (controller.signal.aborted) return;
+      timer = window.setInterval(() => void refresh(), 1000);
+      if (incremental) void followRefreshStream(connection, feed, controller.signal, refresh);
+    })();
+    return () => {
+      controller.abort();
+      window.clearInterval(timer);
+    };
+  }, [phase, connection, connectionFeed, tab, requests]);
 
   useEffect(() => {
     if (phase === "connected" && connection && tab === "events") void loadEvents();

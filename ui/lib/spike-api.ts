@@ -911,13 +911,16 @@ export async function loadOverview(
   config: ConnectionConfig,
   signal?: AbortSignal,
   includeMetrics = true,
+  readConnections?: (signal: AbortSignal) => Promise<ConnectionsResponse>,
 ): Promise<Overview> {
   const batch = new AbortController();
   signal = signal ? AbortSignal.any([signal, batch.signal]) : batch.signal;
   const pending = [
     apiFetch<StatusResponse>(config, "/spike/status", { signal }),
     apiFetch<GroupsResponse>(config, "/spike/groups", { signal }),
-    apiFetch<ConnectionsResponse>(config, "/spike/connections", { signal }),
+    readConnections
+      ? readConnections(signal)
+      : apiFetch<ConnectionsResponse>(config, "/spike/connections", { signal }),
     optionalProbe<ControlLogs>(config, "/spike/logs?limit=1", signal),
     optionalProbe<ControlEvents>(config, "/spike/events?limit=1", signal),
     optionalProbe<ControlGroupTestTasks>(config, "/spike/group-tests?limit=1", signal),
