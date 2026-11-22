@@ -25,6 +25,8 @@ mod publication;
 #[cfg(unix)]
 mod release;
 #[cfg(unix)]
+mod signal;
+#[cfg(unix)]
 mod snapshot;
 #[cfg(unix)]
 mod source;

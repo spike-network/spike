@@ -12,7 +12,7 @@ use crate::host::{flag, value};
 use crate::journal::{self, exists};
 use crate::lease::read_regular;
 use crate::operation::{Record, ResultState};
-use crate::{proof, publication, release, snapshot, worker};
+use crate::{proof, publication, release, snapshot};
 
 pub(crate) fn run(session: &mut Session<'_>, action: &str, argument: &str) -> Result<(), String> {
     let paths = session.host.paths;
@@ -397,7 +397,7 @@ fn global_sync() -> io::Result<()> {
 }
 
 fn check_interrupted() -> Result<(), String> {
-    if worker::interrupted() {
+    if crate::signal::interrupted() {
         Err("The apply worker exited unexpectedly".into())
     } else {
         Ok(())

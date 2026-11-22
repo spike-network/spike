@@ -188,7 +188,7 @@ pub(crate) fn mutate(session: &mut Session<'_>, name: &str, deleting: bool) -> R
             return Ok(());
         }
     } else {
-        if crate::worker::interrupted() {
+        if crate::signal::interrupted() {
             return undo_file(session, &journal, "The Profile worker exited before commit");
         }
         journal

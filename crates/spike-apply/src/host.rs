@@ -559,7 +559,7 @@ pub(crate) fn wait_tick() -> io::Result<()> {
 }
 
 fn poll_tick(interruptible: bool) -> io::Result<()> {
-    use crate::worker::interrupted;
+    use crate::signal::interrupted;
     if interruptible && interrupted() {
         return Err(io::ErrorKind::Interrupted.into());
     }

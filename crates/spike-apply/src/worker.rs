@@ -3,13 +3,13 @@ use std::io::{self, Read};
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::Path;
 use std::process::{Command, Stdio};
-use std::sync::atomic::{AtomicI32, Ordering};
 
 use serde_json::{Value, json};
 
 use crate::lease::{self, Lease};
 use crate::operation::{Paths, Record, Reply, ResultState, epoch, valid_id};
 use crate::private_file::{remove, sibling_write};
+use crate::signal;
 
 const CORE_PENDING: &str = "Core recovery is pending; run spike-apply submit core-rollback";
 const CONFIG_PENDING: &str =
@@ -157,7 +157,7 @@ pub(crate) fn confirm(paths: &Paths, id: &str) -> Reply {
 }
 
 pub(crate) fn run(paths: &Paths, id: &str, action: &str, argument: &str) -> u8 {
-    if !valid_id(id) || watch_signals().is_err() {
+    if !valid_id(id) || signal::watch().is_err() {
         return 1;
     }
     let Ok(worker_lease) = Lease::claim(&paths.run, id) else {
@@ -198,7 +198,7 @@ pub(crate) fn run(paths: &Paths, id: &str, action: &str, argument: &str) -> u8 {
         }
         Ok(None) => run_action(&mut session, action, argument),
     };
-    let signal = SIGNAL.load(Ordering::Relaxed);
+    let signal = signal::received();
     if let Err(error) = result {
         if session.record.result == ResultState::Running {
             let phase = if matches!(action, "config-recover" | "profile-recover") {
@@ -260,32 +260,6 @@ fn run_action(
 
 fn real_directory(path: &Path) -> bool {
     fs::symlink_metadata(path).is_ok_and(|metadata| metadata.is_dir())
-}
-
-pub(crate) fn interrupted() -> bool {
-    SIGNAL.load(Ordering::Relaxed) != 0
-}
-
-static SIGNAL: AtomicI32 = AtomicI32::new(0);
-
-extern "C" fn caught_signal(signal: libc::c_int) {
-    SIGNAL.store(signal, Ordering::Relaxed);
-}
-
-fn watch_signals() -> io::Result<()> {
-    // SAFETY: zero is a valid initial representation of sigaction; the
-    // handler only stores to a lock-free atomic and never touches worker state.
-    unsafe {
-        let mut action: libc::sigaction = std::mem::zeroed();
-        action.sa_sigaction = caught_signal as *const () as libc::sighandler_t;
-        libc::sigemptyset(&mut action.sa_mask);
-        for signal in [libc::SIGINT, libc::SIGTERM, libc::SIGHUP] {
-            if libc::sigaction(signal, &action, std::ptr::null_mut()) == -1 {
-                return Err(io::Error::last_os_error());
-            }
-        }
-    }
-    Ok(())
 }
 
 fn prune(paths: &Paths, current: &str) {
@@ -355,7 +329,7 @@ fn validate_action(action: &str, argument: &str) -> Result<(), &'static str> {
         "apply" | "start" | "stop" | "restart" | "reload" | "uci-apply" | "core-rollback"
         | "capture-recover" | "config-recover" | "profile-recover" => {}
         "core-install" => {
-            if !release_version(argument) {
+            if !crate::release::valid_version(argument) {
                 return Err("invalid Core version");
             }
             let channel: String = Command::new("uci")
@@ -409,27 +383,4 @@ fn validate_action(action: &str, argument: &str) -> Result<(), &'static str> {
         _ => return Err("unsupported apply action"),
     }
     Ok(())
-}
-
-pub(crate) fn release_version(version: &str) -> bool {
-    let suffix = |suffix: &str| {
-        suffix
-            .split(['.', '-'])
-            .all(|part| !part.is_empty() && part.bytes().all(|byte| byte.is_ascii_alphanumeric()))
-    };
-    let version = match version.split_once('+') {
-        Some((version, metadata)) if suffix(metadata) => version,
-        Some(_) => return false,
-        None => version,
-    };
-    let version = match version.split_once('-') {
-        Some((version, prerelease)) if suffix(prerelease) => version,
-        Some(_) => return false,
-        None => version,
-    };
-    let parts: Vec<_> = version.split('.').collect();
-    parts.len() == 3
-        && parts
-            .iter()
-            .all(|part| !part.is_empty() && part.bytes().all(|b| b.is_ascii_digit()))
 }

@@ -336,7 +336,7 @@ impl<'a> Session<'a> {
         };
 
         self.runtime_transition(action, &input, &candidate, journal)?;
-        if crate::worker::interrupted() {
+        if crate::signal::interrupted() {
             return Err("The apply worker exited before configuration commit".into());
         }
         let mut commit = self.record.clone();
@@ -752,7 +752,7 @@ impl<T> IoMessage<T> for io::Result<T> {
 }
 
 fn check_interrupted() -> Step<()> {
-    if crate::worker::interrupted() {
+    if crate::signal::interrupted() {
         return Err("The apply worker exited unexpectedly".into());
     }
     Ok(())

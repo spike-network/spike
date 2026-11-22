@@ -60,7 +60,7 @@ pub(crate) fn download(
 
 fn download_inner(session: &mut Session<'_>, version: &str) -> Result<(PathBuf, String), String> {
     const ERROR: &str = "Core download or release verification failed";
-    if !crate::worker::release_version(version) {
+    if !valid_version(version) {
         return Err(ERROR.into());
     }
     let target = target().ok_or(ERROR)?;
@@ -312,4 +312,29 @@ fn target() -> Option<&'static str> {
         "aarch64" => Some("aarch64-unknown-linux-musl"),
         _ => None,
     }
+}
+
+/// A `MAJOR.MINOR.PATCH` release version with optional pre-release and build
+/// suffixes made of dot- or dash-separated alphanumeric parts.
+pub(crate) fn valid_version(version: &str) -> bool {
+    let suffix = |suffix: &str| {
+        suffix
+            .split(['.', '-'])
+            .all(|part| !part.is_empty() && part.bytes().all(|byte| byte.is_ascii_alphanumeric()))
+    };
+    let version = match version.split_once('+') {
+        Some((version, metadata)) if suffix(metadata) => version,
+        Some(_) => return false,
+        None => version,
+    };
+    let version = match version.split_once('-') {
+        Some((version, prerelease)) if suffix(prerelease) => version,
+        Some(_) => return false,
+        None => version,
+    };
+    let parts: Vec<_> = version.split('.').collect();
+    parts.len() == 3
+        && parts
+            .iter()
+            .all(|part| !part.is_empty() && part.bytes().all(|b| b.is_ascii_digit()))
 }
