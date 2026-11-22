@@ -8,10 +8,10 @@ use std::time::Duration;
 
 use serde_json::Value;
 
+use crate::digest::sha256;
 use crate::lease::{lock, read_line, read_regular};
 use crate::operation::Paths;
 use crate::private_file::directory;
-use crate::proof::sha256;
 use crate::snapshot::{store_name, valid_digest, validate_pair};
 
 pub(crate) const CURRENT_MODULE: &str = ".client-policy.current.sgmodule";

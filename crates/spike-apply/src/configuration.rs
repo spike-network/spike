@@ -190,7 +190,9 @@ impl<'a> Session<'a> {
 
     fn uci_fingerprint(&self) -> Step<String> {
         match read_regular(&self.host.paths.config) {
-            Ok(file) => proof::sha256(file).message("Reading the saved configuration failed"),
+            Ok(file) => {
+                crate::digest::sha256(file).message("Reading the saved configuration failed")
+            }
             Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(String::new()),
             Err(_) => Err("Reading the saved configuration failed".into()),
         }
@@ -760,7 +762,7 @@ fn check_interrupted() -> Step<()> {
 
 fn same_file(left: &Path, right: &Path) -> Step<bool> {
     let open = |path: &Path| match read_regular(path) {
-        Ok(file) => proof::sha256(file).map(Some),
+        Ok(file) => crate::digest::sha256(file).map(Some),
         Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
         Err(error) => Err(error),
     };
@@ -798,7 +800,7 @@ fn startup_fingerprint(input: &Path) -> Step<String> {
     ] {
         let _ = writeln!(values, "{key}={}", value(key, Some(input), ""));
     }
-    proof::sha256(values.as_bytes()).message("Reading the startup identity failed")
+    crate::digest::sha256(values.as_bytes()).message("Reading the startup identity failed")
 }
 
 #[cfg(test)]

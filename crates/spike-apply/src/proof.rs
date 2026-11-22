@@ -1,9 +1,7 @@
-use std::fs;
-use std::io::{self, Read};
+use std::io::Read;
 use std::path::Path;
 
 use serde::Deserialize;
-use sha2::{Digest, Sha256};
 
 use crate::lease::{read_line, read_regular};
 use crate::operation::{Paths, Record, ResultState, valid_id};
@@ -17,52 +15,6 @@ pub(crate) fn configuration_settled(paths: &Paths, id: &str) -> Option<Record> {
         .ok()
         .flatten()
         .filter(|record| record.operation_id == id)
-}
-
-pub(crate) fn configuration_receipt(journal: &crate::journal::Config, settled: &Record) -> bool {
-    if !journal.mutation || !settled.valid_action_taken() {
-        return false;
-    }
-    let committed = settled.phase == "committed" && settled.result == ResultState::Succeeded;
-    let rolled_back = settled.phase == "rolled_back" && settled.result == ResultState::Failed;
-    if settled.operation_id == journal.owner {
-        settled.action == journal.action
-            && (rolled_back || (journal.action == "restart" && committed))
-    } else {
-        settled.action == "config-recover" && committed
-    }
-}
-
-pub(crate) fn baseline_identity(dir: &Path, allow_empty: bool) -> io::Result<String> {
-    if !fs::symlink_metadata(dir)?.is_dir() {
-        return Err(io::ErrorKind::InvalidData.into());
-    }
-    let mut hashes = String::new();
-    for name in crate::journal::BASELINE {
-        let path = dir.join(name);
-        if (name == "active.uci" && !allow_empty) || exists(&path) {
-            use std::fmt::Write;
-            let hash = sha256(read_regular(&path)?)?;
-            let _ = writeln!(hashes, "{hash}  {name}");
-        }
-    }
-    if hashes.is_empty() {
-        hashes.push('\n');
-    }
-    Ok(hex::encode(Sha256::digest(hashes)))
-}
-
-pub(crate) fn sha256(mut reader: impl Read) -> io::Result<String> {
-    let mut hasher = Sha256::new();
-    let mut buffer = [0; 8192];
-    loop {
-        let bytes = reader.read(&mut buffer)?;
-        if bytes == 0 {
-            break;
-        }
-        hasher.update(&buffer[..bytes]);
-    }
-    Ok(hex::encode(hasher.finalize()))
 }
 
 pub(crate) fn completed(paths: &Paths, dir: &Path, record: &Record) -> Option<Record> {
@@ -265,9 +217,4 @@ fn set_result(record: &mut Record, phase: &str, result: ResultState, message: &s
     record.phase = phase.into();
     record.result = result;
     record.message = message.into();
-}
-
-fn exists(path: &Path) -> bool {
-    // An unreadable path cannot be interpreted as absent evidence.
-    !matches!(fs::symlink_metadata(path), Err(error) if error.kind() == io::ErrorKind::NotFound)
 }

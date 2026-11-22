@@ -8,10 +8,10 @@ use flate2::read::GzDecoder;
 use serde::Deserialize;
 
 use crate::configuration::{IoMessage, Session};
+use crate::digest::sha256;
 use crate::host::value;
 use crate::lease::read_regular;
 use crate::private_file::{directory, remove, sibling_write};
-use crate::proof::sha256;
 use crate::snapshot::valid_digest;
 
 const API: &str = "https://api.github.com";

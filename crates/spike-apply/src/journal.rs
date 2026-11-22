@@ -2,10 +2,12 @@ use std::fs::{self, File};
 use std::io;
 use std::path::{Path, PathBuf};
 
+use sha2::{Digest, Sha256};
+
+use crate::digest::sha256;
 use crate::lease::{read_line, read_regular};
-use crate::operation::{Paths, Record, valid_id};
+use crate::operation::{Paths, Record, ResultState, valid_id};
 use crate::private_file::{directory, durable_copy, durable_write, remove};
-use crate::proof::{baseline_identity, configuration_receipt, sha256};
 
 pub(crate) struct Config {
     pub(crate) dir: PathBuf,
@@ -262,4 +264,37 @@ pub(crate) fn discard_staging(root: &Path) -> io::Result<()> {
         }
     }
     Ok(())
+}
+
+pub(crate) fn configuration_receipt(journal: &crate::journal::Config, settled: &Record) -> bool {
+    if !journal.mutation || !settled.valid_action_taken() {
+        return false;
+    }
+    let committed = settled.phase == "committed" && settled.result == ResultState::Succeeded;
+    let rolled_back = settled.phase == "rolled_back" && settled.result == ResultState::Failed;
+    if settled.operation_id == journal.owner {
+        settled.action == journal.action
+            && (rolled_back || (journal.action == "restart" && committed))
+    } else {
+        settled.action == "config-recover" && committed
+    }
+}
+
+pub(crate) fn baseline_identity(dir: &Path, allow_empty: bool) -> io::Result<String> {
+    if !fs::symlink_metadata(dir)?.is_dir() {
+        return Err(io::ErrorKind::InvalidData.into());
+    }
+    let mut hashes = String::new();
+    for name in BASELINE {
+        let path = dir.join(name);
+        if (name == "active.uci" && !allow_empty) || exists(&path)? {
+            use std::fmt::Write;
+            let hash = sha256(read_regular(&path)?)?;
+            let _ = writeln!(hashes, "{hash}  {name}");
+        }
+    }
+    if hashes.is_empty() {
+        hashes.push('\n');
+    }
+    Ok(hex::encode(Sha256::digest(hashes)))
 }

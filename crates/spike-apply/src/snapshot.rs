@@ -4,9 +4,9 @@ use std::io;
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::Path;
 
+use crate::digest::sha256;
 use crate::lease::read_regular;
 use crate::operation::Paths;
-use crate::proof::sha256;
 
 pub(crate) const REQUIRED: [&str; 3] = [
     "active.uci",

@@ -105,7 +105,7 @@ fn profile(session: &mut Session<'_>, running: bool) -> Result<(PathBuf, PathBuf
     let effective = session.baseline.join(snapshot::EFFECTIVE);
     if uci.is_file() && effective.is_file() {
         let live = session.host.paths.etc.join("effective.conf");
-        let open_digest = |path: &Path| read_regular(path).and_then(proof::sha256);
+        let open_digest = |path: &Path| read_regular(path).and_then(crate::digest::sha256);
         let matches = open_digest(&effective)
             .and_then(|applied| open_digest(&live).map(|actual| actual == applied));
         if !matches.unwrap_or(false) {

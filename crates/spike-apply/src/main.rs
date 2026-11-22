@@ -7,6 +7,8 @@ mod core_journal;
 #[cfg(unix)]
 mod core_transition;
 #[cfg(unix)]
+mod digest;
+#[cfg(unix)]
 mod host;
 #[cfg(unix)]
 mod journal;
@@ -23,9 +25,9 @@ mod proof;
 #[cfg(unix)]
 mod publication;
 #[cfg(unix)]
-mod release;
-#[cfg(unix)]
 mod query;
+#[cfg(unix)]
+mod release;
 #[cfg(unix)]
 mod signal;
 #[cfg(unix)]

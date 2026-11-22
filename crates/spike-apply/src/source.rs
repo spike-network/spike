@@ -6,9 +6,9 @@ use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
+use crate::digest::sha256;
 use crate::lease::read_regular;
 use crate::operation::Paths;
-use crate::proof::sha256;
 
 pub(crate) fn uci(key: &str, frozen: Option<&Path>) -> io::Result<String> {
     let mut command = Command::new("uci");

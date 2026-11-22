@@ -263,7 +263,7 @@ fn pin_digest(dir: &Path, name: &str, source: &Path) -> io::Result<()> {
     journal::write(
         dir,
         &format!("{name}-sha256"),
-        &crate::proof::sha256(read_regular(source)?)?,
+        &crate::digest::sha256(read_regular(source)?)?,
     )
 }
 
@@ -271,7 +271,7 @@ fn verify_digest(dir: &Path, name: &str, source: &Path, required: bool) -> io::R
     let source = read_regular(source)?;
     match read_line(&dir.join(format!("{name}-sha256"))) {
         Ok(digest) if crate::snapshot::valid_digest(&digest) => {
-            if crate::proof::sha256(source)? == digest {
+            if crate::digest::sha256(source)? == digest {
                 Ok(())
             } else {
                 Err(io::ErrorKind::InvalidData.into())

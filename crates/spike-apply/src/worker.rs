@@ -99,7 +99,7 @@ fn prepare_record(paths: &Paths, dir: &Path, record: &Record) -> io::Result<()> 
     )?;
     if record.action == "uci-apply" {
         let fingerprint = match lease::read_regular(&paths.config) {
-            Ok(config) => format!("{}\n", crate::proof::sha256(config)?),
+            Ok(config) => format!("{}\n", crate::digest::sha256(config)?),
             Err(error) if error.kind() == io::ErrorKind::NotFound => String::new(),
             Err(error) => return Err(error),
         };

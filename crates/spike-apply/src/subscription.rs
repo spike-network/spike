@@ -142,7 +142,8 @@ pub(crate) fn run(session: &mut Session<'_>, section: &str) -> Result<(), String
     if size_bytes == 0 {
         return Err("The subscription Profile is empty".into());
     }
-    let digest = proof::sha256(&mut content).message("Reading subscription content failed")?;
+    let digest =
+        crate::digest::sha256(&mut content).message("Reading subscription content failed")?;
     let commit_dir = stage.join("commit");
     directory(&commit_dir).message("Preparing subscription snapshot failed")?;
     if !rollback {
