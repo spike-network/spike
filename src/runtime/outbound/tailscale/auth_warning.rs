@@ -176,6 +176,7 @@ pub(super) fn current(
 mod tests {
     use super::*;
     use crate::profile::{ParseOptions, parse_str};
+    use crate::runtime::outbound::tailscale::config_from_profile;
     use std::time::Duration;
 
     fn config(auth_key: &str) -> Arc<TailscaleConfig> {
@@ -186,7 +187,7 @@ mod tests {
             &ParseOptions::default(),
         )
         .unwrap();
-        super::super::config_from_profile(&profile, "mock-tailnet").unwrap()
+        config_from_profile(&profile, "mock-tailnet").unwrap()
     }
 
     fn directories(name: &str) -> RuntimeDirectories {

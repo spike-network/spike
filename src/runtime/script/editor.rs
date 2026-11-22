@@ -229,6 +229,7 @@ impl ScriptRuntime {
 #[cfg(all(test, feature = "scripting"))]
 mod tests {
     use super::*;
+    use crate::runtime::script::store;
 
     struct Fixture(std::path::PathBuf);
     impl Drop for Fixture {
@@ -249,7 +250,7 @@ mod tests {
             &crate::profile::ParseOptions::default(),
         )
         .unwrap();
-        let store = super::super::store::ScriptStore::open(&fixture.0).unwrap();
+        let store = store::ScriptStore::open(&fixture.0).unwrap();
         let runtime = ScriptRuntime::load(
             &profile,
             &fixture.0,

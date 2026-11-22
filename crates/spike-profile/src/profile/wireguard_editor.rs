@@ -562,6 +562,7 @@ pub(super) fn check_named_editor_target(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::profile::PolicyFileEdit;
 
     #[test]
     fn editor_blocks_preserve_physical_boundaries_and_detached_guards() {
@@ -610,7 +611,7 @@ mod tests {
                 }
             }
         }
-        let documents = vec![super::super::PolicyFileEdit {
+        let documents = vec![PolicyFileEdit {
             path,
             original: source.into(),
             source: source.into(),
@@ -660,7 +661,7 @@ mod tests {
         );
     }
 
-    use super::super::*;
+    use crate::profile::*;
 
     #[test]
     fn independent_copy_preserves_all_declarations_and_raw_body() {

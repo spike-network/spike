@@ -1,4 +1,5 @@
 use super::*;
+use crate::runtime::relay::{finish_relay_tasks, relay, relay_copy};
 use crate::runtime::{
     http_inspect::PrefixedStream,
     inbound::{ActivityStream, ConnectionActivity, enforce_idle_timeout, idle_timeout_duration},
@@ -55,7 +56,7 @@ where
 {
     assert!(raw::supported(&a) && raw::supported(&b));
     if matches!(mode, Mode::Copy) {
-        return super::super::relay_copy(a, b, Default::default()).await;
+        return relay_copy(a, b, Default::default()).await;
     }
     let pipes = prepare_with(&a, &b, || {
         if matches!(mode, Mode::PipeFailure) {
@@ -65,11 +66,8 @@ where
         }
     });
     match pipes {
-        Some(pipes) => {
-            super::super::finish_relay_tasks(tasks_with(a, b, pipes, calls, Default::default()))
-                .await
-        }
-        None => super::super::relay_copy(a, b, Default::default()).await,
+        Some(pipes) => finish_relay_tasks(tasks_with(a, b, pipes, calls, Default::default())).await,
+        None => relay_copy(a, b, Default::default()).await,
     }
 }
 
@@ -217,7 +215,7 @@ async fn bulk_both_directions_prefixes_half_close_and_accounting_match_copy() {
 async fn remote_half_close_still_allows_client_upload() {
     let (mut peer, client) = pair().await;
     let (remote, mut origin) = pair().await;
-    let relay = tokio::spawn(super::super::relay(client, AnyStream::new(remote)));
+    let relay = tokio::spawn(relay(client, AnyStream::new(remote)));
     origin.shutdown().await.unwrap();
     let mut reply = Vec::new();
     peer.read_to_end(&mut reply).await.unwrap();
@@ -259,7 +257,7 @@ async fn idle_timeout_and_control_termination_drop_both_socket_owners() {
         let relay = tokio::spawn(async move {
             connection
                 .run(enforce_idle_timeout(
-                    super::super::relay(
+                    relay(
                         ActivityStream::new(client, activity.clone()),
                         ActivityStream::remote(AnyStream::new(remote), activity),
                     ),
@@ -300,7 +298,7 @@ async fn splice_progress_marks_exact_activity_time() {
     let (mut peer, client) = pair().await;
     let (remote, mut origin) = pair().await;
     let (activity, idle) = ConnectionActivity::channel();
-    let relay = tokio::spawn(super::super::relay(
+    let relay = tokio::spawn(relay(
         ActivityStream::new(client, activity.clone()),
         ActivityStream::remote(AnyStream::new(remote), activity),
     ));
@@ -363,7 +361,7 @@ async fn unknown_transforming_adapters_never_expose_their_inner_socket() {
         ))
         .is_none()
     );
-    let relay = tokio::spawn(super::super::relay(client, remote));
+    let relay = tokio::spawn(relay(client, remote));
     peer.write_all(b"request").await.unwrap();
     peer.shutdown().await.unwrap();
     let mut received = Vec::new();
@@ -399,7 +397,7 @@ fn fallback_errors_do_not_hide_connection_or_descriptor_failures() {
 async fn peer_reset_keeps_expected_disconnect_classification_and_stops_the_other_direction() {
     let (peer, client) = pair().await;
     let (remote, mut origin) = pair().await;
-    let relay = tokio::spawn(super::super::relay(client, remote));
+    let relay = tokio::spawn(relay(client, remote));
     socket2::SockRef::from(&peer)
         .set_linger(Some(Duration::ZERO))
         .unwrap();
@@ -436,7 +434,7 @@ async fn first_chunks_are_the_replayed_prefix_or_peeked_socket_bytes_once() {
         let (downloads, download) = capture();
         let client = PrefixedStream::new(client, prefix.to_vec());
         let pipes = prepare(&client, &remote).expect("raw sockets splice");
-        let relay = tokio::spawn(super::super::finish_relay_tasks(tasks(
+        let relay = tokio::spawn(finish_relay_tasks(tasks(
             client,
             remote,
             pipes,

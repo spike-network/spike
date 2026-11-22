@@ -5,7 +5,6 @@
 //! (7 plain bytes + tag), optional padding, and an authenticated payload.
 //! `raw` mode has no encryption; `unshaped` fixes record payloads at 0xffff;
 //! `default` shapes sizes per-record from the PSK-derived profile.
-
 use super::crypto::V6Aead;
 use super::profile::Profile;
 use super::{
@@ -318,7 +317,7 @@ impl UnshapedWriter {
 // ---------------------------------------------------------------------------
 
 pub(crate) struct ShapedReader {
-    upstream: tokio::io::ReadHalf<super::super::AnyStream>,
+    upstream: tokio::io::ReadHalf<AnyStream>,
     psk: Vec<u8>,
     profile: Profile,
     aead: Option<V6Aead>,
@@ -327,7 +326,7 @@ pub(crate) struct ShapedReader {
 
 impl ShapedReader {
     pub(crate) fn new(
-        upstream: tokio::io::ReadHalf<super::super::AnyStream>,
+        upstream: tokio::io::ReadHalf<AnyStream>,
         psk: &[u8],
         profile: Profile,
     ) -> Self {
@@ -384,7 +383,7 @@ impl ShapedReader {
 }
 
 pub(crate) struct ShapedWriter {
-    upstream: tokio::io::WriteHalf<super::super::AnyStream>,
+    upstream: tokio::io::WriteHalf<AnyStream>,
     profile: Profile,
     aead: V6Aead,
     salt: [u8; SALT_LEN],
@@ -396,7 +395,7 @@ pub(crate) struct ShapedWriter {
 
 impl ShapedWriter {
     pub(crate) fn new(
-        upstream: tokio::io::WriteHalf<super::super::AnyStream>,
+        upstream: tokio::io::WriteHalf<AnyStream>,
         profile: Profile,
         salt: [u8; SALT_LEN],
         key: [u8; 16],

@@ -369,6 +369,7 @@ pub mod fixtures {
 #[cfg(all(test, unix))]
 pub(crate) mod tests {
     use super::*;
+    use crate::runtime::outbound::tailscale::{config_from_profile, hex_prefix};
     use crate::runtime::{ProxyEditorStorage, editor_storage::tests::Fixture};
     use std::os::unix::fs::{PermissionsExt, symlink};
     use std::path::PathBuf;
@@ -470,14 +471,14 @@ pub(crate) mod tests {
             "[Tailscale mock-tailnet]\ninteractive-login=true\ncontrol-url=https://control.example.test\n",
             &crate::profile::ParseOptions::default(),
         ).unwrap();
-        let config = super::super::config_from_profile(&profile, "mock-tailnet").unwrap();
+        let config = config_from_profile(&profile, "mock-tailnet").unwrap();
         let storage = ProxyEditorStorage::create(&fixture.parent, &fixture.active).unwrap();
         let lease = storage.lease().unwrap();
         let directory = lease
             .directories()
             .state_dir
             .join("tailscale")
-            .join(super::super::hex_prefix(&config.identity_digest, 32));
+            .join(hex_prefix(&config.identity_digest, 32));
         crate::runtime::directories::ensure_private_directory(&directory).unwrap();
         let path = directory.join("tailscaled.state");
         std::fs::write(&path, b"mock-private-state").unwrap();

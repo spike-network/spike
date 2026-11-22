@@ -84,7 +84,7 @@ pub(super) use system::{network_type, ping_v4};
 
 #[cfg(windows)]
 mod system {
-    use super::super::NetworkType;
+    use crate::runtime::network::NetworkType;
     use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
     use windows_sys::Win32::Foundation::{ERROR_ACCESS_DENIED, INVALID_HANDLE_VALUE, NO_ERROR};
     use windows_sys::Win32::NetworkManagement::IpHelper::{

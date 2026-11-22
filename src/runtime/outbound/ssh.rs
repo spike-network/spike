@@ -528,6 +528,8 @@ pub(crate) async fn dial_ssh_over(
 mod tests {
     use super::*;
     use crate::runtime::dns::ConnectorDnsContext;
+    #[cfg(unix)]
+    use crate::runtime::outbound::DialOptions;
     use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt};
 
     struct ObservedStream {
@@ -800,7 +802,7 @@ mod tests {
         .unwrap();
         let active_engine = PolicyEngine::with_runtime_context(
             PolicyTable::from_profile(&profile).unwrap(),
-            super::super::DialOptions::default(),
+            DialOptions::default(),
             RuntimeMetrics::new(),
             fixture.active.clone(),
         );

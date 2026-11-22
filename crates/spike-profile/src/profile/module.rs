@@ -1549,6 +1549,7 @@ fn display_resource_url(value: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::profile::{PolicyFileEdit, materialize_wireguard_profile_fragment};
 
     #[test]
     fn planned_module_expands_nested_sources_without_files() {
@@ -1997,7 +1998,7 @@ mod tests {
                 Some(Path::new("<string>"))
             );
             origins.push(origin.clone());
-            documents.push(super::super::PolicyFileEdit {
+            documents.push(PolicyFileEdit {
                 path: origin,
                 original: expanded.clone(),
                 source: expanded,
@@ -2005,13 +2006,9 @@ mod tests {
             merge_module(&mut merged, parsed).unwrap();
         }
         assert_ne!(origins[0], origins[1]);
-        let copy = super::super::materialize_wireguard_profile_fragment(
-            &merged,
-            &documents,
-            "shared",
-            "Independent",
-        )
-        .unwrap();
+        let copy =
+            materialize_wireguard_profile_fragment(&merged, &documents, "shared", "Independent")
+                .unwrap();
         assert!(copy.contains("mtu = 1340 # second\r\n"));
         assert!(!copy.contains("# first"));
     }

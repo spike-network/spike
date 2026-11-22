@@ -852,6 +852,7 @@ fn a_record_answer(query: &[u8], ttl: u32) -> Vec<u8> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::runtime::dns::ConnectorDnsContext;
 
     #[test]
     fn tfo_views_share_the_physical_path_without_mutating_other_resolvers() {
@@ -909,7 +910,7 @@ mod tests {
             read_etc_hosts: false,
             ..Default::default()
         };
-        let context = super::super::ConnectorDnsContext::new(Some(Arc::clone(&private)));
+        let context = ConnectorDnsContext::new(Some(Arc::clone(&private)));
         context
             .scope(async {
                 assert!(Arc::ptr_eq(&active_capture_dns().unwrap(), &private));
@@ -919,7 +920,7 @@ mod tests {
                         .unwrap(),
                     ["192.0.2.2:443".parse::<SocketAddr>().unwrap()]
                 );
-                let without_capture = super::super::ConnectorDnsContext::new(None);
+                let without_capture = ConnectorDnsContext::new(None);
                 without_capture
                     .scope(async {
                         assert!(active_capture_dns().is_none());
@@ -1258,7 +1259,7 @@ mod tests {
                             scoped: false,
                             updated: Arc::default(), endpoints: Arc::default(), tfo_override: original,
                         });
-                        let connector = super::super::ConnectorDnsContext::new(Some(Arc::clone(&context)));
+                        let connector = ConnectorDnsContext::new(Some(Arc::clone(&context)));
                         let observer = Arc::new(TfoObserver::default());
                         let traffic = spike_transport::TcpTrafficContext::new(observer.clone());
                         let options = DialOptions {

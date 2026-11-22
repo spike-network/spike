@@ -149,6 +149,7 @@ pub(crate) fn inherit<F: Future>(future: F) -> impl Future<Output = F::Output> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::runtime::dns::spawn_connector_task;
     use spike_transport::{
         PhysicalTrafficCounters, PhysicalTrafficSnapshot, StreamTrafficObserver, TcpTrafficContext,
         UdpTrafficContext, UdpTrafficObserver, tasks::WorkerContext,
@@ -253,7 +254,7 @@ mod tests {
         let mut worker = None;
         with_traffic(&first)
             .scope(async {
-                worker = Some(super::super::spawn_connector_task(inherit(async move {
+                worker = Some(spawn_connector_task(inherit(async move {
                     wait.await.unwrap();
                     assert!(ConnectorDnsContext::current().is_none());
                     exchange().await;
@@ -285,7 +286,7 @@ mod tests {
                 with_traffic(&traffic)
                     .scope(async {
                         let expected = Arc::clone(&context);
-                        worker = Some(super::super::spawn_connector_task(inherit(async move {
+                        worker = Some(spawn_connector_task(inherit(async move {
                             wait.await.unwrap();
                             assert_current(&expected);
                             exchange().await;

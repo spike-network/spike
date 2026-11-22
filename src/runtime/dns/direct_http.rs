@@ -265,12 +265,13 @@ impl Policy<Full<Bytes>, anyhow::Error> for RedirectPolicy {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::runtime::dns::{build_query, tests};
     use hyper::Response;
     use std::convert::Infallible;
     use std::sync::atomic::{AtomicUsize, Ordering as AtomicOrdering};
 
     fn response(query: &[u8]) -> Vec<u8> {
-        super::super::tests::a_response_with_ttl(query, Ipv4Addr::new(203, 0, 113, 53), 60)
+        tests::a_response_with_ttl(query, Ipv4Addr::new(203, 0, 113, 53), 60)
     }
 
     fn resolver(url: String) -> Arc<DnsResolver> {
@@ -301,7 +302,7 @@ mod tests {
         let client = resolver(format!("http://{address}/dns-query"));
         let context = ConnectorDnsContext::new(None);
         let unrelated = crate::runtime::stats::RuntimeMetrics::new();
-        let query = super::super::build_query("answer.example.test", 1).unwrap();
+        let query = build_query("answer.example.test", 1).unwrap();
         unrelated
             .outbound_traffic_context()
             .scope(context.scope(client.exchange_validated(&client.cfg.encrypted[0], &query, 1)))
@@ -342,7 +343,7 @@ mod tests {
         });
         tokio::time::timeout(Duration::from_secs(3), async {
             let client = resolver(format!("http://{address}/dns-query"));
-            let query = super::super::build_query("answer.example.test", 1).unwrap();
+            let query = build_query("answer.example.test", 1).unwrap();
             for index in 0..2 {
                 let answer = client
                     .exchange_validated(&client.cfg.encrypted[0], &query, 1)
@@ -384,7 +385,7 @@ mod tests {
             assert!(acceptor.accept(stream).await.is_err());
         });
         let client = resolver(format!("https://{address}/dns-query"));
-        let query = super::super::build_query("answer.example.test", 1).unwrap();
+        let query = build_query("answer.example.test", 1).unwrap();
         tokio::time::timeout(Duration::from_secs(2), async {
             assert!(
                 client
@@ -447,7 +448,7 @@ mod tests {
             skip_cert_verify: true,
             ..Default::default()
         });
-        let query = super::super::build_query("answer.example.test", 1).unwrap();
+        let query = build_query("answer.example.test", 1).unwrap();
         tokio::time::timeout(Duration::from_secs(3), async {
             client
                 .exchange_validated(&client.cfg.encrypted[0], &query, 1)
@@ -473,7 +474,7 @@ mod tests {
         let first_address = first.local_addr().unwrap();
         let second = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let second_address = second.local_addr().unwrap();
-        let query = super::super::build_query("answer.example.test", 1).unwrap();
+        let query = build_query("answer.example.test", 1).unwrap();
         let expected = query.clone();
         let first_server = tokio::spawn(async move {
             let (stream, _) = first.accept().await.unwrap();
@@ -604,7 +605,7 @@ mod tests {
         });
         tokio::time::timeout(Duration::from_secs(3), async {
             let client = resolver(format!("http://{address}/loop"));
-            let query = super::super::build_query("answer.example.test", 1).unwrap();
+            let query = build_query("answer.example.test", 1).unwrap();
             let error = client
                 .exchange_validated(&client.cfg.encrypted[0], &query, 1)
                 .await
@@ -694,7 +695,7 @@ mod tests {
                 .outbound_traffic_context()
                 .scope(async {
                     for name in ["one.example.test", "two.example.test"] {
-                        let query = super::super::build_query(name, 1).unwrap();
+                        let query = build_query(name, 1).unwrap();
                         let answer = client
                             .exchange_validated(&client.cfg.encrypted[0], &query, 1)
                             .await

@@ -1244,6 +1244,7 @@ pub fn collect_remote_ruleset_urls(profile: &Profile) -> Vec<String> {
 mod tests {
     use super::*;
     use crate::profile::parse::{ParseOptions, parse_file};
+    use crate::profile::validate_ruleset_file;
     use std::fs;
     use std::io::Write;
 
@@ -1709,7 +1710,7 @@ mod tests {
                 .iter()
                 .any(|entry| entry.rule.value.as_deref() == Some("wrong.example.test"))
         );
-        super::super::validate_ruleset_file(&root, "Outer", None).unwrap();
+        validate_ruleset_file(&root, "Outer", None).unwrap();
         fs::remove_dir_all(dir).unwrap();
     }
 

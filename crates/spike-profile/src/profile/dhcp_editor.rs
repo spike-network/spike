@@ -115,6 +115,9 @@ pub fn update_dhcp_editor_source(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::profile::{
+        SectionKind, classify_section, dhcp_profile_entries, profile_section_source_catalog,
+    };
 
     #[test]
     fn edits_preserve_unknown_fields_conditions_and_physical_bytes() {
@@ -126,7 +129,7 @@ mod tests {
         }];
         let updated = update_dhcp_editor_source(source, &changes, &[]).unwrap();
         assert_eq!(updated, source.replace("86400", "7200"));
-        let entry = super::super::dhcp_profile_entries(source)
+        let entry = dhcp_profile_entries(source)
             .unwrap()
             .into_iter()
             .find(|entry| entry.key == "ping-check")
@@ -159,10 +162,7 @@ mod tests {
             )
             .is_err()
         );
-        assert_eq!(
-            super::super::classify_section("DHCP"),
-            super::super::SectionKind::Unknown
-        );
+        assert_eq!(classify_section("DHCP"), SectionKind::Unknown);
     }
 
     #[test]
@@ -232,7 +232,7 @@ mod tests {
         .unwrap();
         validate_dhcp_editor_file(&root).unwrap();
         assert_eq!(
-            super::super::profile_section_source_catalog(&root, "DHCP", None)
+            profile_section_source_catalog(&root, "DHCP", None)
                 .unwrap()
                 .sources
                 .len(),

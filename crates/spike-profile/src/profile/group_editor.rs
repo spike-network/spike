@@ -399,6 +399,7 @@ pub fn delete_group_profile_entry(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::profile::is_subnet_condition_parameter;
 
     #[test]
     fn network_condition_edits_preserve_duplicates_and_ordinary_declarations() {
@@ -425,7 +426,7 @@ mod tests {
                 definition
                     .parameters
                     .iter()
-                    .filter(|(key, _)| !super::super::is_subnet_condition_parameter(key))
+                    .filter(|(key, _)| !is_subnet_condition_parameter(key))
                     .cloned()
                     .collect::<Vec<_>>()
             };

@@ -90,6 +90,7 @@ pub(crate) fn clear_session_scopes(prefix: &str) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::runtime::outbound::is_target_dial_rejection;
     use std::io;
 
     #[test]
@@ -99,7 +100,7 @@ mod tests {
         })
         .context("caller-added context");
         let mapped = map_target_rejection(error);
-        assert!(super::super::is_target_dial_rejection(&mapped));
+        assert!(is_target_dial_rejection(&mapped));
         assert_eq!(
             mapped.to_string(),
             "hysteria2 TCP target dial rejected: target unavailable"
@@ -111,7 +112,7 @@ mod tests {
         let error = anyhow::Error::new(io::Error::new(io::ErrorKind::ConnectionReset, "reset"))
             .context("caller-added context");
         let mapped = map_target_rejection(error);
-        assert!(!super::super::is_target_dial_rejection(&mapped));
+        assert!(!is_target_dial_rejection(&mapped));
         assert!(mapped.chain().any(|cause| cause.is::<io::Error>()));
         assert!(
             mapped

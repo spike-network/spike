@@ -368,6 +368,8 @@ impl ManagedCommandExt for Command {
 mod tests {
     use super::*;
     use crate::runtime::dns::ConnectorDnsContext;
+    #[cfg(unix)]
+    use crate::runtime::outbound::{ChildReapJob, reap_child_blocking};
 
     #[cfg(unix)]
     #[test]
@@ -517,7 +519,7 @@ mod tests {
                 child.wait().await.unwrap();
                 // Simulate losing the reaper job, with the mock process already
                 // collected so this fault fixture cannot leave a live child.
-                drop(super::super::ChildReapJob {
+                drop(ChildReapJob {
                     child: child.child.take().unwrap(),
                     lease: child.lease.take(),
                     cleanups: std::mem::take(&mut child.cleanups),
@@ -625,12 +627,12 @@ mod tests {
         let mut child = child.unwrap();
         let pid = child.id().unwrap() as i32;
         // Exercise the slow-observation path without issuing the normal kill.
-        let job = super::super::ChildReapJob {
+        let job = ChildReapJob {
             child: child.child.take().unwrap(),
             lease: child.lease.take(),
             cleanups: std::mem::take(&mut child.cleanups),
         };
-        let reaper = std::thread::spawn(move || super::super::reap_child_blocking(job));
+        let reaper = std::thread::spawn(move || reap_child_blocking(job));
         assert!(
             context
                 .children

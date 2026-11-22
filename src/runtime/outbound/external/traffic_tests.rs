@@ -1,4 +1,5 @@
 use super::*;
+use crate::runtime::outbound::DialOptions;
 use crate::runtime::stats::RuntimeMetrics;
 use spike_transport::PhysicalTrafficSnapshot;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -173,7 +174,7 @@ async fn preopened_udp_control_is_counted_once_by_the_original_owner() {
                     control: Some(control),
                     ..Default::default()
                 },
-                super::super::DialOptions::default(),
+                DialOptions::default(),
                 rx,
                 Duration::from_secs(1),
                 owner.clone(),

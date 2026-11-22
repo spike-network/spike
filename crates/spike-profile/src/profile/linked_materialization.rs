@@ -267,6 +267,10 @@ fn same_entry(a: &Entry, b: &Entry) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::profile::{
+        RemoteIncludeDocument, parse_file, parse_file_with_bound_sources,
+        unlink_materialized_profile_section,
+    };
     use std::collections::HashMap;
 
     fn target(name: &str) -> LinkedProfileSection {
@@ -313,20 +317,16 @@ mod tests {
             keep_comments: true,
             ..Default::default()
         };
-        let profile = super::super::parse_file(&path, &options).unwrap();
+        let profile = parse_file(&path, &options).unwrap();
         let fragment =
             materialize_linked_profile_section(&profile, &documents, &target("Rule")).unwrap();
         assert_eq!(
             fragment,
             "[Rule]\r\n# local before\r\n# upstream\r\nDOMAIN,mock.example.test,DIRECT #!MACOS-ONLY # keep inline\r\n\r\n; nested\r\nDOMAIN-SUFFIX,example.test,REJECT\r\n\r\nFINAL,DIRECT # local fallback\r\n"
         );
-        let unlinked = super::super::unlink_materialized_profile_section(
-            texts[0].1,
-            &target("Rule"),
-            &fragment,
-        )
-        .unwrap();
-        let candidate = super::super::parse_file_with_bound_sources(
+        let unlinked =
+            unlink_materialized_profile_section(texts[0].1, &target("Rule"), &fragment).unwrap();
+        let candidate = parse_file_with_bound_sources(
             &path,
             &options,
             HashMap::from([(path.canonicalize().unwrap(), unlinked)]),
@@ -493,14 +493,14 @@ mod tests {
             keep_comments: true,
             ..Default::default()
         };
-        let profile = super::super::parse_file(&path, &options).unwrap();
+        let profile = parse_file(&path, &options).unwrap();
         let fragment =
             materialize_linked_profile_section(&profile, &documents, &target("Rule")).unwrap();
         assert_eq!(
             fragment,
             "[Rule]\r\n# empty\r\n; pair\r\n# nested\r\nDOMAIN,leaf.example.test,REJECT\r\nDOMAIN,child.example.test,DIRECT\r\n// repeated\r\n# nested\r\nDOMAIN,leaf.example.test,REJECT\r\nDOMAIN,child.example.test,DIRECT\r\nFINAL,DIRECT\r\n"
         );
-        let without_comments = super::super::parse_file(&path, &ParseOptions::default()).unwrap();
+        let without_comments = parse_file(&path, &ParseOptions::default()).unwrap();
         assert_eq!(without_comments.sections[0].entries.len(), 5);
         assert!(
             without_comments.sections[0]
@@ -521,7 +521,7 @@ mod tests {
         let original = "[Rule]\n#!include https://config.example.test/base.conf # remote source\nFINAL,DIRECT\n";
         let remote = "[Rule]\nDOMAIN,remote.example.test,REJECT\n";
         std::fs::write(&path, original).unwrap();
-        let profile = super::super::parse_file_with_bound_sources(
+        let profile = parse_file_with_bound_sources(
             &path,
             &ParseOptions {
                 keep_comments: true,
@@ -530,7 +530,7 @@ mod tests {
             HashMap::new(),
             HashMap::from([(
                 "https://config.example.test/base.conf".into(),
-                super::super::RemoteIncludeDocument {
+                RemoteIncludeDocument {
                     source: cached.clone(),
                     text: remote.into(),
                 },
@@ -600,7 +600,7 @@ mod tests {
         ] {
             let source = format!("[Proxy]\n{directive}\n");
             std::fs::write(&path, &source).unwrap();
-            let profile = super::super::parse_file(
+            let profile = parse_file(
                 &path,
                 &ParseOptions {
                     keep_comments: true,
@@ -640,7 +640,7 @@ mod tests {
             "[General]\nloglevel=warning\n[Proxy]\n#!include missing.conf #!MACOS-ONLY\n";
         std::fs::write(&root, root_source).unwrap();
         std::fs::write(&child, child_source).unwrap();
-        let profile = super::super::parse_file(
+        let profile = parse_file(
             &root,
             &ParseOptions {
                 keep_comments: true,
@@ -677,7 +677,7 @@ mod tests {
         std::fs::write(&root, root_source).unwrap();
         std::fs::write(&child, child_source).unwrap();
         std::fs::write(&leaf, "[Proxy]\n").unwrap();
-        let profile = super::super::parse_file(
+        let profile = parse_file(
             &root,
             &ParseOptions {
                 keep_comments: true,

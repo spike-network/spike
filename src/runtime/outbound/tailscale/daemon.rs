@@ -1,4 +1,5 @@
 //! Owned userspace daemon before registration or transfer to a policy session.
+use crate::runtime::outbound::{DialOptions, configure_child_parent_death_signal};
 
 #[cfg(all(test, unix))]
 use super::hex_prefix;
@@ -29,7 +30,7 @@ impl StartedDaemon {
         binaries: &Binaries,
         directories: &RuntimeDirectories,
         socket_id: &str,
-        dial_options: super::super::DialOptions,
+        dial_options: DialOptions,
         transport_dials: PolicyTransportDials,
     ) -> Result<Self> {
         let state_directory = config.state_directory(directories)?;
@@ -107,7 +108,7 @@ impl StartedDaemon {
                 .env("HTTPS_PROXY", &value)
                 .env("https_proxy", &value);
         }
-        super::super::configure_child_parent_death_signal(&mut command);
+        configure_child_parent_death_signal(&mut command);
         let mut cleanups = vec![runtime_socket.defer_cleanup()];
         if let Some(writer) = writer {
             writer.inherit_in(&mut command);
@@ -141,12 +142,15 @@ impl StartedDaemon {
 
 #[cfg(all(test, unix))]
 mod tests {
-    use super::super::registry::tests::released_writer;
     use super::*;
     use crate::profile::{ParseOptions, parse_str};
     use crate::runtime::ProxyEditorStorage;
     use crate::runtime::dns::ConnectorDnsContext;
     use crate::runtime::editor_storage::tests::Fixture;
+    use crate::runtime::outbound::tailscale::registry::tests::released_writer;
+    use crate::runtime::outbound::tailscale::{
+        UnderlyingDial, config_from_profile, configure_daemon, registry,
+    };
     use std::os::unix::fs::PermissionsExt;
     use std::time::Duration;
 
@@ -160,7 +164,7 @@ mod tests {
             "[Tailscale mock-tunnel]\ninteractive-login = true\ncontrol-url = https://control.example.test\n",
             &ParseOptions::default(),
         ).unwrap();
-        super::super::config_from_profile(&profile, "mock-tunnel").unwrap()
+        config_from_profile(&profile, "mock-tunnel").unwrap()
     }
 
     fn mock_binaries(fixture: &Fixture, body: &str) -> Binaries {
@@ -187,7 +191,7 @@ mod tests {
         let owner = fixture.parent.join("Owner.conf");
         std::fs::write(&owner, "mock-profile").unwrap();
         let config = config();
-        let (_, identity) = super::super::registry::tests::install_fixture(
+        let (_, identity) = registry::tests::install_fixture(
             &owner,
             &config,
             &fixture.active.state_dir,
@@ -305,7 +309,7 @@ mod tests {
         let mut bridge = None;
         context
             .scope(async {
-                let fail_dial: super::super::UnderlyingDial = std::sync::Arc::new(|_, _| {
+                let fail_dial: UnderlyingDial = std::sync::Arc::new(|_, _| {
                     Box::pin(async { anyhow::bail!("mock bridge does not dial during startup") })
                 });
                 let mut daemon = StartedDaemon::start(
@@ -400,7 +404,7 @@ mod tests {
             ).await.unwrap();
             let (sent, received) = tokio::sync::oneshot::channel();
             let mut sent = Some(sent);
-            let mut registration = Box::pin(super::super::configure_daemon(
+            let mut registration = Box::pin(configure_daemon(
                 &binaries, &config, &daemon.runtime_socket.path, &daemon.state_directory,
                 Duration::from_secs(20), |event| {
                     assert!(event.auth_url.is_some());

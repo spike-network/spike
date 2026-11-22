@@ -98,7 +98,7 @@ pub(super) fn check_mitm_editor_value(key: &str, value: &str) -> Result<(), Stri
 
 #[cfg(test)]
 mod tests {
-    use super::super::{
+    use crate::profile::{
         ProfileEntryValueChange, ProfileValueChange, mitm_profile_entries,
         update_mitm_profile_entry_values, update_mitm_profile_values,
     };

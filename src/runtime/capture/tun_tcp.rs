@@ -4063,6 +4063,7 @@ async fn run_tun_driver(
 #[cfg(all(test, unix))]
 mod tests {
     use super::*;
+    use crate::runtime::capture::ip_rewrite;
     use smoltcp::wire::TcpControl;
 
     #[cfg(target_os = "macos")]
@@ -4279,7 +4280,7 @@ mod tests {
                 );
             }
             let transport = packet[if ipv4 { 20 } else { 40 }..].to_vec();
-            let action = super::super::ip_rewrite::apply(
+            let action = ip_rewrite::apply(
                 &mut packet,
                 &ip_rewrite_rules("0.0.0.0/0 = reflect\n::/0 = reflect"),
                 1500,
@@ -4324,7 +4325,7 @@ mod tests {
         let mut v6 = ipv6_tcp_packet(2);
         v6[44..48].copy_from_slice(&u32::MAX.to_be_bytes());
         for mut packet in [v4, v6] {
-            super::super::ip_rewrite::apply(
+            ip_rewrite::apply(
                 &mut packet,
                 &ip_rewrite_rules("0.0.0.0/0 = reject\n::/0 = reject"),
                 1500,
@@ -4356,8 +4357,7 @@ mod tests {
         }
         let mut syn_ack = ipv6_tcp_packet(0x12);
         syn_ack[48..52].copy_from_slice(&42u32.to_be_bytes());
-        super::super::ip_rewrite::apply(&mut syn_ack, &ip_rewrite_rules("::/0 = reject"), 1500)
-            .unwrap();
+        ip_rewrite::apply(&mut syn_ack, &ip_rewrite_rules("::/0 = reject"), 1500).unwrap();
         let reset = TcpPacket::new_checked(&syn_ack[40..]).unwrap();
         assert!(reset.rst() && !reset.ack());
         assert_eq!(reset.seq_number().0, 42);
@@ -4371,7 +4371,7 @@ mod tests {
             ipv6_udp_packet(&vec![0x5a; 2000]),
         ] {
             let original = packet.clone();
-            super::super::ip_rewrite::apply(
+            ip_rewrite::apply(
                 &mut packet,
                 &ip_rewrite_rules("0.0.0.0/0 = reject\n::/0 = reject"),
                 1500,
@@ -4395,8 +4395,7 @@ mod tests {
             }
         }
         let mut packet = ipv6_tcp_packet(0x10);
-        super::super::ip_rewrite::apply(&mut packet, &ip_rewrite_rules("::/0 = reject"), 1500)
-            .unwrap();
+        ip_rewrite::apply(&mut packet, &ip_rewrite_rules("::/0 = reject"), 1500).unwrap();
         assert_eq!(&packet[40..42], &[1, 1], "non-SYN TCP uses ICMP");
     }
 
@@ -4418,7 +4417,7 @@ mod tests {
             multicast,
         ] {
             assert_eq!(
-                super::super::ip_rewrite::apply(
+                ip_rewrite::apply(
                     &mut packet,
                     &ip_rewrite_rules("0.0.0.0/0 = reject\n::/0 = reject"),
                     1500
@@ -4429,8 +4428,7 @@ mod tests {
             assert!(packet.is_empty());
         }
         let mut first = fragments[0].clone();
-        super::super::ip_rewrite::apply(&mut first, &ip_rewrite_rules("::/0 = reject"), 1500)
-            .unwrap();
+        ip_rewrite::apply(&mut first, &ip_rewrite_rules("::/0 = reject"), 1500).unwrap();
         assert_eq!(&first[40..42], &[1, 1]);
     }
 
@@ -4441,13 +4439,13 @@ mod tests {
         let rules =
             ip_rewrite_rules("203.0.113.0/24 = reject\n198.18.0.2 = drop\n0.0.0.0/0 = reflect");
         assert_eq!(
-            super::super::ip_rewrite::apply(&mut packet, &rules, 1500).unwrap(),
+            ip_rewrite::apply(&mut packet, &rules, 1500).unwrap(),
             Some(crate::profile::IpRewriteAction::Drop)
         );
         assert!(packet.is_empty());
         let mut packet = original.clone();
         assert_eq!(
-            super::super::ip_rewrite::apply(
+            ip_rewrite::apply(
                 &mut packet,
                 &ip_rewrite_rules("203.0.113.0/24 = reject"),
                 1500
@@ -4464,7 +4462,7 @@ mod tests {
         let mut fragment = udp_packet(b"fragment");
         fragment[6..8].copy_from_slice(&1u16.to_be_bytes());
         let original = fragment.clone();
-        super::super::ip_rewrite::apply(
+        ip_rewrite::apply(
             &mut fragment,
             &ip_rewrite_rules("0.0.0.0/0 = reflect"),
             1500,
@@ -4478,12 +4476,7 @@ mod tests {
                 .verify_checksum()
         );
         let mut rejected = original;
-        super::super::ip_rewrite::apply(
-            &mut rejected,
-            &ip_rewrite_rules("0.0.0.0/0 = reject"),
-            1500,
-        )
-        .unwrap();
+        ip_rewrite::apply(&mut rejected, &ip_rewrite_rules("0.0.0.0/0 = reject"), 1500).unwrap();
         assert!(rejected.is_empty());
 
         let base = ipv6_udp_packet(b"extension");
@@ -4494,8 +4487,7 @@ mod tests {
         extended[40] = 17;
         extended[48..].copy_from_slice(&base[40..]);
         let quote = extended.clone();
-        super::super::ip_rewrite::apply(&mut extended, &ip_rewrite_rules("::/0 = reject"), 1500)
-            .unwrap();
+        ip_rewrite::apply(&mut extended, &ip_rewrite_rules("::/0 = reject"), 1500).unwrap();
         assert_eq!(&extended[40..42], &[1, 1]);
         assert_eq!(&extended[48..], quote);
     }

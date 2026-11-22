@@ -508,6 +508,7 @@ fn retarget(raw: &str, expected: &[String], replacements: &[String]) -> Result<S
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::profile::{Profile, parse_file, parse_planned_profile, wireguard_editor};
     use std::collections::HashMap;
 
     // Windows paths need a drive to be absolute.
@@ -679,13 +680,9 @@ mod tests {
                     .iter()
                     .map(|doc| (doc.path.clone(), doc.source.clone())),
             );
-            let expanded = super::super::parse_planned_profile(
-                &root,
-                &ParseOptions::default(),
-                sources,
-                HashMap::new(),
-            )
-            .unwrap();
+            let expanded =
+                parse_planned_profile(&root, &ParseOptions::default(), sources, HashMap::new())
+                    .unwrap();
             let entries = |name| {
                 expanded
                     .sections_named(protocol)
@@ -724,7 +721,7 @@ mod tests {
             assert_eq!(conditions("Original"), conditions("Independent"));
             assert_eq!(conditions("Independent").len(), 3);
             assert!(
-                super::super::wireguard_editor::copy_named_profile_fragment(
+                wireguard_editor::copy_named_profile_fragment(
                     &original,
                     protocol,
                     "Original",
@@ -913,16 +910,15 @@ mod tests {
             texts[2].1
         );
         let options = ParseOptions::default();
-        let original = super::super::parse_file(&root, &options).unwrap();
+        let original = parse_file(&root, &options).unwrap();
         let mut sources = HashMap::from([(root.clone(), plan.root.source)]);
         sources.extend(
             plan.new_documents
                 .into_iter()
                 .map(|doc| (doc.path, doc.source)),
         );
-        let candidate =
-            super::super::parse_planned_profile(&root, &options, sources, HashMap::new()).unwrap();
-        let names = |profile: &super::super::Profile| {
+        let candidate = parse_planned_profile(&root, &options, sources, HashMap::new()).unwrap();
+        let names = |profile: &Profile| {
             profile.sections[0]
                 .entries
                 .iter()
@@ -941,7 +937,7 @@ mod tests {
                 .collect::<Vec<_>>()
         };
         assert_eq!(names(&original), names(&candidate));
-        let conditions = |profile: &super::super::Profile| {
+        let conditions = |profile: &Profile| {
             profile
                 .include_requirements
                 .iter()

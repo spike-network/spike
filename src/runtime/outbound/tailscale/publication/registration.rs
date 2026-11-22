@@ -1,8 +1,8 @@
 //! Guarded provisional registry publication. No activation or crash adoption.
-
-pub use super::super::registry::PreviousSelectionHandoff;
-use super::super::{
-    registry::{Anchor, Record},
+pub use crate::runtime::outbound::tailscale::registry::PreviousSelectionHandoff;
+use crate::runtime::outbound::tailscale::{
+    TailscaleConfig, identity,
+    registry::{self, Anchor, Record},
     staging::StagedIdentity,
 };
 use crate::runtime::private_fs::{self, Inspect as _, InspectAt as _, PrivateOpen as _, Stat};
@@ -24,7 +24,7 @@ pub struct PreparedIdentityBinding {
     lifetime: Weak<()>,
     exchanged: Weak<std::sync::atomic::AtomicBool>,
     guard: RegistrationGuard,
-    identity: Arc<super::super::registry::RegisteredIdentity>,
+    identity: Arc<registry::RegisteredIdentity>,
 }
 
 impl PreparedIdentityBinding {
@@ -45,23 +45,16 @@ impl PreparedIdentityBinding {
         }
     }
 
-    pub(crate) fn matches_scope(
-        &self,
-        owner: &Path,
-        config: &super::super::TailscaleConfig,
-    ) -> Result<bool> {
-        Ok(
-            hex::encode(super::super::identity::IdentityScope::new(owner, config)?.0)
-                == self.guard.scope,
-        )
+    pub(crate) fn matches_scope(&self, owner: &Path, config: &TailscaleConfig) -> Result<bool> {
+        Ok(hex::encode(identity::IdentityScope::new(owner, config)?.0) == self.guard.scope)
     }
 
     pub fn bind(
         &self,
         owner: &Path,
-        config: &super::super::TailscaleConfig,
+        config: &TailscaleConfig,
         state_root: &Path,
-    ) -> Result<Arc<super::super::TailscaleConfig>> {
+    ) -> Result<Arc<TailscaleConfig>> {
         ensure!(
             self.matches_scope(owner, config)?,
             "Prepared identity scope changed"
@@ -951,22 +944,17 @@ pub struct Registration {
     directory_removed: bool,
     selection_exchanged: Arc<std::sync::atomic::AtomicBool>,
     save_decided: bool,
-    prepared_identity: std::sync::Mutex<Option<Arc<super::super::registry::RegisteredIdentity>>>,
+    prepared_identity: std::sync::Mutex<Option<Arc<registry::RegisteredIdentity>>>,
 }
 
 impl Registration {
-    pub fn prepare_previous_runtime_handoff(
-        &self,
-    ) -> Result<super::super::registry::PreviousSelectionHandoff> {
+    pub fn prepare_previous_runtime_handoff(&self) -> Result<registry::PreviousSelectionHandoff> {
         ensure!(
             self.ready && self.published && !self.restored,
             "Registration is not ready for runtime handoff"
         );
         self.verify()?;
-        let handoff = super::super::registry::PreviousSelectionHandoff::prepare(
-            &self.lifetime,
-            &self.guard()?,
-        )?;
+        let handoff = registry::PreviousSelectionHandoff::prepare(&self.lifetime, &self.guard()?)?;
         self.verify()?;
         Ok(handoff)
     }
@@ -974,7 +962,7 @@ impl Registration {
     pub fn prepare_runtime_binding(
         &self,
         owner: &Path,
-        config: &super::super::TailscaleConfig,
+        config: &TailscaleConfig,
         state_root: &Path,
     ) -> Result<PreparedIdentityBinding> {
         ensure!(
@@ -988,7 +976,7 @@ impl Registration {
         );
         self.verify()?;
         let guard = self.guard()?;
-        let scope = super::super::identity::IdentityScope::new(owner, config)?;
+        let scope = identity::IdentityScope::new(owner, config)?;
         ensure!(
             hex::encode(scope.0) == guard.scope,
             "Prepared identity scope changed"
@@ -1001,7 +989,7 @@ impl Registration {
             Some(identity) => Arc::clone(identity),
             None => {
                 let identity = Arc::new(
-                    super::super::registry::resolve_prepared(owner, config, state_root, &guard)?
+                    registry::resolve_prepared(owner, config, state_root, &guard)?
                         .ok_or_else(|| anyhow!("Prepared identity registry missing"))?,
                 );
                 *prepared = Some(Arc::clone(&identity));
@@ -1038,7 +1026,7 @@ impl Registration {
         root.verify()?;
         let tail = child(&root, "tailscale", false)?;
         let registry = child(&tail, "registry-v1", false)?;
-        let lock = super::super::registry::lock_writer(&registry)?;
+        let lock = registry::lock_writer(&registry)?;
         let record_name = format!("{scope}.json");
         let previous = File::previous(&registry, record_name.clone(), scope)?;
         ensure!(
@@ -1046,7 +1034,7 @@ impl Registration {
                 .dir
                 .stat_at(format!(".{scope}.pending"))
                 .is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound)
-                && super::super::registry::exchange_settled(&registry, scope),
+                && registry::exchange_settled(&registry, scope),
             "Previous identity preparation needs recovery"
         );
         let identities = child(&tail, "registered-v1", false)?;

@@ -1350,7 +1350,7 @@ mod tests {
 
     #[test]
     fn include_only_profiles_schedule_updates_and_report_their_sources() {
-        use super::super::remote_include::RemoteIncludeResource;
+        use crate::runtime::provider::remote_include::RemoteIncludeResource;
         let root =
             std::env::temp_dir().join(format!("spike-include-plan-{:x}", rand::random::<u64>()));
         let resources = [RemoteIncludeResource {

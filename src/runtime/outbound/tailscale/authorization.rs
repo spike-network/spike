@@ -1,4 +1,5 @@
 //! Private draft login, without policy-session or probe publication.
+use crate::runtime::outbound::DialOptions;
 
 use super::{
     Binaries, PolicyTransportDials, RegistrationPurpose, TailscaleConfig, UnderlyingDial,
@@ -29,7 +30,7 @@ pub struct DraftAuthorization {
     config: Arc<TailscaleConfig>,
     binaries: Binaries,
     directories: RuntimeDirectories,
-    dial_options: super::super::DialOptions,
+    dial_options: DialOptions,
     transport: Option<PolicyTransportDials>,
     daemon: Option<StartedDaemon>,
 }
@@ -83,7 +84,7 @@ impl DraftAuthorization {
     pub(crate) fn new(
         config: Arc<TailscaleConfig>,
         directories: RuntimeDirectories,
-        dial_options: super::super::DialOptions,
+        dial_options: DialOptions,
         derp: Option<UnderlyingDial>,
         control: Option<UnderlyingDial>,
     ) -> Result<Self> {
@@ -217,7 +218,7 @@ impl DraftAuthorization {
                 tailscale: "mock-cli".into(),
             },
             directories,
-            dial_options: super::super::DialOptions::default(),
+            dial_options: DialOptions::default(),
             transport: None,
             daemon: None,
         }
@@ -235,6 +236,7 @@ impl DraftAuthorization {
 #[cfg(all(test, unix))]
 mod save_tests {
     use super::*;
+    use crate::runtime::outbound::tailscale::{config_from_profile, hex_prefix, identity};
     use crate::runtime::{ProxyEditorStorage, editor_storage::tests::Fixture};
     use std::os::unix::fs::OpenOptionsExt;
 
@@ -250,14 +252,14 @@ mod save_tests {
             crate::profile::parse_str(text, &crate::profile::ParseOptions::default()).unwrap()
         };
         let candidate = parse(text);
-        let config = super::super::config_from_profile(&candidate, "mock-tunnel").unwrap();
+        let config = config_from_profile(&candidate, "mock-tunnel").unwrap();
         let mut storage = ProxyEditorStorage::create(&fixture.parent, &fixture.active).unwrap();
         let lease = storage.lease().unwrap();
         let directory = lease
             .directories()
             .state_dir
             .join("tailscale")
-            .join(super::super::hex_prefix(&config.identity_digest, 32));
+            .join(hex_prefix(&config.identity_digest, 32));
         crate::runtime::directories::ensure_private_directory(&directory).unwrap();
         let path = directory.join("tailscaled.state");
         let mut file = std::fs::OpenOptions::new()
@@ -268,8 +270,7 @@ mod save_tests {
             .unwrap();
         std::io::Write::write_all(&mut file, b"mock-private-identity").unwrap();
         drop(file);
-        let identity =
-            super::super::identity::AuthorizedIdentity::capture(&owner, &config, lease).unwrap();
+        let identity = identity::AuthorizedIdentity::capture(&owner, &config, lease).unwrap();
         let login = DraftAuthorization::mock(config, fixture.active.clone());
         login
             .verify_save_identity(&owner, &candidate, "mock-tunnel", &identity)

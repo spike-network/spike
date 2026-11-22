@@ -190,6 +190,7 @@ fn inspect_into(
 #[cfg(all(test, unix))]
 mod tests {
     use super::*;
+    use crate::runtime::outbound::tailscale::{config_from_profile, hex_prefix};
     use crate::runtime::{ProxyEditorStorage, editor_storage::tests::Fixture};
     use std::os::unix::fs::{OpenOptionsExt as _, PermissionsExt, symlink};
     use std::sync::Arc;
@@ -200,7 +201,7 @@ mod tests {
             &crate::profile::ParseOptions::default(),
         )
         .unwrap();
-        super::super::config_from_profile(&profile, name).unwrap()
+        config_from_profile(&profile, name).unwrap()
     }
 
     fn write_identity(path: &Path) {
@@ -287,7 +288,7 @@ mod tests {
             .directories()
             .state_dir
             .join("tailscale")
-            .join(super::super::hex_prefix(&config.identity_digest, 32));
+            .join(hex_prefix(&config.identity_digest, 32));
         crate::runtime::directories::ensure_private_directory(&directory).unwrap();
         let path = directory.join("tailscaled.state");
         write_identity(&path);
@@ -328,7 +329,7 @@ mod tests {
             let mut storage = ProxyEditorStorage::create(&fixture.parent, &fixture.active).unwrap();
             let lease = storage.lease().unwrap();
             let tail = lease.directories().state_dir.join("tailscale");
-            let directory = tail.join(super::super::hex_prefix(&config.identity_digest, 32));
+            let directory = tail.join(hex_prefix(&config.identity_digest, 32));
             crate::runtime::directories::ensure_private_directory(&directory).unwrap();
             let path = directory.join("tailscaled.state");
             if kind != "missing" {

@@ -359,6 +359,7 @@ fn linked_profile_copy_source_with_detached(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::profile::{RemoteIncludeDocument, parse_file, parse_file_with_remote_includes};
 
     fn section(name: &str, arg: Option<&str>) -> LinkedProfileSection {
         LinkedProfileSection {
@@ -475,12 +476,12 @@ mod tests {
         let child = "[General]\r\nloglevel = info #!TVOS-ONLY\r\n";
         std::fs::write(root.join("General.dconf"), child).unwrap();
         for kind in ["direct", "reject"] {
-            let profile = super::super::parse_file_with_remote_includes(
+            let profile = parse_file_with_remote_includes(
                 &path,
                 &ParseOptions::default(),
                 std::collections::HashMap::from([(
                     url.into(),
-                    super::super::RemoteIncludeDocument {
+                    RemoteIncludeDocument {
                         source: "upstream.conf".into(),
                         text: format!("[General]\nloglevel = error\n[Proxy]\nOne = {kind}\n"),
                     },
@@ -533,9 +534,9 @@ mod tests {
         let path = root.join("Linked.conf");
         std::fs::write(&path, &copy).unwrap();
         for policy in ["DIRECT", "REJECT"] {
-            let profile = super::super::parse_file_with_remote_includes(
+            let profile = parse_file_with_remote_includes(
                 &path, &ParseOptions::default(),
-                std::collections::HashMap::from([(url.into(), super::super::RemoteIncludeDocument {
+                std::collections::HashMap::from([(url.into(), RemoteIncludeDocument {
                     source: "upstream.conf".into(),
                     text: format!("[General]\nloglevel = error\n[Proxy]\nDifferent = reject\n[Rule]\nFINAL,{policy}\n"),
                 })]),
@@ -742,7 +743,7 @@ mod tests {
                 .replace("loglevel = info", "loglevel = debug"),
         )
         .unwrap();
-        let parsed = super::super::parse_file(&copy, &ParseOptions::default()).unwrap();
+        let parsed = parse_file(&copy, &ParseOptions::default()).unwrap();
         assert_eq!(
             parsed
                 .all_policy_names()
@@ -758,7 +759,7 @@ mod tests {
                 .replace("loglevel = info", "loglevel = warning"),
         )
         .unwrap();
-        let parsed = super::super::parse_file(&copy, &ParseOptions::default()).unwrap();
+        let parsed = parse_file(&copy, &ParseOptions::default()).unwrap();
         assert!(parsed.all_policy_names().iter().any(|name| name == "Two"));
         let general = parsed
             .sections

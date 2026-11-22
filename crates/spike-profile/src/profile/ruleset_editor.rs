@@ -530,6 +530,7 @@ pub fn edit_ruleset_profile_entry(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::profile::{ExpandOptions, expand_profile_rules};
 
     #[test]
     fn scoped_named_edits_preserve_other_sections_metadata_and_initial_delimiters() {
@@ -652,9 +653,9 @@ mod tests {
         .unwrap();
         assert_eq!(deleted, source.replace(&entries[0].raw_line, ""));
         let profile = parse_str(&updated, &ParseOptions::default()).unwrap();
-        let report = super::super::expand_profile_rules(
+        let report = expand_profile_rules(
             &profile,
-            &super::super::ExpandOptions {
+            &ExpandOptions {
                 expand_local: true,
                 ..Default::default()
             },

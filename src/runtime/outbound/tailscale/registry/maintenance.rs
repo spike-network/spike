@@ -4,8 +4,8 @@
 //! publication journal or preparation exists. Live compiled bindings and
 //! daemon writer locks always keep their identity.
 
-use super::super::{TailscaleConfig, hex_prefix, identity::IdentityScope};
 use super::{Anchor, Record, handoff, lock_writer, read_record, valid_hex};
+use crate::runtime::outbound::tailscale::{TailscaleConfig, hex_prefix, identity::IdentityScope};
 use crate::runtime::private_fs::{self, Inspect as _, InspectAt as _, PrivateOpen as _};
 use anyhow::{Result, anyhow, ensure};
 use sha2::{Digest, Sha256};
@@ -433,9 +433,11 @@ fn writer(identity: &Anchor) -> Result<Writer> {
 
 #[cfg(all(test, unix))]
 mod tests {
-    use super::super::tests::install_fixture;
     use super::*;
     use crate::runtime::editor_storage::tests::Fixture;
+    use crate::runtime::outbound::tailscale::config_from_profile;
+    use crate::runtime::outbound::tailscale::registry::resolve;
+    use crate::runtime::outbound::tailscale::registry::tests::install_fixture;
     use std::os::fd::AsRawFd;
     use std::os::unix::fs::PermissionsExt;
     use std::path::PathBuf;
@@ -447,7 +449,7 @@ mod tests {
             &crate::profile::ParseOptions::default(),
         )
         .unwrap();
-        super::super::super::config_from_profile(&profile, "mock-tailnet").unwrap()
+        config_from_profile(&profile, "mock-tailnet").unwrap()
     }
 
     fn owner(fixture: &Fixture, name: &str) -> PathBuf {
@@ -496,11 +498,7 @@ mod tests {
             unsafe { libc::flock(daemon.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) },
             0
         );
-        let binding = Arc::new(
-            super::super::resolve(&live, &config, state)
-                .unwrap()
-                .unwrap(),
-        );
+        let binding = Arc::new(resolve(&live, &config, state).unwrap().unwrap());
         binding.track().unwrap();
 
         let referenced = BTreeSet::from([scope.clone()]);
@@ -525,16 +523,8 @@ mod tests {
         assert!(kept_record.exists() && kept_identity.exists() && running.exists());
         assert!(!leftover.exists());
         assert!(binding.state_directory(state).is_ok());
-        assert!(
-            super::super::resolve(&kept, &config, state)
-                .unwrap()
-                .is_some()
-        );
-        assert!(
-            super::super::resolve(&removed, &config, state)
-                .unwrap()
-                .is_none()
-        );
+        assert!(resolve(&kept, &config, state).unwrap().is_some());
+        assert!(resolve(&removed, &config, state).unwrap().is_none());
         let remaining = inspect_unused(state, &referenced).unwrap();
         assert_eq!((remaining.identities, remaining.records), (0, 0));
         drop(binding);
@@ -593,17 +583,11 @@ mod tests {
         std::fs::rename(&old, &new).unwrap();
         assert_eq!(scope_name(&new, &config).unwrap(), to);
         assert_eq!(scope_name(&old, &config).unwrap(), from);
-        assert!(
-            super::super::resolve(&new, &config, state)
-                .unwrap()
-                .is_none()
-        );
+        assert!(resolve(&new, &config, state).unwrap().is_none());
 
         assert_eq!(link(state, &[(from.clone(), to.clone())]).unwrap(), 1);
         assert_eq!(link(state, &[(from.clone(), to.clone())]).unwrap(), 0);
-        let renamed = super::super::resolve(&new, &config, state)
-            .unwrap()
-            .unwrap();
+        let renamed = resolve(&new, &config, state).unwrap().unwrap();
         assert_eq!(renamed.state_directory(state).unwrap(), identity);
         let alias = registry(&fixture).join(format!("{to}.json"));
         let mode = std::fs::metadata(&alias).unwrap().permissions().mode();
@@ -611,11 +595,7 @@ mod tests {
 
         // The previous runtime still selects the old record.
         std::fs::rename(&new, &old).unwrap();
-        let previous = Arc::new(
-            super::super::resolve(&old, &config, state)
-                .unwrap()
-                .unwrap(),
-        );
+        let previous = Arc::new(resolve(&old, &config, state).unwrap().unwrap());
         previous.track().unwrap();
         std::fs::rename(&old, &new).unwrap();
         assert_eq!(unlink(state, &[(to.clone(), from.clone())]).unwrap(), 0);
@@ -655,11 +635,7 @@ mod tests {
                 .join(format!("{unrelated}.json"))
                 .exists()
         );
-        assert!(
-            super::super::resolve(&old, &config, state)
-                .unwrap()
-                .is_some()
-        );
+        assert!(resolve(&old, &config, state).unwrap().is_some());
     }
 
     #[test]

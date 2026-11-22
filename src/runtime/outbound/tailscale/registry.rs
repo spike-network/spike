@@ -731,6 +731,7 @@ pub(crate) mod tests {
     use super::*;
     use crate::runtime::directories::ensure_private_directory;
     use crate::runtime::editor_storage::tests::Fixture;
+    use crate::runtime::outbound::tailscale::{authorization, config_from_profile};
     use std::os::unix::fs::{PermissionsExt, symlink};
     use std::sync::Arc;
 
@@ -740,7 +741,7 @@ pub(crate) mod tests {
             &crate::profile::ParseOptions::default(),
         )
         .unwrap();
-        super::super::config_from_profile(&profile, "mock-tailnet").unwrap()
+        config_from_profile(&profile, "mock-tailnet").unwrap()
     }
 
     pub(crate) use super::fixtures::{install_fixture, private_write, released_writer};
@@ -899,7 +900,7 @@ pub(crate) mod tests {
         );
         assert!(record.exists() && identity.exists());
         assert!(
-            super::super::authorization::DraftAuthorization::new(
+            authorization::DraftAuthorization::new(
                 bound,
                 fixture.active.clone(),
                 Default::default(),

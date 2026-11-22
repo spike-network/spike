@@ -96,6 +96,7 @@ pub async fn read_editor_script_binding(
 #[cfg(all(test, feature = "scripting"))]
 mod tests {
     use super::*;
+    use crate::runtime::script::parse;
 
     struct Fixture(std::path::PathBuf);
     impl Fixture {
@@ -156,7 +157,7 @@ mod tests {
             scripts[0].resource.as_ref().unwrap().module.as_deref(),
             Some("Alpha")
         );
-        let runtime_scripts = super::super::parse::load_scripts(
+        let runtime_scripts = parse::load_scripts(
             &profile,
             &fixture.0,
             &RemoteCacheOptions {
@@ -201,7 +202,7 @@ mod tests {
             .to_string();
         assert!(error.contains("count limit"));
         assert_eq!(
-            super::super::parse::load_scripts(&profile, &fixture.0, &options, &policy)
+            parse::load_scripts(&profile, &fixture.0, &options, &policy)
                 .await
                 .unwrap()
                 .len(),

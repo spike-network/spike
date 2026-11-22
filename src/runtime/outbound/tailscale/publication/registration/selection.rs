@@ -1,4 +1,7 @@
 //! Reversible selection exchange and durable saved-identity admission.
+use crate::runtime::outbound::tailscale::publication::{
+    CommittedIdentityPermit, SelectionExchangePermit,
+};
 
 use super::*;
 
@@ -56,7 +59,7 @@ fn rename_selection(directory: &Anchor, source: &str, target: &str, exchange: bo
 /// exchange is settled before the next one and by recovery.
 #[cfg(windows)]
 fn rename_selection(directory: &Anchor, source: &str, target: &str, exchange: bool) -> Result<()> {
-    use super::super::super::registry::{exchange_name, settle_exchange};
+    use crate::runtime::outbound::tailscale::registry::{exchange_name, settle_exchange};
     use crate::runtime::private_fs::rename_no_replace;
     let scope_of = |name: &str| {
         name.strip_suffix(".json")
@@ -115,7 +118,7 @@ impl Registration {
 
     pub fn finalize_committed_identity(
         &mut self,
-        permit: &super::super::CommittedIdentityPermit,
+        permit: &CommittedIdentityPermit,
         handoff: &PreviousSelectionHandoff,
     ) -> Result<()> {
         permit.verify_journal()?;
@@ -182,7 +185,7 @@ impl Registration {
 
     pub fn exchange_selection(
         &mut self,
-        permit: &super::super::SelectionExchangePermit,
+        permit: &SelectionExchangePermit,
         handoff: &PreviousSelectionHandoff,
         check: &dyn Fn() -> Result<()>,
     ) -> Result<()> {

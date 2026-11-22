@@ -184,11 +184,15 @@ pub(super) fn remove_policy_references(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::profile::{
+        SectionKind, classify_section, delete_group_profile_entry, delete_proxy_profile_entry,
+        ponte_profile_entries,
+    };
 
     #[test]
     fn offline_node_and_group_deletion_remove_empty_fields_and_preserve_comments() {
         let source = "[Proxy]\nOld = direct\n[Ponte]\nclient-proxy-name = Old #!MACOS-ONLY # retained\nserver-proxy-name = Old, \"Old\" // retained server\nfuture = Old\n[Rule]\nFINAL,DIRECT\n";
-        let node = super::super::delete_proxy_profile_entry(source, 2, "Old = direct\n").unwrap();
+        let node = delete_proxy_profile_entry(source, 2, "Old = direct\n").unwrap();
         assert!(!node.contains("client-proxy-name"));
         assert!(!node.contains("server-proxy-name"));
         assert!(node.contains("# retained\n// retained server\nfuture = Old\n"));
@@ -198,9 +202,7 @@ mod tests {
             "[Proxy Group]\nOld = select,DIRECT",
             1,
         );
-        let group =
-            super::super::delete_group_profile_entry(&group_source, 2, "Old = select,DIRECT\n")
-                .unwrap();
+        let group = delete_group_profile_entry(&group_source, 2, "Old = select,DIRECT\n").unwrap();
         assert!(!group.contains("client-proxy-name"));
         assert!(!group.contains("server-proxy-name"));
     }
@@ -208,9 +210,7 @@ mod tests {
     #[test]
     fn edits_preserve_source_and_do_not_evaluate_conditions() {
         let source = "# keep\r\n[ponte]\r\nclient-proxy-name = Old #!MACOS-ONLY # keep\r\nfuture = retained\r\n[Rule]\r\nFINAL,DIRECT";
-        let entry = super::super::ponte_profile_entries(source)
-            .unwrap()
-            .remove(0);
+        let entry = ponte_profile_entries(source).unwrap().remove(0);
         let edit = ProfileEntryValueChange {
             line: entry.line,
             expected_raw_line: entry.raw_line,
@@ -220,10 +220,7 @@ mod tests {
             update_ponte_editor_source(source, &[], &[edit]).unwrap(),
             source.replace("= Old", "= \"New, Name\"")
         );
-        assert_eq!(
-            super::super::classify_section("Ponte"),
-            super::super::SectionKind::Unknown
-        );
+        assert_eq!(classify_section("Ponte"), SectionKind::Unknown);
         assert_eq!(ponte_editor_fields().len(), 2);
         for value in ["", "Old,Other", "\"mock-secret", "Old,"] {
             assert!(policies("client-proxy-name", value).is_err());

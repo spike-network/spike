@@ -146,6 +146,9 @@ pub fn update_testing_editor_source(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::profile::{
+        profile_section_source_catalog, testing_profile_entries, validate_testing_source_edit,
+    };
 
     fn change(key: &str, expected: &str, value: Option<&str>) -> ProfileValueChange {
         ProfileValueChange {
@@ -167,9 +170,9 @@ mod tests {
         .unwrap();
         assert_eq!(removed, "[Testing]\n#!include Testing.dconf\n");
         assert!(update_testing_editor_source(&removed, &[], &[], false).is_err());
-        super::super::validate_testing_source_edit(plain, &removed).unwrap();
+        validate_testing_source_edit(plain, &removed).unwrap();
         assert!(
-            super::super::validate_testing_source_edit(
+            validate_testing_source_edit(
                 "[Testing]\n[Rule]\nFINAL,DIRECT\n",
                 "[Testing]\n[Rule]\nFINAL,Missing\n"
             )
@@ -195,7 +198,7 @@ mod tests {
         )
         .unwrap();
         assert_eq!(updated, source.replace("= 4", "= 3"));
-        let entry = super::super::testing_profile_entries(source)
+        let entry = testing_profile_entries(source)
             .unwrap()
             .into_iter()
             .find(|entry| entry.key == "upload-duration-limit")
@@ -330,7 +333,7 @@ mod tests {
         std::fs::write(&child, "[Testing]\nupload-size-limit = 8MiB\n").unwrap();
         validate_testing_editor_file(&root).unwrap();
         assert_eq!(
-            super::super::profile_section_source_catalog(&root, "Testing", None)
+            profile_section_source_catalog(&root, "Testing", None)
                 .unwrap()
                 .sources
                 .len(),

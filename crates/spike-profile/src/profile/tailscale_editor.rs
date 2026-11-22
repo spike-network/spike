@@ -121,6 +121,7 @@ pub const TAILSCALE_EDITOR_KEYS: &[TailscaleEditorKeySpec] = &[
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::profile::{Entry, PolicyFileEdit, parse_planned_profile};
     use crate::profile::{ParseOptions, parse_str, tailscale_profile_entries};
 
     #[test]
@@ -134,18 +135,18 @@ mod tests {
         );
         let detached = "# detached\r\ncontrol-url = https://control.example.test/ # keep\r\nmtu = 1280 #!MACOS-ONLY\r\nunknown =\r\n";
         let documents = vec![
-            super::super::PolicyFileEdit {
+            PolicyFileEdit {
                 path: root.clone(),
                 original: source.clone(),
                 source: source.clone(),
             },
-            super::super::PolicyFileEdit {
+            PolicyFileEdit {
                 path: child.clone(),
                 original: format!("[Tailscale Original]\r\n{detached}"),
                 source: format!("[Tailscale Original]\r\n{detached}"),
             },
         ];
-        let parsed = super::super::parse_planned_profile(
+        let parsed = parse_planned_profile(
             &root,
             &ParseOptions {
                 keep_comments: true,
@@ -170,7 +171,7 @@ mod tests {
         assert!(!root.exists());
         assert!(!child.exists());
 
-        let conditional = super::super::parse_planned_profile(
+        let conditional = parse_planned_profile(
             &root,
             &ParseOptions {
                 keep_comments: true,
@@ -218,8 +219,7 @@ mod tests {
             },
         )
         .unwrap();
-        if let super::super::Entry::KeyValue { value, raw, .. } = &mut parsed.sections[0].entries[0]
-        {
+        if let Entry::KeyValue { value, raw, .. } = &mut parsed.sections[0].entries[0] {
             *value = "1300".into();
             *raw = "mtu = %APPEND% 1300 # overlay".into();
         } else {
@@ -241,15 +241,13 @@ mod tests {
         assert!(
             materialize_tailscale_profile_fragment(&parsed, &[], "Original", "Original").is_err()
         );
-        parsed.sections[0]
-            .entries
-            .push(super::super::Entry::Include {
-                module: None,
-                paths: vec!["missing.conf".into()],
-                line: 1,
-                file: None,
-                raw: "#!include missing.conf".into(),
-            });
+        parsed.sections[0].entries.push(Entry::Include {
+            module: None,
+            paths: vec!["missing.conf".into()],
+            line: 1,
+            file: None,
+            raw: "#!include missing.conf".into(),
+        });
         assert!(
             materialize_tailscale_profile_fragment(&parsed, &[], "Original", "Independent")
                 .unwrap_err()

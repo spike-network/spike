@@ -124,6 +124,7 @@ pub fn update_snell_server_editor_source(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::profile::{SectionKind, classify_section, snell_server_profile_entries};
 
     #[test]
     fn source_edits_preserve_conditions_unknown_fields_and_bytes() {
@@ -137,7 +138,7 @@ mod tests {
             update_snell_server_editor_source(source, &changes, &[]).unwrap(),
             source.replace("6160", "6161")
         );
-        let entry = super::super::snell_server_profile_entries(source)
+        let entry = snell_server_profile_entries(source)
             .unwrap()
             .into_iter()
             .find(|entry| entry.key == "psk")
@@ -170,10 +171,7 @@ mod tests {
             )
             .is_err()
         );
-        assert_eq!(
-            super::super::classify_section("Snell Server"),
-            super::super::SectionKind::Unknown
-        );
+        assert_eq!(classify_section("Snell Server"), SectionKind::Unknown);
     }
 
     #[test]

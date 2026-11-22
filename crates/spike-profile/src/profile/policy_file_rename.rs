@@ -699,15 +699,18 @@ fn source_paths(root: &Path, profile: &Profile) -> Result<BTreeSet<PathBuf>, Str
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::profile::{
+        RemoteIncludeDocument, parse_file_with_remote_includes, parse_proxy_body,
+    };
 
     fn with_readonly_source(root: &Path, source: &str) -> Profile {
         let url = "https://profiles.example.test/readonly.conf";
-        super::super::parse_file_with_remote_includes(
+        parse_file_with_remote_includes(
             root,
             &ParseOptions::default(),
             std::collections::HashMap::from([(
                 url.into(),
-                super::super::RemoteIncludeDocument {
+                RemoteIncludeDocument {
                     source: PathBuf::from(url),
                     text: source.into(),
                 },
@@ -1097,10 +1100,7 @@ mod tests {
                     let Entry::Named { body, .. } = &proxies[index] else {
                         panic!("expected proxy")
                     };
-                    assert_eq!(
-                        super::super::parse_proxy_body(body).unwrap().params[parameter],
-                        "New Key"
-                    );
+                    assert_eq!(parse_proxy_body(body).unwrap().params[parameter], "New Key");
                 }
                 assert!(document.source.contains("password=Key # Key note\r\n"));
                 assert!(

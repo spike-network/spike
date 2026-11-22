@@ -1,4 +1,5 @@
 use super::*;
+use crate::runtime::geoip;
 
 mod gateway;
 pub(super) mod resource_refresh;
@@ -715,15 +716,15 @@ impl ControlPlane {
             geoip_loaded: snap.geoip.loaded(),
             geodata: Some(crate::runtime::ControlGeodataStatus {
                 automatic_updates: !snap.general.disable_geoip_db_auto_update,
-                country: super::super::geoip::database_status(
+                country: geoip::database_status(
                     snap.geoip.database_info(),
                     snap.general.geoip_maxmind_url.as_deref(),
-                    &super::super::geoip::db_path(&self.directories.cache_dir),
+                    &geoip::db_path(&self.directories.cache_dir),
                 ),
-                asn: super::super::geoip::database_status(
+                asn: geoip::database_status(
                     snap.geoip.asn_database_info(),
                     snap.general.asn_maxmind_url.as_deref(),
-                    &super::super::geoip::asn_db_path(&self.directories.cache_dir),
+                    &geoip::asn_db_path(&self.directories.cache_dir),
                 ),
             }),
             dns_servers: snap
@@ -2727,7 +2728,7 @@ impl ControlPlane {
         };
         if let Some(database) = provider.geodata_database() {
             if provider.source_kind != "remote" {
-                super::super::geoip::GeoDb::open(Path::new(&provider.source))?;
+                geoip::GeoDb::open(Path::new(&provider.source))?;
                 return Ok(fetched);
             }
             let snap = self.current();
@@ -2741,7 +2742,7 @@ impl ControlPlane {
                 crate::runtime::ControlGeodataDatabase::Asn => "GeoLite2-ASN.mmdb",
             };
             fetched.database = Some(
-                super::super::geoip::fetch_database_contents(&provider.source, name, &policy)
+                geoip::fetch_database_contents(&provider.source, name, &policy)
                     .await
                     .context("update selected geodata database")?,
             );

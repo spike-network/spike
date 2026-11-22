@@ -111,6 +111,10 @@ pub(super) async fn wait_for_running(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(unix)]
+    use crate::runtime::outbound::tailscale::{
+        config_from_profile, configure_daemon, registration,
+    };
 
     #[tokio::test]
     async fn exact_output_limit_and_fragmented_input() {
@@ -200,7 +204,7 @@ mod tests {
             "[Tailscale mock]\ninteractive-login = true\ncontrol-url = https://control.example.test\n",
             &Default::default(),
         ).unwrap();
-        let config = super::super::config_from_profile(&profile, "mock").unwrap();
+        let config = config_from_profile(&profile, "mock").unwrap();
         let binaries = Binaries {
             tailscale: cli.clone().into_os_string(),
             tailscaled: fixture.parent.join("unused-daemon").into_os_string(),
@@ -210,14 +214,14 @@ mod tests {
             for state in ["Running", "NeedsLogin", "NeedsMachineAuth", "Stopped", "mock-secret", "Starting"] {
                 std::fs::write(&cli, format!("#!/bin/sh\ncase \"$2\" in\nup) exit 0 ;;\nstatus) printf '%s' '{{\"BackendState\":\"{state}\"}}' ;;\n*) exit 19 ;;\nesac\n")).unwrap();
                 std::fs::set_permissions(&cli, std::fs::Permissions::from_mode(0o700)).unwrap();
-                let result = super::super::configure_daemon(&binaries, &config, &fixture.parent.join("mock.sock"), &fixture.active.state_dir, Duration::from_millis(50), |_| panic!("silent up has no event")).await;
+                let result = configure_daemon(&binaries, &config, &fixture.parent.join("mock.sock"), &fixture.active.state_dir, Duration::from_millis(50), |_| panic!("silent up has no event")).await;
                 assert_eq!(result.is_ok(), state == "Running");
                 if let Err(error) = result {
                     assert!(!format!("{error:#}").contains("mock-secret"));
                 }
             }
             std::fs::write(&cli, "#!/bin/sh\ncase \"$2\" in\nup) exit 0 ;;\nstatus) if test -f \"$0.ready\"; then printf '%s' '{\"BackendState\":\"Running\"}'; else touch \"$0.ready\"; printf '%s' '{\"BackendState\":\"Starting\"}'; fi ;;\n*) exit 19 ;;\nesac\n").unwrap();
-            super::super::configure_daemon(
+            configure_daemon(
                 &binaries, &config, &fixture.parent.join("mock.sock"),
                 &fixture.active.state_dir, Duration::from_secs(2), |_| Ok(()),
             ).await.unwrap();
@@ -241,7 +245,7 @@ mod tests {
             &Default::default(),
         )
         .unwrap();
-        let config = super::super::config_from_profile(&profile, "mock").unwrap();
+        let config = config_from_profile(&profile, "mock").unwrap();
         let binaries = Binaries {
             tailscale: cli.clone().into_os_string(),
             tailscaled: fixture.parent.join("unused-daemon").into_os_string(),
@@ -252,11 +256,11 @@ mod tests {
                 for (message, expected) in [
                     (
                         "invalid key: API key mock-secret not valid",
-                        Some(super::super::registration::AuthKeyProblem::Rejected),
+                        Some(registration::AuthKeyProblem::Rejected),
                     ),
                     (
                         "authkey expired",
-                        Some(super::super::registration::AuthKeyProblem::Expired),
+                        Some(registration::AuthKeyProblem::Expired),
                     ),
                     ("register request: http 500: mock-secret", None),
                 ] {
@@ -266,7 +270,7 @@ mod tests {
                     )
                     .unwrap();
                     std::fs::set_permissions(&cli, std::fs::Permissions::from_mode(0o700)).unwrap();
-                    let error = super::super::configure_daemon(
+                    let error = configure_daemon(
                         &binaries,
                         &config,
                         &fixture.parent.join("mock.sock"),
@@ -277,7 +281,7 @@ mod tests {
                     .await
                     .unwrap_err();
                     assert_eq!(
-                        error.downcast_ref::<super::super::registration::AuthKeyProblem>(),
+                        error.downcast_ref::<registration::AuthKeyProblem>(),
                         expected.as_ref()
                     );
                     assert!(!format!("{error:#}").contains("mock-secret"));

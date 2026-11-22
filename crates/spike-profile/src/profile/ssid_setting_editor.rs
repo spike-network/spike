@@ -402,6 +402,7 @@ pub fn update_ssid_setting_form_values(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::profile::{SectionKind, classify_section};
 
     #[test]
     fn typed_fields_preserve_lists_duplicates_unknown_values_and_platform_options() {
@@ -502,10 +503,7 @@ mod tests {
             )
             .is_err()
         );
-        assert_eq!(
-            super::super::classify_section("SSID Setting"),
-            super::super::SectionKind::Ordered
-        );
+        assert_eq!(classify_section("SSID Setting"), SectionKind::Ordered);
     }
 
     #[test]

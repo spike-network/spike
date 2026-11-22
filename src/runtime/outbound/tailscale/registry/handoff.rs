@@ -1,4 +1,5 @@
 //! Live compiled bindings may follow only a transaction-pinned record relocation.
+use crate::runtime::outbound::tailscale::publication;
 
 use super::{RecordFingerprint, RegisteredIdentity, read_record};
 use crate::runtime::outbound::tailscale::publication::registration::RegistrationGuard;
@@ -85,7 +86,7 @@ pub(super) fn live_selections() -> Vec<(String, String)> {
 
 pub(super) fn admit_committed(
     identity: &Arc<RegisteredIdentity>,
-    permit: &super::super::publication::CommittedIdentityPermit,
+    permit: &publication::CommittedIdentityPermit,
 ) -> Result<()> {
     let mut compiled = COMPILED.lock().unwrap_or_else(|error| error.into_inner());
     permit.verify_journal()?;

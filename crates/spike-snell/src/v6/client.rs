@@ -801,6 +801,7 @@ fn parse_udp_response(record: &[u8]) -> Result<(String, u16, Vec<u8>)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::v6::put_header;
     use spike_transport::AnyStream;
 
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -845,7 +846,7 @@ mod tests {
                 out.extend_from_slice(&salt);
                 let mut aead = V6Aead::new(&key);
                 let mut plain = [0u8; HEADER_PLAIN_LEN];
-                super::super::put_header(&mut plain, 0, 1);
+                put_header(&mut plain, 0, 1);
                 let mut sealed = plain.to_vec();
                 aead.seal_in_place(&mut sealed, &[])?;
                 out.extend_from_slice(&sealed);
@@ -1065,7 +1066,7 @@ mod tests {
         let key = derive_key(b"psk", b"0123456789abcdef").unwrap();
         let mut aead = V6Aead::new(&key);
         let mut plain = [0u8; HEADER_PLAIN_LEN];
-        super::super::put_header(&mut plain, 123, 456);
+        put_header(&mut plain, 123, 456);
         let mut sealed = plain.to_vec();
         let aad = b"prefix-bytes";
         aead.seal_in_place(&mut sealed, aad).unwrap();
