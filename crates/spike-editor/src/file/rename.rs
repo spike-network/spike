@@ -1,8 +1,8 @@
 //! Offline rename plans. Native clients execute guarded file operations and
 //! migrate runtime/startup bindings; file-reference semantics stay in Core.
 
-use super::profile_file_management::{ProfileFileFingerprint, fingerprint, roots};
-use super::profile_reference_editor::{self as editor, FileProfileReference, FileReferenceKind};
+use crate::file::management::{ProfileFileFingerprint, fingerprint, roots};
+use crate::file::references::{self as editor, FileProfileReference, FileReferenceKind};
 use crate::profile;
 use anyhow::{Result, anyhow, ensure};
 use serde::{Deserialize, Serialize};

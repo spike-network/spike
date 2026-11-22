@@ -1,7 +1,5 @@
 use super::EditorControl;
-use crate::profile_section_view::{
-    loaded_section_view, named_section_inventory, source_document_view,
-};
+use crate::section::view::{loaded_section_view, named_section_inventory, source_document_view};
 use anyhow::{Result, anyhow, ensure};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -15,7 +13,7 @@ impl EditorControl {
         expected_binding: Option<&str>,
         request: &crate::LocalRuleResourceSnapshotRequest,
     ) -> Result<crate::LocalRuleResourceSnapshotDocument> {
-        use crate::domain_set_editor::{
+        use crate::section::domain_set::{
             bound_local_remote_reference, follow_snapshot_rule_resource,
         };
         let _guard = self.plane.editor_reload_guard().await;
@@ -101,17 +99,21 @@ impl EditorControl {
             snapshot.revision == expected_revision,
             "Loaded configuration changed; reload the sources"
         );
-        crate::domain_set_editor::read_snapshot_rule_resource(&snapshot.profile, request, |value| {
-            let documents = snapshot
-                .remote_rule_documents
-                .as_ref()
-                .ok_or_else(|| anyhow!("Rule resource preview exceeds the size limit"));
-            std::future::ready(documents.and_then(|documents| {
-                documents.get(&value).cloned().ok_or_else(|| {
-                    anyhow!("Remote rule resource is unavailable; reload the sources")
-                })
-            }))
-        })
+        crate::section::domain_set::read_snapshot_rule_resource(
+            &snapshot.profile,
+            request,
+            |value| {
+                let documents = snapshot
+                    .remote_rule_documents
+                    .as_ref()
+                    .ok_or_else(|| anyhow!("Rule resource preview exceeds the size limit"));
+                std::future::ready(documents.and_then(|documents| {
+                    documents.get(&value).cloned().ok_or_else(|| {
+                        anyhow!("Remote rule resource is unavailable; reload the sources")
+                    })
+                }))
+            },
+        )
         .await
     }
 
@@ -121,7 +123,7 @@ impl EditorControl {
         expected_binding: &str,
         request: &crate::RuleResourceViewRequest,
     ) -> Result<crate::RuleResourceDocument> {
-        crate::profile_section_preview::read_cached_rule_resource(
+        crate::section::preview::read_cached_rule_resource(
             profile_path,
             &self.plane.editor_directories().cache_dir,
             Some(&self.plane.editor_directories().state_dir.join("modules")),
@@ -163,7 +165,7 @@ impl EditorControl {
         section: &str,
         expected_binding: Option<&str>,
     ) -> Result<Value> {
-        crate::profile_section_preview::read_cached_named_section_names(
+        crate::section::preview::read_cached_named_section_names(
             profile_path,
             &self.plane.editor_directories().cache_dir,
             Some(&self.plane.editor_directories().state_dir.join("modules")),
@@ -211,7 +213,7 @@ impl EditorControl {
         source_id: &str,
         expected_binding: &str,
     ) -> Result<Value> {
-        crate::profile_section_preview::read_cached_source_document(
+        crate::section::preview::read_cached_source_document(
             profile_path,
             &self.plane.editor_directories().cache_dir,
             Some(&self.plane.editor_directories().state_dir.join("modules")),
@@ -229,7 +231,7 @@ impl EditorControl {
         arg: Option<&str>,
         expected_binding: Option<&str>,
     ) -> Result<Value> {
-        crate::profile_section_preview::read_cached_section_view(
+        crate::section::preview::read_cached_section_view(
             profile_path,
             &self.plane.editor_directories().cache_dir,
             Some(&self.plane.editor_directories().state_dir.join("modules")),

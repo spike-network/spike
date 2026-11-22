@@ -47,7 +47,7 @@ impl Stage {
 /// The caller owns the candidate file; this object never writes or deletes it.
 pub struct PreparedManagedLinkedCache<'a> {
     plan: &'a CachedManagedLinkedCopyPlan,
-    candidate: super::super::profile_file_management::ProfileFileFingerprint,
+    candidate: crate::file::management::ProfileFileFingerprint,
     candidate_requested_path: PathBuf,
     stage: Stage,
     old_upstream: BTreeMap<PathBuf, Option<String>>,
@@ -93,17 +93,14 @@ impl ManagedLinkedCacheReceipt {
 
 fn verify_inputs(
     plan: &CachedManagedLinkedCopyPlan,
-    candidate: &super::super::profile_file_management::ProfileFileFingerprint,
+    candidate: &crate::file::management::ProfileFileFingerprint,
 ) -> Result<()> {
     ensure!(
         plan.requested_path.canonicalize()? == plan.root_fingerprint.path
-            && super::super::profile_file_management::fingerprint(
-                &plan.root_fingerprint.path,
-                None
-            )? == plan.root_fingerprint
+            && crate::file::management::fingerprint(&plan.root_fingerprint.path, None)?
+                == plan.root_fingerprint
             && std::fs::symlink_metadata(&candidate.path)?.is_file()
-            && super::super::profile_file_management::fingerprint(&candidate.path, None)?
-                == *candidate,
+            && crate::file::management::fingerprint(&candidate.path, None)? == *candidate,
         "Managed conversion file identity or contents changed"
     );
     ensure!(
@@ -130,8 +127,7 @@ pub async fn prepare_cached_managed_linked_cache<'a>(
         path != plan.root_fingerprint.path && path.parent() == plan.root_fingerprint.path.parent(),
         "Managed conversion requires a distinct candidate in the original folder"
     );
-    let candidate =
-        super::super::profile_file_management::fingerprint(&path, Some(plan.source.as_bytes()))?;
+    let candidate = crate::file::management::fingerprint(&path, Some(plan.source.as_bytes()))?;
     ensure!(
         candidate.identity == Some(candidate_identity),
         "Managed conversion candidate identity changed"

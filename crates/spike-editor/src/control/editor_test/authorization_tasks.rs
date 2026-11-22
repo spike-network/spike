@@ -868,8 +868,8 @@ impl EditorTailscaleAuthorizationTasks {
         control: EditorControl,
         owner: &str,
         id: &str,
-        node: crate::profile_section_preview::EditorProxySaveDraft,
-        keystore: Option<crate::profile_section_preview::EditorKeystoreDraft>,
+        node: crate::section::preview::EditorProxySaveDraft,
+        keystore: Option<crate::section::preview::EditorKeystoreDraft>,
         acknowledge_shared_references: bool,
     ) -> Result<super::EditorTailscaleSavePreview> {
         ensure!(
@@ -925,8 +925,8 @@ impl EditorTailscaleAuthorizationTasks {
         control: EditorControl,
         owner: &str,
         id: &str,
-        node: crate::named_tunnel_proxy_sources::BoundNamedTunnelProxyDraft,
-        keystore: Option<crate::profile_section_preview::EditorKeystoreDraft>,
+        node: crate::named_tunnel::sources::BoundNamedTunnelProxyDraft,
+        keystore: Option<crate::section::preview::EditorKeystoreDraft>,
         acknowledge_shared_references: bool,
     ) -> Result<super::EditorTailscaleCopySavePreview> {
         ensure!(
@@ -1937,8 +1937,8 @@ impl EditorControl {
         &self,
         owner: &str,
         id: &str,
-        node: crate::named_tunnel_proxy_sources::BoundNamedTunnelProxyDraft,
-        keystore: Option<crate::profile_section_preview::EditorKeystoreDraft>,
+        node: crate::named_tunnel::sources::BoundNamedTunnelProxyDraft,
+        keystore: Option<crate::section::preview::EditorKeystoreDraft>,
         acknowledge_shared_references: bool,
     ) -> Result<super::EditorTailscaleCopySavePreview> {
         self.plane
@@ -2006,8 +2006,8 @@ impl EditorControl {
         &self,
         owner: &str,
         id: &str,
-        node: crate::profile_section_preview::EditorProxySaveDraft,
-        keystore: Option<crate::profile_section_preview::EditorKeystoreDraft>,
+        node: crate::section::preview::EditorProxySaveDraft,
+        keystore: Option<crate::section::preview::EditorKeystoreDraft>,
         acknowledge_shared_references: bool,
     ) -> Result<super::EditorTailscaleSavePreview> {
         self.plane

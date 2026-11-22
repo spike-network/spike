@@ -44,11 +44,11 @@ impl std::error::Error for EditorTailscaleSaveRejection {}
 #[derive(Clone)]
 pub struct EditorTailscaleCopySavePreview {
     pub id: String,
-    plan: Arc<crate::profile_unlink_transaction::PreparedNamedTunnelCopySave>,
+    plan: Arc<crate::unlink::transaction::PreparedNamedTunnelCopySave>,
 }
 
 impl EditorTailscaleCopySavePreview {
-    pub fn plan(&self) -> &crate::profile_unlink_transaction::PreparedNamedTunnelCopySave {
+    pub fn plan(&self) -> &crate::unlink::transaction::PreparedNamedTunnelCopySave {
         &self.plan
     }
 
@@ -66,7 +66,7 @@ impl EditorTailscaleCopySavePreview {
         candidates: &[super::EditorTailscaleCandidateFile],
         restores: &[super::EditorTailscaleCandidateFile],
     ) -> Result<EditorTailscaleCopyFileReceipt> {
-        use crate::tailscale_publication::files::SealedFiles;
+        use crate::tailscale::publication::files::SealedFiles;
         let creations = self.seal_creation_files(creations).await?;
         let plan = self.plan.replacement_file_plan();
         let candidates = SealedFiles::seal(&plan, candidates)?;
@@ -89,7 +89,7 @@ impl EditorTailscaleCopySavePreview {
     ) -> Result<EditorTailscaleCopyCreationReceipt> {
         self.verify_sources().await?;
         let files =
-            crate::tailscale_publication::creations::SealedCreations::seal(&self.plan, inputs)?;
+            crate::tailscale::publication::creations::SealedCreations::seal(&self.plan, inputs)?;
         self.verify_sources().await?;
         files.verify_staged()?;
         Ok(EditorTailscaleCopyCreationReceipt {
@@ -106,8 +106,8 @@ impl EditorTailscaleCopySavePreview {
 pub struct EditorTailscaleCopyFileReceipt {
     pub id: String,
     creations: EditorTailscaleCopyCreationReceipt,
-    candidates: Arc<crate::tailscale_publication::files::SealedFiles>,
-    restores: Arc<crate::tailscale_publication::files::SealedFiles>,
+    candidates: Arc<crate::tailscale::publication::files::SealedFiles>,
+    restores: Arc<crate::tailscale::publication::files::SealedFiles>,
 }
 
 impl EditorTailscaleCopyFileReceipt {
@@ -193,7 +193,7 @@ impl EditorTailscaleCopyFileReceipt {
 pub struct EditorTailscaleCopyCreationReceipt {
     pub id: String,
     preview: EditorTailscaleCopySavePreview,
-    files: Arc<crate::tailscale_publication::creations::SealedCreations>,
+    files: Arc<crate::tailscale::publication::creations::SealedCreations>,
 }
 
 impl EditorTailscaleCopyCreationReceipt {
@@ -263,7 +263,7 @@ impl EditorTailscaleCopyCreationReceipt {
 pub struct EditorTailscaleCopyCreationCheckpoint {
     pub id: String,
     receipt: EditorTailscaleCopyCreationReceipt,
-    guards: Arc<Vec<crate::tailscale_publication::SealedCreationGuard>>,
+    guards: Arc<Vec<crate::tailscale::publication::SealedCreationGuard>>,
 }
 
 impl EditorTailscaleCopyCreationCheckpoint {
@@ -282,12 +282,12 @@ impl EditorTailscaleCopyCreationCheckpoint {
 #[derive(Clone)]
 pub struct EditorTailscaleSavePreview {
     pub id: String,
-    plan: Arc<crate::profile_section_preview::EditorProxyKeystoreEditPlan>,
+    plan: Arc<crate::section::preview::EditorProxyKeystoreEditPlan>,
     namespace: Option<Arc<crate::runtime::provider::remote_include::ProfileWithDocuments>>,
 }
 
 impl EditorTailscaleSavePreview {
-    pub fn plan(&self) -> &crate::profile_section_preview::EditorProxyKeystoreEditPlan {
+    pub fn plan(&self) -> &crate::section::preview::EditorProxyKeystoreEditPlan {
         &self.plan
     }
 
@@ -298,7 +298,7 @@ impl EditorTailscaleSavePreview {
         phase: crate::profile_source_edit::ProfileSourceEditPhase<'_>,
         after_runtime_reload: bool,
     ) -> Result<()> {
-        crate::profile_section_preview::verify_editor_proxy_keystore_edit(
+        crate::section::preview::verify_editor_proxy_keystore_edit(
             &self.plan,
             phase,
             after_runtime_reload,
@@ -315,7 +315,7 @@ pub struct EditorTailscaleFileReceipt {
     pub id: String,
     publication_id: String,
     preview: EditorTailscaleSavePreview,
-    files: Arc<crate::tailscale_publication::files::SealedFiles>,
+    files: Arc<crate::tailscale::publication::files::SealedFiles>,
 }
 
 impl EditorTailscaleFileReceipt {
@@ -351,7 +351,7 @@ pub struct EditorTailscaleRestoreReceipt {
     pub id: String,
     publication_id: String,
     preview: EditorTailscaleSavePreview,
-    files: Arc<crate::tailscale_publication::files::SealedFiles>,
+    files: Arc<crate::tailscale::publication::files::SealedFiles>,
 }
 
 impl EditorTailscaleRestoreReceipt {
@@ -387,8 +387,8 @@ pub struct EditorTailscaleAuthorizationRequest {
     pub expected_binding: Option<String>,
     pub expected_revision: u64,
     pub definition: crate::profile::ProxyDefinition,
-    pub named_tunnel_draft: Option<crate::named_tunnel_proxy_sources::EditorNamedTunnelDraft>,
-    pub keystore_draft: Option<crate::profile_section_preview::EditorKeystoreDraft>,
+    pub named_tunnel_draft: Option<crate::named_tunnel::sources::EditorNamedTunnelDraft>,
+    pub keystore_draft: Option<crate::section::preview::EditorKeystoreDraft>,
     #[cfg(test)]
     pub(super) mock_binaries: Option<(std::path::PathBuf, std::path::PathBuf)>,
 }
@@ -421,7 +421,7 @@ pub struct EditorTailscaleAuthorizationSession {
     copy_save_preview: Option<EditorTailscaleCopySavePreview>,
     copy_creation_checkpoint: Option<EditorTailscaleCopyCreationCheckpoint>,
     copy_file_receipt: Option<EditorTailscaleCopyFileReceipt>,
-    publication: Option<crate::tailscale_publication::PreparedPublication>,
+    publication: Option<crate::tailscale::publication::PreparedPublication>,
     file_receipt: Option<EditorTailscaleFileReceipt>,
     restore_receipt: Option<EditorTailscaleRestoreReceipt>,
     publication_token: Option<String>,
@@ -1025,17 +1025,31 @@ impl EditorTailscaleAuthorizationSession {
         for _ in 0..=candidate.preview.plan().documents.len() {
             let before = candidate.files.progress_count(candidate.preview.plan())?;
             let verified = async {
-                restore.files.verify_staging_only(candidate.preview.plan())?;
+                restore
+                    .files
+                    .verify_staging_only(candidate.preview.plan())?;
                 let complete = candidate.files.verify_progress(candidate.preview.plan())?;
-                crate::profile_section_preview::verify_editor_proxy_keystore_publication_dependencies(
+                crate::section::preview::verify_editor_proxy_keystore_publication_dependencies(
                     candidate.preview.plan(),
-                ).await.map_err(|_| anyhow!("File publication dependencies are unavailable or changed"))?;
-                if complete { candidate.verify_published(false).await.map_err(|_| anyhow!("Published candidate is unavailable or invalid"))?; }
-                restore.files.verify_staging_only(candidate.preview.plan())?;
-                ensure!(candidate.files.verify_progress(candidate.preview.plan())? == complete,
-                    "File publication changed during verification");
+                )
+                .await
+                .map_err(|_| anyhow!("File publication dependencies are unavailable or changed"))?;
+                if complete {
+                    candidate
+                        .verify_published(false)
+                        .await
+                        .map_err(|_| anyhow!("Published candidate is unavailable or invalid"))?;
+                }
+                restore
+                    .files
+                    .verify_staging_only(candidate.preview.plan())?;
+                ensure!(
+                    candidate.files.verify_progress(candidate.preview.plan())? == complete,
+                    "File publication changed during verification"
+                );
                 Ok(())
-            }.await;
+            }
+            .await;
             let after = candidate.files.progress_count(candidate.preview.plan())?;
             ensure!(after >= before, "File publication moved backwards");
             if after == before {
@@ -1824,7 +1838,7 @@ impl EditorTailscaleAuthorizationSession {
             publication_id: publication_id.into(),
             preview: preview.clone(),
             files: Arc::new(
-                crate::tailscale_publication::files::SealedFiles::seal_restore(
+                crate::tailscale::publication::files::SealedFiles::seal_restore(
                     preview.plan(),
                     files,
                 )
@@ -1918,7 +1932,7 @@ impl EditorTailscaleAuthorizationSession {
             publication_id: publication_id.into(),
             preview: preview.clone(),
             files: Arc::new(
-                crate::tailscale_publication::files::SealedFiles::seal(preview.plan(), files)
+                crate::tailscale::publication::files::SealedFiles::seal(preview.plan(), files)
                     .map_err(|_| anyhow!("Candidate files are unavailable, unsafe or changed"))?,
             ),
         };
@@ -1959,7 +1973,7 @@ impl EditorTailscaleAuthorizationSession {
                 publication.discard()?;
                 self.publication.take();
             }
-            let publication = crate::tailscale_publication::PreparedPublication::create_copy(
+            let publication = crate::tailscale::publication::PreparedPublication::create_copy(
                 state_root,
                 self.staged
                     .as_ref()
@@ -1989,7 +2003,7 @@ impl EditorTailscaleAuthorizationSession {
             publication.discard()?;
             self.publication.take();
         }
-        let publication = crate::tailscale_publication::PreparedPublication::create(
+        let publication = crate::tailscale::publication::PreparedPublication::create(
             state_root,
             self.staged
                 .as_ref()
@@ -2175,8 +2189,8 @@ impl EditorTailscaleAuthorizationSession {
 
     pub(super) async fn prepare_copy_save_preview(
         &mut self,
-        node: crate::named_tunnel_proxy_sources::BoundNamedTunnelProxyDraft,
-        keystore: Option<&crate::profile_section_preview::EditorKeystoreDraft>,
+        node: crate::named_tunnel::sources::BoundNamedTunnelProxyDraft,
+        keystore: Option<&crate::section::preview::EditorKeystoreDraft>,
         acknowledge_shared_references: bool,
     ) -> Result<EditorTailscaleCopySavePreview> {
         ensure!(
@@ -2231,8 +2245,8 @@ impl EditorTailscaleAuthorizationSession {
 
     pub(super) async fn prepare_save_preview(
         &mut self,
-        node: crate::profile_section_preview::EditorProxySaveDraft,
-        keystore: Option<&crate::profile_section_preview::EditorKeystoreDraft>,
+        node: crate::section::preview::EditorProxySaveDraft,
+        keystore: Option<&crate::section::preview::EditorKeystoreDraft>,
         acknowledge_shared_references: bool,
     ) -> Result<EditorTailscaleSavePreview> {
         ensure!(
@@ -2861,8 +2875,9 @@ mod rejection_tests {
 #[cfg(all(test, unix))]
 mod publication_tests {
     use super::*;
+    use crate::control::editor_test::EditorTailscaleCandidateFile;
     use crate::runtime::editor_storage::fixtures::Fixture;
-    use crate::tailscale_publication::{PreparedPublication, tests::prepared_fixture};
+    use crate::tailscale::publication::{PreparedPublication, tests::prepared_fixture};
 
     #[tokio::test]
     async fn copy_save_preview_retains_graph_and_cannot_use_replacement_publication() {
@@ -2875,8 +2890,8 @@ mod publication_tests {
     }
 
     async fn copy_save_preview_files(combined: bool) {
-        use crate::named_tunnel_proxy_editor::ProxyDraftMutation;
-        use crate::named_tunnel_proxy_sources::BoundNamedTunnelProxyDraft;
+        use crate::named_tunnel::editor::ProxyDraftMutation;
+        use crate::named_tunnel::sources::BoundNamedTunnelProxyDraft;
         use crate::profile_source_edit::PublishedProfileSource;
         use std::os::unix::fs::OpenOptionsExt;
         let fixture = Fixture::new();
@@ -2887,7 +2902,7 @@ mod publication_tests {
         let entry = crate::profile::proxy_profile_entries(text)
             .unwrap()
             .remove(0);
-        let prepared = crate::profile_unlink_transaction::prepare_copied_named_tunnel_proxy_graph(
+        let prepared = crate::unlink::transaction::prepare_copied_named_tunnel_proxy_graph(
             &owner,
             &owner,
             &fixture.parent.join("cache"),
@@ -3070,7 +3085,7 @@ mod publication_tests {
                 .contains("another preview")
         );
         assert!(session.copy_file_receipt.is_none());
-        let (identity, identity_stage) = crate::tailscale_publication::tests::stage_identity(
+        let (identity, identity_stage) = crate::tailscale::publication::tests::stage_identity(
             &session.storage,
             &fixture.active.state_dir,
             &owner,
@@ -3165,7 +3180,7 @@ mod publication_tests {
         std::fs::rename(&replacement, &root_document.path).unwrap();
         let observed = |path: &std::path::Path| PublishedProfileSource {
             path: path.into(),
-            identity: crate::profile_file_management::fingerprint(path, None)
+            identity: crate::file::management::fingerprint(path, None)
                 .unwrap()
                 .identity
                 .unwrap(),
@@ -3303,7 +3318,7 @@ mod publication_tests {
 
     #[tokio::test]
     async fn registration_publication_requires_the_complete_candidate_and_joint_restore() {
-        use crate::tailscale_publication::tests::stage_contents;
+        use crate::tailscale::publication::tests::stage_contents;
         let fixture = Fixture::new();
         let (storage, identity, staged, plan, _, _) = prepared_fixture(&fixture).await;
         let scope = hex::encode(identity.scope_digest());
@@ -3415,7 +3430,7 @@ mod publication_tests {
                     .unwrap();
                 file.write_all(doc.original.as_bytes()).unwrap();
                 file.sync_all().unwrap();
-                super::super::EditorTailscaleCandidateFile {
+                EditorTailscaleCandidateFile {
                     target: doc.path.clone(),
                     path,
                 }

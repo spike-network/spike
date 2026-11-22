@@ -1608,12 +1608,13 @@ pub(crate) fn inspect_all(
 
 #[cfg(all(test, unix))]
 mod tests {
-    use super::super::{
-        PreparedPublication,
-        tests::{discarded, prepared_fixture, released},
-    };
     use super::*;
     use crate::runtime::editor_storage::fixtures::Fixture;
+    use crate::tailscale::publication::{
+        PreparedPublication, RuntimeActivatedRecord, RuntimeActivationDecisionRecord, creations,
+        files,
+        tests::{self, discarded, prepared_fixture, released},
+    };
     use std::os::fd::AsRawFd;
     use std::os::unix::fs::{MetadataExt as _, OpenOptionsExt, PermissionsExt, symlink};
 
@@ -1712,8 +1713,8 @@ mod tests {
     }
 
     async fn copy_lifecycle(outcome: CopyOutcome) {
-        use crate::named_tunnel_proxy_editor::ProxyDraftMutation;
-        use crate::named_tunnel_proxy_sources::BoundNamedTunnelProxyDraft;
+        use crate::named_tunnel::editor::ProxyDraftMutation;
+        use crate::named_tunnel::sources::BoundNamedTunnelProxyDraft;
         use EditorTailscaleJournalState::*;
         let fixture = Fixture::new();
         let (mut storage, old_identity, mut old_stage, _, owner, _) =
@@ -1736,7 +1737,7 @@ mod tests {
         let entry = crate::profile::proxy_profile_entries(original)
             .unwrap()
             .remove(0);
-        let prepared = crate::profile_unlink_transaction::prepare_copied_named_tunnel_proxy_graph(
+        let prepared = crate::unlink::transaction::prepare_copied_named_tunnel_proxy_graph(
             &owner,
             &owner,
             &fixture.parent.join("copy-cache"),
@@ -1764,7 +1765,7 @@ mod tests {
             .unwrap();
         old_stage.discard().unwrap();
         drop(old_identity);
-        let (identity, mut staged) = super::super::tests::stage_identity(
+        let (identity, mut staged) = tests::stage_identity(
             &storage,
             &fixture.active.state_dir,
             &owner,
@@ -1789,14 +1790,13 @@ mod tests {
             .map(|doc| {
                 let path = doc.path.with_extension("candidate");
                 private(&path, &doc.source);
-                super::super::files::EditorTailscaleCandidateFile {
+                files::EditorTailscaleCandidateFile {
                     target: doc.path.clone(),
                     path,
                 }
             })
             .collect::<Vec<_>>();
-        let files =
-            super::super::creations::SealedCreations::seal(&save, &creation_inputs).unwrap();
+        let files = creations::SealedCreations::seal(&save, &creation_inputs).unwrap();
         let guards = files.checkpoint_guards().unwrap();
         let replacement_plan = save.replacement_file_plan();
         let stage_replacements = |restore: bool| {
@@ -1824,7 +1824,7 @@ mod tests {
                         },
                     )
                     .unwrap();
-                    super::super::files::EditorTailscaleCandidateFile {
+                    files::EditorTailscaleCandidateFile {
                         target: doc.path.clone(),
                         path,
                     }
@@ -1833,11 +1833,9 @@ mod tests {
         };
         let candidate_inputs = stage_replacements(false);
         let restore_inputs = stage_replacements(true);
-        let replacements =
-            super::super::files::SealedFiles::seal(&replacement_plan, &candidate_inputs).unwrap();
+        let replacements = files::SealedFiles::seal(&replacement_plan, &candidate_inputs).unwrap();
         let restores =
-            super::super::files::SealedFiles::seal_restore(&replacement_plan, &restore_inputs)
-                .unwrap();
+            files::SealedFiles::seal_restore(&replacement_plan, &restore_inputs).unwrap();
         let mut journal = PreparedPublication::create_copy(
             &fixture.active.state_dir,
             &staged,
@@ -2361,9 +2359,9 @@ mod tests {
                 .unwrap();
             assert_eq!(records.len(), 7);
             assert_eq!(records[6]["phase"], "runtime_activation_decided");
-            let decision: super::super::RuntimeActivationDecisionRecord =
+            let decision: RuntimeActivationDecisionRecord =
                 serde_json::from_value(records[6].clone()).unwrap();
-            let receipt = super::super::RuntimeActivatedRecord {
+            let receipt = RuntimeActivatedRecord {
                 phase: "runtime_activated".into(),
                 id: decision.id.clone(),
                 preview: decision.preview.clone(),
@@ -2485,10 +2483,10 @@ mod tests {
         use EditorTailscaleJournalState::*;
         let fixture = Fixture::new();
         let (mut storage, identity, mut staged, plan, owner, _) = prepared_fixture(&fixture).await;
-        let candidates = super::super::files::tests::stage_contents(&plan, false);
-        let restores = super::super::files::tests::stage_contents(&plan, true);
-        let candidate = super::super::files::SealedFiles::seal(&plan, &candidates).unwrap();
-        let restore = super::super::files::SealedFiles::seal_restore(&plan, &restores).unwrap();
+        let candidates = files::tests::stage_contents(&plan, false);
+        let restores = files::tests::stage_contents(&plan, true);
+        let candidate = files::SealedFiles::seal(&plan, &candidates).unwrap();
+        let restore = files::SealedFiles::seal_restore(&plan, &restores).unwrap();
         let preview = "1".repeat(32);
         let mut journal = PreparedPublication::create(
             &fixture.active.state_dir,
@@ -2671,7 +2669,7 @@ mod tests {
             let fixture = Fixture::new();
             let mut child = std::process::Command::new(std::env::current_exe().unwrap())
                 .args([
-                    "tailscale_publication::recovery::tests::restart_inspection_after_process_exit_preserves_unconfirmed_publication",
+                    format!("{}::restart_inspection_after_process_exit_preserves_unconfirmed_publication", module_path!().trim_start_matches("spike_editor::")).as_str(),
                     "--exact",
                 ])
                 .env("SPIKE_PUBLICATION_EXIT_TEST_ROOT", &fixture.parent)
@@ -2768,7 +2766,7 @@ mod tests {
             match phase.as_str() {
                 "candidate" => std::fs::write(&owner, &plan.documents[0].source).unwrap(),
                 "saved" | "sweep" => {
-                    use super::super::{
+                    use crate::tailscale::publication::{
                         files::SealedFiles, registration::Registration, tests::stage_contents,
                     };
                     let candidates = stage_contents(&plan, false);
@@ -2865,7 +2863,7 @@ mod tests {
             let fixture = Fixture::new();
             let output = std::process::Command::new(std::env::current_exe().unwrap())
                 .args([
-                    "tailscale_publication::recovery::tests::restart_inspection_after_process_exit_preserves_unconfirmed_publication",
+                    format!("{}::restart_inspection_after_process_exit_preserves_unconfirmed_publication", module_path!().trim_start_matches("spike_editor::")).as_str(),
                     "--exact",
                 ])
                 .env(CHILD_ROOT, &fixture.parent)
@@ -3003,11 +3001,10 @@ mod tests {
         let fixture = Fixture::new();
         let (mut storage, identity, staged, plan, owner, original) =
             prepared_fixture(&fixture).await;
-        let candidates = super::super::tests::stage_contents(&plan, false);
-        let restores = super::super::tests::stage_contents(&plan, true);
-        let files = super::super::files::SealedFiles::seal(&plan, &candidates).unwrap();
-        let restore_files =
-            super::super::files::SealedFiles::seal_restore(&plan, &restores).unwrap();
+        let candidates = tests::stage_contents(&plan, false);
+        let restores = tests::stage_contents(&plan, true);
+        let files = files::SealedFiles::seal(&plan, &candidates).unwrap();
+        let restore_files = files::SealedFiles::seal_restore(&plan, &restores).unwrap();
         let mut journal = PreparedPublication::create(
             &fixture.active.state_dir,
             &staged,
@@ -3114,11 +3111,10 @@ mod tests {
         assert!(
             discard_unpublished(&fixture.active.state_dir, &id, &CancellationToken::new()).is_err()
         );
-        let candidates = super::super::tests::stage_contents(&plan, false);
-        let restores = super::super::tests::stage_contents(&plan, true);
-        let files = super::super::files::SealedFiles::seal(&plan, &candidates).unwrap();
-        let restore_files =
-            super::super::files::SealedFiles::seal_restore(&plan, &restores).unwrap();
+        let candidates = tests::stage_contents(&plan, false);
+        let restores = tests::stage_contents(&plan, true);
+        let files = files::SealedFiles::seal(&plan, &candidates).unwrap();
+        let restore_files = files::SealedFiles::seal_restore(&plan, &restores).unwrap();
         journal
             .checkpoint_files(&"1".repeat(32), &plan, &files, &restore_files)
             .unwrap();
@@ -3228,7 +3224,7 @@ mod tests {
             source: "# mock-candidate\n".into(),
         });
         plan.fingerprints
-            .push(crate::profile_file_management::fingerprint(&dependency, None).unwrap());
+            .push(crate::file::management::fingerprint(&dependency, None).unwrap());
         plan.source_targets
             .push(crate::profile_source_edit::ProfileSourceTarget {
                 path: dependency.clone(),
@@ -3237,7 +3233,7 @@ mod tests {
         let alias = fixture.parent.join("Alias.conf");
         symlink(&owner, &alias).unwrap();
         plan.fingerprints
-            .push(crate::profile_file_management::fingerprint(&alias, None).unwrap());
+            .push(crate::file::management::fingerprint(&alias, None).unwrap());
         plan.source_targets
             .push(crate::profile_source_edit::ProfileSourceTarget {
                 path: alias,

@@ -262,7 +262,7 @@ pub async fn prepare_cached_managed_profile_graph_seed(
 ) -> Result<Option<PreparedManagedProfileGraphSeed<'_>>> {
     prepare_graph_seed_for_phase(
         plan,
-        super::super::profile_source_edit::ProfileSourceEditPhase::Original,
+        crate::profile_source_edit::ProfileSourceEditPhase::Original,
     )
     .await
 }
@@ -272,11 +272,11 @@ pub async fn prepare_cached_managed_profile_graph_seed(
 /// and must use the returned receipt for handoff or cleanup verification.
 pub async fn commit_cached_managed_profile_graph(
     plan: &CachedManagedProfileGraphPreparation,
-    receipts: &[super::super::profile_source_edit::PublishedProfileSource],
+    receipts: &[crate::profile_source_edit::PublishedProfileSource],
 ) -> Result<ManagedLinkedCacheReceipt> {
     let stage = prepare_graph_seed_for_phase(
         plan,
-        super::super::profile_source_edit::ProfileSourceEditPhase::Published(receipts),
+        crate::profile_source_edit::ProfileSourceEditPhase::Published(receipts),
     )
     .await?;
     match stage {
@@ -291,12 +291,12 @@ pub async fn commit_cached_managed_profile_graph(
 #[doc(hidden)]
 pub async fn commit_cached_managed_profile_graph_with_checkpoint(
     plan: &CachedManagedProfileGraphPreparation,
-    receipts: &[super::super::profile_source_edit::PublishedProfileSource],
+    receipts: &[crate::profile_source_edit::PublishedProfileSource],
     checkpoint: &Path,
 ) -> Result<ManagedLinkedCacheReceipt> {
     let stage = prepare_graph_seed_for_phase(
         plan,
-        super::super::profile_source_edit::ProfileSourceEditPhase::Published(receipts),
+        crate::profile_source_edit::ProfileSourceEditPhase::Published(receipts),
     )
     .await?;
     match stage {
@@ -318,7 +318,7 @@ pub async fn commit_cached_managed_profile_graph_with_checkpoint(
 
 async fn prepare_graph_seed_for_phase<'a>(
     plan: &'a CachedManagedProfileGraphPreparation,
-    phase: super::super::profile_source_edit::ProfileSourceEditPhase<'_>,
+    phase: crate::profile_source_edit::ProfileSourceEditPhase<'_>,
 ) -> Result<Option<PreparedManagedProfileGraphSeed<'a>>> {
     verify_cached_managed_profile_graph_phase(plan, phase).await?;
     if !plan.has_synchronized_sections {
@@ -384,7 +384,7 @@ impl PreparedManagedProfileGraphSeed<'_> {
     /// runtime activation; this receipt is not an activation receipt.
     pub async fn commit(
         self,
-        receipts: &[super::super::profile_source_edit::PublishedProfileSource],
+        receipts: &[crate::profile_source_edit::PublishedProfileSource],
     ) -> Result<ManagedLinkedCacheReceipt> {
         self.commit_inner(receipts, |_, _| Ok(())).await
     }
@@ -392,7 +392,7 @@ impl PreparedManagedProfileGraphSeed<'_> {
     #[cfg(any(unix, windows))]
     async fn commit_with_checkpoint(
         self,
-        receipts: &[super::super::profile_source_edit::PublishedProfileSource],
+        receipts: &[crate::profile_source_edit::PublishedProfileSource],
         checkpoint: &Path,
     ) -> Result<ManagedLinkedCacheReceipt> {
         let plan = self.plan;
@@ -406,10 +406,10 @@ impl PreparedManagedProfileGraphSeed<'_> {
 
     async fn commit_inner(
         self,
-        receipts: &[super::super::profile_source_edit::PublishedProfileSource],
+        receipts: &[crate::profile_source_edit::PublishedProfileSource],
         before_publish: impl FnOnce(&ManagedLinkedCacheReceipt, &Path) -> Result<()>,
     ) -> Result<ManagedLinkedCacheReceipt> {
-        use super::super::profile_source_edit::ProfileSourceEditPhase;
+        use crate::profile_source_edit::ProfileSourceEditPhase;
         self.verify()?;
         verify_created(self.plan, &ProfileSourceEditPhase::Published(receipts))?;
         let origin = &self.plan.seed;
@@ -570,9 +570,9 @@ impl PreparedManagedProfileGraphSeed<'_> {
 /// This neither publishes cache state nor activates a runtime.
 pub async fn verify_cached_managed_profile_graph_existing_cache(
     plan: &CachedManagedProfileGraphPreparation,
-    receipts: &[super::super::profile_source_edit::PublishedProfileSource],
+    receipts: &[crate::profile_source_edit::PublishedProfileSource],
 ) -> Result<ManagedLinkedCacheReceipt> {
-    use super::super::profile_source_edit::ProfileSourceEditPhase;
+    use crate::profile_source_edit::ProfileSourceEditPhase;
     verify_cached_managed_profile_graph_phase(plan, ProfileSourceEditPhase::Published(receipts))
         .await?;
     let origin = &plan.seed;
@@ -665,9 +665,9 @@ pub async fn verify_cached_managed_profile_graph_existing_cache(
 pub async fn verify_cached_managed_profile_graph_cache_handoff(
     plan: &CachedManagedProfileGraphPreparation,
     receipt: &ManagedLinkedCacheReceipt,
-    phase: super::super::profile_source_edit::ProfileSourceEditPhase<'_>,
+    phase: crate::profile_source_edit::ProfileSourceEditPhase<'_>,
 ) -> Result<()> {
-    use super::super::profile_source_edit::ProfileSourceEditPhase;
+    use crate::profile_source_edit::ProfileSourceEditPhase;
     ensure!(
         !matches!(phase, ProfileSourceEditPhase::Original),
         "Managed cache handoff requires a published or restored phase"
@@ -735,7 +735,7 @@ async fn verify_handoff_original(
 #[doc(hidden)]
 pub async fn verify_cached_managed_profile_graph_rollback(
     plan: &CachedManagedProfileGraphPreparation,
-    recorded: &[super::super::profile_source_edit::PublishedProfileSource],
+    recorded: &[crate::profile_source_edit::PublishedProfileSource],
     receipt: Option<&ManagedLinkedCacheReceipt>,
 ) -> Result<()> {
     verify_rollback_files(plan, recorded)?;
@@ -750,7 +750,7 @@ pub async fn verify_cached_managed_profile_graph_rollback(
 #[cfg(any(unix, windows))]
 pub(super) fn verify_rollback_files(
     plan: &CachedManagedProfileGraphPreparation,
-    recorded: &[super::super::profile_source_edit::PublishedProfileSource],
+    recorded: &[crate::profile_source_edit::PublishedProfileSource],
 ) -> Result<()> {
     let paths: BTreeSet<_> = recorded.iter().map(|file| file.path.as_path()).collect();
     ensure!(
@@ -771,7 +771,7 @@ pub(super) fn verify_rollback_files(
     let mut remaining = Vec::new();
     for file in recorded {
         match std::fs::symlink_metadata(&file.path) {
-            Ok(_) => remaining.push(super::super::profile_source_edit::PublishedProfileSource {
+            Ok(_) => remaining.push(crate::profile_source_edit::PublishedProfileSource {
                 path: file.path.clone(),
                 identity: file.identity,
             }),
@@ -790,7 +790,7 @@ pub fn verify_cached_managed_profile_graph_rollback_complete(
 ) -> Result<()> {
     verify_created(
         plan,
-        &super::super::profile_source_edit::ProfileSourceEditPhase::Restored(&[]),
+        &crate::profile_source_edit::ProfileSourceEditPhase::Restored(&[]),
     )
 }
 
@@ -798,10 +798,8 @@ fn verify_original_sources(plan: &CachedManagedProfileGraphPreparation) -> Resul
     let origin = &plan.seed;
     ensure!(
         origin.requested_path.canonicalize()? == origin.root_fingerprint.path
-            && super::super::profile_file_management::fingerprint(
-                &origin.root_fingerprint.path,
-                None
-            )? == origin.root_fingerprint,
+            && crate::file::management::fingerprint(&origin.root_fingerprint.path, None)?
+                == origin.root_fingerprint,
         "Managed graph original changed"
     );
     let dependencies = &origin.preview.dependencies;
@@ -914,7 +912,7 @@ pub async fn verify_cached_managed_profile_graph(
 ) -> Result<()> {
     verify_cached_managed_profile_graph_phase(
         plan,
-        super::super::profile_source_edit::ProfileSourceEditPhase::Original,
+        crate::profile_source_edit::ProfileSourceEditPhase::Original,
     )
     .await
 }
@@ -923,7 +921,7 @@ pub async fn verify_cached_managed_profile_graph(
 /// cache state or certify the candidate's actual cache/runtime binding.
 pub async fn verify_cached_managed_profile_graph_phase(
     plan: &CachedManagedProfileGraphPreparation,
-    phase: super::super::profile_source_edit::ProfileSourceEditPhase<'_>,
+    phase: crate::profile_source_edit::ProfileSourceEditPhase<'_>,
 ) -> Result<()> {
     verify_created(plan, &phase)?;
     verify_bound_graph_candidate(plan).await?;
@@ -936,7 +934,7 @@ pub async fn verify_cached_managed_profile_graph_phase(
 #[doc(hidden)]
 pub async fn verify_cached_managed_profile_graph_creation(
     plan: &CachedManagedProfileGraphPreparation,
-    created: &[super::super::profile_source_edit::PublishedProfileSource],
+    created: &[crate::profile_source_edit::PublishedProfileSource],
 ) -> Result<()> {
     verify_creation_subset(plan, created)?;
     verify_bound_graph_candidate(plan).await?;
@@ -973,9 +971,9 @@ async fn verify_bound_graph_candidate(plan: &CachedManagedProfileGraphPreparatio
 
 fn verify_creation_subset(
     plan: &CachedManagedProfileGraphPreparation,
-    created: &[super::super::profile_source_edit::PublishedProfileSource],
+    created: &[crate::profile_source_edit::PublishedProfileSource],
 ) -> Result<()> {
-    use super::super::profile_source_edit::ProfileSourceEditPhase;
+    use crate::profile_source_edit::ProfileSourceEditPhase;
     let paths: BTreeSet<_> = created.iter().map(|file| file.path.as_path()).collect();
     ensure!(
         paths.len() == created.len(),
@@ -1008,7 +1006,7 @@ fn verify_creation_subset(
 
 fn verify_created(
     plan: &CachedManagedProfileGraphPreparation,
-    phase: &super::super::profile_source_edit::ProfileSourceEditPhase<'_>,
+    phase: &crate::profile_source_edit::ProfileSourceEditPhase<'_>,
 ) -> Result<()> {
     let folder = plan
         .seed
@@ -1030,6 +1028,11 @@ fn verify_created(
 #[cfg(test)]
 mod seed_tests {
     use super::*;
+    #[cfg(unix)]
+    use crate::unlink::transaction::{
+        load_prepared_managed_graph_checkpoint, load_published_managed_graph_checkpoint,
+        managed_graph_checkpoint, save_prepared_managed_graph_checkpoint,
+    };
 
     #[cfg(unix)]
     #[tokio::test]
@@ -1044,10 +1047,10 @@ mod seed_tests {
             assert_eq!(plan.seed.graph.root.original, original);
             assert_eq!(plan.seed.graph.root.source, original);
             let checkpoint = checkpoint_directory(&fixture).join("prepared.json");
-            super::super::save_prepared_managed_graph_checkpoint(&checkpoint, &plan)
+            save_prepared_managed_graph_checkpoint(&checkpoint, &plan)
                 .await
                 .unwrap();
-            let restored = super::super::load_prepared_managed_graph_checkpoint(&checkpoint)
+            let restored = load_prepared_managed_graph_checkpoint(&checkpoint)
                 .await
                 .unwrap();
             let files = fixture.create(&restored);
@@ -1065,7 +1068,7 @@ mod seed_tests {
             verify_cached_managed_profile_graph_cache_handoff(
                 &restored,
                 &receipt,
-                super::super::super::profile_source_edit::ProfileSourceEditPhase::Restored(&[]),
+                crate::profile_source_edit::ProfileSourceEditPhase::Restored(&[]),
             )
             .await
             .unwrap();
@@ -1087,8 +1090,8 @@ mod seed_tests {
     #[cfg(unix)]
     #[tokio::test]
     async fn rollback_checkpoint_reloads_after_each_removal_before_and_after_cache_commit() {
-        use super::super::super::profile_source_edit::ProfileSourceEditPhase;
-        use super::super::{
+        use crate::profile_source_edit::ProfileSourceEditPhase;
+        use crate::unlink::transaction::{
             load_managed_graph_rollback_checkpoint, save_managed_graph_rollback_checkpoint,
         };
         for synchronized in [false, true] {
@@ -1152,8 +1155,8 @@ mod seed_tests {
     #[cfg(unix)]
     #[tokio::test]
     async fn rollback_checkpoint_rejects_replacements_and_unknown_missing_destinations() {
-        use super::super::super::profile_source_edit::PublishedProfileSource;
-        use super::super::{
+        use crate::profile_source_edit::PublishedProfileSource;
+        use crate::unlink::transaction::{
             load_managed_graph_rollback_checkpoint, save_managed_graph_rollback_checkpoint,
         };
         let fixture = Fixture::new();
@@ -1191,7 +1194,7 @@ mod seed_tests {
             .await
             .unwrap();
         assert!(
-            super::super::load_published_managed_graph_checkpoint(&path)
+            load_published_managed_graph_checkpoint(&path)
                 .await
                 .is_err()
         );
@@ -1205,7 +1208,7 @@ mod seed_tests {
     #[cfg(unix)]
     #[tokio::test]
     async fn rollback_checkpoint_does_not_adopt_unrecorded_files() {
-        use super::super::{
+        use crate::unlink::transaction::{
             load_managed_graph_rollback_checkpoint, save_managed_graph_rollback_checkpoint,
         };
         let fixture = Fixture::new();
@@ -1229,7 +1232,7 @@ mod seed_tests {
     #[cfg(unix)]
     #[tokio::test]
     async fn checkpoint_cleanup_preserves_changed_inputs_without_granting_cache_receipts() {
-        use super::super::*;
+        use crate::unlink::transaction::*;
         for kind in [
             "prepared",
             "creating",
@@ -1320,7 +1323,7 @@ mod seed_tests {
     #[cfg(unix)]
     #[tokio::test]
     async fn recorded_cleanup_does_not_certify_changed_original_bindings() {
-        use super::super::{
+        use crate::unlink::transaction::{
             load_managed_graph_rollback_checkpoint, load_managed_graph_rollback_cleanup_checkpoint,
             save_managed_graph_rollback_checkpoint,
         };
@@ -1367,7 +1370,7 @@ mod seed_tests {
     #[cfg(unix)]
     #[tokio::test]
     async fn creation_checkpoint_revalidates_every_subset_without_accepting_unrecorded_files() {
-        use super::super::{
+        use crate::unlink::transaction::{
             load_managed_graph_creation_checkpoint, save_managed_graph_creation_checkpoint,
         };
         for synchronized in [false, true] {
@@ -1418,11 +1421,11 @@ mod seed_tests {
                     std::fs::remove_file(&first.path).unwrap();
                     std::fs::rename(&retained, &first.path).unwrap();
                     let duplicated = [
-                        super::super::super::profile_source_edit::PublishedProfileSource {
+                        crate::profile_source_edit::PublishedProfileSource {
                             path: first.path.clone(),
                             identity: first.identity,
                         },
-                        super::super::super::profile_source_edit::PublishedProfileSource {
+                        crate::profile_source_edit::PublishedProfileSource {
                             path: first.path.clone(),
                             identity: first.identity,
                         },
@@ -1433,12 +1436,10 @@ mod seed_tests {
                             .is_err()
                     );
                 }
-                let unknown = [
-                    super::super::super::profile_source_edit::PublishedProfileSource {
-                        path: fixture.root.join("Unknown.conf"),
-                        identity: [0, 0],
-                    },
-                ];
+                let unknown = [crate::profile_source_edit::PublishedProfileSource {
+                    path: fixture.root.join("Unknown.conf"),
+                    identity: [0, 0],
+                }];
                 assert!(
                     verify_cached_managed_profile_graph_creation(&restored, &unknown)
                         .await
@@ -1458,8 +1459,8 @@ mod seed_tests {
     #[cfg(unix)]
     #[tokio::test]
     async fn publication_checkpoint_retains_staged_identities_before_and_after_linking() {
-        use super::super::super::profile_source_edit::PublishedProfileSource;
-        use super::super::{
+        use crate::profile_source_edit::PublishedProfileSource;
+        use crate::unlink::transaction::{
             load_managed_graph_creation_checkpoint, load_managed_graph_publication_checkpoint,
             save_managed_graph_publication_checkpoint,
         };
@@ -1564,7 +1565,7 @@ mod seed_tests {
     #[cfg(unix)]
     #[tokio::test]
     async fn cache_commit_checkpoint_survives_process_exit_at_commit_boundary() {
-        use super::super::{
+        use crate::unlink::transaction::{
             ManagedGraphCacheCommitOutcome, load_managed_graph_cache_commit_checkpoint,
         };
         for (boundary, code, outcome) in [
@@ -1575,10 +1576,19 @@ mod seed_tests {
             fixture.add_independent_general();
             let path = checkpoint_directory(&fixture).join("cache-intent.json");
             let child = std::process::Command::new(std::env::current_exe().unwrap())
-                .args(["--exact", "profile_unlink_transaction::managed_graph_copy::seed_tests::cache_commit_checkpoint_process_fixture", "--ignored"])
+                .args([
+                    "--exact",
+                    format!(
+                        "{}::cache_commit_checkpoint_process_fixture",
+                        module_path!().trim_start_matches("spike_editor::")
+                    )
+                    .as_str(),
+                    "--ignored",
+                ])
                 .env("SPIKE_TEST_GRAPH_COMMIT_ROOT", &fixture.root)
                 .env("SPIKE_TEST_GRAPH_COMMIT_BOUNDARY", boundary)
-                .output().unwrap();
+                .output()
+                .unwrap();
             assert_eq!(
                 child.status.code(),
                 Some(code),
@@ -1618,16 +1628,14 @@ mod seed_tests {
             "before" => {
                 let stage = prepare_graph_seed_for_phase(
                     &plan,
-                    super::super::super::profile_source_edit::ProfileSourceEditPhase::Published(
-                        &files,
-                    ),
+                    crate::profile_source_edit::ProfileSourceEditPhase::Published(&files),
                 )
                 .await
                 .unwrap()
                 .unwrap();
                 stage
                     .commit_inner(&files, |receipt, generation| {
-                        super::super::managed_graph_checkpoint::write_cache_commit_intent(
+                        managed_graph_checkpoint::write_cache_commit_intent(
                             &path, &plan, &files, generation, receipt,
                         )?;
                         // Exit skips destructors, leaving the durable intent and private generation.
@@ -1649,7 +1657,7 @@ mod seed_tests {
     #[cfg(unix)]
     #[tokio::test]
     async fn recorded_cache_commit_resolves_live_outcome_in_both_branches() {
-        use super::super::{
+        use crate::unlink::transaction::{
             ManagedGraphCacheCommitOutcome, load_managed_graph_cache_commit_checkpoint,
         };
         for synchronized in [false, true] {
@@ -1693,7 +1701,7 @@ mod seed_tests {
     #[cfg(unix)]
     #[tokio::test]
     async fn recorded_cache_commit_interruption_before_pointer_switch_remains_pending() {
-        use super::super::{
+        use crate::unlink::transaction::{
             ManagedGraphCacheCommitOutcome, load_managed_graph_cache_commit_checkpoint,
         };
         let fixture = Fixture::new();
@@ -1703,7 +1711,7 @@ mod seed_tests {
         let files = fixture.create(&plan);
         let stage = prepare_graph_seed_for_phase(
             &plan,
-            super::super::super::profile_source_edit::ProfileSourceEditPhase::Published(&files),
+            crate::profile_source_edit::ProfileSourceEditPhase::Published(&files),
         )
         .await
         .unwrap()
@@ -1711,7 +1719,7 @@ mod seed_tests {
         let expected_generation = stage.generation.directory().to_path_buf();
         let result = stage
             .commit_inner(&files, |receipt, generation| {
-                super::super::managed_graph_checkpoint::write_cache_commit_intent(
+                managed_graph_checkpoint::write_cache_commit_intent(
                     &path, &plan, &files, generation, receipt,
                 )?;
                 Err(anyhow!("mock interruption before cache publication"))
@@ -1766,7 +1774,7 @@ mod seed_tests {
     #[cfg(unix)]
     #[tokio::test]
     async fn published_checkpoints_revalidate_file_and_cache_handoff_in_both_branches() {
-        use super::super::{
+        use crate::unlink::transaction::{
             load_prepared_managed_graph_checkpoint, load_published_managed_graph_checkpoint,
             save_prepared_managed_graph_checkpoint, save_published_managed_graph_checkpoint,
         };
@@ -1886,7 +1894,7 @@ mod seed_tests {
     #[cfg(unix)]
     #[tokio::test]
     async fn prepared_checkpoint_is_private_durable_and_rechecks_original_sources() {
-        use super::super::{
+        use crate::unlink::transaction::{
             load_prepared_managed_graph_checkpoint, save_prepared_managed_graph_checkpoint,
         };
         use std::os::unix::fs::PermissionsExt;
@@ -1924,7 +1932,7 @@ mod seed_tests {
     #[cfg(unix)]
     #[tokio::test]
     async fn prepared_checkpoint_rejects_nonprivate_storage_and_invalid_records() {
-        use super::super::{
+        use crate::unlink::transaction::{
             load_prepared_managed_graph_checkpoint, save_prepared_managed_graph_checkpoint,
         };
         use std::os::unix::fs::PermissionsExt;
@@ -1977,7 +1985,7 @@ mod seed_tests {
 
     #[tokio::test]
     async fn serialized_graph_and_receipt_preserve_publication_and_restore_checks() {
-        use super::super::super::profile_source_edit::ProfileSourceEditPhase;
+        use crate::profile_source_edit::ProfileSourceEditPhase;
         for synchronized in [false, true] {
             let fixture = Fixture::new();
             fixture.add_independent_general();
@@ -2115,7 +2123,7 @@ mod seed_tests {
         fn create(
             &self,
             plan: &CachedManagedProfileGraphPreparation,
-        ) -> Vec<super::super::super::profile_source_edit::PublishedProfileSource> {
+        ) -> Vec<crate::profile_source_edit::PublishedProfileSource> {
             self.create_count(plan, usize::MAX)
         }
 
@@ -2123,7 +2131,7 @@ mod seed_tests {
             &self,
             plan: &CachedManagedProfileGraphPreparation,
             count: usize,
-        ) -> Vec<super::super::super::profile_source_edit::PublishedProfileSource> {
+        ) -> Vec<crate::profile_source_edit::PublishedProfileSource> {
             use std::io::Write;
             plan.creations()
                 .iter()
@@ -2137,7 +2145,7 @@ mod seed_tests {
                         .open(path)
                         .unwrap();
                     file.write_all(source.as_bytes()).unwrap();
-                    super::super::super::profile_source_edit::PublishedProfileSource {
+                    crate::profile_source_edit::PublishedProfileSource {
                         path: path.into(),
                         identity: spike_fs::identity::file_identity(&file).unwrap().unwrap(),
                     }
@@ -2154,7 +2162,7 @@ mod seed_tests {
 
     #[tokio::test]
     async fn graph_finalization_after_file_creation_handles_all_cache_branches() {
-        use super::super::super::profile_source_edit::ProfileSourceEditPhase;
+        use crate::profile_source_edit::ProfileSourceEditPhase;
         for branch in ["missing", "existing", "independent"] {
             let fixture = Fixture::new();
             fixture.add_independent_general();
@@ -2242,7 +2250,7 @@ mod seed_tests {
 
     #[tokio::test]
     async fn graph_cache_handoff_checks_published_and_cleaned_files_in_both_cache_branches() {
-        use super::super::super::profile_source_edit::ProfileSourceEditPhase;
+        use crate::profile_source_edit::ProfileSourceEditPhase;
         for synchronized in [false, true] {
             let fixture = Fixture::new();
             fixture.add_independent_general();
@@ -2304,7 +2312,7 @@ mod seed_tests {
 
     #[tokio::test]
     async fn graph_cache_handoff_rejects_changed_cache_and_foreign_original_identity() {
-        use super::super::super::profile_source_edit::ProfileSourceEditPhase;
+        use crate::profile_source_edit::ProfileSourceEditPhase;
         for change in ["cache", "original"] {
             let fixture = Fixture::new();
             let plan = fixture.plan(true).await;
@@ -2348,7 +2356,7 @@ mod seed_tests {
 
     #[tokio::test]
     async fn existing_cache_binding_uses_latest_upstream_without_overwriting_it() {
-        use super::super::super::profile_source_edit::ProfileSourceEditPhase;
+        use crate::profile_source_edit::ProfileSourceEditPhase;
         let fixture = Fixture::new();
         fixture.add_independent_general();
         let upstream = remote_cache::cache_file(

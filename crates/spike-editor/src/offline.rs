@@ -29,7 +29,7 @@ pub(crate) static NEXT_TEST_ROOT_ID: std::sync::atomic::AtomicU64 =
 
 pub fn named_tunnel_copy_sources(
     id: u64,
-) -> Result<std::sync::Arc<crate::profile_unlink_transaction::CachedNamedTunnelCopyGraphSources>> {
+) -> Result<std::sync::Arc<crate::unlink::transaction::CachedNamedTunnelCopyGraphSources>> {
     named_tunnel_copy::sources(id)
 }
 
@@ -92,7 +92,7 @@ enum Request {
         cache_dir: std::path::PathBuf,
         installed_dir: Option<std::path::PathBuf>,
         expected_binding: String,
-        keystore: Box<crate::profile_section_preview::EditorKeystoreDraft>,
+        keystore: Box<crate::section::preview::EditorKeystoreDraft>,
         since_step: usize,
         values: Vec<Option<String>>,
     },
@@ -101,7 +101,7 @@ enum Request {
         cache_dir: std::path::PathBuf,
         installed_dir: Option<std::path::PathBuf>,
         expected_binding: String,
-        keystore: Box<crate::profile_section_preview::EditorKeystoreDraft>,
+        keystore: Box<crate::section::preview::EditorKeystoreDraft>,
     },
     PlanEditorKeystoreDraftRename {
         path: std::path::PathBuf,
@@ -112,27 +112,27 @@ enum Request {
         line: usize,
         expected_raw_line: String,
         name: String,
-        keystore: Option<Box<crate::profile_section_preview::EditorKeystoreDraft>>,
+        keystore: Option<Box<crate::section::preview::EditorKeystoreDraft>>,
     },
     PreviewEditorKeystoreDraft {
         path: std::path::PathBuf,
         cache_dir: std::path::PathBuf,
         installed_dir: Option<std::path::PathBuf>,
         expected_binding: Option<String>,
-        keystore: Option<Box<crate::profile_section_preview::EditorKeystoreDraft>>,
+        keystore: Option<Box<crate::section::preview::EditorKeystoreDraft>>,
     },
     PlanEditorProxyKeystoreEdit {
         path: std::path::PathBuf,
         cache_dir: std::path::PathBuf,
         installed_dir: Option<std::path::PathBuf>,
         expected_binding: String,
-        node: Box<crate::profile_section_preview::EditorProxySaveDraft>,
-        keystore: Box<crate::profile_section_preview::EditorKeystoreDraft>,
+        node: Box<crate::section::preview::EditorProxySaveDraft>,
+        keystore: Box<crate::section::preview::EditorKeystoreDraft>,
         #[serde(default)]
         acknowledge_shared_references: bool,
     },
     VerifyEditorProxyKeystoreEdit {
-        plan: Box<crate::profile_section_preview::EditorProxyKeystoreEditPlan>,
+        plan: Box<crate::section::preview::EditorProxyKeystoreEditPlan>,
         published: Option<Vec<crate::profile_source_edit::PublishedProfileSource>>,
         restored: Option<Vec<crate::profile_source_edit::PublishedProfileSource>>,
         #[serde(default)]
@@ -184,15 +184,15 @@ enum Request {
     },
     PrepareCachedNamedTunnelCopySave {
         id: u64,
-        draft: Box<crate::named_tunnel_proxy_sources::BoundNamedTunnelProxyDraft>,
-        keystore: Option<Box<crate::profile_section_preview::EditorKeystoreDraft>>,
+        draft: Box<crate::named_tunnel::sources::BoundNamedTunnelProxyDraft>,
+        keystore: Option<Box<crate::section::preview::EditorKeystoreDraft>>,
         #[serde(default)]
         acknowledge_shared_keystore: bool,
     },
     PreviewCachedNamedTunnelCopyKeystore {
         id: u64,
-        draft: Box<crate::named_tunnel_proxy_sources::BoundNamedTunnelProxyDraft>,
-        keystore: Box<crate::profile_section_preview::EditorKeystoreDraft>,
+        draft: Box<crate::named_tunnel::sources::BoundNamedTunnelProxyDraft>,
+        keystore: Box<crate::section::preview::EditorKeystoreDraft>,
     },
     VerifyCachedNamedTunnelCopySave {
         id: u64,
@@ -239,7 +239,7 @@ enum Request {
         id: u64,
     },
     PrepareCachedManagedProfileGraph {
-        request: crate::profile_unlink_transaction::CachedManagedLinkedCopyRequest,
+        request: crate::unlink::transaction::CachedManagedLinkedCopyRequest,
         target: std::path::PathBuf,
     },
     CommitCachedManagedProfileGraph {
@@ -283,11 +283,11 @@ enum Request {
         id: u64,
     },
     VerifyCachedProfileUnlink {
-        plan: crate::profile_unlink_transaction::CachedProfileUnlinkPlan,
+        plan: crate::unlink::transaction::CachedProfileUnlinkPlan,
         published_identity: Option<[u64; 2]>,
     },
     VerifyCachedProfileUnlinkPublication {
-        plan: crate::profile_unlink_transaction::CachedProfileUnlinkPlan,
+        plan: crate::unlink::transaction::CachedProfileUnlinkPlan,
         published_identity: [u64; 2],
     },
     PrepareCopiedNamedTunnelProxy {
@@ -299,7 +299,7 @@ enum Request {
     },
     PlanBoundCopiedNamedTunnelProxyEdit {
         original_name: String,
-        request: crate::named_tunnel_proxy_sources::BoundNamedTunnelProxyDraft,
+        request: crate::named_tunnel::sources::BoundNamedTunnelProxyDraft,
     },
     PrepareNewNamedTunnelProxy {
         path: std::path::PathBuf,
@@ -309,8 +309,8 @@ enum Request {
         definition: ProxyDefinition,
     },
     RebindCachedNamedTunnelProxySourcesAfterRollback {
-        envelope: crate::profile_section_preview::CachedNamedTunnelProxyEditPlan,
-        restored: Vec<crate::named_tunnel_proxy_sources::PublishedNamedTunnelSource>,
+        envelope: crate::section::preview::CachedNamedTunnelProxyEditPlan,
+        restored: Vec<crate::named_tunnel::sources::PublishedNamedTunnelSource>,
         proxy_path: std::path::PathBuf,
         definition: ProxyDefinition,
         expected_binding: String,
@@ -328,17 +328,17 @@ enum Request {
     PlanCachedNamedTunnelProxyEdit {
         cache_dir: std::path::PathBuf,
         expected_namespace_binding: String,
-        request: crate::named_tunnel_proxy_sources::BoundNamedTunnelProxyDraft,
+        request: crate::named_tunnel::sources::BoundNamedTunnelProxyDraft,
     },
     PlanCachedCopiedNamedTunnelProxyEdit {
         cache_dir: std::path::PathBuf,
         expected_namespace_binding: String,
         original_name: String,
-        request: crate::named_tunnel_proxy_sources::BoundNamedTunnelProxyDraft,
+        request: crate::named_tunnel::sources::BoundNamedTunnelProxyDraft,
     },
     VerifyCachedNamedTunnelProxyEdit {
-        envelope: crate::profile_section_preview::CachedNamedTunnelProxyEditPlan,
-        published: Option<Vec<crate::named_tunnel_proxy_sources::PublishedNamedTunnelSource>>,
+        envelope: crate::section::preview::CachedNamedTunnelProxyEditPlan,
+        published: Option<Vec<crate::named_tunnel::sources::PublishedNamedTunnelSource>>,
     },
     CachedNamedTunnelProxyContext {
         path: std::path::PathBuf,
@@ -348,8 +348,8 @@ enum Request {
         expected_binding: Option<String>,
     },
     VerifyCachedNamedTunnelProxyEditPublication {
-        envelope: crate::profile_section_preview::CachedNamedTunnelProxyEditPlan,
-        published: Vec<crate::named_tunnel_proxy_sources::PublishedNamedTunnelSource>,
+        envelope: crate::section::preview::CachedNamedTunnelProxyEditPlan,
+        published: Vec<crate::named_tunnel::sources::PublishedNamedTunnelSource>,
     },
     NamedTunnelProxySources {
         profile_path: std::path::PathBuf,
@@ -359,24 +359,24 @@ enum Request {
     },
     PlanBoundNamedTunnelProxyEdit {
         #[serde(flatten)]
-        request: crate::named_tunnel_proxy_sources::BoundNamedTunnelProxyDraft,
+        request: crate::named_tunnel::sources::BoundNamedTunnelProxyDraft,
     },
     VerifyNamedTunnelProxyEditSources {
-        plan: crate::named_tunnel_proxy_sources::BoundNamedTunnelProxyEditPlan,
-        published: Option<Vec<crate::named_tunnel_proxy_sources::PublishedNamedTunnelSource>>,
+        plan: crate::named_tunnel::sources::BoundNamedTunnelProxyEditPlan,
+        published: Option<Vec<crate::named_tunnel::sources::PublishedNamedTunnelSource>>,
     },
     RebindNamedTunnelProxySourcesAfterRollback {
         profile_path: std::path::PathBuf,
         proxy_path: std::path::PathBuf,
         definition: ProxyDefinition,
         installed_dir: Option<std::path::PathBuf>,
-        plan: crate::named_tunnel_proxy_sources::BoundNamedTunnelProxyEditPlan,
-        restored: Vec<crate::named_tunnel_proxy_sources::PublishedNamedTunnelSource>,
+        plan: crate::named_tunnel::sources::BoundNamedTunnelProxyEditPlan,
+        restored: Vec<crate::named_tunnel::sources::PublishedNamedTunnelSource>,
         expected_binding: String,
     },
     PlanNamedTunnelProxyEdit {
         #[serde(flatten)]
-        request: crate::named_tunnel_proxy_editor::NamedTunnelProxyDraft,
+        request: crate::named_tunnel::editor::NamedTunnelProxyDraft,
     },
     CachedNamedSectionNames {
         path: std::path::PathBuf,
@@ -937,10 +937,10 @@ enum Request {
         expected_binding: String,
     },
     PrepareCachedManagedLinkedCopy {
-        request: crate::profile_unlink_transaction::CachedManagedLinkedCopyRequest,
+        request: crate::unlink::transaction::CachedManagedLinkedCopyRequest,
     },
     InitializeBoundManagedLinkedDocument {
-        request: crate::profile_unlink_transaction::CachedManagedLinkedCopyRequest,
+        request: crate::unlink::transaction::CachedManagedLinkedCopyRequest,
         candidate_path: std::path::PathBuf,
         candidate_identity: [u64; 2],
     },
@@ -1057,7 +1057,7 @@ enum Request {
         protected_paths: Vec<std::path::PathBuf>,
     },
     ValidateProfileTrashPlan {
-        plan: crate::profile_file_management::ProfileTrashPlan,
+        plan: crate::file::management::ProfileTrashPlan,
         protected_paths: Vec<std::path::PathBuf>,
     },
     PlanProfileRename {
@@ -1067,25 +1067,25 @@ enum Request {
         protected_paths: Vec<std::path::PathBuf>,
     },
     ValidateProfileRenamePlan {
-        plan: crate::profile_rename::ProfileRenamePlan,
+        plan: crate::file::rename::ProfileRenamePlan,
         protected_paths: Vec<std::path::PathBuf>,
     },
     PlanCachedProfileRename {
         cache_dir: std::path::PathBuf,
         installed_dir: Option<std::path::PathBuf>,
         #[serde(flatten)]
-        request: crate::profile_section_preview::CachedProfileRenameRequest,
+        request: crate::section::preview::CachedProfileRenameRequest,
     },
     ValidateCachedProfileRenamePlan {
         cache_dir: std::path::PathBuf,
         installed_dir: Option<std::path::PathBuf>,
-        plan: crate::profile_section_preview::CachedProfileRenamePlan,
+        plan: crate::section::preview::CachedProfileRenamePlan,
         protected_paths: Vec<std::path::PathBuf>,
     },
     ValidateCachedProfileRenameResult {
         cache_dir: std::path::PathBuf,
         installed_dir: Option<std::path::PathBuf>,
-        plan: crate::profile_section_preview::CachedProfileRenamePlan,
+        plan: crate::section::preview::CachedProfileRenamePlan,
         identities: std::collections::BTreeMap<std::path::PathBuf, Option<[u64; 2]>>,
     },
     InspectUnusedTailscaleIdentities {
@@ -1126,13 +1126,13 @@ enum Request {
         cache_dir: std::path::PathBuf,
         installed_dir: Option<std::path::PathBuf>,
         #[serde(flatten)]
-        request: crate::profile_section_preview::CachedEntryRenameRequest,
+        request: crate::section::preview::CachedEntryRenameRequest,
     },
     PlanCachedFilePolicyDelete {
         cache_dir: std::path::PathBuf,
         installed_dir: Option<std::path::PathBuf>,
         #[serde(flatten)]
-        request: crate::profile_section_preview::CachedEntryDeleteRequest,
+        request: crate::section::preview::CachedEntryDeleteRequest,
     },
     PlanFilePolicyDelete {
         path: String,
@@ -2554,7 +2554,7 @@ pub fn request(source: &str) -> Result<Value> {
             installed_dir,
             request,
         } => cached_editor_request(move || async move {
-            crate::profile_section_preview::plan_cached_file_entry_rename(
+            crate::section::preview::plan_cached_file_entry_rename(
                 &cache_dir,
                 installed_dir.as_deref(),
                 &request,
@@ -2566,7 +2566,7 @@ pub fn request(source: &str) -> Result<Value> {
             installed_dir,
             request,
         } => cached_editor_request(move || async move {
-            crate::profile_section_preview::plan_cached_file_policy_delete(
+            crate::section::preview::plan_cached_file_policy_delete(
                 &cache_dir,
                 installed_dir.as_deref(),
                 &request,
@@ -2595,17 +2595,13 @@ pub fn request(source: &str) -> Result<Value> {
             path,
             protected_paths,
         } => Ok(serde_json::to_value(
-            crate::profile_file_management::plan_profile_trash(
-                &directory,
-                &path,
-                &protected_paths,
-            )?,
+            crate::file::management::plan_profile_trash(&directory, &path, &protected_paths)?,
         )?),
         Request::ValidateProfileTrashPlan {
             plan,
             protected_paths,
         } => {
-            crate::profile_file_management::validate_profile_trash_plan(&plan, &protected_paths)?;
+            crate::file::management::validate_profile_trash_plan(&plan, &protected_paths)?;
             Ok(json!({"valid": true}))
         }
         Request::PlanProfileImport { path } => Ok(serde_json::to_value(
@@ -2617,13 +2613,13 @@ pub fn request(source: &str) -> Result<Value> {
             name,
             protected_paths,
         } => Ok(serde_json::to_value(
-            crate::profile_rename::plan_profile_rename(&directory, &path, &name, &protected_paths)?,
+            crate::file::rename::plan_profile_rename(&directory, &path, &name, &protected_paths)?,
         )?),
         Request::ValidateProfileRenamePlan {
             plan,
             protected_paths,
         } => {
-            crate::profile_rename::validate_profile_rename_plan(&plan, &protected_paths)?;
+            crate::file::rename::validate_profile_rename_plan(&plan, &protected_paths)?;
             Ok(json!({"valid": true}))
         }
         Request::PlanCachedProfileRename {
@@ -2632,7 +2628,7 @@ pub fn request(source: &str) -> Result<Value> {
             request,
         } => cached_editor_request(move || async move {
             Ok(serde_json::to_value(
-                crate::profile_section_preview::plan_cached_profile_rename(
+                crate::section::preview::plan_cached_profile_rename(
                     &cache_dir,
                     installed_dir.as_deref(),
                     &request,
@@ -2646,7 +2642,7 @@ pub fn request(source: &str) -> Result<Value> {
             plan,
             protected_paths,
         } => cached_editor_request(move || async move {
-            crate::profile_section_preview::validate_cached_profile_rename_plan(
+            crate::section::preview::validate_cached_profile_rename_plan(
                 &cache_dir,
                 installed_dir.as_deref(),
                 &plan,
@@ -2661,7 +2657,7 @@ pub fn request(source: &str) -> Result<Value> {
             plan,
             identities,
         } => cached_editor_request(move || async move {
-            crate::profile_section_preview::validate_cached_profile_rename_result(
+            crate::section::preview::validate_cached_profile_rename_result(
                 &cache_dir,
                 installed_dir.as_deref(),
                 &plan,
@@ -2677,7 +2673,7 @@ pub fn request(source: &str) -> Result<Value> {
             profiles,
         } => cached_editor_request(move || async move {
             Ok(serde_json::to_value(
-                crate::tailscale_identities::inspect_unused_tailscale_identities(
+                crate::tailscale::identities::inspect_unused_tailscale_identities(
                     &state_dir,
                     &cache_dir,
                     installed_dir.as_deref(),
@@ -2694,7 +2690,7 @@ pub fn request(source: &str) -> Result<Value> {
             plan,
         } => cached_editor_request(move || async move {
             Ok(serde_json::to_value(
-                crate::tailscale_identities::reclaim_unused_tailscale_identities(
+                crate::tailscale::identities::reclaim_unused_tailscale_identities(
                     &state_dir,
                     &cache_dir,
                     installed_dir.as_deref(),
@@ -2711,7 +2707,7 @@ pub fn request(source: &str) -> Result<Value> {
             from,
             to,
         } => cached_editor_request(move || async move {
-            let count = crate::tailscale_identities::link_renamed_tailscale_identities(
+            let count = crate::tailscale::identities::link_renamed_tailscale_identities(
                 &state_dir,
                 &cache_dir,
                 installed_dir.as_deref(),
@@ -2728,7 +2724,7 @@ pub fn request(source: &str) -> Result<Value> {
             kept,
             dropped,
         } => cached_editor_request(move || async move {
-            let count = crate::tailscale_identities::unlink_renamed_tailscale_identities(
+            let count = crate::tailscale::identities::unlink_renamed_tailscale_identities(
                 &state_dir,
                 &cache_dir,
                 installed_dir.as_deref(),
@@ -2781,7 +2777,7 @@ pub fn request(source: &str) -> Result<Value> {
             definition,
             installed_dir,
         } => Ok(serde_json::to_value(
-            crate::named_tunnel_proxy_sources::read_named_tunnel_proxy_sources(
+            crate::named_tunnel::sources::read_named_tunnel_proxy_sources(
                 &profile_path,
                 &proxy_path,
                 &definition,
@@ -2795,16 +2791,18 @@ pub fn request(source: &str) -> Result<Value> {
             definition,
             expected_binding,
             runtime_reloaded,
-        } => cached_editor_request(move || async move {
-            let result = if runtime_reloaded {
-                crate::profile_section_preview::rebind_cached_named_tunnel_proxy_sources_after_runtime_rollback(
+        } => {
+            cached_editor_request(move || async move {
+                let result = if runtime_reloaded {
+                    crate::section::preview::rebind_cached_named_tunnel_proxy_sources_after_runtime_rollback(
                         &envelope, &restored, &proxy_path, &definition, &expected_binding).await?
-            } else {
-                crate::profile_section_preview::rebind_cached_named_tunnel_proxy_sources_after_rollback(
+                } else {
+                    crate::section::preview::rebind_cached_named_tunnel_proxy_sources_after_rollback(
                         &envelope, &restored, &proxy_path, &definition, &expected_binding).await?
-            };
-            Ok(serde_json::to_value(result)?)
-        }),
+                };
+                Ok(serde_json::to_value(result)?)
+            })
+        }
         Request::CachedNamedTunnelProxySources {
             path,
             proxy_path,
@@ -2814,7 +2812,7 @@ pub fn request(source: &str) -> Result<Value> {
             expected_binding,
         } => cached_editor_request(move || async move {
             Ok(serde_json::to_value(
-                crate::profile_section_preview::read_cached_named_tunnel_proxy_sources(
+                crate::section::preview::read_cached_named_tunnel_proxy_sources(
                     &path,
                     &proxy_path,
                     &cache_dir,
@@ -2833,7 +2831,7 @@ pub fn request(source: &str) -> Result<Value> {
             expected_binding,
         } => cached_editor_request(move || async move {
             Ok(serde_json::to_value(
-                crate::profile_unlink_transaction::plan_cached_profile_unlink(
+                crate::unlink::transaction::plan_cached_profile_unlink(
                     &path,
                     &cache_dir,
                     installed_dir.as_deref(),
@@ -2850,7 +2848,7 @@ pub fn request(source: &str) -> Result<Value> {
             section,
             expected_binding,
         } => cached_editor_request(move || async move {
-            use crate::profile_unlink_transaction as graph;
+            use crate::unlink::transaction as graph;
             match graph::prepare_cached_profile_section_unlink(
                 &path,
                 &cache_dir,
@@ -2876,7 +2874,7 @@ pub fn request(source: &str) -> Result<Value> {
             expected_binding,
         } => cached_editor_request(move || async move {
             section_graph::retain(
-                crate::profile_unlink_transaction::prepare_cached_profile_section_graph(
+                crate::unlink::transaction::prepare_cached_profile_section_graph(
                     &path,
                     &cache_dir,
                     installed_dir.as_deref(),
@@ -2902,7 +2900,7 @@ pub fn request(source: &str) -> Result<Value> {
             );
             let prepared = section_graph::get(id)?;
             cached_editor_request(move || async move {
-                use crate::profile_unlink_transaction as graph;
+                use crate::unlink::transaction as graph;
                 if let Some(restored) = restored {
                     graph::verify_section_graph_restoration(&prepared, &restored).await
                 } else if let Some(published) = published {
@@ -2925,13 +2923,19 @@ pub fn request(source: &str) -> Result<Value> {
             section,
             new_name,
             expected_binding,
-        } => {
-            cached_editor_request(move || async move {
-                named_tunnel_copy::retain(crate::profile_unlink_transaction::prepare_cached_named_tunnel_copy_graph_sources(
-                    &path, &cache_dir, installed_dir.as_deref(), &section, &new_name, expected_binding.as_deref(),
-                ).await?)
-            })
-        }
+        } => cached_editor_request(move || async move {
+            named_tunnel_copy::retain(
+                crate::unlink::transaction::prepare_cached_named_tunnel_copy_graph_sources(
+                    &path,
+                    &cache_dir,
+                    installed_dir.as_deref(),
+                    &section,
+                    &new_name,
+                    expected_binding.as_deref(),
+                )
+                .await?,
+            )
+        }),
         Request::PreviewCachedNamedTunnelCopyKeystore {
             id,
             draft,
@@ -2969,7 +2973,7 @@ pub fn request(source: &str) -> Result<Value> {
             installed_dir,
             definition,
         } => cached_editor_request(move || async move {
-            use crate::profile_unlink_transaction::{
+            use crate::unlink::transaction::{
                 NamedTunnelProxyCopyDraft, prepare_named_tunnel_proxy_copy,
             };
             match prepare_named_tunnel_proxy_copy(
@@ -2998,7 +3002,7 @@ pub fn request(source: &str) -> Result<Value> {
             installed_dir,
             definition,
         } => cached_editor_request(move || async move {
-            let draft = crate::profile_unlink_transaction::prepare_copied_named_tunnel_proxy_graph(
+            let draft = crate::unlink::transaction::prepare_copied_named_tunnel_proxy_graph(
                 &path,
                 &proxy_path,
                 &cache_dir,
@@ -3060,7 +3064,7 @@ pub fn request(source: &str) -> Result<Value> {
             sections,
         } => cached_editor_request(move || async move {
             graph_copy::retain(
-                crate::profile_unlink_transaction::prepare_cached_linked_graph_copy(
+                crate::unlink::transaction::prepare_cached_linked_graph_copy(
                     &path,
                     &target,
                     &cache_dir,
@@ -3090,10 +3094,9 @@ pub fn request(source: &str) -> Result<Value> {
                 } else {
                     ProfileSourceEditPhase::Original
                 };
-                let binding = crate::profile_unlink_transaction::verify_cached_profile_graph_copy(
-                    &prepared, phase,
-                )
-                .await?;
+                let binding =
+                    crate::unlink::transaction::verify_cached_profile_graph_copy(&prepared, phase)
+                        .await?;
                 Ok(json!({"valid":true,"binding":binding}))
             })
         }
@@ -3101,7 +3104,7 @@ pub fn request(source: &str) -> Result<Value> {
         Request::PrepareCachedManagedProfileGraph { request, target } => {
             cached_editor_request(move || async move {
                 managed_graph::retain(
-                    crate::profile_unlink_transaction::prepare_cached_managed_profile_graph(
+                    crate::unlink::transaction::prepare_cached_managed_profile_graph(
                         &request, &target,
                     )
                     .await?,
@@ -3150,7 +3153,7 @@ pub fn request(source: &str) -> Result<Value> {
             kind,
             restoring,
         } => cached_editor_request(move || async move {
-            crate::profile_unlink_transaction::begin_managed_graph_checkpoint_rollback(
+            crate::unlink::transaction::begin_managed_graph_checkpoint_rollback(
                 &path, kind, &restoring,
             )?;
             managed_graph::restore(&restoring, managed_graph::CheckpointKind::Restoring).await
@@ -3189,17 +3192,14 @@ pub fn request(source: &str) -> Result<Value> {
             plan,
             published_identity,
         } => cached_editor_request(move || async move {
-            crate::profile_unlink_transaction::verify_cached_profile_unlink(
-                &plan,
-                published_identity,
-            )
-            .await
+            crate::unlink::transaction::verify_cached_profile_unlink(&plan, published_identity)
+                .await
         }),
         Request::VerifyCachedProfileUnlinkPublication {
             plan,
             published_identity,
         } => cached_editor_request(move || async move {
-            crate::profile_unlink_transaction::verify_cached_profile_unlink_publication(
+            crate::unlink::transaction::verify_cached_profile_unlink_publication(
                 &plan,
                 published_identity,
             )
@@ -3214,7 +3214,7 @@ pub fn request(source: &str) -> Result<Value> {
             since_step,
             values,
         } => cached_editor_request(move || async move {
-            let sources = crate::profile_section_preview::EditorTestSources::load(
+            let sources = crate::section::preview::EditorTestSources::load(
                 &path,
                 &cache_dir,
                 installed_dir.as_deref(),
@@ -3232,7 +3232,7 @@ pub fn request(source: &str) -> Result<Value> {
             expected_binding,
             keystore,
         } => cached_editor_request(move || async move {
-            let sources = crate::profile_section_preview::EditorTestSources::load(
+            let sources = crate::section::preview::EditorTestSources::load(
                 &path,
                 &cache_dir,
                 installed_dir.as_deref(),
@@ -3253,7 +3253,7 @@ pub fn request(source: &str) -> Result<Value> {
             keystore,
         } => cached_editor_request(move || async move {
             if let Some(keystore) = keystore {
-                let sources = crate::profile_section_preview::EditorTestSources::load(
+                let sources = crate::section::preview::EditorTestSources::load(
                     &path,
                     &cache_dir,
                     installed_dir.as_deref(),
@@ -3278,10 +3278,10 @@ pub fn request(source: &str) -> Result<Value> {
                 );
                 Ok(result)
             } else {
-                crate::profile_section_preview::plan_cached_file_entry_rename(
+                crate::section::preview::plan_cached_file_entry_rename(
                     &cache_dir,
                     installed_dir.as_deref(),
-                    &crate::profile_section_preview::CachedEntryRenameRequest {
+                    &crate::section::preview::CachedEntryRenameRequest {
                         path,
                         source_path,
                         line,
@@ -3301,7 +3301,7 @@ pub fn request(source: &str) -> Result<Value> {
             expected_binding,
             keystore,
         } => cached_editor_request(move || async move {
-            let sources = crate::profile_section_preview::EditorTestSources::load(
+            let sources = crate::section::preview::EditorTestSources::load(
                 &path,
                 &cache_dir,
                 installed_dir.as_deref(),
@@ -3319,7 +3319,7 @@ pub fn request(source: &str) -> Result<Value> {
             keystore,
             acknowledge_shared_references,
         } => cached_editor_request(move || async move {
-            let sources = crate::profile_section_preview::EditorTestSources::load(
+            let sources = crate::section::preview::EditorTestSources::load(
                 &path,
                 &cache_dir,
                 installed_dir.as_deref(),
@@ -3350,7 +3350,7 @@ pub fn request(source: &str) -> Result<Value> {
             } else {
                 ProfileSourceEditPhase::Original
             };
-            crate::profile_section_preview::verify_editor_proxy_keystore_edit(
+            crate::section::preview::verify_editor_proxy_keystore_edit(
                 &plan,
                 phase,
                 runtime_reloaded,
@@ -3363,7 +3363,7 @@ pub fn request(source: &str) -> Result<Value> {
             request,
         } => cached_editor_request(move || async move {
             Ok(serde_json::to_value(
-                crate::profile_section_preview::plan_cached_named_tunnel_proxy_edit(
+                crate::section::preview::plan_cached_named_tunnel_proxy_edit(
                     &cache_dir,
                     &expected_namespace_binding,
                     request,
@@ -3378,7 +3378,7 @@ pub fn request(source: &str) -> Result<Value> {
             request,
         } => cached_editor_request(move || async move {
             Ok(serde_json::to_value(
-                crate::profile_section_preview::plan_cached_copied_named_tunnel_proxy_edit(
+                crate::section::preview::plan_cached_copied_named_tunnel_proxy_edit(
                     &cache_dir,
                     &expected_namespace_binding,
                     request,
@@ -3391,7 +3391,7 @@ pub fn request(source: &str) -> Result<Value> {
             envelope,
             published,
         } => cached_editor_request(move || async move {
-            crate::profile_section_preview::verify_cached_named_tunnel_proxy_edit(
+            crate::section::preview::verify_cached_named_tunnel_proxy_edit(
                 &envelope,
                 published.as_deref(),
             )
@@ -3404,7 +3404,7 @@ pub fn request(source: &str) -> Result<Value> {
             definition,
             expected_binding,
         } => cached_editor_request(move || async move {
-            crate::profile_section_preview::read_cached_named_tunnel_proxy_context(
+            crate::section::preview::read_cached_named_tunnel_proxy_context(
                 &path,
                 &cache_dir,
                 installed_dir.as_deref(),
@@ -3417,7 +3417,7 @@ pub fn request(source: &str) -> Result<Value> {
             envelope,
             published,
         } => cached_editor_request(move || async move {
-            crate::profile_section_preview::verify_cached_named_tunnel_proxy_edit_publication(
+            crate::section::preview::verify_cached_named_tunnel_proxy_edit_publication(
                 &envelope, &published,
             )
             .await
@@ -3426,19 +3426,19 @@ pub fn request(source: &str) -> Result<Value> {
             original_name,
             request,
         } => Ok(serde_json::to_value(
-            crate::named_tunnel_proxy_sources::plan_bound_copied_named_tunnel_proxy_edit(
+            crate::named_tunnel::sources::plan_bound_copied_named_tunnel_proxy_edit(
                 request,
                 &original_name,
             )?,
         )?),
         Request::PlanBoundNamedTunnelProxyEdit { request } => Ok(serde_json::to_value(
-            crate::named_tunnel_proxy_sources::plan_bound_named_tunnel_proxy_edit(request)?,
+            crate::named_tunnel::sources::plan_bound_named_tunnel_proxy_edit(request)?,
         )?),
         Request::PlanNamedTunnelProxyEdit { request } => Ok(serde_json::to_value(
-            crate::named_tunnel_proxy_editor::plan_named_tunnel_proxy_edit(request)?,
+            crate::named_tunnel::editor::plan_named_tunnel_proxy_edit(request)?,
         )?),
         Request::VerifyNamedTunnelProxyEditSources { plan, published } => {
-            crate::named_tunnel_proxy_sources::verify_named_tunnel_proxy_edit_sources(
+            crate::named_tunnel::sources::verify_named_tunnel_proxy_edit_sources(
                 &plan,
                 published.as_deref(),
             )?;
@@ -3453,7 +3453,7 @@ pub fn request(source: &str) -> Result<Value> {
             restored,
             expected_binding,
         } => Ok(serde_json::to_value(
-            crate::named_tunnel_proxy_sources::rebind_named_tunnel_proxy_sources_after_rollback(
+            crate::named_tunnel::sources::rebind_named_tunnel_proxy_sources_after_rollback(
                 &profile_path,
                 &proxy_path,
                 &definition,
@@ -3475,7 +3475,7 @@ pub fn request(source: &str) -> Result<Value> {
             arg,
             expected_binding,
         } => cached_editor_request(move || async move {
-            crate::profile_section_preview::read_cached_section_view(
+            crate::section::preview::read_cached_section_view(
                 &path,
                 &cache_dir,
                 installed_dir.as_deref(),
@@ -3493,7 +3493,7 @@ pub fn request(source: &str) -> Result<Value> {
             declaration,
         } => cached_editor_request(move || async move {
             serde_json::to_value(
-                crate::profile_section_preview::read_cached_rule_resource(
+                crate::section::preview::read_cached_rule_resource(
                     &path,
                     &cache_dir,
                     installed_dir.as_deref(),
@@ -3512,7 +3512,7 @@ pub fn request(source: &str) -> Result<Value> {
             resource,
         } => cached_editor_request(move || async move {
             serde_json::to_value(
-                crate::profile_section_preview::read_cached_resolved_local_rule_resource(
+                crate::section::preview::read_cached_resolved_local_rule_resource(
                     &cache_dir,
                     installed_dir.as_deref(),
                     expected_binding.as_deref(),
@@ -3530,7 +3530,7 @@ pub fn request(source: &str) -> Result<Value> {
             mut request,
         } => cached_editor_request(move || async move {
             request.declaration.installed_dir.clone_from(&installed_dir);
-            crate::profile_section_preview::read_cached_editable_rule_resource(
+            crate::section::preview::read_cached_editable_rule_resource(
                 &cache_dir,
                 installed_dir.as_deref(),
                 expected_binding.as_deref(),
@@ -3545,7 +3545,7 @@ pub fn request(source: &str) -> Result<Value> {
             mut request,
         } => cached_editor_request(move || async move {
             request.declaration.installed_dir.clone_from(&installed_dir);
-            crate::profile_section_preview::read_cached_rule_resource_sources(
+            crate::section::preview::read_cached_rule_resource_sources(
                 &cache_dir,
                 installed_dir.as_deref(),
                 &expected_binding,
@@ -3564,7 +3564,7 @@ pub fn request(source: &str) -> Result<Value> {
                 .declaration
                 .installed_dir
                 .clone_from(&installed_dir);
-            crate::profile_section_preview::plan_cached_rule_resource_edit(
+            crate::section::preview::plan_cached_rule_resource_edit(
                 &cache_dir,
                 installed_dir.as_deref(),
                 &expected_binding,
@@ -3580,7 +3580,7 @@ pub fn request(source: &str) -> Result<Value> {
             documents,
             ruleset_name,
         } => cached_editor_request(move || async move {
-            crate::profile_section_preview::validate_cached_rule_resource_changes(
+            crate::section::preview::validate_cached_rule_resource_changes(
                 &path,
                 &cache_dir,
                 installed_dir.as_deref(),
@@ -3600,7 +3600,7 @@ pub fn request(source: &str) -> Result<Value> {
             source_id,
             expected_binding,
         } => cached_editor_request(move || async move {
-            crate::profile_section_preview::read_cached_source_document(
+            crate::section::preview::read_cached_source_document(
                 &path,
                 &cache_dir,
                 installed_dir.as_deref(),
@@ -3619,7 +3619,7 @@ pub fn request(source: &str) -> Result<Value> {
             definition,
         } => cached_editor_request(move || async move {
             Ok(serde_json::to_value(
-                crate::named_tunnel_proxy_sources::prepare_copied_named_tunnel_proxy(
+                crate::named_tunnel::sources::prepare_copied_named_tunnel_proxy(
                     &path,
                     &proxy_path,
                     &cache_dir,
@@ -3637,7 +3637,7 @@ pub fn request(source: &str) -> Result<Value> {
             definition,
         } => cached_editor_request(move || async move {
             Ok(serde_json::to_value(
-                crate::profile_section_preview::prepare_new_named_tunnel_proxy(
+                crate::section::preview::prepare_new_named_tunnel_proxy(
                     &path,
                     &proxy_path,
                     &cache_dir,
@@ -3654,7 +3654,7 @@ pub fn request(source: &str) -> Result<Value> {
             section,
             expected_binding,
         } => cached_editor_request(move || async move {
-            crate::profile_section_preview::read_cached_named_section_names(
+            crate::section::preview::read_cached_named_section_names(
                 &path,
                 &cache_dir,
                 installed_dir.as_deref(),
@@ -3683,7 +3683,7 @@ pub fn request(source: &str) -> Result<Value> {
             cache_dir,
             installed_dir,
         } => cached_editor_request(move || async move {
-            crate::profile_section_preview::initialize_managed_linked_document(
+            crate::section::preview::initialize_managed_linked_document(
                 &original_path,
                 &original_source,
                 &candidate_path,
@@ -3696,10 +3696,8 @@ pub fn request(source: &str) -> Result<Value> {
         }),
         Request::PrepareCachedManagedLinkedCopy { request } => {
             cached_editor_request(move || async move {
-                Box::pin(
-                    crate::profile_unlink_transaction::prepare_cached_managed_linked_copy(&request),
-                )
-                .await
+                Box::pin(crate::unlink::transaction::prepare_cached_managed_linked_copy(&request))
+                    .await
             })
         }
         Request::InitializeBoundManagedLinkedDocument {
@@ -3708,7 +3706,7 @@ pub fn request(source: &str) -> Result<Value> {
             candidate_identity,
         } => cached_editor_request(move || async move {
             Box::pin(
-                crate::profile_unlink_transaction::initialize_bound_managed_linked_document(
+                crate::unlink::transaction::initialize_bound_managed_linked_document(
                     &request,
                     &candidate_path,
                     candidate_identity,
@@ -3723,15 +3721,13 @@ pub fn request(source: &str) -> Result<Value> {
             sections,
             expected_binding,
         } => cached_editor_request(move || async move {
-            Box::pin(
-                crate::profile_unlink_transaction::prepare_cached_linked_copy(
-                    &path,
-                    &cache_dir,
-                    installed_dir.as_deref(),
-                    &sections,
-                    &expected_binding,
-                ),
-            )
+            Box::pin(crate::unlink::transaction::prepare_cached_linked_copy(
+                &path,
+                &cache_dir,
+                installed_dir.as_deref(),
+                &sections,
+                &expected_binding,
+            ))
             .await
         }),
         Request::RuleResourceErrorIds {
@@ -3739,7 +3735,7 @@ pub fn request(source: &str) -> Result<Value> {
             cache_dir,
             installed_dir,
         } => cached_editor_request(move || async move {
-            crate::profile_section_preview::rule_resource_error_ids(
+            crate::section::preview::rule_resource_error_ids(
                 &path,
                 &cache_dir,
                 installed_dir.as_deref(),
@@ -3752,7 +3748,7 @@ pub fn request(source: &str) -> Result<Value> {
             installed_dir,
             expected_binding,
         } => cached_editor_request(move || async move {
-            crate::profile_section_preview::validate_cached_document(
+            crate::section::preview::validate_cached_document(
                 &path,
                 &cache_dir,
                 installed_dir.as_deref(),
@@ -3768,7 +3764,7 @@ pub fn request(source: &str) -> Result<Value> {
             expected_guard,
             allowed_error_ids,
         } => cached_editor_request(move || async move {
-            crate::profile_section_preview::validate_cached_document_edit(
+            crate::section::preview::validate_cached_document_edit(
                 &path,
                 &cache_dir,
                 installed_dir.as_deref(),
@@ -3786,7 +3782,7 @@ pub fn request(source: &str) -> Result<Value> {
             arg,
             expected_binding,
         } => cached_editor_request(move || async move {
-            crate::profile_section_preview::validate_cached_section(
+            crate::section::preview::validate_cached_section(
                 &path,
                 &cache_dir,
                 installed_dir.as_deref(),
@@ -3799,13 +3795,10 @@ pub fn request(source: &str) -> Result<Value> {
         Request::FileEditorNamespaceInfo {
             path,
             installed_dir,
-        } => crate::profile_section_preview::file_editor_namespace_info(
-            &path,
-            installed_dir.as_deref(),
-        ),
+        } => crate::section::preview::file_editor_namespace_info(&path, installed_dir.as_deref()),
         Request::FileErrors { path } => {
             let profile = spike_core::profile::parse_file(&path, &ParseOptions::default())?;
-            let errors = crate::profile_section_preview::document_errors(&profile);
+            let errors = crate::section::preview::document_errors(&profile);
             Ok(json!({ "errors": errors }))
         }
         Request::DocumentInfo { source } => {

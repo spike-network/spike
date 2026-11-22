@@ -15,32 +15,19 @@ mod runtime {
 }
 
 pub mod control;
-mod domain_set_editor;
-mod general_service_preview;
-mod mtproto_editor;
+pub mod file;
 #[doc(hidden)]
-pub mod named_tunnel_proxy_editor;
-#[doc(hidden)]
-pub mod named_tunnel_proxy_sources;
+pub mod named_tunnel;
 #[doc(hidden)]
 pub mod offline;
-pub mod profile_file_management;
 #[doc(hidden)]
-pub mod profile_reference_editor;
+pub mod section;
 #[doc(hidden)]
-pub mod profile_rename;
+pub mod tailscale;
 #[doc(hidden)]
-pub mod profile_section_preview;
-mod profile_section_view;
+pub mod unlink;
+
 pub use spike_profile_files::source_edit as profile_source_edit;
-#[doc(hidden)]
-pub mod profile_unlink;
-#[doc(hidden)]
-pub mod profile_unlink_transaction;
-mod tailscale_editor;
-#[doc(hidden)]
-pub mod tailscale_identities;
-pub(crate) mod tailscale_publication;
 
 pub use control::EditorControl;
 pub use control::EditorTestInputs;
@@ -60,7 +47,7 @@ pub use control::{
     EditorTailscaleJournalInspection, EditorTailscaleJournalState, EditorTailscaleRestoreReceipt,
     EditorTailscaleSavePreview, EditorTailscaleSaveRejection,
 };
-pub use domain_set_editor::{
+pub use section::domain_set::{
     DomainSetDocument, DomainSetEditPlan, DomainSetEditRequest, DomainSetReadRequest,
     LocalRuleResourceSnapshotDocument, LocalRuleResourceSnapshotRequest,
     NestedRuleResourceDocument, NestedRuleResourceEditRequest, NestedRuleResourceReadRequest,
@@ -70,7 +57,7 @@ pub use domain_set_editor::{
     plan_rule_resource_edit, plan_rule_resource_source_edit, read_domain_set_resource,
     read_nested_rule_resource, read_rule_resource, read_rule_resource_sources,
 };
-pub use general_service_preview::{
+pub use section::general_service::{
     GeneralProxyListenerOverrides, GeneralProxyRemoteAccess,
     GeneralProxyRemoteAccessUnavailableReason, GeneralServiceNotice, GeneralServicePreview,
     GeneralServicePreviewState, migrate_general_proxy_listeners_for_editor,
@@ -80,7 +67,7 @@ pub use general_service_preview::{
     set_general_proxy_remote_access_for_editor,
     set_general_proxy_remote_access_with_overrides_for_editor,
 };
-pub use mtproto_editor::{
+pub use section::mtproto::{
     MTPROTO_EDITOR_FIELDS, update_mtproto_editor_source, validate_mtproto_editor_file,
 };
-pub use tailscale_editor::{update_tailscale_editor_source, validate_tailscale_editor_file};
+pub use tailscale::editor::{update_tailscale_editor_source, validate_tailscale_editor_file};

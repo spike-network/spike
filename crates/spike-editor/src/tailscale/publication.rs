@@ -1,12 +1,12 @@
 //! Owner-bound publication journal for Tailscale proxy saves. Runtime
 //! activation remains a separate handoff through the identity registry.
 
-use crate::profile_section_preview::EditorProxyKeystoreEditPlan;
 use crate::runtime::outbound::tailscale::publication::{
     CommittedIdentityPermit, MAX_JOURNAL_BYTES, SelectionExchangePermit, registration,
     verify_journal_snapshot,
 };
 use crate::runtime::outbound::tailscale::{registry::Anchor, staging::StagedIdentity};
+use crate::section::preview::EditorProxyKeystoreEditPlan;
 use anyhow::{Result, anyhow, ensure};
 use serde::Serialize;
 use sha2::{Digest, Sha256};
@@ -134,7 +134,7 @@ struct PreparedRecord {
 
 #[derive(Serialize, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
-pub(super) struct SealedFileGuard {
+pub(crate) struct SealedFileGuard {
     target: PathBuf,
     path: PathBuf,
     directory_inode: [u64; 2],
@@ -320,7 +320,7 @@ impl PreparedPublication {
         staged: &StagedIdentity,
         scope: [u8; 32],
         preview: &str,
-        plan: &crate::profile_unlink_transaction::PreparedNamedTunnelCopySave,
+        plan: &crate::unlink::transaction::PreparedNamedTunnelCopySave,
         creations: &[SealedCreationGuard],
     ) -> Result<Self> {
         let binding = plan.journal_binding()?;
@@ -544,7 +544,7 @@ impl PreparedPublication {
     pub(crate) fn checkpoint_copy_files(
         &mut self,
         preview: &str,
-        plan: &crate::profile_unlink_transaction::PreparedNamedTunnelCopySave,
+        plan: &crate::unlink::transaction::PreparedNamedTunnelCopySave,
         creations: &[SealedCreationGuard],
         candidates: &files::SealedFiles,
         restores: &files::SealedFiles,
@@ -683,7 +683,7 @@ impl PreparedPublication {
     pub(crate) fn publish_copy_registration(
         &mut self,
         registration: &mut registration::Registration,
-        plan: &crate::profile_unlink_transaction::PreparedNamedTunnelCopySave,
+        plan: &crate::unlink::transaction::PreparedNamedTunnelCopySave,
         creations: &creations::SealedCreations,
         candidates: &files::SealedFiles,
     ) -> Result<()> {
@@ -776,7 +776,7 @@ impl PreparedPublication {
     pub(crate) fn prepare_copy_runtime_commit(
         &mut self,
         registration: &registration::Registration,
-        plan: &crate::profile_unlink_transaction::PreparedNamedTunnelCopySave,
+        plan: &crate::unlink::transaction::PreparedNamedTunnelCopySave,
         creations: &creations::SealedCreations,
         candidates: &files::SealedFiles,
         runtime_revision: u64,
@@ -1016,14 +1016,14 @@ impl PreparedPublication {
 pub(crate) mod tests {
     pub(crate) use super::files::tests::stage_contents;
     use super::*;
-    use crate::named_tunnel_proxy_editor::{NamedTunnelSourceDraft, ProxyDraftMutation};
-    use crate::profile_section_preview::{
-        EditorProxySaveDraft, EditorTestSources, read_cached_named_tunnel_proxy_sources,
-    };
+    use crate::named_tunnel::editor::{NamedTunnelSourceDraft, ProxyDraftMutation};
     use crate::runtime::outbound::tailscale::identity::AuthorizedIdentity;
     use crate::runtime::outbound::tailscale::staging::fixtures::PUBLICATION_PROFILE;
     pub(crate) use crate::runtime::outbound::tailscale::staging::fixtures::stage_identity;
     use crate::runtime::{ProxyEditorStorage, editor_storage::fixtures::Fixture};
+    use crate::section::preview::{
+        EditorProxySaveDraft, EditorTestSources, read_cached_named_tunnel_proxy_sources,
+    };
     use std::os::unix::fs::{PermissionsExt, symlink};
 
     fn private_write(path: &Path, bytes: &[u8]) {
@@ -2331,7 +2331,7 @@ pub(crate) mod tests {
         .unwrap();
         let node = EditorProxySaveDraft::NamedTunnel {
             original_name: None,
-            draft: crate::named_tunnel_proxy_sources::BoundNamedTunnelProxyDraft {
+            draft: crate::named_tunnel::sources::BoundNamedTunnelProxyDraft {
                 profile_path: owner.clone(),
                 proxy_path: owner.clone(),
                 installed_dir: None,
@@ -2373,7 +2373,7 @@ pub(crate) mod tests {
 
     #[tokio::test]
     async fn tailscale_identity_matches_frozen_copy_candidate_not_original_section() {
-        use crate::named_tunnel_proxy_sources::BoundNamedTunnelProxyDraft;
+        use crate::named_tunnel::sources::BoundNamedTunnelProxyDraft;
         use crate::runtime::outbound::tailscale::{
             authorization::DraftAuthorization, config_from_profile, hex_prefix,
         };
@@ -2388,7 +2388,7 @@ pub(crate) mod tests {
         let entry = crate::profile::proxy_profile_entries(text)
             .unwrap()
             .remove(0);
-        let prepared = crate::profile_unlink_transaction::prepare_copied_named_tunnel_proxy_graph(
+        let prepared = crate::unlink::transaction::prepare_copied_named_tunnel_proxy_graph(
             &owner,
             &owner,
             &cache,
@@ -2479,7 +2479,7 @@ pub(crate) mod tests {
         let alias = fixture.parent.join("Alias.conf");
         symlink(&owner, &alias).unwrap();
         plan.fingerprints
-            .push(crate::profile_file_management::fingerprint(&alias, None).unwrap());
+            .push(crate::file::management::fingerprint(&alias, None).unwrap());
         plan.source_targets
             .push(crate::profile_source_edit::ProfileSourceTarget {
                 path: alias,

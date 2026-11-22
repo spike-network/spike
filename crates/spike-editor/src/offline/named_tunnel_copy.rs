@@ -1,8 +1,6 @@
 //! Retain Core copy preparations across native draft and file-transaction calls.
 
-use crate::profile_unlink_transaction::{
-    CachedNamedTunnelCopyGraphSources, PreparedNamedTunnelCopySave,
-};
+use crate::unlink::transaction::{CachedNamedTunnelCopyGraphSources, PreparedNamedTunnelCopySave};
 use anyhow::{Result, anyhow, ensure};
 use serde_json::{Value, json};
 use std::collections::BTreeMap;

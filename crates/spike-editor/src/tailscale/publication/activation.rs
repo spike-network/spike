@@ -167,7 +167,7 @@ impl PreparedPublication {
         &mut self,
         registration: &mut registration::Registration,
         handoff: &registration::PreviousSelectionHandoff,
-        plan: &crate::profile_unlink_transaction::PreparedNamedTunnelCopySave,
+        plan: &crate::unlink::transaction::PreparedNamedTunnelCopySave,
         files: (&creations::SealedCreations, &files::SealedFiles),
         active: (&Path, u64),
         check: &dyn Fn() -> Result<()>,
@@ -196,7 +196,7 @@ impl PreparedPublication {
         &mut self,
         registration: &mut registration::Registration,
         handoff: &registration::PreviousSelectionHandoff,
-        plan: &crate::profile_unlink_transaction::PreparedNamedTunnelCopySave,
+        plan: &crate::unlink::transaction::PreparedNamedTunnelCopySave,
         files: (&creations::SealedCreations, &files::SealedFiles),
     ) -> Result<()> {
         let (creations, candidates) = files;

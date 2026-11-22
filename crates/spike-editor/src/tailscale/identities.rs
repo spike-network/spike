@@ -3,8 +3,8 @@
 //! Profiles are read from cache only. A profile that cannot be read refuses
 //! the whole operation rather than treating its logins as unused.
 
-use super::profile_section_preview::load_cached_sources;
 use crate::runtime::outbound::tailscale::{config_from_profile, maintenance};
+use crate::section::preview::load_cached_sources;
 use anyhow::Result;
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};

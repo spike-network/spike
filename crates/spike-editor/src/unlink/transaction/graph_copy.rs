@@ -1,7 +1,7 @@
 //! Same-folder graph copies retain their original configuration unchanged.
 
-use super::super::profile_source_edit::ProfileSourceEditPhase;
 use super::*;
+use crate::profile_source_edit::ProfileSourceEditPhase;
 
 pub struct CachedProfileGraphCopyPreparation {
     origin: CachedProfileSectionGraphPreparation,
@@ -164,10 +164,8 @@ fn verify_files(
     phase: &ProfileSourceEditPhase<'_>,
 ) -> Result<()> {
     ensure!(
-        super::super::profile_file_management::fingerprint(
-            &prepared.origin.root_fingerprint.path,
-            None
-        )? == prepared.origin.root_fingerprint,
+        crate::file::management::fingerprint(&prepared.origin.root_fingerprint.path, None)?
+            == prepared.origin.root_fingerprint,
         "Graph copy original identity or contents changed"
     );
     let files: Vec<_> = std::iter::once((prepared.target.as_path(), prepared.source()))
@@ -230,8 +228,7 @@ pub(super) fn verify_created_files(
                 "Graph copy must be a regular file"
             );
             ensure!(
-                super::super::profile_file_management::fingerprint(path, Some(source.as_bytes()))?
-                    .identity
+                crate::file::management::fingerprint(path, Some(source.as_bytes()))?.identity
                     == Some(identities[path]),
                 "Graph copy publication identity changed"
             );

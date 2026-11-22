@@ -1,12 +1,12 @@
 //! Private graph checkpoints. Storage never publishes, commits or removes files.
 
-use super::super::profile_source_edit::{ProfileSourceEditPhase, PublishedProfileSource};
 use super::{
     CachedManagedProfileGraphPreparation, ManagedLinkedCacheReceipt,
     verify_cached_managed_profile_graph, verify_cached_managed_profile_graph_cache_handoff,
     verify_cached_managed_profile_graph_creation, verify_cached_managed_profile_graph_phase,
     verify_cached_managed_profile_graph_rollback,
 };
+use crate::profile_source_edit::{ProfileSourceEditPhase, PublishedProfileSource};
 use anyhow::{Result, anyhow, ensure};
 #[cfg(unix)]
 use cap_std::fs::{Dir, OpenOptionsExt as _};
@@ -860,10 +860,19 @@ mod tests {
             write_record(&old, &json!({"version":1,"previous":true})).unwrap();
             let path = fixture.0.join("next.json");
             let child = std::process::Command::new(std::env::current_exe().unwrap())
-                .args(["--exact", "profile_unlink_transaction::managed_graph_checkpoint::tests::checkpoint_write_process_fixture", "--ignored"])
+                .args([
+                    "--exact",
+                    format!(
+                        "{}::checkpoint_write_process_fixture",
+                        module_path!().trim_start_matches("spike_editor::")
+                    )
+                    .as_str(),
+                    "--ignored",
+                ])
                 .env("SPIKE_TEST_CHECKPOINT_PATH", &path)
                 .env("SPIKE_TEST_CHECKPOINT_BOUNDARY", boundary)
-                .output().unwrap();
+                .output()
+                .unwrap();
             assert_eq!(
                 child.status.code(),
                 Some(73),

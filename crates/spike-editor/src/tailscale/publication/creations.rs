@@ -2,7 +2,7 @@
 
 use super::files::{Candidate, EditorTailscaleCandidateFile};
 use crate::profile_source_edit::PublishedProfileSource;
-use crate::profile_unlink_transaction::PreparedNamedTunnelCopySave;
+use crate::unlink::transaction::PreparedNamedTunnelCopySave;
 use anyhow::{Result, ensure};
 use std::collections::{BTreeMap, BTreeSet};
 

@@ -1,6 +1,6 @@
 //! Identity side of the publication journal: provisional registrations and the
 //! permits a committed journal hands to the registry. The profile files the
-//! journal publishes are handled by `spike_editor::tailscale_publication`.
+//! journal publishes are handled by `spike_editor::tailscale::publication`.
 
 use super::registry::Anchor;
 use crate::runtime::private_fs::{self, Inspect as _, InspectAt as _, PrivateOpen as _, Stat};

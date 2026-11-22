@@ -31,7 +31,7 @@ pub enum ProxyDraftMutation {
 }
 
 impl ProxyDraftMutation {
-    pub(super) fn definition(&self) -> &ProxyDefinition {
+    pub(crate) fn definition(&self) -> &ProxyDefinition {
         match self {
             Self::Add { definition, .. }
             | Self::Update { definition, .. }
@@ -419,7 +419,7 @@ mod tests {
                 document(child.clone(), &child_source),
             ];
             let graph = || {
-                super::super::profile_unlink::plan_copied_named_tunnel_graph(
+                crate::unlink::materialize::plan_copied_named_tunnel_graph(
                     &root,
                     &documents,
                     &profile::LinkedProfileSection {

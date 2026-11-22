@@ -1,8 +1,8 @@
 //! Cache-only unlink plans and verification around a native file transaction.
 
-use super::profile_section_preview as preview;
 use crate::profile::{self, LinkedProfileSection, ParseOptions, PolicyFileEdit, Profile};
 use crate::runtime::provider::{cache_generation::CacheRead, remote_cache, remote_include};
+use crate::section::preview;
 use anyhow::{Result, anyhow, ensure};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -10,7 +10,6 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
 
 #[cfg(any(unix, windows))]
-#[path = "profile_managed_graph_checkpoint.rs"]
 mod managed_graph_checkpoint;
 #[cfg(any(unix, windows))]
 pub use managed_graph_checkpoint::{
@@ -33,20 +32,17 @@ pub use managed_graph_copy::verify_cached_managed_profile_graph_rollback;
 #[cfg(any(unix, windows))]
 pub use managed_graph_copy::verify_cached_managed_profile_graph_rollback_complete;
 
-#[path = "profile_managed_copy_cache.rs"]
 mod managed_cache;
 pub use managed_cache::{
     ManagedLinkedCacheReceipt, PreparedManagedLinkedCache, prepare_cached_managed_linked_cache,
 };
 
-#[path = "profile_graph_copy.rs"]
 mod graph_copy;
 pub use graph_copy::{
     CachedProfileGraphCopyPreparation, prepare_cached_linked_graph_copy,
     prepare_cached_profile_graph_copy, verify_cached_profile_graph_copy,
 };
 
-#[path = "named_tunnel_copy_save.rs"]
 mod named_tunnel_copy_save;
 pub use named_tunnel_copy_save::PreparedNamedTunnelCopySave;
 
@@ -59,14 +55,14 @@ pub struct CopiedNamedTunnelProxyGraphDraft {
 
 #[doc(hidden)]
 pub enum NamedTunnelProxyCopyDraft {
-    Inline(Box<super::named_tunnel_proxy_sources::CopiedNamedTunnelProxyDraft>),
+    Inline(Box<crate::named_tunnel::sources::CopiedNamedTunnelProxyDraft>),
     Graph(Box<CopiedNamedTunnelProxyGraphDraft>),
 }
 
 /// A joint candidate, not publication approval or an immutable save receipt.
 #[doc(hidden)]
 pub struct NamedTunnelCopyKeystoreDraftPlan {
-    pub plan: super::named_tunnel_proxy_editor::NamedTunnelProxyGraphEditPlan,
+    pub plan: crate::named_tunnel::editor::NamedTunnelProxyGraphEditPlan,
     pub shared_references: Vec<profile::KeystoreReferenceChange>,
     candidate: remote_include::ProfileWithDocuments,
 }
@@ -131,7 +127,7 @@ pub async fn prepare_named_tunnel_proxy_copy(
         ))
     } else {
         NamedTunnelProxyCopyDraft::Inline(Box::new(
-            super::named_tunnel_proxy_sources::prepare_copied_named_tunnel_proxy(
+            crate::named_tunnel::sources::prepare_copied_named_tunnel_proxy(
                 path,
                 proxy_path,
                 cache_dir,
@@ -200,7 +196,6 @@ pub async fn prepare_copied_named_tunnel_proxy_graph(
     })
 }
 
-#[path = "profile_managed_graph_copy.rs"]
 mod managed_graph_copy;
 pub use managed_graph_copy::{
     CachedManagedProfileGraphPreparation, PreparedManagedProfileGraphSeed,
@@ -219,7 +214,7 @@ pub struct CachedProfileUnlinkPlan {
     pub installed_dir: Option<PathBuf>,
     pub section: LinkedProfileSection,
     pub document: PolicyFileEdit,
-    pub root_fingerprint: super::profile_file_management::ProfileFileFingerprint,
+    pub root_fingerprint: crate::file::management::ProfileFileFingerprint,
     pub namespace_binding: String,
     pub cache_generation: PathBuf,
     pub source_documents: Vec<PolicyFileEdit>,
@@ -248,7 +243,7 @@ pub struct CachedProfileSectionGraphPreparation {
     sources: Vec<PolicyFileEdit>,
     graph: profile::LinkedSectionGraphPlan,
     preview: SectionGraphPreview,
-    root_fingerprint: super::profile_file_management::ProfileFileFingerprint,
+    root_fingerprint: crate::file::management::ProfileFileFingerprint,
 }
 
 pub enum CachedProfileSectionUnlinkPreparation {
@@ -335,8 +330,8 @@ impl CachedNamedTunnelCopyGraphSources {
     /// declarations may change; candidate validation and publication are separate.
     pub async fn plan_node_draft(
         &self,
-        draft: super::named_tunnel_proxy_sources::BoundNamedTunnelProxyDraft,
-    ) -> Result<super::named_tunnel_proxy_editor::NamedTunnelProxyGraphEditPlan> {
+        draft: crate::named_tunnel::sources::BoundNamedTunnelProxyDraft,
+    ) -> Result<crate::named_tunnel::editor::NamedTunnelProxyGraphEditPlan> {
         ensure!(
             draft.profile_path.canonicalize()? == self.graph.root.path
                 && draft.installed_dir == self.installed_dir,
@@ -365,7 +360,7 @@ impl CachedNamedTunnelCopyGraphSources {
             .arg
             .as_deref()
             .ok_or_else(|| anyhow!("Copy origin section is unavailable"))?;
-        super::named_tunnel_proxy_sources::validate_copy_origin(
+        crate::named_tunnel::sources::validate_copy_origin(
             &draft,
             &snapshot.sources,
             original_name,
@@ -377,7 +372,7 @@ impl CachedNamedTunnelCopyGraphSources {
             Some(&self.binding),
         )
         .await?;
-        super::named_tunnel_proxy_sources::validate_copy_namespace(
+        crate::named_tunnel::sources::validate_copy_namespace(
             &snapshot.sources,
             &cached.loaded.profile,
             original_name,
@@ -415,8 +410,8 @@ impl CachedNamedTunnelCopyGraphSources {
                 .collect(),
         };
         let mut plan =
-            super::named_tunnel_proxy_editor::plan_copied_named_tunnel_graph_edit_with_modules(
-                super::named_tunnel_proxy_editor::NamedTunnelProxyDraft {
+            crate::named_tunnel::editor::plan_copied_named_tunnel_graph_edit_with_modules(
+                crate::named_tunnel::editor::NamedTunnelProxyDraft {
                     documents: snapshot.sources.documents,
                     proxy_path: snapshot.sources.proxy_path,
                     mutation: draft.mutation,
@@ -492,15 +487,15 @@ impl CachedNamedTunnelCopyGraphSources {
     /// layers without creating files or activating runtime state.
     pub async fn validate_node_draft(
         &self,
-        draft: super::named_tunnel_proxy_sources::BoundNamedTunnelProxyDraft,
-    ) -> Result<super::named_tunnel_proxy_editor::NamedTunnelProxyGraphEditPlan> {
+        draft: crate::named_tunnel::sources::BoundNamedTunnelProxyDraft,
+    ) -> Result<crate::named_tunnel::editor::NamedTunnelProxyGraphEditPlan> {
         Ok(self.validate_node_draft_candidate(draft).await?.0)
     }
 
     /// Compose the retained copy graph and bound Keystore edits before any writes.
     pub async fn plan_node_keystore_draft(
         &self,
-        draft: super::named_tunnel_proxy_sources::BoundNamedTunnelProxyDraft,
+        draft: crate::named_tunnel::sources::BoundNamedTunnelProxyDraft,
         keystore: &preview::EditorKeystoreDraft,
     ) -> Result<NamedTunnelCopyKeystoreDraftPlan> {
         ensure!(
@@ -512,9 +507,7 @@ impl CachedNamedTunnelCopyGraphSources {
         );
         let proxy_path = draft.proxy_path.canonicalize()?;
         let node_name = match &draft.mutation {
-            super::named_tunnel_proxy_editor::ProxyDraftMutation::Duplicate { name, .. } => {
-                name.clone()
-            }
+            crate::named_tunnel::editor::ProxyDraftMutation::Duplicate { name, .. } => name.clone(),
             _ => return Err(anyhow!("Independent copy requires a duplicated node")),
         };
         let check_fields = !self.module_documents.is_empty() && !draft.tunnel_sources.is_empty();
@@ -589,9 +582,9 @@ impl CachedNamedTunnelCopyGraphSources {
 
     async fn validate_node_draft_candidate(
         &self,
-        draft: super::named_tunnel_proxy_sources::BoundNamedTunnelProxyDraft,
+        draft: crate::named_tunnel::sources::BoundNamedTunnelProxyDraft,
     ) -> Result<(
-        super::named_tunnel_proxy_editor::NamedTunnelProxyGraphEditPlan,
+        crate::named_tunnel::editor::NamedTunnelProxyGraphEditPlan,
         remote_include::ProfileWithDocuments,
     )> {
         let edits_module_context =
@@ -682,7 +675,7 @@ impl CachedNamedTunnelCopyGraphSources {
         &self,
         path: &Path,
         binding: &str,
-        draft: super::named_tunnel_proxy_sources::BoundNamedTunnelProxyDraft,
+        draft: crate::named_tunnel::sources::BoundNamedTunnelProxyDraft,
         keystore: Option<&preview::EditorKeystoreDraft>,
     ) -> Result<remote_include::ProfileWithDocuments> {
         ensure!(
@@ -849,7 +842,7 @@ pub async fn prepare_cached_named_tunnel_copy_graph_sources(
             )
         })
         .collect();
-    let mut graph = super::profile_unlink::plan_copied_named_tunnel_graph(
+    let mut graph = crate::unlink::materialize::plan_copied_named_tunnel_graph(
         &cached.root,
         &sources,
         section,
@@ -921,7 +914,7 @@ pub async fn prepare_cached_named_tunnel_copy_graph_sources(
                         original,
                     });
                 }
-                let references = super::profile_unlink::resolve_section_graph_references(
+                let references = crate::unlink::materialize::resolve_section_graph_references(
                     &declaration.source.path,
                     &documents,
                     section,
@@ -1063,7 +1056,7 @@ impl CachedProfileSectionGraphPreparation {
         &self.sources
     }
 
-    pub fn root_fingerprint(&self) -> &super::profile_file_management::ProfileFileFingerprint {
+    pub fn root_fingerprint(&self) -> &crate::file::management::ProfileFileFingerprint {
         &self.root_fingerprint
     }
 }
@@ -1182,7 +1175,7 @@ async fn prepare_cached_profile_sections_graph_kind(
                 )
             })
             .collect();
-        let mut graph = super::profile_unlink::plan_unlinked_section_graph(
+        let mut graph = crate::unlink::materialize::plan_unlinked_section_graph(
             &cached.root,
             &sources,
             section,
@@ -1202,7 +1195,7 @@ async fn prepare_cached_profile_sections_graph_kind(
                 },
             )
             .map_err(|_| anyhow!("Section graph resource origin is invalid"))?;
-            document.source = super::profile_unlink::relocate_section_resources(
+            document.source = crate::unlink::materialize::relocate_section_resources(
                 &original,
                 &physical,
                 section,
@@ -1248,7 +1241,7 @@ async fn prepare_cached_profile_sections_graph_kind(
         "Relocated section graph exceeds the aggregate size limit"
     );
     let preview = check_section_graph_candidate(&cached, &sources, &graph, installed_dir).await?;
-    let root_fingerprint = super::profile_file_management::fingerprint(
+    let root_fingerprint = crate::file::management::fingerprint(
         &graph.root.path,
         Some(graph.root.original.as_bytes()),
     )?;
@@ -1283,7 +1276,7 @@ pub async fn verify_cached_profile_section_graph(
 ) -> Result<()> {
     verify_section_graph_files(
         prepared,
-        super::profile_source_edit::ProfileSourceEditPhase::Original,
+        crate::profile_source_edit::ProfileSourceEditPhase::Original,
     )?;
     let cached = load_section_graph_sources(prepared).await?;
     let preview = check_section_graph_candidate(
@@ -1304,9 +1297,9 @@ pub async fn verify_cached_profile_section_graph(
 /// this does not grant write/cleanup authority or validate a runtime reload.
 pub fn verify_section_graph_files(
     prepared: &CachedProfileSectionGraphPreparation,
-    phase: super::profile_source_edit::ProfileSourceEditPhase<'_>,
+    phase: crate::profile_source_edit::ProfileSourceEditPhase<'_>,
 ) -> Result<()> {
-    use super::profile_source_edit::{
+    use crate::profile_source_edit::{
         ProfileSourceEditPhase, ProfileSourceTarget, PublishedProfileSource,
     };
     let root = &prepared.graph.root;
@@ -1361,7 +1354,7 @@ pub fn verify_section_graph_files(
         ProfileSourceEditPhase::Published(_) => ProfileSourceEditPhase::Published(&root_receipts),
         ProfileSourceEditPhase::Restored(_) => ProfileSourceEditPhase::Restored(&root_receipts),
     };
-    super::profile_source_edit::verify_profile_source_edit(
+    crate::profile_source_edit::verify_profile_source_edit(
         std::slice::from_ref(root),
         std::slice::from_ref(&prepared.root_fingerprint),
         &[ProfileSourceTarget {
@@ -1386,7 +1379,7 @@ pub fn verify_section_graph_files(
                 std::fs::symlink_metadata(&document.path)?.is_file(),
                 "Section graph copy must be a regular file"
             );
-            let actual = super::profile_file_management::fingerprint(
+            let actual = crate::file::management::fingerprint(
                 &document.path,
                 Some(document.source.as_bytes()),
             )?;
@@ -1402,7 +1395,7 @@ pub fn verify_section_graph_files(
 /// Verify the actual published graph before a cache handoff, without activation.
 pub async fn verify_section_graph_publication(
     prepared: &CachedProfileSectionGraphPreparation,
-    identities: &[super::profile_source_edit::PublishedProfileSource],
+    identities: &[crate::profile_source_edit::PublishedProfileSource],
 ) -> Result<serde_json::Value> {
     verify_section_graph_state(prepared, identities, false, false).await
 }
@@ -1411,7 +1404,7 @@ pub async fn verify_section_graph_publication(
 /// not the active runtime revision or network behavior.
 pub async fn verify_section_graph_cache_handoff(
     prepared: &CachedProfileSectionGraphPreparation,
-    identities: &[super::profile_source_edit::PublishedProfileSource],
+    identities: &[crate::profile_source_edit::PublishedProfileSource],
 ) -> Result<serde_json::Value> {
     verify_section_graph_state(prepared, identities, false, true).await
 }
@@ -1420,18 +1413,18 @@ pub async fn verify_section_graph_cache_handoff(
 /// files or performing the restore itself.
 pub async fn verify_section_graph_restoration(
     prepared: &CachedProfileSectionGraphPreparation,
-    identities: &[super::profile_source_edit::PublishedProfileSource],
+    identities: &[crate::profile_source_edit::PublishedProfileSource],
 ) -> Result<serde_json::Value> {
     verify_section_graph_state(prepared, identities, true, true).await
 }
 
 async fn verify_section_graph_state(
     prepared: &CachedProfileSectionGraphPreparation,
-    identities: &[super::profile_source_edit::PublishedProfileSource],
+    identities: &[crate::profile_source_edit::PublishedProfileSource],
     restored: bool,
     after_cache_handoff: bool,
 ) -> Result<serde_json::Value> {
-    use super::profile_source_edit::ProfileSourceEditPhase;
+    use crate::profile_source_edit::ProfileSourceEditPhase;
     let phase = || {
         if restored {
             ProfileSourceEditPhase::Restored(identities)
@@ -1813,7 +1806,7 @@ pub struct CachedManagedLinkedCopyPlan {
     editable: Vec<LinkedProfileSection>,
     binding: String,
     cache_generation: PathBuf,
-    root_fingerprint: super::profile_file_management::ProfileFileFingerprint,
+    root_fingerprint: crate::file::management::ProfileFileFingerprint,
     dependencies: BTreeMap<PathBuf, Option<String>>,
     source: String,
     upstream_seed: String,
@@ -1943,7 +1936,7 @@ pub async fn plan_cached_managed_linked_copy(
         .flatten()
         .ok_or_else(|| anyhow!("Original configuration is not managed"))?;
     let root_fingerprint =
-        super::profile_file_management::fingerprint(root, Some(original_source.as_bytes()))?;
+        crate::file::management::fingerprint(root, Some(original_source.as_bytes()))?;
     let sections: BTreeSet<_> = physical
         .sections
         .iter()
@@ -2011,7 +2004,7 @@ pub async fn plan_cached_managed_linked_copy(
     let dependencies = dependency_fingerprints(&paths)?;
     preview::load_cached_sources(path, cache_dir, installed_dir, Some(expected_binding)).await?;
     ensure!(
-        super::profile_file_management::fingerprint(root, Some(original_source.as_bytes()))?
+        crate::file::management::fingerprint(root, Some(original_source.as_bytes()))?
             == root_fingerprint
             && dependencies == dependency_fingerprints(&paths)?,
         "Managed copy sources changed during preparation"
@@ -2391,7 +2384,7 @@ pub async fn plan_cached_profile_unlink(
             original: original_source.clone(),
             source,
         },
-        root_fingerprint: super::profile_file_management::fingerprint(
+        root_fingerprint: crate::file::management::fingerprint(
             root,
             Some(original_source.as_bytes()),
         )?,
@@ -2644,7 +2637,7 @@ fn verify_root(plan: &CachedProfileUnlinkPlan, published: Option<[u64; 2]>) -> R
         expected.sha256 = hex::encode(Sha256::digest(plan.document.source.as_bytes()));
     }
     ensure!(
-        super::profile_file_management::fingerprint(&plan.document.path, None)? == expected,
+        crate::file::management::fingerprint(&plan.document.path, None)? == expected,
         "Configuration identity or contents changed during unlinking"
     );
     Ok(())
@@ -2813,8 +2806,9 @@ fn build_source(
     root: &Path,
     source: &str,
 ) -> Result<String> {
-    let fragment =
-        super::profile_unlink::materialize_unlinked_section(original, documents, section, root)?;
+    let fragment = crate::unlink::materialize::materialize_unlinked_section(
+        original, documents, section, root,
+    )?;
     profile::unlink_materialized_profile_section(source, section, &fragment)
         .map_err(anyhow::Error::msg)
 }
@@ -2998,7 +2992,7 @@ mod tests {
 
     #[cfg(unix)]
     async fn verify_graph_copy(synchronized_section: Option<&str>) {
-        use super::super::profile_source_edit::{ProfileSourceEditPhase, PublishedProfileSource};
+        use crate::profile_source_edit::{ProfileSourceEditPhase, PublishedProfileSource};
         use std::io::Write;
         let fixture = Fixture::new();
         let original = "[General]\r\n#!include Original.conf #!MACOS-ONLY\r\n[Proxy]\r\n#!include Original.conf\r\nTwo = direct\r\n[Rule]\r\n#!include Original.conf //!REQUIREMENT CORE_VERSION<0\r\n";
@@ -3314,7 +3308,7 @@ mod tests {
         let restored = fixture.root.join("GraphRestoration.conf");
         std::fs::write(&restored, source).unwrap();
         std::fs::rename(restored, &fixture.path).unwrap();
-        let restored = [super::super::profile_source_edit::PublishedProfileSource {
+        let restored = [crate::profile_source_edit::PublishedProfileSource {
             path: fixture.path.clone(),
             identity: spike_fs::identity::path_identity(&fixture.path)
                 .unwrap()
@@ -3341,8 +3335,8 @@ mod tests {
     fn publish_section_graph(
         fixture: &Fixture,
         prepared: &CachedProfileSectionGraphPreparation,
-    ) -> Vec<super::super::profile_source_edit::PublishedProfileSource> {
-        use super::super::profile_source_edit::PublishedProfileSource;
+    ) -> Vec<crate::profile_source_edit::PublishedProfileSource> {
+        use crate::profile_source_edit::PublishedProfileSource;
         use std::io::Write;
         let mut receipts = Vec::new();
         for document in &prepared.graph.new_documents {
@@ -3375,7 +3369,7 @@ mod tests {
     #[cfg(unix)]
     #[tokio::test]
     async fn section_graph_files_require_all_publication_identities_and_original_absence() {
-        use super::super::profile_source_edit::ProfileSourceEditPhase;
+        use crate::profile_source_edit::ProfileSourceEditPhase;
         let fixture = Fixture::new();
         std::fs::write(
             &fixture.upstream,
@@ -3455,7 +3449,7 @@ mod tests {
     #[cfg(unix)]
     #[tokio::test]
     async fn section_graph_files_verify_restore_and_do_not_remove_remaining_copies() {
-        use super::super::profile_source_edit::{ProfileSourceEditPhase, PublishedProfileSource};
+        use crate::profile_source_edit::{ProfileSourceEditPhase, PublishedProfileSource};
         let fixture = Fixture::new();
         let section = LinkedProfileSection {
             name: "Proxy".into(),
@@ -3629,7 +3623,7 @@ mod tests {
         std::fs::write(&fixture.upstream, "[Proxy]\nOne = reject\n").unwrap();
         verify_section_graph_files(
             &prepared,
-            super::super::profile_source_edit::ProfileSourceEditPhase::Published(&receipts),
+            crate::profile_source_edit::ProfileSourceEditPhase::Published(&receipts),
         )
         .unwrap();
         let error = verify_section_graph_publication(&prepared, &receipts)
@@ -3985,8 +3979,8 @@ mod tests {
 
     #[tokio::test]
     async fn named_tunnel_copy_graph_validates_base_edits_in_module_context() {
-        use super::super::named_tunnel_proxy_editor::{NamedTunnelSourceDraft, ProxyDraftMutation};
-        use super::super::named_tunnel_proxy_sources::BoundNamedTunnelProxyDraft;
+        use crate::named_tunnel::editor::{NamedTunnelSourceDraft, ProxyDraftMutation};
+        use crate::named_tunnel::sources::BoundNamedTunnelProxyDraft;
         let fixture = Fixture::new();
         let module = fixture.root.join("Overrides.sgmodule");
         let source = "[Proxy]\nExample = wireguard,section-name=Original\n[WireGuard Original]\n#!include Original.conf\n[Module]\nOverrides = Overrides.sgmodule\n[Rule]\nFINAL,DIRECT\n";
@@ -4092,8 +4086,8 @@ mod tests {
 
     #[tokio::test]
     async fn named_tunnel_copy_keystore_composes_virtual_sources_and_rebased_renames() {
-        use super::super::named_tunnel_proxy_editor::{NamedTunnelSourceDraft, ProxyDraftMutation};
-        use super::super::named_tunnel_proxy_sources::BoundNamedTunnelProxyDraft;
+        use crate::named_tunnel::editor::{NamedTunnelSourceDraft, ProxyDraftMutation};
+        use crate::named_tunnel::sources::BoundNamedTunnelProxyDraft;
         use preview::{EditorKeystoreDraft, EditorKeystoreDraftSource, EditorKeystoreDraftStep};
         for (section, protocol, module) in [
             ("Tailscale", "tailscale", false),
@@ -4351,14 +4345,14 @@ mod tests {
                 );
                 #[cfg(unix)]
                 {
-                    use super::super::profile_source_edit::{
+                    use crate::profile_source_edit::{
                         ProfileSourceEditPhase, PublishedProfileSource,
                     };
                     let _root_handle = std::fs::File::open(&fixture.path).unwrap();
                     let _key_handle = std::fs::File::open(&key_file).unwrap();
                     let receipt = |path: &Path| PublishedProfileSource {
                         path: path.into(),
-                        identity: super::super::profile_file_management::fingerprint(path, None)
+                        identity: crate::file::management::fingerprint(path, None)
                             .unwrap()
                             .identity
                             .unwrap(),
@@ -4456,8 +4450,8 @@ mod tests {
 
     #[tokio::test]
     async fn named_tunnel_copy_keystore_rejects_managed_key_sources() {
-        use super::super::named_tunnel_proxy_editor::ProxyDraftMutation;
-        use super::super::named_tunnel_proxy_sources::BoundNamedTunnelProxyDraft;
+        use crate::named_tunnel::editor::ProxyDraftMutation;
+        use crate::named_tunnel::sources::BoundNamedTunnelProxyDraft;
         let fixture = Fixture::new();
         let key_file = fixture.root.join("Keys.conf");
         let source = "[Proxy]\nOriginal = tailscale,section-name=Original\n[Tailscale Original]\n#!include Original.conf #!IOS-ONLY\n[Keystore]\n#!include Keys.conf\n";
@@ -4529,8 +4523,8 @@ mod tests {
 
     #[tokio::test]
     async fn named_tunnel_copy_graph_preserves_module_layers() {
-        use super::super::named_tunnel_proxy_editor::{NamedTunnelSourceDraft, ProxyDraftMutation};
-        use super::super::named_tunnel_proxy_sources::BoundNamedTunnelProxyDraft;
+        use crate::named_tunnel::editor::{NamedTunnelSourceDraft, ProxyDraftMutation};
+        use crate::named_tunnel::sources::BoundNamedTunnelProxyDraft;
         for (inline, nested) in [(false, false), (false, true), (true, false), (true, true)] {
             let fixture = Fixture::new();
             let module_folder = fixture.root.join("Modules");
@@ -4683,40 +4677,39 @@ mod tests {
                 acknowledge_shared_references: false,
             };
             let plan = prepared.validate_node_draft(draft()).await.unwrap();
-            let expand =
-                |plan: &super::super::named_tunnel_proxy_editor::NamedTunnelProxyGraphEditPlan| {
-                    let local = plan
-                        .edit
-                        .documents
-                        .iter()
-                        .map(|document| (document.path.clone(), document.source.clone()))
-                        .chain(
-                            plan.new_documents
-                                .iter()
-                                .map(|document| (document.path.clone(), document.source.clone())),
-                        )
-                        .collect();
-                    let overrides = plan
-                        .new_documents
-                        .iter()
-                        .map(|document| (document.path.clone(), document.source.clone()))
-                        .collect();
-                    let parsed = profile::parse_planned_profile(
-                        &fixture.path,
-                        &ParseOptions::default(),
-                        local,
-                        HashMap::new(),
+            let expand = |plan: &crate::named_tunnel::editor::NamedTunnelProxyGraphEditPlan| {
+                let local = plan
+                    .edit
+                    .documents
+                    .iter()
+                    .map(|document| (document.path.clone(), document.source.clone()))
+                    .chain(
+                        plan.new_documents
+                            .iter()
+                            .map(|document| (document.path.clone(), document.source.clone())),
                     )
-                    .unwrap();
-                    remote_include::apply_planned_modules(
-                        parsed,
-                        &fixture.path,
-                        &ParseOptions::default(),
-                        None,
-                        &overrides,
-                    )
-                    .unwrap()
-                };
+                    .collect();
+                let overrides = plan
+                    .new_documents
+                    .iter()
+                    .map(|document| (document.path.clone(), document.source.clone()))
+                    .collect();
+                let parsed = profile::parse_planned_profile(
+                    &fixture.path,
+                    &ParseOptions::default(),
+                    local,
+                    HashMap::new(),
+                )
+                .unwrap();
+                remote_include::apply_planned_modules(
+                    parsed,
+                    &fixture.path,
+                    &ParseOptions::default(),
+                    None,
+                    &overrides,
+                )
+                .unwrap()
+            };
             let candidate = expand(&plan);
             let values = |candidate: &Profile, name| {
                 candidate
@@ -4895,13 +4888,11 @@ mod tests {
             assert_eq!(std::fs::read_to_string(&module).unwrap(), module_source);
             #[cfg(unix)]
             {
-                use super::super::profile_source_edit::{
-                    ProfileSourceEditPhase, PublishedProfileSource,
-                };
+                use crate::profile_source_edit::{ProfileSourceEditPhase, PublishedProfileSource};
                 let save = prepared.clone().prepare_node_save(draft()).await.unwrap();
                 let receipt = |path: &Path| PublishedProfileSource {
                     path: path.into(),
-                    identity: super::super::profile_file_management::fingerprint(path, None)
+                    identity: crate::file::management::fingerprint(path, None)
                         .unwrap()
                         .identity
                         .unwrap(),
@@ -4964,8 +4955,8 @@ mod tests {
 
     #[tokio::test]
     async fn named_tunnel_copy_graph_joins_bound_node_drafts_in_separate_sources() {
-        use super::super::named_tunnel_proxy_editor::{NamedTunnelSourceDraft, ProxyDraftMutation};
-        use super::super::named_tunnel_proxy_sources::BoundNamedTunnelProxyDraft;
+        use crate::named_tunnel::editor::{NamedTunnelSourceDraft, ProxyDraftMutation};
+        use crate::named_tunnel::sources::BoundNamedTunnelProxyDraft;
         let fixture = Fixture::new();
         let source = "[Proxy]\n#!include Original.conf\n[Tailscale Original]\n#!include Original.conf #!MACOS-ONLY\n[Rule]\nFINAL,DIRECT\n";
         let upstream = "[Proxy]\nExample = tailscale,section-name=Original\n[Tailscale Original]\nmtu = 1280 #!IOS-ONLY\n";
@@ -5121,10 +5112,10 @@ mod tests {
     #[cfg(unix)]
     #[tokio::test]
     async fn named_tunnel_copy_save_checks_publication_and_restoration() {
-        use super::super::named_tunnel_proxy_editor::ProxyDraftMutation;
-        use super::super::named_tunnel_proxy_sources::BoundNamedTunnelProxyDraft;
-        use super::super::profile_file_management::fingerprint;
-        use super::super::profile_source_edit::{ProfileSourceEditPhase, PublishedProfileSource};
+        use crate::file::management::fingerprint;
+        use crate::named_tunnel::editor::ProxyDraftMutation;
+        use crate::named_tunnel::sources::BoundNamedTunnelProxyDraft;
+        use crate::profile_source_edit::{ProfileSourceEditPhase, PublishedProfileSource};
 
         let fixture = Fixture::new();
         let extra = fixture.root.join("Rules.conf");
@@ -5505,8 +5496,8 @@ mod tests {
 
     #[tokio::test]
     async fn named_tunnel_copy_save_retains_offline_remote_namespace() {
-        use super::super::named_tunnel_proxy_editor::ProxyDraftMutation;
-        use super::super::named_tunnel_proxy_sources::BoundNamedTunnelProxyDraft;
+        use crate::named_tunnel::editor::ProxyDraftMutation;
+        use crate::named_tunnel::sources::BoundNamedTunnelProxyDraft;
         let fixture = Fixture::new();
         let url = "https://sources.example.test/tunnels/child";
         let text = format!(
@@ -6186,7 +6177,7 @@ mod tests {
     }
 
     async fn verify_managed_graph_publication(plan: &CachedManagedProfileGraphPreparation) {
-        use super::super::profile_source_edit::{ProfileSourceEditPhase, PublishedProfileSource};
+        use crate::profile_source_edit::{ProfileSourceEditPhase, PublishedProfileSource};
         use std::io::Write;
         let mut receipts = Vec::new();
         for (path, source) in plan

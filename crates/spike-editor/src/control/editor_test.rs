@@ -2,10 +2,10 @@
 
 use super::EditorControl;
 use crate::profile::Profile;
-use crate::profile_section_preview::EditorTestSources;
 use crate::runtime::ControlPlane;
 use crate::runtime::snapshot::RuntimeSnapshot;
 use crate::runtime::{EditorNetworkRevision, RuntimeDirectories};
+use crate::section::preview::EditorTestSources;
 use anyhow::{Result, ensure};
 use std::path::Path;
 use std::sync::{Arc, Weak};
@@ -15,8 +15,8 @@ mod session;
 pub use crate::runtime::outbound::tailscale::authorization::{
     EditorTailscaleAuthorizationProgress, EditorTailscaleAuthorizationStage,
 };
-pub use crate::tailscale_publication::files::EditorTailscaleCandidateFile;
-pub use crate::tailscale_publication::recovery::{
+pub use crate::tailscale::publication::files::EditorTailscaleCandidateFile;
+pub use crate::tailscale::publication::recovery::{
     EditorTailscaleJournalInspection, EditorTailscaleJournalState,
 };
 pub use authorization::EditorTailscaleAuthorizationRequest;
@@ -44,8 +44,8 @@ pub use tasks::{EditorDraftTestRequest, EditorDraftTestTask, EditorDraftTestTask
 
 #[derive(Default)]
 pub struct EditorDraftDependencies {
-    pub named_tunnel: Option<crate::named_tunnel_proxy_sources::EditorNamedTunnelDraft>,
-    pub keystore: Option<crate::profile_section_preview::EditorKeystoreDraft>,
+    pub named_tunnel: Option<crate::named_tunnel::sources::EditorNamedTunnelDraft>,
+    pub keystore: Option<crate::section::preview::EditorKeystoreDraft>,
 }
 
 /// Process-local inputs, not a running test session or permission to publish.
@@ -66,7 +66,7 @@ pub struct EditorTestInputs {
 #[doc(hidden)]
 pub struct EditorDraftConfiguration {
     inputs: EditorTestInputs,
-    copy_graph: Option<Arc<crate::profile_unlink_transaction::CachedNamedTunnelCopyGraphSources>>,
+    copy_graph: Option<Arc<crate::unlink::transaction::CachedNamedTunnelCopyGraphSources>>,
     snapshot: Arc<RuntimeSnapshot>,
     target: String,
     storage: crate::runtime::ProxyEditorStorageLease,
@@ -235,7 +235,7 @@ impl EditorControl {
         let cancel = self.plane.editor_stop_token().clone();
         tokio::task::spawn_blocking(move || {
             let _admission = admission;
-            crate::tailscale_publication::recovery::discard_unpublished(&root, &id, &cancel)
+            crate::tailscale::publication::recovery::discard_unpublished(&root, &id, &cancel)
         })
         .await
         .map_err(|_| anyhow::anyhow!("Publication recovery worker interrupted"))?
@@ -259,7 +259,7 @@ impl EditorControl {
         let root = self.plane.editor_directories().state_dir.clone();
         let cancel = self.plane.editor_stop_token().clone();
         tokio::task::spawn_blocking(move || {
-            crate::tailscale_publication::recovery::inspect_all(&root, &cancel)
+            crate::tailscale::publication::recovery::inspect_all(&root, &cancel)
         })
         .await
         .map_err(|_| anyhow::anyhow!("Publication inspection worker interrupted"))?
@@ -282,7 +282,7 @@ impl EditorControl {
         inputs: EditorTestInputs,
         definition: &crate::profile::ProxyDefinition,
         storage: crate::runtime::ProxyEditorStorageLease,
-        named_tunnel_draft: Option<crate::named_tunnel_proxy_sources::EditorNamedTunnelDraft>,
+        named_tunnel_draft: Option<crate::named_tunnel::sources::EditorNamedTunnelDraft>,
     ) -> Result<EditorDraftConfiguration> {
         self.build_editor_draft_configuration_with_dependency_drafts(
             inputs,
@@ -4738,9 +4738,9 @@ mod tests {
         let owner = EditorControl::new(&plane)
             .create_editor_tailscale_authorization_owner()
             .unwrap();
-        let draft = || crate::profile_section_preview::EditorProxySaveDraft::Proxy {
+        let draft = || crate::section::preview::EditorProxySaveDraft::Proxy {
             proxy_path: fixture.edited.clone(),
-            mutation: crate::named_tunnel_proxy_editor::ProxyDraftMutation::Add {
+            mutation: crate::named_tunnel::editor::ProxyDraftMutation::Add {
                 name: "Mock".into(),
                 definition: crate::profile::parse_proxy_definition("reject").unwrap(),
             },
@@ -4894,11 +4894,11 @@ mod tests {
         plane: &Arc<ControlPlane>,
         with_keystore: bool,
     ) -> (
-        crate::profile_section_preview::EditorProxySaveDraft,
-        Option<crate::profile_section_preview::EditorKeystoreDraft>,
+        crate::section::preview::EditorProxySaveDraft,
+        Option<crate::section::preview::EditorKeystoreDraft>,
     ) {
-        use crate::named_tunnel_proxy_editor::{NamedTunnelSourceDraft, ProxyDraftMutation};
-        use crate::profile_section_preview::{
+        use crate::named_tunnel::editor::{NamedTunnelSourceDraft, ProxyDraftMutation};
+        use crate::section::preview::{
             EditorKeystoreDraft, EditorKeystoreDraftSource, EditorProxySaveDraft,
             read_cached_named_tunnel_proxy_sources,
         };
@@ -4923,7 +4923,7 @@ mod tests {
         .unwrap();
         let node = EditorProxySaveDraft::NamedTunnel {
             original_name: None,
-            draft: crate::named_tunnel_proxy_sources::BoundNamedTunnelProxyDraft {
+            draft: crate::named_tunnel::sources::BoundNamedTunnelProxyDraft {
                 profile_path: fixture.edited.clone(),
                 proxy_path: fixture.edited.clone(),
                 installed_dir: None,
@@ -4982,10 +4982,8 @@ mod tests {
 
     #[cfg(unix)]
     async fn exercise_current_profile_copy_save(interrupted: &str) {
-        use crate::named_tunnel_proxy_editor::ProxyDraftMutation;
-        use crate::named_tunnel_proxy_sources::{
-            BoundNamedTunnelProxyDraft, EditorNamedTunnelDraft,
-        };
+        use crate::named_tunnel::editor::ProxyDraftMutation;
+        use crate::named_tunnel::sources::{BoundNamedTunnelProxyDraft, EditorNamedTunnelDraft};
         use EditorTailscaleAuthorizationTaskStatus as Status;
         use std::io::Write;
         use std::os::unix::fs::OpenOptionsExt;
@@ -5016,7 +5014,7 @@ mod tests {
             .remove(0);
         // The control plane binds drafts to its installed module directory.
         let installed_dir = fixture.directories.state_dir.join("modules");
-        let prepared = crate::profile_unlink_transaction::prepare_copied_named_tunnel_proxy_graph(
+        let prepared = crate::unlink::transaction::prepare_copied_named_tunnel_proxy_graph(
             &fixture.edited,
             &fixture.edited,
             &fixture.directories.cache_dir,
@@ -5283,7 +5281,7 @@ mod tests {
 
     #[cfg(unix)]
     async fn exercise_current_profile_save(interrupted: &str) {
-        use crate::tailscale_publication::tests::stage_contents;
+        use crate::tailscale::publication::tests::stage_contents;
         use EditorTailscaleAuthorizationTaskStatus as Status;
         struct ReleaseGates(Vec<Arc<tokio::sync::Semaphore>>);
         impl Drop for ReleaseGates {
@@ -5649,7 +5647,7 @@ mod tests {
                 drop(session);
                 drop(tasks);
                 drop(plane);
-                use crate::tailscale_publication::recovery::{
+                use crate::tailscale::publication::recovery::{
                     EditorTailscaleJournalState, inspect_all,
                 };
                 // A child forked by a concurrent test shares the journal lock
@@ -5707,7 +5705,7 @@ mod tests {
             assert_eq!(records[7]["phase"], "runtime_activated");
             assert_eq!(records[7]["active_revision"], 8);
             if interrupted == "normal" {
-                use crate::tailscale_publication::recovery::{
+                use crate::tailscale::publication::recovery::{
                     EditorTailscaleJournalState, inspect_all, validate_activated_journal_for_test,
                 };
                 let bytes = std::fs::read(&journal_path).unwrap();
@@ -5831,7 +5829,7 @@ mod tests {
 
     #[cfg(unix)]
     async fn run_prepared_publication_scenario(retirement: &'static str, with_keystore: bool) {
-        use crate::tailscale_publication::recovery::{EditorTailscaleJournalState, inspect_all};
+        use crate::tailscale::publication::recovery::{EditorTailscaleJournalState, inspect_all};
         use EditorTailscaleAuthorizationTaskStatus as Status;
         use std::io::Write;
         use std::os::unix::fs::OpenOptionsExt as _;
@@ -5903,11 +5901,10 @@ mod tests {
             ),
             ("interactive-login", "true", "false"),
         ] {
-            let mut invalid: crate::profile_section_preview::EditorProxySaveDraft =
+            let mut invalid: crate::section::preview::EditorProxySaveDraft =
                 serde_json::from_slice(&serialized_node).unwrap();
-            if let crate::profile_section_preview::EditorProxySaveDraft::NamedTunnel {
-                draft, ..
-            } = &mut invalid
+            if let crate::section::preview::EditorProxySaveDraft::NamedTunnel { draft, .. } =
+                &mut invalid
             {
                 draft.tunnel_sources[0]
                     .changes
@@ -8199,11 +8196,11 @@ mod tests {
         definition: &str,
         changes: Vec<crate::profile::ProfileValueChange>,
     ) -> EditorDraftTestRequest {
-        use crate::named_tunnel_proxy_editor::{NamedTunnelSourceDraft, ProxyDraftMutation};
-        use crate::named_tunnel_proxy_sources::BoundNamedTunnelProxyDraft;
+        use crate::named_tunnel::editor::{NamedTunnelSourceDraft, ProxyDraftMutation};
+        use crate::named_tunnel::sources::BoundNamedTunnelProxyDraft;
         let mut request = task_request(fixture, definition);
         let installed_dir = fixture.directories.state_dir.join("modules");
-        let sources = crate::profile_section_preview::read_cached_named_tunnel_proxy_sources(
+        let sources = crate::section::preview::read_cached_named_tunnel_proxy_sources(
             &fixture.edited,
             &fixture.edited,
             &fixture.directories.cache_dir,
@@ -8220,31 +8217,30 @@ mod tests {
             .find(|entry| entry.name == "Draft")
             .unwrap();
         let tunnel = sources.sources.tunnel_sources.last().unwrap();
-        request.named_tunnel_draft =
-            Some(crate::named_tunnel_proxy_sources::EditorNamedTunnelDraft {
-                original_name: None,
-                copy_graph: None,
-                draft: BoundNamedTunnelProxyDraft {
-                    profile_path: sources.sources.profile_path,
-                    proxy_path: sources.sources.proxy_path,
-                    installed_dir: Some(installed_dir),
-                    expected_binding: sources.sources.binding,
-                    mutation: ProxyDraftMutation::Update {
-                        line: entry.line,
-                        expected_raw_line: entry.raw_line,
-                        definition: request.definition.clone(),
-                    },
-                    tunnel_sources: vec![NamedTunnelSourceDraft {
-                        path: tunnel.path.clone(),
-                        section: sources.sources.section,
-                        name: sources.sources.name,
-                        changes,
-                        declarations: Vec::new(),
-                        blocks: Vec::new(),
-                    }],
-                    acknowledge_shared_references: false,
+        request.named_tunnel_draft = Some(crate::named_tunnel::sources::EditorNamedTunnelDraft {
+            original_name: None,
+            copy_graph: None,
+            draft: BoundNamedTunnelProxyDraft {
+                profile_path: sources.sources.profile_path,
+                proxy_path: sources.sources.proxy_path,
+                installed_dir: Some(installed_dir),
+                expected_binding: sources.sources.binding,
+                mutation: ProxyDraftMutation::Update {
+                    line: entry.line,
+                    expected_raw_line: entry.raw_line,
+                    definition: request.definition.clone(),
                 },
-            });
+                tunnel_sources: vec![NamedTunnelSourceDraft {
+                    path: tunnel.path.clone(),
+                    section: sources.sources.section,
+                    name: sources.sources.name,
+                    changes,
+                    declarations: Vec::new(),
+                    blocks: Vec::new(),
+                }],
+                acknowledge_shared_references: false,
+            },
+        });
         request.expected_binding = Some(sources.namespace_binding);
         request
     }
@@ -8339,10 +8335,10 @@ mod tests {
             .await
             .unwrap();
         request.expected_binding = Some(inputs.source_binding().into());
-        request.keystore_draft = Some(crate::profile_section_preview::EditorKeystoreDraft {
+        request.keystore_draft = Some(crate::section::preview::EditorKeystoreDraft {
             steps: Vec::new(),
             expected_binding: inputs.source_binding().into(),
-            sources: vec![crate::profile_section_preview::EditorKeystoreDraftSource {
+            sources: vec![crate::section::preview::EditorKeystoreDraftSource {
                 path: key_path.clone(),
                 original: key_source.clone(),
                 mutations: vec![crate::profile::KeystoreProfileMutation::Update {
@@ -8430,10 +8426,10 @@ mod tests {
                 .history_fingerprint()
                 .unwrap();
             let storage = draft_storage(&fixture);
-            let keystore = crate::profile_section_preview::EditorKeystoreDraft {
+            let keystore = crate::section::preview::EditorKeystoreDraft {
                 steps: Vec::new(),
                 expected_binding: inputs.source_binding().into(),
-                sources: vec![crate::profile_section_preview::EditorKeystoreDraftSource {
+                sources: vec![crate::section::preview::EditorKeystoreDraftSource {
                     path: fixture.edited.clone(),
                     original: original.clone(),
                     mutations: vec![crate::profile::KeystoreProfileMutation::Update {
@@ -8581,10 +8577,10 @@ mod tests {
         let plane = fixture.plane().await;
         for oversized in [false, true] {
             let mut request = task_request(&fixture, "direct");
-            request.keystore_draft = Some(crate::profile_section_preview::EditorKeystoreDraft {
+            request.keystore_draft = Some(crate::section::preview::EditorKeystoreDraft {
                 steps: Vec::new(),
                 expected_binding: "mock-binding".into(),
-                sources: vec![crate::profile_section_preview::EditorKeystoreDraftSource {
+                sources: vec![crate::section::preview::EditorKeystoreDraftSource {
                     path: fixture.edited.clone(),
                     original: if oversized {
                         "x".repeat(4 * 1024 * 1024)
@@ -9705,10 +9701,10 @@ mod tests {
             let dependencies = EditorDraftDependencies {
                 named_tunnel: None,
                 keystore: (private_key && accepted).then(|| {
-                    crate::profile_section_preview::EditorKeystoreDraft {
+                    crate::section::preview::EditorKeystoreDraft {
                         steps: Vec::new(),
                         expected_binding: inputs.source_binding().into(),
-                        sources: vec![crate::profile_section_preview::EditorKeystoreDraftSource {
+                        sources: vec![crate::section::preview::EditorKeystoreDraftSource {
                             path: key_path.clone(),
                             original: key_source.clone(),
                             mutations: vec![crate::profile::KeystoreProfileMutation::Update {
@@ -9968,10 +9964,10 @@ mod tests {
                 .unwrap();
             let dependencies = EditorDraftDependencies {
                 named_tunnel: None,
-                keystore: Some(crate::profile_section_preview::EditorKeystoreDraft {
+                keystore: Some(crate::section::preview::EditorKeystoreDraft {
                     steps: Vec::new(),
                     expected_binding: inputs.source_binding().into(),
-                    sources: vec![crate::profile_section_preview::EditorKeystoreDraftSource {
+                    sources: vec![crate::section::preview::EditorKeystoreDraftSource {
                         path: key_path.clone(),
                         original: key_source.clone(),
                         mutations: vec![crate::profile::KeystoreProfileMutation::Update {
@@ -10971,11 +10967,9 @@ mod tests {
     #[cfg(unix)]
     #[tokio::test]
     async fn editor_copy_graph_configuration_keeps_virtual_modules_and_keystore_bound() {
-        use crate::named_tunnel_proxy_editor::{NamedTunnelSourceDraft, ProxyDraftMutation};
-        use crate::named_tunnel_proxy_sources::{
-            BoundNamedTunnelProxyDraft, EditorNamedTunnelDraft,
-        };
-        use crate::profile_section_preview::{EditorKeystoreDraft, EditorKeystoreDraftSource};
+        use crate::named_tunnel::editor::{NamedTunnelSourceDraft, ProxyDraftMutation};
+        use crate::named_tunnel::sources::{BoundNamedTunnelProxyDraft, EditorNamedTunnelDraft};
+        use crate::section::preview::{EditorKeystoreDraft, EditorKeystoreDraftSource};
         for with_keys in [false, true] {
             let fixture = Fixture::new();
             let plane = fixture.plane().await;
@@ -11004,16 +10998,15 @@ mod tests {
                 .unwrap()
                 .remove(0);
             let installed = fixture.directories.state_dir.join("modules");
-            let prepared =
-                crate::profile_unlink_transaction::prepare_copied_named_tunnel_proxy_graph(
-                    &fixture.edited,
-                    &fixture.edited,
-                    &fixture.directories.cache_dir,
-                    Some(&installed),
-                    entry.definition.clone().unwrap(),
-                )
-                .await
-                .unwrap();
+            let prepared = crate::unlink::transaction::prepare_copied_named_tunnel_proxy_graph(
+                &fixture.edited,
+                &fixture.edited,
+                &fixture.directories.cache_dir,
+                Some(&installed),
+                entry.definition.clone().unwrap(),
+            )
+            .await
+            .unwrap();
             let graph = Arc::new(prepared.graph);
             let copied_leaf = graph
                 .graph()

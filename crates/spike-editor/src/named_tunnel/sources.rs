@@ -1,18 +1,18 @@
 //! Bind local node/tunnel drafts to physical sources and file identities.
 //! Cached and running namespaces require a separate complete-source binding.
 
-use super::named_tunnel_proxy_editor::{
+use crate::file::management::{ProfileFileFingerprint, fingerprint};
+use crate::named_tunnel::editor::{
     NamedTunnelProxyDraft, NamedTunnelSourceDraft, ProxyDraftMutation,
 };
-use super::profile_file_management::{ProfileFileFingerprint, fingerprint};
-use super::profile_source_edit::{
+use crate::profile::{self, PolicyFileEdit, ProxyDefinition};
+use crate::profile_source_edit::{
     ProfileSourceEditPhase, recheck_targets, verify_profile_source_edit,
 };
-pub use super::profile_source_edit::{
+pub use crate::profile_source_edit::{
     ProfileSourceTarget as NamedTunnelSourceTarget,
     PublishedProfileSource as PublishedNamedTunnelSource,
 };
-use crate::profile::{self, PolicyFileEdit, ProxyDefinition};
 use anyhow::{Result, anyhow, ensure};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -112,7 +112,7 @@ pub fn read_named_tunnel_proxy_sources(
         .find(|source| source.path == canonical_proxy)
         .ok_or_else(|| anyhow!("Selected file is not a node source for this configuration"))?;
     let namespace =
-        super::profile_section_preview::file_editor_namespace_info(profile_path, installed_dir)?;
+        crate::section::preview::file_editor_namespace_info(profile_path, installed_dir)?;
     let mut references_complete = !proxy.has_remote_sources
         && !tunnel.has_remote_sources
         && namespace["requires_cached_validation"] == false;
@@ -372,9 +372,8 @@ pub struct EditorNamedTunnelDraft {
     pub draft: BoundNamedTunnelProxyDraft,
     pub original_name: Option<String>,
     #[serde(skip)]
-    pub copy_graph: Option<
-        std::sync::Arc<super::profile_unlink_transaction::CachedNamedTunnelCopyGraphSources>,
-    >,
+    pub copy_graph:
+        Option<std::sync::Arc<crate::unlink::transaction::CachedNamedTunnelCopyGraphSources>>,
 }
 
 pub(crate) fn plan_named_tunnel_proxy_edit_from_sources(
@@ -428,7 +427,7 @@ pub(crate) fn plan_named_tunnel_proxy_edit_from_sources_with_seed(
             "Tunnel source is read-only or no longer belongs to this configuration"
         );
     }
-    let plan = super::named_tunnel_proxy_editor::plan_named_tunnel_proxy_edit_with_seed(
+    let plan = crate::named_tunnel::editor::plan_named_tunnel_proxy_edit_with_seed(
         NamedTunnelProxyDraft {
             documents: snapshot.documents,
             proxy_path: snapshot.proxy_path,
@@ -451,7 +450,7 @@ pub(crate) fn plan_named_tunnel_proxy_edit_from_sources_with_seed(
 
 #[derive(Serialize)]
 pub struct CopiedNamedTunnelProxyDraft {
-    pub draft: super::profile_section_preview::NewNamedTunnelProxyDraft,
+    pub draft: crate::section::preview::NewNamedTunnelProxyDraft,
     pub original_name: String,
     pub target_path: PathBuf,
     pub source: String,
@@ -477,7 +476,7 @@ pub async fn prepare_copied_named_tunnel_proxy(
     definition
         .parameters
         .retain(|(key, _)| !key.eq_ignore_ascii_case("section-name"));
-    let draft = super::profile_section_preview::prepare_new_named_tunnel_proxy(
+    let draft = crate::section::preview::prepare_new_named_tunnel_proxy(
         profile_path,
         proxy_path,
         cache_root,
@@ -488,7 +487,7 @@ pub async fn prepare_copied_named_tunnel_proxy(
     let seed = if let Some(snapshot) = draft.sources.as_ref() {
         local_named_tunnel_copy_seed(snapshot, &original_name)?
     } else if let Some(cached) = draft.cached_sources.as_ref() {
-        super::profile_section_preview::cached_named_tunnel_copy_seed(
+        crate::section::preview::cached_named_tunnel_copy_seed(
             &cached.sources,
             cache_root,
             installed_dir,
