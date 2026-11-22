@@ -1,9 +1,9 @@
-use anyhow::{Result, anyhow, ensure};
-use serde_json::{Value, json};
-use spike_editor::profile_source_edit::ProfileSourceEditPhase;
-use spike_editor::profile_unlink_transaction::{
+use crate::profile_source_edit::ProfileSourceEditPhase;
+use crate::profile_unlink_transaction::{
     self as graph, CachedManagedProfileGraphPreparation, ManagedLinkedCacheReceipt,
 };
+use anyhow::{Result, anyhow, ensure};
+use serde_json::{Value, json};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, LazyLock, Mutex};
@@ -139,7 +139,7 @@ pub(super) fn release(id: u64) -> Result<Value> {
 impl Preparation {
     pub(super) async fn commit(
         &mut self,
-        published: &[spike_editor::profile_source_edit::PublishedProfileSource],
+        published: &[crate::profile_source_edit::PublishedProfileSource],
         checkpoint: Option<&Path>,
     ) -> Result<Value> {
         ensure!(
@@ -198,7 +198,7 @@ impl Preparation {
     pub(super) async fn save_checkpoint(
         &mut self,
         path: &Path,
-        published: Option<&[spike_editor::profile_source_edit::PublishedProfileSource]>,
+        published: Option<&[crate::profile_source_edit::PublishedProfileSource]>,
         creating: bool,
         publishing: bool,
         restoring: bool,
@@ -316,7 +316,7 @@ mod tests {
     }
 
     fn request(input: Value) -> Result<Value> {
-        super::super::request(&input.to_string())
+        crate::offline::request(&input.to_string())
     }
 
     #[test]
@@ -419,7 +419,7 @@ mod tests {
                 .duration_since(std::time::UNIX_EPOCH)
                 .unwrap()
                 .as_nanos(),
-            crate::tests::NEXT_TEST_ROOT_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+            crate::offline::NEXT_TEST_ROOT_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
         ));
         std::fs::create_dir(&directory).unwrap();
         let mut fixture = Fixture(directory.canonicalize().unwrap(), None);

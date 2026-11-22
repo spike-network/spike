@@ -5,7 +5,6 @@
 
 mod editor_publication;
 pub mod embedded;
-mod profile_editor;
 mod request;
 
 #[cfg(feature = "panic-test-hook")]
@@ -579,7 +578,7 @@ fn set_error_string(error_out: *mut *mut c_char, text: String) {
 pub unsafe extern "C" fn spike_profile_editor_request(request_json: *const c_char) -> *mut c_char {
     guarded_healthy(|| {
         let source = unsafe { parse_c_string(request_json, "request_json") }?;
-        profile_editor::request(source)
+        spike_editor::offline::request(source)
     })
 }
 
@@ -1101,8 +1100,9 @@ pub unsafe extern "C" fn spike_string_free(value: *mut c_char) {
 #[cfg(test)]
 mod tests {
     #[cfg(unix)]
-    #[path = "editor_save_tests.rs"]
     mod editor_save_acceptance;
+    #[cfg(unix)]
+    mod named_tunnel_copy_requests;
     use super::*;
     use crate::request::editor_authorization_view;
     use serde_json::json;
@@ -2730,7 +2730,7 @@ mod tests {
             .build()
             .unwrap();
         let static_view = executor.block_on(async {
-            profile_editor::request(
+            spike_editor::offline::request(
                 &json!({"command":"cached_section_view", "path":inactive,
                 "cache_dir":root.join("absent-editor-cache"), "section":"Host"})
                 .to_string(),
@@ -2852,7 +2852,7 @@ mod tests {
         )
         .unwrap();
         let validate = || {
-            crate::profile_editor::request(
+            spike_editor::offline::request(
                 &json!({"command": "validate_cached_document", "path": imported, "cache_dir": root.join("cache")})
                     .to_string(),
             )

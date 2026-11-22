@@ -24,7 +24,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
-use crate::{editor_publication, profile_editor};
+use crate::editor_publication;
 
 const DEFAULT_EVENT_LIMIT: usize = 512;
 const DEFAULT_LOG_LIMIT: usize = 512;
@@ -73,7 +73,7 @@ impl EditorAuthorizationRequest {
         );
         let copy_graph = self
             .named_tunnel_copy_graph
-            .map(profile_editor::named_tunnel_copy_sources)
+            .map(spike_editor::offline::named_tunnel_copy_sources)
             .transpose()?;
         Ok(spike_editor::EditorTailscaleAuthorizationRequest {
             owner: self.owner,
@@ -150,7 +150,7 @@ impl EditorDraftProbeRequest {
         );
         let copy_graph = self
             .named_tunnel_copy_graph
-            .map(profile_editor::named_tunnel_copy_sources)
+            .map(spike_editor::offline::named_tunnel_copy_sources)
             .transpose()?;
         Ok(spike_editor::EditorDraftTestRequest {
             path: self.path,

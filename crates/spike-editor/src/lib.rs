@@ -22,6 +22,8 @@ mod mtproto_editor;
 pub mod named_tunnel_proxy_editor;
 #[doc(hidden)]
 pub mod named_tunnel_proxy_sources;
+#[doc(hidden)]
+pub mod offline;
 pub mod profile_file_management;
 #[doc(hidden)]
 pub mod profile_reference_editor;

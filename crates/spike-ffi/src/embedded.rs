@@ -23,7 +23,6 @@
 
 use super::{
     EmbeddedConfig, ErrorParts, RuntimeRequest, SpikeRuntime, envelope, error_parts, prepare_tun,
-    profile_editor,
 };
 use anyhow::{Context, Result};
 #[cfg(any(target_os = "macos", windows))]
@@ -211,7 +210,7 @@ pub fn prepare_tun_json(config_json: &str) -> String {
 pub fn profile_editor_request_json(request_json: &str) -> String {
     envelope(
         spike_core::runtime::panic_guard::ensure_healthy()
-            .and_then(|()| profile_editor::request(request_json)),
+            .and_then(|()| spike_editor::offline::request(request_json)),
     )
 }
 

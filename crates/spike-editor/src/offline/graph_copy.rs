@@ -1,6 +1,6 @@
+use crate::profile_unlink_transaction::CachedProfileGraphCopyPreparation;
 use anyhow::{Result, anyhow, ensure};
 use serde_json::{Value, json};
-use spike_editor::profile_unlink_transaction::CachedProfileGraphCopyPreparation;
 use std::collections::BTreeMap;
 use std::sync::{Arc, LazyLock, Mutex};
 
@@ -85,7 +85,7 @@ mod tests {
                 .duration_since(std::time::UNIX_EPOCH)
                 .unwrap()
                 .as_nanos(),
-            crate::tests::NEXT_TEST_ROOT_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+            crate::offline::NEXT_TEST_ROOT_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
         ));
         std::fs::create_dir(&directory).unwrap();
         let mut fixture = Cleanup(directory.canonicalize().unwrap(), None);
@@ -98,7 +98,7 @@ mod tests {
         let nodes = "[General]\nloglevel = info\n[Proxy]\nOne = direct\n";
         std::fs::write(&path, source).unwrap();
         std::fs::write(&upstream, nodes).unwrap();
-        let request = |input: Value| super::super::request(&input.to_string());
+        let request = |input: Value| crate::offline::request(&input.to_string());
         let mut input = json!({"command":"prepare_cached_profile_graph_copy","path":path,"target":target,"cache_dir":cache});
         if synchronized_proxy {
             input["sections"] = json!([{"name":"Proxy"}]);

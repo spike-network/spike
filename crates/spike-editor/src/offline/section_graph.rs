@@ -1,6 +1,6 @@
+use crate::profile_unlink_transaction::CachedProfileSectionGraphPreparation;
 use anyhow::{Result, anyhow, ensure};
 use serde_json::{Value, json};
-use spike_editor::profile_unlink_transaction::CachedProfileSectionGraphPreparation;
 use std::collections::BTreeMap;
 use std::sync::{Arc, LazyLock, Mutex};
 
@@ -92,7 +92,7 @@ mod tests {
         let original = "[Proxy]\nOne = direct\n";
         std::fs::write(&path, source).unwrap();
         std::fs::write(&upstream, original).unwrap();
-        let request = |input: Value| super::super::request(&input.to_string());
+        let request = |input: Value| crate::offline::request(&input.to_string());
         let routed = request(json!({"command":"prepare_cached_profile_section_unlink",
             "path":path,"cache_dir":cache,"section":{"name":"Proxy"}}))
         .unwrap();
