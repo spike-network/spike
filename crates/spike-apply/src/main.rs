@@ -9,8 +9,6 @@ mod core_transition;
 #[cfg(unix)]
 mod digest;
 #[cfg(unix)]
-mod host;
-#[cfg(unix)]
 mod journal;
 #[cfg(unix)]
 mod lease;
@@ -38,6 +36,8 @@ mod snapshot;
 mod source;
 #[cfg(unix)]
 mod subscription;
+#[cfg(unix)]
+mod system;
 #[cfg(unix)]
 mod worker;
 
@@ -120,7 +120,7 @@ fn main() -> std::process::ExitCode {
             println!("{digest}");
             return 0.into();
         }
-        Some("preflight") => host::preflight(&paths),
+        Some("preflight") => system::preflight(&paths),
         Some("status") => query::status(&paths, args.next().as_deref()),
         Some("history") => query::history(&paths, args.next().as_deref()),
         _ => {

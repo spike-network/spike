@@ -5,14 +5,14 @@ use crate::configuration::{IoMessage, Session};
 use crate::journal::{self, exists};
 use crate::lease::read_regular;
 use crate::operation::ResultState;
-use crate::{host, proof};
+use crate::{proof, system};
 
 pub(crate) fn mutate(session: &mut Session<'_>, name: &str, deleting: bool) -> Result<(), String> {
     if !journal::valid_profile_name(name) {
         return Err("invalid Profile name".into());
     }
     let input = session.freeze(&[])?;
-    let active = host::value("profile", Some(&input), "example.conf") == name;
+    let active = system::value("profile", Some(&input), "example.conf") == name;
     if deleting && active {
         return Err("The active Profile cannot be deleted".into());
     }
@@ -223,7 +223,7 @@ fn await_input(dir: &Path) -> io::Result<()> {
         if dir.join("input.ready").is_file() && dir.join("input.conf").is_file() {
             return Ok(());
         }
-        host::wait_tick()?;
+        system::wait_tick()?;
     }
     Err(io::ErrorKind::TimedOut.into())
 }

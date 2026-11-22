@@ -9,10 +9,10 @@ use serde::Deserialize;
 
 use crate::configuration::{IoMessage, Session};
 use crate::digest::sha256;
-use crate::host::value;
 use crate::lease::read_regular;
 use crate::private_file::{directory, remove, sibling_write};
 use crate::snapshot::valid_digest;
+use crate::system::value;
 
 const API: &str = "https://api.github.com";
 const REPOSITORY: &str = "spike-network/spike";

@@ -176,7 +176,7 @@ pub(crate) fn run(paths: &Paths, id: &str, action: &str, argument: &str) -> u8 {
         return 1;
     }
 
-    let host = crate::host::Host {
+    let host = crate::system::Host {
         paths,
         dir: &dir,
         lease: Some(&worker_lease),

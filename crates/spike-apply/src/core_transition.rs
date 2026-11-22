@@ -8,10 +8,10 @@ use serde_json::Value;
 
 use crate::configuration::{IoMessage, Session};
 use crate::core_journal::{self, CoreJournal, assert_distinct_binary, slot_path};
-use crate::host::{flag, value};
 use crate::journal::{self, exists};
 use crate::lease::read_regular;
 use crate::operation::{Record, ResultState};
+use crate::system::{flag, value};
 use crate::{proof, release, snapshot};
 
 pub(crate) fn run(session: &mut Session<'_>, action: &str, argument: &str) -> Result<(), String> {

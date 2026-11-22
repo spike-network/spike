@@ -1,3 +1,5 @@
+//! Router-side effects: the core binary, the init service, UCI and the running process.
+
 use std::fs::{self, OpenOptions};
 use std::io::{self, Read};
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt};

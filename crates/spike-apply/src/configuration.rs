@@ -1,11 +1,11 @@
 use std::io;
 use std::path::{Path, PathBuf};
 
-use crate::host::{self, Host, Identity, flag, value};
 use crate::journal::{self, Config};
 use crate::lease::{read_line, read_regular};
 use crate::operation::{Record, ResultState, epoch};
 use crate::private_file::directory;
+use crate::system::{self, Host, Identity, flag, value};
 use crate::{proof, publication, snapshot, source};
 
 pub(crate) struct Session<'a> {
@@ -153,7 +153,7 @@ impl<'a> Session<'a> {
         let baseline = read_line(&self.host.dir.join("uci.baseline"))
             .message("Reading the UCI baseline failed")?;
         let mut changed = false;
-        for _ in 0..host::confirmation_timeout() {
+        for _ in 0..system::confirmation_timeout() {
             let current = self.uci_fingerprint()?;
             changed |= current != baseline;
             if self.host.dir.join("uci.confirmed").is_file() {
@@ -167,7 +167,7 @@ impl<'a> Session<'a> {
                 }
                 return self.apply("apply", None);
             }
-            host::wait_tick().message("The apply worker exited unexpectedly")?;
+            system::wait_tick().message("The apply worker exited unexpectedly")?;
         }
         if self.uci_fingerprint()? != baseline {
             return self.apply("apply", None);
