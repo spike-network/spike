@@ -160,10 +160,10 @@ fn finalized_subscription(paths: &Paths, dir: &Path, record: &Record) -> bool {
 }
 
 fn subscription_marker(paths: &Paths, section: &str, action: &str, id: &str) -> bool {
-    if !crate::subscription::valid_section(section) {
+    if !valid_section(section) {
         return false;
     }
-    let Some(name) = crate::subscription::marker(action) else {
+    let Some(name) = marker_name(action) else {
         return false;
     };
     read_line(
@@ -217,4 +217,20 @@ fn set_result(record: &mut Record, phase: &str, result: ResultState, message: &s
     record.phase = phase.into();
     record.result = result;
     record.message = message.into();
+}
+
+/// Subscription state file that records the last finalized operation.
+pub(crate) fn marker_name(action: &str) -> Option<&'static str> {
+    match action {
+        "subscription" => Some("update_operation_id"),
+        "subscription-rollback" => Some("rollback_operation_id"),
+        _ => None,
+    }
+}
+
+pub(crate) fn valid_section(section: &str) -> bool {
+    !section.is_empty()
+        && section
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || byte == b'_')
 }

@@ -36,21 +36,6 @@ struct Intent {
     rotate_previous: Option<u8>,
 }
 
-pub(crate) fn marker(action: &str) -> Option<&'static str> {
-    match action {
-        "subscription" => Some("update_operation_id"),
-        "subscription-rollback" => Some("rollback_operation_id"),
-        _ => None,
-    }
-}
-
-pub(crate) fn valid_section(section: &str) -> bool {
-    !section.is_empty()
-        && section
-            .bytes()
-            .all(|byte| byte.is_ascii_alphanumeric() || byte == b'_')
-}
-
 pub(crate) fn run(session: &mut Session<'_>, section: &str) -> Result<(), String> {
     let paths = session.host.paths;
     let input = session.freeze(&[])?;
@@ -274,7 +259,7 @@ fn replay_from(session: &mut Session<'_>, argument: &str, baseline: &Path) -> Re
     else {
         return Ok(false);
     };
-    let marker = marker(&record.action).expect("validated subscription action");
+    let marker = proof::marker_name(&record.action).expect("validated subscription action");
     let state = paths.state_root.join("subscriptions").join(&intent.section);
     let already_finalized =
         read_line(&state.join(marker)).is_ok_and(|value| value == intent.operation_id);
@@ -342,9 +327,9 @@ fn read_intent(baseline: &Path) -> io::Result<Option<(Intent, Record)>> {
         &intent.operation_id,
     )?;
     if !valid_id(&intent.operation_id)
-        || !valid_section(&intent.section)
+        || !proof::valid_section(&intent.section)
         || !snapshot::valid_digest(&intent.sha256)
-        || marker(&record.action).is_none()
+        || proof::marker_name(&record.action).is_none()
         || record.phase != "committed"
         || record.result != ResultState::Succeeded
         || !record.valid_action_taken()
