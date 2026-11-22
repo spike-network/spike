@@ -25,6 +25,8 @@ mod publication;
 #[cfg(unix)]
 mod release;
 #[cfg(unix)]
+mod query;
+#[cfg(unix)]
 mod signal;
 #[cfg(unix)]
 mod snapshot;
@@ -115,8 +117,8 @@ fn main() -> std::process::ExitCode {
             return 0.into();
         }
         Some("preflight") => host::preflight(&paths),
-        Some("status") => paths.status(args.next().as_deref()),
-        Some("history") => paths.history(args.next().as_deref()),
+        Some("status") => query::status(&paths, args.next().as_deref()),
+        Some("history") => query::history(&paths, args.next().as_deref()),
         _ => {
             eprintln!(
                 "usage: spike-apply submit [action] [arg] | status [operation-id] | history [limit] | confirm operation-id"

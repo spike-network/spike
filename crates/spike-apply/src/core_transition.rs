@@ -352,8 +352,7 @@ fn finish(
     if journal.owner != session.record.operation_id {
         let state = paths.operations().join(&journal.owner).join("state.json");
         if exists(&state).message("Reading the previous Core outcome failed")? {
-            let mut previous: Record = paths
-                .project(&journal.owner)
+            let mut previous: Record = crate::query::project(paths, &journal.owner)
                 .message("Reading the previous Core outcome failed")?;
             if journal.committed && previous.result != ResultState::Succeeded {
                 previous = proof::core_outcome(paths, &previous)
