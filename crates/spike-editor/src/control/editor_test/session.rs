@@ -80,7 +80,7 @@ impl EditorDraftTestSession {
         }
     }
 
-    #[cfg(test)]
+    #[cfg(all(test, unix))]
     pub(super) fn storage_lease(&self) -> Result<crate::runtime::ProxyEditorStorageLease> {
         self.storage.lease()
     }

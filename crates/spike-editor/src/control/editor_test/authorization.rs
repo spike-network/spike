@@ -2707,14 +2707,14 @@ impl EditorTailscaleAuthorizationSession {
         Ok(())
     }
 
-    #[cfg(test)]
+    #[cfg(all(test, unix))]
     pub(super) fn retained_storage_lease(
         &self,
     ) -> crate::runtime::editor_storage::ProxyEditorStorageLease {
         self.storage.lease().expect("owned test storage")
     }
 
-    #[cfg(test)]
+    #[cfg(all(test, unix))]
     pub(super) fn pause_candidate_build(
         &mut self,
         started: Arc<tokio::sync::Notify>,
@@ -2723,7 +2723,7 @@ impl EditorTailscaleAuthorizationSession {
         self.candidate_build_gate = Some((started, gate));
     }
 
-    #[cfg(test)]
+    #[cfg(all(test, unix))]
     pub(super) fn pause_current_activation(
         &mut self,
         started: Arc<tokio::sync::Notify>,
@@ -2732,7 +2732,7 @@ impl EditorTailscaleAuthorizationSession {
         self.activation_gate = Some((started, gate));
     }
 
-    #[cfg(test)]
+    #[cfg(all(test, unix))]
     pub(super) fn pause_current_receipt(
         &mut self,
         started: Arc<tokio::sync::Notify>,
@@ -2741,7 +2741,7 @@ impl EditorTailscaleAuthorizationSession {
         self.activation_receipt_gate = Some((started, gate));
     }
 
-    #[cfg(test)]
+    #[cfg(all(test, unix))]
     pub(super) fn pause_current_completion(
         &mut self,
         started: Arc<tokio::sync::Notify>,
@@ -2750,7 +2750,7 @@ impl EditorTailscaleAuthorizationSession {
         self.activation_complete_gate = Some((started, gate));
     }
 
-    #[cfg(test)]
+    #[cfg(all(test, unix))]
     pub(super) fn production_runtime_snapshot(
         &self,
     ) -> Option<&Arc<crate::runtime::snapshot::RuntimeSnapshot>> {
@@ -2759,14 +2759,14 @@ impl EditorTailscaleAuthorizationSession {
             .and_then(|candidate| candidate.graph.0.as_ref())
     }
 
-    #[cfg(test)]
+    #[cfg(all(test, unix))]
     pub(super) fn production_save_plan(&self) -> Option<&ProductionSavePlan> {
         self.production_candidate
             .as_ref()
             .map(|candidate| &candidate.save_plan)
     }
 
-    #[cfg(test)]
+    #[cfg(all(test, unix))]
     pub(super) fn candidate_runtime_snapshot(
         &self,
     ) -> Option<&Arc<crate::runtime::snapshot::RuntimeSnapshot>> {
@@ -2775,7 +2775,7 @@ impl EditorTailscaleAuthorizationSession {
             .and_then(|candidate| candidate.0.as_ref())
     }
 
-    #[cfg(test)]
+    #[cfg(all(test, unix))]
     pub(super) fn set_test_binaries(&mut self, daemon: &std::path::Path, cli: &std::path::Path) {
         self.login
             .as_mut()

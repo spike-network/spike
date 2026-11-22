@@ -79,7 +79,7 @@ struct Entry {
     joining: bool,
     permit: Option<OwnedSemaphorePermit>,
     deadline: tokio::time::Instant,
-    #[cfg(test)]
+    #[cfg(all(test, unix))]
     root: PathBuf,
 }
 
@@ -1132,7 +1132,7 @@ impl EditorTailscaleAuthorizationTasks {
                 control.plane.editor_directories(),
             )?
         };
-        #[cfg(test)]
+        #[cfg(all(test, unix))]
         let root = storage
             .lease()?
             .directories()
@@ -1161,7 +1161,7 @@ impl EditorTailscaleAuthorizationTasks {
             joining: false,
             permit: Some(permit),
             deadline,
-            #[cfg(test)]
+            #[cfg(all(test, unix))]
             root,
         });
         let shared = Arc::clone(&self.state);
@@ -1539,12 +1539,12 @@ impl EditorTailscaleAuthorizationTasks {
         Ok(())
     }
 
-    #[cfg(test)]
+    #[cfg(all(test, unix))]
     pub(super) fn available_permits(&self) -> usize {
         self.active.available_permits()
     }
 
-    #[cfg(test)]
+    #[cfg(all(test, unix))]
     pub(super) fn session_owner(
         &self,
         owner: &str,
@@ -1563,7 +1563,7 @@ impl EditorTailscaleAuthorizationTasks {
         )
     }
 
-    #[cfg(test)]
+    #[cfg(all(test, unix))]
     pub(super) fn abort_worker(&self, id: &str) {
         let state = self.state.lock().unwrap();
         state
@@ -1577,7 +1577,7 @@ impl EditorTailscaleAuthorizationTasks {
             .abort();
     }
 
-    #[cfg(test)]
+    #[cfg(all(test, unix))]
     pub(super) fn storage_root(&self, id: &str) -> PathBuf {
         self.state
             .lock()

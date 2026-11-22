@@ -429,7 +429,7 @@ impl EditorDraftTestTasks {
         Ok(())
     }
 
-    #[cfg(test)]
+    #[cfg(all(test, unix))]
     pub(super) fn temporary_storage_root(&self) -> Option<PathBuf> {
         let storage = self.temporary_storage.lock().unwrap();
         storage.as_ref().map(|namespace| {
@@ -444,7 +444,7 @@ impl EditorDraftTestTasks {
         })
     }
 
-    #[cfg(test)]
+    #[cfg(all(test, unix))]
     pub(super) async fn storage_lease(&self, id: &str) -> crate::runtime::ProxyEditorStorageLease {
         let session = {
             let state = self.state.lock().unwrap();
@@ -460,7 +460,7 @@ impl EditorDraftTestTasks {
         session.lock().await.storage_lease().unwrap()
     }
 
-    #[cfg(test)]
+    #[cfg(all(test, unix))]
     pub(super) fn abort_worker(&self, id: &str) {
         let state = self.state.lock().unwrap();
         state

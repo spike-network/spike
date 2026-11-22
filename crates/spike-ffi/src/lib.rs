@@ -1104,6 +1104,7 @@ mod tests {
     #[cfg(unix)]
     mod named_tunnel_copy_requests;
     use super::*;
+    #[cfg(unix)]
     use crate::request::editor_authorization_view;
     use serde_json::json;
     use spike_core::runtime::ProviderRefreshRequestError;

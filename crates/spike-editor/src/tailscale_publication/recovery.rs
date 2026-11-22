@@ -385,7 +385,7 @@ fn decode(bytes: &[u8], id: &str) -> Result<DecodedJournal> {
     })
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 pub(crate) fn validate_activated_journal_for_test(bytes: &[u8], id: &str) -> Result<()> {
     ensure!(
         decode(bytes, id)?.runtime_activated.is_some(),
