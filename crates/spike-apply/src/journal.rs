@@ -298,3 +298,133 @@ pub(crate) fn baseline_identity(dir: &Path, allow_empty: bool) -> io::Result<Str
     }
     Ok(hex::encode(Sha256::digest(hashes)))
 }
+
+/// Recovery journal for one Profile file mutation.
+pub(crate) struct Profile {
+    pub(crate) dir: PathBuf,
+    pub(crate) owner: String,
+    pub(crate) target: PathBuf,
+    pub(crate) had: bool,
+    pub(crate) runtime: bool,
+    pub(crate) running: bool,
+    pub(crate) legacy: bool,
+    pub(crate) mutation: bool,
+    pub(crate) committed: bool,
+    pub(crate) restored: Option<String>,
+}
+
+impl Profile {
+    pub(crate) fn prepare(
+        paths: &Paths,
+        owner: &str,
+        frozen: Option<&Path>,
+        running: bool,
+        name: &str,
+        runtime: bool,
+    ) -> io::Result<Self> {
+        let root = paths.etc.join("profiles");
+        if !fs::symlink_metadata(&root)?.is_dir() {
+            return Err(io::ErrorKind::InvalidData.into());
+        }
+        let target = root.join(name);
+        let dir = paths.state.join("profile-recovery");
+        if exists(&dir)? {
+            return Err(io::ErrorKind::AlreadyExists.into());
+        }
+        let stage = staging(&paths.state)?;
+        let had = exists(&target)?;
+        if had {
+            copy(&target, &stage.path().join("previous.conf"), 0o600)?;
+        }
+        for (name, value) in [
+            ("version", "2".into()),
+            ("operation-id", owner.into()),
+            ("profile-name", name.into()),
+            ("profile-root", root.to_string_lossy().into_owned()),
+            ("had-profile", u8::from(had).to_string()),
+            ("runtime", u8::from(runtime).to_string()),
+            ("was-running", u8::from(running).to_string()),
+        ] {
+            write(stage.path(), name, &value)?;
+        }
+        if let Some(input) = frozen {
+            copy(input, &stage.path().join("candidate.uci"), 0o600)?;
+        }
+        publish_dir(stage, &dir)?;
+        Self::read(paths)
+    }
+
+    pub(crate) fn read(paths: &Paths) -> io::Result<Self> {
+        let dir = paths.state.join("profile-recovery");
+        if !fs::symlink_metadata(&dir)?.is_dir() {
+            return Err(io::ErrorKind::InvalidData.into());
+        }
+        let legacy = version(&dir)? == 1;
+        let owner = read_line(&dir.join("operation-id"))?;
+        let name = read_line(&dir.join("profile-name"))?;
+        let root = paths.etc.join("profiles");
+        if !valid_id(&owner)
+            || !valid_profile_name(&name)
+            || Path::new(&read_line(&dir.join("profile-root"))?) != root
+        {
+            return Err(io::ErrorKind::InvalidData.into());
+        }
+        let had = bool_field(&dir, "had-profile")?;
+        if had {
+            read_regular(&dir.join("previous.conf"))?;
+        }
+        let mutation = valid_marker(&dir, "mutation-intent", &owner)?;
+        let committed = valid_marker(&dir, "committed", &owner)?;
+        let restored = match read_line(&dir.join("restored")) {
+            Ok(value) if valid_id(&value) => Some(value),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => None,
+            _ => return Err(io::ErrorKind::InvalidData.into()),
+        };
+        if (committed || restored.is_some()) && !mutation {
+            return Err(io::ErrorKind::InvalidData.into());
+        }
+        let runtime = bool_field(&dir, "runtime")?;
+        let running = bool_field(&dir, "was-running")?;
+        Ok(Self {
+            dir,
+            owner,
+            target: root.join(name),
+            had,
+            runtime,
+            running,
+            legacy,
+            mutation,
+            committed,
+            restored,
+        })
+    }
+
+    pub(crate) fn restore(&self) -> io::Result<()> {
+        if !self
+            .target
+            .parent()
+            .is_some_and(|path| fs::symlink_metadata(path).is_ok_and(|meta| meta.is_dir()))
+        {
+            return Err(io::ErrorKind::InvalidData.into());
+        }
+        if self.had {
+            copy(&self.dir.join("previous.conf"), &self.target, 0o640)
+        } else {
+            crate::private_file::unlink(&self.target)
+        }
+    }
+
+    pub(crate) fn mark(&self, name: &str, id: &str) -> io::Result<()> {
+        write(&self.dir, name, id)
+    }
+}
+
+pub(crate) fn valid_profile_name(name: &str) -> bool {
+    name.ends_with(".conf")
+        && !name.starts_with('.')
+        && !name.contains("..")
+        && !name.ends_with(".conf.conf")
+        && name
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || b"._-".contains(&byte))
+}

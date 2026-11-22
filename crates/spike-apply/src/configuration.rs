@@ -201,7 +201,7 @@ impl<'a> Session<'a> {
     pub(crate) fn apply(
         &mut self,
         requested: &str,
-        profile: Option<&crate::profile::Journal>,
+        profile: Option<&journal::Profile>,
     ) -> Step<()> {
         let pids = self
             .host
@@ -262,7 +262,7 @@ impl<'a> Session<'a> {
         requested: &str,
         running: bool,
         mut journal: Option<&mut Config>,
-        profile: Option<&crate::profile::Journal>,
+        profile: Option<&journal::Profile>,
     ) -> Step<()> {
         if let Some(journal) = journal.as_deref_mut() {
             journal.mark_mutation().message(
@@ -531,7 +531,7 @@ impl<'a> Session<'a> {
         error: &str,
         running: bool,
         journal: Option<&Config>,
-        profile: Option<&crate::profile::Journal>,
+        profile: Option<&journal::Profile>,
     ) -> Step<()> {
         if profile.is_none() && !journal.is_some_and(|journal| journal.mutation) {
             self.terminal("failed", ResultState::Failed, error);
@@ -565,7 +565,7 @@ impl<'a> Session<'a> {
         &mut self,
         running: bool,
         journal: Option<&Config>,
-        profile: Option<&crate::profile::Journal>,
+        profile: Option<&journal::Profile>,
     ) -> Step<()> {
         self.progress(
             "rolling_back",
@@ -609,6 +609,46 @@ impl<'a> Session<'a> {
                 .message("Recording Profile restoration failed")?;
         }
         Ok(())
+    }
+
+    pub(crate) fn prepare_profile(
+        &self,
+        name: &str,
+        runtime: bool,
+    ) -> io::Result<journal::Profile> {
+        let running = !self.host.pids()?.is_empty();
+        journal::Profile::prepare(
+            self.host.paths,
+            &self.record.operation_id,
+            self.frozen.as_deref(),
+            running,
+            name,
+            runtime,
+        )
+    }
+
+    pub(crate) fn undo_profile(&mut self, journal: &journal::Profile, message: &str) -> Step<()> {
+        if journal
+            .restore()
+            .and_then(|()| journal.mark("restored", &journal.owner))
+            .is_ok()
+        {
+            self.terminal(
+                "rolled_back",
+                ResultState::Failed,
+                &format!("{message}; the previous Profile was restored"),
+            );
+            self.write_terminal()
+                .message("Recording the Profile outcome failed")?;
+            journal::clear(&journal.dir).message("Cleaning up Profile recovery failed")
+        } else {
+            self.terminal(
+                "rollback_failed",
+                ResultState::Failed,
+                &format!("{message}; Profile rollback failed"),
+            );
+            Ok(())
+        }
     }
 
     pub(crate) fn restore_files(&self, baseline: &Path, legacy: bool) -> Step<()> {

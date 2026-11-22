@@ -10,7 +10,7 @@ use crate::configuration::{IoMessage, Session};
 use crate::lease::{read_line, read_regular};
 use crate::operation::{Paths, Record, ResultState, env_path, epoch, valid_id};
 use crate::private_file::{directory, durable_copy, durable_write};
-use crate::{journal, profile, proof, snapshot};
+use crate::{journal, proof, snapshot};
 
 const METADATA: [&str; 6] = [
     "etag",
@@ -57,7 +57,7 @@ pub(crate) fn run(session: &mut Session<'_>, section: &str) -> Result<(), String
                 .collect::<Vec<_>>()
         )
     );
-    if !profile::valid_name(&name) {
+    if !journal::valid_profile_name(&name) {
         return Err("Invalid subscription Profile name".into());
     }
     let root = paths.etc.join("profiles");
@@ -139,7 +139,8 @@ pub(crate) fn run(session: &mut Session<'_>, section: &str) -> Result<(), String
                 .message("Preparing subscription snapshot failed")?;
         }
     }
-    let profile = profile::Journal::prepare(session, &name, true)
+    let profile = session
+        .prepare_profile(&name, true)
         .message("Preparing subscription Profile recovery failed")?;
     let prepared = (|| -> io::Result<()> {
         let rotate = replacement.is_some() && profile.had;
@@ -176,11 +177,7 @@ pub(crate) fn run(session: &mut Session<'_>, section: &str) -> Result<(), String
     if let Some(replacement) = replacement
         && journal::copy(&replacement, &profile.target, 0o640).is_err()
     {
-        return profile::undo_file(
-            session,
-            &profile,
-            "Installing the subscription Profile failed",
-        );
+        return session.undo_profile(&profile, "Installing the subscription Profile failed");
     }
     session.subscription_commit = Some(commit_dir);
     let applied = session.apply("apply", Some(&profile));
@@ -192,7 +189,7 @@ pub(crate) fn run(session: &mut Session<'_>, section: &str) -> Result<(), String
         }
         if let Err(error) = applied {
             if session.record.action_taken == "none" {
-                return profile::undo_file(session, &profile, &error);
+                return session.undo_profile(&profile, &error);
             }
             return Err(error);
         }
@@ -282,7 +279,7 @@ fn replay_from(session: &mut Session<'_>, argument: &str, baseline: &Path) -> Re
             snapshot::ensure_durable(paths)?;
             finalize(paths, baseline, &state, &intent, &record, marker)?;
         }
-        profile::persist_outcome(
+        crate::outcome::persist(
             paths,
             &record.operation_id,
             "committed",
@@ -294,7 +291,7 @@ fn replay_from(session: &mut Session<'_>, argument: &str, baseline: &Path) -> Re
     finalized
         .message("Pending subscription state finalization failed; no new transition was started")?;
     if retry {
-        profile::persist_outcome(
+        crate::outcome::persist(
             paths,
             &session.record.operation_id,
             "committed",

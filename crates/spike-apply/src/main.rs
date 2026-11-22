@@ -17,6 +17,8 @@ mod lease;
 #[cfg(unix)]
 mod operation;
 #[cfg(unix)]
+mod outcome;
+#[cfg(unix)]
 mod private_file;
 #[cfg(unix)]
 mod profile;
