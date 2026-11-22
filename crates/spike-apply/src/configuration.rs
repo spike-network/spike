@@ -408,7 +408,7 @@ impl<'a> Session<'a> {
         publication::activate(
             self.host.paths,
             Some(candidate),
-            &self.host.dir.join(publication::CURRENT_MODULE),
+            &self.host.dir.join(snapshot::CURRENT_MODULE),
         )
         .message("The candidate configuration could not be activated")?;
         if action == "reload" {

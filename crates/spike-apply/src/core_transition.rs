@@ -12,7 +12,7 @@ use crate::host::{flag, value};
 use crate::journal::{self, exists};
 use crate::lease::read_regular;
 use crate::operation::{Record, ResultState};
-use crate::{proof, publication, release, snapshot};
+use crate::{proof, release, snapshot};
 
 pub(crate) fn run(session: &mut Session<'_>, action: &str, argument: &str) -> Result<(), String> {
     let paths = session.host.paths;
@@ -306,7 +306,7 @@ fn restore(session: &Session<'_>, journal: &CoreJournal) -> io::Result<bool> {
         core_journal::stage_copy(&journal.previous(), &staging, 0o755)?;
         core_journal::replace(&staging, &paths.binary)?;
     } else {
-        publication::unlink(&paths.binary)?;
+        crate::private_file::unlink(&paths.binary)?;
     }
     journal.restore_rollback(paths)?;
     // A failed service restart must not leave an already restored binary

@@ -15,6 +15,8 @@ pub(crate) const REQUIRED: [&str; 3] = [
 ];
 pub(crate) const MODULE: &str = "active.client-policy.sgmodule";
 pub(crate) const EFFECTIVE: &str = "active.effective.conf";
+/// Module the client policy publisher keeps current beside the snapshot.
+pub(crate) const CURRENT_MODULE: &str = ".client-policy.current.sgmodule";
 
 pub(crate) fn read(paths: &Paths, target: &Path) -> io::Result<()> {
     if !fs::symlink_metadata(target)?.is_dir() || fs::read_dir(target)?.next().is_some() {
@@ -205,10 +207,7 @@ pub(crate) fn publish(
         let bytes = format!("{value}\n");
         append_bytes(&mut writer, name, bytes.as_bytes())?;
     }
-    for (name, source) in [
-        (EFFECTIVE, "effective.conf"),
-        (MODULE, crate::publication::CURRENT_MODULE),
-    ] {
+    for (name, source) in [(EFFECTIVE, "effective.conf"), (MODULE, CURRENT_MODULE)] {
         match read_regular(&paths.etc.join(source)) {
             Ok(file) => append(&mut writer, name, file)?,
             Err(error) if error.kind() == io::ErrorKind::NotFound => {}

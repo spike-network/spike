@@ -163,7 +163,7 @@ impl CoreJournal {
                 link_or_copy(&self.dir.join("rollback-previous"), &staging)?;
                 replace(&staging, &slot_path(paths))?;
             } else {
-                crate::publication::unlink(&slot_path(paths))?;
+                crate::private_file::unlink(&slot_path(paths))?;
             }
         }
         Ok(())

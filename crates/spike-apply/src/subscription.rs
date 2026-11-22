@@ -10,7 +10,7 @@ use crate::configuration::{IoMessage, Session};
 use crate::lease::{read_line, read_regular};
 use crate::operation::{Paths, Record, ResultState, env_path, epoch, valid_id};
 use crate::private_file::{directory, durable_copy, durable_write};
-use crate::{journal, profile, proof, publication, snapshot};
+use crate::{journal, profile, proof, snapshot};
 
 const METADATA: [&str; 6] = [
     "etag",
@@ -411,12 +411,12 @@ fn finalize(
     write(state, "last_error", "")?;
     if rollback {
         for key in ["etag", "last_modified"] {
-            publication::unlink(&state.join(key))?;
+            crate::private_file::unlink(&state.join(key))?;
         }
     } else {
         for (key, value) in metadata {
             if value.is_empty() {
-                publication::unlink(&state.join(key))?;
+                crate::private_file::unlink(&state.join(key))?;
             } else {
                 write(state, key, &value)?;
             }

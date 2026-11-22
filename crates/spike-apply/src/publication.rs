@@ -11,10 +11,9 @@ use serde_json::Value;
 use crate::digest::sha256;
 use crate::lease::{lock, read_line, read_regular};
 use crate::operation::Paths;
-use crate::private_file::directory;
-use crate::snapshot::{store_name, valid_digest, validate_pair};
+use crate::private_file::{directory, unlink};
+use crate::snapshot::{CURRENT_MODULE, store_name, valid_digest, validate_pair};
 
-pub(crate) const CURRENT_MODULE: &str = ".client-policy.current.sgmodule";
 pub(crate) const MAX_MODULE: u64 = 1 << 20;
 
 pub(crate) fn supports_leases(paths: &Paths) -> bool {
@@ -130,14 +129,6 @@ fn publish_file(stage: &Path, target: &Path, mut source: impl Read) -> io::Resul
         File::open(stage_parent)?.sync_all()?;
     }
     Ok(())
-}
-
-pub(crate) fn unlink(path: &Path) -> io::Result<()> {
-    match fs::remove_file(path) {
-        Ok(()) => File::open(path.parent().ok_or(io::ErrorKind::InvalidInput)?)?.sync_all(),
-        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
-        Err(error) => Err(error),
-    }
 }
 
 fn collect(store: &Path, effective: &Path, incoming: Option<&str>) -> io::Result<()> {

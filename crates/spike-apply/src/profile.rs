@@ -6,7 +6,7 @@ use crate::configuration::{IoMessage, Session};
 use crate::journal::{self, bool_field, exists, valid_marker};
 use crate::lease::{read_line, read_regular};
 use crate::operation::{Paths, Record, ResultState, epoch, valid_id};
-use crate::{host, proof, publication};
+use crate::{host, proof};
 
 pub(crate) struct Journal {
     pub(crate) dir: PathBuf,
@@ -113,7 +113,7 @@ impl Journal {
         if self.had {
             journal::copy(&self.dir.join("previous.conf"), &self.target, 0o640)
         } else {
-            publication::unlink(&self.target)
+            crate::private_file::unlink(&self.target)
         }
     }
 
@@ -165,7 +165,7 @@ pub(crate) fn mutate(session: &mut Session<'_>, name: &str, deleting: bool) -> R
         .mark("mutation-intent", &journal.owner)
         .message("Recording Profile mutation intent failed")?;
     let result = if deleting {
-        publication::unlink(&journal.target)
+        crate::private_file::unlink(&journal.target)
     } else {
         crate::private_file::durable_write(&journal.target, &payload, 0o640)
     };
