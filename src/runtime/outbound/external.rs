@@ -33,7 +33,6 @@ const START_RETRIES: usize = 6;
 const MAX_POOLED_PROCESSES: usize = 64;
 
 #[cfg(all(test, target_os = "macos"))]
-#[path = "external_traffic_tests.rs"]
 mod traffic_tests;
 
 #[derive(Clone, PartialEq, Eq)]

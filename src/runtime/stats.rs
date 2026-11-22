@@ -2404,11 +2404,9 @@ fn materialize_live_connections(snapshots: Vec<LiveConnectionSnapshot>) -> Vec<C
 }
 
 #[cfg(test)]
-#[path = "stats/snapshot_tests.rs"]
 mod snapshot_tests;
 
 #[cfg(test)]
-#[path = "stats/policy_traffic_tests.rs"]
 mod policy_traffic_tests;
 
 #[cfg(feature = "bench-internals")]

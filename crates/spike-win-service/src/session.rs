@@ -404,5 +404,4 @@ fn already_satisfied(route: &Route, table: &[Route], tunnel: u64) -> bool {
 }
 
 #[cfg(test)]
-#[path = "session_tests.rs"]
 mod tests;

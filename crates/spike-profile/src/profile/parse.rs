@@ -851,7 +851,6 @@ fn merge_matching_section(
 }
 
 #[cfg(test)]
-#[path = "parse_wildcard_tests.rs"]
 mod wildcard_tests;
 
 pub fn resolve_remote_include_url(parent: Option<&str>, path: &str) -> Result<String, String> {

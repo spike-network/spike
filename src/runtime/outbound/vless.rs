@@ -333,7 +333,6 @@ impl AsyncWrite for VlessStream {
 }
 
 #[cfg(test)]
-#[path = "vless/reality_interop.rs"]
 mod reality_interop;
 
 #[cfg(test)]

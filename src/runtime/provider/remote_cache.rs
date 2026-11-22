@@ -25,7 +25,6 @@ const DEFAULT_MAX_BYTES: usize = 8 * 1024 * 1024;
 const MAX_REDIRECTS: usize = 5;
 
 #[cfg(all(test, target_os = "macos"))]
-#[path = "remote_traffic_tests.rs"]
 mod traffic_tests;
 
 #[derive(Clone, Debug, Hash, PartialEq, Eq)]

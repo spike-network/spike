@@ -44,7 +44,6 @@ pub(crate) mod staging;
 mod status;
 
 #[cfg(all(test, target_os = "macos"))]
-#[path = "tailscale/traffic_tests.rs"]
 mod traffic_tests;
 
 const DEFAULT_CONTROL_URL: &str = "https://controlplane.tailscale.com";

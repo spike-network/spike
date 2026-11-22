@@ -586,11 +586,9 @@ fn remote_parse_error_kind(error: &crate::profile::ParseError) -> &'static str {
 }
 
 #[cfg(test)]
-#[path = "remote_include_lease_tests.rs"]
 mod lease_tests;
 
 #[cfg(test)]
-#[path = "remote_include_wildcard_tests.rs"]
 mod wildcard_tests;
 
 #[cfg(test)]

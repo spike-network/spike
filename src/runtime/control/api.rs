@@ -3673,7 +3673,6 @@ async fn control_not_found() -> Response {
 }
 
 #[cfg(test)]
-#[path = "api_stream_tests.rs"]
 mod stream_tests;
 
 #[cfg(test)]

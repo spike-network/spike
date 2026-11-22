@@ -3611,5 +3611,4 @@ mod bootstrap_traffic_tests {
 }
 
 #[cfg(test)]
-#[path = "delay_tests.rs"]
 mod delay_tests;

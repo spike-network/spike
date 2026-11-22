@@ -1279,9 +1279,7 @@ mod tests {
 }
 
 #[cfg(test)]
-#[path = "reuse_test_support.rs"]
 mod reuse_test_support;
 
 #[cfg(test)]
-#[path = "reuse_tests.rs"]
 mod reuse_tests;

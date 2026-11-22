@@ -28,7 +28,6 @@ const START_RETRY_INTERVAL: Duration = Duration::from_millis(10);
 const BRIDGE_QUEUE_CAPACITY: usize = 128;
 
 #[cfg(all(test, target_os = "macos"))]
-#[path = "sip003_traffic_tests.rs"]
 mod traffic_tests;
 
 #[derive(Clone, Debug, Hash, PartialEq, Eq)]

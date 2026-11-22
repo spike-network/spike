@@ -6,21 +6,16 @@ use crate::runtime::policy::PolicyTable;
 use crate::runtime::router::Router;
 use std::path::PathBuf;
 
-#[path = "proxy_endpoint_tests.rs"]
 mod proxy_endpoint_tests;
 
 #[cfg(feature = "scripting")]
-#[path = "script_tests.rs"]
 mod script_tests;
 
-#[path = "fake_ip_tests.rs"]
 mod fake_ip_tests;
 
-#[path = "editor_tests.rs"]
 mod editor_tests;
 
 #[cfg(target_os = "macos")]
-#[path = "traffic_tests.rs"]
 mod traffic_tests;
 
 /// Binds a TCP listener and a UDP socket to the same loopback port, retrying

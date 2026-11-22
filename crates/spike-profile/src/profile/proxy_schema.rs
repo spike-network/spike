@@ -1603,7 +1603,6 @@ fn is_boolish(v: &str) -> bool {
 #[cfg(test)]
 mod anytls_tests;
 #[cfg(test)]
-#[path = "proxy_schema/ech_tests.rs"]
 mod ech_tests;
 
 #[cfg(test)]
