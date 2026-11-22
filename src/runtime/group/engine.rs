@@ -1191,7 +1191,7 @@ impl PolicyEngine {
             .with_interface(self.capture_interface.load().as_deref().copied())
     }
 
-    #[cfg(any(target_os = "macos", windows, test))]
+    #[cfg(any(target_os = "macos", windows, test, feature = "test-support"))]
     pub fn update_capture_interface(&self, interface: Option<outbound::InterfaceBinding>) {
         self.capture_interface.store(interface.map(Arc::new));
     }
