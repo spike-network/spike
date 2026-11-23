@@ -170,3 +170,13 @@ async fn timed_out_sessions_release_their_permits() {
         .unwrap();
     assert_eq!(value, serde_json::json!({"ok": true}));
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn scripts_run_as_sloppy_mode_global_code() {
+    let fixture = Fixture::new().await;
+    let value = fixture
+        .run("undeclared = 1;\nfunction f() { return this === globalThis; }\n$done({v: undeclared, global: f()});")
+        .await
+        .unwrap();
+    assert_eq!(value, serde_json::json!({"v": 1, "global": true}));
+}

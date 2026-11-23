@@ -669,7 +669,9 @@ fn run_session(
             return Err(error.context("bind script host"));
         }
         if let ScriptBody::JavaScript { source, .. } = &script.body
-            && let Err(error) = ctx.eval::<(), _>(source.as_str()).catch(&ctx)
+            && let Err(error) = ctx
+                .eval_with_options::<(), _>(source.as_str(), user_script_eval_options())
+                .catch(&ctx)
         {
             interrupt.store(true, Ordering::Relaxed);
             return Err(anyhow::anyhow!("script body: {error}"));
@@ -880,6 +882,14 @@ fn check_fatal(ctx: &JsContext) -> Result<()> {
     } else {
         Err(anyhow::anyhow!("script stopped: {fatal}"))
     }
+}
+
+/// User scripts run as sloppy-mode global code, as shared scripts expect;
+/// for example, assigning an undeclared name creates a global.
+fn user_script_eval_options() -> rquickjs::context::EvalOptions {
+    let mut options = rquickjs::context::EvalOptions::default();
+    options.strict = false;
+    options
 }
 
 fn timer_live(ctx: &JsContext, id: u64) -> Result<bool> {
