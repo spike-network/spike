@@ -2496,3 +2496,106 @@ fn folded_header_lines_join_the_previous_field() {
     assert_eq!(response.fields[0].value, "one two");
     assert_eq!(response.body, ResponseBodyKind::ContentLength(0));
 }
+
+#[tokio::test]
+async fn mitm_origin_setup_times_out_when_the_tls_handshake_never_answers() {
+    use crate::runtime::snapshot::{RuntimeStores, load_snapshot};
+
+    let fixture = ResponseRewriteFixture(std::env::temp_dir().join(format!(
+        "spike-mitm-origin-timeout-{:032x}",
+        rand::random::<u128>()
+    )));
+    let directories = crate::runtime::RuntimeDirectories {
+        cache_dir: fixture.0.join("cache"),
+        state_dir: fixture.0.join("state"),
+        runtime_dir: fixture.0.join("run"),
+    };
+    directories.prepare().unwrap();
+    let profile = fixture.0.join("Profile.conf");
+    std::fs::write(
+        &profile,
+        "[General]\ndns-server=192.0.2.53\n[Rule]\nFINAL,DIRECT\n",
+    )
+    .unwrap();
+    let stores = RuntimeStores::open(&profile, &directories.state_dir).await;
+    let snapshot = load_snapshot(
+        &profile,
+        Vec::new(),
+        &stores,
+        &directories,
+        crate::runtime::snapshot::StartupSnapshotOptions::new(
+            &Default::default(),
+            &crate::runtime::listen::ListenerSecurityConfig::new(Default::default(), false),
+            &crate::runtime::stats::RuntimeMetrics::new(),
+        ),
+    )
+    .await
+    .unwrap();
+    let ctx = InboundCtx {
+        router: Arc::clone(&snapshot.router),
+        general: Arc::clone(&snapshot.general),
+        dns: Arc::clone(&snapshot.dns),
+        geoip: Arc::clone(&snapshot.geoip),
+        proxy_auth: None,
+        in_port: 0,
+        activity: ConnectionActivity::channel().0,
+        udp_session_idle_timeout: std::time::Duration::from_secs(60),
+        http_inspect: Arc::clone(&snapshot.http_inspect),
+        http_capture: Arc::new(crate::runtime::http_capture::HttpCaptureStore::new(
+            fixture.0.join("capture"),
+        )),
+        process: Default::default(),
+    };
+    let engine = PolicyEngine::with_dial_opts(
+        snapshot.engine.table().clone(),
+        crate::runtime::outbound::DialOptions {
+            timeout: std::time::Duration::from_millis(300),
+            ..snapshot.engine.dial_options()
+        },
+    );
+
+    // Accept TCP connections but never answer the TLS ClientHello.
+    let origin = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = origin.local_addr().unwrap();
+    let held = tokio::spawn(async move {
+        let mut held = Vec::new();
+        while let Ok((stream, _)) = origin.accept().await {
+            held.push(stream);
+        }
+    });
+
+    let pool = origin_pool::MitmOriginPool::new();
+    let key = InspectOriginKey {
+        host: address.ip().to_string(),
+        port: address.port(),
+        policy: "DIRECT".into(),
+        resolved_addresses: InspectResolvedAddressesKey::Unresolved,
+        proxy_target: None,
+        tls: true,
+        skip_cert_verify: true,
+    };
+    let request = || {
+        http::Request::builder()
+            .uri(format!("https://{address}/"))
+            .body(full_origin_body(Vec::new()))
+            .unwrap()
+    };
+    let send = |request| {
+        pool.send(
+            &ctx,
+            &engine,
+            key.clone(),
+            crate::runtime::outbound::ResolvedAddresses::Unresolved,
+            request,
+        )
+    };
+    let (first, second) = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        tokio::join!(send(request()), send(request()))
+    })
+    .await
+    .expect("origin setup must not wait forever");
+    let first = first.expect_err("a stalled TLS handshake must fail");
+    assert!(format!("{first:#}").contains("timed out"), "{first:#}");
+    assert!(second.is_err(), "the waiting request must not hang");
+    held.abort();
+}

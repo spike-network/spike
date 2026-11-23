@@ -4,6 +4,7 @@ use crate::runtime::inbound::{ActivityStream, InboundCtx};
 use crate::runtime::outbound::ResolvedAddresses;
 use anyhow::{Context, Result};
 use hyper_util::rt::{TokioExecutor, TokioIo};
+use spike_transport::AnyStream;
 use std::collections::HashMap;
 use std::future::Future;
 use std::pin::Pin;
@@ -110,7 +111,9 @@ impl MitmOriginPool {
                 let mut state = self.state.lock().await;
                 let now = Instant::now();
                 state.entries.retain(|_, entry| match entry {
-                    PoolEntry::Connecting { .. } => true,
+                    // A connecting task that was cancelled drops its sender without
+                    // publishing completion; drop the entry so waiters retry.
+                    PoolEntry::Connecting { completion } => completion.has_changed().is_ok(),
                     PoolEntry::Ready {
                         connection,
                         used_at,
@@ -237,6 +240,29 @@ impl MitmOriginPool {
                 key.proxy_target.clone(),
             )
             .await?;
+        let setup_timeout = engine.dial_options().timeout;
+        let (sender, driver) =
+            tokio::time::timeout(setup_timeout, Self::handshake(ctx, key, stream))
+                .await
+                .map_err(|_| {
+                    anyhow::anyhow!(
+                        "MITM origin {}:{} setup timed out after {setup_timeout:?}",
+                        key.host,
+                        key.port
+                    )
+                })??;
+        Ok(Arc::new(OriginConnection {
+            sender: Mutex::new(sender),
+            driver,
+            _permit: permit,
+        }))
+    }
+
+    async fn handshake(
+        ctx: &InboundCtx,
+        key: &InspectOriginKey,
+        stream: AnyStream,
+    ) -> Result<(OriginSender, AbortOnDrop)> {
         let (stream, negotiated) = crate::runtime::transport::tls::wrap_tls_stream_negotiated(
             stream,
             &key.host,
@@ -269,11 +295,7 @@ impl MitmOriginPool {
             }));
             (OriginSender::Http1(sender), driver)
         };
-        Ok(Arc::new(OriginConnection {
-            sender: Mutex::new(sender),
-            driver,
-            _permit: permit,
-        }))
+        Ok((sender, driver))
     }
 
     async fn invalidate(&self, key: &InspectOriginKey, failed: &Arc<OriginConnection>) {
