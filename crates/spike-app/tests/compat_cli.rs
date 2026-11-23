@@ -59,9 +59,7 @@ fn strict_compat_rejects_inapplicable_parameters_and_parse_only_modifiers() {
     let output = check("compat-parameters.conf", &["--compat-strict"]);
     assert_eq!(output.status.code(), Some(1), "{}", stderr(&output));
     assert!(
-        stderr(&output).contains(
-            "compat error: proxy parameter `ecn` (Edge): ECN has no effect on this non-QUIC, non-layer-3 proxy transport"
-        ),
+        !stderr(&output).contains("proxy parameter `ecn`"),
         "{}",
         stderr(&output)
     );

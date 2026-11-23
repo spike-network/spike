@@ -498,6 +498,7 @@ fn apply_tcp_socket_settings(
             )
         })?;
     }
+    apply_tcp_ecn(socket, opts.ecn);
     if opts.effective_tfo() {
         enable_tcp_fast_open(socket, opts.tfo_override == Some(true)).map_err(|error| {
             std::io::Error::new(
@@ -508,6 +509,45 @@ fn apply_tcp_socket_settings(
     }
     Ok(())
 }
+
+/// `TCP_ENABLE_ECN` from the macOS SDK `<netinet/tcp.h>`.
+#[cfg(target_os = "macos")]
+const TCP_ENABLE_ECN: libc::c_int = 0x104;
+
+/// Applies an explicit per-connection ECN choice. `Auto` keeps the system
+/// default. Other platforms only offer a system-wide TCP ECN setting, so the
+/// option has no per-socket effect there.
+#[cfg(target_os = "macos")]
+fn apply_tcp_ecn(socket: &socket2::Socket, ecn: EcnMode) {
+    use std::os::fd::AsRawFd;
+    let enabled: libc::c_int = match ecn {
+        EcnMode::Auto => return,
+        EcnMode::On => 1,
+        EcnMode::Off => 0,
+    };
+    // SAFETY: the socket descriptor is live and `enabled` has the size passed
+    // to `setsockopt` for the duration of the call.
+    let result = unsafe {
+        libc::setsockopt(
+            socket.as_raw_fd(),
+            libc::IPPROTO_TCP,
+            TCP_ENABLE_ECN,
+            (&enabled as *const libc::c_int).cast(),
+            std::mem::size_of_val(&enabled) as libc::socklen_t,
+        )
+    };
+    if result != 0 {
+        // ECN is a congestion hint; a kernel that refuses it should not
+        // fail the connection.
+        tracing::debug!(
+            error = %std::io::Error::last_os_error(),
+            "set TCP ECN"
+        );
+    }
+}
+
+#[cfg(not(target_os = "macos"))]
+fn apply_tcp_ecn(_socket: &socket2::Socket, _ecn: EcnMode) {}
 
 #[cfg(any(
     target_os = "android",
@@ -1667,6 +1707,46 @@ mod tests {
 
         assert_eq!(stream.peer_addr().unwrap(), address);
         accept.await.unwrap();
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn macos_tcp_socket_applies_explicit_ecn_and_leaves_auto_alone() {
+        use std::os::fd::AsRawFd;
+        fn ecn(mode: EcnMode) -> (libc::c_int, libc::c_int) {
+            let socket = socket2::Socket::new(
+                socket2::Domain::IPV4,
+                socket2::Type::STREAM,
+                Some(socket2::Protocol::TCP),
+            )
+            .unwrap();
+            let read = |socket: &socket2::Socket| {
+                let mut enabled: libc::c_int = -1;
+                let mut length = std::mem::size_of_val(&enabled) as libc::socklen_t;
+                // SAFETY: the socket descriptor and output pointers remain
+                // valid for the call and `length` describes the destination.
+                let result = unsafe {
+                    libc::getsockopt(
+                        socket.as_raw_fd(),
+                        libc::IPPROTO_TCP,
+                        TCP_ENABLE_ECN,
+                        (&mut enabled as *mut libc::c_int).cast(),
+                        &mut length,
+                    )
+                };
+                assert_eq!(result, 0);
+                enabled
+            };
+            let before = read(&socket);
+            apply_tcp_socket_settings(&socket, false, DialOptions::default().with_ecn(mode))
+                .unwrap();
+            (before, read(&socket))
+        }
+
+        let (default, auto) = ecn(EcnMode::Auto);
+        assert_eq!(auto, default);
+        assert_eq!(ecn(EcnMode::On).1, 1);
+        assert_eq!(ecn(EcnMode::Off).1, 0);
     }
 
     #[cfg(target_os = "linux")]

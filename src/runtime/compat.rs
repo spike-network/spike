@@ -1639,9 +1639,13 @@ fn proxy_parameter_classification(
             CapabilityStatus::Partial,
             "the isolated userspace daemon keeps ECN disabled; an explicit enable request emits a fallback diagnostic",
         ),
+        "ecn" if cfg!(target_os = "macos") => classified(
+            CapabilityStatus::Active,
+            "turns TCP ECN on or off for physical TCP sockets created by this policy; auto keeps the system setting",
+        ),
         "ecn" => classified(
-            CapabilityStatus::Unsupported,
-            "ECN has no effect on this non-QUIC, non-layer-3 proxy transport",
+            CapabilityStatus::Partial,
+            "this platform only has a system-wide TCP ECN setting, so the per-policy value has no effect on TCP sockets",
         ),
         "block-quic" => classified(
             CapabilityStatus::Active,
@@ -2941,7 +2945,11 @@ enabled = true
             &findings,
             CapabilityCategory::ProxyParameter,
             "ecn",
-            CapabilityStatus::Unsupported,
+            if cfg!(target_os = "macos") {
+                CapabilityStatus::Active
+            } else {
+                CapabilityStatus::Partial
+            },
         );
         assert_finding_status(
             &findings,
