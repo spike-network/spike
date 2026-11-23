@@ -141,7 +141,16 @@ pub fn plan_downloaded_profile(
     if profile::ManagedConfig::still_managed(text) {
         profile::ManagedConfig::validate_downloaded_text(text)?;
     }
-    profile::parse_str(text, &ParseOptions::default()).context("downloaded profile is invalid")?;
+    // Includes resolve against the profile folder, or are fetched, once the
+    // installed profile is loaded; only the downloaded document is checked here.
+    profile::parse_str(
+        text,
+        &ParseOptions {
+            expand_includes: false,
+            ..ParseOptions::default()
+        },
+    )
+    .context("downloaded profile is invalid")?;
     let segment = url
         .split(['?', '#'])
         .next()
@@ -691,6 +700,22 @@ mod tests {
             plan_downloaded_profile("https://config.example.test/Main.conf", text, &fixture.0)
                 .unwrap();
         assert_eq!(plan.main_file, Path::new("Main.conf"));
+    }
+
+    #[test]
+    fn downloaded_profile_may_reference_policies_its_includes_define() {
+        let fixture = Fixture::new();
+        for text in [
+            "[Proxy]\n#!include https://config.example.test/proxies.dconf\n[Proxy Group]\nAuto = select, Node-A\n[Rule]\nFINAL,Auto\n",
+            "[Proxy]\n#!include proxies.dconf\n[Proxy Group]\nAuto = select, Node-A\n[Rule]\nFINAL,Auto\n",
+            "[Proxy Group]\n#!include https://config.example.test/groups.dconf\n[Rule]\nFINAL,Auto\n",
+        ] {
+            let plan =
+                plan_downloaded_profile("https://config.example.test/Main.conf", text, &fixture.0);
+            if let Err(error) = plan {
+                panic!("{text}: {error:#}");
+            }
+        }
     }
 
     #[test]
