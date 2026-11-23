@@ -300,7 +300,15 @@ fn is_expected_relay_close(error: &std::io::Error) -> bool {
         if is_tls_abrupt_close_message(&source.to_string()) {
             return true;
         }
-        current = source.source();
+        // `io::Error::source` skips the error an adapter wrapped with
+        // `io::Error::other`, so a peer reset inside it would read as a failure.
+        current = match source
+            .downcast_ref::<std::io::Error>()
+            .and_then(std::io::Error::get_ref)
+        {
+            Some(inner) => Some(inner),
+            None => source.source(),
+        };
     }
     false
 }

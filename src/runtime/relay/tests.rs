@@ -754,3 +754,22 @@ async fn cancelling_relay_closes_both_streams() {
         0
     );
 }
+
+#[test]
+fn wrapped_peer_resets_are_expected_closes() {
+    use std::io::{Error, ErrorKind};
+    let reset = || Error::from(ErrorKind::ConnectionReset);
+    // A transport adapter that wraps the socket error without keeping its kind.
+    let wrapped = Error::other(reset());
+    assert!(super::is_expected_relay_close(&wrapped), "{wrapped}");
+    let nested = super::relay_io_error("read", Error::other(Error::other(reset())));
+    assert!(super::is_expected_relay_close(&nested), "{nested}");
+    let anyhow_wrapped = Error::other(anyhow::Error::new(reset()).context("decrypt"));
+    assert!(
+        super::is_expected_relay_close(&anyhow_wrapped),
+        "{anyhow_wrapped}"
+    );
+    assert!(!super::is_expected_relay_close(&Error::other(Error::from(
+        ErrorKind::InvalidData
+    ))));
+}
