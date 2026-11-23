@@ -36,7 +36,8 @@ const MAX_TIMERS: usize = 64;
 const MAX_RECORD_TEXT: usize = 64 * 1024;
 const MAX_NESTED_SESSIONS: u32 = 3;
 const PRELUDE: &str = r#"
-var __spike = { done: null, jobs: [], callbacks: Object.create(null), nextId: 1, timerCount: 0 };
+var __spike = { done: null, jobs: [], callbacks: Object.create(null), nextId: 1,
+  timers: Object.create(null), timerCount: 0, fatal: null };
 function __spike_bytes(value) {
   if (!value) return value;
   if (value instanceof ArrayBuffer) value = new Uint8Array(value);
@@ -82,7 +83,9 @@ function __spike_push(job, callback) {
   return id;
 }
 function __spike_drain() {
-  var jobs = __spike.jobs;
+  var jobs = __spike.jobs.filter(function(job) {
+    return job.kind !== 'timer' || __spike.timers[job.id] === true;
+  });
   __spike.jobs = [];
   return JSON.stringify(jobs);
 }
@@ -123,15 +126,39 @@ function $httpAPI(method, path, body, callback) {
   return __spike_push({kind:'http_api', method: String(method || ''), path: String(path || ''), body: body}, callback);
 }
 function setTimeout(fn, delay) {
-  if (__spike.timerCount >= 64) throw new Error('too many timers');
-  __spike.timerCount++;
+  if (__spike.timerCount >= 64) {
+    // Catching the error does not keep the script running.
+    __spike.fatal = 'more than 64 timers are pending';
+    throw new Error(__spike.fatal);
+  }
   var ms = Number(delay) || 0;
   if (ms < 0) ms = 0;
   if (ms > 86400000) ms = 86400000;
-  return __spike_push({kind:'timer', delay: ms}, fn);
+  var args = Array.prototype.slice.call(arguments, 2);
+  var id = __spike_push({kind:'timer', delay: ms}, function() {
+    __spike_release_timer(id);
+    if (typeof fn === 'function') fn.apply(null, args);
+  });
+  __spike.timers[id] = true;
+  __spike.timerCount++;
+  return id;
+}
+function __spike_release_timer(id) {
+  if (__spike.timers[id]) {
+    delete __spike.timers[id];
+    __spike.timerCount--;
+  }
 }
 function clearTimeout(id) {
+  if (!__spike.timers[id]) return;
+  __spike_release_timer(id);
   delete __spike.callbacks[id];
+}
+function __spike_timer_live(id) {
+  return __spike.timers[id] === true;
+}
+function __spike_fatal() {
+  return __spike.fatal === null ? '' : String(__spike.fatal);
 }
 if (typeof TextDecoder === 'undefined') {
   globalThis.TextDecoder = function TextDecoder() {};
@@ -502,6 +529,12 @@ impl ScriptRuntime {
         if timeout.is_zero() {
             bail!("script timed out");
         }
+        // The worker stops at the same deadline the caller waits for, so a
+        // timed-out session releases its permit instead of running on.
+        let mut input = input;
+        input
+            .deadline
+            .get_or_insert_with(|| Instant::now() + timeout);
         let result = tokio::time::timeout(
             timeout,
             spawn_blocking_with_permit(permit, move || run_session(runtime, script, input, deps))?,
@@ -643,6 +676,10 @@ fn run_session(
         }
         Ok(())
     })?;
+    check_fatal(&ctx)?;
+    // Timers fire in due order and run concurrently with each other.
+    let mut timers = std::collections::BinaryHeap::<std::cmp::Reverse<(Instant, u64, u64)>>::new();
+    let mut timer_sequence = 0_u64;
 
     loop {
         if Instant::now() >= deadline {
@@ -654,7 +691,25 @@ fn run_session(
             .map_err(|error| anyhow::anyhow!("{error}"))?;
         let jobs: Vec<Value> = serde_json::from_str(&jobs).unwrap_or_default();
         if jobs.is_empty() {
-            break;
+            let Some(std::cmp::Reverse((due, _, id))) = timers.pop() else {
+                break;
+            };
+            if !timer_live(&ctx, id)? {
+                continue;
+            }
+            let wait = due
+                .saturating_duration_since(Instant::now())
+                .min(deadline.saturating_duration_since(Instant::now()));
+            if let Some(handle) = &handle {
+                handle.block_on(tokio::time::sleep(wait));
+            } else {
+                std::thread::sleep(wait);
+            }
+            if Instant::now() >= deadline {
+                continue;
+            }
+            invoke(&ctx, id, &Value::Array(Vec::new()))?;
+            continue;
         }
         if jobs.len() > MAX_HTTP_IN_FLIGHT + MAX_TIMERS {
             bail!("script `{}` queued too many host jobs", script.name);
@@ -741,23 +796,21 @@ fn run_session(
                     let Some(plane) = deps.control_plane.as_ref().and_then(Weak::upgrade) else {
                         bail!("$httpAPI is unavailable before the control plane is ready");
                     };
-                    let response = handle.block_on(plane.call_http_api(
-                        request.method,
-                        request.path,
-                        request.body,
-                    ))?;
+                    let response = handle.block_on(async {
+                        tokio::time::timeout(
+                            deadline.saturating_duration_since(Instant::now()),
+                            plane.call_http_api(request.method, request.path, request.body),
+                        )
+                        .await
+                        .context("$httpAPI timed out")?
+                    })?;
                     invoke(&ctx, id, &serde_json::json!([response]))?;
                 }
                 "timer" => {
                     let delay = job.get("delay").and_then(Value::as_u64).unwrap_or(0);
-                    let remaining = deadline.saturating_duration_since(Instant::now());
-                    let wait = Duration::from_millis(delay).min(remaining);
-                    if let Some(handle) = &handle {
-                        handle.block_on(tokio::time::sleep(wait));
-                    } else {
-                        std::thread::sleep(wait);
-                    }
-                    invoke(&ctx, id, &Value::Array(Vec::new()))?;
+                    let due = Instant::now() + Duration::from_millis(delay);
+                    timers.push(std::cmp::Reverse((due, timer_sequence, id)));
+                    timer_sequence += 1;
                 }
                 "retest" => {
                     let group = job
@@ -766,7 +819,11 @@ fn run_session(
                         .unwrap_or("")
                         .to_string();
                     let result = if let (Some(handle), Some(engine)) = (&handle, &deps.engine) {
-                        match handle.block_on(engine.test_group(&group, None, deps.dns.clone())) {
+                        let retest = handle.block_on(tokio::time::timeout(
+                            deadline.saturating_duration_since(Instant::now()),
+                            engine.test_group(&group, None, deps.dns.clone()),
+                        ));
+                        match retest.unwrap_or_else(|_| Err(anyhow::anyhow!("retest timed out"))) {
                             Ok(results) => serde_json::json!([{
                                 "availablePolicyNames": results
                                     .into_iter()
@@ -803,8 +860,33 @@ fn invoke(ctx: &JsContext, id: u64, args: &Value) -> Result<()> {
             .globals()
             .get::<_, Function>("__spike_invoke")
             .map_err(|error| anyhow::anyhow!("{error}"))?;
+        // An exception in a timer or host callback ends the script.
         invoke
             .call::<_, ()>((id, payload))
+            .catch(&ctx)
+            .map_err(|error| anyhow::anyhow!("script callback: {error}"))
+    })?;
+    check_fatal(ctx)
+}
+
+/// Stops the script after a limit violation, even when the script caught the
+/// error thrown at the call site.
+fn check_fatal(ctx: &JsContext) -> Result<()> {
+    let fatal = ctx
+        .with(|ctx| ctx.eval::<String, _>("__spike_fatal()"))
+        .map_err(|error| anyhow::anyhow!("{error}"))?;
+    if fatal.is_empty() {
+        Ok(())
+    } else {
+        Err(anyhow::anyhow!("script stopped: {fatal}"))
+    }
+}
+
+fn timer_live(ctx: &JsContext, id: u64) -> Result<bool> {
+    ctx.with(|ctx| {
+        ctx.globals()
+            .get::<_, Function>("__spike_timer_live")
+            .and_then(|live| live.call::<_, bool>((id,)))
             .map_err(|error| anyhow::anyhow!("{error}"))
     })
 }
@@ -1024,10 +1106,22 @@ fn bind_host(
             __spike_call('notify', {title: title, subtitle: subtitle, body: body, options: options || {}});
           }
         };
+        function __spike_log_text(items) {
+          return Array.prototype.map.call(items, function(item) {
+            if (item instanceof Error) {
+              return String(item);
+            }
+            if (item !== null && typeof item === 'object') {
+              try {
+                var json = JSON.stringify(item);
+                if (json !== undefined) return json;
+              } catch (e) {}
+            }
+            return String(item);
+          }).join(' ');
+        }
         var console = { log: function() {
-          __spike_call('log', {message: Array.prototype.map.call(arguments, function(item){
-            return typeof item === 'object' ? JSON.stringify(item) : String(item);
-          }).join(' ')});
+          __spike_call('log', {message: __spike_log_text(arguments)});
         }};
         var $utils = {
           geoip: function(ip) { return __spike_call('geoip', {ip: String(ip)}); },
@@ -1552,6 +1646,9 @@ static SESSION: AtomicU64 = AtomicU64::new(1);
 pub(crate) fn next_request_id() -> String {
     format!("s{:x}", SESSION.fetch_add(1, Ordering::Relaxed))
 }
+
+#[cfg(test)]
+mod behavior_tests;
 
 #[cfg(test)]
 mod permit_tests {
