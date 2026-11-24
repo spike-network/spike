@@ -94,16 +94,39 @@ fn case_sensitive_glob_match(pattern: &str, text: &str) -> bool {
     glob_match_with_case(pattern, text, false)
 }
 
-fn process_name_match(pattern: &str, meta: &RequestMeta) -> bool {
+fn process_name_match(pattern: &str, include_children: bool, meta: &RequestMeta) -> bool {
     process_name_match_in(HOST_PATHS, pattern, meta)
+        || include_children
+            && meta.process_origins.iter().any(|origin| {
+                identity_name_match(
+                    HOST_PATHS,
+                    pattern,
+                    origin.name.as_deref(),
+                    origin.path.as_deref(),
+                )
+            })
 }
 
 /// An absolute pattern matches the executable path, as a prefix when it ends
 /// with a separator; any other pattern matches the executable name. Both forms
 /// ignore case on every platform while retaining host separator semantics.
 pub(super) fn process_name_match_in(style: PathStyle, pattern: &str, meta: &RequestMeta) -> bool {
+    identity_name_match(
+        style,
+        pattern,
+        meta.process_name.as_deref(),
+        meta.process_path.as_deref(),
+    )
+}
+
+fn identity_name_match(
+    style: PathStyle,
+    pattern: &str,
+    name: Option<&str>,
+    path: Option<&str>,
+) -> bool {
     if style.is_absolute(pattern) {
-        return meta.process_path.as_deref().is_some_and(|path| {
+        return path.is_some_and(|path| {
             if pattern.ends_with(|character| style.is_separator(character)) {
                 style.starts_with(path, pattern)
             } else {
@@ -111,9 +134,7 @@ pub(super) fn process_name_match_in(style: PathStyle, pattern: &str, meta: &Requ
             }
         });
     }
-    meta.process_name
-        .as_deref()
-        .is_some_and(|name| process_glob_match(PathStyle::Windows, pattern, name))
+    name.is_some_and(|name| process_glob_match(PathStyle::Windows, pattern, name))
 }
 
 fn process_glob_match(style: PathStyle, pattern: &str, text: &str) -> bool {
@@ -476,9 +497,10 @@ impl<'a> MatchCtx<'a> {
             MatchCond::UrlRegex { re, extended } => {
                 MatchState::from_bool(self.url_regex_match(re, *extended))
             }
-            MatchCond::ProcessName { pattern } => {
-                MatchState::from_bool(process_name_match(pattern, self.meta))
-            }
+            MatchCond::ProcessName {
+                pattern,
+                include_children,
+            } => MatchState::from_bool(process_name_match(pattern, *include_children, self.meta)),
             MatchCond::ProcessPath { pattern } => MatchState::from_bool(
                 self.meta
                     .process_path
@@ -729,7 +751,11 @@ impl<'a> MatchCtx<'a> {
                 .map(|ua| case_sensitive_glob_match(pattern, ua))
                 .unwrap_or(false),
             MatchRule::UrlRegex { re, extended, .. } => self.url_regex_match(re, *extended),
-            MatchRule::ProcessName { pattern, .. } => process_name_match(pattern, self.meta),
+            MatchRule::ProcessName {
+                pattern,
+                include_children,
+                ..
+            } => process_name_match(pattern, *include_children, self.meta),
             MatchRule::ProcessPath { pattern, .. } => self
                 .meta
                 .process_path

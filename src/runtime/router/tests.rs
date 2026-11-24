@@ -2541,6 +2541,54 @@ fn process_name_supports_filename_path_and_bundle_modes() {
 
 #[cfg(unix)]
 #[test]
+fn include_children_matches_the_processes_a_flow_works_for() {
+    let service = RequestMeta {
+        host: "example.test".into(),
+        port: 443,
+        process_name: Some("Mock Networking".into()),
+        process_path: Some("/System/Library/Mock/Mock Networking".into()),
+        process_origins: vec![crate::runtime::router::ProcessIdentity {
+            name: Some("MockBrowser".into()),
+            path: Some("/Applications/MockBrowser.app/Contents/MacOS/MockBrowser".into()),
+        }],
+        ..Default::default()
+    };
+    for rule in [
+        "PROCESS-NAME,MockBrowser,PROXY,include-children",
+        "PROCESS-NAME,mock*,PROXY,INCLUDE-CHILDREN",
+        "PROCESS-NAME,/Applications/MockBrowser.app/,PROXY,include-children",
+        "AND,((PROCESS-NAME,MockBrowser,include-children),(DOMAIN,example.test)),PROXY",
+    ] {
+        assert_eq!(
+            router(&format!("[Rule]\n{rule}\nFINAL,DIRECT\n")).match_policy(&service),
+            "PROXY",
+            "{rule}"
+        );
+    }
+    for rule in [
+        "PROCESS-NAME,MockBrowser,PROXY",
+        "PROCESS-NAME,/Applications/MockBrowser.app/,PROXY",
+        "PROCESS-NAME,OtherApp,PROXY,include-children",
+    ] {
+        assert_eq!(
+            router(&format!("[Rule]\n{rule}\nFINAL,DIRECT\n")).match_policy(&service),
+            "DIRECT",
+            "{rule}"
+        );
+    }
+    let shared_daemon = RequestMeta {
+        process_origins: Vec::new(),
+        ..service
+    };
+    assert_eq!(
+        router("[Rule]\nPROCESS-NAME,MockBrowser,PROXY,include-children\nFINAL,DIRECT\n")
+            .match_policy(&shared_daemon),
+        "DIRECT"
+    );
+}
+
+#[cfg(unix)]
+#[test]
 fn process_paths_ignore_case_without_accepting_posix_backslash_separators() {
     let meta = RequestMeta {
         host: "example.test".into(),

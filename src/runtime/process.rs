@@ -17,7 +17,7 @@
 mod windows;
 
 use crate::runtime::capture::gateway::GatewayClientScope;
-use crate::runtime::router::RequestMeta;
+use crate::runtime::router::{ProcessIdentity, RequestMeta};
 use futures_util::FutureExt;
 use futures_util::future::{BoxFuture, Shared};
 use std::net::{IpAddr, SocketAddr};
@@ -38,6 +38,9 @@ const PROCESS_LOOKUP_CONCURRENCY: usize = 4;
 #[cfg(any(target_os = "linux", target_os = "macos", windows))]
 const MAX_WAITING_LOOKUPS: usize = 4_096;
 const MAX_METADATA_TEXT_BYTES: usize = 4_096;
+/// How many processes a flow's process may be attributed to on top of its own.
+#[cfg(any(target_os = "linux", target_os = "macos", test))]
+const MAX_PROCESS_ORIGINS: usize = 8;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum TransportProtocol {
@@ -122,6 +125,9 @@ pub struct ProcessMetadata {
     pub cgroup: Option<String>,
     pub container: Option<String>,
     pub lookup: String,
+    /// Processes this one works for, nearest first; see
+    /// [`RequestMeta::process_origins`].
+    pub origins: Vec<ProcessIdentity>,
     /// Background lookup that routing did not wait for.
     pub(crate) deferred: Option<DeferredProcessLookup>,
 }
@@ -135,6 +141,7 @@ impl PartialEq for ProcessMetadata {
             && self.cgroup == other.cgroup
             && self.container == other.container
             && self.lookup == other.lookup
+            && self.origins == other.origins
     }
 }
 
@@ -180,6 +187,7 @@ impl ProcessMetadata {
         let current = self.current();
         meta.process_name.clone_from(&current.name);
         meta.process_path.clone_from(&current.path);
+        meta.process_origins.clone_from(&current.origins);
         meta.process_cgroup.clone_from(&current.cgroup);
     }
 
@@ -814,6 +822,10 @@ fn process_metadata(pid: u32, pid_dir: &Path) -> ProcessMetadata {
         });
     let cgroup = read_cgroup(&pid_dir.join("cgroup"));
     let container = cgroup.as_deref().and_then(container_from_cgroup);
+    let origins = pid_dir
+        .parent()
+        .map(|proc_root| linux_process_origins(proc_root, pid))
+        .unwrap_or_default();
     ProcessMetadata {
         pid: Some(pid),
         uid: None,
@@ -822,8 +834,47 @@ fn process_metadata(pid: u32, pid_dir: &Path) -> ProcessMetadata {
         cgroup,
         container,
         lookup: "matched".into(),
+        origins,
         deferred: None,
     }
+}
+
+/// The processes that launched `pid`, nearest first, up to but not
+/// including init.
+#[cfg(any(target_os = "linux", test))]
+fn linux_process_origins(proc_root: &Path, pid: u32) -> Vec<ProcessIdentity> {
+    let mut origins = Vec::new();
+    let mut seen = vec![pid];
+    let mut current = pid;
+    while origins.len() < MAX_PROCESS_ORIGINS {
+        let Some(parent) = linux_parent_pid(&proc_root.join(current.to_string())) else {
+            break;
+        };
+        if parent <= 1 || seen.contains(&parent) {
+            break;
+        }
+        seen.push(parent);
+        let parent_dir = proc_root.join(parent.to_string());
+        let path = std::fs::read_link(parent_dir.join("exe"))
+            .ok()
+            .map(|path| bounded_text(path.to_string_lossy().as_ref()));
+        let name = std::fs::read_to_string(parent_dir.join("comm"))
+            .ok()
+            .map(|name| bounded_text(name.trim()))
+            .filter(|name| !name.is_empty());
+        origins.push(ProcessIdentity { name, path });
+        current = parent;
+    }
+    origins
+}
+
+/// The parent pid from `/proc/<pid>/stat`, read after the parenthesised
+/// command name, which may itself contain spaces and parentheses.
+#[cfg(any(target_os = "linux", test))]
+fn linux_parent_pid(pid_dir: &Path) -> Option<u32> {
+    let stat = std::fs::read_to_string(pid_dir.join("stat")).ok()?;
+    let (_, rest) = stat.rsplit_once(')')?;
+    rest.split_whitespace().nth(1)?.parse().ok()
 }
 
 #[cfg(any(target_os = "linux", test))]
@@ -1189,6 +1240,25 @@ fn process_socket_scores(
 
 #[cfg(target_os = "macos")]
 fn macos_process_metadata(pid: u32) -> ProcessMetadata {
+    let ProcessIdentity { name, path } = macos_process_identity(pid);
+    ProcessMetadata {
+        pid: Some(pid),
+        uid: None,
+        name,
+        path,
+        cgroup: None,
+        container: None,
+        lookup: "matched".into(),
+        origins: macos_process_origins(pid)
+            .into_iter()
+            .map(macos_process_identity)
+            .collect(),
+        deferred: None,
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn macos_process_identity(pid: u32) -> ProcessIdentity {
     let mut path_buf = vec![0_u8; libc::PROC_PIDPATHINFO_MAXSIZE as usize];
     let path_len = unsafe {
         libc::proc_pidpath(
@@ -1228,16 +1298,75 @@ fn macos_process_metadata(pid: u32) -> ProcessMetadata {
                 .and_then(|path| Path::new(path).file_name())
                 .map(|name| bounded_text(&name.to_string_lossy()))
         });
-    ProcessMetadata {
-        pid: Some(pid),
-        uid: None,
-        name,
-        path,
-        cgroup: None,
-        container: None,
-        lookup: "matched".into(),
-        deferred: None,
+    ProcessIdentity { name, path }
+}
+
+/// The processes `pid` works for, nearest first: the app the system holds
+/// responsible for it, which covers XPC services such as WebKit networking,
+/// then the processes that launched it. A launchd daemon serving many apps is
+/// its own responsible process and has no parent but launchd, so it is
+/// attributed to none of them.
+#[cfg(target_os = "macos")]
+fn macos_process_origins(pid: u32) -> Vec<u32> {
+    let mut origins = Vec::new();
+    let mut seen = vec![pid];
+    if let Some(responsible) = macos_responsible_pid(pid)
+        && responsible > 1
+        && !seen.contains(&responsible)
+    {
+        seen.push(responsible);
+        origins.push(responsible);
     }
+    let mut current = pid;
+    while origins.len() < MAX_PROCESS_ORIGINS {
+        let Some(parent) = macos_parent_pid(current) else {
+            break;
+        };
+        if parent <= 1 {
+            break;
+        }
+        current = parent;
+        if !seen.contains(&parent) {
+            seen.push(parent);
+            origins.push(parent);
+        }
+    }
+    origins
+}
+
+#[cfg(target_os = "macos")]
+fn macos_parent_pid(pid: u32) -> Option<u32> {
+    let mut info = std::mem::MaybeUninit::<libc::proc_bsdshortinfo>::zeroed();
+    let size = std::mem::size_of::<libc::proc_bsdshortinfo>() as i32;
+    let written = unsafe {
+        libc::proc_pidinfo(
+            pid as i32,
+            libc::PROC_PIDT_SHORTBSDINFO,
+            0,
+            info.as_mut_ptr().cast(),
+            size,
+        )
+    };
+    (written == size).then(|| unsafe { info.assume_init() }.pbsi_ppid)
+}
+
+/// `responsibility_get_pid_responsible_for_pid`, looked up at run time since
+/// libsystem exports it without a public header.
+#[cfg(target_os = "macos")]
+fn macos_responsible_pid(pid: u32) -> Option<u32> {
+    type Responsible = unsafe extern "C" fn(libc::pid_t) -> libc::pid_t;
+    static RESPONSIBLE: std::sync::OnceLock<Option<Responsible>> = std::sync::OnceLock::new();
+    let responsible = (*RESPONSIBLE.get_or_init(|| {
+        let symbol = unsafe {
+            libc::dlsym(
+                libc::RTLD_DEFAULT,
+                c"responsibility_get_pid_responsible_for_pid".as_ptr(),
+            )
+        };
+        (!symbol.is_null())
+            .then(|| unsafe { std::mem::transmute::<*mut libc::c_void, Responsible>(symbol) })
+    }))?;
+    u32::try_from(unsafe { responsible(pid as libc::pid_t) }).ok()
 }
 
 #[cfg(feature = "bench-internals")]
@@ -1720,6 +1849,53 @@ mod tests {
     fn store_net_port(buf: &mut [u8], offset: usize, port: u16) {
         let raw = i32::from(u16::to_be(port));
         buf[offset..offset + 4].copy_from_slice(&raw.to_ne_bytes());
+    }
+
+    #[test]
+    fn linux_origins_follow_parents_up_to_init() {
+        let root = temp_root("process-origins");
+        let _ = std::fs::remove_dir_all(&root);
+        for (pid, comm, stat) in [
+            (300, "mock-child", "300 (mock-child) S 200 300 300"),
+            (200, "mock app", "200 (mock app) x) S 100 200 200"),
+            (100, "mock-shell", "100 (mock-shell) S 1 100 100"),
+        ] {
+            let dir = root.join(pid.to_string());
+            std::fs::create_dir_all(&dir).unwrap();
+            std::fs::write(dir.join("comm"), format!("{comm}\n")).unwrap();
+            std::fs::write(dir.join("stat"), stat).unwrap();
+        }
+        let origins = linux_process_origins(&root, 300);
+        let _ = std::fs::remove_dir_all(&root);
+        assert_eq!(
+            origins
+                .iter()
+                .map(|origin| origin.name.as_deref())
+                .collect::<Vec<_>>(),
+            [Some("mock app"), Some("mock-shell")]
+        );
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_launched_child_works_for_this_process() {
+        let mut child = std::process::Command::new("/bin/sleep")
+            .arg("5")
+            .spawn()
+            .unwrap();
+        let origins = macos_process_origins(child.id());
+        let _ = child.kill();
+        let _ = child.wait();
+        assert!(origins.contains(&std::process::id()), "{origins:?}");
+        assert!(!origins.contains(&child.id()));
+        assert!(!origins.contains(&1));
+        let metadata = macos_process_metadata(std::process::id());
+        assert!(
+            !metadata
+                .origins
+                .iter()
+                .any(|origin| origin.path == metadata.path)
+        );
     }
 
     #[cfg(target_os = "macos")]

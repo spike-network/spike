@@ -444,6 +444,7 @@ pub(super) enum MatchRule {
     ProcessName {
         pattern: String,
         policy: String,
+        include_children: bool,
     },
     ProcessPath {
         pattern: String,
@@ -567,6 +568,7 @@ pub(super) enum MatchCond {
     },
     ProcessName {
         pattern: String,
+        include_children: bool,
     },
     ProcessPath {
         pattern: String,
@@ -863,6 +865,7 @@ fn compile_rule_with_modifiers(rule: &ParsedRule, inherited: InheritedModifiers)
         "PROCESS-NAME" => MatchRule::ProcessName {
             pattern: value.to_string(),
             policy,
+            include_children: has_flag(&rule.flags, "include-children"),
         },
         "PROCESS-PATH" => MatchRule::ProcessPath {
             pattern: value.to_string(),
@@ -1103,7 +1106,14 @@ fn compile_cond_from_text(text: &str, inherited: InheritedModifiers) -> MatchCon
         MatchRule::IpAsnUnknown { no_resolve, .. } => MatchCond::IpAsnUnknown { no_resolve },
         MatchRule::UserAgent { pattern, .. } => MatchCond::UserAgent { pattern },
         MatchRule::UrlRegex { re, extended, .. } => MatchCond::UrlRegex { re, extended },
-        MatchRule::ProcessName { pattern, .. } => MatchCond::ProcessName { pattern },
+        MatchRule::ProcessName {
+            pattern,
+            include_children,
+            ..
+        } => MatchCond::ProcessName {
+            pattern,
+            include_children,
+        },
         MatchRule::ProcessPath { pattern, .. } => MatchCond::ProcessPath { pattern },
         MatchRule::ProcessCgroup { pattern, .. } => MatchCond::ProcessCgroup { pattern },
         MatchRule::MacAddress { address, .. } => MatchCond::MacAddress { address },

@@ -219,6 +219,7 @@ fn process_metadata(pid: u32, mappings: &mut Option<Vec<(String, String)>>) -> P
         cgroup: None,
         container: None,
         lookup: "matched".into(),
+        origins: Vec::new(),
         deferred: None,
     }
 }

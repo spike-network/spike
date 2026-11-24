@@ -40,6 +40,7 @@ pub const FLAG_MODIFIERS: &[&str] = &[
     "dns-failed",       // FINAL,POLICY,dns-failed — permit FINAL after DNS failure
     "extended-routing", // occasional
     "pre-matching",     // evaluate before DNS / early in the rule pipeline
+    "include-children", // PROCESS-NAME: also match processes working for the app
 ];
 
 pub static RULE_TYPES: &[RuleTypeSchema] = &[
@@ -101,7 +102,7 @@ pub static RULE_TYPES: &[RuleTypeSchema] = &[
     RuleTypeSchema {
         name: "PROCESS-NAME",
         arity: RuleArity::ValuePolicy,
-        modifiers: &[],
+        modifiers: &["include-children"],
     },
     RuleTypeSchema {
         name: "PROCESS-PATH",

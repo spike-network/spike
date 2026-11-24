@@ -169,6 +169,13 @@ impl Default for OutboundState {
     }
 }
 
+/// A process's name and executable path, as far as they are known.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ProcessIdentity {
+    pub name: Option<String>,
+    pub path: Option<String>,
+}
+
 /// Per-request context for matching.
 #[derive(Debug, Clone, Default)]
 pub struct RequestMeta {
@@ -189,6 +196,10 @@ pub struct RequestMeta {
     pub http_host: Option<String>,
     pub process_name: Option<String>,
     pub process_path: Option<String>,
+    /// Processes the flow's process works for, nearest first: the app
+    /// responsible for it and the processes that launched it. Matched by
+    /// `PROCESS-NAME,…,include-children`.
+    pub process_origins: Vec<ProcessIdentity>,
     /// Linux cgroup path for locally captured transparent traffic.
     pub process_cgroup: Option<String>,
     /// Canonical uppercase colon-separated MAC for a same-L2 gateway client.

@@ -402,6 +402,8 @@ const RULE_MODIFIER_CAPABILITIES: &[CapabilityRegistration] = &[
     registered("dns-failed", CapabilityStatus::Active),
     registered("extended-routing", CapabilityStatus::ParseOnly),
     registered("pre-matching", CapabilityStatus::Active),
+    // Processes working for an app are known on macOS and Linux, not Windows.
+    registered("include-children", CapabilityStatus::Partial),
 ];
 
 const fn classified(status: CapabilityStatus, reason: &'static str) -> Classification {
@@ -2488,6 +2490,7 @@ fn rule_modifier_classification(rule_type: &str, name: &str) -> Classification {
             registered
         }
         "dns-failed" if rule_type == "FINAL" => registered,
+        "include-children" if rule_type == "PROCESS-NAME" => registered,
         "pre-matching"
             if matches!(
                 rule_type,
