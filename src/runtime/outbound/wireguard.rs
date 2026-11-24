@@ -4064,7 +4064,9 @@ mod tests {
                     }
                     TunnResult::WriteToTunnelV4(packet, _) => {
                         let ip = Ipv4Packet::new_checked(&*packet).unwrap();
-                        let Ok(tcp) = TcpPacket::new_checked(ip.payload()) else { continue };
+                        let Ok(tcp) = TcpPacket::new_checked(ip.payload()) else {
+                            continue;
+                        };
                         if !(tcp.syn() && !tcp.ack()) {
                             continue;
                         }
@@ -4113,7 +4115,11 @@ mod tests {
             format!("{error:#}").contains("Connection refused"),
             "{error:#}"
         );
-        assert_eq!(syns.load(Ordering::Acquire), 1, "a refusal must not be retried");
+        assert_eq!(
+            syns.load(Ordering::Acquire),
+            1,
+            "a refusal must not be retried"
+        );
         drop(session);
     }
 
