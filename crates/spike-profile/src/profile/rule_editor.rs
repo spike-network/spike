@@ -459,6 +459,7 @@ mod tests {
             "URL-REGEX,\"^https://example.test/a,b$\",\"Group With Space\",no-resolve,notification-text=\"one, two\",extended-matching",
             "DEST-PORT,>=49152,DIRECT",
             "FINAL,DIRECT,dns-failed",
+            "PROCESS-NAME,MockApp,DIRECT,include-children",
         ] {
             let definition = parse_rule_definition(body).unwrap();
             let encoded = serialize_rule_definition(&definition).unwrap();
