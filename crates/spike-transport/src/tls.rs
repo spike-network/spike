@@ -1,9 +1,13 @@
 //! Shared client TLS configuration, identities and stream wrapping.
 
 use super::stream::AnyStream;
-use anyhow::{Context, Result, bail};
+use crate::hpke::SUITES;
+use anyhow::{Context, Result, bail, ensure};
 use rustls::ClientConfig;
-use rustls_pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer, ServerName};
+use rustls::client::EchConfig;
+use rustls_pki_types::{
+    CertificateDer, EchConfigListBytes, PrivateKeyDer, PrivatePkcs8KeyDer, ServerName,
+};
 use sha2::{Digest, Sha256};
 use std::collections::HashMap;
 use std::fmt;
@@ -291,8 +295,27 @@ pub fn cached_tls_config_alpn_with_identity(
     get_tls_config(key, client_identity)
 }
 
+/// Largest ECH config list accepted from a profile or a server retry.
+pub(crate) const MAX_ECH_CONFIG_LIST: usize = 65536;
+
+/// Validates an encoded ECH config list and binds it to the supported HPKE
+/// suites.
+pub(crate) fn parse_ech_config_list(bytes: &[u8]) -> Result<EchConfig> {
+    ensure!(
+        (4..=MAX_ECH_CONFIG_LIST).contains(&bytes.len()),
+        "ECH config list size is invalid"
+    );
+    ensure!(
+        usize::from(u16::from_be_bytes([bytes[0], bytes[1]])) == bytes.len() - 2,
+        "ECH config list length does not match"
+    );
+    EchConfig::new(EchConfigListBytes::from(bytes), SUITES)
+        .map_err(|_| anyhow::anyhow!("ECH config list is unsupported"))
+}
+
 pub(super) fn cached_ech_config(
     ech: &[u8],
+    alpn: &[u8],
     skip: bool,
     fingerprint: Option<[u8; 32]>,
 ) -> Result<Arc<ClientConfig>> {
@@ -305,7 +328,7 @@ pub(super) fn cached_ech_config(
             } else {
                 TlsVerifierKey::WebPki
             }),
-        alpn: vec![crate::ech::ALPN.to_vec()],
+        alpn: vec![alpn.to_vec()],
         disable_sni: false,
         client_identity: None,
     };
@@ -337,7 +360,9 @@ fn build_tls_config(
     let provider = tls_provider();
     let builder = if let Some(bytes) = &key.ech {
         ClientConfig::builder_with_provider(provider)
-            .with_ech(rustls::client::EchMode::Enable(crate::ech::parse(bytes)?))
+            .with_ech(rustls::client::EchMode::Enable(parse_ech_config_list(
+                bytes,
+            )?))
             .context("configure ECH TLS 1.3")?
     } else {
         ClientConfig::builder_with_provider(provider)

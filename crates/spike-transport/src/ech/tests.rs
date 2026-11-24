@@ -1,4 +1,5 @@
 use super::*;
+use crate::hpke::SUITES;
 use rustls::crypto::hpke::{EncapsulatedSecret, HpkePrivateKey};
 use std::sync::Arc;
 
@@ -39,15 +40,15 @@ fn extensions(hello: &[u8]) -> Vec<(u16, std::ops::Range<usize>)> {
 #[test]
 fn real_ech_client_hello_decrypts_to_inner_name_and_alpn() {
     let (list, private) = fixture();
-    let config = cached_ech_config(&list, false, None).unwrap();
+    let config = cached_ech_config(&list, ALPN, false, None).unwrap();
     assert!(Arc::ptr_eq(
         &config,
-        &cached_ech_config(&list, false, None).unwrap()
+        &cached_ech_config(&list, ALPN, false, None).unwrap()
     ));
     let (other, _) = fixture();
     assert!(!Arc::ptr_eq(
         &config,
-        &cached_ech_config(&other, false, None).unwrap()
+        &cached_ech_config(&other, ALPN, false, None).unwrap()
     ));
     let mut client =
         rustls::ClientConnection::new(config, ServerName::try_from("inner.example.test").unwrap())
@@ -108,7 +109,7 @@ fn malformed_configs_and_untrusted_retry_values_are_rejected() {
     assert!(EchClient::new(&base64::engine::general_purpose::STANDARD.encode(&list)).is_ok());
     let mut bad = list.clone();
     bad[1] ^= 1;
-    assert!(parse(&bad).is_err());
+    assert!(parse_ech_config_list(&bad).is_err());
     assert!(retry_config(&std::io::Error::other("mock failure")).is_none());
     let rejection = |configs| {
         std::io::Error::other(rustls::Error::PeerIncompatible(

@@ -1,33 +1,16 @@
 //! Authenticated ECH-only TLS transport. No GREASE or non-ECH retry path.
 
-use crate::{AnyStream, hpke::SUITES, tls::cached_ech_config};
+use crate::AnyStream;
+use crate::tls::{MAX_ECH_CONFIG_LIST, cached_ech_config, parse_ech_config_list};
 use anyhow::{Context, Result, bail, ensure};
 use base64::Engine as _;
 use rustls::internal::msgs::codec::Codec as _;
-use rustls::{
-    client::{EchConfig, EchStatus},
-    pki_types::{EchConfigListBytes, ServerName},
-};
+use rustls::{client::EchStatus, pki_types::ServerName};
 use std::{future::Future, sync::Mutex};
 use tokio_rustls::TlsConnector;
 
 pub const ALPN: &[u8] = b"snell-ech/1";
 const EXPORTER_LABEL: &[u8] = b"EXPORTER-Dler-Snell-Identity-v2";
-const MAX_CONFIG: usize = 65536;
-
-pub(crate) fn parse(bytes: &[u8]) -> Result<EchConfig> {
-    ensure!(
-        (4..=MAX_CONFIG).contains(&bytes.len()),
-        "ECH config list size is invalid"
-    );
-    ensure!(
-        usize::from(u16::from_be_bytes([bytes[0], bytes[1]])) == bytes.len() - 2,
-        "ECH config list length does not match"
-    );
-    EchConfig::new(EchConfigListBytes::from(bytes), SUITES)
-        .map_err(|_| anyhow::anyhow!("ECH config list is unsupported"))
-}
-
 /// Only authenticated server retry configurations replace the in-memory offer.
 pub struct EchClient {
     config: Mutex<Vec<u8>>,
@@ -36,13 +19,13 @@ pub struct EchClient {
 impl EchClient {
     pub fn new(encoded: &str) -> Result<Self> {
         ensure!(
-            !encoded.is_empty() && encoded.len() <= MAX_CONFIG.div_ceil(3) * 4,
+            !encoded.is_empty() && encoded.len() <= MAX_ECH_CONFIG_LIST.div_ceil(3) * 4,
             "ECH config size is invalid"
         );
         let bytes = base64::engine::general_purpose::STANDARD
             .decode(encoded)
             .map_err(|_| anyhow::anyhow!("ECH config is not valid standard Base64"))?;
-        parse(&bytes)?;
+        parse_ech_config_list(&bytes)?;
         Ok(Self {
             config: Mutex::new(bytes),
         })
@@ -65,7 +48,7 @@ impl EchClient {
             .retry(|offer| {
                 // Stock rustls mirrors this ALPN in ClientHelloOuter. Keep the
                 // configuration centralized here until an outer-ALPN API is available.
-                let config = cached_ech_config(&offer, skip_verify, fingerprint);
+                let config = cached_ech_config(&offer, ALPN, skip_verify, fingerprint);
                 let raw = dial();
                 let name = name.clone();
                 async move {
@@ -140,7 +123,7 @@ fn retry_config(error: &std::io::Error) -> Option<Vec<u8>> {
         return None;
     };
     let bytes = configs.get_encoding();
-    parse(&bytes).ok()?;
+    parse_ech_config_list(&bytes).ok()?;
     Some(bytes)
 }
 
