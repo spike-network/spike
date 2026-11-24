@@ -1,6 +1,7 @@
 //! Bounded JavaScript scripting compatible with the public Surge script surface.
 
 mod editor;
+mod editor_logs;
 #[cfg(feature = "scripting")]
 mod engine;
 #[cfg(not(feature = "scripting"))]

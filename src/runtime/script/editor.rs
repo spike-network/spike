@@ -1,3 +1,4 @@
+use super::editor_logs::EditorLogs;
 use super::{ScriptDefinition, ScriptInput, ScriptKind, ScriptRuntime};
 use anyhow::{Result, ensure};
 use serde::{Deserialize, Serialize};
@@ -34,32 +35,6 @@ pub struct ScriptEditorEvaluationResult {
     pub logs: Vec<String>,
     pub logs_truncated: bool,
     pub duration_ms: u64,
-}
-
-#[derive(Debug, Default)]
-#[cfg_attr(not(feature = "scripting"), allow(dead_code))]
-pub(crate) struct EditorLogs {
-    messages: Vec<String>,
-    bytes: usize,
-    truncated: bool,
-}
-
-impl EditorLogs {
-    #[cfg_attr(not(feature = "scripting"), allow(dead_code))]
-    pub(super) fn push(&mut self, message: &str) {
-        if self.messages.len() >= 128 || self.bytes >= 64 * 1024 {
-            self.truncated = true;
-            return;
-        }
-        let available = (64 * 1024 - self.bytes).min(4096);
-        let mut end = message.len().min(available);
-        while !message.is_char_boundary(end) {
-            end -= 1;
-        }
-        self.truncated |= end != message.len();
-        self.bytes += end;
-        self.messages.push(message[..end].into());
-    }
 }
 
 #[derive(Deserialize, Default)]

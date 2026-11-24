@@ -203,7 +203,7 @@ pub(crate) struct ScriptInput {
     pub intent: Option<Value>,
     pub input: Option<Value>,
     pub allow_notification: bool,
-    pub editor_logs: Option<Arc<Mutex<super::editor::EditorLogs>>>,
+    pub editor_logs: Option<Arc<Mutex<super::editor_logs::EditorLogs>>>,
     pub deadline: Option<Instant>,
 }
 
@@ -1048,7 +1048,7 @@ struct HostBindings {
 fn bind_host(
     ctx: &Ctx<'_>,
     host: HostBindings,
-    editor_logs: Option<Arc<Mutex<super::editor::EditorLogs>>>,
+    editor_logs: Option<Arc<Mutex<super::editor_logs::EditorLogs>>>,
     allow_notification: bool,
     control_plane: Option<Weak<dyn crate::runtime::control_hooks::ControlHooks>>,
 ) -> Result<()> {

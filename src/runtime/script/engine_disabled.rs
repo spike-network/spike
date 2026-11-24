@@ -26,7 +26,7 @@ pub(crate) struct ScriptInput {
     pub intent: Option<Value>,
     pub input: Option<Value>,
     pub allow_notification: bool,
-    pub editor_logs: Option<Arc<Mutex<super::editor::EditorLogs>>>,
+    pub editor_logs: Option<Arc<Mutex<super::editor_logs::EditorLogs>>>,
     pub deadline: Option<Instant>,
 }
 
