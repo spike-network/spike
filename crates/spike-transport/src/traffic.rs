@@ -1,7 +1,6 @@
 //! Byte observations at a physical transport boundary, before proxy decoding.
 
 use std::cell::RefCell;
-use std::future::Future;
 use std::io::{self, IoSlice};
 use std::marker::PhantomData;
 use std::pin::Pin;
@@ -38,16 +37,6 @@ impl TcpTrafficContext {
 
     pub fn is_scoped(&self) -> bool {
         self.0.is_some()
-    }
-
-    pub async fn scope<F: Future>(&self, future: F) -> F::Output {
-        if self.0.is_none() && !Self::capture().is_scoped() {
-            return future.await;
-        }
-        crate::tasks::WorkerContext::capture()
-            .with_tcp_traffic(self.clone())
-            .scope(future)
-            .await
     }
 
     pub fn meter(&self, stream: TcpStream) -> MeteredStream<TcpStream> {

@@ -328,3 +328,28 @@ where
 {
     WorkerContext::capture().spawn_blocking(action)
 }
+
+/// Running a future under a traffic context keeps the current worker scope.
+impl crate::TcpTrafficContext {
+    pub async fn scope<F: Future>(&self, future: F) -> F::Output {
+        if !self.is_scoped() && !Self::capture().is_scoped() {
+            return future.await;
+        }
+        WorkerContext::capture()
+            .with_tcp_traffic(self.clone())
+            .scope(future)
+            .await
+    }
+}
+
+impl crate::UdpTrafficContext {
+    pub async fn scope<F: Future>(&self, future: F) -> F::Output {
+        if !self.is_scoped() && !Self::capture().is_scoped() {
+            return future.await;
+        }
+        WorkerContext::capture()
+            .with_udp_traffic(self.clone())
+            .scope(future)
+            .await
+    }
+}

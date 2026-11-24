@@ -1,7 +1,6 @@
 //! Optional observations owned by the runtime using a physical UDP socket.
 
 use std::cell::RefCell;
-use std::future::Future;
 use std::io;
 use std::marker::PhantomData;
 use std::net::SocketAddr;
@@ -74,16 +73,6 @@ impl UdpTrafficContext {
             #[cfg(any(target_os = "linux", windows))]
             sent_route: std::sync::Mutex::new(None),
         }
-    }
-
-    pub async fn scope<F: Future>(&self, future: F) -> F::Output {
-        if self.0.is_none() && !Self::capture().is_scoped() {
-            return future.await;
-        }
-        crate::tasks::WorkerContext::capture()
-            .with_udp_traffic(self.clone())
-            .scope(future)
-            .await
     }
 
     pub fn received(&self, interface: Option<&str>, bytes: usize) {
