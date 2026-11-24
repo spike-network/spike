@@ -1,36 +1,8 @@
 #[cfg(any(target_os = "macos", target_os = "linux", windows))]
-use super::interface_traffic::InterfaceTraffic;
+use super::interface_traffic::{InterfaceTraffic, socket_interface};
 use std::io;
 use std::net::SocketAddr;
 use tokio::net::UdpSocket;
-
-/// macOS reports the socket's last outbound interface after the send. Linux
-/// keeps no such record, so it uses the kernel route for the socket's own keys.
-#[cfg(any(target_os = "macos", target_os = "linux"))]
-pub(super) fn socket_interface(
-    socket: std::os::fd::BorrowedFd<'_>,
-    destination: Option<SocketAddr>,
-) -> Option<String> {
-    #[cfg(target_os = "macos")]
-    let interface = {
-        let _ = destination;
-        spike_transport::last_outbound_interface(socket)
-    };
-    #[cfg(target_os = "linux")]
-    let interface = spike_transport::routed_interface(socket, destination);
-    interface.ok().flatten().map(|interface| interface.name)
-}
-
-#[cfg(windows)]
-pub(super) fn socket_interface(
-    socket: std::os::windows::io::BorrowedSocket<'_>,
-    destination: Option<SocketAddr>,
-) -> Option<String> {
-    spike_transport::routed_interface(socket, destination)
-        .ok()
-        .flatten()
-        .map(|interface| interface.name)
-}
 
 #[cfg(any(target_os = "macos", target_os = "linux", windows))]
 impl InterfaceTraffic {

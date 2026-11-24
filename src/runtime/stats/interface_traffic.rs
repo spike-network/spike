@@ -85,13 +85,13 @@ impl InterfaceTraffic {
         #[cfg(any(target_os = "macos", target_os = "linux"))]
         {
             use std::os::fd::AsFd;
-            let interface = super::interface_udp::socket_interface(stream.as_fd(), None);
+            let interface = socket_interface(stream.as_fd(), None);
             self.record(interface, bytes, received);
         }
         #[cfg(windows)]
         {
             use std::os::windows::io::AsSocket;
-            let interface = super::interface_udp::socket_interface(stream.as_socket(), None);
+            let interface = socket_interface(stream.as_socket(), None);
             self.record(interface, bytes, received);
         }
         #[cfg(not(any(target_os = "macos", target_os = "linux", windows)))]
@@ -109,6 +109,34 @@ impl StreamTrafficObserver<TcpStream> for InterfaceTraffic {
     fn sent(&self, stream: &TcpStream, bytes: usize) {
         self.observe(stream, bytes, false);
     }
+}
+
+/// macOS reports the socket's last outbound interface after the send. Linux
+/// keeps no such record, so it uses the kernel route for the socket's own keys.
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+pub(super) fn socket_interface(
+    socket: std::os::fd::BorrowedFd<'_>,
+    destination: Option<std::net::SocketAddr>,
+) -> Option<String> {
+    #[cfg(target_os = "macos")]
+    let interface = {
+        let _ = destination;
+        spike_transport::last_outbound_interface(socket)
+    };
+    #[cfg(target_os = "linux")]
+    let interface = spike_transport::routed_interface(socket, destination);
+    interface.ok().flatten().map(|interface| interface.name)
+}
+
+#[cfg(windows)]
+pub(super) fn socket_interface(
+    socket: std::os::windows::io::BorrowedSocket<'_>,
+    destination: Option<std::net::SocketAddr>,
+) -> Option<String> {
+    spike_transport::routed_interface(socket, destination)
+        .ok()
+        .flatten()
+        .map(|interface| interface.name)
 }
 
 #[cfg(test)]
