@@ -1,7 +1,7 @@
 //! Shared cleanup helpers for the Linux transparent UDP session tables.
 
 use crate::runtime::capture::tproxy::TproxyUdpReplySocket;
-use crate::runtime::capture::tun_tcp::{TunPacketSink, TunUdpFlow};
+use crate::runtime::capture::tun_packet::{TunPacketSink, TunUdpFlow};
 use crate::runtime::group::{UdpGroupChoice, policy_identity_key};
 use crate::runtime::http_inspect::{QuicHello, QuicHelloAssembler};
 use crate::runtime::inbound::{group_for_policy, proxy_target_host};

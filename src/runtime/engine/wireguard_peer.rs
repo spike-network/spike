@@ -8,7 +8,8 @@ use super::{
     TransparentClient, TransparentPath, handle_scoped_transparent_tcp, handle_transparent_dns_tcp,
 };
 use crate::runtime::capture::gateway::GatewayClientScope;
-use crate::runtime::capture::tun_tcp::{TunPacketSink, TunUdpDatagram, TunUdpFlow};
+use crate::runtime::capture::tun_packet::{TunPacketSink, TunUdpFlow};
+use crate::runtime::capture::tun_tcp::TunUdpDatagram;
 use crate::runtime::capture::udp_session_table::{
     CLOSED_SESSION_PRUNE_INTERVAL, TransparentUdpCapture, TransparentUdpFlow,
     TransparentUdpSessionTable,

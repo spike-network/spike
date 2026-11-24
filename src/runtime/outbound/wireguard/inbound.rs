@@ -8,8 +8,9 @@
 //! replies come back here to be encrypted for the peer.
 
 use super::{NETSTACK_MTU, NETWORK_PACKET_QUEUE, WireGuardConfig};
+use crate::runtime::capture::tun_packet::TunPacketSink;
 use crate::runtime::capture::tun_tcp::{
-    TunPacketSink, TunUdpDatagram, parse_ipv4_udp_packet, parse_ipv6_udp_packet,
+    TunUdpDatagram, parse_ipv4_udp_packet, parse_ipv6_udp_packet,
 };
 use anyhow::{Context, Result};
 use bytes::Bytes;

@@ -134,12 +134,7 @@ pub fn run(scenario: Scenario, idle_flows: usize, duration: Duration) -> Report 
     let (packet_tx, packet_rx) = mpsc::channel(UDP_PACKET_CHANNEL_SIZE);
     let (icmp_tx, _icmp_rx) = mpsc::channel(UDP_PACKET_CHANNEL_SIZE);
     let (commands, command_rx) = mpsc::unbounded_channel();
-    let sink = TunPacketSink {
-        packets: packet_tx,
-        mtu,
-        next_ipv4_id: Arc::new(AtomicU16::new(0)),
-        next_ipv6_id: Arc::new(AtomicU32::new(0)),
-    };
+    let sink = TunPacketSink::new(packet_tx, mtu);
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(2)
         .enable_all()

@@ -13,6 +13,7 @@ pub(crate) mod route_manager;
 pub(crate) mod tproxy;
 pub(crate) mod tproxy_udp;
 pub(crate) mod tun;
+pub(crate) mod tun_packet;
 pub(crate) mod tun_tcp;
 pub(crate) mod tun_udp;
 pub(crate) mod udp_session_table;
