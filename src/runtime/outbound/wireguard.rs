@@ -2240,6 +2240,22 @@ impl WireGuardSession {
                         session: Arc::clone(self),
                     });
                 }
+                // The netstack reports a SYN answered by a reset as a reset
+                // connect, or as a missing socket once it has reaped it. The
+                // port refused the connection; another local port won't help.
+                Ok(Err(
+                    error @ (ts_netstack_smoltcp::netcore::Error::ConnectionReset
+                    | ts_netstack_smoltcp::netcore::Error::Internal(
+                        ts_netstack_smoltcp::netcore::InternalErrorKind::BadSocketHandle,
+                    )),
+                )) => {
+                    tracing::debug!(%remote, %error, "WireGuard TCP connect refused");
+                    return Err(anyhow::Error::new(std::io::Error::new(
+                        std::io::ErrorKind::ConnectionRefused,
+                        "Connection refused",
+                    )))
+                    .with_context(|| format!("WireGuard TCP connect to {remote}"));
+                }
                 Ok(Err(error)) => last_error = Some(anyhow::anyhow!(error)),
                 Err(_) => bail!("WireGuard TCP connect to {remote} timed out after {timeout:?}"),
             }
@@ -4006,6 +4022,141 @@ mod tests {
         assert_eq!(reply.flow.destination, datagram.flow.source);
         assert_eq!(reply.payload, b"pong");
         drop(session);
+    }
+
+    #[tokio::test]
+    async fn refused_peer_port_fails_right_away() {
+        use smoltcp::wire::{Ipv4Packet, TcpControl, TcpPacket};
+        let server_socket = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+        let endpoint = server_socket.local_addr().unwrap();
+        let client_private = x25519::StaticSecret::from([5_u8; 32]);
+        let client_public = x25519::PublicKey::from(&client_private);
+        let server_private = x25519::StaticSecret::from([6_u8; 32]);
+        let server_public = x25519::PublicKey::from(&server_private);
+        let source = profile(&format!(
+            "private-key = {}\n\
+             self-ip = 192.0.2.2\n\
+             peer = (public-key = {}, allowed-ips = 192.0.2.0/24, endpoint = {endpoint})",
+            base64::engine::general_purpose::STANDARD.encode(client_private.to_bytes()),
+            base64::engine::general_purpose::STANDARD.encode(server_public.as_bytes()),
+        ));
+        let config = config_from_profile(&source, "test").unwrap();
+
+        // The peer answers every SYN with a reset, like a host with nothing
+        // listening on the port.
+        let syns = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let peer_syns = Arc::clone(&syns);
+        let peer = tokio::spawn(async move {
+            let mut tunnel = Tunn::new(server_private, client_public, None, None, 79, None);
+            let mut received = vec![0_u8; 2048];
+            let mut output = vec![0_u8; 2048];
+            loop {
+                let (length, client) = server_socket.recv_from(&mut received).await.unwrap();
+                match tunnel.decapsulate(Some(client.ip()), &received[..length], &mut output) {
+                    TunnResult::WriteToNetwork(data) => {
+                        server_socket.send_to(data, client).await.unwrap();
+                        let mut flush = vec![0_u8; 2048];
+                        while let TunnResult::WriteToNetwork(data) =
+                            tunnel.decapsulate(None, &[], &mut flush)
+                        {
+                            server_socket.send_to(data, client).await.unwrap();
+                        }
+                    }
+                    TunnResult::WriteToTunnelV4(packet, _) => {
+                        let ip = Ipv4Packet::new_checked(&*packet).unwrap();
+                        let Ok(tcp) = TcpPacket::new_checked(ip.payload()) else { continue };
+                        if !(tcp.syn() && !tcp.ack()) {
+                            continue;
+                        }
+                        peer_syns.fetch_add(1, Ordering::AcqRel);
+                        let from = std::net::SocketAddrV4::new(ip.dst_addr(), tcp.dst_port());
+                        let to = std::net::SocketAddrV4::new(ip.src_addr(), tcp.src_port());
+                        let reset = tcp_segment(
+                            from,
+                            to,
+                            TcpControl::Rst,
+                            0,
+                            Some((tcp.seq_number().0 as u32).wrapping_add(1)),
+                        );
+                        let mut sealed = vec![0_u8; 2048];
+                        if let TunnResult::WriteToNetwork(data) =
+                            tunnel.encapsulate(&reset, &mut sealed)
+                        {
+                            server_socket.send_to(data, client).await.unwrap();
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        });
+
+        let metrics = RuntimeMetrics::new();
+        let transports = prepare_direct_transports(&config, None, metrics)
+            .await
+            .unwrap();
+        let session = WireGuardSession::start(config, transports, EcnMode::Off, None)
+            .await
+            .unwrap();
+        let started = tokio::time::Instant::now();
+        let error = session
+            .connect("192.0.2.1", 19_080, Duration::from_secs(10))
+            .await
+            .err()
+            .expect("a refused port must fail");
+        let elapsed = started.elapsed();
+        peer.abort();
+        assert!(
+            elapsed < Duration::from_secs(3),
+            "refusal took {elapsed:?}: {error:#}"
+        );
+        assert!(
+            format!("{error:#}").contains("Connection refused"),
+            "{error:#}"
+        );
+        assert_eq!(syns.load(Ordering::Acquire), 1, "a refusal must not be retried");
+        drop(session);
+    }
+
+    fn tcp_segment(
+        source: std::net::SocketAddrV4,
+        destination: std::net::SocketAddrV4,
+        control: smoltcp::wire::TcpControl,
+        seq: u32,
+        ack: Option<u32>,
+    ) -> Vec<u8> {
+        use smoltcp::phy::ChecksumCapabilities;
+        use smoltcp::wire::{IpAddress, IpProtocol, Ipv4Packet, Ipv4Repr, TcpPacket, TcpRepr};
+        let tcp = TcpRepr {
+            src_port: source.port(),
+            dst_port: destination.port(),
+            control,
+            seq_number: smoltcp::wire::TcpSeqNumber(seq as i32),
+            ack_number: ack.map(|ack| smoltcp::wire::TcpSeqNumber(ack as i32)),
+            window_len: 64_240,
+            window_scale: None,
+            max_seg_size: None,
+            sack_permitted: false,
+            sack_ranges: [None; 3],
+            timestamp: None,
+            payload: &[],
+        };
+        let ip = Ipv4Repr {
+            src_addr: *source.ip(),
+            dst_addr: *destination.ip(),
+            next_header: IpProtocol::Tcp,
+            payload_len: tcp.buffer_len(),
+            hop_limit: 64,
+        };
+        let checksums = ChecksumCapabilities::default();
+        let mut packet = vec![0; ip.buffer_len() + tcp.buffer_len()];
+        ip.emit(&mut Ipv4Packet::new_unchecked(&mut packet), &checksums);
+        tcp.emit(
+            &mut TcpPacket::new_unchecked(&mut packet[ip.buffer_len()..]),
+            &IpAddress::Ipv4(*source.ip()),
+            &IpAddress::Ipv4(*destination.ip()),
+            &checksums,
+        );
+        packet
     }
 
     fn peer_tcp_segment(
