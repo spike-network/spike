@@ -8,7 +8,7 @@
 
 use crate::profile::ast::{Entry, Profile};
 use crate::profile::diag::{Diagnostic, Severity};
-use crate::profile::parse::read_bounded_text;
+use crate::profile::parse::{host_set_reference, read_bounded_text};
 use crate::profile::rule_schema::{
     ParsedRule, parse_rule_line, validate_expanded_pre_matching_rule,
 };
@@ -279,20 +279,6 @@ fn expand_set_reference_with_module(
         report.loaded_local_texts = state.local_sources;
     }
     report
-}
-
-/// Parse a `[Host]` key such as `RULE-SET:path` or `DOMAIN-SET:https://...`.
-pub fn host_set_reference(name: &str) -> Option<(&'static str, &str)> {
-    let name = name.trim();
-    for set_type in ["RULE-SET", "DOMAIN-SET"] {
-        let Some((prefix, reference)) = name.split_once(':') else {
-            continue;
-        };
-        if prefix.eq_ignore_ascii_case(set_type) {
-            return Some((set_type, reference.trim()));
-        }
-    }
-    None
 }
 
 /// Expand all `[Rule]` lines, inlining local RULE-SET / DOMAIN-SET content.

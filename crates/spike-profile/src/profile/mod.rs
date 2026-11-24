@@ -162,7 +162,9 @@ pub use module::{
 };
 pub use named_section_editor::delete_named_profile_section;
 pub use panel::{PanelContent, PanelDefinition, PanelStyle};
-pub use parse::{ParseError, ParseOptions, parse_file, parse_str, profile_source_metadata};
+pub use parse::{
+    ParseError, ParseOptions, host_set_reference, parse_file, parse_str, profile_source_metadata,
+};
 #[doc(hidden)]
 pub use parse::{
     RemoteIncludeDocument, parse_file_with_bound_sources, parse_file_with_local_sources,
@@ -218,8 +220,8 @@ pub use ruleset::{
     ExpandReport, ExpandedRule, ExpandedRuleDeclaration, ExpandedSetScope, RemoteRuleset,
     RulesetSourceReference, RulesetSourceReferences, RulesetSourceTypes, builtin_ruleset,
     collect_remote_ruleset_urls, collect_remote_rulesets, expand_profile_rules,
-    expand_set_reference, expand_set_reference_from_entry, host_set_reference,
-    merge_remote_ruleset, resolve_ruleset_local_path, validate_rulesets,
+    expand_set_reference, expand_set_reference_from_entry, merge_remote_ruleset,
+    resolve_ruleset_local_path, validate_rulesets,
 };
 pub use ruleset_editor::{
     RulesetDefinition, RulesetProfileEntry, RulesetProfileMutation, edit_ruleset_profile_entry,

@@ -1080,10 +1080,24 @@ fn split_kv(code: &str) -> Option<(String, String)> {
     split_kv_at(code, eq)
 }
 
+/// Parse a `[Host]` key such as `RULE-SET:path` or `DOMAIN-SET:https://...`.
+pub fn host_set_reference(name: &str) -> Option<(&'static str, &str)> {
+    let name = name.trim();
+    for set_type in ["RULE-SET", "DOMAIN-SET"] {
+        let Some((prefix, reference)) = name.split_once(':') else {
+            continue;
+        };
+        if prefix.eq_ignore_ascii_case(set_type) {
+            return Some((set_type, reference.trim()));
+        }
+    }
+    None
+}
+
 pub(super) fn host_mapping_equals(code: &str) -> Option<usize> {
     // An unquoted resource reference may contain '='. The spaced
     // assignment delimiter separates it from the DNS mapping value.
-    if super::host_set_reference(code).is_some()
+    if host_set_reference(code).is_some()
         && let Some((equals, _)) = code.char_indices().find(|(index, character)| {
             *character == '='
                 && (code[..*index].ends_with(char::is_whitespace)
