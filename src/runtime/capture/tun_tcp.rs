@@ -8,11 +8,11 @@ use crate::runtime::capture::tun_packet::{
     Ipv4FragmentKey, TunPacketSink, TunPackets, TunUdpFlow, fragment_ipv4_packet,
     internet_checksum, ipv4_fragment_metadata, ipv6_pseudo_header,
 };
-#[cfg(test)]
+#[cfg(all(test, unix))]
 use crate::runtime::capture::tun_packet::{
     encode_ipv4_udp_admin_prohibited, encode_ipv6_udp_admin_prohibited,
 };
-#[cfg(any(test, feature = "bench-internals"))]
+#[cfg(any(all(test, unix), feature = "bench-internals"))]
 use crate::runtime::capture::tun_packet::{encode_ipv4_udp_reply, encode_ipv6_udp_reply};
 use crate::runtime::observability::readiness::RuntimeComponentGuard;
 use crate::runtime::snapshot::RuntimeSnapshot;
