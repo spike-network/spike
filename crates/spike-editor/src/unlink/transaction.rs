@@ -10,6 +10,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
 
 #[cfg(any(unix, windows))]
+mod checkpoint_storage;
 mod managed_graph_checkpoint;
 #[cfg(any(unix, windows))]
 pub use managed_graph_checkpoint::{

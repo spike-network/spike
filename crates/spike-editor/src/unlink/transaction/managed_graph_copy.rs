@@ -1,5 +1,6 @@
 //! Separate local editing and remote seed graphs for managed conversion.
 
+use super::checkpoint_storage::{VERSION as CHECKPOINT_VERSION, write_record};
 use super::*;
 use crate::runtime::provider::cache_generation::CacheGeneration;
 
@@ -304,7 +305,7 @@ pub async fn commit_cached_managed_profile_graph_with_checkpoint(
         None => {
             let receipt =
                 verify_cached_managed_profile_graph_existing_cache(plan, receipts).await?;
-            super::managed_graph_checkpoint::write_cache_commit_intent(
+            write_cache_commit_intent(
                 checkpoint,
                 plan,
                 receipts,
@@ -397,9 +398,7 @@ impl PreparedManagedProfileGraphSeed<'_> {
     ) -> Result<ManagedLinkedCacheReceipt> {
         let plan = self.plan;
         self.commit_inner(receipts, |receipt, generation| {
-            super::managed_graph_checkpoint::write_cache_commit_intent(
-                checkpoint, plan, receipts, generation, receipt,
-            )
+            write_cache_commit_intent(checkpoint, plan, receipts, generation, receipt)
         })
         .await
     }
@@ -1025,13 +1024,45 @@ fn verify_created(
     super::graph_copy::verify_created_files(folder, &files, phase)
 }
 
+/// Written by the cache commit and read back as `CacheCommitRecord` by
+/// `load_managed_graph_cache_commit_checkpoint`.
+#[derive(Serialize)]
+struct CacheCommitRecordRef<'a> {
+    version: u32,
+    plan: &'a CachedManagedProfileGraphPreparation,
+    files: &'a [crate::profile_source_edit::PublishedProfileSource],
+    expected_cache_generation: &'a Path,
+    expected_receipt: &'a ManagedLinkedCacheReceipt,
+}
+
+// Called only after the cache writer has verified its private successor and
+// complete file publication, while it still holds the writer lease.
+fn write_cache_commit_intent(
+    path: &Path,
+    plan: &CachedManagedProfileGraphPreparation,
+    files: &[crate::profile_source_edit::PublishedProfileSource],
+    expected_cache_generation: &Path,
+    expected_receipt: &ManagedLinkedCacheReceipt,
+) -> Result<()> {
+    write_record(
+        path,
+        &CacheCommitRecordRef {
+            version: CHECKPOINT_VERSION,
+            plan,
+            files,
+            expected_cache_generation,
+            expected_receipt,
+        },
+    )
+}
+
 #[cfg(test)]
 mod seed_tests {
     use super::*;
     #[cfg(unix)]
     use crate::unlink::transaction::{
         load_prepared_managed_graph_checkpoint, load_published_managed_graph_checkpoint,
-        managed_graph_checkpoint, save_prepared_managed_graph_checkpoint,
+        save_prepared_managed_graph_checkpoint,
     };
 
     #[cfg(unix)]
@@ -1635,9 +1666,7 @@ mod seed_tests {
                 .unwrap();
                 stage
                     .commit_inner(&files, |receipt, generation| {
-                        managed_graph_checkpoint::write_cache_commit_intent(
-                            &path, &plan, &files, generation, receipt,
-                        )?;
+                        write_cache_commit_intent(&path, &plan, &files, generation, receipt)?;
                         // Exit skips destructors, leaving the durable intent and private generation.
                         std::process::exit(73);
                     })
@@ -1719,9 +1748,7 @@ mod seed_tests {
         let expected_generation = stage.generation.directory().to_path_buf();
         let result = stage
             .commit_inner(&files, |receipt, generation| {
-                managed_graph_checkpoint::write_cache_commit_intent(
-                    &path, &plan, &files, generation, receipt,
-                )?;
+                write_cache_commit_intent(&path, &plan, &files, generation, receipt)?;
                 Err(anyhow!("mock interruption before cache publication"))
             })
             .await;
