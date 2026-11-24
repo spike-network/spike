@@ -410,6 +410,7 @@ fn control_tailscale_status(
                 resolvers: route.resolvers,
             })
             .collect(),
+        unreachable_dns_servers: status.unreachable_dns_servers,
         health_issues: status.health_issues,
         peers: status
             .peers

@@ -557,6 +557,11 @@ pub struct ControlTailscaleStatus {
     /// through the listed restricted nameservers.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub split_dns_routes: Vec<ControlTailscaleSplitDnsRoute>,
+    /// `dns-server` and Split DNS nameservers no peer, subnet route or
+    /// selected exit node reaches; queries to them time out. Empty once they
+    /// become reachable.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub unreachable_dns_servers: Vec<String>,
     pub health_issues: usize,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub peers: Vec<ControlTailscalePeerStatus>,

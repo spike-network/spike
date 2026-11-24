@@ -35,6 +35,7 @@ pub(crate) mod auth_warning;
 pub(crate) mod authorization;
 mod daemon;
 mod daemon_output;
+mod dns_reachability;
 pub(crate) mod identity;
 mod orphan;
 pub(crate) mod publication;
@@ -1012,6 +1013,7 @@ pub(crate) struct TailscaleSession {
     _dynamic_route_sink: Option<Arc<DynamicRouteSink>>,
     magic_dns: Arc<RwLock<MagicDnsRecords>>,
     split_dns: Arc<RwLock<Vec<SplitDnsRoute>>>,
+    dns_reachability: Arc<dns_reachability::DnsReachability>,
     custom_dns: Vec<SocketAddr>,
     prefer_ipv6: bool,
     dns_cache: Mutex<HashMap<String, DnsCacheEntry>>,
@@ -1082,6 +1084,9 @@ pub(crate) struct TailscaleRuntimeStatus {
     pub magic_dns_suffix: Option<String>,
     pub dns_servers: Vec<String>,
     pub split_dns_routes: Vec<SplitDnsRoute>,
+    /// `dns-server` and Split DNS nameservers no peer, subnet route or
+    /// selected exit node reaches.
+    pub unreachable_dns_servers: Vec<String>,
     pub health_issues: usize,
     pub peers: Vec<TailscalePeerStatus>,
     pub error: Option<String>,
@@ -1216,6 +1221,9 @@ impl TailscaleSession {
             _dynamic_route_sink: dynamic_route_sink.map(Arc::new),
             magic_dns: Arc::new(RwLock::new(MagicDnsRecords::default())),
             split_dns: Arc::new(RwLock::new(Vec::new())),
+            dns_reachability: Arc::new(dns_reachability::DnsReachability::new(
+                config.dns_servers.clone(),
+            )),
             custom_dns: config.dns_servers.clone(),
             prefer_ipv6: config.prefer_ipv6,
             dns_cache: Mutex::new(HashMap::new()),
@@ -1228,6 +1236,7 @@ impl TailscaleSession {
             session._dynamic_route_sink.as_deref(),
             &session.magic_dns,
             &session.split_dns,
+            &session.dns_reachability,
             timeout,
         )
         .await?;
@@ -1235,8 +1244,6 @@ impl TailscaleSession {
             binaries.clone(),
             socket_path,
             session._dynamic_route_sink.clone(),
-            Arc::clone(&session.magic_dns),
-            Arc::clone(&session.split_dns),
             timeout,
             Arc::downgrade(&session),
         );
@@ -2137,6 +2144,7 @@ fn configured_runtime_status(
         magic_dns_suffix: None,
         dns_servers: config.dns_servers.iter().map(ToString::to_string).collect(),
         split_dns_routes: Vec::new(),
+        unreachable_dns_servers: Vec::new(),
         health_issues: 0,
         peers: Vec::new(),
         error: None,
@@ -2186,6 +2194,12 @@ async fn session_runtime_status(
         .read()
         .unwrap_or_else(|poisoned| poisoned.into_inner())
         .clone();
+    report.unreachable_dns_servers = session
+        .dns_reachability
+        .unreachable()
+        .iter()
+        .map(ToString::to_string)
+        .collect();
     match session.process_state() {
         TailscaleProcessState::Idle => return report,
         TailscaleProcessState::Failed(error) => {
@@ -3035,6 +3049,7 @@ async fn refresh_dynamic_routes(
     sink: Option<&DynamicRouteSink>,
     magic_dns: &RwLock<MagicDnsRecords>,
     split_dns: &RwLock<Vec<SplitDnsRoute>>,
+    dns_reachability: &dns_reachability::DnsReachability,
     timeout: Duration,
 ) -> Result<()> {
     let value = query_daemon_status(binaries, socket_path, timeout, "dynamic routes").await?;
@@ -3056,6 +3071,12 @@ async fn refresh_dynamic_routes(
         ),
         Err(_) => debug!("Tailscale DNS status query timed out; retaining split DNS routes"),
     }
+    dns_reachability.update(
+        &value,
+        &split_dns
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()),
+    );
     if let Some(sink) = sink {
         let routes = dynamic_routes_from_status(&value);
         let route_count = routes.addresses.len();
@@ -3075,8 +3096,6 @@ fn spawn_dynamic_route_monitor(
     binaries: Binaries,
     socket_path: PathBuf,
     sink: Option<Arc<DynamicRouteSink>>,
-    magic_dns: Arc<RwLock<MagicDnsRecords>>,
-    split_dns: Arc<RwLock<Vec<SplitDnsRoute>>>,
     timeout: Duration,
     session: Weak<TailscaleSession>,
 ) {
@@ -3096,6 +3115,9 @@ fn spawn_dynamic_route_monitor(
                     }
                     return;
                 }
+                let magic_dns = Arc::clone(&session.magic_dns);
+                let split_dns = Arc::clone(&session.split_dns);
+                let dns_reachability = Arc::clone(&session.dns_reachability);
                 drop(session);
                 if let Err(error) = refresh_dynamic_routes(
                     &binaries,
@@ -3103,6 +3125,7 @@ fn spawn_dynamic_route_monitor(
                     sink.as_deref(),
                     &magic_dns,
                     &split_dns,
+                    &dns_reachability,
                     timeout,
                 )
                 .await

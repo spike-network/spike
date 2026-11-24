@@ -6082,6 +6082,13 @@
         "transport": {
           "description": "`direct_or_relay` or `derp_only`.",
           "type": "string"
+        },
+        "unreachable_dns_servers": {
+          "description": "`dns-server` and Split DNS nameservers no peer, subnet route or\nselected exit node reaches; queries to them time out. Empty once they\nbecome reachable.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
         }
       },
       "required": [
