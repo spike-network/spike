@@ -25,6 +25,7 @@ fn workflow_builds_both_supported_linux_architectures_from_tags() {
     assert!(WORKFLOW.contains("actual_version=\"$(qemu-aarch64 \"${binary}\" --version)\""));
     assert!(WORKFLOW.contains("test \"${actual_version}\" = \"spike ${RELEASE_VERSION}"));
     assert!(WORKFLOW.contains("readelf --program-headers"));
+    assert!(WORKFLOW.contains("coordinator_headers"));
 }
 
 #[test]
@@ -102,6 +103,7 @@ fn packager_emits_deterministic_self_describing_archives() {
     for expected in [
         "SOURCE_DATE_EPOCH",
         "refusing to overwrite",
+        "spike-apply",
         "VERSION",
         "README.zh-CN.md",
         "docs/README.md",
