@@ -342,7 +342,7 @@ pub(super) fn smart_order(
             }))
         && let Some(index) = order.iter().position(|member| member == &candidate.member)
     {
-        order.swap(0, index);
+        order[..=index].rotate_right(1);
     }
     for member in avoided {
         push_unique_member(&mut order, &mut ordered_members, member.clone());
@@ -567,5 +567,79 @@ mod tests {
         );
         group.default_member = None;
         assert_eq!(first(&group, &state), None);
+    }
+
+    #[test]
+    fn smart_sticky_promotion_preserves_relative_tier_order() {
+        let profile = parse_str(
+            "[Proxy]\nFastA=direct\nSlowB=direct\nSlowC=direct\nStickyD=direct\n\
+             [Proxy Group]\nSmart=smart,FastA,SlowB,SlowC,StickyD\n",
+            &ParseOptions {
+                expand_includes: false,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let group = PolicyTable::from_profile(&profile)
+            .unwrap()
+            .find_group("Smart")
+            .unwrap()
+            .clone();
+        let now = Instant::now();
+        let site_key = smart_site_key(&group.name, "example.test", "TCP");
+        let mut state = GroupRuntimeState::default();
+        // FastA is preferred (fast, healthy), SlowB/SlowC are healthy untested/other,
+        // and StickyD has a failed availability probe (placed in `failed` tier) but holds
+        // the fastest site record so it is promoted as sticky.
+        for (member, rtt, probe_ok) in [
+            ("FastA", Some(20), Some(true)),
+            ("SlowB", None, None),
+            ("SlowC", None, None),
+            ("StickyD", None, Some(false)),
+        ] {
+            let last_probe = probe_ok.map(|ok| GroupProbeSnapshot {
+                ok,
+                latency_ms: rtt,
+                checked_at_unix_ms: 1,
+            });
+            state.health.insert(
+                health_key(&group.name, member),
+                MemberHealth {
+                    decision: DecisionHealth {
+                        alive: probe_ok != Some(false),
+                        rtt_ms: rtt,
+                        first_data_delay_ms: rtt.map(|ms| ms as f64),
+                        last_probe,
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                },
+            );
+        }
+        state.insert_smart_site(
+            site_key.clone(),
+            SmartSiteRecord {
+                member: "FastA".into(),
+                delay_ms: Some(25),
+                success: true,
+                recorded_at: now - Duration::from_secs(5),
+            },
+        );
+        state.insert_smart_site(
+            site_key,
+            SmartSiteRecord {
+                member: "StickyD".into(),
+                delay_ms: Some(15),
+                success: true,
+                recorded_at: now,
+            },
+        );
+
+        let (order, _) = smart_order(&group, "example.test", "TCP", &state, now, 0);
+        // StickyD moves to front via rotate_right(1), keeping FastA immediately behind it
+        // ahead of SlowB and SlowC (swap(0, 3) would have demoted FastA to the end!).
+        assert_eq!(order[0], "StickyD");
+        assert_eq!(order[1], "FastA");
+        assert_eq!(order.len(), 4);
     }
 }
