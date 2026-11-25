@@ -47,6 +47,19 @@ pub(crate) fn lock(file: &File) -> io::Result<()> {
     }
 }
 
+fn shared_probe(file: &File) -> io::Result<()> {
+    loop {
+        // SAFETY: file owns a valid descriptor for the duration of the call.
+        if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_SH | libc::LOCK_NB) } == 0 {
+            return Ok(());
+        }
+        let error = io::Error::last_os_error();
+        if error.kind() != io::ErrorKind::Interrupted {
+            return Err(error);
+        }
+    }
+}
+
 pub(crate) fn legacy_is_live(owner: &Path) -> bool {
     if fs::symlink_metadata(owner.join("lease")).is_ok() {
         return false;
@@ -63,7 +76,7 @@ pub(crate) fn legacy_is_live(owner: &Path) -> bool {
 
 pub(crate) fn is_live(run: &Path) -> bool {
     match read_regular(&run.join("lifecycle.lock")) {
-        Ok(file) if lock(&file).is_err() => return true,
+        Ok(file) if shared_probe(&file).is_err() => return true,
         Err(error) if error.kind() != io::ErrorKind::NotFound => return true,
         _ => {}
     }
@@ -97,6 +110,18 @@ impl<'a> Lease<'a> {
             .mode(0o600)
             .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
             .open(run.join("lifecycle.lock"))?;
+        let file = if file.as_raw_fd() < 3 {
+            // SAFETY: `file` owns a valid open descriptor; F_DUPFD_CLOEXEC returns
+            // a fresh descriptor >= 3 so inherited stdio never collides with the lease.
+            let duplicated = unsafe { libc::fcntl(file.as_raw_fd(), libc::F_DUPFD_CLOEXEC, 3) };
+            if duplicated == -1 {
+                return Err(io::Error::last_os_error());
+            }
+            // SAFETY: `duplicated` is a newly created owned descriptor.
+            unsafe { File::from_raw_fd(duplicated) }
+        } else {
+            file
+        };
         if !file.metadata()?.is_file() {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
