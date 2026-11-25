@@ -2,12 +2,9 @@
 
 use super::super::external_resources::resource_defines;
 use super::super::module_tasks::StartError;
-use super::super::{
-    ControlPlane, ProviderRefreshRequestError, RuntimeSnapshot, bounded_provider_refresh_error,
-};
+use super::super::{ControlPlane, ProviderRefreshRequestError, bounded_provider_refresh_error};
 use crate::runtime::ControlProviderRefreshItem;
 use crate::runtime::ControlProviderRefreshItemStatus::{Failed, Succeeded};
-use crate::runtime::provider::refresh::ProviderLoadOutcome;
 use futures_util::FutureExt;
 use serde_json::{Map, Value, json};
 use spike_control_types::{
@@ -18,50 +15,6 @@ use std::panic::AssertUnwindSafe;
 use std::sync::{Arc, Mutex};
 
 impl ControlPlane {
-    pub(in crate::runtime::control) fn record_snapshot_provider_loads(
-        &self,
-        snapshot: &RuntimeSnapshot,
-    ) {
-        self.provider_items.retain_inventory(
-            &self
-                .external_provider_inventory(snapshot)
-                .into_iter()
-                .map(|provider| provider.id)
-                .collect(),
-        );
-        self.record_provider_load_outcomes(snapshot, snapshot.take_provider_load_outcomes(), false);
-    }
-
-    test_support_fn! {
-        pub(in crate::runtime::control) fn record_provider_load_outcomes(
-            &self,
-            snapshot: &RuntimeSnapshot,
-            outcomes: Vec<ProviderLoadOutcome>,
-            activation_failed: bool,
-        ) {
-            if outcomes.is_empty() || !std::ptr::eq(snapshot, self.current().as_ref()) {
-                return;
-            }
-            let inventory = self.external_provider_inventory(snapshot);
-            for outcome in outcomes {
-                if activation_failed && outcome.error.is_none() {
-                    continue;
-                }
-                for provider in inventory.iter().filter(|provider| {
-                    provider.source == outcome.source
-                        && match outcome.kind.as_str() {
-                            "policy-path" => provider.type_name == "policy-group",
-                            "geoip" => matches!(provider.type_name.as_str(), "geoip" | "asn"),
-                            kind => kind == provider.type_name,
-                        }
-                }) {
-                    self.provider_items
-                        .finish_loaded(&provider.id, outcome.error.clone());
-                }
-            }
-        }
-    }
-
     pub fn module_update_tasks(&self) -> ControlModuleUpdateTasks {
         self.module_updates.list(self.events.namespace())
     }
