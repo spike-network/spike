@@ -309,12 +309,13 @@ impl SpikeRuntime {
     fn request(&self, request: RuntimeRequest) -> Result<Value> {
         panic_guard::ensure_healthy()?;
         let plane = self.plane()?;
-        let task = self.executor.spawn(request::serve(plane, request));
+        let mut task = self.executor.spawn(request::serve(plane, request));
         self.executor.block_on(async {
             tokio::select! {
                 biased;
-                result = task => result.map_err(join_failure)?,
+                result = &mut task => result.map_err(join_failure)?,
                 () = self.control.shutdown_requested() => {
+                    task.abort();
                     Err(stopping_error())
                 }
             }
@@ -326,20 +327,23 @@ impl SpikeRuntime {
     /// error at once; a request still queued when the runtime is destroyed
     /// completes with the same error as its task is dropped.
     fn request_async(&self, request: RuntimeRequest, completion: RequestCompletion) {
-        if let Err(error) = panic_guard::ensure_healthy() {
-            return completion.finish(Err(error));
-        }
-        let plane = match self.plane() {
-            Ok(plane) => plane,
-            Err(error) => return completion.finish(Err(error)),
-        };
         let control = self.control.clone();
-        let task = self.executor.spawn(request::serve(plane, request));
+        let executor = self.executor.clone();
         self.executor.spawn(async move {
+            let plane = match panic_guard::ensure_healthy()
+                .and_then(|()| control.control_plane().context("engine is not ready"))
+            {
+                Ok(plane) => plane,
+                Err(error) => return completion.finish(Err(error)),
+            };
+            let mut task = executor.spawn(request::serve(plane, request));
             let result = tokio::select! {
                 biased;
-                result = task => result.map_err(join_failure).and_then(|result| result),
-                () = control.shutdown_requested() => Err(stopping_error()),
+                result = &mut task => result.map_err(join_failure).and_then(|result| result),
+                () = control.shutdown_requested() => {
+                    task.abort();
+                    Err(stopping_error())
+                }
             };
             completion.finish(result);
         });
@@ -2236,6 +2240,65 @@ mod tests {
                 .as_str()
                 .unwrap()
                 .contains("parse runtime request")
+        );
+        unsafe { spike_runtime_destroy(runtime) };
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn async_request_not_ready_error_runs_callback_off_calling_thread() {
+        let nonce = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let root = std::env::temp_dir().join(format!(
+            "spike-ffi-async-thread-{}-{nonce}-{}",
+            std::process::id(),
+            NEXT_TEST_ROOT_ID.fetch_add(1, Ordering::Relaxed)
+        ));
+        std::fs::create_dir(&root).unwrap();
+        let profile = root.join("mock.conf");
+        std::fs::write(&profile, "[Rule]\nFINAL,DIRECT\n").unwrap();
+        let config: EmbeddedConfig = serde_json::from_value(json!({
+            "profile_path": profile,
+            "mixed_port": reserve_port(),
+            "cache_dir": root.join("cache"),
+            "state_dir": root.join("state"),
+            "runtime_dir": root.join("run"),
+        }))
+        .unwrap();
+        let runtime = SpikeRuntime::start(config).unwrap();
+        // Force shutdown before wait_until_ready so control_plane() returns an error,
+        // ensuring request_async takes the plane() error branch.
+        runtime.control.force_shutdown();
+
+        let caller_thread = std::thread::current().id();
+        let (tx, rx) = std::sync::mpsc::channel::<(std::thread::ThreadId, String)>();
+        unsafe extern "C" fn record_thread(context: *mut c_void, response: *mut c_char) {
+            let tx = unsafe {
+                Box::from_raw(
+                    context.cast::<std::sync::mpsc::Sender<(std::thread::ThreadId, String)>>(),
+                )
+            };
+            let text = unsafe { CStr::from_ptr(response) }
+                .to_str()
+                .unwrap()
+                .to_owned();
+            unsafe { spike_string_free(response) };
+            tx.send((std::thread::current().id(), text)).unwrap();
+        }
+        let runtime = Box::into_raw(Box::new(runtime));
+        let input = CString::new(r#"{"command":"readiness"}"#).unwrap();
+        let ctx = Box::into_raw(Box::new(tx));
+        unsafe {
+            spike_runtime_request_async(runtime, input.as_ptr(), Some(record_thread), ctx.cast());
+        }
+        let (callback_thread, text) = rx.recv_timeout(Duration::from_secs(10)).unwrap();
+        let envelope: serde_json::Value = serde_json::from_str(&text).unwrap();
+        assert_eq!(envelope["ok"], false);
+        assert_ne!(
+            callback_thread, caller_thread,
+            "request_async callback must run on an executor thread, never synchronously on the caller thread"
         );
         unsafe { spike_runtime_destroy(runtime) };
         let _ = std::fs::remove_dir_all(root);
