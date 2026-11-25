@@ -1,11 +1,14 @@
 //! Optional observations owned by the runtime using a physical UDP socket.
 
 use std::cell::RefCell;
+use std::future::Future;
 use std::io;
 use std::marker::PhantomData;
 use std::net::SocketAddr;
+use std::pin::Pin;
 use std::rc::Rc;
 use std::sync::Arc;
+use std::task::{Context, Poll};
 #[cfg(any(target_os = "linux", windows))]
 use std::time::{Duration, Instant};
 use tokio::net::UdpSocket;
@@ -107,6 +110,51 @@ impl UdpTrafficContext {
         UdpTrafficGuard {
             previous: OBSERVER.with(|slot| slot.replace(self.0.clone())),
             _thread: PhantomData,
+        }
+    }
+
+    /// Running a future under a UDP traffic context keeps the current worker scope.
+    pub async fn scope<F: Future>(&self, future: F) -> F::Output {
+        if !self.is_scoped() && !Self::capture().is_scoped() {
+            return future.await;
+        }
+        ScopedUdpTrafficFuture {
+            future: Some(Box::pin(future)),
+            traffic: self.clone(),
+        }
+        .await
+    }
+}
+
+struct ScopedUdpTrafficFuture<F> {
+    future: Option<Pin<Box<F>>>,
+    traffic: UdpTrafficContext,
+}
+
+impl<F: Future> Future for ScopedUdpTrafficFuture<F> {
+    type Output = F::Output;
+
+    fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
+        let this = self.get_mut();
+        let _guard = this.traffic.enter();
+        let result = this
+            .future
+            .as_mut()
+            .expect("scoped UDP traffic future")
+            .as_mut()
+            .poll(cx);
+        if result.is_ready() {
+            this.future.take();
+        }
+        result
+    }
+}
+
+impl<F> Drop for ScopedUdpTrafficFuture<F> {
+    fn drop(&mut self) {
+        if self.future.is_some() {
+            let _guard = self.traffic.enter();
+            self.future.take();
         }
     }
 }

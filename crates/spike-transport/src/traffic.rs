@@ -1,6 +1,7 @@
 //! Byte observations at a physical transport boundary, before proxy decoding.
 
 use std::cell::RefCell;
+use std::future::Future;
 use std::io::{self, IoSlice};
 use std::marker::PhantomData;
 use std::pin::Pin;
@@ -63,6 +64,51 @@ impl TcpTrafficContext {
         TcpTrafficGuard {
             previous: TCP_OBSERVER.with(|slot| slot.replace(self.0.clone())),
             _thread: PhantomData,
+        }
+    }
+
+    /// Running a future under a TCP traffic context keeps the current worker scope.
+    pub async fn scope<F: Future>(&self, future: F) -> F::Output {
+        if !self.is_scoped() && !Self::capture().is_scoped() {
+            return future.await;
+        }
+        ScopedTcpTrafficFuture {
+            future: Some(Box::pin(future)),
+            traffic: self.clone(),
+        }
+        .await
+    }
+}
+
+struct ScopedTcpTrafficFuture<F> {
+    future: Option<Pin<Box<F>>>,
+    traffic: TcpTrafficContext,
+}
+
+impl<F: Future> Future for ScopedTcpTrafficFuture<F> {
+    type Output = F::Output;
+
+    fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
+        let this = self.get_mut();
+        let _guard = this.traffic.enter();
+        let result = this
+            .future
+            .as_mut()
+            .expect("scoped TCP traffic future")
+            .as_mut()
+            .poll(cx);
+        if result.is_ready() {
+            this.future.take();
+        }
+        result
+    }
+}
+
+impl<F> Drop for ScopedTcpTrafficFuture<F> {
+    fn drop(&mut self) {
+        if self.future.is_some() {
+            let _guard = self.traffic.enter();
+            self.future.take();
         }
     }
 }
