@@ -1,4 +1,4 @@
-use super::{Cli, DirectoryArgs, run_cli};
+use super::{Cli, DirectoryArgs};
 use anyhow::Result;
 use clap::{CommandFactory, Parser, error::ErrorKind};
 use rustyline::completion::{Completer, Pair};
@@ -10,7 +10,10 @@ use rustyline::validate::Validator;
 use rustyline::{Config, Context, Editor, Helper};
 use std::process::ExitCode;
 
-pub(super) fn run_interactive(directories: DirectoryArgs) -> Result<ExitCode> {
+pub(super) fn run_interactive(
+    directories: DirectoryArgs,
+    mut dispatch: impl FnMut(Cli) -> Result<ExitCode>,
+) -> Result<ExitCode> {
     let mut editor = Editor::<CommandCompletion, MemHistory>::with_history(
         Config::default(),
         MemHistory::new(),
@@ -69,7 +72,7 @@ pub(super) fn run_interactive(directories: DirectoryArgs) -> Result<ExitCode> {
         if cli.directories.runtime_dir.is_none() {
             cli.directories.runtime_dir = directories.runtime_dir.clone();
         }
-        if let Err(error) = run_cli(cli, false) {
+        if let Err(error) = dispatch(cli) {
             eprintln!("error: {error:#}");
         }
     }

@@ -1828,7 +1828,7 @@ fn run_cli(cli: Cli, allow_interactive: bool) -> Result<ExitCode> {
         (None, Some(command)) => command,
         (Some(_), Some(_)) => anyhow::bail!("--check cannot be combined with a command"),
         (None, None) if allow_interactive && std::io::stdin().is_terminal() => {
-            return run_interactive(directory_args);
+            return run_interactive(directory_args, |cli| run_cli(cli, false));
         }
         (None, None) => {
             Cli::command().print_help()?;
