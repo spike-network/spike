@@ -2,12 +2,18 @@
 
 mod dial;
 mod engine;
+#[path = "state/history.rs"]
 mod history;
 mod probe;
+#[path = "state/projection.rs"]
 mod projection;
+#[path = "state/selection.rs"]
 mod selection;
+#[path = "state/session_adoption.rs"]
 mod session_adoption;
+#[path = "state/smart_retry.rs"]
 mod smart_retry;
+#[path = "state/state.rs"]
 mod state;
 mod stun;
 mod test_capability;

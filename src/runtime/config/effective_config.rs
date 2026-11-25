@@ -1289,7 +1289,7 @@ mod tests {
             folder.trim_matches('"'),
             "<workspace>/testdata/fixtures/synthetic/",
         );
-        let expected = include_str!("../../testdata/snapshots/effective-config.json").trim();
+        let expected = include_str!("../../../testdata/snapshots/effective-config.json").trim();
         assert_eq!(normalized, expected);
     }
 
@@ -1323,7 +1323,7 @@ mod anytls_cdn_contract_tests {
     #[test]
     fn anytls_cdn_effective_preserves_carrier_and_redacts_credentials() {
         let raw = include_str!(
-            "../../crates/spike-profile/src/profile/proxy_schema/anytls-raw-provider.txt"
+            "../../../crates/spike-profile/src/profile/proxy_schema/anytls-raw-provider.txt"
         );
         let profile = parse_str(&format!("[Proxy]\n{raw}"), &ParseOptions::default()).unwrap();
         let outbounds = effective_outbounds(&profile).unwrap();

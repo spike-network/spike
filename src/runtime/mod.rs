@@ -4,71 +4,117 @@
 // POSIX-only for now, which leaves their shared helpers unused elsewhere.
 #![cfg_attr(not(unix), allow(dead_code))]
 
+#[path = "net/adaptive_quic.rs"]
 mod adaptive_quic;
+#[path = "net/auth.rs"]
 mod auth;
 mod capture;
+#[path = "platform/client_metadata/mod.rs"]
 pub(crate) mod client_metadata;
 pub(crate) mod compat;
 mod control;
+#[path = "platform/device.rs"]
 mod device;
+#[path = "config/directories.rs"]
 mod directories;
+#[path = "core/editor_storage/mod.rs"]
 mod editor_storage;
 #[doc(hidden)]
+#[path = "core/editor_support.rs"]
 pub mod editor_support;
+#[path = "config/effective_config.rs"]
 pub(crate) mod effective_config;
 #[doc(hidden)]
 pub use editor_storage::{ProxyEditorStorage, ProxyEditorStorageLease};
 mod dns;
+#[path = "config/domain_pattern.rs"]
 mod domain_pattern;
+#[path = "platform/embedded_tun.rs"]
 mod embedded_tun;
+#[path = "core/engine/mod.rs"]
 mod engine;
+#[path = "platform/log_file/mod.rs"]
 mod log_file;
 pub use embedded_tun::{EmbeddedTunPlan, prepare_embedded_tun_plan};
+#[path = "config/etc_hosts.rs"]
 mod etc_hosts;
+#[path = "config/general.rs"]
 mod general;
+#[path = "config/geoip.rs"]
 mod geoip;
 pub use geoip::BundledGeodata;
+#[path = "core/control_hooks.rs"]
 pub(crate) mod control_hooks;
 mod group;
+#[path = "core/group_test_tasks.rs"]
 mod group_test_tasks;
+#[path = "core/http_api/mod.rs"]
 pub(crate) mod http_api;
+#[path = "net/http_capture.rs"]
 mod http_capture;
+#[path = "net/http_inspect/mod.rs"]
 mod http_inspect;
 mod inbound;
+#[path = "config/limits.rs"]
 mod limits;
+#[path = "net/listen.rs"]
 mod listen;
+#[path = "net/live_listeners.rs"]
 pub(crate) mod live_listeners;
+#[path = "platform/metered.rs"]
 mod metered;
+#[path = "config/modules/mod.rs"]
 pub(crate) mod modules;
+#[path = "net/network/mod.rs"]
 mod network;
+#[path = "platform/observability/mod.rs"]
 pub(crate) mod observability;
 pub use network::{NetworkUnavailable, WINDOWS_TUN_ADAPTER};
+#[path = "config/ssid_setting.rs"]
 mod ssid_setting;
 pub use control::editor_network::EditorNetworkRevision;
 mod outbound;
+#[path = "core/panel.rs"]
 mod panel;
+#[path = "core/panic_guard.rs"]
 pub mod panic_guard;
+#[path = "config/profile_import.rs"]
 pub mod profile_import;
 pub use panel::PanelTrigger;
 pub use spike_fs::identity as file_identity;
 mod policy;
 use spike_fs::private as private_fs;
+#[path = "platform/process/mod.rs"]
 mod process;
+#[path = "platform/process_path.rs"]
 mod process_path;
 pub use process::{SocketOwnerLookup, SocketOwnerQuery, SocketOwners, set_socket_owner_lookup};
+#[path = "config/provider/mod.rs"]
 mod provider;
+#[path = "net/reject.rs"]
 mod reject;
+#[path = "net/relay/mod.rs"]
 mod relay;
+#[path = "net/router/mod.rs"]
 mod router;
+#[path = "core/script/mod.rs"]
 mod script;
+#[path = "core/snapshot/mod.rs"]
 mod snapshot;
+#[path = "config/state.rs"]
 mod state;
+#[path = "platform/stats/mod.rs"]
 mod stats;
+#[path = "platform/systemd.rs"]
 mod systemd;
+#[path = "core/throughput_tasks.rs"]
 mod throughput_tasks;
+#[path = "net/transport/mod.rs"]
 pub(crate) mod transport;
 pub(crate) mod udp_relay;
+#[path = "net/url_pattern.rs"]
 pub(crate) mod url_pattern;
+#[path = "core/user_error.rs"]
 pub mod user_error;
 
 /// Install the process-level rustls crypto provider (ring) once.
