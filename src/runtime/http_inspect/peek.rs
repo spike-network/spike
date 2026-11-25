@@ -1,9 +1,7 @@
 //! Bounded ClientHello/SNI and HTTP Host peeks for transparent and SOCKS IP flows.
 
-use std::pin::Pin;
-use std::task::{Context, Poll};
 use std::time::Duration;
-use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, ReadBuf};
+use tokio::io::{AsyncRead, AsyncReadExt};
 use tokio::time::{Instant, timeout_at};
 
 pub(crate) const MAX_PEEK_BYTES: usize = 16 * 1024;
@@ -69,72 +67,7 @@ pub(crate) fn prefix_protocol(prefix: &[u8]) -> &'static str {
     }
 }
 
-/// Stream that replays a previously peeked prefix, then the inner I/O.
-pub(crate) struct PrefixedStream<S> {
-    inner: S,
-    prefix: Vec<u8>,
-}
-
-impl<S> PrefixedStream<S> {
-    pub(crate) fn new(inner: S, prefix: Vec<u8>) -> Self {
-        Self { inner, prefix }
-    }
-
-    #[cfg(target_os = "linux")]
-    pub(crate) fn get_ref(&self) -> &S {
-        &self.inner
-    }
-
-    #[cfg(target_os = "linux")]
-    pub(crate) fn get_mut(&mut self) -> &mut S {
-        &mut self.inner
-    }
-
-    #[cfg(target_os = "linux")]
-    pub(crate) fn take_prefix(&mut self) -> Vec<u8> {
-        std::mem::take(&mut self.prefix)
-    }
-}
-
-impl<S: AsyncRead + Unpin> AsyncRead for PrefixedStream<S> {
-    fn poll_read(
-        mut self: Pin<&mut Self>,
-        context: &mut Context<'_>,
-        buffer: &mut ReadBuf<'_>,
-    ) -> Poll<std::io::Result<()>> {
-        if !self.prefix.is_empty() {
-            let read = self.prefix.len().min(buffer.remaining());
-            buffer.put_slice(&self.prefix[..read]);
-            self.prefix.drain(..read);
-            return Poll::Ready(Ok(()));
-        }
-        Pin::new(&mut self.inner).poll_read(context, buffer)
-    }
-}
-
-impl<S: AsyncWrite + Unpin> AsyncWrite for PrefixedStream<S> {
-    fn poll_write(
-        mut self: Pin<&mut Self>,
-        context: &mut Context<'_>,
-        buffer: &[u8],
-    ) -> Poll<std::io::Result<usize>> {
-        Pin::new(&mut self.inner).poll_write(context, buffer)
-    }
-
-    fn poll_flush(
-        mut self: Pin<&mut Self>,
-        context: &mut Context<'_>,
-    ) -> Poll<std::io::Result<()>> {
-        Pin::new(&mut self.inner).poll_flush(context)
-    }
-
-    fn poll_shutdown(
-        mut self: Pin<&mut Self>,
-        context: &mut Context<'_>,
-    ) -> Poll<std::io::Result<()>> {
-        Pin::new(&mut self.inner).poll_shutdown(context)
-    }
-}
+pub(crate) use crate::runtime::transport::PrefixedStream;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Classify {

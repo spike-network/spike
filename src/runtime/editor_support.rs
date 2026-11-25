@@ -199,7 +199,7 @@ pub mod provider {
         pub use crate::runtime::provider::cache_generation::{CacheGeneration, CacheRead};
     }
     pub mod policy_path {
-        pub use crate::runtime::provider::policy_path::read_editor_policy_path_binding;
+        pub use crate::runtime::policy::read_editor_policy_path_binding;
     }
     #[cfg(any(test, feature = "test-support"))]
     pub mod refresh {

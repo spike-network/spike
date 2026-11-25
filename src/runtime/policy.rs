@@ -1827,7 +1827,7 @@ fn leaf_from_proxy_body_with_keystore(
     }
     let test_url = param_str(&p, "test-url").filter(|value| !value.is_empty());
     if let Some(url) = &test_url {
-        crate::runtime::group::validate_probe_url(url).context("invalid policy test-url")?;
+        crate::runtime::url_pattern::validate_probe_url(url).context("invalid policy test-url")?;
     }
     let test_timeout = match param_str(&p, "test-timeout") {
         Some(value) => Some(
@@ -1924,6 +1924,47 @@ pub fn import_share_links(text: &str) -> Vec<crate::profile::ShareLinkImport> {
         }
     }
     imports
+}
+
+/// Cache-only observations through the same loader and compiler as the draft.
+/// Keep the generation pinned across both reads; no runtime is constructed.
+pub async fn read_editor_policy_path_binding(
+    profile: &Profile,
+    base_dir: &std::path::Path,
+    cache_root: &std::path::Path,
+) -> Result<blake3::Hash> {
+    let unavailable =
+        || anyhow::anyhow!("Editor policy sources are unavailable or invalid; reload the sources");
+    let lease = crate::runtime::provider::cache_generation::CacheRead::open(cache_root)
+        .await
+        .map_err(|_| unavailable())?;
+    let opts = crate::runtime::provider::policy_path::PolicyPathLoadOptions {
+        base_dir: base_dir.to_owned(),
+        cache_dir: lease.root.join("policy-path"),
+        cache_only: true,
+        allow_stale_on_error: false,
+        ..Default::default()
+    };
+    let mut policy = crate::runtime::provider::remote_cache::RemoteFetchPolicy::default();
+    policy.pinned_cache = true;
+    let mut bindings = Vec::with_capacity(2);
+    for _ in 0..2 {
+        let mut table = PolicyTable::from_profile(profile).map_err(|_| unavailable())?;
+        let report = table
+            .load_editor_policy_paths(opts.clone(), &policy)
+            .await
+            .map_err(|_| unavailable())?;
+        anyhow::ensure!(
+            report.ok() && report.skipped_lines == 0,
+            "Editor policy sources are unavailable or invalid; reload the sources"
+        );
+        bindings.push(table.policy_path_content_binding());
+    }
+    anyhow::ensure!(
+        bindings[0] == bindings[1],
+        "Editor policy sources changed; reload the sources"
+    );
+    Ok(bindings[0])
 }
 
 /// Back-compat helper used by tests.

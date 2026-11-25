@@ -17,7 +17,7 @@ use crate::runtime::dns::{
 };
 use crate::runtime::outbound::EcnMode;
 use crate::runtime::stats::{MeteredUdpSocket, RuntimeMetrics};
-use crate::runtime::udp_relay::{PolicyDatagram, UdpSessionPacket};
+use crate::runtime::transport::datagram::{PolicyDatagram, UdpSessionPacket};
 use anyhow::{Context, Result, bail};
 use base64::Engine as _;
 use boringtun::noise::{Tunn, TunnResult};

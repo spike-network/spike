@@ -53,6 +53,15 @@ pub(crate) use crate::runtime::router::{
 };
 
 impl ScriptRuntime {
+    pub(crate) fn script_resources(
+        &self,
+    ) -> Vec<crate::runtime::provider::refresh::ScriptResource> {
+        self.definitions()
+            .iter()
+            .filter_map(|script| script.resource.clone())
+            .collect()
+    }
+
     pub(crate) async fn load(
         profile: &Profile,
         base_dir: &Path,

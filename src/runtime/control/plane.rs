@@ -511,11 +511,7 @@ impl ControlPlane {
         let mut next_config = current_config
             .as_ref()
             .clone()
-            .with_outbound_interface(Some(next_binding));
-        if let Some(mut plan) = current_config.helper_tun_plan().cloned() {
-            plan.physical_interface = next_name.clone();
-            next_config = next_config.with_helper_tun_plan(Some(plan));
-        }
+            .with_refreshed_outlet(next_binding, next_name.clone());
         if previous_binding != next_binding && current_config.managed_gateway_enabled() {
             current_config.disable_managed_gateway();
             next_config = next_config.with_gateway_enabled(false)?;
@@ -2676,7 +2672,7 @@ impl ControlPlane {
             &self.directories.cache_dir,
             base_dir,
             &snap.remote_include_resources,
-            snap.scripts.definitions(),
+            &snap.scripts.script_resources(),
             &snap.ruleset_source_references,
         );
         providers.extend(crate::runtime::provider::refresh::list_geodata_providers(
@@ -3192,7 +3188,7 @@ impl ControlPlane {
                 !prepared.general.disable_geoip_db_auto_update,
             )
             .with_remote_includes(&prepared.remote_include_resources, cache_view)
-            .with_scripts(prepared.scripts.definitions(), cache_view);
+            .with_scripts(&prepared.scripts.script_resources(), cache_view);
         }
         let super::reload::SnapshotActivationPlan {
             reload,

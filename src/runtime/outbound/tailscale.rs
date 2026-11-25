@@ -208,7 +208,7 @@ impl fmt::Debug for TailscaleConfig {
             .field("interactive_login", &self.interactive_login)
             .field(
                 "control_url",
-                &crate::runtime::provider::remote_cache::redact_remote_url(&self.control_url),
+                &crate::runtime::url_pattern::redact_remote_url(&self.control_url),
             )
             .field("hostname", &self.hostname)
             .field("derp_only", &self.derp_only)
@@ -1208,7 +1208,7 @@ impl TailscaleSession {
             .with_context(|| format!("Tailscale SOCKS5 listener {socks_address} timed out"))??;
         debug!(
             section = %config.section_name,
-            control_url = %crate::runtime::provider::remote_cache::redact_remote_url(&config.control_url),
+            control_url = %crate::runtime::url_pattern::redact_remote_url(&config.control_url),
             %socks_address,
             "Tailscale policy session ready"
         );

@@ -53,7 +53,6 @@ pub use cache::bench as cache_bench;
 #[doc(hidden)]
 pub use capture::bench as endpoint_bench;
 
-pub use crate::runtime::script::dns_script_names;
 use cache::*;
 #[cfg(test)]
 pub(crate) use config::parse_encrypted_list;

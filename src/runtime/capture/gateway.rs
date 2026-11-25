@@ -9,7 +9,155 @@ use crate::runtime::capture::tun::TunDeviceConfig;
 use crate::runtime::capture::{CaptureIpv6Mode, CapturePlanReport};
 use anyhow::{Context, Result, bail, ensure};
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
 pub use spike_control_types::GatewayClientRestriction;
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct EmbeddedTunPlan {
+    pub schema_version: u32,
+    pub mtu: u32,
+    pub ipv4_address: String,
+    pub ipv6_address: Option<String>,
+    pub physical_interface: String,
+    pub dns_server: String,
+    pub capture_plan: Value,
+}
+
+impl EmbeddedTunPlan {
+    #[cfg(any(target_os = "macos", windows))]
+    pub(crate) fn refresh_physical_interface(&mut self, interface: String) {
+        if valid_outlet(&interface, cfg!(windows)) && self.physical_interface != interface {
+            self.physical_interface = interface;
+        }
+    }
+
+    #[cfg(any(target_os = "macos", windows))]
+    pub(crate) fn compile(profile: &Profile, physical_interface: String) -> Result<Self> {
+        let capture = CapturePlanReport::compile(profile)
+            .plan
+            .context("invalid TUN capture plan")?;
+        // Do not silently promise OS-specific include-all/local semantics that
+        // traditional routes cannot enforce against competing network services.
+        ensure!(
+            !capture.network_scope.include_all_networks
+                && !capture.network_scope.include_local_networks,
+            "traditional TUN does not implement include-all-networks/include-local-networks"
+        );
+        let config = TunDeviceConfig::default().resolve_profile_ipv6(profile)?;
+        let plan = Self {
+            schema_version: 1,
+            mtu: config.mtu,
+            ipv4_address: config.ipv4_address.to_string(),
+            ipv6_address: config.ipv6_address.map(|value| value.to_string()),
+            physical_interface,
+            dns_server: "198.18.0.2".into(),
+            capture_plan: serde_json::to_value(capture)?,
+        };
+        plan.device_config()?;
+        let general = crate::runtime::general::GeneralSettings::from_profile(profile);
+        let mut dns = crate::runtime::dns::DnsConfig::from_general(profile, &general);
+        plan.configure_dns(&mut dns, &general)?;
+        Ok(plan)
+    }
+
+    pub(crate) fn device_config(&self) -> Result<TunDeviceConfig> {
+        ensure!(
+            self.schema_version == 1,
+            "unsupported helper TUN plan version"
+        );
+        ensure!(
+            self.mtu == 1500
+                && self.ipv4_address == "198.18.0.1/15"
+                && self.dns_server == "198.18.0.2",
+            "unexpected TUN interface or DNS settings"
+        );
+        ensure!(
+            self.ipv6_address
+                .as_deref()
+                .is_none_or(|v| v == "fd00:6152::1/64"),
+            "unexpected TUN IPv6 address"
+        );
+        ensure!(
+            valid_outlet(&self.physical_interface, cfg!(windows)),
+            "invalid physical TUN outlet"
+        );
+        Ok(TunDeviceConfig {
+            ipv6_address: self
+                .ipv6_address
+                .as_ref()
+                .map(|v| v.parse())
+                .transpose()
+                .map_err(anyhow::Error::msg)?,
+            ..Default::default()
+        })
+    }
+
+    /// Whether `profile` captures differently from this attached plan. The
+    /// host routes stay on the attached plan until it restarts Enhanced Mode.
+    pub(crate) fn capture_changed(&self, profile: &Profile) -> Result<bool> {
+        let capture = CapturePlanReport::compile(profile)
+            .plan
+            .context("invalid TUN capture plan")?;
+        self.device_config()?;
+        Ok(serde_json::to_value(capture)? != self.capture_plan)
+    }
+
+    pub(crate) fn configure_dns(
+        &self,
+        dns: &mut crate::runtime::dns::DnsConfig,
+        general: &crate::runtime::general::GeneralSettings,
+    ) -> Result<()> {
+        // Pure plan preparation has no network effects and no captured DNS
+        // context yet. The real startup attaches its original resolver view
+        // before this method, and reloads retain that same immutable view.
+        if let Some(context) = &dns.capture_dns {
+            ensure!(
+                !dns.use_system_resolvers
+                    || !dns.servers.is_empty()
+                    || !dns.encrypted.is_empty()
+                    || context.has_system_upstream(),
+                "the pre-capture network has no usable DNS resolver"
+            );
+        }
+        dns.validate_capture_dns_endpoints()?;
+        let stub = format!("{}:53", self.dns_server).parse()?;
+        ensure!(
+            !dns.servers.contains(&stub),
+            "TUN DNS cannot use its own stub as upstream"
+        );
+        let rule = crate::runtime::dns::DnsHijackRule::Exact(stub);
+        if !dns.hijack_rules.contains(&rule) {
+            dns.hijack_rules.push(rule);
+        }
+        dns.fake_ip_enabled = !general.always_real_ip.covers_all();
+        // Captured packets are handled by the userspace DNS responder. Do not
+        // also bind wildcard :53 and intercept an original loopback resolver.
+        dns.hijack_binds.clear();
+        // Keep the Profile's encrypted-DNS follow-outbound preference. Both
+        // DIRECT and policy-routed DNS use protected sockets during capture.
+        Ok(())
+    }
+}
+
+/// Unix outlets are kernel interface names. Windows outlets are adapter
+/// aliases, friendly names such as `Wi-Fi` or `Ethernet 2` that bind by alias.
+pub(crate) fn valid_outlet(name: &str, windows: bool) -> bool {
+    if windows {
+        return !name.is_empty()
+            && name.len() <= 63
+            && name.trim() == name
+            && !name.chars().any(char::is_control)
+            && !name.eq_ignore_ascii_case(crate::runtime::network::WINDOWS_TUN_ADAPTER);
+    }
+    !name.is_empty()
+        && name.len() < 16
+        && !name.starts_with("utun")
+        && !name.starts_with('-')
+        && name != "lo0"
+        && name
+            .bytes()
+            .all(|v| v.is_ascii_alphanumeric() || matches!(v, b'_' | b'-' | b'.'))
+}
 use std::collections::BTreeSet;
 use std::fmt;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
@@ -46,7 +194,7 @@ pub struct GatewayRuntimeConfig {
     trusted_local_ips: Vec<IpAddr>,
     tun: Option<TunDeviceConfig>,
     outbound_interface: Option<crate::runtime::outbound::InterfaceBinding>,
-    helper_tun_plan: Option<crate::runtime::EmbeddedTunPlan>,
+    helper_tun_plan: Option<EmbeddedTunPlan>,
     capture_dns: Option<std::sync::Arc<crate::runtime::dns::CaptureDnsContext>>,
     managed_enabled: Option<Arc<AtomicBool>>,
 }
@@ -117,7 +265,20 @@ impl GatewayRuntimeConfig {
         self
     }
 
-    pub fn with_helper_tun_plan(mut self, plan: Option<crate::runtime::EmbeddedTunPlan>) -> Self {
+    #[cfg(any(target_os = "macos", windows))]
+    pub(crate) fn with_refreshed_outlet(
+        mut self,
+        binding: crate::runtime::outbound::InterfaceBinding,
+        interface_name: String,
+    ) -> Self {
+        self.outbound_interface = Some(binding);
+        if let Some(plan) = &mut self.helper_tun_plan {
+            plan.refresh_physical_interface(interface_name);
+        }
+        self
+    }
+
+    pub fn with_helper_tun_plan(mut self, plan: Option<EmbeddedTunPlan>) -> Self {
         if plan.is_some() && self.managed_enabled.is_none() {
             self.managed_enabled = Some(Arc::new(AtomicBool::new(self.policy.is_configured())));
         }
@@ -139,7 +300,7 @@ impl GatewayRuntimeConfig {
         self.capture_dns.clone()
     }
 
-    pub(crate) fn helper_tun_plan(&self) -> Option<&crate::runtime::EmbeddedTunPlan> {
+    pub(crate) fn helper_tun_plan(&self) -> Option<&EmbeddedTunPlan> {
         self.helper_tun_plan.as_ref()
     }
 
@@ -793,7 +954,7 @@ mod tests {
         let profile = profile("");
         let config = GatewayRuntimeConfig::new(GatewayConfig::default(), []);
         assert!(config.with_gateway_enabled(true).is_err());
-        let config = config.with_helper_tun_plan(Some(crate::runtime::EmbeddedTunPlan {
+        let config = config.with_helper_tun_plan(Some(EmbeddedTunPlan {
             schema_version: 1,
             mtu: 1500,
             ipv4_address: "198.18.0.1/15".into(),
@@ -1118,7 +1279,7 @@ mod tests {
     fn runtime_activation_flags_profiles_that_outgrow_the_attached_tun_plan() {
         let attached = profile("tun-excluded-routes=192.0.2.0/24");
         let config = GatewayRuntimeConfig::new(GatewayConfig::default(), []).with_helper_tun_plan(
-            Some(crate::runtime::EmbeddedTunPlan {
+            Some(EmbeddedTunPlan {
                 schema_version: 1,
                 mtu: 1500,
                 ipv4_address: "198.18.0.1/15".into(),

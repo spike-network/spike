@@ -19,6 +19,13 @@ pub use super::cache_generation::ProviderLoadOutcome;
 pub(crate) use super::cache_generation::bounded_provider_refresh_item_error;
 pub(crate) const RULESET_REFRESH_INTERVAL: Duration = DEFAULT_RULESET_UPDATE_INTERVAL;
 pub(crate) type ProviderRefreshProgress = dyn Fn(ControlProviderRefreshItem) + Send + Sync;
+
+#[derive(Debug, Clone)]
+pub(crate) struct ScriptResource {
+    pub source: String,
+    pub module: Option<String>,
+    pub update_interval: Duration,
+}
 const MIN_REFRESH_INTERVAL: Duration = Duration::from_secs(1);
 const MAX_REFRESH_SLEEP: Duration = Duration::from_secs(365 * 24 * 60 * 60);
 const MAX_JITTER: Duration = Duration::from_secs(60);
@@ -137,11 +144,7 @@ impl ProviderRefreshPlan {
         self.next_refresh_after.is_some() && self.interval.is_some()
     }
 
-    pub(crate) fn with_scripts(
-        mut self,
-        scripts: &[crate::runtime::script::ScriptDefinition],
-        cache_root: &Path,
-    ) -> Self {
+    pub(crate) fn with_scripts(mut self, scripts: &[ScriptResource], cache_root: &Path) -> Self {
         for (source, usage) in script_resources(scripts) {
             if !remote_cache::looks_like_url(source) {
                 continue;
@@ -531,7 +534,7 @@ pub(crate) fn list_external_providers(
     cache_root: &Path,
     base_dir: &Path,
     includes: &[super::remote_include::RemoteIncludeResource],
-    scripts: &[crate::runtime::script::ScriptDefinition],
+    scripts: &[ScriptResource],
     set_sources: &crate::profile::RulesetSourceReferences,
 ) -> Vec<ExternalProvider> {
     let policy_cache = cache_root.join("policy-path");
@@ -775,10 +778,10 @@ struct ScriptResourceUsage<'a> {
 }
 
 fn script_resources(
-    scripts: &[crate::runtime::script::ScriptDefinition],
+    scripts: &[ScriptResource],
 ) -> std::collections::BTreeMap<&str, ScriptResourceUsage<'_>> {
     let mut resources = std::collections::BTreeMap::<&str, ScriptResourceUsage<'_>>::new();
-    for resource in scripts.iter().filter_map(|script| script.resource.as_ref()) {
+    for resource in scripts {
         let interval = normalize_interval(resource.update_interval);
         resources
             .entry(&resource.source)
@@ -920,34 +923,24 @@ mod tests {
         std::fs::create_dir_all(cache.parent().unwrap()).unwrap();
         std::fs::write(&cache, "true\n").unwrap();
         std::fs::write(root.join("local.js"), "$done({});\n").unwrap();
-        let mut profile = parse_str(
-            &format!(
-                "[Script]\nFirst = type=rule,script-path={url},script-update-interval=3600\n\
-                 Second = type=rule,script-path={url},script-update-interval=60\n\
-                 Local = type=generic,script-path=local.js\nInline = false\n\
-                 [Rule]\nFINAL,DIRECT\n"
-            ),
-            &ParseOptions::default(),
-        )
-        .unwrap();
-        let crate::profile::Entry::Named { module, .. } = &mut profile.sections[0].entries[0]
-        else {
-            unreachable!();
-        };
-        *module = Some("Alpha".into());
-        let scripts = crate::runtime::script::load_scripts(
-            &profile,
-            &root,
-            &remote_cache::RemoteCacheOptions {
-                cache_dir: root.clone(),
-                cache_only: true,
-                cache_writes: false,
-                ..Default::default()
+        let profile = parse_str("[Rule]\nFINAL,DIRECT\n", &ParseOptions::default()).unwrap();
+        let scripts = vec![
+            ScriptResource {
+                source: url.to_string(),
+                module: Some("Alpha".into()),
+                update_interval: Duration::from_secs(3600),
             },
-            &remote_cache::RemoteFetchPolicy::default(),
-        )
-        .await
-        .unwrap();
+            ScriptResource {
+                source: url.to_string(),
+                module: None,
+                update_interval: Duration::from_secs(60),
+            },
+            ScriptResource {
+                source: "local.js".to_string(),
+                module: None,
+                update_interval: Duration::from_secs(86_400),
+            },
+        ];
         let table = PolicyTable::from_profile(&profile).unwrap();
         let list = list_external_providers(
             &[],

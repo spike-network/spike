@@ -4304,7 +4304,7 @@ async fn send_h2_mapped(
 /// gRPC mock return `grpc-status` / `grpc-message`.
 async fn send_h2_mock(
     respond: &mut h2::server::SendResponse<bytes::Bytes>,
-    mapped: crate::runtime::script::MockHttpResponse,
+    mapped: MockHttpResponse,
 ) -> Result<()> {
     let fields = |pairs: &[(String, String)]| {
         pairs

@@ -74,7 +74,7 @@ pub async fn upgrade_transport(
         Ok(if leftover.is_empty() {
             stream
         } else {
-            AnyStream::new(crate::runtime::http_inspect::PrefixedStream::new(
+            AnyStream::new(crate::runtime::transport::PrefixedStream::new(
                 stream, leftover,
             ))
         })

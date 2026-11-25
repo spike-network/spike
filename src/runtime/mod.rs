@@ -197,7 +197,7 @@ pub use control::socket::{
 };
 pub use control::{ControlPlane, DashboardAssets};
 pub use directories::{DirectoryOverrides, RuntimeDirectories};
-pub use dns::{dns_script_names, inspect_host_mapping};
+pub use dns::inspect_host_mapping;
 pub use effective_config::{
     EFFECTIVE_CONFIG_SCHEMA_VERSION, EffectiveConfig, EffectiveConfigOptions, EffectiveDirectories,
     EffectiveDns, EffectiveEncryptedDns, EffectiveGroup, EffectiveListener, EffectiveOutbound,
@@ -245,6 +245,7 @@ pub use provider::remote_include::{
     load_profile, load_profile_with_cache, load_profile_with_modules,
 };
 pub use router::OutboundMode;
+pub use script::dns_script_names;
 pub use script::{
     SCRIPT_DEFAULT_MAX_BODY, SCRIPT_DEFAULT_TIMEOUT_SECS, SCRIPT_DEFAULT_UPDATE_INTERVAL_SECS,
     ScriptEditorDefinition, ScriptEditorEvaluationRequest, ScriptEditorEvaluationResult,

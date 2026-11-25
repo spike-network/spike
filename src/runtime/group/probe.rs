@@ -873,84 +873,14 @@ async fn wrap_probe_tls(stream: AnyStream, host: &str) -> Result<AnyStream> {
     .context("probe origin TLS handshake")
 }
 
-pub(super) struct ProbeUrl {
-    pub(super) host: String,
-    pub(super) port: u16,
-    pub(super) path: String,
-    pub(super) authority: String,
-    pub(super) absolute: String,
-    pub(super) https: bool,
-}
-
-impl ProbeUrl {
-    pub(super) fn parse(input: &str) -> Result<Self> {
-        let input = input.trim();
-        ensure!(
-            !input
-                .chars()
-                .any(|ch| ch.is_control() || ch.is_whitespace() || ch == '\\'),
-            "probe URL contains whitespace, a control character or a backslash"
-        );
-        let (_, rest) = input
-            .split_once("://")
-            .context("probe URL must be absolute")?;
-        ensure!(
-            !rest.is_empty() && !rest.starts_with(['/', '?', '#']),
-            "probe URL is missing its authority"
-        );
-        // Do not include the input in errors: it may contain credentials.
-        let mut url = reqwest::Url::parse(input).context("invalid probe URL")?;
-        ensure!(
-            matches!(url.scheme(), "http" | "https"),
-            "probe URL must use HTTP or HTTPS"
-        );
-        ensure!(
-            url.username().is_empty() && url.password().is_none(),
-            "probe URL must not contain credentials"
-        );
-        let https = url.scheme() == "https";
-        let raw_host = url.host_str().context("probe URL is missing its host")?;
-        let host = raw_host
-            .trim_start_matches('[')
-            .trim_end_matches(']')
-            .to_string();
-        let port = url
-            .port_or_known_default()
-            .context("probe URL is missing its port")?;
-        ensure!(port != 0, "probe URL port must be nonzero");
-        let mut authority = if host.contains(':') {
-            format!("[{host}]")
-        } else {
-            host.clone()
-        };
-        if port != if https { 443 } else { 80 } {
-            authority.push_str(&format!(":{port}"));
-        }
-        let mut path = url.path().to_string();
-        if let Some(query) = url.query() {
-            path.push('?');
-            path.push_str(query);
-        }
-        url.set_fragment(None);
-        Ok(Self {
-            host,
-            port,
-            path,
-            authority,
-            absolute: url.to_string(),
-            https,
-        })
-    }
-}
+pub(super) use crate::runtime::url_pattern::ProbeUrl;
 
 pub(super) fn parse_http_url_ex(url: &str) -> Result<(String, u16, String, bool)> {
     let url = ProbeUrl::parse(url)?;
     Ok((url.host, url.port, url.path, url.https))
 }
 
-pub(crate) fn validate_probe_url(url: &str) -> Result<()> {
-    ProbeUrl::parse(url).map(|_| ())
-}
+pub(crate) use crate::runtime::url_pattern::validate_probe_url;
 
 #[cfg(test)]
 mod round_tests {

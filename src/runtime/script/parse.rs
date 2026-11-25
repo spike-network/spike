@@ -249,12 +249,7 @@ pub(crate) struct ScriptSourceContent {
     pub bytes: usize,
 }
 
-#[derive(Debug, Clone)]
-pub(crate) struct ScriptResource {
-    pub source: String,
-    pub module: Option<String>,
-    pub update_interval: Duration,
-}
+pub(crate) use crate::runtime::provider::refresh::ScriptResource;
 
 #[derive(Debug, Clone)]
 pub(crate) struct ScriptDefinition {
