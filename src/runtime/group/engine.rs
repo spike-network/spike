@@ -4611,9 +4611,17 @@ impl PolicyEngine {
         // its delay sets the interval only when that member is dialled first.
         let site_key = smart_site_key(&group.name, target_host, "TCP");
         let now = Instant::now();
-        let site_delay = group
-            .members
-            .iter()
+        let (avoided, active): (Vec<&String>, Vec<&String>) = if group.kind.honors_avoidance() {
+            group
+                .members
+                .iter()
+                .partition(|member| state.is_avoided(member))
+        } else {
+            (Vec::new(), group.members.iter().collect())
+        };
+        let candidates = if active.is_empty() { avoided } else { active };
+        let site_delay = candidates
+            .into_iter()
             .filter_map(|member| state.smart_site(&site_key, member, now))
             .filter(|record| record.success)
             .filter_map(|record| record.delay_ms.map(|delay| (record, delay)))

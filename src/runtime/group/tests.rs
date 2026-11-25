@@ -4824,6 +4824,68 @@ FINAL,DIRECT
             .is_some()
     );
 }
+
+#[tokio::test]
+async fn smart_backup_delay_ignores_avoided_members_unless_all_are_avoided() {
+    let engine = engine_from_profile(
+        r#"
+[Proxy]
+AvoidedFast = direct
+ActiveSlow = direct
+[Proxy Group]
+Smart = smart, AvoidedFast, ActiveSlow
+"#,
+    );
+    let group = engine.table().find_group("Smart").unwrap().clone();
+    {
+        let mut state = engine.state.write().await;
+        let site_key = smart_site_key(&group.name, "example.test", "TCP");
+        let now = Instant::now();
+        state.insert_smart_site(
+            site_key.clone(),
+            SmartSiteRecord {
+                member: "AvoidedFast".into(),
+                delay_ms: Some(10),
+                success: true,
+                recorded_at: now,
+            },
+        );
+        state.insert_smart_site(
+            site_key,
+            SmartSiteRecord {
+                member: "ActiveSlow".into(),
+                delay_ms: Some(200),
+                success: true,
+                recorded_at: now,
+            },
+        );
+    }
+    engine
+        .update_policy_avoidance(
+            crate::runtime::PolicyAvoidanceAction::Add,
+            &["AvoidedFast".to_string()],
+        )
+        .await
+        .unwrap();
+    let delay_active = engine
+        .smart_backup_delay(&group, "ActiveSlow", "example.test")
+        .await;
+    assert_eq!(delay_active, smart_backup_interval(Some(200.0), None));
+
+    // When all members are avoided, AvoidedFast becomes eligible again.
+    engine
+        .update_policy_avoidance(
+            crate::runtime::PolicyAvoidanceAction::Add,
+            &["ActiveSlow".to_string()],
+        )
+        .await
+        .unwrap();
+    let delay_all_avoided = engine
+        .smart_backup_delay(&group, "AvoidedFast", "example.test")
+        .await;
+    assert_eq!(delay_all_avoided, smart_backup_interval(Some(10.0), None));
+}
+
 #[test]
 fn underlying_cycle_through_a_group_rejects_the_member_selection() {
     let profile = parse_str(
