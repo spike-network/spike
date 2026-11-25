@@ -146,16 +146,25 @@ impl Prefix {
     }
 
     fn parse(value: &str) -> Option<Self> {
-        let (address, length) = match value.trim().split_once('/') {
+        let (raw_address, mut length): (IpAddr, u8) = match value.trim().split_once('/') {
             Some((address, length)) => (address.parse().ok()?, length.parse().ok()?),
             None => {
                 let address: IpAddr = value.trim().parse().ok()?;
                 (address, if address.is_ipv4() { 32 } else { 128 })
             }
         };
-        let address = canonical(address);
-        let maximum = if address.is_ipv4() { 32 } else { 128 };
-        (length <= maximum).then_some(Self { address, length })
+        let raw_maximum = if raw_address.is_ipv4() { 32 } else { 128 };
+        if length > raw_maximum {
+            return None;
+        }
+        let address = canonical(raw_address);
+        if raw_address.is_ipv6() && address.is_ipv4() {
+            if length < 96 {
+                return None;
+            }
+            length -= 96;
+        }
+        Some(Self { address, length })
     }
 
     fn contains(&self, address: IpAddr) -> bool {
@@ -262,5 +271,15 @@ mod tests {
                 .contains(ip("2001:db8:1::1"))
         );
         assert!(Prefix::any(false).contains(ip("192.0.2.1")));
+
+        let mapped = Prefix::parse("::ffff:192.0.2.0/120").unwrap();
+        assert_eq!(mapped.length, 24);
+        assert!(mapped.contains(ip("192.0.2.42")));
+        assert!(!mapped.contains(ip("192.0.3.1")));
+        let mapped_host = Prefix::parse("::ffff:192.0.2.9").unwrap();
+        assert_eq!(mapped_host.length, 32);
+        assert!(mapped_host.contains(ip("192.0.2.9")));
+        assert!(Prefix::parse("::ffff:192.0.2.0/95").is_none());
+        assert!(Prefix::parse("::ffff:192.0.2.0/129").is_none());
     }
 }
