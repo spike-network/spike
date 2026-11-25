@@ -97,7 +97,9 @@ impl InspectResolvedAddressesKey {
     fn from_resolved(addresses: &ResolvedAddresses) -> Self {
         match addresses {
             ResolvedAddresses::Unresolved => Self::Unresolved,
-            ResolvedAddresses::Deferred(resolver) => Self::Deferred(Arc::as_ptr(resolver) as usize),
+            ResolvedAddresses::Deferred(resolver) => {
+                Self::Deferred(Arc::as_ptr(resolver) as *const () as usize)
+            }
             ResolvedAddresses::Resolved {
                 addresses,
                 allow_selected_ipv6,

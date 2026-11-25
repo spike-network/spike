@@ -2823,8 +2823,8 @@ async fn assert_socks5_udp_wire_traffic(address: IpAddr, underlying: bool) {
 
 #[tokio::test]
 async fn quinn_socket_preserves_datagrams_over_a_policy() {
-    use crate::runtime::outbound::quinn_datagram::PolicyUdpSocket;
     use quinn::AsyncUdpSocket;
+    use spike_quic::quinn_datagram::PolicyUdpSocket;
     use std::future::poll_fn;
     use std::io::IoSliceMut;
 

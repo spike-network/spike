@@ -380,8 +380,7 @@ pub(crate) fn format_http_host(host: &str, port: u16, scheme: &str) -> String {
     }
 }
 
-pub(crate) type DotStream =
-    tokio_rustls::client::TlsStream<crate::runtime::outbound::PhysicalTcpStream>;
+pub(crate) type DotStream = tokio_rustls::client::TlsStream<super::PhysicalTcpStream>;
 pub(crate) type DotKey = (SocketAddr, String, bool);
 pub(crate) type Doh3Sender = h3::client::SendRequest<h3_quinn::OpenStreams, Bytes>;
 
@@ -434,7 +433,7 @@ pub(crate) struct QuicClientSession {
 }
 
 pub(crate) struct PlainTcpConn {
-    stream: crate::runtime::outbound::PhysicalTcpStream,
+    stream: super::PhysicalTcpStream,
     last_used: Instant,
 }
 
@@ -459,7 +458,7 @@ impl PlainTcpPool {
     pub(in crate::runtime::dns) fn take(
         &self,
         key: &(String, u16),
-    ) -> Option<crate::runtime::outbound::PhysicalTcpStream> {
+    ) -> Option<super::PhysicalTcpStream> {
         let mut pool = self
             .connections
             .lock()
@@ -477,7 +476,7 @@ impl PlainTcpPool {
     pub(in crate::runtime::dns) fn put(
         &self,
         key: (String, u16),
-        stream: crate::runtime::outbound::PhysicalTcpStream,
+        stream: super::PhysicalTcpStream,
     ) {
         let mut pool = self
             .connections
@@ -532,7 +531,7 @@ pub(crate) async fn connect_doh3_direct(
     port: u16,
     skip_cert_verify: bool,
     resolved_addresses: ResolvedAddresses,
-    interface: Option<crate::runtime::outbound::InterfaceBinding>,
+    interface: Option<spike_transport::InterfaceBinding>,
 ) -> Result<Arc<Doh3Session>> {
     let addresses = resolved_addresses
         .addresses()
@@ -633,7 +632,7 @@ pub(crate) async fn connect_doq_direct(
     port: u16,
     skip_cert_verify: bool,
     resolved_addresses: ResolvedAddresses,
-    interface: Option<crate::runtime::outbound::InterfaceBinding>,
+    interface: Option<spike_transport::InterfaceBinding>,
 ) -> Result<Arc<DoqSession>> {
     let addresses = resolved_addresses
         .addresses()
@@ -657,7 +656,7 @@ pub(crate) async fn connect_doq_direct(
 
 fn direct_quic_socket(
     peer: SocketAddr,
-    interface: Option<crate::runtime::outbound::InterfaceBinding>,
+    interface: Option<spike_transport::InterfaceBinding>,
 ) -> Result<Option<Arc<dyn quinn::AsyncUdpSocket>>> {
     let Some(interface) = interface else {
         return Ok(None);

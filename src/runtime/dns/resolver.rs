@@ -7,17 +7,50 @@ mod capture;
 /// configuration. Absence of helper DNS is also part of this binding.
 pub struct EditorPhysicalNetwork {
     network_context: Option<Arc<crate::profile::SubnetNetwork>>,
-    interface: Option<crate::runtime::outbound::InterfaceBinding>,
+    interface: Option<spike_transport::InterfaceBinding>,
     capture: Option<Arc<CaptureDnsContext>>,
 }
 
 impl EditorPhysicalNetwork {
+    pub(crate) fn from_parts(
+        network_context: Option<Arc<crate::profile::SubnetNetwork>>,
+        interface: Option<spike_transport::InterfaceBinding>,
+        capture: Option<Arc<CaptureDnsContext>>,
+    ) -> Self {
+        Self {
+            network_context,
+            interface,
+            capture,
+        }
+    }
+
     pub(crate) fn network_context(&self) -> Option<Arc<crate::profile::SubnetNetwork>> {
         self.network_context.clone()
     }
 
-    pub(crate) fn interface(&self) -> Option<crate::runtime::outbound::InterfaceBinding> {
+    pub(crate) fn interface(&self) -> Option<spike_transport::InterfaceBinding> {
         self.interface
+    }
+
+    pub(crate) fn has_consistent_capture_interface(&self) -> bool {
+        self.capture
+            .as_ref()
+            .is_none_or(|capture| self.interface == Some(capture.physical_interface()))
+    }
+
+    pub(crate) fn matches_physical_state(
+        &self,
+        dns: &DnsResolver,
+        engine_interface: Option<spike_transport::InterfaceBinding>,
+    ) -> bool {
+        let same_capture = match (&self.capture, &dns.cfg.capture_dns) {
+            (Some(frozen), Some(current)) => frozen.same_physical_path(current),
+            (None, None) => true,
+            _ => false,
+        };
+        self.interface == engine_interface
+            && same_capture
+            && self.network_context == dns.cfg.network_context
     }
 
     pub(crate) fn configure_dns(&self, cfg: &mut DnsConfig) -> Result<()> {
@@ -33,29 +66,6 @@ impl EditorPhysicalNetwork {
                 "Editor physical network has no usable DNS resolver"
             );
         }
-        Ok(())
-    }
-
-    pub fn verify_source(&self, dns: &DnsResolver, engine: &Arc<PolicyEngine>) -> Result<()> {
-        let outbound = dns
-            .outbound
-            .as_ref()
-            .context("Editor physical network requires outbound dependencies")?;
-        anyhow::ensure!(
-            Arc::ptr_eq(engine, &outbound.engine),
-            "Editor physical network requires a coherent runtime graph"
-        );
-        let same_capture = match (&self.capture, &dns.cfg.capture_dns) {
-            (Some(frozen), Some(current)) => frozen.same_physical_path(current),
-            (None, None) => true,
-            _ => false,
-        };
-        anyhow::ensure!(
-            self.interface == engine.dial_options().interface
-                && same_capture
-                && self.network_context == dns.cfg.network_context,
-            "Editor physical network changed; retry the test"
-        );
         Ok(())
     }
 }
@@ -91,7 +101,7 @@ pub struct DnsResolver {
     /// dial-time route while retaining every same-policy Happy Eyeballs
     /// candidate.
     bootstrap_addresses: std::sync::Mutex<HashMap<(String, u16), ResolvedAddresses>>,
-    outbound: Option<EncryptedDnsOutbound>,
+    outbound: Option<Arc<dyn DnsOutboundHooks>>,
     /// Counter ownership is also retained by graph-free bootstrap views.
     traffic: Option<Arc<crate::runtime::stats::RuntimeMetrics>>,
     capture_bootstrap: std::sync::OnceLock<Arc<DnsResolver>>,
@@ -102,7 +112,7 @@ pub struct DnsResolver {
 }
 
 type ProxyDnsScope = (
-    Option<crate::runtime::outbound::InterfaceBinding>,
+    Option<spike_transport::InterfaceBinding>,
     Option<bool>,
     bool,
 );
@@ -171,16 +181,44 @@ impl DnsResolver {
         resolver: Option<Arc<DnsResolver>>,
         future: F,
     ) -> F::Output {
-        let weak = resolver
-            .as_ref()
-            .map(|resolver| Arc::downgrade(resolver) as Weak<dyn std::any::Any + Send + Sync>);
-        ConnectorDnsContext::scope_any_proxy_resolver(weak, future).await
+        let weak = resolver.as_ref().map(|resolver| {
+            Arc::downgrade(resolver) as Weak<dyn super::connector_context::DeferredHostResolver>
+        });
+        ConnectorDnsContext::scope_proxy_resolver(weak, future).await
+    }
+}
+
+impl super::connector_context::DeferredHostResolver for DnsResolver {
+    fn resolve<'a>(
+        &'a self,
+        host: &'a str,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Vec<IpAddr>> + Send + 'a>> {
+        Box::pin(DnsResolver::resolve(self, host))
     }
 
-    pub(crate) fn upgrade_proxy_resolver(
-        context: &ConnectorDnsContext,
-    ) -> Option<Arc<DnsResolver>> {
-        context.proxy_resolver_as::<DnsResolver>()
+    fn resolve_system_bound<'a>(
+        &'a self,
+        host: &'a str,
+        ipv6: bool,
+        binding: spike_transport::InterfaceBinding,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<Vec<IpAddr>>> + Send + 'a>> {
+        Box::pin(DnsResolver::resolve_system_bound(self, host, ipv6, binding))
+    }
+
+    fn resolve_proxy_endpoint<'a>(
+        &'a self,
+        host: &'a str,
+        ipv6: bool,
+        binding: Option<spike_transport::InterfaceBinding>,
+        tfo_override: Option<bool>,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<Vec<IpAddr>>> + Send + 'a>> {
+        Box::pin(DnsResolver::resolve_proxy_endpoint(
+            self,
+            host,
+            ipv6,
+            binding,
+            tfo_override,
+        ))
     }
 }
 
@@ -238,11 +276,49 @@ mod inflight_limit_tests {
     }
 }
 
-#[derive(Clone)]
-pub(super) struct EncryptedDnsOutbound {
-    router: Arc<Router>,
-    engine: Arc<PolicyEngine>,
-    geoip: Arc<GeoDb>,
+#[derive(Debug, Clone)]
+pub(crate) struct DnsScriptResult {
+    pub addresses: Option<Vec<std::net::IpAddr>>,
+    pub servers: Option<Vec<String>>,
+    pub ttl: Option<Duration>,
+}
+
+pub(crate) type BoxDnsFuture<'a, T> =
+    std::pin::Pin<Box<dyn std::future::Future<Output = T> + Send + 'a>>;
+
+pub(crate) trait DnsOutboundHooks: Send + Sync {
+    fn as_any(&self) -> &dyn std::any::Any;
+    fn runtime_metrics(&self) -> Arc<crate::runtime::stats::RuntimeMetrics>;
+    fn editor_storage_lease(&self) -> Option<&crate::runtime::ProxyEditorStorageLease>;
+    fn clear_policy_scoped_sessions(&self);
+    fn policy_generation(&self, policy: &str) -> Option<u64>;
+    fn match_pre_matching_policy(&self, meta: &RequestMeta) -> Option<String>;
+    fn match_encrypted_endpoint_route(
+        &self,
+        meta: &RequestMeta,
+        resolved: ResolvedAddresses,
+    ) -> (String, String, ResolvedAddresses);
+    fn run_dns_script<'a>(
+        &'a self,
+        script: &'a str,
+        name: &'a str,
+    ) -> BoxDnsFuture<'a, Result<Option<DnsScriptResult>>>;
+    fn dial_tcp<'a>(
+        &'a self,
+        policy: &'a str,
+        host: &'a str,
+        port: u16,
+        resolved: ResolvedAddresses,
+        probe_resolver: Option<Arc<DnsResolver>>,
+    ) -> BoxDnsFuture<'a, Result<AnyStream>>;
+    fn open_datagram<'a>(
+        &'a self,
+        policy: &'a str,
+        host: &'a str,
+        idle_timeout: Duration,
+        dial_options: DialOptions,
+        probe_resolver: Option<Arc<DnsResolver>>,
+    ) -> BoxDnsFuture<'a, Result<spike_transport::PolicyDatagram>>;
 }
 
 /// Outbound route chosen for an encrypted DNS endpoint.
@@ -290,27 +366,14 @@ pub(crate) enum SessionHostItem {
 }
 
 impl DnsResolver {
-    pub fn capture_editor_physical_network(
-        &self,
-        engine: &Arc<PolicyEngine>,
-    ) -> Result<EditorPhysicalNetwork> {
-        let network = EditorPhysicalNetwork {
-            network_context: self.cfg.network_context.clone(),
-            interface: engine.dial_options().interface,
-            capture: self
-                .cfg
-                .capture_dns
-                .as_ref()
-                .map(|capture| Arc::new(capture.fork_for_editor())),
-        };
-        network.verify_source(self, engine)?;
-        if let Some(capture) = &network.capture {
-            anyhow::ensure!(
-                network.interface == Some(capture.physical_interface()),
-                "Editor physical interface and helper DNS are inconsistent"
-            );
-        }
-        Ok(network)
+    pub(crate) fn outbound_hooks(&self) -> Option<&Arc<dyn DnsOutboundHooks>> {
+        self.outbound.as_ref()
+    }
+
+    pub(crate) fn set_editor_connector_dns(&self, context: Arc<ConnectorDnsContext>) -> Result<()> {
+        self.editor_connector_dns
+            .set(context)
+            .map_err(|_| anyhow::anyhow!("Editor connector DNS context already configured"))
     }
 
     /// Configure the source-built resolver in place, preserving its router,
@@ -319,7 +382,7 @@ impl DnsResolver {
         let storage = self
             .outbound
             .as_ref()
-            .and_then(|outbound| outbound.engine.editor_storage_lease())
+            .and_then(|outbound| outbound.editor_storage_lease())
             .context("Source editor connectors require owned storage")?;
         storage.verify()?;
         self.editor_connector_dns
@@ -361,7 +424,7 @@ impl DnsResolver {
         context.close_admission();
         context
             .scope(async {
-                outbound.engine.clear_policy_scoped_sessions();
+                outbound.clear_policy_scoped_sessions();
             })
             .await;
         let (tasks, children) = tokio::join!(
@@ -416,73 +479,11 @@ impl DnsResolver {
         if let Some(storage) = self
             .outbound
             .as_ref()
-            .and_then(|outbound| outbound.engine.editor_storage_lease())
+            .and_then(|outbound| outbound.editor_storage_lease())
         {
             storage.verify()?;
         }
         Ok(context.scope(future).await)
-    }
-
-    /// Build independent router/DNS state from the loaded runtime. The caller
-    /// must supply its isolated draft engine and bind source/network revisions.
-    /// Root cancellation, entering connector DNS scopes and complete session
-    /// teardown are not established by this constructor.
-    #[doc(hidden)]
-    pub fn fork_proxy_editor_context(
-        &self,
-        engine: Arc<PolicyEngine>,
-    ) -> Result<(Arc<Router>, Arc<Self>)> {
-        let source = self
-            .outbound
-            .as_ref()
-            .context("Editor DNS context requires loaded outbound dependencies")?;
-        anyhow::ensure!(
-            !Arc::ptr_eq(&source.engine, &engine),
-            "Editor DNS context must not reuse the active policy engine"
-        );
-        engine
-            .runtime_directories()
-            .validate_editor_isolation(source.engine.runtime_directories())?;
-        #[cfg(unix)]
-        let storage = engine.editor_storage_lease().cloned();
-        #[cfg(unix)]
-        if let Some(storage) = &storage {
-            storage.verify()?;
-        }
-        let router = Arc::new(source.router.fork_proxy_editor_context());
-        let mut cfg = self.cfg.clone();
-        cfg.reject_tracker = Arc::new(self.cfg.reject_tracker.fork_for_editor());
-        self.capture_editor_physical_network(&source.engine)?
-            .configure_dns(&mut cfg)?;
-        let resolver =
-            Self::new_with_outbound(cfg, Arc::clone(&router), engine, Arc::clone(&source.geoip));
-        #[cfg(unix)]
-        let context = match storage {
-            Some(storage) => ConnectorDnsContext::new_with_storage(
-                resolver.cfg.capture_dns.clone(),
-                Some(storage),
-            ),
-            None => ConnectorDnsContext::new(resolver.cfg.capture_dns.clone()),
-        };
-        #[cfg(not(unix))]
-        let context = ConnectorDnsContext::new(resolver.cfg.capture_dns.clone());
-        resolver
-            .editor_connector_dns
-            .set(context)
-            .map_err(|_| anyhow::anyhow!("Editor connector DNS context already configured"))?;
-        if let Some(scripts) = router.current_script_runtime() {
-            let outbound = resolver
-                .outbound
-                .as_ref()
-                .expect("editor outbound dependencies");
-            scripts.attach_for_editor_any(
-                &router,
-                &outbound.engine,
-                &resolver,
-                Arc::clone(&outbound.geoip),
-            );
-        }
-        Ok((router, resolver))
     }
 
     #[cfg(any(test, feature = "bench-internals"))]
@@ -490,53 +491,30 @@ impl DnsResolver {
         Self::new_inner(cfg, None)
     }
 
-    pub(crate) fn new_with_outbound(
+    pub(crate) fn new_with_hooks(
         cfg: DnsConfig,
-        router: Arc<Router>,
-        engine: Arc<PolicyEngine>,
-        geoip: Arc<GeoDb>,
+        outbound: Option<Arc<dyn DnsOutboundHooks>>,
     ) -> Arc<Self> {
-        Self::new_inner(
-            cfg,
-            Some(EncryptedDnsOutbound {
-                router,
-                engine,
-                geoip,
-            }),
-        )
+        Self::new_inner(cfg, outbound)
     }
 
-    pub(crate) async fn new_persistent_with_outbound(
+    pub(crate) async fn new_persistent_with_hooks(
         cfg: DnsConfig,
-        router: Arc<Router>,
-        engine: Arc<PolicyEngine>,
-        geoip: Arc<GeoDb>,
+        outbound: Option<Arc<dyn DnsOutboundHooks>>,
         fake_store: Arc<FakeIpStore>,
         previous: Option<&Self>,
     ) -> Arc<Self> {
-        Self::new_inner_persistent(
-            cfg,
-            Some(EncryptedDnsOutbound {
-                router,
-                engine,
-                geoip,
-            }),
-            fake_store,
-            previous,
-        )
-        .await
+        Self::new_inner_persistent(cfg, outbound, fake_store, previous).await
     }
 
-    fn new_inner(cfg: DnsConfig, outbound: Option<EncryptedDnsOutbound>) -> Arc<Self> {
-        let traffic = outbound
-            .as_ref()
-            .map(|outbound| outbound.engine.runtime_metrics());
+    fn new_inner(cfg: DnsConfig, outbound: Option<Arc<dyn DnsOutboundHooks>>) -> Arc<Self> {
+        let traffic = outbound.as_ref().map(|outbound| outbound.runtime_metrics());
         Self::new_inner_with_traffic(cfg, outbound, traffic)
     }
 
     fn new_inner_with_traffic(
         cfg: DnsConfig,
-        outbound: Option<EncryptedDnsOutbound>,
+        outbound: Option<Arc<dyn DnsOutboundHooks>>,
         traffic: Option<Arc<crate::runtime::stats::RuntimeMetrics>>,
     ) -> Arc<Self> {
         Self::new_inner_with_fake_store(
@@ -550,7 +528,7 @@ impl DnsResolver {
 
     pub(super) async fn new_inner_persistent(
         cfg: DnsConfig,
-        outbound: Option<EncryptedDnsOutbound>,
+        outbound: Option<Arc<dyn DnsOutboundHooks>>,
         fake_store: Arc<FakeIpStore>,
         previous: Option<&Self>,
     ) -> Arc<Self> {
@@ -569,9 +547,7 @@ impl DnsResolver {
             pool.set_store(Some(Arc::clone(&fake_store)));
             Arc::new(RwLock::new(pool))
         };
-        let traffic = outbound
-            .as_ref()
-            .map(|outbound| outbound.engine.runtime_metrics());
+        let traffic = outbound.as_ref().map(|outbound| outbound.runtime_metrics());
         Self::new_inner_with_fake_store(cfg, outbound, Some(fake_store), fake, traffic)
     }
 
@@ -601,7 +577,7 @@ impl DnsResolver {
 
     fn new_inner_with_fake_store(
         mut cfg: DnsConfig,
-        outbound: Option<EncryptedDnsOutbound>,
+        outbound: Option<Arc<dyn DnsOutboundHooks>>,
         fake_store: Option<Arc<FakeIpStore>>,
         fake: Arc<RwLock<FakeIpPool>>,
         traffic: Option<Arc<crate::runtime::stats::RuntimeMetrics>>,
@@ -649,11 +625,11 @@ impl DnsResolver {
             dot_pool: DotPool::default(),
             doq_pool: SessionCache::new(
                 DOQ_POOL_CAPACITY,
-                crate::runtime::outbound::pool_metrics::telemetry("dns-doq"),
+                crate::runtime::stats::pool_metrics::telemetry("dns-doq"),
             ),
             doh3_pool: SessionCache::new(
                 DOH3_POOL_CAPACITY,
-                crate::runtime::outbound::pool_metrics::telemetry("dns-doh3"),
+                crate::runtime::stats::pool_metrics::telemetry("dns-doh3"),
             ),
             outbound_dns_pool: OutboundDnsConnPool::default(),
             bootstrap_addresses: std::sync::Mutex::new(HashMap::new()),
@@ -983,17 +959,13 @@ impl DnsResolver {
         client: Option<SocketAddr>,
     ) -> Option<String> {
         let outbound = self.outbound.as_ref()?;
-        let detail = outbound.router.match_pre_matching(
-            &RequestMeta {
-                host: host.to_string(),
-                protocol: Some("DNS".into()),
-                src_ip: client.map(|address| address.ip()),
-                src_port: client.map(|address| address.port()),
-                ..Default::default()
-            },
-            Some(&outbound.geoip),
-        )?;
-        Some(detail.policy)
+        outbound.match_pre_matching_policy(&RequestMeta {
+            host: host.to_string(),
+            protocol: Some("DNS".into()),
+            src_ip: client.map(|address| address.ip()),
+            src_port: client.map(|address| address.port()),
+            ..Default::default()
+        })
     }
 
     async fn exchange_relay_message(
@@ -1132,7 +1104,7 @@ impl DnsResolver {
         &self,
         host: &str,
         ipv6: bool,
-        binding: Option<crate::runtime::outbound::InterfaceBinding>,
+        binding: Option<spike_transport::InterfaceBinding>,
         tfo_override: Option<bool>,
     ) -> Result<Vec<IpAddr>> {
         let ipv6 = ipv6 || self.cfg.ipv6;
@@ -1304,7 +1276,7 @@ impl DnsResolver {
         qtype: u16,
         interface: &str,
     ) -> Result<DnsQueryDiagnostic> {
-        let binding = crate::runtime::outbound::InterfaceBinding::new(interface, false, false)?;
+        let binding = spike_transport::InterfaceBinding::new(interface, false, false)?;
         if let Err(error) =
             crate::runtime::transport::socket::interface_index_by_name(binding.name())
         {
@@ -1967,12 +1939,9 @@ impl DnsResolver {
         let started = Instant::now();
         let mut script_status = "skipped";
         if let HostLookup::Script { name, script } = &lookup
-            && let Some(runtime) = self
-                .outbound
-                .as_ref()
-                .and_then(|outbound| outbound.router.current_script_runtime())
+            && let Some(outbound) = self.outbound.as_ref()
         {
-            match runtime.run_dns(script, name).await {
+            match outbound.run_dns_script(script, name).await {
                 Ok(Some(result)) => {
                     if let Some(addresses) = result.addresses {
                         record_dns_step(&mut steps, true, "script", "success", started);
@@ -3117,16 +3086,15 @@ impl DnsResolver {
         let mut last_error = None;
         for address in addresses {
             let peer = SocketAddr::new(*address, port);
-            let datagram = match open_policy_datagram(
-                &outbound.engine,
-                &route.policy,
-                host,
-                Vec::new(),
-                DEFAULT_UDP_SESSION_IDLE_TIMEOUT,
-                self.policy_datagram_dial_options(),
-                self.capture_bootstrap_resolver(),
-            )
-            .await
+            let datagram = match outbound
+                .open_datagram(
+                    &route.policy,
+                    host,
+                    DEFAULT_UDP_SESSION_IDLE_TIMEOUT,
+                    self.policy_datagram_dial_options(),
+                    self.capture_bootstrap_resolver(),
+                )
+                .await
             {
                 Ok(datagram) => datagram,
                 Err(error) => {
@@ -3285,16 +3253,15 @@ impl DnsResolver {
         let mut last_error = None;
         for address in addresses {
             let peer = SocketAddr::new(*address, port);
-            let datagram = match open_policy_datagram(
-                &outbound.engine,
-                &route.policy,
-                host,
-                Vec::new(),
-                DEFAULT_UDP_SESSION_IDLE_TIMEOUT,
-                self.policy_datagram_dial_options(),
-                self.capture_bootstrap_resolver(),
-            )
-            .await
+            let datagram = match outbound
+                .open_datagram(
+                    &route.policy,
+                    host,
+                    DEFAULT_UDP_SESSION_IDLE_TIMEOUT,
+                    self.policy_datagram_dial_options(),
+                    self.capture_bootstrap_resolver(),
+                )
+                .await
             {
                 Ok(datagram) => datagram,
                 Err(error) => {
@@ -3346,7 +3313,7 @@ impl DnsResolver {
     fn policy_generation_of(&self, policy: &str) -> u64 {
         self.outbound
             .as_ref()
-            .and_then(|outbound| outbound.engine.policy_generation(policy))
+            .and_then(|outbound| outbound.policy_generation(policy))
             .unwrap_or(0)
     }
 
@@ -3408,22 +3375,19 @@ impl DnsResolver {
         // Never feed this lookup back into `self`: endpoint bootstrap is the
         // only place where traditional DNS is allowed while encrypted DNS is
         // active, and passing the resolver here would recurse on IP rules.
-        let route = outbound.router.match_meta_with_resolved_addresses(
-            &meta,
-            Some(&outbound.geoip),
-            resolved_addresses,
-        );
+        let (policy, rule_type, resolved_addresses) =
+            outbound.match_encrypted_endpoint_route(&meta, resolved_addresses);
         debug!(
             endpoint = %host,
             port,
             protocol,
-            policy = %route.policy,
-            rule = %route.rule_type,
+            policy = %policy,
+            rule = %rule_type,
             "encrypted DNS outbound route selected"
         );
         Ok(EncryptedEndpointRoute {
-            policy: route.policy,
-            resolved_addresses: route.resolved_addresses,
+            policy,
+            resolved_addresses,
         })
     }
 
@@ -3438,14 +3402,12 @@ impl DnsResolver {
             .as_ref()
             .context("encrypted DNS outbound routing is unavailable")?;
         outbound
-            .engine
-            .dial_with_resolution(
+            .dial_tcp(
                 &route.policy,
                 host,
                 port,
                 route.resolved_addresses.clone(),
                 self.capture_bootstrap_resolver(),
-                None,
             )
             .await
             .with_context(|| {

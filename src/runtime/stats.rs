@@ -1,5 +1,7 @@
 //! In-process connection log for observability.
 
+pub(crate) mod pool_metrics;
+
 use crate::runtime::ControlConnection;
 use crate::runtime::observability::events::{RuntimeEventLog, event_data};
 use crate::runtime::observability::refresh::{

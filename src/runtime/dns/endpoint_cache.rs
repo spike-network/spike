@@ -7,8 +7,8 @@
 //! are never stored.
 
 use super::AddressAnswer;
-use crate::runtime::outbound::InterfaceBinding;
 use anyhow::Result;
+use spike_transport::InterfaceBinding;
 use std::collections::HashMap;
 use std::future::Future;
 use std::net::IpAddr;

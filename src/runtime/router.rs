@@ -142,12 +142,7 @@ pub(crate) struct MockHttpResponse {
     pub trailers: Vec<(String, String)>,
 }
 
-#[derive(Debug, Clone)]
-pub(crate) struct DnsScriptResult {
-    pub addresses: Option<Vec<std::net::IpAddr>>,
-    pub servers: Option<Vec<String>>,
-    pub ttl: Option<Duration>,
-}
+pub(crate) use crate::runtime::dns::DnsScriptResult;
 
 #[derive(Debug, Clone)]
 pub(crate) struct MatchedHttpScript {

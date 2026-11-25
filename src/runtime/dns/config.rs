@@ -51,7 +51,7 @@ pub struct DnsConfig {
     pub(crate) network_context: Option<Arc<crate::profile::SubnetNetwork>>,
     pub tfo_override: Option<bool>,
     /// Set only on an isolated CLI diagnostic resolver.
-    pub(crate) diagnostic_interface: Option<crate::runtime::outbound::InterfaceBinding>,
+    pub(crate) diagnostic_interface: Option<spike_transport::InterfaceBinding>,
     /// Resolver state captured before the helper redirects the host's DNS.
     /// Reused, not rediscovered, by every profile reload in this runtime.
     pub(crate) capture_dns: Option<Arc<super::capture::CaptureDnsContext>>,

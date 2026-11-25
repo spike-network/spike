@@ -335,7 +335,7 @@ pub(crate) async fn query_udp_on_interface(
     server: SocketAddr,
     name: &str,
     want_v6: bool,
-    binding: crate::runtime::outbound::InterfaceBinding,
+    binding: spike_transport::InterfaceBinding,
     tfo_override: Option<bool>,
 ) -> Result<AddressAnswer> {
     let query_v4 = build_query(name, 1)?;
@@ -354,14 +354,14 @@ pub(crate) async fn udp_exchange_on_interface(
     server: SocketAddr,
     query: &[u8],
     qtype: u16,
-    binding: crate::runtime::outbound::InterfaceBinding,
+    binding: spike_transport::InterfaceBinding,
     tfo_override: Option<bool>,
 ) -> Result<AddressAnswer> {
     tokio::time::timeout(QUERY_TIMEOUT, async {
         let options = DialOptions::default()
             .with_interface(Some(binding))
             .with_tfo_override(tfo_override);
-        let socket = crate::runtime::outbound::bind_udp_socket(
+        let socket = crate::runtime::transport::socket::bind_udp_socket(
             server.is_ipv6(),
             options.for_peer(server.ip()),
         )?;

@@ -29,7 +29,7 @@ pub(crate) use session::{
     UdpReplySink, UdpSessionHandle, UdpSessionLog, UdpSessionPacket, UdpSessionRoute,
 };
 
-use crate::runtime::capture::tproxy::TproxyUdpReplySocket;
+use crate::runtime::dns::tproxy_socket::TproxyUdpReplySocket;
 use crate::runtime::dns::{DnsCacheToken, DnsResolver};
 use crate::runtime::group::{PolicyEngine, UdpGroupChoice, policy_identity_key};
 use crate::runtime::inbound::{InboundCtx, base_meta, group_for_policy, proxy_target_host};

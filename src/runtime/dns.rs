@@ -18,6 +18,8 @@ mod cache;
 mod capture;
 mod config;
 mod connector_context;
+pub(crate) use connector_context::child_lifecycle;
+mod dial;
 mod direct_http;
 mod editor_tasks;
 mod endpoint_cache;
@@ -28,6 +30,7 @@ mod resolver;
 mod system_snapshot;
 #[cfg(any(windows, test))]
 mod system_wire;
+pub(crate) mod tproxy_socket;
 mod transports;
 
 pub(crate) use answer::*;
@@ -51,7 +54,7 @@ pub(crate) use transports::*;
 pub use cache::bench as cache_bench;
 #[cfg(feature = "bench-internals")]
 #[doc(hidden)]
-pub use capture::bench as endpoint_bench;
+pub use dial::bench as endpoint_bench;
 
 use cache::*;
 #[cfg(test)]
@@ -59,9 +62,11 @@ pub(crate) use config::parse_encrypted_list;
 use config::*;
 pub use config::{DnsConfig, DnsFallbackUpstream, EncryptedUpstream, inspect_host_mapping};
 pub(crate) use config::{DnsHijackRule, has_wildcard_hijack_binds};
+pub(crate) use dial::{PhysicalTcpStream, resolve_addresses, tcp_connect_with_addresses};
+pub use dial::{ResolvedAddresses, tcp_connect};
 pub use resolver::DnsResolver;
 pub use resolver::EditorPhysicalNetwork;
-pub(crate) use resolver::SessionHostItem;
+pub(crate) use resolver::{DnsOutboundHooks, DnsScriptResult, SessionHostItem};
 pub use transports::LocalProxyTarget;
 
 pub(crate) struct DnsUpstreamProbe {
@@ -70,26 +75,18 @@ pub(crate) struct DnsUpstreamProbe {
     pub error: Option<String>,
 }
 
+#[cfg(not(target_os = "macos"))]
+use self::tproxy_socket::TproxyUdpReplyPool;
+#[cfg(target_os = "linux")]
+use self::tproxy_socket::{recv_tproxy_udp, send_udp_reply_from, set_bool_socket_option};
 use crate::profile::{
     Entry, ExpandOptions, Profile, Severity, expand_set_reference, host_set_reference,
 };
 use crate::runtime::DEFAULT_UDP_SESSION_IDLE_TIMEOUT;
-#[cfg(not(target_os = "macos"))]
-use crate::runtime::capture::tproxy::TproxyUdpReplyPool;
-#[cfg(target_os = "linux")]
-use crate::runtime::capture::tproxy::{
-    recv_tproxy_udp, send_udp_reply_from, set_bool_socket_option,
-};
 use crate::runtime::domain_pattern::DomainWildcardPattern;
 use crate::runtime::general::{GeneralSettings, HostList};
-use crate::runtime::geoip::GeoDb;
-use crate::runtime::group::PolicyEngine;
-use crate::runtime::outbound::quic_session::SessionCache;
-use crate::runtime::outbound::quinn_datagram::PolicyUdpSocket;
-use crate::runtime::outbound::{DialOptions, ResolvedAddresses, tcp_connect_with_addresses};
-use crate::runtime::router::{RequestMeta, Router};
+use crate::runtime::network::RequestMeta;
 use crate::runtime::state::{FakeIpStore, PersistedFakeIpLease};
-use crate::runtime::udp_relay::open_policy_datagram;
 use anyhow::{Context, Result, bail};
 use bytes::{Buf, Bytes};
 use http_body_util::{BodyExt, Full};
@@ -99,7 +96,9 @@ use hyper_util::rt::TokioExecutor;
 use hyper_util::rt::TokioIo;
 use socket2::{Domain, Protocol, Socket, Type};
 use spike_control_types::{ControlDnsStep, ControlVirtualIpEntry};
-use spike_transport::AnyStream;
+use spike_quic::quinn_datagram::PolicyUdpSocket;
+use spike_quic::session::SessionCache;
+use spike_transport::{AnyStream, DialOptions};
 use std::collections::{HashMap, VecDeque};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 #[cfg(target_os = "linux")]

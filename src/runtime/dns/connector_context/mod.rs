@@ -1,27 +1,49 @@
 //! DNS state carried by an editor operation and its transport workers.
 
+pub(crate) mod child_lifecycle;
+
 use super::AddressAnswer;
 use super::answer::{query_udp_on_interface, race_first_nonempty, system_dns_servers};
 use super::capture::{CaptureDnsContext, registered_capture_dns};
 use super::endpoint_cache::EndpointCache;
 use anyhow::{Context, Result};
-use std::any::Any;
 use std::cell::RefCell;
 use std::future::Future;
 use std::marker::PhantomData;
 use std::net::IpAddr;
+use std::pin::Pin;
 use std::rc::Rc;
 #[cfg(not(test))]
 use std::sync::LazyLock;
 use std::sync::{Arc, Weak};
 use std::time::Duration;
 
+pub(crate) trait DeferredHostResolver: Send + Sync {
+    fn resolve<'a>(
+        &'a self,
+        host: &'a str,
+    ) -> Pin<Box<dyn Future<Output = Vec<IpAddr>> + Send + 'a>>;
+    fn resolve_system_bound<'a>(
+        &'a self,
+        host: &'a str,
+        ipv6: bool,
+        binding: spike_transport::InterfaceBinding,
+    ) -> Pin<Box<dyn Future<Output = Result<Vec<IpAddr>>> + Send + 'a>>;
+    fn resolve_proxy_endpoint<'a>(
+        &'a self,
+        host: &'a str,
+        ipv6: bool,
+        binding: Option<spike_transport::InterfaceBinding>,
+        tfo_override: Option<bool>,
+    ) -> Pin<Box<dyn Future<Output = Result<Vec<IpAddr>>> + Send + 'a>>;
+}
+
 #[derive(Clone)]
 pub(crate) struct ConnectorDnsContext {
     pub(super) capture: Option<Arc<CaptureDnsContext>>,
     pub(super) interfaces: Arc<EndpointCache>,
-    pub(crate) proxy_resolver: Option<Weak<dyn Any + Send + Sync>>,
-    pub(crate) children: Arc<crate::runtime::outbound::child_lifecycle::ChildExitTracker>,
+    pub(crate) proxy_resolver: Option<Weak<dyn DeferredHostResolver>>,
+    pub(crate) children: Arc<child_lifecycle::ChildExitTracker>,
     pub(super) tasks: Arc<super::editor_tasks::EditorTasks>,
     storage: Option<crate::runtime::ProxyEditorStorageLease>,
 }
@@ -59,6 +81,7 @@ impl spike_transport::tasks::WorkerScope for ConnectorDnsContext {
 }
 
 impl ConnectorDnsContext {
+    #[cfg(test)]
     pub(crate) fn new(capture: Option<Arc<CaptureDnsContext>>) -> Arc<Self> {
         Self::new_with_storage(capture, None)
     }
@@ -71,11 +94,9 @@ impl ConnectorDnsContext {
             capture,
             interfaces: Arc::default(),
             proxy_resolver: None,
-            children: Arc::new(
-                crate::runtime::outbound::child_lifecycle::ChildExitTracker::with_storage(
-                    storage.clone(),
-                ),
-            ),
+            children: Arc::new(child_lifecycle::ChildExitTracker::with_storage(
+                storage.clone(),
+            )),
             tasks: Arc::new(super::editor_tasks::EditorTasks::with_storage(
                 storage.clone(),
             )),
@@ -90,15 +111,16 @@ impl ConnectorDnsContext {
             .or_else(|| BLOCKING.with(|slot| slot.borrow().clone()))
     }
 
-    pub(super) async fn scope_any_proxy_resolver<F: Future>(
-        resolver: Option<Weak<dyn Any + Send + Sync>>,
+    pub(super) async fn scope_proxy_resolver<F: Future>(
+        resolver: Option<Weak<dyn DeferredHostResolver>>,
         future: F,
     ) -> F::Output {
         let current = Self::current();
         if current.is_none() && resolver.is_none() {
             return future.await;
         }
-        let base = current.unwrap_or_else(|| Self::new(registered_capture_dns()));
+        let base =
+            current.unwrap_or_else(|| Self::new_with_storage(registered_capture_dns(), None));
         let mut context = (*base).clone();
         context.proxy_resolver = resolver;
         Arc::new(context).scope(future).await
@@ -121,35 +143,29 @@ impl ConnectorDnsContext {
         self.tasks.ensure_open()
     }
 
-    pub(crate) fn register_child(
-        &self,
-    ) -> anyhow::Result<crate::runtime::outbound::child_lifecycle::ChildLease> {
+    fn register_child(&self) -> anyhow::Result<child_lifecycle::ChildLease> {
         self.children.register()
     }
 
-    pub(crate) fn mark_child_cleanup_failed(&self) {
+    fn mark_child_cleanup_failed(&self) {
         self.children.mark_failed();
     }
 
-    pub(crate) fn verify_child_storage(&self) -> std::io::Result<()> {
+    fn verify_child_storage(&self) -> std::io::Result<()> {
         self.children.verify_storage()
     }
 
-    pub(crate) fn has_proxy_resolver(&self) -> bool {
-        self.proxy_resolver.is_some()
-    }
-
-    pub(super) fn proxy_resolver_as<T: Any + Send + Sync>(&self) -> Option<Arc<T>> {
-        self.proxy_resolver
-            .as_ref()?
-            .upgrade()?
-            .downcast::<T>()
-            .ok()
+    pub(super) fn proxy_resolver(&self) -> Option<Result<Arc<dyn DeferredHostResolver>>> {
+        let weak = self.proxy_resolver.as_ref()?;
+        Some(
+            weak.upgrade()
+                .context("proxy DNS snapshot is no longer available"),
+        )
     }
 
     pub(super) async fn resolve_interface_endpoint<F>(
         &self,
-        binding: crate::runtime::outbound::InterfaceBinding,
+        binding: spike_transport::InterfaceBinding,
         name: &str,
         want_v6: bool,
         query: F,
@@ -204,7 +220,7 @@ pub(crate) fn active_capture_dns() -> Option<Arc<CaptureDnsContext>> {
 pub(crate) async fn resolve_system_on_interface(
     name: &str,
     want_v6: bool,
-    binding: crate::runtime::outbound::InterfaceBinding,
+    binding: spike_transport::InterfaceBinding,
     tfo_override: Option<bool>,
 ) -> Result<Vec<IpAddr>> {
     if let Some(context) = active_capture_dns() {
@@ -243,7 +259,7 @@ fn interface_endpoints() -> &'static EndpointCache {
 pub(crate) async fn endpoint_addresses_on_interface(
     name: &str,
     want_v6: bool,
-    binding: crate::runtime::outbound::InterfaceBinding,
+    binding: spike_transport::InterfaceBinding,
     tfo_override: Option<bool>,
 ) -> Result<Vec<IpAddr>> {
     if let Some(context) = active_capture_dns() {
@@ -270,7 +286,7 @@ pub(super) fn clear_interface_endpoints() {
 async fn query_system_servers_on_interface(
     name: &str,
     want_v6: bool,
-    binding: crate::runtime::outbound::InterfaceBinding,
+    binding: spike_transport::InterfaceBinding,
     tfo_override: Option<bool>,
 ) -> Result<AddressAnswer> {
     let servers = system_dns_servers()?;

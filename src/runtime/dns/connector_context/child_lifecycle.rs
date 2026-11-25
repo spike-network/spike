@@ -70,7 +70,7 @@ impl Drop for ChildExitCleanup {
     }
 }
 
-pub(super) fn finish_child_cleanups(cleanups: Vec<ChildExitCleanup>) -> bool {
+fn finish_child_cleanups(cleanups: Vec<ChildExitCleanup>) -> bool {
     let mut complete = true;
     for cleanup in cleanups {
         complete &= cleanup.run();
@@ -98,21 +98,21 @@ pub(crate) struct ChildExitTracker {
 }
 
 impl ChildExitTracker {
-    pub(crate) fn verify_storage(&self) -> std::io::Result<()> {
+    pub(super) fn verify_storage(&self) -> std::io::Result<()> {
         if let Some(storage) = &self.storage {
             storage.verify_paths().map_err(std::io::Error::other)?;
         }
         Ok(())
     }
 
-    pub(crate) fn with_storage(storage: Option<crate::runtime::ProxyEditorStorageLease>) -> Self {
+    pub(super) fn with_storage(storage: Option<crate::runtime::ProxyEditorStorageLease>) -> Self {
         Self {
             storage,
             ..Self::default()
         }
     }
 
-    pub(crate) fn mark_failed(&self) {
+    pub(super) fn mark_failed(&self) {
         self.exit
             .state
             .lock()
@@ -124,7 +124,7 @@ impl ChildExitTracker {
         self.exit.changed.notify_waiters();
     }
 
-    pub(crate) fn register(self: &Arc<Self>) -> Result<ChildLease> {
+    pub(super) fn register(self: &Arc<Self>) -> Result<ChildLease> {
         if let Some(storage) = &self.storage {
             storage.verify()?;
         }
@@ -144,7 +144,7 @@ impl ChildExitTracker {
         })
     }
 
-    pub(crate) fn close(&self) {
+    pub(super) fn close(&self) {
         self.exit
             .state
             .lock()
@@ -152,7 +152,7 @@ impl ChildExitTracker {
             .closed = true;
     }
 
-    pub(crate) async fn close_and_wait(&self, timeout: Duration) -> Result<()> {
+    pub(super) async fn close_and_wait(&self, timeout: Duration) -> Result<()> {
         ensure!(
             !timeout.is_zero() && timeout <= Duration::from_secs(30),
             "Child retirement timeout must be greater than zero and at most 30 seconds"
@@ -186,7 +186,7 @@ pub(crate) struct ChildLease {
 }
 
 impl ChildLease {
-    pub(super) fn complete(mut self, acknowledged: bool) {
+    fn complete(mut self, acknowledged: bool) {
         self.finish(acknowledged);
     }
 
@@ -310,7 +310,7 @@ impl Drop for ManagedChild {
         #[cfg(windows)]
         drop(self.job.take());
         if let Some(child) = self.child.take() {
-            super::terminate_owned_child(
+            terminate_owned_child(
                 child,
                 self.process_group_id,
                 self.lease.take(),
@@ -363,12 +363,150 @@ impl ManagedCommandExt for Command {
     }
 }
 
+fn terminate_owned_child(
+    mut child: tokio::process::Child,
+    process_group_id: Option<i32>,
+    lease: Option<ChildLease>,
+    cleanups: Vec<ChildExitCleanup>,
+) {
+    #[cfg(unix)]
+    if child.id().is_some()
+        && let Some(process_group_id) = process_group_id
+    {
+        // The child remains owned until the reaper observes its exit, so the
+        // PID/PGID cannot be reused before this group signal is issued.
+        unsafe {
+            libc::kill(-process_group_id, libc::SIGKILL);
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = process_group_id;
+    let _ = child.start_kill();
+
+    let job = ChildReapJob {
+        child,
+        lease,
+        cleanups,
+    };
+    match child_reaper().try_send(job) {
+        Ok(()) => {}
+        Err(std::sync::mpsc::TrySendError::Full(job))
+        | Err(std::sync::mpsc::TrySendError::Disconnected(job)) => {
+            let _ = std::thread::Builder::new()
+                .name("spike-child-reaper-overflow".into())
+                .spawn(move || reap_child_blocking(job));
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) fn configure_child_parent_death_signal(command: &mut tokio::process::Command) {
+    use std::os::unix::process::CommandExt;
+
+    let parent_pid = i32::try_from(std::process::id()).expect("process ID fits Linux pid_t");
+    // SAFETY: the closure only invokes async-signal-safe Linux syscalls between
+    // fork and exec. Checking the parent after prctl closes the race where Spike
+    // exits before the child installs its parent-death signal.
+    unsafe {
+        command.as_std_mut().pre_exec(move || {
+            if libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL) != 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            if libc::getppid() != parent_pid {
+                libc::_exit(1);
+            }
+            Ok(())
+        });
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+pub(crate) fn configure_child_parent_death_signal(_command: &mut tokio::process::Command) {}
+
+struct ChildReapJob {
+    child: tokio::process::Child,
+    lease: Option<ChildLease>,
+    cleanups: Vec<ChildExitCleanup>,
+}
+
+fn child_reaper() -> &'static std::sync::mpsc::SyncSender<ChildReapJob> {
+    static REAPER: std::sync::OnceLock<std::sync::mpsc::SyncSender<ChildReapJob>> =
+        std::sync::OnceLock::new();
+    REAPER.get_or_init(|| {
+        let (sender, receiver) = std::sync::mpsc::sync_channel(128);
+        std::thread::Builder::new()
+            .name("spike-child-reaper".into())
+            .spawn(move || {
+                while let Ok(child) = receiver.recv() {
+                    reap_child_blocking(child);
+                }
+            })
+            .expect("spawn child reaper thread");
+        sender
+    })
+}
+
+fn reap_child_blocking(mut job: ChildReapJob) {
+    for _ in 0..100 {
+        if acknowledge_child_exit(&mut job) {
+            return;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    // A caller's bounded retirement wait may expire, but ownership must not.
+    // Move a slow exit off the shared queue and retain its receipt until wait
+    // actually observes termination (or fails visibly).
+    let _ = std::thread::Builder::new()
+        .name("spike-child-reaper-slow".into())
+        .spawn(move || {
+            while !acknowledge_child_exit(&mut job) {
+                std::thread::sleep(std::time::Duration::from_millis(100));
+            }
+        });
+}
+
+fn acknowledge_child_exit(job: &mut ChildReapJob) -> bool {
+    match job.child.try_wait() {
+        Ok(Some(_)) => {
+            let complete = finish_child_cleanups(std::mem::take(&mut job.cleanups));
+            if let Some(lease) = job.lease.take() {
+                lease.complete(complete);
+            }
+            true
+        }
+        Err(error) => {
+            tracing::warn!(%error, "connector child exit was not acknowledged");
+            true
+        }
+        Ok(None) => false,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::runtime::dns::ConnectorDnsContext;
+
     #[cfg(unix)]
-    use crate::runtime::outbound::{ChildReapJob, reap_child_blocking};
+    #[tokio::test]
+    async fn child_termination_is_handed_off_without_waiting() {
+        let child = tokio::process::Command::new("sh")
+            .args(["-c", "sleep 10"])
+            .spawn()
+            .unwrap();
+        let pid = child.id().unwrap() as i32;
+        let started = std::time::Instant::now();
+        terminate_owned_child(child, None, None, Vec::new());
+        assert!(started.elapsed() < std::time::Duration::from_millis(100));
+
+        for _ in 0..100 {
+            if unsafe { libc::kill(pid, 0) } == -1 {
+                return;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        panic!("child reaper did not collect process {pid}");
+    }
 
     #[cfg(unix)]
     #[test]

@@ -2,7 +2,7 @@
 
 use super::super::system_snapshot::safe_upstream;
 use super::super::*;
-use crate::runtime::outbound::InterfaceBinding;
+use spike_transport::InterfaceBinding;
 
 impl DnsResolver {
     /// Endpoint answers kept outside the shared cache follow its flushes and

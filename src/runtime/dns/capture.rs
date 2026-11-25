@@ -8,7 +8,7 @@
 use super::endpoint_cache::EndpointCache;
 use super::system_snapshot::{ResolverEndpoint, SystemDnsSnapshot, safe_upstream, search_names};
 use super::*;
-use crate::runtime::outbound::InterfaceBinding;
+use spike_transport::InterfaceBinding;
 use std::net::SocketAddrV6;
 
 #[derive(Debug, Clone)]
@@ -333,7 +333,7 @@ impl CaptureDnsContext {
                 interface: Some(binding),
                 ..Default::default()
             };
-            let socket = crate::runtime::outbound::bind_udp_socket(
+            let socket = crate::runtime::transport::socket::bind_udp_socket(
                 server.is_ipv6(),
                 options.for_peer(server.ip()),
             )?;
@@ -518,83 +518,25 @@ fn interface_index(name: &str) -> Result<u32> {
 }
 
 #[cfg(feature = "bench-internals")]
-#[doc(hidden)]
-pub mod bench {
-    use super::*;
-
-    /// A registered helper-TUN DNS view whose only upstream is a loopback
-    /// server answering every query with one A record.
-    pub struct CaptureEndpointFixture {
-        runtime: tokio::runtime::Runtime,
-        _registration: CaptureDnsRegistration,
-    }
-
-    impl CaptureEndpointFixture {
-        pub fn start() -> Self {
-            let runtime = tokio::runtime::Builder::new_current_thread()
-                .enable_all()
-                .build()
-                .expect("build endpoint DNS benchmark runtime");
-            let server = runtime
-                .block_on(UdpSocket::bind("127.0.0.1:0"))
-                .expect("bind benchmark DNS server");
-            let port = server.local_addr().expect("benchmark DNS address").port();
-            runtime.spawn(async move {
-                let mut query = [0_u8; 512];
-                while let Ok((length, peer)) = server.recv_from(&mut query).await {
-                    if length >= 12 {
-                        let response = a_record_answer(&query[..length], 300);
-                        let _ = server.send_to(&response, peer).await;
-                    }
-                }
-            });
-            let snapshot = format!("resolver #1\n nameserver[0] : 127.0.0.1\n port : {port}\n");
-            let loopback = if cfg!(target_os = "macos") {
-                "lo0"
-            } else {
-                "lo"
-            };
-            let context = CaptureDnsContext {
-                system: Arc::new(
-                    SystemDnsSnapshot::parse(&snapshot).expect("parse benchmark DNS snapshot"),
-                ),
-                physical: InterfaceBinding::new(loopback, false, false)
-                    .expect("benchmark loopback binding"),
-                scoped: false,
-                updated: Arc::default(),
-                endpoints: Arc::default(),
-                tfo_override: None,
-            };
-            let registration = CaptureDnsRegistration::register(Arc::new(context))
-                .expect("register benchmark DNS view");
-            Self {
-                runtime,
-                _registration: registration,
-            }
-        }
-
-        /// Resolve a proxy endpoint the way a connector's dial does.
-        pub fn resolve(&self) -> usize {
-            self.runtime.block_on(async {
-                crate::runtime::outbound::resolve_addresses(
-                    "proxy.bench.test",
-                    443,
-                    DialOptions {
-                        read_etc_hosts: false,
-                        ..Default::default()
-                    },
-                )
-                .await
-                .expect("resolve benchmark endpoint")
-                .len()
-            })
+impl CaptureDnsContext {
+    pub(super) fn new_bench(snapshot: &str, loopback: &str) -> Self {
+        Self {
+            system: Arc::new(
+                SystemDnsSnapshot::parse(snapshot).expect("parse benchmark DNS snapshot"),
+            ),
+            physical: InterfaceBinding::new(loopback, false, false)
+                .expect("benchmark loopback binding"),
+            scoped: false,
+            updated: Arc::default(),
+            endpoints: Arc::default(),
+            tfo_override: None,
         }
     }
 }
 
 /// Echo the question with one A record for 192.0.2.10 lasting `ttl` seconds.
 #[cfg(any(all(test, target_os = "macos"), feature = "bench-internals"))]
-fn a_record_answer(query: &[u8], ttl: u32) -> Vec<u8> {
+pub(super) fn a_record_answer(query: &[u8], ttl: u32) -> Vec<u8> {
     let mut response = query.to_vec();
     response[2] = 0x81;
     response[3] = 0x80;
@@ -661,7 +603,7 @@ mod tests {
                 .await
                 .unwrap();
         }
-        let options = crate::runtime::outbound::DialOptions {
+        let options = spike_transport::DialOptions {
             ipv6: false,
             read_etc_hosts: false,
             ..Default::default()
@@ -671,9 +613,7 @@ mod tests {
             .scope(async {
                 assert!(Arc::ptr_eq(&active_capture_dns().unwrap(), &private));
                 assert_eq!(
-                    crate::runtime::outbound::resolve_addresses(name, 443, options)
-                        .await
-                        .unwrap(),
+                    super::resolve_addresses(name, 443, options).await.unwrap(),
                     ["192.0.2.2:443".parse::<SocketAddr>().unwrap()]
                 );
                 let without_capture = ConnectorDnsContext::new(None);
@@ -687,9 +627,7 @@ mod tests {
             .await;
         assert!(Arc::ptr_eq(&active_capture_dns().unwrap(), &helper));
         assert_eq!(
-            crate::runtime::outbound::resolve_addresses(name, 443, options)
-                .await
-                .unwrap(),
+            super::resolve_addresses(name, 443, options).await.unwrap(),
             ["192.0.2.1:443".parse::<SocketAddr>().unwrap()]
         );
         drop(registration);
@@ -1023,7 +961,7 @@ mod tests {
                             interface: follow.then(|| InterfaceBinding::new("lo0", false, true).unwrap()),
                             ..Default::default()
                         };
-                        let resolve = |options| crate::runtime::outbound::resolve_addresses("proxy.example.test", 443, options);
+                        let resolve = |options| super::resolve_addresses("proxy.example.test", 443, options);
                         let answers = connector.scope(traffic.scope(resolve(options))).await.unwrap();
                         assert_eq!(answers, ["192.0.2.10:443".parse::<SocketAddr>().unwrap()]);
                         peer.await.unwrap();
