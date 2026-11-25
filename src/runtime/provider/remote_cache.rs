@@ -20,6 +20,8 @@ use tracing::{debug, info, warn};
 
 #[cfg(test)]
 use std::cell::RefCell;
+#[cfg(test)]
+use std::io::Write;
 
 const DEFAULT_MAX_BYTES: usize = 8 * 1024 * 1024;
 const MAX_REDIRECTS: usize = 5;
