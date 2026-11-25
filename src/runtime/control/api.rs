@@ -3,6 +3,7 @@ use super::*;
 /// Extended control API.
 const MAX_CONTROL_HEADER_BYTES: usize = 32 * 1024;
 const CONTROL_READ_TIMEOUT: Duration = Duration::from_secs(10);
+#[cfg(any(test, feature = "test-support"))]
 pub use super::compatible_prometheus_metrics;
 const DEFAULT_GROUP_TEST_TASK_LIMIT: usize = 20;
 const MAX_GROUP_TEST_TASK_LIMIT: usize = 100;
