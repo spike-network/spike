@@ -1,6 +1,5 @@
 //! Physical socket settings and bounded address racing. No DNS or policy lookup.
 
-use super::tcp_retransmission;
 use crate::TcpConnection;
 use anyhow::{Context, Result, bail};
 use futures_util::stream::{FuturesUnordered, StreamExt};
@@ -328,7 +327,7 @@ pub async fn connect_candidates(
     )
     .await?;
     let _ = stream.set_nodelay(true);
-    tcp_retransmission::record_stream(stream.get_ref());
+    stream.record_retransmission_socket();
     Ok(stream)
 }
 

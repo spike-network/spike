@@ -302,8 +302,8 @@ fn pooled_session_with_capacity(
 }
 
 fn sync_pool_metrics(map: &std::collections::HashMap<PoolKey, VecDeque<PoolEntry>>) {
-    let sessions = map.values().map(VecDeque::len).sum();
-    super::pool_metrics::telemetry("h2-connect").set_current(map.len(), sessions, 0);
+    super::pool_metrics::telemetry("h2-connect")
+        .sync_from_pool_iter(map.values().map(VecDeque::len), std::iter::empty());
 }
 
 fn pool_key(

@@ -451,13 +451,12 @@ fn store_session(key: PoolKey, session: &Arc<Session>) {
 }
 
 fn sync_pool_metrics(map: &HashMap<PoolKey, Vec<PooledSession>>) {
-    let sessions = map.values().map(Vec::len).sum();
-    let active = map
-        .values()
-        .flatten()
-        .filter(|pooled| pooled.session.stream_count() > 0)
-        .count();
-    super::pool_metrics::telemetry("anytls").set_current(map.len(), sessions, active);
+    super::pool_metrics::telemetry("anytls").sync_from_pool_iter(
+        map.values().map(Vec::len),
+        map.values()
+            .flatten()
+            .map(|pooled| usize::from(pooled.session.stream_count() > 0)),
+    );
 }
 
 pub(crate) fn clear_reused_transport_scopes(prefix: &str) {

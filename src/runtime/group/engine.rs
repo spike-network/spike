@@ -3686,10 +3686,7 @@ impl PolicyEngine {
                     .with_context(|| {
                         format!("underlying-proxy `{underlying}` to {server}:{port}")
                     })?;
-                let route_chain = transport
-                    .outbound_route()
-                    .map(|route| route.policy_chain().to_vec())
-                    .unwrap_or_else(|| chain.clone());
+                let route_chain = transport.outbound_policy_chain_or(&chain);
                 (Some(transport), route_chain)
             } else {
                 (None, chain.clone())
@@ -4160,7 +4157,7 @@ impl PolicyEngine {
                         )
                     };
                     if let Some(config) = shadow_tls.as_ref() {
-                        let route = transport.outbound_route().cloned();
+                        let route = transport.outbound_route_parts();
                         let mut wrapped = crate::runtime::outbound::shadow_tls::wrap(
                             transport,
                             server,
@@ -4168,8 +4165,7 @@ impl PolicyEngine {
                             leaf_dial_opts.timeout,
                         )
                         .await?;
-                        if let Some(route) = route {
-                            let (chain, node) = route.into_parts();
+                        if let Some((chain, node)) = route {
                             wrapped.set_outbound_route(chain, node);
                         }
                         Ok(wrapped)
@@ -4182,9 +4178,7 @@ impl PolicyEngine {
             let route_chain = result
                 .as_ref()
                 .ok()
-                .and_then(|stream| stream.outbound_route())
-                .map(|route| route.policy_chain().to_vec())
-                .filter(|hops| !hops.is_empty())
+                .map(|stream| stream.outbound_policy_chain_or(&chain))
                 .unwrap_or_else(|| chain.clone());
             return finish_outbound_route(result, policy, route_chain);
         }
@@ -4303,11 +4297,7 @@ impl PolicyEngine {
                 )
                 .await;
             let route_chain = match &result {
-                Ok(stream) => stream
-                    .outbound_route()
-                    .map(|route| route.policy_chain().to_vec())
-                    .filter(|hops| !hops.is_empty())
-                    .unwrap_or_else(|| chain.clone()),
+                Ok(stream) => stream.outbound_policy_chain_or(&chain),
                 Err(_) => chain.clone(),
             };
             return finish_outbound_route(result, policy, route_chain);
@@ -4333,10 +4323,7 @@ impl PolicyEngine {
                 )
                 .await
                 .with_context(|| format!("underlying-proxy `{und}` to {srv}:{port}"))?;
-            let route_chain = transport
-                .outbound_route()
-                .map(|route| route.policy_chain().to_vec())
-                .unwrap_or_else(|| chain.clone());
+            let route_chain = transport.outbound_policy_chain_or(&chain);
             (Some(transport), route_chain)
         } else {
             (None, chain)
@@ -5038,7 +5025,7 @@ impl PolicyEngine {
         telemetry: TcpRetransmissionTelemetry,
     ) -> AnyStream {
         self.start_smart_feedback_worker();
-        let route = stream.outbound_route().cloned();
+        let route = stream.outbound_route_parts();
         let mut observed = AnyStream::new(SmartObservedStream {
             inner: stream,
             feedback: self.smart_feedback_tx.clone(),
@@ -5052,8 +5039,7 @@ impl PolicyEngine {
             feedback_reported: false,
             telemetry: Some(telemetry),
         });
-        if let Some(route) = route {
-            let (policy_chain, node) = route.into_parts();
+        if let Some((policy_chain, node)) = route {
             observed.set_outbound_route(policy_chain, node);
         }
         observed

@@ -226,10 +226,7 @@ where
             let route = Arc::clone(&route);
             async move {
                 let stream = future.await?;
-                *route.lock().unwrap() = stream
-                    .outbound_route()
-                    .map(|route| route.policy_chain().to_vec())
-                    .unwrap_or_default();
+                *route.lock().unwrap() = stream.outbound_policy_chain();
                 Ok(stream)
             }
         },

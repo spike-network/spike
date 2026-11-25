@@ -250,6 +250,43 @@ impl SnellWriter {
         self.salt_sent = true;
         Ok(())
     }
+
+    async fn configure_and_send_ech(
+        &mut self,
+        psk: &[u8],
+        nonce: [u8; 16],
+        preface: [u8; 56],
+        request: &[u8],
+    ) -> Result<()> {
+        self.salt = nonce;
+        self.aead = aead(&snell_kdf(psk, &nonce)?)?;
+        self.salt_sent = true;
+        self.preface = preface.to_vec();
+        self.ech = true;
+        let budget = 0x491usize.saturating_sub(request.len());
+        let padding = if budget == 0 {
+            0
+        } else {
+            rand::rng().random_range(1..=budget)
+        };
+        self.write_frame(request, padding).await?;
+        self.raw.flush().await?;
+        Ok(())
+    }
+
+    async fn write_close_frame(&mut self) -> Result<()> {
+        self.write_frame(&[], 0).await?;
+        self.raw.flush().await?;
+        Ok(())
+    }
+
+    fn poll_flush_raw(&mut self, cx: &mut TaskContext<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.raw).poll_flush(cx)
+    }
+
+    fn poll_shutdown_raw(&mut self, cx: &mut TaskContext<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.raw).poll_shutdown(cx)
+    }
 }
 
 type ReadFrameFuture =
@@ -313,19 +350,9 @@ impl SnellConn {
         connection.reply_done = true; // Identity v2 has its own strict reply decoder.
         connection.reuse_shutdown = reuse;
         let writer = connection.writer.as_mut().unwrap();
-        writer.salt = nonce;
-        writer.aead = aead(&snell_kdf(psk, &nonce)?)?;
-        writer.salt_sent = true;
-        writer.preface = preface.to_vec();
-        writer.ech = true;
-        let budget = 0x491usize.saturating_sub(request.len());
-        let padding = if budget == 0 {
-            0
-        } else {
-            rand::rng().random_range(1..=budget)
-        };
-        writer.write_frame(request, padding).await?;
-        writer.raw.flush().await?;
+        writer
+            .configure_and_send_ech(psk, nonce, preface, request)
+            .await?;
         Ok(connection)
     }
 
@@ -547,7 +574,7 @@ impl AsyncWrite for SnellConn {
         let Some(writer) = self.writer.as_mut() else {
             return Poll::Ready(Err(io::Error::other("snell writer unavailable")));
         };
-        Pin::new(&mut writer.raw).poll_flush(cx)
+        writer.poll_flush_raw(cx)
     }
 
     fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut TaskContext<'_>) -> Poll<io::Result<()>> {
@@ -569,13 +596,11 @@ impl AsyncWrite for SnellConn {
             self.shutdown_started = true;
             let mut writer = self.writer.take().unwrap();
             self.write_future = Some(Box::pin(async move {
-                let result = async {
-                    writer.write_frame(&[], 0).await?;
-                    writer.raw.flush().await?;
-                    Ok::<usize, anyhow::Error>(0)
-                }
-                .await
-                .map_err(io::Error::other);
+                let result = writer
+                    .write_close_frame()
+                    .await
+                    .map(|()| 0)
+                    .map_err(io::Error::other);
                 (writer, result)
             }));
             return match self.poll_write_completion(cx) {
@@ -590,7 +615,7 @@ impl AsyncWrite for SnellConn {
         let Some(writer) = self.writer.as_mut() else {
             return Poll::Ready(Err(io::Error::other("snell writer unavailable")));
         };
-        Pin::new(&mut writer.raw).poll_shutdown(cx)
+        writer.poll_shutdown_raw(cx)
     }
 }
 

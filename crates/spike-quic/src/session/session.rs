@@ -108,6 +108,29 @@ impl PoolTelemetry {
         self.active.store(active, Ordering::Relaxed);
     }
 
+    pub fn sync_from_pool_iter(
+        &self,
+        sessions_per_key: impl IntoIterator<Item = usize>,
+        active_per_key: impl IntoIterator<Item = usize>,
+    ) {
+        let mut keys = 0usize;
+        let mut sessions = 0usize;
+        for count in sessions_per_key {
+            keys += 1;
+            sessions = sessions.saturating_add(count);
+        }
+        let active = if self.active_supported {
+            active_per_key
+                .into_iter()
+                .fold(0usize, usize::saturating_add)
+        } else {
+            0
+        };
+        self.keys.store(keys, Ordering::Relaxed);
+        self.sessions.store(sessions, Ordering::Relaxed);
+        self.active.store(active, Ordering::Relaxed);
+    }
+
     fn set_cache_current(&self, keys: usize, sessions: usize) {
         self.keys.store(keys, Ordering::Relaxed);
         if self.name != "h3-connect" {
@@ -218,7 +241,10 @@ struct SessionEntries<K, V> {
     next_access: u64,
 }
 
-impl<K, V> SessionEntries<K, V> {
+impl<K, V> SessionEntries<K, V>
+where
+    K: Clone + Eq + Hash,
+{
     fn new() -> Self {
         Self {
             values: HashMap::new(),
@@ -230,6 +256,89 @@ impl<K, V> SessionEntries<K, V> {
         let sequence = self.next_access;
         self.next_access = self.next_access.saturating_add(1);
         sequence
+    }
+
+    fn counts(&self) -> (usize, usize) {
+        let initialized = self
+            .values
+            .values()
+            .filter(|entry| entry.cell.get().is_some())
+            .count();
+        (self.values.len(), initialized)
+    }
+
+    fn admit(
+        &mut self,
+        key: &K,
+        capacity: usize,
+        telemetry: &PoolTelemetry,
+    ) -> Option<SessionCell<V>> {
+        let access = self.access_sequence();
+        if let Some(entry) = self.values.get_mut(key) {
+            entry.last_access = access;
+            if entry.cell.get().is_some() {
+                telemetry.record_reuse();
+            } else {
+                telemetry.record_miss();
+            }
+            return Some(Arc::clone(&entry.cell));
+        }
+        if self.values.len() >= capacity
+            && let Some(evicted) = self
+                .values
+                .iter()
+                .filter(|(_, entry)| {
+                    entry.cell.get().is_some() || Arc::strong_count(&entry.cell) == 1
+                })
+                .min_by_key(|(_, entry)| (Arc::strong_count(&entry.cell) > 1, entry.last_access))
+                .map(|(candidate, _)| candidate.clone())
+        {
+            self.values.remove(&evicted);
+            telemetry.record_eviction();
+        }
+        if self.values.len() >= capacity {
+            return None;
+        }
+        telemetry.record_miss();
+        let cell = Arc::new(OnceCell::new());
+        self.values.insert(
+            key.clone(),
+            SessionEntry {
+                cell: Arc::clone(&cell),
+                last_access: access,
+            },
+        );
+        Some(cell)
+    }
+
+    fn lookup_initialized(&mut self, key: &K) -> Option<SessionCell<V>> {
+        let access = self.access_sequence();
+        let entry = self.values.get_mut(key)?;
+        entry.cell.get()?;
+        entry.last_access = access;
+        Some(Arc::clone(&entry.cell))
+    }
+
+    fn remove_matching(&mut self, key: &K, expected: &SessionCell<V>) -> bool {
+        if self
+            .values
+            .get(key)
+            .is_some_and(|current| Arc::ptr_eq(&current.cell, expected))
+        {
+            self.values.remove(key);
+            true
+        } else {
+            false
+        }
+    }
+
+    fn retain_keys(&mut self, mut keep: impl FnMut(&K) -> bool) {
+        self.values.retain(|key, _| keep(key));
+    }
+
+    #[cfg(test)]
+    fn len(&self) -> usize {
+        self.values.len()
     }
 }
 
@@ -287,14 +396,8 @@ where
     }
 
     fn sync_current(&self, entries: &SessionEntries<K, V>) {
-        self.telemetry.set_cache_current(
-            entries.values.len(),
-            entries
-                .values
-                .values()
-                .filter(|entry| entry.cell.get().is_some())
-                .count(),
-        );
+        let (keys, initialized) = entries.counts();
+        self.telemetry.set_cache_current(keys, initialized);
     }
 
     pub async fn get_or_try_init<E, F, Fut>(
@@ -349,57 +452,13 @@ where
 
     fn admit(&self, key: &K) -> Option<SessionCell<V>> {
         let mut entries = self.entries.lock().unwrap();
-        let access = entries.access_sequence();
-        if let Some(entry) = entries.values.get_mut(key) {
-            entry.last_access = access;
-            if entry.cell.get().is_some() {
-                self.telemetry.record_reuse();
-            } else {
-                self.telemetry.record_miss();
-            }
-            Some(Arc::clone(&entry.cell))
-        } else {
-            if entries.values.len() >= self.capacity
-                && let Some(evicted) = entries
-                    .values
-                    .iter()
-                    .filter(|(_, entry)| {
-                        entry.cell.get().is_some() || Arc::strong_count(&entry.cell) == 1
-                    })
-                    .min_by_key(|(_, entry)| {
-                        (Arc::strong_count(&entry.cell) > 1, entry.last_access)
-                    })
-                    .map(|(candidate, _)| candidate.clone())
-            {
-                entries.values.remove(&evicted);
-                self.telemetry.record_eviction();
-            }
-            if entries.values.len() >= self.capacity {
-                return None;
-            }
-            self.telemetry.record_miss();
-            let cell = Arc::new(OnceCell::new());
-            entries.values.insert(
-                key.clone(),
-                SessionEntry {
-                    cell: Arc::clone(&cell),
-                    last_access: access,
-                },
-            );
-            self.sync_current(&entries);
-            Some(cell)
-        }
+        let cell = entries.admit(key, self.capacity, self.telemetry)?;
+        self.sync_current(&entries);
+        Some(cell)
     }
 
     pub fn get(&self, key: &K) -> Option<(SessionCell<V>, Arc<V>)> {
-        let cell = {
-            let mut entries = self.entries.lock().unwrap();
-            let access = entries.access_sequence();
-            let entry = entries.values.get_mut(key)?;
-            entry.cell.get()?;
-            entry.last_access = access;
-            Arc::clone(&entry.cell)
-        };
+        let cell = self.entries.lock().unwrap().lookup_initialized(key)?;
         let value = Arc::clone(cell.get()?);
         self.telemetry.record_reuse();
         Some((cell, value))
@@ -407,12 +466,7 @@ where
 
     pub fn remove_if(&self, key: &K, expected: &SessionCell<V>) {
         let mut entries = self.entries.lock().unwrap();
-        if entries
-            .values
-            .get(key)
-            .is_some_and(|current| Arc::ptr_eq(&current.cell, expected))
-        {
-            entries.values.remove(key);
+        if entries.remove_matching(key, expected) {
             self.telemetry.record_rebuild();
             self.sync_current(&entries);
             self.available.notify_waiters();
@@ -432,16 +486,16 @@ where
         }
     }
 
-    pub fn retain(&self, mut keep: impl FnMut(&K) -> bool) {
+    pub fn retain(&self, keep: impl FnMut(&K) -> bool) {
         let mut entries = self.entries.lock().unwrap();
-        entries.values.retain(|key, _| keep(key));
+        entries.retain_keys(keep);
         self.sync_current(&entries);
         self.available.notify_waiters();
     }
 
     #[cfg(test)]
     fn len(&self) -> usize {
-        self.entries.lock().unwrap().values.len()
+        self.entries.lock().unwrap().len()
     }
 }
 

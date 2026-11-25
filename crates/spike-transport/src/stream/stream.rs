@@ -103,6 +103,45 @@ impl AnyStream {
         self.route.as_ref()
     }
 
+    pub fn outbound_policy_chain(&self) -> Vec<String> {
+        self.route
+            .as_ref()
+            .map(|route| route.policy_chain().to_vec())
+            .unwrap_or_default()
+    }
+
+    pub fn outbound_policy_chain_or(&self, fallback: &[String]) -> Vec<String> {
+        self.route
+            .as_ref()
+            .map(|route| route.policy_chain().to_vec())
+            .filter(|hops| !hops.is_empty())
+            .unwrap_or_else(|| fallback.to_vec())
+    }
+
+    pub fn outbound_route_parts(&self) -> Option<(Vec<String>, String)> {
+        self.route
+            .as_ref()
+            .map(|route| (route.policy_chain().to_vec(), route.node().to_owned()))
+    }
+
+    pub fn describe_outbound_route(&self, fallback: &str) -> (String, String) {
+        match &self.route {
+            Some(route) => (route.node().to_owned(), route.policy_chain().join(" -> ")),
+            None => (fallback.to_owned(), fallback.to_owned()),
+        }
+    }
+
+    pub fn format_outbound_route(&self) -> Option<(Vec<String>, String, String)> {
+        self.route.as_ref().map(|route| {
+            let formatted = format_route_chain(route.policy_chain(), route.node());
+            (
+                route.policy_chain().to_vec(),
+                route.node().to_owned(),
+                formatted,
+            )
+        })
+    }
+
     /// Inspect only the outer adapter; never unwrap encryption or transformations.
     #[cfg(target_os = "linux")]
     pub fn inner_any(&self) -> &dyn std::any::Any {

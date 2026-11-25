@@ -41,6 +41,22 @@ impl TcpConnection {
     pub fn get_ref(&self) -> &TcpStream {
         &self.inner
     }
+
+    pub(crate) fn record_retransmission_socket(&self) {
+        crate::tcp_retransmission::record_stream(&self.inner);
+    }
+
+    fn observe_received(
+        &self,
+        observer: &dyn crate::StreamTrafficObserver<TcpStream>,
+        bytes: usize,
+    ) {
+        observer.received(&self.inner, bytes);
+    }
+
+    fn observe_sent(&self, observer: &dyn crate::StreamTrafficObserver<TcpStream>, bytes: usize) {
+        observer.sent(&self.inner, bytes);
+    }
     pub fn local_addr(&self) -> io::Result<SocketAddr> {
         self.inner.local_addr()
     }
@@ -109,6 +125,26 @@ impl TcpConnection {
                 result => return Poll::Ready(result),
             }
         }
+    }
+}
+
+struct ConnectionObserver(std::sync::Arc<dyn crate::StreamTrafficObserver<TcpStream>>);
+
+impl crate::StreamTrafficObserver<TcpConnection> for ConnectionObserver {
+    fn received(&self, stream: &TcpConnection, bytes: usize) {
+        stream.observe_received(self.0.as_ref(), bytes);
+    }
+
+    fn sent(&self, stream: &TcpConnection, bytes: usize) {
+        stream.observe_sent(self.0.as_ref(), bytes);
+    }
+}
+
+impl crate::TcpTrafficContext {
+    pub fn meter_connection(&self, stream: TcpConnection) -> crate::MeteredStream<TcpConnection> {
+        self.meter_mapped(stream, |observer| {
+            std::sync::Arc::new(ConnectionObserver(observer))
+        })
     }
 }
 

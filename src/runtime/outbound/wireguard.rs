@@ -2432,14 +2432,15 @@ fn cached_session(key: &PoolKey) -> Option<Arc<WireGuardSession>> {
 }
 
 fn sync_pool_metrics(pool: &HashMap<PoolKey, Arc<WireGuardSession>>) {
-    let active = pool
-        .values()
-        .filter(|session| {
-            session.active_tcp.load(Ordering::Acquire) > 0
-                || session.active_udp.load(Ordering::Acquire) > 0
-        })
-        .count();
-    super::pool_metrics::telemetry("wireguard").set_current(pool.len(), pool.len(), active);
+    super::pool_metrics::telemetry("wireguard").sync_from_pool_iter(
+        pool.values().map(|_| 1),
+        pool.values().map(|session| {
+            usize::from(
+                session.active_tcp.load(Ordering::Acquire) > 0
+                    || session.active_udp.load(Ordering::Acquire) > 0,
+            )
+        }),
+    );
 }
 
 fn configured_runtime_status(

@@ -484,24 +484,14 @@ impl Hy2UdpConn {
         let sid = if let Some(session_id) = self.sessions.get(&key) {
             *session_id
         } else {
-            let session_id = self.session.router.register(self.reply_tx.clone());
+            let session_id = self.session.register_flow(self.reply_tx.clone());
             self.sessions.insert(key, session_id);
             session_id
         };
         let pkt_id = self.next_pkt;
         self.next_pkt = self.next_pkt.wrapping_add(1);
-        let max = self
-            .session
-            .conn
-            .max_datagram_size()
-            .context("hysteria2-udp peer does not accept datagrams")?;
-        for datagram in hy2_udp_datagrams(sid, pkt_id, host, port, payload, max)? {
-            self.session
-                .conn
-                .send_datagram(bytes::Bytes::from(datagram))
-                .map_err(|e| anyhow::anyhow!("hysteria2-udp send_datagram: {e}"))?;
-        }
-        Ok(())
+        self.session
+            .send_udp_payload(sid, pkt_id, host, port, payload)
     }
 
     pub async fn recv(&mut self) -> Result<Hy2UdpPacket> {
@@ -515,12 +505,39 @@ impl Hy2UdpConn {
 impl Drop for Hy2UdpConn {
     fn drop(&mut self) {
         for session_id in self.sessions.values() {
-            self.session.router.unregister(*session_id);
+            self.session.unregister_flow(*session_id);
         }
     }
 }
 
 impl Hy2UdpSession {
+    fn register_flow(&self, reply_tx: tokio::sync::mpsc::Sender<Hy2UdpPacket>) -> u32 {
+        self.router.register(reply_tx)
+    }
+
+    fn unregister_flow(&self, session_id: u32) {
+        self.router.unregister(session_id);
+    }
+
+    fn send_udp_payload(
+        &self,
+        sid: u32,
+        pkt_id: u16,
+        host: &str,
+        port: u16,
+        payload: &[u8],
+    ) -> Result<()> {
+        let max = self
+            .conn
+            .max_datagram_size()
+            .context("hysteria2-udp peer does not accept datagrams")?;
+        for datagram in hy2_udp_datagrams(sid, pkt_id, host, port, payload, max)? {
+            self.conn
+                .send_datagram(bytes::Bytes::from(datagram))
+                .map_err(|e| anyhow::anyhow!("hysteria2-udp send_datagram: {e}"))?;
+        }
+        Ok(())
+    }
     async fn connect(
         cfg: &Hy2Config,
         dial_opts: DialOptions,

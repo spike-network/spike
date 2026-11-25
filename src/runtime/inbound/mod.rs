@@ -21,7 +21,7 @@ use crate::runtime::outbound::ResolvedAddresses;
 use crate::runtime::process::ProcessMetadata;
 use crate::runtime::router::{RequestMeta, Router};
 use crate::runtime::stats::{ConnectionLog, ResolvedRouteIdentity, TrackedConnection};
-use spike_transport::{AnyStream, format_route_chain};
+use spike_transport::AnyStream;
 use std::net::IpAddr;
 use std::net::SocketAddr;
 use std::sync::Arc;
@@ -329,16 +329,9 @@ pub(crate) fn record_data_plane_fallback_chain(policy: &str) {
 pub(crate) fn outbound_route_snapshot(
     stream: &AnyStream,
 ) -> Option<(ResolvedRouteIdentity, String)> {
-    stream.outbound_route().map(|route| {
-        let chain = format_route_chain(route.policy_chain(), route.node());
-        (
-            ResolvedRouteIdentity {
-                policy_chain: route.policy_chain().to_vec(),
-                node: route.node().to_string(),
-            },
-            chain,
-        )
-    })
+    stream
+        .format_outbound_route()
+        .map(|(policy_chain, node, chain)| (ResolvedRouteIdentity { policy_chain, node }, chain))
 }
 
 /// Record dial-time exit leaf/chain for mismatch kills and emit debug log.

@@ -144,10 +144,7 @@ pub(crate) async fn park_ready_session_for_test(
         server_port,
         crate::runtime::outbound::DialOptions::default().physical_identity(),
     );
-    let route_chain = transport
-        .outbound_route()
-        .map(|route| route.policy_chain().to_vec())
-        .unwrap_or_default();
+    let route_chain = transport.outbound_policy_chain();
     let (read, write) = split(transport);
     let session = Arc::new(V6ReuseSession::new(
         client.clone(),
@@ -261,12 +258,9 @@ fn invalidate_ready_sessions(key: &V6PoolKey) {
 }
 
 fn sync_pool_metrics(pool: &V6ReusePool) {
-    let sessions = pool.sessions.values().map(Vec::len).sum();
-    let active = pool.active_leases.values().copied().sum();
-    crate::runtime::outbound::pool_metrics::telemetry("snell-v6").set_current(
-        pool.sessions.len(),
-        sessions,
-        active,
+    crate::runtime::outbound::pool_metrics::telemetry("snell-v6").sync_from_pool_iter(
+        pool.sessions.values().map(Vec::len),
+        pool.active_leases.values().copied(),
     );
 }
 
@@ -792,10 +786,7 @@ where
     // in-flight transport cannot let the completed session enter the pool.
     let lease = begin_scope_lease(scope);
     let transport = connect().await.context("snell v6 reuse transport")?;
-    let route_chain = transport
-        .outbound_route()
-        .map(|route| route.policy_chain().to_vec())
-        .unwrap_or_default();
+    let route_chain = transport.outbound_policy_chain();
     let scope = store_scope(&route_chain).unwrap_or_else(|| scope.to_string());
     open_on_transport(transport, client, lease, &scope, node, target, route_chain).await
 }

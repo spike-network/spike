@@ -47,16 +47,19 @@ impl TcpTrafficContext {
         }
     }
 
-    pub fn meter_connection(
+    pub(crate) fn meter_mapped<T>(
         &self,
-        stream: crate::TcpConnection,
-    ) -> MeteredStream<crate::TcpConnection> {
+        stream: T,
+        wrap: impl FnOnce(
+            Arc<dyn StreamTrafficObserver<TcpStream>>,
+        ) -> Arc<dyn StreamTrafficObserver<T>>,
+    ) -> MeteredStream<T> {
         MeteredStream {
             inner: stream,
             observer: self
                 .0
                 .clone()
-                .map(|observer| StreamObserver::Dynamic(Arc::new(ConnectionObserver(observer)))),
+                .map(|observer| StreamObserver::Dynamic(wrap(observer))),
         }
     }
 
@@ -110,17 +113,6 @@ impl<F> Drop for ScopedTcpTrafficFuture<F> {
             let _guard = self.traffic.enter();
             self.future.take();
         }
-    }
-}
-
-struct ConnectionObserver(Arc<dyn StreamTrafficObserver<TcpStream>>);
-
-impl StreamTrafficObserver<crate::TcpConnection> for ConnectionObserver {
-    fn received(&self, stream: &crate::TcpConnection, bytes: usize) {
-        self.0.received(stream.get_ref(), bytes);
-    }
-    fn sent(&self, stream: &crate::TcpConnection, bytes: usize) {
-        self.0.sent(stream.get_ref(), bytes);
     }
 }
 

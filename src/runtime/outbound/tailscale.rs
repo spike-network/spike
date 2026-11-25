@@ -1011,6 +1011,10 @@ impl SessionActivity {
     fn is_idle_for(&self, idle_keepalive: Duration) -> bool {
         self.active.load(Ordering::Acquire) == 0 && self.idle_for() >= idle_keepalive
     }
+
+    fn is_active(&self) -> bool {
+        self.active.load(Ordering::Acquire) > 0
+    }
 }
 
 pub(crate) struct TailscaleSessionLease {
@@ -1303,6 +1307,10 @@ impl TailscaleSession {
 
     pub(crate) fn socks_address(&self) -> SocketAddr {
         self.socks_address
+    }
+
+    fn has_active_leases(&self) -> bool {
+        self.activity.is_active()
     }
 
     pub(crate) fn lease(self: &Arc<Self>) -> TailscaleSessionLease {
@@ -2099,11 +2107,11 @@ fn cached_session(key: &PoolKey) -> Option<Arc<TailscaleSession>> {
 }
 
 fn sync_pool_metrics(pool: &HashMap<PoolKey, Arc<TailscaleSession>>) {
-    let active = pool
-        .values()
-        .filter(|session| session.activity.active.load(Ordering::Acquire) > 0)
-        .count();
-    super::pool_metrics::telemetry("tailscale").set_current(pool.len(), pool.len(), active);
+    super::pool_metrics::telemetry("tailscale").sync_from_pool_iter(
+        pool.values().map(|_| 1),
+        pool.values()
+            .map(|session| usize::from(session.has_active_leases())),
+    );
 }
 
 fn invalidate_session(key: &PoolKey, session: &Arc<TailscaleSession>) {

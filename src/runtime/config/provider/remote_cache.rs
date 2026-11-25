@@ -1086,14 +1086,7 @@ async fn fetch_once_native(
         )
     };
 
-    let final_node = stream
-        .outbound_route()
-        .map(|route| route.node())
-        .unwrap_or(selected_policy.as_str());
-    let policy_chain = stream
-        .outbound_route()
-        .map(|route| route.policy_chain().join(" -> "))
-        .unwrap_or_else(|| selected_policy.clone());
+    let (final_node, policy_chain) = stream.describe_outbound_route(&selected_policy);
     info!(
         url = safe_url,
         resource = resource_kind,

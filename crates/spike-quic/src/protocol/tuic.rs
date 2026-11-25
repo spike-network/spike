@@ -458,19 +458,51 @@ impl TuicUdpConn {
         let assoc_id = match self.assoc_id {
             Some(assoc_id) => assoc_id,
             None => {
-                let assoc_id = self
-                    .session
-                    .router
-                    .register(self.session.ver, self.reply_tx.clone())?;
+                let assoc_id = self.session.register_association(self.reply_tx.clone())?;
                 self.assoc_id = Some(assoc_id);
                 assoc_id
             }
         };
         let pkt_id = self.next_pkt;
         self.next_pkt = self.next_pkt.wrapping_add(1);
-        let datagrams = if self.session.ver == VER5 {
+        self.session
+            .send_udp_payload(assoc_id, pkt_id, host, port, payload)
+    }
+
+    pub async fn recv(&mut self) -> Result<TuicUdpPacket> {
+        self.reply_rx
+            .recv()
+            .await
+            .context("tuic-udp connection closed")
+    }
+}
+
+impl Drop for TuicUdpConn {
+    fn drop(&mut self) {
+        if let Some(assoc_id) = self.assoc_id.take() {
+            self.session.dissociate(assoc_id);
+        }
+    }
+}
+
+impl TuicUdpSession {
+    fn register_association(
+        &self,
+        reply_tx: tokio::sync::mpsc::Sender<TuicUdpPacket>,
+    ) -> Result<u32> {
+        self.router.register(self.ver, reply_tx)
+    }
+
+    fn send_udp_payload(
+        &self,
+        assoc_id: u32,
+        pkt_id: u16,
+        host: &str,
+        port: u16,
+        payload: &[u8],
+    ) -> Result<()> {
+        let datagrams = if self.ver == VER5 {
             let max = self
-                .session
                 .conn
                 .max_datagram_size()
                 .context("tuic-udp peer does not accept datagrams")?;
@@ -486,38 +518,22 @@ impl TuicUdpConn {
             vec![msg]
         };
         for datagram in datagrams {
-            self.session
-                .conn
+            self.conn
                 .send_datagram(bytes::Bytes::from(datagram))
                 .map_err(|e| anyhow::anyhow!("tuic-udp send_datagram: {e}"))?;
         }
         Ok(())
     }
 
-    pub async fn recv(&mut self) -> Result<TuicUdpPacket> {
-        self.reply_rx
-            .recv()
-            .await
-            .context("tuic-udp connection closed")
-    }
-}
-
-impl Drop for TuicUdpConn {
-    fn drop(&mut self) {
-        let Some(assoc_id) = self.assoc_id.take() else {
-            return;
-        };
-        self.session.router.unregister(assoc_id);
-        if let Err(error) = self.session.dissociate_tx.try_send(assoc_id) {
-            self.session.conn.close(
+    fn dissociate(&self, assoc_id: u32) {
+        self.router.unregister(assoc_id);
+        if let Err(error) = self.dissociate_tx.try_send(assoc_id) {
+            self.conn.close(
                 0_u32.into(),
                 format!("TUIC dissociate queue failed: {error}").as_bytes(),
             );
         }
     }
-}
-
-impl TuicUdpSession {
     async fn connect(
         cfg: &TuicConfig,
         dial_opts: DialOptions,

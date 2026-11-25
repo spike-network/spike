@@ -385,11 +385,11 @@ fn cached_session(key: &PoolKey) -> Option<Arc<SshSession>> {
 }
 
 fn sync_pool_metrics(pool: &HashMap<PoolKey, Arc<SshSession>>) {
-    let active = pool
-        .values()
-        .filter(|session| session.active_channels.load(Ordering::Acquire) > 0)
-        .count();
-    super::pool_metrics::telemetry("ssh").set_current(pool.len(), pool.len(), active);
+    super::pool_metrics::telemetry("ssh").sync_from_pool_iter(
+        pool.values().map(|_| 1),
+        pool.values()
+            .map(|session| usize::from(session.active_channels.load(Ordering::Acquire) > 0)),
+    );
 }
 
 fn invalidate_session(key: &PoolKey, session: &Arc<SshSession>) {
