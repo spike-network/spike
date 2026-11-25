@@ -1,0 +1,872 @@
+use super::*;
+use tokio::io::AsyncReadExt;
+
+const LEGACY_STREAM_METHODS: [SsMethod; 11] = [
+    SsMethod::Rc4,
+    SsMethod::Rc4Md5,
+    SsMethod::Aes128Cfb,
+    SsMethod::Aes192Cfb,
+    SsMethod::Aes256Cfb,
+    SsMethod::Aes128Ctr,
+    SsMethod::Aes192Ctr,
+    SsMethod::Aes256Ctr,
+    SsMethod::Salsa20,
+    SsMethod::Chacha20,
+    SsMethod::Chacha20Ietf,
+];
+
+#[test]
+fn method_parse() {
+    assert_eq!(
+        SsMethod::parse("chacha20-ietf-poly1305").unwrap(),
+        SsMethod::Chacha20IetfPoly1305
+    );
+    assert_eq!(SsMethod::parse("rc4").unwrap(), SsMethod::Rc4);
+    assert_eq!(SsMethod::parse("rc4-md5").unwrap(), SsMethod::Rc4Md5);
+    assert_eq!(SsMethod::parse("none").unwrap(), SsMethod::None);
+    assert_eq!(SsMethod::None.key_len(), 0);
+    assert_eq!(SsMethod::None.salt_len(), 0);
+}
+
+#[test]
+fn all_surge_legacy_methods_are_classified_as_stream_ciphers() {
+    for method in LEGACY_STREAM_METHODS {
+        assert!(method.is_stream(), "{method:?}");
+        assert!(stream_iv_len(method) <= 16, "{method:?}");
+        assert_eq!(
+            stream_key(method, "mock-secret").unwrap().len(),
+            method.key_len(),
+            "{method:?}"
+        );
+    }
+}
+
+#[test]
+fn legacy_stream_udp_roundtrips_every_supported_method() {
+    for method in LEGACY_STREAM_METHODS {
+        let crypto = SsStreamUdp::new(method, "mock-secret").unwrap();
+        let packet = crypto
+            .seal("origin.example.test", 5353, b"legacy-udp")
+            .unwrap();
+        let (host, port, payload) = crypto.open(&packet).unwrap();
+        assert_eq!(host, "origin.example.test", "{method:?}");
+        assert_eq!(port, 5353, "{method:?}");
+        assert_eq!(payload, b"legacy-udp", "{method:?}");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn legacy_stream_tcp_is_continuous_and_reads_fragmented_response_iv() {
+    for method in LEGACY_STREAM_METHODS {
+        let (client, mut server) = tokio::io::duplex(4096);
+        let client_task = tokio::spawn(async move {
+            dial_ss_over(
+                AnyStream::new(client),
+                method,
+                "mock-secret",
+                "origin.example.test",
+                443,
+            )
+            .await
+            .unwrap()
+        });
+
+        let key = stream_key(method, "mock-secret").unwrap();
+        let iv_len = stream_iv_len(method);
+        let mut request_iv = vec![0u8; iv_len];
+        server.read_exact(&mut request_iv).await.unwrap();
+        let expected_address = encode_addr("origin.example.test", 443).unwrap();
+        let mut encrypted_address = vec![0u8; expected_address.len()];
+        server.read_exact(&mut encrypted_address).await.unwrap();
+        let mut request_cipher =
+            StreamCipher::new(method, &key, &request_iv, Direction::Decrypt).unwrap();
+        request_cipher.apply_keystream(&mut encrypted_address);
+        assert_eq!(encrypted_address, expected_address, "{method:?}");
+
+        let mut tunnel = client_task.await.unwrap();
+        tunnel.write_all(b"PING").await.unwrap();
+        tunnel.flush().await.unwrap();
+        let mut encrypted_ping = [0u8; 4];
+        server.read_exact(&mut encrypted_ping).await.unwrap();
+        request_cipher.apply_keystream(&mut encrypted_ping);
+        assert_eq!(&encrypted_ping, b"PING", "{method:?}");
+
+        let response_iv = vec![0x5a; iv_len];
+        let mut encrypted_pong = b"PONG".to_vec();
+        StreamCipher::new(method, &key, &response_iv, Direction::Encrypt)
+            .unwrap()
+            .apply_keystream(&mut encrypted_pong);
+        for byte in response_iv.into_iter().chain(encrypted_pong) {
+            server.write_all(&[byte]).await.unwrap();
+            tokio::task::yield_now().await;
+        }
+        let mut pong = [0u8; 4];
+        tunnel.read_exact(&mut pong).await.unwrap();
+        assert_eq!(&pong, b"PONG", "{method:?}");
+    }
+}
+
+#[tokio::test]
+async fn none_method_relays_plaintext() {
+    // Client and server halves share one duplex; the none handshake writes
+    // the address in plaintext and both directions flow unencrypted.
+    let (client, server) = tokio::io::duplex(4096);
+    let client_task = tokio::spawn(async move {
+        dial_ss_over(
+            AnyStream::new(client),
+            SsMethod::None,
+            "",
+            "origin.test",
+            443,
+        )
+        .await
+    });
+    let mut server_half = AnyStream::new(server);
+    let mut addr = Vec::new();
+    server_half.read_buf(&mut addr).await.unwrap();
+    let (host, port, used) = parse_addr(&addr).unwrap();
+    assert_eq!(host, "origin.test");
+    assert_eq!(port, 443);
+    assert_eq!(used, addr.len());
+    let stream = client_task.await.unwrap().unwrap();
+    drop(stream);
+}
+
+#[test]
+fn stream_cipher_roundtrip() {
+    for method in [SsMethod::Rc4, SsMethod::Rc4Md5] {
+        let key = stream_key(method, "password").unwrap();
+        let iv = vec![1u8; stream_iv_len(method)];
+        let mut enc = StreamCipher::new(method, &key, &iv, Direction::Encrypt).unwrap();
+        let mut dec = StreamCipher::new(method, &key, &iv, Direction::Decrypt).unwrap();
+        let plaintext = b"the quick brown fox jumps over the lazy dog";
+        let mut ciphertext = plaintext.to_vec();
+        enc.apply_keystream(&mut ciphertext);
+        assert_ne!(ciphertext, plaintext, "rc4 must change the bytes");
+        let mut round = ciphertext.clone();
+        dec.apply_keystream(&mut round);
+        assert_eq!(round, plaintext);
+    }
+}
+
+#[test]
+fn cfb192_cipher_roundtrip() {
+    let key = evp_bytes_to_key(b"password", 24);
+    let iv = vec![9u8; 16];
+    let mut enc = StreamCipher::new(SsMethod::Aes192Cfb, &key, &iv, Direction::Encrypt).unwrap();
+    let mut dec = StreamCipher::new(SsMethod::Aes192Cfb, &key, &iv, Direction::Decrypt).unwrap();
+    let plaintext = b"cfb192 roundtrip payload";
+    let mut ciphertext = plaintext.to_vec();
+    enc.apply_keystream(&mut ciphertext);
+    assert_ne!(ciphertext, plaintext);
+    let mut round = ciphertext.clone();
+    dec.apply_keystream(&mut round);
+    assert_eq!(round, plaintext);
+}
+
+#[test]
+fn ctr192_cipher_roundtrip() {
+    let key = evp_bytes_to_key(b"password", 24);
+    let iv = vec![6u8; 16];
+    let mut enc = StreamCipher::new(SsMethod::Aes192Ctr, &key, &iv, Direction::Encrypt).unwrap();
+    let mut dec = StreamCipher::new(SsMethod::Aes192Ctr, &key, &iv, Direction::Decrypt).unwrap();
+    let plaintext = b"ctr192 roundtrip payload";
+    let mut ciphertext = plaintext.to_vec();
+    enc.apply_keystream(&mut ciphertext);
+    assert_ne!(ciphertext, plaintext);
+    let mut round = ciphertext.clone();
+    dec.apply_keystream(&mut round);
+    assert_eq!(round, plaintext);
+}
+
+#[test]
+fn chacha20_ietf_cipher_roundtrip() {
+    let key = evp_bytes_to_key(b"password", 32);
+    let iv = vec![7u8; 12];
+    let mut enc = StreamCipher::new(SsMethod::Chacha20Ietf, &key, &iv, Direction::Encrypt).unwrap();
+    let mut dec = StreamCipher::new(SsMethod::Chacha20Ietf, &key, &iv, Direction::Decrypt).unwrap();
+    let plaintext = b"chacha20-ietf roundtrip payload";
+    let mut ciphertext = plaintext.to_vec();
+    enc.apply_keystream(&mut ciphertext);
+    assert_ne!(ciphertext, plaintext);
+    let mut round = ciphertext.clone();
+    dec.apply_keystream(&mut round);
+    assert_eq!(round, plaintext);
+}
+
+#[test]
+fn chacha20_cipher_roundtrip() {
+    let key = evp_bytes_to_key(b"password", 32);
+    let iv = vec![4u8; 8];
+    let mut enc = StreamCipher::new(SsMethod::Chacha20, &key, &iv, Direction::Encrypt).unwrap();
+    let mut dec = StreamCipher::new(SsMethod::Chacha20, &key, &iv, Direction::Decrypt).unwrap();
+    let plaintext = b"chacha20 roundtrip payload";
+    let mut ciphertext = plaintext.to_vec();
+    enc.apply_keystream(&mut ciphertext);
+    assert_ne!(ciphertext, plaintext);
+    let mut round = ciphertext.clone();
+    dec.apply_keystream(&mut round);
+    assert_eq!(round, plaintext);
+}
+
+#[test]
+fn salsa20_cipher_roundtrip() {
+    let key = evp_bytes_to_key(b"password", 32);
+    let iv = vec![2u8; 8];
+    let mut enc = StreamCipher::new(SsMethod::Salsa20, &key, &iv, Direction::Encrypt).unwrap();
+    let mut dec = StreamCipher::new(SsMethod::Salsa20, &key, &iv, Direction::Decrypt).unwrap();
+    let plaintext = b"salsa20 roundtrip payload";
+    let mut ciphertext = plaintext.to_vec();
+    enc.apply_keystream(&mut ciphertext);
+    assert_ne!(ciphertext, plaintext);
+    let mut round = ciphertext.clone();
+    dec.apply_keystream(&mut round);
+    assert_eq!(round, plaintext);
+}
+
+#[test]
+fn ctr256_cipher_roundtrip() {
+    let key = evp_bytes_to_key(b"password", 32);
+    let iv = vec![8u8; 16];
+    let mut enc = StreamCipher::new(SsMethod::Aes256Ctr, &key, &iv, Direction::Encrypt).unwrap();
+    let mut dec = StreamCipher::new(SsMethod::Aes256Ctr, &key, &iv, Direction::Decrypt).unwrap();
+    let plaintext = b"ctr256 roundtrip payload";
+    let mut ciphertext = plaintext.to_vec();
+    enc.apply_keystream(&mut ciphertext);
+    assert_ne!(ciphertext, plaintext);
+    let mut round = ciphertext.clone();
+    dec.apply_keystream(&mut round);
+    assert_eq!(round, plaintext);
+}
+
+#[test]
+fn cfb256_cipher_roundtrip() {
+    let key = evp_bytes_to_key(b"password", 32);
+    let iv = vec![5u8; 16];
+    let mut enc = StreamCipher::new(SsMethod::Aes256Cfb, &key, &iv, Direction::Encrypt).unwrap();
+    let mut dec = StreamCipher::new(SsMethod::Aes256Cfb, &key, &iv, Direction::Decrypt).unwrap();
+    let plaintext = b"cfb256 roundtrip payload";
+    let mut ciphertext = plaintext.to_vec();
+    enc.apply_keystream(&mut ciphertext);
+    assert_ne!(ciphertext, plaintext);
+    let mut round = ciphertext.clone();
+    dec.apply_keystream(&mut round);
+    assert_eq!(round, plaintext);
+}
+
+#[test]
+fn ctr_cipher_roundtrip() {
+    let key = evp_bytes_to_key(b"password", 16);
+    let iv = vec![3u8; 16];
+    let mut enc = StreamCipher::new(SsMethod::Aes128Ctr, &key, &iv, Direction::Encrypt).unwrap();
+    let mut dec = StreamCipher::new(SsMethod::Aes128Ctr, &key, &iv, Direction::Decrypt).unwrap();
+    let plaintext = b"ctr mode roundtrip test payload";
+    let mut ciphertext = plaintext.to_vec();
+    enc.apply_keystream(&mut ciphertext);
+    assert_ne!(ciphertext, plaintext);
+    let mut round = ciphertext.clone();
+    dec.apply_keystream(&mut round);
+    assert_eq!(round, plaintext);
+}
+
+#[test]
+fn cfb_cipher_roundtrip() {
+    let key = evp_bytes_to_key(b"password", 16);
+    let iv = vec![7u8; 16];
+    let mut enc = StreamCipher::new(SsMethod::Aes128Cfb, &key, &iv, Direction::Encrypt).unwrap();
+    let mut dec = StreamCipher::new(SsMethod::Aes128Cfb, &key, &iv, Direction::Decrypt).unwrap();
+    let plaintext = b"cfb mode roundtrip test payload";
+    let mut ciphertext = plaintext.to_vec();
+    enc.apply_keystream(&mut ciphertext);
+    assert_ne!(ciphertext, plaintext);
+    let mut round = ciphertext.clone();
+    dec.apply_keystream(&mut round);
+    assert_eq!(round, plaintext);
+}
+
+#[test]
+fn encrypt_decrypt_roundtrip() {
+    let method = SsMethod::Chacha20IetfPoly1305;
+    let key = vec![7u8; 32];
+    let mut enc = AeadCipher::new(method, &key).unwrap();
+    let mut dec = AeadCipher::new(method, &key).unwrap();
+    let plain = b"hello shadowsocks";
+    let ct = encrypt_chunk(&mut enc, plain, MAX_PAYLOAD).unwrap();
+
+    let len_frame = LEN_SIZE + TAG_LEN;
+    let n0 = dec.next_nonce();
+    let len_pt = dec.open(n0, &ct[..len_frame]).unwrap();
+    let plen = u16::from_be_bytes([len_pt[0], len_pt[1]]) as usize;
+    let body = &ct[len_frame..len_frame + plen + TAG_LEN];
+    let n1 = dec.next_nonce();
+    let out = dec.open(n1, body).unwrap();
+    assert_eq!(out, plain);
+}
+
+#[test]
+fn aead2017_response_uses_server_salt() {
+    let method = SsMethod::Aes128Gcm;
+    let password = "interop-password";
+    let master = evp_bytes_to_key(password.as_bytes(), method.key_len());
+    let response_salt = vec![0x5au8; method.salt_len()];
+    let response_key = hkdf_sha1_ss(&master, &response_salt, method.key_len()).unwrap();
+    let mut response_cipher = AeadCipher::new(method, &response_key).unwrap();
+    let response = encrypt_chunk(&mut response_cipher, b"reference-response", MAX_PAYLOAD).unwrap();
+    let (transport, _peer) = tokio::io::duplex(64);
+    let mut stream = SsStream {
+        stream: AnyStream::new(transport),
+        enc: AeadCipher::new(method, &[0u8; 16]).unwrap(),
+        dec: SsDecryptor::Aead2017Pending {
+            method,
+            master,
+            salt_len: method.salt_len(),
+        },
+        max_payload: MAX_PAYLOAD,
+        rx_raw: [response_salt, response].concat().as_slice().into(),
+        pending_payload_len: None,
+        plain_len: 0,
+        tx_cipher: Vec::new(),
+        tx_pos: 0,
+        tx_accepted: 0,
+        tx_plain: None,
+    };
+
+    stream.pump_decrypt().unwrap();
+    assert_eq!(stream.plain_len, b"reference-response".len());
+    assert_eq!(&stream.rx_raw[..stream.plain_len], b"reference-response");
+}
+
+#[test]
+fn ss2022_response_initializes_lazily_after_client_write() {
+    let method = SsMethod::Blake3Aes128Gcm;
+    let psk = vec![0u8; method.key_len()];
+    let request_salt = vec![0x11u8; method.salt_len()];
+    let response_salt = vec![0x22u8; method.salt_len()];
+    let response_key = blake3_session_subkey(&psk, &response_salt);
+    let mut response_cipher = AeadCipher::new(method, &response_key[..method.key_len()]).unwrap();
+    let payload = b"reference-response";
+    let timestamp = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+    let mut header = Vec::new();
+    header.push(1);
+    header.extend_from_slice(&timestamp.to_be_bytes());
+    header.extend_from_slice(&request_salt);
+    header.extend_from_slice(&(payload.len() as u16).to_be_bytes());
+    let header_nonce = response_cipher.next_nonce();
+    let encrypted_header = response_cipher.seal(header_nonce, &header).unwrap();
+    let payload_nonce = response_cipher.next_nonce();
+    let encrypted_payload = response_cipher.seal(payload_nonce, payload).unwrap();
+    let (transport, _peer) = tokio::io::duplex(64);
+    let mut stream = SsStream {
+        stream: AnyStream::new(transport),
+        enc: AeadCipher::new(method, &[0u8; 16]).unwrap(),
+        dec: SsDecryptor::Aead2022Pending {
+            method,
+            psk,
+            request_salt,
+        },
+        max_payload: MAX_PAYLOAD_2022,
+        rx_raw: [response_salt, encrypted_header, encrypted_payload]
+            .concat()
+            .as_slice()
+            .into(),
+        pending_payload_len: None,
+        plain_len: 0,
+        tx_cipher: Vec::new(),
+        tx_pos: 0,
+        tx_accepted: 0,
+        tx_plain: None,
+    };
+
+    stream.pump_decrypt().unwrap();
+    assert_eq!(stream.plain_len, payload.len());
+    assert_eq!(&stream.rx_raw[..stream.plain_len], &payload[..]);
+}
+
+#[tokio::test]
+async fn write_waits_until_ciphertext_reaches_the_transport() {
+    let method = SsMethod::Aes128Gcm;
+    let (transport, mut peer) = tokio::io::duplex(1);
+    let mut stream = SsStream {
+        stream: AnyStream::new(transport),
+        enc: AeadCipher::new(method, &[0u8; 16]).unwrap(),
+        dec: SsDecryptor::Ready(Box::new(AeadCipher::new(method, &[0u8; 16]).unwrap())),
+        max_payload: MAX_PAYLOAD,
+        rx_raw: BytesMut::new(),
+        pending_payload_len: None,
+        plain_len: 0,
+        tx_cipher: Vec::new(),
+        tx_pos: 0,
+        tx_accepted: 0,
+        tx_plain: None,
+    };
+    let writer = tokio::spawn(async move {
+        stream.write_all(b"x").await.unwrap();
+    });
+
+    let mut wire = vec![0u8; LEN_SIZE + TAG_LEN + 1 + TAG_LEN];
+    tokio::time::timeout(
+        std::time::Duration::from_secs(1),
+        peer.read_exact(&mut wire),
+    )
+    .await
+    .expect("ciphertext flush stalled")
+    .unwrap();
+    writer.await.unwrap();
+}
+
+#[tokio::test]
+async fn read_decrypts_payload_frames_in_the_receive_buffer() {
+    let method = SsMethod::Aes128Gcm;
+    let (transport, mut peer) = tokio::io::duplex(1024);
+    let mut stream = SsStream {
+        stream: AnyStream::new(transport),
+        enc: AeadCipher::new(method, &[0u8; 16]).unwrap(),
+        dec: SsDecryptor::Ready(Box::new(AeadCipher::new(method, &[0u8; 16]).unwrap())),
+        max_payload: MAX_PAYLOAD,
+        rx_raw: BytesMut::new(),
+        pending_payload_len: None,
+        plain_len: 0,
+        tx_cipher: Vec::new(),
+        tx_pos: 0,
+        tx_accepted: 0,
+        tx_plain: None,
+    };
+    let mut enc = AeadCipher::new(method, &[0u8; 16]).unwrap();
+    let ct = encrypt_chunk(&mut enc, b"payload-bytes", MAX_PAYLOAD).unwrap();
+    peer.write_all(&ct).await.unwrap();
+
+    let mut got = vec![0u8; 13];
+    tokio::time::timeout(
+        std::time::Duration::from_secs(1),
+        stream.read_exact(&mut got),
+    )
+    .await
+    .expect("read stalled")
+    .unwrap();
+    assert_eq!(&got, b"payload-bytes");
+}
+
+#[tokio::test]
+async fn read_reassembles_frames_split_across_polls() {
+    let method = SsMethod::Aes128Gcm;
+    // 1-byte buffer: every poll sees only a sliver of the ciphertext.
+    let (transport, mut peer) = tokio::io::duplex(1);
+    let mut stream = SsStream {
+        stream: AnyStream::new(transport),
+        enc: AeadCipher::new(method, &[0u8; 16]).unwrap(),
+        dec: SsDecryptor::Ready(Box::new(AeadCipher::new(method, &[0u8; 16]).unwrap())),
+        max_payload: MAX_PAYLOAD,
+        rx_raw: BytesMut::new(),
+        pending_payload_len: None,
+        plain_len: 0,
+        tx_cipher: Vec::new(),
+        tx_pos: 0,
+        tx_accepted: 0,
+        tx_plain: None,
+    };
+    let mut enc = AeadCipher::new(method, &[0u8; 16]).unwrap();
+    let mut ct = encrypt_chunk(&mut enc, b"first-frame", MAX_PAYLOAD).unwrap();
+    ct.extend_from_slice(&encrypt_chunk(&mut enc, b"second", MAX_PAYLOAD).unwrap());
+    let writer = tokio::spawn(async move {
+        peer.write_all(&ct).await.unwrap();
+    });
+
+    let mut got = vec![0u8; 11 + 6];
+    tokio::time::timeout(
+        std::time::Duration::from_secs(2),
+        stream.read_exact(&mut got),
+    )
+    .await
+    .expect("split-frame read stalled")
+    .unwrap();
+    assert_eq!(&got[..11], b"first-frame");
+    assert_eq!(&got[11..], b"second");
+    writer.await.unwrap();
+}
+
+#[tokio::test]
+async fn read_skips_empty_payload_frames() {
+    let method = SsMethod::Aes128Gcm;
+    let (transport, mut peer) = tokio::io::duplex(64);
+    let mut stream = SsStream {
+        stream: AnyStream::new(transport),
+        enc: AeadCipher::new(method, &[0u8; 16]).unwrap(),
+        dec: SsDecryptor::Ready(Box::new(AeadCipher::new(method, &[0u8; 16]).unwrap())),
+        max_payload: MAX_PAYLOAD,
+        rx_raw: BytesMut::new(),
+        pending_payload_len: None,
+        plain_len: 0,
+        tx_cipher: Vec::new(),
+        tx_pos: 0,
+        tx_accepted: 0,
+        tx_plain: None,
+    };
+    let mut enc = AeadCipher::new(method, &[0u8; 16]).unwrap();
+    let mut ct = encrypt_chunk(&mut enc, b"before", MAX_PAYLOAD).unwrap();
+    ct.extend_from_slice(&encrypt_chunk(&mut enc, b"", MAX_PAYLOAD).unwrap());
+    ct.extend_from_slice(&encrypt_chunk(&mut enc, b"after", MAX_PAYLOAD).unwrap());
+    let writer = tokio::spawn(async move {
+        peer.write_all(&ct).await.unwrap();
+    });
+
+    let mut got = vec![0u8; 6 + 5];
+    tokio::time::timeout(
+        std::time::Duration::from_secs(2),
+        stream.read_exact(&mut got),
+    )
+    .await
+    .expect("read across an empty frame stalled")
+    .unwrap();
+    assert_eq!(&got[..6], b"before");
+    assert_eq!(&got[6..], b"after");
+    writer.await.unwrap();
+}
+
+#[test]
+fn xchacha20_roundtrip() {
+    // TCP chunk path
+    let method = SsMethod::XChacha20IetfPoly1305;
+    let key = vec![7u8; 32];
+    let mut enc = AeadCipher::new(method, &key).unwrap();
+    let mut dec = AeadCipher::new(method, &key).unwrap();
+    let plain = b"hello xchacha20";
+    let ct = encrypt_chunk(&mut enc, plain, MAX_PAYLOAD).unwrap();
+
+    let len_frame = LEN_SIZE + TAG_LEN;
+    let n0 = dec.next_nonce();
+    let len_pt = dec.open(n0, &ct[..len_frame]).unwrap();
+    let plen = u16::from_be_bytes([len_pt[0], len_pt[1]]) as usize;
+    let body = &ct[len_frame..len_frame + plen + TAG_LEN];
+    let n1 = dec.next_nonce();
+    let out = dec.open(n1, body).unwrap();
+    assert_eq!(out, plain);
+
+    // 2017 UDP path
+    let udp = SsAead2017Udp::new(method, "secret");
+    let wire = udp.seal("8.8.8.8", 53, b"dns").unwrap();
+    let (h, p, data) = udp.open(&wire).unwrap();
+    assert_eq!(h, "8.8.8.8");
+    assert_eq!(p, 53);
+    assert_eq!(data, b"dns");
+}
+
+#[test]
+fn xchacha20_parse_and_key_len() {
+    assert_eq!(
+        SsMethod::parse("xchacha20-ietf-poly1305").unwrap(),
+        SsMethod::XChacha20IetfPoly1305
+    );
+    assert_eq!(SsMethod::XChacha20IetfPoly1305.key_len(), 32);
+    assert!(!SsMethod::XChacha20IetfPoly1305.is_2022());
+}
+
+#[test]
+fn ss2022_multi_user_keys_parse_and_eih_roundtrips() {
+    // serverKey:userKey, both base64 of 16 zero bytes (aes-128-gcm).
+    let password = "AAAAAAAAAAAAAAAAAAAAAA==:AAAAAAAAAAAAAAAAAAAAAA==";
+    let keys = decode_ss2022_keys(password, 16).unwrap();
+    assert!(keys.user.is_some());
+
+    // EIH must be recoverable the way the server does it:
+    // decrypt with AES(blake3("shadowsocks 2022 identity subkey", server||salt)).
+    let salt = [7u8; 16];
+    let eih = ss2022_eih(&keys.server, &salt, keys.user.as_ref().unwrap()).unwrap();
+    let mut material = Vec::with_capacity(32);
+    material.extend_from_slice(&keys.server);
+    material.extend_from_slice(&salt);
+    let subkey = blake3::derive_key("shadowsocks 2022 identity subkey", &material);
+    let cipher = AesEcb::new(&subkey[..16]).unwrap();
+    let recovered = cipher.decrypt_block(&eih);
+    assert_eq!(recovered, ss2022_identity_hash(keys.user.as_ref().unwrap()));
+
+    // Raw single-key password still parses as a plain server key.
+    let single = decode_ss2022_keys("AAAAAAAAAAAAAAAAAAAAAA==", 16).unwrap();
+    assert!(single.user.is_none());
+}
+
+#[test]
+fn ss2022_multi_user_udp_packet_has_identity_header() {
+    let password = "AAAAAAAAAAAAAAAAAAAAAA==:AAAAAAAAAAAAAAAAAAAAAA==";
+    let mut s = Ss2022UdpSession::new(SsMethod::Blake3Aes128Gcm, password).unwrap();
+    let pkt = s.seal("1.2.3.4", 53, b"dns").unwrap();
+    let addr_len = 1 + 4 + 2;
+    // enc_sep(16) + eih(16) + AEAD(1+8+2+addr+3)
+    assert_eq!(pkt.len(), 16 + 16 + TAG_LEN + 1 + 8 + 2 + addr_len + 3);
+    // First two blocks are both AES-ECB(serverKey) encrypted; identity
+    // block must differ from the separator block.
+    assert_ne!(&pkt[..16], &pkt[16..32]);
+
+    // chacha20-2022 rejects multi-user.
+    assert!(
+        Ss2022UdpSession::new(
+            SsMethod::Blake3Chacha20Poly1305,
+            "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=",
+        )
+        .is_err()
+    );
+}
+
+#[test]
+fn ss2022_udp_aes_client_packet_shape() {
+    // 16-byte PSK base64
+    let psk = "AAAAAAAAAAAAAAAAAAAAAA=="; // 16 zero bytes
+    let mut s = Ss2022UdpSession::new(SsMethod::Blake3Aes128Gcm, psk).unwrap();
+    let pkt = s.seal("1.2.3.4", 53, b"dns").unwrap();
+    assert!(pkt.len() > 16 + 16);
+    // 16-byte AES-ECB session header, then AEAD(body) with
+    // body = client(1) + ts(8) + padding-len(2) + addr(7) + payload(3)
+    let addr_len = 1 + 4 + 2; // ATYP + IPv4 + port
+    assert_eq!(pkt.len(), 16 + TAG_LEN + 1 + 8 + 2 + addr_len + 3);
+}
+
+#[test]
+fn ss2022_udp_open_reuses_and_rekeys_the_server_cipher() {
+    let mut client =
+        Ss2022UdpSession::new(SsMethod::Blake3Aes128Gcm, "AAAAAAAAAAAAAAAAAAAAAA==").unwrap();
+    let psk = client.psk.clone();
+    let client_sid = client.session_id;
+    let ecb = AesEcb::new(&psk).unwrap();
+    let make_server_packet = |server_sid: [u8; 8], pid: u64| {
+        let subkey = blake3_session_subkey(&psk, &server_sid);
+        let cipher = Ss2022UdpCipher::new(SsMethod::Blake3Aes128Gcm, &subkey).unwrap();
+        let mut sep = [0u8; 16];
+        sep[..8].copy_from_slice(&server_sid);
+        sep[8..].copy_from_slice(&pid.to_be_bytes());
+        let mut body = Vec::new();
+        body.push(1u8); // server
+        let timestamp = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
+        body.extend_from_slice(&timestamp.to_be_bytes());
+        body.extend_from_slice(&client_sid);
+        body.extend_from_slice(&0u16.to_be_bytes()); // no padding
+        body.extend_from_slice(&encode_addr("9.9.9.9", 53).unwrap());
+        body.extend_from_slice(b"pong");
+        let mut nonce = [0u8; 12];
+        nonce.copy_from_slice(&sep[4..16]);
+        let ct = cipher.seal(&nonce, &body).unwrap();
+        let mut out = ecb.encrypt_block(&sep).to_vec();
+        out.extend_from_slice(&ct);
+        out
+    };
+
+    let sid_a = [7u8; 8];
+    let (h, p, data) = client.open(&make_server_packet(sid_a, 0)).unwrap();
+    assert_eq!(
+        (h.as_str(), p, data.as_slice()),
+        ("9.9.9.9", 53, b"pong".as_slice())
+    );
+    assert_eq!(client.open_server_sid, sid_a);
+    // Same server session: cached cipher is reused.
+    client.open(&make_server_packet(sid_a, 1)).unwrap();
+    // Server restart: new session_id re-keys the open cipher.
+    let sid_b = [9u8; 8];
+    let (h, _, _) = client.open(&make_server_packet(sid_b, 0)).unwrap();
+    assert_eq!(h, "9.9.9.9");
+    assert_eq!(client.open_server_sid, sid_b);
+}
+
+#[test]
+fn ss2022_udp_validates_response_metadata_before_replay_commit() {
+    let mut client =
+        Ss2022UdpSession::new(SsMethod::Blake3Aes128Gcm, "AAAAAAAAAAAAAAAAAAAAAA==").unwrap();
+    let psk = client.psk.clone();
+    let client_sid = client.session_id;
+    let ecb = AesEcb::new(&psk).unwrap();
+    let make_server_packet =
+        |server_sid: [u8; 8], pid: u64, timestamp: u64, response_sid: [u8; 8], tail: &[u8]| {
+            let subkey = blake3_session_subkey(&psk, &server_sid);
+            let cipher = Ss2022UdpCipher::new(SsMethod::Blake3Aes128Gcm, &subkey).unwrap();
+            let mut sep = [0u8; 16];
+            sep[..8].copy_from_slice(&server_sid);
+            sep[8..].copy_from_slice(&pid.to_be_bytes());
+            let mut body = Vec::new();
+            body.push(1u8);
+            body.extend_from_slice(&timestamp.to_be_bytes());
+            body.extend_from_slice(&response_sid);
+            body.extend_from_slice(tail);
+            let mut nonce = [0u8; 12];
+            nonce.copy_from_slice(&sep[4..16]);
+            let mut packet = ecb.encrypt_block(&sep).to_vec();
+            packet.extend_from_slice(&cipher.seal(&nonce, &body).unwrap());
+            packet
+        };
+    let mut valid_tail = 0u16.to_be_bytes().to_vec();
+    valid_tail.extend_from_slice(&encode_addr("203.0.113.10", 53).unwrap());
+    valid_tail.extend_from_slice(b"pong");
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+    let sid_a = [7u8; 8];
+
+    let packet = make_server_packet(sid_a, 0, now, client_sid, &valid_tail);
+    client.open(&packet).unwrap();
+    assert!(client.open(&packet).is_err(), "duplicate packet must fail");
+    client
+        .open(&make_server_packet(sid_a, 2, now, client_sid, &valid_tail))
+        .unwrap();
+    client
+        .open(&make_server_packet(sid_a, 1, now, client_sid, &valid_tail))
+        .unwrap();
+    assert!(
+        client
+            .open(&make_server_packet(sid_a, 1, now, client_sid, &valid_tail))
+            .is_err(),
+        "an out-of-order packet must still be accepted only once"
+    );
+
+    let sid_b = [9u8; 8];
+    assert!(
+        client
+            .open(&make_server_packet(
+                sid_b,
+                0,
+                now.saturating_sub(SS2022_UDP_TIMESTAMP_TOLERANCE_SECS + 1),
+                client_sid,
+                &valid_tail,
+            ))
+            .is_err(),
+        "stale timestamps must fail"
+    );
+    assert!(
+        client
+            .open(&make_server_packet(sid_b, 1, now, [0x44; 8], &valid_tail))
+            .is_err(),
+        "responses for another client session must fail"
+    );
+
+    let malformed_tail = 4u16.to_be_bytes();
+    assert!(
+        client
+            .open(&make_server_packet(
+                sid_b,
+                2,
+                now,
+                client_sid,
+                &malformed_tail,
+            ))
+            .is_err()
+    );
+    client
+        .open(&make_server_packet(sid_b, 2, now, client_sid, &valid_tail))
+        .expect("a malformed packet must not consume its replay id");
+}
+
+#[test]
+fn ss2022_udp_chacha_response_uses_the_same_replay_validation() {
+    let mut client = Ss2022UdpSession::new(
+        SsMethod::Blake3Chacha20Poly1305,
+        "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=",
+    )
+    .unwrap();
+    let psk = client.psk.clone();
+    let client_sid = client.session_id;
+    let server_sid = [3u8; 8];
+    let timestamp = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+    let cipher = Ss2022UdpCipher::new(SsMethod::Blake3Chacha20Poly1305, &psk).unwrap();
+    let mut nonce = [0u8; 24];
+    nonce[..8].copy_from_slice(&server_sid);
+    let mut body = Vec::new();
+    body.extend_from_slice(&server_sid);
+    body.extend_from_slice(&0u64.to_be_bytes());
+    body.push(1u8);
+    body.extend_from_slice(&timestamp.to_be_bytes());
+    body.extend_from_slice(&client_sid);
+    body.extend_from_slice(&0u16.to_be_bytes());
+    body.extend_from_slice(&encode_addr("203.0.113.10", 53).unwrap());
+    body.extend_from_slice(b"pong");
+    let mut packet = nonce.to_vec();
+    packet.extend_from_slice(&cipher.seal(&nonce, &body).unwrap());
+
+    client.open(&packet).unwrap();
+    assert!(client.open(&packet).is_err());
+}
+
+#[test]
+fn ss2022_udp_replay_window_bounds_out_of_order_packets() {
+    let mut replay = Ss2022UdpReplayWindow::default();
+    assert!(replay.accept(64));
+    assert!(replay.accept(1));
+    assert!(!replay.accept(1));
+    assert!(!replay.accept(0));
+    assert!(replay.accept(65));
+}
+
+#[test]
+fn aead2017_udp_roundtrips_all_methods() {
+    for method in [
+        SsMethod::Aes128Gcm,
+        SsMethod::Aes192Gcm,
+        SsMethod::Aes256Gcm,
+        SsMethod::Chacha20IetfPoly1305,
+        SsMethod::XChacha20IetfPoly1305,
+    ] {
+        let udp = SsAead2017Udp::new(method, "secret");
+        let wire = udp.seal("8.8.8.8", 53, b"hi").unwrap();
+        let (host, port, data) = udp.open(&wire).unwrap();
+        assert_eq!(host, "8.8.8.8", "{method:?}");
+        assert_eq!(port, 53, "{method:?}");
+        assert_eq!(data, b"hi", "{method:?}");
+    }
+}
+
+/// Seals with the RustCrypto AEAD that each ring-backed method replaced.
+fn reference_seal(method: SsMethod, key: &[u8], nonce: [u8; 12], plain: &[u8]) -> Vec<u8> {
+    use aes_gcm::aead::{Aead, KeyInit};
+    let nonce = aes_gcm::Nonce::<aes_gcm::aead::consts::U12>::from(nonce);
+    match method {
+        SsMethod::Aes128Gcm => aes_gcm::Aes128Gcm::new_from_slice(key)
+            .unwrap()
+            .encrypt(&nonce, plain),
+        SsMethod::Aes256Gcm => aes_gcm::Aes256Gcm::new_from_slice(key)
+            .unwrap()
+            .encrypt(&nonce, plain),
+        SsMethod::Chacha20IetfPoly1305 => chacha20poly1305::ChaCha20Poly1305::new_from_slice(key)
+            .unwrap()
+            .encrypt(&nonce, plain),
+        _ => panic!("{method:?} has no ring backend"),
+    }
+    .unwrap()
+}
+
+#[test]
+fn ring_ciphers_match_the_reference_implementation() {
+    let plain = b"ring must put the same bytes on the wire";
+    for (method, key_len) in [
+        (SsMethod::Aes128Gcm, 16),
+        (SsMethod::Aes256Gcm, 32),
+        (SsMethod::Chacha20IetfPoly1305, 32),
+    ] {
+        let key: Vec<u8> = (1..=key_len).collect();
+        let cipher = AeadCipher::new(method, &key).unwrap();
+        // 2^32 + 5 also sets the upper bytes of the nonce counter.
+        for counter in [0, 1, (1 << 32) + 5] {
+            let expected = reference_seal(method, &key, nonce_bytes(counter), plain);
+            assert_eq!(cipher.seal(counter, plain).unwrap(), expected, "{method:?}");
+            assert_eq!(cipher.open(counter, &expected).unwrap(), plain);
+            let mut tampered = expected.clone();
+            tampered[0] ^= 1;
+            assert!(cipher.open(counter, &tampered).is_err(), "{method:?}");
+        }
+    }
+
+    let key: Vec<u8> = (1..=32).collect();
+    let nonce = [9u8; 12];
+    for (method, reference, key_len) in [
+        (SsMethod::Blake3Aes128Gcm, SsMethod::Aes128Gcm, 16),
+        (SsMethod::Blake3Aes256Gcm, SsMethod::Aes256Gcm, 32),
+    ] {
+        let cipher = Ss2022UdpCipher::new(method, &key).unwrap();
+        let expected = reference_seal(reference, &key[..key_len], nonce, plain);
+        assert_eq!(cipher.seal(&nonce, plain).unwrap(), expected, "{method:?}");
+        assert_eq!(cipher.open(&nonce, &expected).unwrap(), plain);
+    }
+}
