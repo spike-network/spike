@@ -464,6 +464,11 @@ fn confirmation_is_scoped_to_the_active_uci_reservation() {
     let state = fixture.record("100-1", "running");
     fs::create_dir(fixture.path("lock")).unwrap();
     fs::write(fixture.path("lock/operation_id"), "100-1\n").unwrap();
+    fs::write(fixture.path("lock/lease"), "1\n").unwrap();
+    fs::write(fixture.path("lifecycle.lock"), "").unwrap();
+    let guard = File::open(fixture.path("lifecycle.lock")).unwrap();
+    // SAFETY: guard owns the descriptor across the confirm checks below.
+    assert_eq!(unsafe { libc::flock(guard.as_raw_fd(), libc::LOCK_EX) }, 0);
     fixture.reply(&["confirm", "100-1"], 4);
     let mut value: Value = serde_json::from_slice(&fs::read(&state).unwrap()).unwrap();
     value["action"] = "uci-apply".into();
@@ -473,6 +478,9 @@ fn confirmation_is_scoped_to_the_active_uci_reservation() {
         "100-1"
     );
     assert!(state.parent().unwrap().join("uci.confirmed").is_file());
+    // SAFETY: release the test lease before invoking `_run`.
+    assert_eq!(unsafe { libc::flock(guard.as_raw_fd(), libc::LOCK_UN) }, 0);
+    drop(guard);
     assert_eq!(
         fixture
             .command(&["_run", "100-1", "uci-apply"])
@@ -594,4 +602,62 @@ fn subscription_update_and_rollback_commit_the_profile_and_cache_together() {
     assert!(!state.join("etag").exists());
     assert!(!fixture.path("state/profile-recovery").exists());
     assert_eq!(fixture.reply(&["status", source_id], 0), finalized);
+}
+
+#[test]
+fn confirm_rejects_dead_worker_and_non_running_uci_apply_operations() {
+    let fixture = Fixture::new();
+    let id = "100-99";
+    let dir = fixture.path(&format!("operations/{id}"));
+    fs::create_dir_all(&dir).unwrap();
+    fs::create_dir_all(fixture.path("lock")).unwrap();
+    fs::write(fixture.path("lock/operation_id"), format!("{id}\n")).unwrap();
+    fs::write(fixture.path("lock/lease"), "1\n").unwrap();
+    fs::write(fixture.path("lifecycle.lock"), "").unwrap();
+    let state_path = dir.join("state.json");
+    fs::write(
+        &state_path,
+        json!({
+            "operation_id": id,
+            "action": "uci-apply",
+            "phase": "awaiting_uci",
+            "result": "running",
+            "message": "waiting",
+            "action_taken": "none",
+            "started_at": 1,
+            "updated_at": 1
+        })
+        .to_string(),
+    )
+    .unwrap();
+
+    // Without a live flock on lifecycle.lock, confirm must reject the dead worker.
+    let dead = fixture.reply(&["confirm", id], 4);
+    assert_eq!(dead["error"], "operation is not active");
+    assert!(!dir.join("uci.confirmed").exists());
+
+    // Even with a live lock held, confirm must reject a non-running record.
+    let guard = File::open(fixture.path("lifecycle.lock")).unwrap();
+    // SAFETY: guard owns the descriptor for the duration of this test.
+    assert_eq!(unsafe { libc::flock(guard.as_raw_fd(), libc::LOCK_EX) }, 0);
+    fs::write(
+        &state_path,
+        json!({
+            "operation_id": id,
+            "action": "uci-apply",
+            "phase": "committed",
+            "result": "succeeded",
+            "message": "done",
+            "action_taken": "none",
+            "started_at": 1,
+            "updated_at": 2
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let finished = fixture.reply(&["confirm", id], 4);
+    assert_eq!(finished["error"], "operation is not active");
+    assert!(!dir.join("uci.confirmed").exists());
+    // SAFETY: release lock before fixture drop.
+    assert_eq!(unsafe { libc::flock(guard.as_raw_fd(), libc::LOCK_UN) }, 0);
 }

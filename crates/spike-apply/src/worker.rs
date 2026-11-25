@@ -138,16 +138,19 @@ pub(crate) fn confirm(paths: &Paths, id: &str) -> Reply {
         return Reply::error(2, "invalid operation id");
     }
     let dir = paths.operations().join(id);
-    if lease::read_line(&paths.run.join("lock/operation_id"))
-        .as_deref()
-        .ok()
-        != Some(id)
+    if !lease::owns_live_lease(&paths.run, id)
         || !real_directory(&dir)
         || !dir.join("state.json").is_file()
     {
         return Reply::error(4, "operation is not active");
     }
-    if !Record::read(&dir.join("state.json"), id).is_ok_and(|record| record.action == "uci-apply") {
+    let Ok(record) = Record::read(&dir.join("state.json"), id) else {
+        return Reply::error(4, "operation is not active");
+    };
+    if record.result != ResultState::Running {
+        return Reply::error(4, "operation is not active");
+    }
+    if record.action != "uci-apply" {
         return Reply::error(4, "operation does not accept UCI confirmation");
     }
     if sibling_write(&dir.join("uci.confirmed"), b"").is_err() {
@@ -263,15 +266,30 @@ fn real_directory(path: &Path) -> bool {
 }
 
 fn prune(paths: &Paths, current: &str) {
+    let mut protected = std::collections::BTreeSet::new();
+    protected.insert(current.to_owned());
     let journal = paths.state.join("configuration-recovery");
-    let source = lease::read_line(&journal.join("operation-id")).ok();
-    let settled = lease::read_regular(&journal.join("settled.json"))
+    if let Ok(source) = lease::read_line(&journal.join("operation-id")) {
+        protected.insert(source);
+    }
+    if let Some(settled) = lease::read_regular(&journal.join("settled.json"))
         .ok()
         .and_then(|file| serde_json::from_reader::<_, Value>(file).ok())
-        .and_then(|value| value["operation_id"].as_str().map(str::to_owned));
+        .and_then(|value| value["operation_id"].as_str().map(str::to_owned))
+    {
+        protected.insert(settled);
+    }
+    for dir in ["profile-recovery", "core/recovery"] {
+        let recovery = paths.state.join(dir);
+        for marker in ["operation-id", "restored"] {
+            if let Ok(id) = lease::read_line(&recovery.join(marker)) {
+                protected.insert(id);
+            }
+        }
+    }
     let mut retained = 0;
     for id in paths.operation_ids().unwrap_or_default() {
-        if id == current || source.as_deref() == Some(&id) || settled.as_deref() == Some(&id) {
+        if protected.contains(&id) {
             continue;
         }
         let dir = paths.operations().join(id);
