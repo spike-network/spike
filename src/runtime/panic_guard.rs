@@ -59,6 +59,7 @@ pub struct PanicReport {
 type Listener = Arc<dyn Fn(&PanicReport) + Send + Sync>;
 
 static POISONED: AtomicBool = AtomicBool::new(false);
+static FIRST_CLAIMED: AtomicBool = AtomicBool::new(false);
 static FIRST: OnceLock<PanicReport> = OnceLock::new();
 static DIRECTORY: Mutex<Option<PathBuf>> = Mutex::new(None);
 static LISTENERS: Mutex<Vec<(u64, Listener)>> = Mutex::new(Vec::new());
@@ -169,8 +170,18 @@ pub fn watch_with(listener: Listener) -> PanicWatch {
     PanicWatch { id }
 }
 
+fn claim_first(claimed: &AtomicBool) -> bool {
+    !claimed.swap(true, Ordering::AcqRel)
+}
+
 fn record(info: &PanicHookInfo<'_>) {
     POISONED.store(true, Ordering::SeqCst);
+    // Only the first panic is reported; later ones (including simultaneous
+    // panics or panics in the reaction threads below) must not start another
+    // round or race on report creation.
+    if !claim_first(&FIRST_CLAIMED) {
+        return;
+    }
     let thread = std::thread::current();
     let payload = info.payload();
     let message = payload
@@ -191,11 +202,6 @@ fn record(info: &PanicHookInfo<'_>) {
         backtrace: Backtrace::force_capture().to_string(),
         report_path: None,
     };
-    // Only the first panic is reported; later ones (including panics in the
-    // reaction threads below) must not start another round.
-    if FIRST.get().is_some() {
-        return;
-    }
     let directory = lock(&DIRECTORY).clone();
     if let Some(directory) = directory {
         report.report_path = write_report(&directory, &report).ok();
@@ -239,6 +245,8 @@ fn write_report(directory: &Path, report: &PanicReport) -> std::io::Result<PathB
     use std::io::Write;
     let directory = directory.join(CRASH_REPORT_DIR);
     create_private_dir(&directory)?;
+    #[cfg(unix)]
+    let dir_file = verify_private_dir(&directory)?;
     let name = format!(
         "core-panic-{}-{}.json",
         report.process_id, report.occurred_at_unix_ms
@@ -248,19 +256,27 @@ fn write_report(directory: &Path, report: &PanicReport) -> std::io::Result<PathB
     let mut options = std::fs::OpenOptions::new();
     options.write(true).create_new(true);
     #[cfg(unix)]
-    std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options
+            .mode(0o600)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC);
+    }
+    let mut file = options.open(&temporary)?;
     let result = (|| {
-        let mut file = options.open(&temporary)?;
         let body = serde_json::to_vec_pretty(report).map_err(std::io::Error::other)?;
         file.write_all(&body)?;
         file.write_all(b"\n")?;
         file.sync_all()?;
+        drop(file);
         std::fs::rename(&temporary, &path)
     })();
     if result.is_err() {
         let _ = std::fs::remove_file(&temporary);
     }
     result?;
+    #[cfg(unix)]
+    dir_file.sync_all()?;
     prune_reports(&directory, CRASH_REPORT_RETENTION);
     Ok(path)
 }
@@ -298,6 +314,26 @@ fn create_private_dir(path: &Path) -> std::io::Result<()> {
     #[cfg(unix)]
     std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
     builder.create(path)
+}
+
+#[cfg(unix)]
+fn verify_private_dir(path: &Path) -> std::io::Result<std::fs::File> {
+    use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+
+    let dir = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC)
+        .open(path)?;
+    let metadata = dir.metadata()?;
+    // SAFETY: geteuid has no side effects or preconditions.
+    let euid = unsafe { libc::geteuid() };
+    if metadata.uid() != euid || metadata.mode() & 0o077 != 0 {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            "crash report directory must be owner-only",
+        ));
+    }
+    Ok(dir)
 }
 
 #[cfg(test)]
@@ -369,5 +405,60 @@ mod tests {
         assert!(!names.contains(&"core-panic-1-000.json".to_owned()));
         assert!(names.contains(&"core-panic-1-012.json".to_owned()));
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn write_report_preserves_existing_temp_file_and_enforces_private_dir() {
+        let root = std::env::temp_dir().join(format!("spike-panic-harden-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let directory = root.join(CRASH_REPORT_DIR);
+        create_private_dir(&directory).unwrap();
+        let report = PanicReport {
+            schema_version: CRASH_REPORT_SCHEMA_VERSION,
+            core_version: "0.0.0".into(),
+            occurred_at_unix_ms: 9,
+            process_id: 2,
+            thread: "t".into(),
+            message: "boom".into(),
+            location: None,
+            backtrace: String::new(),
+            report_path: None,
+        };
+        let existing_tmp = directory.join(".core-panic-2-9.json.tmp");
+        std::fs::write(&existing_tmp, b"keep-me").unwrap();
+        let err = write_report(&root, &report).unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::AlreadyExists);
+        assert_eq!(std::fs::read(&existing_tmp).unwrap(), b"keep-me");
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::remove_file(&existing_tmp).unwrap();
+            std::fs::set_permissions(&directory, std::fs::Permissions::from_mode(0o755)).unwrap();
+            let err = write_report(&root, &report).unwrap_err();
+            assert_eq!(err.kind(), std::io::ErrorKind::PermissionDenied);
+        }
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn claim_first_succeeds_only_once_across_threads() {
+        let flag = Arc::new(AtomicBool::new(false));
+        let winners = Arc::new(AtomicU64::new(0));
+        let handles: Vec<_> = (0..8)
+            .map(|_| {
+                let flag = Arc::clone(&flag);
+                let winners = Arc::clone(&winners);
+                std::thread::spawn(move || {
+                    if claim_first(&flag) {
+                        winners.fetch_add(1, Ordering::Relaxed);
+                    }
+                })
+            })
+            .collect();
+        for handle in handles {
+            handle.join().unwrap();
+        }
+        assert_eq!(winners.load(Ordering::Relaxed), 1);
     }
 }
