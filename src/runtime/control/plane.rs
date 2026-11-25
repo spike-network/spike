@@ -5350,24 +5350,13 @@ impl crate::runtime::control_hooks::ControlHooks for ControlPlane {
 /// the NAT type test through Tailscale without an exit node) is reported as a
 /// completed result with `supported: false`; other failures stay request errors.
 fn policy_test_error_value(revision: u64, policy: &str, error: &anyhow::Error) -> Value {
+    let mut value = crate::runtime::http_api::anyhow_error_value(error);
     if crate::runtime::group::is_unsupported_policy_test(error) {
-        let mut value = serde_json::json!({
-            "ok": false,
-            "supported": false,
-            "revision": revision,
-            "policy": policy,
-            "error": format!("{error:#}"),
-        });
-        if let Some(detail) = crate::runtime::user_error::error_detail(error) {
-            value["code"] = detail.code.into();
-            if !detail.args.is_empty() {
-                value["args"] = serde_json::json!(detail.args);
-            }
-        }
-        value
-    } else {
-        crate::runtime::http_api::anyhow_error_value(error)
+        value["supported"] = false.into();
+        value["revision"] = revision.into();
+        value["policy"] = policy.into();
     }
+    value
 }
 
 #[cfg(test)]
