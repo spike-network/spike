@@ -1,30 +1,51 @@
 //! Outbound connectors: DIRECT, REJECT, HTTP, SOCKS5, Shadowsocks, Trojan.
 
+#[path = "protocols/anytls/mod.rs"]
 pub(crate) mod anytls;
+#[path = "quic/brutal.rs"]
 pub(crate) mod brutal;
 pub(crate) use crate::runtime::dns::child_lifecycle;
+#[path = "quic/connect_udp.rs"]
 pub(crate) mod connect_udp;
+#[path = "transports/external/mod.rs"]
 pub(crate) mod external;
+#[path = "transports/h2_connect.rs"]
 pub(crate) mod h2_connect;
+#[path = "quic/h3_connect.rs"]
 pub(crate) mod h3_connect;
+#[path = "transports/history.rs"]
 mod history;
+#[path = "quic/hysteria2.rs"]
 pub(crate) mod hysteria2;
 pub(crate) use crate::runtime::stats::pool_metrics;
+#[path = "quic/port_hopping.rs"]
 pub(crate) mod port_hopping;
+#[path = "transports/proxy_headers.rs"]
 pub(crate) mod proxy_headers;
+#[path = "transports/shadow_tls.rs"]
 pub(crate) mod shadow_tls;
+#[path = "transports/simple_obfs.rs"]
 mod simple_obfs;
+#[path = "transports/sip003/mod.rs"]
 mod sip003;
+#[path = "protocols/snell/mod.rs"]
 pub(crate) mod snell;
+#[path = "protocols/ss.rs"]
 pub(crate) mod ss;
+#[path = "protocols/ssh.rs"]
 pub(crate) mod ssh;
 pub(crate) mod tailscale;
 pub(crate) use crate::runtime::transport::tcp_retransmission;
+#[path = "protocols/trojan.rs"]
 pub(crate) mod trojan;
+#[path = "quic/tuic.rs"]
 pub(crate) mod tuic;
+#[path = "protocols/vless/mod.rs"]
 pub(crate) mod vless;
+#[path = "protocols/vmess.rs"]
 pub(crate) mod vmess;
 pub(crate) mod wireguard;
+#[path = "transports/ws.rs"]
 pub(crate) mod ws;
 
 use crate::runtime::outbound::hysteria2::Hy2Config;

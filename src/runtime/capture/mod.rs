@@ -1,20 +1,32 @@
 //! Read-only compilation of Surge TUN settings into a capture plan.
 
+#[path = "route/gateway/mod.rs"]
 pub(crate) mod gateway;
+#[path = "route/ip_rewrite.rs"]
 mod ip_rewrite;
 pub(crate) mod linux_route;
+#[path = "tproxy/linux_tproxy.rs"]
 pub(crate) mod linux_tproxy;
 #[cfg(target_os = "macos")]
+#[path = "route/macos_route.rs"]
 pub(crate) mod macos_route;
 #[cfg(any(target_os = "macos", test))]
+#[path = "route/peer_host/mod.rs"]
 pub(crate) mod peer_host;
+#[path = "route/recovery.rs"]
 mod recovery;
+#[path = "route/route_manager.rs"]
 pub(crate) mod route_manager;
+#[path = "tproxy/tproxy.rs"]
 pub(crate) mod tproxy;
+#[path = "tproxy/tproxy_udp.rs"]
 pub(crate) mod tproxy_udp;
+#[path = "tun_io/tun/mod.rs"]
 pub(crate) mod tun;
 pub(crate) mod tun_tcp;
+#[path = "tun_io/tun_udp.rs"]
 pub(crate) mod tun_udp;
+#[path = "tun_io/udp_session_table/mod.rs"]
 pub(crate) mod udp_session_table;
 
 #[cfg(feature = "bench-internals")]

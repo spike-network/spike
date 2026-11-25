@@ -13,24 +13,39 @@
 //! `always-real-ip`: hosts that must never use fake-IP answers (hijack path).
 //! `hijack-dns`: serve UDP/TCP DNS and intercept matching captured flows.
 
+#[path = "core/answer.rs"]
 mod answer;
+#[path = "core/cache.rs"]
 mod cache;
+#[path = "network/capture.rs"]
 mod capture;
+#[path = "core/config.rs"]
 mod config;
+#[path = "network/connector_context/mod.rs"]
 mod connector_context;
 pub(crate) use connector_context::child_lifecycle;
+#[path = "network/dial.rs"]
 mod dial;
+#[path = "network/direct_http.rs"]
 mod direct_http;
+#[path = "system/editor_tasks.rs"]
 mod editor_tasks;
+#[path = "core/endpoint_cache.rs"]
 mod endpoint_cache;
+#[path = "network/hijack.rs"]
 mod hijack;
 #[cfg(test)]
+#[path = "system/network_settings_tests.rs"]
 mod network_settings_tests;
 mod resolver;
+#[path = "system/system_snapshot/mod.rs"]
 mod system_snapshot;
 #[cfg(any(windows, test))]
+#[path = "system/system_wire.rs"]
 mod system_wire;
+#[path = "network/tproxy_socket.rs"]
 pub(crate) mod tproxy_socket;
+#[path = "network/transports.rs"]
 mod transports;
 
 pub(crate) use answer::*;
@@ -298,4 +313,5 @@ mod tests;
 pub(crate) use tests::a_response_with_ttl;
 
 #[cfg(test)]
+#[path = "core/ttl_tests.rs"]
 mod ttl_tests;

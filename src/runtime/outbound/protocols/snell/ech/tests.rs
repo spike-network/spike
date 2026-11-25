@@ -2,7 +2,7 @@ use super::*;
 
 fn config() -> Config {
     Config {
-        encoded: include_str!("../../../../../testdata/mock-snell-ech-config.txt")
+        encoded: include_str!("../../../../../../testdata/mock-snell-ech-config.txt")
             .trim()
             .into(),
         skip_verify: false,

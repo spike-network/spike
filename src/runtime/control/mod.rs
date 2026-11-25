@@ -48,20 +48,34 @@ macro_rules! test_support_fn {
 }
 
 pub(crate) mod api;
+#[path = "transport/client.rs"]
 pub(crate) mod client;
+#[path = "ops/dashboard.rs"]
 mod dashboard;
 pub(crate) mod doctor;
+#[path = "ops/editor_network.rs"]
 pub(super) mod editor_network;
+#[path = "features/encryption_benchmark.rs"]
 mod encryption_benchmark;
+#[path = "features/extensions.rs"]
 pub mod extensions;
+#[path = "features/external_resources.rs"]
 mod external_resources;
+#[path = "features/module_tasks.rs"]
 mod module_tasks;
+#[path = "ops/network_change/mod.rs"]
 pub(crate) mod network_change;
+#[path = "features/performance.rs"]
 mod performance;
+#[path = "transport/platform.rs"]
 mod platform;
+#[path = "ops/reload.rs"]
 pub(crate) mod reload;
+#[path = "ops/scheduler.rs"]
 mod scheduler;
+#[path = "ops/security_ban.rs"]
 mod security_ban;
+#[path = "transport/socket/mod.rs"]
 pub(crate) mod socket;
 
 use reload::{invalid_reload_preview, reload_changes};
@@ -1540,4 +1554,5 @@ mod listener_default_tests {
 
 mod plane;
 pub use plane::EditorActivationGuard;
+#[path = "features/provider_health.rs"]
 mod provider_health;
