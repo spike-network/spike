@@ -332,7 +332,9 @@ fn vmess(link: &str) -> Result<ImportedProxy, String> {
     let legacy = field("aid").is_some_and(|aid| aid != "0");
     definition.param("vmess-aead", if legacy { "false" } else { "true" })?;
     let network = field("net").unwrap_or_default();
-    if network == "tcp" && field("type").is_some_and(|kind| kind != "none") {
+    if network.eq_ignore_ascii_case("tcp")
+        && field("type").is_some_and(|kind| !kind.eq_ignore_ascii_case("none"))
+    {
         return Err("the vmess TCP header obfuscation is not supported".into());
     }
     let ws_host = field("host");
@@ -342,7 +344,10 @@ fn vmess(link: &str) -> Result<ImportedProxy, String> {
         path: field("path").as_deref(),
     }
     .apply(&mut definition)?;
-    match field("tls").as_deref() {
+    match field("tls")
+        .map(|value| value.to_ascii_lowercase())
+        .as_deref()
+    {
         None | Some("none") => {}
         Some("tls") => {
             definition.param("tls", "true")?;
@@ -420,8 +425,15 @@ fn trojan(link: &str) -> Result<ImportedProxy, String> {
     if parsed.user.is_empty() {
         return Err("the trojan link has no password".into());
     }
-    if parsed.get("security").is_some_and(|value| value == "none") {
-        return Err("trojan without TLS is not supported".into());
+    match parsed
+        .get("security")
+        .map(str::to_ascii_lowercase)
+        .as_deref()
+    {
+        None | Some("tls") => {}
+        Some("none") => return Err("trojan without TLS is not supported".into()),
+        Some("reality") => return Err("REALITY links are not supported yet".into()),
+        Some(other) => return Err(format!("the trojan `{other}` security is not supported")),
     }
     let mut definition = Definition::new("trojan", &parsed.host, parsed.port)?;
     definition.param("password", &parsed.user)?;
@@ -431,12 +443,6 @@ fn trojan(link: &str) -> Result<ImportedProxy, String> {
         path: parsed.get("path"),
     }
     .apply(&mut definition)?;
-    if parsed
-        .get("security")
-        .is_some_and(|value| value == "reality")
-    {
-        return Err("REALITY links are not supported yet".into());
-    }
     tls_params(
         &mut definition,
         parsed.get("sni").or_else(|| parsed.get("peer")),
@@ -468,7 +474,10 @@ fn vless(link: &str) -> Result<ImportedProxy, String> {
         .get("security")
         .is_some_and(|s| s.eq_ignore_ascii_case("reality"))
     {
-        if !matches!(parsed.get("type"), None | Some("" | "tcp" | "raw")) {
+        if !matches!(
+            parsed.get("type").map(str::to_ascii_lowercase).as_deref(),
+            None | Some("" | "tcp" | "raw")
+        ) {
             return Err("REALITY requires the TCP transport".into());
         }
         if parsed.flag("allowInsecure") || parsed.flag("insecure") {
@@ -695,5 +704,46 @@ mod tests {
         assert_eq!(results[1].line, 3);
         assert!(results[1].error.as_deref().unwrap().contains("flow"));
         assert_eq!(import_share_links(&body), results);
+    }
+
+    #[test]
+    fn share_links_handle_case_insensitive_security_and_transport_and_reject_unknown_trojan_security()
+     {
+        let vmess_tcp_http = format!(
+            "vmess://{}",
+            b64(&format!(
+                r#"{{"add":"proxy.example.test","port":"443","id":"{ID}","net":"TCP","type":"HTTP","tls":"TLS"}}"#
+            ))
+        );
+        assert!(rejected(&vmess_tcp_http).contains("TCP header obfuscation"));
+
+        let vmess_tcp_none = format!(
+            "vmess://{}",
+            b64(&format!(
+                r#"{{"add":"proxy.example.test","port":"443","id":"{ID}","net":"TCP","type":"NONE","tls":"TLS","sni":"cover.example.test"}}"#
+            ))
+        );
+        assert!(import(&vmess_tcp_none).definition.contains("tls=true"));
+
+        assert!(rejected("trojan://mock-pass@192.0.2.1:443?security=NONE").contains("without TLS"));
+        assert!(rejected("trojan://mock-pass@192.0.2.1:443?security=REALITY").contains("REALITY"));
+        assert!(
+            rejected("trojan://mock-pass@192.0.2.1:443?security=xtls")
+                .contains("security is not supported")
+        );
+        assert!(
+            import("trojan://mock-pass@192.0.2.1:443?security=TLS")
+                .definition
+                .starts_with("trojan, 192.0.2.1, 443")
+        );
+
+        let vless_reality_upper_tcp = format!(
+            "vless://{ID}@192.0.2.1:443?security=REALITY&type=TCP&sni=cover.example.test&pbk=mock-pubkey&sid=01"
+        );
+        assert!(
+            import(&vless_reality_upper_tcp)
+                .definition
+                .contains("reality-public-key=mock-pubkey")
+        );
     }
 }
