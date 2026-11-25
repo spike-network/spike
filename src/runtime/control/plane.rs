@@ -4458,10 +4458,12 @@ impl ControlPlane {
         }
     }
 
+    #[cfg(any(target_os = "macos", windows))]
     pub(crate) fn sleep_connection_cutoff(&self) -> u64 {
         self.conn_log.sleep_connection_cutoff()
     }
 
+    #[cfg(any(target_os = "macos", windows))]
     pub(crate) async fn cancel_before_system_wake(&self, cutoff: u64) -> usize {
         self.conn_log.cancel_before_system_wake(cutoff).await
     }
