@@ -17,13 +17,11 @@ pub(crate) fn directory(path: &Path) -> io::Result<()> {
         }
         Err(error) => return Err(error),
     }
-    if !fs::symlink_metadata(path)?.is_dir() {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            "invalid private directory",
-        ));
-    }
-    fs::set_permissions(path, Permissions::from_mode(0o700))
+    let dir = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW)
+        .open(path)?;
+    dir.set_permissions(Permissions::from_mode(0o700))
 }
 
 pub(crate) fn sibling_write(path: &Path, data: &[u8]) -> io::Result<()> {
