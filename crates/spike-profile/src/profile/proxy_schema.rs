@@ -6,10 +6,21 @@
 //! - https://manual.nssurge.com/policy/ssh.html
 //! - https://manual.nssurge.com/policy/wireguard.html
 
-use crate::profile::ProxyDefinition;
 use crate::profile::ast::{Entry, Profile};
 use crate::profile::diag::{Diagnostic, DiagnosticSite, SchemaStrictness, Severity};
+use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
+
+/// Editable proxy parts. Ordered parameters retain duplicate declarations.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ProxyDefinition {
+    pub protocol: String,
+    pub server: Option<String>,
+    pub port: Option<u16>,
+    pub positional: Vec<String>,
+    pub parameters: Vec<(String, String)>,
+}
 
 /// How the proxy line is laid out after `type`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

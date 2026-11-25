@@ -8,7 +8,7 @@
 use base64::Engine as _;
 use serde::Serialize;
 
-use super::editor::encode_token;
+use crate::profile::base::encode_token;
 
 /// One imported proxy: `name = definition` in a `[Proxy]` section.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]

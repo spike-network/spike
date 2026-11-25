@@ -1,65 +1,118 @@
-//! Surge-compatible profile parsing and validation.
+//! Profile parsing, validation, and lossless source editing.
 
+#[path = "model/anytls_cdn.rs"]
 mod anytls_cdn;
+#[path = "model/ast.rs"]
 mod ast;
+#[path = "edit/base.rs"]
+mod base;
+#[path = "model/comment.rs"]
 mod comment;
+#[path = "model/device.rs"]
 mod device;
+#[path = "policy_edit/dhcp_editor.rs"]
 mod dhcp_editor;
+#[path = "model/diag.rs"]
 mod diag;
+#[path = "edit/domain_set_editor.rs"]
 mod domain_set_editor;
-mod editor;
+#[path = "schema/general.rs"]
 mod general;
+#[path = "edit/general_editor.rs"]
 mod general_editor;
+#[path = "policy_edit/group_editor.rs"]
 mod group_editor;
+#[path = "schema/group_schema.rs"]
 mod group_schema;
+#[path = "edit/host_editor.rs"]
 mod host_editor;
+#[path = "model/ip_rewrite.rs"]
 mod ip_rewrite;
+#[path = "edit/keystore_editor.rs"]
 mod keystore_editor;
+#[path = "policy_edit/keystore_rename.rs"]
 mod keystore_rename;
+#[path = "linked/linked_editor.rs"]
 mod linked_editor;
+#[path = "linked/linked_graph.rs"]
 mod linked_graph;
+#[path = "linked/linked_materialization.rs"]
 mod linked_materialization;
+#[path = "model/managed.rs"]
 mod managed;
+#[path = "model/mitm.rs"]
 mod mitm;
-mod mitm_editor;
 mod module;
+#[path = "linked/named_section_editor.rs"]
 mod named_section_editor;
+#[path = "schema/panel.rs"]
 mod panel;
+#[path = "schema/parse/mod.rs"]
 mod parse;
+#[path = "policy_edit/policy_file_rename.rs"]
 mod policy_file_rename;
 #[doc(hidden)]
 pub mod policy_priority;
+#[path = "policy_edit/policy_rename.rs"]
 mod policy_rename;
+#[path = "policy_edit/ponte_editor.rs"]
 mod ponte_editor;
+#[path = "model/port_forwarding.rs"]
 mod port_forwarding;
+#[path = "schema/proxy_listen.rs"]
 mod proxy_listen;
 mod proxy_schema;
-pub use anytls_cdn::AnyTlsCdn;
+#[path = "edit/rewrite_editor.rs"]
 mod rewrite_editor;
+#[path = "edit/rule_editor.rs"]
 mod rule_editor;
+#[path = "schema/rule_schema.rs"]
 mod rule_schema;
 mod ruleset;
+#[path = "edit/ruleset_editor.rs"]
 mod ruleset_editor;
+#[path = "edit/ruleset_resource_editor.rs"]
 mod ruleset_resource_editor;
+#[path = "edit/script_editor.rs"]
 mod script_editor;
+#[path = "edit/section_keys.rs"]
+mod section_keys;
+#[path = "linked/section_source.rs"]
 mod section_source;
 mod share_link;
+#[path = "policy_edit/snell_server_editor.rs"]
 mod snell_server_editor;
+#[path = "policy_edit/source_catalog.rs"]
 mod source_catalog;
+#[path = "schema/ssid_setting.rs"]
 mod ssid_setting;
+#[path = "edit/ssid_setting_editor.rs"]
 mod ssid_setting_editor;
+#[path = "model/subnet.rs"]
 mod subnet;
+#[path = "linked/tailscale_editor.rs"]
 mod tailscale_editor;
 mod testing;
+#[path = "edit/testing_editor.rs"]
 mod testing_editor;
 mod validate;
+#[path = "model/websocket_headers.rs"]
 mod websocket_headers;
+#[path = "linked/wireguard_editor.rs"]
 mod wireguard_editor;
 
+pub use anytls_cdn::AnyTlsCdn;
 pub use ast::{
     BUILTIN_POLICIES, BUILTIN_REJECT_POLICIES, Entry, IncludeRequirement, Meta, Profile, Section,
     SectionKind, classify_section, is_builtin_reject_policy, normalize_section_name,
     split_section_header,
+};
+pub use base::encode_token as encode_profile_csv_token;
+pub use base::{
+    PolicyFileEdit, ProxyProfileEntry, add_proxy_profile_entry, duplicate_proxy_profile_entry,
+    local_profile_copy, new_profile_source, parse_proxy_definition, proxy_profile_entries,
+    serialize_proxy_definition, update_proxy_profile_entry, validate_profile_source_edit,
+    validate_testing_source_edit,
 };
 pub use comment::{
     is_full_line_comment, requirement_excludes_current_platform, strip_inline_comment,
@@ -77,40 +130,29 @@ pub use domain_set_editor::{
     DomainSetEntry, DomainSetMutation, RuleResourceEntry, domain_set_entries,
     edit_domain_set_entry, serialize_domain_set_definition,
 };
-pub use editor::encode_token as encode_profile_csv_token;
-pub use editor::{
-    ProxyDefinition, ProxyProfileEntry, add_proxy_profile_entry, delete_proxy_profile_entry,
-    duplicate_proxy_profile_entry, local_profile_copy, new_profile_source, parse_proxy_definition,
-    proxy_profile_entries, serialize_proxy_definition, update_proxy_profile_entry,
-    validate_profile_source_edit, validate_rule_source_edit, validate_testing_source_edit,
-};
 pub use general::{
     GENERAL_KEYS, GeneralKeySpec, GeneralPlatform, GeneralValueKind, check_general_value,
     is_known_general_key, lookup_general_key, validate_general_keys,
 };
-pub use general_editor::dhcp_profile_entries;
-pub use general_editor::ponte_profile_entries;
-pub use general_editor::snell_server_profile_entries;
 pub use general_editor::{
     GeneralEntryValueChange, GeneralProfileEntry, GeneralValueChange, ProfileEntryValueChange,
-    ProfileKeyValueEntry, ProfileValueChange, general_profile_entries,
+    ProfileKeyValueEntry, ProfileValueChange, dhcp_profile_entries, general_profile_entries,
     migrate_general_proxy_listeners, mitm_profile_entries, mtproto_profile_entries,
-    tailscale_profile_entries, update_general_profile_entry_values, update_general_profile_values,
+    ponte_profile_entries, snell_server_profile_entries, tailscale_profile_entries,
+    testing_profile_entries, update_general_profile_entry_values, update_general_profile_values,
     update_mitm_profile_entry_values, update_mitm_profile_values,
     update_mtproto_profile_entry_values, update_mtproto_profile_values,
     update_tailscale_profile_entry_values, update_tailscale_profile_values,
+    update_testing_profile_entry_values, update_testing_profile_values,
     update_wireguard_fragment_entry_values, update_wireguard_fragment_values,
     update_wireguard_profile_entry_values, update_wireguard_profile_values,
     wireguard_fragment_entries, wireguard_profile_entries,
 };
-pub use general_editor::{
-    testing_profile_entries, update_testing_profile_entry_values, update_testing_profile_values,
-};
 pub use group_editor::{
     GroupDefinition, GroupNetworkConditions, GroupProfileEntry, add_group_profile_entry,
-    delete_group_profile_entry, duplicate_group_profile_entry, group_network_conditions,
-    group_profile_entries, parse_group_definition, replace_group_network_conditions,
-    serialize_group_definition, update_group_profile_entry,
+    delete_group_profile_entry, delete_proxy_profile_entry, duplicate_group_profile_entry,
+    group_network_conditions, group_profile_entries, parse_group_definition,
+    replace_group_network_conditions, serialize_group_definition, update_group_profile_entry,
 };
 pub use group_schema::{
     COMMON_GROUP_PARAMS, DEFAULT_POLICY_PATH_UPDATE_INTERVAL_SECONDS, GROUP_TYPES, GroupTypeSchema,
@@ -145,7 +187,6 @@ pub use linked_graph::{
 pub use linked_materialization::materialize_linked_profile_section;
 pub use managed::ManagedConfig;
 pub use mitm::{MitmProfileSettings, MitmServerCertificate, parse_mitm_server_certificates};
-pub use mitm_editor::{MITM_EDITOR_KEYS, MitmEditorKeySpec, MitmEditorValueKind};
 #[doc(hidden)]
 pub use module::{
     ModuleHeaderField, ModuleInstanceArguments, ModuleResolvedDeclaration, ModuleResolvedSource,
@@ -173,7 +214,7 @@ pub use parse::{
     resolve_remote_include_url,
 };
 pub use policy_file_rename::{
-    PolicyFileEdit, PolicyFileRenamePlan, plan_file_keystore_rename, plan_file_policy_delete,
+    PolicyFileRenamePlan, plan_file_keystore_rename, plan_file_policy_delete,
     plan_file_policy_rename, plan_resolved_file_entry_rename, plan_resolved_file_policy_delete,
 };
 pub use policy_rename::{PolicyRenameResult, rename_policy_profile_entries};
@@ -191,12 +232,10 @@ pub use proxy_listen::{
     serialize_proxy_listener_fields, set_proxy_listener_remote_access,
 };
 pub use proxy_schema::{
-    COMMON_PROXY_PARAMS, PROXY_TYPES, ParsedProxy, ProxyLayout, ProxyTypeSchema, lookup_proxy_type,
-    parse_proxy_body, proxy_parameter_choices, validate_proxies,
-};
-pub use proxy_schema::{
-    ProxyEditorPresentation, proxy_editor_parameter_choices, proxy_editor_parameters,
-    proxy_editor_presentation,
+    COMMON_PROXY_PARAMS, PROXY_TYPES, ParsedProxy, ProxyDefinition, ProxyEditorPresentation,
+    ProxyLayout, ProxyTypeSchema, lookup_proxy_type, parse_proxy_body,
+    proxy_editor_parameter_choices, proxy_editor_parameters, proxy_editor_presentation,
+    proxy_parameter_choices, validate_proxies,
 };
 pub use rewrite_editor::{
     REWRITE_EDITOR_SECTIONS, RewriteProfileEntry, RewriteProfileMutation,
@@ -206,7 +245,7 @@ pub use rule_editor::{
     RuleDefinition, RuleProfileEntry, RuleProfileNote, add_rule_profile_entry,
     delete_rule_profile_entry, move_rule_profile_entry, parse_rule_definition,
     parse_rule_modifiers, rule_profile_entries, rule_profile_notes, serialize_rule_definition,
-    set_rule_profile_entry_enabled, update_rule_profile_entry,
+    set_rule_profile_entry_enabled, update_rule_profile_entry, validate_rule_source_edit,
 };
 #[doc(hidden)]
 pub use rule_schema::validate_expanded_pre_matching_rule;
@@ -238,6 +277,10 @@ pub use script_editor::{
     delete_script_profile_entry, move_script_profile_entry, script_profile_entries,
     serialize_script_source_definition, update_script_profile_entry,
 };
+pub use section_keys::{
+    MITM_EDITOR_KEYS, MitmEditorKeySpec, MitmEditorValueKind, TAILSCALE_EDITOR_KEYS,
+    TailscaleEditorKeySpec, WIREGUARD_EDITOR_KEYS, WireGuardEditorKeySpec,
+};
 pub use section_source::{
     ProfileSectionReplacement, ProfileSectionSource, locate_profile_section,
     plan_profile_section_replacement, replace_section_text,
@@ -251,17 +294,18 @@ pub use source_catalog::{
     ProfileSectionPhysicalSource, ProfileSectionSourceCatalog, profile_named_section_names,
     profile_section_source_catalog, profile_section_view_source,
 };
-pub use ssid_setting::{SsidSetting, SsidSettingOverrides, SsidSettings, TfoBehaviour};
+pub use ssid_setting::{
+    SsidSetting, SsidSettingDefinition, SsidSettingOverrides, SsidSettings, TfoBehaviour,
+    parse_ssid_setting_definition,
+};
 pub use ssid_setting_editor::{
-    SsidSettingDefinition, SsidSettingFormChange, edit_ssid_setting_profile_entry,
-    parse_ssid_setting_definition, serialize_ssid_setting_definition, ssid_setting_editor_fields,
-    ssid_setting_form_values, ssid_setting_profile_entries, update_ssid_setting_form_values,
-    validate_ssid_setting_source_edit,
+    SsidSettingFormChange, edit_ssid_setting_profile_entry, serialize_ssid_setting_definition,
+    ssid_setting_editor_fields, ssid_setting_form_values, ssid_setting_profile_entries,
+    update_ssid_setting_form_values, validate_ssid_setting_source_edit,
 };
 pub use subnet::{SubnetExpression, SubnetNetwork, SubnetNetworkType};
 pub use tailscale_editor::{
-    TAILSCALE_EDITOR_KEYS, TailscaleEditorKeySpec, copy_tailscale_profile_fragment,
-    materialize_tailscale_profile_fragment,
+    copy_tailscale_profile_fragment, materialize_tailscale_profile_fragment,
 };
 pub use testing::{
     DEFAULT_THROUGHPUT_CONCURRENCY, DEFAULT_THROUGHPUT_DURATION, DEFAULT_THROUGHPUT_UPLOAD_BYTES,
@@ -275,7 +319,6 @@ pub use testing_editor::{
 pub use validate::{ValidateOptions, validate};
 pub use websocket_headers::{parse_websocket_headers, serialize_websocket_headers};
 pub use wireguard_editor::{
-    WIREGUARD_EDITOR_KEYS, WireGuardEditorBlock, WireGuardEditorKeySpec,
-    copy_wireguard_profile_fragment, materialize_wireguard_profile_fragment,
+    WireGuardEditorBlock, copy_wireguard_profile_fragment, materialize_wireguard_profile_fragment,
     wireguard_editor_blocks,
 };
