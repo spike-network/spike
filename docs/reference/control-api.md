@@ -1041,8 +1041,10 @@ endpoints and fields keep their behavior; everything here is additive.
    journal: it takes no event sequence, does not appear in `GET /spike/events`
    or `/spike/events/stream`, and does not move `event_sequence`. Byte counter
    movement does not raise `connections`, so keep a slow poll of `live_stats`
-   while a connection view is visible. Embedded hosts have no stream; they
-   poll `refresh_summary` and compare revisions.
+   while a connection view is visible. Embedded hosts receive the same
+   coalesced announcements via the `wait_refresh` command (or `next_refresh_json`
+   in the Rust embedded API) and can also poll `refresh_summary` to compare
+   revisions.
 
 ### Connection change feed
 
