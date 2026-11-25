@@ -97,7 +97,7 @@ impl std::fmt::Debug for LoadedRulesetSources {
     }
 }
 use arc_swap::ArcSwap;
-use compiled::{CompiledRules, MatchRule};
+use compiled::CompiledRules;
 #[cfg(test)]
 use evaluate::MatchCtx;
 pub(crate) use evaluate::classify_udp_protocol;
@@ -282,7 +282,7 @@ impl Router {
         table: &crate::runtime::policy::PolicyTable,
     ) -> Result<()> {
         use crate::runtime::user_error::codes;
-        for (index, rule) in self.compiled.rules.iter().enumerate() {
+        for (index, rule) in self.compiled.iter_rules() {
             if let Some(policy) = compiled::rule_policy(&rule.matcher)
                 && !table.has_policy(policy)
             {
@@ -300,7 +300,7 @@ impl Router {
         mut has_rule_script: impl FnMut(&str) -> bool,
     ) -> Result<()> {
         use crate::runtime::user_error::codes;
-        for (index, rule) in self.compiled.rules.iter().enumerate() {
+        for (index, rule) in self.compiled.iter_rules() {
             for name in compiled::rule_script_names(&rule.matcher) {
                 if !has_rule_script(name) {
                     return Err(self
@@ -322,11 +322,7 @@ impl Router {
         index: usize,
         code: &'static crate::runtime::user_error::ErrorCode,
     ) -> crate::runtime::user_error::UserError {
-        let declaration = self
-            .compiled
-            .declarations
-            .iter()
-            .find(|declaration| declaration.rules.contains(&index));
+        let declaration = self.compiled.declaration_for(index);
         crate::runtime::user_error::UserError::new(code)
             .arg("index", index + 1)
             .arg(
@@ -406,25 +402,14 @@ impl Router {
     }
 
     fn from_expand_report(report: crate::profile::ExpandReport, profile: &Profile) -> Self {
-        let mut compiled =
-            CompiledRules::from_expanded_rules(report.rules, resources::collect_scripts(profile));
-        for declaration in &report.declarations {
-            if let Some(notification) = notification::RuleNotification::from_rule(&declaration.rule)
-            {
-                for rule in &mut compiled.rules[declaration.rules.clone()] {
-                    rule.notification = Some(Arc::clone(&notification));
-                }
-            }
-        }
-        compiled.declarations = compiled::RuleDeclaration::compact_all(report.declarations);
-        compiled.set_scopes = report.set_scopes;
-        compiled.set_scopes.shrink_to_fit();
+        let compiled =
+            CompiledRules::from_expand_report(report, resources::collect_scripts(profile));
         Self::from_compiled(compiled)
     }
 
     fn from_compiled(compiled: CompiledRules) -> Self {
         let rule_hits = Arc::new(
-            (0..compiled.rules.len())
+            (0..compiled.rule_count())
                 .map(|_| AtomicU64::new(0))
                 .collect(),
         );
@@ -522,7 +507,7 @@ impl Router {
     pub fn rule_declaration_usage(
         &self,
     ) -> impl Iterator<Item = (&compiled::RuleDeclaration, u64)> {
-        self.compiled.declarations.iter().map(|declaration| {
+        self.compiled.iter_declarations().map(|declaration| {
             let hits = self.rule_hits[declaration.rules.clone()]
                 .iter()
                 .map(|counter| counter.load(Ordering::Relaxed))
@@ -541,19 +526,9 @@ impl Router {
             return None;
         }
         let index = detail.rule_index?;
-        let rule = self.compiled.rules.get(index)?;
-        let declaration = self
-            .compiled
-            .declarations
-            .iter()
-            .find(|declaration| declaration.rules.contains(&index))?;
-        let mut scopes = self
-            .compiled
-            .set_scopes
-            .iter()
-            .filter(|scope| scope.rules.contains(&index))
-            .collect::<Vec<_>>();
-        scopes.sort_by_key(|scope| std::cmp::Reverse(scope.depth));
+        let rule = self.compiled.rule(index)?;
+        let declaration = self.compiled.declaration_for(index)?;
+        let scopes = self.compiled.set_scopes_for(index);
         let declared = declaration.rule();
         let policy = declared
             .as_ref()
@@ -661,18 +636,18 @@ impl Router {
     ) -> (usize, u64, Vec<crate::runtime::ControlRuleUsageEntry>) {
         let temporary = self.temporary_rules.load();
         let temporary_count = temporary.entries.len();
-        let total = temporary_count + self.compiled.rules.len();
+        let total = temporary_count + self.compiled.rule_count();
         let end = offset.saturating_add(limit).min(total);
         let mut usage = Vec::with_capacity(end.saturating_sub(offset));
         for position in offset..end {
             if position < temporary_count {
                 let entry = &temporary.entries[position];
-                let compiled = &temporary
+                let compiled = temporary
                     .matcher
                     .as_ref()
                     .expect("temporary matcher")
                     .compiled
-                    .rules[position];
+                    .rule_at(position);
                 usage.push(crate::runtime::ControlRuleUsageEntry {
                     id: format!("TEMP-{}#{}", compiled.rule_type, entry.id),
                     rule: entry.rule.clone(),
@@ -685,7 +660,7 @@ impl Router {
                 });
             } else {
                 let index = position - temporary_count;
-                let compiled = &self.compiled.rules[index];
+                let compiled = self.compiled.rule_at(index);
                 usage.push(crate::runtime::ControlRuleUsageEntry {
                     id: format!("{}#{index}", compiled.rule_type),
                     rule: compiled.raw.clone(),
@@ -746,13 +721,9 @@ impl Router {
         let matcher = if expanded.is_empty() {
             None
         } else {
-            let compiled =
-                CompiledRules::from_expanded_rules(expanded, self.compiled.scripts.clone());
+            let compiled = self.compiled.compile_temporary_rules(expanded);
             anyhow::ensure!(
-                compiled
-                    .rules
-                    .iter()
-                    .all(|rule| !matches!(rule.matcher, MatchRule::Skip)),
+                compiled.all_matchable(),
                 "temporary rule could not be compiled into a matcher"
             );
             let mut router = Router::from_compiled(compiled);
@@ -796,7 +767,7 @@ impl Router {
     }
 
     pub fn rule_count(&self) -> usize {
-        self.compiled.rules.len()
+        self.compiled.rule_count()
     }
 
     /// Hash of the expanded rule list, including members read from rule and
@@ -805,8 +776,8 @@ impl Router {
     pub(crate) fn rules_content_binding(&self) -> blake3::Hash {
         let mut hash = blake3::Hasher::new();
         hash.update(b"spike-reload-rules-v1");
-        hash.update(&(self.compiled.rules.len() as u64).to_le_bytes());
-        for rule in &self.compiled.rules {
+        hash.update(&(self.compiled.rule_count() as u64).to_le_bytes());
+        for (_, rule) in self.compiled.iter_rules() {
             for field in [&rule.rule_type, &rule.origin, &rule.raw] {
                 hash.update(&(field.len() as u64).to_le_bytes());
                 hash.update(field.as_bytes());
@@ -914,8 +885,17 @@ impl Router {
             .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(runtime);
     }
 
+    #[cfg(test)]
     pub(crate) fn bind_network(&mut self, network: Option<Arc<crate::profile::SubnetNetwork>>) {
         self.network_context = network;
+    }
+
+    pub(crate) fn into_arc_with_network(
+        mut self,
+        network: Option<Arc<crate::profile::SubnetNetwork>>,
+    ) -> Arc<Self> {
+        self.network_context = network;
+        Arc::new(self)
     }
 
     pub(crate) fn fork_for_network(

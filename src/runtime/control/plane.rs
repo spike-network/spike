@@ -2094,20 +2094,7 @@ impl ControlPlane {
             ("POST", "/modules") => self.surge_modules_update(&body).await,
             ("GET", "/scripting") => {
                 let snap = self.current();
-                let scripts: Vec<_> = snap
-                    .scripts
-                    .definitions()
-                    .iter()
-                    .map(|script| {
-                        serde_json::json!({
-                            "name": script.name,
-                            "type": script.kind.as_str(),
-                            "timeout_ms": script.timeout.as_millis(),
-                            "cronexp": script.cronexp,
-                            "event_name": script.event_name,
-                        })
-                    })
-                    .collect();
+                let scripts = snap.scripts.summary_json();
                 Ok(serde_json::json!({
                     "ok": true,
                     "revision": snap.revision,
@@ -2220,9 +2207,9 @@ impl ControlPlane {
             feature_state(
                 "scripting",
                 "Scripting",
-                snap.scripts.enabled() && !snap.scripts.definitions().is_empty(),
+                snap.scripts.enabled() && snap.scripts.has_configured_scripts(),
                 true,
-                !snap.scripts.definitions().is_empty(),
+                snap.scripts.has_configured_scripts(),
             ),
             feature_state(
                 "http_capture",
@@ -2267,14 +2254,16 @@ impl ControlPlane {
                 enabled
             }
             "rewrite" => {
-                snap.scripts.set_rewrite_enabled(enabled);
+                snap.scripts
+                    .set_feature(crate::runtime::script::ScriptFeature::Rewrite, enabled);
                 enabled && self.feature_available("rewrite")
             }
             "scripting" => {
-                if enabled && snap.scripts.definitions().is_empty() {
+                if enabled && !snap.scripts.has_configured_scripts() {
                     bail!("no scripts are configured in the active profile");
                 }
-                snap.scripts.set_enabled(enabled);
+                snap.scripts
+                    .set_feature(crate::runtime::script::ScriptFeature::Execution, enabled);
                 enabled
             }
             "http_capture" | "capture" => {
@@ -2285,7 +2274,8 @@ impl ControlPlane {
                     .configure(settings)
                     .await
                     .context("update HTTP capture")?;
-                snap.scripts.set_capture_enabled(enabled);
+                snap.scripts
+                    .set_feature(crate::runtime::script::ScriptFeature::Capture, enabled);
                 enabled
             }
             "system_proxy" => self.request_host_feature(name, enabled).await?,
@@ -3074,7 +3064,7 @@ impl ControlPlane {
                 activate_selection_state: false,
                 remote_policy: Some(&current),
                 reuse_geoip: None,
-                reuse_script_store: Some(current.scripts.persistent_store()),
+                reuse_script_store: Some(&current.scripts),
                 bundled_geodata: Some(&self.bundled_geodata),
                 installed_modules_dir: None,
                 module_source_overrides: None,

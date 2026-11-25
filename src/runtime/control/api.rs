@@ -1092,20 +1092,7 @@ async fn control_device_clear(
 
 async fn control_scripts(State(state): State<ControlApiState>) -> Response {
     let snap = state.plane.current();
-    let scripts: Vec<_> = snap
-        .scripts
-        .definitions()
-        .iter()
-        .map(|script| {
-            serde_json::json!({
-                "name": script.name,
-                "type": script.kind.as_str(),
-                "timeout_ms": script.timeout.as_millis(),
-                "cronexp": script.cronexp,
-                "event_name": script.event_name,
-            })
-        })
-        .collect();
+    let scripts = snap.scripts.summary_json();
     control_json(
         StatusCode::OK,
         serde_json::json!({
@@ -2541,7 +2528,7 @@ fn spike_feature_enabled(state: &ControlApiState, name: &str) -> Option<bool> {
                 || !snap.http_inspect.body.is_empty()
                 || !snap.http_inspect.map_local.is_empty(),
         ),
-        "scripting" => Some(!snap.scripts.definitions().is_empty()),
+        "scripting" => Some(snap.scripts.has_configured_scripts()),
         "capture" => state
             .plane
             .readiness()

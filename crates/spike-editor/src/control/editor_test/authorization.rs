@@ -675,7 +675,9 @@ impl EditorTailscaleAuthorizationSession {
                 .editor_reload_config()
                 .transparent_hijack_port(),
         );
-        snapshot.scripts.set_enabled(true);
+        snapshot
+            .scripts
+            .set_feature(spike_core::runtime::ScriptFeature::Execution, true);
         let mut candidate = self.production_candidate.take().expect("owned candidate");
         let snapshot = candidate.graph.0.take().expect("unique graph transfer");
         let stores = Arc::clone(&candidate.stores);

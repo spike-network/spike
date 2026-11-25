@@ -30,6 +30,7 @@ use tracing::{debug, warn};
 pub use editor::{
     ScriptEditorEvaluationRequest, ScriptEditorEvaluationResult, script_editor_mock_environment,
 };
+pub use engine::ScriptFeature;
 pub(crate) use engine::{ScriptInput, ScriptOutput, ScriptRuntime, next_request_id};
 pub use parse::{
     SCRIPT_DEFAULT_MAX_BODY, SCRIPT_DEFAULT_TIMEOUT_SECS, SCRIPT_DEFAULT_UPDATE_INTERVAL_SECS,
@@ -53,15 +54,6 @@ pub(crate) use crate::runtime::router::{
 };
 
 impl ScriptRuntime {
-    pub(crate) fn script_resources(
-        &self,
-    ) -> Vec<crate::runtime::provider::refresh::ScriptResource> {
-        self.definitions()
-            .iter()
-            .filter_map(|script| script.resource.clone())
-            .collect()
-    }
-
     pub(crate) async fn load(
         profile: &Profile,
         base_dir: &Path,

@@ -403,15 +403,15 @@ fn compiled_rules_keep_no_growth_slack() {
     let profile = parse_str(&text, &ParseOptions::default()).unwrap();
     let router = Router::from_profile(&profile, PathBuf::from("."));
     let compiled = &router.compiled;
-    assert_eq!(compiled.rules.len(), 1_001);
-    assert_eq!(compiled.rules.capacity(), compiled.rules.len());
-    assert_eq!(compiled.declarations.len(), 1_001);
+    assert_eq!(compiled.rule_count(), 1_001);
+    assert_eq!(compiled.rules_capacity(), compiled.rule_count());
+    assert_eq!(compiled.declarations().len(), 1_001);
     assert_eq!(
-        compiled.declarations.capacity(),
-        compiled.declarations.len()
+        compiled.declarations_capacity(),
+        compiled.declarations().len()
     );
     assert_eq!(
-        compiled.declarations[3].rule().unwrap().value.as_deref(),
+        compiled.declarations()[3].rule().unwrap().value.as_deref(),
         Some("mock-3.example.test")
     );
 }
@@ -511,9 +511,9 @@ fn compilation_preserves_expanded_indices_without_runtime_services() {
     .collect();
     let compiled = CompiledRules::from_expanded_rules(expanded, HashMap::new());
 
-    assert_eq!(compiled.rules.len(), 6);
+    assert_eq!(compiled.rule_count(), 6);
     assert_eq!(compiled.pre_matching_rules, [1]);
-    assert_eq!(compiled.unindexed_rules, [0, 5]);
+    assert_eq!(compiled.unindexed_rules(), [0, 5]);
     assert_eq!(compiled.first_resolving_cidr_rule, Some(4));
     assert_eq!(compiled.domain_index_hit("blocked.example.test"), None);
     assert_eq!(compiled.domain_index_hit("hit.example.test"), Some(2));

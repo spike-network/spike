@@ -149,7 +149,7 @@ pub struct SnapshotLoadOptions<'a> {
     pub activate_selection_state: bool,
     pub remote_policy: Option<&'a RuntimeSnapshot>,
     pub reuse_geoip: Option<&'a Arc<GeoDb>>,
-    pub reuse_script_store: Option<&'a Arc<crate::runtime::script::ScriptStore>>,
+    pub reuse_script_store: Option<&'a crate::runtime::script::ScriptRuntime>,
     pub bundled_geodata: Option<&'a geoip::BundledGeodata>,
     pub installed_modules_dir: Option<&'a Path>,
     pub module_source_overrides: Option<&'a crate::profile::ModuleSourceOverrides>,
@@ -718,9 +718,7 @@ async fn load_snapshot_inner(
     let ruleset_texts = ruleset_sources.texts;
     let ruleset_resources = ruleset_sources.resources;
     let ruleset_source_references = ruleset_sources.source_references;
-    let mut router = router;
-    router.bind_network(network_context.clone());
-    let router = Arc::new(router);
+    let router = router.into_arc_with_network(network_context.clone());
     info!(rulesets_loaded, "remote ruleset load finished");
     let testing = crate::profile::TestingConfig::from_profile(&profile)
         .context("load [Testing] throughput settings")?;
@@ -872,10 +870,10 @@ async fn load_snapshot_inner(
         .await
     }
     .context("load HTTP inspection")?;
-    let script_store = match options.reuse_script_store {
-        Some(store) => Arc::clone(store),
-        None => crate::runtime::script::ScriptStore::open(&directories.state_dir)?,
-    };
+    let script_store = crate::runtime::script::ScriptRuntime::open_or_reuse_store(
+        options.reuse_script_store,
+        &directories.state_dir,
+    )?;
     let scripts = if sealed_sources {
         crate::runtime::script::ScriptRuntime::load_for_editor(
             &profile,
@@ -934,7 +932,7 @@ async fn load_snapshot_inner(
         );
     }
     if runtime_publication {
-        scripts.set_enabled(false);
+        scripts.set_feature(crate::runtime::script::ScriptFeature::Execution, false);
     }
 
     let ip_rewrite = Arc::new(

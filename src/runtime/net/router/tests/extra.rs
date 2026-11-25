@@ -125,7 +125,7 @@ FINAL,DIRECT
     let ctx = MatchCtx::new(
         &meta,
         None,
-        &r.compiled.scripts,
+        &r.compiled,
         r.current_script_runtime(),
         meta.ip,
         &host,
@@ -1476,8 +1476,8 @@ fn large_cidr_table_skips_nonmatching_exact_rules() {
     config.push_str("FINAL,FALLBACK\n");
     let router = router(&config);
 
-    assert_eq!(router.compiled.rules.len(), cidr_count + 2);
-    assert_eq!(router.compiled.unindexed_rules, [0, cidr_count + 1]);
+    assert_eq!(router.compiled.rule_count(), cidr_count + 2);
+    assert_eq!(router.compiled.unindexed_rules(), [0, cidr_count + 1]);
     let address = format!("2001:db8:0:{:x}::1", cidr_count - 1)
         .parse::<IpAddr>()
         .unwrap();
@@ -1568,8 +1568,8 @@ fn large_domain_table_scans_only_non_indexed_candidates() {
     config.push_str("FINAL,FALLBACK\n");
     let router = router(&config);
 
-    assert_eq!(router.compiled.rules.len(), domain_count + 2);
-    assert_eq!(router.compiled.unindexed_rules, [0, domain_count + 1]);
+    assert_eq!(router.compiled.rule_count(), domain_count + 2);
+    assert_eq!(router.compiled.unindexed_rules(), [0, domain_count + 1]);
     let early = router.match_detail(
         &RequestMeta {
             host: format!("host-{}.example.test", domain_count - 1),

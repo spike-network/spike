@@ -1,8 +1,8 @@
 //! Ordered rule evaluation, including lazy DNS and script coordination.
 
 use super::compiled::{
-    CompiledMatchRule, MatchCond, MatchRule, logical_child_texts, rule_depends_on_destination_ip,
-    rule_policy, rule_type_name,
+    CompiledMatchRule, CompiledRules, MatchCond, MatchRule, logical_child_texts,
+    rule_depends_on_destination_ip, rule_policy, rule_type_name,
 };
 use super::{MatchDetail, OutboundMode, RequestMeta, Router, TemporaryRuleState};
 use crate::runtime::dns::DnsResolver;
@@ -11,7 +11,6 @@ use crate::runtime::network::NetworkExpression;
 use crate::runtime::outbound::ResolvedAddresses;
 use crate::runtime::process_path::{HOST_PATHS, PathStyle};
 use regex::Regex;
-use std::collections::HashMap;
 use std::net::IpAddr;
 use std::sync::Arc;
 use tracing::debug;
@@ -259,7 +258,7 @@ fn constant_script_body(body: &str) -> Option<bool> {
 
 fn script_match(
     runtime: Option<&dyn super::RuleScriptEvaluator>,
-    scripts: &HashMap<String, String>,
+    body: Option<&str>,
     name: &str,
     meta: &RequestMeta,
 ) -> bool {
@@ -268,12 +267,7 @@ fn script_match(
     {
         return matched;
     }
-    let Some(body) = scripts.get(name).or_else(|| {
-        scripts
-            .iter()
-            .find(|(k, _)| k.eq_ignore_ascii_case(name))
-            .map(|(_, v)| v)
-    }) else {
+    let Some(body) = body else {
         debug!(%name, "SCRIPT rule: script not found");
         return false;
     };
@@ -307,7 +301,7 @@ pub(super) struct MatchCtx<'a> {
     meta: &'a RequestMeta,
     network: Option<&'a crate::profile::SubnetNetwork>,
     geoip: Option<&'a GeoDb>,
-    scripts: &'a HashMap<String, String>,
+    compiled: &'a CompiledRules,
     script_runtime: Option<Arc<dyn super::RuleScriptEvaluator>>,
     ip: Option<IpAddr>,
     /// Normalized (lowercased, bracket-stripped) `meta.host`, computed once.
@@ -325,7 +319,7 @@ impl<'a> MatchCtx<'a> {
     pub(super) fn new(
         meta: &'a RequestMeta,
         geoip: Option<&'a GeoDb>,
-        scripts: &'a HashMap<String, String>,
+        compiled: &'a CompiledRules,
         script_runtime: Option<Arc<dyn super::RuleScriptEvaluator>>,
         ip: Option<IpAddr>,
         host: &'a str,
@@ -335,7 +329,7 @@ impl<'a> MatchCtx<'a> {
             meta,
             network,
             geoip,
-            scripts,
+            compiled,
             script_runtime,
             ip,
             host,
@@ -350,7 +344,7 @@ impl<'a> MatchCtx<'a> {
             meta: self.meta,
             network: self.network,
             geoip: self.geoip,
-            scripts: self.scripts,
+            compiled: self.compiled,
             script_runtime: self.script_runtime.clone(),
             ip: Some(ip),
             host: self.host,
@@ -510,7 +504,7 @@ impl<'a> MatchCtx<'a> {
                 } else {
                     MatchState::from_bool(script_match(
                         self.script_runtime.as_deref(),
-                        self.scripts,
+                        self.compiled.script_body(name),
                         name,
                         self.meta,
                     ))
@@ -599,7 +593,7 @@ impl<'a> MatchCtx<'a> {
                 } else {
                     MatchState::from_bool(script_match(
                         self.script_runtime.as_deref(),
-                        self.scripts,
+                        self.compiled.script_body(name),
                         name,
                         self.meta,
                     ))
@@ -755,7 +749,7 @@ impl<'a> MatchCtx<'a> {
             MatchRule::Subnet { expr, .. } => subnet_match(expr, self.meta, self.network),
             MatchRule::Script { name, .. } => script_match(
                 self.script_runtime.as_deref(),
-                self.scripts,
+                self.compiled.script_body(name),
                 name,
                 self.meta,
             ),
@@ -844,14 +838,14 @@ impl Router {
         let ctx = MatchCtx::new(
             meta,
             geoip,
-            &self.compiled.scripts,
+            &self.compiled,
             self.current_script_runtime(),
             ip,
             &host,
             self.network_context.as_deref(),
         );
         for &idx in &self.compiled.pre_matching_rules {
-            let compiled = &self.compiled.rules[idx];
+            let compiled = self.compiled.rule_at(idx);
             if let Some(detail) = Self::eval_rule(&ctx, idx, compiled, &resolved_addresses) {
                 return Some(detail);
             }
@@ -913,7 +907,7 @@ impl Router {
         let mut ctx = MatchCtx::new(
             meta,
             geoip,
-            &self.compiled.scripts,
+            &self.compiled,
             self.current_script_runtime(),
             meta.ip,
             &host_cmp,
@@ -931,18 +925,9 @@ impl Router {
                 (Some(a), Some(b)) => Some(a.min(b)),
                 (a, b) => a.or(b),
             };
-            let unindexed_start = self
-                .compiled
-                .unindexed_rules
-                .partition_point(|idx| *idx < scan_start_idx);
-            let unindexed_end = boundary.map_or(self.compiled.unindexed_rules.len(), |hit| {
-                self.compiled
-                    .unindexed_rules
-                    .partition_point(|idx| *idx < hit)
-            });
             let mut restart = false;
-            for &idx in &self.compiled.unindexed_rules[unindexed_start..unindexed_end] {
-                let compiled = &self.compiled.rules[idx];
+            for &idx in self.compiled.unindexed_in_range(scan_start_idx, boundary) {
+                let compiled = self.compiled.rule_at(idx);
                 if !resolve_attempted
                     && ctx.rule_state(&compiled.matcher) == MatchState::NeedsResolve
                 {
@@ -965,7 +950,7 @@ impl Router {
                     ctx = MatchCtx::new(
                         meta,
                         geoip,
-                        &self.compiled.scripts,
+                        &self.compiled,
                         self.current_script_runtime(),
                         meta.ip,
                         &host_cmp,
@@ -1023,7 +1008,7 @@ impl Router {
                 ctx = MatchCtx::new(
                     meta,
                     geoip,
-                    &self.compiled.scripts,
+                    &self.compiled,
                     self.current_script_runtime(),
                     meta.ip,
                     &host_cmp,
@@ -1036,7 +1021,7 @@ impl Router {
                 break;
             };
             if let Some(detail) =
-                Self::eval_rule(&ctx, hit, &self.compiled.rules[hit], &resolved_addresses)
+                Self::eval_rule(&ctx, hit, self.compiled.rule_at(hit), &resolved_addresses)
             {
                 return self.retain_compatible_addresses(
                     meta,
@@ -1051,7 +1036,7 @@ impl Router {
             // Defensive fallback for unusual literal suffix shapes: if an
             // index candidate does not satisfy the matcher, resume the full
             // ordered scan so a later indexed rule can still win.
-            for (idx, compiled) in self.compiled.rules.iter().enumerate().skip(hit + 1) {
+            for (idx, compiled) in self.compiled.rules_from(hit + 1) {
                 if !resolve_attempted
                     && ctx.rule_state(&compiled.matcher) == MatchState::NeedsResolve
                 {
@@ -1073,7 +1058,7 @@ impl Router {
                     ctx = MatchCtx::new(
                         meta,
                         geoip,
-                        &self.compiled.scripts,
+                        &self.compiled,
                         self.current_script_runtime(),
                         meta.ip,
                         &host_cmp,
@@ -1129,16 +1114,14 @@ impl Router {
         let ctx = MatchCtx::new(
             meta,
             geoip,
-            &self.compiled.scripts,
+            &self.compiled,
             self.current_script_runtime(),
             None,
             host,
             self.network_context.as_deref(),
         );
         self.compiled
-            .rules
-            .iter()
-            .enumerate()
+            .iter_rules()
             .find_map(|(idx, compiled)| {
                 matches!(
                     compiled.matcher,
@@ -1211,7 +1194,7 @@ impl Router {
         let ctx = MatchCtx::new(
             meta,
             geoip,
-            &self.compiled.scripts,
+            &self.compiled,
             self.current_script_runtime(),
             ip,
             &host_cmp,
@@ -1253,7 +1236,7 @@ impl Router {
         let ctx = MatchCtx::new(
             meta,
             geoip,
-            &self.compiled.scripts,
+            &self.compiled,
             self.current_script_runtime(),
             ip,
             &host_cmp,
@@ -1269,29 +1252,21 @@ impl Router {
         indexed_hit: Option<usize>,
         resolved_addresses: &ResolvedAddresses,
     ) -> Option<MatchDetail> {
-        let unindexed_end = indexed_hit.map_or(self.compiled.unindexed_rules.len(), |hit| {
-            self.compiled
-                .unindexed_rules
-                .partition_point(|idx| *idx < hit)
-        });
-        for &idx in &self.compiled.unindexed_rules[..unindexed_end] {
+        for &idx in self.compiled.unindexed_in_range(0, indexed_hit) {
             if let Some(detail) =
-                Self::eval_rule(ctx, idx, &self.compiled.rules[idx], resolved_addresses)
+                Self::eval_rule(ctx, idx, self.compiled.rule_at(idx), resolved_addresses)
             {
                 return Some(detail);
             }
         }
         let hit = indexed_hit?;
         if let Some(detail) =
-            Self::eval_rule(ctx, hit, &self.compiled.rules[hit], resolved_addresses)
+            Self::eval_rule(ctx, hit, self.compiled.rule_at(hit), resolved_addresses)
         {
             return Some(detail);
         }
         self.compiled
-            .rules
-            .iter()
-            .enumerate()
-            .skip(hit + 1)
+            .rules_from(hit + 1)
             .find_map(|(idx, compiled)| Self::eval_rule(ctx, idx, compiled, resolved_addresses))
     }
 
@@ -1383,7 +1358,7 @@ impl Router {
         let ctx = MatchCtx::new(
             meta,
             geoip,
-            &self.compiled.scripts,
+            &self.compiled,
             self.current_script_runtime(),
             meta.ip,
             host,
@@ -1410,26 +1385,19 @@ impl Router {
     ) -> AddressCompatibilityPlan<'a> {
         let invariant_match = self.first_address_invariant_match(ctx, start_idx);
         let (cutoff_idx, fallback_policy) =
-            invariant_match.map_or((self.compiled.rules.len(), "DIRECT"), |(idx, compiled)| {
+            invariant_match.map_or((self.compiled.rule_count(), "DIRECT"), |(idx, compiled)| {
                 (
                     idx,
                     rule_policy(&compiled.matcher).expect("a matching rule has a policy"),
                 )
             });
 
-        let dependent_start = self
-            .compiled
-            .address_dependent_unindexed_rules
-            .partition_point(|idx| *idx < start_idx);
-        let dependent_end = self
-            .compiled
-            .address_dependent_unindexed_rules
-            .partition_point(|idx| *idx < cutoff_idx);
         AddressCompatibilityPlan {
             start_idx,
             cutoff_idx,
-            dependent_unindexed_rule_indices: &self.compiled.address_dependent_unindexed_rules
-                [dependent_start..dependent_end],
+            dependent_unindexed_rule_indices: self
+                .compiled
+                .address_dependent_unindexed_in_range(start_idx, cutoff_idx),
             fallback_policy,
         }
     }
@@ -1442,9 +1410,7 @@ impl Router {
     ) -> &'a str {
         let cidr_hit = self
             .compiled
-            .cidr
-            .lowest_match_at_or_after(address, plan.start_idx)
-            .filter(|idx| *idx < plan.cutoff_idx);
+            .cidr_hit_before(address, plan.start_idx, plan.cutoff_idx);
         let unindexed_end = cidr_hit.map_or(plan.dependent_unindexed_rule_indices.len(), |hit| {
             plan.dependent_unindexed_rule_indices
                 .partition_point(|idx| *idx < hit)
@@ -1458,7 +1424,7 @@ impl Router {
             return policy;
         }
         if let Some(hit) = cidr_hit {
-            let rule = &self.compiled.rules[hit].matcher;
+            let rule = &self.compiled.rule_at(hit).matcher;
             if ctx.rule(rule) {
                 return rule_policy(rule).expect("an indexed CIDR rule has a policy");
             }
@@ -1473,44 +1439,26 @@ impl Router {
     ) -> Option<(usize, &'a CompiledMatchRule)> {
         let domain_hit = self.compiled.domain_index_hit(ctx.host);
         if domain_hit.is_some_and(|hit| hit < start_idx) {
-            return self.compiled.rules[start_idx..]
-                .iter()
-                .enumerate()
-                .find(|(_, compiled)| {
-                    !rule_depends_on_destination_ip(&compiled.matcher)
-                        && ctx.rule(&compiled.matcher)
-                })
-                .map(|(relative, compiled)| (start_idx + relative, compiled));
+            return self.compiled.rules_from(start_idx).find(|(_, compiled)| {
+                !rule_depends_on_destination_ip(&compiled.matcher) && ctx.rule(&compiled.matcher)
+            });
         }
 
-        let unindexed_start = self
-            .compiled
-            .unindexed_rules
-            .partition_point(|idx| *idx < start_idx);
-        let unindexed_end = domain_hit.map_or(self.compiled.unindexed_rules.len(), |hit| {
-            self.compiled
-                .unindexed_rules
-                .partition_point(|idx| *idx < hit)
-        });
-        for &idx in &self.compiled.unindexed_rules[unindexed_start..unindexed_end] {
-            let compiled = &self.compiled.rules[idx];
+        for &idx in self.compiled.unindexed_in_range(start_idx, domain_hit) {
+            let compiled = self.compiled.rule_at(idx);
             if !rule_depends_on_destination_ip(&compiled.matcher) && ctx.rule(&compiled.matcher) {
                 return Some((idx, compiled));
             }
         }
 
         let hit = domain_hit?;
-        let compiled = &self.compiled.rules[hit];
+        let compiled = self.compiled.rule_at(hit);
         if ctx.rule(&compiled.matcher) {
             return Some((hit, compiled));
         }
-        self.compiled.rules[hit + 1..]
-            .iter()
-            .enumerate()
-            .find(|(_, compiled)| {
-                !rule_depends_on_destination_ip(&compiled.matcher) && ctx.rule(&compiled.matcher)
-            })
-            .map(|(relative, compiled)| (hit + 1 + relative, compiled))
+        self.compiled.rules_from(hit + 1).find(|(_, compiled)| {
+            !rule_depends_on_destination_ip(&compiled.matcher) && ctx.rule(&compiled.matcher)
+        })
     }
 
     /// Match only the supplied rules and return a policy borrowed from the
@@ -1521,7 +1469,7 @@ impl Router {
         rule_indices: impl IntoIterator<Item = usize>,
     ) -> Option<&'a str> {
         for idx in rule_indices {
-            let rule = &self.compiled.rules[idx].matcher;
+            let rule = &self.compiled.rule_at(idx).matcher;
             if ctx.rule(rule) {
                 return Some(rule_policy(rule).expect("a matching rule has a policy"));
             }
@@ -1542,13 +1490,12 @@ mod constant_script_tests {
     use super::*;
 
     fn fallback(body: &str) -> bool {
-        let scripts = HashMap::from([("gate".to_string(), body.to_string())]);
         let meta = RequestMeta {
             host: "example.test".into(),
             port: 443,
             ..RequestMeta::default()
         };
-        script_match(None, &scripts, "gate", &meta)
+        script_match(None, Some(body), "gate", &meta)
     }
 
     #[test]

@@ -240,6 +240,13 @@ struct EditorScriptDeps {
     outbound_lock: Arc<tokio::sync::Mutex<()>>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ScriptFeature {
+    Execution,
+    Rewrite,
+    Capture,
+}
+
 #[derive(Clone)]
 pub struct ScriptRuntime {
     scripts: Arc<Vec<super::parse::ScriptDefinition>>,
@@ -359,6 +366,52 @@ impl crate::runtime::http_api::editor::EditorScripts for ScriptRuntime {
 impl ScriptRuntime {
     pub fn persistent_store(&self) -> &Arc<ScriptStore> {
         &self.store
+    }
+
+    pub(crate) fn open_or_reuse_store(
+        previous: Option<&Self>,
+        state_dir: &std::path::Path,
+    ) -> Result<Arc<ScriptStore>> {
+        match previous {
+            Some(previous) => Ok(Arc::clone(&previous.store)),
+            None => ScriptStore::open(state_dir),
+        }
+    }
+
+    pub(crate) fn script_resources(
+        &self,
+    ) -> Vec<crate::runtime::provider::refresh::ScriptResource> {
+        self.scripts
+            .iter()
+            .filter_map(|script| script.resource.clone())
+            .collect()
+    }
+
+    pub(crate) fn has_configured_scripts(&self) -> bool {
+        !self.scripts.is_empty()
+    }
+
+    pub(crate) fn summary_json(&self) -> Vec<Value> {
+        self.scripts
+            .iter()
+            .map(|script| {
+                serde_json::json!({
+                    "name": script.name,
+                    "type": script.kind.as_str(),
+                    "timeout_ms": script.timeout.as_millis(),
+                    "cronexp": script.cronexp,
+                    "event_name": script.event_name,
+                })
+            })
+            .collect()
+    }
+
+    pub fn set_feature(&self, feature: ScriptFeature, enabled: bool) {
+        match feature {
+            ScriptFeature::Execution => self.enabled.store(enabled, Ordering::Relaxed),
+            ScriptFeature::Rewrite => self.rewrite_enabled.store(enabled, Ordering::Relaxed),
+            ScriptFeature::Capture => self.capture_enabled.store(enabled, Ordering::Relaxed),
+        }
     }
 
     pub fn source_content_binding(&self) -> blake3::Hash {

@@ -18,29 +18,29 @@ use tracing::debug;
 /// Ordered rules and indexes built together before a router becomes visible.
 #[derive(Debug, Clone)]
 pub(super) struct CompiledRules {
-    pub(super) rules: Vec<CompiledMatchRule>,
+    rules: Vec<CompiledMatchRule>,
     /// Profile `[Rule]` declarations spanning contiguous ranges of `rules`.
-    pub(super) declarations: Vec<RuleDeclaration>,
+    declarations: Vec<RuleDeclaration>,
     /// Expanded set references spanning contiguous ranges of `rules`.
-    pub(super) set_scopes: Vec<ExpandedSetScope>,
+    set_scopes: Vec<ExpandedSetScope>,
     /// Extracted `pre-matching` rules, kept in original declaration order.
     pub(super) pre_matching_rules: Vec<usize>,
     /// Address-dependent rules that cannot use the plain CIDR index.
-    pub(super) address_dependent_unindexed_rules: Vec<usize>,
+    address_dependent_unindexed_rules: Vec<usize>,
     /// Named scripts from `[Script]` (name → body) for SCRIPT rules.
-    pub(super) scripts: HashMap<String, String>,
+    scripts: HashMap<String, String>,
     /// Plain (non-extended) DOMAIN rules by host → lowest rule index.
     domain_exact: HashMap<String, usize>,
     /// Plain (non-extended) DOMAIN-SUFFIX rules in a reversed-label trie.
     domain_suffix: DomainSuffixTrie,
     /// Plain IP-CIDR/IP-CIDR6 rules indexed by family, prefix, and network.
-    pub(super) cidr: IpCidrIndex,
+    cidr: IpCidrIndex,
     /// First indexed CIDR rule which may initiate lazy DNS resolution.
     pub(super) first_resolving_cidr_rule: Option<usize>,
     /// Sorted indices of rules that cannot be decided by the domain/CIDR
     /// indexes. Matching merges these with the lowest indexed hit, preserving
     /// first-rule ordering without scanning irrelevant exact matchers.
-    pub(super) unindexed_rules: Vec<usize>,
+    unindexed_rules: Vec<usize>,
     /// Whether any rule can observe process metadata while matching.
     pub(super) observes_process: bool,
 }
@@ -224,6 +224,149 @@ impl CompiledRules {
             (Some(a), Some(b)) => Some(a.min(b)),
             (a, b) => a.or(b),
         }
+    }
+
+    pub(super) fn from_expand_report(
+        report: crate::profile::ExpandReport,
+        scripts: HashMap<String, String>,
+    ) -> Self {
+        let mut compiled = Self::from_expanded_rules(report.rules, scripts);
+        for declaration in &report.declarations {
+            if let Some(notification) =
+                super::notification::RuleNotification::from_rule(&declaration.rule)
+            {
+                for rule in &mut compiled.rules[declaration.rules.clone()] {
+                    rule.notification = Some(Arc::clone(&notification));
+                }
+            }
+        }
+        compiled.declarations = RuleDeclaration::compact_all(report.declarations);
+        compiled.set_scopes = report.set_scopes;
+        compiled.set_scopes.shrink_to_fit();
+        compiled
+    }
+
+    pub(super) fn compile_temporary_rules(&self, expanded: Vec<ExpandedRule>) -> Self {
+        Self::from_expanded_rules(expanded, self.scripts.clone())
+    }
+
+    pub(super) fn rule_count(&self) -> usize {
+        self.rules.len()
+    }
+
+    pub(super) fn rule(&self, index: usize) -> Option<&CompiledMatchRule> {
+        self.rules.get(index)
+    }
+
+    pub(super) fn rule_at(&self, index: usize) -> &CompiledMatchRule {
+        &self.rules[index]
+    }
+
+    pub(super) fn iter_rules(&self) -> impl Iterator<Item = (usize, &CompiledMatchRule)> {
+        self.rules.iter().enumerate()
+    }
+
+    pub(super) fn rules_from(
+        &self,
+        start: usize,
+    ) -> impl Iterator<Item = (usize, &CompiledMatchRule)> {
+        self.rules
+            .get(start..)
+            .unwrap_or(&[])
+            .iter()
+            .enumerate()
+            .map(move |(offset, rule)| (start + offset, rule))
+    }
+
+    pub(super) fn all_matchable(&self) -> bool {
+        self.rules
+            .iter()
+            .all(|rule| !matches!(rule.matcher, MatchRule::Skip))
+    }
+
+    pub(super) fn declaration_for(&self, index: usize) -> Option<&RuleDeclaration> {
+        self.declarations
+            .iter()
+            .find(|declaration| declaration.rules.contains(&index))
+    }
+
+    pub(super) fn iter_declarations(&self) -> impl Iterator<Item = &RuleDeclaration> {
+        self.declarations.iter()
+    }
+
+    pub(super) fn set_scopes_for(&self, index: usize) -> Vec<&ExpandedSetScope> {
+        let mut scopes = self
+            .set_scopes
+            .iter()
+            .filter(|scope| scope.rules.contains(&index))
+            .collect::<Vec<_>>();
+        scopes.sort_by_key(|scope| std::cmp::Reverse(scope.depth));
+        scopes
+    }
+
+    pub(super) fn script_body(&self, name: &str) -> Option<&str> {
+        self.scripts
+            .get(name)
+            .or_else(|| {
+                self.scripts
+                    .iter()
+                    .find(|(key, _)| key.eq_ignore_ascii_case(name))
+                    .map(|(_, value)| value)
+            })
+            .map(String::as_str)
+    }
+
+    pub(super) fn unindexed_in_range(&self, start: usize, end: Option<usize>) -> &[usize] {
+        let start_pos = self.unindexed_rules.partition_point(|idx| *idx < start);
+        let end_pos = end.map_or(self.unindexed_rules.len(), |hit| {
+            self.unindexed_rules.partition_point(|idx| *idx < hit)
+        });
+        &self.unindexed_rules[start_pos..end_pos]
+    }
+
+    pub(super) fn address_dependent_unindexed_in_range(
+        &self,
+        start: usize,
+        cutoff: usize,
+    ) -> &[usize] {
+        let start_pos = self
+            .address_dependent_unindexed_rules
+            .partition_point(|idx| *idx < start);
+        let end_pos = self
+            .address_dependent_unindexed_rules
+            .partition_point(|idx| *idx < cutoff);
+        &self.address_dependent_unindexed_rules[start_pos..end_pos]
+    }
+
+    pub(super) fn cidr_hit_before(
+        &self,
+        address: IpAddr,
+        start_idx: usize,
+        cutoff_idx: usize,
+    ) -> Option<usize> {
+        self.cidr
+            .lowest_match_at_or_after(address, start_idx)
+            .filter(|idx| *idx < cutoff_idx)
+    }
+
+    #[cfg(test)]
+    pub(super) fn rules_capacity(&self) -> usize {
+        self.rules.capacity()
+    }
+
+    #[cfg(test)]
+    pub(super) fn declarations(&self) -> &[RuleDeclaration] {
+        &self.declarations
+    }
+
+    #[cfg(test)]
+    pub(super) fn declarations_capacity(&self) -> usize {
+        self.declarations.capacity()
+    }
+
+    #[cfg(test)]
+    pub(super) fn unindexed_rules(&self) -> &[usize] {
+        &self.unindexed_rules
     }
 
     pub(super) fn indexed_hit(

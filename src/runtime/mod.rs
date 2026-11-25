@@ -291,6 +291,7 @@ pub use provider::remote_include::{
     load_profile, load_profile_with_cache, load_profile_with_modules,
 };
 pub use router::OutboundMode;
+pub use script::ScriptFeature;
 pub use script::dns_script_names;
 pub use script::{
     SCRIPT_DEFAULT_MAX_BODY, SCRIPT_DEFAULT_TIMEOUT_SECS, SCRIPT_DEFAULT_UPDATE_INTERVAL_SECS,
