@@ -974,7 +974,12 @@ impl PolicyEngine {
     pub(crate) fn tailscale_control_dial(
         self: &Arc<Self>,
         policy: &str,
+        config: &crate::runtime::outbound::tailscale::TailscaleConfig,
+        underlying: Option<&str>,
     ) -> Option<crate::runtime::outbound::tailscale::UnderlyingDial> {
+        if config.bound_interface && underlying.is_none() {
+            return None;
+        }
         let router = self.runtime_router_handle()?;
         let geoip = self
             .runtime_geoip
@@ -1147,6 +1152,7 @@ impl PolicyEngine {
                 .filter(|underlying| *underlying != "DIRECT")
                 .map(str::to_string);
             let scope = self.tailscale_warm_scope(policy, underlying.as_deref());
+            let control = self.tailscale_control_dial(policy, config, underlying.as_deref());
             let underlying_dial = underlying.map(|underlying| {
                 self.tailscale_underlying_dial(
                     underlying,
@@ -1164,7 +1170,7 @@ impl PolicyEngine {
                         dial_options: leaf.physical_dial_options(self.dial_options()),
                         transport: crate::runtime::outbound::tailscale::PolicyTransportDials {
                             derp: underlying_dial,
-                            control: self.tailscale_control_dial(policy),
+                            control,
                         },
                         dynamic_route_sink: route_sink,
                         host_resolver: Some(Arc::clone(&probe_resolver)),
@@ -2411,41 +2417,35 @@ impl PolicyEngine {
             leaf.shadow_tls.is_none(),
             "Draft Tailscale authorization cannot use ShadowTLS"
         );
-        let derp = leaf
-            .underlying
-            .as_deref()
-            .filter(|name| *name != "DIRECT")
-            .map(|underlying| {
-                let engine = Arc::downgrade(self);
-                let underlying = underlying.to_string();
-                let chain = vec![name.to_string()];
-                Arc::new(move |host: String, port: u16| {
-                    let engine = engine.clone();
-                    let underlying = underlying.clone();
-                    let chain = chain.clone();
-                    let resolver = Arc::clone(&resolver);
-                    Box::pin(async move {
-                        engine
-                            .upgrade()
-                            .context("Draft policy engine stopped")?
-                            .dial_chained(&underlying, &host, port, chain, Some(resolver))
-                            .await
-                    })
-                        as std::pin::Pin<
-                            Box<
-                                dyn std::future::Future<Output = Result<AnyStream>>
-                                    + Send
-                                    + 'static,
-                            >,
-                        >
-                }) as crate::runtime::outbound::tailscale::UnderlyingDial
-            });
+        let underlying = leaf.underlying.as_deref().filter(|name| *name != "DIRECT");
+        let control = self.tailscale_control_dial(name, config, underlying);
+        let derp = underlying.map(|underlying| {
+            let engine = Arc::downgrade(self);
+            let underlying = underlying.to_string();
+            let chain = vec![name.to_string()];
+            Arc::new(move |host: String, port: u16| {
+                let engine = engine.clone();
+                let underlying = underlying.clone();
+                let chain = chain.clone();
+                let resolver = Arc::clone(&resolver);
+                Box::pin(async move {
+                    engine
+                        .upgrade()
+                        .context("Draft policy engine stopped")?
+                        .dial_chained(&underlying, &host, port, chain, Some(resolver))
+                        .await
+                })
+                    as std::pin::Pin<
+                        Box<dyn std::future::Future<Output = Result<AnyStream>> + Send + 'static>,
+                    >
+            }) as crate::runtime::outbound::tailscale::UnderlyingDial
+        });
         crate::runtime::outbound::tailscale::authorization::DraftAuthorization::new(
             Arc::clone(config),
             self.directories.clone(),
             leaf.physical_dial_options(self.dial_options()),
             derp,
-            self.tailscale_control_dial(name),
+            control,
         )
     }
 
@@ -3877,6 +3877,7 @@ impl PolicyEngine {
                 .filter(|underlying| *underlying != "DIRECT")
                 .map(str::to_string);
             let scope = self.reusable_transport_scope(policy, underlying.as_deref());
+            let control = self.tailscale_control_dial(policy, config, underlying.as_deref());
             let underlying_dial = underlying.map(|underlying| {
                 self.tailscale_underlying_dial(
                     underlying,
@@ -3893,7 +3894,7 @@ impl PolicyEngine {
                         dial_options: leaf_dial_opts,
                         transport: crate::runtime::outbound::tailscale::PolicyTransportDials {
                             derp: underlying_dial,
-                            control: self.tailscale_control_dial(policy),
+                            control,
                         },
                         dynamic_route_sink: self.tailscale_route_sink(policy, config),
                         host_resolver: dial_context.probe_resolver.clone(),
@@ -6020,6 +6021,7 @@ impl PolicyEngine {
             .first()
             .cloned()
             .context("probe target has no membership path")?;
+        let control = self.tailscale_control_dial(policy, config, underlying.as_deref());
         let underlying_dial = underlying.map(|underlying| {
             let engine = Arc::downgrade(self);
             let chain = chain.clone();
@@ -6051,7 +6053,7 @@ impl PolicyEngine {
                     dial_options: leaf.physical_dial_options(self.dial_options()),
                     transport: crate::runtime::outbound::tailscale::PolicyTransportDials {
                         derp: underlying_dial,
-                        control: self.tailscale_control_dial(policy),
+                        control,
                     },
                     dynamic_route_sink: self.tailscale_route_sink(policy, config),
                     // A native probe resolves no destination name.

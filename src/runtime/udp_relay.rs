@@ -1194,6 +1194,7 @@ async fn open_leaf_datagram_inner(
             .filter(|underlying| *underlying != "DIRECT")
             .map(str::to_string);
         let scope = engine.reusable_transport_scope(leaf_name, underlying.as_deref());
+        let control = engine.tailscale_control_dial(leaf_name, config, underlying.as_deref());
         let underlying_dial = underlying.map(|underlying| {
             engine.tailscale_underlying_dial(underlying, chain.clone(), resolvers.probe.clone())
         });
@@ -1205,7 +1206,7 @@ async fn open_leaf_datagram_inner(
                     dial_options: opts,
                     transport: crate::runtime::outbound::tailscale::PolicyTransportDials {
                         derp: underlying_dial,
-                        control: engine.tailscale_control_dial(leaf_name),
+                        control,
                     },
                     dynamic_route_sink: engine.tailscale_route_sink(leaf_name, config),
                     host_resolver: resolvers.probe.clone(),

@@ -4685,7 +4685,12 @@ FINAL,Tailnet
     let geoip = crate::runtime::geoip::GeoDb::empty();
     engine.attach_runtime_router(&router, &geoip);
 
-    let dial = engine.tailscale_control_dial("Tailnet").unwrap();
+    let Outbound::Tailscale(config) = &engine.table().find_leaf("Tailnet").unwrap().outbound else {
+        panic!("expected Tailscale leaf");
+    };
+    let dial = engine
+        .tailscale_control_dial("Tailnet", config, None)
+        .unwrap();
     let error = match dial("127.0.0.1".into(), 443).await {
         Ok(_) => panic!("recursive control route unexpectedly dialed"),
         Err(error) => error,
@@ -4768,12 +4773,57 @@ FINAL,REJECT
     engine.attach_runtime_router(&router, &geoip);
 
     let accept = listener.accept();
-    let dial = engine.tailscale_control_dial("Tailnet").unwrap();
+    let Outbound::Tailscale(config) = &engine.table().find_leaf("Tailnet").unwrap().outbound else {
+        panic!("expected Tailscale leaf");
+    };
+    let dial = engine
+        .tailscale_control_dial("Tailnet", config, None)
+        .unwrap();
     let (stream, accepted) = tokio::join!(dial("127.0.0.1".into(), port), accept);
     assert!(stream.is_ok());
     assert!(accepted.is_ok());
 }
 
+#[test]
+fn tailscale_control_dial_returns_none_for_bound_interface_without_underlying() {
+    let profile = parse_str(
+        r#"
+[Proxy]
+Upstream = http, 192.0.2.10, 8080
+Tailnet = tailscale, section-name=mock-tailnet, interface=eth0
+TailnetVia = tailscale, section-name=mock-tailnet, interface=eth0, underlying-proxy=Upstream
+[Tailscale mock-tailnet]
+auth-key = mock-secret
+[Rule]
+FINAL,DIRECT
+"#,
+        &ParseOptions {
+            expand_includes: false,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let engine = PolicyEngine::new(PolicyTable::from_profile(&profile).unwrap());
+    let router = Arc::new(Router::from_profile(&profile, PathBuf::from(".")));
+    let geoip = crate::runtime::geoip::GeoDb::empty();
+    engine.attach_runtime_router(&router, &geoip);
+
+    let Outbound::Tailscale(bound_cfg) = &engine.table().find_leaf("Tailnet").unwrap().outbound
+    else {
+        panic!("expected Tailscale leaf");
+    };
+    assert!(bound_cfg.bound_interface);
+    assert!(
+        engine
+            .tailscale_control_dial("Tailnet", bound_cfg, None)
+            .is_none()
+    );
+    assert!(
+        engine
+            .tailscale_control_dial("TailnetVia", bound_cfg, Some("Upstream"))
+            .is_some()
+    );
+}
 #[test]
 fn underlying_cycle_through_a_group_rejects_the_member_selection() {
     let profile = parse_str(
