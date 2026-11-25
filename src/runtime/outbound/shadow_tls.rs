@@ -73,7 +73,7 @@ impl ShadowTlsConfig {
             alpn,
             server_cert_verify_name,
         } = self;
-        super::history::digest(serde_json::json!([
+        super::history_digest(serde_json::json!([
             password,
             sni,
             version.as_u8(),

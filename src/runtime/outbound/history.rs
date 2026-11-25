@@ -3,12 +3,6 @@
 use super::*;
 use serde_json::{Value, json};
 
-pub(super) fn digest(material: Value) -> [u8; 32] {
-    let mut hash = blake3::Hasher::new_derive_key("spike outbound history v1");
-    hash.update(&serde_json::to_vec(&material).expect("JSON value serialization"));
-    *hash.finalize().as_bytes()
-}
-
 fn tls_identity(
     identity: &Option<Arc<crate::runtime::transport::tls::TlsClientIdentity>>,
 ) -> Option<[u8; 32]> {
@@ -529,7 +523,7 @@ impl Outbound {
             Self::Tailscale(config) => json!(["tailscale", config.history_fingerprint()]),
             Self::External(config) => json!(["external", config.history_fingerprint()]),
         };
-        Some(digest(material))
+        Some(history_digest(material))
     }
 }
 

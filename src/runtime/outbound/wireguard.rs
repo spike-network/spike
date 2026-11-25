@@ -282,7 +282,7 @@ impl WireGuardConfig {
                 fields.push(serde_json::json!(["listen-port", port]));
             }
         }
-        super::history::digest(fields)
+        super::history_digest(fields)
     }
 
     pub(crate) fn peers(&self) -> &[WireGuardPeerConfig] {

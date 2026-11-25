@@ -71,7 +71,7 @@ impl ExternalConfig {
             udp_relay,
             digest: _,
         } = self;
-        super::history::digest(serde_json::json!([
+        super::history_digest(serde_json::json!([
             executable, arguments, local_port, addresses, udp_relay
         ]))
     }

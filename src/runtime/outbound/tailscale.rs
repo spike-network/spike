@@ -279,9 +279,9 @@ impl TailscaleConfig {
                 advertise_routes
             ]));
         }
-        let legacy = super::history::digest(fields);
+        let legacy = super::history_digest(fields);
         match registered_identity {
-            Some(identity) => super::history::digest(serde_json::json!([
+            Some(identity) => super::history_digest(serde_json::json!([
                 "registered-tailscale-v1",
                 legacy,
                 identity.binding()

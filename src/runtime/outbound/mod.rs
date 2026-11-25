@@ -79,6 +79,12 @@ pub(crate) fn is_target_dial_rejection(error: &anyhow::Error) -> bool {
     error.chain().any(|cause| cause.is::<TargetDialRejected>())
 }
 
+fn history_digest(material: serde_json::Value) -> [u8; 32] {
+    let mut hash = blake3::Hasher::new_derive_key("spike outbound history v1");
+    hash.update(&serde_json::to_vec(&material).expect("JSON value serialization"));
+    *hash.finalize().as_bytes()
+}
+
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum BlockQuicMode {
     #[default]
