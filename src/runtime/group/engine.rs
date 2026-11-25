@@ -1252,6 +1252,10 @@ impl PolicyEngine {
         self.retired.cancelled().await;
     }
 
+    pub(crate) fn is_retired(&self) -> bool {
+        self.retired.is_cancelled()
+    }
+
     /// Invalidate decisions and long-lived transports tied to the previous
     /// network path while preserving explicit operator selections.
     #[cfg(any(target_os = "linux", target_os = "macos", windows, test))]

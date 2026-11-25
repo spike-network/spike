@@ -207,6 +207,9 @@ impl PolicyEngine {
                             let Some(engine) = engine.upgrade() else {
                                 return;
                             };
+                            if engine.is_retired() {
+                                return;
+                            }
                             let Some(endpoint) = config.peers().get(peer) else {
                                 continue;
                             };
@@ -222,6 +225,9 @@ impl PolicyEngine {
                             .await
                             {
                                 Ok(datagram) => {
+                                    if engine.is_retired() {
+                                        return;
+                                    }
                                     session.replace_underlying_transport(peer, datagram).await;
                                 }
                                 // The previous transport stays in use.
