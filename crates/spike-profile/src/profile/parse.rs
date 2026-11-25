@@ -15,7 +15,7 @@ use std::io::Read;
 use std::path::{Path, PathBuf};
 use thiserror::Error;
 
-pub(crate) const MAX_PROFILE_DOCUMENT_BYTES: usize = 8 * 1024 * 1024;
+pub const MAX_PROFILE_DOCUMENT_BYTES: usize = 8 * 1024 * 1024;
 const MAX_PROFILE_EXPANDED_BYTES: usize = 32 * 1024 * 1024;
 
 /// Parser options.

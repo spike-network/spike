@@ -163,7 +163,8 @@ pub use module::{
 pub use named_section_editor::delete_named_profile_section;
 pub use panel::{PanelContent, PanelDefinition, PanelStyle};
 pub use parse::{
-    ParseError, ParseOptions, host_set_reference, parse_file, parse_str, profile_source_metadata,
+    MAX_PROFILE_DOCUMENT_BYTES, ParseError, ParseOptions, host_set_reference, parse_file,
+    parse_str, profile_source_metadata,
 };
 #[doc(hidden)]
 pub use parse::{

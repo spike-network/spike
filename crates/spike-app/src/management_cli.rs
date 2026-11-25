@@ -2007,7 +2007,9 @@ pub(super) fn run_version(
 }
 
 fn run_profile_section(file: &Path, section: &str, replace: Option<&Path>) -> Result<ExitCode> {
-    use spike_core::profile::{locate_profile_section, plan_profile_section_replacement};
+    use spike_core::profile::{
+        MAX_PROFILE_DOCUMENT_BYTES, locate_profile_section, plan_profile_section_replacement,
+    };
     let Some(replace) = replace else {
         return Ok(match locate_profile_section(file, section) {
             Ok(located) => match located.body {
@@ -2028,11 +2030,11 @@ fn run_profile_section(file: &Path, section: &str, replace: Option<&Path>) -> Re
         });
     };
     let body = if replace == Path::new("-") {
-        let mut body = String::new();
-        std::io::Read::read_to_string(&mut std::io::stdin(), &mut body)?;
-        body
+        read_bounded_section_input(std::io::stdin(), MAX_PROFILE_DOCUMENT_BYTES)?
     } else {
-        std::fs::read_to_string(replace)
+        let input = std::fs::File::open(replace)
+            .with_context(|| format!("cannot read {}", replace.display()))?;
+        read_bounded_section_input(input, MAX_PROFILE_DOCUMENT_BYTES)
             .with_context(|| format!("cannot read {}", replace.display()))?
     };
     let plan = match plan_profile_section_replacement(file, section, &body) {
@@ -2047,8 +2049,26 @@ fn run_profile_section(file: &Path, section: &str, replace: Option<&Path>) -> Re
     Ok(ExitCode::SUCCESS)
 }
 
+fn read_bounded_section_input(mut reader: impl std::io::Read, limit: usize) -> Result<String> {
+    use std::io::Read;
+    let mut body = String::with_capacity(limit.min(64 * 1024));
+    reader
+        .by_ref()
+        .take(limit.saturating_add(1) as u64)
+        .read_to_string(&mut body)?;
+    if body.len() > limit {
+        anyhow::bail!("section input exceeds {limit} bytes");
+    }
+    Ok(body)
+}
+
 /// Replace `path` through a sibling temporary file, keeping its permissions.
 fn write_replacing(path: &Path, text: &str) -> Result<()> {
+    use std::io::Write;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static TEMP_NONCE: AtomicU64 = AtomicU64::new(0);
+
     let path = &path
         .canonicalize()
         .with_context(|| format!("cannot open {}", path.display()))?;

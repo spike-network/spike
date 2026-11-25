@@ -261,9 +261,15 @@ enum BodyInclude {
 fn body_include(body: &str) -> BodyInclude {
     let mut includes = Vec::new();
     let mut entries = false;
-    for line in body.lines() {
-        let line = line.trim();
-        if line.len() >= 9 && line[..9].eq_ignore_ascii_case("#!include") {
+    for raw_line in body.lines() {
+        let trimmed = raw_line.trim();
+        let (code, _) = super::strip_inline_comment(trimmed);
+        let (code, _) = super::comment::split_requirement(code);
+        let line = code.trim();
+        if line
+            .get(..9)
+            .is_some_and(|prefix| prefix.eq_ignore_ascii_case("#!include"))
+        {
             includes.extend(
                 line[9..]
                     .split(',')
@@ -294,7 +300,7 @@ fn body_include(body: &str) -> BodyInclude {
 }
 
 fn read(path: &Path) -> Result<String, String> {
-    std::fs::read_to_string(path)
+    super::parse::read_bounded_text(path, super::parse::MAX_PROFILE_DOCUMENT_BYTES)
         .map_err(|error| format!("cannot read {}: {error}", path.display()))
 }
 
@@ -390,5 +396,29 @@ mod tests {
         assert!(plan_profile_section_replacement(&mixed, "Proxy", "D = direct\n").is_err());
         let missing = plan_profile_section_replacement(&main, "Rule", "#!include missing.conf\n");
         assert!(missing.unwrap_err().contains("does not parse"));
+    }
+
+    #[test]
+    fn body_include_handles_multibyte_utf8_comments_and_inline_include_annotations() {
+        let root = Temp::new("utf8-and-comments");
+        let proxies = root.write("proxies.conf", "[Proxy]\nA = direct\n");
+        let main = root.write(
+            "main.conf",
+            "[Proxy]\n# 中文规则说明\n#!include proxies.conf # local\n\n[Rule]\n# 中文规则\nFINAL,DIRECT\n",
+        );
+        let located = locate_profile_section(&main, "Proxy").unwrap();
+        assert_eq!(located.path, proxies);
+        assert_eq!(located.body.as_deref(), Some("A = direct\n"));
+
+        let rules = locate_profile_section(&main, "Rule").unwrap();
+        assert_eq!(rules.path, main);
+        assert_eq!(rules.body.as_deref(), Some("# 中文规则\nFINAL,DIRECT\n"));
+
+        let req = root.write(
+            "req.conf",
+            "[Proxy]\n#!include proxies.conf #!MACOS-ONLY\n[Rule]\nFINAL,DIRECT\n",
+        );
+        let located = locate_profile_section(&req, "Proxy").unwrap();
+        assert_eq!(located.path, proxies);
     }
 }
