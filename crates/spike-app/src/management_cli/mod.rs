@@ -2,9 +2,9 @@ mod resources;
 pub(crate) use resources::*;
 
 use super::{ControlClientArgs, raw_requested, report_control_error};
+use anyhow::Result;
 #[cfg(target_os = "macos")]
-use anyhow::ensure;
-use anyhow::{Context, Result};
+use anyhow::{Context, ensure};
 use clap::{Args, Subcommand};
 use serde_json::{Value, json};
 use spike_control_client::{ControlApiClient, ControlClientError};
@@ -14,13 +14,14 @@ use spike_control_types::{
     ControlRuleMatchingBenchmarkRequest, ControlStatus, OutboundMode,
 };
 use std::collections::{BTreeMap, BTreeSet};
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::process::ExitCode;
-use std::time::Duration;
 #[cfg(target_os = "macos")]
 use std::{
     io::{BufRead, BufReader, Write},
     os::unix::net::UnixStream,
+    path::PathBuf,
+    time::Duration,
 };
 
 #[derive(Args, Debug)]
