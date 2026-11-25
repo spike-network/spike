@@ -127,7 +127,9 @@ pub fn status_message_code(message: &str) -> Option<String> {
         "auth failed",
         "unauthorized",
         "invalid credentials",
-        "407",
+        "status 407",
+        "http 407",
+        "proxy authentication",
     ]) {
         &codes::NET_AUTH_FAILED
     } else if has(&["timed out", "timeout", "deadline has elapsed"]) {
@@ -136,10 +138,19 @@ pub fn status_message_code(message: &str) -> Option<String> {
         &codes::NET_CONNECTION_REFUSED
     } else if has(&["connection reset", "connection aborted", "broken pipe"]) {
         &codes::NET_CONNECTION_RESET
-    } else if has(&["tls", "certificate", "handshake failure"]) {
+    } else if has(&[
+        "tls handshake",
+        "tls error",
+        "rustls",
+        "certificate",
+        "handshake failure",
+    ]) {
         &codes::NET_TLS_FAILED
     } else if has(&[
-        "dns",
+        "dns lookup",
+        "dns resolution",
+        "dns query",
+        "dns failed",
         "failed to lookup",
         "failed to resolve",
         "no such host",
@@ -403,5 +414,44 @@ mod tests {
             error.to_string(),
             "Rule on line 5 references an unavailable policy"
         );
+    }
+
+    #[test]
+    fn private_only_policy_tests_keep_policy_codes_instead_of_dns_misclassification() {
+        let profile = crate::profile::parse_str(
+            "\
+[Proxy]
+WG = wireguard, section-name=wg-private
+TS = tailscale, section-name=ts-private
+[WireGuard wg-private]
+private-key = AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE=
+self-ip = 192.0.2.2
+peer = (public-key = AgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgI=, allowed-ips = 192.0.2.0/24, endpoint = 203.0.113.2:51820)
+[Tailscale ts-private]
+auth-key = mock-secret
+",
+            &Default::default(),
+        )
+        .unwrap();
+        let engine = crate::runtime::group::PolicyEngine::new(
+            crate::runtime::policy::PolicyTable::from_profile(&profile).unwrap(),
+        );
+        let wg_err = engine
+            .ensure_leaf_test_supported("WG", crate::runtime::group::PolicyTestKind::Throughput)
+            .unwrap_err();
+        assert_eq!(
+            status_error_code(&wg_err).as_deref(),
+            Some("policy.wireguard_private_only")
+        );
+        assert_eq!(status_message_code(&format!("{wg_err:#}")), None);
+
+        let ts_err = engine
+            .ensure_leaf_test_supported("TS", crate::runtime::group::PolicyTestKind::Throughput)
+            .unwrap_err();
+        assert_eq!(
+            status_error_code(&ts_err).as_deref(),
+            Some("policy.tailscale_private_only")
+        );
+        assert_eq!(status_message_code(&format!("{ts_err:#}")), None);
     }
 }

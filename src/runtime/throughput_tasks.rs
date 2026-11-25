@@ -293,7 +293,13 @@ impl ThroughputTaskManager {
             .await
         {
             drop(permit);
-            self.fail(id, &format!("{error:#}"), 0, Duration::ZERO);
+            self.fail_with_code(
+                id,
+                &format!("{error:#}"),
+                crate::runtime::user_error::status_error_code(&error),
+                0,
+                Duration::ZERO,
+            );
             return;
         }
         let started = Instant::now();
@@ -432,12 +438,24 @@ impl ThroughputTaskManager {
     }
 
     fn fail(&self, id: u64, error: &str, bytes: u64, elapsed: Duration) {
+        self.fail_with_code(id, error, None, bytes, elapsed);
+    }
+
+    fn fail_with_code(
+        &self,
+        id: u64,
+        error: &str,
+        error_code: Option<String>,
+        bytes: u64,
+        elapsed: Duration,
+    ) {
         let error = bounded_text(error);
         let failed = self.update_transfer(id, bytes, elapsed).and_then(|_| {
             self.update(id, |task| {
                 task.status = ControlThroughputTestStatus::Failed;
                 task.completed_at_unix_ms = Some(unix_time_ms());
-                task.error_code = crate::runtime::user_error::status_message_code(&error);
+                task.error_code =
+                    error_code.or_else(|| crate::runtime::user_error::status_message_code(&error));
                 task.error = Some(error);
             })
         });
@@ -800,5 +818,68 @@ mod tests {
         assert!(parse_transfer_url("file:///tmp/data").is_err());
         assert!(parse_transfer_url("http://mock-user:mock-pass@example.test/").is_err());
         assert!(parse_transfer_url("http://example.test/#fragment").is_err());
+    }
+
+    #[tokio::test]
+    async fn private_only_policy_throughput_tasks_fail_with_structured_policy_codes() {
+        let profile = crate::profile::parse_str(
+            "\
+[Proxy]
+WG = wireguard, section-name=wg-private
+TS = tailscale, section-name=ts-private
+[Proxy Group]
+SelectWG = select, WG
+SelectTS = select, TS
+[WireGuard wg-private]
+private-key = AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE=
+self-ip = 192.0.2.2
+peer = (public-key = AgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgI=, allowed-ips = 192.0.2.0/24, endpoint = 203.0.113.2:51820)
+[Tailscale ts-private]
+auth-key = mock-secret
+",
+            &Default::default(),
+        )
+        .unwrap();
+        let engine = Arc::new(PolicyEngine::new(
+            crate::runtime::policy::PolicyTable::from_profile(&profile).unwrap(),
+        ));
+        let resolver = DnsResolver::new(crate::runtime::dns::DnsConfig::default());
+        let events = RuntimeEventLog::new(16);
+        let manager = ThroughputTaskManager::new(events);
+        let testing = TestingConfig::default();
+        for (policy, expected_code) in [
+            ("SelectWG", "policy.wireguard_private_only"),
+            ("SelectTS", "policy.tailscale_private_only"),
+        ] {
+            let started = manager
+                .start(
+                    Arc::clone(&engine),
+                    Arc::clone(&resolver),
+                    1,
+                    &testing,
+                    ControlThroughputTestRequest {
+                        policy: policy.into(),
+                        direction: ControlThroughputDirection::Download,
+                        url: Some("https://download.example.test/data".into()),
+                        duration_ms: Some(1_000),
+                        byte_limit: Some(1024),
+                        concurrency: Some(1),
+                    },
+                )
+                .unwrap();
+            let finished = tokio::time::timeout(Duration::from_secs(5), async {
+                loop {
+                    let task = manager.get(started.id).unwrap();
+                    if task.status.is_terminal() {
+                        break task;
+                    }
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            })
+            .await
+            .unwrap();
+            assert_eq!(finished.status, ControlThroughputTestStatus::Failed);
+            assert_eq!(finished.error_code.as_deref(), Some(expected_code));
+        }
     }
 }
