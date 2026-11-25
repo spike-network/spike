@@ -94,7 +94,9 @@ export class ConnectionFeed {
 
   /** Whether Core advertises the refresh model. Only a definite answer is kept. */
   supported(signal?: AbortSignal): Promise<boolean> {
-    this.support ??= this.fetchJson<{ features?: Record<string, number> }>("/spike/api", signal)
+    const probe = (this.support ??= this.fetchJson<{ features?: Record<string, number> }>(
+      "/spike/api",
+    )
       .then(
         (info) =>
           Number.isInteger(info.features?.refresh_model) && info.features!.refresh_model! >= 1,
@@ -102,8 +104,25 @@ export class ConnectionFeed {
       .catch(() => {
         this.support = null;
         return false;
-      });
-    return this.support;
+      }));
+    if (!signal) return probe;
+    if (signal.aborted) {
+      return Promise.reject(signal.reason ?? new DOMException("Aborted", "AbortError"));
+    }
+    return new Promise<boolean>((resolve, reject) => {
+      const onAbort = () => reject(signal.reason ?? new DOMException("Aborted", "AbortError"));
+      signal.addEventListener("abort", onAbort, { once: true });
+      probe.then(
+        (value) => {
+          signal.removeEventListener("abort", onAbort);
+          resolve(value);
+        },
+        (error) => {
+          signal.removeEventListener("abort", onAbort);
+          reject(error);
+        },
+      );
+    });
   }
 
   /** Newest connection revision applied, 0 before the first incremental read. */

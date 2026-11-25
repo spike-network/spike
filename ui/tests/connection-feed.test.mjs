@@ -133,3 +133,26 @@ test("sameRevisions compares runtime, events and connections", () => {
   assert.equal(sameRevisions(a, { ...a, connections: { revision: 3 } }), true);
   assert.equal(sameRevisions(a, { ...a, event_sequence: 3 }), false);
 });
+
+test("aborting one caller does not cancel the shared capability probe", async () => {
+  let resolveProbe;
+  let receivedSignal;
+  const feed = new ConnectionFeed(async (path, signal) => {
+    if (path === "/spike/api") {
+      receivedSignal = signal;
+      return await new Promise((resolve) => {
+        resolveProbe = resolve;
+      });
+    }
+    return changes({ revision: 1, reset: true });
+  });
+
+  const controller = new AbortController();
+  const first = feed.supported(controller.signal);
+  const second = feed.supported();
+  controller.abort(new Error("caller-aborted"));
+  await assert.rejects(first, /caller-aborted/);
+  assert.equal(receivedSignal, undefined);
+  resolveProbe({ features: { refresh_model: 1 } });
+  assert.equal(await second, true);
+});
