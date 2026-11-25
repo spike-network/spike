@@ -1,8 +1,6 @@
 //! Live compiled bindings may follow only a transaction-pinned record relocation.
-use crate::runtime::outbound::tailscale::publication;
 
-use super::{RecordFingerprint, RegisteredIdentity, read_record};
-use crate::runtime::outbound::tailscale::publication::registration::RegistrationGuard;
+use super::{RecordFingerprint, RegisteredIdentity, RegistrationGuard, read_record};
 use crate::runtime::private_fs::{Inspect as _, InspectAt as _};
 use anyhow::{Result, anyhow, ensure};
 use std::sync::{Arc, Mutex, Weak};
@@ -86,11 +84,11 @@ pub(super) fn live_selections() -> Vec<(String, String)> {
 
 pub(super) fn admit_committed(
     identity: &Arc<RegisteredIdentity>,
-    permit: &publication::CommittedIdentityPermit,
+    guard: &RegistrationGuard,
+    verify_journal: impl Fn() -> Result<()>,
 ) -> Result<()> {
     let mut compiled = COMPILED.lock().unwrap_or_else(|error| error.into_inner());
-    permit.verify_journal()?;
-    let guard = permit.registration();
+    verify_journal()?;
     let root = identity.anchors[0].dir.stat()?;
     let directory = identity.anchors[4].dir.stat()?;
     ensure!(
@@ -112,7 +110,7 @@ pub(super) fn admit_committed(
             Some(&identity.public_record_name),
         )?;
     }
-    permit.verify_journal()?;
+    verify_journal()?;
     compiled.retain(|binding| binding.strong_count() > 0);
     let binding = Arc::downgrade(identity);
     if !compiled.iter().any(|existing| existing.ptr_eq(&binding)) {

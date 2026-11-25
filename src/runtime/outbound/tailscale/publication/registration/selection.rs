@@ -132,7 +132,7 @@ impl Registration {
             .unwrap_or_else(|error| error.into_inner())
             .as_ref()
         {
-            identity.admit_committed(permit)?;
+            identity.admit_committed(permit.registration(), || permit.verify_journal())?;
         }
         let scope = self.record_name.trim_end_matches(".json");
         let pending = format!(".{scope}.pending");

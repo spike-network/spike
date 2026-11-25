@@ -26,6 +26,29 @@ pub(super) struct Record {
     pub(super) identity: String,
 }
 
+#[derive(Clone, PartialEq, Eq, serde::Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct FileGuard {
+    pub inode: [u64; 2],
+    pub length: u64,
+    pub sha256: String,
+}
+
+#[derive(Clone, PartialEq, Eq, serde::Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RegistrationGuard {
+    pub transaction: String,
+    pub storage_inode: [u64; 2],
+    pub scope: String,
+    pub identity: String,
+    pub directory_inode: [u64; 2],
+    pub directory_mode: u32,
+    pub state: FileGuard,
+    pub marker: FileGuard,
+    pub candidate: FileGuard,
+    pub previous: Option<FileGuard>,
+}
+
 pub struct Anchor {
     path: PathBuf,
     pub dir: Dir,
@@ -347,9 +370,10 @@ impl RegisteredIdentity {
 
     pub(super) fn admit_committed(
         self: &std::sync::Arc<Self>,
-        permit: &super::publication::CommittedIdentityPermit,
+        guard: &RegistrationGuard,
+        verify_journal: impl Fn() -> Result<()>,
     ) -> Result<()> {
-        handoff::admit_committed(self, permit)
+        handoff::admit_committed(self, guard, verify_journal)
     }
     pub(super) fn binding(&self) -> [u8; 32] {
         self.binding
@@ -464,7 +488,7 @@ impl RegisteredIdentity {
     pub(super) fn verify_prepared(
         &self,
         state_root: &Path,
-        guard: &super::publication::registration::RegistrationGuard,
+        guard: &RegistrationGuard,
     ) -> Result<()> {
         self.verify_prepared_at(state_root, guard, false)
     }
@@ -472,7 +496,7 @@ impl RegisteredIdentity {
     pub(super) fn verify_exchanged_prepared(
         &self,
         state_root: &Path,
-        guard: &super::publication::registration::RegistrationGuard,
+        guard: &RegistrationGuard,
     ) -> Result<()> {
         self.verify_prepared_at(state_root, guard, true)
     }
@@ -480,7 +504,7 @@ impl RegisteredIdentity {
     fn verify_prepared_at(
         &self,
         state_root: &Path,
-        guard: &super::publication::registration::RegistrationGuard,
+        guard: &RegistrationGuard,
         exchanged: bool,
     ) -> Result<()> {
         let public = format!("{}.json", guard.scope);
@@ -550,7 +574,7 @@ impl RegisteredIdentity {
 
     fn verify_previous_selection_at(
         &self,
-        guard: &super::publication::registration::RegistrationGuard,
+        guard: &RegistrationGuard,
         exchanged: bool,
     ) -> Result<()> {
         let name = if exchanged {
@@ -587,7 +611,7 @@ pub(super) fn resolve_prepared(
     owner: &Path,
     config: &TailscaleConfig,
     state_root: &Path,
-    guard: &super::publication::registration::RegistrationGuard,
+    guard: &RegistrationGuard,
 ) -> Result<Option<RegisteredIdentity>> {
     resolve_binding(owner, config, state_root, Some(guard))
 }
@@ -596,7 +620,7 @@ fn resolve_binding(
     owner: &Path,
     config: &TailscaleConfig,
     state_root: &Path,
-    candidate: Option<&super::publication::registration::RegistrationGuard>,
+    candidate: Option<&RegistrationGuard>,
 ) -> Result<Option<RegisteredIdentity>> {
     let root = match std::fs::OpenOptions::new()
         .read(true)

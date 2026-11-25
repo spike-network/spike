@@ -1,5 +1,7 @@
 //! Guarded provisional registry publication. No activation or crash adoption.
-pub use crate::runtime::outbound::tailscale::registry::PreviousSelectionHandoff;
+pub use crate::runtime::outbound::tailscale::registry::{
+    FileGuard, PreviousSelectionHandoff, RegistrationGuard,
+};
 use crate::runtime::outbound::tailscale::{
     TailscaleConfig, identity,
     registry::{self, Anchor, Record},
@@ -7,7 +9,6 @@ use crate::runtime::outbound::tailscale::{
 };
 use crate::runtime::private_fs::{self, Inspect as _, InspectAt as _, PrivateOpen as _, Stat};
 use anyhow::{Result, anyhow, ensure};
-use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{
     io::{Read, Write},
@@ -65,14 +66,6 @@ impl PreparedIdentityBinding {
         self.verify(state_root)?;
         Ok(Arc::new(candidate))
     }
-}
-
-#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct FileGuard {
-    pub inode: [u64; 2],
-    pub length: u64,
-    pub sha256: String,
 }
 
 #[cfg(all(unix, any(test, feature = "test-support")))]
@@ -736,21 +729,6 @@ pub(crate) mod tests {
         drop(identity);
         storage.cleanup().unwrap();
     }
-}
-
-#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct RegistrationGuard {
-    pub transaction: String,
-    pub storage_inode: [u64; 2],
-    pub scope: String,
-    pub identity: String,
-    pub directory_inode: [u64; 2],
-    pub directory_mode: u32,
-    pub state: FileGuard,
-    pub marker: FileGuard,
-    pub candidate: FileGuard,
-    pub previous: Option<FileGuard>,
 }
 
 struct File {
