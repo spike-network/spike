@@ -4,7 +4,10 @@ use serde_json::Value;
 use std::os::unix::net::UnixStream;
 use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+static NEXT_ROOT: AtomicU64 = AtomicU64::new(0);
 
 struct RunningSpike {
     child: Child,
@@ -19,8 +22,11 @@ impl RunningSpike {
 
     fn start_with_databases(load_databases: bool) -> Self {
         spike_core::runtime::ensure_rustls_provider();
+        // Tests in this file run in parallel, and the clock alone can repeat
+        // within a microsecond.
+        let id = NEXT_ROOT.fetch_add(1, Ordering::Relaxed);
         let root = std::env::temp_dir().join(format!(
-            "sgc-{}-{:x}",
+            "sgc-{}-{id}-{:x}",
             std::process::id(),
             SystemTime::now()
                 .duration_since(UNIX_EPOCH)
