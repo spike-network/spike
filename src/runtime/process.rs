@@ -807,7 +807,7 @@ fn socket_inode(target: &Path) -> Option<u64> {
 }
 
 #[cfg(any(target_os = "linux", test))]
-fn process_metadata(pid: u32, pid_dir: &Path) -> ProcessMetadata {
+fn linux_process_identity(pid_dir: &Path) -> ProcessIdentity {
     let path = std::fs::read_link(pid_dir.join("exe"))
         .ok()
         .map(|path| bounded_text(path.to_string_lossy().as_ref()));
@@ -820,6 +820,12 @@ fn process_metadata(pid: u32, pid_dir: &Path) -> ProcessMetadata {
                 .and_then(|path| Path::new(path).file_name())
                 .map(|name| bounded_text(name.to_string_lossy().as_ref()))
         });
+    ProcessIdentity { name, path }
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn process_metadata(pid: u32, pid_dir: &Path) -> ProcessMetadata {
+    let ProcessIdentity { name, path } = linux_process_identity(pid_dir);
     let cgroup = read_cgroup(&pid_dir.join("cgroup"));
     let container = cgroup.as_deref().and_then(container_from_cgroup);
     let origins = pid_dir
@@ -855,14 +861,7 @@ fn linux_process_origins(proc_root: &Path, pid: u32) -> Vec<ProcessIdentity> {
         }
         seen.push(parent);
         let parent_dir = proc_root.join(parent.to_string());
-        let path = std::fs::read_link(parent_dir.join("exe"))
-            .ok()
-            .map(|path| bounded_text(path.to_string_lossy().as_ref()));
-        let name = std::fs::read_to_string(parent_dir.join("comm"))
-            .ok()
-            .map(|name| bounded_text(name.trim()))
-            .filter(|name| !name.is_empty());
-        origins.push(ProcessIdentity { name, path });
+        origins.push(linux_process_identity(&parent_dir));
         current = parent;
     }
     origins
@@ -1317,14 +1316,16 @@ fn macos_process_origins(pid: u32) -> Vec<u32> {
         seen.push(responsible);
         origins.push(responsible);
     }
+    let mut visited_parents = vec![pid];
     let mut current = pid;
-    while origins.len() < MAX_PROCESS_ORIGINS {
+    while origins.len() < MAX_PROCESS_ORIGINS && visited_parents.len() <= MAX_PROCESS_ORIGINS + 1 {
         let Some(parent) = macos_parent_pid(current) else {
             break;
         };
-        if parent <= 1 {
+        if parent <= 1 || visited_parents.contains(&parent) {
             break;
         }
+        visited_parents.push(parent);
         current = parent;
         if !seen.contains(&parent) {
             seen.push(parent);
@@ -2178,5 +2179,30 @@ mod tests {
             cached_local_addresses(&cache, start + LOCAL_ADDRESS_TTL, || load("192.0.2.2"));
         assert_eq!(&*refreshed, &["192.0.2.2".parse::<IpAddr>().unwrap()]);
         assert_eq!(loads.get(), 2);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn linux_process_origins_falls_back_to_exe_filename_when_comm_missing() {
+        let root = std::env::temp_dir().join(format!(
+            "spike-linux-origins-fallback-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        let child = root.join("200");
+        let parent = root.join("100");
+        std::fs::create_dir_all(&child).unwrap();
+        std::fs::create_dir_all(&parent).unwrap();
+        std::fs::write(child.join("stat"), "200 (child) S 100 0 0 0 0").unwrap();
+        std::fs::write(parent.join("stat"), "100 (parent) S 1 0 0 0 0").unwrap();
+        std::fs::write(parent.join("comm"), "   \n").unwrap();
+        std::os::unix::fs::symlink("/usr/bin/mock-launcher", parent.join("exe")).unwrap();
+
+        let origins = linux_process_origins(&root, 200);
+        assert_eq!(origins.len(), 1);
+        assert_eq!(origins[0].name.as_deref(), Some("mock-launcher"));
+        assert_eq!(origins[0].path.as_deref(), Some("/usr/bin/mock-launcher"));
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }
