@@ -15,7 +15,7 @@ use crate::system::{flag, value};
 use crate::{proof, release, snapshot};
 
 pub(crate) fn run(session: &mut Session<'_>, action: &str, argument: &str) -> Result<(), String> {
-    let paths = session.host.paths;
+    let paths = session.paths();
     assert_distinct_binary(paths).message("The Core executable path could not be used")?;
     journal::discard_staging(&paths.state.join("core"))
         .message("Cleaning up abandoned Core staging failed")?;
@@ -40,7 +40,7 @@ pub(crate) fn run(session: &mut Session<'_>, action: &str, argument: &str) -> Re
     } else {
         "Rollback Core preflight failed; the runtime was not changed"
     };
-    let running = !session.host.pids().message(preflight_error)?.is_empty();
+    let running = session.has_running_pids().message(preflight_error)?;
     session.progress(
         "validating_core",
         "Validating the active configuration with the candidate Core",
@@ -51,21 +51,16 @@ pub(crate) fn run(session: &mut Session<'_>, action: &str, argument: &str) -> Re
         return Err(preflight_error.into());
     }
     session
-        .host
-        .check_at(
+        .check_profile_at(
             &candidate_profile,
             flag(&value("compat_strict", Some(&input), "0")),
             Some(&candidate),
         )
-        .and_then(|()| {
-            session
-                .host
-                .plan_at(&candidate_profile, Some(&input), Some(&candidate))
-        })
+        .and_then(|()| session.plan_profile_at(&candidate_profile, Some(&input), Some(&candidate)))
         .message(preflight_error)?;
     check_interrupted()?;
-    let journal = CoreJournal::prepare(paths, &session.record.operation_id, running)
-        .message(preflight_error)?;
+    let journal =
+        CoreJournal::prepare(paths, session.operation_id(), running).message(preflight_error)?;
     let result = activate(session, &journal, &candidate, &candidate_profile, &input);
     if let Err(error) = result {
         return recover_activation_failure(session, &error);
@@ -85,14 +80,14 @@ pub(crate) fn run(session: &mut Session<'_>, action: &str, argument: &str) -> Re
 }
 
 fn rollback_candidate(session: &Session<'_>) -> Result<(PathBuf, String), String> {
-    let slot = slot_path(session.host.paths);
+    let slot = slot_path(session.paths());
     match read_regular(&slot) {
         Ok(_) => {}
         Err(_) => return Err("No rollback Core is available".into()),
     }
     let version = release::binary_version(&slot).message("The rollback Core is not executable")?;
     crate::private_file::sibling_write(
-        &session.host.dir.join("rollback-version.txt"),
+        &session.work_path("rollback-version.txt"),
         format!("{version}\n").as_bytes(),
     )
     .message("Recording the rollback Core version failed")?;
@@ -101,10 +96,10 @@ fn rollback_candidate(session: &Session<'_>) -> Result<(PathBuf, String), String
 }
 
 fn profile(session: &mut Session<'_>, running: bool) -> Result<(PathBuf, PathBuf), String> {
-    let uci = session.baseline.join("active.uci");
-    let effective = session.baseline.join(snapshot::EFFECTIVE);
+    let uci = session.baseline_path("active.uci");
+    let effective = session.baseline_path(snapshot::EFFECTIVE);
     if uci.is_file() && effective.is_file() {
-        let live = session.host.paths.etc.join("effective.conf");
+        let live = session.paths().etc.join("effective.conf");
         let open_digest = |path: &Path| read_regular(path).and_then(crate::digest::sha256);
         let matches = open_digest(&effective)
             .and_then(|applied| open_digest(&live).map(|actual| actual == applied));
@@ -117,10 +112,12 @@ fn profile(session: &mut Session<'_>, running: bool) -> Result<(PathBuf, PathBuf
         return Err("The running service has no complete applied snapshot; apply a valid configuration before updating Core".into());
     }
     let input = session.freeze(&[])?;
-    let candidate = session.host.dir.join("core-candidate.conf");
-    session.host.render_at(Some(&input), &candidate).message(
-        "Preparing the candidate configuration failed; no runtime transition was started",
-    )?;
+    let candidate = session.work_path("core-candidate.conf");
+    session
+        .render_profile_at(Some(&input), &candidate)
+        .message(
+            "Preparing the candidate configuration failed; no runtime transition was started",
+        )?;
     Ok((candidate, input))
 }
 
@@ -146,21 +143,20 @@ fn activate(
     candidate: &Path,
     input: &Path,
 ) -> Result<(), String> {
-    let paths = session.host.paths;
+    let paths = session.paths();
     check_interrupted()?;
     journal
         .marker("mutation-intent", &journal.owner)
         .message("Recording Core mutation intent failed")?;
     if journal.running {
-        session.record.action_taken = "restart".into();
-        session.progress(
+        session.begin_action_phase(
+            "restart",
             "stopping_for_preflight",
             "Stopping Spike before Core host preflight",
         )?;
         session
-            .host
             .core_service("stop")
-            .and_then(|()| session.host.wait_stopped())
+            .and_then(|()| session.wait_stopped())
             .message("Spike could not be stopped for Core host preflight")?;
     }
     session.progress(
@@ -168,7 +164,6 @@ fn activate(
         "Checking host prerequisites with the candidate Core",
     )?;
     session
-        .host
         .doctor_at(candidate, Some(input), Some(binary))
         .message("Candidate Core host preflight failed")?;
 
@@ -181,11 +176,10 @@ fn activate(
     if journal.running {
         session.progress("restarting", "Starting Spike with the candidate Core")?;
         session
-            .host
             .core_service("start")
             .message("Candidate Core could not start")?;
         session.progress("waiting_ready", "Waiting for the candidate Core readiness")?;
-        session.host.wait_ready(None)?;
+        session.wait_ready(None)?;
     }
     check_interrupted()?;
     journal
@@ -198,8 +192,8 @@ fn activate(
 }
 
 fn recover_activation_failure(session: &mut Session<'_>, message: &str) -> Result<(), String> {
-    let journal = CoreJournal::read(session.host.paths)
-        .message("Core recovery data could not be validated")?;
+    let journal =
+        CoreJournal::read(session.paths()).message("Core recovery data could not be validated")?;
     if journal.committed {
         let taken = if journal.running { "restart" } else { "none" };
         return finish(
@@ -217,8 +211,11 @@ fn recover_activation_failure(session: &mut Session<'_>, message: &str) -> Resul
             .message("Recording the Core outcome failed")?;
         return cleanup(session, &journal);
     }
-    session.record.action_taken = "restart".into();
-    let _ = session.progress("rolling_back", "Restoring the previous Core and runtime");
+    let _ = session.begin_action_phase(
+        "restart",
+        "rolling_back",
+        "Restoring the previous Core and runtime",
+    );
     match restore(session, &journal) {
         Ok(ready) => {
             let suffix = if ready {
@@ -247,9 +244,12 @@ fn recover_activation_failure(session: &mut Session<'_>, message: &str) -> Resul
 }
 
 fn recover(session: &mut Session<'_>) -> Result<(), String> {
-    session.record.action_taken = "restart".into();
-    session.progress("rolling_back", "Recovering the interrupted Core transition")?;
-    let journal = CoreJournal::read(session.host.paths);
+    session.begin_action_phase(
+        "restart",
+        "rolling_back",
+        "Recovering the interrupted Core transition",
+    )?;
+    let journal = CoreJournal::read(session.paths());
     match journal.and_then(|journal| restore(session, &journal)) {
         Ok(false) => finish(
             session,
@@ -290,17 +290,15 @@ fn recover(session: &mut Session<'_>) -> Result<(), String> {
 }
 
 fn restore(session: &Session<'_>, journal: &CoreJournal) -> io::Result<bool> {
-    let paths = session.host.paths;
+    let paths = session.paths();
     journal.cleanup(paths)?;
-    if journal.committed || journal.restored.is_some() || !journal.mutation {
-        if journal.restored.is_none() {
-            journal.marker("restored", &session.record.operation_id)?;
-        }
+    if journal.committed || journal.is_restored() || !journal.mutation {
+        journal.mark_restored_if_needed(session.operation_id())?;
         return Ok(true);
     }
     journal.verify_recovery_copies()?;
-    session.host.core_service("stop")?;
-    session.host.core_wait_stopped()?;
+    session.core_service("stop")?;
+    session.core_wait_stopped()?;
     if journal.had_binary {
         let staging = journal.stage_path(paths, "restore");
         core_journal::stage_copy(&journal.previous(), &staging, 0o755)?;
@@ -312,8 +310,8 @@ fn restore(session: &Session<'_>, journal: &CoreJournal) -> io::Result<bool> {
     // A failed service restart must not leave an already restored binary
     // blocked behind a pending Core journal.
     let ready = !journal.running
-        || (session.host.core_service("start").is_ok() && session.host.core_wait_ready().is_ok());
-    journal.marker("restored", &session.record.operation_id)?;
+        || (session.core_service("start").is_ok() && session.core_wait_ready().is_ok());
+    journal.marker("restored", session.operation_id())?;
     journal.cleanup(paths)?;
     Ok(ready)
 }
@@ -321,20 +319,17 @@ fn restore(session: &Session<'_>, journal: &CoreJournal) -> io::Result<bool> {
 fn start_requested(session: &mut Session<'_>) -> Result<(), String> {
     let should_start = std::env::var("SPIKE_CORE_RECOVERY_START").is_ok_and(|value| value == "1");
     if should_start
-        && fs::metadata(&session.host.paths.binary)
+        && fs::metadata(&session.paths().binary)
             .is_ok_and(|meta| meta.permissions().mode() & 0o111 != 0)
-        && session
-            .host
-            .pids()
+        && !session
+            .has_running_pids()
             .message("Reading the running state failed")?
-            .is_empty()
     {
         session.progress("restarting", "Starting Spike after Core recovery")?;
         session
-            .host
             .core_service("start")
             .message("Spike could not start after Core recovery")?;
-        session.host.core_wait_ready()?;
+        session.core_wait_ready()?;
     }
     Ok(())
 }
@@ -346,10 +341,10 @@ fn finish(
     message: &str,
     taken: &str,
 ) -> Result<(), String> {
-    let paths = session.host.paths;
+    let paths = session.paths();
     let journal = CoreJournal::read(paths).message("Core recovery data could not be validated")?;
     global_sync().message("Confirming the Core transition failed; recovery data was retained")?;
-    if journal.owner != session.record.operation_id {
+    if journal.owner != session.operation_id() {
         let state = paths.operations().join(&journal.owner).join("state.json");
         if exists(&state).message("Reading the previous Core outcome failed")? {
             let mut previous: Record = crate::query::project(paths, &journal.owner)
@@ -369,8 +364,7 @@ fn finish(
                 .message("Recording the previous Core outcome failed")?;
         }
     }
-    session.record.action_taken = taken.into();
-    session.terminal(phase, result, message);
+    session.finish_with_action(taken, phase, result, message);
     session
         .write_terminal()
         .message("Recording the Core outcome failed")?;
@@ -382,7 +376,7 @@ fn finish(
 
 fn cleanup(session: &Session<'_>, journal: &CoreJournal) -> Result<(), String> {
     journal
-        .cleanup(session.host.paths)
+        .cleanup(session.paths())
         .and_then(|()| crate::journal::clear(&journal.dir))
         .message("Cleaning up Core recovery failed")
 }

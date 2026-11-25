@@ -9,11 +9,11 @@ use crate::system::{self, Host, Identity, flag, value};
 use crate::{proof, publication, snapshot, source};
 
 pub(crate) struct Session<'a> {
-    pub(crate) host: Host<'a>,
-    pub(crate) record: &'a mut Record,
-    pub(crate) baseline: PathBuf,
+    host: Host<'a>,
+    record: &'a mut Record,
+    baseline: PathBuf,
     pub(crate) frozen: Option<PathBuf>,
-    pub(crate) subscription_commit: Option<PathBuf>,
+    subscription_commit: Option<PathBuf>,
     bound: Option<Identity>,
     enabled_pending: bool,
 }
@@ -32,6 +32,155 @@ impl<'a> Session<'a> {
             bound: None,
             enabled_pending: false,
         }
+    }
+
+    pub(crate) fn paths(&self) -> &'a crate::operation::Paths {
+        self.host.paths
+    }
+
+    pub(crate) fn work_path(&self, name: &str) -> PathBuf {
+        self.host.dir.join(name)
+    }
+
+    pub(crate) fn baseline_path(&self, name: &str) -> PathBuf {
+        if name.is_empty() {
+            self.baseline.clone()
+        } else {
+            self.baseline.join(name)
+        }
+    }
+
+    pub(crate) fn operation_id(&self) -> &str {
+        &self.record.operation_id
+    }
+
+    pub(crate) fn action(&self) -> &str {
+        &self.record.action
+    }
+
+    pub(crate) fn is_running(&self) -> bool {
+        self.record.result == ResultState::Running
+    }
+
+    pub(crate) fn is_settled(&self) -> bool {
+        matches!(self.record.phase.as_str(), "committed" | "rolled_back")
+    }
+
+    pub(crate) fn took_no_action(&self) -> bool {
+        self.record.action_taken == "none"
+    }
+
+    pub(crate) fn begin_action_phase(
+        &mut self,
+        taken: &str,
+        phase: &str,
+        message: &str,
+    ) -> Step<()> {
+        self.record.action_taken = taken.into();
+        self.progress(phase, message)
+    }
+
+    pub(crate) fn finish_with_action(
+        &mut self,
+        taken: &str,
+        phase: &str,
+        result: ResultState,
+        message: &str,
+    ) {
+        self.record.action_taken = taken.into();
+        self.terminal(phase, result, message);
+    }
+
+    pub(crate) fn mark_finishing(&mut self, message: &str) {
+        self.record.phase = "finishing".into();
+        self.record.result = ResultState::Running;
+        self.record.message = message.into();
+        self.record.updated_at = epoch();
+        if let Err(error) = self.write_terminal() {
+            eprintln!("Recording subscription finalization progress failed: {error}");
+        }
+    }
+
+    pub(crate) fn has_running_pids(&self) -> io::Result<bool> {
+        Ok(!self.host.pids()?.is_empty())
+    }
+
+    pub(crate) fn check_profile(&self, path: &Path, strict: bool) -> io::Result<()> {
+        self.host.check(path, strict)
+    }
+
+    pub(crate) fn check_profile_at(
+        &self,
+        path: &Path,
+        strict: bool,
+        binary: Option<&Path>,
+    ) -> io::Result<()> {
+        self.host.check_at(path, strict, binary)
+    }
+
+    pub(crate) fn plan_profile_at(
+        &self,
+        path: &Path,
+        input: Option<&Path>,
+        binary: Option<&Path>,
+    ) -> io::Result<()> {
+        self.host.plan_at(path, input, binary)
+    }
+
+    pub(crate) fn render_profile_at(&self, input: Option<&Path>, output: &Path) -> io::Result<()> {
+        self.host.render_at(input, output)
+    }
+
+    pub(crate) fn doctor_at(
+        &self,
+        candidate: &Path,
+        input: Option<&Path>,
+        binary: Option<&Path>,
+    ) -> io::Result<()> {
+        self.host.doctor_at(candidate, input, binary)
+    }
+
+    pub(crate) fn core_service(&self, verb: &str) -> io::Result<()> {
+        self.host.core_service(verb)
+    }
+
+    pub(crate) fn wait_stopped(&self) -> io::Result<()> {
+        self.host.wait_stopped()
+    }
+
+    pub(crate) fn wait_ready(&self, frozen: Option<&Path>) -> Step<()> {
+        self.host.wait_ready(frozen)
+    }
+
+    pub(crate) fn core_wait_stopped(&self) -> io::Result<()> {
+        self.host.core_wait_stopped()
+    }
+
+    pub(crate) fn core_wait_ready(&self) -> Step<()> {
+        self.host.core_wait_ready()
+    }
+
+    pub(crate) fn apply_with_subscription_commit(
+        &mut self,
+        commit_dir: PathBuf,
+        profile: &journal::Profile,
+    ) -> Step<()> {
+        self.subscription_commit = Some(commit_dir);
+        self.apply("apply", Some(profile))
+    }
+
+    pub(crate) fn restore_profile_runtime(&mut self, running: bool, legacy: bool) -> Step<()> {
+        let baseline = self.baseline.clone();
+        if running {
+            self.restore_files(&baseline, legacy)?;
+            self.restore_running(true, true)?;
+        } else {
+            self.restore_running(false, true)?;
+            if baseline.join("active.uci").is_file() {
+                self.restore_files(&baseline, legacy)?;
+            }
+        }
+        Ok(())
     }
 
     pub(crate) fn load(&self) -> io::Result<()> {
@@ -579,10 +728,7 @@ impl<'a> Session<'a> {
             "rolling_back",
             "Restoring the last known good configuration",
         )?;
-        let baseline = journal.map_or_else(
-            || self.baseline.clone(),
-            |journal| journal.dir.join("baseline"),
-        );
+        let baseline = journal.map_or_else(|| self.baseline.clone(), Config::baseline_dir);
         if let Some(journal) = journal {
             journal
                 .verify_identity(self.host.paths)
@@ -735,7 +881,7 @@ impl<'a> Session<'a> {
                 "recovering",
                 "Restoring the retained configuration and running state",
             )?;
-            let baseline = journal.dir.join("baseline");
+            let baseline = journal.baseline_dir();
             self.restore_files(&baseline, journal.version == 1)?;
             if matches!(journal.action.as_str(), "start" | "stop") {
                 self.host

@@ -1,5 +1,4 @@
 use std::io::{self, Read};
-use std::path::Path;
 
 use crate::configuration::{IoMessage, Session};
 use crate::journal::{self, exists};
@@ -16,11 +15,11 @@ pub(crate) fn mutate(session: &mut Session<'_>, name: &str, deleting: bool) -> R
     if deleting && active {
         return Err("The active Profile cannot be deleted".into());
     }
-    let source = session.host.dir.join("input.conf");
+    let source = session.work_path("input.conf");
     let mut payload = Vec::new();
     if !deleting {
         session.progress("awaiting_input", "Waiting for staged Profile content")?;
-        await_input(session.host.dir).message("Profile staging did not complete")?;
+        await_input(session).message("Profile staging did not complete")?;
         read_regular(&source)
             .and_then(|file| file.take(2_097_153).read_to_end(&mut payload))
             .message("Profile staging did not complete")?;
@@ -28,15 +27,14 @@ pub(crate) fn mutate(session: &mut Session<'_>, name: &str, deleting: bool) -> R
             return Err("Profile exceeds the 2 MiB limit".into());
         }
         session.progress("validating", "Validating staged Profile content")?;
-        let checked = session.host.dir.join("profile-checked.conf");
+        let checked = session.work_path("profile-checked.conf");
         crate::private_file::sibling_write(&checked, &payload)
             .message("Reading staged Profile content failed")?;
         session
-            .host
-            .check(&checked, false)
+            .check_profile(&checked, false)
             .message("Profile validation failed")?;
     } else {
-        match read_regular(&session.host.paths.etc.join("profiles").join(name)) {
+        match read_regular(&session.paths().etc.join("profiles").join(name)) {
             Ok(_) => {}
             Err(error) if error.kind() == io::ErrorKind::NotFound => {
                 return Err("Profile was not found".into());
@@ -60,17 +58,17 @@ pub(crate) fn mutate(session: &mut Session<'_>, name: &str, deleting: bool) -> R
     }
     if active {
         if let Err(error) = session.apply("apply", Some(&journal)) {
-            if proof::committed_snapshot(session.host.paths, &journal.owner).is_some() {
+            if proof::committed_snapshot(session.paths(), &journal.owner).is_some() {
                 return Err(error);
             }
             // Stage failures before the configuration transaction still own the
             // Profile mutation and must restore its preimage.
-            if session.record.action_taken == "none" {
+            if session.took_no_action() {
                 return session.undo_profile(&journal, &error);
             }
             return Err(error);
         }
-        if !matches!(session.record.phase.as_str(), "committed" | "rolled_back") {
+        if !session.is_settled() {
             return Ok(());
         }
     } else {
@@ -97,9 +95,9 @@ pub(crate) fn mutate(session: &mut Session<'_>, name: &str, deleting: bool) -> R
 }
 
 pub(crate) fn recover(session: &mut Session<'_>) -> Result<(), String> {
-    let journal = journal::Profile::read(session.host.paths)
+    let journal = journal::Profile::read(session.paths())
         .message("Profile recovery data could not be validated")?;
-    let commit = proof::committed_snapshot(session.host.paths, &journal.owner).filter(|record| {
+    let commit = proof::committed_snapshot(session.paths(), &journal.owner).filter(|record| {
         matches!(
             record.action.as_str(),
             "profile-write" | "subscription" | "subscription-rollback"
@@ -119,14 +117,14 @@ pub(crate) fn recover(session: &mut Session<'_>) -> Result<(), String> {
         crate::subscription::replay(session, "")?;
     }
     if commit.is_some() {
-        crate::snapshot::ensure_durable(session.host.paths)
+        crate::snapshot::ensure_durable(session.paths())
             .message("Confirming the active snapshot failed; recovery data was retained")?;
     }
     let mut restored = journal.restored.clone();
     let mut took_action = false;
     if needs_restore {
-        session.record.action_taken = "recover".into();
-        session.progress(
+        session.begin_action_phase(
+            "recover",
             "recovering",
             "Restoring the previous Profile and applied runtime",
         )?;
@@ -134,26 +132,17 @@ pub(crate) fn recover(session: &mut Session<'_>) -> Result<(), String> {
             .restore()
             .message("Restoring the previous Profile failed")?;
         if journal.runtime {
-            let baseline = session.baseline.clone();
-            if journal.running {
-                session.restore_files(&baseline, journal.legacy)?;
-                session.restore_running(true, true)?;
-            } else {
-                session.restore_running(false, true)?;
-                if baseline.join("active.uci").is_file() {
-                    session.restore_files(&baseline, journal.legacy)?;
-                }
-            }
+            session.restore_profile_runtime(journal.running, journal.legacy)?;
         }
         journal
-            .mark("restored", &session.record.operation_id)
+            .mark("restored", session.operation_id())
             .message("Recording Profile restoration failed")?;
-        restored = Some(session.record.operation_id.clone());
+        restored = Some(session.operation_id().to_owned());
         took_action = true;
     }
     let outcome =
         |id: &str, phase: &str, result: ResultState, message: &str, taken: Option<&str>| {
-            crate::outcome::persist(session.host.paths, id, phase, result, message, taken).message(
+            crate::outcome::persist(session.paths(), id, phase, result, message, taken).message(
                 "Profile recovery outcome could not be recorded; recovery data was retained",
             )
         };
@@ -184,7 +173,7 @@ pub(crate) fn recover(session: &mut Session<'_>) -> Result<(), String> {
     }
     if let Some(restored) = &restored
         && restored != &journal.owner
-        && restored != &session.record.operation_id
+        && restored != session.operation_id()
     {
         outcome(
             restored,
@@ -201,26 +190,25 @@ pub(crate) fn recover(session: &mut Session<'_>) -> Result<(), String> {
     };
     let taken = if took_action { "recover" } else { "none" };
     outcome(
-        &session.record.operation_id,
+        session.operation_id(),
         "committed",
         ResultState::Succeeded,
         message,
         Some(taken),
     )?;
-    session.record.action_taken = taken.into();
-    session.terminal("committed", ResultState::Succeeded, message);
+    session.finish_with_action(taken, "committed", ResultState::Succeeded, message);
     session
         .write_terminal()
         .message("Recording the Profile outcome failed")?;
     journal::clear(&journal.dir).message("Cleaning up Profile recovery failed")
 }
 
-fn await_input(dir: &Path) -> io::Result<()> {
+fn await_input(session: &Session<'_>) -> io::Result<()> {
     for _ in 0..20 {
-        if exists(&dir.join("input.error"))? {
+        if exists(&session.work_path("input.error"))? {
             return Err(io::ErrorKind::InvalidData.into());
         }
-        if dir.join("input.ready").is_file() && dir.join("input.conf").is_file() {
+        if session.work_path("input.ready").is_file() && session.work_path("input.conf").is_file() {
             return Ok(());
         }
         system::wait_tick()?;

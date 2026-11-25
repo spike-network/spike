@@ -117,6 +117,17 @@ impl CoreJournal {
         journal::write(&self.dir, name, id)
     }
 
+    pub(crate) fn is_restored(&self) -> bool {
+        self.restored.is_some()
+    }
+
+    pub(crate) fn mark_restored_if_needed(&self, id: &str) -> io::Result<()> {
+        if self.restored.is_none() {
+            self.marker("restored", id)?;
+        }
+        Ok(())
+    }
+
     pub(crate) fn previous(&self) -> PathBuf {
         self.dir.join("previous")
     }

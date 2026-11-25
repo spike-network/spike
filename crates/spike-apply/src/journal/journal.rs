@@ -120,6 +120,10 @@ impl Config {
         Ok(())
     }
 
+    pub(crate) fn baseline_dir(&self) -> PathBuf {
+        self.dir.join("baseline")
+    }
+
     pub(crate) fn verify_identity(&self, paths: &Paths) -> io::Result<()> {
         if self.active != active_identity(paths)? {
             return Err(io::ErrorKind::InvalidData.into());

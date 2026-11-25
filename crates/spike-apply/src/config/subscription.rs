@@ -40,7 +40,7 @@ pub(crate) fn run(session: &mut Session<'_>, section: &str) -> Result<(), String
     if !proof::valid_section(section) {
         return Err("Invalid subscription section".into());
     }
-    let paths = session.host.paths;
+    let paths = session.paths();
     let input = session.freeze(&[])?;
     let name =
         crate::source::uci(&format!("spike.{section}.name"), Some(&input)).unwrap_or_default();
@@ -65,8 +65,8 @@ pub(crate) fn run(session: &mut Session<'_>, section: &str) -> Result<(), String
     }
     let root = paths.etc.join("profiles");
     let state = paths.state_root.join("subscriptions").join(section);
-    let stage = session.host.dir.join("subscription-stage");
-    let rollback = session.record.action == "subscription-rollback";
+    let stage = session.work_path("subscription-stage");
+    let rollback = session.action() == "subscription-rollback";
     let result = if rollback {
         session.progress("validating", "Validating the previous subscription Profile")?;
         let previous = state.join("previous.conf");
@@ -78,8 +78,7 @@ pub(crate) fn run(session: &mut Session<'_>, section: &str) -> Result<(), String
             return Err("No previous subscription Profile is available".into());
         }
         session
-            .host
-            .check(&previous, false)
+            .check_profile(&previous, false)
             .message("The previous subscription Profile is invalid")?;
         "rolled_back".to_owned()
     } else {
@@ -155,7 +154,7 @@ pub(crate) fn run(session: &mut Session<'_>, section: &str) -> Result<(), String
             )?;
         }
         let intent = Intent {
-            operation_id: session.record.operation_id.clone(),
+            operation_id: session.operation_id().to_owned(),
             section: section.into(),
             timestamp: epoch(),
             size_bytes,
@@ -175,23 +174,22 @@ pub(crate) fn run(session: &mut Session<'_>, section: &str) -> Result<(), String
         return Err("Preparing subscription snapshot failed".into());
     }
     profile
-        .mark("mutation-intent", &session.record.operation_id)
+        .mark("mutation-intent", session.operation_id())
         .message("Recording subscription mutation intent failed")?;
     if let Some(replacement) = replacement
         && journal::copy(&replacement, &profile.target, 0o640).is_err()
     {
         return session.undo_profile(&profile, "Installing the subscription Profile failed");
     }
-    session.subscription_commit = Some(commit_dir);
-    let applied = session.apply("apply", Some(&profile));
-    let committed = proof::committed_snapshot(paths, &session.record.operation_id)
-        .is_some_and(|record| record.action == session.record.action);
+    let applied = session.apply_with_subscription_commit(commit_dir, &profile);
+    let committed = proof::committed_snapshot(paths, session.operation_id())
+        .is_some_and(|record| record.action == session.action());
     if !committed {
         if !rollback {
             let _ = failure(paths, &state, "apply_failed");
         }
         if let Err(error) = applied {
-            if session.record.action_taken == "none" {
+            if session.took_no_action() {
                 return session.undo_profile(&profile, &error);
             }
             return Err(error);
@@ -199,14 +197,8 @@ pub(crate) fn run(session: &mut Session<'_>, section: &str) -> Result<(), String
     } else {
         // Keep the operation visibly in flight until the cache marker is
         // durable. A committed snapshot must still be finalized after SIGTERM.
-        session.record.phase = "finishing".into();
-        session.record.result = ResultState::Running;
-        session.record.message = "The runtime was applied; finalizing subscription state".into();
-        session.record.updated_at = epoch();
-        if let Err(error) = session.write_terminal() {
-            eprintln!("Recording subscription finalization progress failed: {error}");
-        }
-        let latest = session.host.dir.join("subscription-finalize");
+        session.mark_finishing("The runtime was applied; finalizing subscription state");
+        let latest = session.work_path("subscription-finalize");
         let finalized = directory(&latest)
             .and_then(|()| snapshot::read(paths, &latest))
             .message("Reading the committed subscription snapshot failed")
@@ -231,7 +223,7 @@ pub(crate) fn run(session: &mut Session<'_>, section: &str) -> Result<(), String
         }
         session.terminal("committed", ResultState::Succeeded, COMMITTED);
     }
-    if matches!(session.record.phase.as_str(), "committed" | "rolled_back") {
+    if session.is_settled() {
         session
             .write_terminal()
             .message("Recording the subscription outcome failed")?;
@@ -249,11 +241,12 @@ fn failure(paths: &Paths, state: &Path, reason: &str) -> io::Result<()> {
 }
 
 pub(crate) fn replay(session: &mut Session<'_>, argument: &str) -> Result<bool, String> {
-    replay_from(session, argument, &session.baseline.clone())
+    let baseline = session.baseline_path("");
+    replay_from(session, argument, &baseline)
 }
 
 fn replay_from(session: &mut Session<'_>, argument: &str, baseline: &Path) -> Result<bool, String> {
-    let paths = session.host.paths;
+    let paths = session.paths();
     let Some((intent, record)) = read_intent(baseline)
         .message("Pending subscription state could not be read; no new transition was started")?
     else {
@@ -264,17 +257,17 @@ fn replay_from(session: &mut Session<'_>, argument: &str, baseline: &Path) -> Re
     let already_finalized =
         read_line(&state.join(marker)).is_ok_and(|value| value == intent.operation_id);
     let retry =
-        !already_finalized && session.record.action == record.action && argument == intent.section;
+        !already_finalized && session.action() == record.action && argument == intent.section;
     let finalized = (|| -> io::Result<()> {
         if retry {
             let receipt = json!({
-                "operation_id": session.record.operation_id,
+                "operation_id": session.operation_id(),
                 "source_operation_id": intent.operation_id,
                 "source_action": record.action,
                 "section": intent.section,
             });
             crate::private_file::sibling_write(
-                &session.host.dir.join("subscription-finalization.json"),
+                &session.work_path("subscription-finalization.json"),
                 &serde_json::to_vec(&receipt)?,
             )?;
         }
@@ -296,7 +289,7 @@ fn replay_from(session: &mut Session<'_>, argument: &str, baseline: &Path) -> Re
     if retry {
         crate::outcome::persist(
             paths,
-            &session.record.operation_id,
+            session.operation_id(),
             "committed",
             ResultState::Succeeded,
             REPLAYED,

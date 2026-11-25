@@ -203,7 +203,7 @@ pub(crate) fn run(paths: &Paths, id: &str, action: &str, argument: &str) -> u8 {
     };
     let signal = signal::received();
     if let Err(error) = result {
-        if session.record.result == ResultState::Running {
+        if session.is_running() {
             let phase = if matches!(action, "config-recover" | "profile-recover") {
                 "recovery_failed"
             } else {
@@ -232,7 +232,7 @@ fn run_action(
 ) -> Result<(), String> {
     use crate::configuration::IoMessage;
 
-    crate::journal::discard_staging(&session.host.paths.state)
+    crate::journal::discard_staging(&session.paths().state)
         .message("Cleaning up abandoned apply staging failed")?;
     if matches!(action, "core-install" | "core-rollback") {
         return crate::core_transition::run(session, action, argument);

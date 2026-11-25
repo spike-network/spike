@@ -53,7 +53,7 @@ pub(crate) fn download(
 ) -> Result<(PathBuf, String), String> {
     let result = download_inner(session, version);
     if result.is_err() {
-        let _ = remove(&session.host.dir.join("core"));
+        let _ = remove(&session.work_path("core"));
     }
     result
 }
@@ -64,7 +64,7 @@ fn download_inner(session: &mut Session<'_>, version: &str) -> Result<(PathBuf, 
         return Err(ERROR.into());
     }
     let target = target().ok_or(ERROR)?;
-    let dir = session.host.dir.join("core");
+    let dir = session.work_path("core");
     directory(&dir).message(ERROR)?;
     let config = dir.join("curl.conf");
     let source = value("core_download_source", None, "direct");
@@ -171,7 +171,7 @@ fn prepare_curl(session: &Session<'_>, config: &Path, source: &str) -> io::Resul
     }
     if source == "spike" {
         let port = value("mixed_port", None, "6152");
-        if session.host.pids()?.is_empty()
+        if !session.has_running_pids()?
             || port.is_empty()
             || !port.bytes().all(|b| b.is_ascii_digit())
         {
