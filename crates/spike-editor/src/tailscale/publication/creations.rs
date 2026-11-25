@@ -19,44 +19,28 @@ impl SealedCreations {
             inputs.len() <= 256,
             "Creation candidate count exceeds the limit"
         );
-        let expected: BTreeMap<_, _> = plan
-            .plan()
-            .new_documents
-            .iter()
-            .map(|document| (document.path.clone(), &document.source))
-            .collect();
+        let seal = plan.creation_seal_inputs();
         let supplied: BTreeMap<_, _> = inputs
             .iter()
             .map(|input| (input.target.clone(), &input.path))
             .collect();
         ensure!(
             supplied.len() == inputs.len()
-                && expected.len() == plan.plan().new_documents.len()
-                && supplied.keys().eq(expected.keys()),
+                && seal.expected.len() == seal.expected_count
+                && supplied.keys().eq(seal.expected.keys()),
             "Creation candidates do not match the frozen plan"
         );
-        let originals: BTreeSet<_> = plan
-            .fingerprints()
-            .iter()
-            .filter_map(|source| source.identity)
-            .collect();
-        let original_paths: BTreeSet<_> = plan
-            .plan()
-            .edit
-            .documents
-            .iter()
-            .map(|document| &document.path)
-            .collect();
         let mut identities = BTreeSet::new();
         let mut files = Vec::new();
         for (target, path) in supplied {
             ensure!(
-                !original_paths.contains(path),
+                !seal.original_paths.contains(path),
                 "Creation candidate aliases an original path"
             );
-            let candidate = Candidate::seal_creation(&target, path, expected[&target])?;
+            let candidate = Candidate::seal_creation(&target, path, seal.expected[&target])?;
             ensure!(
-                !originals.contains(&candidate.inode()) && identities.insert(candidate.inode()),
+                !seal.originals.contains(&candidate.inode())
+                    && identities.insert(candidate.inode()),
                 "Creation candidate aliases an original or another candidate"
             );
             files.push(candidate);

@@ -192,13 +192,7 @@ impl Request {
                     ),
                 )
                 .await?;
-                let prepared = preview.plan();
-                let plan = prepared.plan();
-                let plan = json!({"documents":plan.edit.documents,
-                    "creations":plan.new_documents.iter().map(|document|
-                        json!({"path":document.path,"source":document.source})).collect::<Vec<_>>(),
-                    "fingerprints":prepared.fingerprints(),"section":plan.edit.section,
-                    "name":plan.edit.name,"shared_references":prepared.shared_references()});
+                let plan = preview.plan().preview_json(None);
                 let bytes = serde_json::to_vec(&plan)?;
                 ensure!(
                     bytes.len() <= 60 * 1024 * 1024,

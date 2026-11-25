@@ -273,6 +273,64 @@ impl SpikeRuntime {
         })
     }
 
+    fn request_shutdown(&self) {
+        self.control.shutdown();
+    }
+
+    fn request_force_shutdown(&self) {
+        self.control.force_shutdown();
+    }
+
+    fn shutdown_and_join(&self) {
+        self.control.force_shutdown();
+        self.join();
+    }
+
+    #[cfg(target_os = "macos")]
+    fn attach_managed_tun(
+        &self,
+        descriptor: std::os::fd::OwnedFd,
+        plan: spike_core::runtime::EmbeddedTunPlan,
+        raw_ip: bool,
+    ) -> Result<()> {
+        self.executor.block_on(async {
+            tokio::time::timeout(Duration::from_secs(60), async {
+                if raw_ip {
+                    self.control.attach_packet_tunnel(descriptor, plan).await
+                } else {
+                    self.control.attach_helper_tun(descriptor, plan).await
+                }
+            })
+            .await
+            .context("attaching managed TUN timed out")?
+        })
+    }
+
+    #[cfg(windows)]
+    pub(crate) fn attach_packet_pipe(
+        &self,
+        pipe: std::os::windows::io::OwnedHandle,
+        plan: spike_core::runtime::EmbeddedTunPlan,
+    ) -> Result<()> {
+        self.executor.block_on(async {
+            tokio::time::timeout(
+                Duration::from_secs(60),
+                self.control.attach_packet_pipe(pipe, plan),
+            )
+            .await
+            .context("attaching managed TUN timed out")?
+        })
+    }
+
+    #[cfg(any(target_os = "macos", windows))]
+    pub(crate) fn detach_managed_tun(&self) -> Result<()> {
+        self.executor.block_on(async {
+            tokio::time::timeout(Duration::from_secs(60), self.control.detach_helper_tun())
+                .await
+                .context("detaching managed TUN timed out")?
+        })
+    }
+
     fn wait_ready(&self, timeout: Option<Duration>) -> Result<Value> {
         panic_guard::ensure_healthy()?;
         let plane = match timeout {
@@ -725,17 +783,7 @@ unsafe fn attach_managed_tun(
             let descriptor = unsafe { BorrowedFd::borrow_raw(tun_descriptor) }
                 .try_clone_to_owned()
                 .context("duplicate managed TUN descriptor")?;
-            runtime.executor.block_on(async {
-                tokio::time::timeout(Duration::from_secs(60), async {
-                    if raw_ip {
-                        runtime.control.attach_packet_tunnel(descriptor, plan).await
-                    } else {
-                        runtime.control.attach_helper_tun(descriptor, plan).await
-                    }
-                })
-                .await
-                .context("attaching managed TUN timed out")?
-            })?;
+            runtime.attach_managed_tun(descriptor, plan, raw_ip)?;
             Ok(serde_json::json!({ "attached": true }))
         })
     }
@@ -757,11 +805,7 @@ pub unsafe extern "C" fn spike_runtime_detach_helper_tun(
     {
         guarded_healthy(|| {
             let runtime = (unsafe { runtime.as_ref() }).context("runtime must not be null")?;
-            runtime.executor.block_on(async {
-                tokio::time::timeout(Duration::from_secs(60), runtime.control.detach_helper_tun())
-                    .await
-                    .context("detaching managed TUN timed out")?
-            })?;
+            runtime.detach_managed_tun()?;
             Ok(serde_json::json!({ "attached": false }))
         })
     }
@@ -975,7 +1019,7 @@ pub unsafe extern "C" fn spike_runtime_next_event(
 pub unsafe extern "C" fn spike_runtime_shutdown(runtime: *mut SpikeRuntime) {
     guarded_unit(|| {
         if let Some(runtime) = unsafe { runtime.as_ref() } {
-            runtime.control.shutdown();
+            runtime.request_shutdown();
         }
     });
 }
@@ -987,7 +1031,7 @@ pub unsafe extern "C" fn spike_runtime_shutdown(runtime: *mut SpikeRuntime) {
 pub unsafe extern "C" fn spike_runtime_force_shutdown(runtime: *mut SpikeRuntime) {
     guarded_unit(|| {
         if let Some(runtime) = unsafe { runtime.as_ref() } {
-            runtime.control.force_shutdown();
+            runtime.request_force_shutdown();
         }
     });
 }
@@ -1005,8 +1049,7 @@ pub unsafe extern "C" fn spike_runtime_destroy(runtime: *mut SpikeRuntime) {
     // transferred exactly once to this function.
     let runtime = unsafe { Box::from_raw(runtime) };
     guarded_unit(|| {
-        runtime.control.force_shutdown();
-        runtime.join();
+        runtime.shutdown_and_join();
     });
     // Dropping is guarded too: it joins the runtime thread and the executor.
     guarded_unit(|| drop(runtime));

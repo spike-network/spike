@@ -114,11 +114,11 @@ pub struct EditorTailscaleCopyFileReceipt {
 
 impl EditorTailscaleCopyFileReceipt {
     pub(super) fn preview_id(&self) -> &str {
-        &self.creations.preview.id
+        self.creations.preview_id()
     }
 
     pub async fn verify_staged(&self) -> Result<()> {
-        let plan = self.creations.preview.plan.replacement_file_plan();
+        let plan = self.creations.replacement_file_plan();
         self.candidates.verify_staged(&plan)?;
         self.restores.verify_staged(&plan)?;
         self.creations.verify_staged().await?;
@@ -127,7 +127,7 @@ impl EditorTailscaleCopyFileReceipt {
     }
 
     pub async fn verify_published(&self, cache_handoff: bool) -> Result<()> {
-        let plan = self.creations.preview.plan.replacement_file_plan();
+        let plan = self.creations.replacement_file_plan();
         let replacements = self.candidates.published_sources(&plan)?;
         self.restores.verify_staging_only(&plan)?;
         self.creations
@@ -138,7 +138,7 @@ impl EditorTailscaleCopyFileReceipt {
     }
 
     pub async fn verify_restored(&self, cache_handoff: bool) -> Result<()> {
-        let plan = self.creations.preview.plan.replacement_file_plan();
+        let plan = self.creations.replacement_file_plan();
         let replacements = self.restores.restored_sources(&plan)?;
         self.creations
             .verify_restored(&replacements, cache_handoff)
@@ -148,28 +148,27 @@ impl EditorTailscaleCopyFileReceipt {
     }
 
     async fn verify_progress(&self) -> Result<()> {
-        let graph = &self.creations.preview.plan;
-        let plan = graph.replacement_file_plan();
+        let plan = self.creations.replacement_file_plan();
         let count = || -> Result<(usize, usize)> {
             Ok((
                 self.candidates.progress_count(&plan)?,
-                self.creations.files.progress_count()?,
+                self.creations.progress_count()?,
             ))
         };
-        for _ in 0..=graph.plan().edit.documents.len() + graph.plan().new_documents.len() {
+        for _ in 0..=self.creations.total_document_count() {
             let before = count()?;
             let verified = async {
                 self.restores.verify_staging_only(&plan)?;
                 let replacements = self.candidates.verify_progress(&plan)?;
-                let creations = self.creations.files.verify_progress()?;
-                graph.verify_publication_dependencies().await?;
+                let creations = self.creations.verify_progress()?;
+                self.creations.verify_publication_dependencies().await?;
                 if replacements && creations {
                     self.verify_published(false).await?;
                 }
                 self.restores.verify_staging_only(&plan)?;
                 ensure!(
                     self.candidates.verify_progress(&plan)? == replacements
-                        && self.creations.files.verify_progress()? == creations,
+                        && self.creations.verify_progress()? == creations,
                     "Copy publication changed during verification"
                 );
                 Ok(())
@@ -199,6 +198,130 @@ pub struct EditorTailscaleCopyCreationReceipt {
 }
 
 impl EditorTailscaleCopyCreationReceipt {
+    fn preview_id(&self) -> &str {
+        &self.preview.id
+    }
+
+    fn matches_preview(&self, preview: &EditorTailscaleCopySavePreview) -> bool {
+        self.preview.id == preview.id && Arc::ptr_eq(&self.preview.plan, &preview.plan)
+    }
+
+    fn replacement_file_plan(&self) -> crate::unlink::transaction::CopyReplacementFilePlan<'_> {
+        self.preview.plan.replacement_file_plan()
+    }
+
+    fn total_document_count(&self) -> usize {
+        self.preview.plan.total_document_count()
+    }
+
+    async fn verify_publication_dependencies(&self) -> Result<()> {
+        self.preview.plan.verify_publication_dependencies().await
+    }
+
+    fn progress_count(&self) -> Result<usize> {
+        self.files.progress_count()
+    }
+
+    fn verify_progress(&self) -> Result<bool> {
+        self.files.verify_progress()
+    }
+
+    fn verify_published_sources(&self) -> Result<()> {
+        self.files.published_sources().map(|_| ())
+    }
+
+    fn verify_checkpoint_guards(
+        &self,
+        guards: &[crate::tailscale::publication::SealedCreationGuard],
+    ) -> Result<()> {
+        self.files.verify_checkpoint(guards)
+    }
+
+    fn finalize_runtime_identity(
+        &self,
+        publication: &mut crate::tailscale::publication::PreparedPublication,
+        registration: &mut crate::runtime::outbound::tailscale::publication::registration::Registration,
+        handoff: &crate::runtime::outbound::tailscale::publication::registration::PreviousSelectionHandoff,
+        candidates: &crate::tailscale::publication::files::SealedFiles,
+    ) -> Result<()> {
+        publication.finalize_copy_runtime_identity(
+            registration,
+            handoff,
+            &self.preview.plan,
+            (&self.files, candidates),
+        )
+    }
+
+    fn decide_runtime_activation(
+        &self,
+        publication: &mut crate::tailscale::publication::PreparedPublication,
+        registration: &mut crate::runtime::outbound::tailscale::publication::registration::Registration,
+        handoff: &crate::runtime::outbound::tailscale::publication::registration::PreviousSelectionHandoff,
+        candidates: &crate::tailscale::publication::files::SealedFiles,
+        runtime: (&std::path::Path, u64),
+        check: &dyn Fn() -> Result<()>,
+    ) -> Result<String> {
+        publication.decide_copy_runtime_activation(
+            registration,
+            handoff,
+            &self.preview.plan,
+            (&self.files, candidates),
+            runtime,
+            check,
+        )
+    }
+
+    fn commit_save_only(
+        &self,
+        publication: &mut crate::tailscale::publication::PreparedPublication,
+        registration: &mut crate::runtime::outbound::tailscale::publication::registration::Registration,
+        handoff: &crate::runtime::outbound::tailscale::publication::registration::PreviousSelectionHandoff,
+        candidates: &crate::tailscale::publication::files::SealedFiles,
+        original: (&std::path::Path, u64),
+        check: &dyn Fn() -> Result<()>,
+    ) -> Result<String> {
+        publication.commit_copy_save_only(
+            registration,
+            handoff,
+            &self.preview.plan,
+            (&self.files, candidates),
+            original,
+            check,
+        )
+    }
+
+    fn publish_registration(
+        &self,
+        publication: &mut crate::tailscale::publication::PreparedPublication,
+        registration: &mut crate::runtime::outbound::tailscale::publication::registration::Registration,
+        candidates: &crate::tailscale::publication::files::SealedFiles,
+    ) -> Result<()> {
+        publication.publish_copy_registration(
+            registration,
+            &self.preview.plan,
+            &self.files,
+            candidates,
+        )
+    }
+
+    fn prepare_runtime_commit(
+        &self,
+        publication: &mut crate::tailscale::publication::PreparedPublication,
+        registration: &crate::runtime::outbound::tailscale::publication::registration::Registration,
+        candidates: &crate::tailscale::publication::files::SealedFiles,
+        revision: u64,
+        digest: &str,
+    ) -> Result<String> {
+        publication.prepare_copy_runtime_commit(
+            registration,
+            &self.preview.plan,
+            &self.files,
+            candidates,
+            revision,
+            digest,
+        )
+    }
+
     /// Sync candidates and parent entries before preparing journal material.
     /// This does not write a journal or grant permission to publish.
     pub async fn prepare_checkpoint(&self) -> Result<EditorTailscaleCopyCreationCheckpoint> {
@@ -270,12 +393,58 @@ pub struct EditorTailscaleCopyCreationCheckpoint {
 
 impl EditorTailscaleCopyCreationCheckpoint {
     pub(super) fn preview_id(&self) -> &str {
-        &self.receipt.preview.id
+        self.receipt.preview_id()
     }
+
+    fn matches_preview(&self, preview: &EditorTailscaleCopySavePreview) -> bool {
+        self.receipt.matches_preview(preview)
+    }
+
+    fn has_same_guards(&self, other: &Self) -> bool {
+        self.guards == other.guards
+    }
+
+    fn verify_receipt(&self, receipt: &EditorTailscaleCopyCreationReceipt) -> Result<()> {
+        receipt.verify_checkpoint_guards(&self.guards)
+    }
+
+    fn verify_own_receipt(&self) -> Result<()> {
+        self.receipt.verify_checkpoint_guards(&self.guards)
+    }
+
+    fn create_publication(
+        &self,
+        state_root: &std::path::Path,
+        staged: &crate::runtime::outbound::tailscale::staging::StagedIdentity,
+        scope: [u8; 32],
+        preview_id: &str,
+        plan: &crate::unlink::transaction::PreparedNamedTunnelCopySave,
+    ) -> Result<crate::tailscale::publication::PreparedPublication> {
+        crate::tailscale::publication::PreparedPublication::create_copy(
+            state_root,
+            staged,
+            scope,
+            preview_id,
+            plan,
+            &self.guards,
+        )
+    }
+
+    fn checkpoint_copy_files<'a>(
+        &self,
+        publication: &'a mut crate::tailscale::publication::PreparedPublication,
+        preview_id: &str,
+        plan: &crate::unlink::transaction::PreparedNamedTunnelCopySave,
+        candidates: &crate::tailscale::publication::files::SealedFiles,
+        restores: &crate::tailscale::publication::files::SealedFiles,
+    ) -> Result<&'a str> {
+        publication.checkpoint_copy_files(preview_id, plan, &self.guards, candidates, restores)
+    }
+
     pub async fn verify_staged(&self) -> Result<()> {
-        self.receipt.files.verify_checkpoint(&self.guards)?;
+        self.receipt.verify_checkpoint_guards(&self.guards)?;
         self.receipt.verify_staged().await?;
-        self.receipt.files.verify_checkpoint(&self.guards)
+        self.receipt.verify_checkpoint_guards(&self.guards)
     }
 }
 
@@ -611,8 +780,8 @@ impl EditorTailscaleAuthorizationSession {
         let ordinary_files = self.file_receipt.as_ref();
         let verify_files = || -> Result<()> {
             if let Some(receipt) = copy_files {
-                let plan = receipt.creations.preview.plan.replacement_file_plan();
-                receipt.creations.files.published_sources()?;
+                let plan = receipt.creations.replacement_file_plan();
+                receipt.creations.verify_published_sources()?;
                 receipt.candidates.published_sources(&plan)?;
                 receipt.restores.verify_staging_only(&plan)?;
             } else {
@@ -630,11 +799,11 @@ impl EditorTailscaleAuthorizationSession {
             .expect("verified candidate")
             .previous_selection;
         if let Some(receipt) = copy_files {
-            publication.finalize_copy_runtime_identity(
+            receipt.creations.finalize_runtime_identity(
+                publication,
                 registration,
                 handoff,
-                &receipt.creations.preview.plan,
-                (&receipt.creations.files, &receipt.candidates),
+                &receipt.candidates,
             )?;
         } else {
             let receipt = ordinary_files.expect("verified files");
@@ -771,16 +940,16 @@ impl EditorTailscaleAuthorizationSession {
             let plan = preview.plan.replacement_file_plan();
             let check = || {
                 runtime_check()?;
-                receipt.creations.files.published_sources()?;
+                receipt.creations.verify_published_sources()?;
                 receipt.candidates.published_sources(&plan)?;
                 receipt.restores.verify_staging_only(&plan)?;
                 Ok(())
             };
-            publication.decide_copy_runtime_activation(
+            receipt.creations.decide_runtime_activation(
+                publication,
                 registration,
                 &candidate.previous_selection,
-                &preview.plan,
-                (&receipt.creations.files, &receipt.candidates),
+                &receipt.candidates,
                 (&current.profile_path, current.revision),
                 &check,
             )
@@ -868,16 +1037,16 @@ impl EditorTailscaleAuthorizationSession {
             let plan = preview.plan.replacement_file_plan();
             let check = || {
                 runtime_check()?;
-                receipt.creations.files.published_sources()?;
+                receipt.creations.verify_published_sources()?;
                 receipt.candidates.published_sources(&plan)?;
                 receipt.restores.verify_staging_only(&plan)?;
                 Ok(())
             };
-            publication.commit_copy_save_only(
+            receipt.creations.commit_save_only(
+                publication,
                 registration,
                 &candidate.previous_selection,
-                &preview.plan,
-                (&receipt.creations.files, &receipt.candidates),
+                &receipt.candidates,
                 (original_profile, *original_revision),
                 &check,
             )
@@ -944,8 +1113,7 @@ impl EditorTailscaleAuthorizationSession {
                     .as_ref()
                     .expect("authorized draft")
                     .inputs
-                    .sources
-                    .path(),
+                    .source_path(),
                 self.identity.as_ref().expect("captured identity"),
             )?;
         if let Some(staged) = &self.staged {
@@ -1006,8 +1174,7 @@ impl EditorTailscaleAuthorizationSession {
                 .as_ref()
                 .ok_or_else(|| anyhow!("Copy publication preview missing"))?;
             ensure!(
-                receipt.preview_id() == preview.id
-                    && Arc::ptr_eq(&receipt.creations.preview.plan, &preview.plan),
+                receipt.creations.matches_preview(preview),
                 "Copy publication receipt changed"
             );
             return receipt.verify_progress().await;
@@ -1148,18 +1315,12 @@ impl EditorTailscaleAuthorizationSession {
             );
             return Ok(token.clone());
         }
-        let plan = receipt.creations.preview.plan.replacement_file_plan();
-        receipt
-            .creations
-            .files
-            .verify_checkpoint(&checkpoint.guards)?;
+        let plan = receipt.creations.replacement_file_plan();
+        checkpoint.verify_receipt(&receipt.creations)?;
         receipt.candidates.verify_staged(&plan)?;
         receipt.restores.verify_staged(&plan)?;
         let token = publication.begin_file_publication(preview_id)?;
-        receipt
-            .creations
-            .files
-            .verify_checkpoint(&checkpoint.guards)?;
+        checkpoint.verify_receipt(&receipt.creations)?;
         receipt.candidates.verify_staged(&plan)?;
         receipt.restores.verify_staged(&plan)?;
         self.publication_token = Some(token.clone());
@@ -1191,20 +1352,18 @@ impl EditorTailscaleAuthorizationSession {
                 receipt.preview_id() == preview_id,
                 "Registration copy binding changed"
             );
-            let plan = receipt.creations.preview.plan.replacement_file_plan();
-            receipt.creations.files.published_sources()?;
+            let plan = receipt.creations.replacement_file_plan();
+            receipt.creations.verify_published_sources()?;
             receipt.candidates.published_sources(&plan)?;
             receipt.restores.verify_staging_only(&plan)?;
             self.prepare_registration(state_root, publication_id)?;
-            self.publication
-                .as_mut()
-                .expect("owned registration journal")
-                .publish_copy_registration(
-                    self.registration.as_mut().expect("owned registration"),
-                    &receipt.creations.preview.plan,
-                    &receipt.creations.files,
-                    &receipt.candidates,
-                )?;
+            receipt.creations.publish_registration(
+                self.publication
+                    .as_mut()
+                    .expect("owned registration journal"),
+                self.registration.as_mut().expect("owned registration"),
+                &receipt.candidates,
+            )?;
             receipt.restores.verify_staging_only(&plan)?;
             self.prepare_registered_identity_binding(state_root)?;
             return Ok(publication_id.into());
@@ -1275,8 +1434,7 @@ impl EditorTailscaleAuthorizationSession {
                         .as_ref()
                         .expect("authorized draft")
                         .inputs
-                        .sources
-                        .path(),
+                        .source_path(),
                     state_root,
                 )?,
             );
@@ -1298,7 +1456,6 @@ impl EditorTailscaleAuthorizationSession {
         state_root: &std::path::Path,
         candidate: &crate::runtime::snapshot::RuntimeSnapshot,
     ) -> Result<()> {
-        let (_, namespace) = self.candidate_namespace()?;
         let draft = self
             .draft
             .as_ref()
@@ -1308,8 +1465,7 @@ impl EditorTailscaleAuthorizationSession {
             .ok_or_else(|| anyhow!("Candidate identity missing"))?
             .verify(state_root)?;
         ensure!(
-            serde_json::to_value(candidate.profile.as_ref())?
-                == serde_json::to_value(&namespace.profile)?
+            self.matches_candidate_profile(candidate.profile.as_ref())?
                 && candidate.scripts.source_content_binding() == draft.script_binding
                 && candidate.engine.policy_path_content_binding() == draft.policy_path_binding
                 && candidate.ruleset_content_binding == draft.ruleset_binding
@@ -1322,29 +1478,115 @@ impl EditorTailscaleAuthorizationSession {
         Ok(())
     }
 
-    fn candidate_namespace(
-        &self,
-    ) -> Result<(
-        &std::path::Path,
-        &crate::runtime::provider::remote_include::ProfileWithDocuments,
-    )> {
+    fn candidate_profile_path(&self) -> Result<&std::path::Path> {
         if let Some(preview) = &self.copy_save_preview {
-            return Ok((
-                preview.plan.profile_path(),
-                preview.plan.candidate_namespace(),
-            ));
+            return Ok(preview.plan.profile_path());
         }
         let preview = self
             .save_preview
             .as_ref()
             .ok_or_else(|| anyhow!("Candidate preview missing"))?;
-        Ok((
+        Ok(&preview.plan.profile_path)
+    }
+
+    fn matches_candidate_profile(&self, profile: &crate::profile::Profile) -> Result<bool> {
+        if let Some(preview) = &self.copy_save_preview {
+            return preview.plan.matches_candidate_profile(profile);
+        }
+        let preview = self
+            .save_preview
+            .as_ref()
+            .ok_or_else(|| anyhow!("Candidate preview missing"))?;
+        let namespace = preview
+            .namespace
+            .as_ref()
+            .ok_or_else(|| anyhow!("Candidate namespace missing"))?;
+        Ok(serde_json::to_value(profile)? == serde_json::to_value(&namespace.profile)?)
+    }
+
+    async fn load_candidate_production_snapshot(
+        &self,
+        revision: u64,
+        stores: &crate::runtime::snapshot::RuntimeStores,
+        directories: &crate::runtime::RuntimeDirectories,
+        options: crate::runtime::snapshot::SnapshotLoadOptions<'_>,
+        identity: &crate::runtime::outbound::tailscale::publication::registration::PreparedIdentityBinding,
+    ) -> Result<Arc<crate::runtime::snapshot::RuntimeSnapshot>> {
+        if let Some(preview) = &self.copy_save_preview {
+            return preview
+                .plan
+                .load_production_publication_snapshot(
+                    revision,
+                    stores,
+                    directories,
+                    options,
+                    identity,
+                )
+                .await;
+        }
+        let preview = self
+            .save_preview
+            .as_ref()
+            .ok_or_else(|| anyhow!("Candidate preview missing"))?;
+        let namespace = preview
+            .namespace
+            .as_ref()
+            .ok_or_else(|| anyhow!("Candidate namespace missing"))?;
+        crate::runtime::snapshot::load_publication_runtime_snapshot(
             &preview.plan.profile_path,
-            preview
-                .namespace
-                .as_ref()
-                .ok_or_else(|| anyhow!("Candidate namespace missing"))?,
-        ))
+            revision,
+            stores,
+            directories,
+            options,
+            namespace,
+            identity,
+        )
+        .await
+    }
+
+    async fn load_candidate_editor_snapshot(
+        &self,
+        revision: u64,
+        stores: &crate::runtime::snapshot::RuntimeStores,
+        directories: &crate::runtime::RuntimeDirectories,
+        options: crate::runtime::snapshot::SnapshotLoadOptions<'_>,
+        physical: &crate::runtime::dns::EditorPhysicalNetwork,
+        identity: &crate::runtime::outbound::tailscale::publication::registration::PreparedIdentityBinding,
+    ) -> Result<Arc<crate::runtime::snapshot::RuntimeSnapshot>> {
+        if let Some(preview) = &self.copy_save_preview {
+            return preview
+                .plan
+                .load_editor_publication_snapshot(
+                    revision,
+                    stores,
+                    directories,
+                    options,
+                    physical,
+                    identity,
+                )
+                .await;
+        }
+        let preview = self
+            .save_preview
+            .as_ref()
+            .ok_or_else(|| anyhow!("Candidate preview missing"))?;
+        let namespace = preview
+            .namespace
+            .as_ref()
+            .ok_or_else(|| anyhow!("Candidate namespace missing"))?;
+        crate::runtime::snapshot::load_editor_publication_snapshot(
+            &preview.plan.profile_path,
+            revision,
+            stores,
+            directories,
+            options,
+            crate::runtime::snapshot::EditorPreview {
+                physical,
+                namespace,
+            },
+            identity,
+        )
+        .await
     }
 
     fn verify_candidate_files(&self) -> Result<()> {
@@ -1355,7 +1597,7 @@ impl EditorTailscaleAuthorizationSession {
                 .filter(|receipt| receipt.preview_id() == preview.id)
                 .ok_or_else(|| anyhow!("Candidate copy file receipt missing"))?;
             let plan = preview.plan.replacement_file_plan();
-            receipt.creations.files.published_sources()?;
+            receipt.creations.verify_published_sources()?;
             receipt.candidates.published_sources(&plan)?;
             receipt.restores.verify_staging_only(&plan)?;
             return Ok(());
@@ -1422,15 +1664,14 @@ impl EditorTailscaleAuthorizationSession {
             .registration
             .as_ref()
             .ok_or_else(|| anyhow!("Runtime commit registration missing"))?;
-        let intent = if let Some(preview) = &self.copy_save_preview {
+        let intent = if self.copy_save_preview.is_some() {
             let receipt = self
                 .copy_file_receipt
                 .as_ref()
                 .ok_or_else(|| anyhow!("Runtime commit copy files missing"))?;
-            publication.prepare_copy_runtime_commit(
+            receipt.creations.prepare_runtime_commit(
+                publication,
                 registration,
-                &preview.plan,
-                &receipt.creations.files,
                 &receipt.candidates,
                 revision,
                 &digest,
@@ -1471,7 +1712,7 @@ impl EditorTailscaleAuthorizationSession {
             &candidate.graph,
             control.plane().editor_reload_config(),
         )?;
-        let (profile_path, _) = self.candidate_namespace()?;
+        let profile_path = self.candidate_profile_path()?;
         let revision = self
             .draft
             .as_ref()
@@ -1562,7 +1803,7 @@ impl EditorTailscaleAuthorizationSession {
             let plan = preview.plan.replacement_file_plan();
             let check = || {
                 runtime_check()?;
-                receipt.creations.files.published_sources()?;
+                receipt.creations.verify_published_sources()?;
                 receipt.candidates.published_sources(&plan)?;
                 receipt.restores.verify_staging_only(&plan)?;
                 Ok(())
@@ -1644,7 +1885,7 @@ impl EditorTailscaleAuthorizationSession {
                 started.notify_one();
                 gate.acquire_owned().await?.forget();
             }
-            let (profile_path, namespace) = self.candidate_namespace()?;
+            let profile_path = self.candidate_profile_path()?;
             let draft = self.draft.as_ref().expect("verified draft");
             let current = control.read_editor_test_runtime_snapshot(&draft.inputs)?;
             let original_stores = control.plane().current_stores();
@@ -1697,17 +1938,16 @@ impl EditorTailscaleAuthorizationSession {
                 .runtime_revision()
                 .checked_add(1)
                 .ok_or_else(|| anyhow!("Runtime revision exhausted"))?;
-            let graph = crate::runtime::snapshot::load_publication_runtime_snapshot(
-                profile_path,
-                revision,
-                &stores,
-                control.plane().editor_directories(),
-                options,
-                namespace,
-                self.prepared_identity.as_ref().expect("verified identity"),
-            )
-            .await
-            .map_err(|error| EditorTailscaleSaveRejection::from_production_build(&error))?;
+            let graph = self
+                .load_candidate_production_snapshot(
+                    revision,
+                    &stores,
+                    control.plane().editor_directories(),
+                    options,
+                    self.prepared_identity.as_ref().expect("verified identity"),
+                )
+                .await
+                .map_err(|error| EditorTailscaleSaveRejection::from_production_build(&error))?;
             let save_plan =
                 ProductionSavePlan::new(&current, &graph, control.plane().editor_reload_config())?;
             self.production_candidate = Some(ProductionCandidate {
@@ -1765,7 +2005,7 @@ impl EditorTailscaleAuthorizationSession {
                 started.notify_one();
                 gate.acquire_owned().await?.forget();
             }
-            let (profile_path, namespace) = self.candidate_namespace()?;
+            let profile_path = self.candidate_profile_path()?;
             let draft = self
                 .draft
                 .as_ref()
@@ -1780,27 +2020,26 @@ impl EditorTailscaleAuthorizationSession {
             let security =
                 crate::runtime::listen::ListenerSecurityConfig::new(Default::default(), false);
             let metrics = crate::runtime::stats::RuntimeMetrics::new();
-            let snapshot = crate::runtime::snapshot::load_editor_publication_snapshot(
-                profile_path,
-                draft.inputs.runtime_revision(),
-                &stores,
-                storage.directories(),
-                crate::runtime::snapshot::SnapshotLoadOptions {
-                    bundled_geodata: Some(control.plane().editor_bundled_geodata()),
-                    ..crate::runtime::snapshot::SnapshotLoadOptions::for_editor(
-                        control.plane().editor_directories(),
-                        &security,
-                        &metrics,
-                    )
-                },
-                crate::runtime::snapshot::EditorPreview {
-                    physical: &draft.physical,
-                    namespace,
-                },
-                binding,
-            )
-            .await
-            .map_err(|_| anyhow!("Candidate runtime dependencies are unavailable or invalid"))?;
+            let snapshot = self
+                .load_candidate_editor_snapshot(
+                    draft.inputs.runtime_revision(),
+                    &stores,
+                    storage.directories(),
+                    crate::runtime::snapshot::SnapshotLoadOptions {
+                        bundled_geodata: Some(control.plane().editor_bundled_geodata()),
+                        ..crate::runtime::snapshot::SnapshotLoadOptions::for_editor(
+                            control.plane().editor_directories(),
+                            &security,
+                            &metrics,
+                        )
+                    },
+                    &draft.physical,
+                    binding,
+                )
+                .await
+                .map_err(|_| {
+                    anyhow!("Candidate runtime dependencies are unavailable or invalid")
+                })?;
             let candidate = super::EditorDraftBuildGraph(Some(snapshot));
             candidate.engine.bind_editor_storage(storage)?;
             candidate.dns.configure_source_editor_connectors()?;
@@ -1971,10 +2210,7 @@ impl EditorTailscaleAuthorizationSession {
                 checkpoint.preview_id() == preview_id,
                 "Copy creation checkpoint changed"
             );
-            checkpoint
-                .receipt
-                .files
-                .verify_checkpoint(&checkpoint.guards)?;
+            checkpoint.verify_own_receipt()?;
             if let Some(publication) = self.publication.as_mut() {
                 if let Ok(id) = publication.id() {
                     return Ok(id.to_owned());
@@ -1982,7 +2218,7 @@ impl EditorTailscaleAuthorizationSession {
                 publication.discard()?;
                 self.publication.take();
             }
-            let publication = crate::tailscale::publication::PreparedPublication::create_copy(
+            let publication = checkpoint.create_publication(
                 state_root,
                 self.staged
                     .as_ref()
@@ -1993,7 +2229,6 @@ impl EditorTailscaleAuthorizationSession {
                     .scope_digest(),
                 preview_id,
                 preview.plan(),
-                &checkpoint.guards,
             )?;
             self.publication = Some(publication);
             let publication = self.publication.as_mut().expect("owned copy journal");
@@ -2078,14 +2313,13 @@ impl EditorTailscaleAuthorizationSession {
             .as_ref()
             .ok_or_else(|| anyhow!("Copy save preview is unavailable"))?;
         ensure!(
-            preview.id == checkpoint.preview_id()
-                && Arc::ptr_eq(&preview.plan, &checkpoint.receipt.preview.plan),
+            checkpoint.matches_preview(preview),
             "Copy creation checkpoint belongs to another preview"
         );
         checkpoint.verify_staged().await?;
         if let Some(current) = &self.copy_creation_checkpoint {
             ensure!(
-                current.guards == checkpoint.guards,
+                current.has_same_guards(&checkpoint),
                 "Copy creation checkpoint is already bound"
             );
         } else {
@@ -2146,18 +2380,14 @@ impl EditorTailscaleAuthorizationSession {
             .as_ref()
             .ok_or_else(|| anyhow!("Copy save preview is unavailable"))?;
         ensure!(
-            preview.id == receipt.creations.preview.id
-                && Arc::ptr_eq(&preview.plan, &receipt.creations.preview.plan),
+            receipt.creations.matches_preview(preview),
             "Copy files belong to another preview"
         );
         let checkpoint = self
             .copy_creation_checkpoint
             .as_ref()
             .ok_or_else(|| anyhow!("Copy creation checkpoint is not prepared"))?;
-        receipt
-            .creations
-            .files
-            .verify_checkpoint(&checkpoint.guards)?;
+        checkpoint.verify_receipt(&receipt.creations)?;
         let plan = preview.plan.replacement_file_plan();
         receipt.candidates.verify_staged(&plan)?;
         receipt.restores.verify_staged(&plan)?;
@@ -2180,19 +2410,16 @@ impl EditorTailscaleAuthorizationSession {
             self.copy_file_receipt = Some(receipt);
         }
         let receipt = self.copy_file_receipt.as_ref().expect("owned copy files");
-        let id = publication
+        let id = checkpoint
             .checkpoint_copy_files(
+                publication,
                 &preview.id,
                 &preview.plan,
-                &checkpoint.guards,
                 &receipt.candidates,
                 &receipt.restores,
             )?
             .to_owned();
-        receipt
-            .creations
-            .files
-            .verify_checkpoint(&checkpoint.guards)?;
+        checkpoint.verify_receipt(&receipt.creations)?;
         Ok(id)
     }
 
@@ -2226,18 +2453,15 @@ impl EditorTailscaleAuthorizationSession {
         } else {
             Arc::clone(graph).prepare_node_save(node).await?
         };
-        let plan = candidate.plan();
-        ensure!(
-            plan.edit.section == "Tailscale",
-            "Identity save requires a Tailscale copy"
-        );
+        let section_name =
+            candidate.tailscale_section_name("Identity save requires a Tailscale copy")?;
         self.login
             .as_ref()
             .expect("authorized login")
             .verify_save_identity(
-                draft.inputs.sources.path(),
+                draft.inputs.source_path(),
                 candidate.candidate_profile(),
-                &plan.edit.name,
+                section_name,
                 self.identity.as_ref().expect("authorized identity"),
             )
             .map_err(|_| anyhow!("Identity save does not match the authorized scope"))?;
@@ -2273,7 +2497,6 @@ impl EditorTailscaleAuthorizationSession {
         let draft = self.draft.as_ref().expect("authorized draft");
         let (plan, candidate) = draft
             .inputs
-            .sources
             .plan_tailscale_identity_save(node, keystore, acknowledge_shared_references)
             .await
             .map_err(|_| anyhow!("Identity save draft is unavailable, read-only or invalid"))?;
@@ -2287,7 +2510,7 @@ impl EditorTailscaleAuthorizationSession {
             .as_ref()
             .expect("authorized login")
             .verify_save_identity(
-                draft.inputs.sources.path(),
+                draft.inputs.source_path(),
                 &candidate.profile,
                 section,
                 self.identity.as_ref().expect("authorized identity"),
@@ -2424,14 +2647,15 @@ impl EditorTailscaleAuthorizationSession {
             // can fail or be cancelled. This owner always remains discardable.
             self.draft = Some(draft);
             let draft = self.draft.as_ref().expect("owned prepared draft");
-            crate::named_tunnel::sources::validate_tailscale_authorization_source(
-                &draft.inputs.sources,
-                &request.source_path,
-                &request.definition,
-                &draft.snapshot.profile,
-                draft.copy_graph.as_deref(),
-            )
-            .await?;
+            draft
+                .inputs
+                .validate_tailscale_authorization_source(
+                    &request.source_path,
+                    &request.definition,
+                    &draft.snapshot.profile,
+                    draft.copy_graph.as_deref(),
+                )
+                .await?;
             self.login = Some(
                 draft
                     .snapshot
@@ -2556,12 +2780,12 @@ impl EditorTailscaleAuthorizationSession {
                         .login
                         .as_ref()
                         .expect("retired login")
-                        .capture_identity(draft.inputs.sources.path(), self.storage.lease()?)?;
+                        .capture_identity(draft.inputs.source_path(), self.storage.lease()?)?;
                     verify_until(control, draft, cancellation, deadline).await?;
                     self.login
                         .as_ref()
                         .expect("retired login")
-                        .verify_identity(draft.inputs.sources.path(), &identity)?;
+                        .verify_identity(draft.inputs.source_path(), &identity)?;
                     ensure!(
                         !cancellation.is_cancelled()
                             && !control.plane().editor_stop_token().is_cancelled()
@@ -2945,12 +3169,15 @@ mod publication_tests {
         let mut session = EditorTailscaleAuthorizationSession::unprepared(storage);
         session.phase = Phase::Authorized;
         session.copy_save_preview = Some(preview.clone());
-        let (candidate_path, namespace) = session.candidate_namespace().unwrap();
-        assert_eq!(candidate_path, owner.canonicalize().unwrap());
-        assert!(std::ptr::eq(
-            namespace,
-            preview.plan().candidate_namespace()
-        ));
+        assert_eq!(
+            session.candidate_profile_path().unwrap(),
+            owner.canonicalize().unwrap()
+        );
+        assert!(
+            session
+                .matches_candidate_profile(preview.plan().candidate_profile())
+                .unwrap()
+        );
         assert!(session.verify_candidate_files().is_err());
         let error = session
             .prepare_publication(&fixture.active.state_dir, &preview.id)
@@ -3316,7 +3543,7 @@ mod publication_tests {
         assert!(session.staged.is_none());
         assert!(session.registration.is_none());
         assert!(session.verify_candidate_files().is_err());
-        assert!(session.candidate_namespace().is_err());
+        assert!(session.candidate_profile_path().is_err());
         assert!(!marker.exists());
         crate::runtime::outbound::tailscale::publication::registration::fixtures::assert_unadmitted(
             &registered_candidate,

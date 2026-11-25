@@ -218,6 +218,96 @@ impl EditorTestInputs {
     pub fn runtime_revision(&self) -> u64 {
         self.revision
     }
+
+    pub(super) fn source_path(&self) -> &Path {
+        self.sources.path()
+    }
+
+    pub(super) async fn build_dependency_namespace(
+        &self,
+        definition: &crate::profile::ProxyDefinition,
+        dependencies: EditorDraftDependencies,
+    ) -> Result<Option<crate::runtime::provider::remote_include::ProfileWithDocuments>> {
+        if let Some(draft) = dependencies.named_tunnel {
+            Ok(Some(
+                crate::named_tunnel::sources::named_tunnel_draft_namespace(
+                    &self.sources,
+                    definition,
+                    draft,
+                    dependencies.keystore.as_ref(),
+                )
+                .await
+                .map_err(|_| {
+                    anyhow::anyhow!(
+                        "Editor dependency draft is unavailable or invalid; reopen the editor"
+                    )
+                })?,
+            ))
+        } else if let Some(draft) = dependencies.keystore {
+            Ok(Some(
+                self.sources
+                    .keystore_draft_namespace(&draft)
+                    .await
+                    .map_err(|_| {
+                        anyhow::anyhow!(
+                            "Editor dependency draft is unavailable or invalid; reopen the editor"
+                        )
+                    })?,
+            ))
+        } else {
+            Ok(None)
+        }
+    }
+
+    pub(super) fn preview<'a>(
+        &'a self,
+        physical: &'a crate::runtime::dns::EditorPhysicalNetwork,
+        override_namespace: Option<
+            &'a crate::runtime::provider::remote_include::ProfileWithDocuments,
+        >,
+    ) -> crate::runtime::snapshot::EditorPreview<'a> {
+        self.sources.preview(physical, override_namespace)
+    }
+
+    pub(super) fn matches_profile_snapshot(
+        &self,
+        snapshot_profile: &Profile,
+        override_namespace: Option<&crate::runtime::provider::remote_include::ProfileWithDocuments>,
+    ) -> Result<bool> {
+        self.sources
+            .matches_profile_snapshot(snapshot_profile, override_namespace)
+    }
+
+    pub(super) async fn validate_tailscale_authorization_source(
+        &self,
+        source_path: &Path,
+        definition: &crate::profile::ProxyDefinition,
+        profile: &Profile,
+        copy_graph: Option<&crate::unlink::transaction::CachedNamedTunnelCopyGraphSources>,
+    ) -> Result<()> {
+        crate::named_tunnel::sources::validate_tailscale_authorization_source(
+            &self.sources,
+            source_path,
+            definition,
+            profile,
+            copy_graph,
+        )
+        .await
+    }
+
+    pub(super) async fn plan_tailscale_identity_save(
+        &self,
+        node: crate::section::preview::EditorProxySaveDraft,
+        keystore: Option<&crate::section::preview::EditorKeystoreDraft>,
+        acknowledge_shared_references: bool,
+    ) -> Result<(
+        crate::section::preview::EditorProxyKeystoreEditPlan,
+        crate::runtime::provider::remote_include::ProfileWithDocuments,
+    )> {
+        self.sources
+            .plan_tailscale_identity_save(node, keystore, acknowledge_shared_references)
+            .await
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -390,45 +480,15 @@ impl DraftControl<'_> {
             .named_tunnel
             .as_ref()
             .and_then(|draft| draft.copy_graph.clone());
-        let dependency_namespace = if let Some(draft) = dependencies.named_tunnel {
-            Some(
-                crate::named_tunnel::sources::named_tunnel_draft_namespace(
-                    &inputs.sources,
-                    definition,
-                    draft,
-                    dependencies.keystore.as_ref(),
-                )
-                .await
-                .map_err(|_| {
-                    anyhow::anyhow!(
-                        "Editor dependency draft is unavailable or invalid; reopen the editor"
-                    )
-                })?,
-            )
-        } else if let Some(draft) = dependencies.keystore {
-            Some(
-                inputs
-                    .sources
-                    .keystore_draft_namespace(&draft)
-                    .await
-                    .map_err(|_| {
-                        anyhow::anyhow!(
-                            "Editor dependency draft is unavailable or invalid; reopen the editor"
-                        )
-                    })?,
-            )
-        } else {
-            None
-        };
-        let namespace = dependency_namespace
-            .as_ref()
-            .unwrap_or_else(|| inputs.sources.namespace());
+        let dependency_namespace = inputs
+            .build_dependency_namespace(definition, dependencies)
+            .await?;
         self.verify_editor_test_inputs(&inputs).await?;
         storage.verify()?;
         storage
             .directories()
             .validate_editor_isolation(self.plane.editor_directories())?;
-        let path = inputs.sources.path().canonicalize().map_err(|_| {
+        let path = inputs.source_path().canonicalize().map_err(|_| {
             anyhow::anyhow!("Editor configuration is unavailable; reload the sources")
         })?;
         let stores = RuntimeStores::open_for_editor(&path, &storage.directories().state_dir).await;
@@ -489,10 +549,7 @@ impl DraftControl<'_> {
                 )
             },
             definition,
-            crate::runtime::snapshot::EditorPreview {
-                physical: &physical,
-                namespace,
-            },
+            inputs.preview(&physical, dependency_namespace.as_ref()),
         )
         .await
         .map_err(|_| {
@@ -508,8 +565,10 @@ impl DraftControl<'_> {
         self.copy_editor_source_decisions(&inputs, &path, &snapshot.engine)
             .await?;
         ensure!(
-            serde_json::to_value(snapshot.profile.as_ref())?
-                == serde_json::to_value(&namespace.profile)?,
+            inputs.matches_profile_snapshot(
+                snapshot.profile.as_ref(),
+                dependency_namespace.as_ref()
+            )?,
             "Editor configuration sources changed; reload the sources"
         );
         ensure!(

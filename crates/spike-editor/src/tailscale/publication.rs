@@ -324,27 +324,13 @@ impl PreparedPublication {
         creations: &[SealedCreationGuard],
     ) -> Result<Self> {
         let binding = plan.journal_binding()?;
-        crate::profile_source_edit::verify_profile_source_edit(
-            &plan.plan().edit.documents,
-            &binding.fingerprints,
-            &binding.targets,
-            crate::profile_source_edit::ProfileSourceEditPhase::Original,
-        )?;
-        ensure!(
-            plan.plan().edit.section == "Tailscale",
-            "Copy publication requires a Tailscale tunnel"
-        );
+        plan.verify_original_sources(&binding.fingerprints, &binding.targets)?;
+        let section =
+            plan.tailscale_section_name("Copy publication requires a Tailscale tunnel")?;
         let targets: BTreeMap<_, _> = binding
             .targets
             .iter()
             .map(|source| (&source.path, &source.target))
-            .collect();
-        let documents: BTreeMap<_, _> = plan
-            .plan()
-            .edit
-            .documents
-            .iter()
-            .map(|document| (&document.path, document))
             .collect();
         let sources = binding
             .fingerprints
@@ -360,31 +346,17 @@ impl PreparedPublication {
                         .identity
                         .ok_or_else(|| anyhow!("Copy publication source identity is missing"))?,
                     original_sha256: original.sha256.clone(),
-                    candidate_sha256: documents.get(*target).map_or_else(
-                        || original.sha256.clone(),
-                        |document| hex::encode(Sha256::digest(document.source.as_bytes())),
-                    ),
+                    candidate_sha256: plan
+                        .candidate_source_sha256(target)
+                        .unwrap_or_else(|| original.sha256.clone()),
                 })
             })
             .collect::<Result<Vec<_>>>()?;
-        let expected: BTreeMap<_, _> = plan
-            .plan()
-            .new_documents
-            .iter()
-            .map(|document| {
-                (
-                    &document.path,
-                    hex::encode(Sha256::digest(document.source.as_bytes())),
-                )
-            })
-            .collect();
-        ensure!(
-            expected.len() == creations.len()
-                && creations
-                    .iter()
-                    .all(|guard| expected.get(&guard.target) == Some(&guard.sha256)),
-            "Copy creation checkpoint does not match the plan"
-        );
+        plan.verify_creation_guards(
+            creations
+                .iter()
+                .map(|guard| (guard.target.as_path(), guard.sha256.as_str())),
+        )?;
         let record = PreparedRecord {
             version: 2,
             phase: "prepared".into(),
@@ -392,7 +364,7 @@ impl PreparedPublication {
             preview: preview.into(),
             scope: hex::encode(scope),
             profile_path: binding.profile_path,
-            section: plan.plan().edit.name.clone(),
+            section: section.to_owned(),
             cache_dir: binding.cache_dir,
             installed_dir: binding.installed_dir,
             namespace_binding: binding.namespace_binding,

@@ -40,6 +40,13 @@ pub(crate) struct CopyJournalBinding {
     pub absent_dependencies: Vec<PathBuf>,
 }
 
+pub(crate) struct CreationSealInputs<'a> {
+    pub expected: BTreeMap<PathBuf, &'a str>,
+    pub expected_count: usize,
+    pub originals: BTreeSet<[u64; 2]>,
+    pub original_paths: BTreeSet<&'a PathBuf>,
+}
+
 #[derive(Serialize)]
 pub(crate) struct CopyReplacementFilePlan<'a> {
     edit: &'a crate::file::named_tunnel_editor::NamedTunnelProxyEditPlan,
@@ -289,15 +296,187 @@ impl PreparedNamedTunnelCopySave {
     /// The same final candidate used to freeze the physical save plan.
     /// Reading it does not authorize identity publication or runtime activation.
     pub fn candidate_profile(&self) -> &Profile {
-        &self.candidate_namespace().profile
+        &self.candidate.profile
     }
 
-    pub(crate) fn candidate_namespace(&self) -> &remote_include::ProfileWithDocuments {
-        &self.candidate
+    #[cfg(test)]
+    pub(crate) fn candidate_remote_document_summary(
+        &self,
+        url: &str,
+    ) -> (usize, Option<&str>, bool) {
+        (
+            self.candidate.remote_documents.len(),
+            self.candidate
+                .remote_documents
+                .get(url)
+                .map(|document| document.text.as_ref()),
+            self.candidate
+                .remote_resources
+                .iter()
+                .any(|resource| resource.url == url),
+        )
     }
 
     pub(crate) fn profile_path(&self) -> &Path {
         &self.origin.graph.root.path
+    }
+
+    pub(crate) fn matches_candidate_profile(&self, profile: &Profile) -> Result<bool> {
+        Ok(serde_json::to_value(profile)? == serde_json::to_value(&self.candidate.profile)?)
+    }
+
+    pub(crate) async fn load_production_publication_snapshot(
+        &self,
+        revision: u64,
+        stores: &crate::runtime::snapshot::RuntimeStores,
+        directories: &crate::runtime::RuntimeDirectories,
+        options: crate::runtime::snapshot::SnapshotLoadOptions<'_>,
+        identity: &crate::runtime::outbound::tailscale::publication::registration::PreparedIdentityBinding,
+    ) -> Result<Arc<crate::runtime::snapshot::RuntimeSnapshot>> {
+        crate::runtime::snapshot::load_publication_runtime_snapshot(
+            &self.origin.graph.root.path,
+            revision,
+            stores,
+            directories,
+            options,
+            &self.candidate,
+            identity,
+        )
+        .await
+    }
+
+    pub(crate) async fn load_editor_publication_snapshot(
+        &self,
+        revision: u64,
+        stores: &crate::runtime::snapshot::RuntimeStores,
+        directories: &crate::runtime::RuntimeDirectories,
+        options: crate::runtime::snapshot::SnapshotLoadOptions<'_>,
+        physical: &crate::runtime::dns::EditorPhysicalNetwork,
+        identity: &crate::runtime::outbound::tailscale::publication::registration::PreparedIdentityBinding,
+    ) -> Result<Arc<crate::runtime::snapshot::RuntimeSnapshot>> {
+        crate::runtime::snapshot::load_editor_publication_snapshot(
+            &self.origin.graph.root.path,
+            revision,
+            stores,
+            directories,
+            options,
+            crate::runtime::snapshot::EditorPreview {
+                physical,
+                namespace: &self.candidate,
+            },
+            identity,
+        )
+        .await
+    }
+
+    pub fn preview_json(&self, id: Option<u64>) -> serde_json::Value {
+        let creations: Vec<_> = self
+            .plan
+            .new_documents
+            .iter()
+            .map(|document| {
+                serde_json::json!({
+                    "path": document.path,
+                    "source": document.source,
+                })
+            })
+            .collect();
+        let mut value = serde_json::json!({
+            "documents": self.plan.edit.documents,
+            "creations": creations,
+            "fingerprints": self.fingerprints,
+            "section": self.plan.edit.section,
+            "name": self.plan.edit.name,
+            "shared_references": self.shared_references,
+        });
+        if let Some(id) = id {
+            value["id"] = serde_json::json!(id);
+        }
+        value
+    }
+
+    pub(crate) fn total_document_count(&self) -> usize {
+        self.plan.edit.documents.len() + self.plan.new_documents.len()
+    }
+
+    pub(crate) fn tailscale_section_name(&self, error_message: &str) -> Result<&str> {
+        ensure!(self.plan.edit.section == "Tailscale", "{error_message}");
+        Ok(&self.plan.edit.name)
+    }
+
+    pub(crate) fn verify_original_sources(
+        &self,
+        fingerprints: &[ProfileFileFingerprint],
+        targets: &[ProfileSourceTarget],
+    ) -> Result<()> {
+        verify_profile_source_edit(
+            &self.plan.edit.documents,
+            fingerprints,
+            targets,
+            ProfileSourceEditPhase::Original,
+        )
+    }
+
+    pub(crate) fn candidate_source_sha256(&self, target: &Path) -> Option<String> {
+        self.plan
+            .edit
+            .documents
+            .iter()
+            .find(|document| document.path == target)
+            .map(|document| hex::encode(Sha256::digest(document.source.as_bytes())))
+    }
+
+    pub(crate) fn verify_creation_guards<'a>(
+        &self,
+        creations: impl ExactSizeIterator<Item = (&'a Path, &'a str)>,
+    ) -> Result<()> {
+        let expected: BTreeMap<_, _> = self
+            .plan
+            .new_documents
+            .iter()
+            .map(|document| {
+                (
+                    document.path.as_path(),
+                    hex::encode(Sha256::digest(document.source.as_bytes())),
+                )
+            })
+            .collect();
+        let mut creations = creations;
+        ensure!(
+            expected.len() == creations.len()
+                && creations.all(
+                    |(target, sha256)| expected.get(target).map(String::as_str) == Some(sha256)
+                ),
+            "Copy creation checkpoint does not match the plan"
+        );
+        Ok(())
+    }
+
+    pub(crate) fn creation_seal_inputs(&self) -> CreationSealInputs<'_> {
+        let expected: BTreeMap<_, _> = self
+            .plan
+            .new_documents
+            .iter()
+            .map(|document| (document.path.clone(), document.source.as_str()))
+            .collect();
+        let originals: BTreeSet<_> = self
+            .fingerprints
+            .iter()
+            .filter_map(|source| source.identity)
+            .collect();
+        let original_paths: BTreeSet<_> = self
+            .plan
+            .edit
+            .documents
+            .iter()
+            .map(|document| &document.path)
+            .collect();
+        CreationSealInputs {
+            expected,
+            expected_count: self.plan.new_documents.len(),
+            originals,
+            original_paths,
+        }
     }
 
     pub fn shared_references(&self) -> &[profile::KeystoreReferenceChange] {

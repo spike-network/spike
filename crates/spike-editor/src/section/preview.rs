@@ -3255,8 +3255,24 @@ impl EditorTestSources {
         Ok(namespace)
     }
 
-    pub(crate) fn namespace(&self) -> &remote_include::ProfileWithDocuments {
-        &self.loaded
+    pub(crate) fn preview<'a>(
+        &'a self,
+        physical: &'a crate::runtime::dns::EditorPhysicalNetwork,
+        override_namespace: Option<&'a remote_include::ProfileWithDocuments>,
+    ) -> crate::runtime::snapshot::EditorPreview<'a> {
+        crate::runtime::snapshot::EditorPreview {
+            physical,
+            namespace: override_namespace.unwrap_or(&self.loaded),
+        }
+    }
+
+    pub(crate) fn matches_profile_snapshot(
+        &self,
+        snapshot_profile: &Profile,
+        override_namespace: Option<&remote_include::ProfileWithDocuments>,
+    ) -> Result<bool> {
+        let expected = override_namespace.map_or(&self.loaded.profile, |ns| &ns.profile);
+        Ok(serde_json::to_value(snapshot_profile)? == serde_json::to_value(expected)?)
     }
 
     pub(crate) fn path(&self) -> &Path {

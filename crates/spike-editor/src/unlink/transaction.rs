@@ -4798,16 +4798,15 @@ mod tests {
             })
             .await
             .unwrap();
-        let namespace = save.candidate_namespace();
-        assert_eq!(namespace.remote_documents.len(), 1);
-        assert_eq!(namespace.remote_documents[url].text.as_ref(), remote);
-        assert!(
-            namespace
-                .remote_resources
-                .iter()
-                .any(|resource| resource.url == url)
+        let (remote_count, remote_text, has_remote_resource) =
+            save.candidate_remote_document_summary(url);
+        assert_eq!(remote_count, 1);
+        assert_eq!(remote_text, Some(remote));
+        assert!(has_remote_resource);
+        assert_eq!(
+            save.candidate_profile().sections_named("Tailscale").count(),
+            2
         );
-        assert_eq!(namespace.profile.sections_named("Tailscale").count(), 2);
         assert!(
             save.plan()
                 .new_documents

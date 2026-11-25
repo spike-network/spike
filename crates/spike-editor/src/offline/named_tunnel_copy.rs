@@ -70,15 +70,7 @@ pub(super) fn freeze(
         matches!(store.entries.get(&id), Some(Preparation::Sources(current)) if Arc::ptr_eq(current, sources)),
         "Tunnel copy sources were released or already frozen"
     );
-    let plan = prepared.plan();
-    let result = json!({
-        "id":id, "documents":plan.edit.documents,
-        "creations":plan.new_documents.iter().map(|document|
-            json!({"path":document.path,"source":document.source})).collect::<Vec<_>>(),
-        "fingerprints":prepared.fingerprints(),
-        "section":plan.edit.section, "name":plan.edit.name,
-        "shared_references":prepared.shared_references(),
-    });
+    let result = prepared.preview_json(Some(id));
     store
         .entries
         .insert(id, Preparation::Save(Arc::new(prepared)));

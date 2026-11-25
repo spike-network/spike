@@ -137,12 +137,12 @@ impl EmbeddedRuntime {
 
     /// Requests a graceful shutdown without waiting for it.
     pub fn shutdown(&self) {
-        self.runtime.control.shutdown();
+        self.runtime.request_shutdown();
     }
 
     /// Stops the runtime immediately without waiting for it.
     pub fn force_shutdown(&self) {
-        self.runtime.control.force_shutdown();
+        self.runtime.request_force_shutdown();
     }
 
     /// Waits up to `timeout` for the runtime thread to exit and returns
@@ -165,14 +165,7 @@ impl EmbeddedRuntime {
         envelope((|| {
             spike_core::runtime::panic_guard::ensure_healthy()?;
             let plan = serde_json::from_str(plan_json).context("parse managed TUN plan")?;
-            self.runtime.executor.block_on(async {
-                tokio::time::timeout(
-                    Duration::from_secs(60),
-                    self.runtime.control.attach_packet_pipe(pipe, plan),
-                )
-                .await
-                .context("attaching managed TUN timed out")?
-            })?;
+            self.runtime.attach_packet_pipe(pipe, plan)?;
             Ok(json!({ "attached": true }))
         })())
     }
@@ -183,14 +176,7 @@ impl EmbeddedRuntime {
     pub fn detach_tun(&self) -> String {
         envelope((|| {
             spike_core::runtime::panic_guard::ensure_healthy()?;
-            self.runtime.executor.block_on(async {
-                tokio::time::timeout(
-                    Duration::from_secs(60),
-                    self.runtime.control.detach_helper_tun(),
-                )
-                .await
-                .context("detaching managed TUN timed out")?
-            })?;
+            self.runtime.detach_managed_tun()?;
             Ok(json!({ "attached": false }))
         })())
     }
