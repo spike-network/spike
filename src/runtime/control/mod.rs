@@ -899,10 +899,8 @@ impl ControlPlane {
 fn bind_script_runtime(
     snap: &RuntimeSnapshot,
     events: &Arc<crate::runtime::observability::events::RuntimeEventLog>,
-    control_plane: Option<Weak<ControlPlane>>,
+    control_plane: Option<Weak<dyn crate::runtime::control_hooks::ControlHooks>>,
 ) {
-    let control_plane =
-        control_plane.map(|plane| plane as Weak<dyn crate::runtime::control_hooks::ControlHooks>);
     snap.router.attach_notification_plane(control_plane.clone());
     snap.scripts.attach(
         Arc::clone(&snap.router),

@@ -27,7 +27,7 @@ struct FetchedProvider {
 /// acquired in that order. Required to activate an editor snapshot.
 #[doc(hidden)]
 pub struct EditorActivationGuard<'a> {
-    plane: &'a ControlPlane,
+    plane_addr: usize,
     _reload: tokio::sync::MutexGuard<'a, ()>,
     _device: tokio::sync::MutexGuard<'a, ()>,
 }
@@ -599,7 +599,7 @@ impl ControlPlane {
         stores: Arc<RuntimeStores>,
     ) -> Result<crate::runtime::ControlReload> {
         ensure!(
-            std::ptr::eq(guard.plane, self),
+            guard.plane_addr == std::ptr::from_ref(self).addr(),
             "editor activation guard belongs to another control plane"
         );
         self.activate_prepared_snapshot_locked(current, snapshot, stores, true, false)
@@ -613,7 +613,7 @@ impl ControlPlane {
         let reload = self.reload_lock.blocking_lock();
         let device = self.device_lock.blocking_lock();
         EditorActivationGuard {
-            plane: self,
+            plane_addr: std::ptr::from_ref(self).addr(),
             _reload: reload,
             _device: device,
         }
@@ -1634,7 +1634,11 @@ impl ControlPlane {
                 .lock()
                 .unwrap_or_else(|error| error.into_inner()) = Some(weak.clone());
             let snap = self.current();
-            bind_script_runtime(&snap, &self.events, Some(weak));
+            bind_script_runtime(
+                &snap,
+                &self.events,
+                Some(weak as Weak<dyn crate::runtime::control_hooks::ControlHooks>),
+            );
             snap.router
                 .attach_metered_mode(Some(Arc::clone(&self.metered)));
             activate_mtproto_runtime(&snap);
@@ -3282,7 +3286,12 @@ impl ControlPlane {
             if let Some(handler) = current.engine.peer_inbound() {
                 snap.engine.attach_peer_inbound(handler);
             }
-            bind_script_runtime(&snap, &self.events, self.script_control_plane());
+            bind_script_runtime(
+                &snap,
+                &self.events,
+                self.script_control_plane()
+                    .map(|plane| plane as Weak<dyn crate::runtime::control_hooks::ControlHooks>),
+            );
             snap.router
                 .attach_metered_mode(Some(Arc::clone(&self.metered)));
             let dns = Arc::clone(&snap.dns);
