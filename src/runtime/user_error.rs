@@ -107,6 +107,12 @@ pub fn status_error_code(error: &anyhow::Error) -> Option<String> {
 pub fn status_message_code(message: &str) -> Option<String> {
     let text = message.to_ascii_lowercase();
     let has = |needles: &[&str]| needles.iter().any(|needle| text.contains(needle));
+    // `dns` and `tls` as whole words. A hyphen joins a word, so option names
+    // such as `dns-server` and protocol names such as `anytls` do not count.
+    let has_word = |word: &str| {
+        text.split(|c: char| !(c.is_ascii_alphanumeric() || c == '-'))
+            .any(|token| token == word)
+    };
     // Most specific first: UDP and auth messages often also mention a
     // resolved policy or a status line.
     let code = if has(&[
@@ -144,7 +150,8 @@ pub fn status_message_code(message: &str) -> Option<String> {
         "rustls",
         "certificate",
         "handshake failure",
-    ]) {
+    ]) || has_word("tls")
+    {
         &codes::NET_TLS_FAILED
     } else if has(&[
         "dns lookup",
@@ -157,7 +164,8 @@ pub fn status_message_code(message: &str) -> Option<String> {
         "nodename nor servname",
         "name or service not known",
         "no addresses",
-    ]) {
+    ]) || has_word("dns")
+    {
         &codes::NET_DNS_FAILED
     } else {
         return None;
@@ -414,6 +422,35 @@ mod tests {
             error.to_string(),
             "Rule on line 5 references an unavailable policy"
         );
+    }
+
+    #[test]
+    fn dns_and_tls_count_as_whole_words_only() {
+        for (message, code) in [
+            (
+                "domain DNS servers failed: no answer",
+                Some("net.dns_failed"),
+            ),
+            (
+                "tunneled DNS exchange with 192.0.2.53:53: unexpected eof",
+                Some("net.dns_failed"),
+            ),
+            (
+                "previous DNS tier failed: bad response",
+                Some("net.dns_failed"),
+            ),
+            (
+                "TLS to https proxy 192.0.2.1:443: unexpected eof",
+                Some("net.tls_failed"),
+            ),
+            ("anytls session closed", None),
+            (
+                "WireGuard without dns-server only reaches its private network",
+                None,
+            ),
+        ] {
+            assert_eq!(status_message_code(message).as_deref(), code, "{message}");
+        }
     }
 
     #[test]
