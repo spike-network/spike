@@ -6,7 +6,7 @@ use crate::runtime::capture::CaptureSnapshot;
 #[cfg(any(target_os = "linux", target_os = "macos", windows))]
 use crate::runtime::capture::tun::TunPacketFraming;
 pub(crate) use crate::runtime::network::tun_packet::TunUdpDatagram;
-#[cfg(test)]
+#[cfg(all(test, unix))]
 use crate::runtime::network::tun_packet::TunUdpFlow;
 use crate::runtime::network::tun_packet::parse_udp_packet;
 use crate::runtime::network::tun_packet::{
@@ -20,9 +20,9 @@ use crate::runtime::network::tun_packet::{
 #[cfg(any(all(test, unix), feature = "bench-internals"))]
 use crate::runtime::network::tun_packet::{encode_ipv4_udp_reply, encode_ipv6_udp_reply};
 #[cfg(test)]
-pub(crate) use crate::runtime::network::tun_packet::{
-    parse_ipv4_udp_packet, parse_ipv6_udp_packet,
-};
+pub(crate) use crate::runtime::network::tun_packet::parse_ipv4_udp_packet;
+#[cfg(all(test, unix))]
+use crate::runtime::network::tun_packet::parse_ipv6_udp_packet;
 use crate::runtime::observability::readiness::RuntimeComponentGuard;
 use crate::runtime::stats::RuntimeMetrics;
 use crate::runtime::{TunDevice, TunDeviceConfig};
