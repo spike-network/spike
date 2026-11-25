@@ -1,3 +1,11 @@
+mod probe_exec;
+mod session_adoption;
+mod udp;
+
+pub use probe_exec::http_probe_once;
+#[cfg(test)]
+pub(super) use probe_exec::probe_udp_policy_at_port;
+
 /// Engine that resolves policies (including groups) at dial time.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub(crate) struct ActiveRouteRetestSummary {
@@ -98,20 +106,6 @@ pub struct PolicyEngine {
     /// bound to this engine when its snapshot becomes active.
     pub(in crate::runtime::group) adopted_sessions:
         StdMutex<Vec<super::session_adoption::AdoptedSession>>,
-}
-
-pub(crate) async fn with_dial_deadline<T>(
-    timeout: Duration,
-    policy: &str,
-    target_host: &str,
-    target_port: u16,
-    future: impl std::future::Future<Output = Result<T>>,
-) -> Result<T> {
-    tokio::time::timeout(timeout, future).await.map_err(|_| {
-        anyhow::anyhow!(
-            "dial `{policy}` to {target_host}:{target_port} timed out after {timeout:?}"
-        )
-    })?
 }
 
 impl PolicyEngine {
@@ -487,7 +481,7 @@ impl PolicyEngine {
                 MAX_STICKY_AFFINITIES,
             );
         }
-        history::invalidate_missing_probe_history(self, &mut state);
+        self.invalidate_missing_probe_history(&mut state);
         drop(state);
         self.mark_group_runtime_dirty();
     }
@@ -643,7 +637,7 @@ impl PolicyEngine {
                 );
             }
         }
-        history::invalidate_missing_probe_history(self, &mut state);
+        self.invalidate_missing_probe_history(&mut state);
         drop(state);
         self.mark_group_runtime_dirty();
     }
@@ -1476,7 +1470,7 @@ impl PolicyEngine {
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .oldest
             .retain(|entry| state.sticky.contains_key(&entry.0.1));
-        history::invalidate_missing_probe_history(self, state);
+        self.invalidate_missing_probe_history(state);
         self.mark_group_runtime_dirty();
     }
 
@@ -2392,7 +2386,9 @@ impl PolicyEngine {
 
         let coverage = ProbeBatchCoverage::from_targets(&leaves);
         let selection = self.current_selection_path(&group).await;
-        let results = probe_leaves_pooled(self, &group, leaves, &selection, resolver, None).await?;
+        let results = self
+            .probe_leaves_pooled(&group, leaves, &selection, resolver, None)
+            .await?;
 
         if testing_all {
             self.finalize_probe_batch(group.as_ref(), &coverage).await;
@@ -2494,8 +2490,9 @@ impl PolicyEngine {
             targets.len() == 1,
             "Editor target did not resolve to one leaf"
         );
-        let mut results =
-            probe_leaves_pooled(self, &group, targets, &[], Some(resolver), None).await?;
+        let mut results = self
+            .probe_leaves_pooled(&group, targets, &[], Some(resolver), None)
+            .await?;
         ensure!(results.len() == 1, "Editor probe returned no result");
         Ok(results.remove(0))
     }
@@ -2648,8 +2645,7 @@ impl PolicyEngine {
         let started = Instant::now();
         let outcome = timeout(
             probe_timeout,
-            ProbeAdmission::new(&self.probe_permits).run(probe_udp_resolved_policy(
-                self,
+            ProbeAdmission::new(&self.probe_permits).run(self.probe_udp_resolved_policy(
                 &leaf_name,
                 resolved.leaf,
                 &target,
@@ -2699,7 +2695,7 @@ impl PolicyEngine {
         let outcome = timeout(
             self.table.test_timeout,
             ProbeAdmission::new(&self.probe_permits)
-                .run(fetch_policy_external_ip(self, name, url, resolver)),
+                .run(self.fetch_policy_external_ip(name, url, resolver)),
         )
         .await;
         let elapsed_ms = started.elapsed().as_millis().min(u128::from(u64::MAX)) as u64;
@@ -2752,7 +2748,7 @@ impl PolicyEngine {
                 async move {
                     let probed = timeout(self.table.test_timeout, async {
                         ProbeAdmission::new(&self.probe_permits)
-                            .run(probe_policy_url(self, &name, url, resolver))
+                            .run(self.probe_policy_url(&name, url, resolver))
                             .await
                     })
                     .await;
@@ -4659,7 +4655,7 @@ impl PolicyEngine {
             attempt_timeout: self.dial_opts.timeout,
             dial_context: &dial_context,
         };
-        spawn_smart_dial(&mut attempts, self, primary, &request);
+        self.spawn_smart_dial(&mut attempts, primary, &request);
         let mut backups = SmartBackupTimer::new(backup_delay);
         let mut last_error = None;
 
@@ -4710,7 +4706,7 @@ impl PolicyEngine {
                             ).await;
                             last_error = Some(error);
                             if let Some(next) = pending.next() {
-                                spawn_smart_dial(&mut attempts, self, next, &request);
+                                self.spawn_smart_dial(&mut attempts, next, &request);
                             }
                         }
                     }
@@ -4718,14 +4714,14 @@ impl PolicyEngine {
                 _ = backups.tick(), if !pending.as_slice().is_empty() => {
                     if let Some(next) = pending.next() {
                         debug!(group = %group.name, %next, "start smart group backup connector");
-                        spawn_smart_dial(&mut attempts, self, next, &request);
+                        self.spawn_smart_dial(&mut attempts, next, &request);
                     }
                 }
             }
 
             if attempts.is_empty() {
                 if let Some(next) = pending.next() {
-                    spawn_smart_dial(&mut attempts, self, next, &request);
+                    self.spawn_smart_dial(&mut attempts, next, &request);
                 } else {
                     return Err(last_error
                         .unwrap_or_else(|| anyhow::anyhow!("smart group has no usable members")))
@@ -4759,7 +4755,7 @@ impl PolicyEngine {
             attempt_timeout: self.dial_opts.timeout,
             dial_context: &dial_context,
         };
-        spawn_smart_http_dial(&mut attempts, self, primary, &request);
+        self.spawn_smart_http_dial(&mut attempts, primary, &request);
         let mut backups = SmartBackupTimer::new(backup_delay);
         let mut last_error = None;
 
@@ -4804,21 +4800,21 @@ impl PolicyEngine {
                             ).await;
                             last_error = Some(error);
                             if let Some(next) = pending.next() {
-                                spawn_smart_http_dial(&mut attempts, self, next, &request);
+                                self.spawn_smart_http_dial(&mut attempts, next, &request);
                             }
                         }
                     }
                 }
                 _ = backups.tick(), if !pending.as_slice().is_empty() => {
                     if let Some(next) = pending.next() {
-                        spawn_smart_http_dial(&mut attempts, self, next, &request);
+                        self.spawn_smart_http_dial(&mut attempts, next, &request);
                     }
                 }
             }
 
             if attempts.is_empty() {
                 if let Some(next) = pending.next() {
-                    spawn_smart_http_dial(&mut attempts, self, next, &request);
+                    self.spawn_smart_http_dial(&mut attempts, next, &request);
                 } else {
                     return Err(last_error
                         .unwrap_or_else(|| anyhow::anyhow!("smart group has no usable members")))
@@ -5719,7 +5715,7 @@ impl PolicyEngine {
             let started = Instant::now();
             let outcome = timeout(
                 udp_timeout,
-                probe_udp_policy(self, target, &udp_target, udp_timeout, resolver),
+                self.probe_udp_policy(target, &udp_target, udp_timeout, resolver),
             )
             .await;
             let observed_at = Instant::now();
@@ -5927,7 +5923,7 @@ impl PolicyEngine {
         } else {
             // Wall-clock budget covers dial + two HEAD rounds. Reported RTT is
             // the second keep-alive HEAD when reuse works.
-            timeout(to, probe_policy(self, target, test_url, resolver))
+            timeout(to, self.probe_policy(target, test_url, resolver))
                 .await
                 .unwrap_or_else(|_| Err(anyhow::anyhow!("probe timeout")))
         };

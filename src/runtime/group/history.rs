@@ -407,60 +407,6 @@ fn dial_options(options: outbound::DialOptions) -> Value {
     }
 }
 
-/// A saved parent summary cannot stand in for a missing contextual leaf sample.
-pub(super) fn invalidate_missing_probe_history(
-    engine: &PolicyEngine,
-    state: &mut GroupRuntimeState,
-) {
-    let table = engine.table();
-    let mut incomplete = Vec::new();
-    let mut projection = ProbeProjection::new(&engine.probe_projection, state);
-    for group in table.groups.values() {
-        for member in group.members.iter().chain(group.default_member.iter()) {
-            if state
-                .health
-                .get(&health_key(&group.name, member))
-                .is_some_and(|health| health.last_probe.is_some())
-                && contextual_member_probe_health(table, group, member, &mut projection)
-                    .is_none_or(|health| health.last_probe.is_none())
-            {
-                incomplete.push((group.name.clone(), member.clone()));
-            }
-        }
-    }
-    let mut queue = VecDeque::new();
-    for (group, member) in incomplete {
-        state.health.remove(&health_key(&group, &member));
-        queue.push_back(policy_identity_key(&group));
-    }
-    let mut visited = HashSet::new();
-    while let Some(key) = queue.pop_front() {
-        if !visited.insert(key.clone()) {
-            continue;
-        }
-        let Some(group) = table.find_group(&key) else {
-            continue;
-        };
-        state.last_eval.remove(&group.name);
-        state.url_test_winner.remove(&group.name);
-        state.smart_last_selected.remove(&group.name);
-        for parent in engine.group_dependents.get(&key).into_iter().flatten() {
-            if let Some(parent_group) = table.find_group(parent) {
-                for member in parent_group
-                    .members
-                    .iter()
-                    .chain(parent_group.default_member.iter())
-                {
-                    if member == &group.name {
-                        state.health.remove(&health_key(&parent_group.name, member));
-                    }
-                }
-            }
-            queue.push_back(parent.clone());
-        }
-    }
-}
-
 #[cfg(test)]
 mod dial_identity_tests {
     use super::*;

@@ -476,125 +476,8 @@ pub(crate) fn selection_first(
     ordered
 }
 
-/// Flat global leaf pool: up to [`GROUP_PROBE_CONCURRENCY`] probes in flight.
-///
-/// When `on_result` is set it is invoked as each leaf finishes (unordered).
-pub(crate) async fn probe_leaves_pooled(
-    engine: &Arc<PolicyEngine>,
-    group: &Arc<GroupDef>,
-    leaves: Vec<ProbeTarget>,
-    selection: &[String],
-    resolver: Option<Arc<DnsResolver>>,
-    mut on_result: Option<&mut (dyn FnMut(GroupProbeResult) + Send)>,
-) -> Result<Vec<GroupProbeResult>> {
-    if leaves.is_empty() {
-        return Ok(Vec::new());
-    }
-
-    let mut pending = selection_first(leaves, selection).into_iter();
-    let mut probes = tokio::task::JoinSet::new();
-    let mut indexed_results = Vec::new();
-
-    for _ in 0..GROUP_PROBE_CONCURRENCY {
-        let Some((index, member)) = pending.next() else {
-            break;
-        };
-        spawn_indexed_probe(&mut probes, engine, group, index, member, resolver.clone());
-    }
-
-    while let Some(joined) = probes.join_next().await {
-        let (index, result) =
-            joined.map_err(|error| anyhow::anyhow!("group probe task failed: {error}"))?;
-        if let Some(cb) = on_result.as_mut() {
-            cb(result.clone());
-        }
-        indexed_results.push((index, result));
-        if let Some((index, member)) = pending.next() {
-            spawn_indexed_probe(&mut probes, engine, group, index, member, resolver.clone());
-        }
-    }
-
-    indexed_results.sort_by_key(|(index, _)| *index);
-    Ok(indexed_results
-        .into_iter()
-        .map(|(_, result)| result)
-        .collect())
-}
-
-fn spawn_indexed_probe(
-    probes: &mut tokio::task::JoinSet<(usize, GroupProbeResult)>,
-    engine: &Arc<PolicyEngine>,
-    group: &Arc<GroupDef>,
-    index: usize,
-    target: ProbeTarget,
-    resolver: Option<Arc<DnsResolver>>,
-) {
-    let engine = Arc::clone(engine);
-    let group = Arc::clone(group);
-    crate::runtime::dns::spawn_connector_task_in(
-        probes,
-        crate::runtime::dns::inherit_connector_dns(async move {
-            let started = Instant::now();
-            let (outcome, udp) = engine
-                .probe_target_health(group.as_ref(), &target, resolver)
-                .await;
-            let member = target.member;
-            let result = match outcome {
-                Ok(latency_ms) => GroupProbeResult {
-                    member,
-                    paths: target.paths,
-                    underlying: target.leaf.underlying,
-                    ok: true,
-                    latency_ms: Some(latency_ms),
-                    error: None,
-                    udp,
-                },
-                Err(error) => GroupProbeResult {
-                    member,
-                    paths: target.paths,
-                    underlying: target.leaf.underlying,
-                    ok: false,
-                    latency_ms: Some(started.elapsed().as_millis() as u64),
-                    error: Some(probe_error_detail(&error)),
-                    udp,
-                },
-            };
-            (index, result)
-        }),
-    );
-}
-
-pub(super) fn probe_error_detail(error: &anyhow::Error) -> String {
-    format!("{error:#}")
-        .chars()
-        .map(|character| {
-            if character.is_control() {
-                ' '
-            } else {
-                character
-            }
-        })
-        .take(512)
-        .collect()
-}
-
-pub(super) fn unix_time_ms() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|duration| u64::try_from(duration.as_millis()).unwrap_or(u64::MAX))
-        .unwrap_or(0)
-}
-
 pub(super) fn duration_millis(duration: Duration) -> u64 {
     duration.as_millis().min(u128::from(u64::MAX)) as u64
-}
-
-pub(super) fn instant_from_unix_ms(saved: u64, now: Instant, now_unix_ms: u64) -> Option<Instant> {
-    now.checked_sub(Duration::from_millis(now_unix_ms.saturating_sub(saved)))
-}
-
-pub(super) fn unix_ms_for_instant(at: Instant, now: Instant, now_unix_ms: u64) -> u64 {
-    now_unix_ms.saturating_sub(now.saturating_duration_since(at).as_millis() as u64)
 }
 
 pub(super) fn configured_group_member<'a>(group: &'a GroupDef, member: &str) -> Option<&'a str> {
@@ -626,10 +509,6 @@ pub(super) fn retransmission_source_from_str(value: &str) -> TcpRetransmissionSo
         "sampling-error" => TcpRetransmissionSource::SamplingError,
         _ => TcpRetransmissionSource::NotObserved,
     }
-}
-
-pub(super) fn health_key(group: &str, member: &str) -> String {
-    format!("{group}\\0{member}")
 }
 
 fn current_probe_choice(group: &GroupDef, state: &GroupRuntimeState) -> Option<String> {
@@ -752,300 +631,11 @@ pub(super) fn choose_random_load_balance_member(
 ///    warns the result is inaccurate without reuse).
 /// 5. Any HTTP status counts; floor 1 ms.
 ///
-/// See `docs/decisions/004-proxy-test-semantics.md`.
-pub(super) async fn probe_policy_url(
-    engine: &Arc<PolicyEngine>,
-    policy: &str,
-    test_url: &str,
-    resolver: Option<Arc<DnsResolver>>,
-) -> Result<u64> {
-    if engine
-        .table
-        .find_leaf(policy)
-        .is_some_and(|leaf| leaf.outbound.is_reject())
-    {
-        bail!("reject");
-    }
-    probe_policy_without_group(engine, policy, test_url, resolver).await
-}
-
-pub(super) async fn probe_policy_without_group(
-    engine: &Arc<PolicyEngine>,
-    policy: &str,
-    test_url: &str,
-    resolver: Option<Arc<DnsResolver>>,
-) -> Result<u64> {
-    let ProbeUrl {
-        host,
-        port,
-        path,
-        authority,
-        absolute,
-        https: is_https_url,
-    } = ProbeUrl::parse(test_url)?;
-    let resolved_addresses = resolver.clone().map_or_else(
-        || ResolvedAddresses::Unresolved,
-        ResolvedAddresses::deferred,
-    );
-    let (stream, forward) = if is_https_url {
-        let stream = engine
-            .dial_with_resolution(
-                policy,
-                &host,
-                port,
-                resolved_addresses,
-                resolver.clone(),
-                None,
-            )
-            .await
-            .with_context(|| format!("probe policy `{policy}`"))?;
-        (stream, None)
-    } else {
-        let dial = engine
-            .dial_http_with_resolution(policy, &host, port, resolved_addresses, resolver, None)
-            .await
-            .with_context(|| format!("probe policy `{policy}`"))?;
-        (dial.stream, dial.forward)
-    };
-    let target = if forward.is_some() { &absolute } else { &path };
-    let req = build_probe_request(target, &authority, forward.as_ref());
-    measure_probe_rounds(
-        prepare_probe_stream(stream, &host, is_https_url),
-        &req,
-        policy,
-    )
-    .await
-}
-
-pub async fn http_probe_once(
-    engine: &Arc<PolicyEngine>,
-    policy: &str,
-    url: &str,
-    resolver: Arc<DnsResolver>,
-) -> Result<(u16, u64, Vec<(String, String)>)> {
-    let ProbeUrl {
-        host,
-        port,
-        path,
-        authority,
-        absolute,
-        https,
-    } = ProbeUrl::parse(url)?;
-    let started = Instant::now();
-    let addresses = ResolvedAddresses::deferred(resolver.clone());
-    let (stream, forward) = if https {
-        let stream = engine
-            .dial_with_resolution(policy, &host, port, addresses, Some(resolver), None)
-            .await?;
-        (stream, None)
-    } else {
-        let dial = engine
-            .dial_http_with_resolution(policy, &host, port, addresses, Some(resolver), None)
-            .await?;
-        (dial.stream, dial.forward)
-    };
-    let target = if forward.is_some() { &absolute } else { &path };
-    let request = build_probe_request_with_user_agent(
-        target,
-        &authority,
-        forward.as_ref(),
-        HTTP_PROBE_USER_AGENT,
-    );
-    let mut stream = prepare_probe_stream(stream, &host, https).await?;
-    stream.write_all(request.as_bytes()).await?;
-    stream.flush().await?;
-    let raw_headers = read_http_response_headers(&mut stream).await?;
-    let latency_ms = (started.elapsed().as_millis() as u64).max(1);
-    let mut lines = raw_headers.lines();
-    let status_line = lines.next().context("probe response missing status line")?;
-    let status = status_line
-        .split_whitespace()
-        .nth(1)
-        .context("probe response missing status")?
-        .parse()?;
-    let headers = lines
-        .take_while(|line| !line.trim().is_empty())
-        .filter_map(|line| line.trim_end_matches('\r').split_once(':'))
-        .map(|(name, value)| (name.to_string(), value.trim_start().to_string()))
-        .collect();
-    Ok((status, latency_ms, headers))
-}
-
-pub(super) async fn fetch_policy_external_ip(
-    engine: &Arc<PolicyEngine>,
-    policy: &str,
-    url: &str,
-    resolver: Arc<DnsResolver>,
-) -> Result<(IpAddr, u64)> {
-    use http_body_util::{BodyExt, Empty};
-    use hyper_util::rt::TokioIo;
-
-    const MAX_IP_BODY: usize = 64;
-    let ProbeUrl {
-        host,
-        port,
-        path,
-        authority,
-        absolute,
-        https,
-    } = ProbeUrl::parse(url)?;
-    let started = Instant::now();
-    let addresses = ResolvedAddresses::deferred(Arc::clone(&resolver));
-    let (stream, forward) = if https {
-        let stream = engine
-            .dial_with_resolution(policy, &host, port, addresses, Some(resolver), None)
-            .await?;
-        (stream, None)
-    } else {
-        let dial = engine
-            .dial_http_with_resolution(policy, &host, port, addresses, Some(resolver), None)
-            .await?;
-        (dial.stream, dial.forward)
-    };
-    let stream = prepare_probe_stream(stream, &host, https).await?;
-    let target = if forward.is_some() { &absolute } else { &path };
-    let configured_headers = forward
-        .as_ref()
-        .map_or(&[][..], |item| item.headers.as_slice());
-    let replaces = |name: &str| {
-        configured_headers
-            .iter()
-            .any(|header| header.name.eq_ignore_ascii_case(name))
-    };
-    let mut request = hyper::Request::builder()
-        .method(hyper::Method::GET)
-        .uri(target.as_str());
-    if !replaces("host") {
-        request = request.header(hyper::header::HOST, authority.as_str());
-    }
-    if !replaces("user-agent") {
-        request = request.header(hyper::header::USER_AGENT, HTTP_PROBE_USER_AGENT);
-    }
-    if !replaces("accept") {
-        request = request.header(hyper::header::ACCEPT, "text/plain");
-    }
-    if !replaces("connection") {
-        request = request.header(hyper::header::CONNECTION, "close");
-    }
-    if !replaces("proxy-authorization")
-        && let Some(forward) = &forward
-        && let (Some(username), Some(password)) =
-            (forward.username.as_deref(), forward.password.as_deref())
-    {
-        let token =
-            crate::runtime::outbound::base64_encode_basic(&format!("{username}:{password}"));
-        request = request.header(hyper::header::PROXY_AUTHORIZATION, format!("Basic {token}"));
-    }
-    for header in configured_headers {
-        request = request.header(header.name.as_str(), header.value.as_str());
-    }
-    let request = request
-        .body(Empty::<bytes::Bytes>::new())
-        .context("build external IP request")?;
-    let (mut sender, connection) = hyper::client::conn::http1::handshake(TokioIo::new(stream))
-        .await
-        .context("external IP HTTP handshake")?;
-    let _connection = AbortHttpConnection(crate::runtime::dns::spawn_connector_task(async move {
-        let _ = connection.await;
-    }));
-    let response = sender
-        .send_request(request)
-        .await
-        .context("external IP response")?;
-    ensure!(
-        response.status() == hyper::StatusCode::OK,
-        "external IP endpoint returned {}",
-        response.status()
-    );
-    let mut body = Vec::new();
-    let mut incoming = response.into_body();
-    while let Some(frame) = incoming.frame().await {
-        let frame = frame.context("external IP body")?;
-        if let Some(data) = frame.data_ref() {
-            ensure!(
-                body.len().saturating_add(data.len()) <= MAX_IP_BODY,
-                "external IP response exceeds {MAX_IP_BODY} bytes"
-            );
-            body.extend_from_slice(data);
-        }
-    }
-    let ip = std::str::from_utf8(&body)
-        .context("external IP response is not UTF-8")?
-        .trim()
-        .parse::<IpAddr>()
-        .context("external IP response is not an IP address")?;
-    Ok((ip, (started.elapsed().as_millis() as u64).max(1)))
-}
-
-struct AbortHttpConnection(tokio::task::JoinHandle<()>);
-
-impl Drop for AbortHttpConnection {
-    fn drop(&mut self) {
-        self.0.abort();
-    }
-}
-
-pub(super) async fn probe_policy(
-    engine: &Arc<PolicyEngine>,
-    target: &ProbeTarget,
-    test_url: &str,
-    resolver: Option<Arc<DnsResolver>>,
-) -> Result<u64> {
-    let policy = &target.member;
-    let ProbeUrl {
-        host,
-        port,
-        path,
-        authority,
-        absolute,
-        https: is_https_url,
-    } = ProbeUrl::parse(test_url)?;
-    let resolved_addresses = resolver.clone().map_or_else(
-        || ResolvedAddresses::Unresolved,
-        ResolvedAddresses::deferred,
-    );
-    let chain = target
-        .paths
-        .first()
-        .cloned()
-        .context("probe target has no membership path")?;
-    let context = DialContext {
-        target_addresses: resolved_addresses,
-        probe_resolver: resolver,
-        proxy_target: None,
-    };
-    // Connector setup (TCP/TLS/proxy handshake) — outside measured RTT.
-    let started = Instant::now();
-    let dial = with_dial_deadline(engine.dial_options().timeout, policy, &host, port, async {
-        if is_https_url {
-            engine
-                .dial_leaf(policy, &target.leaf, &host, port, chain, context)
-                .await
-                .map(|stream| HttpDial {
-                    stream,
-                    forward: None,
-                })
-        } else {
-            engine
-                .dial_http_leaf(policy, &target.leaf, &host, port, chain, context)
-                .await
-        }
-    })
-    .await;
-    engine.metrics.observe_outbound_connect(started.elapsed());
-    let dial = dial.with_context(|| format!("probe policy `{policy}`"))?;
-    let (stream, forward) = (dial.stream, dial.forward);
-    let target = if forward.is_some() { &absolute } else { &path };
-    let req = build_probe_request(target, &authority, forward.as_ref());
-    measure_probe_rounds(
-        prepare_probe_stream(stream, &host, is_https_url),
-        &req,
-        policy,
-    )
-    .await
-}
-
-async fn prepare_probe_stream(stream: AnyStream, host: &str, https: bool) -> Result<AnyStream> {
+pub(super) async fn prepare_probe_stream(
+    stream: AnyStream,
+    host: &str,
+    https: bool,
+) -> Result<AnyStream> {
     if https {
         wrap_probe_tls(stream, host).await
     } else {
@@ -1053,7 +643,7 @@ async fn prepare_probe_stream(stream: AnyStream, host: &str, https: bool) -> Res
     }
 }
 
-async fn measure_probe_rounds(
+pub(super) async fn measure_probe_rounds(
     setup: impl std::future::Future<Output = Result<AnyStream>>,
     req: &str,
     policy: &str,
@@ -1071,7 +661,7 @@ async fn measure_probe_rounds(
         return Ok(round1_ms);
     }
 
-    // Round 2: Surge "Start second test" on the reused connector — reported score.
+    // Round 2: second HEAD on the reused connector — reported score.
     // Bound reuse tightly: some tunnels advertise keep-alive but hang on a second
     // request; burning the whole test-timeout would mark a healthy node dead.
     let round2_budget = Duration::from_millis(round1_ms.saturating_mul(5).clamp(800, 5_000));
@@ -1101,69 +691,7 @@ async fn measure_probe_rounds(
     }
 }
 
-pub(super) async fn probe_udp_policy(
-    engine: &Arc<PolicyEngine>,
-    policy: &ProbeTarget,
-    target: &crate::runtime::general::UdpProbeTarget,
-    probe_timeout: Duration,
-    resolver: Option<Arc<DnsResolver>>,
-) -> Result<u64> {
-    probe_udp_target_at_port(engine, policy, target, 53, probe_timeout, resolver).await
-}
-
-pub(super) async fn probe_udp_resolved_policy(
-    engine: &Arc<PolicyEngine>,
-    policy: &str,
-    leaf: LeafPolicy,
-    target: &crate::runtime::general::UdpProbeTarget,
-    server_port: u16,
-    probe_timeout: Duration,
-    resolver: Option<Arc<DnsResolver>>,
-) -> Result<u64> {
-    resume_probe().await;
-    let datagram = crate::runtime::udp_relay::open_leaf_probe_datagram(
-        engine,
-        policy,
-        leaf,
-        vec![policy.to_string()],
-        probe_timeout,
-        engine.dial_options(),
-        resolver,
-    )
-    .await
-    .with_context(|| format!("open UDP probe policy `{policy}`"))?;
-    measure_udp_dns_probe(datagram, policy, target, server_port).await
-}
-
-async fn probe_udp_target_at_port(
-    engine: &Arc<PolicyEngine>,
-    policy: &ProbeTarget,
-    target: &crate::runtime::general::UdpProbeTarget,
-    server_port: u16,
-    probe_timeout: Duration,
-    resolver: Option<Arc<DnsResolver>>,
-) -> Result<u64> {
-    resume_probe().await;
-    let datagram = crate::runtime::udp_relay::open_leaf_probe_datagram(
-        engine,
-        &policy.member,
-        policy.leaf.clone(),
-        policy
-            .paths
-            .first()
-            .cloned()
-            .context("probe target has no membership path")?,
-        probe_timeout,
-        engine.dial_options(),
-        resolver,
-    )
-    .await;
-    let policy = &policy.member;
-    let datagram = datagram.with_context(|| format!("open UDP probe policy `{policy}`"))?;
-    measure_udp_dns_probe(datagram, policy, target, server_port).await
-}
-
-async fn measure_udp_dns_probe(
+pub(super) async fn measure_udp_dns_probe(
     mut datagram: crate::runtime::udp_relay::PolicyDatagram,
     policy: &str,
     target: &crate::runtime::general::UdpProbeTarget,
@@ -1190,66 +718,6 @@ async fn measure_udp_dns_probe(
     }
 }
 
-#[cfg(test)]
-pub(super) async fn probe_udp_policy_at_port(
-    engine: &Arc<PolicyEngine>,
-    group: Option<&GroupDef>,
-    policy: &str,
-    target: &crate::runtime::general::UdpProbeTarget,
-    server_port: u16,
-    probe_timeout: Duration,
-    resolver: Option<Arc<DnsResolver>>,
-) -> Result<u64> {
-    let resolved = if let Some(group) = group {
-        let targets = engine
-            .expand_group_probe_targets(
-                group,
-                group
-                    .members
-                    .iter()
-                    .chain(group.default_member.iter())
-                    .cloned()
-                    .collect(),
-            )
-            .await?;
-        let mut candidates = targets.into_iter().filter(|target| target.member == policy);
-        let resolved = candidates.next().context("unknown UDP probe target")?;
-        ensure!(candidates.next().is_none(), "ambiguous UDP probe target");
-        resolved
-    } else {
-        let member = canonical_policy_name(engine.table(), policy)
-            .context("unknown UDP probe policy")?
-            .to_string();
-        let leaf = engine
-            .table()
-            .find_leaf(&member)
-            .context("UDP probe policy is not a leaf")?
-            .clone();
-        let route = probe_route_identity(engine.table(), &member)
-            .context("UDP probe policy is not a leaf")?;
-        let state = engine.state.read().await;
-        ProbeTarget {
-            network_epoch: state.network_epoch,
-            transport_revision: state.probe_route_revision(&route),
-            automatic_transport_revision: state.automatic_probe_route_revision(&route),
-            route,
-            paths: vec![vec![member.clone()]],
-            member,
-            leaf,
-            validation_error: None,
-        }
-    };
-    probe_udp_target_at_port(
-        engine,
-        &resolved,
-        target,
-        server_port,
-        probe_timeout,
-        resolver,
-    )
-    .await
-}
-
 pub(super) fn build_probe_request(
     target: &str,
     host: &str,
@@ -1258,7 +726,7 @@ pub(super) fn build_probe_request(
     build_probe_request_with_user_agent(target, host, forward, "Surge iOS/3020")
 }
 
-fn build_probe_request_with_user_agent(
+pub(super) fn build_probe_request_with_user_agent(
     target: &str,
     host: &str,
     forward: Option<&HttpForwardMetadata>,
@@ -1405,17 +873,17 @@ async fn wrap_probe_tls(stream: AnyStream, host: &str) -> Result<AnyStream> {
     .context("probe origin TLS handshake")
 }
 
-struct ProbeUrl {
-    host: String,
-    port: u16,
-    path: String,
-    authority: String,
-    absolute: String,
-    https: bool,
+pub(super) struct ProbeUrl {
+    pub(super) host: String,
+    pub(super) port: u16,
+    pub(super) path: String,
+    pub(super) authority: String,
+    pub(super) absolute: String,
+    pub(super) https: bool,
 }
 
 impl ProbeUrl {
-    fn parse(input: &str) -> Result<Self> {
+    pub(super) fn parse(input: &str) -> Result<Self> {
         let input = input.trim();
         ensure!(
             !input

@@ -11,10 +11,10 @@ mod smart_retry;
 mod state;
 mod stun;
 mod test_capability;
-mod udp;
 
-pub(crate) use engine::with_dial_deadline;
-pub use engine::{PolicyAvoidanceAction, PolicyEngine};
+#[cfg(test)]
+use engine::probe_udp_policy_at_port;
+pub use engine::{PolicyAvoidanceAction, PolicyEngine, http_probe_once};
 pub(crate) use test_capability::{
     PolicyTestKind, UnsupportedPolicyTest, is_unsupported_policy_test, policy_test_capabilities,
 };
@@ -40,25 +40,20 @@ use arc_swap::ArcSwapOption;
 use dial::*;
 pub(crate) use probe::HTTP_PROBE_USER_AGENT;
 pub(crate) use probe::ProbeTarget;
-pub use probe::http_probe_once;
-pub(crate) use probe::probe_leaves_pooled;
 pub(crate) use probe::selection_first;
 pub(crate) use probe::validate_probe_url;
 use probe::{
-    ProbeAdmission, build_probe_owner_index, choose_random_load_balance_member,
-    collect_nested_groups, configured_group_member, contextual_member_probe_health,
-    duration_millis, fetch_policy_external_ip, fnv_hash, group_has_probe_samples, health_key,
-    instant_from_unix_ms, is_auto_group_kind, migrate_group_choice, parse_http_url_ex,
-    probe_based_winner, probe_error_detail, probe_policy, probe_policy_url, probe_test_url,
-    probe_timeout, probe_udp_policy, probe_udp_resolved_policy, restore_group_choice,
-    retransmission_source_from_str, unix_ms_for_instant, unix_time_ms, uses_native_tailscale_probe,
-    uses_native_wireguard_probe, waiting_for_probe,
+    ProbeAdmission, ProbeUrl, build_probe_owner_index, build_probe_request,
+    build_probe_request_with_user_agent, choose_random_load_balance_member, collect_nested_groups,
+    configured_group_member, contextual_member_probe_health, duration_millis, fnv_hash,
+    group_has_probe_samples, is_auto_group_kind, measure_probe_rounds, measure_udp_dns_probe,
+    migrate_group_choice, parse_http_url_ex, prepare_probe_stream, probe_based_winner,
+    probe_test_url, probe_timeout, read_http_response_headers, restore_group_choice, resume_probe,
+    retransmission_source_from_str, uses_native_tailscale_probe, uses_native_wireguard_probe,
+    waiting_for_probe,
 };
 #[cfg(test)]
-use probe::{
-    build_probe_request, probe_udp_policy_at_port, read_http_response_headers,
-    response_allows_connection_reuse, validate_http_status_line,
-};
+use probe::{probe_route_identity, response_allows_connection_reuse, validate_http_status_line};
 use projection::{ProbeProjection, ProjectionPlan};
 #[cfg(test)]
 use selection::subnet_group_member_for;
@@ -214,6 +209,86 @@ pub(crate) fn policy_identity_key(policy: &str) -> String {
     policy.to_string()
 }
 
+pub(crate) async fn with_dial_deadline<T>(
+    timeout: Duration,
+    policy: &str,
+    target_host: &str,
+    target_port: u16,
+    future: impl std::future::Future<Output = Result<T>>,
+) -> Result<T> {
+    tokio::time::timeout(timeout, future).await.map_err(|_| {
+        anyhow::anyhow!(
+            "dial `{policy}` to {target_host}:{target_port} timed out after {timeout:?}"
+        )
+    })?
+}
+
+fn push_unique_member(
+    members: &mut Vec<String>,
+    ordered_members: &mut HashSet<String>,
+    member: String,
+) {
+    if ordered_members.insert(policy_identity_key(&member)) {
+        members.push(member);
+    }
+}
+
+fn smart_site_key(group: &str, target_host: &str, protocol: &str) -> String {
+    format!(
+        "{}\0{}\0{}",
+        group,
+        protocol.to_ascii_uppercase(),
+        target_host.to_ascii_lowercase()
+    )
+}
+
+/// Destination records are kept per member, so one destination can hold a
+/// failed observation for one member and successful ones for others.
+fn smart_site_member_key(site_key: &str, member: &str) -> String {
+    format!("{site_key}\0{}", member)
+}
+
+fn ewma(previous: Option<f64>, sample: f64, alpha: f64) -> f64 {
+    previous.map_or(sample, |previous| previous * (1.0 - alpha) + sample * alpha)
+}
+
+fn round_metric(value: f64) -> f64 {
+    (value * 100.0).round() / 100.0
+}
+
+fn probe_error_detail(error: &anyhow::Error) -> String {
+    format!("{error:#}")
+        .chars()
+        .map(|character| {
+            if character.is_control() {
+                ' '
+            } else {
+                character
+            }
+        })
+        .take(512)
+        .collect()
+}
+
+fn unix_time_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|duration| u64::try_from(duration.as_millis()).unwrap_or(u64::MAX))
+        .unwrap_or(0)
+}
+
+fn instant_from_unix_ms(saved: u64, now: Instant, now_unix_ms: u64) -> Option<Instant> {
+    now.checked_sub(Duration::from_millis(now_unix_ms.saturating_sub(saved)))
+}
+
+fn unix_ms_for_instant(at: Instant, now: Instant, now_unix_ms: u64) -> u64 {
+    now_unix_ms.saturating_sub(now.saturating_duration_since(at).as_millis() as u64)
+}
+
+fn health_key(group: &str, member: &str) -> String {
+    format!("{group}\\0{member}")
+}
+
 struct PolicyGenerationIndex {
     generations: HashMap<String, AtomicU64>,
     group_dependents: HashMap<String, Vec<String>>,
@@ -321,6 +396,10 @@ impl ProbeFlight {
         })
     }
 
+    fn finish(&self, outcome: ProbeFlightOutcome) {
+        self.outcome.send_replace(outcome);
+    }
+
     async fn wait(&self) -> ProbeFlightOutcome {
         let mut outcome = self.outcome.subscribe();
         loop {
@@ -379,7 +458,7 @@ impl Drop for ProbeFlightGuard {
             flights.remove(&self.group_key);
         }
         drop(flights);
-        self.flight.outcome.send_replace(self.outcome);
+        self.flight.finish(self.outcome);
     }
 }
 
