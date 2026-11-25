@@ -3815,6 +3815,7 @@ impl ControlPlane {
                             "ok": false,
                             "supported": !crate::runtime::group::is_unsupported_policy_test(&error),
                             "error": format!("{error:#}"),
+                            "error_code": crate::runtime::user_error::status_error_code(&error),
                         }),
                     }
                 }
@@ -5350,15 +5351,22 @@ impl crate::runtime::control_hooks::ControlHooks for ControlPlane {
 /// completed result with `supported: false`; other failures stay request errors.
 fn policy_test_error_value(revision: u64, policy: &str, error: &anyhow::Error) -> Value {
     if crate::runtime::group::is_unsupported_policy_test(error) {
-        serde_json::json!({
+        let mut value = serde_json::json!({
             "ok": false,
             "supported": false,
             "revision": revision,
             "policy": policy,
             "error": format!("{error:#}"),
-        })
+        });
+        if let Some(detail) = crate::runtime::user_error::error_detail(error) {
+            value["code"] = detail.code.into();
+            if !detail.args.is_empty() {
+                value["args"] = serde_json::json!(detail.args);
+            }
+        }
+        value
     } else {
-        control_error_value(format!("{error:#}"))
+        crate::runtime::http_api::anyhow_error_value(error)
     }
 }
 
@@ -5952,15 +5960,28 @@ mod stun_server_tests {
                 "supported": false,
                 "revision": 7,
                 "policy": "Tailnet",
+                "code": "policy.tailscale_private_only",
                 "error": "NAT type test is unavailable for `Tailnet`: Tailscale without an exit node only reaches tailnet peers",
             })
         );
-        // Other failures stay request errors.
+        // Other failures stay request errors, preserving coded error details.
         let error = anyhow::anyhow!("unknown policy `missing`");
         assert_eq!(
             policy_test_error_value(7, "missing", &error),
             serde_json::json!({"ok": false, "error": "unknown policy `missing`"})
         );
+        let coded = anyhow::Error::new(
+            crate::runtime::user_error::UserError::new(
+                &crate::runtime::user_error::codes::PROFILE_GROUP_MEMBER_UNAVAILABLE,
+            )
+            .arg("group", "Group-A")
+            .arg("member", "missing"),
+        );
+        let coded_value = policy_test_error_value(7, "missing", &coded);
+        assert_eq!(coded_value["ok"], false);
+        assert_eq!(coded_value["code"], "profile.group_member_unavailable");
+        assert_eq!(coded_value["args"]["group"], "Group-A");
+        assert_eq!(coded_value["args"]["member"], "missing");
     }
 
     #[test]
