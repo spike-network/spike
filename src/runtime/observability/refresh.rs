@@ -64,9 +64,17 @@ impl RefreshChannel {
     }
 
     fn announce(&self, list: RefreshList, revision: u64) {
-        self.sender.send_modify(|revisions| match list {
-            RefreshList::Connections => revisions.connections = revision,
-            RefreshList::HttpCapture => revisions.http_capture = revision,
+        self.sender.send_if_modified(|revisions| {
+            let slot = match list {
+                RefreshList::Connections => &mut revisions.connections,
+                RefreshList::HttpCapture => &mut revisions.http_capture,
+            };
+            if revision > *slot {
+                *slot = revision;
+                true
+            } else {
+                false
+            }
         });
     }
 }
@@ -90,19 +98,19 @@ pub(crate) struct ChangeNotifier {
 
 impl ChangeNotifier {
     pub(crate) fn note(self: &Arc<Self>, revision: u64) {
-        self.latest.fetch_max(revision, Ordering::AcqRel);
-        if self.scheduled.swap(true, Ordering::AcqRel) {
+        self.latest.fetch_max(revision, Ordering::SeqCst);
+        if self.scheduled.swap(true, Ordering::SeqCst) {
             return;
         }
         let Ok(runtime) = tokio::runtime::Handle::try_current() else {
-            self.scheduled.store(false, Ordering::Release);
+            self.scheduled.store(false, Ordering::SeqCst);
             return;
         };
         let notifier = Arc::clone(self);
         runtime.spawn(async move {
             tokio::time::sleep(notifier.interval).await;
-            notifier.scheduled.store(false, Ordering::Release);
-            let revision = notifier.latest.load(Ordering::Acquire);
+            notifier.scheduled.store(false, Ordering::SeqCst);
+            let revision = notifier.latest.load(Ordering::SeqCst);
             notifier.channel.announce(notifier.list, revision);
         });
     }
@@ -165,5 +173,31 @@ mod tests {
         notifier.note(1);
         notifier.note(2);
         assert!(!receiver.has_changed().unwrap());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn announcements_are_monotonic_and_suppress_redundant_wakeups() {
+        let channel = RefreshChannel::new();
+        let mut receiver = channel.subscribe();
+        let notifier = channel.notifier(RefreshList::Connections);
+
+        channel.announce(RefreshList::Connections, 5);
+        assert!(receiver.has_changed().unwrap());
+        assert_eq!(receiver.borrow_and_update().connections, 5);
+
+        channel.announce(RefreshList::Connections, 5);
+        assert!(!receiver.has_changed().unwrap());
+        channel.announce(RefreshList::Connections, 3);
+        assert!(!receiver.has_changed().unwrap());
+        assert_eq!(receiver.borrow().connections, 5);
+
+        notifier.note(5);
+        tokio::time::sleep(CHANGE_NOTIFY_INTERVAL * 2).await;
+        assert!(!receiver.has_changed().unwrap());
+
+        notifier.note(6);
+        tokio::time::sleep(CHANGE_NOTIFY_INTERVAL * 2).await;
+        assert!(receiver.has_changed().unwrap());
+        assert_eq!(receiver.borrow_and_update().connections, 6);
     }
 }
