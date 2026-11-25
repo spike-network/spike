@@ -134,6 +134,7 @@ function setTimeout(fn, delay) {
   var ms = Number(delay) || 0;
   if (ms < 0) ms = 0;
   if (ms > 86400000) ms = 86400000;
+  ms = Math.floor(ms);
   var args = Array.prototype.slice.call(arguments, 2);
   var id = __spike_push({kind:'timer', delay: ms}, function() {
     __spike_release_timer(id);
@@ -3093,5 +3094,24 @@ mod permit_tests {
             Some(MAX_UNGZIP)
         );
         assert!(ungzip_bytes(&gzip(MAX_UNGZIP * 4)).is_none());
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn set_timeout_floors_fractional_delays() {
+        let dir = std::env::temp_dir().join(format!("spike-script-frac-{}", next_request_id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let runtime = ScriptRuntime::new(Vec::new(), ScriptStore::open(&dir).unwrap(), 1);
+        let definition = ScriptDefinition::temporary(
+            "setTimeout(function() { $done({ok: true}); }, 1.75);".into(),
+            ScriptKind::Generic,
+            Duration::from_secs(5),
+        )
+        .unwrap();
+        let output = runtime
+            .evaluate(&definition, ScriptInput::default())
+            .await
+            .unwrap();
+        assert_eq!(output.value["ok"], true);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
